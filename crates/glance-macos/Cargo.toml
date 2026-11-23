@@ -1,0 +1,51 @@
+[package]
+name = "glance-macos"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Thin macOS FFI adapters implementing Glance's PlatformBridge seam."
+
+[dependencies]
+glance-core = { path = "../glance-core" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { workspace = true }
+objc2 = { workspace = true }
+objc2-app-kit = { workspace = true, features = [
+    "std",
+    "objc2-core-foundation",
+    "NSApplication",
+    "NSGraphics",
+    "NSScreen",
+] }
+objc2-core-foundation = { workspace = true, features = [
+    "std",
+    "objc2",
+    "CFBase",
+    "CFString",
+    "CFUUID",
+] }
+objc2-core-graphics = { workspace = true, features = [
+    "std",
+    "CGDirectDisplay",
+] }
+objc2-foundation = { workspace = true, features = [
+    "std",
+    "block2",
+    "NSArray",
+    "NSDictionary",
+    "NSGeometry",
+    "NSNotification",
+    "NSObject",
+    "NSOperation",
+    "NSString",
+    "NSValue",
+] }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "display_live"
+harness = false

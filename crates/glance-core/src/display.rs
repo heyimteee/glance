@@ -1,0 +1,210 @@
+use serde::{Deserialize, Serialize};
+
+/// Logical axis-aligned rectangle in top-down screen or overlay points.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Rect {
+    pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
+    }
+}
+
+/// Pure, platform-independent snapshot of a macOS `NSScreen`'s display and notch metrics.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DisplayGeometry {
+    /// Persistent display UUID (`CGDisplayCreateUUIDFromDisplayID` via ColorSync).
+    pub uuid: String,
+    /// Active macOS `CGDirectDisplayID`.
+    pub display_id: u32,
+    /// Human-readable display name when available.
+    pub name: Option<String>,
+    /// Full display frame in top-down logical points.
+    pub frame: Rect,
+    /// Visible desktop frame excluding menu bar & Dock, in top-down logical points.
+    pub visible_frame: Rect,
+    /// Backing scale factor (`2.0` on Retina).
+    pub scale: f64,
+    /// Hardware notch inset (`NSScreen.safeAreaInsets.top`). Zero on non-notched displays.
+    pub safe_area_top: f32,
+    /// Width of `NSScreen.auxiliaryTopLeftArea` left of the hardware notch. Zero if absent.
+    pub aux_top_left_width: f32,
+    /// Width of `NSScreen.auxiliaryTopRightArea` right of the hardware notch. Zero if absent.
+    pub aux_top_right_width: f32,
+    /// Whether this is the primary display (`NSScreen.screens[0]`).
+    pub is_primary: bool,
+}
+
+/// Resolved hardware notch (or non-notched fallback) dimensions for a display.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NotchGeometry {
+    /// Black core width between the left and right concave shoulders (logical points).
+    pub width: f32,
+    /// Closed notch height flush with the top edge of the display (logical points).
+    pub height: f32,
+    /// `true` when derived from a physical MacBook hardware notch (`safe_area_top > 0`).
+    pub has_hardware_notch: bool,
+    /// Height of the macOS menu bar on this display (logical points).
+    pub menu_bar_height: f32,
+}
+
+impl NotchGeometry {
+    /// Default fallback core width on displays without a hardware notch.
+    pub const DEFAULT_FALLBACK_WIDTH: f32 = 185.0;
+    /// Default fallback height when neither hardware notch nor visible menu bar is present.
+    pub const DEFAULT_FALLBACK_HEIGHT: f32 = 32.0;
+    /// Small horizontal overlap matching macOS notch bezel tolerances.
+    pub const HARDWARE_NOTCH_WIDTH_PADDING: f32 = 4.0;
+
+    /// Computes closed notch geometry from a display's metrics, falling back cleanly on
+    /// non-notched external monitors.
+    pub fn from_display(display: &DisplayGeometry) -> Self {
+        let has_hardware_notch = display.safe_area_top > 0.0;
+        let menu_bar_height = (display.visible_frame.y - display.frame.y).max(0.0);
+
+        let width = if has_hardware_notch
+            && display.aux_top_left_width > 0.0
+            && display.aux_top_right_width > 0.0
+        {
+            let raw =
+                display.frame.width - display.aux_top_left_width - display.aux_top_right_width
+                    + Self::HARDWARE_NOTCH_WIDTH_PADDING;
+            let max_width = (display.frame.width * 0.5).max(120.0);
+            raw.clamp(120.0, max_width)
+        } else {
+            Self::DEFAULT_FALLBACK_WIDTH
+        };
+
+        let height = if has_hardware_notch {
+            display.safe_area_top
+        } else if menu_bar_height > 0.0 {
+            menu_bar_height
+        } else {
+            Self::DEFAULT_FALLBACK_HEIGHT
+        };
+
+        Self {
+            width,
+            height,
+            has_hardware_notch,
+            menu_bar_height,
+        }
+    }
+
+    /// Sensible default geometry when no display snapshot is available yet (e.g., headless).
+    pub const fn fallback() -> Self {
+        Self {
+            width: Self::DEFAULT_FALLBACK_WIDTH,
+            height: Self::DEFAULT_FALLBACK_HEIGHT,
+            has_hardware_notch: false,
+            menu_bar_height: Self::DEFAULT_FALLBACK_HEIGHT,
+        }
+    }
+
+    /// Representative MacBook Pro hardware notch geometry for deterministic headless scenes.
+    pub const fn macbook_pro_default() -> Self {
+        Self {
+            width: 202.0,
+            height: 38.0,
+            has_hardware_notch: true,
+            menu_bar_height: 38.0,
+        }
+    }
+}
+
+impl Default for NotchGeometry {
+    fn default() -> Self {
+        Self::fallback()
+    }
+}
+
+/// Concrete visual dimensions for the concave notch shell in closed or expanded state.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NotchDimensions {
+    /// Width of the central bottom-rounded black core (between the two concave shoulders).
+    pub core_width: f32,
+    /// Vertical height of the notch silhouette flush against `y = 0`.
+    pub height: f32,
+    /// Radius (and square side length) of each concave top shoulder fillet.
+    pub top_corner_radius: f32,
+    /// Radius of the bottom-left and bottom-right corners of the central core.
+    pub bottom_corner_radius: f32,
+}
+
+impl NotchDimensions {
+    pub const CLOSED_TOP_RADIUS: f32 = 6.0;
+    pub const CLOSED_BOTTOM_RADIUS: f32 = 14.0;
+
+    pub const EXPANDED_TOTAL_WIDTH: f32 = 640.0;
+    pub const EXPANDED_HEIGHT: f32 = 190.0;
+    pub const EXPANDED_TOP_RADIUS: f32 = 19.0;
+    pub const EXPANDED_BOTTOM_RADIUS: f32 = 24.0;
+
+    /// Overlay canvas width giving horizontal spring-overshoot headroom while keeping
+    /// all surrounding area click-through via `OverlayInput::Regions`.
+    pub const OVERLAY_CANVAS_WIDTH: f32 = 680.0;
+    /// Overlay canvas height giving vertical spring-overshoot headroom.
+    pub const OVERLAY_CANVAS_HEIGHT: f32 = 220.0;
+
+    pub const fn overlay_canvas_size() -> (f32, f32) {
+        (Self::OVERLAY_CANVAS_WIDTH, Self::OVERLAY_CANVAS_HEIGHT)
+    }
+
+    /// Closed notch silhouette dimensions sized to the active screen's notch geometry.
+    pub const fn closed(geometry: NotchGeometry) -> Self {
+        Self {
+            core_width: geometry.width,
+            height: geometry.height,
+            top_corner_radius: Self::CLOSED_TOP_RADIUS,
+            bottom_corner_radius: Self::CLOSED_BOTTOM_RADIUS,
+        }
+    }
+
+    /// Expanded notch silhouette dimensions (`640 × 190` pt total width including shoulders).
+    pub const fn expanded() -> Self {
+        Self {
+            core_width: Self::EXPANDED_TOTAL_WIDTH - 2.0 * Self::EXPANDED_TOP_RADIUS,
+            height: Self::EXPANDED_HEIGHT,
+            top_corner_radius: Self::EXPANDED_TOP_RADIUS,
+            bottom_corner_radius: Self::EXPANDED_BOTTOM_RADIUS,
+        }
+    }
+
+    /// Total horizontal span including both left and right concave shoulder fillets.
+    pub const fn total_width(&self) -> f32 {
+        self.core_width + 2.0 * self.top_corner_radius
+    }
+
+    /// Exact interactive `.hit()` bounding box centered horizontally at the top of a canvas.
+    pub fn hit_rect_in_canvas(&self, canvas_width: f32) -> Rect {
+        let total_w = self.total_width();
+        let x = (canvas_width - total_w) * 0.5;
+        Rect::new(x, 0.0, total_w, self.height)
+    }
+}
+
+/// Converts an AppKit bottom-up `NSRect` (`x, y, width, height`) to top-down logical points
+/// relative to the primary screen's height (`NSScreen.screens[0].frame.height`).
+pub fn appkit_rect_to_top_down(
+    primary_height: f32,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+) -> Rect {
+    Rect::new(x, primary_height - y - height, width, height)
+}
