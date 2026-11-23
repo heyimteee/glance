@@ -1,5 +1,179 @@
-# Glance
+<div align="center">
+  <br />
+  <img src="./assets/logo.png" alt="Glance Official Logo" width="136" height="136" />
+  <h1>Glance</h1>
+  <p><strong>An ultra-low-memory, native Metal dynamic notch and live activity bar for macOS.</strong></p>
+  <p>Built in Rust on <a href="https://github.com/anomalyco/rune">Rune</a> — engineered from the ground up for sub-30 MB memory efficiency and zero-tick idle CPU.</p>
 
-Ultra-low-memory macOS dynamic notch & live activity app built in Rust with [Rune](https://github.com/anomalyco/rune).
+  <p>
+    <img src="https://img.shields.io/badge/macOS-14%2B%20Sonoma%20%7C%20Apple%20Silicon-0A0B0F?style=flat-square&logo=apple&logoColor=white" alt="macOS 14+" />
+    <img src="https://img.shields.io/badge/Rust-1.100%20%7C%20Edition%202024-0A0B0F?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.100" />
+    <img src="https://img.shields.io/badge/UI%20Engine-Rune%20%28Native%20Metal%29-0A0B0F?style=flat-square" alt="Rune Native Metal" />
+    <img src="https://img.shields.io/badge/Target%20Idle%20RAM-12%E2%80%9320%20MB-0EA5E9?style=flat-square" alt="Target Idle RAM 12-20 MB" />
+    <img src="https://img.shields.io/badge/Status-Active%20Development%20%28v1%29-4F46E5?style=flat-square" alt="Status Active Development" />
+  </p>
 
-See [implementation_plan.md](./implementation_plan.md) for the v1 architecture, memory budget, and roadmap.
+  <p>
+    <a href="#why-glance">Why Glance</a> &bull;
+    <a href="#features">Features</a> &bull;
+    <a href="#memory-architecture">Memory Architecture</a> &bull;
+    <a href="#building-from-source">Building</a> &bull;
+    <a href="#roadmap">Roadmap</a> &bull;
+    <a href="./implementation_plan.md">Architecture Plan</a>
+  </p>
+</div>
+
+---
+
+## Why Glance
+
+Notch utilities stay resident for days at a time. Traditional SwiftUI notch apps commonly settle at **300–380 MB** of physical memory due to always-resident full-size backing stores, chained CoreAnimation/CoreImage blurs, eager subsystem initialization, uncompressed album art, and persistent background helper processes.
+
+**Glance** takes a systems-engineering approach to the same experience:
+
+- **Native Metal, Single Draw Call:** Powered by [Rune](https://github.com/anomalyco/rune)'s native `metal-backend` with precompiled shaders (`uber_native.metallib`), submitting **1 `MTLCommandBuffer`** and **1 instanced uber-quad draw call** per frame — zero offscreen blur passes and zero SwiftUI/CoreAnimation graph churn.
+- **Two-Stage Tier 0 Dormant Mode:** When closed with no active media or alert, Glance hides its overlay (`0` wakes/s, `~0.002%` CPU) with **~0.4 ms** warm reveal, then parks its Metal drawables after 60 seconds of quiet to sit at **~12–18 MB**.
+- **Bounded Image & Cache Budgets:** Album artwork is decoded off-thread and downscaled to `≤ 180×180 px` (`126 KB` max) with `16×16` OKLCH color extraction (`1 KB`, no `CIContext`); Shelf thumbnails live in a strict **16-item LRU cache** (`≤ 576 KB`).
+- **Zero Eager Bloat, Zero Child Processes:** Settings windows are created lazily and drop their GPU device on close (`release_gpu_when_closed()`); Calendar (`EventKit`) and AirDrop (`NSSharingService`) initialize strictly on demand; Apple Music, Spotify, and IOKit Battery run in-process with zero XPC or Perl subprocesses.
+- **Built-In Live Memory Telemetry:** Ships with an integrated [`procwatch`](https://github.com/anomalyco/rune) monitor inside Settings displaying real-time `ri_phys_footprint`, peak memory, resident size, CPU %, open FDs, and unaccounted-byte leak checks.
+
+### Memory Footprint Target
+
+| State | Footprint Target (`ri_phys_footprint`) | Wake Latency | Idle CPU |
+| :--- | :---: | :---: | :---: |
+| **Tier 0b — Deep Dormant** *(>60s quiet, Metal parked)* | **~12–18 MB** | ~15–30 ms | ~0.002% |
+| **Tier 0a — Warm Dormant** *(0–60s quiet, hidden surface)* | **~20–22 MB** | ~0.4 ms | ~0.002% |
+| **Tier 1 — Compact Live Activity** *(320×44 pt pill)* | **~22–28 MB** | Live (0 ms) | < 0.05% *(static)* |
+| **Tier 2 — Expanded Notch** *(640×210 pt interactive)* | **~30–40 MB** | Live (0 ms) | < 0.05% *(static)* |
+
+> For comparison, our baseline audit of `TheBoringNotch` measured **365.5 MB** physical footprint (excluding its external `XPC` and `perl` helper processes). See [implementation_plan.md](./implementation_plan.md) for the full forensic breakdown.
+
+---
+
+## Features
+
+### v1 Core Scope
+- **Concave Dynamic Notch Shell** — Native non-activating `NSPanel` floating flush above the macOS menu bar (`level = 27`), joining all Spaces including full-screen apps, with exact per-element click-through (`OverlayInput::Regions`), hardware notch geometry detection, and 120 Hz analytic spring physics.
+- **Music Live Activity & Controls** — Event-driven Apple Music and Spotify tracking (plus an optional lean universal MediaRemote toggle), compact mini-art + 4-bar GPU `Live<f32>` spectrum, expanded playback controls, OKLCH ambient gradient tint, and interactive seek scrubber.
+- **Battery Live Activity** — Event-driven IOKit power-source notifications for plug/unplug, charging state, percentage, and Low Power Mode without polling.
+- **File Shelf** — Drag files directly into the notch (`on_drop_files`) to stage temporary items with persisted security-scoped bookmarks, 96 px LRU QuickLook thumbnails, and native drag-out (`drag_out`) into Finder, Mail, or any app.
+- **AirDrop & Quick Share** — Drop files straight onto the notch AirDrop zone or share staged shelf items via macOS's native `NSSharingService`, initialized lazily on use.
+- **Calendar & Reminders** — Lazy `EventKit` integration surfacing today's upcoming events and checkable reminders alongside media controls.
+- **Lazy Settings & Live `procwatch` Monitor** — Secondary window with zero GPU cost when closed, providing notch tuning and a real-time process footprint/CPU/FD inspector.
+- **Minimal Permission Footprint** — v1 requires **no Accessibility permission** and **no Camera permission**.
+
+---
+
+## Memory Architecture
+
+Glance separates pure state machines from macOS FFI and GPU views across four Cargo crates:
+
+```text
+glance/
+├── crates/
+│   ├── glance-core     # Pure state machines (rune::machine), image downscaler, bounded LRU cache, config
+│   ├── glance-macos    # Direct objc2 / FFI bindings: Display, Tray, Passive Hover, Media, IOKit, EventKit, AirDrop
+│   ├── glance-ui       # Rune views: single-pass Concave NotchShape, Compact Pill, Home, Shelf, Settings + procwatch
+│   └── glance-app      # Accessory entrypoint, metal-backend setup, procwatch gauges, headless scene runner
+├── assets/             # Official abstract vector logo, macOS app icon, and template menu bar icon
+└── scripts/            # macOS .app bundling and memory verification scripts
+```
+
+### Three-Tier Lifecycle Flow
+
+```mermaid
+stateDiagram-v2
+    [*] --> WarmDormant
+
+    WarmDormant: Tier 0a — Warm Dormant (~20-22 MB)
+    WarmDormant: Hidden alpha-0 panel, passive edge monitor (0.4 ms wake)
+
+    DeepDormant: Tier 0b — Deep Dormant (~12-18 MB)
+    DeepDormant: Metal surface parked & caches trimmed (15-30 ms wake)
+
+    CompactPill: Tier 1 — Compact Pill (~22-28 MB)
+    CompactPill: 320x44 pt live music / battery activity
+
+    ExpandedNotch: Tier 2 — Expanded Notch (~30-40 MB)
+    ExpandedNotch: 640x210 pt Home (Music + Calendar) & Shelf (Drop + AirDrop)
+
+    WarmDormant --> DeepDormant: 60s quiet
+    WarmDormant --> CompactPill: Media / Battery event
+    DeepDormant --> CompactPill: Media / Battery event
+    WarmDormant --> ExpandedNotch: Top-edge hover / Drag / Hotkey
+    DeepDormant --> ExpandedNotch: Top-edge hover / Drag / Hotkey
+    CompactPill --> WarmDormant: Activity idle
+    CompactPill --> ExpandedNotch: Hover / Click / Drag
+    ExpandedNotch --> CompactPill: Collapse (activity running)
+    ExpandedNotch --> WarmDormant: Collapse (idle)
+```
+
+---
+
+## Building from Source
+
+### Prerequisites
+- **macOS 14 (Sonoma)** or later (Apple Silicon recommended)
+- **Xcode Command Line Tools** (`xcode-select --install`)
+- **Rust `1.100.0`** (Edition 2024 — pinned via `rust-toolchain.toml`)
+
+### Commands *(once workspace crates are scaffolded)*
+
+```bash
+# Run workspace unit tests (state machine, downscaler cap, LRU eviction)
+cargo test --workspace
+
+# Render deterministic headless Metal PNG snapshots & element trees
+cargo run -p glance-app --features dev-tooling -- \
+  --scene expanded-home \
+  --snap target/snaps/expanded-home.png \
+  --tree target/snaps/expanded-home.json
+
+# Build optimized release binary & package Glance.app
+cargo build --release -p glance-app
+./scripts/bundle-macos.sh
+```
+
+---
+
+## Roadmap
+
+### v1 (Current Milestone)
+- [x] Architecture blueprint, forensic memory audit & brand identity
+- [ ] Rust workspace scaffold (`1.100.0`) + Rune `metal-backend` integration
+- [ ] Concave `NotchShape` shell, Tier 0 two-stage Dormant mode & passive top-edge wake
+- [ ] Music live activity & controls (Apple Music / Spotify native)
+- [ ] Battery live activity (IOKit)
+- [ ] File Shelf (`on_drop_files` / `drag_out` / 16-item LRU thumbnails) & AirDrop
+- [ ] Lazy Calendar & Reminders (`EventKit`)
+- [ ] Lazy Settings window & live `procwatch` memory dashboard
+
+### v2 (Planned)
+- [ ] System HUD replacement (Volume, Brightness, Keyboard Backlight)
+- [ ] On-demand Webcam Mirror via zero-copy `CVMetalTextureCache` (`NativeSurface`)
+- [ ] Multi-monitor display switching & full-screen media auto-hide
+- [ ] Optional Lock Screen overlay & trackpad swipe gestures
+
+---
+
+## Brand Assets
+
+| Asset | Purpose | Format |
+| :--- | :--- | :--- |
+| [assets/logo.png](./assets/logo.png) | Official README & brand mark (abstract squircle) | `512×512` RGBA PNG |
+| [assets/app-icon.png](./assets/app-icon.png) | macOS HIG Dock / `.icns` master icon | `1024×1024` RGBA PNG |
+| [assets/logo.svg](./assets/logo.svg) | Scalable geometric vector master | SVG |
+| [assets/menubar-icon.svg](./assets/menubar-icon.svg) | macOS template status bar icon | `24×24` SVG |
+
+---
+
+## Acknowledgments
+
+- **[Rune](https://github.com/anomalyco/rune)** by Anomaly — native GPU-rendered Rust UI framework, Metal backend, and `procwatch`.
+- **[Boring Notch](https://github.com/TheBoredTeam/boring.notch)** by TheBoredTeam — primary UX inspiration and baseline reference.
+
+---
+
+<div align="center">
+  <sub>Crafted for speed, silence, and sub-30 MB discipline.</sub>
+</div>
