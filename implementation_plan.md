@@ -1,0 +1,321 @@
+# Glance v1 — Ultra-Low-Memory macOS Notch & Live Activity App on Rune
+
+## Goal Description
+
+Build **Glance v1**, a **macOS-only**, memory- and speed-first dynamic notch & live activity app inspired by [`boring.notch`](file:///home/tristan/dev/boring.notch), engineered on Anomaly's native GPU-rendered Rust UI framework **[Rune](https://github.com/anomalyco/rune)** (`dev` branch, pinned rev `b9a0563e79e01c9170eb43b5255d03bad383a56d`).
+
+Observed macOS Activity Monitor baseline for `TheBoringNotch`: **365.5 MB** physical memory footprint (5 threads, 556 ports, PID 1426 — excluding its separate `BoringNotchXPCHelper` process and `/usr/bin/perl` `mediaremote-adapter.pl` subprocess).
+
+Glance v1 targets **~12–20 MB dormant idle**, **~22–30 MB compact live pill**, and **~30–42 MB expanded** (**88%–95% RAM reduction**) with sub-millisecond warm wake and zero-tick idle CPU.
+
+---
+
+## Locked v1 Decisions
+
+| Decision | Finalized Choice |
+| :--- | :--- |
+| **Target Platform** | **macOS-only** for v1 (Apple Silicon & Intel, macOS 14+ Sonoma / 15+ Sequoia) — enables tightest binary size, native `metal-backend`, zero cross-platform bloat. |
+| **v1 Feature Scope** | 1. **Notch Shell** (concave `NotchShape`, hover/click/swipe expansion, level-27 overlay, click-through outside silhouette, `NSStatusItem` tray)<br>2. **Music Live Activity + Controls** (native zero-subprocess Apple Music & Spotify, optional lean universal MediaRemote adapter, 180px downscaled art, 16×16 OKLCH tint, `Live<f32>` spectrum & scrubber)<br>3. **Battery Live Activity** (event-driven IOKit charging, percentage, low-power alerts)<br>4. **Lazy Settings + Live `procwatch` Memory View** (`release_gpu_when_closed()`, real-time `ri_phys_footprint`, peak, resident, CPU %, FDs, gauges, unaccounted leak check)<br>5. **File Shelf** (`on_drop_files`, `drag_out`, JSON bookmark persistence, 16-item bounded LRU QuickLook thumbnail cache)<br>6. **AirDrop & Quick Share** (lazy `NSSharingService` / AirDrop on drop or click, zero startup TIFF caching)<br>7. **Calendar & Reminders** (lazy `EventKit` `EKEventStore` reader for today's events & reminders) |
+| **Deferred to v2** | System HUD replacement (Volume/Brightness/Backlight `CGEventTap`), Webcam Mirror, Lock Screen SkyLight, Synced Lyrics. *(Bonus: v1 needs **zero Accessibility** and **zero Camera** permissions!)* |
+| **Idle Strategy** | **Tier 0 Dormant Mode + Instant Wake** (Two-stage: Warm Dormant `alpha=0` with 0.4 ms wake → Deep Dormant GPU park after 60 s quiet at ~12–18 MB). |
+| **Build & Profile Host** | **Verified via `ssh macbook`**: Apple M4 (`arm64`), macOS `27.2.1`, full Xcode + `metal` compiler, `rsync`, active `console` GUI session. Currently has `rustc 1.99.1` with `1.100.0` (latest stable, 2026-11-09) available via `rustup update stable`. Code edited locally in `/home/tristan/dev/glance`, synced via `rsync` to `macbook:~/dev/glance` for builds, headless Metal snapshots, and live `procwatch` profiling. |
+| **Rust Toolchain** | **Rust `1.100.0` (latest stable, Edition 2024)** pinned in workspace `rust-toolchain.toml` (`rust-version = "1.100"`). Note: `anomalyco/rune` currently pins `1.99.1` (set Nov 6, 3 days before `1.100.0` shipped) with zero reported `1.100.0` issues and Cargo compiles git deps with `--cap-lints=allow`. Execution Step 0 updates `macbook` to `1.100.0` and smoke-checks `rune` (`metal-backend`) compilation before proceeding (falling back to `1.99.1` only if an upstream compiler breakage surfaces). |
+
+---
+
+## Forensic Audit: Why `TheBoringNotch` Uses 365.5 MB
+
+A direct inspection of [`/home/tristan/dev/boring.notch`](file:///home/tristan/dev/boring.notch) reveals five structural drivers behind its ~365 MB footprint:
+
+| Root Cause | Evidence in `boring.notch` | Estimated Footprint Impact |
+| :--- | :--- | ---: |
+| **1. Eager Multi-Framework & Window Initialization** | [boringNotchApp.swift](file:///home/tristan/dev/boring.notch/boringNotch/boringNotchApp.swift#L23-L29) eagerly boots Sparkle and instantiates `SettingsWindowController.shared` (creating a full `700×600` `NSWindow` + `NSHostingView(SettingsView)` at launch in [SettingsWindowController.swift](file:///home/tristan/dev/boring.notch/boringNotch/components/Settings/SettingsWindowController.swift#L17-L67)). [ContentView.swift](file:///home/tristan/dev/boring.notch/boringNotch/ContentView.swift#L19-L25) eagerly initializes `WebcamManager.shared` (pulls AVFoundation/CoreMediaIO), `CalendarManager.shared` (`EKEventStore`), and `QuickShareService.shared` (caches every share provider icon as uncompressed `tiffRepresentation` in [QuickShareService.swift](file:///home/tristan/dev/boring.notch/boringNotch/components/Shelf/Services/QuickShareService.swift#L52-L60)). | **~75–110 MB** |
+| **2. Oversized Always-Resident Backing Stores & Offscreen Blurs** | [matters.swift](file:///home/tristan/dev/boring.notch/boringNotch/sizing/matters.swift#L16-L17) allocates a permanent `640×210 pt` (`1280×420 px` @ 2×) window even when closed (`185×32 pt`). [ContentView.swift](file:///home/tristan/dev/boring.notch/boringNotch/ContentView.swift#L207) wraps the window in `.compositingGroup()` + `.shadow(...)`. [NotchHomeView.swift](file:///home/tristan/dev/boring.notch/boringNotch/components/Notch/NotchHomeView.swift#L22) adds `.drawingGroup().compositingGroup()` (dedicated offscreen Metal texture) plus four large-radius blurs (`.blur(radius: 40/50/20/30)` at [L54](file:///home/tristan/dev/boring.notch/boringNotch/components/Notch/NotchHomeView.swift#L54), [L80](file:///home/tristan/dev/boring.notch/boringNotch/components/Notch/NotchHomeView.swift#L80), [L460](file:///home/tristan/dev/boring.notch/boringNotch/components/Notch/NotchHomeView.swift#L460), [L465](file:///home/tristan/dev/boring.notch/boringNotch/components/Notch/NotchHomeView.swift#L465)). | **~90–140 MB** |
+| **3. Unbounded Full-Res Artwork, Thumbnails & `CIContext`** | [NowPlayingController.swift](file:///home/tristan/dev/boring.notch/boringNotch/MediaControllers/NowPlayingController.swift#L269-L275) decodes base64 artwork from a Perl JSON pipe into `Data`, duplicated in [MusicManager.swift](file:///home/tristan/dev/boring.notch/boringNotch/managers/MusicManager.swift#L57), then decoded into a full-res `NSImage` (up to `3000×3000` = 36 MB RGBA) despite rendering at `90×90 pt`. [NSImage+Extensions.swift](file:///home/tristan/dev/boring.notch/boringNotch/extensions/NSImage+Extensions.swift#L32-L65) allocates another full-res `CGContext` just to average RGB, and [L123](file:///home/tristan/dev/boring.notch/boringNotch/extensions/NSImage+Extensions.swift#L123) spins up a fresh `CIContext` Metal cache. [ThumbnailService.swift](file:///home/tristan/dev/boring.notch/boringNotch/components/Shelf/Services/ThumbnailService.swift#L16) stores QuickLook thumbnails in an unbounded `[String: NSImage]` dictionary with no LRU eviction. | **~60–100 MB** |
+| **4. Continuous Timers, Lottie & SwiftUI Graph Churn** | [NotchHomeView.swift](file:///home/tristan/dev/boring.notch/boringNotch/components/Notch/NotchHomeView.swift#L157-L210) runs concurrent `TimelineView` loops; [MusicVisualizer.swift](file:///home/tristan/dev/boring.notch/boringNotch/components/Music/MusicVisualizer.swift#L57-L87) spawns `CABasicAnimation` every 300 ms; [LottieView.swift](file:///home/tristan/dev/boring.notch/boringNotch/components/LottieView.swift#L37) loads Airbnb Lottie; `SwiftUI` AttributeGraph diffs accumulate dirty pages. | **~35–60 MB** |
+| **5. Out-of-Process Helpers (Hidden Overhead)** | Persistent `/usr/bin/perl mediaremote-adapter.pl` + `BoringNotchXPCHelper`. | **+15–25 MB** *(separate PIDs)* |
+
+---
+
+## Memory & Speed Optimization Budget (v1)
+
+Grounded directly in Rune's `dev` internals (`metal-backend`, `ATLAS_START_ROWS = 256`, `IMAGE_PAGE_START_ROWS = 128`, `OverlayLevel::AboveOverlays`, `OverlayInput::Regions`, `release_gpu_when_hidden`, `research/30-overlay-gpu-cost.md`, `research/34-own-gpu-plan.md`):
+
+| Memory Component (`ri_phys_footprint`) | Tier 0b: Deep Dormant (>60s) | Tier 0a: Warm Dormant (0–60s) | Tier 1: Compact Pill (`320×44 pt`) | Tier 2: Expanded Notch (`640×210 pt`) |
+| :--- | ---: | ---: | ---: | ---: |
+| Rust binary dirty pages + AppKit/Foundation base | 5.0 MB | 5.2 MB | 5.5 MB | 6.0 MB |
+| Rune native Metal device + precompiled `uber_native.metallib` | 0–4.0 MB | 8.0 MB | 8.5 MB | 9.0 MB |
+| `CAMetalLayer` drawables (2× Retina, BGRA8, double-buffered) | 0.0 MB | 0.5 MB | 0.5 MB | 4.3 MB |
+| Glyph atlas (`2048×256` R8, lazy growth; no `embedded-fonts`) | 0.0 MB | 0.5 MB | 0.5 MB | 0.5–1.0 MB |
+| Image atlas (`1024×128` RGBA; 180px art + max 16×96px thumbs) | 0.0 MB | 0.5 MB | 0.5 MB | 1.0–1.5 MB |
+| State, Taffy layout tree, springs, shelf bookmarks, EventKit cache | 2.0 MB | 2.5 MB | 2.5 MB | 4.0–5.5 MB |
+| Allocator / Metal driver / IOSurface alignment headroom | 5.0–7.0 MB | 3.0–5.0 MB | 4.0–7.0 MB | 6.0–10.0 MB |
+| **Total Realistic Target (`ri_phys_footprint`)** | **~12–18 MB** | **~20–22 MB** | **~22–28 MB** | **~30–40 MB** |
+| **Wake-to-Visible Latency** | **~15–30 ms** | **~0.4 ms** | **0 ms (live)** | **0 ms (live)** |
+| **Savings vs. TheBoringNotch (365.5 MB)** | **-95% to -97%** | **-94%** | **-92% to -94%** | **-89% to -92%** |
+
+> [!NOTE]
+> Because v1 omits Webcam Mirror and System HUD `CGEventTap`, **zero AVFoundation/CoreMediaIO camera buffers** and **zero XPC helpers** ever load into memory, keeping even worst-case expanded memory firmly under **40 MB**.
+
+---
+
+## System & Flow Architecture
+
+### 1. macOS-Focused Cargo Workspace
+
+```mermaid
+flowchart TD
+    APP["glance-app (macOS Binary Entrypoint + procwatch + Bundle Scripts)"]
+    UI["glance-ui (Rune Views: NotchShell, Compact, Home, Shelf, Calendar, Settings+Procwatch)"]
+    CORE["glance-core (Pure State Machines, Media/Battery/Shelf/Calendar Models, Image Downscaler)"]
+    MAC["glance-macos (objc2-app-kit/FFI: Tray, Hover, Display, Media, Battery, QuickLook, AirDrop, EventKit)"]
+    RUNE["anomalyco/rune (metal-backend, default-features=false)"]
+
+    APP --> UI
+    APP --> CORE
+    APP --> MAC
+    APP --> RUNE
+    UI --> CORE
+    UI --> RUNE
+    MAC --> CORE
+```
+
+### 2. Zero-Polling Reactive Data Flow
+
+```mermaid
+sequenceDiagram
+    participant OS as macOS Event Sources
+    participant BG as Background Workers (Decode / QuickLook / EventKit)
+    participant Loop as Rune Main Event Loop
+    participant View as Pure view(state) & Taffy
+    participant GPU as Native Metal (1 Draw Call)
+
+    OS->>BG: DistributedNotification / IOKit Battery / EKEventStoreChanged / Global Edge Hover / Drag
+    BG->>BG: Deduplicate + Downscale Art (180x180) + 16x16 OKLCH Color / Bounded 96x96 Thumbs
+    BG->>Loop: Push compact Event + wake()
+    Loop->>Loop: State Machine transition (rune::machine)
+    alt High-frequency value (Spectrum bars, playback scrubber)
+        Loop->>GPU: Update Live<f32> / Pixels in-place (0 view rebuilds, 0 layout)
+    else Structural change (Wake, Expand, Switch Home/Shelf, New Track)
+        Loop->>View: Rebuild affected memo() subtree only
+        View->>GPU: Diff instances & submit 1 MTLCommandBuffer
+    end
+    Note over Loop,GPU: Springs settle -> 0 ticks, 0 GPU submits, ~0% CPU
+```
+
+### 3. Two-Stage Tier 0 Dormant Lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> WarmDormant
+
+    WarmDormant: Tier 0a — Warm Dormant (~20-22 MB)
+    WarmDormant: Overlay hidden (alpha 0, 260x44 retained)
+    WarmDormant: Passive top-edge NSEvent monitor (0 wakes/s)
+    WarmDormant: 0.4 ms instant reveal
+
+    DeepDormant: Tier 0b — Deep Dormant (~12-18 MB)
+    DeepDormant: Metal surface parked + staging/thumb caches trimmed
+    DeepDormant: Passive top-edge NSEvent monitor (0 wakes/s)
+    DeepDormant: 15-30 ms fast wake
+
+    CompactPill: Tier 1 — Compact Live Activity (~22-28 MB)
+    CompactPill: Panel sized tightly (~320x44 pt)
+    CompactPill: Music mini-pill or Battery charging alert
+
+    ExpandedNotch: Tier 2 — Expanded Notch (~30-40 MB)
+    ExpandedNotch: Panel smoothly resizes to 640x210 pt
+    ExpandedNotch: Home (Music + Calendar) or Shelf (Drop + AirDrop)
+
+    WarmDormant --> DeepDormant: 60s quiet with no live activity
+    WarmDormant --> CompactPill: Music plays / Battery plug-unplug
+    DeepDormant --> CompactPill: Music plays / Battery plug-unplug
+    WarmDormant --> ExpandedNotch: Pointer enters top notch edge / Drag enters notch / Hotkey
+    DeepDormant --> ExpandedNotch: Pointer enters top notch edge / Drag enters notch / Hotkey
+    CompactPill --> WarmDormant: Media idle grace expires / Alert finishes
+    CompactPill --> ExpandedNotch: Hover / Click / Swipe down / File drag enters notch
+    ExpandedNotch --> CompactPill: Leave / Esc / Swipe up (live activity active)
+    ExpandedNotch --> WarmDormant: Leave / Esc / Swipe up (no live activity)
+```
+
+---
+
+## Detailed Component Plan
+
+### 1. Workspace Root, Toolchain Pin & Stripped Dependencies
+
+#### [NEW] `rust-toolchain.toml`
+- Pins the workspace to the latest stable Rust release (`1.100.0`, `2026-11-09`):
+  ```toml
+  [toolchain]
+  channel = "1.100.0"
+  components = ["clippy", "rustfmt"]
+  ```
+
+#### [NEW] `Cargo.toml`
+- Rust **Edition 2024** (`rust-version = "1.100"`).
+- Pin Rune (`rev = "b9a0563e79e01c9170eb43b5255d03bad383a56d"`) with minimal features:
+  ```toml
+  [workspace]
+  members = ["crates/glance-core", "crates/glance-macos", "crates/glance-ui", "crates/glance-app"]
+  resolver = "2"
+
+  [workspace.package]
+  edition = "2024"
+  rust-version = "1.100"
+
+  [workspace.dependencies]
+  rune = { git = "https://github.com/anomalyco/rune", rev = "b9a0563e79e01c9170eb43b5255d03bad383a56d", default-features = false, features = ["metal-backend"] }
+  procwatch = { git = "https://github.com/anomalyco/rune", rev = "b9a0563e79e01c9170eb43b5255d03bad383a56d" }
+
+  [profile.release]
+  opt-level = 3
+  lto = "thin"
+  codegen-units = 1
+  strip = "symbols"
+  panic = "abort"
+  ```
+- Optional `dev-tooling` feature on `glance-app` enables `rune/tooling` for `--snap`/`--tree`/`--script` headless tests while keeping release binaries completely stripped (-3.48 MB).
+
+---
+
+### 2. Core Domain, State Machines & Image Pipeline (`crates/glance-core`)
+
+#### [NEW] `crates/glance-core/src/machine.rs`
+- Uses `rune::machine::{Attempt, Effects, Seq}` to drive `NotchPhase` (`WarmDormant`, `DeepDormant`, `CompactPill`, `ExpandedNotch`), hover enter/leave delays, drag-to-notch auto-open, auto-close fencing (never collapses while an AirDrop/Share picker is active), and deep-dormant 60 s timer.
+
+#### [NEW] `crates/glance-core/src/media.rs`
+- `TrackState`, `PlaybackStatus`, pure-math elapsed position estimator (`elapsed + (now - ts) * rate`, zero timers when paused or closed).
+- `downscale_cover_art(bytes: &[u8]) -> Option<DownscaledArt>`: decodes JPEG/PNG, resizes to max `180×180` RGBA (`126 KB` hard cap), computes OKLCH dominant/average tint on a `16×16` downsample (`1 KB`), drops source bytes immediately.
+
+#### [NEW] `crates/glance-core/src/shelf.rs`
+- `ShelfStore` holding `ShelfItem` entries (file path, security-scoped bookmark bytes, display name, file size, MIME/UTI category).
+- Persists to `~/Library/Application Support/Glance/shelf.json`.
+- `ThumbnailCache`: strict **16-entry LRU** capped at `96×96×4` per entry (`<= 576 KB` total), with explicit `clear()` on Deep Dormant transition.
+
+#### [NEW] `crates/glance-core/src/calendar.rs`
+- Compact `CalendarDaySnapshot` (`Vec<CalendarItem>` containing title, start/end epoch secs, calendar RGB color, is_all_day, is_reminder, completed). Keeps only today's + next 24h items (typically < 2 KB in RAM).
+
+#### [NEW] `crates/glance-core/src/battery.rs`
+- `BatteryState` (`level_pct`, `is_plugged`, `is_charging`, `is_low_power`, `minutes_to_full`) + transient notification trigger (`PluggedIn`, `Unplugged`, `LowBattery`).
+
+#### [NEW] `crates/glance-core/src/config.rs`
+- Typed TOML config (`~/Library/Application Support/Glance/config.toml`): hover delay, deep-dormant timeout (default 60 s), preferred display UUID, enabled music sources, calendar filter IDs, hide-from-screen-recording toggle, show-menu-bar-icon toggle.
+
+---
+
+### 3. macOS Native Backend (`crates/glance-macos`)
+
+All native integrations run in-process via `objc2` / direct C FFI — **zero XPC helper, zero Perl subprocess by default**.
+
+#### [NEW] `crates/glance-macos/src/display.rs`
+- Measures exact hardware notch geometry per `NSScreen` via `safeAreaInsets.top`, `auxiliaryTopLeftArea`, and `auxiliaryTopRightArea`, maps `CGDirectDisplayID` ↔ persistent display UUID, and observes `NSApplicationDidChangeScreenParametersNotification`.
+
+#### [NEW] `crates/glance-macos/src/hover.rs`
+- **Zero-poll passive wake detector** for Tier 0 Dormant mode: installs lightweight `NSEvent::addGlobalMonitorForEventsMatchingMask` (`MouseMoved | LeftMouseDragged`), checks if `NSEvent::mouseLocation()` enters the screen's top-center notch rect (plus drag pasteboard change count for file drags), and fires `OverlayHandle::update` ONLY on boundary crossing (0 wakes/s when cursor is elsewhere or stationary).
+
+#### [NEW] `crates/glance-macos/src/tray.rs`
+- Native `NSStatusItem` + `NSMenu` (Open Glance, Settings `⌘,`, Memory Monitor, Quit `⌘Q`) owned on the main thread since Rune's `Tray` does not yet support macOS.
+
+#### [NEW] `crates/glance-macos/src/media.rs`
+- **Default Zero-Subprocess Providers**:
+  - **Apple Music**: `NSDistributedNotificationCenter` (`com.apple.Music.playerInfo`) + lightweight AppleEvent commands (play/pause/next/prev/seek/shuffle/repeat).
+  - **Spotify**: `NSDistributedNotificationCenter` (`com.spotify.client.PlaybackStateChanged`) + AppleEvent commands + artwork URL fetch on worker thread (`rune::Latest`) piped straight into `downscale_cover_art`.
+- **Optional Universal MediaRemote Provider** *(user toggle in Settings)*: For browsers/other players on macOS 15.4+, supports an opt-in lean adapter that strips/hashes artwork before IPC so megabytes of base64 JSON never hit the UI process.
+
+#### [NEW] `crates/glance-macos/src/battery.rs`
+- `IOPSNotificationCreateRunLoopSource` + `NSProcessInfoPowerStateDidChangeNotification` — purely event-driven, 0 polling.
+
+#### [NEW] `crates/glance-macos/src/shelf_io.rs`
+- Security-scoped `NSURL` bookmark creation/resolution (`URLBookmarkCreationWithSecurityScope`).
+- On-demand `QLThumbnailGenerator` (`QuickLookThumbnailing`) generating `96×96` RGBA thumbnails asynchronously into `ThumbnailCache`.
+
+#### [NEW] `crates/glance-macos/src/airdrop.rs`
+- **Lazy** `NSSharingService(named: .sendViaAirDrop)` + `NSSharingServicePicker` — instantiated strictly when the user drops files onto the AirDrop zone or clicks Share on shelf items; notifies state machine (`prevent_close = true`) while the AirDrop sheet is open and drops references immediately on completion.
+
+#### [NEW] `crates/glance-macos/src/calendar.rs`
+- **Lazy** `EKEventStore` initialized only when Calendar is enabled and first requested; observes `EKEventStoreChangedNotification` and refreshes only today's window.
+
+---
+
+### 4. Rune UI & Motion Layer (`crates/glance-ui`)
+
+#### [NEW] `crates/glance-ui/src/icons.rs`
+- Compile-time static `rune::Icon` SVG paths (play, pause, next, prev, shuffle, repeat, battery, bolt, folder, file, airdrop, calendar, checkmark, settings, notch left/right concave shoulder fillets) — avoids linking `resvg`.
+
+#### [NEW] `crates/glance-ui/src/notch_shell.rs`
+- Single-draw-call concave `NotchShape`: black rounded rect (`bottom_r = 14 -> 24`) flanked by two animated `#000000` concave shoulder `Icon` fillets (`top_r = 6 -> 19`), zero offscreen passes or blur layers.
+- Marks only the notch silhouette with `.hit()` under `OverlayInput::Regions` so all surrounding transparent space passes clicks cleanly to the macOS menu bar.
+- Handles hover, click, drag-in (`on_drop_files` / `on_drop_hover`), and smooth analytic spring transitions (`motion::SNAPPY`).
+
+#### [NEW] `crates/glance-ui/src/compact.rs`
+- Compact `320×44 pt` live pills:
+  - **Music Mini-Pill**: `22×22` rounded album art (`Pixels` slot) on left wing, 4-bar `Live<f32>` spectrum on right wing (updates GPU scale transforms directly without view commits; pauses when audio stops).
+  - **Battery Alert Pill**: charging/plugged status text on left wing, animated battery fill gauge + bolt icon on right wing.
+
+#### [NEW] `crates/glance-ui/src/home.rs`
+- Expanded `640×210 pt` Home tab:
+  - Header bar: tab switcher (`Home` / `Shelf`), battery pill, settings button.
+  - Left column: `90×90` album art with single-pass `.radial_gradient()` OKLCH ambient glow (0 extra textures), track title/artist, `Live<f32>` interactive seek slider, playback transport buttons.
+  - Right column: compact **Calendar & Reminders** list (today's upcoming events + checkable reminders, lazy-loaded via `memo()`).
+
+#### [NEW] `crates/glance-ui/src/shelf.rs`
+- Expanded `640×210 pt` Shelf tab:
+  - Left: **AirDrop drop zone** (`on_drop_files` + `on_drop_hover` highlight → invokes `glance-macos::airdrop` immediately on drop).
+  - Right: **File Tray** with `.drag_out(...)` support (drag files straight out of Glance into Finder/Slack/Mail), 96px LRU thumbnails, right-click native `PopupMenu` (AirDrop, Share, Reveal in Finder, Remove).
+
+#### [NEW] `crates/glance-ui/src/settings.rs`
+- Secondary `App::window` created with `visible: false` and **`release_gpu_when_closed()`** (0 MB GPU cost when closed).
+- Tabs: **General** (display target, hover delay, deep-dormant timer, screen-capture exclusion), **Media & Calendar** (music backend, calendar selection), and **Memory & Performance** (live `procwatch::snapshot()` telemetry: Physical Footprint MB, Lifetime Peak MB, Resident MB, CPU %, Open FDs, per-subsystem `Gauge` breakdown, Unaccounted bytes, and one-click "Force Deep Dormant / Trim Caches" button).
+
+---
+
+### 5. Entrypoint, Telemetry & macOS Bundle (`crates/glance-app`)
+
+#### [NEW] `crates/glance-app/src/main.rs`
+- Installs `#[global_allocator] static ALLOCATOR: procwatch::alloc::Counting` (under profiling/telemetry feature) and registers `procwatch::Gauge`s (`album_art_bytes`, `thumbnail_lru_bytes`).
+- Line 1 of `main()`: `rune::prewarm_gpu()`.
+- Configures `App::new(...).accessory().gpu_backend(GpuBackend::Metal).keep_running()`, creates the main notch `OverlaySpec` (`OverlayLevel::AboveOverlays`, `OverlayInput::Regions`, `OverlayPlacement::Edge(Top, Center)`), adds the lazy Settings window, and defers `NSStatusItem` + OS observers to `on_ready` for sub-300 ms launch.
+
+#### [NEW] `scripts/bundle-macos.sh`
+- Packages `target/release/glance-app` into `Glance.app` with `LSUIElement = true` (accessory app, no Dock icon), `NSCalendarsFullAccessUsageDescription`, `NSRemindersFullAccessUsageDescription`, `NSAppleEventsUsageDescription`, and ad-hoc / Developer ID signing.
+
+---
+
+## Verification Plan
+
+### 0. Toolchain Upgrade, Sync & Remote Build Loop (`rsync` + `ssh macbook`)
+First-time toolchain step on `macbook`: upgrade `stable` (`1.99.1` → `1.100.0`) and verify `anomalyco/rune` (`metal-backend`) compiles cleanly on `1.100.0`:
+```bash
+ssh macbook 'export PATH="$HOME/.cargo/bin:$PATH"; rustup update stable && rustc --version'
+```
+All Rust edits happen in `/home/tristan/dev/glance` and sync to `macbook:~/dev/glance` (excluding `target/` and `.git/`):
+```bash
+rsync -az --delete --exclude 'target/' --exclude '.git/' /home/tristan/dev/glance/ macbook:~/dev/glance/
+ssh macbook 'export PATH="$HOME/.cargo/bin:$PATH"; cd ~/dev/glance && cargo test --workspace'
+```
+
+### 1. Automated Unit & Headless Metal Visual Tests (on `macbook`)
+```bash
+ssh macbook 'export PATH="$HOME/.cargo/bin:$PATH"; cd ~/dev/glance && \
+  cargo test --workspace && \
+  cargo run -p glance-app --features dev-tooling -- --scene compact-music --snap target/snaps/compact-music.png --tree target/snaps/compact-music.json && \
+  cargo run -p glance-app --features dev-tooling -- --scene expanded-home --snap target/snaps/expanded-home.png && \
+  cargo run -p glance-app --features dev-tooling -- --scene expanded-shelf --snap target/snaps/expanded-shelf.png && \
+  cargo run -p glance-app --features dev-tooling -- --scene settings-memory --snap target/snaps/settings-memory.png'
+rsync -az macbook:~/dev/glance/target/snaps/ /home/tristan/dev/glance/.snaps/
+```
+- Assert all `NotchPhase` transitions (Warm/Deep Dormant, Compact, Expanded), `downscale_cover_art` `<= 180×180` cap, `ThumbnailCache` 16-item LRU eviction, exact `.hit()` bounding boxes in `--tree` JSON, and visually inspect the pulled Metal PNGs.
+
+### 2. Live macOS `procwatch` + `footprint` Gate (Apple M4 `macbook`)
+```bash
+ssh macbook 'export PATH="$HOME/.cargo/bin:$PATH"; cd ~/dev/glance && cargo build --release -p glance-app && ./scripts/bundle-macos.sh'
+```
+- Automated `procwatch` loopback probe + macOS `footprint` verification on the active `tristan` console session:
+  - **Deep Dormant (>60 s idle)**: Physical Footprint **≤ 18 MB**, CPU **< 0.02%**, 0 GPU submits/s.
+  - **Warm Dormant**: Physical Footprint **≤ 22 MB**, wake latency **< 5 ms**.
+  - **Compact Live Music**: Physical Footprint **≤ 30 MB**, CPU **< 0.5%**.
+  - **Expanded Churn Test** (100 open/close cycles, 50 track artwork changes, 25 shelf file drops/removals, 10 Settings open/close cycles): Peak **≤ 42 MB**, post-settle delta **< 2 MB** (`unaccounted()` flat, 0 leaked FDs).
+
+### 3. Manual macOS Verification
+- Notch aligns cleanly with MacBook hardware notch (`level = 27`), passes clicks outside silhouette to menu bar items, wakes instantaneously on top-edge hover or file drag, AirDrop sheet keeps notch open until dismissed, Calendar shows today's events, and Settings live `procwatch` readout matches macOS Activity Monitor.

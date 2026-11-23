@@ -1,0 +1,10 @@
+/target/
+/.snaps/
+/dist/
+*.app/
+*.dmg
+.DS_Store
+*.swp
+*.swo
+.env
+.env.*
