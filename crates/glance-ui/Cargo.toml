@@ -1,0 +1,14 @@
+[package]
+name = "glance-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Declarative Rune views and single-draw-call concave notch shell for Glance."
+
+[dependencies]
+glance-core = { path = "../glance-core" }
+rune = { workspace = true }
+
+[lints]
+workspace = true

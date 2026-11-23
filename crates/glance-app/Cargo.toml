@@ -1,0 +1,23 @@
+[package]
+name = "glance-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Glance macOS dynamic notch accessory entrypoint and headless verification runner."
+
+[features]
+default = []
+dev-tooling = ["rune/tooling"]
+
+[dependencies]
+glance-core = { path = "../glance-core" }
+glance-macos = { path = "../glance-macos" }
+glance-ui = { path = "../glance-ui" }
+rune = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
+[lints]
+workspace = true
