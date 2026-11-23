@@ -59,6 +59,7 @@ Notch utilities stay resident for days at a time. Traditional SwiftUI notch apps
 - **File Shelf** — Drag files directly into the notch (`on_drop_files`) to stage temporary items with persisted security-scoped bookmarks, 96 px LRU QuickLook thumbnails, and native drag-out (`drag_out`) into Finder, Mail, or any app.
 - **AirDrop & Quick Share** — Drop files straight onto the notch AirDrop zone or share staged shelf items via macOS's native `NSSharingService`, initialized lazily on use.
 - **Calendar & Reminders** — Lazy `EventKit` integration surfacing today's upcoming events and checkable reminders alongside media controls.
+- **Multi-Monitor & Full-Screen Auto-Hide** — Persistent per-display UUID targeting with automatic screen-change adaptation and full-screen media auto-hide so video playback stays unobstructed.
 - **Lazy Settings & Live `procwatch` Monitor** — Secondary window with zero GPU cost when closed, providing notch tuning and a real-time process footprint/CPU/FD inspector.
 - **Minimal Permission Footprint** — v1 requires **no Accessibility permission** and **no Camera permission**.
 
@@ -142,6 +143,7 @@ cargo build --release -p glance-app
 - [x] Architecture blueprint, forensic memory audit & brand identity
 - [ ] Rust workspace scaffold (`1.100.0`) + Rune `metal-backend` integration
 - [ ] Concave `NotchShape` shell, Tier 0 two-stage Dormant mode & passive top-edge wake
+- [ ] Multi-monitor display switching & full-screen media auto-hide
 - [ ] Music live activity & controls (Apple Music / Spotify native)
 - [ ] Battery live activity (IOKit)
 - [ ] File Shelf (`on_drop_files` / `drag_out` / 16-item LRU thumbnails) & AirDrop
@@ -149,9 +151,7 @@ cargo build --release -p glance-app
 - [ ] Lazy Settings window & live `procwatch` memory dashboard
 
 ### v2 (Planned)
-- [ ] System HUD replacement (Volume, Brightness, Keyboard Backlight)
 - [ ] On-demand Webcam Mirror via zero-copy `CVMetalTextureCache` (`NativeSurface`)
-- [ ] Multi-monitor display switching & full-screen media auto-hide
 - [ ] Optional Lock Screen overlay & trackpad swipe gestures
 
 ---
