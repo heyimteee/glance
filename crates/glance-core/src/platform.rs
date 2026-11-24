@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::time::Duration;
 
 use rune_core::machine::Attempt;
@@ -6,6 +7,8 @@ use crate::battery::BatterySnapshot;
 use crate::calendar::{CalendarAuthStatus, CalendarDaySnapshot};
 use crate::config::AppConfig;
 use crate::display::DisplayGeometry;
+use crate::machine::NotchTab;
+use crate::shelf::{ShelfItem, ThumbnailImage};
 
 /// Timer categories scheduled by the core notch state machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -113,6 +116,36 @@ pub enum PlatformEvent {
         id: String,
         reverted_completed: bool,
     },
+    /// User selected a specific expanded notch tab (`Home` or `Shelf`).
+    SelectTab(NotchTab),
+    /// Startup-validated shelf items loaded from `shelf.json` (zero eager thumbnails).
+    ShelfItemsLoaded(Vec<ShelfItem>),
+    /// File drag entered or exited the File Shelf drop target.
+    ShelfDropHoverChanged { hovering: bool },
+    /// One or more files were dropped onto the File Shelf drop tray.
+    ShelfFilesDropped { paths: Vec<PathBuf> },
+    /// macOS worker finished resolving canonical path, file size, and security-scoped bookmark.
+    ShelfItemPrepared {
+        id: String,
+        canonical_path: PathBuf,
+        bookmark_b64: Option<String>,
+        file_size: u64,
+        is_dir: bool,
+    },
+    /// A staged file was missing or invalid during background preparation and should be removed.
+    ShelfItemInvalidated { id: String },
+    /// Epoch-fenced async QuickLook thumbnail (`<= 96×96` RGBA8) ready for insertion.
+    ShelfThumbnailReady {
+        id: String,
+        epoch: u64,
+        thumbnail: ThumbnailImage,
+    },
+    /// User chose "Reveal in Finder" from a shelf item's native context menu.
+    RevealShelfItem { id: String },
+    /// User chose "Remove" from a shelf item's native context menu.
+    RemoveShelfItem { id: String },
+    /// User navigated to a different page of staged File Shelf items.
+    SetShelfPage { page: usize },
 }
 
 /// Commands emitted by Glance's core state machine across the `PlatformBridge` seam.
@@ -165,6 +198,27 @@ pub enum PlatformCommand {
     SetReminderCompleted { id: String, completed: bool },
     /// Tear down EventKit store & observer when Calendar is disabled.
     ShutdownCalendar,
+    /// Atomically persist staged shelf bookmarks to `~/Library/Application Support/Glance/shelf.json`.
+    SaveShelf(Vec<ShelfItem>),
+    /// Resolve canonical path, create a security-scoped `NSURL` bookmark, and kick off an
+    /// epoch-fenced async QuickLook thumbnail (`<= 96×96` RGBA8) for a newly dropped file.
+    PrepareShelfItem {
+        id: String,
+        path: PathBuf,
+        epoch: u64,
+    },
+    /// Lazily generate an epoch-fenced `<= 96×96` QuickLook thumbnail for an existing staged item.
+    RequestShelfThumbnail {
+        id: String,
+        path: PathBuf,
+        bookmark_b64: Option<String>,
+        epoch: u64,
+    },
+    /// Reveal a staged shelf item in Finder via `NSWorkspace::activateFileViewerSelectingURLs`.
+    RevealShelfItem {
+        path: PathBuf,
+        bookmark_b64: Option<String>,
+    },
 }
 
 /// Primary OS seam between pure Glance state logic and native macOS platform adapters.
@@ -194,6 +248,7 @@ pub struct FakePlatform {
     exclude_from_capture: bool,
     menu_bar_icon_visible: bool,
     saved_configs: Vec<AppConfig>,
+    saved_shelf_snapshots: Vec<Vec<ShelfItem>>,
     last_opened_settings_tab: Option<SettingsTab>,
     quit_requested: bool,
 }
@@ -219,6 +274,7 @@ impl FakePlatform {
             exclude_from_capture: false,
             menu_bar_icon_visible: true,
             saved_configs: Vec::new(),
+            saved_shelf_snapshots: Vec::new(),
             last_opened_settings_tab: None,
             quit_requested: false,
         }
@@ -282,6 +338,10 @@ impl FakePlatform {
 
     pub fn saved_configs(&self) -> &[AppConfig] {
         &self.saved_configs
+    }
+
+    pub fn saved_shelf_snapshots(&self) -> &[Vec<ShelfItem>] {
+        &self.saved_shelf_snapshots
     }
 
     pub const fn last_opened_settings_tab(&self) -> Option<SettingsTab> {
@@ -355,6 +415,9 @@ impl PlatformBridge for FakePlatform {
             PlatformCommand::SaveConfig(cfg) => {
                 self.saved_configs.push((**cfg).clone());
             }
+            PlatformCommand::SaveShelf(items) => {
+                self.saved_shelf_snapshots.push(items.clone());
+            }
             PlatformCommand::OpenSettings { tab } => {
                 self.last_opened_settings_tab = Some(*tab);
             }
@@ -367,7 +430,10 @@ impl PlatformBridge for FakePlatform {
             | PlatformCommand::RequestCalendarAccess
             | PlatformCommand::RefreshCalendar
             | PlatformCommand::SetReminderCompleted { .. }
-            | PlatformCommand::ShutdownCalendar => {}
+            | PlatformCommand::ShutdownCalendar
+            | PlatformCommand::PrepareShelfItem { .. }
+            | PlatformCommand::RequestShelfThumbnail { .. }
+            | PlatformCommand::RevealShelfItem { .. } => {}
         }
         self.commands.push(command);
     }

@@ -10,6 +10,7 @@ use crate::platform::{
     OverlayInputMode, PlatformBridge, PlatformCommand, PlatformEvent, SettingsTab, TimerKind,
     TrayAction,
 };
+use crate::shelf::ShelfState;
 
 /// High-level lifecycle and visual tier of the Glance notch shell.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -96,6 +97,7 @@ pub struct NotchMachine {
     pending_deep_dormant: Option<Attempt>,
     calendar: CalendarState,
     battery: BatteryState,
+    shelf: ShelfState,
 }
 
 impl NotchMachine {
@@ -141,6 +143,7 @@ impl NotchMachine {
             pending_deep_dormant: None,
             calendar,
             battery: BatteryState::default(),
+            shelf: ShelfState::new(),
         }
     }
 
@@ -265,6 +268,14 @@ impl NotchMachine {
         &mut self.battery
     }
 
+    pub const fn shelf(&self) -> &ShelfState {
+        &self.shelf
+    }
+
+    pub fn shelf_mut(&mut self) -> &mut ShelfState {
+        &mut self.shelf
+    }
+
     pub const fn geometry(&self) -> NotchGeometry {
         self.geometry
     }
@@ -366,6 +377,78 @@ impl NotchMachine {
                     .on_reminder_save_failed(&id, reverted_completed);
                 Effects::none()
             }
+            PlatformEvent::SelectTab(tab) => self.on_select_tab(tab),
+            PlatformEvent::ShelfItemsLoaded(items) => {
+                let mut effects = self.shelf.on_items_loaded(items);
+                if self.is_expanded() && self.active_tab == NotchTab::Shelf {
+                    effects.extend(self.shelf.request_visible_thumbnails());
+                }
+                effects
+            }
+            PlatformEvent::ShelfDropHoverChanged { hovering } => {
+                self.shelf.on_drop_hover_changed(hovering);
+                if self.phase != NotchPhase::ExpandedNotch {
+                    Effects::none()
+                } else if hovering {
+                    self.cancel_hover_leave()
+                } else {
+                    self.maybe_schedule_collapse()
+                }
+            }
+            PlatformEvent::ShelfFilesDropped { paths } => {
+                let was_shelf = self.is_expanded() && self.active_tab == NotchTab::Shelf;
+                self.dragging = false;
+                self.hovered = true;
+                self.active_tab = NotchTab::Shelf;
+                let drop_effects = self.shelf.on_files_dropped(paths);
+                let mut effects = if self.phase != NotchPhase::ExpandedNotch {
+                    self.expand()
+                } else {
+                    let mut e = self.cancel_hover_leave();
+                    if !was_shelf {
+                        e.extend(self.shelf.request_visible_thumbnails());
+                    }
+                    e
+                };
+                effects.extend(drop_effects);
+                effects
+            }
+            PlatformEvent::ShelfItemPrepared {
+                id,
+                canonical_path,
+                bookmark_b64,
+                file_size,
+                is_dir,
+            } => self
+                .shelf
+                .on_item_prepared(id, canonical_path, bookmark_b64, file_size, is_dir),
+            PlatformEvent::ShelfItemInvalidated { id } => self.shelf.on_item_invalidated(&id),
+            PlatformEvent::ShelfThumbnailReady {
+                id,
+                epoch,
+                thumbnail,
+            } => {
+                let _ = self.shelf.on_thumbnail_ready(id, epoch, thumbnail);
+                Effects::none()
+            }
+            PlatformEvent::RevealShelfItem { id } => self.shelf.on_reveal_item(&id),
+            PlatformEvent::RemoveShelfItem { id } => self.shelf.on_remove_item(&id),
+            PlatformEvent::SetShelfPage { page } => self.shelf.on_set_page(
+                page,
+                self.is_expanded() && self.active_tab == NotchTab::Shelf,
+            ),
+        }
+    }
+
+    fn on_select_tab(&mut self, tab: NotchTab) -> Effects<PlatformCommand> {
+        if self.active_tab == tab {
+            return Effects::none();
+        }
+        self.active_tab = tab;
+        if self.is_expanded() && tab == NotchTab::Shelf {
+            self.shelf.request_visible_thumbnails()
+        } else {
+            Effects::none()
         }
     }
 
@@ -450,19 +533,26 @@ impl NotchMachine {
         }
         self.dragging = true;
         self.active_tab = NotchTab::Shelf;
+        self.shelf.set_notch_dragging(true);
         match self.phase {
             NotchPhase::WarmDormant | NotchPhase::DeepDormant | NotchPhase::CompactPill => {
                 self.expand()
             }
-            NotchPhase::ExpandedNotch => self.cancel_hover_leave(),
+            NotchPhase::ExpandedNotch => {
+                let mut effects = self.cancel_hover_leave();
+                effects.extend(self.shelf.request_visible_thumbnails());
+                effects
+            }
         }
     }
 
     fn on_drag_left(&mut self) -> Effects<PlatformCommand> {
         if !self.dragging {
+            self.shelf.set_notch_dragging(false);
             return Effects::none();
         }
         self.dragging = false;
+        self.shelf.set_notch_dragging(false);
         match self.phase {
             NotchPhase::ExpandedNotch => self.maybe_schedule_collapse(),
             NotchPhase::WarmDormant => {
@@ -488,6 +578,7 @@ impl NotchMachine {
             NotchPhase::ExpandedNotch => {
                 self.hovered = false;
                 self.dragging = false;
+                self.shelf.set_notch_dragging(false);
                 self.collapse_from_expanded()
             }
         }
@@ -498,6 +589,7 @@ impl NotchMachine {
             NotchPhase::ExpandedNotch => {
                 self.hovered = false;
                 self.dragging = false;
+                self.shelf.set_notch_dragging(false);
                 self.collapse_from_expanded()
             }
             NotchPhase::WarmDormant | NotchPhase::DeepDormant | NotchPhase::CompactPill => {
@@ -581,9 +673,11 @@ impl NotchMachine {
         self.hovered = false;
         self.dragging = false;
         self.close_fenced = false;
+        self.shelf.set_notch_dragging(false);
         let mut effects = self.battery.dismiss_alert();
         if self.phase == NotchPhase::DeepDormant {
             effects.extend(self.cancel_all_timers());
+            let _ = self.shelf.clear_thumbnails();
             effects.push(PlatformCommand::TrimEphemeralCaches);
             effects
         } else {
@@ -686,6 +780,7 @@ impl NotchMachine {
                 if self.phase == NotchPhase::ExpandedNotch
                     && !self.hovered
                     && !self.dragging
+                    && !self.shelf.is_drop_hovered()
                     && !self.close_fenced
                     && self.pending_hover_leave == Some(attempt)
                 {
@@ -721,7 +816,7 @@ impl NotchMachine {
     }
 
     fn maybe_schedule_collapse(&mut self) -> Effects<PlatformCommand> {
-        if self.hovered || self.dragging || self.close_fenced {
+        if self.hovered || self.dragging || self.shelf.is_drop_hovered() || self.close_fenced {
             return Effects::none();
         }
         if self.config.leave_delay.is_zero() {
@@ -747,6 +842,9 @@ impl NotchMachine {
         effects.push(PlatformCommand::ShowOverlay);
         effects.push(PlatformCommand::RequestOverlayKeys);
         effects.extend(self.calendar.on_notch_expanded());
+        if self.active_tab == NotchTab::Shelf {
+            effects.extend(self.shelf.request_visible_thumbnails());
+        }
         effects
     }
 
@@ -797,6 +895,8 @@ impl NotchMachine {
     fn enter_deep_dormant(&mut self, reset_overlay_input: bool) -> Effects<PlatformCommand> {
         let mut effects = self.cancel_all_timers();
         self.phase = NotchPhase::DeepDormant;
+        self.shelf.set_notch_dragging(false);
+        let _ = self.shelf.clear_thumbnails();
         if reset_overlay_input {
             effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
         }

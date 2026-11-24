@@ -6,3 +6,4 @@ pub mod config;
 pub mod display;
 pub mod machine;
 pub mod platform;
+pub mod shelf;
