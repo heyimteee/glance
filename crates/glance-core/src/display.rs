@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::config::FullscreenAutoHide;
+
 /// Logical axis-aligned rectangle in top-down screen or overlay points.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Rect {
@@ -299,4 +301,133 @@ pub fn appkit_rect_to_top_down(
 /// logical points relative to the primary screen's height.
 pub const fn appkit_point_to_top_down(primary_height: f32, x: f32, y: f32) -> (f32, f32) {
     (x, primary_height - y)
+}
+
+/// Resolution outcome when selecting the target display for Glance's single overlay.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DisplaySelection {
+    /// Pinned to the user's configured `preferred_display_uuid`.
+    Preferred(DisplayGeometry),
+    /// Targeting the primary display (`preferred_display_uuid` is `None`).
+    Primary(DisplayGeometry),
+    /// Preferred display is currently unavailable; automatically fell back because
+    /// `auto_switch_display == true`.
+    Fallback(DisplayGeometry),
+    /// No eligible display is connected (e.g., preferred display disconnected with
+    /// `auto_switch_display == false`, or zero displays connected).
+    Suspended,
+}
+
+impl DisplaySelection {
+    pub fn display(&self) -> Option<&DisplayGeometry> {
+        match self {
+            Self::Preferred(d) | Self::Primary(d) | Self::Fallback(d) => Some(d),
+            Self::Suspended => None,
+        }
+    }
+
+    pub const fn is_suspended(&self) -> bool {
+        matches!(self, Self::Suspended)
+    }
+
+    pub const fn is_fallback(&self) -> bool {
+        matches!(self, Self::Fallback(_))
+    }
+}
+
+/// Resolves which display Glance should target from the current connected display list.
+///
+/// - When `preferred_uuid` matches a connected display (ASCII case-insensitive), pins there.
+/// - When `preferred_uuid` is disconnected and `auto_switch == true`, falls back to the
+///   active display (`active_uuid`) if connected, else the primary display, else the first.
+/// - When `preferred_uuid` is disconnected and `auto_switch == false`, returns `Suspended`.
+/// - When `preferred_uuid` is `None` (or empty), targets the primary display (or first).
+pub fn resolve_target_display(
+    displays: &[DisplayGeometry],
+    preferred_uuid: Option<&str>,
+    auto_switch: bool,
+    active_uuid: Option<&str>,
+) -> DisplaySelection {
+    if displays.is_empty() {
+        return DisplaySelection::Suspended;
+    }
+
+    if let Some(pref) = preferred_uuid.filter(|s| !s.is_empty()) {
+        if let Some(matched) = displays.iter().find(|d| d.uuid.eq_ignore_ascii_case(pref)) {
+            return DisplaySelection::Preferred(matched.clone());
+        }
+        if !auto_switch {
+            return DisplaySelection::Suspended;
+        }
+        let fallback = active_uuid
+            .filter(|s| !s.is_empty())
+            .and_then(|active| {
+                displays
+                    .iter()
+                    .find(|d| d.uuid.eq_ignore_ascii_case(active))
+            })
+            .or_else(|| displays.iter().find(|d| d.is_primary))
+            .or_else(|| displays.first());
+        return match fallback {
+            Some(display) => DisplaySelection::Fallback(display.clone()),
+            None => DisplaySelection::Suspended,
+        };
+    }
+
+    match displays
+        .iter()
+        .find(|d| d.is_primary)
+        .or_else(|| displays.first())
+    {
+        Some(display) => DisplaySelection::Primary(display.clone()),
+        None => DisplaySelection::Suspended,
+    }
+}
+
+/// Full-screen occupancy snapshot for a single macOS display.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayFullscreenState {
+    /// Persistent ColorSync display UUID matching [`DisplayGeometry::uuid`].
+    pub display_uuid: String,
+    /// `true` when a native macOS full-screen Space or borderless full-screen window
+    /// occupies this display.
+    pub is_fullscreen: bool,
+    /// Bundle identifiers of full-screen app(s) occupying this display (primary app plus
+    /// any Split View secondary tile apps).
+    pub app_bundle_ids: Vec<String>,
+}
+
+/// Evaluates whether the closed compact pill should be auto-hidden on `active_display_uuid`
+/// according to the user's [`FullscreenAutoHide`] preference.
+pub fn should_auto_hide_for_fullscreen(
+    policy: FullscreenAutoHide,
+    active_display_uuid: Option<&str>,
+    fullscreen_states: &[DisplayFullscreenState],
+    now_playing_bundle_id: Option<&str>,
+) -> bool {
+    if policy == FullscreenAutoHide::Never {
+        return false;
+    }
+    let Some(active_uuid) = active_display_uuid.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(fs) = fullscreen_states
+        .iter()
+        .find(|s| s.is_fullscreen && s.display_uuid.eq_ignore_ascii_case(active_uuid))
+    else {
+        return false;
+    };
+
+    match policy {
+        FullscreenAutoHide::Never => false,
+        FullscreenAutoHide::AnyApp => true,
+        FullscreenAutoHide::NowPlayingOnly => {
+            let Some(playing_bid) = now_playing_bundle_id.filter(|s| !s.is_empty()) else {
+                return false;
+            };
+            fs.app_bundle_ids
+                .iter()
+                .any(|bid| bid.eq_ignore_ascii_case(playing_bid))
+        }
+    }
 }
