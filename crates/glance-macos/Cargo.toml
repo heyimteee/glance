@@ -14,10 +14,15 @@ block2 = { workspace = true }
 objc2 = { workspace = true }
 objc2-app-kit = { workspace = true, features = [
     "std",
+    "bitflags",
+    "block2",
     "objc2-core-foundation",
     "NSApplication",
+    "NSEvent",
     "NSGraphics",
+    "NSPasteboard",
     "NSScreen",
+    "NSWindow",
 ] }
 objc2-core-foundation = { workspace = true, features = [
     "std",
@@ -48,4 +53,8 @@ workspace = true
 
 [[test]]
 name = "display_live"
+harness = false
+
+[[test]]
+name = "hover_live"
 harness = false
