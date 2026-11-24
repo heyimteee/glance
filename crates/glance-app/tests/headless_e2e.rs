@@ -456,6 +456,142 @@ fn headless_calendar_permission_and_empty_scenes_render_cleanly() {
 }
 
 #[test]
+fn headless_compact_music_scene_renders_metal_png_with_art_and_4bar_spectrum() {
+    let tmp = TempDir::new("compact-music");
+    let snap = tmp.path().join("compact-music.png");
+    let tree_path = tmp.path().join("compact-music.json");
+
+    run_glance(&[
+        "--scene",
+        "compact-music",
+        "--snap",
+        snap.to_str().expect("utf8 snap path"),
+        "--tree",
+        tree_path.to_str().expect("utf8 tree path"),
+    ]);
+
+    assert_valid_png(&snap);
+    let tree = read_tree(&tree_path);
+    assert_zero_blurs_and_warnings(&tree);
+
+    assert_rect_approx(
+        find_element_rect(&tree, "notch-silhouette"),
+        [180.0, 0.0, 320.0, 38.0],
+        0.5,
+    );
+    let core = find_element_rect(&tree, "notch-core");
+    assert_rect_contained_in(
+        find_element_rect(&tree, "music-compact-art"),
+        core,
+        "music-compact-art",
+    );
+    assert_rect_contained_in(
+        find_element_rect(&tree, "music-compact-spectrum"),
+        core,
+        "music-compact-spectrum",
+    );
+    for idx in 0..4 {
+        let key = format!("music-spectrum-bar-{idx}");
+        assert_rect_contained_in(find_element_rect(&tree, &key), core, &key);
+    }
+}
+
+#[test]
+fn headless_expanded_music_scenes_render_player_and_handle_scripted_controls() {
+    let tmp = TempDir::new("expanded-music");
+    let snap = tmp.path().join("expanded-music.png");
+    let tree_path = tmp.path().join("expanded-music.json");
+
+    run_glance(&[
+        "--scene",
+        "expanded-music",
+        "--snap",
+        snap.to_str().expect("utf8 snap path"),
+        "--tree",
+        tree_path.to_str().expect("utf8 tree path"),
+    ]);
+
+    assert_valid_png(&snap);
+    let tree = read_tree(&tree_path);
+    assert_zero_blurs_and_warnings(&tree);
+
+    assert_rect_approx(
+        find_element_rect(&tree, "notch-silhouette"),
+        [20.0, 0.0, 640.0, 190.0],
+        0.5,
+    );
+    let card = find_element_rect(&tree, "slot-media");
+    for key in [
+        "music-expanded-art",
+        "music-seek-bar",
+        "music-seek-fill",
+        "music-seek-thumb",
+        "music-btn-shuffle",
+        "music-btn-prev",
+        "music-btn-play-pause",
+        "music-btn-next",
+        "music-btn-repeat",
+    ] {
+        assert_rect_contained_in(find_element_rect(&tree, key), card, key);
+    }
+
+    // Scripted transport clicks + seek drag must keep notch expanded cleanly with zero blurs.
+    let script = tmp.path().join("music-controls.json");
+    let after_snap = tmp.path().join("expanded-music-after.png");
+    let after_tree_path = tmp.path().join("expanded-music-after.json");
+    fs::write(
+        &script,
+        r#"[
+            {"t": 0.05, "type": "click", "key": "music-btn-shuffle"},
+            {"t": 0.12, "type": "click", "key": "music-btn-repeat"},
+            {"t": 0.20, "type": "drag", "key": "music-seek-bar", "dx": 45, "dy": 0, "dur": 0.12},
+            {"t": 0.40, "type": "click", "key": "music-btn-play-pause"}
+        ]"#,
+    )
+    .expect("write music controls script");
+    run_glance(&[
+        "--scene",
+        "expanded-music",
+        "--script",
+        script.to_str().expect("utf8"),
+        "--at",
+        "0.6",
+        "--snap",
+        after_snap.to_str().expect("utf8"),
+        "--tree",
+        after_tree_path.to_str().expect("utf8"),
+    ]);
+    assert_valid_png(&after_snap);
+    let after_tree = read_tree(&after_tree_path);
+    assert_zero_blurs_and_warnings(&after_tree);
+    assert_rect_approx(
+        find_element_rect(&after_tree, "notch-silhouette"),
+        [20.0, 0.0, 640.0, 190.0],
+        0.5,
+    );
+
+    // Paused scene renders cleanly too.
+    let paused_snap = tmp.path().join("expanded-music-paused.png");
+    let paused_tree_path = tmp.path().join("expanded-music-paused.json");
+    run_glance(&[
+        "--scene",
+        "expanded-music-paused",
+        "--snap",
+        paused_snap.to_str().expect("utf8"),
+        "--tree",
+        paused_tree_path.to_str().expect("utf8"),
+    ]);
+    assert_valid_png(&paused_snap);
+    let paused_tree = read_tree(&paused_tree_path);
+    assert_zero_blurs_and_warnings(&paused_tree);
+    assert_rect_contained_in(
+        find_element_rect(&paused_tree, "music-expanded-art"),
+        find_element_rect(&paused_tree, "slot-media"),
+        "music-expanded-art",
+    );
+}
+
+#[test]
 fn headless_compact_battery_alert_scenes_render_metal_png_clear_notch_and_click_expands() {
     let tmp = TempDir::new("compact-battery");
 

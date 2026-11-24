@@ -8,6 +8,7 @@ use crate::calendar::{CalendarAuthStatus, CalendarDaySnapshot};
 use crate::config::AppConfig;
 use crate::display::DisplayGeometry;
 use crate::machine::NotchTab;
+use crate::media::{MediaCommand, MediaProvider, MediaTrack, OklchAccent};
 use crate::shelf::{ShelfItem, ThumbnailImage};
 
 /// Timer categories scheduled by the core notch state machine.
@@ -21,6 +22,8 @@ pub enum TimerKind {
     DeepDormant,
     /// One-shot midnight day-rollover wake to refresh today's Calendar & Reminders window.
     CalendarMidnightRollover,
+    /// Short idle grace window after playback pauses before returning CompactPill to Dormant.
+    MediaPauseIdleGrace,
     /// One-shot auto-dismiss timer for transient compact battery alert pills.
     BatteryAlertDismiss,
 }
@@ -146,6 +149,20 @@ pub enum PlatformEvent {
     RemoveShelfItem { id: String },
     /// User navigated to a different page of staged File Shelf items.
     SetShelfPage { page: usize },
+    /// Active media metadata or playback state arrived from a native provider.
+    MediaPlaybackUpdated(MediaTrack),
+    /// Active media session ended or player quit.
+    MediaPlaybackCleared,
+    /// Off-thread bounded artwork decode finished with a fresh OKLCH accent color.
+    MediaArtworkUpdated {
+        accent: OklchAccent,
+        fingerprint: u64,
+    },
+    /// User triggered a playback transport control or seek scrubber interaction.
+    MediaTransport {
+        command: MediaCommand,
+        now_secs: f64,
+    },
 }
 
 /// Commands emitted by Glance's core state machine across the `PlatformBridge` seam.
@@ -219,6 +236,13 @@ pub enum PlatformCommand {
         path: PathBuf,
         bookmark_b64: Option<String>,
     },
+    /// Dispatch a transport action (play/pause/next/prev/seek/shuffle/repeat) to the active player.
+    SendMediaCommand {
+        provider: MediaProvider,
+        command: MediaCommand,
+    },
+    /// Dynamically enable or disable opt-in universal MediaRemote tracking.
+    SetUniversalMediaRemote { enabled: bool },
 }
 
 /// Primary OS seam between pure Glance state logic and native macOS platform adapters.
@@ -433,7 +457,9 @@ impl PlatformBridge for FakePlatform {
             | PlatformCommand::ShutdownCalendar
             | PlatformCommand::PrepareShelfItem { .. }
             | PlatformCommand::RequestShelfThumbnail { .. }
-            | PlatformCommand::RevealShelfItem { .. } => {}
+            | PlatformCommand::RevealShelfItem { .. }
+            | PlatformCommand::SendMediaCommand { .. }
+            | PlatformCommand::SetUniversalMediaRemote { .. } => {}
         }
         self.commands.push(command);
     }

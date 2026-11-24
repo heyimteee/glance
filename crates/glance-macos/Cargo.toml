@@ -31,6 +31,7 @@ objc2-app-kit = { workspace = true, features = [
     "NSMenuItem",
     "NSPasteboard",
     "NSResponder",
+    "NSRunningApplication",
     "NSScreen",
     "NSStatusBar",
     "NSStatusBarButton",
@@ -80,12 +81,15 @@ objc2-foundation = { workspace = true, features = [
     "std",
     "bitflags",
     "block2",
+    "NSAppleEventDescriptor",
+    "NSAppleScript",
     "NSArray",
     "NSBundle",
     "NSCalendar",
     "NSData",
     "NSDate",
     "NSDictionary",
+    "NSDistributedNotificationCenter",
     "NSError",
     "NSGeometry",
     "NSNotification",
@@ -126,6 +130,10 @@ harness = false
 
 [[test]]
 name = "tray_live"
+harness = false
+
+[[test]]
+name = "media_live"
 harness = false
 
 [[test]]

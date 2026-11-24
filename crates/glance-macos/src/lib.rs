@@ -4,6 +4,7 @@ pub mod battery;
 pub mod calendar;
 pub mod display;
 pub mod hover;
+pub mod media;
 pub mod memory;
 pub mod shelf;
 pub mod tray;
