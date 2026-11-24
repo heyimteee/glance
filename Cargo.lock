@@ -691,6 +691,7 @@ dependencies = [
 name = "glance-core"
 version = "0.1.0"
 dependencies = [
+ "image",
  "rune-core",
  "serde",
  "toml",
