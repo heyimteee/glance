@@ -1,9 +1,9 @@
 //! End-to-end headless Metal visual & interaction tests for `glance-app`.
 //!
 //! Spawns the compiled `glance-app` binary with Rune's `--scene`, `--snap`, `--tree`,
-//! and `--script` flags to verify rendered Metal PNGs, exact element & `.hit()` layout
-//! bounds, zero blur passes, click-through outside the silhouette, hover delay, click
-//! expansion, and Escape collapse.
+//! and `--script` flags to verify rendered Metal PNGs, Tier 0 Dormant empty hit-regions,
+//! compact pill and expanded notch bounds, zero blur passes, click-through outside the
+//! silhouette, hover delay, click expansion, drag-to-Shelf, and Escape collapse to WarmDormant.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -61,6 +61,14 @@ fn read_tree(path: &Path) -> Value {
     serde_json::from_str(&raw).expect("parse --tree JSON")
 }
 
+fn has_element(tree: &Value, key: &str) -> bool {
+    tree["elements"]
+        .as_array()
+        .expect("elements array")
+        .iter()
+        .any(|e| e["key"].as_str() == Some(key))
+}
+
 fn find_element_rect(tree: &Value, key: &str) -> [f64; 4] {
     let elements = tree["elements"].as_array().expect("elements array");
     let el = elements
@@ -109,14 +117,41 @@ fn assert_zero_blurs_and_warnings(tree: &Value) {
 }
 
 #[test]
-fn headless_closed_scene_renders_metal_png_and_exact_concave_bounds() {
-    let tmp = TempDir::new("closed");
-    let snap = tmp.path().join("closed.png");
-    let tree_path = tmp.path().join("closed.json");
+fn headless_dormant_scenes_render_transparent_root_with_no_silhouette() {
+    for scene in ["warm-dormant", "deep-dormant"] {
+        let tmp = TempDir::new(scene);
+        let snap = tmp.path().join(format!("{scene}.png"));
+        let tree_path = tmp.path().join(format!("{scene}.json"));
+
+        run_glance(&[
+            "--scene",
+            scene,
+            "--snap",
+            snap.to_str().expect("utf8 snap path"),
+            "--tree",
+            tree_path.to_str().expect("utf8 tree path"),
+        ]);
+
+        assert_valid_png(&snap);
+        let tree = read_tree(&tree_path);
+        assert_zero_blurs_and_warnings(&tree);
+        assert!(has_element(&tree, "notch-root"));
+        assert!(
+            !has_element(&tree, "notch-silhouette"),
+            "{scene} must render zero opaque notch silhouette"
+        );
+    }
+}
+
+#[test]
+fn headless_compact_pill_scene_renders_metal_png_and_exact_concave_bounds() {
+    let tmp = TempDir::new("compact-pill");
+    let snap = tmp.path().join("compact-pill.png");
+    let tree_path = tmp.path().join("compact-pill.json");
 
     run_glance(&[
         "--scene",
-        "closed",
+        "compact-pill",
         "--snap",
         snap.to_str().expect("utf8 snap path"),
         "--tree",
@@ -129,28 +164,28 @@ fn headless_closed_scene_renders_metal_png_and_exact_concave_bounds() {
 
     assert_rect_approx(
         find_element_rect(&tree, "notch-silhouette"),
-        [233.0, 0.0, 214.0, 38.0],
+        [180.0, 0.0, 320.0, 38.0],
         0.5,
     );
     assert_rect_approx(
         find_element_rect(&tree, "notch-shoulder-left"),
-        [233.0, 0.0, 6.0, 6.0],
+        [180.0, 0.0, 6.0, 6.0],
         0.5,
     );
     assert_rect_approx(
         find_element_rect(&tree, "notch-core"),
-        [239.0, 0.0, 202.0, 38.0],
+        [186.0, 0.0, 308.0, 38.0],
         0.5,
     );
     assert_rect_approx(
         find_element_rect(&tree, "notch-shoulder-right"),
-        [441.0, 0.0, 6.0, 6.0],
+        [494.0, 0.0, 6.0, 6.0],
         0.5,
     );
 }
 
 #[test]
-fn headless_expanded_scene_renders_metal_png_and_exact_expanded_bounds() {
+fn headless_expanded_scenes_render_metal_png_and_exact_expanded_bounds() {
     let tmp = TempDir::new("expanded");
     let snap = tmp.path().join("expanded.png");
     let tree_path = tmp.path().join("expanded.json");
@@ -167,6 +202,8 @@ fn headless_expanded_scene_renders_metal_png_and_exact_expanded_bounds() {
     assert_valid_png(&snap);
     let tree = read_tree(&tree_path);
     assert_zero_blurs_and_warnings(&tree);
+    assert!(has_element(&tree, "slot-media"));
+    assert!(has_element(&tree, "slot-calendar"));
 
     assert_rect_approx(
         find_element_rect(&tree, "notch-silhouette"),
@@ -188,13 +225,30 @@ fn headless_expanded_scene_renders_metal_png_and_exact_expanded_bounds() {
         [641.0, 0.0, 19.0, 19.0],
         0.5,
     );
+
+    // Shelf scene renders AirDrop + File Shelf slots inside the same expanded silhouette.
+    let shelf_snap = tmp.path().join("expanded-shelf.png");
+    let shelf_tree_path = tmp.path().join("expanded-shelf.json");
+    run_glance(&[
+        "--scene",
+        "expanded-shelf",
+        "--snap",
+        shelf_snap.to_str().expect("utf8"),
+        "--tree",
+        shelf_tree_path.to_str().expect("utf8"),
+    ]);
+    assert_valid_png(&shelf_snap);
+    let shelf_tree = read_tree(&shelf_tree_path);
+    assert_zero_blurs_and_warnings(&shelf_tree);
+    assert!(has_element(&shelf_tree, "slot-airdrop"));
+    assert!(has_element(&shelf_tree, "slot-shelf"));
 }
 
 #[test]
-fn headless_script_click_expands_and_escape_collapses_while_outside_clicks_pass_through() {
+fn headless_script_click_hover_and_escape_lifecycle_verified_end_to_end() {
     let tmp = TempDir::new("script");
 
-    // 1. Clicking outside the closed notch silhouette must not expand it.
+    // 1. Clicking outside the compact pill must pass through without expanding.
     let outside_script = tmp.path().join("outside.json");
     let outside_tree = tmp.path().join("outside-tree.json");
     fs::write(
@@ -204,7 +258,7 @@ fn headless_script_click_expands_and_escape_collapses_while_outside_clicks_pass_
     .expect("write outside script");
     run_glance(&[
         "--scene",
-        "closed",
+        "compact-pill",
         "--script",
         outside_script.to_str().expect("utf8"),
         "--at",
@@ -214,11 +268,11 @@ fn headless_script_click_expands_and_escape_collapses_while_outside_clicks_pass_
     ]);
     assert_rect_approx(
         find_element_rect(&read_tree(&outside_tree), "notch-silhouette"),
-        [233.0, 0.0, 214.0, 38.0],
+        [180.0, 0.0, 320.0, 38.0],
         0.5,
     );
 
-    // 2. Clicking the closed notch silhouette expands smoothly to 640x190.
+    // 2. Clicking the compact pill expands smoothly to 640x190.
     let click_script = tmp.path().join("click.json");
     let click_tree = tmp.path().join("click-tree.json");
     fs::write(
@@ -228,7 +282,7 @@ fn headless_script_click_expands_and_escape_collapses_while_outside_clicks_pass_
     .expect("write click script");
     run_glance(&[
         "--scene",
-        "closed",
+        "compact-pill",
         "--script",
         click_script.to_str().expect("utf8"),
         "--at",
@@ -242,7 +296,7 @@ fn headless_script_click_expands_and_escape_collapses_while_outside_clicks_pass_
         0.5,
     );
 
-    // 3. Hovering the closed notch expands cleanly after the configured hover delay.
+    // 3. Hovering the compact pill expands cleanly after hover delay.
     let hover_script = tmp.path().join("hover.json");
     let hover_tree = tmp.path().join("hover-tree.json");
     fs::write(
@@ -252,7 +306,7 @@ fn headless_script_click_expands_and_escape_collapses_while_outside_clicks_pass_
     .expect("write hover script");
     run_glance(&[
         "--scene",
-        "closed",
+        "compact-pill",
         "--script",
         hover_script.to_str().expect("utf8"),
         "--at",
@@ -266,7 +320,7 @@ fn headless_script_click_expands_and_escape_collapses_while_outside_clicks_pass_
         0.5,
     );
 
-    // 4. Pressing Escape collapses the expanded notch back to 214x38.
+    // 4. Pressing Escape on expanded (no live activity) collapses cleanly into WarmDormant.
     let esc_script = tmp.path().join("escape.json");
     let esc_tree = tmp.path().join("escape-tree.json");
     fs::write(
@@ -280,13 +334,13 @@ fn headless_script_click_expands_and_escape_collapses_while_outside_clicks_pass_
         "--script",
         esc_script.to_str().expect("utf8"),
         "--at",
-        "1.0",
+        "0.5",
         "--tree",
         esc_tree.to_str().expect("utf8"),
     ]);
-    assert_rect_approx(
-        find_element_rect(&read_tree(&esc_tree), "notch-silhouette"),
-        [233.0, 0.0, 214.0, 38.0],
-        0.5,
+    let after_esc = read_tree(&esc_tree);
+    assert!(
+        !has_element(&after_esc, "notch-silhouette"),
+        "Escape with no live activity must enter WarmDormant with no silhouette"
     );
 }

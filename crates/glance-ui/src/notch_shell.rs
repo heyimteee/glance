@@ -3,12 +3,11 @@
 use std::sync::Arc;
 
 use glance_core::display::{DisplayGeometry, NotchGeometry};
-use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase};
+use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
 use glance_core::platform::{PlatformCommand, PlatformEvent, TimerKind};
-use rune::machine::Attempt;
+use rune::machine::{Attempt, Effects};
 use rune::{
-    Color, Cx, El, Key, KeyEvent, Spring, TextStyle, Transition, Tx, col, el, hairline, icon, row,
-    spacer, text,
+    Color, Cx, El, Key, KeyEvent, Spring, TextStyle, Tx, col, el, hairline, icon, row, spacer, text,
 };
 
 use crate::icons;
@@ -38,6 +37,7 @@ pub struct NotchShellState {
     machine: NotchMachine,
     hover_enter: Option<PendingTimer>,
     hover_leave: Option<PendingTimer>,
+    deep_dormant: Option<PendingTimer>,
     command_sink: Option<CommandSink>,
 }
 
@@ -47,6 +47,7 @@ impl NotchShellState {
             machine: NotchMachine::with_geometry(config, geometry),
             hover_enter: None,
             hover_leave: None,
+            deep_dormant: None,
             command_sink: None,
         }
     }
@@ -72,7 +73,22 @@ impl NotchShellState {
     pub fn set_scene_phase(&mut self, phase: NotchPhase) {
         self.hover_enter = None;
         self.hover_leave = None;
+        self.deep_dormant = None;
         self.machine.set_phase_for_scene(phase);
+    }
+
+    /// Forces active expanded tab for deterministic headless `--scene` snapshots.
+    pub fn set_scene_tab(&mut self, tab: NotchTab) {
+        self.machine.set_active_tab(tab);
+    }
+
+    /// Enters initial Tier 0 Dormant (or `CompactPill` if live activity is already present),
+    /// scheduling the one-shot `DeepDormant` countdown via `Tx::wake_at`.
+    pub fn start_dormant(&mut self, tx: &mut Tx) -> bool {
+        let prev_phase = self.machine.phase();
+        let effects = self.machine.start_dormant();
+        self.apply_effects(effects, tx);
+        self.machine.phase() != prev_phase
     }
 
     /// Updates connected displays through the core state machine.
@@ -80,13 +96,30 @@ impl NotchShellState {
         self.dispatch(PlatformEvent::DisplaysChanged(displays), tx)
     }
 
+    /// Updates timings and reschedules an active `DeepDormant` countdown if needed.
+    pub fn update_config(&mut self, config: NotchConfig, tx: &mut Tx) -> bool {
+        let prev_phase = self.machine.phase();
+        let effects = self.machine.update_config(config);
+        self.apply_effects(effects, tx);
+        self.machine.phase() != prev_phase
+    }
+
     /// Dispatches one [`PlatformEvent`] through [`NotchMachine`], scheduling one-shot
     /// Rune clock wakes for timers and forwarding platform commands to the installed sink.
     pub fn dispatch(&mut self, event: PlatformEvent, tx: &mut Tx) -> bool {
         let prev_phase = self.machine.phase();
         let prev_geom = self.machine.geometry();
+        let prev_tab = self.machine.active_tab();
 
         let effects = self.machine.handle(event);
+        self.apply_effects(effects, tx);
+
+        self.machine.phase() != prev_phase
+            || self.machine.geometry() != prev_geom
+            || self.machine.active_tab() != prev_tab
+    }
+
+    fn apply_effects(&mut self, effects: Effects<PlatformCommand>, tx: &mut Tx) {
         for cmd in effects {
             match cmd {
                 PlatformCommand::ScheduleTimer {
@@ -95,22 +128,25 @@ impl NotchShellState {
                     delay,
                 } => {
                     let due = tx.clock() + delay.as_secs_f64();
-                    let slot = match kind {
-                        TimerKind::HoverEnter => &mut self.hover_enter,
-                        TimerKind::HoverLeave => &mut self.hover_leave,
-                    };
-                    *slot = Some(PendingTimer { attempt, due });
+                    *self.timer_slot_mut(kind) = Some(PendingTimer { attempt, due });
                     tx.wake_at(due);
                 }
                 PlatformCommand::CancelTimer { kind } => {
-                    let slot = match kind {
-                        TimerKind::HoverEnter => &mut self.hover_enter,
-                        TimerKind::HoverLeave => &mut self.hover_leave,
-                    };
-                    *slot = None;
+                    *self.timer_slot_mut(kind) = None;
+                }
+                other @ (PlatformCommand::EnterWarmDormant | PlatformCommand::ParkGpuSurface) => {
+                    tx.settle();
+                    tx.blur();
+                    if let Some(sink) = &self.command_sink {
+                        sink(other);
+                    }
                 }
                 other @ (PlatformCommand::SetOverlayDisplay { .. }
                 | PlatformCommand::ResizeOverlay { .. }
+                | PlatformCommand::SetOverlayInput(_)
+                | PlatformCommand::ShowOverlay
+                | PlatformCommand::TrimEphemeralCaches
+                | PlatformCommand::SetPassiveEdgeMonitor { .. }
                 | PlatformCommand::RequestOverlayKeys) => {
                     if let Some(sink) = &self.command_sink {
                         sink(other);
@@ -118,8 +154,14 @@ impl NotchShellState {
                 }
             }
         }
+    }
 
-        self.machine.phase() != prev_phase || self.machine.geometry() != prev_geom
+    fn timer_slot_mut(&mut self, kind: TimerKind) -> &mut Option<PendingTimer> {
+        match kind {
+            TimerKind::HoverEnter => &mut self.hover_enter,
+            TimerKind::HoverLeave => &mut self.hover_leave,
+            TimerKind::DeepDormant => &mut self.deep_dormant,
+        }
     }
 
     /// Checks one-shot timer deadlines against `now`. Returns `false` immediately with
@@ -128,33 +170,25 @@ impl NotchShellState {
         const EPS: f64 = 1e-6;
         let mut changed = false;
 
-        if let Some(timer) = self.hover_enter {
-            if now + EPS >= timer.due {
-                self.hover_enter = None;
-                changed |= self.dispatch(
-                    PlatformEvent::TimerFired {
-                        kind: TimerKind::HoverEnter,
-                        attempt: timer.attempt,
-                    },
-                    tx,
-                );
-            } else {
-                tx.wake_at(timer.due);
-            }
-        }
-
-        if let Some(timer) = self.hover_leave {
-            if now + EPS >= timer.due {
-                self.hover_leave = None;
-                changed |= self.dispatch(
-                    PlatformEvent::TimerFired {
-                        kind: TimerKind::HoverLeave,
-                        attempt: timer.attempt,
-                    },
-                    tx,
-                );
-            } else {
-                tx.wake_at(timer.due);
+        for kind in [
+            TimerKind::HoverEnter,
+            TimerKind::HoverLeave,
+            TimerKind::DeepDormant,
+        ] {
+            let slot = *self.timer_slot_mut(kind);
+            if let Some(timer) = slot {
+                if now + EPS >= timer.due {
+                    *self.timer_slot_mut(kind) = None;
+                    changed |= self.dispatch(
+                        PlatformEvent::TimerFired {
+                            kind,
+                            attempt: timer.attempt,
+                        },
+                        tx,
+                    );
+                } else {
+                    tx.wake_at(timer.due);
+                }
             }
         }
 
@@ -181,10 +215,15 @@ pub fn on_key(state: &mut NotchShellState, event: &KeyEvent, tx: &mut Tx) -> boo
 
 /// Pure declarative view rendering the single-draw-call concave notch silhouette.
 ///
-/// Only `"notch-silhouette"` carries `.hit()`, so under `OverlayInput::Regions` every
-/// transparent pixel surrounding the notch passes clicks straight through to the macOS
-/// menu bar and underlying applications.
+/// In `WarmDormant` and `DeepDormant`, renders an empty transparent root with zero `.hit()`
+/// regions so Rune disables 120 Hz pointer polling and stops CVDisplayLink immediately.
+/// When visible (`CompactPill` or `ExpandedNotch`), only `"notch-silhouette"` carries `.hit()`,
+/// leaving all surrounding transparent space 100% click-through under `OverlayInput::Regions`.
 pub fn view(state: &NotchShellState, _cx: &mut Cx<NotchShellState>) -> El {
+    if state.machine.is_dormant() {
+        return col().key(KEY_NOTCH_ROOT).w_full().h_full();
+    }
+
     let dims = state.machine.dimensions();
     let expanded = state.machine.is_expanded();
     let top_r = dims.top_corner_radius;
@@ -207,11 +246,12 @@ pub fn view(state: &NotchShellState, _cx: &mut Cx<NotchShellState>) -> El {
         .fill(Color::BLACK)
         .corners([0.0, 0.0, bottom_r, bottom_r])
         .continuous_corners()
-        .clip_corners([0.0, 0.0, bottom_r, bottom_r])
         .motion(NOTCH_SPRING);
 
     if expanded {
-        core = core.child(expanded_body());
+        core = core.child(expanded_body(state.machine.active_tab()));
+    } else {
+        core = core.child(compact_pill_body());
     }
 
     let silhouette = row()
@@ -224,6 +264,14 @@ pub fn view(state: &NotchShellState, _cx: &mut Cx<NotchShellState>) -> El {
                 PlatformEvent::PointerEnteredNotch
             } else {
                 PlatformEvent::PointerLeftNotch
+            };
+            s.dispatch(event, tx);
+        })
+        .on_drop_hover(|s: &mut NotchShellState, entered, tx| {
+            let event = if entered {
+                PlatformEvent::DragEnteredNotch
+            } else {
+                PlatformEvent::DragLeftNotch
             };
             s.dispatch(event, tx);
         })
@@ -243,24 +291,91 @@ pub fn view(state: &NotchShellState, _cx: &mut Cx<NotchShellState>) -> El {
         .child(silhouette)
 }
 
-fn expanded_body() -> El {
-    let tab_active = el()
+fn compact_pill_body() -> El {
+    let left_dot = el()
+        .key("compact-left-wing")
+        .size(18.0, 18.0)
+        .radius(5.0)
+        .continuous_corners()
+        .fill(Color::WHITE.alpha(0.16));
+
+    let right_indicator = row()
+        .key("compact-right-wing")
+        .items_center()
+        .gap(2.5)
+        .child(
+            el().size(2.5, 8.0)
+                .radius(1.25)
+                .fill(Color::WHITE.alpha(0.75)),
+        )
+        .child(
+            el().size(2.5, 13.0)
+                .radius(1.25)
+                .fill(Color::WHITE.alpha(0.90)),
+        )
+        .child(
+            el().size(2.5, 10.0)
+                .radius(1.25)
+                .fill(Color::WHITE.alpha(0.75)),
+        )
+        .child(
+            el().size(2.5, 6.0)
+                .radius(1.25)
+                .fill(Color::WHITE.alpha(0.55)),
+        );
+
+    row()
+        .key("notch-compact-inner")
+        .w_full()
+        .h_full()
+        .px(12.0)
+        .items_center()
+        .child(left_dot)
+        .child(spacer())
+        .child(right_indicator)
+}
+
+fn expanded_body(active_tab: NotchTab) -> El {
+    let home_active = active_tab == NotchTab::Home;
+    let shelf_active = active_tab == NotchTab::Shelf;
+
+    let tab_home = el()
         .key("tab-home")
         .px(10.0)
         .py(4.0)
         .radius(8.0)
-        .fill(Color::WHITE.alpha(0.14))
+        .fill(if home_active {
+            Color::WHITE.alpha(0.14)
+        } else {
+            Color::TRANSPARENT
+        })
         .child(
             text("Home")
-                .font(TextStyle::new(12.0, 600.0))
-                .color(Color::WHITE),
+                .font(TextStyle::new(
+                    12.0,
+                    if home_active { 600.0 } else { 500.0 },
+                ))
+                .color(Color::WHITE.alpha(if home_active { 1.0 } else { 0.55 })),
         );
 
-    let tab_shelf = el().key("tab-shelf").px(10.0).py(4.0).radius(8.0).child(
-        text("Shelf")
-            .font(TextStyle::new(12.0, 500.0))
-            .color(Color::WHITE.alpha(0.55)),
-    );
+    let tab_shelf = el()
+        .key("tab-shelf")
+        .px(10.0)
+        .py(4.0)
+        .radius(8.0)
+        .fill(if shelf_active {
+            Color::WHITE.alpha(0.14)
+        } else {
+            Color::TRANSPARENT
+        })
+        .child(
+            text("Shelf")
+                .font(TextStyle::new(
+                    12.0,
+                    if shelf_active { 600.0 } else { 500.0 },
+                ))
+                .color(Color::WHITE.alpha(if shelf_active { 1.0 } else { 0.55 })),
+        );
 
     let esc_badge = el()
         .key("notch-esc-hint")
@@ -280,7 +395,7 @@ fn expanded_body() -> El {
         .w_full()
         .items_center()
         .gap(6.0)
-        .child(tab_active)
+        .child(tab_home)
         .child(tab_shelf)
         .child(spacer())
         .child(
@@ -314,21 +429,38 @@ fn expanded_body() -> El {
             )
     };
 
-    let content = row()
-        .key(KEY_NOTCH_CONTENT)
-        .w_full()
-        .grow(1.0)
-        .gap(12.0)
-        .child(card_style(
-            "slot-media",
-            "Now Playing",
-            "No active media session",
-        ))
-        .child(card_style(
-            "slot-calendar",
-            "Up Next",
-            "Schedule ready on demand",
-        ));
+    let content = match active_tab {
+        NotchTab::Home => row()
+            .key(KEY_NOTCH_CONTENT)
+            .w_full()
+            .grow(1.0)
+            .gap(12.0)
+            .child(card_style(
+                "slot-media",
+                "Now Playing",
+                "No active media session",
+            ))
+            .child(card_style(
+                "slot-calendar",
+                "Up Next",
+                "Schedule ready on demand",
+            )),
+        NotchTab::Shelf => row()
+            .key(KEY_NOTCH_CONTENT)
+            .w_full()
+            .grow(1.0)
+            .gap(12.0)
+            .child(card_style(
+                "slot-airdrop",
+                "AirDrop",
+                "Drop files to share nearby",
+            ))
+            .child(card_style(
+                "slot-shelf",
+                "File Shelf",
+                "Drop files here to stage",
+            )),
+    };
 
     col()
         .key("notch-expanded-inner")
@@ -338,7 +470,6 @@ fn expanded_body() -> El {
         .pt(12.0)
         .pb(16.0)
         .gap(10.0)
-        .transition(Transition::opacity())
         .child(header)
         .child(hairline(Color::WHITE.alpha(0.08)))
         .child(content)
