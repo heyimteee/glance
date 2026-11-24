@@ -11,6 +11,7 @@ use crate::platform::{
     OverlayInputMode, PlatformBridge, PlatformCommand, PlatformEvent, SettingsTab, TimerKind,
     TrayAction,
 };
+use crate::share::{ShareAnchor, ShareFileSpec, ShareState, ShareTarget};
 use crate::shelf::ShelfState;
 
 /// High-level lifecycle and visual tier of the Glance notch shell.
@@ -100,6 +101,7 @@ pub struct NotchMachine {
     media: MediaState,
     battery: BatteryState,
     shelf: ShelfState,
+    share: ShareState,
 }
 
 impl NotchMachine {
@@ -148,6 +150,7 @@ impl NotchMachine {
             media,
             battery: BatteryState::default(),
             shelf: ShelfState::new(),
+            share: ShareState::new(),
         }
     }
 
@@ -245,7 +248,7 @@ impl NotchMachine {
     }
 
     pub const fn is_close_fenced(&self) -> bool {
-        self.close_fenced
+        self.close_fenced || self.share.is_active()
     }
 
     pub const fn has_pending_timers(&self) -> bool {
@@ -287,6 +290,14 @@ impl NotchMachine {
 
     pub fn shelf_mut(&mut self) -> &mut ShelfState {
         &mut self.shelf
+    }
+
+    pub const fn share(&self) -> &ShareState {
+        &self.share
+    }
+
+    pub fn share_mut(&mut self) -> &mut ShareState {
+        &mut self.share
     }
 
     pub const fn geometry(&self) -> NotchGeometry {
@@ -338,6 +349,7 @@ impl NotchMachine {
         self.hovered = false;
         self.dragging = false;
         self.close_fenced = false;
+        self.share.set_for_scene(false, None, None);
         self.media_active = matches!(phase, NotchPhase::CompactPill);
         let _ = self.battery.dismiss_alert();
         self.pending_hover_enter = None;
@@ -412,6 +424,7 @@ impl NotchMachine {
                 let was_shelf = self.is_expanded() && self.active_tab == NotchTab::Shelf;
                 self.dragging = false;
                 self.hovered = true;
+                self.share.on_drop_hover_changed(false);
                 self.active_tab = NotchTab::Shelf;
                 let drop_effects = self.shelf.on_files_dropped(paths);
                 let mut effects = if self.phase != NotchPhase::ExpandedNotch {
@@ -450,6 +463,46 @@ impl NotchMachine {
                 page,
                 self.is_expanded() && self.active_tab == NotchTab::Shelf,
             ),
+            PlatformEvent::AirDropDropHoverChanged { hovering } => {
+                self.share.on_drop_hover_changed(hovering);
+                if self.phase != NotchPhase::ExpandedNotch {
+                    Effects::none()
+                } else if hovering {
+                    self.cancel_hover_leave()
+                } else {
+                    self.maybe_schedule_collapse()
+                }
+            }
+            PlatformEvent::AirDropFilesDropped { paths } => self.on_airdrop_files_dropped(paths),
+            PlatformEvent::ShareShelfItem { id, target, anchor } => {
+                self.on_share_shelf_item(&id, target, anchor)
+            }
+            PlatformEvent::ShareStagedShelfItems { target, anchor } => {
+                self.on_share_staged_shelf_items(target, anchor)
+            }
+            PlatformEvent::ShareCompleted { session_id } => {
+                if self.share.on_completed(session_id) && self.phase == NotchPhase::ExpandedNotch {
+                    self.maybe_schedule_collapse()
+                } else {
+                    Effects::none()
+                }
+            }
+            PlatformEvent::ShareCancelled { session_id } => {
+                if self.share.on_cancelled(session_id) && self.phase == NotchPhase::ExpandedNotch {
+                    self.maybe_schedule_collapse()
+                } else {
+                    Effects::none()
+                }
+            }
+            PlatformEvent::ShareFailed { session_id, reason } => {
+                if self.share.on_failed(session_id, reason)
+                    && self.phase == NotchPhase::ExpandedNotch
+                {
+                    self.maybe_schedule_collapse()
+                } else {
+                    Effects::none()
+                }
+            }
             PlatformEvent::MediaPlaybackUpdated(track) => self.on_media_playback_updated(track),
             PlatformEvent::MediaPlaybackCleared => self.on_media_playback_cleared(),
             PlatformEvent::MediaArtworkUpdated {
@@ -604,7 +657,9 @@ impl NotchMachine {
                 self.hovered = false;
                 self.dragging = false;
                 self.shelf.set_notch_dragging(false);
-                self.collapse_from_expanded()
+                let mut effects = self.share.cancel_active();
+                effects.extend(self.collapse_from_expanded());
+                effects
             }
         }
     }
@@ -615,12 +670,90 @@ impl NotchMachine {
                 self.hovered = false;
                 self.dragging = false;
                 self.shelf.set_notch_dragging(false);
-                self.collapse_from_expanded()
+                let mut effects = self.share.cancel_active();
+                effects.extend(self.collapse_from_expanded());
+                effects
             }
             NotchPhase::WarmDormant | NotchPhase::DeepDormant | NotchPhase::CompactPill => {
                 Effects::none()
             }
         }
+    }
+
+    fn on_airdrop_files_dropped(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+    ) -> Effects<PlatformCommand> {
+        self.dragging = false;
+        self.shelf.set_notch_dragging(false);
+        let items: Vec<ShareFileSpec> = paths
+            .into_iter()
+            .map(|path| ShareFileSpec {
+                path,
+                bookmark_b64: None,
+            })
+            .collect();
+        let share_effects = self.share.begin_share(ShareTarget::AirDrop, items, None);
+        if share_effects.is_empty() {
+            return if self.phase == NotchPhase::ExpandedNotch {
+                self.maybe_schedule_collapse()
+            } else {
+                Effects::none()
+            };
+        }
+        self.active_tab = NotchTab::Shelf;
+        let mut effects = if self.phase != NotchPhase::ExpandedNotch {
+            self.expand()
+        } else {
+            self.cancel_hover_leave()
+        };
+        effects.extend(share_effects);
+        effects
+    }
+
+    fn on_share_shelf_item(
+        &mut self,
+        id: &str,
+        target: ShareTarget,
+        anchor: Option<ShareAnchor>,
+    ) -> Effects<PlatformCommand> {
+        let Some(item) = self.shelf.get(id) else {
+            return Effects::none();
+        };
+        let spec = ShareFileSpec {
+            path: item.path.clone(),
+            bookmark_b64: item.bookmark_b64.clone(),
+        };
+        let share_effects = self.share.begin_share(target, vec![spec], anchor);
+        if share_effects.is_empty() {
+            return Effects::none();
+        }
+        let mut effects = self.cancel_hover_leave();
+        effects.extend(share_effects);
+        effects
+    }
+
+    fn on_share_staged_shelf_items(
+        &mut self,
+        target: ShareTarget,
+        anchor: Option<ShareAnchor>,
+    ) -> Effects<PlatformCommand> {
+        let specs: Vec<ShareFileSpec> = self
+            .shelf
+            .items()
+            .iter()
+            .map(|item| ShareFileSpec {
+                path: item.path.clone(),
+                bookmark_b64: item.bookmark_b64.clone(),
+            })
+            .collect();
+        let share_effects = self.share.begin_share(target, specs, anchor);
+        if share_effects.is_empty() {
+            return Effects::none();
+        }
+        let mut effects = self.cancel_hover_leave();
+        effects.extend(share_effects);
+        effects
     }
 
     fn on_media_activity(&mut self, active: bool) -> Effects<PlatformCommand> {
@@ -730,7 +863,7 @@ impl NotchMachine {
         if self.phase != NotchPhase::ExpandedNotch {
             return Effects::none();
         }
-        if fenced {
+        if self.is_close_fenced() {
             self.cancel_hover_leave()
         } else {
             self.maybe_schedule_collapse()
@@ -742,7 +875,8 @@ impl NotchMachine {
         self.dragging = false;
         self.close_fenced = false;
         self.shelf.set_notch_dragging(false);
-        let mut effects = self.battery.dismiss_alert();
+        let mut effects = self.share.cancel_active();
+        effects.extend(self.battery.dismiss_alert());
         if self.phase == NotchPhase::DeepDormant {
             effects.extend(self.cancel_all_timers());
             let _ = self.shelf.clear_thumbnails();
@@ -778,6 +912,7 @@ impl NotchMachine {
                 effects.extend(self.calendar.cancel_midnight_timer());
                 effects.extend(self.media.cancel_pause_grace());
                 effects.extend(self.battery.cancel_dismiss_timer());
+                effects.extend(self.share.cancel_active());
                 effects.push(PlatformCommand::QuitApp);
                 effects
             }
@@ -860,7 +995,8 @@ impl NotchMachine {
                     && !self.hovered
                     && !self.dragging
                     && !self.shelf.is_drop_hovered()
-                    && !self.close_fenced
+                    && !self.share.is_drop_hovered()
+                    && !self.is_close_fenced()
                     && self.pending_hover_leave == Some(attempt)
                 {
                     self.pending_hover_leave = None;
@@ -902,7 +1038,12 @@ impl NotchMachine {
     }
 
     fn maybe_schedule_collapse(&mut self) -> Effects<PlatformCommand> {
-        if self.hovered || self.dragging || self.shelf.is_drop_hovered() || self.close_fenced {
+        if self.hovered
+            || self.dragging
+            || self.shelf.is_drop_hovered()
+            || self.share.is_drop_hovered()
+            || self.is_close_fenced()
+        {
             return Effects::none();
         }
         if self.config.leave_delay.is_zero() {
@@ -935,6 +1076,7 @@ impl NotchMachine {
     }
 
     fn collapse_from_expanded(&mut self) -> Effects<PlatformCommand> {
+        self.share.clear_transient_on_collapse();
         if self.has_live_activity() {
             self.enter_compact_pill()
         } else {
