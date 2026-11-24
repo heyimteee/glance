@@ -33,6 +33,7 @@ objc2-app-kit = { workspace = true, features = [
     "NSResponder",
     "NSRunningApplication",
     "NSScreen",
+    "NSSharingService",
     "NSStatusBar",
     "NSStatusBarButton",
     "NSStatusItem",
@@ -142,4 +143,8 @@ harness = false
 
 [[test]]
 name = "shelf_live"
+harness = false
+
+[[test]]
+name = "airdrop_live"
 harness = false
