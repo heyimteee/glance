@@ -3,19 +3,24 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
+use glance_core::config::{AppConfig, ConfigLoadStatus, ConfigStore};
 use glance_core::display::{DisplayGeometry, NotchDimensions, NotchGeometry};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase};
-use glance_core::platform::PlatformCommand;
+#[cfg(target_os = "macos")]
+use glance_core::platform::PlatformEvent;
+use glance_core::platform::{PlatformCommand, SettingsTab};
 use glance_ui::notch_shell::{self, NotchShellState};
 use rune::{
-    Align, App, AppSpec, DisplayTarget, GpuBackend, KeyPolicy, NativeDisplayId, OverlayHandle,
-    OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec, RunOptions,
-    ScreenEdge, Tx, WindowOptions, WindowSpec,
+    Align, App, AppHandle, AppSpec, DisplayTarget, GpuBackend, KeyPolicy, NativeDisplayId,
+    OverlayHandle, OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec,
+    RunOptions, ScreenEdge, Tx, WindowOptions, WindowSpec,
 };
 
 #[cfg(target_os = "macos")]
 thread_local! {
     static DISPLAY_OBSERVER: RefCell<Option<glance_macos::display::DisplayObserver>> =
+        const { RefCell::new(None) };
+    static STATUS_ITEM: RefCell<Option<glance_macos::tray::StatusItemController>> =
         const { RefCell::new(None) };
 }
 
@@ -46,6 +51,25 @@ fn notch_app_spec() -> AppSpec<NotchShellState> {
     }
 }
 
+fn load_runtime_config() -> (Option<Arc<ConfigStore>>, AppConfig) {
+    match ConfigStore::default_location() {
+        Ok(store) => {
+            let loaded = store.load_or_default();
+            if let ConfigLoadStatus::RecoveredFromCorrupt { reason } = loaded.status {
+                eprintln!(
+                    "glance: recovered default config after invalid {}: {reason}",
+                    store.path().display()
+                );
+            }
+            (Some(Arc::new(store)), loaded.config)
+        }
+        Err(err) => {
+            eprintln!("glance: using default config (persistence disabled): {err}");
+            (None, AppConfig::default())
+        }
+    }
+}
+
 fn primary_display_and_geometry(displays: &[DisplayGeometry]) -> (DisplayTarget, NotchGeometry) {
     let primary = displays
         .iter()
@@ -58,8 +82,15 @@ fn primary_display_and_geometry(displays: &[DisplayGeometry]) -> (DisplayTarget,
     (target, geometry)
 }
 
+fn handle_open_settings(tab: SettingsTab) {
+    // Lazy Settings window lands in #11; keep this hook zero-cost until invoked.
+    eprintln!("glance: settings requested ({tab:?})");
+}
+
 fn wire_overlay_command_sink(
     overlay: &OverlayHandle<NotchShellState>,
+    app_handle: AppHandle<NotchShellState>,
+    config_store: Option<Arc<ConfigStore>>,
     initial_displays: Vec<DisplayGeometry>,
 ) {
     let cmd_overlay = overlay.clone();
@@ -76,6 +107,42 @@ fn wire_overlay_command_sink(
         PlatformCommand::RequestOverlayKeys => {
             cmd_overlay.request_keys();
         }
+        PlatformCommand::SetExcludeFromCapture { excluded } => {
+            cmd_overlay.set_exclude_from_capture(excluded);
+            #[cfg(target_os = "macos")]
+            STATUS_ITEM.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut()
+                    && let Some(tray) = guard.as_mut()
+                {
+                    tray.set_exclude_from_capture(excluded);
+                }
+            });
+        }
+        PlatformCommand::SetMenuBarIconVisible { visible } => {
+            #[cfg(target_os = "macos")]
+            STATUS_ITEM.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut()
+                    && let Some(tray) = guard.as_mut()
+                {
+                    tray.set_visible(visible);
+                }
+            });
+            #[cfg(not(target_os = "macos"))]
+            let _ = visible;
+        }
+        PlatformCommand::SaveConfig(cfg) => {
+            if let Some(store) = &config_store
+                && let Err(err) = store.save(&cfg)
+            {
+                eprintln!("glance: failed to save config: {err}");
+            }
+        }
+        PlatformCommand::OpenSettings { tab } => {
+            handle_open_settings(tab);
+        }
+        PlatformCommand::QuitApp => {
+            app_handle.quit();
+        }
         PlatformCommand::ScheduleTimer { .. } | PlatformCommand::CancelTimer { .. } => {}
     });
 
@@ -87,12 +154,23 @@ fn wire_overlay_command_sink(
 
 fn on_quit(_state: &mut NotchShellState, _tx: &mut Tx) {
     #[cfg(target_os = "macos")]
-    DISPLAY_OBSERVER.with(|slot| {
-        let _ = slot.borrow_mut().take();
-    });
+    {
+        STATUS_ITEM.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                let _ = guard.take();
+            }
+        });
+        DISPLAY_OBSERVER.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                let _ = guard.take();
+            }
+        });
+    }
 }
 
 fn attach_native_notch_overlay(app: &mut App<NotchShellState>) {
+    let (config_store, initial_config) = load_runtime_config();
+
     #[cfg(target_os = "macos")]
     let initial_displays = glance_macos::display::current_displays();
     #[cfg(not(target_os = "macos"))]
@@ -122,7 +200,7 @@ fn attach_native_notch_overlay(app: &mut App<NotchShellState>) {
             display: display_target,
             follow_pointer: false,
             level: OverlayLevel::AboveOverlays,
-            exclude_from_capture: false,
+            exclude_from_capture: initial_config.exclude_from_capture,
             keys: KeyPolicy::OnDemand,
             input: OverlayInput::Regions,
             prewarm: true,
@@ -131,12 +209,32 @@ fn attach_native_notch_overlay(app: &mut App<NotchShellState>) {
         .poll(notch_shell::poll)
         .on_key(notch_shell::on_key);
 
-    let initial_state = NotchShellState::new(NotchConfig::default(), initial_geometry);
+    #[cfg(target_os = "macos")]
+    let tray_config = glance_macos::tray::TrayConfig {
+        visible: initial_config.show_menu_bar_icon,
+        exclude_from_capture: initial_config.exclude_from_capture,
+    };
+
+    let app_handle = app.handle();
+    let initial_state = NotchShellState::from_app_config(initial_config, initial_geometry);
     let overlay = app.overlay(configured, initial_state);
-    wire_overlay_command_sink(&overlay, initial_displays);
+    wire_overlay_command_sink(&overlay, app_handle, config_store, initial_displays);
 
     #[cfg(target_os = "macos")]
     {
+        let tray_overlay = overlay.clone();
+        if let Some(controller) =
+            glance_macos::tray::install_status_item(tray_config, move |action| {
+                tray_overlay.update(move |state, tx| {
+                    let _ = state.dispatch(PlatformEvent::TrayAction(action), tx);
+                });
+            })
+        {
+            STATUS_ITEM.with(|slot| {
+                *slot.borrow_mut() = Some(controller);
+            });
+        }
+
         let observer_overlay = overlay.clone();
         if let Some(observer) =
             glance_macos::display::install_screen_change_observer(move |updated_displays| {
