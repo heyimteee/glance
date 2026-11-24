@@ -344,3 +344,113 @@ fn headless_script_click_hover_and_escape_lifecycle_verified_end_to_end() {
         "Escape with no live activity must enter WarmDormant with no silhouette"
     );
 }
+
+fn assert_rect_contained_in(child: [f64; 4], parent: [f64; 4], label: &str) {
+    let eps = 0.5;
+    assert!(
+        child[0] + eps >= parent[0]
+            && child[1] + eps >= parent[1]
+            && child[0] + child[2] <= parent[0] + parent[2] + eps
+            && child[1] + child[3] <= parent[1] + parent[3] + eps,
+        "{label} rect {child:?} overflows parent {parent:?}"
+    );
+}
+
+#[test]
+fn headless_expanded_calendar_scene_renders_metal_png_and_toggles_reminder_inline() {
+    let tmp = TempDir::new("expanded-calendar");
+    let snap = tmp.path().join("expanded-calendar.png");
+    let tree_path = tmp.path().join("expanded-calendar.json");
+
+    run_glance(&[
+        "--scene",
+        "expanded-calendar",
+        "--snap",
+        snap.to_str().expect("utf8 snap path"),
+        "--tree",
+        tree_path.to_str().expect("utf8 tree path"),
+    ]);
+
+    assert_valid_png(&snap);
+    let tree = read_tree(&tree_path);
+    assert_zero_blurs_and_warnings(&tree);
+
+    let card = find_element_rect(&tree, "slot-calendar");
+    let list = find_element_rect(&tree, "calendar-list");
+    assert_rect_contained_in(list, card, "calendar-list");
+
+    for key in [
+        "calendar-item-ev-standup",
+        "calendar-item-ev-design",
+        "calendar-item-rem-pr",
+    ] {
+        assert_rect_contained_in(find_element_rect(&tree, key), card, key);
+    }
+
+    // Scripted click on reminder toggles completion inline without collapsing the notch.
+    let toggle_script = tmp.path().join("toggle-reminder.json");
+    let toggle_snap = tmp.path().join("expanded-calendar-toggled.png");
+    let toggle_tree = tmp.path().join("expanded-calendar-toggled.json");
+    fs::write(
+        &toggle_script,
+        r#"[{"t": 0.05, "type": "click", "key": "calendar-item-rem-pr"}]"#,
+    )
+    .expect("write toggle reminder script");
+    run_glance(&[
+        "--scene",
+        "expanded-calendar",
+        "--script",
+        toggle_script.to_str().expect("utf8"),
+        "--at",
+        "0.3",
+        "--snap",
+        toggle_snap.to_str().expect("utf8"),
+        "--tree",
+        toggle_tree.to_str().expect("utf8"),
+    ]);
+
+    assert_valid_png(&toggle_snap);
+    let toggled = read_tree(&toggle_tree);
+    assert_zero_blurs_and_warnings(&toggled);
+    assert_rect_approx(
+        find_element_rect(&toggled, "notch-silhouette"),
+        [20.0, 0.0, 640.0, 190.0],
+        0.5,
+    );
+    assert_rect_contained_in(
+        find_element_rect(&toggled, "calendar-reminder-toggle-rem-pr"),
+        find_element_rect(&toggled, "slot-calendar"),
+        "calendar-reminder-toggle-rem-pr",
+    );
+}
+
+#[test]
+fn headless_calendar_permission_and_empty_scenes_render_cleanly() {
+    let tmp = TempDir::new("calendar-states");
+    let cases = [
+        ("expanded-calendar-request", "calendar-request-access"),
+        ("expanded-calendar-denied", "calendar-open-settings"),
+        ("expanded-calendar-empty", "calendar-empty"),
+    ];
+
+    for (scene, expected_key) in cases {
+        let snap = tmp.path().join(format!("{scene}.png"));
+        let tree_path = tmp.path().join(format!("{scene}.json"));
+        run_glance(&[
+            "--scene",
+            scene,
+            "--snap",
+            snap.to_str().expect("utf8"),
+            "--tree",
+            tree_path.to_str().expect("utf8"),
+        ]);
+        assert_valid_png(&snap);
+        let tree = read_tree(&tree_path);
+        assert_zero_blurs_and_warnings(&tree);
+        assert_rect_contained_in(
+            find_element_rect(&tree, expected_key),
+            find_element_rect(&tree, "slot-calendar"),
+            expected_key,
+        );
+    }
+}

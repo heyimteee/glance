@@ -9,6 +9,7 @@ description = "Pure state machines, display/notch geometry, and PlatformBridge t
 [dependencies]
 rune-core = { workspace = true }
 serde = { workspace = true }
+toml = { workspace = true }
 
 [lints]
 workspace = true

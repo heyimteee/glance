@@ -2,11 +2,17 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use std::sync::Mutex;
 use std::time::Duration;
 
+use glance_core::calendar::{
+    CalendarAuthStatus, CalendarColor, CalendarDaySnapshot, CalendarItem, CalendarItemKind,
+};
+use glance_core::config::{AppConfig, ConfigLoadStatus, ConfigStore};
 use glance_core::display::{DisplayGeometry, NotchDimensions, NotchGeometry};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
-use glance_core::platform::{OverlayInputMode, PlatformCommand};
+use glance_core::platform::{OverlayInputMode, PlatformCommand, PlatformEvent, SettingsTab};
 use glance_ui::notch_shell::{self, NotchShellState};
 use rune::{
     Align, App, AppHandle, AppSpec, DisplayTarget, GpuBackend, KeyPolicy, NativeDisplayId,
@@ -15,15 +21,22 @@ use rune::{
 };
 
 #[cfg(target_os = "macos")]
+type CalendarSlot = Arc<Mutex<Option<glance_macos::calendar::LazyEventKitAdapter>>>;
+
+#[cfg(target_os = "macos")]
 thread_local! {
     static DISPLAY_OBSERVER: RefCell<Option<glance_macos::display::DisplayObserver>> =
         const { RefCell::new(None) };
     static EDGE_MONITOR: RefCell<Option<glance_macos::hover::GlobalEdgeMonitor>> =
         const { RefCell::new(None) };
+    static STATUS_ITEM: RefCell<Option<glance_macos::tray::StatusItemController>> =
+        const { RefCell::new(None) };
+    static CALENDAR_ADAPTER: RefCell<Option<CalendarSlot>> =
+        const { RefCell::new(None) };
 }
 
-fn notch_config_from_env() -> NotchConfig {
-    let mut cfg = NotchConfig::default();
+fn notch_config_with_env_overrides(app_config: &AppConfig) -> NotchConfig {
+    let mut cfg = app_config.notch_config();
     if let Some(ms) = std::env::var("GLANCE_DEEP_DORMANT_MS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -37,6 +50,59 @@ fn notch_config_from_env() -> NotchConfig {
         cfg.hover_delay = Duration::from_millis(ms);
     }
     cfg
+}
+
+// Deterministic scene timestamp: 2026-11-24 10:15:00 UTC.
+const SCENE_DAY_START_UTC: i64 = 1_795_478_400;
+const SCENE_NOW_UTC: i64 = SCENE_DAY_START_UTC + 10 * 3_600 + 15 * 60;
+
+fn sample_calendar_scene_snapshot() -> CalendarDaySnapshot {
+    CalendarDaySnapshot::from_epoch_and_offset(
+        SCENE_NOW_UTC,
+        0,
+        vec![
+            CalendarItem {
+                id: "ev-standup".into(),
+                calendar_id: "cal-work".into(),
+                title: "Engineering Standup".into(),
+                color: CalendarColor::DEFAULT_BLUE,
+                start_epoch_secs: SCENE_DAY_START_UTC + 10 * 3_600,
+                end_epoch_secs: SCENE_DAY_START_UTC + 10 * 3_600 + 30 * 60,
+                is_all_day: false,
+                kind: CalendarItemKind::Event,
+            },
+            CalendarItem {
+                id: "ev-design".into(),
+                calendar_id: "cal-design".into(),
+                title: "Notch Motion Review".into(),
+                color: CalendarColor::DEFAULT_PURPLE,
+                start_epoch_secs: SCENE_DAY_START_UTC + 11 * 3_600,
+                end_epoch_secs: SCENE_DAY_START_UTC + 12 * 3_600,
+                is_all_day: false,
+                kind: CalendarItemKind::Event,
+            },
+            CalendarItem {
+                id: "rem-pr".into(),
+                calendar_id: "rem-work".into(),
+                title: "Ship EventKit Calendar PR".into(),
+                color: CalendarColor::DEFAULT_ORANGE,
+                start_epoch_secs: SCENE_DAY_START_UTC + 14 * 3_600,
+                end_epoch_secs: SCENE_DAY_START_UTC + 14 * 3_600,
+                is_all_day: false,
+                kind: CalendarItemKind::Reminder { completed: false },
+            },
+            CalendarItem {
+                id: "ev-late".into(),
+                calendar_id: "cal-work".into(),
+                title: "Release Readiness Sync".into(),
+                color: CalendarColor::DEFAULT_GREEN,
+                start_epoch_secs: SCENE_DAY_START_UTC + 16 * 3_600,
+                end_epoch_secs: SCENE_DAY_START_UTC + 17 * 3_600,
+                is_all_day: false,
+                kind: CalendarItemKind::Event,
+            },
+        ],
+    )
 }
 
 fn notch_app_spec() -> AppSpec<NotchShellState> {
@@ -64,6 +130,38 @@ fn notch_app_spec() -> AppSpec<NotchShellState> {
                 s.set_scene_tab(NotchTab::Shelf);
                 s.set_scene_phase(NotchPhase::ExpandedNotch);
             }),
+            ("expanded-calendar", |s| {
+                s.set_scene_tab(NotchTab::Home);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                s.set_calendar_scene(
+                    CalendarAuthStatus::Authorized,
+                    Some(sample_calendar_scene_snapshot()),
+                    SCENE_NOW_UTC,
+                );
+            }),
+            ("expanded-calendar-request", |s| {
+                s.set_scene_tab(NotchTab::Home);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                s.set_calendar_scene(CalendarAuthStatus::NotDetermined, None, SCENE_NOW_UTC);
+            }),
+            ("expanded-calendar-denied", |s| {
+                s.set_scene_tab(NotchTab::Home);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                s.set_calendar_scene(CalendarAuthStatus::Denied, None, SCENE_NOW_UTC);
+            }),
+            ("expanded-calendar-empty", |s| {
+                s.set_scene_tab(NotchTab::Home);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                s.set_calendar_scene(
+                    CalendarAuthStatus::Authorized,
+                    Some(CalendarDaySnapshot::from_epoch_and_offset(
+                        SCENE_NOW_UTC,
+                        0,
+                        Vec::new(),
+                    )),
+                    SCENE_NOW_UTC,
+                );
+            }),
             ("compact-non-notched", |s| {
                 *s.machine_mut() =
                     NotchMachine::with_geometry(NotchConfig::default(), NotchGeometry::fallback());
@@ -78,6 +176,25 @@ fn notch_app_spec() -> AppSpec<NotchShellState> {
         setup: None,
         poll: Some(notch_shell::poll),
         on_key: Some(notch_shell::on_key),
+    }
+}
+
+fn load_runtime_config() -> (Option<Arc<ConfigStore>>, AppConfig) {
+    match ConfigStore::default_location() {
+        Ok(store) => {
+            let loaded = store.load_or_default();
+            if let ConfigLoadStatus::RecoveredFromCorrupt { reason } = loaded.status {
+                eprintln!(
+                    "glance: recovered default config after invalid {}: {reason}",
+                    store.path().display()
+                );
+            }
+            (Some(Arc::new(store)), loaded.config)
+        }
+        Err(err) => {
+            eprintln!("glance: using default config (persistence disabled): {err}");
+            (None, AppConfig::default())
+        }
     }
 }
 
@@ -101,11 +218,28 @@ fn trim_ephemeral_caches() {
     glance_macos::memory::schedule_deferred_malloc_trim(200);
 }
 
+fn handle_open_settings(tab: SettingsTab) {
+    // Lazy Settings window lands in #11; keep this hook zero-cost until invoked.
+    eprintln!("glance: settings requested ({tab:?})");
+}
+
 fn wire_overlay_command_sink(
     overlay: &OverlayHandle<NotchShellState>,
+    app_handle: AppHandle<NotchShellState>,
+    config_store: Option<Arc<ConfigStore>>,
     initial_displays: Vec<DisplayGeometry>,
 ) {
     let cmd_overlay = overlay.clone();
+    #[cfg(target_os = "macos")]
+    let calendar_slot: CalendarSlot = Arc::new(Mutex::new(None));
+    #[cfg(target_os = "macos")]
+    {
+        let quit_slot = Arc::clone(&calendar_slot);
+        CALENDAR_ADAPTER.with(|slot| {
+            *slot.borrow_mut() = Some(quit_slot);
+        });
+    }
+
     let sink = Arc::new(move |cmd: PlatformCommand| match cmd {
         PlatformCommand::SetOverlayDisplay { display_id } => {
             let target = display_id.map_or(DisplayTarget::Primary, |id| {
@@ -114,7 +248,9 @@ fn wire_overlay_command_sink(
             cmd_overlay.set_display(target);
             #[cfg(target_os = "macos")]
             EDGE_MONITOR.with(|slot| {
-                if let Some(monitor) = slot.borrow_mut().as_mut() {
+                if let Ok(mut guard) = slot.try_borrow_mut()
+                    && let Some(monitor) = guard.as_mut()
+                {
                     monitor.set_target_display(display_id);
                 }
             });
@@ -154,7 +290,9 @@ fn wire_overlay_command_sink(
         PlatformCommand::SetPassiveEdgeMonitor { enabled } => {
             #[cfg(target_os = "macos")]
             EDGE_MONITOR.with(|slot| {
-                if let Some(monitor) = slot.borrow_mut().as_mut() {
+                if let Ok(mut guard) = slot.try_borrow_mut()
+                    && let Some(monitor) = guard.as_mut()
+                {
                     monitor.set_enabled(enabled);
                 }
             });
@@ -163,6 +301,71 @@ fn wire_overlay_command_sink(
         }
         PlatformCommand::RequestOverlayKeys => {
             cmd_overlay.request_keys();
+        }
+        PlatformCommand::InitCalendar => {
+            #[cfg(target_os = "macos")]
+            with_lazy_calendar(&calendar_slot, &cmd_overlay, |adapter| adapter.init());
+        }
+        PlatformCommand::RequestCalendarAccess => {
+            #[cfg(target_os = "macos")]
+            with_lazy_calendar(&calendar_slot, &cmd_overlay, |adapter| {
+                adapter.request_access();
+            });
+        }
+        PlatformCommand::RefreshCalendar => {
+            #[cfg(target_os = "macos")]
+            with_lazy_calendar(&calendar_slot, &cmd_overlay, |adapter| adapter.refresh());
+        }
+        PlatformCommand::SetReminderCompleted { id, completed } => {
+            #[cfg(target_os = "macos")]
+            with_lazy_calendar(&calendar_slot, &cmd_overlay, |adapter| {
+                adapter.set_reminder_completed(id, completed);
+            });
+            #[cfg(not(target_os = "macos"))]
+            let _ = (id, completed);
+        }
+        PlatformCommand::ShutdownCalendar =>
+        {
+            #[cfg(target_os = "macos")]
+            if let Ok(mut guard) = calendar_slot.lock() {
+                let _ = guard.take();
+            }
+        }
+        PlatformCommand::SetExcludeFromCapture { excluded } => {
+            cmd_overlay.set_exclude_from_capture(excluded);
+            #[cfg(target_os = "macos")]
+            STATUS_ITEM.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut()
+                    && let Some(tray) = guard.as_mut()
+                {
+                    tray.set_exclude_from_capture(excluded);
+                }
+            });
+        }
+        PlatformCommand::SetMenuBarIconVisible { visible } => {
+            #[cfg(target_os = "macos")]
+            STATUS_ITEM.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut()
+                    && let Some(tray) = guard.as_mut()
+                {
+                    tray.set_visible(visible);
+                }
+            });
+            #[cfg(not(target_os = "macos"))]
+            let _ = visible;
+        }
+        PlatformCommand::SaveConfig(cfg) => {
+            if let Some(store) = &config_store
+                && let Err(err) = store.save(&cfg)
+            {
+                eprintln!("glance: failed to save config: {err}");
+            }
+        }
+        PlatformCommand::OpenSettings { tab } => {
+            handle_open_settings(tab);
+        }
+        PlatformCommand::QuitApp => {
+            app_handle.quit();
         }
         PlatformCommand::ScheduleTimer { .. } | PlatformCommand::CancelTimer { .. } => {}
     });
@@ -174,14 +377,50 @@ fn wire_overlay_command_sink(
     });
 }
 
+#[cfg(target_os = "macos")]
+fn with_lazy_calendar(
+    slot: &CalendarSlot,
+    overlay: &OverlayHandle<NotchShellState>,
+    f: impl FnOnce(&mut glance_macos::calendar::LazyEventKitAdapter),
+) {
+    if let Ok(mut guard) = slot.lock() {
+        let adapter = guard.get_or_insert_with(|| {
+            let cb_overlay = overlay.clone();
+            glance_macos::calendar::LazyEventKitAdapter::new(Arc::new(move |ev: PlatformEvent| {
+                cb_overlay.update(move |state, tx| {
+                    let _ = state.dispatch(ev, tx);
+                });
+            }))
+        });
+        f(adapter);
+    }
+}
+
 fn on_quit(_state: &mut NotchShellState, _tx: &mut Tx) {
     #[cfg(target_os = "macos")]
     {
         EDGE_MONITOR.with(|slot| {
-            let _ = slot.borrow_mut().take();
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                let _ = guard.take();
+            }
+        });
+        STATUS_ITEM.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                let _ = guard.take();
+            }
         });
         DISPLAY_OBSERVER.with(|slot| {
-            let _ = slot.borrow_mut().take();
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                let _ = guard.take();
+            }
+        });
+        CALENDAR_ADAPTER.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut()
+                && let Some(cal_slot) = guard.take()
+                && let Ok(mut adapter_guard) = cal_slot.lock()
+            {
+                let _ = adapter_guard.take();
+            }
         });
     }
 }
@@ -190,6 +429,8 @@ fn attach_native_notch_overlay(
     app: &mut App<NotchShellState>,
     app_handle: AppHandle<NotchShellState>,
 ) {
+    let (config_store, initial_config) = load_runtime_config();
+
     #[cfg(target_os = "macos")]
     let initial_displays = glance_macos::display::current_displays();
     #[cfg(not(target_os = "macos"))]
@@ -197,7 +438,7 @@ fn attach_native_notch_overlay(
 
     let (display_target, primary_id, initial_geometry) =
         primary_display_and_geometry(&initial_displays);
-    let config = notch_config_from_env();
+    let effective_notch_config = notch_config_with_env_overrides(&initial_config);
 
     let mut overlay_spec = OverlaySpec::new(
         "Glance Notch",
@@ -221,7 +462,7 @@ fn attach_native_notch_overlay(
             display: display_target,
             follow_pointer: false,
             level: OverlayLevel::AboveOverlays,
-            exclude_from_capture: false,
+            exclude_from_capture: initial_config.exclude_from_capture,
             keys: KeyPolicy::OnDemand,
             input: OverlayInput::None,
             prewarm: true,
@@ -232,7 +473,18 @@ fn attach_native_notch_overlay(
         .poll(notch_shell::poll)
         .on_key(notch_shell::on_key);
 
-    let initial_state = NotchShellState::new(config, initial_geometry);
+    #[cfg(target_os = "macos")]
+    let tray_config = glance_macos::tray::TrayConfig {
+        visible: initial_config.show_menu_bar_icon,
+        exclude_from_capture: initial_config.exclude_from_capture,
+    };
+
+    let mut initial_state = NotchShellState::from_app_config(initial_config, initial_geometry);
+    if effective_notch_config != initial_state.machine().config() {
+        initial_state
+            .machine_mut()
+            .set_config(effective_notch_config);
+    }
     let overlay = app.overlay(configured, initial_state);
 
     #[cfg(target_os = "macos")]
@@ -252,11 +504,26 @@ fn attach_native_notch_overlay(
             });
         }
 
+        let tray_overlay = overlay.clone();
+        if let Some(controller) =
+            glance_macos::tray::install_status_item(tray_config, move |action| {
+                tray_overlay.update(move |state, tx| {
+                    let _ = state.dispatch(PlatformEvent::TrayAction(action), tx);
+                });
+            })
+        {
+            STATUS_ITEM.with(|slot| {
+                *slot.borrow_mut() = Some(controller);
+            });
+        }
+
         let observer_overlay = overlay.clone();
         if let Some(observer) =
             glance_macos::display::install_screen_change_observer(move |updated_displays| {
                 EDGE_MONITOR.with(|slot| {
-                    if let Some(monitor) = slot.borrow_mut().as_mut() {
+                    if let Ok(mut guard) = slot.try_borrow_mut()
+                        && let Some(monitor) = guard.as_mut()
+                    {
                         monitor.set_displays(updated_displays.clone());
                     }
                 });
@@ -273,7 +540,7 @@ fn attach_native_notch_overlay(
     #[cfg(not(target_os = "macos"))]
     let _ = primary_id;
 
-    wire_overlay_command_sink(&overlay, initial_displays);
+    wire_overlay_command_sink(&overlay, app_handle.clone(), config_store, initial_displays);
 
     if std::env::var_os("GLANCE_DORMANT_PROBE").is_some() {
         spawn_dormant_probe(overlay, app_handle);
@@ -287,7 +554,6 @@ fn spawn_dormant_probe(
     overlay: OverlayHandle<NotchShellState>,
     app_handle: AppHandle<NotchShellState>,
 ) {
-    use glance_core::platform::PlatformEvent;
     use std::time::Instant;
 
     if let Err(err) = std::thread::Builder::new()

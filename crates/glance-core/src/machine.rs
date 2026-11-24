@@ -2,9 +2,12 @@ use std::time::Duration;
 
 use rune_core::machine::{Attempt, Effects, Seq};
 
+use crate::calendar::CalendarState;
+use crate::config::AppConfig;
 use crate::display::{DisplayGeometry, NotchDimensions, NotchGeometry};
 use crate::platform::{
-    OverlayInputMode, PlatformBridge, PlatformCommand, PlatformEvent, TimerKind,
+    OverlayInputMode, PlatformBridge, PlatformCommand, PlatformEvent, SettingsTab, TimerKind,
+    TrayAction,
 };
 
 /// High-level lifecycle and visual tier of the Glance notch shell.
@@ -75,6 +78,7 @@ impl Default for NotchConfig {
 #[derive(Clone, Debug)]
 pub struct NotchMachine {
     config: NotchConfig,
+    app_config: AppConfig,
     phase: NotchPhase,
     active_tab: NotchTab,
     hovered: bool,
@@ -90,6 +94,7 @@ pub struct NotchMachine {
     pending_hover_leave: Option<Attempt>,
     deep_dormant_seq: Seq,
     pending_deep_dormant: Option<Attempt>,
+    calendar: CalendarState,
 }
 
 impl NotchMachine {
@@ -98,8 +103,27 @@ impl NotchMachine {
     }
 
     pub fn with_geometry(config: NotchConfig, geometry: NotchGeometry) -> Self {
+        let app_config = AppConfig {
+            hover_delay_ms: u64::try_from(config.hover_delay.as_millis()).unwrap_or(u64::MAX),
+            leave_delay_ms: u64::try_from(config.leave_delay.as_millis()).unwrap_or(u64::MAX),
+            deep_dormant_secs: config.deep_dormant_timeout.as_secs(),
+            ..AppConfig::default()
+        };
+        let mut machine = Self::from_app_config(app_config, geometry);
+        machine.config = config;
+        machine
+    }
+
+    pub fn from_app_config(app_config: AppConfig, geometry: NotchGeometry) -> Self {
+        let config = app_config.notch_config();
+        let calendar = if app_config.calendar_enabled {
+            CalendarState::enabled_lazy()
+        } else {
+            CalendarState::disabled()
+        };
         Self {
             config,
+            app_config,
             phase: NotchPhase::WarmDormant,
             active_tab: NotchTab::Home,
             hovered: false,
@@ -115,6 +139,7 @@ impl NotchMachine {
             pending_hover_leave: None,
             deep_dormant_seq: Seq::default(),
             pending_deep_dormant: None,
+            calendar,
         }
     }
 
@@ -122,21 +147,33 @@ impl NotchMachine {
         self.config
     }
 
+    /// Sets runtime interaction/dormancy timings directly (e.g. startup env overrides)
+    /// without mutating persisted [`AppConfig`] preferences.
     pub fn set_config(&mut self, config: NotchConfig) {
         self.config = config;
+    }
+
+    pub const fn app_config(&self) -> &AppConfig {
+        &self.app_config
     }
 
     /// Updates timings and reschedules an active `DeepDormant` countdown if the timeout changed.
     pub fn update_config(&mut self, config: NotchConfig) -> Effects<PlatformCommand> {
         let prev_timeout = self.config.deep_dormant_timeout;
         self.config = config;
+        self.reschedule_deep_dormant_if_needed(prev_timeout)
+    }
 
+    fn reschedule_deep_dormant_if_needed(
+        &mut self,
+        prev_timeout: Duration,
+    ) -> Effects<PlatformCommand> {
         if self.phase == NotchPhase::WarmDormant
             && self.pending_deep_dormant.is_some()
-            && config.deep_dormant_timeout != prev_timeout
+            && self.config.deep_dormant_timeout != prev_timeout
         {
             let mut effects = self.cancel_deep_dormant();
-            if config.deep_dormant_timeout.is_zero() {
+            if self.config.deep_dormant_timeout.is_zero() {
                 effects.extend(self.enter_deep_dormant(false));
             } else {
                 effects.extend(self.arm_deep_dormant());
@@ -203,6 +240,15 @@ impl NotchMachine {
         self.pending_hover_enter.is_some()
             || self.pending_hover_leave.is_some()
             || self.pending_deep_dormant.is_some()
+            || self.calendar.has_pending_timer()
+    }
+
+    pub const fn calendar(&self) -> &CalendarState {
+        &self.calendar
+    }
+
+    pub fn calendar_mut(&mut self) -> &mut CalendarState {
+        &mut self.calendar
     }
 
     pub const fn geometry(&self) -> NotchGeometry {
@@ -265,6 +311,31 @@ impl NotchMachine {
             PlatformEvent::SetCloseFence { fenced } => self.on_close_fence(fenced),
             PlatformEvent::ForceDeepDormant => self.on_force_deep_dormant(),
             PlatformEvent::TimerFired { kind, attempt } => self.on_timer_fired(kind, attempt),
+            PlatformEvent::TrayAction(action) => self.on_tray_action(action),
+            PlatformEvent::ConfigUpdated(config) => self.on_config_updated(*config),
+            PlatformEvent::SetCalendarEnabled(enabled) => {
+                self.app_config.calendar_enabled = enabled;
+                self.calendar.set_enabled(enabled, self.is_expanded())
+            }
+            PlatformEvent::CalendarAccessRequested => {
+                self.app_config.calendar_enabled = true;
+                self.calendar.on_access_requested()
+            }
+            PlatformEvent::CalendarAuthChanged(status) => self.calendar.on_auth_changed(status),
+            PlatformEvent::CalendarUpdated {
+                snapshot,
+                now_epoch_secs,
+            } => self.calendar.on_updated(snapshot, now_epoch_secs),
+            PlatformEvent::CalendarStoreChanged => self.calendar.on_store_changed(),
+            PlatformEvent::ToggleReminder { id } => self.calendar.on_toggle_reminder(id),
+            PlatformEvent::CalendarReminderSaveFailed {
+                id,
+                reverted_completed,
+            } => {
+                self.calendar
+                    .on_reminder_save_failed(&id, reverted_completed);
+                Effects::none()
+            }
         }
     }
 
@@ -466,6 +537,81 @@ impl NotchMachine {
         }
     }
 
+    fn on_tray_action(&mut self, action: TrayAction) -> Effects<PlatformCommand> {
+        match action {
+            TrayAction::ToggleGlance => self.on_toggle(),
+            TrayAction::OpenSettings => Effects::one(PlatformCommand::OpenSettings {
+                tab: SettingsTab::General,
+            }),
+            TrayAction::OpenMemoryMonitor => Effects::one(PlatformCommand::OpenSettings {
+                tab: SettingsTab::MemoryAndPerformance,
+            }),
+            TrayAction::ToggleExcludeFromCapture => {
+                let excluded = !self.app_config.exclude_from_capture;
+                self.app_config.exclude_from_capture = excluded;
+                Effects::two(
+                    PlatformCommand::SetExcludeFromCapture { excluded },
+                    PlatformCommand::SaveConfig(Box::new(self.app_config.clone())),
+                )
+            }
+            TrayAction::Quit => {
+                let mut effects = self.cancel_all_timers();
+                effects.extend(self.calendar.cancel_midnight_timer());
+                effects.push(PlatformCommand::QuitApp);
+                effects
+            }
+        }
+    }
+
+    fn on_config_updated(&mut self, next: AppConfig) -> Effects<PlatformCommand> {
+        if next == self.app_config {
+            return Effects::none();
+        }
+
+        let exclude_changed = next.exclude_from_capture != self.app_config.exclude_from_capture;
+        let tray_visible_changed = next.show_menu_bar_icon != self.app_config.show_menu_bar_icon;
+        let calendar_changed = next.calendar_enabled != self.app_config.calendar_enabled;
+        let hover_changed = next.hover_delay_ms != self.app_config.hover_delay_ms;
+        let leave_changed = next.leave_delay_ms != self.app_config.leave_delay_ms;
+        let deep_dormant_changed = next.deep_dormant_secs != self.app_config.deep_dormant_secs;
+        let excluded = next.exclude_from_capture;
+        let visible = next.show_menu_bar_icon;
+        let calendar_enabled = next.calendar_enabled;
+        let prev_deep_timeout = self.config.deep_dormant_timeout;
+
+        if hover_changed {
+            self.config.hover_delay = Duration::from_millis(next.hover_delay_ms);
+        }
+        if leave_changed {
+            self.config.leave_delay = Duration::from_millis(next.leave_delay_ms);
+        }
+        if deep_dormant_changed {
+            self.config.deep_dormant_timeout = next.deep_dormant_timeout();
+        }
+        self.app_config = next;
+
+        let mut effects = Effects::none();
+        if exclude_changed {
+            effects.push(PlatformCommand::SetExcludeFromCapture { excluded });
+        }
+        if tray_visible_changed {
+            effects.push(PlatformCommand::SetMenuBarIconVisible { visible });
+        }
+        if calendar_changed {
+            effects.extend(
+                self.calendar
+                    .set_enabled(calendar_enabled, self.is_expanded()),
+            );
+        }
+        if deep_dormant_changed {
+            effects.extend(self.reschedule_deep_dormant_if_needed(prev_deep_timeout));
+        }
+        effects.push(PlatformCommand::SaveConfig(Box::new(
+            self.app_config.clone(),
+        )));
+        effects
+    }
+
     fn on_timer_fired(&mut self, kind: TimerKind, attempt: Attempt) -> Effects<PlatformCommand> {
         match kind {
             TimerKind::HoverEnter => {
@@ -505,6 +651,7 @@ impl NotchMachine {
                     Effects::none()
                 }
             }
+            TimerKind::CalendarMidnightRollover => self.calendar.on_midnight_fired(attempt),
         }
     }
 
@@ -534,6 +681,7 @@ impl NotchMachine {
         effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::Regions));
         effects.push(PlatformCommand::ShowOverlay);
         effects.push(PlatformCommand::RequestOverlayKeys);
+        effects.extend(self.calendar.on_notch_expanded());
         effects
     }
 
@@ -668,6 +816,30 @@ impl<P: PlatformBridge> NotchSession<P> {
             machine: NotchMachine::new(config),
             platform,
         };
+        session.dispatch(PlatformEvent::DisplaysChanged(initial_displays));
+        let startup = session.machine.start_dormant();
+        for cmd in startup {
+            session.platform.execute(cmd);
+        }
+        session
+    }
+
+    /// Initializes the notch session with a full persisted [`AppConfig`], syncs initial
+    /// platform preferences alongside the display snapshot, and enters Tier 0 Dormant.
+    pub fn start_with_config(config: AppConfig, platform: P) -> Self {
+        let initial_displays = platform.displays();
+        let exclude = config.exclude_from_capture;
+        let show_tray = config.show_menu_bar_icon;
+        let mut session = Self {
+            machine: NotchMachine::from_app_config(config, NotchGeometry::fallback()),
+            platform,
+        };
+        session
+            .platform
+            .execute(PlatformCommand::SetExcludeFromCapture { excluded: exclude });
+        session
+            .platform
+            .execute(PlatformCommand::SetMenuBarIconVisible { visible: show_tray });
         session.dispatch(PlatformEvent::DisplaysChanged(initial_displays));
         let startup = session.machine.start_dormant();
         for cmd in startup {

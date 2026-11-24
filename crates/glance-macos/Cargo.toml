@@ -18,10 +18,23 @@ objc2-app-kit = { workspace = true, features = [
     "block2",
     "objc2-core-foundation",
     "NSApplication",
+    "NSBitmapImageRep",
+    "NSButton",
+    "NSCell",
+    "NSControl",
     "NSEvent",
     "NSGraphics",
+    "NSImage",
+    "NSImageRep",
+    "NSMenu",
+    "NSMenuItem",
     "NSPasteboard",
+    "NSResponder",
     "NSScreen",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSView",
     "NSWindow",
 ] }
 objc2-core-foundation = { workspace = true, features = [
@@ -33,18 +46,39 @@ objc2-core-foundation = { workspace = true, features = [
 ] }
 objc2-core-graphics = { workspace = true, features = [
     "std",
+    "CGColor",
+    "CGColorSpace",
     "CGDirectDisplay",
+] }
+objc2-event-kit = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "objc2-core-graphics",
+    "EKCalendar",
+    "EKCalendarItem",
+    "EKEvent",
+    "EKEventStore",
+    "EKObject",
+    "EKReminder",
+    "EKTypes",
 ] }
 objc2-foundation = { workspace = true, features = [
     "std",
     "block2",
     "NSArray",
+    "NSBundle",
+    "NSCalendar",
+    "NSDate",
     "NSDictionary",
+    "NSError",
     "NSGeometry",
     "NSNotification",
     "NSObject",
     "NSOperation",
+    "NSPredicate",
     "NSString",
+    "NSTimeZone",
     "NSValue",
 ] }
 
@@ -57,4 +91,12 @@ harness = false
 
 [[test]]
 name = "hover_live"
+harness = false
+
+[[test]]
+name = "calendar_live"
+harness = false
+
+[[test]]
+name = "tray_live"
 harness = false
