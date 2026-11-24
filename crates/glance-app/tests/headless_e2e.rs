@@ -988,3 +988,190 @@ fn headless_script_shelf_drop_files_and_context_menu_remove() {
         0.5,
     );
 }
+
+#[test]
+fn headless_expanded_shelf_airdrop_hover_and_sharing_scenes_render_cleanly() {
+    let tmp = TempDir::new("airdrop-scenes");
+
+    // 1. AirDrop drop-hover scene: left slot glows electric-blue dashed with badge, right stays calm.
+    let hover_snap = tmp.path().join("expanded-shelf-airdrop-hover.png");
+    let hover_tree_path = tmp.path().join("expanded-shelf-airdrop-hover.json");
+    run_glance(&[
+        "--scene",
+        "expanded-shelf-airdrop-hover",
+        "--snap",
+        hover_snap.to_str().expect("utf8"),
+        "--tree",
+        hover_tree_path.to_str().expect("utf8"),
+    ]);
+    assert_valid_png(&hover_snap);
+    let hover_tree = read_tree(&hover_tree_path);
+    assert_zero_blurs_and_warnings(&hover_tree);
+
+    let core = find_element_rect(&hover_tree, "notch-core");
+    let airdrop = find_element_rect(&hover_tree, "slot-airdrop");
+    let shelf = find_element_rect(&hover_tree, "slot-shelf");
+    assert_rect_contained_in(airdrop, core, "slot-airdrop");
+    assert_rect_contained_in(shelf, core, "slot-shelf");
+    assert_rect_contained_in(
+        find_element_rect(&hover_tree, "airdrop-drop-badge"),
+        airdrop,
+        "airdrop-drop-badge",
+    );
+    assert!(
+        !has_element(&hover_tree, "shelf-drop-badge"),
+        "hovering AirDrop zone must not simultaneously highlight Shelf drop badge"
+    );
+
+    // 2. Active AirDrop sharing scene: status badge inside slot-airdrop + populated shelf with quick-share.
+    let sharing_snap = tmp.path().join("expanded-shelf-sharing.png");
+    let sharing_tree_path = tmp.path().join("expanded-shelf-sharing.json");
+    run_glance(&[
+        "--scene",
+        "expanded-shelf-sharing",
+        "--snap",
+        sharing_snap.to_str().expect("utf8"),
+        "--tree",
+        sharing_tree_path.to_str().expect("utf8"),
+    ]);
+    assert_valid_png(&sharing_snap);
+    let sharing_tree = read_tree(&sharing_tree_path);
+    assert_zero_blurs_and_warnings(&sharing_tree);
+
+    let sharing_airdrop = find_element_rect(&sharing_tree, "slot-airdrop");
+    let sharing_shelf = find_element_rect(&sharing_tree, "slot-shelf");
+    assert_rect_contained_in(
+        find_element_rect(&sharing_tree, "airdrop-status-badge"),
+        sharing_airdrop,
+        "airdrop-status-badge",
+    );
+    assert_rect_contained_in(
+        find_element_rect(&sharing_tree, "shelf-share-all"),
+        sharing_shelf,
+        "shelf-share-all",
+    );
+    assert_rect_contained_in(
+        find_element_rect(&sharing_tree, "shelf-grid"),
+        sharing_shelf,
+        "shelf-grid",
+    );
+}
+
+#[test]
+fn headless_script_airdrop_drop_and_context_menu_hold_close_fence_until_dismissed() {
+    let tmp = TempDir::new("airdrop-script");
+    let deck_path = "/Users/tester/Desktop/Deck.pdf";
+
+    // 1. Drop onto slot-airdrop, move pointer completely outside notch, wait past 300ms leave_delay:
+    //    notch MUST stay expanded with active sharing badge and empty shelf (no staging!).
+    let drop_script = tmp.path().join("airdrop-drop.json");
+    let drop_snap = tmp.path().join("airdrop-after-drop.png");
+    let drop_tree_path = tmp.path().join("airdrop-after-drop.json");
+    fs::write(
+        &drop_script,
+        format!(
+            r#"[
+                {{"t": 0.05, "type": "move", "key": "slot-airdrop"}},
+                {{"t": 0.10, "drop_files": {{"paths": ["{deck_path}"], "key": "slot-airdrop", "hover": 0.08}}}},
+                {{"t": 0.25, "type": "move", "x": 8, "y": 205}}
+            ]"#
+        ),
+    )
+    .expect("write airdrop drop script");
+    run_glance(&[
+        "--scene",
+        "expanded-shelf-empty",
+        "--script",
+        drop_script.to_str().expect("utf8"),
+        "--at",
+        "0.90",
+        "--snap",
+        drop_snap.to_str().expect("utf8"),
+        "--tree",
+        drop_tree_path.to_str().expect("utf8"),
+    ]);
+    assert_valid_png(&drop_snap);
+    let drop_tree = read_tree(&drop_tree_path);
+    assert_zero_blurs_and_warnings(&drop_tree);
+    assert_rect_approx(
+        find_element_rect(&drop_tree, "notch-silhouette"),
+        [20.0, 0.0, 640.0, 190.0],
+        0.5,
+    );
+    assert!(
+        has_element(&drop_tree, "airdrop-status-badge"),
+        "dropping onto AirDrop must show active sharing status and fence auto-collapse"
+    );
+    assert!(
+        has_element(&drop_tree, "shelf-empty"),
+        "dropping onto AirDrop must NOT stage files onto the File Shelf"
+    );
+
+    // 2. Pressing Escape after AirDrop drop cancels active share and collapses to WarmDormant.
+    let esc_script = tmp.path().join("airdrop-escape.json");
+    let esc_tree_path = tmp.path().join("airdrop-escape.json.tree");
+    fs::write(
+        &esc_script,
+        format!(
+            r#"[
+                {{"t": 0.05, "drop_files": {{"paths": ["{deck_path}"], "key": "slot-airdrop", "hover": 0.05}}}},
+                {{"t": 0.20, "type": "key", "name": "Escape"}}
+            ]"#
+        ),
+    )
+    .expect("write escape script");
+    run_glance(&[
+        "--scene",
+        "expanded-shelf-empty",
+        "--script",
+        esc_script.to_str().expect("utf8"),
+        "--at",
+        "0.50",
+        "--tree",
+        esc_tree_path.to_str().expect("utf8"),
+    ]);
+    let esc_tree = read_tree(&esc_tree_path);
+    assert!(
+        !has_element(&esc_tree, "notch-silhouette"),
+        "Escape during active AirDrop must cancel share and collapse into WarmDormant"
+    );
+
+    // 3. Right-click staged shelf card -> pick "share" -> move pointer outside -> stays fenced!
+    let photo_id =
+        glance_core::shelf::stable_path_id(Path::new("/Users/tester/Pictures/Sunset-Coast.png"));
+    let photo_key = format!("shelf-item-{photo_id}");
+    let share_script = tmp.path().join("context-share.json");
+    let share_tree_path = tmp.path().join("context-share-tree.json");
+    fs::write(
+        &share_script,
+        format!(
+            r#"[
+                {{"t": 0.05, "type": "secondary-click", "key": "{photo_key}"}},
+                {{"t": 0.15, "type": "menu-pick", "id": "share"}},
+                {{"t": 0.25, "type": "move", "x": 8, "y": 205}}
+            ]"#
+        ),
+    )
+    .expect("write context share script");
+    run_glance(&[
+        "--scene",
+        "expanded-shelf-populated",
+        "--script",
+        share_script.to_str().expect("utf8"),
+        "--at",
+        "0.90",
+        "--tree",
+        share_tree_path.to_str().expect("utf8"),
+    ]);
+    let share_tree = read_tree(&share_tree_path);
+    assert_zero_blurs_and_warnings(&share_tree);
+    assert_rect_approx(
+        find_element_rect(&share_tree, "notch-silhouette"),
+        [20.0, 0.0, 640.0, 190.0],
+        0.5,
+    );
+    assert!(
+        has_element(&share_tree, "airdrop-status-badge"),
+        "picking Share… from context menu must keep close-fence held while pointer is outside"
+    );
+}

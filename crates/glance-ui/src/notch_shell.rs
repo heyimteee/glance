@@ -11,6 +11,7 @@ use glance_core::display::{DisplayGeometry, NotchGeometry};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
 use glance_core::media::{DecodedArtwork, MediaCommand, MediaTrack, OklchAccent};
 use glance_core::platform::{PlatformCommand, PlatformEvent, TimerKind, TrayAction};
+use glance_core::share::{ActiveShareSession, ShareOutcome};
 use glance_core::shelf::{ShelfItem, ThumbnailImage};
 use rune::machine::{Attempt, Effects};
 use rune::{
@@ -147,6 +148,19 @@ impl NotchShellState {
             .shelf_mut()
             .set_for_scene(items, drop_hovered, thumbnails);
         self.sync_shelf_pixels();
+    }
+
+    /// Directly configures AirDrop hover / active sharing state for deterministic headless `--scene`
+    /// snapshots and UI tests.
+    pub fn set_share_scene(
+        &mut self,
+        drop_hovered: bool,
+        active: Option<ActiveShareSession>,
+        last_outcome: Option<ShareOutcome>,
+    ) {
+        self.machine
+            .share_mut()
+            .set_for_scene(drop_hovered, active, last_outcome);
     }
 
     fn sync_shelf_pixels(&mut self) {
@@ -302,6 +316,7 @@ impl NotchShellState {
         let prev_media_rev = self.machine.media().revision();
         let prev_bat_rev = self.machine.battery().revision();
         let prev_shelf_rev = self.machine.shelf().revision();
+        let prev_share_rev = self.machine.share().revision();
 
         if let PlatformEvent::CalendarUpdated { now_epoch_secs, .. } = &event {
             self.calendar_now_epoch_secs = *now_epoch_secs;
@@ -338,6 +353,7 @@ impl NotchShellState {
             || self.machine.media().revision() != prev_media_rev
             || self.machine.battery().revision() != prev_bat_rev
             || self.machine.shelf().revision() != prev_shelf_rev
+            || self.machine.share().revision() != prev_share_rev
     }
 
     fn schedule_music_live_tick_if_needed(&self, now: f64, tx: &mut Tx) {
@@ -400,6 +416,8 @@ impl NotchShellState {
                 | PlatformCommand::PrepareShelfItem { .. }
                 | PlatformCommand::RequestShelfThumbnail { .. }
                 | PlatformCommand::RevealShelfItem { .. }
+                | PlatformCommand::ShareItems { .. }
+                | PlatformCommand::CancelShare { .. }
                 | PlatformCommand::SetExcludeFromCapture { .. }
                 | PlatformCommand::SetMenuBarIconVisible { .. }
                 | PlatformCommand::SaveConfig(_)

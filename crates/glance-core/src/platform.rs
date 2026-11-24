@@ -9,6 +9,7 @@ use crate::config::AppConfig;
 use crate::display::{DisplayFullscreenState, DisplayGeometry};
 use crate::machine::NotchTab;
 use crate::media::{MediaCommand, MediaProvider, MediaTrack, OklchAccent};
+use crate::share::{ShareAnchor, ShareFileSpec, ShareTarget};
 use crate::shelf::{ShelfItem, ThumbnailImage};
 
 /// Timer categories scheduled by the core notch state machine.
@@ -154,6 +155,29 @@ pub enum PlatformEvent {
     RemoveShelfItem { id: String },
     /// User navigated to a different page of staged File Shelf items.
     SetShelfPage { page: usize },
+    /// File drag entered or exited the Shelf tab's AirDrop drop zone.
+    AirDropDropHoverChanged { hovering: bool },
+    /// One or more files were dropped directly onto the Shelf tab's AirDrop zone
+    /// (invokes macOS AirDrop immediately without staging onto the File Shelf).
+    AirDropFilesDropped { paths: Vec<PathBuf> },
+    /// User invoked AirDrop or System Share for a single staged Shelf item
+    /// (e.g. from its native right-click context menu).
+    ShareShelfItem {
+        id: String,
+        target: ShareTarget,
+        anchor: Option<ShareAnchor>,
+    },
+    /// User invoked quick AirDrop or System Share for all staged Shelf items.
+    ShareStagedShelfItems {
+        target: ShareTarget,
+        anchor: Option<ShareAnchor>,
+    },
+    /// Active macOS sharing session completed (`sharingService:didShareItems:`).
+    ShareCompleted { session_id: u64 },
+    /// Active macOS sharing session or picker was cancelled/dismissed by the user.
+    ShareCancelled { session_id: u64 },
+    /// Active macOS sharing session failed (`didFailToShareItems:error:` or unavailable).
+    ShareFailed { session_id: u64, reason: String },
     /// Active media metadata or playback state arrived from a native provider.
     MediaPlaybackUpdated(MediaTrack),
     /// Active media session ended or player quit.
@@ -241,6 +265,17 @@ pub enum PlatformCommand {
         path: PathBuf,
         bookmark_b64: Option<String>,
     },
+    /// Lazily invoke macOS AirDrop (`NSSharingServiceNameSendViaAirDrop`) or System Share
+    /// (`NSSharingServicePicker`) for `items`, resolving any security-scoped bookmarks and
+    /// dropping all sharing handles unconditionally on completion, cancel, or error.
+    ShareItems {
+        session_id: u64,
+        target: ShareTarget,
+        items: Vec<ShareFileSpec>,
+        anchor: Option<ShareAnchor>,
+    },
+    /// Cancel and immediately release any active macOS sharing session & security-scoped handles.
+    CancelShare { session_id: u64 },
     /// Dispatch a transport action (play/pause/next/prev/seek/shuffle/repeat) to the active player.
     SendMediaCommand {
         provider: MediaProvider,
@@ -471,6 +506,8 @@ impl PlatformBridge for FakePlatform {
             | PlatformCommand::PrepareShelfItem { .. }
             | PlatformCommand::RequestShelfThumbnail { .. }
             | PlatformCommand::RevealShelfItem { .. }
+            | PlatformCommand::ShareItems { .. }
+            | PlatformCommand::CancelShare { .. }
             | PlatformCommand::SendMediaCommand { .. }
             | PlatformCommand::SetUniversalMediaRemote { .. } => {}
         }
