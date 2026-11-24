@@ -1,5 +1,6 @@
 use glance_core::display::{
-    DisplayGeometry, NotchDimensions, NotchGeometry, Rect, appkit_rect_to_top_down,
+    DisplayGeometry, NotchDimensions, NotchGeometry, Rect, appkit_point_to_top_down,
+    appkit_rect_to_top_down,
 };
 
 #[test]
@@ -128,4 +129,57 @@ fn computes_closed_and_expanded_concave_notch_dimensions_and_hit_rects() {
         expanded.hit_rect_in_canvas(NotchDimensions::OVERLAY_CANVAS_WIDTH),
         Rect::new(20.0, 0.0, 640.0, 190.0)
     );
+
+    let compact = NotchDimensions::compact_pill(geom);
+    assert_eq!(compact.total_width(), 320.0);
+    assert_eq!(compact.height, 38.0);
+    assert_eq!(compact.top_corner_radius, 6.0);
+    assert_eq!(compact.bottom_corner_radius, 14.0);
+    assert_eq!(NotchDimensions::warm_dormant_canvas_size(), (260.0, 44.0));
+    assert_eq!(NotchDimensions::compact_pill_canvas_size(), (360.0, 52.0));
+}
+
+#[test]
+fn computes_top_edge_wake_rect_centered_on_notch_and_matches_top_screen_pixel() {
+    let macbook = DisplayGeometry {
+        uuid: "MACBOOK-UUID".into(),
+        display_id: 1,
+        name: Some("Built-in Retina Display".into()),
+        frame: Rect::new(0.0, 0.0, 1512.0, 982.0),
+        visible_frame: Rect::new(0.0, 38.0, 1512.0, 944.0),
+        scale: 2.0,
+        safe_area_top: 38.0,
+        aux_top_left_width: 657.0,
+        aux_top_right_width: 657.0,
+        is_primary: true,
+    };
+
+    // Total closed width = 202 + 2 * 6 = 214 pt, centered at x = 756 -> [649, 863], y = [0, 38].
+    let wake = macbook.top_edge_wake_rect();
+    assert_eq!(wake, Rect::new(649.0, 0.0, 214.0, 38.0));
+
+    // AppKit cursor slammed to the very top edge (y == primary_height == 982.0) maps to y = 0.0.
+    let (top_x, top_y) = appkit_point_to_top_down(982.0, 756.0, 982.0);
+    assert_eq!((top_x, top_y), (756.0, 0.0));
+    assert!(wake.contains(top_x, top_y));
+    assert!(!wake.contains(648.0, 10.0));
+    assert!(!wake.contains(863.0, 10.0));
+    assert!(!wake.contains(756.0, 38.0));
+
+    // Secondary monitor positioned to the right (x = 1512, non-notched 2560x1440, 25pt menu bar).
+    let external = DisplayGeometry {
+        uuid: "EXTERNAL-UUID".into(),
+        display_id: 2,
+        name: Some("Studio Display".into()),
+        frame: Rect::new(1512.0, 0.0, 2560.0, 1440.0),
+        visible_frame: Rect::new(1512.0, 25.0, 2560.0, 1415.0),
+        scale: 2.0,
+        safe_area_top: 0.0,
+        aux_top_left_width: 0.0,
+        aux_top_right_width: 0.0,
+        is_primary: false,
+    };
+    // Total closed width = 185 + 12 = 197 pt, centered at 1512 + 1280 = 2792 -> x = 2693.5, h = 25.
+    let ext_wake = external.top_edge_wake_rect();
+    assert_eq!(ext_wake, Rect::new(2693.5, 0.0, 197.0, 25.0));
 }
