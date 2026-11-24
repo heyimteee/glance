@@ -37,6 +37,7 @@ objc2-app-kit = { workspace = true, features = [
     "NSStatusItem",
     "NSView",
     "NSWindow",
+    "NSWorkspace",
 ] }
 objc2-core-foundation = { workspace = true, features = [
     "std",
@@ -44,6 +45,7 @@ objc2-core-foundation = { workspace = true, features = [
     "objc2",
     "CFArray",
     "CFBase",
+    "CFCGTypes",
     "CFDictionary",
     "CFNumber",
     "CFRunLoop",
@@ -52,9 +54,13 @@ objc2-core-foundation = { workspace = true, features = [
 ] }
 objc2-core-graphics = { workspace = true, features = [
     "std",
+    "bitflags",
     "CGColor",
     "CGColorSpace",
     "CGDirectDisplay",
+    "CGGeometry",
+    "CGWindow",
+    "CGWindowLevel",
 ] }
 objc2-event-kit = { workspace = true, features = [
     "std",
@@ -119,4 +125,8 @@ harness = false
 
 [[test]]
 name = "battery_live"
+harness = false
+
+[[test]]
+name = "fullscreen_live"
 harness = false
