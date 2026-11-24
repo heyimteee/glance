@@ -1,5 +1,6 @@
 //! Single-draw-call concave dynamic notch shell built on Rune's native Metal backend.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -9,12 +10,14 @@ use glance_core::config::AppConfig;
 use glance_core::display::{DisplayGeometry, NotchGeometry};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
 use glance_core::platform::{PlatformCommand, PlatformEvent, TimerKind, TrayAction};
+use glance_core::shelf::{ShelfItem, ThumbnailImage};
 use rune::machine::{Attempt, Effects};
 use rune::{
-    Color, Cx, El, Key, KeyEvent, Spring, TextStyle, Tx, col, el, hairline, icon, row, spacer, text,
+    Color, Cursor, Cx, El, Key, KeyEvent, Pixels, Spring, TextStyle, Transition, Tx, col, el,
+    hairline, icon, row, spacer, text,
 };
 
-use crate::{battery, calendar_strip, icons};
+use crate::{battery, calendar_strip, icons, shelf};
 
 /// 120 Hz analytic spring governing concave notch expansion and collapse.
 pub const NOTCH_SPRING: Spring = Spring::SNAPPY;
@@ -52,6 +55,9 @@ pub struct NotchShellState {
     calendar_midnight: Option<PendingTimer>,
     battery_alert_dismiss: Option<PendingTimer>,
     calendar_now_epoch_secs: i64,
+    /// Bounded GPU `Pixels` handles mirrored 1-to-1 with `machine.shelf().thumbnails`
+    /// (`<= 16` entries, flushed 100% on `TrimEphemeralCaches` / `DeepDormant`).
+    shelf_pixels: HashMap<String, Pixels>,
     command_sink: Option<CommandSink>,
 }
 
@@ -65,6 +71,7 @@ impl NotchShellState {
             calendar_midnight: None,
             battery_alert_dismiss: None,
             calendar_now_epoch_secs: current_unix_epoch_secs(),
+            shelf_pixels: HashMap::new(),
             command_sink: None,
         }
     }
@@ -78,6 +85,7 @@ impl NotchShellState {
             calendar_midnight: None,
             battery_alert_dismiss: None,
             calendar_now_epoch_secs: current_unix_epoch_secs(),
+            shelf_pixels: HashMap::new(),
             command_sink: None,
         }
     }
@@ -101,6 +109,46 @@ impl NotchShellState {
 
     pub const fn calendar_now_epoch_secs(&self) -> i64 {
         self.calendar_now_epoch_secs
+    }
+
+    /// Returns the bounded GPU `Pixels` thumbnail handle for shelf item `id`, if cached.
+    pub fn shelf_pixels(&self, id: &str) -> Option<&Pixels> {
+        self.shelf_pixels.get(id)
+    }
+
+    /// Number of currently live GPU `Pixels` handles for File Shelf thumbnails (`<= 16`, `0` in DeepDormant).
+    pub fn shelf_pixels_len(&self) -> usize {
+        self.shelf_pixels.len()
+    }
+
+    /// Directly configures File Shelf items, drop-hover state, and optional thumbnails for
+    /// deterministic headless `--scene` snapshots and UI tests.
+    pub fn set_shelf_scene(
+        &mut self,
+        items: Vec<ShelfItem>,
+        drop_hovered: bool,
+        thumbnails: Vec<(String, ThumbnailImage)>,
+    ) {
+        self.shelf_pixels.clear();
+        for (id, thumb) in &thumbnails {
+            let px = Pixels::new();
+            px.set(thumb.width, thumb.height, thumb.rgba.clone());
+            self.shelf_pixels.insert(id.clone(), px);
+        }
+        self.machine
+            .shelf_mut()
+            .set_for_scene(items, drop_hovered, thumbnails);
+        self.sync_shelf_pixels();
+    }
+
+    fn sync_shelf_pixels(&mut self) {
+        self.shelf_pixels
+            .retain(|id, _| self.machine.shelf().thumbnail(id).is_some());
+    }
+
+    fn clear_shelf_pixels(&mut self) {
+        self.shelf_pixels.clear();
+        self.shelf_pixels.shrink_to_fit();
     }
 
     /// Forces phase cleanly for deterministic headless `--scene` snapshots.
@@ -171,12 +219,29 @@ impl NotchShellState {
         let prev_tab = self.machine.active_tab();
         let prev_cal_rev = self.machine.calendar().revision();
         let prev_bat_rev = self.machine.battery().revision();
+        let prev_shelf_rev = self.machine.shelf().revision();
 
         if let PlatformEvent::CalendarUpdated { now_epoch_secs, .. } = &event {
             self.calendar_now_epoch_secs = *now_epoch_secs;
         }
 
+        let thumb_upload_id = match &event {
+            PlatformEvent::ShelfThumbnailReady { id, .. } => Some(id.clone()),
+            _ => None,
+        };
+
         let effects = self.machine.handle(event);
+
+        if self.machine.shelf().revision() != prev_shelf_rev {
+            if let Some(id) = thumb_upload_id
+                && let Some(thumb) = self.machine.shelf().thumbnail(&id)
+            {
+                let px = self.shelf_pixels.entry(id).or_default();
+                px.set(thumb.width, thumb.height, thumb.rgba.clone());
+            }
+            self.sync_shelf_pixels();
+        }
+
         self.apply_effects(effects, tx);
 
         self.machine.phase() != prev_phase
@@ -184,6 +249,7 @@ impl NotchShellState {
             || self.machine.active_tab() != prev_tab
             || self.machine.calendar().revision() != prev_cal_rev
             || self.machine.battery().revision() != prev_bat_rev
+            || self.machine.shelf().revision() != prev_shelf_rev
     }
 
     fn apply_effects(&mut self, effects: Effects<PlatformCommand>, tx: &mut Tx) {
@@ -208,11 +274,18 @@ impl NotchShellState {
                         sink(other);
                     }
                 }
+                PlatformCommand::TrimEphemeralCaches => {
+                    // Release 100% of bounded GPU `Pixels` handles so Deep Dormant memory
+                    // returns cleanly to baseline.
+                    self.clear_shelf_pixels();
+                    if let Some(sink) = &self.command_sink {
+                        sink(PlatformCommand::TrimEphemeralCaches);
+                    }
+                }
                 other @ (PlatformCommand::SetOverlayDisplay { .. }
                 | PlatformCommand::ResizeOverlay { .. }
                 | PlatformCommand::SetOverlayInput(_)
                 | PlatformCommand::ShowOverlay
-                | PlatformCommand::TrimEphemeralCaches
                 | PlatformCommand::SetPassiveEdgeMonitor { .. }
                 | PlatformCommand::RequestOverlayKeys
                 | PlatformCommand::InitCalendar
@@ -220,6 +293,10 @@ impl NotchShellState {
                 | PlatformCommand::RefreshCalendar
                 | PlatformCommand::SetReminderCompleted { .. }
                 | PlatformCommand::ShutdownCalendar
+                | PlatformCommand::SaveShelf(_)
+                | PlatformCommand::PrepareShelfItem { .. }
+                | PlatformCommand::RequestShelfThumbnail { .. }
+                | PlatformCommand::RevealShelfItem { .. }
                 | PlatformCommand::SetExcludeFromCapture { .. }
                 | PlatformCommand::SetMenuBarIconVisible { .. }
                 | PlatformCommand::SaveConfig(_)
@@ -367,6 +444,14 @@ pub fn view(state: &NotchShellState, _cx: &mut Cx<NotchShellState>) -> El {
             };
             s.dispatch(event, tx);
         })
+        .on_drop_files(|s: &mut NotchShellState, paths, tx| {
+            s.dispatch(
+                PlatformEvent::ShelfFilesDropped {
+                    paths: paths.to_vec(),
+                },
+                tx,
+            );
+        })
         .on_press_tx(|s: &mut NotchShellState, tx| {
             if !s.machine().is_expanded() {
                 s.dispatch(PlatformEvent::NotchClicked, tx);
@@ -444,6 +529,11 @@ fn expanded_body(state: &NotchShellState) -> El {
         } else {
             Color::TRANSPARENT
         })
+        .hover(Color::WHITE.alpha(if home_active { 0.16 } else { 0.08 }))
+        .cursor(Cursor::Pointer)
+        .on_press_tx(|s: &mut NotchShellState, tx| {
+            s.dispatch(PlatformEvent::SelectTab(NotchTab::Home), tx);
+        })
         .child(
             text("Home")
                 .font(TextStyle::new(
@@ -453,15 +543,23 @@ fn expanded_body(state: &NotchShellState) -> El {
                 .color(Color::WHITE.alpha(if home_active { 1.0 } else { 0.55 })),
         );
 
-    let tab_shelf = el()
+    let shelf_count = state.machine.shelf().items().len();
+    let mut tab_shelf = row()
         .key("tab-shelf")
         .px(10.0)
         .py(4.0)
         .radius(8.0)
+        .items_center()
+        .gap(5.0)
         .fill(if shelf_active {
             Color::WHITE.alpha(0.14)
         } else {
             Color::TRANSPARENT
+        })
+        .hover(Color::WHITE.alpha(if shelf_active { 0.16 } else { 0.08 }))
+        .cursor(Cursor::Pointer)
+        .on_press_tx(|s: &mut NotchShellState, tx| {
+            s.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf), tx);
         })
         .child(
             text("Shelf")
@@ -471,6 +569,20 @@ fn expanded_body(state: &NotchShellState) -> El {
                 ))
                 .color(Color::WHITE.alpha(if shelf_active { 1.0 } else { 0.55 })),
         );
+    if shelf_count > 0 {
+        tab_shelf = tab_shelf.child(
+            el().px(5.0)
+                .py(1.0)
+                .radius(5.0)
+                .fill(Color::WHITE.alpha(if shelf_active { 0.18 } else { 0.10 }))
+                .child(
+                    text(shelf_count.to_string())
+                        .font(TextStyle::new(9.5, 600.0))
+                        .color(Color::WHITE.alpha(if shelf_active { 0.92 } else { 0.65 }))
+                        .single_line(),
+                ),
+        );
+    }
 
     let esc_badge = el()
         .key("notch-esc-hint")
@@ -532,27 +644,14 @@ fn expanded_body(state: &NotchShellState) -> El {
             .w_full()
             .grow(1.0)
             .gap(12.0)
+            .transition(Transition::none())
             .child(card_style(
                 "slot-media",
                 "Now Playing",
                 "No active media session",
             ))
             .child(calendar_strip::view(state)),
-        NotchTab::Shelf => row()
-            .key(KEY_NOTCH_CONTENT)
-            .w_full()
-            .grow(1.0)
-            .gap(12.0)
-            .child(card_style(
-                "slot-airdrop",
-                "AirDrop",
-                "Drop files to share nearby",
-            ))
-            .child(card_style(
-                "slot-shelf",
-                "File Shelf",
-                "Drop files here to stage",
-            )),
+        NotchTab::Shelf => shelf::view(state),
     };
 
     col()
