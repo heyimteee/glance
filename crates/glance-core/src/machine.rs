@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use rune_core::machine::{Attempt, Effects, Seq};
 
+use crate::calendar::CalendarState;
 use crate::display::{DisplayGeometry, NotchDimensions, NotchGeometry};
 use crate::platform::{PlatformBridge, PlatformCommand, PlatformEvent, TimerKind};
 
@@ -47,6 +48,7 @@ pub struct NotchMachine {
     pending_hover_enter: Option<Attempt>,
     hover_leave_seq: Seq,
     pending_hover_leave: Option<Attempt>,
+    calendar: CalendarState,
 }
 
 impl NotchMachine {
@@ -65,6 +67,7 @@ impl NotchMachine {
             pending_hover_enter: None,
             hover_leave_seq: Seq::default(),
             pending_hover_leave: None,
+            calendar: CalendarState::disabled(),
         }
     }
 
@@ -89,7 +92,17 @@ impl NotchMachine {
     }
 
     pub const fn has_pending_timers(&self) -> bool {
-        self.pending_hover_enter.is_some() || self.pending_hover_leave.is_some()
+        self.pending_hover_enter.is_some()
+            || self.pending_hover_leave.is_some()
+            || self.calendar.has_pending_timer()
+    }
+
+    pub const fn calendar(&self) -> &CalendarState {
+        &self.calendar
+    }
+
+    pub fn calendar_mut(&mut self) -> &mut CalendarState {
+        &mut self.calendar
     }
 
     pub const fn geometry(&self) -> NotchGeometry {
@@ -126,6 +139,25 @@ impl NotchMachine {
             PlatformEvent::NotchClicked => self.on_clicked(),
             PlatformEvent::EscapePressed => self.on_escape(),
             PlatformEvent::TimerFired { kind, attempt } => self.on_timer_fired(kind, attempt),
+            PlatformEvent::SetCalendarEnabled(enabled) => {
+                self.calendar.set_enabled(enabled, self.is_expanded())
+            }
+            PlatformEvent::CalendarAccessRequested => self.calendar.on_access_requested(),
+            PlatformEvent::CalendarAuthChanged(status) => self.calendar.on_auth_changed(status),
+            PlatformEvent::CalendarUpdated {
+                snapshot,
+                now_epoch_secs,
+            } => self.calendar.on_updated(snapshot, now_epoch_secs),
+            PlatformEvent::CalendarStoreChanged => self.calendar.on_store_changed(),
+            PlatformEvent::ToggleReminder { id } => self.calendar.on_toggle_reminder(id),
+            PlatformEvent::CalendarReminderSaveFailed {
+                id,
+                reverted_completed,
+            } => {
+                self.calendar
+                    .on_reminder_save_failed(&id, reverted_completed);
+                Effects::none()
+            }
         }
     }
 
@@ -216,7 +248,9 @@ impl NotchMachine {
                 {
                     self.pending_hover_enter = None;
                     self.phase = NotchPhase::Expanded;
-                    Effects::one(PlatformCommand::RequestOverlayKeys)
+                    let mut effects = Effects::one(PlatformCommand::RequestOverlayKeys);
+                    effects.extend(self.calendar.on_notch_expanded());
+                    effects
                 } else {
                     Effects::none()
                 }
@@ -233,6 +267,7 @@ impl NotchMachine {
                     Effects::none()
                 }
             }
+            TimerKind::CalendarMidnightRollover => self.calendar.on_midnight_fired(attempt),
         }
     }
 
@@ -241,6 +276,7 @@ impl NotchMachine {
         effects.extend(self.cancel_hover_leave());
         self.phase = NotchPhase::Expanded;
         effects.push(PlatformCommand::RequestOverlayKeys);
+        effects.extend(self.calendar.on_notch_expanded());
         effects
     }
 
