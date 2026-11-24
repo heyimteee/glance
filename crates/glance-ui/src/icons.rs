@@ -43,3 +43,59 @@ pub static LOCK_ICON: Icon = Icon {
     view: 16.0,
     body: r#"<rect x="3.2" y="7.2" width="9.6" height="6.8" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M5.4 7.2V5.3a2.6 2.6 0 0 1 5.2 0v1.9" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
 };
+
+/// Minimal music note glyph shown when no album artwork or active track is available.
+pub static MUSIC_NOTE_ICON: Icon = Icon {
+    name: "glance.music.note",
+    view: 16.0,
+    body: r#"<path d="M6.4 11.6V4.1l6.2-1.4v7.3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/><circle cx="4.8" cy="11.8" r="1.7" fill="currentColor"/><circle cx="11.0" cy="10.2" r="1.7" fill="currentColor"/>"#,
+};
+
+/// Crisp play triangle glyph for expanded music transport controls.
+pub static PLAY_ICON: Icon = Icon {
+    name: "glance.music.play",
+    view: 16.0,
+    body: r#"<path d="M4.6 3.1c0-.7.76-1.14 1.37-.79l7.75 4.46c.61.35.61 1.23 0 1.58l-7.75 4.46c-.61.35-1.37-.09-1.37-.79V3.1Z" fill="currentColor"/>"#,
+};
+
+/// Crisp dual-bar pause glyph for expanded music transport controls.
+pub static PAUSE_ICON: Icon = Icon {
+    name: "glance.music.pause",
+    view: 16.0,
+    body: r#"<rect x="4.0" y="2.8" width="2.8" height="10.4" rx="1.1" fill="currentColor"/><rect x="9.2" y="2.8" width="2.8" height="10.4" rx="1.1" fill="currentColor"/>"#,
+};
+
+/// Previous-track skip glyph.
+pub static PREV_TRACK_ICON: Icon = Icon {
+    name: "glance.music.prev",
+    view: 16.0,
+    body: r#"<rect x="2.8" y="3.3" width="1.8" height="9.4" rx="0.9" fill="currentColor"/><path d="M12.6 3.6c0-.66-.72-1.07-1.29-.73L5.6 6.27c-.56.33-.56 1.13 0 1.46l5.71 3.4c.57.34 1.29-.07 1.29-.73V3.6Z" fill="currentColor"/>"#,
+};
+
+/// Next-track skip glyph.
+pub static NEXT_TRACK_ICON: Icon = Icon {
+    name: "glance.music.next",
+    view: 16.0,
+    body: r#"<path d="M3.4 3.6c0-.66.72-1.07 1.29-.73l5.71 3.4c.56.33.56 1.13 0 1.46l-5.71 3.4c-.57.34-1.29-.07-1.29-.73V3.6Z" fill="currentColor"/><rect x="11.4" y="3.3" width="1.8" height="9.4" rx="0.9" fill="currentColor"/>"#,
+};
+
+/// Shuffle glyph for music playback controls.
+pub static SHUFFLE_ICON: Icon = Icon {
+    name: "glance.music.shuffle",
+    view: 16.0,
+    body: r#"<path d="M2.4 4.8h2.2c1.1 0 1.9.6 2.7 1.7l1.8 2.6c.8 1.1 1.6 1.7 2.7 1.7h1.6" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><path d="M2.4 10.8h2.2c1.1 0 1.9-.6 2.7-1.7l1.8-2.6c.8-1.1 1.6-1.7 2.7-1.7h1.6" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><polyline points="11.4,3.1 13.4,4.8 11.4,6.5" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/><polyline points="11.4,9.1 13.4,10.8 11.4,12.5" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Repeat-all / repeat-off loop glyph.
+pub static REPEAT_ICON: Icon = Icon {
+    name: "glance.music.repeat",
+    view: 16.0,
+    body: r#"<path d="M12.6 4.8H5.3a2.7 2.7 0 0 0-2.7 2.7v.3" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><polyline points="10.8,3.1 12.8,4.8 10.8,6.5" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/><path d="M3.4 11.2h7.3a2.7 2.7 0 0 0 2.7-2.7v-.3" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><polyline points="5.2,9.5 3.2,11.2 5.2,12.9" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Repeat-one loop glyph with a crisp center indicator dot.
+pub static REPEAT_ONE_ICON: Icon = Icon {
+    name: "glance.music.repeat.one",
+    view: 16.0,
+    body: r#"<path d="M12.6 4.8H5.3a2.7 2.7 0 0 0-2.7 2.7v.3" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><polyline points="10.8,3.1 12.8,4.8 10.8,6.5" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/><path d="M3.4 11.2h7.3a2.7 2.7 0 0 0 2.7-2.7v-.3" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><polyline points="5.2,9.5 3.2,11.2 5.2,12.9" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/><circle cx="8.0" cy="8.0" r="1.45" fill="currentColor"/>"#,
+};

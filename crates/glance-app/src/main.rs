@@ -12,6 +12,10 @@ use glance_core::calendar::{
 use glance_core::config::{AppConfig, ConfigLoadStatus, ConfigStore};
 use glance_core::display::{DisplayGeometry, NotchDimensions, NotchGeometry};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
+use glance_core::media::{
+    DecodedArtwork, MediaProvider, MediaTrack, PlaybackState, RepeatMode,
+    bound_rgba_and_extract_accent,
+};
 use glance_core::platform::{OverlayInputMode, PlatformCommand, PlatformEvent, SettingsTab};
 use glance_ui::notch_shell::{self, NotchShellState};
 use rune::{
@@ -32,6 +36,8 @@ thread_local! {
     static STATUS_ITEM: RefCell<Option<glance_macos::tray::StatusItemController>> =
         const { RefCell::new(None) };
     static CALENDAR_ADAPTER: RefCell<Option<CalendarSlot>> =
+        const { RefCell::new(None) };
+    static MEDIA_MONITOR: RefCell<Option<glance_macos::media::MediaMonitor>> =
         const { RefCell::new(None) };
 }
 
@@ -105,6 +111,118 @@ fn sample_calendar_scene_snapshot() -> CalendarDaySnapshot {
     )
 }
 
+fn sample_synthwave_artwork() -> Option<DecodedArtwork> {
+    const DIM: u32 = 176;
+    let mut rgba = vec![0u8; (DIM * DIM * 4) as usize];
+    for y in 0..DIM {
+        let ny = y as f32 / (DIM - 1) as f32;
+        for x in 0..DIM {
+            let nx = x as f32 / (DIM - 1) as f32;
+            // Deep indigo-to-magenta sky gradient with luminous warm coral sun disc.
+            let dx = nx - 0.50;
+            let dy = ny - 0.44;
+            let dist = (dx * dx + dy * dy).sqrt();
+
+            let (r, g, b) = if dist < 0.27 && (ny < 0.56 || (y / 5).is_multiple_of(2)) {
+                let sun_t = ((ny - 0.17) / 0.54).clamp(0.0, 1.0);
+                (
+                    255.0,
+                    (212.0 * (1.0 - sun_t) + 74.0 * sun_t),
+                    (96.0 * (1.0 - sun_t) + 148.0 * sun_t),
+                )
+            } else if ny >= 0.64 {
+                // Dark horizon plane with subtle cyan neon grid lines.
+                let grid_y = ((ny - 0.64) * 22.0).fract() < 0.14;
+                let grid_x = ((nx - 0.5) / (ny - 0.56).max(0.08) * 1.4).fract().abs() < 0.09;
+                if grid_y || grid_x {
+                    (62.0, 218.0, 245.0)
+                } else {
+                    (20.0 + 18.0 * (1.0 - ny), 12.0, 48.0 + 35.0 * (1.0 - ny))
+                }
+            } else {
+                let sky_r = 26.0 + 195.0 * ny * ny + 40.0 * nx;
+                let sky_g = 14.0 + 38.0 * ny;
+                let sky_b = 78.0 + 115.0 * (1.0 - (ny - 0.35).abs());
+                (sky_r, sky_g, sky_b)
+            };
+
+            let idx = ((y * DIM + x) * 4) as usize;
+            rgba[idx] = r.clamp(0.0, 255.0) as u8;
+            rgba[idx + 1] = g.clamp(0.0, 255.0) as u8;
+            rgba[idx + 2] = b.clamp(0.0, 255.0) as u8;
+            rgba[idx + 3] = 255;
+        }
+    }
+    bound_rgba_and_extract_accent(&rgba, DIM, DIM).ok()
+}
+
+fn sample_amber_artwork() -> Option<DecodedArtwork> {
+    const DIM: u32 = 176;
+    let mut rgba = vec![0u8; (DIM * DIM * 4) as usize];
+    for y in 0..DIM {
+        let ny = y as f32 / (DIM - 1) as f32;
+        for x in 0..DIM {
+            let nx = x as f32 / (DIM - 1) as f32;
+            let dx = nx - 0.5;
+            let dy = ny - 0.5;
+            let r_dist = (dx * dx + dy * dy).sqrt();
+            let ring =
+                (r_dist > 0.16 && r_dist < 0.40) && ((r_dist * 45.0) as u32).is_multiple_of(3);
+            let (r, g, b) = if r_dist < 0.14 {
+                (255.0, 186.0, 56.0)
+            } else if ring {
+                (238.0, 146.0, 38.0)
+            } else {
+                (
+                    38.0 + 160.0 * (1.0 - ny) * (0.4 + 0.6 * nx),
+                    24.0 + 78.0 * (1.0 - ny),
+                    14.0 + 20.0 * nx,
+                )
+            };
+            let idx = ((y * DIM + x) * 4) as usize;
+            rgba[idx] = r.clamp(0.0, 255.0) as u8;
+            rgba[idx + 1] = g.clamp(0.0, 255.0) as u8;
+            rgba[idx + 2] = b.clamp(0.0, 255.0) as u8;
+            rgba[idx + 3] = 255;
+        }
+    }
+    bound_rgba_and_extract_accent(&rgba, DIM, DIM).ok()
+}
+
+fn sample_playing_track() -> MediaTrack {
+    MediaTrack {
+        provider: MediaProvider::Spotify,
+        track_id: "spotify:track:midnight-city".into(),
+        title: "Midnight City".into(),
+        artist: "M83".into(),
+        album: "Hurry Up, We're Dreaming".into(),
+        duration_secs: 243.0,
+        position_secs: 92.0,
+        position_timestamp_secs: 0.0,
+        playback_state: PlaybackState::Playing,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        artwork_key: Some("scene:midnight-city".into()),
+    }
+}
+
+fn sample_paused_track() -> MediaTrack {
+    MediaTrack {
+        provider: MediaProvider::AppleMusic,
+        track_id: "am:instant-crush".into(),
+        title: "Instant Crush (feat. Julian Casablancas)".into(),
+        artist: "Daft Punk".into(),
+        album: "Random Access Memories".into(),
+        duration_secs: 337.0,
+        position_secs: 184.0,
+        position_timestamp_secs: 0.0,
+        playback_state: PlaybackState::Paused,
+        shuffle: true,
+        repeat: RepeatMode::One,
+        artwork_key: Some("scene:instant-crush".into()),
+    }
+}
+
 fn notch_app_spec() -> AppSpec<NotchShellState> {
     AppSpec {
         title: "Glance",
@@ -122,9 +240,41 @@ fn notch_app_spec() -> AppSpec<NotchShellState> {
             ("compact-pill", |s| {
                 s.set_scene_phase(NotchPhase::CompactPill);
             }),
+            ("compact-music", |s| {
+                s.set_scene_phase(NotchPhase::CompactPill);
+                s.set_music_scene(
+                    Some(sample_playing_track()),
+                    sample_synthwave_artwork(),
+                    0.42,
+                );
+            }),
             ("expanded", |s| {
                 s.set_scene_tab(NotchTab::Home);
                 s.set_scene_phase(NotchPhase::ExpandedNotch);
+            }),
+            ("expanded-music", |s| {
+                s.set_scene_tab(NotchTab::Home);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                s.set_music_scene(
+                    Some(sample_playing_track()),
+                    sample_synthwave_artwork(),
+                    0.42,
+                );
+                s.set_calendar_scene(
+                    CalendarAuthStatus::Authorized,
+                    Some(sample_calendar_scene_snapshot()),
+                    SCENE_NOW_UTC,
+                );
+            }),
+            ("expanded-music-paused", |s| {
+                s.set_scene_tab(NotchTab::Home);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                s.set_music_scene(Some(sample_paused_track()), sample_amber_artwork(), 0.0);
+                s.set_calendar_scene(
+                    CalendarAuthStatus::Authorized,
+                    Some(sample_calendar_scene_snapshot()),
+                    SCENE_NOW_UTC,
+                );
             }),
             ("expanded-shelf", |s| {
                 s.set_scene_tab(NotchTab::Shelf);
@@ -367,6 +517,30 @@ fn wire_overlay_command_sink(
         PlatformCommand::QuitApp => {
             app_handle.quit();
         }
+        PlatformCommand::SendMediaCommand { provider, command } => {
+            #[cfg(target_os = "macos")]
+            MEDIA_MONITOR.with(|slot| {
+                if let Ok(guard) = slot.try_borrow()
+                    && let Some(monitor) = guard.as_ref()
+                {
+                    monitor.send_command(provider, command);
+                }
+            });
+            #[cfg(not(target_os = "macos"))]
+            let _ = (provider, command);
+        }
+        PlatformCommand::SetUniversalMediaRemote { enabled } => {
+            #[cfg(target_os = "macos")]
+            MEDIA_MONITOR.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut()
+                    && let Some(monitor) = guard.as_mut()
+                {
+                    monitor.set_universal_media_remote(enabled);
+                }
+            });
+            #[cfg(not(target_os = "macos"))]
+            let _ = enabled;
+        }
         PlatformCommand::ScheduleTimer { .. } | PlatformCommand::CancelTimer { .. } => {}
     });
 
@@ -422,6 +596,11 @@ fn on_quit(_state: &mut NotchShellState, _tx: &mut Tx) {
                 let _ = adapter_guard.take();
             }
         });
+        MEDIA_MONITOR.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                let _ = guard.take();
+            }
+        });
     }
 }
 
@@ -473,6 +652,8 @@ fn attach_native_notch_overlay(
         .poll(notch_shell::poll)
         .on_key(notch_shell::on_key);
 
+    #[cfg(target_os = "macos")]
+    let universal_media_remote = initial_config.universal_media_remote;
     #[cfg(target_os = "macos")]
     let tray_config = glance_macos::tray::TrayConfig {
         visible: initial_config.show_menu_bar_icon,
@@ -536,6 +717,36 @@ fn attach_native_notch_overlay(
                 *slot.borrow_mut() = Some(observer);
             });
         }
+
+        let media_overlay = overlay.clone();
+        let media_monitor = glance_macos::media::MediaMonitor::new(
+            universal_media_remote,
+            Arc::new(move |update| match update {
+                glance_macos::media::MediaUpdate::Playback {
+                    mut track,
+                    captured_age_secs,
+                } => {
+                    media_overlay.update(move |state, tx| {
+                        track.position_timestamp_secs = (tx.clock() - captured_age_secs).max(0.0);
+                        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
+                    });
+                }
+                glance_macos::media::MediaUpdate::Cleared => {
+                    media_overlay.update(|state, tx| {
+                        let _ = state.dispatch(PlatformEvent::MediaPlaybackCleared, tx);
+                    });
+                }
+                glance_macos::media::MediaUpdate::Artwork(decoded) => {
+                    media_overlay.update(move |state, tx| {
+                        let _ = state.set_artwork(decoded, tx);
+                    });
+                }
+            }),
+        );
+        media_monitor.probe_running_players();
+        MEDIA_MONITOR.with(|slot| {
+            *slot.borrow_mut() = Some(media_monitor);
+        });
     }
     #[cfg(not(target_os = "macos"))]
     let _ = primary_id;
