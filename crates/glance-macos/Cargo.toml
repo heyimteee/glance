@@ -28,18 +28,39 @@ objc2-core-foundation = { workspace = true, features = [
 ] }
 objc2-core-graphics = { workspace = true, features = [
     "std",
+    "CGColor",
+    "CGColorSpace",
     "CGDirectDisplay",
+] }
+objc2-event-kit = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "objc2-core-graphics",
+    "EKCalendar",
+    "EKCalendarItem",
+    "EKEvent",
+    "EKEventStore",
+    "EKObject",
+    "EKReminder",
+    "EKTypes",
 ] }
 objc2-foundation = { workspace = true, features = [
     "std",
     "block2",
     "NSArray",
+    "NSBundle",
+    "NSCalendar",
+    "NSDate",
     "NSDictionary",
+    "NSError",
     "NSGeometry",
     "NSNotification",
     "NSObject",
     "NSOperation",
+    "NSPredicate",
     "NSString",
+    "NSTimeZone",
     "NSValue",
 ] }
 
@@ -48,4 +69,8 @@ workspace = true
 
 [[test]]
 name = "display_live"
+harness = false
+
+[[test]]
+name = "calendar_live"
 harness = false
