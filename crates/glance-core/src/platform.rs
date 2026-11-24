@@ -6,7 +6,7 @@ use rune_core::machine::Attempt;
 use crate::battery::BatterySnapshot;
 use crate::calendar::{CalendarAuthStatus, CalendarDaySnapshot};
 use crate::config::AppConfig;
-use crate::display::DisplayGeometry;
+use crate::display::{DisplayFullscreenState, DisplayGeometry};
 use crate::machine::NotchTab;
 use crate::media::{MediaCommand, MediaProvider, MediaTrack, OklchAccent};
 use crate::shelf::{ShelfItem, ThumbnailImage};
@@ -67,6 +67,11 @@ pub enum SettingsTab {
 pub enum PlatformEvent {
     /// Connected displays changed (startup snapshot or screen parameter notification).
     DisplaysChanged(Vec<DisplayGeometry>),
+    /// Active/focused display changed (`NSScreen::mainScreen`), used when `auto_switch_display`
+    /// falls back from an unavailable preferred display.
+    ActiveDisplayChanged { display_uuid: Option<String> },
+    /// Per-display full-screen Space / borderless full-screen occupancy snapshot changed.
+    FullscreenStateChanged(Vec<DisplayFullscreenState>),
     /// Pointer entered the notch silhouette or top-center passive wake zone.
     PointerEnteredNotch,
     /// Pointer left the notch silhouette or top-center passive wake zone.
@@ -268,6 +273,7 @@ pub struct FakePlatform {
     passive_edge_monitor_enabled: bool,
     overlay_input: OverlayInputMode,
     overlay_size: Option<(f32, f32)>,
+    overlay_display_id: Option<u32>,
     cache_trim_count: u32,
     exclude_from_capture: bool,
     menu_bar_icon_visible: bool,
@@ -294,6 +300,7 @@ impl FakePlatform {
             passive_edge_monitor_enabled: false,
             overlay_input: OverlayInputMode::None,
             overlay_size: None,
+            overlay_display_id: None,
             cache_trim_count: 0,
             exclude_from_capture: false,
             menu_bar_icon_visible: true,
@@ -334,6 +341,10 @@ impl FakePlatform {
 
     pub const fn overlay_size(&self) -> Option<(f32, f32)> {
         self.overlay_size
+    }
+
+    pub const fn overlay_display_id(&self) -> Option<u32> {
+        self.overlay_display_id
     }
 
     pub const fn cache_trim_count(&self) -> u32 {
@@ -448,8 +459,10 @@ impl PlatformBridge for FakePlatform {
             PlatformCommand::QuitApp => {
                 self.quit_requested = true;
             }
-            PlatformCommand::SetOverlayDisplay { .. }
-            | PlatformCommand::RequestOverlayKeys
+            PlatformCommand::SetOverlayDisplay { display_id } => {
+                self.overlay_display_id = *display_id;
+            }
+            PlatformCommand::RequestOverlayKeys
             | PlatformCommand::InitCalendar
             | PlatformCommand::RequestCalendarAccess
             | PlatformCommand::RefreshCalendar

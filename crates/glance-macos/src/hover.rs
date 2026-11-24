@@ -68,12 +68,20 @@ impl PassiveEdgeTracker {
             .or_else(|| displays.first())
             .map_or(0.0, |d| d.frame.height);
 
-        let active = target_display_id
-            .and_then(|id| displays.iter().find(|d| d.display_id == id))
-            .or_else(|| displays.iter().find(|d| d.is_primary))
-            .or_else(|| displays.first());
+        let active = match target_display_id {
+            Some(id) => displays.iter().find(|d| d.display_id == id),
+            None => displays
+                .iter()
+                .find(|d| d.is_primary)
+                .or_else(|| displays.first()),
+        };
 
-        self.wake_rect = active.map(DisplayGeometry::top_edge_wake_rect);
+        let next_rect = active.map(DisplayGeometry::top_edge_wake_rect);
+        if next_rect != self.wake_rect {
+            self.wake_rect = next_rect;
+            self.pointer_inside = false;
+            self.drag_inside = false;
+        }
     }
 
     pub const fn wake_rect(&self) -> Option<Rect> {
@@ -280,6 +288,12 @@ mod imp {
             let mut state = self.state.borrow_mut();
             let target = state.target_display_id;
             state.tracker.set_displays(&displays, target);
+            if self.token.is_some() {
+                let loc = NSEvent::mouseLocation();
+                state
+                    .tracker
+                    .sync_initial_pointer_appkit(loc.x as f32, loc.y as f32);
+            }
             state.displays = displays;
         }
 
@@ -288,6 +302,12 @@ mod imp {
             state.target_display_id = display_id;
             let displays = state.displays.clone();
             state.tracker.set_displays(&displays, display_id);
+            if self.token.is_some() {
+                let loc = NSEvent::mouseLocation();
+                state
+                    .tracker
+                    .sync_initial_pointer_appkit(loc.x as f32, loc.y as f32);
+            }
         }
 
         /// Enables or disables the AppKit global mouse monitor cleanly.

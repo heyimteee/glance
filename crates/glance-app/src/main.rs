@@ -11,7 +11,10 @@ use glance_core::calendar::{
     CalendarAuthStatus, CalendarColor, CalendarDaySnapshot, CalendarItem, CalendarItemKind,
 };
 use glance_core::config::{AppConfig, ConfigLoadStatus, ConfigStore};
-use glance_core::display::{DisplayGeometry, NotchDimensions, NotchGeometry};
+use glance_core::display::{
+    DisplayFullscreenState, DisplayGeometry, NotchDimensions, NotchGeometry, Rect,
+    resolve_target_display,
+};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
 use glance_core::media::{
     DecodedArtwork, MediaProvider, MediaTrack, PlaybackState, RepeatMode,
@@ -36,6 +39,8 @@ type ShelfSlot = Arc<Mutex<Option<glance_macos::shelf::ShelfAdapter>>>;
 #[cfg(target_os = "macos")]
 thread_local! {
     static DISPLAY_OBSERVER: RefCell<Option<glance_macos::display::DisplayObserver>> =
+        const { RefCell::new(None) };
+    static FULLSCREEN_MONITOR: RefCell<Option<glance_macos::fullscreen::FullscreenMonitor>> =
         const { RefCell::new(None) };
     static EDGE_MONITOR: RefCell<Option<glance_macos::hover::GlobalEdgeMonitor>> =
         const { RefCell::new(None) };
@@ -465,6 +470,35 @@ fn notch_app_spec() -> AppSpec<NotchShellState> {
                     NotchMachine::with_geometry(NotchConfig::default(), NotchGeometry::fallback());
                 s.set_scene_phase(NotchPhase::CompactPill);
             }),
+            ("fullscreen-auto-hidden", |s| {
+                let display = DisplayGeometry {
+                    uuid: "SCENE-MACBOOK-UUID".into(),
+                    display_id: 1,
+                    name: Some("Built-in Retina Display".into()),
+                    frame: Rect::new(0.0, 0.0, 1512.0, 982.0),
+                    visible_frame: Rect::new(0.0, 38.0, 1512.0, 944.0),
+                    scale: 2.0,
+                    safe_area_top: 38.0,
+                    aux_top_left_width: 646.0,
+                    aux_top_right_width: 646.0,
+                    is_primary: true,
+                };
+                let _ = s
+                    .machine_mut()
+                    .handle(PlatformEvent::DisplaysChanged(vec![display]));
+                let _ = s
+                    .machine_mut()
+                    .handle(PlatformEvent::MediaPlaybackUpdated(sample_playing_track()));
+                let _ = s
+                    .machine_mut()
+                    .handle(PlatformEvent::FullscreenStateChanged(vec![
+                        DisplayFullscreenState {
+                            display_uuid: "SCENE-MACBOOK-UUID".into(),
+                            is_fullscreen: true,
+                            app_bundle_ids: vec!["com.apple.Safari".into()],
+                        },
+                    ]));
+            }),
             ("compact-battery-charging", |s| {
                 s.set_scene_phase(NotchPhase::CompactPill);
                 s.set_battery_scene(
@@ -561,19 +595,31 @@ fn load_runtime_config() -> (Option<Arc<ConfigStore>>, AppConfig) {
     }
 }
 
-fn primary_display_and_geometry(
+fn resolve_initial_display_target(
     displays: &[DisplayGeometry],
-) -> (DisplayTarget, Option<u32>, NotchGeometry) {
-    let primary = displays
-        .iter()
-        .find(|d| d.is_primary)
-        .or_else(|| displays.first());
-    let primary_id = primary.map(|d| d.display_id);
-    let target = primary_id.map_or(DisplayTarget::Primary, |id| {
-        DisplayTarget::Native(NativeDisplayId::MacOS(id))
-    });
-    let geometry = primary.map_or_else(NotchGeometry::fallback, NotchGeometry::from_display);
-    (target, primary_id, geometry)
+    config: &AppConfig,
+    active_display_uuid: Option<&str>,
+) -> (DisplayTarget, Option<u32>, NotchGeometry, bool) {
+    let selection = resolve_target_display(
+        displays,
+        config.preferred_display_uuid.as_deref(),
+        config.auto_switch_display,
+        active_display_uuid,
+    );
+    match selection.display() {
+        Some(display) => (
+            DisplayTarget::Native(NativeDisplayId::MacOS(display.display_id)),
+            Some(display.display_id),
+            NotchGeometry::from_display(display),
+            false,
+        ),
+        None => (
+            DisplayTarget::Primary,
+            None,
+            NotchGeometry::fallback(),
+            selection.is_suspended(),
+        ),
+    }
 }
 
 fn trim_ephemeral_caches() {
@@ -622,6 +668,8 @@ fn wire_overlay_command_sink(
     config_store: Option<Arc<ConfigStore>>,
     shelf_store: Option<Arc<ShelfStore>>,
     initial_displays: Vec<DisplayGeometry>,
+    initial_active_display_uuid: Option<String>,
+    initial_fullscreen_states: Vec<DisplayFullscreenState>,
 ) {
     let cmd_overlay = overlay.clone();
     #[cfg(target_os = "macos")]
@@ -842,6 +890,20 @@ fn wire_overlay_command_sink(
 
     overlay.update(move |state, tx| {
         state.set_command_sink(sink);
+        if initial_active_display_uuid.is_some() {
+            let _ = state.dispatch(
+                PlatformEvent::ActiveDisplayChanged {
+                    display_uuid: initial_active_display_uuid,
+                },
+                tx,
+            );
+        }
+        if !initial_fullscreen_states.is_empty() {
+            let _ = state.dispatch(
+                PlatformEvent::FullscreenStateChanged(initial_fullscreen_states),
+                tx,
+            );
+        }
         let _ = state.set_displays(initial_displays, tx);
         let _ = state.start_dormant(tx);
     });
@@ -907,6 +969,11 @@ fn on_quit(_state: &mut NotchShellState, _tx: &mut Tx) {
                 let _ = guard.take();
             }
         });
+        FULLSCREEN_MONITOR.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                let _ = guard.take();
+            }
+        });
         CALENDAR_ADAPTER.with(|slot| {
             if let Ok(mut guard) = slot.try_borrow_mut()
                 && let Some(cal_slot) = guard.take()
@@ -948,8 +1015,17 @@ fn attach_native_notch_overlay(
     #[cfg(not(target_os = "macos"))]
     let initial_displays = Vec::new();
 
-    let (display_target, primary_id, initial_geometry) =
-        primary_display_and_geometry(&initial_displays);
+    #[cfg(target_os = "macos")]
+    let mut initial_active_display_uuid = glance_macos::display::current_active_display_uuid();
+    #[cfg(not(target_os = "macos"))]
+    let initial_active_display_uuid: Option<String> = None;
+
+    let (display_target, initial_target_id, initial_geometry, initially_suspended) =
+        resolve_initial_display_target(
+            &initial_displays,
+            &initial_config,
+            initial_active_display_uuid.as_deref(),
+        );
     let effective_notch_config = notch_config_with_env_overrides(&initial_config);
 
     let mut overlay_spec = OverlaySpec::new(
@@ -977,7 +1053,7 @@ fn attach_native_notch_overlay(
             exclude_from_capture: initial_config.exclude_from_capture,
             keys: KeyPolicy::OnDemand,
             input: OverlayInput::None,
-            prewarm: true,
+            prewarm: !initially_suspended,
             xwayland_input: false,
         })
         .release_gpu_when_hidden()
@@ -1001,12 +1077,14 @@ fn attach_native_notch_overlay(
     }
     let overlay = app.overlay(configured, initial_state);
 
+    let mut initial_fullscreen_states = Vec::new();
+
     #[cfg(target_os = "macos")]
     {
         let edge_overlay = overlay.clone();
         if let Some(monitor) = glance_macos::hover::install_passive_edge_monitor(
             initial_displays.clone(),
-            primary_id,
+            initial_target_id,
             move |wake_event| {
                 edge_overlay.update(move |state, tx| {
                     let _ = state.dispatch(wake_event.into_platform_event(), tx);
@@ -1034,6 +1112,7 @@ fn attach_native_notch_overlay(
         let observer_overlay = overlay.clone();
         if let Some(observer) =
             glance_macos::display::install_screen_change_observer(move |updated_displays| {
+                let active_uuid = glance_macos::display::current_active_display_uuid();
                 EDGE_MONITOR.with(|slot| {
                     if let Ok(mut guard) = slot.try_borrow_mut()
                         && let Some(monitor) = guard.as_mut()
@@ -1042,12 +1121,33 @@ fn attach_native_notch_overlay(
                     }
                 });
                 observer_overlay.update(move |state, tx| {
+                    let _ = state.dispatch(
+                        PlatformEvent::ActiveDisplayChanged {
+                            display_uuid: active_uuid,
+                        },
+                        tx,
+                    );
                     let _ = state.set_displays(updated_displays, tx);
                 });
             })
         {
             DISPLAY_OBSERVER.with(|slot| {
                 *slot.borrow_mut() = Some(observer);
+            });
+        }
+
+        let fullscreen_overlay = overlay.clone();
+        if let Some(monitor) = glance_macos::fullscreen::install_fullscreen_monitor(move |event| {
+            fullscreen_overlay.update(move |state, tx| {
+                let _ = state.dispatch(event, tx);
+            });
+        }) {
+            initial_fullscreen_states = monitor.initial_fullscreen_states();
+            if let Some(active) = monitor.initial_active_display_uuid() {
+                initial_active_display_uuid = Some(active);
+            }
+            FULLSCREEN_MONITOR.with(|slot| {
+                *slot.borrow_mut() = Some(monitor);
             });
         }
 
@@ -1097,7 +1197,7 @@ fn attach_native_notch_overlay(
         }
     }
     #[cfg(not(target_os = "macos"))]
-    let _ = primary_id;
+    let _ = initial_target_id;
 
     wire_overlay_command_sink(
         &overlay,
@@ -1105,6 +1205,8 @@ fn attach_native_notch_overlay(
         config_store,
         shelf_store.clone(),
         initial_displays,
+        initial_active_display_uuid,
+        initial_fullscreen_states,
     );
 
     #[cfg(target_os = "macos")]
