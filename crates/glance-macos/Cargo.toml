@@ -39,8 +39,13 @@ objc2-app-kit = { workspace = true, features = [
 ] }
 objc2-core-foundation = { workspace = true, features = [
     "std",
+    "bitflags",
     "objc2",
+    "CFArray",
     "CFBase",
+    "CFDictionary",
+    "CFNumber",
+    "CFRunLoop",
     "CFString",
     "CFUUID",
 ] }
@@ -77,6 +82,7 @@ objc2-foundation = { workspace = true, features = [
     "NSObject",
     "NSOperation",
     "NSPredicate",
+    "NSProcessInfo",
     "NSString",
     "NSTimeZone",
     "NSValue",
@@ -99,4 +105,8 @@ harness = false
 
 [[test]]
 name = "tray_live"
+harness = false
+
+[[test]]
+name = "battery_live"
 harness = false
