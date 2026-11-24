@@ -786,3 +786,205 @@ fn headless_non_notched_display_and_fullscreen_auto_hidden_scenes_render_cleanly
         "full-screen auto-hidden state must render zero opaque notch silhouette"
     );
 }
+
+#[test]
+fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
+    let tmp = TempDir::new("expanded-shelf-states");
+
+    // 1. Empty shelf scene: AirDrop seam on left, File Shelf empty drop prompt on right.
+    let empty_snap = tmp.path().join("expanded-shelf-empty.png");
+    let empty_tree_path = tmp.path().join("expanded-shelf-empty.json");
+    run_glance(&[
+        "--scene",
+        "expanded-shelf-empty",
+        "--snap",
+        empty_snap.to_str().expect("utf8"),
+        "--tree",
+        empty_tree_path.to_str().expect("utf8"),
+    ]);
+    assert_valid_png(&empty_snap);
+    let empty_tree = read_tree(&empty_tree_path);
+    assert_zero_blurs_and_warnings(&empty_tree);
+
+    let core = find_element_rect(&empty_tree, "notch-core");
+    let airdrop = find_element_rect(&empty_tree, "slot-airdrop");
+    let shelf = find_element_rect(&empty_tree, "slot-shelf");
+    assert_rect_contained_in(airdrop, core, "slot-airdrop");
+    assert_rect_contained_in(shelf, core, "slot-shelf");
+    assert!(
+        airdrop[0] + airdrop[2] <= shelf[0] + 0.5,
+        "slot-airdrop {airdrop:?} overlaps slot-shelf {shelf:?}"
+    );
+    assert_rect_contained_in(
+        find_element_rect(&empty_tree, "shelf-header"),
+        shelf,
+        "shelf-header",
+    );
+    assert_rect_contained_in(
+        find_element_rect(&empty_tree, "shelf-empty"),
+        shelf,
+        "shelf-empty",
+    );
+    assert!(!has_element(&empty_tree, "shelf-drop-badge"));
+    assert!(!has_element(&empty_tree, "shelf-grid"));
+
+    // 2. Drop-hover shelf scene: active highlight badge & clear drop feedback.
+    let hover_snap = tmp.path().join("expanded-shelf-hover.png");
+    let hover_tree_path = tmp.path().join("expanded-shelf-hover.json");
+    run_glance(&[
+        "--scene",
+        "expanded-shelf-hover",
+        "--snap",
+        hover_snap.to_str().expect("utf8"),
+        "--tree",
+        hover_tree_path.to_str().expect("utf8"),
+    ]);
+    assert_valid_png(&hover_snap);
+    let hover_tree = read_tree(&hover_tree_path);
+    assert_zero_blurs_and_warnings(&hover_tree);
+    let hover_shelf = find_element_rect(&hover_tree, "slot-shelf");
+    assert_rect_contained_in(
+        find_element_rect(&hover_tree, "shelf-drop-badge"),
+        hover_shelf,
+        "shelf-drop-badge",
+    );
+    assert_rect_contained_in(
+        find_element_rect(&hover_tree, "shelf-empty"),
+        hover_shelf,
+        "shelf-empty",
+    );
+
+    // 3. Populated shelf scene: 4 staged cards (2 QuickLook RGBA thumbnails + 2 vector icons).
+    let pop_snap = tmp.path().join("expanded-shelf-populated.png");
+    let pop_tree_path = tmp.path().join("expanded-shelf-populated.json");
+    run_glance(&[
+        "--scene",
+        "expanded-shelf-populated",
+        "--snap",
+        pop_snap.to_str().expect("utf8"),
+        "--tree",
+        pop_tree_path.to_str().expect("utf8"),
+    ]);
+    assert_valid_png(&pop_snap);
+    let pop_tree = read_tree(&pop_tree_path);
+    assert_zero_blurs_and_warnings(&pop_tree);
+
+    let pop_shelf = find_element_rect(&pop_tree, "slot-shelf");
+    let grid = find_element_rect(&pop_tree, "shelf-grid");
+    assert_rect_contained_in(grid, pop_shelf, "shelf-grid");
+    assert!(!has_element(&pop_tree, "shelf-empty"));
+
+    let elements = pop_tree["elements"].as_array().expect("elements array");
+    let item_keys: Vec<&str> = elements
+        .iter()
+        .filter_map(|e| e["key"].as_str())
+        .filter(|k| k.starts_with("shelf-item-"))
+        .collect();
+    let thumb_keys: Vec<&str> = elements
+        .iter()
+        .filter_map(|e| e["key"].as_str())
+        .filter(|k| k.starts_with("shelf-thumb-"))
+        .collect();
+    assert_eq!(
+        item_keys.len(),
+        4,
+        "expected 4 staged cards, got {item_keys:?}"
+    );
+    assert_eq!(
+        thumb_keys.len(),
+        2,
+        "expected 2 RGBA thumbnail previews, got {thumb_keys:?}"
+    );
+    for key in &item_keys {
+        assert_rect_contained_in(find_element_rect(&pop_tree, key), pop_shelf, key);
+    }
+    for key in &thumb_keys {
+        assert_rect_contained_in(find_element_rect(&pop_tree, key), pop_shelf, key);
+    }
+}
+
+#[test]
+fn headless_script_shelf_drop_files_and_context_menu_remove() {
+    let tmp = TempDir::new("shelf-script");
+    let report_path = "/Users/tester/Desktop/Report.pdf";
+    let mockup_path = "/Users/tester/Desktop/Mockup.png";
+    let report_id = glance_core::shelf::stable_path_id(Path::new(report_path));
+    let mockup_id = glance_core::shelf::stable_path_id(Path::new(mockup_path));
+    let report_key = format!("shelf-item-{report_id}");
+    let mockup_key = format!("shelf-item-{mockup_id}");
+
+    // 1. Scripted drag-hover + drop of 2 files (with 1 duplicate) onto empty Shelf stages 2 cards.
+    let drop_script = tmp.path().join("drop.json");
+    let drop_snap = tmp.path().join("after-drop.png");
+    let drop_tree_path = tmp.path().join("after-drop.json");
+    fs::write(
+        &drop_script,
+        format!(
+            r#"[{{"t": 0.05, "drop_files": {{"paths": ["{report_path}", "{mockup_path}", "{report_path}"], "key": "slot-shelf", "hover": 0.1}}}}]"#
+        ),
+    )
+    .expect("write drop script");
+    run_glance(&[
+        "--scene",
+        "expanded-shelf-empty",
+        "--script",
+        drop_script.to_str().expect("utf8"),
+        "--at",
+        "0.35",
+        "--snap",
+        drop_snap.to_str().expect("utf8"),
+        "--tree",
+        drop_tree_path.to_str().expect("utf8"),
+    ]);
+    assert_valid_png(&drop_snap);
+    let drop_tree = read_tree(&drop_tree_path);
+    assert_zero_blurs_and_warnings(&drop_tree);
+    assert!(has_element(&drop_tree, "shelf-grid"));
+    assert!(has_element(&drop_tree, &report_key));
+    assert!(has_element(&drop_tree, &mockup_key));
+    assert!(!has_element(&drop_tree, "shelf-empty"));
+
+    // 2. Drop then right-click Report.pdf and pick "remove" from native PopupMenu.
+    let remove_script = tmp.path().join("drop-and-remove.json");
+    let remove_snap = tmp.path().join("after-remove.png");
+    let remove_tree_path = tmp.path().join("after-remove.json");
+    fs::write(
+        &remove_script,
+        format!(
+            r#"[
+                {{"t": 0.05, "drop_files": {{"paths": ["{report_path}", "{mockup_path}"], "key": "slot-shelf", "hover": 0.05}}}},
+                {{"t": 0.25, "type": "secondary-click", "key": "{report_key}"}},
+                {{"t": 0.35, "type": "menu-pick", "id": "remove"}}
+            ]"#
+        ),
+    )
+    .expect("write remove script");
+    run_glance(&[
+        "--scene",
+        "expanded-shelf-empty",
+        "--script",
+        remove_script.to_str().expect("utf8"),
+        "--at",
+        "0.55",
+        "--snap",
+        remove_snap.to_str().expect("utf8"),
+        "--tree",
+        remove_tree_path.to_str().expect("utf8"),
+    ]);
+    assert_valid_png(&remove_snap);
+    let remove_tree = read_tree(&remove_tree_path);
+    assert_zero_blurs_and_warnings(&remove_tree);
+    assert!(
+        !has_element(&remove_tree, &report_key),
+        "removed shelf item must disappear after context menu Remove"
+    );
+    assert!(
+        has_element(&remove_tree, &mockup_key),
+        "remaining shelf item must stay staged"
+    );
+    assert_rect_approx(
+        find_element_rect(&remove_tree, "notch-silhouette"),
+        [20.0, 0.0, 640.0, 190.0],
+        0.5,
+    );
+}

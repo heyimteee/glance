@@ -7,5 +7,6 @@ pub mod fullscreen;
 pub mod hover;
 pub mod media;
 pub mod memory;
+pub mod shelf;
 pub mod tray;
 mod tray_icon_mask;

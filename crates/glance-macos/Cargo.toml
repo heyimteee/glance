@@ -17,6 +17,7 @@ objc2-app-kit = { workspace = true, features = [
     "bitflags",
     "block2",
     "objc2-core-foundation",
+    "objc2-core-graphics",
     "NSApplication",
     "NSBitmapImageRep",
     "NSButton",
@@ -55,10 +56,13 @@ objc2-core-foundation = { workspace = true, features = [
 objc2-core-graphics = { workspace = true, features = [
     "std",
     "bitflags",
+    "CGBitmapContext",
     "CGColor",
     "CGColorSpace",
+    "CGContext",
     "CGDirectDisplay",
     "CGGeometry",
+    "CGImage",
     "CGWindow",
     "CGWindowLevel",
 ] }
@@ -77,6 +81,7 @@ objc2-event-kit = { workspace = true, features = [
 ] }
 objc2-foundation = { workspace = true, features = [
     "std",
+    "bitflags",
     "block2",
     "NSAppleEventDescriptor",
     "NSAppleScript",
@@ -98,6 +103,16 @@ objc2-foundation = { workspace = true, features = [
     "NSTimeZone",
     "NSURL",
     "NSValue",
+] }
+objc2-quick-look-thumbnailing = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "QLThumbnailGenerationRequest",
+    "QLThumbnailGenerator",
+    "QLThumbnailRepresentation",
 ] }
 
 [lints]
@@ -129,4 +144,8 @@ harness = false
 
 [[test]]
 name = "fullscreen_live"
+harness = false
+
+[[test]]
+name = "shelf_live"
 harness = false

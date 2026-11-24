@@ -21,6 +21,9 @@ use glance_core::media::{
     bound_rgba_and_extract_accent,
 };
 use glance_core::platform::{OverlayInputMode, PlatformCommand, PlatformEvent, SettingsTab};
+#[cfg(target_os = "macos")]
+use glance_core::shelf::decode_base64;
+use glance_core::shelf::{ShelfItem, ShelfStore, ThumbnailImage};
 use glance_ui::notch_shell::{self, NotchShellState};
 use rune::{
     Align, App, AppHandle, AppSpec, DisplayTarget, GpuBackend, KeyPolicy, NativeDisplayId,
@@ -30,6 +33,8 @@ use rune::{
 
 #[cfg(target_os = "macos")]
 type CalendarSlot = Arc<Mutex<Option<glance_macos::calendar::LazyEventKitAdapter>>>;
+#[cfg(target_os = "macos")]
+type ShelfSlot = Arc<Mutex<Option<glance_macos::shelf::ShelfAdapter>>>;
 
 #[cfg(target_os = "macos")]
 thread_local! {
@@ -42,6 +47,8 @@ thread_local! {
     static STATUS_ITEM: RefCell<Option<glance_macos::tray::StatusItemController>> =
         const { RefCell::new(None) };
     static CALENDAR_ADAPTER: RefCell<Option<CalendarSlot>> =
+        const { RefCell::new(None) };
+    static SHELF_ADAPTER: RefCell<Option<ShelfSlot>> =
         const { RefCell::new(None) };
     static MEDIA_MONITOR: RefCell<Option<glance_macos::media::MediaMonitor>> =
         const { RefCell::new(None) };
@@ -117,6 +124,128 @@ fn sample_calendar_scene_snapshot() -> CalendarDaySnapshot {
             },
         ],
     )
+}
+
+fn sample_shelf_photo_thumbnail() -> Option<ThumbnailImage> {
+    const DIM: u32 = 96;
+    const RADIUS: f32 = 14.0;
+    let mut rgba = vec![0u8; (DIM * DIM * 4) as usize];
+    for y in 0..DIM {
+        let ny = y as f32 / (DIM - 1) as f32;
+        for x in 0..DIM {
+            let nx = x as f32 / (DIM - 1) as f32;
+            let alpha = rounded_rect_alpha(x as f32 + 0.5, y as f32 + 0.5, DIM as f32, RADIUS);
+            if alpha == 0 {
+                continue;
+            }
+            let sun_dx = nx - 0.66;
+            let sun_dy = ny - 0.34;
+            let sun_d = (sun_dx * sun_dx + sun_dy * sun_dy).sqrt();
+            let hill_a = 0.68 + 0.09 * (nx * 4.2).sin();
+            let hill_b = 0.78 + 0.06 * (nx * 5.6 + 1.4).cos();
+
+            let (r, g, b) = if ny > hill_b {
+                (26.0, 34.0, 56.0)
+            } else if ny > hill_a {
+                (44.0, 52.0, 84.0)
+            } else if sun_d < 0.16 {
+                (255.0, 214.0, 122.0)
+            } else {
+                let sky_t = ny.clamp(0.0, 1.0);
+                (
+                    (46.0 + 194.0 * sky_t * sky_t).min(255.0),
+                    (92.0 + 96.0 * sky_t).min(255.0),
+                    (198.0 - 52.0 * sky_t).max(0.0),
+                )
+            };
+            let idx = ((y * DIM + x) * 4) as usize;
+            rgba[idx] = r as u8;
+            rgba[idx + 1] = g as u8;
+            rgba[idx + 2] = b as u8;
+            rgba[idx + 3] = alpha;
+        }
+    }
+    ThumbnailImage::try_new(DIM, DIM, rgba)
+}
+
+fn sample_shelf_pdf_thumbnail() -> Option<ThumbnailImage> {
+    const DIM: u32 = 96;
+    const RADIUS: f32 = 12.0;
+    let mut rgba = vec![0u8; (DIM * DIM * 4) as usize];
+    for y in 0..DIM {
+        for x in 0..DIM {
+            // Document page inset cleanly inside 96x96 icon canvas.
+            if !(12..=83).contains(&x) || !(6..=89).contains(&y) {
+                continue;
+            }
+            let lx = (x - 12) as f32 + 0.5;
+            let ly = (y - 6) as f32 + 0.5;
+            let alpha = rounded_box_alpha(lx, ly, 72.0, 84.0, RADIUS);
+            if alpha == 0 {
+                continue;
+            }
+            let (r, g, b) = if y < 24 {
+                // Warm red-orange PDF header band.
+                (236, 86, 68)
+            } else if (32..=36).contains(&y) && (22..=68).contains(&x) {
+                (52, 58, 68)
+            } else if ((44..=47).contains(&y) && (22..=72).contains(&x))
+                || ((54..=57).contains(&y) && (22..=64).contains(&x))
+                || ((64..=67).contains(&y) && (22..=70).contains(&x))
+                || ((74..=77).contains(&y) && (22..=52).contains(&x))
+            {
+                (148, 156, 168)
+            } else {
+                (246, 247, 250)
+            };
+            let idx = ((y * DIM + x) * 4) as usize;
+            rgba[idx] = r;
+            rgba[idx + 1] = g;
+            rgba[idx + 2] = b;
+            rgba[idx + 3] = alpha;
+        }
+    }
+    ThumbnailImage::try_new(DIM, DIM, rgba)
+}
+
+fn rounded_rect_alpha(x: f32, y: f32, side: f32, r: f32) -> u8 {
+    rounded_box_alpha(x, y, side, side, r)
+}
+
+fn rounded_box_alpha(x: f32, y: f32, w: f32, h: f32, r: f32) -> u8 {
+    let qx = (x - w * 0.5).abs() - (w * 0.5 - r);
+    let qy = (y - h * 0.5).abs() - (h * 0.5 - r);
+    let dist = (qx.max(0.0).hypot(qy.max(0.0))) + qx.max(qy).min(0.0) - r;
+    let coverage = (0.5 - dist).clamp(0.0, 1.0);
+    (coverage * 255.0).round() as u8
+}
+
+fn sample_populated_shelf_scene() -> (Vec<ShelfItem>, Vec<(String, ThumbnailImage)>) {
+    let photo = ShelfItem::from_path_with_meta(
+        "/Users/tester/Pictures/Sunset-Coast.png",
+        2_450_000,
+        false,
+        None,
+    );
+    let pdf = ShelfItem::from_path_with_meta(
+        "/Users/tester/Documents/Q4-Roadmap.pdf",
+        842_000,
+        false,
+        None,
+    );
+    let code = ShelfItem::from_path_with_meta("/Users/tester/Code/shelf.rs", 14_200, false, None);
+    let folder =
+        ShelfItem::from_path_with_meta("/Users/tester/Projects/Design-Assets", 0, true, None);
+
+    let mut thumbs = Vec::new();
+    if let Some(img) = sample_shelf_photo_thumbnail() {
+        thumbs.push((photo.id.clone(), img));
+    }
+    if let Some(img) = sample_shelf_pdf_thumbnail() {
+        thumbs.push((pdf.id.clone(), img));
+    }
+
+    (vec![photo, pdf, code, folder], thumbs)
 }
 
 fn sample_synthwave_artwork() -> Option<DecodedArtwork> {
@@ -287,6 +416,22 @@ fn notch_app_spec() -> AppSpec<NotchShellState> {
             ("expanded-shelf", |s| {
                 s.set_scene_tab(NotchTab::Shelf);
                 s.set_scene_phase(NotchPhase::ExpandedNotch);
+            }),
+            ("expanded-shelf-empty", |s| {
+                s.set_scene_tab(NotchTab::Shelf);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                s.set_shelf_scene(Vec::new(), false, Vec::new());
+            }),
+            ("expanded-shelf-hover", |s| {
+                s.set_scene_tab(NotchTab::Shelf);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                s.set_shelf_scene(Vec::new(), true, Vec::new());
+            }),
+            ("expanded-shelf-populated", |s| {
+                s.set_scene_tab(NotchTab::Shelf);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                let (items, thumbs) = sample_populated_shelf_scene();
+                s.set_shelf_scene(items, false, thumbs);
             }),
             ("expanded-calendar", |s| {
                 s.set_scene_tab(NotchTab::Home);
@@ -487,10 +632,41 @@ fn handle_open_settings(tab: SettingsTab) {
     eprintln!("glance: settings requested ({tab:?})");
 }
 
+fn load_runtime_shelf_store() -> Option<Arc<ShelfStore>> {
+    match ShelfStore::default_location() {
+        Ok(store) => Some(Arc::new(store)),
+        Err(err) => {
+            eprintln!("glance: shelf persistence disabled: {err}");
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_startup_shelf_loader(store: Arc<ShelfStore>, overlay: OverlayHandle<NotchShellState>) {
+    if !store.path().exists() {
+        return;
+    }
+    if let Err(err) = std::thread::Builder::new()
+        .name("glance-shelf-init".into())
+        .spawn(move || {
+            let items = glance_macos::shelf::load_and_validate_shelf_store(&store);
+            if !items.is_empty() {
+                overlay.update(move |state, tx| {
+                    let _ = state.dispatch(PlatformEvent::ShelfItemsLoaded(items), tx);
+                });
+            }
+        })
+    {
+        eprintln!("glance: failed to spawn shelf startup loader: {err}");
+    }
+}
+
 fn wire_overlay_command_sink(
     overlay: &OverlayHandle<NotchShellState>,
     app_handle: AppHandle<NotchShellState>,
     config_store: Option<Arc<ConfigStore>>,
+    shelf_store: Option<Arc<ShelfStore>>,
     initial_displays: Vec<DisplayGeometry>,
     initial_active_display_uuid: Option<String>,
     initial_fullscreen_states: Vec<DisplayFullscreenState>,
@@ -499,10 +675,18 @@ fn wire_overlay_command_sink(
     #[cfg(target_os = "macos")]
     let calendar_slot: CalendarSlot = Arc::new(Mutex::new(None));
     #[cfg(target_os = "macos")]
+    let shelf_slot: ShelfSlot = Arc::new(Mutex::new(None));
+    #[cfg(not(target_os = "macos"))]
+    let _ = shelf_store;
+    #[cfg(target_os = "macos")]
     {
         let quit_slot = Arc::clone(&calendar_slot);
         CALENDAR_ADAPTER.with(|slot| {
             *slot.borrow_mut() = Some(quit_slot);
+        });
+        let quit_shelf = Arc::clone(&shelf_slot);
+        SHELF_ADAPTER.with(|slot| {
+            *slot.borrow_mut() = Some(quit_shelf);
         });
     }
 
@@ -551,6 +735,12 @@ fn wire_overlay_command_sink(
             cmd_overlay.hide();
         }
         PlatformCommand::TrimEphemeralCaches => {
+            #[cfg(target_os = "macos")]
+            if let Ok(mut guard) = shelf_slot.lock()
+                && let Some(adapter) = guard.as_mut()
+            {
+                adapter.shutdown();
+            }
             trim_ephemeral_caches();
         }
         PlatformCommand::SetPassiveEdgeMonitor { enabled } => {
@@ -596,6 +786,44 @@ fn wire_overlay_command_sink(
             if let Ok(mut guard) = calendar_slot.lock() {
                 let _ = guard.take();
             }
+        }
+        PlatformCommand::SaveShelf(items) => {
+            #[cfg(target_os = "macos")]
+            with_lazy_shelf(&shelf_slot, &shelf_store, &cmd_overlay, |adapter| {
+                adapter.save_items(items);
+            });
+            #[cfg(not(target_os = "macos"))]
+            let _ = items;
+        }
+        PlatformCommand::PrepareShelfItem { id, path, epoch } => {
+            #[cfg(target_os = "macos")]
+            with_lazy_shelf(&shelf_slot, &shelf_store, &cmd_overlay, |adapter| {
+                adapter.prepare_item(id, path, epoch);
+            });
+            #[cfg(not(target_os = "macos"))]
+            let _ = (id, path, epoch);
+        }
+        PlatformCommand::RequestShelfThumbnail {
+            id,
+            path,
+            bookmark_b64,
+            epoch,
+        } => {
+            #[cfg(target_os = "macos")]
+            with_lazy_shelf(&shelf_slot, &shelf_store, &cmd_overlay, |adapter| {
+                adapter.request_thumbnail(id, path, bookmark_b64, epoch);
+            });
+            #[cfg(not(target_os = "macos"))]
+            let _ = (id, path, bookmark_b64, epoch);
+        }
+        PlatformCommand::RevealShelfItem { path, bookmark_b64 } => {
+            #[cfg(target_os = "macos")]
+            {
+                let bm_bytes = bookmark_b64.as_deref().and_then(decode_base64);
+                let _ = glance_macos::shelf::reveal_in_finder(&path, bm_bytes.as_deref());
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (path, bookmark_b64);
         }
         PlatformCommand::SetExcludeFromCapture { excluded } => {
             cmd_overlay.set_exclude_from_capture(excluded);
@@ -700,6 +928,29 @@ fn with_lazy_calendar(
     }
 }
 
+#[cfg(target_os = "macos")]
+fn with_lazy_shelf(
+    slot: &ShelfSlot,
+    store: &Option<Arc<ShelfStore>>,
+    overlay: &OverlayHandle<NotchShellState>,
+    f: impl FnOnce(&mut glance_macos::shelf::ShelfAdapter),
+) {
+    if let Ok(mut guard) = slot.lock() {
+        let adapter = guard.get_or_insert_with(|| {
+            let cb_overlay = overlay.clone();
+            glance_macos::shelf::ShelfAdapter::new(
+                store.clone(),
+                Arc::new(move |ev: PlatformEvent| {
+                    cb_overlay.update(move |state, tx| {
+                        let _ = state.dispatch(ev, tx);
+                    });
+                }),
+            )
+        });
+        f(adapter);
+    }
+}
+
 fn on_quit(_state: &mut NotchShellState, _tx: &mut Tx) {
     #[cfg(target_os = "macos")]
     {
@@ -731,6 +982,14 @@ fn on_quit(_state: &mut NotchShellState, _tx: &mut Tx) {
                 let _ = adapter_guard.take();
             }
         });
+        SHELF_ADAPTER.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut()
+                && let Some(shelf_slot) = guard.take()
+                && let Ok(mut adapter_guard) = shelf_slot.lock()
+            {
+                let _ = adapter_guard.take();
+            }
+        });
         MEDIA_MONITOR.with(|slot| {
             if let Ok(mut guard) = slot.try_borrow_mut() {
                 let _ = guard.take();
@@ -749,6 +1008,7 @@ fn attach_native_notch_overlay(
     app_handle: AppHandle<NotchShellState>,
 ) {
     let (config_store, initial_config) = load_runtime_config();
+    let shelf_store = load_runtime_shelf_store();
 
     #[cfg(target_os = "macos")]
     let initial_displays = glance_macos::display::current_displays();
@@ -943,10 +1203,16 @@ fn attach_native_notch_overlay(
         &overlay,
         app_handle.clone(),
         config_store,
+        shelf_store.clone(),
         initial_displays,
         initial_active_display_uuid,
         initial_fullscreen_states,
     );
+
+    #[cfg(target_os = "macos")]
+    if let Some(store) = shelf_store {
+        spawn_startup_shelf_loader(store, overlay.clone());
+    }
 
     if std::env::var_os("GLANCE_DORMANT_PROBE").is_some() {
         spawn_dormant_probe(overlay, app_handle);
