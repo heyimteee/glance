@@ -2,7 +2,12 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use std::sync::Mutex;
 
+use glance_core::calendar::{
+    CalendarAuthStatus, CalendarColor, CalendarDaySnapshot, CalendarItem, CalendarItemKind,
+};
 use glance_core::config::{AppConfig, ConfigLoadStatus, ConfigStore};
 use glance_core::display::{DisplayGeometry, NotchDimensions, NotchGeometry};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase};
@@ -17,11 +22,69 @@ use rune::{
 };
 
 #[cfg(target_os = "macos")]
+type CalendarSlot = Arc<Mutex<Option<glance_macos::calendar::LazyEventKitAdapter>>>;
+
+#[cfg(target_os = "macos")]
 thread_local! {
     static DISPLAY_OBSERVER: RefCell<Option<glance_macos::display::DisplayObserver>> =
         const { RefCell::new(None) };
     static STATUS_ITEM: RefCell<Option<glance_macos::tray::StatusItemController>> =
         const { RefCell::new(None) };
+    static CALENDAR_ADAPTER: RefCell<Option<CalendarSlot>> =
+        const { RefCell::new(None) };
+}
+
+// Deterministic scene timestamp: 2026-11-24 10:15:00 UTC.
+const SCENE_DAY_START_UTC: i64 = 1_795_478_400;
+const SCENE_NOW_UTC: i64 = SCENE_DAY_START_UTC + 10 * 3_600 + 15 * 60;
+
+fn sample_calendar_scene_snapshot() -> CalendarDaySnapshot {
+    CalendarDaySnapshot::from_epoch_and_offset(
+        SCENE_NOW_UTC,
+        0,
+        vec![
+            CalendarItem {
+                id: "ev-standup".into(),
+                calendar_id: "cal-work".into(),
+                title: "Engineering Standup".into(),
+                color: CalendarColor::DEFAULT_BLUE,
+                start_epoch_secs: SCENE_DAY_START_UTC + 10 * 3_600,
+                end_epoch_secs: SCENE_DAY_START_UTC + 10 * 3_600 + 30 * 60,
+                is_all_day: false,
+                kind: CalendarItemKind::Event,
+            },
+            CalendarItem {
+                id: "ev-design".into(),
+                calendar_id: "cal-design".into(),
+                title: "Notch Motion Review".into(),
+                color: CalendarColor::DEFAULT_PURPLE,
+                start_epoch_secs: SCENE_DAY_START_UTC + 11 * 3_600,
+                end_epoch_secs: SCENE_DAY_START_UTC + 12 * 3_600,
+                is_all_day: false,
+                kind: CalendarItemKind::Event,
+            },
+            CalendarItem {
+                id: "rem-pr".into(),
+                calendar_id: "rem-work".into(),
+                title: "Ship EventKit Calendar PR".into(),
+                color: CalendarColor::DEFAULT_ORANGE,
+                start_epoch_secs: SCENE_DAY_START_UTC + 14 * 3_600,
+                end_epoch_secs: SCENE_DAY_START_UTC + 14 * 3_600,
+                is_all_day: false,
+                kind: CalendarItemKind::Reminder { completed: false },
+            },
+            CalendarItem {
+                id: "ev-late".into(),
+                calendar_id: "cal-work".into(),
+                title: "Release Readiness Sync".into(),
+                color: CalendarColor::DEFAULT_GREEN,
+                start_epoch_secs: SCENE_DAY_START_UTC + 16 * 3_600,
+                end_epoch_secs: SCENE_DAY_START_UTC + 17 * 3_600,
+                is_all_day: false,
+                kind: CalendarItemKind::Event,
+            },
+        ],
+    )
 }
 
 fn notch_app_spec() -> AppSpec<NotchShellState> {
@@ -34,6 +97,34 @@ fn notch_app_spec() -> AppSpec<NotchShellState> {
         scenes: &[
             ("closed", |s| s.set_scene_phase(NotchPhase::Closed)),
             ("expanded", |s| s.set_scene_phase(NotchPhase::Expanded)),
+            ("expanded-calendar", |s| {
+                s.set_scene_phase(NotchPhase::Expanded);
+                s.set_calendar_scene(
+                    CalendarAuthStatus::Authorized,
+                    Some(sample_calendar_scene_snapshot()),
+                    SCENE_NOW_UTC,
+                );
+            }),
+            ("expanded-calendar-request", |s| {
+                s.set_scene_phase(NotchPhase::Expanded);
+                s.set_calendar_scene(CalendarAuthStatus::NotDetermined, None, SCENE_NOW_UTC);
+            }),
+            ("expanded-calendar-denied", |s| {
+                s.set_scene_phase(NotchPhase::Expanded);
+                s.set_calendar_scene(CalendarAuthStatus::Denied, None, SCENE_NOW_UTC);
+            }),
+            ("expanded-calendar-empty", |s| {
+                s.set_scene_phase(NotchPhase::Expanded);
+                s.set_calendar_scene(
+                    CalendarAuthStatus::Authorized,
+                    Some(CalendarDaySnapshot::from_epoch_and_offset(
+                        SCENE_NOW_UTC,
+                        0,
+                        Vec::new(),
+                    )),
+                    SCENE_NOW_UTC,
+                );
+            }),
             ("closed-non-notched", |s| {
                 *s.machine_mut() =
                     NotchMachine::with_geometry(NotchConfig::default(), NotchGeometry::fallback());
@@ -94,6 +185,16 @@ fn wire_overlay_command_sink(
     initial_displays: Vec<DisplayGeometry>,
 ) {
     let cmd_overlay = overlay.clone();
+    #[cfg(target_os = "macos")]
+    let calendar_slot: CalendarSlot = Arc::new(Mutex::new(None));
+    #[cfg(target_os = "macos")]
+    {
+        let quit_slot = Arc::clone(&calendar_slot);
+        CALENDAR_ADAPTER.with(|slot| {
+            *slot.borrow_mut() = Some(quit_slot);
+        });
+    }
+
     let sink = Arc::new(move |cmd: PlatformCommand| match cmd {
         PlatformCommand::SetOverlayDisplay { display_id } => {
             let target = display_id.map_or(DisplayTarget::Primary, |id| {
@@ -106,6 +207,35 @@ fn wire_overlay_command_sink(
         }
         PlatformCommand::RequestOverlayKeys => {
             cmd_overlay.request_keys();
+        }
+        PlatformCommand::InitCalendar => {
+            #[cfg(target_os = "macos")]
+            with_lazy_calendar(&calendar_slot, &cmd_overlay, |adapter| adapter.init());
+        }
+        PlatformCommand::RequestCalendarAccess => {
+            #[cfg(target_os = "macos")]
+            with_lazy_calendar(&calendar_slot, &cmd_overlay, |adapter| {
+                adapter.request_access();
+            });
+        }
+        PlatformCommand::RefreshCalendar => {
+            #[cfg(target_os = "macos")]
+            with_lazy_calendar(&calendar_slot, &cmd_overlay, |adapter| adapter.refresh());
+        }
+        PlatformCommand::SetReminderCompleted { id, completed } => {
+            #[cfg(target_os = "macos")]
+            with_lazy_calendar(&calendar_slot, &cmd_overlay, |adapter| {
+                adapter.set_reminder_completed(id, completed);
+            });
+            #[cfg(not(target_os = "macos"))]
+            let _ = (id, completed);
+        }
+        PlatformCommand::ShutdownCalendar =>
+        {
+            #[cfg(target_os = "macos")]
+            if let Ok(mut guard) = calendar_slot.lock() {
+                let _ = guard.take();
+            }
         }
         PlatformCommand::SetExcludeFromCapture { excluded } => {
             cmd_overlay.set_exclude_from_capture(excluded);
@@ -152,6 +282,25 @@ fn wire_overlay_command_sink(
     });
 }
 
+#[cfg(target_os = "macos")]
+fn with_lazy_calendar(
+    slot: &CalendarSlot,
+    overlay: &OverlayHandle<NotchShellState>,
+    f: impl FnOnce(&mut glance_macos::calendar::LazyEventKitAdapter),
+) {
+    if let Ok(mut guard) = slot.lock() {
+        let adapter = guard.get_or_insert_with(|| {
+            let cb_overlay = overlay.clone();
+            glance_macos::calendar::LazyEventKitAdapter::new(Arc::new(move |ev: PlatformEvent| {
+                cb_overlay.update(move |state, tx| {
+                    let _ = state.dispatch(ev, tx);
+                });
+            }))
+        });
+        f(adapter);
+    }
+}
+
 fn on_quit(_state: &mut NotchShellState, _tx: &mut Tx) {
     #[cfg(target_os = "macos")]
     {
@@ -163,6 +312,14 @@ fn on_quit(_state: &mut NotchShellState, _tx: &mut Tx) {
         DISPLAY_OBSERVER.with(|slot| {
             if let Ok(mut guard) = slot.try_borrow_mut() {
                 let _ = guard.take();
+            }
+        });
+        CALENDAR_ADAPTER.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut()
+                && let Some(cal_slot) = guard.take()
+                && let Ok(mut adapter_guard) = cal_slot.lock()
+            {
+                let _ = adapter_guard.take();
             }
         });
     }

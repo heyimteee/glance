@@ -22,3 +22,24 @@ pub static NOTCH_SHOULDER_RIGHT: Icon = Icon {
     view: 24.0,
     body: r#"<path d="M0 0L24 0Q0 0 0 24Z"/>"#,
 };
+
+/// Minimal calendar glyph for Calendar & Reminders empty/opt-in states.
+pub static CALENDAR_ICON: Icon = Icon {
+    name: "glance.calendar",
+    view: 16.0,
+    body: r#"<rect x="2" y="3.2" width="12" height="10.8" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.35"/><line x1="2.5" y1="6.8" x2="13.5" y2="6.8" stroke="currentColor" stroke-width="1.2"/><line x1="5.2" y1="1.8" x2="5.2" y2="4.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><line x1="10.8" y1="1.8" x2="10.8" y2="4.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
+};
+
+/// Crisp checkmark glyph rendered inside completed reminder checkboxes.
+pub static CHECK_ICON: Icon = Icon {
+    name: "glance.check",
+    view: 12.0,
+    body: r#"<polyline points="2.3,6.3 4.9,8.9 9.7,3.3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Minimal privacy lock glyph shown when macOS EventKit access is denied.
+pub static LOCK_ICON: Icon = Icon {
+    name: "glance.lock",
+    view: 16.0,
+    body: r#"<rect x="3.2" y="7.2" width="9.6" height="6.8" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M5.4 7.2V5.3a2.6 2.6 0 0 1 5.2 0v1.9" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
+};

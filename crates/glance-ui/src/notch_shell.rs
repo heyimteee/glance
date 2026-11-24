@@ -1,7 +1,9 @@
 //! Single-draw-call concave dynamic notch shell built on Rune's native Metal backend.
 
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use glance_core::calendar::{CalendarAuthStatus, CalendarDaySnapshot};
 use glance_core::config::AppConfig;
 use glance_core::display::{DisplayGeometry, NotchGeometry};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase};
@@ -12,7 +14,7 @@ use rune::{
     spacer, text,
 };
 
-use crate::icons;
+use crate::{calendar_strip, icons};
 
 /// 120 Hz analytic spring governing concave notch expansion and collapse.
 pub const NOTCH_SPRING: Spring = Spring::SNAPPY;
@@ -33,12 +35,21 @@ struct PendingTimer {
     due: f64,
 }
 
+fn current_unix_epoch_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 /// UI-layer adapter binding [`NotchMachine`] to Rune's event loop (`Tx::wake_at` + `poll`)
 /// and forwarding overlay commands across the `PlatformBridge` seam.
 pub struct NotchShellState {
     machine: NotchMachine,
     hover_enter: Option<PendingTimer>,
     hover_leave: Option<PendingTimer>,
+    calendar_midnight: Option<PendingTimer>,
+    calendar_now_epoch_secs: i64,
     command_sink: Option<CommandSink>,
 }
 
@@ -48,6 +59,8 @@ impl NotchShellState {
             machine: NotchMachine::with_geometry(config, geometry),
             hover_enter: None,
             hover_leave: None,
+            calendar_midnight: None,
+            calendar_now_epoch_secs: current_unix_epoch_secs(),
             command_sink: None,
         }
     }
@@ -57,6 +70,8 @@ impl NotchShellState {
             machine: NotchMachine::from_app_config(config, geometry),
             hover_enter: None,
             hover_leave: None,
+            calendar_midnight: None,
+            calendar_now_epoch_secs: current_unix_epoch_secs(),
             command_sink: None,
         }
     }
@@ -78,11 +93,29 @@ impl NotchShellState {
         &mut self.machine
     }
 
+    pub const fn calendar_now_epoch_secs(&self) -> i64 {
+        self.calendar_now_epoch_secs
+    }
+
     /// Forces phase cleanly for deterministic headless `--scene` snapshots.
     pub fn set_scene_phase(&mut self, phase: NotchPhase) {
         self.hover_enter = None;
         self.hover_leave = None;
         self.machine.set_phase_for_scene(phase);
+    }
+
+    /// Directly configures Calendar state and timestamp for deterministic headless scenes & tests.
+    pub fn set_calendar_scene(
+        &mut self,
+        auth_status: CalendarAuthStatus,
+        snapshot: Option<CalendarDaySnapshot>,
+        now_epoch_secs: i64,
+    ) {
+        self.calendar_midnight = None;
+        self.calendar_now_epoch_secs = now_epoch_secs;
+        self.machine
+            .calendar_mut()
+            .set_for_scene(auth_status, snapshot);
     }
 
     /// Updates connected displays through the core state machine.
@@ -95,6 +128,11 @@ impl NotchShellState {
     pub fn dispatch(&mut self, event: PlatformEvent, tx: &mut Tx) -> bool {
         let prev_phase = self.machine.phase();
         let prev_geom = self.machine.geometry();
+        let prev_cal_rev = self.machine.calendar().revision();
+
+        if let PlatformEvent::CalendarUpdated { now_epoch_secs, .. } = &event {
+            self.calendar_now_epoch_secs = *now_epoch_secs;
+        }
 
         let effects = self.machine.handle(event);
         for cmd in effects {
@@ -108,6 +146,7 @@ impl NotchShellState {
                     let slot = match kind {
                         TimerKind::HoverEnter => &mut self.hover_enter,
                         TimerKind::HoverLeave => &mut self.hover_leave,
+                        TimerKind::CalendarMidnightRollover => &mut self.calendar_midnight,
                     };
                     *slot = Some(PendingTimer { attempt, due });
                     tx.wake_at(due);
@@ -116,12 +155,18 @@ impl NotchShellState {
                     let slot = match kind {
                         TimerKind::HoverEnter => &mut self.hover_enter,
                         TimerKind::HoverLeave => &mut self.hover_leave,
+                        TimerKind::CalendarMidnightRollover => &mut self.calendar_midnight,
                     };
                     *slot = None;
                 }
                 other @ (PlatformCommand::SetOverlayDisplay { .. }
                 | PlatformCommand::ResizeOverlay { .. }
                 | PlatformCommand::RequestOverlayKeys
+                | PlatformCommand::InitCalendar
+                | PlatformCommand::RequestCalendarAccess
+                | PlatformCommand::RefreshCalendar
+                | PlatformCommand::SetReminderCompleted { .. }
+                | PlatformCommand::ShutdownCalendar
                 | PlatformCommand::SetExcludeFromCapture { .. }
                 | PlatformCommand::SetMenuBarIconVisible { .. }
                 | PlatformCommand::SaveConfig(_)
@@ -134,7 +179,9 @@ impl NotchShellState {
             }
         }
 
-        self.machine.phase() != prev_phase || self.machine.geometry() != prev_geom
+        self.machine.phase() != prev_phase
+            || self.machine.geometry() != prev_geom
+            || self.machine.calendar().revision() != prev_cal_rev
     }
 
     /// Checks one-shot timer deadlines against `now`. Returns `false` immediately with
@@ -164,6 +211,21 @@ impl NotchShellState {
                 changed |= self.dispatch(
                     PlatformEvent::TimerFired {
                         kind: TimerKind::HoverLeave,
+                        attempt: timer.attempt,
+                    },
+                    tx,
+                );
+            } else {
+                tx.wake_at(timer.due);
+            }
+        }
+
+        if let Some(timer) = self.calendar_midnight {
+            if now + EPS >= timer.due {
+                self.calendar_midnight = None;
+                changed |= self.dispatch(
+                    PlatformEvent::TimerFired {
+                        kind: TimerKind::CalendarMidnightRollover,
                         attempt: timer.attempt,
                     },
                     tx,
@@ -235,7 +297,7 @@ pub fn view(state: &NotchShellState, _cx: &mut Cx<NotchShellState>) -> El {
         .motion(NOTCH_SPRING);
 
     if expanded {
-        core = core.child(expanded_body());
+        core = core.child(expanded_body(state));
     }
 
     let silhouette = row()
@@ -252,7 +314,9 @@ pub fn view(state: &NotchShellState, _cx: &mut Cx<NotchShellState>) -> El {
             s.dispatch(event, tx);
         })
         .on_press_tx(|s: &mut NotchShellState, tx| {
-            s.dispatch(PlatformEvent::NotchClicked, tx);
+            if !s.machine().is_expanded() {
+                s.dispatch(PlatformEvent::NotchClicked, tx);
+            }
         })
         .child(left_shoulder)
         .child(core)
@@ -267,7 +331,7 @@ pub fn view(state: &NotchShellState, _cx: &mut Cx<NotchShellState>) -> El {
         .child(silhouette)
 }
 
-fn expanded_body() -> El {
+fn expanded_body(state: &NotchShellState) -> El {
     let tab_active = el()
         .key("tab-home")
         .px(10.0)
@@ -348,11 +412,7 @@ fn expanded_body() -> El {
             "Now Playing",
             "No active media session",
         ))
-        .child(card_style(
-            "slot-calendar",
-            "Up Next",
-            "Schedule ready on demand",
-        ));
+        .child(calendar_strip::view(state));
 
     col()
         .key("notch-expanded-inner")

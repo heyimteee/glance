@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use rune_core::machine::Attempt;
 
+use crate::calendar::{CalendarAuthStatus, CalendarDaySnapshot};
 use crate::config::AppConfig;
 use crate::display::DisplayGeometry;
 
@@ -12,6 +13,8 @@ pub enum TimerKind {
     HoverEnter,
     /// Grace delay after pointer leaves the expanded notch before collapsing.
     HoverLeave,
+    /// One-shot midnight day-rollover wake to refresh today's Calendar & Reminders window.
+    CalendarMidnightRollover,
 }
 
 /// User actions triggered from the native macOS menu bar status item or app shortcuts.
@@ -57,6 +60,26 @@ pub enum PlatformEvent {
     TrayAction(TrayAction),
     /// User preferences updated (e.g. from Settings); diffed and applied dynamically.
     ConfigUpdated(Box<AppConfig>),
+    /// Enables or disables lazy Calendar & Reminders integration.
+    SetCalendarEnabled(bool),
+    /// User clicked the permission prompt to request EventKit Calendar & Reminders access.
+    CalendarAccessRequested,
+    /// Host OS reported updated EventKit authorization status.
+    CalendarAuthChanged(CalendarAuthStatus),
+    /// Fresh today's Calendar & Reminders snapshot loaded off-thread.
+    CalendarUpdated {
+        snapshot: CalendarDaySnapshot,
+        now_epoch_secs: i64,
+    },
+    /// EventKit emitted `EKEventStoreChangedNotification`.
+    CalendarStoreChanged,
+    /// User toggled a reminder's checkbox inline in the Calendar strip.
+    ToggleReminder { id: String },
+    /// EventKit failed to persist a reminder completion toggle; revert optimistic UI state.
+    CalendarReminderSaveFailed {
+        id: String,
+        reverted_completed: bool,
+    },
 }
 
 /// Commands emitted by Glance's core state machine across the `PlatformBridge` seam.
@@ -86,6 +109,16 @@ pub enum PlatformCommand {
     OpenSettings { tab: SettingsTab },
     /// Terminate the application cleanly after tearing down native OS observers.
     QuitApp,
+    /// Lazily check EventKit authorization status and initialize the store if already authorized.
+    InitCalendar,
+    /// Prompt the user for macOS EventKit Calendar & Reminders full access.
+    RequestCalendarAccess,
+    /// Query today's events & due reminders off the main thread.
+    RefreshCalendar,
+    /// Persist a reminder's toggled completion state in EventKit.
+    SetReminderCompleted { id: String, completed: bool },
+    /// Tear down EventKit store & observer when Calendar is disabled.
+    ShutdownCalendar,
 }
 
 /// Primary OS seam between pure Glance state logic and native macOS platform adapters.
@@ -224,7 +257,12 @@ impl PlatformBridge for FakePlatform {
             }
             PlatformCommand::SetOverlayDisplay { .. }
             | PlatformCommand::ResizeOverlay { .. }
-            | PlatformCommand::RequestOverlayKeys => {}
+            | PlatformCommand::RequestOverlayKeys
+            | PlatformCommand::InitCalendar
+            | PlatformCommand::RequestCalendarAccess
+            | PlatformCommand::RefreshCalendar
+            | PlatformCommand::SetReminderCompleted { .. }
+            | PlatformCommand::ShutdownCalendar => {}
         }
         self.commands.push(command);
     }
