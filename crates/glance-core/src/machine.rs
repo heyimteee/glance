@@ -5,6 +5,7 @@ use rune_core::machine::{Attempt, Effects, Seq};
 use crate::calendar::CalendarState;
 use crate::config::AppConfig;
 use crate::display::{DisplayGeometry, NotchDimensions, NotchGeometry};
+use crate::media::{MediaCommand, MediaState, MediaTrack, OklchAccent};
 use crate::platform::{
     OverlayInputMode, PlatformBridge, PlatformCommand, PlatformEvent, SettingsTab, TimerKind,
     TrayAction,
@@ -95,6 +96,7 @@ pub struct NotchMachine {
     deep_dormant_seq: Seq,
     pending_deep_dormant: Option<Attempt>,
     calendar: CalendarState,
+    media: MediaState,
 }
 
 impl NotchMachine {
@@ -121,6 +123,7 @@ impl NotchMachine {
         } else {
             CalendarState::disabled()
         };
+        let media = MediaState::new(app_config.universal_media_remote);
         Self {
             config,
             app_config,
@@ -140,6 +143,7 @@ impl NotchMachine {
             deep_dormant_seq: Seq::default(),
             pending_deep_dormant: None,
             calendar,
+            media,
         }
     }
 
@@ -241,6 +245,7 @@ impl NotchMachine {
             || self.pending_hover_leave.is_some()
             || self.pending_deep_dormant.is_some()
             || self.calendar.has_pending_timer()
+            || self.media.has_pending_timer()
     }
 
     pub const fn calendar(&self) -> &CalendarState {
@@ -249,6 +254,14 @@ impl NotchMachine {
 
     pub fn calendar_mut(&mut self) -> &mut CalendarState {
         &mut self.calendar
+    }
+
+    pub const fn media(&self) -> &MediaState {
+        &self.media
+    }
+
+    pub fn media_mut(&mut self) -> &mut MediaState {
+        &mut self.media
     }
 
     pub const fn geometry(&self) -> NotchGeometry {
@@ -335,6 +348,18 @@ impl NotchMachine {
                 self.calendar
                     .on_reminder_save_failed(&id, reverted_completed);
                 Effects::none()
+            }
+            PlatformEvent::MediaPlaybackUpdated(track) => self.on_media_playback_updated(track),
+            PlatformEvent::MediaPlaybackCleared => self.on_media_playback_cleared(),
+            PlatformEvent::MediaArtworkUpdated {
+                accent,
+                fingerprint,
+            } => {
+                self.on_media_artwork_updated(accent, fingerprint);
+                Effects::none()
+            }
+            PlatformEvent::MediaTransport { command, now_secs } => {
+                self.on_media_transport(command, now_secs)
             }
         }
     }
@@ -484,6 +509,46 @@ impl NotchMachine {
         self.reconcile_live_activity()
     }
 
+    fn on_media_playback_updated(&mut self, track: MediaTrack) -> Effects<PlatformCommand> {
+        let (desired_active, mut effects) =
+            self.media.on_playback_updated(track, self.media_active);
+        if self.media_active != desired_active {
+            self.media_active = desired_active;
+            effects.extend(self.reconcile_live_activity());
+        }
+        effects
+    }
+
+    fn on_media_playback_cleared(&mut self) -> Effects<PlatformCommand> {
+        let mut effects = self.media.on_playback_cleared();
+        if self.media_active {
+            self.media_active = false;
+            effects.extend(self.reconcile_live_activity());
+        }
+        effects
+    }
+
+    fn on_media_artwork_updated(&mut self, accent: OklchAccent, fingerprint: u64) {
+        self.media.on_artwork_updated(accent, fingerprint);
+    }
+
+    fn on_media_transport(
+        &mut self,
+        command: MediaCommand,
+        now_secs: f64,
+    ) -> Effects<PlatformCommand> {
+        let (desired_active, mut effects) =
+            self.media
+                .on_transport(command, now_secs, self.media_active);
+        if let Some(active) = desired_active
+            && self.media_active != active
+        {
+            self.media_active = active;
+            effects.extend(self.reconcile_live_activity());
+        }
+        effects
+    }
+
     fn on_battery_alert(&mut self, active: bool) -> Effects<PlatformCommand> {
         if self.battery_alert_active == active {
             return Effects::none();
@@ -557,6 +622,7 @@ impl NotchMachine {
             TrayAction::Quit => {
                 let mut effects = self.cancel_all_timers();
                 effects.extend(self.calendar.cancel_midnight_timer());
+                effects.extend(self.media.cancel_pause_grace());
                 effects.push(PlatformCommand::QuitApp);
                 effects
             }
@@ -571,12 +637,15 @@ impl NotchMachine {
         let exclude_changed = next.exclude_from_capture != self.app_config.exclude_from_capture;
         let tray_visible_changed = next.show_menu_bar_icon != self.app_config.show_menu_bar_icon;
         let calendar_changed = next.calendar_enabled != self.app_config.calendar_enabled;
+        let media_remote_changed =
+            next.universal_media_remote != self.app_config.universal_media_remote;
         let hover_changed = next.hover_delay_ms != self.app_config.hover_delay_ms;
         let leave_changed = next.leave_delay_ms != self.app_config.leave_delay_ms;
         let deep_dormant_changed = next.deep_dormant_secs != self.app_config.deep_dormant_secs;
         let excluded = next.exclude_from_capture;
         let visible = next.show_menu_bar_icon;
         let calendar_enabled = next.calendar_enabled;
+        let universal_media_remote = next.universal_media_remote;
         let prev_deep_timeout = self.config.deep_dormant_timeout;
 
         if hover_changed {
@@ -601,6 +670,12 @@ impl NotchMachine {
             effects.extend(
                 self.calendar
                     .set_enabled(calendar_enabled, self.is_expanded()),
+            );
+        }
+        if media_remote_changed {
+            effects.extend(
+                self.media
+                    .set_universal_media_remote(universal_media_remote),
             );
         }
         if deep_dormant_changed {
@@ -652,6 +727,13 @@ impl NotchMachine {
                 }
             }
             TimerKind::CalendarMidnightRollover => self.calendar.on_midnight_fired(attempt),
+            TimerKind::MediaPauseIdleGrace => {
+                if self.media.on_pause_grace_fired(attempt) {
+                    self.on_media_activity(false)
+                } else {
+                    Effects::none()
+                }
+            }
         }
     }
 
@@ -732,6 +814,7 @@ impl NotchMachine {
     fn enter_deep_dormant(&mut self, reset_overlay_input: bool) -> Effects<PlatformCommand> {
         let mut effects = self.cancel_all_timers();
         self.phase = NotchPhase::DeepDormant;
+        self.media.clear_artwork_cache();
         if reset_overlay_input {
             effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
         }
@@ -830,6 +913,7 @@ impl<P: PlatformBridge> NotchSession<P> {
         let initial_displays = platform.displays();
         let exclude = config.exclude_from_capture;
         let show_tray = config.show_menu_bar_icon;
+        let universal_media_remote = config.universal_media_remote;
         let mut session = Self {
             machine: NotchMachine::from_app_config(config, NotchGeometry::fallback()),
             platform,
@@ -840,6 +924,11 @@ impl<P: PlatformBridge> NotchSession<P> {
         session
             .platform
             .execute(PlatformCommand::SetMenuBarIconVisible { visible: show_tray });
+        if universal_media_remote {
+            session
+                .platform
+                .execute(PlatformCommand::SetUniversalMediaRemote { enabled: true });
+        }
         session.dispatch(PlatformEvent::DisplaysChanged(initial_displays));
         let startup = session.machine.start_dormant();
         for cmd in startup {
