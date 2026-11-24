@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use rune_core::machine::Attempt;
 
+use crate::battery::BatterySnapshot;
 use crate::calendar::{CalendarAuthStatus, CalendarDaySnapshot};
 use crate::config::AppConfig;
 use crate::display::DisplayGeometry;
@@ -20,6 +21,8 @@ pub enum TimerKind {
     CalendarMidnightRollover,
     /// Short idle grace window after playback pauses before returning CompactPill to Dormant.
     MediaPauseIdleGrace,
+    /// One-shot auto-dismiss timer for transient compact battery alert pills.
+    BatteryAlertDismiss,
 }
 
 /// Overlay pointer hit-testing policy emitted across the `PlatformBridge` seam.
@@ -79,6 +82,10 @@ pub enum PlatformEvent {
     MediaActivityChanged { active: bool },
     /// Transient battery live-activity alert became active (`true`) or finished (`false`).
     BatteryAlertChanged { active: bool },
+    /// Event-driven battery telemetry snapshot streamed from macOS IOKit (`None` on desktop Macs).
+    BatteryUpdated(Option<BatterySnapshot>),
+    /// Event-driven macOS Low Power Mode state change (`NSProcessInfoPowerStateDidChangeNotification`).
+    LowPowerModeChanged { enabled: bool },
     /// Auto-collapse close fence (e.g., AirDrop/Share sheet or context menu is open).
     SetCloseFence { fenced: bool },
     /// Explicit request to park the Metal surface and trim ephemeral caches immediately.

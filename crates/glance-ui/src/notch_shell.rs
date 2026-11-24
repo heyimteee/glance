@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use glance_core::battery::{BatteryAlertKind, BatterySnapshot};
 use glance_core::calendar::{CalendarAuthStatus, CalendarDaySnapshot};
 use glance_core::config::AppConfig;
 use glance_core::display::{DisplayGeometry, NotchGeometry};
@@ -16,7 +17,7 @@ use rune::{
 };
 
 use crate::music::{MusicLiveVisuals, SCRUBBER_TICK_SECS, SPECTRUM_TICK_SECS};
-use crate::{calendar_strip, icons, music};
+use crate::{battery, calendar_strip, icons, music};
 
 /// 120 Hz analytic spring governing concave notch expansion and collapse.
 pub const NOTCH_SPRING: Spring = Spring::SNAPPY;
@@ -53,6 +54,7 @@ pub struct NotchShellState {
     deep_dormant: Option<PendingTimer>,
     calendar_midnight: Option<PendingTimer>,
     media_pause_grace: Option<PendingTimer>,
+    battery_alert_dismiss: Option<PendingTimer>,
     calendar_now_epoch_secs: i64,
     music_visuals: MusicLiveVisuals,
     command_sink: Option<CommandSink>,
@@ -67,6 +69,7 @@ impl NotchShellState {
             deep_dormant: None,
             calendar_midnight: None,
             media_pause_grace: None,
+            battery_alert_dismiss: None,
             calendar_now_epoch_secs: current_unix_epoch_secs(),
             music_visuals: MusicLiveVisuals::new(),
             command_sink: None,
@@ -81,6 +84,7 @@ impl NotchShellState {
             deep_dormant: None,
             calendar_midnight: None,
             media_pause_grace: None,
+            battery_alert_dismiss: None,
             calendar_now_epoch_secs: current_unix_epoch_secs(),
             music_visuals: MusicLiveVisuals::new(),
             command_sink: None,
@@ -186,12 +190,23 @@ impl NotchShellState {
         self.hover_leave = None;
         self.deep_dormant = None;
         self.media_pause_grace = None;
+        self.battery_alert_dismiss = None;
         self.machine.set_phase_for_scene(phase);
     }
 
     /// Forces active expanded tab for deterministic headless `--scene` snapshots.
     pub fn set_scene_tab(&mut self, tab: NotchTab) {
         self.machine.set_active_tab(tab);
+    }
+
+    /// Directly configures Battery snapshot and optional active alert for deterministic `--scene` snapshots.
+    pub fn set_battery_scene(
+        &mut self,
+        snapshot: Option<BatterySnapshot>,
+        alert: Option<BatteryAlertKind>,
+    ) {
+        self.battery_alert_dismiss = None;
+        self.machine.battery_mut().set_for_scene(snapshot, alert);
     }
 
     /// Enters initial Tier 0 Dormant (or `CompactPill` if live activity is already present),
@@ -238,6 +253,7 @@ impl NotchShellState {
         let prev_tab = self.machine.active_tab();
         let prev_cal_rev = self.machine.calendar().revision();
         let prev_media_rev = self.machine.media().revision();
+        let prev_bat_rev = self.machine.battery().revision();
 
         if let PlatformEvent::CalendarUpdated { now_epoch_secs, .. } = &event {
             self.calendar_now_epoch_secs = *now_epoch_secs;
@@ -256,13 +272,14 @@ impl NotchShellState {
             || self.machine.active_tab() != prev_tab
             || self.machine.calendar().revision() != prev_cal_rev
             || self.machine.media().revision() != prev_media_rev
+            || self.machine.battery().revision() != prev_bat_rev
     }
 
     fn schedule_music_live_tick_if_needed(&self, now: f64, tx: &mut Tx) {
         if !self.machine.media().is_playing() {
             return;
         }
-        if self.machine.is_compact_pill() {
+        if self.machine.is_compact_pill() && !self.machine.battery().has_active_alert() {
             tx.wake_at(now + SPECTRUM_TICK_SECS);
         } else if self.machine.is_expanded()
             && self.machine.active_tab() == NotchTab::Home
@@ -333,6 +350,7 @@ impl NotchShellState {
             TimerKind::DeepDormant => &mut self.deep_dormant,
             TimerKind::CalendarMidnightRollover => &mut self.calendar_midnight,
             TimerKind::MediaPauseIdleGrace => &mut self.media_pause_grace,
+            TimerKind::BatteryAlertDismiss => &mut self.battery_alert_dismiss,
         }
     }
 
@@ -348,6 +366,7 @@ impl NotchShellState {
             TimerKind::DeepDormant,
             TimerKind::CalendarMidnightRollover,
             TimerKind::MediaPauseIdleGrace,
+            TimerKind::BatteryAlertDismiss,
         ] {
             let slot = *self.timer_slot_mut(kind);
             if let Some(timer) = slot {
@@ -367,7 +386,7 @@ impl NotchShellState {
         }
 
         if self.machine.media().is_playing() {
-            if self.machine.is_compact_pill() {
+            if self.machine.is_compact_pill() && !self.machine.battery().has_active_alert() {
                 self.music_visuals.tick_spectrum(now);
                 if !changed {
                     tx.live_only();
@@ -453,6 +472,8 @@ pub fn view(state: &NotchShellState, _cx: &mut Cx<NotchShellState>) -> El {
 
     if expanded {
         core = core.child(expanded_body(state));
+    } else if state.machine.battery().has_active_alert() {
+        core = core.child(battery::compact_alert_view(state.machine.battery()));
     } else {
         core = core.child(music::compact_pill_view(state));
     }
@@ -552,6 +573,12 @@ fn expanded_body(state: &NotchShellState) -> El {
                 .color(Color::WHITE.alpha(0.60)),
         );
 
+    let header_status = battery::header_pill_view(state.machine.battery()).unwrap_or_else(|| {
+        text("Glance")
+            .font(TextStyle::new(11.0, 500.0))
+            .color(Color::WHITE.alpha(0.45))
+    });
+
     let header = row()
         .key(KEY_NOTCH_HEADER)
         .w_full()
@@ -560,11 +587,7 @@ fn expanded_body(state: &NotchShellState) -> El {
         .child(tab_home)
         .child(tab_shelf)
         .child(spacer())
-        .child(
-            text("Glance")
-                .font(TextStyle::new(11.0, 500.0))
-                .color(Color::WHITE.alpha(0.45)),
-        )
+        .child(header_status)
         .child(esc_badge);
 
     let card_style = |key: &'static str, title: &'static str, subtitle: &'static str| {

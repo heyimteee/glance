@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use rune_core::machine::{Attempt, Effects, Seq};
 
+use crate::battery::{BatterySnapshot, BatteryState};
 use crate::calendar::CalendarState;
 use crate::config::AppConfig;
 use crate::display::{DisplayGeometry, NotchDimensions, NotchGeometry};
@@ -85,7 +86,6 @@ pub struct NotchMachine {
     hovered: bool,
     dragging: bool,
     media_active: bool,
-    battery_alert_active: bool,
     close_fenced: bool,
     active_display: Option<DisplayGeometry>,
     geometry: NotchGeometry,
@@ -97,6 +97,7 @@ pub struct NotchMachine {
     pending_deep_dormant: Option<Attempt>,
     calendar: CalendarState,
     media: MediaState,
+    battery: BatteryState,
 }
 
 impl NotchMachine {
@@ -132,7 +133,6 @@ impl NotchMachine {
             hovered: false,
             dragging: false,
             media_active: false,
-            battery_alert_active: false,
             close_fenced: false,
             active_display: None,
             geometry,
@@ -144,6 +144,7 @@ impl NotchMachine {
             pending_deep_dormant: None,
             calendar,
             media,
+            battery: BatteryState::default(),
         }
     }
 
@@ -233,7 +234,11 @@ impl NotchMachine {
     }
 
     pub const fn has_live_activity(&self) -> bool {
-        self.media_active || self.battery_alert_active
+        self.media_active || self.battery.has_active_alert()
+    }
+
+    pub const fn is_media_active(&self) -> bool {
+        self.media_active
     }
 
     pub const fn is_close_fenced(&self) -> bool {
@@ -246,6 +251,7 @@ impl NotchMachine {
             || self.pending_deep_dormant.is_some()
             || self.calendar.has_pending_timer()
             || self.media.has_pending_timer()
+            || self.battery.has_pending_timer()
     }
 
     pub const fn calendar(&self) -> &CalendarState {
@@ -264,6 +270,14 @@ impl NotchMachine {
         &mut self.media
     }
 
+    pub const fn battery(&self) -> &BatteryState {
+        &self.battery
+    }
+
+    pub fn battery_mut(&mut self) -> &mut BatteryState {
+        &mut self.battery
+    }
+
     pub const fn geometry(&self) -> NotchGeometry {
         self.geometry
     }
@@ -277,8 +291,22 @@ impl NotchMachine {
             NotchPhase::WarmDormant | NotchPhase::DeepDormant => {
                 NotchDimensions::closed(self.geometry)
             }
-            NotchPhase::CompactPill => NotchDimensions::compact_pill(self.geometry),
+            NotchPhase::CompactPill => {
+                if self.battery.has_active_alert() {
+                    NotchDimensions::compact_battery_pill(self.geometry)
+                } else {
+                    NotchDimensions::compact_pill(self.geometry)
+                }
+            }
             NotchPhase::ExpandedNotch => NotchDimensions::expanded(),
+        }
+    }
+
+    const fn compact_pill_canvas_size(&self) -> (f32, f32) {
+        if self.battery.has_active_alert() {
+            NotchDimensions::compact_battery_pill_canvas_size()
+        } else {
+            NotchDimensions::compact_pill_canvas_size()
         }
     }
 
@@ -300,7 +328,7 @@ impl NotchMachine {
         self.dragging = false;
         self.close_fenced = false;
         self.media_active = matches!(phase, NotchPhase::CompactPill);
-        self.battery_alert_active = false;
+        let _ = self.battery.dismiss_alert();
         self.pending_hover_enter = None;
         self.pending_hover_leave = None;
         self.pending_deep_dormant = None;
@@ -321,6 +349,8 @@ impl NotchMachine {
             PlatformEvent::EscapePressed => self.on_escape(),
             PlatformEvent::MediaActivityChanged { active } => self.on_media_activity(active),
             PlatformEvent::BatteryAlertChanged { active } => self.on_battery_alert(active),
+            PlatformEvent::BatteryUpdated(snapshot) => self.on_battery_updated(snapshot),
+            PlatformEvent::LowPowerModeChanged { enabled } => self.on_low_power_mode(enabled),
             PlatformEvent::SetCloseFence { fenced } => self.on_close_fence(fenced),
             PlatformEvent::ForceDeepDormant => self.on_force_deep_dormant(),
             PlatformEvent::TimerFired { kind, attempt } => self.on_timer_fired(kind, attempt),
@@ -505,25 +535,28 @@ impl NotchMachine {
         if self.media_active == active {
             return Effects::none();
         }
+        let prev_alert = self.battery.has_active_alert();
         self.media_active = active;
-        self.reconcile_live_activity()
+        self.reconcile_live_activity(prev_alert)
     }
 
     fn on_media_playback_updated(&mut self, track: MediaTrack) -> Effects<PlatformCommand> {
+        let prev_alert = self.battery.has_active_alert();
         let (desired_active, mut effects) =
             self.media.on_playback_updated(track, self.media_active);
         if self.media_active != desired_active {
             self.media_active = desired_active;
-            effects.extend(self.reconcile_live_activity());
+            effects.extend(self.reconcile_live_activity(prev_alert));
         }
         effects
     }
 
     fn on_media_playback_cleared(&mut self) -> Effects<PlatformCommand> {
+        let prev_alert = self.battery.has_active_alert();
         let mut effects = self.media.on_playback_cleared();
         if self.media_active {
             self.media_active = false;
-            effects.extend(self.reconcile_live_activity());
+            effects.extend(self.reconcile_live_activity(prev_alert));
         }
         effects
     }
@@ -537,6 +570,7 @@ impl NotchMachine {
         command: MediaCommand,
         now_secs: f64,
     ) -> Effects<PlatformCommand> {
+        let prev_alert = self.battery.has_active_alert();
         let (desired_active, mut effects) =
             self.media
                 .on_transport(command, now_secs, self.media_active);
@@ -544,24 +578,47 @@ impl NotchMachine {
             && self.media_active != active
         {
             self.media_active = active;
-            effects.extend(self.reconcile_live_activity());
+            effects.extend(self.reconcile_live_activity(prev_alert));
         }
         effects
     }
 
     fn on_battery_alert(&mut self, active: bool) -> Effects<PlatformCommand> {
-        if self.battery_alert_active == active {
-            return Effects::none();
+        let prev_alert = self.battery.has_active_alert();
+        let mut effects = self.battery.on_manual_alert_changed(active);
+        if prev_alert != self.battery.has_active_alert() {
+            effects.extend(self.reconcile_live_activity(prev_alert));
         }
-        self.battery_alert_active = active;
-        self.reconcile_live_activity()
+        effects
     }
 
-    fn reconcile_live_activity(&mut self) -> Effects<PlatformCommand> {
+    fn on_battery_updated(
+        &mut self,
+        snapshot: Option<BatterySnapshot>,
+    ) -> Effects<PlatformCommand> {
+        let prev_alert = self.battery.has_active_alert();
+        let mut effects = self.battery.on_updated(snapshot);
+        effects.extend(self.reconcile_live_activity(prev_alert));
+        effects
+    }
+
+    fn on_low_power_mode(&mut self, enabled: bool) -> Effects<PlatformCommand> {
+        self.battery.on_low_power_mode_changed(enabled)
+    }
+
+    fn reconcile_live_activity(&mut self, prev_alert: bool) -> Effects<PlatformCommand> {
         if self.has_live_activity() {
             match self.phase {
                 NotchPhase::WarmDormant | NotchPhase::DeepDormant => self.enter_compact_pill(),
-                NotchPhase::CompactPill | NotchPhase::ExpandedNotch => Effects::none(),
+                NotchPhase::CompactPill => {
+                    if self.battery.has_active_alert() != prev_alert {
+                        let (width, height) = self.compact_pill_canvas_size();
+                        Effects::one(PlatformCommand::ResizeOverlay { width, height })
+                    } else {
+                        Effects::none()
+                    }
+                }
+                NotchPhase::ExpandedNotch => Effects::none(),
             }
         } else {
             match self.phase {
@@ -592,13 +649,15 @@ impl NotchMachine {
         self.hovered = false;
         self.dragging = false;
         self.close_fenced = false;
+        let mut effects = self.battery.dismiss_alert();
         if self.phase == NotchPhase::DeepDormant {
-            let mut effects = self.cancel_all_timers();
+            effects.extend(self.cancel_all_timers());
             effects.push(PlatformCommand::TrimEphemeralCaches);
             effects
         } else {
             let needs_input_reset = self.phase.is_visible();
-            self.enter_deep_dormant(needs_input_reset)
+            effects.extend(self.enter_deep_dormant(needs_input_reset));
+            effects
         }
     }
 
@@ -623,6 +682,7 @@ impl NotchMachine {
                 let mut effects = self.cancel_all_timers();
                 effects.extend(self.calendar.cancel_midnight_timer());
                 effects.extend(self.media.cancel_pause_grace());
+                effects.extend(self.battery.cancel_dismiss_timer());
                 effects.push(PlatformCommand::QuitApp);
                 effects
             }
@@ -734,6 +794,14 @@ impl NotchMachine {
                     Effects::none()
                 }
             }
+            TimerKind::BatteryAlertDismiss => {
+                let prev_alert = self.battery.has_active_alert();
+                if self.battery.on_dismiss_timer_fired(attempt) {
+                    self.reconcile_live_activity(prev_alert)
+                } else {
+                    Effects::none()
+                }
+            }
         }
     }
 
@@ -779,7 +847,7 @@ impl NotchMachine {
         let mut effects = self.cancel_deep_dormant();
         effects.extend(self.cancel_hover_leave());
         self.phase = NotchPhase::CompactPill;
-        let (width, height) = NotchDimensions::compact_pill_canvas_size();
+        let (width, height) = self.compact_pill_canvas_size();
         effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: false });
         effects.push(PlatformCommand::ResizeOverlay { width, height });
         effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::Regions));

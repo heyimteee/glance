@@ -590,3 +590,154 @@ fn headless_expanded_music_scenes_render_player_and_handle_scripted_controls() {
         "music-expanded-art",
     );
 }
+
+#[test]
+fn headless_compact_battery_alert_scenes_render_metal_png_clear_notch_and_click_expands() {
+    let tmp = TempDir::new("compact-battery");
+
+    let cases = [
+        ("compact-battery-charging", true, false),
+        ("compact-battery-unplugged", false, false),
+        ("compact-battery-low", false, false),
+        ("compact-battery-plugged", false, true),
+    ];
+
+    for (scene, expect_bolt, expect_plug) in cases {
+        let snap = tmp.path().join(format!("{scene}.png"));
+        let tree_path = tmp.path().join(format!("{scene}.json"));
+        run_glance(&[
+            "--scene",
+            scene,
+            "--snap",
+            snap.to_str().expect("utf8"),
+            "--tree",
+            tree_path.to_str().expect("utf8"),
+        ]);
+
+        assert_valid_png(&snap);
+        let tree = read_tree(&tree_path);
+        assert_zero_blurs_and_warnings(&tree);
+
+        assert_rect_approx(
+            find_element_rect(&tree, "notch-silhouette"),
+            [136.0, 0.0, 408.0, 38.0],
+            0.5,
+        );
+        assert_rect_approx(
+            find_element_rect(&tree, "notch-shoulder-left"),
+            [136.0, 0.0, 6.0, 6.0],
+            0.5,
+        );
+        let core = find_element_rect(&tree, "notch-core");
+        assert_rect_approx(core, [142.0, 0.0, 396.0, 38.0], 0.5);
+        assert_rect_approx(
+            find_element_rect(&tree, "notch-shoulder-right"),
+            [538.0, 0.0, 6.0, 6.0],
+            0.5,
+        );
+
+        let left = find_element_rect(&tree, "compact-battery-left-wing");
+        let right = find_element_rect(&tree, "compact-battery-right-wing");
+        let fill = find_element_rect(&tree, "compact-battery-fill");
+        assert_rect_contained_in(left, core, "compact-battery-left-wing");
+        assert_rect_contained_in(right, core, "compact-battery-right-wing");
+        assert_rect_contained_in(fill, core, "compact-battery-fill");
+
+        // Clear 202 pt center MacBook hardware notch (`x = 239..441`).
+        assert!(
+            left[0] + left[2] <= 239.0,
+            "{scene}: left wing {left:?} overlaps hardware notch"
+        );
+        assert!(
+            right[0] >= 441.0,
+            "{scene}: right wing {right:?} overlaps hardware notch"
+        );
+        assert_eq!(
+            has_element(&tree, "compact-battery-bolt"),
+            expect_bolt,
+            "{scene}: unexpected bolt presence"
+        );
+        assert_eq!(
+            has_element(&tree, "compact-battery-plug"),
+            expect_plug,
+            "{scene}: unexpected plug presence"
+        );
+    }
+
+    // Clicking the compact charging pill expands smoothly into ExpandedNotch showing header pill.
+    let click_script = tmp.path().join("click-battery-pill.json");
+    let click_tree = tmp.path().join("click-battery-pill-tree.json");
+    fs::write(
+        &click_script,
+        r#"[{"t": 0.05, "type": "click", "key": "notch-silhouette"}]"#,
+    )
+    .expect("write script");
+    run_glance(&[
+        "--scene",
+        "compact-battery-charging",
+        "--script",
+        click_script.to_str().expect("utf8"),
+        "--at",
+        "0.9",
+        "--tree",
+        click_tree.to_str().expect("utf8"),
+    ]);
+    let expanded = read_tree(&click_tree);
+    assert_zero_blurs_and_warnings(&expanded);
+    assert_rect_approx(
+        find_element_rect(&expanded, "notch-silhouette"),
+        [20.0, 0.0, 640.0, 190.0],
+        0.5,
+    );
+    assert!(has_element(&expanded, "notch-battery-pill"));
+}
+
+#[test]
+fn headless_expanded_battery_header_scenes_render_charging_low_power_and_low_battery_states() {
+    let tmp = TempDir::new("expanded-battery");
+    let cases = [
+        ("expanded-battery", true, false),
+        ("expanded-battery-plugged", false, true),
+        ("expanded-battery-low-power", false, false),
+        ("expanded-battery-low", false, false),
+    ];
+
+    for (scene, expect_bolt, expect_plug) in cases {
+        let snap = tmp.path().join(format!("{scene}.png"));
+        let tree_path = tmp.path().join(format!("{scene}.json"));
+        run_glance(&[
+            "--scene",
+            scene,
+            "--snap",
+            snap.to_str().expect("utf8"),
+            "--tree",
+            tree_path.to_str().expect("utf8"),
+        ]);
+
+        assert_valid_png(&snap);
+        let tree = read_tree(&tree_path);
+        assert_zero_blurs_and_warnings(&tree);
+
+        let header = find_element_rect(&tree, "notch-header");
+        let pill = find_element_rect(&tree, "notch-battery-pill");
+        let fill = find_element_rect(&tree, "battery-header-fill");
+        let esc = find_element_rect(&tree, "notch-esc-hint");
+
+        assert_rect_contained_in(pill, header, "notch-battery-pill");
+        assert_rect_contained_in(fill, pill, "battery-header-fill");
+        assert!(
+            pill[0] + pill[2] <= esc[0] + 0.5,
+            "{scene}: battery pill {pill:?} overlaps ESC badge {esc:?}"
+        );
+        assert_eq!(
+            has_element(&tree, "battery-header-bolt"),
+            expect_bolt,
+            "{scene}: unexpected header bolt presence"
+        );
+        assert_eq!(
+            has_element(&tree, "battery-header-plug"),
+            expect_plug,
+            "{scene}: unexpected header plug presence"
+        );
+    }
+}
