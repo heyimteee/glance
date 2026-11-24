@@ -17,6 +17,7 @@ objc2-app-kit = { workspace = true, features = [
     "bitflags",
     "block2",
     "objc2-core-foundation",
+    "objc2-core-graphics",
     "NSApplication",
     "NSBitmapImageRep",
     "NSButton",
@@ -36,6 +37,7 @@ objc2-app-kit = { workspace = true, features = [
     "NSStatusItem",
     "NSView",
     "NSWindow",
+    "NSWorkspace",
 ] }
 objc2-core-foundation = { workspace = true, features = [
     "std",
@@ -43,6 +45,7 @@ objc2-core-foundation = { workspace = true, features = [
     "objc2",
     "CFArray",
     "CFBase",
+    "CFCGTypes",
     "CFDictionary",
     "CFNumber",
     "CFRunLoop",
@@ -51,9 +54,14 @@ objc2-core-foundation = { workspace = true, features = [
 ] }
 objc2-core-graphics = { workspace = true, features = [
     "std",
+    "bitflags",
+    "CGBitmapContext",
     "CGColor",
     "CGColorSpace",
+    "CGContext",
     "CGDirectDisplay",
+    "CGGeometry",
+    "CGImage",
 ] }
 objc2-event-kit = { workspace = true, features = [
     "std",
@@ -70,10 +78,12 @@ objc2-event-kit = { workspace = true, features = [
 ] }
 objc2-foundation = { workspace = true, features = [
     "std",
+    "bitflags",
     "block2",
     "NSArray",
     "NSBundle",
     "NSCalendar",
+    "NSData",
     "NSDate",
     "NSDictionary",
     "NSError",
@@ -85,7 +95,18 @@ objc2-foundation = { workspace = true, features = [
     "NSProcessInfo",
     "NSString",
     "NSTimeZone",
+    "NSURL",
     "NSValue",
+] }
+objc2-quick-look-thumbnailing = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "QLThumbnailGenerationRequest",
+    "QLThumbnailGenerator",
+    "QLThumbnailRepresentation",
 ] }
 
 [lints]
@@ -109,4 +130,8 @@ harness = false
 
 [[test]]
 name = "battery_live"
+harness = false
+
+[[test]]
+name = "shelf_live"
 harness = false

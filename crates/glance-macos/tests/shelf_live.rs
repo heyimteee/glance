@@ -1,0 +1,214 @@
+//! Live macOS File Shelf integration test (main thread, `harness = false`).
+//!
+//! Verifies:
+//! 1. Real `NSURL` security-scoped bookmark creation, resolution, moved-file tracking,
+//!    deleted-file pruning, and RAII `startAccessing`/`stopAccessing` teardown.
+//! 2. Real async `QLThumbnailGenerator` producing a non-empty `<= 96×96` straight-alpha
+//!    RGBA8 thumbnail (`<= 36 KiB`) on a live file with clean resource teardown.
+//! 3. Lazy `ShelfAdapter` lifecycle (zero threads until first command, async preparation
+//!    emitting `ShelfItemPrepared` + `ShelfThumbnailReady`, clean join on drop).
+
+#[cfg(target_os = "macos")]
+fn main() {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    use glance_core::platform::PlatformEvent;
+    use glance_core::shelf::{
+        BookmarkValidation, ShelfItem, ShelfStore, THUMBNAIL_MAX_DIMENSION,
+        THUMBNAIL_MAX_ENTRY_BYTES, ThumbnailImage,
+    };
+    use glance_macos::shelf::{
+        ShelfAdapter, create_security_scoped_bookmark, generate_thumbnail_async,
+        resolve_security_scoped_bookmark, validate_shelf_item,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("glance-shelf-live-{}", std::process::id()));
+    drop(fs::remove_dir_all(&tmp_dir));
+    fs::create_dir_all(&tmp_dir).expect("create temp test dir");
+
+    // Create a valid sample text file (QuickLook natively renders rich text/document thumbnails).
+    let file_path = tmp_dir.join("GlanceLiveNote.txt");
+    fs::write(
+        &file_path,
+        b"Glance File Shelf Live Test\nSecurity-Scoped Bookmark + QuickLook Thumbnail\n",
+    )
+    .expect("write sample text file");
+    let canonical_orig = fs::canonicalize(&file_path).expect("canonicalize sample file");
+
+    // 1. Security-scoped NSURL bookmark creation & resolution round-trip.
+    let bm_bytes =
+        create_security_scoped_bookmark(&file_path).expect("create security-scoped bookmark");
+    assert!(
+        !bm_bytes.is_empty(),
+        "security-scoped bookmark payload must be non-empty"
+    );
+
+    let resolved = resolve_security_scoped_bookmark(&bm_bytes)
+        .expect("resolve freshly created security-scoped bookmark");
+    assert_eq!(resolved.path, canonical_orig);
+    assert!(resolved.path.exists());
+    // Dropping `resolved` exercises RAII SecurityScopedAccess::drop cleanly.
+    drop(resolved);
+
+    // 2. Real async QLThumbnailGenerator producing a non-empty <= 96x96 RGBA8 thumbnail.
+    let thumb_slot: Arc<(Mutex<Option<Option<ThumbnailImage>>>, Condvar)> =
+        Arc::new((Mutex::new(None), Condvar::new()));
+    let cb_slot = Arc::clone(&thumb_slot);
+    generate_thumbnail_async(file_path.clone(), Some(bm_bytes.clone()), move |result| {
+        if let Ok(mut guard) = cb_slot.0.lock() {
+            *guard = Some(result);
+            cb_slot.1.notify_one();
+        }
+    });
+
+    let thumb_opt = {
+        let mut guard = thumb_slot.0.lock().expect("thumb mutex");
+        while guard.is_none() {
+            let (next, timeout) = thumb_slot
+                .1
+                .wait_timeout(guard, Duration::from_secs(10))
+                .expect("wait for QLThumbnailGenerator");
+            guard = next;
+            if timeout.timed_out() {
+                panic!("QLThumbnailGenerator timed out after 10s");
+            }
+        }
+        guard.take().flatten()
+    };
+
+    let thumb = thumb_opt.expect("QLThumbnailGenerator must produce a thumbnail for live file");
+    assert!(
+        thumb.width >= 1 && thumb.width <= THUMBNAIL_MAX_DIMENSION,
+        "thumbnail width out of bounds: {}",
+        thumb.width
+    );
+    assert!(
+        thumb.height >= 1 && thumb.height <= THUMBNAIL_MAX_DIMENSION,
+        "thumbnail height out of bounds: {}",
+        thumb.height
+    );
+    assert_eq!(thumb.byte_len(), (thumb.width * thumb.height * 4) as usize);
+    assert!(thumb.byte_len() <= THUMBNAIL_MAX_ENTRY_BYTES);
+    assert!(
+        thumb.rgba.iter().any(|&b| b != 0),
+        "thumbnail RGBA payload must contain non-zero rendered pixels"
+    );
+
+    // 3. Startup validation tracks renamed/moved files via bookmark and prunes deleted files.
+    let renamed_path = tmp_dir.join("GlanceLiveNoteRenamed.txt");
+    fs::rename(&file_path, &renamed_path).expect("rename sample file");
+    let canonical_renamed = fs::canonicalize(&renamed_path).expect("canonicalize renamed file");
+
+    let mut staged = ShelfItem::from_path(&file_path);
+    staged.set_bookmark_bytes(Some(&bm_bytes));
+    match validate_shelf_item(&staged) {
+        BookmarkValidation::Valid { resolved_path, .. }
+        | BookmarkValidation::Refreshed { resolved_path, .. } => {
+            assert_eq!(
+                resolved_path, canonical_renamed,
+                "macOS bookmark must track renamed file cleanly"
+            );
+        }
+        BookmarkValidation::Invalid => {
+            panic!("bookmark failed to resolve renamed live file");
+        }
+    }
+
+    // Delete file -> validate_shelf_item must return Invalid so startup prunes it cleanly.
+    fs::remove_file(&renamed_path).expect("delete renamed file");
+    assert_eq!(
+        validate_shelf_item(&staged),
+        BookmarkValidation::Invalid,
+        "deleted file bookmark must be pruned on startup"
+    );
+
+    // 4. Lazy ShelfAdapter starts with zero worker threads, prepares a live file end-to-end,
+    //    and tears down cleanly on drop.
+    let live_file_2 = tmp_dir.join("SecondFile.md");
+    fs::write(&live_file_2, b"# Glance\nUltra-low memory shelf\n").expect("write second file");
+
+    let events: Arc<(Mutex<Vec<PlatformEvent>>, Condvar)> =
+        Arc::new((Mutex::new(Vec::new()), Condvar::new()));
+    let ev_cb = Arc::clone(&events);
+    let store = Arc::new(ShelfStore::new(tmp_dir.join("shelf.json")));
+    let mut adapter = ShelfAdapter::new(
+        Some(store),
+        Arc::new(move |ev| {
+            if let Ok(mut guard) = ev_cb.0.lock() {
+                guard.push(ev);
+                ev_cb.1.notify_all();
+            }
+        }),
+    );
+    assert!(
+        !adapter.is_worker_started(),
+        "ShelfAdapter must stay dormant (zero threads) until first shelf command"
+    );
+
+    let item_2 = ShelfItem::from_path(&live_file_2);
+    adapter.prepare_item(item_2.id.clone(), PathBuf::from(&live_file_2), 1);
+    assert!(adapter.is_worker_started());
+
+    let (saw_prepared, saw_thumb) = {
+        let mut guard = events.0.lock().expect("events mutex");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let prepared = guard.iter().any(|e| {
+                matches!(
+                    e,
+                    PlatformEvent::ShelfItemPrepared {
+                        id,
+                        bookmark_b64: Some(_),
+                        file_size,
+                        ..
+                    } if id == &item_2.id && *file_size > 0
+                )
+            });
+            let ready = guard.iter().any(|e| {
+                matches!(
+                    e,
+                    PlatformEvent::ShelfThumbnailReady {
+                        id,
+                        epoch: 1,
+                        thumbnail,
+                    } if id == &item_2.id && thumbnail.width <= 96 && thumbnail.height <= 96
+                )
+            });
+            if prepared && ready {
+                break (true, true);
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break (prepared, ready);
+            }
+            let (next, _) = events
+                .1
+                .wait_timeout(guard, remaining)
+                .expect("wait for adapter events");
+            guard = next;
+        }
+    };
+    assert!(saw_prepared, "ShelfAdapter must emit ShelfItemPrepared");
+    assert!(saw_thumb, "ShelfAdapter must emit ShelfThumbnailReady");
+
+    adapter.shutdown();
+    assert!(!adapter.is_worker_started());
+    drop(adapter);
+
+    if let Err(err) = fs::remove_dir_all(&tmp_dir) {
+        eprintln!("shelf_live temp cleanup {}: {err}", tmp_dir.display());
+    }
+    eprintln!(
+        "shelf_live OK: bookmark={}B, ql_thumb={}x{} ({}B RGBA8)",
+        bm_bytes.len(),
+        thumb.width,
+        thumb.height,
+        thumb.byte_len()
+    );
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() {}
