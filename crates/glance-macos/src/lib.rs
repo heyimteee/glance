@@ -2,3 +2,5 @@
 
 pub mod calendar;
 pub mod display;
+pub mod tray;
+mod tray_icon_mask;

@@ -3,6 +3,7 @@ use std::time::Duration;
 use rune_core::machine::Attempt;
 
 use crate::calendar::{CalendarAuthStatus, CalendarDaySnapshot};
+use crate::config::AppConfig;
 use crate::display::DisplayGeometry;
 
 /// Timer categories scheduled by the core notch state machine.
@@ -14,6 +15,30 @@ pub enum TimerKind {
     HoverLeave,
     /// One-shot midnight day-rollover wake to refresh today's Calendar & Reminders window.
     CalendarMidnightRollover,
+}
+
+/// User actions triggered from the native macOS menu bar status item or app shortcuts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TrayAction {
+    /// Toggle the notch between closed and expanded states.
+    ToggleGlance,
+    /// Open the Settings window on its General tab (`Cmd+,`).
+    OpenSettings,
+    /// Open the Settings window directly on the Memory & Performance tab.
+    OpenMemoryMonitor,
+    /// Toggle overlay exclusion from macOS screen recordings and screenshots.
+    ToggleExcludeFromCapture,
+    /// Quit Glance cleanly (`Cmd+Q`).
+    Quit,
+}
+
+/// Destination tab when opening Glance's Settings window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    MediaAndCalendar,
+    MemoryAndPerformance,
 }
 
 /// Events entering Glance's core state machine across the `PlatformBridge` seam.
@@ -31,6 +56,10 @@ pub enum PlatformEvent {
     EscapePressed,
     /// A previously scheduled one-shot timer fired with its fencing [`Attempt`].
     TimerFired { kind: TimerKind, attempt: Attempt },
+    /// An action dispatched from the native macOS menu bar status item (or shortcut).
+    TrayAction(TrayAction),
+    /// User preferences updated (e.g. from Settings); diffed and applied dynamically.
+    ConfigUpdated(Box<AppConfig>),
     /// Enables or disables lazy Calendar & Reminders integration.
     SetCalendarEnabled(bool),
     /// User clicked the permission prompt to request EventKit Calendar & Reminders access.
@@ -70,6 +99,16 @@ pub enum PlatformCommand {
     },
     /// Cancel any pending timer of `kind`.
     CancelTimer { kind: TimerKind },
+    /// Immediately update live overlay capture exclusion and tray checkmark state.
+    SetExcludeFromCapture { excluded: bool },
+    /// Dynamically show or hide the native macOS menu bar status item without restart.
+    SetMenuBarIconVisible { visible: bool },
+    /// Persist updated configuration atomically to macOS Application Support.
+    SaveConfig(Box<AppConfig>),
+    /// Open or focus the Settings window at `tab`.
+    OpenSettings { tab: SettingsTab },
+    /// Terminate the application cleanly after tearing down native OS observers.
+    QuitApp,
     /// Lazily check EventKit authorization status and initialize the store if already authorized.
     InitCalendar,
     /// Prompt the user for macOS EventKit Calendar & Reminders full access.
@@ -95,11 +134,22 @@ pub trait PlatformBridge {
 }
 
 /// Deterministic in-memory [`PlatformBridge`] adapter for automated testing.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct FakePlatform {
     displays: Vec<DisplayGeometry>,
     commands: Vec<PlatformCommand>,
     pending_timers: Vec<(TimerKind, Attempt, Duration)>,
+    exclude_from_capture: bool,
+    menu_bar_icon_visible: bool,
+    saved_configs: Vec<AppConfig>,
+    last_opened_settings_tab: Option<SettingsTab>,
+    quit_requested: bool,
+}
+
+impl Default for FakePlatform {
+    fn default() -> Self {
+        Self::new(Vec::new())
+    }
 }
 
 impl FakePlatform {
@@ -108,6 +158,11 @@ impl FakePlatform {
             displays,
             commands: Vec::new(),
             pending_timers: Vec::new(),
+            exclude_from_capture: false,
+            menu_bar_icon_visible: true,
+            saved_configs: Vec::new(),
+            last_opened_settings_tab: None,
+            quit_requested: false,
         }
     }
 
@@ -133,6 +188,26 @@ impl FakePlatform {
             .rev()
             .find(|(k, _, _)| *k == kind)
             .map(|(_, attempt, delay)| (*attempt, *delay))
+    }
+
+    pub const fn exclude_from_capture(&self) -> bool {
+        self.exclude_from_capture
+    }
+
+    pub const fn menu_bar_icon_visible(&self) -> bool {
+        self.menu_bar_icon_visible
+    }
+
+    pub fn saved_configs(&self) -> &[AppConfig] {
+        &self.saved_configs
+    }
+
+    pub const fn last_opened_settings_tab(&self) -> Option<SettingsTab> {
+        self.last_opened_settings_tab
+    }
+
+    pub const fn quit_requested(&self) -> bool {
+        self.quit_requested
     }
 
     /// Consumes a pending one-shot timer of `kind`, producing the `TimerFired` event that a
@@ -164,6 +239,21 @@ impl PlatformBridge for FakePlatform {
             }
             PlatformCommand::CancelTimer { kind } => {
                 self.pending_timers.retain(|(k, _, _)| k != kind);
+            }
+            PlatformCommand::SetExcludeFromCapture { excluded } => {
+                self.exclude_from_capture = *excluded;
+            }
+            PlatformCommand::SetMenuBarIconVisible { visible } => {
+                self.menu_bar_icon_visible = *visible;
+            }
+            PlatformCommand::SaveConfig(cfg) => {
+                self.saved_configs.push((**cfg).clone());
+            }
+            PlatformCommand::OpenSettings { tab } => {
+                self.last_opened_settings_tab = Some(*tab);
+            }
+            PlatformCommand::QuitApp => {
+                self.quit_requested = true;
             }
             PlatformCommand::SetOverlayDisplay { .. }
             | PlatformCommand::ResizeOverlay { .. }

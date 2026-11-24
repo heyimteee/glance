@@ -3,6 +3,7 @@ use std::time::Duration;
 use glance_core::calendar::{
     CalendarAuthStatus, CalendarColor, CalendarDaySnapshot, CalendarItem, CalendarItemKind,
 };
+use glance_core::config::AppConfig;
 use glance_core::display::{DisplayGeometry, Rect};
 use glance_core::machine::{NotchConfig, NotchSession};
 use glance_core::platform::{FakePlatform, PlatformCommand, PlatformEvent, TimerKind};
@@ -431,6 +432,48 @@ fn denied_permission_and_disabling_cancel_midnight_timer_and_shutdown_cleanly() 
                 kind: TimerKind::CalendarMidnightRollover
             })
     );
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::ShutdownCalendar)
+    );
+}
+
+#[test]
+fn persisted_calendar_enabled_config_stays_lazy_at_startup_and_updates_via_config_event() {
+    let cfg = AppConfig {
+        calendar_enabled: true,
+        ..AppConfig::default()
+    };
+    let mut session =
+        NotchSession::start_with_config(cfg.clone(), FakePlatform::new(vec![macbook_display()]));
+    assert!(session.machine().calendar().is_enabled());
+    assert!(
+        !session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::InitCalendar),
+        "calendar_enabled=true in persisted config must still defer EventKit init until first show"
+    );
+
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::NotchClicked);
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::InitCalendar)
+    );
+
+    // Disabling via Settings ConfigUpdated shuts down EventKit cleanly and persists config.
+    session.platform_mut().clear_commands();
+    let disabled_cfg = AppConfig {
+        calendar_enabled: false,
+        ..cfg
+    };
+    session.dispatch(PlatformEvent::ConfigUpdated(Box::new(disabled_cfg)));
+    assert!(!session.machine().calendar().is_enabled());
     assert!(
         session
             .platform()

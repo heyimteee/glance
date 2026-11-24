@@ -304,6 +304,19 @@ impl CalendarState {
         }
     }
 
+    /// Starts enabled from persisted config while remaining strictly uninitialized until first shown.
+    pub fn enabled_lazy() -> Self {
+        Self {
+            enabled: true,
+            initialized: false,
+            auth_status: CalendarAuthStatus::NotDetermined,
+            snapshot: None,
+            revision: 0,
+            midnight_seq: Seq::default(),
+            pending_midnight: None,
+        }
+    }
+
     pub const fn is_enabled(&self) -> bool {
         self.enabled
     }
@@ -492,7 +505,7 @@ impl CalendarState {
         }
     }
 
-    fn cancel_midnight_timer(&mut self) -> Effects<PlatformCommand> {
+    pub(crate) fn cancel_midnight_timer(&mut self) -> Effects<PlatformCommand> {
         if self.pending_midnight.take().is_some() {
             let _ = self.midnight_seq.next();
             Effects::one(PlatformCommand::CancelTimer {

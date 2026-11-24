@@ -3,8 +3,11 @@ use std::time::Duration;
 use rune_core::machine::{Attempt, Effects, Seq};
 
 use crate::calendar::CalendarState;
+use crate::config::AppConfig;
 use crate::display::{DisplayGeometry, NotchDimensions, NotchGeometry};
-use crate::platform::{PlatformBridge, PlatformCommand, PlatformEvent, TimerKind};
+use crate::platform::{
+    PlatformBridge, PlatformCommand, PlatformEvent, SettingsTab, TimerKind, TrayAction,
+};
 
 /// High-level visual phase of the notch shell.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,7 +42,7 @@ impl Default for NotchConfig {
 /// and zero timers remain active while the notch is idle.
 #[derive(Clone, Debug)]
 pub struct NotchMachine {
-    config: NotchConfig,
+    app_config: AppConfig,
     phase: NotchPhase,
     hovered: bool,
     active_display: Option<DisplayGeometry>,
@@ -57,8 +60,22 @@ impl NotchMachine {
     }
 
     pub fn with_geometry(config: NotchConfig, geometry: NotchGeometry) -> Self {
+        let app_config = AppConfig {
+            hover_delay_ms: u64::try_from(config.hover_delay.as_millis()).unwrap_or(u64::MAX),
+            leave_delay_ms: u64::try_from(config.leave_delay.as_millis()).unwrap_or(u64::MAX),
+            ..AppConfig::default()
+        };
+        Self::from_app_config(app_config, geometry)
+    }
+
+    pub fn from_app_config(app_config: AppConfig, geometry: NotchGeometry) -> Self {
+        let calendar = if app_config.calendar_enabled {
+            CalendarState::enabled_lazy()
+        } else {
+            CalendarState::disabled()
+        };
         Self {
-            config,
+            app_config,
             phase: NotchPhase::Closed,
             hovered: false,
             active_display: None,
@@ -67,16 +84,23 @@ impl NotchMachine {
             pending_hover_enter: None,
             hover_leave_seq: Seq::default(),
             pending_hover_leave: None,
-            calendar: CalendarState::disabled(),
+            calendar,
         }
     }
 
     pub const fn config(&self) -> NotchConfig {
-        self.config
+        self.app_config.notch_config()
     }
 
     pub fn set_config(&mut self, config: NotchConfig) {
-        self.config = config;
+        self.app_config.hover_delay_ms =
+            u64::try_from(config.hover_delay.as_millis()).unwrap_or(u64::MAX);
+        self.app_config.leave_delay_ms =
+            u64::try_from(config.leave_delay.as_millis()).unwrap_or(u64::MAX);
+    }
+
+    pub const fn app_config(&self) -> &AppConfig {
+        &self.app_config
     }
 
     pub const fn phase(&self) -> NotchPhase {
@@ -139,10 +163,16 @@ impl NotchMachine {
             PlatformEvent::NotchClicked => self.on_clicked(),
             PlatformEvent::EscapePressed => self.on_escape(),
             PlatformEvent::TimerFired { kind, attempt } => self.on_timer_fired(kind, attempt),
+            PlatformEvent::TrayAction(action) => self.on_tray_action(action),
+            PlatformEvent::ConfigUpdated(config) => self.on_config_updated(*config),
             PlatformEvent::SetCalendarEnabled(enabled) => {
+                self.app_config.calendar_enabled = enabled;
                 self.calendar.set_enabled(enabled, self.is_expanded())
             }
-            PlatformEvent::CalendarAccessRequested => self.calendar.on_access_requested(),
+            PlatformEvent::CalendarAccessRequested => {
+                self.app_config.calendar_enabled = true;
+                self.calendar.on_access_requested()
+            }
             PlatformEvent::CalendarAuthChanged(status) => self.calendar.on_auth_changed(status),
             PlatformEvent::CalendarUpdated {
                 snapshot,
@@ -189,7 +219,8 @@ impl NotchMachine {
         self.hovered = true;
         match self.phase {
             NotchPhase::Closed => {
-                if self.config.hover_delay.is_zero() {
+                let hover_delay = self.config().hover_delay;
+                if hover_delay.is_zero() {
                     self.expand()
                 } else {
                     let attempt = self.hover_enter_seq.next();
@@ -197,7 +228,7 @@ impl NotchMachine {
                     Effects::one(PlatformCommand::ScheduleTimer {
                         kind: TimerKind::HoverEnter,
                         attempt,
-                        delay: self.config.hover_delay,
+                        delay: hover_delay,
                     })
                 }
             }
@@ -210,7 +241,8 @@ impl NotchMachine {
         match self.phase {
             NotchPhase::Closed => self.cancel_hover_enter(),
             NotchPhase::Expanded => {
-                if self.config.leave_delay.is_zero() {
+                let leave_delay = self.config().leave_delay;
+                if leave_delay.is_zero() {
                     self.collapse()
                 } else {
                     let attempt = self.hover_leave_seq.next();
@@ -218,7 +250,7 @@ impl NotchMachine {
                     Effects::one(PlatformCommand::ScheduleTimer {
                         kind: TimerKind::HoverLeave,
                         attempt,
-                        delay: self.config.leave_delay,
+                        delay: leave_delay,
                     })
                 }
             }
@@ -237,6 +269,66 @@ impl NotchMachine {
             NotchPhase::Closed => Effects::none(),
             NotchPhase::Expanded => self.collapse(),
         }
+    }
+
+    fn on_tray_action(&mut self, action: TrayAction) -> Effects<PlatformCommand> {
+        match action {
+            TrayAction::ToggleGlance => self.on_clicked(),
+            TrayAction::OpenSettings => Effects::one(PlatformCommand::OpenSettings {
+                tab: SettingsTab::General,
+            }),
+            TrayAction::OpenMemoryMonitor => Effects::one(PlatformCommand::OpenSettings {
+                tab: SettingsTab::MemoryAndPerformance,
+            }),
+            TrayAction::ToggleExcludeFromCapture => {
+                let excluded = !self.app_config.exclude_from_capture;
+                self.app_config.exclude_from_capture = excluded;
+                Effects::two(
+                    PlatformCommand::SetExcludeFromCapture { excluded },
+                    PlatformCommand::SaveConfig(Box::new(self.app_config.clone())),
+                )
+            }
+            TrayAction::Quit => {
+                let mut effects = self.cancel_hover_enter();
+                effects.extend(self.cancel_hover_leave());
+                effects.extend(self.calendar.cancel_midnight_timer());
+                effects.push(PlatformCommand::QuitApp);
+                effects
+            }
+        }
+    }
+
+    fn on_config_updated(&mut self, next: AppConfig) -> Effects<PlatformCommand> {
+        if next == self.app_config {
+            return Effects::none();
+        }
+
+        let exclude_changed = next.exclude_from_capture != self.app_config.exclude_from_capture;
+        let tray_visible_changed = next.show_menu_bar_icon != self.app_config.show_menu_bar_icon;
+        let calendar_changed = next.calendar_enabled != self.app_config.calendar_enabled;
+        let excluded = next.exclude_from_capture;
+        let visible = next.show_menu_bar_icon;
+        let calendar_enabled = next.calendar_enabled;
+
+        self.app_config = next;
+
+        let mut effects = Effects::none();
+        if exclude_changed {
+            effects.push(PlatformCommand::SetExcludeFromCapture { excluded });
+        }
+        if tray_visible_changed {
+            effects.push(PlatformCommand::SetMenuBarIconVisible { visible });
+        }
+        if calendar_changed {
+            effects.extend(
+                self.calendar
+                    .set_enabled(calendar_enabled, self.is_expanded()),
+            );
+        }
+        effects.push(PlatformCommand::SaveConfig(Box::new(
+            self.app_config.clone(),
+        )));
+        effects
     }
 
     fn on_timer_fired(&mut self, kind: TimerKind, attempt: Attempt) -> Effects<PlatformCommand> {
@@ -324,6 +416,26 @@ impl<P: PlatformBridge> NotchSession<P> {
             machine: NotchMachine::new(config),
             platform,
         };
+        session.dispatch(PlatformEvent::DisplaysChanged(initial_displays));
+        session
+    }
+
+    /// Initializes the notch session with a full persisted [`AppConfig`] and syncs initial
+    /// platform preferences alongside the display snapshot.
+    pub fn start_with_config(config: AppConfig, platform: P) -> Self {
+        let initial_displays = platform.displays();
+        let exclude = config.exclude_from_capture;
+        let show_tray = config.show_menu_bar_icon;
+        let mut session = Self {
+            machine: NotchMachine::from_app_config(config, NotchGeometry::fallback()),
+            platform,
+        };
+        session
+            .platform
+            .execute(PlatformCommand::SetExcludeFromCapture { excluded: exclude });
+        session
+            .platform
+            .execute(PlatformCommand::SetMenuBarIconVisible { visible: show_tray });
         session.dispatch(PlatformEvent::DisplaysChanged(initial_displays));
         session
     }

@@ -4,9 +4,10 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use glance_core::calendar::{CalendarAuthStatus, CalendarDaySnapshot};
+use glance_core::config::AppConfig;
 use glance_core::display::{DisplayGeometry, NotchGeometry};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase};
-use glance_core::platform::{PlatformCommand, PlatformEvent, TimerKind};
+use glance_core::platform::{PlatformCommand, PlatformEvent, TimerKind, TrayAction};
 use rune::machine::Attempt;
 use rune::{
     Color, Cx, El, Key, KeyEvent, Spring, TextStyle, Transition, Tx, col, el, hairline, icon, row,
@@ -56,6 +57,17 @@ impl NotchShellState {
     pub fn new(config: NotchConfig, geometry: NotchGeometry) -> Self {
         Self {
             machine: NotchMachine::with_geometry(config, geometry),
+            hover_enter: None,
+            hover_leave: None,
+            calendar_midnight: None,
+            calendar_now_epoch_secs: current_unix_epoch_secs(),
+            command_sink: None,
+        }
+    }
+
+    pub fn from_app_config(config: AppConfig, geometry: NotchGeometry) -> Self {
+        Self {
+            machine: NotchMachine::from_app_config(config, geometry),
             hover_enter: None,
             hover_leave: None,
             calendar_midnight: None,
@@ -154,7 +166,12 @@ impl NotchShellState {
                 | PlatformCommand::RequestCalendarAccess
                 | PlatformCommand::RefreshCalendar
                 | PlatformCommand::SetReminderCompleted { .. }
-                | PlatformCommand::ShutdownCalendar) => {
+                | PlatformCommand::ShutdownCalendar
+                | PlatformCommand::SetExcludeFromCapture { .. }
+                | PlatformCommand::SetMenuBarIconVisible { .. }
+                | PlatformCommand::SaveConfig(_)
+                | PlatformCommand::OpenSettings { .. }
+                | PlatformCommand::QuitApp) => {
                     if let Some(sink) = &self.command_sink {
                         sink(other);
                     }
@@ -224,6 +241,15 @@ impl NotchShellState {
     pub fn handle_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
         if event.key == Key::Escape && self.machine.is_expanded() {
             return self.dispatch(PlatformEvent::EscapePressed, tx);
+        }
+        let plain_cmd = !event.mods.shift && !event.mods.alt && !event.mods.ctrl;
+        if plain_cmd && event.is_command(',') {
+            let _ = self.dispatch(PlatformEvent::TrayAction(TrayAction::OpenSettings), tx);
+            return true;
+        }
+        if plain_cmd && event.is_command('q') {
+            let _ = self.dispatch(PlatformEvent::TrayAction(TrayAction::Quit), tx);
+            return true;
         }
         false
     }
