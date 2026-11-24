@@ -43,3 +43,18 @@ pub static LOCK_ICON: Icon = Icon {
     view: 16.0,
     body: r#"<rect x="3.2" y="7.2" width="9.6" height="6.8" rx="1.8" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M5.4 7.2V5.3a2.6 2.6 0 0 1 5.2 0v1.9" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
 };
+
+/// Crisp charging lightning bolt glyph for battery indicators (SF Symbols proportions).
+pub static BOLT_ICON: Icon = Icon {
+    name: "glance.battery.bolt",
+    view: 16.0,
+    body: r#"<path d="M9.4 1.5L3.6 9.1H8.0L6.6 14.5L12.4 6.9H8.0L9.4 1.5Z"/>"#,
+};
+
+/// Minimal AC power plug glyph shown when connected to AC power without actively charging
+/// (e.g., 100% charged or macOS Optimized Battery Charging on hold).
+pub static PLUG_ICON: Icon = Icon {
+    name: "glance.battery.plug",
+    view: 16.0,
+    body: r#"<line x1="5.6" y1="1.8" x2="5.6" y2="5.4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><line x1="10.4" y1="1.8" x2="10.4" y2="5.4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="M3.6 5.2H12.4V8.1Q12.4 12.1 8.0 12.1Q3.6 12.1 3.6 8.1Z"/><line x1="8.0" y1="11.8" x2="8.0" y2="14.4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#,
+};
