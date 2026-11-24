@@ -184,3 +184,33 @@ fn retargeting_active_display_switches_passive_wake_zone_to_secondary_monitor() 
         Some(EdgeWakeEvent::PointerEntered)
     );
 }
+
+#[test]
+fn disconnecting_or_retargeting_display_clears_stale_wake_rect_and_resets_inside_state() {
+    let displays = vec![macbook_display(), external_display()];
+    let mut tracker = PassiveEdgeTracker::new(&displays, Some(2));
+
+    // Enter wake zone on external Studio Display (id=2).
+    assert_eq!(
+        tracker.on_mouse_moved_top_down(2792.0, 10.0),
+        Some(EdgeWakeEvent::PointerEntered)
+    );
+
+    // Studio Display disconnects before machine re-targets -> wake_rect becomes None (never
+    // falsely triggers on MacBook primary display while explicitly targeting id=2).
+    tracker.set_displays(&[macbook_display()], Some(2));
+    assert_eq!(tracker.wake_rect(), None);
+    assert_eq!(tracker.on_mouse_moved_top_down(756.0, 10.0), None);
+
+    // Machine switches target to MacBook (id=1) -> stale inside flag was cleared, so moving
+    // into MacBook's notch emits PointerEntered cleanly on the new display.
+    tracker.set_displays(&[macbook_display()], Some(1));
+    assert_eq!(
+        tracker.wake_rect(),
+        Some(Rect::new(649.0, 0.0, 214.0, 38.0))
+    );
+    assert_eq!(
+        tracker.on_mouse_moved_top_down(756.0, 10.0),
+        Some(EdgeWakeEvent::PointerEntered)
+    );
+}

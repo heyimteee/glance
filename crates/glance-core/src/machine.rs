@@ -5,7 +5,10 @@ use rune_core::machine::{Attempt, Effects, Seq};
 use crate::battery::{BatterySnapshot, BatteryState};
 use crate::calendar::CalendarState;
 use crate::config::AppConfig;
-use crate::display::{DisplayGeometry, NotchDimensions, NotchGeometry};
+use crate::display::{
+    DisplayFullscreenState, DisplayGeometry, DisplaySelection, NotchDimensions, NotchGeometry,
+    resolve_target_display, should_auto_hide_for_fullscreen,
+};
 use crate::media::{MediaCommand, MediaState, MediaTrack, OklchAccent};
 use crate::platform::{
     OverlayInputMode, PlatformBridge, PlatformCommand, PlatformEvent, SettingsTab, TimerKind,
@@ -89,7 +92,11 @@ pub struct NotchMachine {
     dragging: bool,
     media_active: bool,
     close_fenced: bool,
+    connected_displays: Vec<DisplayGeometry>,
     active_display: Option<DisplayGeometry>,
+    active_display_uuid_hint: Option<String>,
+    display_suspended: bool,
+    fullscreen_states: Vec<DisplayFullscreenState>,
     geometry: NotchGeometry,
     hover_enter_seq: Seq,
     pending_hover_enter: Option<Attempt>,
@@ -138,7 +145,11 @@ impl NotchMachine {
             dragging: false,
             media_active: false,
             close_fenced: false,
+            connected_displays: Vec::new(),
             active_display: None,
+            active_display_uuid_hint: None,
+            display_suspended: false,
+            fullscreen_states: Vec::new(),
             geometry,
             hover_enter_seq: Seq::default(),
             pending_hover_enter: None,
@@ -308,6 +319,47 @@ impl NotchMachine {
         self.active_display.as_ref()
     }
 
+    pub fn connected_displays(&self) -> &[DisplayGeometry] {
+        &self.connected_displays
+    }
+
+    pub const fn is_display_suspended(&self) -> bool {
+        self.display_suspended
+    }
+
+    pub fn fullscreen_states(&self) -> &[DisplayFullscreenState] {
+        &self.fullscreen_states
+    }
+
+    pub fn is_active_display_fullscreen(&self) -> bool {
+        let Some(active) = self.active_display.as_ref() else {
+            return false;
+        };
+        self.fullscreen_states
+            .iter()
+            .any(|s| s.is_fullscreen && s.display_uuid.eq_ignore_ascii_case(&active.uuid))
+    }
+
+    pub fn is_fullscreen_auto_hidden(&self) -> bool {
+        should_auto_hide_for_fullscreen(
+            self.app_config.fullscreen_auto_hide,
+            self.active_display.as_ref().map(|d| d.uuid.as_str()),
+            &self.fullscreen_states,
+            self.now_playing_bundle_id(),
+        )
+    }
+
+    fn now_playing_bundle_id(&self) -> Option<&str> {
+        if !self.media_active {
+            return None;
+        }
+        self.media.track().and_then(|t| t.provider.bundle_id())
+    }
+
+    pub fn should_show_compact_pill(&self) -> bool {
+        self.has_live_activity() && !self.display_suspended && !self.is_fullscreen_auto_hidden()
+    }
+
     pub const fn dimensions(&self) -> NotchDimensions {
         match self.phase {
             NotchPhase::WarmDormant | NotchPhase::DeepDormant => {
@@ -335,7 +387,9 @@ impl NotchMachine {
     /// Emits initial Tier 0 Dormant (or `CompactPill` if live activity is already active)
     /// commands when starting a live session.
     pub fn start_dormant(&mut self) -> Effects<PlatformCommand> {
-        if self.has_live_activity() {
+        if self.display_suspended {
+            self.enter_suspended()
+        } else if self.should_show_compact_pill() {
             self.enter_compact_pill()
         } else {
             self.enter_warm_dormant()
@@ -350,6 +404,8 @@ impl NotchMachine {
         self.dragging = false;
         self.close_fenced = false;
         self.share.set_for_scene(false, None, None);
+        self.display_suspended = false;
+        self.fullscreen_states.clear();
         self.media_active = matches!(phase, NotchPhase::CompactPill);
         let _ = self.battery.dismiss_alert();
         self.pending_hover_enter = None;
@@ -364,6 +420,12 @@ impl NotchMachine {
     pub fn handle(&mut self, event: PlatformEvent) -> Effects<PlatformCommand> {
         match event {
             PlatformEvent::DisplaysChanged(displays) => self.on_displays_changed(displays),
+            PlatformEvent::ActiveDisplayChanged { display_uuid } => {
+                self.on_active_display_changed(display_uuid)
+            }
+            PlatformEvent::FullscreenStateChanged(states) => {
+                self.on_fullscreen_state_changed(states)
+            }
             PlatformEvent::PointerEnteredNotch => self.on_pointer_entered(),
             PlatformEvent::PointerLeftNotch => self.on_pointer_left(),
             PlatformEvent::DragEnteredNotch => self.on_drag_entered(),
@@ -531,31 +593,136 @@ impl NotchMachine {
     }
 
     fn on_displays_changed(&mut self, displays: Vec<DisplayGeometry>) -> Effects<PlatformCommand> {
-        let prev_id = self.active_display.as_ref().map(|d| d.display_id);
-        let selected = displays
-            .iter()
-            .find(|d| d.is_primary)
-            .or_else(|| displays.first())
-            .cloned();
+        self.connected_displays = displays;
+        self.reconcile_display_selection()
+    }
 
-        self.geometry = selected
-            .as_ref()
-            .map(NotchGeometry::from_display)
-            .unwrap_or_else(NotchGeometry::fallback);
-        let next_id = selected.as_ref().map(|d| d.display_id);
-        self.active_display = selected;
+    fn on_active_display_changed(
+        &mut self,
+        display_uuid: Option<String>,
+    ) -> Effects<PlatformCommand> {
+        if self.active_display_uuid_hint == display_uuid {
+            return Effects::none();
+        }
+        self.active_display_uuid_hint = display_uuid;
+        if self.connected_displays.is_empty() {
+            return Effects::none();
+        }
+        self.reconcile_display_selection()
+    }
 
-        if next_id.is_some() && next_id != prev_id {
-            Effects::one(PlatformCommand::SetOverlayDisplay {
-                display_id: next_id,
-            })
-        } else {
-            Effects::none()
+    fn on_fullscreen_state_changed(
+        &mut self,
+        states: Vec<DisplayFullscreenState>,
+    ) -> Effects<PlatformCommand> {
+        if self.fullscreen_states == states {
+            return Effects::none();
+        }
+        let prev_alert = self.battery.has_active_alert();
+        self.fullscreen_states = states;
+        self.reconcile_live_activity(prev_alert)
+    }
+
+    fn reconcile_display_selection(&mut self) -> Effects<PlatformCommand> {
+        let was_suspended = self.display_suspended;
+        let prev_display = self.active_display.clone();
+        let prev_display_id = prev_display.as_ref().map(|d| d.display_id);
+        let prev_geometry = self.geometry;
+        let prev_auto_hidden = self.is_fullscreen_auto_hidden();
+        let prev_alert = self.battery.has_active_alert();
+
+        let selection = resolve_target_display(
+            &self.connected_displays,
+            self.app_config.preferred_display_uuid.as_deref(),
+            self.app_config.auto_switch_display,
+            self.active_display_uuid_hint.as_deref(),
+        );
+
+        match selection {
+            DisplaySelection::Preferred(selected)
+            | DisplaySelection::Primary(selected)
+            | DisplaySelection::Fallback(selected) => {
+                self.display_suspended = false;
+                self.geometry = NotchGeometry::from_display(&selected);
+                let target_changed = was_suspended
+                    || prev_display.as_ref().is_none_or(|prev| {
+                        prev.display_id != selected.display_id
+                            || prev.frame != selected.frame
+                            || prev_geometry != self.geometry
+                    });
+                let switched_monitor =
+                    prev_display_id.is_some_and(|prev_id| prev_id != selected.display_id);
+                let next_id = selected.display_id;
+                self.active_display = Some(selected);
+
+                let mut effects = Effects::none();
+                let mut cleared_hover = false;
+                if switched_monitor && self.phase != NotchPhase::ExpandedNotch {
+                    if self.hovered {
+                        self.hovered = false;
+                        cleared_hover = true;
+                    }
+                    effects.extend(self.cancel_hover_enter());
+                }
+                if target_changed {
+                    effects.push(PlatformCommand::SetOverlayDisplay {
+                        display_id: Some(next_id),
+                    });
+                }
+                if was_suspended {
+                    if self.should_show_compact_pill() {
+                        effects.extend(self.enter_compact_pill());
+                    } else {
+                        effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: true });
+                    }
+                } else if self.is_fullscreen_auto_hidden() != prev_auto_hidden {
+                    effects.extend(self.reconcile_live_activity(prev_alert));
+                }
+                if cleared_hover
+                    && self.phase == NotchPhase::WarmDormant
+                    && !self.dragging
+                    && self.pending_deep_dormant.is_none()
+                {
+                    if self.config.deep_dormant_timeout.is_zero() {
+                        effects.extend(self.enter_deep_dormant(false));
+                    } else {
+                        effects.extend(self.arm_deep_dormant());
+                    }
+                }
+                effects
+            }
+            DisplaySelection::Suspended => {
+                self.display_suspended = true;
+                self.active_display = None;
+                self.geometry = NotchGeometry::fallback();
+                if was_suspended && self.phase == NotchPhase::DeepDormant {
+                    Effects::none()
+                } else {
+                    self.enter_suspended()
+                }
+            }
         }
     }
 
+    fn enter_suspended(&mut self) -> Effects<PlatformCommand> {
+        self.hovered = false;
+        self.dragging = false;
+        self.close_fenced = false;
+        let mut effects = self.share.cancel_active();
+        effects.extend(self.cancel_all_timers());
+        self.phase = NotchPhase::DeepDormant;
+        self.shelf.set_notch_dragging(false);
+        let _ = self.shelf.clear_thumbnails();
+        self.media.clear_artwork_cache();
+        effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
+        effects.push(PlatformCommand::ParkGpuSurface);
+        effects.push(PlatformCommand::TrimEphemeralCaches);
+        effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: false });
+        effects
+    }
+
     fn on_pointer_entered(&mut self) -> Effects<PlatformCommand> {
-        if self.hovered {
+        if self.display_suspended || self.hovered {
             return Effects::none();
         }
         self.hovered = true;
@@ -603,6 +770,9 @@ impl NotchMachine {
     }
 
     fn on_drag_entered(&mut self) -> Effects<PlatformCommand> {
+        if self.display_suspended {
+            return Effects::none();
+        }
         if self.dragging
             && self.phase == NotchPhase::ExpandedNotch
             && self.active_tab == NotchTab::Shelf
@@ -649,6 +819,9 @@ impl NotchMachine {
     }
 
     fn on_toggle(&mut self) -> Effects<PlatformCommand> {
+        if self.display_suspended {
+            return Effects::none();
+        }
         match self.phase {
             NotchPhase::WarmDormant | NotchPhase::DeepDormant | NotchPhase::CompactPill => {
                 self.expand()
@@ -684,6 +857,9 @@ impl NotchMachine {
         &mut self,
         paths: Vec<std::path::PathBuf>,
     ) -> Effects<PlatformCommand> {
+        if self.display_suspended {
+            return Effects::none();
+        }
         self.dragging = false;
         self.shelf.set_notch_dragging(false);
         let items: Vec<ShareFileSpec> = paths
@@ -767,10 +943,12 @@ impl NotchMachine {
 
     fn on_media_playback_updated(&mut self, track: MediaTrack) -> Effects<PlatformCommand> {
         let prev_alert = self.battery.has_active_alert();
+        let prev_auto_hidden = self.is_fullscreen_auto_hidden();
         let (desired_active, mut effects) =
             self.media.on_playback_updated(track, self.media_active);
-        if self.media_active != desired_active {
-            self.media_active = desired_active;
+        let active_changed = self.media_active != desired_active;
+        self.media_active = desired_active;
+        if active_changed || self.is_fullscreen_auto_hidden() != prev_auto_hidden {
             effects.extend(self.reconcile_live_activity(prev_alert));
         }
         effects
@@ -778,9 +956,11 @@ impl NotchMachine {
 
     fn on_media_playback_cleared(&mut self) -> Effects<PlatformCommand> {
         let prev_alert = self.battery.has_active_alert();
+        let prev_auto_hidden = self.is_fullscreen_auto_hidden();
         let mut effects = self.media.on_playback_cleared();
-        if self.media_active {
-            self.media_active = false;
+        let active_changed = self.media_active;
+        self.media_active = false;
+        if active_changed || self.is_fullscreen_auto_hidden() != prev_auto_hidden {
             effects.extend(self.reconcile_live_activity(prev_alert));
         }
         effects
@@ -796,13 +976,18 @@ impl NotchMachine {
         now_secs: f64,
     ) -> Effects<PlatformCommand> {
         let prev_alert = self.battery.has_active_alert();
+        let prev_auto_hidden = self.is_fullscreen_auto_hidden();
         let (desired_active, mut effects) =
             self.media
                 .on_transport(command, now_secs, self.media_active);
+        let mut active_changed = false;
         if let Some(active) = desired_active
             && self.media_active != active
         {
             self.media_active = active;
+            active_changed = true;
+        }
+        if active_changed || self.is_fullscreen_auto_hidden() != prev_auto_hidden {
             effects.extend(self.reconcile_live_activity(prev_alert));
         }
         effects
@@ -832,7 +1017,10 @@ impl NotchMachine {
     }
 
     fn reconcile_live_activity(&mut self, prev_alert: bool) -> Effects<PlatformCommand> {
-        if self.has_live_activity() {
+        if self.display_suspended {
+            return Effects::none();
+        }
+        if self.should_show_compact_pill() {
             match self.phase {
                 NotchPhase::WarmDormant | NotchPhase::DeepDormant => self.enter_compact_pill(),
                 NotchPhase::CompactPill => {
@@ -932,6 +1120,12 @@ impl NotchMachine {
         let hover_changed = next.hover_delay_ms != self.app_config.hover_delay_ms;
         let leave_changed = next.leave_delay_ms != self.app_config.leave_delay_ms;
         let deep_dormant_changed = next.deep_dormant_secs != self.app_config.deep_dormant_secs;
+        let display_pref_changed = next.preferred_display_uuid
+            != self.app_config.preferred_display_uuid
+            || next.auto_switch_display != self.app_config.auto_switch_display;
+        let fullscreen_policy_changed =
+            next.fullscreen_auto_hide != self.app_config.fullscreen_auto_hide;
+        let prev_alert = self.battery.has_active_alert();
         let excluded = next.exclude_from_capture;
         let visible = next.show_menu_bar_icon;
         let calendar_enabled = next.calendar_enabled;
@@ -971,6 +1165,12 @@ impl NotchMachine {
         if deep_dormant_changed {
             effects.extend(self.reschedule_deep_dormant_if_needed(prev_deep_timeout));
         }
+        if display_pref_changed && !self.connected_displays.is_empty() {
+            effects.extend(self.reconcile_display_selection());
+        }
+        if fullscreen_policy_changed {
+            effects.extend(self.reconcile_live_activity(prev_alert));
+        }
         effects.push(PlatformCommand::SaveConfig(Box::new(
             self.app_config.clone(),
         )));
@@ -1007,7 +1207,7 @@ impl NotchMachine {
             }
             TimerKind::DeepDormant => {
                 if self.phase == NotchPhase::WarmDormant
-                    && !self.has_live_activity()
+                    && !self.should_show_compact_pill()
                     && !self.hovered
                     && !self.dragging
                     && self.pending_deep_dormant == Some(attempt)
@@ -1077,7 +1277,9 @@ impl NotchMachine {
 
     fn collapse_from_expanded(&mut self) -> Effects<PlatformCommand> {
         self.share.clear_transient_on_collapse();
-        if self.has_live_activity() {
+        if self.display_suspended {
+            self.enter_suspended()
+        } else if self.should_show_compact_pill() {
             self.enter_compact_pill()
         } else {
             self.enter_warm_dormant()

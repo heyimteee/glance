@@ -124,6 +124,26 @@ mod imp {
             .unwrap_or_else(NotchGeometry::fallback)
     }
 
+    /// Resolves the persistent ColorSync UUID of the currently active/focused display
+    /// (`NSScreen::mainScreen`), used for `auto_switch_display` fallback tracking.
+    pub fn active_display_uuid(mtm: MainThreadMarker) -> Option<String> {
+        let screen = NSScreen::mainScreen(mtm)?;
+        let screen_number_key = NSString::from_str("NSScreenNumber");
+        let display_id = screen
+            .deviceDescription()
+            .objectForKey(&screen_number_key)
+            .and_then(|obj| {
+                obj.downcast_ref::<NSNumber>()
+                    .map(NSNumber::unsignedIntValue)
+            })?;
+        display_uuid(display_id)
+    }
+
+    /// Convenience main-thread wrapper for [`active_display_uuid`].
+    pub fn current_active_display_uuid() -> Option<String> {
+        MainThreadMarker::new().and_then(active_display_uuid)
+    }
+
     /// Convenience main-thread wrapper for callers outside `glance-macos` so `objc2`
     /// types never leak across the crate seam. Returns an empty list if called off
     /// the macOS main thread.
@@ -198,6 +218,7 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 pub use imp::{
-    DisplayObserver, connected_displays, current_displays, display_uuid,
-    install_screen_change_observer, main_display_id, primary_notch_geometry,
+    DisplayObserver, active_display_uuid, connected_displays, current_active_display_uuid,
+    current_displays, display_uuid, install_screen_change_observer, main_display_id,
+    primary_notch_geometry,
 };

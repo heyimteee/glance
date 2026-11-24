@@ -1,8 +1,12 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use glance_core::display::{NotchDimensions, NotchGeometry};
+use glance_core::config::{AppConfig, FullscreenAutoHide};
+use glance_core::display::{
+    DisplayFullscreenState, DisplayGeometry, NotchDimensions, NotchGeometry, Rect,
+};
 use glance_core::machine::{NotchConfig, NotchPhase, NotchTab};
+use glance_core::media::{MediaProvider, MediaTrack, PlaybackState, RepeatMode};
 use glance_core::platform::{OverlayInputMode, PlatformCommand, PlatformEvent};
 use glance_ui::notch_shell::{
     KEY_NOTCH_CORE, KEY_NOTCH_SHOULDER_LEFT, KEY_NOTCH_SHOULDER_RIGHT, KEY_NOTCH_SILHOUETTE,
@@ -331,4 +335,149 @@ fn collapsing_mid_spring_into_warm_dormant_settles_immediately_with_no_residual_
         due >= 59.5,
         "expected only the 60s DeepDormant deadline, got wake at {due:.3}s"
     );
+}
+
+#[test]
+fn multimonitor_switch_and_fullscreen_auto_hide_recalculate_bounds_stop_live_ticks_and_park_cleanly()
+ {
+    let macbook = DisplayGeometry {
+        uuid: "MACBOOK-UUID".into(),
+        display_id: 1,
+        name: Some("Built-in Retina Display".into()),
+        frame: Rect::new(0.0, 0.0, 1512.0, 982.0),
+        visible_frame: Rect::new(0.0, 38.0, 1512.0, 944.0),
+        scale: 2.0,
+        safe_area_top: 38.0,
+        aux_top_left_width: 646.0,
+        aux_top_right_width: 646.0,
+        is_primary: true,
+    };
+    let studio = DisplayGeometry {
+        uuid: "STUDIO-UUID".into(),
+        display_id: 2,
+        name: Some("Studio Display".into()),
+        frame: Rect::new(1512.0, 0.0, 2560.0, 1440.0),
+        visible_frame: Rect::new(1512.0, 25.0, 2560.0, 1415.0),
+        scale: 2.0,
+        safe_area_top: 0.0,
+        aux_top_left_width: 0.0,
+        aux_top_right_width: 0.0,
+        is_primary: false,
+    };
+
+    let app_config = AppConfig {
+        preferred_display_uuid: Some("MACBOOK-UUID".into()),
+        auto_switch_display: true,
+        fullscreen_auto_hide: FullscreenAutoHide::AnyApp,
+        deep_dormant_secs: 2,
+        ..AppConfig::default()
+    };
+    let commands = Arc::new(Mutex::new(Vec::new()));
+    let sink_log = Arc::clone(&commands);
+    let state = NotchShellState::from_app_config(app_config, NotchGeometry::fallback())
+        .with_command_sink(Arc::new(move |cmd| {
+            if let Ok(mut guard) = sink_log.lock() {
+                guard.push(cmd);
+            }
+        }));
+
+    let mut rt = Runtime::new(
+        state,
+        view,
+        NotchDimensions::overlay_canvas_size(),
+        Env::new(true, 2.0),
+    );
+    rt.poll = Some(poll);
+    rt.on_key = Some(on_key);
+    rt.frame(0.0);
+
+    // 1. Start on notched MacBook with active playing Spotify track.
+    rt.update(|s, tx| {
+        let _ = s.set_displays(vec![macbook.clone(), studio.clone()], tx);
+        let _ = s.dispatch(
+            PlatformEvent::MediaPlaybackUpdated(MediaTrack {
+                provider: MediaProvider::Spotify,
+                track_id: "sp-ui-1".into(),
+                title: "Midnight City".into(),
+                artist: "M83".into(),
+                album: "Hurry Up".into(),
+                duration_secs: 240.0,
+                position_secs: 30.0,
+                position_timestamp_secs: 0.0,
+                playback_state: PlaybackState::Playing,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+                artwork_key: None,
+            }),
+            tx,
+        );
+    });
+    step_seconds(&mut rt, 0.4);
+
+    let (mac_sil, _) = rt
+        .presented(KEY_NOTCH_SILHOUETTE)
+        .expect("CompactPill silhouette on MacBook");
+    assert_rect_approx(mac_sil, [169.0, 0.0, 342.0, 38.0], 0.5);
+
+    // 2. Switch display to non-notched Studio Display (macbook disconnects) -> height recalculates to 25pt.
+    commands.lock().expect("commands lock").clear();
+    rt.update(|s, tx| {
+        let _ = s.set_displays(vec![studio.clone()], tx);
+    });
+    step_seconds(&mut rt, 0.4);
+
+    assert!(commands.lock().expect("commands lock").contains(
+        &PlatformCommand::SetOverlayDisplay {
+            display_id: Some(2)
+        }
+    ));
+    let (studio_sil, _) = rt
+        .presented(KEY_NOTCH_SILHOUETTE)
+        .expect("CompactPill silhouette on Studio");
+    assert_rect_approx(studio_sil, [180.0, 0.0, 320.0, 25.0], 0.5);
+
+    // 3. Studio enters full-screen -> auto-hides to WarmDormant, strips hit regions & stops 12 Hz spectrum ticks.
+    commands.lock().expect("commands lock").clear();
+    rt.update(|s, tx| {
+        let _ = s.dispatch(
+            PlatformEvent::FullscreenStateChanged(vec![DisplayFullscreenState {
+                display_uuid: "STUDIO-UUID".into(),
+                is_fullscreen: true,
+                app_bundle_ids: vec!["com.apple.Safari".into()],
+            }]),
+            tx,
+        );
+    });
+    let animating = rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::WarmDormant);
+    assert!(!animating);
+    assert!(rt.hit_regions().is_empty());
+    assert!(rt.presented(KEY_NOTCH_SILHOUETTE).is_none());
+    // Step past any previously queued 80 ms spectrum tick -> ONLY the 2 s DeepDormant wake remains.
+    step_seconds(&mut rt, 0.15);
+    let next_wake = rt.wake_deadline().expect("2s DeepDormant wake");
+    assert!(
+        next_wake > rt.clock + 1.5,
+        "spectrum live ticks must stop while full-screen auto-hidden (next_wake={next_wake:.3}, now={:.3})",
+        rt.clock
+    );
+
+    // 4. Advance past 2s quiet window -> parks Metal in DeepDormant with zero remaining wakes.
+    step_seconds(&mut rt, 2.0);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::DeepDormant);
+    assert_eq!(rt.wake_deadline(), None);
+    assert!(
+        commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::ParkGpuSurface)
+    );
+
+    // 5. Exit full-screen -> immediately restores CompactPill on Studio Display.
+    rt.update(|s, tx| {
+        let _ = s.dispatch(PlatformEvent::FullscreenStateChanged(Vec::new()), tx);
+    });
+    step_seconds(&mut rt, 0.4);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::CompactPill);
+    assert!(rt.presented(KEY_NOTCH_SILHOUETTE).is_some());
 }

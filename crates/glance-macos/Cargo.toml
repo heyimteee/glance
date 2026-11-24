@@ -64,6 +64,8 @@ objc2-core-graphics = { workspace = true, features = [
     "CGDirectDisplay",
     "CGGeometry",
     "CGImage",
+    "CGWindow",
+    "CGWindowLevel",
 ] }
 objc2-event-kit = { workspace = true, features = [
     "std",
@@ -139,6 +141,10 @@ harness = false
 
 [[test]]
 name = "battery_live"
+harness = false
+
+[[test]]
+name = "fullscreen_live"
 harness = false
 
 [[test]]
