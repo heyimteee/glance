@@ -110,11 +110,12 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    /// Derives the pure notch hover/leave timing configuration from these preferences.
+    /// Derives the pure notch hover/leave/dormancy timing configuration from these preferences.
     pub const fn notch_config(&self) -> NotchConfig {
         NotchConfig {
             hover_delay: Duration::from_millis(self.hover_delay_ms),
             leave_delay: Duration::from_millis(self.leave_delay_ms),
+            deep_dormant_timeout: self.deep_dormant_timeout(),
         }
     }
 

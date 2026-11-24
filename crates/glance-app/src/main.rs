@@ -4,16 +4,15 @@ use std::cell::RefCell;
 use std::sync::Arc;
 #[cfg(target_os = "macos")]
 use std::sync::Mutex;
+use std::time::Duration;
 
 use glance_core::calendar::{
     CalendarAuthStatus, CalendarColor, CalendarDaySnapshot, CalendarItem, CalendarItemKind,
 };
 use glance_core::config::{AppConfig, ConfigLoadStatus, ConfigStore};
 use glance_core::display::{DisplayGeometry, NotchDimensions, NotchGeometry};
-use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase};
-#[cfg(target_os = "macos")]
-use glance_core::platform::PlatformEvent;
-use glance_core::platform::{PlatformCommand, SettingsTab};
+use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
+use glance_core::platform::{OverlayInputMode, PlatformCommand, PlatformEvent, SettingsTab};
 use glance_ui::notch_shell::{self, NotchShellState};
 use rune::{
     Align, App, AppHandle, AppSpec, DisplayTarget, GpuBackend, KeyPolicy, NativeDisplayId,
@@ -28,10 +27,29 @@ type CalendarSlot = Arc<Mutex<Option<glance_macos::calendar::LazyEventKitAdapter
 thread_local! {
     static DISPLAY_OBSERVER: RefCell<Option<glance_macos::display::DisplayObserver>> =
         const { RefCell::new(None) };
+    static EDGE_MONITOR: RefCell<Option<glance_macos::hover::GlobalEdgeMonitor>> =
+        const { RefCell::new(None) };
     static STATUS_ITEM: RefCell<Option<glance_macos::tray::StatusItemController>> =
         const { RefCell::new(None) };
     static CALENDAR_ADAPTER: RefCell<Option<CalendarSlot>> =
         const { RefCell::new(None) };
+}
+
+fn notch_config_with_env_overrides(app_config: &AppConfig) -> NotchConfig {
+    let mut cfg = app_config.notch_config();
+    if let Some(ms) = std::env::var("GLANCE_DEEP_DORMANT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        cfg.deep_dormant_timeout = Duration::from_millis(ms);
+    }
+    if let Some(ms) = std::env::var("GLANCE_HOVER_DELAY_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        cfg.hover_delay = Duration::from_millis(ms);
+    }
+    cfg
 }
 
 // Deterministic scene timestamp: 2026-11-24 10:15:00 UTC.
@@ -95,10 +113,26 @@ fn notch_app_spec() -> AppSpec<NotchShellState> {
         init: || NotchShellState::new(NotchConfig::default(), NotchGeometry::macbook_pro_default()),
         view: notch_shell::view,
         scenes: &[
-            ("closed", |s| s.set_scene_phase(NotchPhase::Closed)),
-            ("expanded", |s| s.set_scene_phase(NotchPhase::Expanded)),
+            ("warm-dormant", |s| {
+                s.set_scene_phase(NotchPhase::WarmDormant);
+            }),
+            ("deep-dormant", |s| {
+                s.set_scene_phase(NotchPhase::DeepDormant);
+            }),
+            ("compact-pill", |s| {
+                s.set_scene_phase(NotchPhase::CompactPill);
+            }),
+            ("expanded", |s| {
+                s.set_scene_tab(NotchTab::Home);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+            }),
+            ("expanded-shelf", |s| {
+                s.set_scene_tab(NotchTab::Shelf);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+            }),
             ("expanded-calendar", |s| {
-                s.set_scene_phase(NotchPhase::Expanded);
+                s.set_scene_tab(NotchTab::Home);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
                 s.set_calendar_scene(
                     CalendarAuthStatus::Authorized,
                     Some(sample_calendar_scene_snapshot()),
@@ -106,15 +140,18 @@ fn notch_app_spec() -> AppSpec<NotchShellState> {
                 );
             }),
             ("expanded-calendar-request", |s| {
-                s.set_scene_phase(NotchPhase::Expanded);
+                s.set_scene_tab(NotchTab::Home);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
                 s.set_calendar_scene(CalendarAuthStatus::NotDetermined, None, SCENE_NOW_UTC);
             }),
             ("expanded-calendar-denied", |s| {
-                s.set_scene_phase(NotchPhase::Expanded);
+                s.set_scene_tab(NotchTab::Home);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
                 s.set_calendar_scene(CalendarAuthStatus::Denied, None, SCENE_NOW_UTC);
             }),
             ("expanded-calendar-empty", |s| {
-                s.set_scene_phase(NotchPhase::Expanded);
+                s.set_scene_tab(NotchTab::Home);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
                 s.set_calendar_scene(
                     CalendarAuthStatus::Authorized,
                     Some(CalendarDaySnapshot::from_epoch_and_offset(
@@ -125,10 +162,10 @@ fn notch_app_spec() -> AppSpec<NotchShellState> {
                     SCENE_NOW_UTC,
                 );
             }),
-            ("closed-non-notched", |s| {
+            ("compact-non-notched", |s| {
                 *s.machine_mut() =
                     NotchMachine::with_geometry(NotchConfig::default(), NotchGeometry::fallback());
-                s.set_scene_phase(NotchPhase::Closed);
+                s.set_scene_phase(NotchPhase::CompactPill);
             }),
         ],
         fonts: &[],
@@ -161,16 +198,24 @@ fn load_runtime_config() -> (Option<Arc<ConfigStore>>, AppConfig) {
     }
 }
 
-fn primary_display_and_geometry(displays: &[DisplayGeometry]) -> (DisplayTarget, NotchGeometry) {
+fn primary_display_and_geometry(
+    displays: &[DisplayGeometry],
+) -> (DisplayTarget, Option<u32>, NotchGeometry) {
     let primary = displays
         .iter()
         .find(|d| d.is_primary)
         .or_else(|| displays.first());
-    let target = primary.map_or(DisplayTarget::Primary, |d| {
-        DisplayTarget::Native(NativeDisplayId::MacOS(d.display_id))
+    let primary_id = primary.map(|d| d.display_id);
+    let target = primary_id.map_or(DisplayTarget::Primary, |id| {
+        DisplayTarget::Native(NativeDisplayId::MacOS(id))
     });
     let geometry = primary.map_or_else(NotchGeometry::fallback, NotchGeometry::from_display);
-    (target, geometry)
+    (target, primary_id, geometry)
+}
+
+fn trim_ephemeral_caches() {
+    glance_macos::memory::trim_malloc_zones();
+    glance_macos::memory::schedule_deferred_malloc_trim(200);
 }
 
 fn handle_open_settings(tab: SettingsTab) {
@@ -201,9 +246,58 @@ fn wire_overlay_command_sink(
                 DisplayTarget::Native(NativeDisplayId::MacOS(id))
             });
             cmd_overlay.set_display(target);
+            #[cfg(target_os = "macos")]
+            EDGE_MONITOR.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut()
+                    && let Some(monitor) = guard.as_mut()
+                {
+                    monitor.set_target_display(display_id);
+                }
+            });
         }
         PlatformCommand::ResizeOverlay { width, height } => {
             cmd_overlay.resize((width, height));
+        }
+        PlatformCommand::SetOverlayInput(mode) => {
+            let input = match mode {
+                OverlayInputMode::None => OverlayInput::None,
+                OverlayInputMode::Regions => OverlayInput::Regions,
+            };
+            cmd_overlay.set_input(input);
+        }
+        PlatformCommand::ShowOverlay => {
+            cmd_overlay.show();
+        }
+        PlatformCommand::EnterWarmDormant => {
+            // In WarmDormant, `view()` renders an empty transparent root with `OverlayInput::None`
+            // at compact 260x44 size: resign key status immediately, stop CVDisplayLink & pointer
+            // polling after 1 clear frame, and purge free malloc magazines while keeping the Metal
+            // surface warm for sub-5 ms reveal without burning CPU.
+            glance_macos::hover::resign_key_window();
+            if cmd_overlay.window_number().is_none() {
+                cmd_overlay.show();
+            }
+            glance_macos::memory::schedule_deferred_malloc_trim(200);
+        }
+        PlatformCommand::ParkGpuSurface => {
+            // Configured with `release_gpu_when_hidden()`: hiding immediately drops the Metal
+            // surface, CAMetalLayer drawables, NSPanel, Gpu, and Renderer on macOS.
+            cmd_overlay.hide();
+        }
+        PlatformCommand::TrimEphemeralCaches => {
+            trim_ephemeral_caches();
+        }
+        PlatformCommand::SetPassiveEdgeMonitor { enabled } => {
+            #[cfg(target_os = "macos")]
+            EDGE_MONITOR.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut()
+                    && let Some(monitor) = guard.as_mut()
+                {
+                    monitor.set_enabled(enabled);
+                }
+            });
+            #[cfg(not(target_os = "macos"))]
+            let _ = enabled;
         }
         PlatformCommand::RequestOverlayKeys => {
             cmd_overlay.request_keys();
@@ -279,6 +373,7 @@ fn wire_overlay_command_sink(
     overlay.update(move |state, tx| {
         state.set_command_sink(sink);
         let _ = state.set_displays(initial_displays, tx);
+        let _ = state.start_dormant(tx);
     });
 }
 
@@ -304,6 +399,11 @@ fn with_lazy_calendar(
 fn on_quit(_state: &mut NotchShellState, _tx: &mut Tx) {
     #[cfg(target_os = "macos")]
     {
+        EDGE_MONITOR.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                let _ = guard.take();
+            }
+        });
         STATUS_ITEM.with(|slot| {
             if let Ok(mut guard) = slot.try_borrow_mut() {
                 let _ = guard.take();
@@ -325,7 +425,10 @@ fn on_quit(_state: &mut NotchShellState, _tx: &mut Tx) {
     }
 }
 
-fn attach_native_notch_overlay(app: &mut App<NotchShellState>) {
+fn attach_native_notch_overlay(
+    app: &mut App<NotchShellState>,
+    app_handle: AppHandle<NotchShellState>,
+) {
     let (config_store, initial_config) = load_runtime_config();
 
     #[cfg(target_os = "macos")]
@@ -333,11 +436,13 @@ fn attach_native_notch_overlay(app: &mut App<NotchShellState>) {
     #[cfg(not(target_os = "macos"))]
     let initial_displays = Vec::new();
 
-    let (display_target, initial_geometry) = primary_display_and_geometry(&initial_displays);
+    let (display_target, primary_id, initial_geometry) =
+        primary_display_and_geometry(&initial_displays);
+    let effective_notch_config = notch_config_with_env_overrides(&initial_config);
 
     let mut overlay_spec = OverlaySpec::new(
         "Glance Notch",
-        NotchDimensions::overlay_canvas_size(),
+        NotchDimensions::warm_dormant_canvas_size(),
         notch_shell::view,
     );
     overlay_spec.edge = ScreenEdge::Top;
@@ -359,10 +464,12 @@ fn attach_native_notch_overlay(app: &mut App<NotchShellState>) {
             level: OverlayLevel::AboveOverlays,
             exclude_from_capture: initial_config.exclude_from_capture,
             keys: KeyPolicy::OnDemand,
-            input: OverlayInput::Regions,
+            input: OverlayInput::None,
             prewarm: true,
             xwayland_input: false,
         })
+        .release_gpu_when_hidden()
+        .animate_reveal()
         .poll(notch_shell::poll)
         .on_key(notch_shell::on_key);
 
@@ -372,13 +479,31 @@ fn attach_native_notch_overlay(app: &mut App<NotchShellState>) {
         exclude_from_capture: initial_config.exclude_from_capture,
     };
 
-    let app_handle = app.handle();
-    let initial_state = NotchShellState::from_app_config(initial_config, initial_geometry);
+    let mut initial_state = NotchShellState::from_app_config(initial_config, initial_geometry);
+    if effective_notch_config != initial_state.machine().config() {
+        initial_state
+            .machine_mut()
+            .set_config(effective_notch_config);
+    }
     let overlay = app.overlay(configured, initial_state);
-    wire_overlay_command_sink(&overlay, app_handle, config_store, initial_displays);
 
     #[cfg(target_os = "macos")]
     {
+        let edge_overlay = overlay.clone();
+        if let Some(monitor) = glance_macos::hover::install_passive_edge_monitor(
+            initial_displays.clone(),
+            primary_id,
+            move |wake_event| {
+                edge_overlay.update(move |state, tx| {
+                    let _ = state.dispatch(wake_event.into_platform_event(), tx);
+                });
+            },
+        ) {
+            EDGE_MONITOR.with(|slot| {
+                *slot.borrow_mut() = Some(monitor);
+            });
+        }
+
         let tray_overlay = overlay.clone();
         if let Some(controller) =
             glance_macos::tray::install_status_item(tray_config, move |action| {
@@ -395,6 +520,13 @@ fn attach_native_notch_overlay(app: &mut App<NotchShellState>) {
         let observer_overlay = overlay.clone();
         if let Some(observer) =
             glance_macos::display::install_screen_change_observer(move |updated_displays| {
+                EDGE_MONITOR.with(|slot| {
+                    if let Ok(mut guard) = slot.try_borrow_mut()
+                        && let Some(monitor) = guard.as_mut()
+                    {
+                        monitor.set_displays(updated_displays.clone());
+                    }
+                });
                 observer_overlay.update(move |state, tx| {
                     let _ = state.set_displays(updated_displays, tx);
                 });
@@ -405,12 +537,208 @@ fn attach_native_notch_overlay(app: &mut App<NotchShellState>) {
             });
         }
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = primary_id;
 
-    overlay.show();
+    wire_overlay_command_sink(&overlay, app_handle.clone(), config_store, initial_displays);
+
+    if std::env::var_os("GLANCE_DORMANT_PROBE").is_some() {
+        spawn_dormant_probe(overlay, app_handle);
+    }
+}
+
+/// Optional live macOS probe (`GLANCE_DORMANT_PROBE=1`) verifying WarmDormant footprint,
+/// zero idle drawable callbacks, sub-5 ms WarmDormant reveal, DeepDormant Metal parking
+/// (`window_number == None` & `surface_description == None`), idle CPU %, and clean unpark.
+fn spawn_dormant_probe(
+    overlay: OverlayHandle<NotchShellState>,
+    app_handle: AppHandle<NotchShellState>,
+) {
+    use std::time::Instant;
+
+    if let Err(err) = std::thread::Builder::new()
+        .name("glance-dormant-probe".into())
+        .spawn(move || {
+            let mb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+
+            // 1. Settle startup WarmDormant (past Apple Metal driver's launch cache init),
+            //    then sample a clean 2.0s steady-state idle window.
+            std::thread::sleep(Duration::from_millis(3000));
+            let s_init0 = overlay.surface_stats();
+            let m_init0 = glance_macos::memory::current_process_metrics().unwrap_or_default();
+            let t_init0 = Instant::now();
+            std::thread::sleep(Duration::from_millis(2000));
+            let dt_init = t_init0.elapsed().as_secs_f64();
+            let s_init1 = overlay.surface_stats();
+            let m_init1 = glance_macos::memory::current_process_metrics().unwrap_or_default();
+            let init_cpu_pct =
+                ((m_init1.cpu_seconds - m_init0.cpu_seconds).max(0.0) / dt_init) * 100.0;
+            println!(
+                "PROBE warm_dormant_initial footprint_mb={:.2} resident_mb={:.2} cpu_pct={:.4} presents_delta={} redraws_delta={} turns_delta={} wakes_delta={} pacing={} window_number={:?}",
+                mb(m_init1.phys_footprint_bytes),
+                mb(m_init1.resident_bytes),
+                init_cpu_pct,
+                s_init1
+                    .totals
+                    .presents
+                    .saturating_sub(s_init0.totals.presents),
+                s_init1
+                    .totals
+                    .redraws
+                    .saturating_sub(s_init0.totals.redraws),
+                s_init1.totals.turns.saturating_sub(s_init0.totals.turns),
+                s_init1.totals.wakes.saturating_sub(s_init0.totals.wakes),
+                s_init1.pacing,
+                overlay.window_number(),
+            );
+
+            // 2. First expand (warms CoreText fonts & layout once), settle 2.5s, measure ExpandedNotch.
+            let cold_presents = overlay.surface_stats().totals.presents;
+            let cold_start = Instant::now();
+            overlay.update(|state, tx| {
+                let _ = state.dispatch(PlatformEvent::PointerEnteredNotch, tx);
+            });
+            let mut cold_reveal_ms = -1.0;
+            while cold_start.elapsed() < Duration::from_secs(2) {
+                if overlay.surface_stats().totals.presents > cold_presents {
+                    cold_reveal_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
+                    break;
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            std::thread::sleep(Duration::from_millis(2500));
+            let expanded_m = glance_macos::memory::current_process_metrics().unwrap_or_default();
+            println!(
+                "PROBE expanded footprint_mb={:.2} cold_first_reveal_ms={:.3} window_number={:?}",
+                mb(expanded_m.phys_footprint_bytes),
+                cold_reveal_ms,
+                overlay.window_number(),
+            );
+
+            // 3. Collapse into post-close WarmDormant, allow Metal driver purge threads to settle,
+            //    then sample a clean 2.5s steady-state idle window.
+            overlay.update(|state, tx| {
+                let _ = state.dispatch(PlatformEvent::EscapePressed, tx);
+            });
+            std::thread::sleep(Duration::from_millis(3000));
+            let s0 = overlay.surface_stats();
+            let m0 = glance_macos::memory::current_process_metrics().unwrap_or_default();
+            let t0 = Instant::now();
+            std::thread::sleep(Duration::from_millis(2500));
+            let dt = t0.elapsed().as_secs_f64();
+            let s1 = overlay.surface_stats();
+            let m1 = glance_macos::memory::current_process_metrics().unwrap_or_default();
+            let warm_cpu_pct = ((m1.cpu_seconds - m0.cpu_seconds).max(0.0) / dt) * 100.0;
+            let warm_presents_delta = s1.totals.presents.saturating_sub(s0.totals.presents);
+            let warm_redraws_delta = s1.totals.redraws.saturating_sub(s0.totals.redraws);
+            let warm_turns_delta = s1.totals.turns.saturating_sub(s0.totals.turns);
+            let warm_wakes_delta = s1.totals.wakes.saturating_sub(s0.totals.wakes);
+            let warm_win = overlay.window_number();
+            println!(
+                "PROBE warm_dormant footprint_mb={:.2} resident_mb={:.2} cpu_pct={:.4} presents_delta={} redraws_delta={} turns_delta={} wakes_delta={} pacing={} window_number={:?} surface={:?}",
+                mb(m1.phys_footprint_bytes),
+                mb(m1.resident_bytes),
+                warm_cpu_pct,
+                warm_presents_delta,
+                warm_redraws_delta,
+                warm_turns_delta,
+                warm_wakes_delta,
+                s1.pacing,
+                warm_win,
+                overlay.surface_description(),
+            );
+
+            // 4. Measure WarmDormant -> ExpandedNotch reveal latency (retained surface + warm fonts).
+            let before = overlay.surface_stats().totals;
+            let reveal_start = Instant::now();
+            overlay.update(|state, tx| {
+                let _ = state.dispatch(PlatformEvent::PointerEnteredNotch, tx);
+            });
+            let mut redraw_ms = -1.0;
+            let mut present_ms = -1.0;
+            while reveal_start.elapsed() < Duration::from_secs(2) {
+                let now_totals = overlay.surface_stats().totals;
+                if redraw_ms < 0.0 && now_totals.redraws > before.redraws {
+                    redraw_ms = reveal_start.elapsed().as_secs_f64() * 1000.0;
+                }
+                if now_totals.presents > before.presents {
+                    present_ms = reveal_start.elapsed().as_secs_f64() * 1000.0;
+                    break;
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            println!(
+                "PROBE warm_reveal redraw_ms={:.3} present_ms={:.3} window_number={:?}",
+                redraw_ms,
+                present_ms,
+                overlay.window_number(),
+            );
+
+            // 5. Collapse back to WarmDormant, then wait for DeepDormant timeout to park Metal.
+            std::thread::sleep(Duration::from_millis(200));
+            overlay.update(|state, tx| {
+                let _ = state.dispatch(PlatformEvent::EscapePressed, tx);
+            });
+            let wait_start = Instant::now();
+            while wait_start.elapsed() < Duration::from_secs(15) {
+                if overlay.window_number().is_none() && overlay.surface_description().is_none() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            // Allow XNU / Metal teardown to settle, then sample 2.5s steady-state idle DeepDormant.
+            std::thread::sleep(Duration::from_millis(1500));
+            let ds0 = overlay.surface_stats();
+            let dm0 = glance_macos::memory::current_process_metrics().unwrap_or_default();
+            let dt0 = Instant::now();
+            std::thread::sleep(Duration::from_millis(2500));
+            let ddt = dt0.elapsed().as_secs_f64();
+            let ds1 = overlay.surface_stats();
+            let dm1 = glance_macos::memory::current_process_metrics().unwrap_or_default();
+            let deep_cpu_pct = ((dm1.cpu_seconds - dm0.cpu_seconds).max(0.0) / ddt) * 100.0;
+            println!(
+                "PROBE deep_dormant footprint_mb={:.2} peak_mb={:.2} resident_mb={:.2} cpu_pct={:.4} turns_delta={} wakes_delta={} pacing={} window_number={:?} surface={:?}",
+                mb(dm1.phys_footprint_bytes),
+                mb(dm1.footprint_peak_bytes),
+                mb(dm1.resident_bytes),
+                deep_cpu_pct,
+                ds1.totals.turns.saturating_sub(ds0.totals.turns),
+                ds1.totals.wakes.saturating_sub(ds0.totals.wakes),
+                ds1.pacing,
+                overlay.window_number(),
+                overlay.surface_description(),
+            );
+
+            // 6. Wake from DeepDormant via DragEnteredNotch and confirm clean Metal unpark.
+            let wake_start = Instant::now();
+            overlay.update(|state, tx| {
+                let _ = state.dispatch(PlatformEvent::DragEnteredNotch, tx);
+            });
+            let mut deep_wake_ms = -1.0;
+            while wake_start.elapsed() < Duration::from_secs(3) {
+                if overlay.window_number().is_some() && overlay.surface_description().is_some() {
+                    deep_wake_ms = wake_start.elapsed().as_secs_f64() * 1000.0;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            println!(
+                "PROBE deep_wake latency_ms={:.3} window_number={:?} surface={:?}",
+                deep_wake_ms,
+                overlay.window_number(),
+                overlay.surface_description(),
+            );
+
+            std::thread::sleep(Duration::from_millis(150));
+            app_handle.quit();
+        })
+    {
+        eprintln!("failed to spawn dormant probe thread: {err}");
+    }
 }
 
 fn main() {
-    rune::prewarm_gpu();
+    rune::prewarm_gpu_on(GpuBackend::Metal);
 
     let headless = rune::is_headless();
     rune::run_windows_with(RunOptions { accessory: true }, move |_displays| {
@@ -419,9 +747,10 @@ fn main() {
             .gpu_backend(GpuBackend::Metal)
             .windowless()
             .on_quit(on_quit);
+        let app_handle = app.handle();
 
         if !headless {
-            attach_native_notch_overlay(&mut app);
+            attach_native_notch_overlay(&mut app, app_handle);
         }
 
         vec![WindowSpec::from_app("notch", app).options(WindowOptions {

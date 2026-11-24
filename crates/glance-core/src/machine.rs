@@ -6,24 +6,56 @@ use crate::calendar::CalendarState;
 use crate::config::AppConfig;
 use crate::display::{DisplayGeometry, NotchDimensions, NotchGeometry};
 use crate::platform::{
-    PlatformBridge, PlatformCommand, PlatformEvent, SettingsTab, TimerKind, TrayAction,
+    OverlayInputMode, PlatformBridge, PlatformCommand, PlatformEvent, SettingsTab, TimerKind,
+    TrayAction,
 };
 
-/// High-level visual phase of the notch shell.
+/// High-level lifecycle and visual tier of the Glance notch shell.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NotchPhase {
+    /// Tier 0a: Hidden compact retained surface (`alpha = 0`, zero drawable callbacks,
+    /// zero 120 Hz pointer polling, sub-5 ms instant reveal).
     #[default]
-    Closed,
-    Expanded,
+    WarmDormant,
+    /// Tier 0b: Metal surface parked and ephemeral caches trimmed after the quiet timeout.
+    DeepDormant,
+    /// Tier 1: Compact live-activity pill flanking the closed notch (Music or Battery).
+    CompactPill,
+    /// Tier 2: Full expanded notch hosting Home or Shelf content.
+    ExpandedNotch,
 }
 
-/// Configurable interaction timings for the notch shell.
+impl NotchPhase {
+    pub const fn is_dormant(self) -> bool {
+        matches!(self, Self::WarmDormant | Self::DeepDormant)
+    }
+
+    pub const fn is_visible(self) -> bool {
+        matches!(self, Self::CompactPill | Self::ExpandedNotch)
+    }
+
+    pub const fn is_expanded(self) -> bool {
+        matches!(self, Self::ExpandedNotch)
+    }
+}
+
+/// Active content tab when the notch is expanded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NotchTab {
+    #[default]
+    Home,
+    Shelf,
+}
+
+/// Configurable interaction and dormancy timings for the notch shell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NotchConfig {
-    /// Delay before hovering the closed notch triggers expansion.
+    /// Delay before hovering the closed/dormant notch triggers expansion.
     pub hover_delay: Duration,
     /// Grace period after the pointer leaves the expanded notch before collapsing.
     pub leave_delay: Duration,
+    /// Quiet period in `WarmDormant` before parking the Metal surface in `DeepDormant`.
+    pub deep_dormant_timeout: Duration,
 }
 
 impl Default for NotchConfig {
@@ -31,26 +63,37 @@ impl Default for NotchConfig {
         Self {
             hover_delay: Duration::from_millis(250),
             leave_delay: Duration::from_millis(300),
+            deep_dormant_timeout: Duration::from_secs(60),
         }
     }
 }
 
-/// Pure, allocation-minimal state machine driving the notch shell lifecycle.
+/// Pure, allocation-minimal state machine driving the two-stage Tier 0 Dormant and
+/// expanded notch lifecycle.
 ///
-/// All delayed hover/leave transitions are fenced with [`rune_core::machine::Attempt`]
-/// tokens from [`Seq`] so stale timer completions can never mutate state out of order,
-/// and zero timers remain active while the notch is idle.
+/// All delayed transitions (`HoverEnter`, `HoverLeave`, `DeepDormant`) are fenced with
+/// [`rune_core::machine::Attempt`] tokens from [`Seq`] so stale timer completions can
+/// never mutate state out of order, and zero timers remain active while resting in
+/// `DeepDormant`, `CompactPill`, or `ExpandedNotch`.
 #[derive(Clone, Debug)]
 pub struct NotchMachine {
+    config: NotchConfig,
     app_config: AppConfig,
     phase: NotchPhase,
+    active_tab: NotchTab,
     hovered: bool,
+    dragging: bool,
+    media_active: bool,
+    battery_alert_active: bool,
+    close_fenced: bool,
     active_display: Option<DisplayGeometry>,
     geometry: NotchGeometry,
     hover_enter_seq: Seq,
     pending_hover_enter: Option<Attempt>,
     hover_leave_seq: Seq,
     pending_hover_leave: Option<Attempt>,
+    deep_dormant_seq: Seq,
+    pending_deep_dormant: Option<Attempt>,
     calendar: CalendarState,
 }
 
@@ -63,61 +106,140 @@ impl NotchMachine {
         let app_config = AppConfig {
             hover_delay_ms: u64::try_from(config.hover_delay.as_millis()).unwrap_or(u64::MAX),
             leave_delay_ms: u64::try_from(config.leave_delay.as_millis()).unwrap_or(u64::MAX),
+            deep_dormant_secs: config.deep_dormant_timeout.as_secs(),
             ..AppConfig::default()
         };
-        Self::from_app_config(app_config, geometry)
+        let mut machine = Self::from_app_config(app_config, geometry);
+        machine.config = config;
+        machine
     }
 
     pub fn from_app_config(app_config: AppConfig, geometry: NotchGeometry) -> Self {
+        let config = app_config.notch_config();
         let calendar = if app_config.calendar_enabled {
             CalendarState::enabled_lazy()
         } else {
             CalendarState::disabled()
         };
         Self {
+            config,
             app_config,
-            phase: NotchPhase::Closed,
+            phase: NotchPhase::WarmDormant,
+            active_tab: NotchTab::Home,
             hovered: false,
+            dragging: false,
+            media_active: false,
+            battery_alert_active: false,
+            close_fenced: false,
             active_display: None,
             geometry,
             hover_enter_seq: Seq::default(),
             pending_hover_enter: None,
             hover_leave_seq: Seq::default(),
             pending_hover_leave: None,
+            deep_dormant_seq: Seq::default(),
+            pending_deep_dormant: None,
             calendar,
         }
     }
 
     pub const fn config(&self) -> NotchConfig {
-        self.app_config.notch_config()
+        self.config
     }
 
+    /// Sets runtime interaction/dormancy timings directly (e.g. startup env overrides)
+    /// without mutating persisted [`AppConfig`] preferences.
     pub fn set_config(&mut self, config: NotchConfig) {
-        self.app_config.hover_delay_ms =
-            u64::try_from(config.hover_delay.as_millis()).unwrap_or(u64::MAX);
-        self.app_config.leave_delay_ms =
-            u64::try_from(config.leave_delay.as_millis()).unwrap_or(u64::MAX);
+        self.config = config;
     }
 
     pub const fn app_config(&self) -> &AppConfig {
         &self.app_config
     }
 
+    /// Updates timings and reschedules an active `DeepDormant` countdown if the timeout changed.
+    pub fn update_config(&mut self, config: NotchConfig) -> Effects<PlatformCommand> {
+        let prev_timeout = self.config.deep_dormant_timeout;
+        self.config = config;
+        self.reschedule_deep_dormant_if_needed(prev_timeout)
+    }
+
+    fn reschedule_deep_dormant_if_needed(
+        &mut self,
+        prev_timeout: Duration,
+    ) -> Effects<PlatformCommand> {
+        if self.phase == NotchPhase::WarmDormant
+            && self.pending_deep_dormant.is_some()
+            && self.config.deep_dormant_timeout != prev_timeout
+        {
+            let mut effects = self.cancel_deep_dormant();
+            if self.config.deep_dormant_timeout.is_zero() {
+                effects.extend(self.enter_deep_dormant(false));
+            } else {
+                effects.extend(self.arm_deep_dormant());
+            }
+            effects
+        } else {
+            Effects::none()
+        }
+    }
+
     pub const fn phase(&self) -> NotchPhase {
         self.phase
     }
 
+    pub const fn active_tab(&self) -> NotchTab {
+        self.active_tab
+    }
+
+    pub fn set_active_tab(&mut self, tab: NotchTab) {
+        self.active_tab = tab;
+    }
+
+    pub const fn is_dormant(&self) -> bool {
+        self.phase.is_dormant()
+    }
+
+    pub const fn is_warm_dormant(&self) -> bool {
+        matches!(self.phase, NotchPhase::WarmDormant)
+    }
+
+    pub const fn is_deep_dormant(&self) -> bool {
+        matches!(self.phase, NotchPhase::DeepDormant)
+    }
+
+    pub const fn is_compact_pill(&self) -> bool {
+        matches!(self.phase, NotchPhase::CompactPill)
+    }
+
     pub const fn is_expanded(&self) -> bool {
-        matches!(self.phase, NotchPhase::Expanded)
+        self.phase.is_expanded()
+    }
+
+    pub const fn is_visible(&self) -> bool {
+        self.phase.is_visible()
     }
 
     pub const fn is_hovered(&self) -> bool {
         self.hovered
     }
 
+    pub const fn is_dragging(&self) -> bool {
+        self.dragging
+    }
+
+    pub const fn has_live_activity(&self) -> bool {
+        self.media_active || self.battery_alert_active
+    }
+
+    pub const fn is_close_fenced(&self) -> bool {
+        self.close_fenced
+    }
+
     pub const fn has_pending_timers(&self) -> bool {
         self.pending_hover_enter.is_some()
             || self.pending_hover_leave.is_some()
+            || self.pending_deep_dormant.is_some()
             || self.calendar.has_pending_timer()
     }
 
@@ -139,8 +261,21 @@ impl NotchMachine {
 
     pub const fn dimensions(&self) -> NotchDimensions {
         match self.phase {
-            NotchPhase::Closed => NotchDimensions::closed(self.geometry),
-            NotchPhase::Expanded => NotchDimensions::expanded(),
+            NotchPhase::WarmDormant | NotchPhase::DeepDormant => {
+                NotchDimensions::closed(self.geometry)
+            }
+            NotchPhase::CompactPill => NotchDimensions::compact_pill(self.geometry),
+            NotchPhase::ExpandedNotch => NotchDimensions::expanded(),
+        }
+    }
+
+    /// Emits initial Tier 0 Dormant (or `CompactPill` if live activity is already active)
+    /// commands when starting a live session.
+    pub fn start_dormant(&mut self) -> Effects<PlatformCommand> {
+        if self.has_live_activity() {
+            self.enter_compact_pill()
+        } else {
+            self.enter_warm_dormant()
         }
     }
 
@@ -148,10 +283,17 @@ impl NotchMachine {
     /// in-flight timers cleanly.
     pub fn set_phase_for_scene(&mut self, phase: NotchPhase) {
         self.phase = phase;
+        self.hovered = false;
+        self.dragging = false;
+        self.close_fenced = false;
+        self.media_active = matches!(phase, NotchPhase::CompactPill);
+        self.battery_alert_active = false;
         self.pending_hover_enter = None;
         self.pending_hover_leave = None;
+        self.pending_deep_dormant = None;
         let _ = self.hover_enter_seq.next();
         let _ = self.hover_leave_seq.next();
+        let _ = self.deep_dormant_seq.next();
     }
 
     /// Applies one [`PlatformEvent`] and returns the ordered inline [`Effects`] to execute.
@@ -160,8 +302,14 @@ impl NotchMachine {
             PlatformEvent::DisplaysChanged(displays) => self.on_displays_changed(displays),
             PlatformEvent::PointerEnteredNotch => self.on_pointer_entered(),
             PlatformEvent::PointerLeftNotch => self.on_pointer_left(),
-            PlatformEvent::NotchClicked => self.on_clicked(),
+            PlatformEvent::DragEnteredNotch => self.on_drag_entered(),
+            PlatformEvent::DragLeftNotch => self.on_drag_left(),
+            PlatformEvent::NotchClicked | PlatformEvent::ToggleNotch => self.on_toggle(),
             PlatformEvent::EscapePressed => self.on_escape(),
+            PlatformEvent::MediaActivityChanged { active } => self.on_media_activity(active),
+            PlatformEvent::BatteryAlertChanged { active } => self.on_battery_alert(active),
+            PlatformEvent::SetCloseFence { fenced } => self.on_close_fence(fenced),
+            PlatformEvent::ForceDeepDormant => self.on_force_deep_dormant(),
             PlatformEvent::TimerFired { kind, attempt } => self.on_timer_fired(kind, attempt),
             PlatformEvent::TrayAction(action) => self.on_tray_action(action),
             PlatformEvent::ConfigUpdated(config) => self.on_config_updated(*config),
@@ -216,64 +364,182 @@ impl NotchMachine {
     }
 
     fn on_pointer_entered(&mut self) -> Effects<PlatformCommand> {
+        if self.hovered {
+            return Effects::none();
+        }
         self.hovered = true;
         match self.phase {
-            NotchPhase::Closed => {
-                let hover_delay = self.config().hover_delay;
-                if hover_delay.is_zero() {
+            NotchPhase::WarmDormant => {
+                let mut effects = self.cancel_deep_dormant();
+                if self.config.hover_delay.is_zero() {
+                    effects.extend(self.expand());
+                } else {
+                    effects.extend(self.arm_hover_enter());
+                }
+                effects
+            }
+            NotchPhase::DeepDormant | NotchPhase::CompactPill => {
+                if self.config.hover_delay.is_zero() {
                     self.expand()
                 } else {
-                    let attempt = self.hover_enter_seq.next();
-                    self.pending_hover_enter = Some(attempt);
-                    Effects::one(PlatformCommand::ScheduleTimer {
-                        kind: TimerKind::HoverEnter,
-                        attempt,
-                        delay: hover_delay,
-                    })
+                    self.arm_hover_enter()
                 }
             }
-            NotchPhase::Expanded => self.cancel_hover_leave(),
+            NotchPhase::ExpandedNotch => self.cancel_hover_leave(),
         }
     }
 
     fn on_pointer_left(&mut self) -> Effects<PlatformCommand> {
+        if !self.hovered {
+            return Effects::none();
+        }
         self.hovered = false;
         match self.phase {
-            NotchPhase::Closed => self.cancel_hover_enter(),
-            NotchPhase::Expanded => {
-                let leave_delay = self.config().leave_delay;
-                if leave_delay.is_zero() {
-                    self.collapse()
-                } else {
-                    let attempt = self.hover_leave_seq.next();
-                    self.pending_hover_leave = Some(attempt);
-                    Effects::one(PlatformCommand::ScheduleTimer {
-                        kind: TimerKind::HoverLeave,
-                        attempt,
-                        delay: leave_delay,
-                    })
+            NotchPhase::WarmDormant => {
+                let mut effects = self.cancel_hover_enter();
+                if !self.dragging && self.pending_deep_dormant.is_none() {
+                    if self.config.deep_dormant_timeout.is_zero() {
+                        effects.extend(self.enter_deep_dormant(false));
+                    } else {
+                        effects.extend(self.arm_deep_dormant());
+                    }
                 }
+                effects
             }
+            NotchPhase::DeepDormant | NotchPhase::CompactPill => self.cancel_hover_enter(),
+            NotchPhase::ExpandedNotch => self.maybe_schedule_collapse(),
         }
     }
 
-    fn on_clicked(&mut self) -> Effects<PlatformCommand> {
+    fn on_drag_entered(&mut self) -> Effects<PlatformCommand> {
+        if self.dragging
+            && self.phase == NotchPhase::ExpandedNotch
+            && self.active_tab == NotchTab::Shelf
+        {
+            return Effects::none();
+        }
+        self.dragging = true;
+        self.active_tab = NotchTab::Shelf;
         match self.phase {
-            NotchPhase::Closed => self.expand(),
-            NotchPhase::Expanded => self.collapse(),
+            NotchPhase::WarmDormant | NotchPhase::DeepDormant | NotchPhase::CompactPill => {
+                self.expand()
+            }
+            NotchPhase::ExpandedNotch => self.cancel_hover_leave(),
+        }
+    }
+
+    fn on_drag_left(&mut self) -> Effects<PlatformCommand> {
+        if !self.dragging {
+            return Effects::none();
+        }
+        self.dragging = false;
+        match self.phase {
+            NotchPhase::ExpandedNotch => self.maybe_schedule_collapse(),
+            NotchPhase::WarmDormant => {
+                if !self.hovered && self.pending_deep_dormant.is_none() {
+                    if self.config.deep_dormant_timeout.is_zero() {
+                        self.enter_deep_dormant(false)
+                    } else {
+                        self.arm_deep_dormant()
+                    }
+                } else {
+                    Effects::none()
+                }
+            }
+            NotchPhase::DeepDormant | NotchPhase::CompactPill => Effects::none(),
+        }
+    }
+
+    fn on_toggle(&mut self) -> Effects<PlatformCommand> {
+        match self.phase {
+            NotchPhase::WarmDormant | NotchPhase::DeepDormant | NotchPhase::CompactPill => {
+                self.expand()
+            }
+            NotchPhase::ExpandedNotch => {
+                self.hovered = false;
+                self.dragging = false;
+                self.collapse_from_expanded()
+            }
         }
     }
 
     fn on_escape(&mut self) -> Effects<PlatformCommand> {
         match self.phase {
-            NotchPhase::Closed => Effects::none(),
-            NotchPhase::Expanded => self.collapse(),
+            NotchPhase::ExpandedNotch => {
+                self.hovered = false;
+                self.dragging = false;
+                self.collapse_from_expanded()
+            }
+            NotchPhase::WarmDormant | NotchPhase::DeepDormant | NotchPhase::CompactPill => {
+                Effects::none()
+            }
+        }
+    }
+
+    fn on_media_activity(&mut self, active: bool) -> Effects<PlatformCommand> {
+        if self.media_active == active {
+            return Effects::none();
+        }
+        self.media_active = active;
+        self.reconcile_live_activity()
+    }
+
+    fn on_battery_alert(&mut self, active: bool) -> Effects<PlatformCommand> {
+        if self.battery_alert_active == active {
+            return Effects::none();
+        }
+        self.battery_alert_active = active;
+        self.reconcile_live_activity()
+    }
+
+    fn reconcile_live_activity(&mut self) -> Effects<PlatformCommand> {
+        if self.has_live_activity() {
+            match self.phase {
+                NotchPhase::WarmDormant | NotchPhase::DeepDormant => self.enter_compact_pill(),
+                NotchPhase::CompactPill | NotchPhase::ExpandedNotch => Effects::none(),
+            }
+        } else {
+            match self.phase {
+                NotchPhase::CompactPill => self.enter_warm_dormant(),
+                NotchPhase::WarmDormant | NotchPhase::DeepDormant | NotchPhase::ExpandedNotch => {
+                    Effects::none()
+                }
+            }
+        }
+    }
+
+    fn on_close_fence(&mut self, fenced: bool) -> Effects<PlatformCommand> {
+        if self.close_fenced == fenced {
+            return Effects::none();
+        }
+        self.close_fenced = fenced;
+        if self.phase != NotchPhase::ExpandedNotch {
+            return Effects::none();
+        }
+        if fenced {
+            self.cancel_hover_leave()
+        } else {
+            self.maybe_schedule_collapse()
+        }
+    }
+
+    fn on_force_deep_dormant(&mut self) -> Effects<PlatformCommand> {
+        self.hovered = false;
+        self.dragging = false;
+        self.close_fenced = false;
+        if self.phase == NotchPhase::DeepDormant {
+            let mut effects = self.cancel_all_timers();
+            effects.push(PlatformCommand::TrimEphemeralCaches);
+            effects
+        } else {
+            let needs_input_reset = self.phase.is_visible();
+            self.enter_deep_dormant(needs_input_reset)
         }
     }
 
     fn on_tray_action(&mut self, action: TrayAction) -> Effects<PlatformCommand> {
         match action {
-            TrayAction::ToggleGlance => self.on_clicked(),
+            TrayAction::ToggleGlance => self.on_toggle(),
             TrayAction::OpenSettings => Effects::one(PlatformCommand::OpenSettings {
                 tab: SettingsTab::General,
             }),
@@ -289,8 +555,7 @@ impl NotchMachine {
                 )
             }
             TrayAction::Quit => {
-                let mut effects = self.cancel_hover_enter();
-                effects.extend(self.cancel_hover_leave());
+                let mut effects = self.cancel_all_timers();
                 effects.extend(self.calendar.cancel_midnight_timer());
                 effects.push(PlatformCommand::QuitApp);
                 effects
@@ -306,10 +571,23 @@ impl NotchMachine {
         let exclude_changed = next.exclude_from_capture != self.app_config.exclude_from_capture;
         let tray_visible_changed = next.show_menu_bar_icon != self.app_config.show_menu_bar_icon;
         let calendar_changed = next.calendar_enabled != self.app_config.calendar_enabled;
+        let hover_changed = next.hover_delay_ms != self.app_config.hover_delay_ms;
+        let leave_changed = next.leave_delay_ms != self.app_config.leave_delay_ms;
+        let deep_dormant_changed = next.deep_dormant_secs != self.app_config.deep_dormant_secs;
         let excluded = next.exclude_from_capture;
         let visible = next.show_menu_bar_icon;
         let calendar_enabled = next.calendar_enabled;
+        let prev_deep_timeout = self.config.deep_dormant_timeout;
 
+        if hover_changed {
+            self.config.hover_delay = Duration::from_millis(next.hover_delay_ms);
+        }
+        if leave_changed {
+            self.config.leave_delay = Duration::from_millis(next.leave_delay_ms);
+        }
+        if deep_dormant_changed {
+            self.config.deep_dormant_timeout = next.deep_dormant_timeout();
+        }
         self.app_config = next;
 
         let mut effects = Effects::none();
@@ -325,6 +603,9 @@ impl NotchMachine {
                     .set_enabled(calendar_enabled, self.is_expanded()),
             );
         }
+        if deep_dormant_changed {
+            effects.extend(self.reschedule_deep_dormant_if_needed(prev_deep_timeout));
+        }
         effects.push(PlatformCommand::SaveConfig(Box::new(
             self.app_config.clone(),
         )));
@@ -334,27 +615,38 @@ impl NotchMachine {
     fn on_timer_fired(&mut self, kind: TimerKind, attempt: Attempt) -> Effects<PlatformCommand> {
         match kind {
             TimerKind::HoverEnter => {
-                if self.phase == NotchPhase::Closed
+                if self.phase != NotchPhase::ExpandedNotch
                     && self.hovered
                     && self.pending_hover_enter == Some(attempt)
                 {
                     self.pending_hover_enter = None;
-                    self.phase = NotchPhase::Expanded;
-                    let mut effects = Effects::one(PlatformCommand::RequestOverlayKeys);
-                    effects.extend(self.calendar.on_notch_expanded());
-                    effects
+                    self.expand()
                 } else {
                     Effects::none()
                 }
             }
             TimerKind::HoverLeave => {
-                if self.phase == NotchPhase::Expanded
+                if self.phase == NotchPhase::ExpandedNotch
                     && !self.hovered
+                    && !self.dragging
+                    && !self.close_fenced
                     && self.pending_hover_leave == Some(attempt)
                 {
                     self.pending_hover_leave = None;
-                    self.phase = NotchPhase::Closed;
+                    self.collapse_from_expanded()
+                } else {
                     Effects::none()
+                }
+            }
+            TimerKind::DeepDormant => {
+                if self.phase == NotchPhase::WarmDormant
+                    && !self.has_live_activity()
+                    && !self.hovered
+                    && !self.dragging
+                    && self.pending_deep_dormant == Some(attempt)
+                {
+                    self.pending_deep_dormant = None;
+                    self.enter_deep_dormant(false)
                 } else {
                     Effects::none()
                 }
@@ -363,19 +655,116 @@ impl NotchMachine {
         }
     }
 
+    fn maybe_schedule_collapse(&mut self) -> Effects<PlatformCommand> {
+        if self.hovered || self.dragging || self.close_fenced {
+            return Effects::none();
+        }
+        if self.config.leave_delay.is_zero() {
+            self.collapse_from_expanded()
+        } else {
+            let attempt = self.hover_leave_seq.next();
+            self.pending_hover_leave = Some(attempt);
+            Effects::one(PlatformCommand::ScheduleTimer {
+                kind: TimerKind::HoverLeave,
+                attempt,
+                delay: self.config.leave_delay,
+            })
+        }
+    }
+
     fn expand(&mut self) -> Effects<PlatformCommand> {
-        let mut effects = self.cancel_hover_enter();
-        effects.extend(self.cancel_hover_leave());
-        self.phase = NotchPhase::Expanded;
+        let mut effects = self.cancel_all_timers();
+        self.phase = NotchPhase::ExpandedNotch;
+        let (width, height) = NotchDimensions::overlay_canvas_size();
+        effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: false });
+        effects.push(PlatformCommand::ResizeOverlay { width, height });
+        effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::Regions));
+        effects.push(PlatformCommand::ShowOverlay);
         effects.push(PlatformCommand::RequestOverlayKeys);
         effects.extend(self.calendar.on_notch_expanded());
         effects
     }
 
-    fn collapse(&mut self) -> Effects<PlatformCommand> {
+    fn collapse_from_expanded(&mut self) -> Effects<PlatformCommand> {
+        if self.has_live_activity() {
+            self.enter_compact_pill()
+        } else {
+            self.enter_warm_dormant()
+        }
+    }
+
+    fn enter_compact_pill(&mut self) -> Effects<PlatformCommand> {
+        let mut effects = self.cancel_deep_dormant();
+        effects.extend(self.cancel_hover_leave());
+        self.phase = NotchPhase::CompactPill;
+        let (width, height) = NotchDimensions::compact_pill_canvas_size();
+        effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: false });
+        effects.push(PlatformCommand::ResizeOverlay { width, height });
+        effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::Regions));
+        effects.push(PlatformCommand::ShowOverlay);
+        effects
+    }
+
+    fn enter_warm_dormant(&mut self) -> Effects<PlatformCommand> {
+        let mut effects = self.cancel_hover_leave();
+        effects.extend(self.cancel_deep_dormant());
+        if !self.hovered {
+            effects.extend(self.cancel_hover_enter());
+        }
+
+        if !self.hovered && !self.dragging && self.config.deep_dormant_timeout.is_zero() {
+            effects.extend(self.enter_deep_dormant(true));
+            return effects;
+        }
+
+        self.phase = NotchPhase::WarmDormant;
+        let (width, height) = NotchDimensions::warm_dormant_canvas_size();
+        effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
+        effects.push(PlatformCommand::ResizeOverlay { width, height });
+        effects.push(PlatformCommand::EnterWarmDormant);
+        effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: true });
+        if !self.hovered && !self.dragging {
+            effects.extend(self.arm_deep_dormant());
+        }
+        effects
+    }
+
+    fn enter_deep_dormant(&mut self, reset_overlay_input: bool) -> Effects<PlatformCommand> {
+        let mut effects = self.cancel_all_timers();
+        self.phase = NotchPhase::DeepDormant;
+        if reset_overlay_input {
+            effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
+        }
+        effects.push(PlatformCommand::ParkGpuSurface);
+        effects.push(PlatformCommand::TrimEphemeralCaches);
+        effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: true });
+        effects
+    }
+
+    fn arm_hover_enter(&mut self) -> Effects<PlatformCommand> {
+        let attempt = self.hover_enter_seq.next();
+        self.pending_hover_enter = Some(attempt);
+        Effects::one(PlatformCommand::ScheduleTimer {
+            kind: TimerKind::HoverEnter,
+            attempt,
+            delay: self.config.hover_delay,
+        })
+    }
+
+    fn arm_deep_dormant(&mut self) -> Effects<PlatformCommand> {
+        let attempt = self.deep_dormant_seq.next();
+        self.pending_deep_dormant = Some(attempt);
+        Effects::one(PlatformCommand::ScheduleTimer {
+            kind: TimerKind::DeepDormant,
+            attempt,
+            delay: self.config.deep_dormant_timeout,
+        })
+    }
+
+    fn cancel_all_timers(&mut self) -> Effects<PlatformCommand> {
         let mut effects = self.cancel_hover_enter();
         effects.extend(self.cancel_hover_leave());
-        self.phase = NotchPhase::Closed;
+        effects.extend(self.cancel_deep_dormant());
         effects
     }
 
@@ -400,6 +789,17 @@ impl NotchMachine {
             Effects::none()
         }
     }
+
+    fn cancel_deep_dormant(&mut self) -> Effects<PlatformCommand> {
+        if self.pending_deep_dormant.take().is_some() {
+            let _ = self.deep_dormant_seq.next();
+            Effects::one(PlatformCommand::CancelTimer {
+                kind: TimerKind::DeepDormant,
+            })
+        } else {
+            Effects::none()
+        }
+    }
 }
 
 /// Deep coordinator pairing [`NotchMachine`] with any [`PlatformBridge`] adapter.
@@ -409,7 +809,7 @@ pub struct NotchSession<P: PlatformBridge> {
 }
 
 impl<P: PlatformBridge> NotchSession<P> {
-    /// Captures the initial display snapshot from `platform` and initializes the notch session.
+    /// Captures the initial display snapshot from `platform` and enters Tier 0 Dormant.
     pub fn start(config: NotchConfig, platform: P) -> Self {
         let initial_displays = platform.displays();
         let mut session = Self {
@@ -417,11 +817,15 @@ impl<P: PlatformBridge> NotchSession<P> {
             platform,
         };
         session.dispatch(PlatformEvent::DisplaysChanged(initial_displays));
+        let startup = session.machine.start_dormant();
+        for cmd in startup {
+            session.platform.execute(cmd);
+        }
         session
     }
 
-    /// Initializes the notch session with a full persisted [`AppConfig`] and syncs initial
-    /// platform preferences alongside the display snapshot.
+    /// Initializes the notch session with a full persisted [`AppConfig`], syncs initial
+    /// platform preferences alongside the display snapshot, and enters Tier 0 Dormant.
     pub fn start_with_config(config: AppConfig, platform: P) -> Self {
         let initial_displays = platform.displays();
         let exclude = config.exclude_from_capture;
@@ -437,11 +841,22 @@ impl<P: PlatformBridge> NotchSession<P> {
             .platform
             .execute(PlatformCommand::SetMenuBarIconVisible { visible: show_tray });
         session.dispatch(PlatformEvent::DisplaysChanged(initial_displays));
+        let startup = session.machine.start_dormant();
+        for cmd in startup {
+            session.platform.execute(cmd);
+        }
         session
     }
 
     pub fn dispatch(&mut self, event: PlatformEvent) {
         let effects = self.machine.handle(event);
+        for cmd in effects {
+            self.platform.execute(cmd);
+        }
+    }
+
+    pub fn update_config(&mut self, config: NotchConfig) {
+        let effects = self.machine.update_config(config);
         for cmd in effects {
             self.platform.execute(cmd);
         }

@@ -9,18 +9,30 @@ use crate::display::DisplayGeometry;
 /// Timer categories scheduled by the core notch state machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TimerKind {
-    /// Hover-to-expand delay before opening the closed notch.
+    /// Hover-to-expand delay before opening from dormant or compact pill.
     HoverEnter,
     /// Grace delay after pointer leaves the expanded notch before collapsing.
     HoverLeave,
+    /// Quiet window in `WarmDormant` before parking the Metal surface in `DeepDormant`.
+    DeepDormant,
     /// One-shot midnight day-rollover wake to refresh today's Calendar & Reminders window.
     CalendarMidnightRollover,
+}
+
+/// Overlay pointer hit-testing policy emitted across the `PlatformBridge` seam.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OverlayInputMode {
+    /// Click-through with zero pointer polling (`OverlayInput::None`).
+    #[default]
+    None,
+    /// Only `.hit()` elements intercept pointer events (`OverlayInput::Regions`).
+    Regions,
 }
 
 /// User actions triggered from the native macOS menu bar status item or app shortcuts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TrayAction {
-    /// Toggle the notch between closed and expanded states.
+    /// Toggle the notch between dormant/compact and expanded states.
     ToggleGlance,
     /// Open the Settings window on its General tab (`Cmd+,`).
     OpenSettings,
@@ -46,14 +58,28 @@ pub enum SettingsTab {
 pub enum PlatformEvent {
     /// Connected displays changed (startup snapshot or screen parameter notification).
     DisplaysChanged(Vec<DisplayGeometry>),
-    /// Pointer entered the notch silhouette hit region.
+    /// Pointer entered the notch silhouette or top-center passive wake zone.
     PointerEnteredNotch,
-    /// Pointer left the notch silhouette hit region.
+    /// Pointer left the notch silhouette or top-center passive wake zone.
     PointerLeftNotch,
+    /// A file/content drag entered the top-center notch wake zone or drop target.
+    DragEnteredNotch,
+    /// The active file/content drag left the notch wake zone or finished.
+    DragLeftNotch,
     /// Primary click inside the notch silhouette.
     NotchClicked,
+    /// Explicit open/collapse toggle (e.g., menu bar item or global shortcut).
+    ToggleNotch,
     /// Escape key pressed while the notch is expanded.
     EscapePressed,
+    /// Music live activity became active (`true`) or returned to idle (`false`).
+    MediaActivityChanged { active: bool },
+    /// Transient battery live-activity alert became active (`true`) or finished (`false`).
+    BatteryAlertChanged { active: bool },
+    /// Auto-collapse close fence (e.g., AirDrop/Share sheet or context menu is open).
+    SetCloseFence { fenced: bool },
+    /// Explicit request to park the Metal surface and trim ephemeral caches immediately.
+    ForceDeepDormant,
     /// A previously scheduled one-shot timer fired with its fencing [`Attempt`].
     TimerFired { kind: TimerKind, attempt: Attempt },
     /// An action dispatched from the native macOS menu bar status item (or shortcut).
@@ -89,6 +115,19 @@ pub enum PlatformCommand {
     SetOverlayDisplay { display_id: Option<u32> },
     /// Resize the overlay surface in logical points.
     ResizeOverlay { width: f32, height: f32 },
+    /// Configure overlay pointer hit-testing mode (`None` in Dormant eliminates 120 Hz poll).
+    SetOverlayInput(OverlayInputMode),
+    /// Show/reveal the overlay surface (instant ~0.4 ms from WarmDormant, unpark from DeepDormant).
+    ShowOverlay,
+    /// Enter Tier 0a Warm Dormant: visually hidden compact retained surface with zero drawable
+    /// callbacks and sub-5 ms reveal.
+    EnterWarmDormant,
+    /// Enter Tier 0b Deep Dormant: hide overlay & park/release Metal surface, panel, and GPU.
+    ParkGpuSurface,
+    /// Flush ephemeral artwork/thumbnail/staging caches on Deep Dormant entry or manual trim.
+    TrimEphemeralCaches,
+    /// Enable or disable the passive global top-edge hover & drag wake monitor.
+    SetPassiveEdgeMonitor { enabled: bool },
     /// Request non-activating keyboard delivery (`KeyPolicy::OnDemand`) so Escape collapses.
     RequestOverlayKeys,
     /// Schedule a one-shot attempt-fenced timer (zero polling when idle).
@@ -139,6 +178,12 @@ pub struct FakePlatform {
     displays: Vec<DisplayGeometry>,
     commands: Vec<PlatformCommand>,
     pending_timers: Vec<(TimerKind, Attempt, Duration)>,
+    overlay_visible: bool,
+    gpu_parked: bool,
+    passive_edge_monitor_enabled: bool,
+    overlay_input: OverlayInputMode,
+    overlay_size: Option<(f32, f32)>,
+    cache_trim_count: u32,
     exclude_from_capture: bool,
     menu_bar_icon_visible: bool,
     saved_configs: Vec<AppConfig>,
@@ -158,6 +203,12 @@ impl FakePlatform {
             displays,
             commands: Vec::new(),
             pending_timers: Vec::new(),
+            overlay_visible: false,
+            gpu_parked: false,
+            passive_edge_monitor_enabled: false,
+            overlay_input: OverlayInputMode::None,
+            overlay_size: None,
+            cache_trim_count: 0,
             exclude_from_capture: false,
             menu_bar_icon_visible: true,
             saved_configs: Vec::new(),
@@ -176,6 +227,30 @@ impl FakePlatform {
 
     pub fn clear_commands(&mut self) {
         self.commands.clear();
+    }
+
+    pub const fn overlay_visible(&self) -> bool {
+        self.overlay_visible
+    }
+
+    pub const fn gpu_parked(&self) -> bool {
+        self.gpu_parked
+    }
+
+    pub const fn passive_edge_monitor_enabled(&self) -> bool {
+        self.passive_edge_monitor_enabled
+    }
+
+    pub const fn overlay_input(&self) -> OverlayInputMode {
+        self.overlay_input
+    }
+
+    pub const fn overlay_size(&self) -> Option<(f32, f32)> {
+        self.overlay_size
+    }
+
+    pub const fn cache_trim_count(&self) -> u32 {
+        self.cache_trim_count
     }
 
     pub fn pending_timers(&self) -> &[(TimerKind, Attempt, Duration)] {
@@ -240,6 +315,30 @@ impl PlatformBridge for FakePlatform {
             PlatformCommand::CancelTimer { kind } => {
                 self.pending_timers.retain(|(k, _, _)| k != kind);
             }
+            PlatformCommand::ResizeOverlay { width, height } => {
+                self.overlay_size = Some((*width, *height));
+            }
+            PlatformCommand::SetOverlayInput(mode) => {
+                self.overlay_input = *mode;
+            }
+            PlatformCommand::ShowOverlay => {
+                self.overlay_visible = true;
+                self.gpu_parked = false;
+            }
+            PlatformCommand::EnterWarmDormant => {
+                self.overlay_visible = false;
+                self.gpu_parked = false;
+            }
+            PlatformCommand::ParkGpuSurface => {
+                self.overlay_visible = false;
+                self.gpu_parked = true;
+            }
+            PlatformCommand::TrimEphemeralCaches => {
+                self.cache_trim_count = self.cache_trim_count.saturating_add(1);
+            }
+            PlatformCommand::SetPassiveEdgeMonitor { enabled } => {
+                self.passive_edge_monitor_enabled = *enabled;
+            }
             PlatformCommand::SetExcludeFromCapture { excluded } => {
                 self.exclude_from_capture = *excluded;
             }
@@ -256,7 +355,6 @@ impl PlatformBridge for FakePlatform {
                 self.quit_requested = true;
             }
             PlatformCommand::SetOverlayDisplay { .. }
-            | PlatformCommand::ResizeOverlay { .. }
             | PlatformCommand::RequestOverlayKeys
             | PlatformCommand::InitCalendar
             | PlatformCommand::RequestCalendarAccess

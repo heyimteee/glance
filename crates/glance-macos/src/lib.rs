@@ -2,5 +2,7 @@
 
 pub mod calendar;
 pub mod display;
+pub mod hover;
+pub mod memory;
 pub mod tray;
 mod tray_icon_mask;

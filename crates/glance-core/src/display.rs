@@ -49,6 +49,21 @@ pub struct DisplayGeometry {
     pub is_primary: bool,
 }
 
+impl DisplayGeometry {
+    /// Top-center passive wake hit zone for this display in top-down global screen points.
+    ///
+    /// Sized to the closed concave notch silhouette (core + left/right concave shoulders)
+    /// flush with the top edge of this display's frame so crossing into the notch wakes
+    /// Glance from Warm or Deep Dormant without false triggers across the flanking menu bar.
+    pub fn top_edge_wake_rect(&self) -> Rect {
+        let notch = NotchGeometry::from_display(self);
+        let closed = NotchDimensions::closed(notch);
+        let total_w = closed.total_width().min(self.frame.width);
+        let x = self.frame.x + (self.frame.width - total_w) * 0.5;
+        Rect::new(x, self.frame.y, total_w, closed.height)
+    }
+}
+
 /// Resolved hardware notch (or non-notched fallback) dimensions for a display.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NotchGeometry {
@@ -149,10 +164,23 @@ impl NotchDimensions {
     pub const CLOSED_TOP_RADIUS: f32 = 6.0;
     pub const CLOSED_BOTTOM_RADIUS: f32 = 14.0;
 
+    /// Minimum total width of the Tier 1 compact live-activity pill (including shoulders).
+    pub const COMPACT_PILL_MIN_TOTAL_WIDTH: f32 = 320.0;
+    /// Horizontal wing padding added to the hardware notch core for compact live activities.
+    pub const COMPACT_PILL_WING_EXTRA: f32 = 106.0;
+
     pub const EXPANDED_TOTAL_WIDTH: f32 = 640.0;
     pub const EXPANDED_HEIGHT: f32 = 190.0;
     pub const EXPANDED_TOP_RADIUS: f32 = 19.0;
     pub const EXPANDED_BOTTOM_RADIUS: f32 = 24.0;
+
+    /// Compact retained canvas for Tier 0a Warm Dormant (`260 × 44` pt -> ~0.36 MB drawables @ 2x).
+    pub const WARM_DORMANT_CANVAS_WIDTH: f32 = 260.0;
+    pub const WARM_DORMANT_CANVAS_HEIGHT: f32 = 44.0;
+
+    /// Compact canvas for Tier 1 live-activity pills (`360 × 52` pt).
+    pub const COMPACT_PILL_CANVAS_WIDTH: f32 = 360.0;
+    pub const COMPACT_PILL_CANVAS_HEIGHT: f32 = 52.0;
 
     /// Overlay canvas width giving horizontal spring-overshoot headroom while keeping
     /// all surrounding area click-through via `OverlayInput::Regions`.
@@ -164,10 +192,37 @@ impl NotchDimensions {
         (Self::OVERLAY_CANVAS_WIDTH, Self::OVERLAY_CANVAS_HEIGHT)
     }
 
+    pub const fn warm_dormant_canvas_size() -> (f32, f32) {
+        (
+            Self::WARM_DORMANT_CANVAS_WIDTH,
+            Self::WARM_DORMANT_CANVAS_HEIGHT,
+        )
+    }
+
+    pub const fn compact_pill_canvas_size() -> (f32, f32) {
+        (
+            Self::COMPACT_PILL_CANVAS_WIDTH,
+            Self::COMPACT_PILL_CANVAS_HEIGHT,
+        )
+    }
+
     /// Closed notch silhouette dimensions sized to the active screen's notch geometry.
     pub const fn closed(geometry: NotchGeometry) -> Self {
         Self {
             core_width: geometry.width,
+            height: geometry.height,
+            top_corner_radius: Self::CLOSED_TOP_RADIUS,
+            bottom_corner_radius: Self::CLOSED_BOTTOM_RADIUS,
+        }
+    }
+
+    /// Compact live-activity pill dimensions flanking the closed notch (~320 pt total width).
+    pub const fn compact_pill(geometry: NotchGeometry) -> Self {
+        let min_core = Self::COMPACT_PILL_MIN_TOTAL_WIDTH - 2.0 * Self::CLOSED_TOP_RADIUS;
+        let grown = geometry.width + Self::COMPACT_PILL_WING_EXTRA;
+        let core_width = if grown > min_core { grown } else { min_core };
+        Self {
+            core_width,
             height: geometry.height,
             top_corner_radius: Self::CLOSED_TOP_RADIUS,
             bottom_corner_radius: Self::CLOSED_BOTTOM_RADIUS,
@@ -207,4 +262,10 @@ pub fn appkit_rect_to_top_down(
     height: f32,
 ) -> Rect {
     Rect::new(x, primary_height - y - height, width, height)
+}
+
+/// Converts an AppKit bottom-up global `NSPoint` (`NSEvent::mouseLocation()`) to top-down
+/// logical points relative to the primary screen's height.
+pub const fn appkit_point_to_top_down(primary_height: f32, x: f32, y: f32) -> (f32, f32) {
+    (x, primary_height - y)
 }

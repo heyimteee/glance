@@ -1,0 +1,408 @@
+//! Passive global top-edge pointer and file-drag wake detector for Tier 0 Dormant mode.
+//!
+//! Uses `NSEvent::addGlobalMonitorForEventsMatchingMask` (`MouseMoved | LeftMouseDown |
+//! LeftMouseDragged | LeftMouseUp`) with cached display wake bounds and drag pasteboard
+//! change-count filtering. Generates zero polling wakeups when the cursor is stationary
+//! or outside the top-center notch region, allocates zero Objective-C objects per mouse
+//! move, and requires zero Accessibility or Input Monitoring permissions.
+
+use glance_core::display::{DisplayGeometry, Rect, appkit_point_to_top_down};
+use glance_core::platform::PlatformEvent;
+
+/// Boundary-crossing wake events emitted by the passive top-edge monitor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeWakeEvent {
+    PointerEntered,
+    PointerLeft,
+    DragEntered,
+    DragLeft,
+}
+
+impl EdgeWakeEvent {
+    pub const fn into_platform_event(self) -> PlatformEvent {
+        match self {
+            Self::PointerEntered => PlatformEvent::PointerEnteredNotch,
+            Self::PointerLeft => PlatformEvent::PointerLeftNotch,
+            Self::DragEntered => PlatformEvent::DragEnteredNotch,
+            Self::DragLeft => PlatformEvent::DragLeftNotch,
+        }
+    }
+}
+
+/// Pure, allocation-free boundary-crossing and drag-content filter driving passive edge wakes.
+///
+/// Separated from AppKit `NSEvent` FFI so every boundary condition, multi-monitor switch,
+/// top-edge clamping rule, and drag-pasteboard filter is exhaustively unit-tested.
+#[derive(Clone, Debug)]
+pub struct PassiveEdgeTracker {
+    wake_rect: Option<Rect>,
+    primary_height: f32,
+    pointer_inside: bool,
+    drag_baseline: Option<isize>,
+    content_drag_active: bool,
+    drag_inside: bool,
+}
+
+impl PassiveEdgeTracker {
+    /// Small upward tolerance (pt) above `frame.y` so AppKit sub-pixel top-edge cursor
+    /// clamping (`NSEvent::mouseLocation().y >= primary_height`) never misses entry.
+    const TOP_EDGE_TOLERANCE: f32 = 1.0;
+
+    pub fn new(displays: &[DisplayGeometry], target_display_id: Option<u32>) -> Self {
+        let mut tracker = Self {
+            wake_rect: None,
+            primary_height: 0.0,
+            pointer_inside: false,
+            drag_baseline: None,
+            content_drag_active: false,
+            drag_inside: false,
+        };
+        tracker.set_displays(displays, target_display_id);
+        tracker
+    }
+
+    pub fn set_displays(&mut self, displays: &[DisplayGeometry], target_display_id: Option<u32>) {
+        self.primary_height = displays
+            .iter()
+            .find(|d| d.is_primary)
+            .or_else(|| displays.first())
+            .map_or(0.0, |d| d.frame.height);
+
+        let active = target_display_id
+            .and_then(|id| displays.iter().find(|d| d.display_id == id))
+            .or_else(|| displays.iter().find(|d| d.is_primary))
+            .or_else(|| displays.first());
+
+        self.wake_rect = active.map(DisplayGeometry::top_edge_wake_rect);
+    }
+
+    pub const fn wake_rect(&self) -> Option<Rect> {
+        self.wake_rect
+    }
+
+    pub const fn primary_height(&self) -> f32 {
+        self.primary_height
+    }
+
+    /// Synchronizes initial inside/outside state from the current top-down pointer position
+    /// when arming the monitor (e.g., right after Escape dismissal) so a cursor already
+    /// parked over the notch does not spuriously re-open until it exits and re-enters.
+    pub fn sync_initial_pointer_top_down(&mut self, x: f32, y: f32) {
+        self.pointer_inside = self.contains_point(x, y);
+        self.drag_baseline = None;
+        self.content_drag_active = false;
+        self.drag_inside = false;
+    }
+
+    /// AppKit bottom-up variant of [`Self::sync_initial_pointer_top_down`].
+    pub fn sync_initial_pointer_appkit(&mut self, x: f32, y: f32) {
+        let (tx, ty) = appkit_point_to_top_down(self.primary_height, x, y);
+        self.sync_initial_pointer_top_down(tx, ty);
+    }
+
+    /// Processes a passive `MouseMoved` sample in top-down screen points.
+    ///
+    /// Returns `Some` strictly on `outside -> inside` or `inside -> outside` crossings.
+    pub fn on_mouse_moved_top_down(&mut self, x: f32, y: f32) -> Option<EdgeWakeEvent> {
+        let inside = self.contains_point(x, y);
+        if inside == self.pointer_inside {
+            return None;
+        }
+        self.pointer_inside = inside;
+        Some(if inside {
+            EdgeWakeEvent::PointerEntered
+        } else {
+            EdgeWakeEvent::PointerLeft
+        })
+    }
+
+    /// Processes a passive `MouseMoved` sample in AppKit bottom-up coordinates.
+    pub fn on_mouse_moved_appkit(&mut self, x: f32, y: f32) -> Option<EdgeWakeEvent> {
+        let (tx, ty) = appkit_point_to_top_down(self.primary_height, x, y);
+        self.on_mouse_moved_top_down(tx, ty)
+    }
+
+    /// Snapshots `NSPasteboardNameDrag.changeCount()` at `LeftMouseDown`.
+    pub fn on_left_mouse_down(&mut self, drag_change_count: isize) {
+        self.drag_baseline = Some(drag_change_count);
+        self.content_drag_active = false;
+        self.drag_inside = false;
+    }
+
+    /// Processes a `LeftMouseDragged` event in top-down screen points.
+    ///
+    /// `has_valid_drag_types` is evaluated at most once per drag session, strictly after
+    /// `NSPasteboardNameDrag.changeCount()` increments past the `LeftMouseDown` baseline,
+    /// filtering out plain text selections and window drags with zero extra IPC.
+    pub fn on_left_mouse_dragged_top_down(
+        &mut self,
+        x: f32,
+        y: f32,
+        drag_change_count: isize,
+        has_valid_drag_types: impl FnOnce() -> bool,
+    ) -> Option<EdgeWakeEvent> {
+        if !self.content_drag_active {
+            let baseline = self.drag_baseline?;
+            if drag_change_count == baseline {
+                return None;
+            }
+            if has_valid_drag_types() {
+                self.content_drag_active = true;
+            } else {
+                // Unsupported drag payload for this drag session; avoid re-querying until mouse-up.
+                self.drag_baseline = Some(drag_change_count);
+                return None;
+            }
+        }
+
+        let inside = self.contains_point(x, y);
+        if inside == self.drag_inside {
+            return None;
+        }
+        self.drag_inside = inside;
+        Some(if inside {
+            EdgeWakeEvent::DragEntered
+        } else {
+            EdgeWakeEvent::DragLeft
+        })
+    }
+
+    /// AppKit bottom-up variant of [`Self::on_left_mouse_dragged_top_down`].
+    pub fn on_left_mouse_dragged_appkit(
+        &mut self,
+        x: f32,
+        y: f32,
+        drag_change_count: isize,
+        has_valid_drag_types: impl FnOnce() -> bool,
+    ) -> Option<EdgeWakeEvent> {
+        let (tx, ty) = appkit_point_to_top_down(self.primary_height, x, y);
+        self.on_left_mouse_dragged_top_down(tx, ty, drag_change_count, has_valid_drag_types)
+    }
+
+    /// Resets drag tracking on `LeftMouseUp`, emitting `DragLeft` if the drag ended inside.
+    pub fn on_left_mouse_up(&mut self) -> Option<EdgeWakeEvent> {
+        self.drag_baseline = None;
+        self.content_drag_active = false;
+        if self.drag_inside {
+            self.drag_inside = false;
+            Some(EdgeWakeEvent::DragLeft)
+        } else {
+            None
+        }
+    }
+
+    fn contains_point(&self, x: f32, y: f32) -> bool {
+        let Some(rect) = self.wake_rect else {
+            return false;
+        };
+        x >= rect.x
+            && x < rect.x + rect.width
+            && y >= rect.y - Self::TOP_EDGE_TOLERANCE
+            && y < rect.y + rect.height
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use std::cell::RefCell;
+    use std::ptr::NonNull;
+    use std::rc::Rc;
+
+    use block2::RcBlock;
+    use glance_core::display::DisplayGeometry;
+    use objc2::MainThreadMarker;
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2_app_kit::{
+        NSApplication, NSEvent, NSEventMask, NSEventType, NSPasteboard, NSPasteboardNameDrag,
+        NSPasteboardType, NSPasteboardTypeFileURL, NSPasteboardTypeString, NSPasteboardTypeURL,
+    };
+    use objc2_foundation::NSArray;
+
+    use super::{EdgeWakeEvent, PassiveEdgeTracker};
+
+    struct MonitorState {
+        tracker: PassiveEdgeTracker,
+        displays: Vec<DisplayGeometry>,
+        target_display_id: Option<u32>,
+        drag_pasteboard: Retained<NSPasteboard>,
+        valid_drag_types: Retained<NSArray<NSPasteboardType>>,
+        on_event: Rc<dyn Fn(EdgeWakeEvent)>,
+    }
+
+    /// Main-thread RAII passive global top-edge monitor (`NSEvent` global mouse/drag monitor).
+    ///
+    /// Unregisters its AppKit monitor token whenever disabled or dropped so zero callbacks
+    /// run while the notch is expanded and zero monitor handles leak on shutdown.
+    pub struct GlobalEdgeMonitor {
+        state: Rc<RefCell<MonitorState>>,
+        token: Option<Retained<AnyObject>>,
+    }
+
+    impl GlobalEdgeMonitor {
+        /// Creates a new passive edge monitor (initially disabled until `set_enabled(true)`).
+        pub fn new(
+            _mtm: MainThreadMarker,
+            displays: Vec<DisplayGeometry>,
+            target_display_id: Option<u32>,
+            on_event: impl Fn(EdgeWakeEvent) + 'static,
+        ) -> Self {
+            // SAFETY: `NSPasteboardNameDrag` and the `NSPasteboardType*` symbols are static
+            // AppKit string constants valid for the lifetime of the process.
+            let (drag_pasteboard, valid_drag_types) = unsafe {
+                let pb = NSPasteboard::pasteboardWithName(NSPasteboardNameDrag);
+                let types = NSArray::from_slice(&[
+                    NSPasteboardTypeFileURL,
+                    NSPasteboardTypeURL,
+                    NSPasteboardTypeString,
+                ]);
+                (pb, types)
+            };
+
+            let tracker = PassiveEdgeTracker::new(&displays, target_display_id);
+            let state = Rc::new(RefCell::new(MonitorState {
+                tracker,
+                displays,
+                target_display_id,
+                drag_pasteboard,
+                valid_drag_types,
+                on_event: Rc::new(on_event),
+            }));
+
+            Self { state, token: None }
+        }
+
+        pub fn is_enabled(&self) -> bool {
+            self.token.is_some()
+        }
+
+        pub fn set_displays(&mut self, displays: Vec<DisplayGeometry>) {
+            let mut state = self.state.borrow_mut();
+            let target = state.target_display_id;
+            state.tracker.set_displays(&displays, target);
+            state.displays = displays;
+        }
+
+        pub fn set_target_display(&mut self, display_id: Option<u32>) {
+            let mut state = self.state.borrow_mut();
+            state.target_display_id = display_id;
+            let displays = state.displays.clone();
+            state.tracker.set_displays(&displays, display_id);
+        }
+
+        /// Enables or disables the AppKit global mouse monitor cleanly.
+        pub fn set_enabled(&mut self, enabled: bool) {
+            if enabled {
+                if self.token.is_some() {
+                    return;
+                }
+                let loc = NSEvent::mouseLocation();
+                self.state
+                    .borrow_mut()
+                    .tracker
+                    .sync_initial_pointer_appkit(loc.x as f32, loc.y as f32);
+
+                let state = Rc::clone(&self.state);
+                let block = RcBlock::new(move |event: NonNull<NSEvent>| {
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        // SAFETY: AppKit invokes the global monitor block on the main thread
+                        // with a valid, non-null `NSEvent` reference for the call duration.
+                        let ev = unsafe { event.as_ref() };
+                        let kind = ev.r#type();
+                        let (wake_event, callback) = {
+                            let mut st = state.borrow_mut();
+                            let wake = match kind {
+                                NSEventType::MouseMoved => {
+                                    let p = NSEvent::mouseLocation();
+                                    st.tracker.on_mouse_moved_appkit(p.x as f32, p.y as f32)
+                                }
+                                NSEventType::LeftMouseDown => {
+                                    let count = st.drag_pasteboard.changeCount();
+                                    st.tracker.on_left_mouse_down(count);
+                                    None
+                                }
+                                NSEventType::LeftMouseDragged => {
+                                    let p = NSEvent::mouseLocation();
+                                    let MonitorState {
+                                        tracker,
+                                        drag_pasteboard,
+                                        valid_drag_types,
+                                        ..
+                                    } = &mut *st;
+                                    let count = drag_pasteboard.changeCount();
+                                    tracker.on_left_mouse_dragged_appkit(
+                                        p.x as f32,
+                                        p.y as f32,
+                                        count,
+                                        || {
+                                            drag_pasteboard
+                                                .availableTypeFromArray(valid_drag_types)
+                                                .is_some()
+                                        },
+                                    )
+                                }
+                                NSEventType::LeftMouseUp => st.tracker.on_left_mouse_up(),
+                                _ => None,
+                            };
+                            (wake, wake.map(|_| Rc::clone(&st.on_event)))
+                        };
+
+                        if let (Some(ev), Some(cb)) = (wake_event, callback) {
+                            cb(ev);
+                        }
+                    }))
+                    .is_err()
+                    {
+                        // Never unwind across the Objective-C FFI boundary.
+                    }
+                });
+
+                let mask = NSEventMask::MouseMoved
+                    | NSEventMask::LeftMouseDown
+                    | NSEventMask::LeftMouseDragged
+                    | NSEventMask::LeftMouseUp;
+
+                self.token = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &block);
+            } else if let Some(token) = self.token.take() {
+                // SAFETY: `token` was returned by `addGlobalMonitorForEventsMatchingMask_handler`
+                // and is removed exactly once on the main thread.
+                unsafe {
+                    NSEvent::removeMonitor(&token);
+                }
+            }
+        }
+    }
+
+    impl Drop for GlobalEdgeMonitor {
+        fn drop(&mut self) {
+            self.set_enabled(false);
+        }
+    }
+
+    /// Convenience main-thread installer so `objc2` types never leak across the crate seam.
+    pub fn install_passive_edge_monitor(
+        displays: Vec<DisplayGeometry>,
+        target_display_id: Option<u32>,
+        on_event: impl Fn(EdgeWakeEvent) + 'static,
+    ) -> Option<GlobalEdgeMonitor> {
+        MainThreadMarker::new()
+            .map(|mtm| GlobalEdgeMonitor::new(mtm, displays, target_display_id, on_event))
+    }
+
+    /// Resigns key-window status from Glance's non-activating overlay panel when collapsing
+    /// into Warm Dormant so keyboard events immediately return to the user's active app.
+    pub fn resign_key_window() {
+        if let Some(mtm) = MainThreadMarker::new() {
+            let app = NSApplication::sharedApplication(mtm);
+            if let Some(win) = app.keyWindow() {
+                win.resignKeyWindow();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use imp::{GlobalEdgeMonitor, install_passive_edge_monitor, resign_key_window};
+
+#[cfg(not(target_os = "macos"))]
+pub fn resign_key_window() {}

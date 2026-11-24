@@ -45,7 +45,7 @@ fn tray_toggle_glance_expands_and_collapses_and_cancels_pending_timers() {
     session.platform_mut().clear_commands();
 
     session.dispatch(PlatformEvent::TrayAction(TrayAction::ToggleGlance));
-    assert_eq!(session.machine().phase(), NotchPhase::Expanded);
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
     assert!(session.platform().pending_timers().is_empty());
     assert!(
         session
@@ -62,11 +62,50 @@ fn tray_toggle_glance_expands_and_collapses_and_cancels_pending_timers() {
             .contains(&PlatformCommand::RequestOverlayKeys)
     );
 
-    // Toggling again collapses cleanly.
+    // Toggling again collapses cleanly into WarmDormant and arms only DeepDormant.
     session.platform_mut().clear_commands();
     session.dispatch(PlatformEvent::TrayAction(TrayAction::ToggleGlance));
-    assert_eq!(session.machine().phase(), NotchPhase::Closed);
-    assert!(session.platform().pending_timers().is_empty());
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::HoverEnter)
+            .is_none()
+    );
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::HoverLeave)
+            .is_none()
+    );
+    assert_eq!(
+        session
+            .platform()
+            .pending_timer(TimerKind::DeepDormant)
+            .map(|(_, d)| d),
+        Some(Duration::from_secs(60))
+    );
+
+    // Toggling from DeepDormant also wakes and unparks cleanly into ExpandedNotch.
+    let deep = session
+        .platform_mut()
+        .fire_timer(TimerKind::DeepDormant)
+        .expect("enter deep dormant");
+    session.dispatch(deep);
+    assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
+    assert!(session.platform().gpu_parked());
+
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::TrayAction(TrayAction::ToggleGlance));
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+    assert!(session.platform().overlay_visible());
+    assert!(!session.platform().gpu_parked());
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::ShowOverlay)
+    );
 }
 
 #[test]
@@ -289,4 +328,50 @@ fn preferences_persisted_through_platform_bridge_survive_simulated_restart() {
     if let Err(err) = fs::remove_dir_all(&tmp_dir) {
         eprintln!("temp dir cleanup {}: {err}", tmp_dir.display());
     }
+}
+
+#[test]
+fn config_update_dynamically_reschedules_deep_dormant_timeout_and_zero_parks_immediately() {
+    let mut session = NotchSession::start_with_config(
+        AppConfig {
+            deep_dormant_secs: 60,
+            ..AppConfig::default()
+        },
+        FakePlatform::new(vec![macbook_display()]),
+    );
+    let (old_attempt, old_delay) = session
+        .platform()
+        .pending_timer(TimerKind::DeepDormant)
+        .expect("initial 60s deep-dormant timer");
+    assert_eq!(old_delay, Duration::from_secs(60));
+    session.platform_mut().clear_commands();
+
+    let shorter = AppConfig {
+        deep_dormant_secs: 15,
+        ..AppConfig::default()
+    };
+    session.dispatch(PlatformEvent::ConfigUpdated(Box::new(shorter.clone())));
+
+    let (new_attempt, new_delay) = session
+        .platform()
+        .pending_timer(TimerKind::DeepDormant)
+        .expect("rescheduled 15s deep-dormant timer");
+    assert_ne!(old_attempt, new_attempt);
+    assert_eq!(new_delay, Duration::from_secs(15));
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::SaveConfig(Box::new(shorter.clone())))
+    );
+
+    // Updating deep_dormant_secs to 0 immediately parks GPU surface and persists config.
+    let immediate = AppConfig {
+        deep_dormant_secs: 0,
+        ..shorter
+    };
+    session.dispatch(PlatformEvent::ConfigUpdated(Box::new(immediate)));
+    assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
+    assert!(session.platform().gpu_parked());
+    assert!(session.platform().pending_timers().is_empty());
 }

@@ -59,6 +59,9 @@ fn build_card(state: &NotchShellState, now_secs: i64) -> El {
         CalendarAuthStatus::Authorized => authorized_view(cal.snapshot(), now_secs),
     };
 
+    // Avoid `.clip_rounded()` here: children already use `.truncate()` / `.single_line()`
+    // inside `px(12.0).py(9.0)` padding, and combining a rounded clip with child text clips
+    // forces Rune to allocate per-frame `Rgba16Float` offscreen layers during spring motion.
     col()
         .grow(1.0)
         .shrink()
@@ -67,7 +70,6 @@ fn build_card(state: &NotchShellState, now_secs: i64) -> El {
         .py(9.0)
         .radius(14.0)
         .continuous_corners()
-        .clip_rounded(14.0)
         .fill(Color::WHITE.alpha(0.045))
         .border(1.0, Color::WHITE.alpha(0.07))
         .child(inner)

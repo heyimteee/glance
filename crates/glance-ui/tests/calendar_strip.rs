@@ -28,7 +28,7 @@ fn make_runtime() -> (Runtime<NotchShellState>, Arc<Mutex<Vec<PlatformCommand>>>
                     guard.push(cmd);
                 }
             }));
-    state.set_scene_phase(NotchPhase::Expanded);
+    state.set_scene_phase(NotchPhase::ExpandedNotch);
 
     let mut rt = Runtime::new(
         state,
