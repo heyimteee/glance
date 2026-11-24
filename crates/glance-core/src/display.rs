@@ -169,6 +169,13 @@ impl NotchDimensions {
     /// Horizontal wing padding added to the hardware notch core for compact live activities.
     pub const COMPACT_PILL_WING_EXTRA: f32 = 106.0;
 
+    /// Minimum total width of the Tier 1 compact battery alert pill (including shoulders),
+    /// giving ~97 pt per wing outside a 202 pt MacBook hardware notch so status text on the
+    /// left and percentage + gauge + bolt on the right never collide with the camera housing.
+    pub const COMPACT_BATTERY_PILL_MIN_TOTAL_WIDTH: f32 = 408.0;
+    /// Horizontal wing padding added to the hardware notch core for battery alert pills.
+    pub const COMPACT_BATTERY_PILL_WING_EXTRA: f32 = 194.0;
+
     pub const EXPANDED_TOTAL_WIDTH: f32 = 640.0;
     pub const EXPANDED_HEIGHT: f32 = 190.0;
     pub const EXPANDED_TOP_RADIUS: f32 = 19.0;
@@ -181,6 +188,10 @@ impl NotchDimensions {
     /// Compact canvas for Tier 1 live-activity pills (`360 × 52` pt).
     pub const COMPACT_PILL_CANVAS_WIDTH: f32 = 360.0;
     pub const COMPACT_PILL_CANVAS_HEIGHT: f32 = 52.0;
+
+    /// Compact canvas for Tier 1 transient battery alert pills (`460 × 52` pt -> ~0.37 MB @ 2x).
+    pub const COMPACT_BATTERY_PILL_CANVAS_WIDTH: f32 = 460.0;
+    pub const COMPACT_BATTERY_PILL_CANVAS_HEIGHT: f32 = 52.0;
 
     /// Overlay canvas width giving horizontal spring-overshoot headroom while keeping
     /// all surrounding area click-through via `OverlayInput::Regions`.
@@ -206,6 +217,13 @@ impl NotchDimensions {
         )
     }
 
+    pub const fn compact_battery_pill_canvas_size() -> (f32, f32) {
+        (
+            Self::COMPACT_BATTERY_PILL_CANVAS_WIDTH,
+            Self::COMPACT_BATTERY_PILL_CANVAS_HEIGHT,
+        )
+    }
+
     /// Closed notch silhouette dimensions sized to the active screen's notch geometry.
     pub const fn closed(geometry: NotchGeometry) -> Self {
         Self {
@@ -220,6 +238,19 @@ impl NotchDimensions {
     pub const fn compact_pill(geometry: NotchGeometry) -> Self {
         let min_core = Self::COMPACT_PILL_MIN_TOTAL_WIDTH - 2.0 * Self::CLOSED_TOP_RADIUS;
         let grown = geometry.width + Self::COMPACT_PILL_WING_EXTRA;
+        let core_width = if grown > min_core { grown } else { min_core };
+        Self {
+            core_width,
+            height: geometry.height,
+            top_corner_radius: Self::CLOSED_TOP_RADIUS,
+            bottom_corner_radius: Self::CLOSED_BOTTOM_RADIUS,
+        }
+    }
+
+    /// Compact transient battery-alert pill dimensions flanking the closed notch (~408 pt total).
+    pub const fn compact_battery_pill(geometry: NotchGeometry) -> Self {
+        let min_core = Self::COMPACT_BATTERY_PILL_MIN_TOTAL_WIDTH - 2.0 * Self::CLOSED_TOP_RADIUS;
+        let grown = geometry.width + Self::COMPACT_BATTERY_PILL_WING_EXTRA;
         let core_width = if grown > min_core { grown } else { min_core };
         Self {
             core_width,

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use glance_core::battery::{BatteryAlertKind, BatterySnapshot};
 use glance_core::calendar::{CalendarAuthStatus, CalendarDaySnapshot};
 use glance_core::config::AppConfig;
 use glance_core::display::{DisplayGeometry, NotchGeometry};
@@ -13,7 +14,7 @@ use rune::{
     Color, Cx, El, Key, KeyEvent, Spring, TextStyle, Tx, col, el, hairline, icon, row, spacer, text,
 };
 
-use crate::{calendar_strip, icons};
+use crate::{battery, calendar_strip, icons};
 
 /// 120 Hz analytic spring governing concave notch expansion and collapse.
 pub const NOTCH_SPRING: Spring = Spring::SNAPPY;
@@ -49,6 +50,7 @@ pub struct NotchShellState {
     hover_leave: Option<PendingTimer>,
     deep_dormant: Option<PendingTimer>,
     calendar_midnight: Option<PendingTimer>,
+    battery_alert_dismiss: Option<PendingTimer>,
     calendar_now_epoch_secs: i64,
     command_sink: Option<CommandSink>,
 }
@@ -61,6 +63,7 @@ impl NotchShellState {
             hover_leave: None,
             deep_dormant: None,
             calendar_midnight: None,
+            battery_alert_dismiss: None,
             calendar_now_epoch_secs: current_unix_epoch_secs(),
             command_sink: None,
         }
@@ -73,6 +76,7 @@ impl NotchShellState {
             hover_leave: None,
             deep_dormant: None,
             calendar_midnight: None,
+            battery_alert_dismiss: None,
             calendar_now_epoch_secs: current_unix_epoch_secs(),
             command_sink: None,
         }
@@ -104,12 +108,23 @@ impl NotchShellState {
         self.hover_enter = None;
         self.hover_leave = None;
         self.deep_dormant = None;
+        self.battery_alert_dismiss = None;
         self.machine.set_phase_for_scene(phase);
     }
 
     /// Forces active expanded tab for deterministic headless `--scene` snapshots.
     pub fn set_scene_tab(&mut self, tab: NotchTab) {
         self.machine.set_active_tab(tab);
+    }
+
+    /// Directly configures Battery snapshot and optional active alert for deterministic `--scene` snapshots.
+    pub fn set_battery_scene(
+        &mut self,
+        snapshot: Option<BatterySnapshot>,
+        alert: Option<BatteryAlertKind>,
+    ) {
+        self.battery_alert_dismiss = None;
+        self.machine.battery_mut().set_for_scene(snapshot, alert);
     }
 
     /// Enters initial Tier 0 Dormant (or `CompactPill` if live activity is already present),
@@ -155,6 +170,7 @@ impl NotchShellState {
         let prev_geom = self.machine.geometry();
         let prev_tab = self.machine.active_tab();
         let prev_cal_rev = self.machine.calendar().revision();
+        let prev_bat_rev = self.machine.battery().revision();
 
         if let PlatformEvent::CalendarUpdated { now_epoch_secs, .. } = &event {
             self.calendar_now_epoch_secs = *now_epoch_secs;
@@ -167,6 +183,7 @@ impl NotchShellState {
             || self.machine.geometry() != prev_geom
             || self.machine.active_tab() != prev_tab
             || self.machine.calendar().revision() != prev_cal_rev
+            || self.machine.battery().revision() != prev_bat_rev
     }
 
     fn apply_effects(&mut self, effects: Effects<PlatformCommand>, tx: &mut Tx) {
@@ -222,6 +239,7 @@ impl NotchShellState {
             TimerKind::HoverLeave => &mut self.hover_leave,
             TimerKind::DeepDormant => &mut self.deep_dormant,
             TimerKind::CalendarMidnightRollover => &mut self.calendar_midnight,
+            TimerKind::BatteryAlertDismiss => &mut self.battery_alert_dismiss,
         }
     }
 
@@ -236,6 +254,7 @@ impl NotchShellState {
             TimerKind::HoverLeave,
             TimerKind::DeepDormant,
             TimerKind::CalendarMidnightRollover,
+            TimerKind::BatteryAlertDismiss,
         ] {
             let slot = *self.timer_slot_mut(kind);
             if let Some(timer) = slot {
@@ -321,6 +340,8 @@ pub fn view(state: &NotchShellState, _cx: &mut Cx<NotchShellState>) -> El {
 
     if expanded {
         core = core.child(expanded_body(state));
+    } else if state.machine.battery().has_active_alert() {
+        core = core.child(battery::compact_alert_view(state.machine.battery()));
     } else {
         core = core.child(compact_pill_body());
     }
@@ -464,6 +485,12 @@ fn expanded_body(state: &NotchShellState) -> El {
                 .color(Color::WHITE.alpha(0.60)),
         );
 
+    let header_status = battery::header_pill_view(state.machine.battery()).unwrap_or_else(|| {
+        text("Glance")
+            .font(TextStyle::new(11.0, 500.0))
+            .color(Color::WHITE.alpha(0.45))
+    });
+
     let header = row()
         .key(KEY_NOTCH_HEADER)
         .w_full()
@@ -472,11 +499,7 @@ fn expanded_body(state: &NotchShellState) -> El {
         .child(tab_home)
         .child(tab_shelf)
         .child(spacer())
-        .child(
-            text("Glance")
-                .font(TextStyle::new(11.0, 500.0))
-                .color(Color::WHITE.alpha(0.45)),
-        )
+        .child(header_status)
         .child(esc_badge);
 
     let card_style = |key: &'static str, title: &'static str, subtitle: &'static str| {

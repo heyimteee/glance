@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use glance_core::battery::{BatteryAlertKind, BatterySnapshot};
 use glance_core::calendar::{
     CalendarAuthStatus, CalendarColor, CalendarDaySnapshot, CalendarItem, CalendarItemKind,
 };
@@ -32,6 +33,8 @@ thread_local! {
     static STATUS_ITEM: RefCell<Option<glance_macos::tray::StatusItemController>> =
         const { RefCell::new(None) };
     static CALENDAR_ADAPTER: RefCell<Option<CalendarSlot>> =
+        const { RefCell::new(None) };
+    static BATTERY_MONITOR: RefCell<Option<glance_macos::battery::BatteryMonitor>> =
         const { RefCell::new(None) };
 }
 
@@ -166,6 +169,71 @@ fn notch_app_spec() -> AppSpec<NotchShellState> {
                 *s.machine_mut() =
                     NotchMachine::with_geometry(NotchConfig::default(), NotchGeometry::fallback());
                 s.set_scene_phase(NotchPhase::CompactPill);
+            }),
+            ("compact-battery-charging", |s| {
+                s.set_scene_phase(NotchPhase::CompactPill);
+                s.set_battery_scene(
+                    Some(BatterySnapshot::new(82, true, true, false, Some(42))),
+                    Some(BatteryAlertKind::PluggedIn),
+                );
+            }),
+            ("compact-battery-plugged", |s| {
+                s.set_scene_phase(NotchPhase::CompactPill);
+                s.set_battery_scene(
+                    Some(BatterySnapshot::new(80, true, false, false, None)),
+                    Some(BatteryAlertKind::PluggedIn),
+                );
+            }),
+            ("compact-battery-unplugged", |s| {
+                s.set_scene_phase(NotchPhase::CompactPill);
+                s.set_battery_scene(
+                    Some(BatterySnapshot::new(74, false, false, false, None)),
+                    Some(BatteryAlertKind::Unplugged),
+                );
+            }),
+            ("compact-battery-low", |s| {
+                s.set_scene_phase(NotchPhase::CompactPill);
+                s.set_battery_scene(
+                    Some(BatterySnapshot::new(18, false, false, false, None)),
+                    Some(BatteryAlertKind::LowBattery),
+                );
+            }),
+            ("expanded-battery", |s| {
+                s.set_scene_tab(NotchTab::Home);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                s.set_calendar_scene(
+                    CalendarAuthStatus::Authorized,
+                    Some(sample_calendar_scene_snapshot()),
+                    SCENE_NOW_UTC,
+                );
+                s.set_battery_scene(
+                    Some(BatterySnapshot::new(82, true, true, false, Some(42))),
+                    None,
+                );
+            }),
+            ("expanded-battery-plugged", |s| {
+                s.set_scene_tab(NotchTab::Home);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                s.set_battery_scene(
+                    Some(BatterySnapshot::new(80, true, false, false, None)),
+                    None,
+                );
+            }),
+            ("expanded-battery-low-power", |s| {
+                s.set_scene_tab(NotchTab::Home);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                s.set_battery_scene(
+                    Some(BatterySnapshot::new(54, false, false, true, None)),
+                    None,
+                );
+            }),
+            ("expanded-battery-low", |s| {
+                s.set_scene_tab(NotchTab::Home);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                s.set_battery_scene(
+                    Some(BatterySnapshot::new(15, false, false, false, None)),
+                    None,
+                );
             }),
         ],
         fonts: &[],
@@ -422,6 +490,11 @@ fn on_quit(_state: &mut NotchShellState, _tx: &mut Tx) {
                 let _ = adapter_guard.take();
             }
         });
+        BATTERY_MONITOR.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                let _ = guard.take();
+            }
+        });
     }
 }
 
@@ -534,6 +607,21 @@ fn attach_native_notch_overlay(
         {
             DISPLAY_OBSERVER.with(|slot| {
                 *slot.borrow_mut() = Some(observer);
+            });
+        }
+
+        let battery_overlay = overlay.clone();
+        if let Some(monitor) = glance_macos::battery::install_battery_monitor(move |event| {
+            battery_overlay.update(move |state, tx| {
+                let _ = state.dispatch(event, tx);
+            });
+        }) {
+            let initial_battery = monitor.initial_snapshot();
+            BATTERY_MONITOR.with(|slot| {
+                *slot.borrow_mut() = Some(monitor);
+            });
+            overlay.update(move |state, tx| {
+                let _ = state.dispatch(PlatformEvent::BatteryUpdated(initial_battery), tx);
             });
         }
     }
