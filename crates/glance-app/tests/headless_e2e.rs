@@ -741,3 +741,48 @@ fn headless_expanded_battery_header_scenes_render_charging_low_power_and_low_bat
         );
     }
 }
+
+#[test]
+fn headless_non_notched_display_and_fullscreen_auto_hidden_scenes_render_cleanly() {
+    let tmp = TempDir::new("multimonitor-fullscreen");
+
+    // 1. Non-notched external display sizes compact pill cleanly to fallback menu-bar height (32 pt).
+    let ext_snap = tmp.path().join("compact-non-notched.png");
+    let ext_tree_path = tmp.path().join("compact-non-notched.json");
+    run_glance(&[
+        "--scene",
+        "compact-non-notched",
+        "--snap",
+        ext_snap.to_str().expect("utf8"),
+        "--tree",
+        ext_tree_path.to_str().expect("utf8"),
+    ]);
+    assert_valid_png(&ext_snap);
+    let ext_tree = read_tree(&ext_tree_path);
+    assert_zero_blurs_and_warnings(&ext_tree);
+    assert_rect_approx(
+        find_element_rect(&ext_tree, "notch-silhouette"),
+        [180.0, 0.0, 320.0, 32.0],
+        0.5,
+    );
+
+    // 2. Active full-screen Space auto-hides the closed music pill -> transparent root, zero silhouette.
+    let fs_snap = tmp.path().join("fullscreen-auto-hidden.png");
+    let fs_tree_path = tmp.path().join("fullscreen-auto-hidden.json");
+    run_glance(&[
+        "--scene",
+        "fullscreen-auto-hidden",
+        "--snap",
+        fs_snap.to_str().expect("utf8"),
+        "--tree",
+        fs_tree_path.to_str().expect("utf8"),
+    ]);
+    assert_valid_png(&fs_snap);
+    let fs_tree = read_tree(&fs_tree_path);
+    assert_zero_blurs_and_warnings(&fs_tree);
+    assert!(has_element(&fs_tree, "notch-root"));
+    assert!(
+        !has_element(&fs_tree, "notch-silhouette"),
+        "full-screen auto-hidden state must render zero opaque notch silhouette"
+    );
+}
