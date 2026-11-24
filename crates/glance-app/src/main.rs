@@ -18,6 +18,7 @@ use glance_core::media::{
     bound_rgba_and_extract_accent,
 };
 use glance_core::platform::{OverlayInputMode, PlatformCommand, PlatformEvent, SettingsTab};
+use glance_core::share::{ActiveShareSession, ShareTarget};
 #[cfg(target_os = "macos")]
 use glance_core::shelf::decode_base64;
 use glance_core::shelf::{ShelfItem, ShelfStore, ThumbnailImage};
@@ -44,6 +45,8 @@ thread_local! {
     static CALENDAR_ADAPTER: RefCell<Option<CalendarSlot>> =
         const { RefCell::new(None) };
     static SHELF_ADAPTER: RefCell<Option<ShelfSlot>> =
+        const { RefCell::new(None) };
+    static AIRDROP_CONTROLLER: RefCell<Option<glance_macos::airdrop::LazyShareController>> =
         const { RefCell::new(None) };
     static MEDIA_MONITOR: RefCell<Option<glance_macos::media::MediaMonitor>> =
         const { RefCell::new(None) };
@@ -428,6 +431,27 @@ fn notch_app_spec() -> AppSpec<NotchShellState> {
                 let (items, thumbs) = sample_populated_shelf_scene();
                 s.set_shelf_scene(items, false, thumbs);
             }),
+            ("expanded-shelf-airdrop-hover", |s| {
+                s.set_scene_tab(NotchTab::Shelf);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                s.set_shelf_scene(Vec::new(), false, Vec::new());
+                s.set_share_scene(true, None, None);
+            }),
+            ("expanded-shelf-sharing", |s| {
+                s.set_scene_tab(NotchTab::Shelf);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                let (items, thumbs) = sample_populated_shelf_scene();
+                s.set_shelf_scene(items, false, thumbs);
+                s.set_share_scene(
+                    false,
+                    Some(ActiveShareSession {
+                        session_id: 1,
+                        target: ShareTarget::AirDrop,
+                        item_count: 2,
+                    }),
+                    None,
+                );
+            }),
             ("expanded-calendar", |s| {
                 s.set_scene_tab(NotchTab::Home);
                 s.set_scene_phase(NotchPhase::ExpandedNotch);
@@ -688,10 +712,19 @@ fn wire_overlay_command_sink(
         }
         PlatformCommand::TrimEphemeralCaches => {
             #[cfg(target_os = "macos")]
-            if let Ok(mut guard) = shelf_slot.lock()
-                && let Some(adapter) = guard.as_mut()
             {
-                adapter.shutdown();
+                if let Ok(mut guard) = shelf_slot.lock()
+                    && let Some(adapter) = guard.as_mut()
+                {
+                    adapter.shutdown();
+                }
+                AIRDROP_CONTROLLER.with(|slot| {
+                    if let Ok(mut guard) = slot.try_borrow_mut()
+                        && guard.as_ref().is_some_and(|c| !c.has_active_session())
+                    {
+                        let _ = guard.take();
+                    }
+                });
             }
             trim_ephemeral_caches();
         }
@@ -776,6 +809,37 @@ fn wire_overlay_command_sink(
             }
             #[cfg(not(target_os = "macos"))]
             let _ = (path, bookmark_b64);
+        }
+        PlatformCommand::ShareItems {
+            session_id,
+            target,
+            items,
+            anchor,
+        } => {
+            #[cfg(target_os = "macos")]
+            with_lazy_airdrop(&cmd_overlay, |controller| {
+                controller.share_items(
+                    session_id,
+                    target,
+                    &items,
+                    anchor,
+                    cmd_overlay.window_number(),
+                );
+            });
+            #[cfg(not(target_os = "macos"))]
+            let _ = (session_id, target, items, anchor);
+        }
+        PlatformCommand::CancelShare { session_id } => {
+            #[cfg(target_os = "macos")]
+            AIRDROP_CONTROLLER.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut()
+                    && let Some(controller) = guard.as_mut()
+                {
+                    controller.cancel_session(Some(session_id));
+                }
+            });
+            #[cfg(not(target_os = "macos"))]
+            let _ = session_id;
         }
         PlatformCommand::SetExcludeFromCapture { excluded } => {
             cmd_overlay.set_exclude_from_capture(excluded);
@@ -889,6 +953,30 @@ fn with_lazy_shelf(
     }
 }
 
+#[cfg(target_os = "macos")]
+fn with_lazy_airdrop(
+    overlay: &OverlayHandle<NotchShellState>,
+    f: impl FnOnce(&mut glance_macos::airdrop::LazyShareController),
+) {
+    AIRDROP_CONTROLLER.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            if guard.is_none() {
+                let cb_overlay = overlay.clone();
+                *guard = glance_macos::airdrop::create_lazy_share_controller(Arc::new(
+                    move |ev: PlatformEvent| {
+                        cb_overlay.update(move |state, tx| {
+                            let _ = state.dispatch(ev, tx);
+                        });
+                    },
+                ));
+            }
+            if let Some(controller) = guard.as_mut() {
+                f(controller);
+            }
+        }
+    });
+}
+
 fn on_quit(_state: &mut NotchShellState, _tx: &mut Tx) {
     #[cfg(target_os = "macos")]
     {
@@ -921,6 +1009,11 @@ fn on_quit(_state: &mut NotchShellState, _tx: &mut Tx) {
                 && let Ok(mut adapter_guard) = shelf_slot.lock()
             {
                 let _ = adapter_guard.take();
+            }
+        });
+        AIRDROP_CONTROLLER.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut() {
+                let _ = guard.take();
             }
         });
         MEDIA_MONITOR.with(|slot| {

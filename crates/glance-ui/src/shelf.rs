@@ -1,12 +1,14 @@
-//! Expanded File Shelf tab view: left AirDrop extension seam (Ticket #8) paired
+//! Expanded File Shelf tab view: left lazy AirDrop drop zone & quick trigger paired
 //! with an interactive, memoized File Tray supporting drag-in, native drag-out,
-//! bounded 96×96 QuickLook thumbnails, static vector fallbacks, and native right-click
-//! context menus (Reveal in Finder, Remove) with close-fencing.
+//! bounded 96×96 QuickLook thumbnails, static vector fallbacks, quick System Share,
+//! and native right-click context menus (AirDrop, Share…, Reveal in Finder, Remove)
+//! with seamless auto-close fencing.
 //!
 //! Strictly avoids `.clip_rounded()`, `.clip_corners()`, `.blur()`, and `Transition::opacity()`
 //! so Rune never allocates per-frame `Rgba16Float` offscreen layers during spring motion.
 
 use glance_core::platform::PlatformEvent;
+use glance_core::share::{ShareAnchor, ShareOutcome, ShareTarget};
 use glance_core::shelf::{ShelfFileCategory, ShelfItem};
 use rune::color::srgb_decode;
 use rune::{
@@ -17,14 +19,18 @@ use rune::{
 use crate::icons;
 use crate::notch_shell::{KEY_NOTCH_CONTENT, NotchShellState};
 
-/// Left-column AirDrop drop-target key (clean extension seam for Ticket #8).
+/// Left-column interactive AirDrop drop-target & quick-send key.
 pub const KEY_AIRDROP_SLOT: &str = "slot-airdrop";
+pub const KEY_AIRDROP_DROP_BADGE: &str = "airdrop-drop-badge";
+pub const KEY_AIRDROP_STATUS_BADGE: &str = "airdrop-status-badge";
+pub const KEY_AIRDROP_SEND_STAGED: &str = "airdrop-send-staged";
 /// Right-column interactive File Tray drop-target key.
 pub const KEY_SHELF_SLOT: &str = "slot-shelf";
 pub const KEY_SHELF_HEADER: &str = "shelf-header";
 pub const KEY_SHELF_EMPTY: &str = "shelf-empty";
 pub const KEY_SHELF_GRID: &str = "shelf-grid";
 pub const KEY_SHELF_DROP_BADGE: &str = "shelf-drop-badge";
+pub const KEY_SHELF_SHARE_ALL: &str = "shelf-share-all";
 pub const KEY_SHELF_PAGE_PREV: &str = "shelf-page-prev";
 pub const KEY_SHELF_PAGE_NEXT: &str = "shelf-page-next";
 
@@ -63,12 +69,21 @@ fn category_visual(category: ShelfFileCategory) -> (&'static Icon, Color) {
     }
 }
 
-/// Renders the two-column expanded Shelf tab (`AirDrop` seam on left, interactive `File Tray` on right).
+/// Renders the two-column expanded Shelf tab (`AirDrop` drop zone on left, interactive `File Tray` on right).
 pub fn view(state: &NotchShellState) -> El {
     let shelf = state.machine().shelf();
+    let share = state.machine().share();
 
-    let airdrop_slot = airdrop_placeholder_slot();
-    let tray_slot = memo(KEY_SHELF_SLOT, shelf.revision(), || build_file_tray(state));
+    let airdrop_slot = memo(
+        KEY_AIRDROP_SLOT,
+        (share.revision(), shelf.items().len()),
+        || build_airdrop_slot(state),
+    );
+    let tray_slot = memo(
+        KEY_SHELF_SLOT,
+        (shelf.revision(), share.is_drop_hovered()),
+        || build_file_tray(state),
+    );
 
     row()
         .key(KEY_NOTCH_CONTENT)
@@ -80,50 +95,217 @@ pub fn view(state: &NotchShellState) -> El {
         .child(tray_slot)
 }
 
-/// Clean, self-contained AirDrop left-column placeholder ready for Ticket #8 integration.
-fn airdrop_placeholder_slot() -> El {
+fn build_airdrop_slot(state: &NotchShellState) -> El {
+    let share = state.machine().share();
+    let staged_count = state.machine().shelf().items().len();
+    let drop_hovered = share.is_drop_hovered();
+    let active = share.active();
+    let last_outcome = share.last_outcome();
     let accent = drop_accent();
-    col()
-        .key(KEY_AIRDROP_SLOT)
+
+    let (fill_color, border_width, border_color, dashed) = if drop_hovered {
+        (accent.alpha(0.16), 1.5, accent.alpha(0.84), true)
+    } else if active.is_some() {
+        (accent.alpha(0.13), 1.5, accent.alpha(0.68), false)
+    } else {
+        (
+            Color::WHITE.alpha(0.04),
+            1.0,
+            Color::WHITE.alpha(0.08),
+            true,
+        )
+    };
+
+    let (badge_fill, badge_border, glyph_color) = if drop_hovered {
+        (
+            accent.alpha(0.28),
+            accent.alpha(0.55),
+            Color::WHITE.alpha(0.98),
+        )
+    } else if active.is_some() {
+        (
+            accent.alpha(0.26),
+            accent.alpha(0.48),
+            Color::WHITE.alpha(0.98),
+        )
+    } else {
+        (accent.alpha(0.14), accent.alpha(0.24), accent.alpha(0.95))
+    };
+
+    let headline = match active {
+        Some(sess) if sess.target == ShareTarget::SystemShare => "Share",
+        _ => "AirDrop",
+    };
+
+    let status_el = if drop_hovered {
+        el().key(KEY_AIRDROP_DROP_BADGE)
+            .px(7.0)
+            .py(1.5)
+            .radius(5.0)
+            .fill(accent.alpha(0.30))
+            .transition(Transition::none())
+            .child(
+                text("Release to AirDrop")
+                    .font(TextStyle::new(9.0, 600.0))
+                    .color(Color::WHITE.alpha(0.96))
+                    .single_line(),
+            )
+    } else if let Some(sess) = active {
+        let label = match sess.target {
+            ShareTarget::AirDrop => "Sharing via AirDrop…",
+            ShareTarget::SystemShare => "Share sheet open",
+        };
+        el().key(KEY_AIRDROP_STATUS_BADGE)
+            .px(7.0)
+            .py(1.5)
+            .radius(5.0)
+            .fill(accent.alpha(0.28))
+            .border(1.0, accent.alpha(0.42))
+            .transition(Transition::none())
+            .child(
+                text(label)
+                    .font(TextStyle::new(8.5, 600.0))
+                    .color(Color::WHITE.alpha(0.96))
+                    .single_line(),
+            )
+    } else if let Some(outcome) = last_outcome {
+        match outcome {
+            ShareOutcome::Completed { target, .. } => {
+                let emerald = srgb(48, 209, 88);
+                let label = match target {
+                    ShareTarget::AirDrop => "Sent via AirDrop",
+                    ShareTarget::SystemShare => "Shared",
+                };
+                el().key(KEY_AIRDROP_STATUS_BADGE)
+                    .px(7.0)
+                    .py(1.5)
+                    .radius(5.0)
+                    .fill(emerald.alpha(0.20))
+                    .border(1.0, emerald.alpha(0.38))
+                    .transition(Transition::none())
+                    .child(
+                        text(label)
+                            .font(TextStyle::new(8.5, 600.0))
+                            .color(Color::WHITE.alpha(0.95))
+                            .single_line(),
+                    )
+            }
+            ShareOutcome::Failed { reason, .. } => {
+                let amber = srgb(255, 159, 10);
+                el().key(KEY_AIRDROP_STATUS_BADGE)
+                    .max_w(134.0)
+                    .px(7.0)
+                    .py(1.5)
+                    .radius(5.0)
+                    .fill(amber.alpha(0.22))
+                    .border(1.0, amber.alpha(0.40))
+                    .transition(Transition::none())
+                    .child(
+                        text(reason)
+                            .font(TextStyle::new(8.5, 600.0))
+                            .color(Color::WHITE.alpha(0.94))
+                            .truncate(),
+                    )
+            }
+        }
+    } else if staged_count > 0 {
+        let label = if staged_count == 1 {
+            String::from("Send 1 staged")
+        } else {
+            format!("Send {staged_count} staged")
+        };
+        el().key(KEY_AIRDROP_SEND_STAGED)
+            .px(8.0)
+            .py(1.5)
+            .radius(5.0)
+            .fill(accent.alpha(0.18))
+            .border(1.0, accent.alpha(0.32))
+            .transition(Transition::none())
+            .child(
+                text(label)
+                    .font(TextStyle::new(9.0, 600.0))
+                    .color(Color::WHITE.alpha(0.92))
+                    .single_line(),
+            )
+    } else {
+        text("Drop to share nearby")
+            .font(TextStyle::new(9.5, 400.0))
+            .color(Color::WHITE.alpha(0.45))
+            .align(Align::Center)
+            .truncate()
+    };
+
+    let mut slot = col()
         .w(154.0)
         .h_full()
-        .px(12.0)
+        .px(10.0)
         .py(10.0)
         .radius(14.0)
         .continuous_corners()
-        .fill(Color::WHITE.alpha(0.04))
-        .border(1.0, Color::WHITE.alpha(0.08))
-        .border_dash(4.0, 3.0)
+        .fill(fill_color)
+        .border(border_width, border_color)
         .transition(Transition::none())
         .center()
         .gap(5.0)
+        .on_drop_hover(|s: &mut NotchShellState, hovering, tx| {
+            s.dispatch(PlatformEvent::AirDropDropHoverChanged { hovering }, tx);
+        })
+        .on_drop_files(|s: &mut NotchShellState, paths, tx| {
+            s.dispatch(
+                PlatformEvent::AirDropFilesDropped {
+                    paths: paths.to_vec(),
+                },
+                tx,
+            );
+        })
         .child(
             el().size(32.0, 32.0)
                 .radius(9.0)
                 .continuous_corners()
-                .fill(accent.alpha(0.14))
-                .border(1.0, accent.alpha(0.24))
+                .fill(badge_fill)
+                .border(1.0, badge_border)
                 .center()
-                .child(icon(&icons::AIRDROP_ICON, 17.0).color(accent.alpha(0.95))),
+                .child(icon(&icons::AIRDROP_ICON, 17.0).color(glyph_color)),
         )
         .child(
-            text("AirDrop")
+            text(headline)
                 .font(TextStyle::new(12.0, 600.0))
-                .color(Color::WHITE.alpha(0.90))
+                .color(Color::WHITE.alpha(if drop_hovered || active.is_some() {
+                    0.98
+                } else {
+                    0.90
+                }))
                 .single_line(),
         )
-        .child(
-            text("Drop to share nearby")
-                .font(TextStyle::new(9.5, 400.0))
-                .color(Color::WHITE.alpha(0.45))
-                .align(Align::Center)
-                .truncate(),
-        )
+        .child(status_el);
+
+    if dashed {
+        let (dash, gap) = if drop_hovered { (5.0, 3.0) } else { (4.0, 3.0) };
+        slot = slot.border_dash(dash, gap);
+    }
+
+    if staged_count > 0 && active.is_none() {
+        slot = slot
+            .hover(accent.alpha(0.10))
+            .cursor(Cursor::Pointer)
+            .on_press_tx(|s: &mut NotchShellState, tx| {
+                s.dispatch(
+                    PlatformEvent::ShareStagedShelfItems {
+                        target: ShareTarget::AirDrop,
+                        anchor: None,
+                    },
+                    tx,
+                );
+            });
+    }
+
+    slot
 }
 
 fn build_file_tray(state: &NotchShellState) -> El {
     let shelf = state.machine().shelf();
-    let highlighted = shelf.is_drop_highlighted();
+    let airdrop_hovered = state.machine().share().is_drop_hovered();
+    let highlighted = shelf.is_drop_highlighted() && !airdrop_hovered;
     let accent = drop_accent();
 
     let fill_color = if highlighted {
@@ -283,6 +465,29 @@ fn tray_header(total_items: usize, page: usize, page_count: usize, highlighted: 
             .child(next_btn);
     }
 
+    if total_items > 0 {
+        header = header.child(
+            el().key(KEY_SHELF_SHARE_ALL)
+                .size(18.0, 14.0)
+                .radius(4.0)
+                .fill(Color::WHITE.alpha(0.08))
+                .hover(accent.alpha(0.26))
+                .cursor(Cursor::Pointer)
+                .center()
+                .transition(Transition::none())
+                .on_press_tx(|s: &mut NotchShellState, tx| {
+                    s.dispatch(
+                        PlatformEvent::ShareStagedShelfItems {
+                            target: ShareTarget::SystemShare,
+                            anchor: None,
+                        },
+                        tx,
+                    );
+                })
+                .child(icon(&icons::SHARE_ICON, 10.0).color(Color::WHITE.alpha(0.84))),
+        );
+    }
+
     let count_label = match total_items {
         0 => String::from("Empty"),
         1 => String::from("1 file"),
@@ -314,7 +519,7 @@ fn empty_tray_body(highlighted: bool) -> El {
     let subline = if highlighted {
         "Deduplicated & saved with security-scoped bookmarks"
     } else {
-        "Drag out to any app • Right-click to reveal or remove"
+        "Drag out to any app • Right-click to share or reveal"
     };
 
     col()
@@ -419,14 +624,41 @@ fn shelf_item_card(state: &NotchShellState, item: &ShelfItem) -> El {
         .on_secondary_press(move |s: &mut NotchShellState, press, tx| {
             s.dispatch(PlatformEvent::SetCloseFence { fenced: true }, tx);
             let menu = PopupMenu::new()
-                // Extension seam for Ticket #8 (AirDrop & Share actions).
+                .item(PopupItem::new("airdrop", "AirDrop").symbol("airdrop"))
+                .item(PopupItem::new("share", "Share…").symbol("square.and.arrow.up"))
+                .separator()
                 .item(PopupItem::new("reveal", "Reveal in Finder").symbol("folder"))
                 .separator()
                 .item(PopupItem::new("remove", "Remove").symbol("trash"));
             let picked_id = menu_id.clone();
+            let anchor = Some(ShareAnchor {
+                x: press.x,
+                y: press.y,
+            });
             tx.popup_menu(menu, press, move |s: &mut NotchShellState, picked, tx| {
-                s.dispatch(PlatformEvent::SetCloseFence { fenced: false }, tx);
+                // Dispatch share BEFORE releasing popup fence so auto-close fencing transfers
+                // seamlessly into the active sharing session without any un-fenced gap.
                 match picked {
+                    Some("airdrop") => {
+                        s.dispatch(
+                            PlatformEvent::ShareShelfItem {
+                                id: picked_id,
+                                target: ShareTarget::AirDrop,
+                                anchor,
+                            },
+                            tx,
+                        );
+                    }
+                    Some("share") => {
+                        s.dispatch(
+                            PlatformEvent::ShareShelfItem {
+                                id: picked_id,
+                                target: ShareTarget::SystemShare,
+                                anchor,
+                            },
+                            tx,
+                        );
+                    }
                     Some("reveal") => {
                         s.dispatch(PlatformEvent::RevealShelfItem { id: picked_id }, tx);
                     }
@@ -435,6 +667,7 @@ fn shelf_item_card(state: &NotchShellState, item: &ShelfItem) -> El {
                     }
                     _ => {}
                 }
+                s.dispatch(PlatformEvent::SetCloseFence { fenced: false }, tx);
             });
         })
         .child(preview)

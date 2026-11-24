@@ -198,3 +198,10 @@ pub static CHEVRON_RIGHT_ICON: Icon = Icon {
     view: 12.0,
     body: r#"<polyline points="4.4,2.6 7.8,6.0 4.4,9.4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
+
+/// Minimal macOS share box-and-up-arrow glyph for Quick Share triggers.
+pub static SHARE_ICON: Icon = Icon {
+    name: "glance.share",
+    view: 16.0,
+    body: r#"<path d="M4.2 7.4v5.0a1.4 1.4 0 0 0 1.4 1.4h4.8a1.4 1.4 0 0 0 1.4-1.4v-5.0" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/><line x1="8.0" y1="9.6" x2="8.0" y2="2.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><polyline points="5.4,4.8 8.0,2.2 10.6,4.8" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
