@@ -175,6 +175,11 @@ fn main() {
         thumb_box.origin.x > elapsed_box.origin.x + elapsed_box.size.width,
         "thumb must not overlap the elapsed label: elapsed={elapsed_box:?} thumb={thumb_box:?}"
     );
+    let thumb_png = std::env::temp_dir().join("glance-native-media-time-thumb-40.png");
+    assert!(
+        capture_media_time_overlay_png(thumb_png.to_str().expect("utf8 thumb png path")),
+        "native thumb must be capturable at 40%"
+    );
 
     // Repeated 1 Hz updates stay tiny; no Metal drawable or offscreen layer is created.
     let before = procwatch::snapshot().unwrap_or_default();
@@ -258,8 +263,12 @@ fn main() {
     clear_media_time_overlay();
     window.close();
     eprintln!(
-        "media_time_overlay_live OK: sublayers=4 hit_test_transparent=true updates={} delta_mb={delta_mb:+.2} font_size={:.1} label_line=12pt flipped_frame_y={:.1} screen_top={actual_screen_top:.1}",
-        stats.updates, snapshot.font_size, flipped_frame.origin.y
+        "media_time_overlay_live OK: sublayers=4 hit_test_transparent=true updates={} delta_mb={delta_mb:+.2} font_size={:.1} label_line=12pt flipped_frame_y={:.1} screen_top={actual_screen_top:.1} thumb_x={:.1} thumb_png={}",
+        stats.updates,
+        snapshot.font_size,
+        flipped_frame.origin.y,
+        thumb_box.origin.x,
+        thumb_png.display()
     );
 }
 
