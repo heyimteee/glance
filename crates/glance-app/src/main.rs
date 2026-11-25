@@ -2380,6 +2380,15 @@ fn spawn_media_time_probe(overlay: OverlayHandle<NotchShellState>, app_handle: A
                 app_handle.quit();
                 return;
             }
+            println!(
+                "MEDIA_TIME_PROBE native_placement row_top={:.2} parent_height={:.2} flipped={} actual_y={:.2} expected_y={:.2} matches={}",
+                ready.row_top,
+                ready.parent_height,
+                ready.parent_flipped,
+                ready.view_frame_y,
+                ready.expected_view_y,
+                (ready.view_frame_y - ready.expected_view_y).abs() < 0.5,
+            );
 
             // Let the mount spring and first paint settle, then take the expanded baseline.
             std::thread::sleep(Duration::from_millis(2000));

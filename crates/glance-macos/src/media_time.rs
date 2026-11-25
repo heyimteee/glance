@@ -15,13 +15,13 @@
 //!   imports the theme.
 //! - Hidden whenever the app hides it (compact/collapse/tab switch/paused) with no work.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 #[cfg(not(target_os = "macos"))]
 use glance_core::media_time::MediaTimeUpdate;
 
 /// Counters and last native frame, for live probes and tests. Cheap atomics only.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MediaTimeOverlayStats {
     pub installed: bool,
     pub visible: bool,
@@ -32,6 +32,16 @@ pub struct MediaTimeOverlayStats {
     pub last_elapsed_ms: u64,
     pub last_duration_ms: u64,
     pub last_progress_bp: u64,
+    /// Native row top in the Rune card's top-down points.
+    pub row_top: f32,
+    /// Parent content-view height used by the last apply.
+    pub parent_height: f32,
+    /// Whether that parent view was flipped (`WinitView` is).
+    pub parent_flipped: bool,
+    /// Frame origin actually assigned to the native view in parent coordinates.
+    pub view_frame_y: f32,
+    /// Frame origin that keeps the row at `row_top` in the parent's coordinates.
+    pub expected_view_y: f32,
 }
 
 /// Pure data view of the native layer for live tests and probes.
@@ -61,6 +71,21 @@ static UPDATES: AtomicU64 = AtomicU64::new(0);
 static LAST_ELAPSED_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_DURATION_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_PROGRESS_BP: AtomicU64 = AtomicU64::new(0);
+static ROW_TOP_BITS: AtomicU32 = AtomicU32::new(0);
+static PARENT_HEIGHT_BITS: AtomicU32 = AtomicU32::new(0);
+static VIEW_FRAME_Y_BITS: AtomicU32 = AtomicU32::new(0);
+static EXPECTED_VIEW_Y_BITS: AtomicU32 = AtomicU32::new(0);
+static PARENT_FLIPPED: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn store_f32(slot: &AtomicU32, value: f32) {
+    slot.store(value.to_bits(), Ordering::Relaxed);
+}
+
+#[inline]
+fn load_f32(slot: &AtomicU32) -> f32 {
+    f32::from_bits(slot.load(Ordering::Relaxed))
+}
 
 pub fn media_time_overlay_stats() -> MediaTimeOverlayStats {
     MediaTimeOverlayStats {
@@ -73,6 +98,11 @@ pub fn media_time_overlay_stats() -> MediaTimeOverlayStats {
         last_elapsed_ms: LAST_ELAPSED_MS.load(Ordering::Relaxed),
         last_duration_ms: LAST_DURATION_MS.load(Ordering::Relaxed),
         last_progress_bp: LAST_PROGRESS_BP.load(Ordering::Relaxed),
+        row_top: load_f32(&ROW_TOP_BITS),
+        parent_height: load_f32(&PARENT_HEIGHT_BITS),
+        parent_flipped: PARENT_FLIPPED.load(Ordering::Relaxed),
+        view_frame_y: load_f32(&VIEW_FRAME_Y_BITS),
+        expected_view_y: load_f32(&EXPECTED_VIEW_Y_BITS),
     }
 }
 
@@ -102,8 +132,9 @@ mod imp {
 
     use super::MediaTimeOverlaySnapshot;
     use super::{
-        HIDES, INSTALLED, INSTALLS, LAST_DURATION_MS, LAST_ELAPSED_MS, LAST_PROGRESS_BP, SHOWS,
-        UPDATES, VISIBLE,
+        EXPECTED_VIEW_Y_BITS, HIDES, INSTALLED, INSTALLS, LAST_DURATION_MS, LAST_ELAPSED_MS,
+        LAST_PROGRESS_BP, PARENT_FLIPPED, PARENT_HEIGHT_BITS, ROW_TOP_BITS, SHOWS, UPDATES,
+        VIEW_FRAME_Y_BITS, VISIBLE, store_f32,
     };
 
     /// Row height of the Rune scrubber row, used for vertically centering native labels.
@@ -188,12 +219,27 @@ mod imp {
             // Anchor this view over the whole scrubber row in the content view's bottom-up
             // AppKit space; Rune reports the row top-down.
             // SAFETY: the view is attached to the live panel's content view on the main thread.
-            let parent_height = unsafe { self.superview() }
+            let parent = unsafe { self.superview() };
+            let parent_height = parent
+                .as_ref()
                 .map(|parent| parent.bounds().size.height)
                 .unwrap_or(geometry.scrubber.height as f64);
+            let parent_flipped = parent.as_ref().is_some_and(|parent| parent.isFlipped());
             let row = geometry.scrubber;
+            let assigned_y = parent_height - f64::from(row.y + row.height);
+            let expected_y = if parent_flipped {
+                f64::from(row.y)
+            } else {
+                assigned_y
+            };
+            // Diagnostic-only placement evidence for #30/#33/#37 (cheap relaxed atomics).
+            store_f32(&ROW_TOP_BITS, row.y);
+            store_f32(&PARENT_HEIGHT_BITS, parent_height as f32);
+            store_f32(&VIEW_FRAME_Y_BITS, assigned_y as f32);
+            store_f32(&EXPECTED_VIEW_Y_BITS, expected_y as f32);
+            PARENT_FLIPPED.store(parent_flipped, Ordering::Relaxed);
             self.setFrame(NSRect::new(
-                NSPoint::new(row.x as f64, parent_height - f64::from(row.y + row.height)),
+                NSPoint::new(row.x as f64, assigned_y),
                 NSSize::new(row.width as f64, row.height as f64),
             ));
 
