@@ -75,9 +75,13 @@ Grounded directly in Rune's `dev` internals (`metal-backend`, `ATLAS_START_ROWS 
 >
 > **v1.1.0 gate note (\*):** measured on the long-running loaded reference Mac (macOS 27.2.1, built-in Liquid Retina XDR) after the #17 memory rebuild: deep **16.6 MB**, warm **20.5 MB**, compact **25.24 MB**, expanded **44.91 MB**, Settings open **42.92 MB** / warm **43.47 MB**, with the Settings dirty-graphics check under **15 MB**. Deep, warm, compact and expanded pass their v1 ceilings. The 10-cycle post-churn warmed-deep sample drifted to **34.30 MB** (ceiling 30) under host load, so the final clean-reboot gate is still pending; 1.1.0 is not declared gate-green until that run passes. Ceilings and thresholds are unchanged.
 
-### Settings window open (v1.1)
+### Settings window open (v1.1 / v1.2 settle)
 
-Measured **42.92 MB** on open and **43.47 MB** on warm reopen with the on-demand Memory tab sample — both under the 55 MB Settings-open ceiling, with dirty graphics below 15 MB — down from **143–173 MB** with the old 1 s telemetry repaint loop. The sample runs immediately on open, once more at ~2.5 s after the window settles, on Refresh, and after Trim & Park; no periodic frame keeps the visible window's compositor pages dirty. The closed residual stays **≤30 MB**. General/Media tabs were already **~41 MB**; this makes the Memory tab match them.
+Measured **42.92 MB** on open and **43.47 MB** on warm reopen with the on-demand Memory tab sample — both under the 55 MB Settings-open ceiling, with dirty graphics below 15 MB — down from **143–173 MB** with the old 1 s telemetry repaint loop. The immediate sample on open still feeds the lifetime peak and subsystem gauges, but it is **not** shown as `CURRENT FOOTPRINT`: the tab renders a neutral `Measuring…` until exactly one one-shot settle sample at ~2.5 s publishes the settled value. Refresh, Trim & Park and tab changes sample on demand and show their immediate value; no periodic frame keeps the visible window's compositor pages dirty. The closed residual stays **≤30 MB**; General/Media tabs were already **~41 MB**.
+
+That settle frame is a full Rune/Metal frame and leaves a transient AGX/compositor pool (~97 MB on the reference M4), which reclaims by ~5.8 s. On v1.2 integration the gate's old 2.8 s read still recorded **139/140 MB** (`settings_open`/warm) even though the UI showed the settled ~42 MB; removing the settle sample measured **41.70/44.02 MB**, confirming the pool — not resident or heap — was the delta. The gate now waits **~6.0 s** after both Settings opens so the process footprint and `/usr/bin/footprint` dirty-graphics checks are post-reclaim, and asserts the **displayed** value (cross-thread from the UI) is settled and ≤55 MB. The 55 MB ceiling and ≤15 MB dirty check are unchanged.
+
+The Memory tab rates its footprint against the **55 MB Settings-open budget** for the cockpit badge, bar and health, because this window is part of what it measures. The notch phase stays visible as a separate `Notch: Deep Dormant` badge; comparing ~43 MB against Deep Dormant's 18 MB no longer shows a false clay over-budget bar.
 
 ---
 

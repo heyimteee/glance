@@ -8,7 +8,7 @@ use glance_core::machine::NotchPhase;
 use glance_core::media_adapter::{MediaHelperInfo, MediaHelperStatus};
 use glance_core::platform::SettingsTab;
 use glance_core::settings::SettingsAction;
-use glance_core::telemetry::MemoryTelemetry;
+use glance_core::telemetry::{BudgetHealth, MemoryTelemetry};
 use glance_ui::settings::{
     APP_VERSION_LABEL, KEY_SETTINGS_BTN_FORCE_DEEP_DORMANT, KEY_SETTINGS_BTN_REFRESH,
     KEY_SETTINGS_CALENDAR_PRIVACY_BTN, KEY_SETTINGS_CALENDAR_REQUEST_BTN, KEY_SETTINGS_CLOSE_BTN,
@@ -16,8 +16,9 @@ use glance_ui::settings::{
     KEY_SETTINGS_HOVER_INC, KEY_SETTINGS_MEDIA_HELPER_STATUS, KEY_SETTINGS_NAV_GENERAL,
     KEY_SETTINGS_NAV_MEDIA, KEY_SETTINGS_NAV_MEMORY, KEY_SETTINGS_ROOT,
     KEY_SETTINGS_TOGGLE_AUTO_SWITCH, KEY_SETTINGS_TOGGLE_CALENDAR, KEY_SETTINGS_TOGGLE_CAPTURE,
-    KEY_SETTINGS_TOGGLE_MEDIAREMOTE, KEY_SETTINGS_TOGGLE_MENUBAR, SETTINGS_WINDOW_SIZE,
-    SETTLE_SAMPLE_SECS, SettingsWindowState, on_close, on_key, on_visibility, poll, view,
+    KEY_SETTINGS_TOGGLE_MEDIAREMOTE, KEY_SETTINGS_TOGGLE_MENUBAR, MEASURING_FOOTPRINT_LABEL,
+    SETTINGS_WINDOW_SIZE, SETTLE_SAMPLE_SECS, SettingsWindowState, on_close, on_key, on_visibility,
+    poll, view,
 };
 use glance_ui::theme::Palette;
 use rune::{Env, Runtime};
@@ -237,8 +238,16 @@ fn settings_window_samples_immediately_once_and_settles_once_with_zero_periodic_
         settle_due - rt.clock
     );
     assert!(rt.state.has_pending_telemetry_timer());
+    assert!(
+        !rt.state.is_measuring(),
+        "a tab change shows its immediate sample; only an open/show withholds it"
+    );
+    assert!(
+        has_text(&rt, "17.0 MB"),
+        "the tab-change immediate sample is displayed directly"
+    );
 
-    // The immediate value still shows the first-paint peak; the settle sample replaces it.
+    // The immediate sample feeds the peak/gauges; the settle sample refreshes the value.
     assert_eq!(sample_calls.load(Ordering::Relaxed), 1);
     advance(&mut rt, SETTLE_SAMPLE_SECS - 0.2);
     assert_eq!(
@@ -250,7 +259,11 @@ fn settings_window_samples_immediately_once_and_settles_once_with_zero_periodic_
     assert_eq!(
         sample_calls.load(Ordering::Relaxed),
         2,
-        "exactly one settle sample replaces the first-paint readout"
+        "exactly one settle sample refreshes the tab-change value"
+    );
+    assert!(
+        !rt.state.is_measuring(),
+        "the settle sample publishes the current footprint"
     );
     assert!(!rt.state.has_pending_telemetry_timer());
     assert_eq!(
@@ -299,6 +312,10 @@ fn settings_window_samples_immediately_once_and_settles_once_with_zero_periodic_
     rt.update(|state, tx| state.open_on_tab(SettingsTab::MemoryAndPerformance, tx));
     rt.frame(1.0 / 60.0);
     assert!(rt.state.has_pending_telemetry_timer());
+    assert!(
+        rt.state.is_measuring(),
+        "a real open withholds the immediate sample behind the measuring placeholder"
+    );
     let samples_before_close = sample_calls.load(Ordering::Relaxed);
     rt.update(on_close);
     rt.frame(1.0 / 60.0);
@@ -367,7 +384,21 @@ fn settings_memory_readout_labels_current_footprint_and_lifetime_peak_separately
         !has_text(&rt, "Peak"),
         "the bare 'Peak' label must be gone so it cannot be read as the current footprint"
     );
+    assert!(
+        has_text(&rt, MEASURING_FOOTPRINT_LABEL),
+        "the current value starts neutral while the settle sample is pending"
+    );
+    assert!(
+        has_text(&rt, "34.0 MB"),
+        "the lifetime peak is available immediately from the first sample"
+    );
+
+    advance(&mut rt, SETTLE_SAMPLE_SECS + 0.2);
     assert!(has_text(&rt, "17.0 MB"), "current footprint value missing");
+    assert!(
+        !has_text(&rt, MEASURING_FOOTPRINT_LABEL),
+        "the measuring placeholder must disappear once settled"
+    );
     assert!(
         has_text(&rt, "34.0 MB"),
         "lifetime peak value must stay visibly separate from the current value"
@@ -404,26 +435,207 @@ fn settings_first_paint_peak_is_replaced_by_the_settled_current_footprint() {
     rt.update(|state, tx| state.open_on_tab(SettingsTab::MemoryAndPerformance, tx));
     rt.frame(1.0 / 60.0);
     assert!(
-        has_text(&rt, "180.0 MB"),
-        "first-paint value must show at open"
+        rt.state.is_measuring(),
+        "an open must start in the measuring state"
+    );
+    assert_eq!(
+        rt.state.displayed_current_mb(),
+        None,
+        "the gate-facing displayed value must be withheld while measuring"
+    );
+    assert!(
+        has_text(&rt, MEASURING_FOOTPRINT_LABEL),
+        "the current footprint must render as Measuring… at open"
+    );
+    assert!(
+        !has_text(&rt, "180.0 MB"),
+        "the first-paint compositor peak must never be shown as the current footprint"
     );
     assert!(
         has_text(&rt, "210.0 MB"),
-        "lifetime peak stays visible beside the transient current value"
+        "the lifetime peak kept from the immediate sample stays visible while measuring"
+    );
+    assert_eq!(
+        rt.state.model().telemetry().sample_seq,
+        1,
+        "the immediate sample still feeds the telemetry sequence"
     );
 
     advance(&mut rt, SETTLE_SAMPLE_SECS + 0.2);
     assert!(
+        !has_text(&rt, MEASURING_FOOTPRINT_LABEL),
+        "the measuring placeholder must disappear once the settle sample lands"
+    );
+    assert!(
         has_text(&rt, "42.9 MB"),
-        "the settle sample must replace the first-paint current footprint"
+        "the settle sample must publish the settled current footprint"
     );
     assert!(
         !has_text(&rt, "180.0 MB"),
-        "the stale first-paint peak must no longer be shown as the current footprint"
+        "the stale first-paint peak must never be shown as the current footprint"
+    );
+    let displayed = rt
+        .state
+        .displayed_current_mb()
+        .expect("the settled display must publish a value");
+    assert!(
+        (displayed - 42.9).abs() < 0.001,
+        "the displayed value must be the settled current footprint, got {displayed:.4}"
     );
     assert!(
         has_text(&rt, "210.0 MB"),
         "the lifetime peak remains a separate stat"
+    );
+}
+
+fn synthetic_telemetry(phase: NotchPhase, seq: u64, footprint_bytes: u64) -> MemoryTelemetry {
+    MemoryTelemetry {
+        footprint_bytes,
+        footprint_peak_bytes: 210 * 1024 * 1024,
+        resident_bytes: footprint_bytes + 4 * 1024 * 1024,
+        cpu_pct: 0.02,
+        open_fds: 18,
+        heap_live_bytes: 2 * 1024 * 1024,
+        artwork_bytes: 123_904,
+        shelf_thumbnail_bytes: 147_456,
+        unaccounted_bytes: Some((footprint_bytes - 2 * 1024 * 1024) as i64),
+        phase,
+        sample_seq: seq,
+    }
+}
+
+#[test]
+fn settings_refresh_and_trim_show_their_immediate_sample_instead_of_measuring() {
+    const MIB: u64 = 1024 * 1024;
+    let (mut rt, _actions, _sample_calls) = make_settings_runtime();
+    let calls = Arc::new(AtomicU64::new(0));
+    let counter = Arc::clone(&calls);
+    rt.state.set_telemetry_sampler(Arc::new(move |phase, seq| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        let footprint_bytes = match seq {
+            0 | 1 | 4 => 180 * MIB,
+            2 => (43.0 * MIB as f64) as u64,
+            _ => (41.5 * MIB as f64) as u64,
+        };
+        synthetic_telemetry(phase, seq, footprint_bytes)
+    }));
+
+    rt.update(|state, tx| state.open_on_tab(SettingsTab::MemoryAndPerformance, tx));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.is_measuring());
+    assert!(!has_text(&rt, "180.0 MB"));
+    assert!(has_text(&rt, MEASURING_FOOTPRINT_LABEL));
+
+    // Refresh is an explicit user action: it samples and shows the value immediately.
+    click_key(&mut rt, KEY_SETTINGS_BTN_REFRESH);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert!(
+        !rt.state.is_measuring(),
+        "Refresh must leave the measuring state and publish its sample"
+    );
+    assert!(!has_text(&rt, MEASURING_FOOTPRINT_LABEL));
+    assert!(has_text(&rt, "43.0 MB"));
+
+    // The one settle sample scheduled by the open still fires exactly once afterwards.
+    advance(&mut rt, SETTLE_SAMPLE_SECS + 0.2);
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+    assert!(has_text(&rt, "41.5 MB"));
+    assert!(!rt.state.has_pending_telemetry_timer());
+
+    // A fresh open measures again; Trim & Park shows its immediate sample without waiting
+    // for the +300 ms follow-up.
+    rt.update(|state, tx| state.open_on_tab(SettingsTab::MemoryAndPerformance, tx));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.is_measuring());
+    click_key(&mut rt, KEY_SETTINGS_BTN_FORCE_DEEP_DORMANT);
+    assert_eq!(calls.load(Ordering::Relaxed), 5);
+    assert!(
+        !rt.state.is_measuring(),
+        "Trim & Park must publish its immediate sample instead of measuring"
+    );
+    assert!(!has_text(&rt, MEASURING_FOOTPRINT_LABEL));
+    assert!(has_text(&rt, "41.5 MB"));
+    assert!(rt.state.has_pending_telemetry_timer());
+}
+
+#[test]
+fn settings_tab_change_shows_the_immediate_sample_without_the_measuring_placeholder() {
+    const MIB: u64 = 1024 * 1024;
+    let (mut rt, _actions, _sample_calls) = make_settings_runtime();
+    let calls = Arc::new(AtomicU64::new(0));
+    let counter = Arc::clone(&calls);
+    rt.state.set_telemetry_sampler(Arc::new(move |phase, seq| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        let footprint_bytes = match seq {
+            1 => 44 * MIB,
+            _ => (42.5 * MIB as f64) as u64,
+        };
+        synthetic_telemetry(phase, seq, footprint_bytes)
+    }));
+
+    // Opening on General takes no sample and never measures.
+    rt.update(|state, tx| state.open_on_tab(SettingsTab::General, tx));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert!(!rt.state.is_measuring());
+
+    // Entering Memory is a tab change inside an already-painted window: the immediate sample
+    // is shown directly, and one settle sample still refreshes it.
+    click_key(&mut rt, KEY_SETTINGS_NAV_MEMORY);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(
+        !rt.state.is_measuring(),
+        "a tab change must show its immediate sample, not the measuring placeholder"
+    );
+    assert!(!has_text(&rt, MEASURING_FOOTPRINT_LABEL));
+    assert!(has_text(&rt, "44.0 MB"));
+    assert!(rt.state.has_pending_telemetry_timer());
+
+    advance(&mut rt, SETTLE_SAMPLE_SECS + 0.2);
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert!(has_text(&rt, "42.5 MB"));
+    assert!(!rt.state.has_pending_telemetry_timer());
+
+    // Leaving and re-entering Memory takes a fresh immediate sample and shows it at once.
+    click_key(&mut rt, KEY_SETTINGS_NAV_GENERAL);
+    click_key(&mut rt, KEY_SETTINGS_NAV_MEMORY);
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+    assert!(!rt.state.is_measuring());
+    assert!(has_text(&rt, "42.5 MB"));
+}
+
+#[test]
+fn settings_memory_cockpit_uses_the_55_mb_settings_open_budget_in_deep_dormant() {
+    const MIB: u64 = 1024 * 1024;
+    let (mut rt, _actions, _sample_calls) = make_settings_runtime();
+    rt.state.set_telemetry_sampler(Arc::new(|_phase, seq| {
+        synthetic_telemetry(NotchPhase::DeepDormant, seq, 43 * MIB)
+    }));
+
+    rt.update(|state, tx| state.open_on_tab(SettingsTab::MemoryAndPerformance, tx));
+    rt.frame(1.0 / 60.0);
+    advance(&mut rt, SETTLE_SAMPLE_SECS + 0.2);
+
+    assert!(
+        has_text(&rt, "43.0 MB"),
+        "the settled current footprint must render"
+    );
+    assert!(
+        has_text(&rt, "Notch: Deep Dormant"),
+        "the notch phase stays a separate label"
+    );
+    assert!(
+        has_text(&rt, "≤ 55 MB"),
+        "the Memory tab budget must be the Settings-open ceiling, not 18 MB"
+    );
+    assert!(
+        !has_text(&rt, "≤ 18 MB"),
+        "the Deep Dormant phase ceiling must not flag the Settings window itself"
+    );
+    assert_eq!(
+        rt.state.memory_budget_health(),
+        BudgetHealth::Healthy,
+        "43 MB against 55 MB must be healthy, not over budget"
     );
 }
 
