@@ -8,6 +8,7 @@ use glance_core::media::{
     bound_rgba_and_extract_accent,
 };
 use glance_core::media_time::{MediaTimeUpdate, NATIVE_MEDIA_TIME_TICK_SECS};
+use glance_core::motion::REDUCED_MOTION_FEEDBACK_SECS;
 use glance_core::platform::{PlatformCommand, PlatformEvent};
 use glance_ui::music::{
     KEY_COMPACT_ART, KEY_COMPACT_SPECTRUM, KEY_EXPANDED_ART, KEY_MUSIC_BTN_NEXT,
@@ -393,6 +394,61 @@ fn compact_music_spectrum_burst_settles_to_zero_wakes_and_rearms_on_track_change
     );
 }
 
+#[test]
+fn reduce_motion_does_not_arm_the_full_spectrum_burst() {
+    let (mut rt, _commands) = make_runtime();
+    rt.set_system_reduced_motion(true);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.reduced_motion(),
+        "view must record the system Reduce Motion preference"
+    );
+
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::MediaPlaybackUpdated(sample_track(PlaybackState::Playing)),
+            tx,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::CompactPill);
+
+    // The reduced spec is the short 0.12 s feedback burst, never the 1.8 s kinetic intro.
+    let deadline = rt
+        .wake_deadline()
+        .expect("reduced feedback still schedules its short tick");
+    let remaining = deadline - rt.clock;
+    let feedback_secs = f64::from(REDUCED_MOTION_FEEDBACK_SECS);
+    assert!(
+        remaining <= feedback_secs + 0.05,
+        "Reduce Motion must not arm the full 1.8 s spectrum burst, got {remaining:.3}s"
+    );
+
+    // Once the feedback window closes the pill settles with zero continuous wakes.
+    step_seconds(&mut rt, 0.2);
+    assert_eq!(
+        rt.wake_deadline(),
+        None,
+        "a reduced-motion spectrum must settle instead of ticking for 1.8 s"
+    );
+
+    // Changing playback under Reduce Motion also stays on the short feedback path.
+    let mut next_track = sample_track(PlaybackState::Playing);
+    next_track.track_id = "am-99".into();
+    next_track.title = "Blinding Lights".into();
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(next_track), tx);
+    });
+    rt.frame(1.0 / 60.0);
+    let deadline = rt.wake_deadline().expect("reduced track change feedback");
+    assert!(
+        deadline - rt.clock <= feedback_secs + 0.05,
+        "a reduced-motion track change must not re-arm the 1.8 s burst"
+    );
+    step_seconds(&mut rt, 0.2);
+    assert_eq!(rt.wake_deadline(), None);
+}
+
 fn system_media_track(bundle: Option<&str>, label: &str, state: PlaybackState) -> MediaTrack {
     MediaTrack {
         provider: MediaProvider::MediaRemote,
@@ -702,6 +758,63 @@ fn expanded_playing_media_time_ticks_at_one_hz_without_a_rune_frame_timer() {
     assert_eq!(rt.state.next_media_time_deadline(), None);
     assert_eq!(rt.wake_deadline(), None);
     assert!(rt.state.native_media_time_active());
+}
+
+#[test]
+fn double_speed_native_clock_ticks_twice_per_second_without_skipping_a_label() {
+    let (mut rt, log) = make_runtime_with_native(true);
+    let mut fast = sample_track(PlaybackState::Playing);
+    fast.playback_rate = 2.0;
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(fast), tx);
+        let _ = state.dispatch(PlatformEvent::NotchClicked, tx);
+    });
+    step_seconds(&mut rt, 0.8);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::ExpandedNotch);
+    assert!(rt.state.native_media_time_active());
+
+    let before = native_updates(&log).len();
+    step_seconds(&mut rt, 0.6);
+    let shows_after_one_tick = native_updates(&log)[before..]
+        .iter()
+        .filter(|update| matches!(update, MediaTimeUpdate::Show { .. }))
+        .count();
+    assert!(
+        shows_after_one_tick >= 1,
+        "a 2x clock must update within half a wall second"
+    );
+    let deadline = rt
+        .state
+        .next_media_time_deadline()
+        .expect("2x playing keeps a native tick armed");
+    let remaining = deadline - rt.clock;
+    assert!(
+        remaining > 0.0 && remaining <= 0.6,
+        "2x must re-arm about half a second ahead, got {remaining:.3}s"
+    );
+
+    // Over the next 1.2 wall seconds the label must advance one media second per tick, never
+    // skip (the old 1 Hz cadence would show 0:47, 0:49, ...).
+    let start = native_updates(&log).len();
+    step_seconds(&mut rt, 1.2);
+    let mut elapsed: Vec<f64> = native_updates(&log)[start..]
+        .iter()
+        .filter_map(|update| match update {
+            MediaTimeUpdate::Show { frame, .. } => Some(frame.elapsed_secs),
+            MediaTimeUpdate::Hide => None,
+        })
+        .collect();
+    elapsed.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+    assert!(
+        elapsed.len() >= 2,
+        "2x playback must change the native label at least twice per wall second: {elapsed:?}"
+    );
+    for pair in elapsed.windows(2) {
+        assert!(
+            (pair[1] - pair[0] - 1.0).abs() < 0.2,
+            "2x native labels must not skip a media second: {elapsed:?}"
+        );
+    }
 }
 
 #[test]

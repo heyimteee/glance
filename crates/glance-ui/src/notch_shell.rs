@@ -1,5 +1,6 @@
 //! Single-draw-call concave dynamic notch shell built on Rune's native Metal backend.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -90,6 +91,8 @@ pub struct NotchShellState {
     native_media_time_last: Option<MediaTimeUpdate>,
     /// Two-frame shell presentation: previous geometry first, then the unified grow spring.
     presentation: ShellPresentation,
+    /// Last Reduce Motion value observed by `view`; read by dispatch/collapse/spectrum paths.
+    reduced_motion: Cell<bool>,
     /// Collapse commands held until the shell has shrunk into its target shape.
     deferred_collapse: Vec<PlatformCommand>,
     /// Closed shell held for one settled frame before an explicit park hides the overlay.
@@ -125,6 +128,7 @@ impl NotchShellState {
             native_media_time_active: false,
             native_media_time_last: None,
             presentation: ShellPresentation::default(),
+            reduced_motion: Cell::new(false),
             deferred_collapse: Vec::new(),
             park_settle_frames: 0,
             park_settle_dims: None,
@@ -158,6 +162,7 @@ impl NotchShellState {
             native_media_time_active: false,
             native_media_time_last: None,
             presentation: ShellPresentation::default(),
+            reduced_motion: Cell::new(false),
             deferred_collapse: Vec::new(),
             park_settle_frames: 0,
             park_settle_dims: None,
@@ -182,6 +187,15 @@ impl NotchShellState {
     /// The shared motion language after Reduce Motion is applied.
     pub fn motion_spec_for(&self, reduced_motion: bool) -> MotionSpec {
         self.machine.app_config().motion_spec_for(reduced_motion)
+    }
+
+    /// Whether the latest `view` pass observed the system Reduce Motion preference.
+    ///
+    /// `view` is the only place Rune exposes the preference, so it records the frame's value
+    /// here. The next dispatch — entrance, collapse deadline or music/spectrum sync — then uses
+    /// the reduced spec without a timer, thread, or extra wake.
+    pub fn reduced_motion(&self) -> bool {
+        self.reduced_motion.get()
     }
 
     pub fn set_command_sink(&mut self, sink: CommandSink) {
@@ -290,6 +304,7 @@ impl NotchShellState {
         let frame = MediaTimeFrame::at(track, self.machine.media().clock(), now);
         let playing = frame.playing;
         let elapsed = frame.elapsed_secs;
+        let playback_rate = track.playback_rate;
         let update = MediaTimeUpdate::Show {
             style: self.native_media_time_style.clone(),
             geometry,
@@ -308,7 +323,7 @@ impl NotchShellState {
             }
         }
         self.next_media_time_due = if playing {
-            next_update_due(now, elapsed, true, false)
+            next_update_due(now, elapsed, true, false, playback_rate)
         } else {
             None
         };
@@ -475,7 +490,7 @@ impl NotchShellState {
             now_secs,
             true,
             Some(self.machine.media().clock()),
-            self.motion_spec(),
+            self.motion_spec_for(self.reduced_motion.get()),
         );
     }
 
@@ -709,7 +724,7 @@ impl NotchShellState {
                 now,
                 entered_compact_music,
                 Some(self.machine.media().clock()),
-                self.motion_spec(),
+                self.motion_spec_for(self.reduced_motion.get()),
             );
             self.schedule_music_live_tick_if_needed(now, tx);
         }
@@ -761,7 +776,8 @@ impl NotchShellState {
         prev_dims: glance_core::display::NotchDimensions,
         tx: &mut Tx,
     ) -> bool {
-        self.presentation.set_motion(self.motion_spec());
+        self.presentation
+            .set_motion(self.motion_spec_for(self.reduced_motion.get()));
         let next_phase = self.machine.phase();
         if next_phase == prev_phase {
             return self.presentation.is_collapsing();
@@ -1104,6 +1120,9 @@ pub fn on_key(state: &mut NotchShellState, event: &KeyEvent, tx: &mut Tx) -> boo
 /// leaving all surrounding transparent space 100% click-through under `OverlayInput::Regions`.
 pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
     let reduced_motion = cx.is_reduced_motion();
+    // Dispatch, collapse deadlines and the music spectrum all run outside `view`, so record
+    // the frame's preference for them here. This is one `Cell` store: no timer, thread or wake.
+    state.reduced_motion.set(reduced_motion);
     let motion = state.motion_spec_for(reduced_motion);
     let park_settle = state.park_settle_dims;
     let presentation_dims = state.presentation.dimensions_for_motion(reduced_motion);
