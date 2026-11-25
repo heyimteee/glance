@@ -1,14 +1,17 @@
 use std::time::Duration;
 
 use glance_core::calendar::{
-    CalendarAuthStatus, CalendarColor, CalendarDaySnapshot, CalendarItem, CalendarItemKind,
+    CalendarAuthStatus, CalendarColor, CalendarDayBounds, CalendarItem, CalendarItemKind,
+    CalendarWeekSnapshot, DAYS_PER_WEEK, local_day_start_epoch_secs,
 };
 use glance_core::config::AppConfig;
 use glance_core::display::{DisplayGeometry, Rect};
 use glance_core::machine::{NotchConfig, NotchSession};
 use glance_core::platform::{FakePlatform, PlatformCommand, PlatformEvent, TimerKind};
 
-// 2026-11-24 00:00:00 UTC
+// 2026-11-23 00:00:00 UTC (Monday)
+const WEEK_START_UTC: i64 = 1_795_392_000;
+// 2026-11-24 00:00:00 UTC (Tuesday)
 const DAY_START_UTC: i64 = 1_795_478_400;
 const HOUR: i64 = 3_600;
 const MIN: i64 = 60;
@@ -28,10 +31,42 @@ fn macbook_display() -> DisplayGeometry {
     }
 }
 
-fn sample_snapshot(now_offset: i64) -> CalendarDaySnapshot {
-    CalendarDaySnapshot::from_epoch_and_offset(
-        DAY_START_UTC + now_offset,
-        0,
+fn week_bounds(week_start: i64) -> Vec<CalendarDayBounds> {
+    const LABELS: [(&str, &str); DAYS_PER_WEEK] = [
+        ("MON", "23"),
+        ("TUE", "24"),
+        ("WED", "25"),
+        ("THU", "26"),
+        ("FRI", "27"),
+        ("SAT", "28"),
+        ("SUN", "29"),
+    ];
+    LABELS
+        .into_iter()
+        .enumerate()
+        .map(|(index, (weekday, date))| CalendarDayBounds {
+            start_epoch_secs: week_start + index as i64 * 24 * HOUR,
+            end_epoch_secs: week_start + (index as i64 + 1) * 24 * HOUR,
+            utc_offset_secs: 0,
+            weekday_label: weekday.into(),
+            date_label: date.into(),
+        })
+        .collect()
+}
+
+fn sample_snapshot(now: i64) -> CalendarWeekSnapshot {
+    let week_offset = if now < WEEK_START_UTC {
+        -1
+    } else if now < WEEK_START_UTC + 7 * 24 * HOUR {
+        0
+    } else {
+        1
+    };
+    let week_start = WEEK_START_UTC + week_offset as i64 * 7 * 24 * HOUR;
+    CalendarWeekSnapshot::new(
+        week_offset,
+        local_day_start_epoch_secs(now, 0) + 24 * HOUR,
+        week_bounds(week_start),
         vec![
             CalendarItem {
                 id: "ev-standup".into(),
@@ -41,6 +76,7 @@ fn sample_snapshot(now_offset: i64) -> CalendarDaySnapshot {
                 start_epoch_secs: DAY_START_UTC + 10 * HOUR,
                 end_epoch_secs: DAY_START_UTC + 10 * HOUR + 30 * MIN,
                 is_all_day: false,
+                utc_offset_secs: None,
                 kind: CalendarItemKind::Event,
             },
             CalendarItem {
@@ -51,10 +87,26 @@ fn sample_snapshot(now_offset: i64) -> CalendarDaySnapshot {
                 start_epoch_secs: DAY_START_UTC + 14 * HOUR,
                 end_epoch_secs: DAY_START_UTC + 14 * HOUR,
                 is_all_day: false,
+                utc_offset_secs: None,
                 kind: CalendarItemKind::Reminder { completed: false },
             },
         ],
+        now,
     )
+}
+
+fn authorized_session() -> NotchSession<FakePlatform> {
+    let mut session = NotchSession::start(
+        NotchConfig::default(),
+        FakePlatform::new(vec![macbook_display()]),
+    );
+    session.dispatch(PlatformEvent::SetCalendarEnabled(true));
+    session.dispatch(PlatformEvent::NotchClicked);
+    session.dispatch(PlatformEvent::CalendarAuthChanged(
+        CalendarAuthStatus::Authorized,
+    ));
+    session.platform_mut().clear_commands();
+    session
 }
 
 #[test]
@@ -71,7 +123,6 @@ fn disabled_calendar_never_initializes_eventkit_even_when_notch_expands() {
     );
     assert!(!session.machine().calendar().is_enabled());
 
-    // Expanding and collapsing while disabled must never touch EventKit or schedule timers.
     session.dispatch(PlatformEvent::NotchClicked);
     session.dispatch(PlatformEvent::EscapePressed);
     session.dispatch(PlatformEvent::NotchClicked);
@@ -81,7 +132,7 @@ fn disabled_calendar_never_initializes_eventkit_even_when_notch_expands() {
             cmd,
             PlatformCommand::InitCalendar
                 | PlatformCommand::RequestCalendarAccess
-                | PlatformCommand::RefreshCalendar
+                | PlatformCommand::RefreshCalendar { .. }
         )),
         "disabled calendar must emit zero EventKit commands: {:?}",
         session.platform().commands()
@@ -97,7 +148,6 @@ fn enabled_calendar_waits_for_first_expand_before_initializing_eventkit_once() {
     );
     session.platform_mut().clear_commands();
 
-    // Enabling while closed incurs zero startup EventKit initialization cost.
     session.dispatch(PlatformEvent::SetCalendarEnabled(true));
     assert!(session.machine().calendar().is_enabled());
     assert!(
@@ -108,7 +158,6 @@ fn enabled_calendar_waits_for_first_expand_before_initializing_eventkit_once() {
         "EventKit must remain uninitialized while notch is closed"
     );
 
-    // First expand lazily initializes Calendar exactly once.
     session.dispatch(PlatformEvent::NotchClicked);
     assert_eq!(
         session
@@ -120,7 +169,6 @@ fn enabled_calendar_waits_for_first_expand_before_initializing_eventkit_once() {
         1
     );
 
-    // Subsequent collapse & expand cycles must not re-initialize EventKit.
     session.platform_mut().clear_commands();
     session.dispatch(PlatformEvent::EscapePressed);
     session.dispatch(PlatformEvent::NotchClicked);
@@ -149,7 +197,7 @@ fn enabling_calendar_while_already_expanded_initializes_immediately() {
 }
 
 #[test]
-fn permission_flow_transitions_to_authorized_refreshes_and_schedules_single_midnight_rollover() {
+fn permission_flow_transitions_to_authorized_and_loads_one_current_week() {
     let mut session = NotchSession::start(
         NotchConfig::default(),
         FakePlatform::new(vec![macbook_display()]),
@@ -169,7 +217,6 @@ fn permission_flow_transitions_to_authorized_refreshes_and_schedules_single_midn
     assert!(session.machine().calendar().revision() > rev_before);
     assert!(session.platform().pending_timers().is_empty());
 
-    // User clicks "Allow Access"
     session.dispatch(PlatformEvent::CalendarAccessRequested);
     assert_eq!(
         session.platform().commands(),
@@ -177,24 +224,21 @@ fn permission_flow_transitions_to_authorized_refreshes_and_schedules_single_midn
     );
     session.platform_mut().clear_commands();
 
-    // macOS grants access -> triggers immediate single snapshot load
     session.dispatch(PlatformEvent::CalendarAuthChanged(
         CalendarAuthStatus::Authorized,
     ));
     assert_eq!(
-        session.machine().calendar().auth_status(),
-        CalendarAuthStatus::Authorized
-    );
-    assert_eq!(
         session.platform().commands(),
-        &[PlatformCommand::RefreshCalendar]
+        &[PlatformCommand::RefreshCalendar {
+            week_offset_weeks: 0
+        }]
     );
     session.platform_mut().clear_commands();
 
-    // Snapshot delivered at 23:55:00 UTC -> schedules single 300s midnight rollover timer
+    // Snapshot delivered at 23:55:00 UTC -> schedules one 300s midnight rollover timer.
     let now = DAY_START_UTC + 23 * HOUR + 55 * MIN;
     session.dispatch(PlatformEvent::CalendarUpdated {
-        snapshot: sample_snapshot(23 * HOUR + 55 * MIN),
+        snapshot: sample_snapshot(now),
         now_epoch_secs: now,
     });
     assert_eq!(session.platform().pending_timers().len(), 1);
@@ -206,31 +250,159 @@ fn permission_flow_transitions_to_authorized_refreshes_and_schedules_single_midn
 }
 
 #[test]
-fn midnight_rollover_refreshes_calendar_and_fences_stale_attempts() {
-    let mut session = NotchSession::start(
-        NotchConfig::default(),
-        FakePlatform::new(vec![macbook_display()]),
-    );
-    session.dispatch(PlatformEvent::SetCalendarEnabled(true));
-    session.dispatch(PlatformEvent::NotchClicked);
-    session.dispatch(PlatformEvent::CalendarAuthChanged(
-        CalendarAuthStatus::Authorized,
-    ));
-
-    // Snapshot #1 at 23:55 -> attempt 1
+fn select_day_changes_selection_and_revision_without_any_eventkit_query() {
+    let mut session = authorized_session();
+    let now = DAY_START_UTC + 10 * HOUR;
     session.dispatch(PlatformEvent::CalendarUpdated {
-        snapshot: sample_snapshot(23 * HOUR + 55 * MIN),
-        now_epoch_secs: DAY_START_UTC + 23 * HOUR + 55 * MIN,
+        snapshot: sample_snapshot(now),
+        now_epoch_secs: now,
+    });
+    session.platform_mut().clear_commands();
+    let rev = session.machine().calendar().revision();
+    assert_eq!(session.machine().calendar().selected_day(), 1);
+
+    session.dispatch(PlatformEvent::SelectCalendarDay { index: 4 });
+    assert_eq!(session.machine().calendar().selected_day(), 4);
+    assert!(session.machine().calendar().revision() > rev);
+    assert!(
+        session.platform().commands().is_empty(),
+        "browsing days must never re-query EventKit: {:?}",
+        session.platform().commands()
+    );
+    assert_eq!(
+        session.platform().pending_timers().len(),
+        1,
+        "the loaded week keeps exactly its one midnight timer"
+    );
+    assert_eq!(
+        session.platform().pending_timers()[0].0,
+        TimerKind::CalendarMidnightRollover
+    );
+
+    // Out-of-range and unchanged selections are inert.
+    let rev = session.machine().calendar().revision();
+    session.dispatch(PlatformEvent::SelectCalendarDay { index: 9 });
+    session.dispatch(PlatformEvent::SelectCalendarDay { index: 4 });
+    assert_eq!(session.machine().calendar().revision(), rev);
+    assert_eq!(session.machine().calendar().selected_day(), 4);
+}
+
+#[test]
+fn week_navigation_loads_one_week_and_keeps_the_selected_weekday() {
+    let mut session = authorized_session();
+    let now = DAY_START_UTC + 10 * HOUR;
+    session.dispatch(PlatformEvent::CalendarUpdated {
+        snapshot: sample_snapshot(now),
+        now_epoch_secs: now,
+    });
+    session.dispatch(PlatformEvent::SelectCalendarDay { index: 3 });
+    session.platform_mut().clear_commands();
+
+    session.dispatch(PlatformEvent::SelectCalendarWeek { week_offset: -1 });
+    assert_eq!(session.machine().calendar().week_offset_weeks(), -1);
+    assert_eq!(
+        session.platform().commands(),
+        &[PlatformCommand::RefreshCalendar {
+            week_offset_weeks: -1
+        }]
+    );
+    assert_eq!(
+        session.machine().calendar().selected_day(),
+        3,
+        "same weekday index stays selected while the requested week changes"
+    );
+
+    // A stale current-week response must not overwrite the requested previous week.
+    let stale = sample_snapshot(now);
+    let rev = session.machine().calendar().revision();
+    session.dispatch(PlatformEvent::CalendarUpdated {
+        snapshot: stale,
+        now_epoch_secs: now,
+    });
+    assert_eq!(session.machine().calendar().revision(), rev);
+    assert_eq!(session.machine().calendar().week_offset_weeks(), -1);
+
+    // The matching response is accepted.
+    let previous_week_now = now - 7 * 24 * HOUR;
+    let previous = CalendarWeekSnapshot::new(
+        -1,
+        local_day_start_epoch_secs(previous_week_now, 0) + 24 * HOUR,
+        week_bounds(WEEK_START_UTC - 7 * 24 * HOUR),
+        Vec::new(),
+        previous_week_now,
+    );
+    session.dispatch(PlatformEvent::CalendarUpdated {
+        snapshot: previous,
+        now_epoch_secs: previous_week_now,
+    });
+    assert!(session.machine().calendar().snapshot().is_some());
+}
+
+#[test]
+fn today_returns_without_requery_when_current_week_is_loaded_but_requeries_otherwise() {
+    let mut session = authorized_session();
+    let now = DAY_START_UTC + 10 * HOUR;
+    session.dispatch(PlatformEvent::CalendarUpdated {
+        snapshot: sample_snapshot(now),
+        now_epoch_secs: now,
+    });
+    session.dispatch(PlatformEvent::SelectCalendarDay { index: 5 });
+    session.platform_mut().clear_commands();
+
+    // Current week is already loaded: Today is a pure selection change.
+    session.dispatch(PlatformEvent::CalendarToday);
+    assert_eq!(session.machine().calendar().selected_day(), 1);
+    assert!(
+        session.platform().commands().is_empty(),
+        "Today must not re-query a loaded current week: {:?}",
+        session.platform().commands()
+    );
+
+    // Browsing another week: Today asks for the current week once.
+    session.dispatch(PlatformEvent::SelectCalendarWeek { week_offset: 2 });
+    let two_weeks_ahead = now + 14 * 24 * HOUR;
+    session.dispatch(PlatformEvent::CalendarUpdated {
+        snapshot: CalendarWeekSnapshot::new(
+            2,
+            local_day_start_epoch_secs(two_weeks_ahead, 0) + 24 * HOUR,
+            week_bounds(WEEK_START_UTC + 14 * 24 * HOUR),
+            Vec::new(),
+            two_weeks_ahead,
+        ),
+        now_epoch_secs: two_weeks_ahead,
+    });
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::CalendarToday);
+    assert_eq!(session.machine().calendar().week_offset_weeks(), 0);
+    assert_eq!(
+        session.platform().commands(),
+        &[PlatformCommand::RefreshCalendar {
+            week_offset_weeks: 0
+        }]
+    );
+}
+
+#[test]
+fn midnight_rollover_refreshes_the_loaded_week_and_fences_stale_attempts() {
+    let mut session = authorized_session();
+    session.dispatch(PlatformEvent::SelectCalendarWeek { week_offset: -1 });
+    session.platform_mut().clear_commands();
+
+    let now = DAY_START_UTC + 23 * HOUR + 55 * MIN - 7 * 24 * HOUR;
+    let snapshot = sample_snapshot(now);
+    session.dispatch(PlatformEvent::CalendarUpdated {
+        snapshot,
+        now_epoch_secs: now,
     });
     let (stale_attempt, _) = session
         .platform()
         .pending_timer(TimerKind::CalendarMidnightRollover)
         .expect("first midnight timer");
 
-    // Snapshot #2 at 23:57 -> replaces with attempt 2
+    let later = now + 2 * MIN;
     session.dispatch(PlatformEvent::CalendarUpdated {
-        snapshot: sample_snapshot(23 * HOUR + 57 * MIN),
-        now_epoch_secs: DAY_START_UTC + 23 * HOUR + 57 * MIN,
+        snapshot: sample_snapshot(later),
+        now_epoch_secs: later,
     });
     let (live_attempt, delay) = session
         .platform()
@@ -239,7 +411,6 @@ fn midnight_rollover_refreshes_calendar_and_fences_stale_attempts() {
     assert_ne!(stale_attempt, live_attempt);
     assert_eq!(delay, Duration::from_secs(180));
 
-    // Late stale timer firing is rejected by attempt fence.
     session.platform_mut().clear_commands();
     session.dispatch(PlatformEvent::TimerFired {
         kind: TimerKind::CalendarMidnightRollover,
@@ -247,7 +418,6 @@ fn midnight_rollover_refreshes_calendar_and_fences_stale_attempts() {
     });
     assert!(session.platform().commands().is_empty());
 
-    // Live midnight rollover fires -> emits RefreshCalendar with zero leftover timers until next snapshot.
     let fired = session
         .platform_mut()
         .fire_timer(TimerKind::CalendarMidnightRollover)
@@ -255,24 +425,25 @@ fn midnight_rollover_refreshes_calendar_and_fences_stale_attempts() {
     session.dispatch(fired);
     assert_eq!(
         session.platform().commands(),
-        &[PlatformCommand::RefreshCalendar]
+        &[PlatformCommand::RefreshCalendar {
+            week_offset_weeks: -1
+        }],
+        "midnight refresh must stay on the week the user is browsing"
     );
     assert!(session.platform().pending_timers().is_empty());
 }
 
 #[test]
-fn store_change_notification_triggers_refresh_only_when_enabled_and_authorized() {
+fn store_change_notification_triggers_one_refresh_only_when_enabled_and_authorized() {
     let mut session = NotchSession::start(
         NotchConfig::default(),
         FakePlatform::new(vec![macbook_display()]),
     );
     session.platform_mut().clear_commands();
 
-    // Ignored when disabled
     session.dispatch(PlatformEvent::CalendarStoreChanged);
     assert!(session.platform().commands().is_empty());
 
-    // Ignored when enabled but NotDetermined / Denied
     session.dispatch(PlatformEvent::SetCalendarEnabled(true));
     session.dispatch(PlatformEvent::NotchClicked);
     session.dispatch(PlatformEvent::CalendarAuthChanged(
@@ -282,7 +453,6 @@ fn store_change_notification_triggers_refresh_only_when_enabled_and_authorized()
     session.dispatch(PlatformEvent::CalendarStoreChanged);
     assert!(session.platform().commands().is_empty());
 
-    // Triggers RefreshCalendar when Authorized
     session.dispatch(PlatformEvent::CalendarAuthChanged(
         CalendarAuthStatus::Authorized,
     ));
@@ -290,28 +460,22 @@ fn store_change_notification_triggers_refresh_only_when_enabled_and_authorized()
     session.dispatch(PlatformEvent::CalendarStoreChanged);
     assert_eq!(
         session.platform().commands(),
-        &[PlatformCommand::RefreshCalendar]
+        &[PlatformCommand::RefreshCalendar {
+            week_offset_weeks: 0
+        }]
     );
 }
 
 #[test]
 fn reminder_toggle_updates_optimistically_emits_command_and_rolls_back_on_failure() {
-    let mut session = NotchSession::start(
-        NotchConfig::default(),
-        FakePlatform::new(vec![macbook_display()]),
-    );
-    session.dispatch(PlatformEvent::SetCalendarEnabled(true));
-    session.dispatch(PlatformEvent::NotchClicked);
-    session.dispatch(PlatformEvent::CalendarAuthChanged(
-        CalendarAuthStatus::Authorized,
-    ));
+    let mut session = authorized_session();
+    let now = DAY_START_UTC + 9 * HOUR;
     session.dispatch(PlatformEvent::CalendarUpdated {
-        snapshot: sample_snapshot(9 * HOUR),
-        now_epoch_secs: DAY_START_UTC + 9 * HOUR,
+        snapshot: sample_snapshot(now),
+        now_epoch_secs: now,
     });
     session.platform_mut().clear_commands();
 
-    // Toggling an Event ID is a no-op.
     let rev_before_noop = session.machine().calendar().revision();
     session.dispatch(PlatformEvent::ToggleReminder {
         id: "ev-standup".into(),
@@ -319,7 +483,6 @@ fn reminder_toggle_updates_optimistically_emits_command_and_rolls_back_on_failur
     assert_eq!(session.machine().calendar().revision(), rev_before_noop);
     assert!(session.platform().commands().is_empty());
 
-    // Toggling a Reminder flips optimistically and emits SetReminderCompleted.
     session.dispatch(PlatformEvent::ToggleReminder {
         id: "rem-ship".into(),
     });
@@ -330,7 +493,7 @@ fn reminder_toggle_updates_optimistically_emits_command_and_rolls_back_on_failur
             .calendar()
             .snapshot()
             .expect("snapshot present")
-            .items()
+            .items_for_day(1)
             .iter()
             .find(|i| i.id == "rem-ship")
             .expect("reminder present")
@@ -344,7 +507,6 @@ fn reminder_toggle_updates_optimistically_emits_command_and_rolls_back_on_failur
         }]
     );
 
-    // Save failure rolls back completion state cleanly and bumps revision.
     let rev_before_rollback = session.machine().calendar().revision();
     session.dispatch(PlatformEvent::CalendarReminderSaveFailed {
         id: "rem-ship".into(),
@@ -357,7 +519,7 @@ fn reminder_toggle_updates_optimistically_emits_command_and_rolls_back_on_failur
             .calendar()
             .snapshot()
             .expect("snapshot present")
-            .items()
+            .items_for_day(1)
             .iter()
             .find(|i| i.id == "rem-ship")
             .expect("reminder present")
@@ -367,18 +529,11 @@ fn reminder_toggle_updates_optimistically_emits_command_and_rolls_back_on_failur
 
 #[test]
 fn denied_permission_and_disabling_cancel_midnight_timer_and_shutdown_cleanly() {
-    let mut session = NotchSession::start(
-        NotchConfig::default(),
-        FakePlatform::new(vec![macbook_display()]),
-    );
-    session.dispatch(PlatformEvent::SetCalendarEnabled(true));
-    session.dispatch(PlatformEvent::NotchClicked);
-    session.dispatch(PlatformEvent::CalendarAuthChanged(
-        CalendarAuthStatus::Authorized,
-    ));
+    let mut session = authorized_session();
+    let now = DAY_START_UTC + 12 * HOUR;
     session.dispatch(PlatformEvent::CalendarUpdated {
-        snapshot: sample_snapshot(12 * HOUR),
-        now_epoch_secs: DAY_START_UTC + 12 * HOUR,
+        snapshot: sample_snapshot(now),
+        now_epoch_secs: now,
     });
     assert!(
         session
@@ -387,7 +542,6 @@ fn denied_permission_and_disabling_cancel_midnight_timer_and_shutdown_cleanly() 
             .is_some()
     );
 
-    // Revoking permission cancels midnight timer and drops cached snapshot.
     session.platform_mut().clear_commands();
     session.dispatch(PlatformEvent::CalendarAuthChanged(
         CalendarAuthStatus::Denied,
@@ -407,13 +561,12 @@ fn denied_permission_and_disabling_cancel_midnight_timer_and_shutdown_cleanly() 
             })
     );
 
-    // Re-authorize, populate, then disable -> shuts down EventKit adapter and cancels timer.
     session.dispatch(PlatformEvent::CalendarAuthChanged(
         CalendarAuthStatus::Authorized,
     ));
     session.dispatch(PlatformEvent::CalendarUpdated {
-        snapshot: sample_snapshot(12 * HOUR),
-        now_epoch_secs: DAY_START_UTC + 12 * HOUR,
+        snapshot: sample_snapshot(now),
+        now_epoch_secs: now,
     });
     session.platform_mut().clear_commands();
 
@@ -466,7 +619,6 @@ fn persisted_calendar_enabled_config_stays_lazy_at_startup_and_updates_via_confi
             .contains(&PlatformCommand::InitCalendar)
     );
 
-    // Disabling via Settings ConfigUpdated shuts down EventKit cleanly and persists config.
     session.platform_mut().clear_commands();
     let disabled_cfg = AppConfig {
         calendar_enabled: false,

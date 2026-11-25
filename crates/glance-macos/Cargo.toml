@@ -92,6 +92,7 @@ objc2-foundation = { workspace = true, features = [
     "NSCalendar",
     "NSData",
     "NSDate",
+    "NSDateFormatter",
     "NSDictionary",
     "NSDistributedNotificationCenter",
     "NSError",
