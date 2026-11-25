@@ -1,7 +1,79 @@
-//! Compile-time static SVG vector paths rendered by Rune's built-in monochrome
-//! atlas rasterizer (zero `resvg` dependency, single instanced Metal draw call).
+//! Compile-time static SVG vector paths rasterized at the device size into tiny cached
+//! `Pixels` images (zero `resvg` dependency, one image-atlas slot per icon/colour pair).
+//!
+//! Rune's `icon()` element rasterizes every icon into its 4 MB `2048x2048` glyph atlas,
+//! which the notch never gives back while it is warm. Glance draws its ~30 monochrome
+//! icons through the same AAA coverage rasterizer, but into bounded `Pixels` images that
+//! share the artwork/thumbnail image atlas instead, so parking the notch leaves zero
+//! glyph-atlas pages behind.
 
-use rune::Icon;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use rune::color::srgb_encode;
+use rune::{Color, El, Icon, Pixels, el};
+
+/// Device pixels per point for icon rasterization (Retina; 1x displays downsample).
+const ICON_SCALE: f32 = 2.0;
+
+/// Raster-side buckets in device pixels. A handful of buckets keeps the shared image atlas
+/// small while every icon stays crisp at its drawn size.
+const ICON_BUCKETS: [u32; 4] = [20, 28, 40, 48];
+
+/// One cached `Pixels` per icon, device-size bucket and exact opaque ink RGB. Alpha is applied
+/// with `El::opacity`, so colour/opacity springs never mint new atlas slots.
+type IconKey = (&'static str, u32, [u32; 3]);
+
+static ICON_CACHE: OnceLock<Mutex<HashMap<IconKey, Pixels>>> = OnceLock::new();
+
+fn encode_channel(c: f32) -> u8 {
+    (srgb_encode(c).clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Returns the cached opaque sRGB `Pixels` for `icon` at the device-pixel bucket nearest `px`
+/// for `color`; the caller applies `color.a` as element opacity.
+fn icon_pixels(icon: &'static Icon, px: u32, color: Color) -> Pixels {
+    let bucket = ICON_BUCKETS
+        .iter()
+        .copied()
+        .find(|&b| b >= px)
+        .unwrap_or(ICON_BUCKETS[ICON_BUCKETS.len() - 1]);
+    let key = (
+        icon.name,
+        bucket,
+        [color.r.to_bits(), color.g.to_bits(), color.b.to_bits()],
+    );
+    let cache = ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(key)
+        .or_insert_with(|| {
+            let coverage = rune_text::icon_coverage(icon, bucket);
+            let (r, g, b) = (
+                encode_channel(color.r),
+                encode_channel(color.g),
+                encode_channel(color.b),
+            );
+            let mut rgba = Vec::with_capacity(coverage.len() * 4);
+            for c in coverage {
+                rgba.extend_from_slice(&[r, g, b, c]);
+            }
+            let pixels = Pixels::new();
+            pixels.set(bucket, bucket, rgba);
+            pixels
+        })
+        .clone()
+}
+
+/// Draws `icon` at `size` points in `color` from its cached image raster, with no glyph-atlas
+/// allocation. Callers size the element as before; the raster is crisp at Retina scale.
+pub fn icon(icon: &'static Icon, size: f32, color: Color) -> El {
+    let px = ((size * ICON_SCALE).ceil() as u32).max(1);
+    let pixels = icon_pixels(icon, px, color);
+    el().size(size, size)
+        .pixels(&pixels)
+        .opacity(color.a.clamp(0.0, 1.0))
+}
 
 /// Left concave top shoulder fillet joining the screen top edge (`y = 0`) down
 /// tangentially into the left vertical edge of the notch core.
@@ -204,4 +276,68 @@ pub static SHARE_ICON: Icon = Icon {
     name: "glance.share",
     view: 16.0,
     body: r#"<path d="M4.2 7.4v5.0a1.4 1.4 0 0 0 1.4 1.4h4.8a1.4 1.4 0 0 0 1.4-1.4v-5.0" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/><line x1="8.0" y1="9.6" x2="8.0" y2="2.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><polyline points="5.4,4.8 8.0,2.2 10.6,4.8" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Minimal home/dashboard glyph for the expanded notch segmented tab bar.
+pub static HOME_ICON: Icon = Icon {
+    name: "glance.tab.home",
+    view: 16.0,
+    body: r#"<path d="M2.6 7.4L8.0 2.8L13.4 7.4" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/><path d="M4.1 6.7V12.6a1.1 1.1 0 0 0 1.1 1.1h5.6a1.1 1.1 0 0 0 1.1-1.1V6.7" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Minimal file-tray glyph for the expanded notch Shelf tab.
+pub static SHELF_TRAY_ICON: Icon = Icon {
+    name: "glance.tab.shelf",
+    view: 16.0,
+    body: r#"<rect x="2.4" y="3.2" width="11.2" height="9.6" rx="2.1" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M2.6 8.8h3.1l1.1 1.5h2.4l1.1-1.5h3.1" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Precision gear glyph for Settings buttons in the expanded notch header and Preferences.
+pub static SETTINGS_GEAR_ICON: Icon = Icon {
+    name: "glance.settings.gear",
+    view: 16.0,
+    body: r#"<circle cx="8.0" cy="8.0" r="2.2" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M8.0 2.0v1.6M8.0 12.4V14.0M2.0 8.0h1.6M12.4 8.0H14.0M3.8 3.8l1.1 1.1M11.1 11.1l1.1 1.1M12.2 3.8l-1.1 1.1M4.9 11.1l-1.1 1.1" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="8.0" cy="8.0" r="4.5" fill="none" stroke="currentColor" stroke-width="1.2"/>"#,
+};
+
+/// Preference sliders glyph for the Settings General tab.
+pub static SLIDERS_ICON: Icon = Icon {
+    name: "glance.settings.sliders",
+    view: 16.0,
+    body: r#"<line x1="2.4" y1="4.4" x2="13.6" y2="4.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><circle cx="5.6" cy="4.4" r="1.5" fill="currentColor"/><line x1="2.4" y1="8.0" x2="13.6" y2="8.0" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><circle cx="10.4" cy="8.0" r="1.5" fill="currentColor"/><line x1="2.4" y1="11.6" x2="13.6" y2="11.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><circle cx="6.8" cy="11.6" r="1.5" fill="currentColor"/>"#,
+};
+
+/// Live telemetry pulse glyph for the Settings Memory & Performance tab.
+pub static ACTIVITY_ICON: Icon = Icon {
+    name: "glance.settings.activity",
+    view: 16.0,
+    body: r#"<polyline points="1.8,8.4 4.5,8.4 6.2,3.4 9.2,12.6 11.2,7.2 14.2,7.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Sleek desktop/MacBook monitor glyph for display target cards.
+pub static DISPLAY_ICON: Icon = Icon {
+    name: "glance.settings.display",
+    view: 16.0,
+    body: r#"<rect x="2.0" y="2.8" width="12.0" height="8.2" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.35"/><line x1="5.6" y1="13.2" x2="10.4" y2="13.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><line x1="8.0" y1="11.0" x2="8.0" y2="13.2" stroke="currentColor" stroke-width="1.35"/>"#,
+};
+
+/// Official Glance minimalist brand emblem (`assets/menubar-icon.svg`): two opposing tilted
+/// curved arcs framing a centered floating pill.
+pub static GLANCE_MARK_ICON: Icon = Icon {
+    name: "glance.brand.mark",
+    view: 24.0,
+    body: r#"<g transform="rotate(-16 12 12)"><path d="M 3.15 8.42 A 9.55 9.55 0 0 1 20.85 8.42 A 1.35 1.35 0 0 1 18.35 9.43 A 6.85 6.85 0 0 0 5.65 9.43 A 1.35 1.35 0 0 1 3.15 8.42 Z" fill="currentColor"/><path d="M 20.85 15.58 A 9.55 9.55 0 0 1 3.15 15.58 A 1.35 1.35 0 0 1 5.65 14.57 A 6.85 6.85 0 0 0 18.35 14.57 A 1.35 1.35 0 0 1 20.85 15.58 Z" fill="currentColor" opacity="0.55"/></g><rect x="8.6" y="10.7" width="6.8" height="2.6" rx="1.3" fill="currentColor"/>"#,
+};
+
+/// Clean power-park / trim glyph for the Force Deep Dormant action button.
+pub static PARK_ICON: Icon = Icon {
+    name: "glance.settings.park",
+    view: 16.0,
+    body: r#"<path d="M10.8 2.8A5.4 5.4 0 1 0 13.2 10.6A4.2 4.2 0 1 1 10.8 2.8Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>"#,
+};
+
+/// Minimal hairline close cross for frameless Preferences window chrome.
+pub static CLOSE_ICON: Icon = Icon {
+    name: "glance.window.close",
+    view: 12.0,
+    body: r#"<line x1="3.1" y1="3.1" x2="8.9" y2="8.9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><line x1="8.9" y1="3.1" x2="3.1" y2="8.9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#,
 };

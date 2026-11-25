@@ -14,6 +14,7 @@ dev-tooling = ["rune/tooling"]
 glance-core = { path = "../glance-core" }
 glance-macos = { path = "../glance-macos" }
 glance-ui = { path = "../glance-ui" }
+procwatch = { workspace = true }
 rune = { workspace = true }
 
 [dev-dependencies]

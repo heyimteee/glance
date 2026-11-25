@@ -9,6 +9,7 @@ description = "Declarative Rune views and single-draw-call concave notch shell f
 [dependencies]
 glance-core = { path = "../glance-core" }
 rune = { workspace = true }
+rune-text = { workspace = true }
 
 [lints]
 workspace = true

@@ -3,7 +3,9 @@ use std::sync::{Arc, Mutex};
 use glance_core::config::AppConfig;
 use glance_core::display::{NotchDimensions, NotchGeometry};
 use glance_core::platform::{PlatformCommand, PlatformEvent, SettingsTab, TrayAction};
-use glance_ui::notch_shell::{KEY_NOTCH_SILHOUETTE, NotchShellState, on_key, poll, view};
+use glance_ui::notch_shell::{
+    KEY_NOTCH_SETTINGS_BTN, KEY_NOTCH_SILHOUETTE, NotchShellState, on_key, poll, view,
+};
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
 fn make_runtime(config: AppConfig) -> (Runtime<NotchShellState>, Arc<Mutex<Vec<PlatformCommand>>>) {
@@ -105,5 +107,51 @@ fn cmd_comma_and_cmd_q_dispatch_settings_and_quit_commands() {
     assert_eq!(
         commands.lock().expect("commands lock").as_slice(),
         &[PlatformCommand::QuitApp]
+    );
+}
+
+#[test]
+fn expanded_header_settings_button_and_esc_badge_are_interactive() {
+    let (mut rt, commands) = make_runtime(AppConfig::default());
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::ToggleNotch, tx);
+    });
+    step_seconds(&mut rt, 1.0);
+    assert!(rt.state.machine().is_expanded());
+    commands.lock().expect("commands lock").clear();
+
+    let (gear_rect, _) = rt
+        .presented(KEY_NOTCH_SETTINGS_BTN)
+        .expect("expanded header must include notch-settings-btn");
+    let gx = gear_rect[0] + gear_rect[2] * 0.5;
+    let gy = gear_rect[1] + gear_rect[3] * 0.5;
+    rt.pointer_move(gx, gy);
+    rt.pointer_down(gx, gy);
+    rt.pointer_up(gx, gy);
+    rt.frame(1.0 / 120.0);
+
+    assert!(
+        commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::OpenSettings {
+                tab: SettingsTab::General,
+            }),
+        "clicking notch-settings-btn must open Settings on General tab"
+    );
+
+    let (esc_rect, _) = rt
+        .presented("notch-esc-hint")
+        .expect("expanded header must include interactive notch-esc-hint");
+    let ex = esc_rect[0] + esc_rect[2] * 0.5;
+    let ey = esc_rect[1] + esc_rect[3] * 0.5;
+    rt.pointer_move(ex, ey);
+    rt.pointer_down(ex, ey);
+    rt.pointer_up(ex, ey);
+    rt.frame(1.0 / 120.0);
+
+    assert!(
+        !rt.state.machine().is_expanded(),
+        "clicking notch-esc-hint must collapse the expanded notch"
     );
 }
