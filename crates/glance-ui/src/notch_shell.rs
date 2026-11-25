@@ -89,11 +89,8 @@ pub struct NotchShellState {
     presentation: ShellPresentation,
     /// Collapse commands held until the shell has shrunk into its target shape.
     deferred_collapse: Vec<PlatformCommand>,
-    /// One settled closed-shell frame is drawn before an explicit park hides the overlay,
-    /// so the release gate does not retain the live surface or its display-link pacing.
-    defer_next_park: bool,
-    park_pending: bool,
-    park_due: Option<f64>,
+    /// Closed shell held for one settled frame before an explicit park hides the overlay.
+    park_settle_frames: u8,
     park_settle_dims: Option<glance_core::display::NotchDimensions>,
     command_sink: Option<CommandSink>,
 }
@@ -117,9 +114,7 @@ impl NotchShellState {
             next_scrubber_due: None,
             presentation: ShellPresentation::default(),
             deferred_collapse: Vec::new(),
-            defer_next_park: false,
-            park_pending: false,
-            park_due: None,
+            park_settle_frames: 0,
             park_settle_dims: None,
             command_sink: None,
         }
@@ -143,9 +138,7 @@ impl NotchShellState {
             next_scrubber_due: None,
             presentation: ShellPresentation::default(),
             deferred_collapse: Vec::new(),
-            defer_next_park: false,
-            park_pending: false,
-            park_due: None,
+            park_settle_frames: 0,
             park_settle_dims: None,
             command_sink: None,
         }
@@ -344,9 +337,7 @@ impl NotchShellState {
         self.battery_alert_dismiss = None;
         self.presentation.reset();
         self.deferred_collapse.clear();
-        self.defer_next_park = false;
-        self.park_pending = false;
-        self.park_due = None;
+        self.park_settle_frames = 0;
         self.park_settle_dims = None;
         self.machine.set_phase_for_scene(phase);
     }
@@ -555,9 +546,9 @@ impl NotchShellState {
         let was_visible = self.presentation.is_visible();
         self.deferred_collapse.clear();
         if next_phase == NotchPhase::DeepDormant && was_visible {
-            // Hide only after one settled closed-shell frame; parking mid-spring retains the
-            // live surface and leaves the display-link pacing stat behind.
-            self.defer_next_park = true;
+            // Hold the closed shell for one settled frame; the app hides shortly after, so
+            // the surface releases cleanly and its pacing lands on idle.
+            self.park_settle_frames = 1;
             self.park_settle_dims = Some(self.machine.dimensions());
         }
         self.presentation.reset();
@@ -621,13 +612,6 @@ impl NotchShellState {
             PlatformCommand::ParkGpuSurface => {
                 tx.settle();
                 tx.blur();
-                if std::mem::take(&mut self.defer_next_park) {
-                    self.park_pending = true;
-                    let due = tx.clock() + 2.0 / 120.0;
-                    self.park_due = Some(due);
-                    tx.wake_at(due);
-                    return;
-                }
                 if let Some(sink) = &self.command_sink {
                     sink(PlatformCommand::ParkGpuSurface);
                 }
@@ -693,13 +677,12 @@ impl NotchShellState {
         const EPS: f64 = 1e-6;
         let mut changed = false;
 
-        if self.park_pending && self.park_due.is_some_and(|due| now + EPS >= due) {
-            self.park_pending = false;
-            self.park_due = None;
+        if self.park_settle_frames == 1 {
+            // This commit renders the settled closed shell; the next commit may go empty.
+            self.park_settle_frames = 2;
+        } else if self.park_settle_frames == 2 {
+            self.park_settle_frames = 0;
             self.park_settle_dims = None;
-            if let Some(sink) = &self.command_sink {
-                sink(PlatformCommand::ParkGpuSurface);
-            }
             changed = true;
         }
 

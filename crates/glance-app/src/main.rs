@@ -1289,8 +1289,7 @@ fn wire_overlay_command_sink(
             // Configured with `release_gpu_when_hidden()`: hiding immediately drops the Metal
             // surface, CAMetalLayer drawables, NSPanel, Gpu, and Renderer on macOS.
             cmd_overlay.hide();
-            // Return pages freed by the dropped surface/renderer to XNU promptly, after the
-            // event loop has finished the park turn.
+            // Return pages freed by the dropped surface/renderer to XNU promptly.
             glance_macos::memory::schedule_deferred_malloc_trim(200);
         }
         PlatformCommand::TrimEphemeralCaches => {
