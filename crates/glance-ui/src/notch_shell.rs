@@ -962,6 +962,15 @@ impl NotchShellState {
         const EPS: f64 = 1e-6;
         let mut changed = false;
 
+        // Reduce Motion may change while the shell is already awake. `view` records it in the
+        // Cell; reconcile here so an in-flight collapse deadline uses the reduced spec without
+        // waiting for a dispatch or creating a new timer/thread.
+        let reduced_motion = self.reduced_motion.get();
+        if self.presentation.motion().is_reduced() != reduced_motion {
+            self.presentation
+                .set_motion(self.motion_spec_for(reduced_motion));
+        }
+
         if self.park_settle_frames == 1 {
             // This commit renders the settled closed shell; the next commit may go empty.
             self.park_settle_frames = 2;
@@ -1051,6 +1060,14 @@ impl NotchShellState {
             } else {
                 tx.wake_at(due);
             }
+        }
+
+        if reduced_motion {
+            // A burst armed before the preference changed is shortened on the next frame; it
+            // never restarts or extends, so no new wake is introduced.
+            let reduced_burst_secs = self.motion_spec_for(true).spectrum_burst_secs;
+            self.music_visuals
+                .clamp_spectrum_burst(now, reduced_burst_secs);
         }
 
         if self.machine.media().is_playing() {

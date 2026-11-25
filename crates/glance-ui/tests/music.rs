@@ -395,6 +395,33 @@ fn compact_music_spectrum_burst_settles_to_zero_wakes_and_rearms_on_track_change
 }
 
 #[test]
+fn reduce_motion_turned_on_mid_burst_shortens_the_running_spectrum_next_frame() {
+    let (mut rt, _commands) = make_runtime();
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::MediaPlaybackUpdated(sample_track(PlaybackState::Playing)),
+            tx,
+        );
+    });
+    step_seconds(&mut rt, 0.4);
+    assert!(
+        rt.wake_deadline().is_some(),
+        "the full-motion 1.8 s burst must still be running"
+    );
+
+    rt.set_system_reduced_motion(true);
+    // One frame records the preference in `view`; the next poll shortens the in-flight burst.
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    step_seconds(&mut rt, 0.2);
+    assert_eq!(
+        rt.wake_deadline(),
+        None,
+        "a mid-burst Reduce Motion change must not keep the 1.8 s kinetic burst alive"
+    );
+}
+
+#[test]
 fn reduce_motion_does_not_arm_the_full_spectrum_burst() {
     let (mut rt, _commands) = make_runtime();
     rt.set_system_reduced_motion(true);
