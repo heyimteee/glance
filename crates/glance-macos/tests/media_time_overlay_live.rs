@@ -2,7 +2,45 @@
 //!
 //! `harness = false`, main thread, a throwaway transparent window. No Glance app is launched and
 //! no real overlay panel is touched. Proves: install, four plain sublayers (no Metal), `hitTest:`
-//! transparent, text/progress updates, hide/show, and bounded memory across repeated updates.
+//! transparent, text/progress updates, hide/show, bounded memory across repeated updates, and
+//! that a flipped content view (winit's `WinitView`) places the row at `row.y` while an
+//! unflipped parent keeps the bottom-up conversion.
+
+#[cfg(target_os = "macos")]
+mod flipped_parent {
+    use objc2::rc::Retained;
+    use objc2::runtime::NSObjectProtocol;
+    use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
+    use objc2_app_kit::NSView;
+    use objc2_foundation::NSRect;
+
+    define_class!(
+        #[unsafe(super(NSView))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "GlanceFlippedTestParentView"]
+        #[ivars = ()]
+        pub(super) struct FlippedTestParentView;
+
+        unsafe impl NSObjectProtocol for FlippedTestParentView {}
+
+        impl FlippedTestParentView {
+            /// Mirrors winit's `WinitView` content view: top-left origin, y grows downward.
+            #[unsafe(method(isFlipped))]
+            fn is_flipped(&self) -> bool {
+                true
+            }
+        }
+    );
+
+    impl FlippedTestParentView {
+        pub(super) fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
+            let this = mtm.alloc().set_ivars(());
+            // SAFETY: `NSView`'s designated initializer runs on a freshly allocated subclass
+            // whose ivars were initialized through `set_ivars`.
+            unsafe { msg_send![super(this), initWithFrame: frame] }
+        }
+    }
+}
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -12,15 +50,23 @@ fn main() {
     };
     use glance_macos::media_time::{
         apply_media_time_update, capture_media_time_overlay_png, clear_media_time_overlay,
-        install_media_time_overlay, media_time_overlay_hit_test_is_transparent,
+        install_media_time_overlay, media_time_overlay_frame,
+        media_time_overlay_hit_test_is_transparent, media_time_overlay_screen_frame,
         media_time_overlay_snapshot, media_time_overlay_stats, media_time_overlay_sublayer_count,
-        test_window,
+        media_time_overlay_sublayer_frames, test_window,
     };
+    use objc2::MainThreadMarker;
     use objc2_app_kit::NSWindow;
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
 
-    let window: objc2::rc::Retained<NSWindow> = test_window(objc2_foundation::NSRect::new(
-        objc2_foundation::NSPoint::new(80.0, 80.0),
-        objc2_foundation::NSSize::new(680.0, 220.0),
+    const PARENT_W: f64 = 680.0;
+    const PARENT_H: f64 = 220.0;
+    const ROW_Y: f32 = 120.0;
+    const ROW_H: f32 = 14.0;
+
+    let window: objc2::rc::Retained<NSWindow> = test_window(NSRect::new(
+        NSPoint::new(80.0, 80.0),
+        NSSize::new(PARENT_W, PARENT_H),
     ))
     .expect("live test window");
     let number = u32::try_from(window.windowNumber())
@@ -99,6 +145,42 @@ fn main() {
     assert_eq!(snapshot.elapsed, "0:36");
     assert!((snapshot.progress - 36.0 / 243.0).abs() < 1e-6);
 
+    // Thumb geometry (#37 P1-3): at 40% the 8 pt thumb must sit at local
+    // 32.5 + 188*0.4 - 4 = 103.7, inside the 188 pt track and clear of the 26 pt elapsed label.
+    assert!(apply_media_time_update(MediaTimeUpdate::Show {
+        style: style.clone(),
+        geometry,
+        frame: frame(97.2, 0.4),
+    }));
+    let [elapsed_box, _duration_box, fill_box, thumb_box] =
+        media_time_overlay_sublayer_frames().expect("sublayer frames");
+    let track_offset = 212.5 - 180.0;
+    assert!(
+        (thumb_box.origin.x - 103.7).abs() < 0.01,
+        "thumb x must include the track offset: {thumb_box:?}"
+    );
+    assert!(
+        (thumb_box.origin.x - (track_offset + 188.0 * 0.4 - 8.0 * 0.5)).abs() < 0.01,
+        "thumb is centered on the 40% fill end: {thumb_box:?}"
+    );
+    assert!(
+        thumb_box.origin.x >= fill_box.origin.x,
+        "thumb must start at/after the fill: fill={fill_box:?} thumb={thumb_box:?}"
+    );
+    assert!(
+        thumb_box.origin.x + thumb_box.size.width <= track_offset + 188.0 + 0.01,
+        "thumb must stay inside the track: fill={fill_box:?} thumb={thumb_box:?}"
+    );
+    assert!(
+        thumb_box.origin.x > elapsed_box.origin.x + elapsed_box.size.width,
+        "thumb must not overlap the elapsed label: elapsed={elapsed_box:?} thumb={thumb_box:?}"
+    );
+    let thumb_png = std::env::temp_dir().join("glance-native-media-time-thumb-40.png");
+    assert!(
+        capture_media_time_overlay_png(thumb_png.to_str().expect("utf8 thumb png path")),
+        "native thumb must be capturable at 40%"
+    );
+
     // Repeated 1 Hz updates stay tiny; no Metal drawable or offscreen layer is created.
     let before = procwatch::snapshot().unwrap_or_default();
     for second in 0..200u32 {
@@ -127,11 +209,66 @@ fn main() {
     assert!(!stats.visible);
     assert!(stats.hides >= 1);
 
+    // Unflipped control: the default `NSWindow` content view is bottom-up, so the row's bottom
+    // edge is measured from the parent's bottom edge (220 - 120 - 14 = 86).
+    let frame_in_parent = media_time_overlay_frame().expect("installed view frame");
+    let bottom_up_y = PARENT_H - f64::from(ROW_Y + ROW_H);
+    assert!(
+        (frame_in_parent.origin.y - bottom_up_y).abs() < 0.5,
+        "unflipped parent must keep the bottom-up frame: {frame_in_parent:?}"
+    );
+
+    // Flipped parent, as in winit's `WinitView` content view: the native row must use `row.y`
+    // directly and land on the same physical screen rect as the unflipped conversion.
+    let mtm = MainThreadMarker::new().expect("live test runs on the main thread");
+    let flipped = crate::flipped_parent::FlippedTestParentView::new(
+        mtm,
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(PARENT_W, PARENT_H)),
+    );
+    assert!(
+        flipped.isFlipped(),
+        "test parent must report a flipped coordinate system"
+    );
+    window.setContentView(Some(&flipped));
+    assert!(
+        install_media_time_overlay(Some(number)),
+        "native layer must install on the flipped content view"
+    );
+    assert!(apply_media_time_update(MediaTimeUpdate::Show {
+        style: style.clone(),
+        geometry,
+        frame: frame(36.0, 36.0 / 243.0),
+    }));
+    let flipped_frame = media_time_overlay_frame().expect("flipped view frame");
+    assert!(
+        (flipped_frame.origin.y - f64::from(ROW_Y)).abs() < 0.5,
+        "flipped parent must place the row at row.y: {flipped_frame:?}"
+    );
+    assert!(
+        (flipped_frame.origin.x - 180.0).abs() < 0.5,
+        "row x is unchanged: {flipped_frame:?}"
+    );
+    assert!(
+        (flipped_frame.origin.y - bottom_up_y).abs() > 1.0,
+        "flipped parent must not use the unflipped formula: {flipped_frame:?}"
+    );
+    let screen = media_time_overlay_screen_frame().expect("on-screen frame");
+    let row_screen_top = window.frame().origin.y + PARENT_H - f64::from(ROW_Y);
+    let actual_screen_top = screen.origin.y + screen.size.height;
+    assert!(
+        (actual_screen_top - row_screen_top).abs() < 0.5,
+        "row top must be row.y below the content top: screen={screen:?} expected_top={row_screen_top}"
+    );
+
     clear_media_time_overlay();
     window.close();
     eprintln!(
-        "media_time_overlay_live OK: sublayers=4 hit_test_transparent=true updates={} delta_mb={delta_mb:+.2} font_size={:.1} label_line=12pt",
-        stats.updates, snapshot.font_size,
+        "media_time_overlay_live OK: sublayers=4 hit_test_transparent=true updates={} delta_mb={delta_mb:+.2} font_size={:.1} label_line=12pt flipped_frame_y={:.1} screen_top={actual_screen_top:.1} thumb_x={:.1} thumb_png={}",
+        stats.updates,
+        snapshot.font_size,
+        flipped_frame.origin.y,
+        thumb_box.origin.x,
+        thumb_png.display()
     );
 }
 
