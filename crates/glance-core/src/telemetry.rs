@@ -140,18 +140,19 @@ impl MemoryTelemetry {
         V1MemoryCeilings::for_phase(self.phase)
     }
 
-    /// Fraction of the active phase ceiling currently consumed (`0.0..=1.5+`).
-    pub fn ceiling_ratio(&self) -> f64 {
-        let ceiling = self.active_ceiling_mb();
-        if ceiling <= 0.0 {
+    /// Fraction of an explicit budget ceiling currently consumed (`0.0..=1.5+`).
+    pub fn ceiling_ratio_for(&self, ceiling_mb: f64) -> f64 {
+        if ceiling_mb <= 0.0 {
             0.0
         } else {
-            self.footprint_mb() / ceiling
+            self.footprint_mb() / ceiling_mb
         }
     }
 
-    pub fn budget_health(&self) -> BudgetHealth {
-        let ratio = self.ceiling_ratio();
+    /// Health against an explicit budget ceiling. Settings uses its 55 MB Settings-open budget
+    /// instead of the notch-phase ceiling, because the visible Settings window is included.
+    pub fn budget_health_for_ceiling(&self, ceiling_mb: f64) -> BudgetHealth {
+        let ratio = self.ceiling_ratio_for(ceiling_mb);
         if ratio > 1.0 {
             BudgetHealth::OverBudget
         } else if ratio > 0.85 {
@@ -159,6 +160,15 @@ impl MemoryTelemetry {
         } else {
             BudgetHealth::Healthy
         }
+    }
+
+    /// Fraction of the active phase ceiling currently consumed (`0.0..=1.5+`).
+    pub fn ceiling_ratio(&self) -> f64 {
+        self.ceiling_ratio_for(self.active_ceiling_mb())
+    }
+
+    pub fn budget_health(&self) -> BudgetHealth {
+        self.budget_health_for_ceiling(self.active_ceiling_mb())
     }
 }
 
@@ -205,6 +215,9 @@ pub struct ReleaseGateMetrics {
     pub expanded_mb: f64,
     /// Settings window visible with the on-demand Memory tab sample; no periodic repaint.
     pub settings_open_mb: f64,
+    /// Value the Memory tab showed as `CURRENT FOOTPRINT` when the gate sampled. `None` while
+    /// the window is still measuring (first-paint peak withheld), which fails the gate.
+    pub settings_displayed_mb: Option<f64>,
     /// Second Settings open, proving the on-demand path does not grow.
     pub settings_open_warm_mb: f64,
     /// True when the settled Settings window has no pending telemetry wake.
@@ -275,6 +288,16 @@ impl ReleaseGateMetrics {
                 measured: format!("{:.2} MB", self.settings_open_mb),
                 ceiling: format!("<= {:.1} MB", V1MemoryCeilings::SETTINGS_OPEN_MB),
                 passed: self.settings_open_mb <= V1MemoryCeilings::SETTINGS_OPEN_MB,
+            },
+            GateCheck {
+                name: "Settings Displayed Footprint",
+                measured: self
+                    .settings_displayed_mb
+                    .map_or_else(|| String::from("measuring"), |mb| format!("{mb:.2} MB")),
+                ceiling: format!("<= {:.1} MB", V1MemoryCeilings::SETTINGS_OPEN_MB),
+                passed: self
+                    .settings_displayed_mb
+                    .is_some_and(|mb| mb <= V1MemoryCeilings::SETTINGS_OPEN_MB),
             },
             GateCheck {
                 name: "Settings Open (warm) Footprint",

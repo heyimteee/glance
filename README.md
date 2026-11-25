@@ -35,7 +35,7 @@ Notch utilities stay resident for days at a time. Traditional SwiftUI notch apps
 - **Two-Stage Tier 0 Dormant Mode:** When closed with no active media or alert, Glance hides its overlay (`0` wakes/s, `~0.002%` CPU) with **~0.4 ms** warm reveal, then parks its Metal drawables after 60 seconds of quiet to sit at **~16–18 MB** cold. Once the notch has painted text and media, Rune keeps a fixed 4 MB glyph atlas + 1 MB image atlas warm, so the honest steady state is **~22 MB**, or **≤30 MB** after Settings has been opened once (its runtime is reused for instant reopen).
 - **Bounded Image & Cache Budgets:** Album artwork is decoded off-thread and downscaled to `≤ 180×180 px` (`126 KB` max) with `16×16` OKLCH color extraction (`1 KB`, no `CIContext`); Shelf thumbnails live in a strict **16-item LRU cache** (`≤ 576 KB`).
 - **Zero Eager Bloat, No Idle Helper Processes:** Settings windows are created lazily and drop their GPU device on close (`release_gpu_when_closed()`); Calendar (`EventKit`) and AirDrop (`NSSharingService`) initialize strictly on demand; Apple Music, Spotify, and IOKit Battery run in-process. Browser & System Media is the one opt-out-able exception: a bundled BSD-3 MediaRemote helper runs **only while non-system browser/system audio is actually playing**, stops after an 8 s idle grace, and never exists at launch or at idle.
-- **Built-In On-Demand Memory Telemetry:** Ships with an integrated [`procwatch`](https://github.com/anomalyco/rune) monitor inside Settings displaying `ri_phys_footprint`, peak memory, resident size, CPU %, open FDs, and unaccounted-byte leak checks. It samples on open, on Refresh, and after the Trim & Park action; there is no periodic repaint loop.
+- **Built-In On-Demand Memory Telemetry:** Ships with an integrated [`procwatch`](https://github.com/anomalyco/rune) monitor inside Settings displaying `ri_phys_footprint`, peak memory, resident size, CPU %, open FDs, and unaccounted-byte leak checks. An open shows a neutral `Measuring…` current footprint until one one-shot 2.5 s settle sample publishes the settled value, so the first-paint compositor peak is never displayed; the immediate sample still feeds the lifetime peak and subsystem gauges. The cockpit rates that footprint against the 55 MB Settings-open budget (the window is part of the measurement) while the notch phase stays a separate badge. Refresh and Trim & Park re-sample immediately, and there is no periodic repaint loop.
 
 ### Memory Footprint Target
 
@@ -46,11 +46,13 @@ Notch utilities stay resident for days at a time. Traditional SwiftUI notch apps
 | **Tier 0a — Warm Dormant** *(0–60s quiet, hidden surface)* | **~19–22 MB** | ~0.4 ms | ~0.002% |
 | **Tier 1 — Compact Live Activity** *(320×44 pt pill)* | **~22–25 MB** | Live (0 ms) | < 0.05% *(static)* |
 | **Tier 2 — Expanded Notch** *(640×190 pt interactive)* | **~30–46 MB** | Live (0 ms) | < 0.05% *(static)* |
-| **Settings window open** *(Memory tab, immediate + 2.5 s settle sample)* | **~42.9–43.5 MB** | n/a | 0% *(one-shot settle only)* |
+| **Settings window open** *(Memory tab; `Measuring…` → one-shot settled value)* | **~42.9–43.5 MB** | n/a | 0% *(one-shot settle only)* |
 
 > For comparison, our baseline audit of `TheBoringNotch` measured **365.5 MB** physical footprint (excluding its external `XPC` and `perl` helper processes). See [implementation_plan.md](./implementation_plan.md) for the full forensic breakdown.
 >
 > **v1.1.0 measured on the Apple M4 reference Mac (macOS 27.2.1, built-in Liquid Retina XDR):** the post-#17 v1.1 tree measured deep dormant **16.6 MB**, warm dormant **20.5 MB**, compact **25.24 MB**, expanded **44.91 MB**, and Settings open **42.92 MB** / warm **43.47 MB**, with dirty graphics under 15 MB. The 10-cycle post-churn warmed-deep sample drifted to **34.30 MB** (ceiling 30) on the long-running, loaded host, so the final clean-reboot gate is still pending and 1.1.0 is not declared gate-green yet. See the v1.1 release-gate section in [implementation_plan.md](./implementation_plan.md).
+>
+> **v1.2 Settings settle:** the Memory tab no longer publishes its first-paint compositor peak (measured 139–142 MB on the loaded reference host) as `CURRENT FOOTPRINT`. It shows `Measuring…` until the one-shot 2.5 s settle sample, then the settled ~42 MB value; the immediate sample still feeds the lifetime peak and subsystem gauges. The release gate now samples `settings_open` / `settings_open_warm` at **~6.0 s** after each open (the settle frame's graphics pool reclaims by ~5.8 s), and asserts both the process footprint and the **displayed** value are ≤55 MB with ≤15 MB dirty graphics. Ceilings are unchanged.
 
 ---
 

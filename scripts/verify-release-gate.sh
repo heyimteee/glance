@@ -4,6 +4,8 @@ set -euo pipefail
 # Automated Apple M4 v1.1.0 memory footprint, idle CPU, Settings GPU release, and 10-cycle
 # churn release gate against the real bundled `dist/Glance.app/Contents/MacOS/Glance`.
 # Cross-checks `procwatch::snapshot()` against macOS `/usr/bin/footprint --pid <pid>`.
+# Settings opens are sampled ~6.0 s in, after the one-shot settle frame's graphics pool has
+# reclaimed, so the process footprint and dirty-graphics checks describe the settled window.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_BIN="${ROOT_DIR}/dist/Glance.app/Contents/MacOS/Glance"
@@ -156,6 +158,18 @@ fi
 if ! grep -q "GATE_SETTINGS_SETTLED .*pending_timer=false" "${LOG_FILE}"; then
   echo ""
   echo "RELEASE GATE FAILED: Settings window still has a pending telemetry timer after settle" >&2
+  exit 1
+fi
+
+if ! grep -q "GATE_SETTINGS_DISPLAY displayed_mb=" "${LOG_FILE}"; then
+  echo ""
+  echo "RELEASE GATE FAILED: missing displayed Settings footprint readout" >&2
+  exit 1
+fi
+
+if grep -q "GATE_SETTINGS_DISPLAY displayed_mb=measuring" "${LOG_FILE}"; then
+  echo ""
+  echo "RELEASE GATE FAILED: Settings Memory tab was still measuring at the gate sample" >&2
   exit 1
 fi
 
