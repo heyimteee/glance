@@ -2022,15 +2022,19 @@ fn spawn_wake_autopilot(
     if let Err(err) = std::thread::Builder::new()
         .name("glance-wake-autopilot".into())
         .spawn(move || {
+            let warm = std::env::var_os("GLANCE_WAKE_AUTOPILOT_WARM").is_some();
             std::thread::sleep(Duration::from_millis(1000));
             for trial in 0..trials {
                 // Park whatever the last cycle left, then clear the deliberate-dismissal
                 // latch with a real leave before entering the wake band again.
-                overlay.update(|state, tx| {
+                let force_deep = !warm;
+                overlay.update(move |state, tx| {
                     let _ = state.dispatch(PlatformEvent::PointerLeftNotch, tx);
-                    let _ = state.dispatch(PlatformEvent::ForceDeepDormant, tx);
+                    if force_deep {
+                        let _ = state.dispatch(PlatformEvent::ForceDeepDormant, tx);
+                    }
                 });
-                std::thread::sleep(Duration::from_millis(700));
+                std::thread::sleep(Duration::from_millis(if warm { 450 } else { 700 }));
                 overlay.update(|state, tx| {
                     let _ = state.dispatch(PlatformEvent::PointerLeftNotch, tx);
                 });
@@ -2040,6 +2044,13 @@ fn spawn_wake_autopilot(
                 });
                 // Hover delay + grow spring + one frame of margin.
                 std::thread::sleep(Duration::from_millis(800));
+                if let Some(snapshot) = procwatch::snapshot() {
+                    eprintln!(
+                        "GLANCE_WAKE_AUTOPILOT_MEM trial={} expanded_mb={:.2}",
+                        trial + 1,
+                        snapshot.footprint as f64 / 1_048_576.0
+                    );
+                }
                 overlay.update(|state, tx| {
                     let _ = state.dispatch(PlatformEvent::PointerLeftNotch, tx);
                 });
@@ -2114,8 +2125,12 @@ fn spawn_dormant_probe(overlay: OverlayHandle<NotchShellState>, app_handle: AppH
             }
             std::thread::sleep(Duration::from_millis(2500));
             let expanded_m = glance_macos::memory::current_process_metrics().unwrap_or_default();
+            let expanded_procwatch = procwatch::snapshot()
+                .map(|s| s.footprint as f64 / (1024.0 * 1024.0))
+                .unwrap_or(-1.0);
             println!(
-                "PROBE expanded footprint_mb={:.2} cold_first_reveal_ms={:.3} window_number={:?}",
+                "PROBE expanded footprint_mb={:.2} procwatch_mb={expanded_procwatch:.2} \
+                 cold_first_reveal_ms={:.3} window_number={:?}",
                 mb(expanded_m.phys_footprint_bytes),
                 cold_reveal_ms,
                 overlay.window_number(),
