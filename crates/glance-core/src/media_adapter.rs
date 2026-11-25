@@ -7,6 +7,7 @@
 //! system Now Playing payload can never grow Glance's heap without limit.
 
 use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Instant;
 
 use base64::Engine as _;
@@ -371,13 +372,91 @@ fn bounded_artwork_url(value: Option<&str>, have_bytes: bool) -> Option<String> 
         return None;
     }
     let url = value.map(str::trim).filter(|url| !url.is_empty())?;
-    if url.len() > 2_048 {
-        return None;
-    }
-    if !(url.starts_with("https://") || url.starts_with("http://")) {
+    if !artwork_url_is_fetchable(url) {
         return None;
     }
     Some(url.to_string())
+}
+
+/// Whether an adapter/native artwork URL is safe to hand to the bounded HTTPS fetcher.
+///
+/// Requires HTTPS, a bounded length, no embedded credentials, a dotted public host and no
+/// literal private, loopback, link-local or unique-local address. DNS names are not
+/// resolved here; the transport additionally refuses non-HTTPS schemes.
+pub fn artwork_url_is_fetchable(url: &str) -> bool {
+    const MAX_URL_CHARS: usize = 2_048;
+    if url.is_empty()
+        || url.len() > MAX_URL_CHARS
+        || url.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return false;
+    }
+    let Some(host) = https_url_host(url) else {
+        return false;
+    };
+    if let Ok(address) = host.parse::<IpAddr>() {
+        return match address {
+            IpAddr::V4(address) => is_public_ipv4(address),
+            IpAddr::V6(address) => is_public_ipv6(address),
+        };
+    }
+
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    !(host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || !host.contains('.')
+        || host.chars().all(|ch| ch.is_ascii_digit()))
+}
+
+fn https_url_host(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://")?;
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .filter(|authority| !authority.is_empty())?;
+    if authority.contains('@') {
+        return None;
+    }
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let end = bracketed.find(']')?;
+        let after = &bracketed[end + 1..];
+        if !after.is_empty() && !after.starts_with(':') {
+            return None;
+        }
+        return Some(&bracketed[..end]);
+    }
+    if authority.matches(':').count() > 1 {
+        return None;
+    }
+    authority.split(':').next().filter(|host| !host.is_empty())
+}
+
+fn is_public_ipv4(address: Ipv4Addr) -> bool {
+    let octets = address.octets();
+    !address.is_unspecified()
+        && !address.is_loopback()
+        && !address.is_private()
+        && !address.is_link_local()
+        && !address.is_broadcast()
+        && !address.is_multicast()
+        && octets[0] != 0
+        // Shared address space (100.64/10), IETF protocol assignments, benchmarking and
+        // reserved class E ranges are not public media hosts either.
+        && !(octets[0] == 100 && (64..=127).contains(&octets[1]))
+        && !(octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+        && !(octets[0] == 198 && (18..=19).contains(&octets[1]))
+        && octets[0] < 224
+}
+
+fn is_public_ipv6(address: Ipv6Addr) -> bool {
+    !address.is_unspecified()
+        && !address.is_loopback()
+        && !address.is_multicast()
+        && !address.is_unique_local()
+        && !address.is_unicast_link_local()
+        && address.to_ipv4_mapped().is_none_or(is_public_ipv4)
 }
 
 fn bounded_mime_type(value: Option<&str>) -> Option<String> {

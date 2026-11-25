@@ -237,6 +237,81 @@ fn metadata_only_position_updates_do_not_rewind_the_clock_or_clear_the_track() {
 }
 
 #[test]
+fn position_only_snapshots_do_not_bump_the_media_revision() {
+    let mut session =
+        NotchSession::start(NotchConfig::default(), FakePlatform::new(vec![display()]));
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(track(
+        "Midnight City",
+        30.0,
+        100.0,
+        PlaybackState::Playing,
+        None,
+    )));
+    let revision = session.machine().media().revision();
+
+    // The adapter resends a same-identity snapshot on its cadence. The position moved, but
+    // nothing visible changed, so no Rune repaint should be scheduled.
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(track(
+        "Midnight City",
+        31.5,
+        101.5,
+        PlaybackState::Playing,
+        None,
+    )));
+    assert_eq!(
+        session.machine().media().revision(),
+        revision,
+        "position/timestamp-only snapshots must not repaint the media card"
+    );
+    assert!(
+        (session.machine().media().playback_position_at(101.5) - 31.5).abs() < 1e-9,
+        "the native clock must still consume the new position"
+    );
+
+    // A real state change still bumps the revision.
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(track(
+        "Midnight City",
+        31.5,
+        102.0,
+        PlaybackState::Paused,
+        None,
+    )));
+    assert_ne!(session.machine().media().revision(), revision);
+}
+
+#[test]
+fn disabling_browser_and_system_media_clears_the_selected_media_remote_card() {
+    let mut session =
+        NotchSession::start(NotchConfig::default(), FakePlatform::new(vec![display()]));
+    let cover = artwork(140);
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(track(
+        "Midnight City",
+        10.0,
+        100.0,
+        PlaybackState::Playing,
+        Some("art-1"),
+    )));
+    session.dispatch(PlatformEvent::MediaArtworkUpdated(cover));
+    assert!(session.machine().media().track().is_some());
+    assert!(session.machine().media().has_artwork());
+    assert!(session.machine().is_media_active());
+
+    let config = AppConfig {
+        universal_media_remote: false,
+        ..AppConfig::default()
+    };
+    session.dispatch(PlatformEvent::ConfigUpdated(Box::new(config)));
+
+    assert!(
+        session.machine().media().track().is_none(),
+        "the disabled MediaRemote source must not leave a stale card"
+    );
+    assert!(!session.machine().media().has_artwork());
+    assert!(!session.machine().media().is_playing());
+    assert!(!session.machine().is_media_active());
+}
+
+#[test]
 fn app_config_enables_browser_media_by_default_for_the_new_truth_path() {
     let config = AppConfig::default();
     assert!(config.universal_media_remote);

@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 
 use glance_core::media_adapter::MediaHelperStatus;
 use glance_macos::media::MediaUpdate;
-use glance_macos::media_adapter::{AdapterPaths, HelperTimings, SystemMediaSupervisor};
+use glance_macos::media_adapter::{
+    AdapterPaths, HelperTimings, SystemMediaSupervisor, probe_now_playing_with_timeout,
+};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -132,6 +134,37 @@ fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
         std::thread::sleep(Duration::from_millis(20));
     }
     predicate()
+}
+
+#[test]
+fn an_artwork_sized_get_payload_is_drained_within_the_probe_budget() {
+    // Both pipes exceed the OS pipe buffer. The old probe read them only after exit, so
+    // the child blocked writing and every artwork-bearing `get` timed out.
+    const BIG_GET: &str = r#"#!/usr/bin/perl
+use strict;
+use warnings;
+$| = 1;
+my $framework = shift @ARGV;
+my $command = shift @ARGV;
+if ($command eq 'get') {
+    my $padding = 'x' x 300_000;
+    print STDERR 'e' x 100_000;
+    print '{"title":"Big Probe","artist":"","playing":true,"bundleIdentifier":"test.browser","elapsedTime":4,"duration":120,"padding":"', $padding, '"}', "\n";
+    exit 0;
+}
+exit 0;
+"#;
+    let adapter = StubAdapter::new_with_script("big-get", BIG_GET);
+    let started = Instant::now();
+    let snapshot = probe_now_playing_with_timeout(&adapter.paths(), Duration::from_secs(3))
+        .expect("oversized get payload must be drained and parsed, not time out");
+    assert_eq!(snapshot.track.title, "Big Probe");
+    assert!((snapshot.track.position_secs - 4.0).abs() < 1e-9);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the probe took {:?}, over its budget",
+        started.elapsed()
+    );
 }
 
 fn memory_events(updates: &Arc<Mutex<Vec<MediaUpdate>>>) -> Vec<u64> {
@@ -396,6 +429,138 @@ fn cleared_count(updates: &Arc<Mutex<Vec<MediaUpdate>>>) -> usize {
                 .count()
         })
         .unwrap_or(0)
+}
+
+fn artwork_count(updates: &Arc<Mutex<Vec<MediaUpdate>>>) -> usize {
+    updates
+        .lock()
+        .map(|guard| {
+            guard
+                .iter()
+                .filter(|update| matches!(update, MediaUpdate::Artwork(_)))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+/// Valid 1×1 transparent PNG; identical bytes deliberately stand in for a shared album cover.
+const ONE_PIXEL_PNG_B64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+#[test]
+fn a_same_cover_track_change_and_a_replay_after_clear_both_deliver_artwork() {
+    let script = format!(
+        r#"#!/usr/bin/perl
+use strict;
+use warnings;
+$| = 1;
+my $framework = shift @ARGV;
+my $command = shift @ARGV;
+if ($command eq 'stream') {{
+    my $a = '{{"title":"Same Cover A","artist":"M83","album":"Hurry Up","duration":120,"elapsedTime":3,"playbackRate":1,"playing":true,"bundleIdentifier":"test.browser","artworkData":"{ONE_PIXEL_PNG_B64}","artworkMimeType":"image/png"}}';
+    my $b = '{{"title":"Same Cover B","artist":"M83","album":"Hurry Up","duration":120,"elapsedTime":1,"playbackRate":1,"playing":true,"bundleIdentifier":"test.browser","artworkData":"{ONE_PIXEL_PNG_B64}","artworkMimeType":"image/png"}}';
+    print '{{"type":"data","diff":false,"payload":', $a, '}}', "\n";
+    select undef, undef, undef, 0.2;
+    print '{{"type":"data","diff":false,"payload":', $b, '}}', "\n";
+    select undef, undef, undef, 0.2;
+    print "null\n";
+    select undef, undef, undef, 0.2;
+    print '{{"type":"data","diff":false,"payload":', $a, '}}', "\n";
+    while (1) {{ select undef, undef, undef, 0.2; }}
+}}
+exit 0;
+"#
+    );
+    let adapter = StubAdapter::new_with_script("same-cover", &script);
+    let updates: Arc<Mutex<Vec<MediaUpdate>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink_updates = Arc::clone(&updates);
+    let supervisor = SystemMediaSupervisor::new_injected(
+        true,
+        Some(adapter.paths()),
+        HelperTimings {
+            sustained_output: Duration::from_millis(40),
+            idle_grace: Duration::from_secs(3),
+            pause_grace: Duration::from_secs(3),
+            memory_refresh: Duration::from_millis(500),
+            backoff_base: Duration::from_millis(50),
+            max_health_attempts: 2,
+            probe_timeout: Duration::from_millis(800),
+            confirm_timeout: Duration::from_millis(2500),
+        },
+        Arc::new(move |update| {
+            if let Ok(mut guard) = sink_updates.lock() {
+                guard.push(update);
+            }
+        }),
+    );
+
+    supervisor.on_audio_output(true);
+    assert!(
+        wait_until(Duration::from_secs(5), || artwork_count(&updates) >= 3),
+        "same-cover consecutive tracks and a replay after clear must each deliver artwork; \
+         got {} artwork updates",
+        artwork_count(&updates)
+    );
+    assert_eq!(
+        cleared_count(&updates),
+        1,
+        "the null line after a delivered track is the one real source clear"
+    );
+    supervisor.on_audio_output(false);
+    supervisor.shutdown();
+}
+
+#[test]
+fn an_unreachable_artwork_url_never_delays_playback_metadata() {
+    const URL_STREAM: &str = r#"#!/usr/bin/perl
+use strict;
+use warnings;
+$| = 1;
+my $framework = shift @ARGV;
+my $command = shift @ARGV;
+if ($command eq 'stream') {
+    my $track = '{"title":"URL Track","artist":"M83","duration":120,"elapsedTime":7,"playbackRate":1,"playing":true,"bundleIdentifier":"test.browser","artworkUrl":"https://192.0.2.1/cover.png","artworkMimeType":"image/png"}';
+    print '{"type":"data","diff":false,"payload":', $track, '}', "\n";
+    while (1) { select undef, undef, undef, 0.2; }
+}
+exit 0;
+"#;
+    let adapter = StubAdapter::new_with_script("url-unreachable", URL_STREAM);
+    let updates: Arc<Mutex<Vec<MediaUpdate>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink_updates = Arc::clone(&updates);
+    let supervisor = SystemMediaSupervisor::new_injected(
+        true,
+        Some(adapter.paths()),
+        HelperTimings {
+            sustained_output: Duration::from_millis(40),
+            idle_grace: Duration::from_millis(500),
+            pause_grace: Duration::from_millis(700),
+            memory_refresh: Duration::from_millis(500),
+            backoff_base: Duration::from_millis(50),
+            max_health_attempts: 2,
+            probe_timeout: Duration::from_millis(800),
+            confirm_timeout: Duration::from_millis(2500),
+        },
+        Arc::new(move |update| {
+            if let Ok(mut guard) = sink_updates.lock() {
+                guard.push(update);
+            }
+        }),
+    );
+
+    let started = Instant::now();
+    supervisor.on_audio_output(true);
+    assert!(
+        wait_until(Duration::from_millis(1500), || playback_count(&updates) > 0),
+        "playback metadata must arrive while the artwork URL is unresolved"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "an unreachable cover blocked playback for {:?}",
+        started.elapsed()
+    );
+    supervisor.on_audio_output(false);
+    supervisor.shutdown();
 }
 
 #[test]

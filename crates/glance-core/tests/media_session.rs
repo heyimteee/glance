@@ -103,8 +103,8 @@ fn a_loaded_track_gets_the_pause_grace_then_stops_without_clearing_metadata() {
     );
     assert_eq!(session.phase(), MediaSessionPhase::Idle);
     assert!(
-        session.track_loaded(),
-        "stopping the helper is not a source clear; metadata and cover stay retained"
+        !session.track_loaded(),
+        "the helper is gone; MediaState (not the session) retains metadata and cover"
     );
 }
 
@@ -339,4 +339,87 @@ fn arbitrary_audio_without_a_track_stops_after_the_confirmation_window() {
     loaded.handle(MediaSessionEvent::Snapshot { playing: true });
     assert!(loaded.handle(MediaSessionEvent::NoTrackTimeout).is_empty());
     assert!(loaded.phase().is_active());
+}
+
+#[test]
+fn pause_grace_expiry_clears_the_loaded_track_for_the_next_audio_helper() {
+    let mut session = active_session();
+    session.handle(MediaSessionEvent::Snapshot { playing: false });
+    session.handle(MediaSessionEvent::AudioOutput { active: false });
+    assert_eq!(session.grace_kind(), Some(MediaGraceKind::Pause));
+    assert!(session.track_loaded());
+
+    assert_eq!(
+        list(session.handle(MediaSessionEvent::GraceElapsed)),
+        &[MediaSessionAction::StopHelper]
+    );
+    assert_eq!(session.phase(), MediaSessionPhase::Idle);
+    assert!(
+        !session.track_loaded(),
+        "grace expiry must not leave a loaded track that suppresses confirmation"
+    );
+
+    // The next helper starts from arbitrary audio, not from the previous track.
+    assert_eq!(
+        list(session.handle(MediaSessionEvent::AudioSustained)),
+        &[MediaSessionAction::StartHelper]
+    );
+    assert!(session.phase().is_active());
+    assert!(!session.track_loaded());
+    assert_eq!(
+        list(session.handle(MediaSessionEvent::NoTrackTimeout)),
+        &[MediaSessionAction::StopHelper]
+    );
+    assert_eq!(session.phase(), MediaSessionPhase::Idle);
+}
+
+#[test]
+fn a_crashed_paused_helper_cannot_leave_a_retry_helper_running_without_a_track() {
+    let mut session = active_session();
+    session.handle(MediaSessionEvent::Snapshot { playing: false });
+    assert!(session.track_loaded());
+
+    assert_eq!(
+        list(session.handle(MediaSessionEvent::HelperExited)),
+        &[MediaSessionAction::ScheduleRetry {
+            delay: MEDIA_SESSION_BACKOFF_BASE,
+        }]
+    );
+    assert!(
+        !session.track_loaded(),
+        "a crashed helper cannot loan its loaded flag to the retry process"
+    );
+
+    assert_eq!(
+        list(session.handle(MediaSessionEvent::RetryElapsed)),
+        &[MediaSessionAction::StartHelper]
+    );
+    assert!(session.phase().is_active());
+    assert!(!session.track_loaded());
+    assert_eq!(
+        list(session.handle(MediaSessionEvent::NoTrackTimeout)),
+        &[MediaSessionAction::StopHelper]
+    );
+    assert_eq!(session.phase(), MediaSessionPhase::Idle);
+}
+
+#[test]
+fn a_probe_miss_clears_any_stale_loaded_state() {
+    let mut session = active_session();
+    session.handle(MediaSessionEvent::Snapshot { playing: true });
+    session.handle(MediaSessionEvent::AudioOutput { active: false });
+    session.handle(MediaSessionEvent::GraceElapsed);
+    assert_eq!(session.phase(), MediaSessionPhase::Idle);
+    assert!(!session.track_loaded());
+
+    session.handle(MediaSessionEvent::NotchProbe);
+    assert_eq!(session.phase(), MediaSessionPhase::Probing);
+    assert!(!session.track_loaded());
+    assert!(
+        session
+            .handle(MediaSessionEvent::ProbeFinished { found: false })
+            .is_empty()
+    );
+    assert_eq!(session.phase(), MediaSessionPhase::Idle);
+    assert!(!session.track_loaded());
 }
