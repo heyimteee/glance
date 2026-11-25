@@ -307,3 +307,40 @@ fn cold_warm_dormant_entrance_primes_the_closed_notch_before_growing() {
     rect_approx(settled, [20.0, 0.0, 640.0, 190.0], 0.6);
     assert!(rt.presented(KEY_NOTCH_CONTENT).is_some());
 }
+
+#[test]
+fn deep_park_during_a_collapse_discards_the_deferred_warm_handoff() {
+    let (mut rt, commands) = make_runtime();
+    expand_from_compact(&mut rt);
+    step_seconds(&mut rt, 0.4);
+
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaActivityChanged { active: false }, tx);
+    });
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::WarmDormant);
+    commands.lock().expect("commands lock").clear();
+
+    // A settings update parks Deep Dormant mid-shrink. The pending warm resize/enter must
+    // be discarded, not replayed after the park.
+    rt.update(|state, tx| {
+        let config = NotchConfig {
+            deep_dormant_timeout: Duration::ZERO,
+            ..state.machine().config()
+        };
+        let _ = state.update_config(config, tx);
+    });
+    step_seconds(&mut rt, 0.3);
+
+    assert_eq!(rt.state.machine().phase(), NotchPhase::DeepDormant);
+    let log = commands.lock().expect("commands lock");
+    assert!(log.contains(&PlatformCommand::ParkGpuSurface));
+    assert!(
+        !log.contains(&PlatformCommand::EnterWarmDormant),
+        "a parked overlay must not receive the stale warm handoff"
+    );
+}

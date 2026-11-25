@@ -345,8 +345,10 @@ impl NotchShellState {
     /// scheduling the one-shot `DeepDormant` countdown via `Tx::wake_at`.
     pub fn start_dormant(&mut self, tx: &mut Tx) -> bool {
         let prev_phase = self.machine.phase();
+        let prev_dims = self.machine.dimensions();
         let effects = self.machine.start_dormant();
-        self.apply_effects(effects, tx, false);
+        let defer_collapse = self.sync_shell_presentation(prev_phase, prev_dims, tx);
+        self.apply_effects(effects, tx, defer_collapse);
         self.machine.phase() != prev_phase
     }
 
@@ -372,8 +374,10 @@ impl NotchShellState {
     /// Updates timings and reschedules an active `DeepDormant` countdown if needed.
     pub fn update_config(&mut self, config: NotchConfig, tx: &mut Tx) -> bool {
         let prev_phase = self.machine.phase();
+        let prev_dims = self.machine.dimensions();
         let effects = self.machine.update_config(config);
-        self.apply_effects(effects, tx, false);
+        let defer_collapse = self.sync_shell_presentation(prev_phase, prev_dims, tx);
+        self.apply_effects(effects, tx, defer_collapse);
         self.machine.phase() != prev_phase
     }
 
