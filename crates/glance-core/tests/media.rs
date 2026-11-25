@@ -1,9 +1,10 @@
 use std::io::Cursor;
+use std::time::{Duration, Instant};
 
 use glance_core::media::{
-    ARTWORK_MAX_BYTES, ARTWORK_MAX_DIM, ArtworkError, PlaybackState, RepeatMode,
-    decode_and_bound_artwork, estimate_elapsed_secs, extract_oklch_accent_rgba, format_media_time,
-    progress_fraction,
+    ARTWORK_MAX_BYTES, ARTWORK_MAX_DIM, ARTWORK_MAX_ENCODED_BYTES, ArtworkError, PlaybackState,
+    RepeatMode, decode_and_bound_artwork, estimate_elapsed_secs, extract_oklch_accent_rgba,
+    format_media_time, progress_fraction,
 };
 use image::{ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
 
@@ -21,6 +22,32 @@ fn encode_solid_jpeg(width: u32, height: u32, rgb: [u8; 3]) -> Vec<u8> {
     img.write_to(&mut out, ImageFormat::Jpeg)
         .expect("encode synthetic JPEG");
     out.into_inner()
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// Rewrites the IHDR dimensions of a valid PNG and repairs its CRC, producing a
+/// tiny-bytes/large-header decompression-bomb shape.
+fn with_png_dimensions(mut png: Vec<u8>, width: u32, height: u32) -> Vec<u8> {
+    png[16..20].copy_from_slice(&width.to_be_bytes());
+    png[20..24].copy_from_slice(&height.to_be_bytes());
+    // IHDR chunk type + 13-byte payload starts at byte 12.
+    let crc = crc32(&png[12..29]);
+    png[29..33].copy_from_slice(&crc.to_be_bytes());
+    png
 }
 
 #[test]
@@ -74,6 +101,29 @@ fn empty_or_corrupt_artwork_returns_clean_error_without_panicking() {
         decode_and_bound_artwork(b"not an image"),
         Err(ArtworkError::Decode(_))
     ));
+}
+
+#[test]
+fn oversized_encoded_input_and_decompression_bomb_headers_are_rejected_before_decode() {
+    let huge = vec![0u8; ARTWORK_MAX_ENCODED_BYTES + 1];
+    assert!(matches!(
+        decode_and_bound_artwork(&huge),
+        Err(ArtworkError::TooLarge)
+    ));
+
+    let tiny = encode_solid_png(8, 8, [30, 200, 90, 255]);
+    let bomb = with_png_dimensions(tiny, 100_000, 100_000);
+    let started = Instant::now();
+    let result = decode_and_bound_artwork(&bomb);
+    assert!(
+        matches!(result, Err(ArtworkError::Decode(_))),
+        "a 100000x100000 header must be rejected by the reader limits, got {result:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "the bomb header must be rejected before a full decode, took {:?}",
+        started.elapsed()
+    );
 }
 
 #[test]

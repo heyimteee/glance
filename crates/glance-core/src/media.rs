@@ -8,7 +8,7 @@ use std::io::Cursor;
 use std::time::Duration;
 
 use image::imageops::FilterType;
-use image::{DynamicImage, GenericImageView, ImageReader, RgbaImage};
+use image::{DynamicImage, GenericImageView, ImageReader, Limits, RgbaImage};
 use rune_core::machine::{Attempt, Effects, Seq};
 use serde::{Deserialize, Serialize};
 
@@ -16,8 +16,8 @@ use crate::media_adapter::MediaHelperInfo;
 use crate::platform::{PlatformCommand, TimerKind};
 
 pub use crate::media_artwork::{
-    ARTWORK_RECENT_CACHE_CAP, ArtworkKey, ArtworkStore, FallbackCover, MediaIdentity,
-    StoredArtwork, generated_fallback_cover,
+    ARTWORK_RECENT_CACHE_CAP, ArtworkDeliveryDedupe, ArtworkKey, ArtworkStore, FallbackCover,
+    MediaIdentity, StoredArtwork, generated_fallback_cover,
 };
 pub use crate::media_clock::{DEFAULT_CLOCK_DRIFT_TOLERANCE, PlaybackClock, PlaybackObservation};
 
@@ -30,6 +30,17 @@ pub const ARTWORK_MAX_DIM: u32 = 176;
 
 /// Hard byte cap (`126 KiB`) for decoded straight-alpha RGBA8 artwork buffers.
 pub const ARTWORK_MAX_BYTES: usize = 126 * 1024;
+
+/// Hard cap on encoded artwork bytes accepted before any decode (16 MiB).
+pub const ARTWORK_MAX_ENCODED_BYTES: usize = 16 * 1024 * 1024;
+
+/// Largest source dimension accepted before decode. Covers are downsampled to
+/// [`ARTWORK_MAX_DIM`], so accepting an extremely large decompression-bomb header buys
+/// nothing and risks unbounded decoder allocation.
+pub const ARTWORK_MAX_SOURCE_DIM: u32 = 4_096;
+
+/// Largest decoder working allocation accepted while reading a cover (64 MiB).
+pub const ARTWORK_MAX_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
 
 /// Downsample dimension (`16 × 16 × 4 = 1 KB`) used for OKLCH accent color extraction.
 pub const ACCENT_SAMPLE_DIM: u32 = 16;
@@ -277,6 +288,7 @@ impl MediaTrack {
 #[derive(Debug)]
 pub enum ArtworkError {
     Empty,
+    TooLarge,
     InvalidDimensions,
     Decode(String),
 }
@@ -285,6 +297,7 @@ impl fmt::Display for ArtworkError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Empty => write!(f, "artwork byte buffer is empty"),
+            Self::TooLarge => write!(f, "encoded artwork exceeds the bounded input limit"),
             Self::InvalidDimensions => write!(f, "artwork dimensions or RGBA byte length invalid"),
             Self::Decode(msg) => write!(f, "failed to decode artwork image: {msg}"),
         }
@@ -311,11 +324,21 @@ pub fn decode_and_bound_artwork(encoded: &[u8]) -> Result<DecodedArtwork, Artwor
     if encoded.is_empty() {
         return Err(ArtworkError::Empty);
     }
+    if encoded.len() > ARTWORK_MAX_ENCODED_BYTES {
+        return Err(ArtworkError::TooLarge);
+    }
 
     let fingerprint = fnv1a_64(encoded);
-    let reader = ImageReader::new(Cursor::new(encoded))
+    let mut reader = ImageReader::new(Cursor::new(encoded))
         .with_guessed_format()
         .map_err(|err| ArtworkError::Decode(err.to_string()))?;
+    // Reject an outsized header before the decoder allocates its full-resolution frame:
+    // album covers are downsampled to <=176 px, so a giant source only enables bombs.
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(ARTWORK_MAX_SOURCE_DIM);
+    limits.max_image_height = Some(ARTWORK_MAX_SOURCE_DIM);
+    limits.max_alloc = Some(ARTWORK_MAX_DECODE_ALLOC);
+    reader.limits(limits);
     let decoded = reader
         .decode()
         .map_err(|err| ArtworkError::Decode(err.to_string()))?;
@@ -333,6 +356,9 @@ pub fn bound_rgba_and_extract_accent(
 ) -> Result<DecodedArtwork, ArtworkError> {
     if width == 0 || height == 0 {
         return Err(ArtworkError::InvalidDimensions);
+    }
+    if width > ARTWORK_MAX_SOURCE_DIM || height > ARTWORK_MAX_SOURCE_DIM {
+        return Err(ArtworkError::TooLarge);
     }
     let expected_len = (width as usize)
         .checked_mul(height as usize)
@@ -878,6 +904,13 @@ impl MediaState {
         let previous_identity = previous.as_ref().map(MediaIdentity::from_track);
         let next_identity = selected.as_ref().map(MediaIdentity::from_track);
         let identity_changed = previous_identity != next_identity;
+        // Position/timestamp-only snapshots keep the same visible track. The native clock
+        // reads the position directly, so they must not force a Rune repaint.
+        let visible_changed = match (previous.as_ref(), selected.as_ref()) {
+            (Some(previous), Some(selected)) => !Self::same_visible_track(previous, selected),
+            (None, None) => false,
+            _ => true,
+        };
 
         let mut accent_changed = identity_changed;
         if selected.is_none() && previous.is_some() {
@@ -890,7 +923,7 @@ impl MediaState {
             accent_changed |= self.artwork.sync_identity(next_identity.clone());
         }
 
-        if previous != selected {
+        if visible_changed {
             self.revision = self.revision.wrapping_add(1);
         }
         self.track = selected;
@@ -949,6 +982,24 @@ impl MediaState {
         }
     }
 
+    /// Compares the fields that can change the rendered media card. Position and receipt
+    /// timestamp are deliberately excluded: helpers resend them on a cadence while the track
+    /// is unchanged, and the native elapsed clock already owns those updates.
+    fn same_visible_track(a: &MediaTrack, b: &MediaTrack) -> bool {
+        a.provider == b.provider
+            && a.source_bundle_id == b.source_bundle_id
+            && a.source_label == b.source_label
+            && a.title == b.title
+            && a.artist == b.artist
+            && a.album == b.album
+            && a.duration_secs == b.duration_secs
+            && a.position_known == b.position_known
+            && a.playback_state == b.playback_state
+            && a.playback_rate == b.playback_rate
+            && a.shuffle == b.shuffle
+            && a.repeat == b.repeat
+    }
+
     fn mirror_selected_track(&mut self) {
         let Some(track) = self.track.clone() else {
             return;
@@ -963,10 +1014,13 @@ impl MediaState {
             *entry = track;
         }
     }
-
-    pub(crate) fn set_universal_media_remote(&mut self, enabled: bool) -> Effects<PlatformCommand> {
+    pub(crate) fn set_universal_media_remote(
+        &mut self,
+        enabled: bool,
+        currently_active: bool,
+    ) -> (bool, Effects<PlatformCommand>) {
         if self.universal_media_remote == enabled {
-            return Effects::none();
+            return (currently_active, Effects::none());
         }
         self.universal_media_remote = enabled;
         self.helper_info = if enabled {
@@ -975,7 +1029,24 @@ impl MediaState {
             MediaHelperInfo::disabled()
         };
         self.revision = self.revision.wrapping_add(1);
-        Effects::one(PlatformCommand::SetUniversalMediaRemote { enabled })
+        let mut effects = Effects::one(PlatformCommand::SetUniversalMediaRemote { enabled });
+        if enabled {
+            return (currently_active, effects);
+        }
+
+        // Disabling Browser & System Media is a real source removal: do not keep a
+        // selected MediaRemote track/clock/cover that no helper will ever clear.
+        let had_system = self.system_source.take().is_some()
+            || self
+                .track
+                .as_ref()
+                .is_some_and(|track| track.provider == MediaProvider::MediaRemote);
+        if !had_system {
+            return (currently_active, effects);
+        }
+        let (desired_active, reconcile_effects) = self.reconcile_selection(currently_active);
+        effects.extend(reconcile_effects);
+        (desired_active, effects)
     }
 
     /// Stores an off-thread decoded cover for the current stable track identity.

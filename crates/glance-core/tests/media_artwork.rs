@@ -5,9 +5,9 @@
 //! good cover survives pause/play, helper restarts, Deep Dormant and reopen.
 
 use glance_core::media::{
-    ARTWORK_MAX_BYTES, ArtworkKey, ArtworkStore, DecodedArtwork, MediaIdentity, MediaProvider,
-    MediaTrack, OklchAccent, PlaybackState, RepeatMode, bound_rgba_and_extract_accent,
-    generated_fallback_cover,
+    ARTWORK_MAX_BYTES, ArtworkDeliveryDedupe, ArtworkKey, ArtworkStore, DecodedArtwork,
+    MediaIdentity, MediaProvider, MediaTrack, OklchAccent, PlaybackState, RepeatMode,
+    bound_rgba_and_extract_accent, generated_fallback_cover,
 };
 
 fn track(provider: MediaProvider, track_id: &str, title: &str, artist: &str) -> MediaTrack {
@@ -210,6 +210,38 @@ fn artwork_store_rejects_buffers_beyond_the_one_cover_byte_budget() {
     };
     assert!(!store.store(&a, ArtworkKey::from_fingerprint(3), oversized));
     assert!(!store.has_current());
+}
+
+#[test]
+fn artwork_delivery_dedupe_sends_on_track_change_even_for_the_same_cover_bytes() {
+    let a = MediaIdentity::from_track(&track(
+        MediaProvider::MediaRemote,
+        "content-1",
+        "Midnight City",
+        "M83",
+    ));
+    let b = MediaIdentity::from_track(&track(
+        MediaProvider::MediaRemote,
+        "content-2",
+        "Outro",
+        "M83",
+    ));
+    let fingerprint = artwork(120).fingerprint;
+    let mut dedupe = ArtworkDeliveryDedupe::new();
+
+    assert!(dedupe.should_send(&a, fingerprint));
+    assert!(
+        !dedupe.should_send(&a, fingerprint),
+        "a metadata-only snapshot of the same track must not resend the cover"
+    );
+    assert!(
+        dedupe.should_send(&b, fingerprint),
+        "a new track identity must receive its cover even when the bytes match"
+    );
+
+    // A real source clear resets delivery so replaying the track sends the cover again.
+    dedupe.reset();
+    assert!(dedupe.should_send(&a, fingerprint));
 }
 
 #[test]

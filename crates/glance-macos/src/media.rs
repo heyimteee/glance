@@ -92,15 +92,18 @@ pub fn parse_notification_fields(
         _ => 0.0,
     };
 
-    let position_secs = match fields.position_secs {
-        Some(pos) if pos.is_finite() && pos > 0.0 => {
-            if duration_secs > 0.0 {
-                pos.min(duration_secs)
-            } else {
-                pos
-            }
+    let position_known = fields
+        .position_secs
+        .is_some_and(|position| position.is_finite() && position >= 0.0);
+    let position_secs = if position_known {
+        let position = fields.position_secs.unwrap_or(0.0).max(0.0);
+        if duration_secs > 0.0 {
+            position.min(duration_secs)
+        } else {
+            position
         }
-        _ => 0.0,
+    } else {
+        0.0
     };
 
     let track_id = fields
@@ -120,7 +123,7 @@ pub fn parse_notification_fields(
         duration_secs,
         position_secs,
         position_timestamp_secs: 0.0,
-        position_known: true,
+        position_known,
         playback_state,
         playback_rate: if playback_state == PlaybackState::Playing {
             1.0
@@ -143,7 +146,8 @@ mod imp {
 
     use block2::RcBlock;
     use glance_core::media::{
-        MediaCommand, MediaProvider, MediaTrack, PlaybackState, RepeatMode,
+        ARTWORK_MAX_ENCODED_BYTES, ArtworkDeliveryDedupe, DecodedArtwork, MediaCommand,
+        MediaIdentity, MediaProvider, MediaTrack, PlaybackState, RepeatMode,
         decode_and_bound_artwork,
     };
     use objc2::AnyThread;
@@ -151,23 +155,25 @@ mod imp {
     use objc2::runtime::{AnyObject, ProtocolObject};
     use objc2_app_kit::NSRunningApplication;
     use objc2_foundation::{
-        NSAppleEventDescriptor, NSAppleScript, NSData, NSDictionary,
-        NSDistributedNotificationCenter, NSNotification, NSNumber, NSObjectProtocol, NSString,
-        NSURL,
+        NSAppleEventDescriptor, NSAppleScript, NSDictionary, NSDistributedNotificationCenter,
+        NSNotification, NSNumber, NSObjectProtocol, NSString,
     };
+
+    use glance_core::media_adapter::artwork_url_is_fetchable;
 
     use super::{
         APPLE_MUSIC_BUNDLE_ID, APPLE_MUSIC_NOTIFICATION, MediaUpdate, RawNotificationFields,
         SPOTIFY_BUNDLE_ID, SPOTIFY_NOTIFICATION, parse_notification_fields,
     };
+    use crate::media_adapter::fetch_artwork_url_async;
     use crate::media_adapter::{AdapterPaths, HelperTimings, SystemMediaSupervisor};
 
     type UpdateSink = Arc<dyn Fn(MediaUpdate) + Send + Sync>;
 
-    /// Sanity cap on downloaded artwork before off-thread decode (16 MiB).
-    const MAX_ENCODED_ARTWORK_BYTES: usize = 16 * 1024 * 1024;
     /// Delay after mutating transport AppleScript so player state settles before lightweight re-query.
     const POST_COMMAND_SETTLE_DELAY: Duration = Duration::from_millis(80);
+    /// Retry an unresolved artwork URL after this long without adding a timer.
+    const ARTWORK_URL_RETRY: Duration = Duration::from_secs(30);
 
     const RTLD_LAZY: c_int = 0x1;
 
@@ -620,8 +626,69 @@ mod imp {
     }
 
     struct WorkerState {
-        last_artwork_key: Option<String>,
-        last_artwork_fingerprint: Option<u64>,
+        artwork_dedupe: Arc<Mutex<ArtworkDeliveryDedupe>>,
+        last_inline_identity: Option<MediaIdentity>,
+        last_art_request: Option<(MediaIdentity, String, Instant)>,
+    }
+
+    impl WorkerState {
+        fn new() -> Self {
+            Self {
+                artwork_dedupe: Arc::new(Mutex::new(ArtworkDeliveryDedupe::new())),
+                last_inline_identity: None,
+                last_art_request: None,
+            }
+        }
+
+        fn deliver(
+            &mut self,
+            identity: &MediaIdentity,
+            artwork: DecodedArtwork,
+            sink: &UpdateSink,
+        ) {
+            let should_send = self
+                .artwork_dedupe
+                .lock()
+                .is_ok_and(|mut dedupe| dedupe.should_send(identity, artwork.fingerprint));
+            if should_send {
+                sink(MediaUpdate::Artwork(artwork));
+            }
+        }
+
+        fn should_fetch(&mut self, identity: &MediaIdentity, url: &str) -> bool {
+            let now = Instant::now();
+            if self
+                .last_art_request
+                .as_ref()
+                .is_some_and(|(last_identity, last_url, at)| {
+                    last_identity == identity
+                        && last_url == url
+                        && now.duration_since(*at) < ARTWORK_URL_RETRY
+                })
+            {
+                return false;
+            }
+            self.last_art_request = Some((identity.clone(), url.to_string(), now));
+            true
+        }
+
+        /// A real source clear forgets delivered covers and pending URL requests.
+        fn reset(&mut self) {
+            if let Ok(mut dedupe) = self.artwork_dedupe.lock() {
+                dedupe.reset();
+            }
+            self.last_inline_identity = None;
+            self.last_art_request = None;
+        }
+    }
+
+    fn store_current_identity(
+        slot: &Arc<Mutex<Option<MediaIdentity>>>,
+        identity: Option<MediaIdentity>,
+    ) {
+        if let Ok(mut current) = slot.lock() {
+            *current = identity;
+        }
     }
 
     fn run_media_worker(
@@ -629,10 +696,8 @@ mod imp {
         sink: UpdateSink,
         media_remote: Arc<Mutex<Option<MediaRemoteHandle>>>,
     ) {
-        let mut state = WorkerState {
-            last_artwork_key: None,
-            last_artwork_fingerprint: None,
-        };
+        let mut state = WorkerState::new();
+        let current_identity = Arc::new(Mutex::new(None));
 
         while let Ok(msg) = rx.recv() {
             match msg {
@@ -641,7 +706,13 @@ mod imp {
                     fetch_artwork,
                 } => {
                     autoreleasepool(|_| {
-                        refresh_provider(provider, fetch_artwork, &mut state, &sink);
+                        refresh_provider(
+                            provider,
+                            fetch_artwork,
+                            &mut state,
+                            &sink,
+                            &current_identity,
+                        );
                     });
                 }
                 WorkerMsg::SendCommand { provider, command } => {
@@ -655,13 +726,20 @@ mod imp {
                             MediaCommand::NextTrack | MediaCommand::PreviousTrack
                         );
                         autoreleasepool(|_| {
-                            refresh_provider(provider, fetch_art, &mut state, &sink);
+                            refresh_provider(
+                                provider,
+                                fetch_art,
+                                &mut state,
+                                &sink,
+                                &current_identity,
+                            );
                         });
                     }
                 }
                 WorkerMsg::Shutdown => break,
             }
         }
+        store_current_identity(&current_identity, None);
     }
 
     fn run_applescript(source: &str) -> Option<Retained<NSAppleEventDescriptor>> {
@@ -705,6 +783,7 @@ mod imp {
         fetch_artwork: bool,
         state: &mut WorkerState,
         sink: &UpdateSink,
+        current_identity: &Arc<Mutex<Option<MediaIdentity>>>,
     ) {
         let Some(bundle_id) = provider.bundle_id() else {
             return;
@@ -716,10 +795,10 @@ mod imp {
         let started = Instant::now();
         match provider {
             MediaProvider::AppleMusic => {
-                refresh_apple_music(fetch_artwork, started, state, sink);
+                refresh_apple_music(fetch_artwork, started, state, sink, current_identity);
             }
             MediaProvider::Spotify => {
-                refresh_spotify(fetch_artwork, started, state, sink);
+                refresh_spotify(fetch_artwork, started, state, sink, current_identity);
             }
             MediaProvider::MediaRemote => {}
         }
@@ -730,6 +809,7 @@ mod imp {
         started: Instant,
         state: &mut WorkerState,
         sink: &UpdateSink,
+        current_identity: &Arc<Mutex<Option<MediaIdentity>>>,
     ) {
         let script = if fetch_artwork {
             r#"tell application "Music"
@@ -825,6 +905,8 @@ mod imp {
 
         if title.is_empty() && artist.is_empty() {
             if !is_playing {
+                state.reset();
+                store_current_identity(current_identity, None);
                 sink(MediaUpdate::Cleared {
                     provider: MediaProvider::AppleMusic,
                 });
@@ -856,29 +938,28 @@ mod imp {
             artwork_key: Some(track_key.clone()),
         };
 
+        let identity = MediaIdentity::from_track(&track);
+        store_current_identity(current_identity, Some(identity.clone()));
         sink(MediaUpdate::Playback {
             track,
             captured_age_secs: started.elapsed().as_secs_f64(),
         });
 
         if fetch_artwork
+            && state.last_inline_identity.as_ref() != Some(&identity)
             && desc.numberOfItems() >= 9
-            && state.last_artwork_key.as_deref() != Some(track_key.as_str())
             && let Some(art_desc) = desc.descriptorAtIndex(9)
         {
             let data = art_desc.data();
+            let length = data.length();
+            if length == 0 || length > ARTWORK_MAX_ENCODED_BYTES {
+                return;
+            }
             let raw_bytes = data.to_vec();
             drop(data);
-            if !raw_bytes.is_empty() && raw_bytes.len() <= MAX_ENCODED_ARTWORK_BYTES {
-                let decoded = decode_and_bound_artwork(&raw_bytes);
-                drop(raw_bytes);
-                if let Ok(art) = decoded {
-                    state.last_artwork_key = Some(track_key);
-                    if state.last_artwork_fingerprint != Some(art.fingerprint) {
-                        state.last_artwork_fingerprint = Some(art.fingerprint);
-                        sink(MediaUpdate::Artwork(art));
-                    }
-                }
+            if let Ok(art) = decode_and_bound_artwork(&raw_bytes) {
+                state.last_inline_identity = Some(identity.clone());
+                state.deliver(&identity, art, sink);
             }
         }
     }
@@ -888,6 +969,7 @@ mod imp {
         started: Instant,
         state: &mut WorkerState,
         sink: &UpdateSink,
+        current_identity: &Arc<Mutex<Option<MediaIdentity>>>,
     ) {
         let script = r#"tell application "Spotify"
             if player state is stopped then return {false, "", "", "", 0, 0, false, false, ""}
@@ -937,6 +1019,8 @@ mod imp {
 
         if title.is_empty() && artist.is_empty() {
             if !is_playing {
+                state.reset();
+                store_current_identity(current_identity, None);
                 sink(MediaUpdate::Cleared {
                     provider: MediaProvider::Spotify,
                 });
@@ -973,30 +1057,35 @@ mod imp {
             artwork_key: art_key,
         };
 
+        let identity = MediaIdentity::from_track(&track);
+        store_current_identity(current_identity, Some(identity.clone()));
         sink(MediaUpdate::Playback {
             track,
             captured_age_secs: started.elapsed().as_secs_f64(),
         });
 
         if fetch_artwork
-            && (art_url.starts_with("https://") || art_url.starts_with("http://"))
-            && state.last_artwork_key.as_deref() != Some(art_url.as_str())
-            && let Some(ns_url) = NSURL::URLWithString(&NSString::from_str(&art_url))
-            && let Some(data) = NSData::dataWithContentsOfURL(&ns_url)
+            && artwork_url_is_fetchable(&art_url)
+            && state.should_fetch(&identity, &art_url)
         {
-            let raw_bytes = data.to_vec();
-            drop(data);
-            if !raw_bytes.is_empty() && raw_bytes.len() <= MAX_ENCODED_ARTWORK_BYTES {
-                let decoded = decode_and_bound_artwork(&raw_bytes);
-                drop(raw_bytes);
-                if let Ok(art) = decoded {
-                    state.last_artwork_key = Some(art_url);
-                    if state.last_artwork_fingerprint != Some(art.fingerprint) {
-                        state.last_artwork_fingerprint = Some(art.fingerprint);
-                        sink(MediaUpdate::Artwork(art));
-                    }
+            let dedupe = Arc::clone(&state.artwork_dedupe);
+            let current = Arc::clone(current_identity);
+            let sink = Arc::clone(sink);
+            let expected = identity;
+            fetch_artwork_url_async(art_url, move |artwork| {
+                if !current
+                    .lock()
+                    .is_ok_and(|current| current.as_ref() == Some(&expected))
+                {
+                    return;
                 }
-            }
+                let should_send = dedupe
+                    .lock()
+                    .is_ok_and(|mut dedupe| dedupe.should_send(&expected, artwork.fingerprint));
+                if should_send {
+                    sink(MediaUpdate::Artwork(artwork));
+                }
+            });
         }
     }
 
@@ -1085,7 +1174,132 @@ mod imp {
             }
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use std::sync::{Arc, Mutex};
+
+        use glance_core::media::{
+            MediaProvider, MediaTrack, PlaybackState, RepeatMode, bound_rgba_and_extract_accent,
+        };
+
+        use super::{MediaUpdate, WorkerState};
+
+        fn track(title: &str) -> MediaTrack {
+            MediaTrack {
+                provider: MediaProvider::Spotify,
+                source_bundle_id: None,
+                source_label: "Spotify".into(),
+                track_id: format!("sp:{title}"),
+                title: title.into(),
+                artist: "M83".into(),
+                album: "Hurry Up".into(),
+                duration_secs: 240.0,
+                position_secs: 10.0,
+                position_timestamp_secs: 0.0,
+                position_known: true,
+                playback_state: PlaybackState::Playing,
+                playback_rate: 1.0,
+                shuffle: false,
+                repeat: RepeatMode::Off,
+                artwork_key: Some(format!("https://example.com/{title}.png")),
+            }
+        }
+
+        #[test]
+        fn native_delivery_sends_same_cover_again_for_a_new_track_and_after_clear() {
+            let rgba = [20u8, 90, 160, 255].repeat(16 * 16);
+            let artwork = bound_rgba_and_extract_accent(&rgba, 16, 16).expect("bounded cover");
+            let fingerprint = artwork.fingerprint;
+            let a = glance_core::media::MediaIdentity::from_track(&track("A"));
+            let b = glance_core::media::MediaIdentity::from_track(&track("B"));
+            let updates = Arc::new(Mutex::new(Vec::new()));
+            let sink_updates = Arc::clone(&updates);
+            let sink: super::UpdateSink = Arc::new(move |update| {
+                sink_updates.lock().expect("test update sink").push(update);
+            });
+            let mut state = WorkerState::new();
+
+            state.deliver(&a, artwork.clone(), &sink);
+            state.deliver(&a, artwork.clone(), &sink);
+            state.deliver(&b, artwork.clone(), &sink);
+            state.reset();
+            state.deliver(&a, artwork, &sink);
+
+            let delivered: Vec<u64> = updates
+                .lock()
+                .expect("test updates")
+                .iter()
+                .filter_map(|update| match update {
+                    MediaUpdate::Artwork(artwork) => Some(artwork.fingerprint),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                delivered,
+                vec![fingerprint, fingerprint, fingerprint],
+                "same-identity resend suppressed, but new identity and replay after clear sent"
+            );
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
 pub use imp::{MediaMonitor, is_app_running};
+
+#[cfg(test)]
+mod tests {
+    use super::{MediaProvider, RawNotificationFields, parse_notification_fields};
+
+    fn fields(position: Option<f64>) -> RawNotificationFields {
+        RawNotificationFields {
+            player_state: Some("playing".into()),
+            name: Some("Midnight City".into()),
+            artist: Some("M83".into()),
+            album: Some("Hurry Up".into()),
+            track_id: Some("track-1".into()),
+            duration_raw: Some(240_000.0),
+            duration_is_ms: true,
+            position_secs: position,
+        }
+    }
+
+    #[test]
+    fn a_notification_without_a_position_is_not_known_and_never_anchors_zero() {
+        let track = parse_notification_fields(MediaProvider::AppleMusic, &fields(None))
+            .expect("notification with metadata parses");
+        assert!(
+            !track.position_known,
+            "a missing Player Position must not claim a real 0:00 position"
+        );
+        assert_eq!(track.position_secs, 0.0);
+
+        // The core treats an unknown position as metadata-only and keeps its clock
+        // advancing; `receipt_at` must not advance a synthetic zero either.
+        let mut track = track;
+        track.receipt_at(100.0, 2.0);
+        assert_eq!(track.position_secs, 0.0);
+        assert_eq!(track.position_timestamp_secs, 100.0);
+    }
+
+    #[test]
+    fn an_explicit_zero_position_is_known() {
+        let track = parse_notification_fields(MediaProvider::Spotify, &fields(Some(0.0)))
+            .expect("notification with metadata parses");
+        assert!(track.position_known);
+        assert_eq!(track.position_secs, 0.0);
+    }
+
+    #[test]
+    fn a_negative_or_non_finite_position_is_unknown() {
+        for invalid in [Some(-1.0), Some(f64::NAN), Some(f64::INFINITY)] {
+            let track = parse_notification_fields(MediaProvider::AppleMusic, &fields(invalid))
+                .expect("notification with metadata parses");
+            assert!(
+                !track.position_known,
+                "invalid position {invalid:?} is not known"
+            );
+            assert_eq!(track.position_secs, 0.0);
+        }
+    }
+}

@@ -301,6 +301,7 @@ impl MediaSession {
                     playback: MediaSessionPlayback::Unknown,
                 };
                 self.playback = MediaSessionPlayback::Unknown;
+                self.track_loaded = false;
                 Effects::one(MediaSessionAction::StartHelper)
             }
             MediaSessionPhase::Grace { .. } => {
@@ -315,6 +316,7 @@ impl MediaSession {
 
     fn on_notch_probe(&mut self) -> Effects<MediaSessionAction> {
         if self.phase == MediaSessionPhase::Idle {
+            self.track_loaded = false;
             self.phase = MediaSessionPhase::Probing;
             Effects::one(MediaSessionAction::ProbeNowPlaying)
         } else {
@@ -333,6 +335,9 @@ impl MediaSession {
             self.playback = MediaSessionPlayback::Unknown;
             Effects::one(MediaSessionAction::StartHelper)
         } else {
+            // A missed probe must not leave a previous track's loaded flag behind: an
+            // audio-started helper would then skip its no-track confirmation stop.
+            self.track_loaded = false;
             self.phase = MediaSessionPhase::Idle;
             Effects::none()
         }
@@ -394,8 +399,13 @@ impl MediaSession {
         match self.phase {
             MediaSessionPhase::Active { .. }
             | MediaSessionPhase::Grace { .. }
-            | MediaSessionPhase::Backoff { .. } => self.retry_or_fail(),
+            | MediaSessionPhase::Backoff { .. } => {
+                self.track_loaded = false;
+                self.playback = MediaSessionPlayback::Unknown;
+                self.retry_or_fail()
+            }
             MediaSessionPhase::Probing => {
+                self.track_loaded = false;
                 self.phase = MediaSessionPhase::Idle;
                 Effects::none()
             }
@@ -406,9 +416,15 @@ impl MediaSession {
     fn on_helper_exited(&mut self) -> Effects<MediaSessionAction> {
         match self.phase {
             MediaSessionPhase::Active { .. } | MediaSessionPhase::Grace { .. } => {
+                // The process that owned the loaded track is gone. A retry helper starts
+                // with no track until its own stream delivers one, so the confirmation
+                // window must apply again.
+                self.track_loaded = false;
+                self.playback = MediaSessionPlayback::Unknown;
                 self.retry_or_fail()
             }
             MediaSessionPhase::Probing => {
+                self.track_loaded = false;
                 self.phase = MediaSessionPhase::Idle;
                 Effects::none()
             }
@@ -420,6 +436,9 @@ impl MediaSession {
         if matches!(self.phase, MediaSessionPhase::Grace { .. }) {
             self.phase = MediaSessionPhase::Idle;
             self.playback = MediaSessionPlayback::Unknown;
+            // The helper is stopped; metadata/artwork retention lives in MediaState. A
+            // later audio-started helper must prove it has a track before it is held.
+            self.track_loaded = false;
             Effects::one(MediaSessionAction::StopHelper)
         } else {
             Effects::none()
@@ -442,6 +461,7 @@ impl MediaSession {
                 playback: MediaSessionPlayback::Unknown,
             };
             self.playback = MediaSessionPlayback::Unknown;
+            self.track_loaded = false;
             Effects::one(MediaSessionAction::StartHelper)
         } else {
             Effects::none()

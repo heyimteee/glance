@@ -111,6 +111,9 @@ objc2-foundation = { workspace = true, features = [
     "NSString",
     "NSTimeZone",
     "NSURL",
+    "NSURLRequest",
+    "NSURLResponse",
+    "NSURLSession",
     "NSValue",
 ] }
 objc2-quick-look-thumbnailing = { workspace = true, features = [
