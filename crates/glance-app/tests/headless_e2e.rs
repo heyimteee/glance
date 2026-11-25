@@ -1842,6 +1842,17 @@ fn headless_settings_window_scenes_and_scripted_interactions_render_with_zero_bl
         for key in expected_keys {
             assert_rect_contained_in(find_element_rect(&tree, key), root, key);
         }
+        if scene == "settings-memory" {
+            let current = find_element_text(&tree, "settings-memory-footprint");
+            assert_ne!(
+                current, "Measuring…",
+                "deterministic scene snaps show the settled current footprint"
+            );
+            assert!(
+                current.ends_with(" MB"),
+                "the Memory scene must render a numeric settled footprint, got {current:?}"
+            );
+        }
     }
 
     // 2. Scripted navigation from General -> Media & Calendar -> Memory & Performance + Force Deep Dormant!

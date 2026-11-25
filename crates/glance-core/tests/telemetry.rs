@@ -48,6 +48,40 @@ fn v1_memory_ceilings_match_spec_and_classify_budget_health() {
 }
 
 #[test]
+fn settings_open_budget_rates_a_deep_dormant_settings_footprint_healthy() {
+    let settings = MemoryTelemetry {
+        footprint_bytes: 43 * MIB,
+        phase: NotchPhase::DeepDormant,
+        ..MemoryTelemetry::default()
+    };
+
+    // The notch-phase ceiling sees the visible Settings window as over budget.
+    assert_eq!(settings.budget_health(), BudgetHealth::OverBudget);
+
+    // Settings' own Memory tab rates the same footprint against the 55 MB Settings-open budget.
+    let settings_ceiling = V1MemoryCeilings::SETTINGS_OPEN_MB;
+    assert_eq!(
+        settings.budget_health_for_ceiling(settings_ceiling),
+        BudgetHealth::Healthy
+    );
+    assert!(
+        (settings.ceiling_ratio_for(settings_ceiling) - 43.0 / 55.0).abs() < 1e-9,
+        "the Settings-open ratio must use 55 MB, got {}",
+        settings.ceiling_ratio_for(settings_ceiling)
+    );
+
+    let over = MemoryTelemetry {
+        footprint_bytes: (56.0 * MIB as f64) as u64,
+        phase: NotchPhase::DeepDormant,
+        ..MemoryTelemetry::default()
+    };
+    assert_eq!(
+        over.budget_health_for_ceiling(settings_ceiling),
+        BudgetHealth::OverBudget
+    );
+}
+
+#[test]
 fn release_gate_metrics_evaluate_passes_within_all_v1_ceilings_and_fails_any_breach() {
     let passing = ReleaseGateMetrics {
         deep_dormant_mb: 14.8,
@@ -56,6 +90,7 @@ fn release_gate_metrics_evaluate_passes_within_all_v1_ceilings_and_fails_any_bre
         compact_music_mb: 24.5,
         expanded_mb: 33.4,
         settings_open_mb: 42.0,
+        settings_displayed_mb: Some(41.5),
         settings_open_warm_mb: 42.0,
         settings_idle_no_timer: true,
         settings_idle_cpu_pct: 0.00,
@@ -106,6 +141,29 @@ fn release_gate_metrics_evaluate_passes_within_all_v1_ceilings_and_fails_any_bre
     let mut bad_cpu = passing.clone();
     bad_cpu.deep_idle_cpu_pct = 0.05;
     assert!(!bad_cpu.evaluate().passed);
+
+    // The displayed Settings footprint must be settled and <= 55 MB.
+    let mut measuring_display = passing.clone();
+    measuring_display.settings_displayed_mb = None;
+    let res = measuring_display.evaluate();
+    assert!(!res.passed);
+    assert!(res.checks.iter().any(|c| {
+        !c.passed && c.name == "Settings Displayed Footprint" && c.measured == "measuring"
+    }));
+
+    let mut bad_display = passing.clone();
+    bad_display.settings_displayed_mb = Some(55.1);
+    let res = bad_display.evaluate();
+    assert!(!res.passed);
+    assert!(
+        res.checks
+            .iter()
+            .any(|c| !c.passed && c.name == "Settings Displayed Footprint")
+    );
+
+    let mut good_display = passing.clone();
+    good_display.settings_displayed_mb = Some(42.9);
+    assert!(good_display.evaluate().passed);
 
     // A pending Settings telemetry wake or idle Settings CPU >= 0.05% fails the gate.
     let mut bad_settings_timer = passing.clone();
