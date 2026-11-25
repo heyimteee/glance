@@ -11,7 +11,7 @@ use crate::display::{
     resolve_target_display, should_auto_hide_for_fullscreen,
 };
 use crate::drop::{DropLayout, DropState, DropTarget, DropZone};
-use crate::media::{MediaCommand, MediaProvider, MediaState, MediaTrack, OklchAccent};
+use crate::media::{DecodedArtwork, MediaCommand, MediaProvider, MediaState, MediaTrack};
 use crate::platform::{
     OverlayInputMode, PlatformBridge, PlatformCommand, PlatformEvent, SettingsTab, TimerKind,
     TrayAction,
@@ -587,11 +587,8 @@ impl NotchMachine {
             PlatformEvent::MediaSourceCleared { provider } => {
                 self.on_media_source_cleared(provider)
             }
-            PlatformEvent::MediaArtworkUpdated {
-                accent,
-                fingerprint,
-            } => {
-                self.on_media_artwork_updated(accent, fingerprint);
+            PlatformEvent::MediaArtworkUpdated(artwork) => {
+                self.on_media_artwork_updated(artwork);
                 Effects::none()
             }
             PlatformEvent::MediaHelperStatusChanged(info) => {
@@ -739,7 +736,7 @@ impl NotchMachine {
         effects.extend(self.cancel_all_timers());
         self.phase = NotchPhase::DeepDormant;
         let _ = self.shelf.clear_thumbnails();
-        self.media.clear_artwork_cache();
+        self.media.on_deep_dormant();
         effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
         effects.push(PlatformCommand::ParkGpuSurface);
         effects.push(PlatformCommand::TrimEphemeralCaches);
@@ -763,6 +760,9 @@ impl NotchMachine {
         {
             return effects;
         }
+        // Wake-band entry is the earliest moment a missed now-playing start can be
+        // recovered; the supervisor throttles/dedups the probe while the helper runs.
+        effects.push(PlatformCommand::ProbeMediaNowPlaying);
         effects.extend(self.arm_synthetic_hover());
         effects
     }
@@ -1103,8 +1103,8 @@ impl NotchMachine {
         effects
     }
 
-    fn on_media_artwork_updated(&mut self, accent: OklchAccent, fingerprint: u64) {
-        self.media.on_artwork_updated(accent, fingerprint);
+    fn on_media_artwork_updated(&mut self, artwork: DecodedArtwork) {
+        self.media.on_artwork_decoded(artwork);
     }
 
     fn on_media_transport(
@@ -1206,7 +1206,7 @@ impl NotchMachine {
         if self.phase == NotchPhase::DeepDormant {
             effects.extend(self.cancel_all_timers());
             let _ = self.shelf.clear_thumbnails();
-            self.media.clear_artwork_cache();
+            self.media.on_deep_dormant();
             effects.push(PlatformCommand::TrimEphemeralCaches);
             effects
         } else {
@@ -1412,6 +1412,7 @@ impl NotchMachine {
         effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::Regions));
         effects.push(PlatformCommand::ShowOverlay);
         effects.push(PlatformCommand::RequestOverlayKeys);
+        effects.push(PlatformCommand::ProbeMediaNowPlaying);
         effects.extend(self.calendar.on_notch_expanded());
         if self.active_tab == NotchTab::Shelf {
             effects.extend(self.shelf.request_visible_thumbnails());
@@ -1479,7 +1480,7 @@ impl NotchMachine {
         self.phase = NotchPhase::DeepDormant;
         self.hovered = false;
         let _ = self.shelf.clear_thumbnails();
-        self.media.clear_artwork_cache();
+        self.media.on_deep_dormant();
         if reset_overlay_input {
             effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
         }

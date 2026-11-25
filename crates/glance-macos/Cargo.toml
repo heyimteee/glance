@@ -9,6 +9,7 @@ description = "Thin macOS FFI adapters implementing Glance's PlatformBridge seam
 [dependencies]
 glance-core = { path = "../glance-core" }
 procwatch = { workspace = true }
+rune-core = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = { workspace = true }

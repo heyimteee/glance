@@ -1393,6 +1393,9 @@ fn media_and_calendar_tab(state: &SettingsWindowState, motion: MotionSpec) -> El
         glance_core::media_adapter::MediaHelperStatus::Starting => {
             ("Starting helper…".to_string(), theme::status_sand())
         }
+        glance_core::media_adapter::MediaHelperStatus::Probing => {
+            ("Probing now playing…".to_string(), theme::status_sand())
+        }
         glance_core::media_adapter::MediaHelperStatus::Active => (
             helper
                 .memory_bytes

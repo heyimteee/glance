@@ -9,7 +9,7 @@ use crate::config::AppConfig;
 use crate::display::{DisplayFullscreenState, DisplayGeometry};
 use crate::drop::DropZone;
 use crate::machine::NotchTab;
-use crate::media::{MediaCommand, MediaProvider, MediaTrack, OklchAccent};
+use crate::media::{DecodedArtwork, MediaCommand, MediaProvider, MediaTrack};
 use crate::media_adapter::MediaHelperInfo;
 use crate::share::{ShareAnchor, ShareFileSpec, ShareTarget};
 use crate::shelf::{ShelfItem, ThumbnailImage};
@@ -203,11 +203,8 @@ pub enum PlatformEvent {
     MediaPlaybackCleared,
     /// One media provider's session ended while other sources may remain active.
     MediaSourceCleared { provider: MediaProvider },
-    /// Off-thread bounded artwork decode finished with a fresh OKLCH accent color.
-    MediaArtworkUpdated {
-        accent: OklchAccent,
-        fingerprint: u64,
-    },
+    /// Off-thread bounded artwork decode finished for the current track.
+    MediaArtworkUpdated(DecodedArtwork),
     /// Lazy Browser & System Media helper lifecycle/status changed.
     MediaHelperStatusChanged(MediaHelperInfo),
     /// User triggered a playback transport control or seek scrubber interaction.
@@ -306,6 +303,8 @@ pub enum PlatformCommand {
     },
     /// Dynamically enable or disable opt-in universal MediaRemote tracking.
     SetUniversalMediaRemote { enabled: bool },
+    /// Probe the current system now-playing item (notch opened/woke) without waiting for audio.
+    ProbeMediaNowPlaying,
 }
 
 /// Primary OS seam between pure Glance state logic and native macOS platform adapters.
@@ -532,7 +531,8 @@ impl PlatformBridge for FakePlatform {
             | PlatformCommand::ShareItems { .. }
             | PlatformCommand::CancelShare { .. }
             | PlatformCommand::SendMediaCommand { .. }
-            | PlatformCommand::SetUniversalMediaRemote { .. } => {}
+            | PlatformCommand::SetUniversalMediaRemote { .. }
+            | PlatformCommand::ProbeMediaNowPlaying => {}
         }
         self.commands.push(command);
     }
