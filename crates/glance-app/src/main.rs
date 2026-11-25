@@ -458,6 +458,8 @@ fn sample_playing_track() -> MediaTrack {
         duration_secs: 243.0,
         position_secs: 92.0,
         position_timestamp_secs: 0.0,
+        position_known: true,
+        playback_rate: 1.0,
         playback_state: PlaybackState::Playing,
         shuffle: false,
         repeat: RepeatMode::Off,
@@ -477,6 +479,8 @@ fn sample_paused_track() -> MediaTrack {
         duration_secs: 337.0,
         position_secs: 184.0,
         position_timestamp_secs: 0.0,
+        position_known: true,
+        playback_rate: 1.0,
         playback_state: PlaybackState::Paused,
         shuffle: true,
         repeat: RepeatMode::One,
@@ -496,6 +500,8 @@ fn sample_system_track() -> MediaTrack {
         duration_secs: 3_600.0,
         position_secs: 1_200.0,
         position_timestamp_secs: 0.0,
+        position_known: true,
+        playback_rate: 1.0,
         playback_state: PlaybackState::Playing,
         shuffle: false,
         repeat: RepeatMode::Off,
@@ -515,6 +521,8 @@ fn sample_unknown_system_track() -> MediaTrack {
         duration_secs: 0.0,
         position_secs: 0.0,
         position_timestamp_secs: 0.0,
+        position_known: true,
+        playback_rate: 1.0,
         playback_state: PlaybackState::Playing,
         shuffle: false,
         repeat: RepeatMode::Off,
@@ -1501,6 +1509,16 @@ fn wire_overlay_command_sink(
             #[cfg(not(target_os = "macos"))]
             let _ = enabled;
         }
+        PlatformCommand::ProbeMediaNowPlaying => {
+            #[cfg(target_os = "macos")]
+            MEDIA_MONITOR.with(|slot| {
+                if let Ok(guard) = slot.try_borrow()
+                    && let Some(monitor) = guard.as_ref()
+                {
+                    monitor.probe_now_playing();
+                }
+            });
+        }
         PlatformCommand::ScheduleTimer { .. } | PlatformCommand::CancelTimer { .. } => {}
     });
 
@@ -1860,7 +1878,7 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                     captured_age_secs,
                 } => {
                     media_overlay.update(move |state, tx| {
-                        track.position_timestamp_secs = (tx.clock() - captured_age_secs).max(0.0);
+                        track.receipt_at(tx.clock(), captured_age_secs);
                         let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
                     });
                 }
