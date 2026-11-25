@@ -14,3 +14,4 @@ pub mod memory;
 pub mod shelf;
 pub mod tray;
 mod tray_icon_mask;
+pub mod window;

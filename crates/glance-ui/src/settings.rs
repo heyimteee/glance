@@ -23,7 +23,8 @@ use glance_core::settings::{
     SettingsAction, SettingsModel,
 };
 use glance_core::telemetry::{
-    BudgetHealth, MemoryTelemetry, V1MemoryCeilings, format_compact_bytes, format_mb, phase_label,
+    BudgetHealth, CURRENT_FOOTPRINT_LABEL, LIFETIME_PEAK_LABEL, MemoryTelemetry, V1MemoryCeilings,
+    format_compact_bytes, format_mb, phase_label,
 };
 use rune::{
     Align, Color, Cursor, Cx, Drag, El, Icon, Key, KeyEvent, Phase, Shadow, SpringPair, TextStyle,
@@ -38,10 +39,15 @@ pub const SETTINGS_WINDOW_SIZE: (f32, f32) = (720.0, 500.0);
 /// Rapid follow-up sample delay after clicking "Trim & Park Now".
 pub const FORCE_DORMANT_FOLLOWUP_SECS: f64 = 0.30;
 
+/// One-shot delay after the Memory tab becomes visible, so the readout settles past the
+/// Settings window's first-paint compositor peak. Never rescheduled into a periodic loop.
+pub const SETTLE_SAMPLE_SECS: f64 = 2.5;
+
 const PRIVACY_CALENDARS_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars";
 
 pub const KEY_SETTINGS_ROOT: &str = "settings-root";
+pub const KEY_SETTINGS_DRAG_HEADER: &str = "settings-drag-header";
 pub const KEY_SETTINGS_SIDEBAR: &str = "settings-sidebar";
 pub const KEY_SETTINGS_CONTENT: &str = "settings-content";
 
@@ -121,7 +127,10 @@ pub struct SettingsWindowState {
     telemetry_sampler: Option<TelemetrySampler>,
     close_handler: Option<CloseHandler>,
     sample_seq: u64,
-    next_telemetry_due: Option<f64>,
+    /// One one-shot sample after the window has settled (see [`SETTLE_SAMPLE_SECS`]).
+    settle_sample_due: Option<f64>,
+    /// One rapid follow-up sample after "Trim & Park Now"; never rescheduled.
+    rapid_sample_due: Option<f64>,
     /// First unaccounted-bytes sample after the current open, so the live readout can show a
     /// true leak delta instead of the absolute OS/Metal floor.
     unaccounted_baseline: Option<i64>,
@@ -143,7 +152,8 @@ impl SettingsWindowState {
             telemetry_sampler: None,
             close_handler: None,
             sample_seq: 0,
-            next_telemetry_due: None,
+            settle_sample_due: None,
+            rapid_sample_due: None,
             unaccounted_baseline: None,
             motion_preview_on: false,
         }
@@ -190,7 +200,7 @@ impl SettingsWindowState {
     }
 
     pub const fn has_pending_telemetry_timer(&self) -> bool {
-        self.next_telemetry_due.is_some()
+        self.settle_sample_due.is_some() || self.rapid_sample_due.is_some()
     }
 
     /// Configures deterministic scene state for headless `--window settings --scene ...` snaps.
@@ -203,7 +213,7 @@ impl SettingsWindowState {
         phase: NotchPhase,
         telemetry: MemoryTelemetry,
     ) {
-        self.next_telemetry_due = None;
+        self.cancel_telemetry_timers();
         self.model.set_visible(false);
         self.model.select_tab(tab);
         self.model
@@ -211,17 +221,19 @@ impl SettingsWindowState {
         self.model.update_telemetry(telemetry);
     }
 
-    /// Opens Settings visibly onto `tab`, immediately sampling once if `MemoryAndPerformance`.
-    pub fn open_on_tab(&mut self, tab: SettingsTab, _tx: &mut Tx) {
+    /// Opens Settings visibly onto `tab`: one immediate sample plus one one-shot settle sample
+    /// when the Memory tab is showing.
+    pub fn open_on_tab(&mut self, tab: SettingsTab, tx: &mut Tx) {
         self.model.set_visible(true);
         self.model.select_tab(tab);
-        self.sample_if_visible();
+        self.sample_if_visible(tx);
     }
 
     /// Switches tabs interactively from the sidebar.
-    pub fn select_tab(&mut self, tab: SettingsTab, _tx: &mut Tx) {
-        self.model.select_tab(tab);
-        self.sample_if_visible();
+    pub fn select_tab(&mut self, tab: SettingsTab, tx: &mut Tx) {
+        if self.model.select_tab(tab) {
+            self.sample_if_visible(tx);
+        }
     }
 
     /// Handles window visibility transitions (`App::on_visibility`).
@@ -231,9 +243,9 @@ impl SettingsWindowState {
         }
         self.model.set_visible(visible);
         if visible {
-            self.sample_if_visible();
+            self.sample_if_visible(tx);
         } else {
-            self.next_telemetry_due = None;
+            self.cancel_telemetry_timers();
             tx.settle();
         }
     }
@@ -241,7 +253,7 @@ impl SettingsWindowState {
     /// Handles window close (`App::on_close`), immediately cancelling all live telemetry timers.
     pub fn handle_close(&mut self, tx: &mut Tx) {
         self.model.set_visible(false);
-        self.next_telemetry_due = None;
+        self.cancel_telemetry_timers();
         self.unaccounted_baseline = None;
         tx.settle();
     }
@@ -272,11 +284,20 @@ impl SettingsWindowState {
         current - self.unaccounted_baseline.unwrap_or(current)
     }
 
-    /// Samples once when the Memory tab becomes visible; deliberately schedules no timer.
-    fn sample_if_visible(&mut self) {
-        self.next_telemetry_due = None;
+    fn cancel_telemetry_timers(&mut self) {
+        self.settle_sample_due = None;
+        self.rapid_sample_due = None;
+    }
+
+    /// Samples once when the Memory tab becomes visible and schedules exactly one settle sample.
+    /// Every hide, close or tab change cancels it; a fired sample schedules nothing further.
+    fn sample_if_visible(&mut self, tx: &mut Tx) {
+        self.cancel_telemetry_timers();
         if self.model.should_poll_telemetry() {
             let _ = self.sample_now();
+            let settle_due = tx.clock() + SETTLE_SAMPLE_SECS;
+            self.settle_sample_due = Some(settle_due);
+            tx.wake_at(settle_due);
         }
     }
 
@@ -294,28 +315,36 @@ impl SettingsWindowState {
         self.emit(Some(action));
         if self.model.should_poll_telemetry() {
             let rapid_due = tx.clock() + FORCE_DORMANT_FOLLOWUP_SECS;
-            self.next_telemetry_due = Some(rapid_due);
+            self.rapid_sample_due = Some(rapid_due);
             tx.wake_at(rapid_due);
         }
     }
 
-    /// Rune `poll` hook for the single Trim & Park follow-up sample; no periodic reschedule.
+    /// Rune `poll` hook for the one-shot settle and Trim & Park follow-up samples. Neither
+    /// reschedules itself, so no periodic telemetry timer can exist.
     pub fn poll_telemetry(&mut self, now: f64, tx: &mut Tx) -> bool {
         const EPS: f64 = 1e-6;
         if !self.model.should_poll_telemetry() {
-            self.next_telemetry_due = None;
+            self.cancel_telemetry_timers();
             return false;
         }
-        let Some(due) = self.next_telemetry_due else {
-            return false;
-        };
-        if now + EPS >= due {
-            self.next_telemetry_due = None;
-            self.sample_now()
-        } else {
-            tx.wake_at(due);
-            false
+        let settle_ready = self.settle_sample_due.is_some_and(|due| now + EPS >= due);
+        let rapid_ready = self.rapid_sample_due.is_some_and(|due| now + EPS >= due);
+        if settle_ready {
+            self.settle_sample_due = None;
         }
+        if rapid_ready {
+            self.rapid_sample_due = None;
+        }
+        if settle_ready || rapid_ready {
+            return self.sample_now();
+        }
+        match (self.settle_sample_due, self.rapid_sample_due) {
+            (Some(settle), Some(rapid)) => tx.wake_at(settle.min(rapid)),
+            (Some(due), None) | (None, Some(due)) => tx.wake_at(due),
+            (None, None) => {}
+        }
+        false
     }
 
     /// Requests closing Settings: the app's close handler hides the window, which releases its
@@ -380,6 +409,7 @@ pub fn on_visibility(state: &mut SettingsWindowState, visible: bool, tx: &mut Tx
 /// Declarative Preferences window view (`720×500 pt`).
 pub fn view(state: &SettingsWindowState, cx: &mut Cx<SettingsWindowState>) -> El {
     let active_tab = state.model.active_tab();
+    let (title, subtitle) = tab_header(active_tab);
     let motion = state.motion_spec(cx.is_reduced_motion());
 
     let body = match active_tab {
@@ -389,7 +419,9 @@ pub fn view(state: &SettingsWindowState, cx: &mut Cx<SettingsWindowState>) -> El
     }
     .transition(settings_tab_transition(motion));
 
-    row()
+    // A single full-width drag header makes moving the borderless window discoverable. Its
+    // only interactive control (close) is marked `.no_window_drag()` so it still presses.
+    col()
         .key(KEY_SETTINGS_ROOT)
         .w_full()
         .h_full()
@@ -399,18 +431,42 @@ pub fn view(state: &SettingsWindowState, cx: &mut Cx<SettingsWindowState>) -> El
             theme::border_specular_top(),
             theme::border_specular_bottom(),
         )
-        .child(sidebar(state, motion))
+        .child(page_header(title, subtitle))
         .child(
-            col()
-                .key(KEY_SETTINGS_CONTENT)
+            row()
+                .w_full()
                 .grow(1.0)
-                .shrink()
-                .h_full()
-                .px(24.0)
-                .py(16.0)
-                .transition(Transition::none())
-                .child(body),
+                .child(sidebar(state, motion))
+                .child(
+                    col()
+                        .key(KEY_SETTINGS_CONTENT)
+                        .grow(1.0)
+                        .shrink()
+                        .h_full()
+                        .px(24.0)
+                        .pt(3.0)
+                        .pb(3.0)
+                        .transition(Transition::none())
+                        .child(body),
+                ),
         )
+}
+
+const fn tab_header(tab: SettingsTab) -> (&'static str, &'static str) {
+    match tab {
+        SettingsTab::General => (
+            "General",
+            "Display targeting, reveal timing, and privacy defaults",
+        ),
+        SettingsTab::MediaAndCalendar => (
+            "Media & Calendar",
+            "Event-driven music playback and strictly lazy EventKit schedule",
+        ),
+        SettingsTab::MemoryAndPerformance => (
+            "Memory & Performance",
+            "Apple Silicon footprint \u{00b7} includes this Settings window",
+        ),
+    }
 }
 
 fn settings_tab_transition(motion: MotionSpec) -> Transition {
@@ -630,9 +686,13 @@ fn page_header(title: &'static str, subtitle: &'static str) -> El {
         ));
 
     row()
+        .key(KEY_SETTINGS_DRAG_HEADER)
         .w_full()
         .items_start()
         .justify_between()
+        .px(24.0)
+        .pt(8.0)
+        .pb(8.0)
         .gap(12.0)
         .window_drag()
         .child(
@@ -952,11 +1012,7 @@ fn general_tab(state: &SettingsWindowState, motion: MotionSpec) -> El {
         .key("settings-tab-general")
         .w_full()
         .grow(1.0)
-        .gap(7.0)
-        .child(page_header(
-            "General",
-            "Display targeting, reveal timing, and privacy defaults",
-        ))
+        .gap(2.0)
         .child(display_section)
         .child(timing_section)
         .child(privacy_section)
@@ -1592,10 +1648,6 @@ fn media_and_calendar_tab(state: &SettingsWindowState, motion: MotionSpec) -> El
         .w_full()
         .grow(1.0)
         .gap(12.0)
-        .child(page_header(
-            "Media & Calendar",
-            "Event-driven music playback and strictly lazy EventKit schedule",
-        ))
         .child(media_panel)
         .child(calendar_panel)
 }
@@ -1626,12 +1678,18 @@ fn memory_and_performance_tab(state: &SettingsWindowState, _motion: MotionSpec) 
                 .child(
                     col()
                         .gap(1.5)
-                        .child(section_kicker("PHYSICAL FOOTPRINT"))
+                        .child(section_kicker(CURRENT_FOOTPRINT_LABEL))
                         .child(
                             text(format_mb(t.footprint_bytes))
                                 .key(KEY_SETTINGS_MEMORY_FOOTPRINT)
                                 .font(TextStyle::new(28.0, 650.0))
                                 .color(theme::ink_primary())
+                                .single_line(),
+                        )
+                        .child(
+                            text("Settles after 2.5 s \u{00b7} Refresh to re-sample")
+                                .font(TextStyle::new(9.0, 450.0))
+                                .color(theme::ink_tertiary())
                                 .single_line(),
                         ),
                 )
@@ -1682,7 +1740,7 @@ fn memory_and_performance_tab(state: &SettingsWindowState, _motion: MotionSpec) 
         .items_center()
         .child(cockpit_stat_col(
             KEY_SETTINGS_STAT_PEAK,
-            "Peak",
+            LIFETIME_PEAK_LABEL,
             format_mb(t.footprint_peak_bytes),
         ))
         .child(stat_divider())
@@ -1903,10 +1961,6 @@ fn memory_and_performance_tab(state: &SettingsWindowState, _motion: MotionSpec) 
         .w_full()
         .grow(1.0)
         .gap(11.0)
-        .child(page_header(
-            "Memory & Performance",
-            "Apple Silicon footprint \u{00b7} includes this Settings window",
-        ))
         .child(cockpit_panel)
         .child(breakdown_panel)
         .child(el().pt(4.0).w_full().child(footer_row))

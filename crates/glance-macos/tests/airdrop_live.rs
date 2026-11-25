@@ -25,6 +25,13 @@ fn main() {
     };
     use glance_macos::shelf::create_security_scoped_bookmark;
 
+    // 0. Pure centered-host geometry: the host center matches the display center, including
+    //    a secondary display's desktop offset.
+    let (hx, hy) = glance_macos::window::centered_origin((0.0, 0.0, 1512.0, 982.0), (1.0, 1.0));
+    assert!((hx - 755.5).abs() < 0.01 && (hy - 490.5).abs() < 0.01);
+    let (sx, sy) = glance_macos::window::centered_origin((1512.0, 0.0, 2560.0, 1440.0), (1.0, 1.0));
+    assert!((sx - 2791.5).abs() < 0.01 && (sy - 719.5).abs() < 0.01);
+
     // 1. Pure error classification & view-coordinate anchor conversion.
     assert!(is_user_cancelled_error("NSCocoaErrorDomain", 3072));
     assert!(is_user_cancelled_error("NSOSStatusErrorDomain", -128));
@@ -91,6 +98,26 @@ fn main() {
     assert_eq!(
         diag.remaining_scoped_guards, 0,
         "all security-scoped access guards must be released unconditionally on teardown"
+    );
+    assert!(
+        diag.host_centered,
+        "the lazy AirDrop host must be centered on the active display"
+    );
+    assert!(
+        diag.source_window_is_host,
+        "direct AirDrop must source its sheet from the centered host window"
+    );
+    assert!(
+        diag.picker_source_is_anchor,
+        "the Share picker must keep its source window anchored to the notch overlay"
+    );
+    assert!(
+        diag.host_session_cleared,
+        "the share session (and its host reference) must be gone after teardown"
+    );
+    assert!(
+        diag.host_off_screen,
+        "the centered AirDrop host must leave the screen with the share session"
     );
 
     // 5. Invoking share_items on a missing file fails fast via ShareFailed and leaks zero state.

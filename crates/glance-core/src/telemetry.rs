@@ -11,6 +11,12 @@ use crate::shelf::THUMBNAIL_MAX_TOTAL_BYTES;
 /// Bytes in one binary mebibyte (`1,048,576`).
 pub const MIB: f64 = 1024.0 * 1024.0;
 
+/// Label for the settled, current physical footprint shown by the Memory tab.
+pub const CURRENT_FOOTPRINT_LABEL: &str = "CURRENT FOOTPRINT";
+
+/// Label for the process lifetime maximum, kept textually separate from the current footprint.
+pub const LIFETIME_PEAK_LABEL: &str = "Lifetime peak";
+
 /// Exact `procwatch::Gauge` name tracking the single reused album artwork `Pixels` slot.
 pub const GAUGE_ARTWORK_RGBA: &str = "artwork_rgba";
 
@@ -201,6 +207,10 @@ pub struct ReleaseGateMetrics {
     pub settings_open_mb: f64,
     /// Second Settings open, proving the on-demand path does not grow.
     pub settings_open_warm_mb: f64,
+    /// True when the settled Settings window has no pending telemetry wake.
+    pub settings_idle_no_timer: bool,
+    /// Idle CPU of the open Settings window after its one-shot settle sample has fired.
+    pub settings_idle_cpu_pct: f64,
     pub deep_idle_cpu_pct: f64,
     pub warm_idle_cpu_pct: f64,
     pub post_churn_delta_mb: f64,
@@ -271,6 +281,22 @@ impl ReleaseGateMetrics {
                 measured: format!("{:.2} MB", self.settings_open_warm_mb),
                 ceiling: format!("<= {:.1} MB", V1MemoryCeilings::SETTINGS_OPEN_MB),
                 passed: self.settings_open_warm_mb <= V1MemoryCeilings::SETTINGS_OPEN_MB,
+            },
+            GateCheck {
+                name: "Settings Idle Telemetry Timer",
+                measured: if self.settings_idle_no_timer {
+                    String::from("none")
+                } else {
+                    String::from("pending")
+                },
+                ceiling: String::from("none"),
+                passed: self.settings_idle_no_timer,
+            },
+            GateCheck {
+                name: "Settings Idle CPU",
+                measured: format!("{:.4}%", self.settings_idle_cpu_pct),
+                ceiling: format!("< {:.2}%", V1MemoryCeilings::IDLE_CPU_PCT),
+                passed: self.settings_idle_cpu_pct < V1MemoryCeilings::IDLE_CPU_PCT,
             },
             GateCheck {
                 name: "Deep Dormant Idle CPU",
