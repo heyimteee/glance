@@ -10,7 +10,7 @@ use crate::display::{
     DisplayFullscreenState, DisplayGeometry, DisplaySelection, NotchDimensions, NotchGeometry,
     resolve_target_display, should_auto_hide_for_fullscreen,
 };
-use crate::drop::{DropState, DropTarget, DropZone};
+use crate::drop::{DropLayout, DropState, DropTarget, DropZone};
 use crate::media::{MediaCommand, MediaProvider, MediaState, MediaTrack, OklchAccent};
 use crate::platform::{
     OverlayInputMode, PlatformBridge, PlatformCommand, PlatformEvent, SettingsTab, TimerKind,
@@ -96,6 +96,9 @@ pub struct NotchMachine {
     active_tab: NotchTab,
     hovered: bool,
     drop: DropState,
+    /// An AirDrop-zone drop that arrived before the expanded overlay existed; shared as soon
+    /// as `expand` has queued the resize/show commands.
+    pending_airdrop_drop: Option<Vec<std::path::PathBuf>>,
     /// Set by a deliberate dismissal (Escape or explicit toggle-close); cleared only by a
     /// real pointer leave or by re-arming the monitor with the cursor outside the band.
     dismissed: bool,
@@ -154,6 +157,7 @@ impl NotchMachine {
             active_tab: NotchTab::Home,
             hovered: false,
             drop: DropState::new(),
+            pending_airdrop_drop: None,
             dismissed: false,
             media_active: false,
             close_fenced: false,
@@ -429,6 +433,7 @@ impl NotchMachine {
         self.phase = phase;
         self.hovered = false;
         self.drop.clear();
+        self.pending_airdrop_drop = None;
         self.dismissed = false;
         self.close_fenced = false;
         self.share.set_for_scene(None, None);
@@ -581,6 +586,10 @@ impl NotchMachine {
                 self.on_media_artwork_updated(accent, fingerprint);
                 Effects::none()
             }
+            PlatformEvent::MediaHelperStatusChanged(info) => {
+                self.media.on_helper_status(info);
+                Effects::none()
+            }
             PlatformEvent::MediaTransport { command, now_secs } => {
                 self.on_media_transport(command, now_secs)
             }
@@ -715,6 +724,7 @@ impl NotchMachine {
     fn enter_suspended(&mut self) -> Effects<PlatformCommand> {
         self.hovered = false;
         self.drop.clear();
+        self.pending_airdrop_drop = None;
         self.dismissed = false;
         self.close_fenced = false;
         let mut effects = self.share.cancel_active();
@@ -872,6 +882,14 @@ impl NotchMachine {
         }
         let was_shelf = self.is_expanded() && self.active_tab == NotchTab::Shelf;
         self.drop.clear();
+        if zone == DropZone::AirDrop && paths.is_empty() {
+            return match self.phase {
+                NotchPhase::ExpandedNotch => self.maybe_schedule_collapse(),
+                NotchPhase::WarmDormant | NotchPhase::DeepDormant | NotchPhase::CompactPill => {
+                    Effects::none()
+                }
+            };
+        }
         self.hovered = true;
         self.active_tab = NotchTab::Shelf;
         match zone {
@@ -890,15 +908,39 @@ impl NotchMachine {
                 effects
             }
             DropZone::AirDrop => {
-                // Ticket #15 owns AirDrop drop routing. Until then an AirDrop-zone drop is
-                // deliberately inert: never staged, never shared, never persisted.
-                if self.phase == NotchPhase::ExpandedNotch {
-                    self.maybe_schedule_collapse()
-                } else {
-                    Effects::none()
+                // AirDrop is a share-only destination: files are never staged onto the Shelf.
+                // A drop that beats the expansion is queued and flushed by `expand` after the
+                // overlay resize/show commands, so the native sheet anchors to the visible panel.
+                if self.phase != NotchPhase::ExpandedNotch {
+                    self.pending_airdrop_drop = Some(paths);
+                    return self.expand();
                 }
+                let mut effects = self.cancel_hover_leave();
+                effects.extend(self.begin_airdrop_drop_share(paths));
+                effects
             }
         }
+    }
+
+    /// Starts the native AirDrop share for files dropped over the AirDrop zone, anchored inside
+    /// that zone on the expanded overlay.
+    fn begin_airdrop_drop_share(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+    ) -> Effects<PlatformCommand> {
+        let items = paths
+            .into_iter()
+            .map(|path| ShareFileSpec {
+                path,
+                bookmark_b64: None,
+            })
+            .collect();
+        let zone = DropLayout::default().airdrop;
+        let anchor = Some(ShareAnchor {
+            x: zone.x + zone.width * 0.5,
+            y: zone.y + zone.height * 0.5,
+        });
+        self.share.begin_share(ShareTarget::AirDrop, items, anchor)
     }
 
     fn on_toggle(&mut self) -> Effects<PlatformCommand> {
@@ -1123,6 +1165,7 @@ impl NotchMachine {
     fn on_force_deep_dormant(&mut self) -> Effects<PlatformCommand> {
         self.hovered = false;
         self.drop.clear();
+        self.pending_airdrop_drop = None;
         self.close_fenced = false;
         let mut effects = self.share.cancel_active();
         effects.extend(self.battery.dismiss_alert());
@@ -1338,6 +1381,11 @@ impl NotchMachine {
         effects.extend(self.calendar.on_notch_expanded());
         if self.active_tab == NotchTab::Shelf {
             effects.extend(self.shelf.request_visible_thumbnails());
+        }
+        // A drop that arrived before the expanded layout existed is applied only now, after
+        // the resize/show commands above, so its native sheet anchors to the visible overlay.
+        if let Some(paths) = self.pending_airdrop_drop.take() {
+            effects.extend(self.begin_airdrop_drop_share(paths));
         }
         effects
     }

@@ -1305,12 +1305,12 @@ fn headless_expanded_shelf_airdrop_hover_and_sharing_scenes_render_cleanly() {
 }
 
 #[test]
-fn headless_script_airdrop_zone_drop_is_inert_and_quick_share_fences_collapse() {
+fn headless_script_airdrop_zone_drop_starts_share_without_staging_and_fences_collapse() {
     let tmp = TempDir::new("airdrop-script");
     let deck_path = "/Users/tester/Desktop/Deck.pdf";
 
-    // 1. Ticket #14: dropping onto the AirDrop zone neither stages nor shares, so the notch
-    //    resumes normal collapse once the pointer leaves.
+    // 1. AirDrop-zone drop starts the native share, stages nothing, and holds the close
+    //    fence even after the pointer leaves the notch. Escape cancels and collapses.
     let drop_script = tmp.path().join("airdrop-drop.json");
     let drop_tree_path = tmp.path().join("airdrop-after-drop.json");
     fs::write(
@@ -1337,8 +1337,45 @@ fn headless_script_airdrop_zone_drop_is_inert_and_quick_share_fences_collapse() 
     let drop_tree = read_tree(&drop_tree_path);
     assert_zero_blurs_and_warnings(&drop_tree);
     assert!(
-        !has_element(&drop_tree, "notch-silhouette"),
-        "an inert AirDrop-zone drop must not fence auto-collapse"
+        has_element(&drop_tree, "notch-silhouette"),
+        "an active AirDrop share must fence auto-collapse"
+    );
+    assert!(
+        has_element(&drop_tree, "airdrop-status-badge"),
+        "a dropped AirDrop share must show its active state in the zone"
+    );
+    assert!(
+        has_element(&drop_tree, "shelf-empty"),
+        "an AirDrop drop must never stage files onto the Shelf"
+    );
+
+    let esc_script = tmp.path().join("airdrop-drop-escape.json");
+    let esc_tree_path = tmp.path().join("airdrop-drop-escape.json.tree");
+    fs::write(
+        &esc_script,
+        format!(
+            r#"[
+                {{"t": 0.05, "type": "move", "key": "slot-airdrop"}},
+                {{"t": 0.10, "drop_files": {{"paths": ["{deck_path}"], "key": "slot-airdrop", "hover": 0.08}}}},
+                {{"t": 0.20, "type": "key", "name": "Escape"}}
+            ]"#
+        ),
+    )
+    .expect("write airdrop drop escape script");
+    run_glance(&[
+        "--scene",
+        "expanded-shelf-empty",
+        "--script",
+        esc_script.to_str().expect("utf8"),
+        "--at",
+        "0.50",
+        "--tree",
+        esc_tree_path.to_str().expect("utf8"),
+    ]);
+    let esc_tree = read_tree(&esc_tree_path);
+    assert!(
+        !has_element(&esc_tree, "notch-silhouette"),
+        "Escape during a dropped AirDrop share must cancel and collapse"
     );
 
     // 2. Quick AirDrop of staged items holds the close fence until Escape dismisses it.
@@ -1471,6 +1508,7 @@ fn headless_settings_window_scenes_and_scripted_interactions_render_with_zero_bl
                 "settings-sidebar",
                 "settings-content",
                 "settings-toggle-mediaremote",
+                "settings-media-helper-status",
                 "settings-toggle-calendar",
                 "settings-calendar-auth-badge",
                 "settings-calendar-request-btn",

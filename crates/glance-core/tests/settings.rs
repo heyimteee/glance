@@ -143,9 +143,22 @@ fn general_settings_edits_mutate_config_clamp_bounds_and_emit_live_actions() {
 fn media_and_calendar_edits_and_force_deep_dormant_emit_expected_actions() {
     let mut model = SettingsModel::new(AppConfig::default());
 
+    let action = model.set_universal_media_remote(false);
+    assert!(
+        matches!(action, Some(SettingsAction::ConfigChanged(ref cfg)) if !cfg.universal_media_remote)
+    );
+    assert_eq!(
+        model.media_helper().status,
+        glance_core::media_adapter::MediaHelperStatus::Disabled
+    );
+
     let action = model.set_universal_media_remote(true);
     assert!(
         matches!(action, Some(SettingsAction::ConfigChanged(ref cfg)) if cfg.universal_media_remote)
+    );
+    assert_eq!(
+        model.media_helper().status,
+        glance_core::media_adapter::MediaHelperStatus::Idle
     );
 
     let action = model.set_calendar_enabled(true);

@@ -380,3 +380,33 @@ fn unknown_system_source_is_selectable_with_generic_label_and_zero_extra_timers(
     assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
     assert!(session.platform().pending_timers().is_empty());
 }
+
+#[test]
+fn media_helper_status_is_exposed_and_disable_resets_to_disabled() {
+    use glance_core::media_adapter::{MediaHelperInfo, MediaHelperStatus};
+
+    let mut session = new_session(AppConfig::default());
+    assert_eq!(
+        session.machine().media().helper_info().status,
+        MediaHelperStatus::Idle,
+        "enabled-by-default Browser & System Media starts idle, not running"
+    );
+
+    let active = MediaHelperInfo::active(24 * 1024 * 1024);
+    session.dispatch(PlatformEvent::MediaHelperStatusChanged(active.clone()));
+    assert_eq!(session.machine().media().helper_info(), &active);
+    assert_eq!(
+        session.machine().media().helper_info().memory_bytes,
+        Some(24 * 1024 * 1024)
+    );
+
+    session.dispatch(PlatformEvent::ConfigUpdated(Box::new(AppConfig {
+        universal_media_remote: false,
+        ..AppConfig::default()
+    })));
+    assert_eq!(
+        session.machine().media().helper_info().status,
+        MediaHelperStatus::Disabled
+    );
+    assert_eq!(session.machine().media().helper_info().memory_bytes, None);
+}

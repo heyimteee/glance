@@ -56,6 +56,29 @@ fn appkit_view_points_route_to_the_shared_zones_in_both_flip_directions() {
 }
 
 #[test]
+fn airdrop_drop_anchor_maps_into_the_airdrop_zone_on_the_visible_overlay() {
+    let layout = DropLayout::default();
+    let zone = layout.airdrop;
+    let anchor = (zone.x + zone.width * 0.5, zone.y + zone.height * 0.5);
+
+    // The core's drop anchor is inside the AirDrop column and remains there after AppKit
+    // converts it to a top-down point in the expanded overlay view.
+    assert_eq!(
+        target_at_view_point(&layout, anchor.0, anchor.1, 680.0, 220.0, true).zone,
+        Some(DropZone::AirDrop)
+    );
+    let (x, y, w, h, prefer_max_y) =
+        glance_macos::airdrop::anchor_rect_in_view(Some(anchor), (680.0, 220.0), true);
+    assert!(prefer_max_y, "a flipped overlay opens the sheet downward");
+    assert!(w >= 1.0 && h >= 1.0);
+    assert_eq!(
+        target_at_view_point(&layout, x as f32, y as f32, 680.0, 220.0, true).zone,
+        Some(DropZone::AirDrop),
+        "anchored picker rect must remain inside the AirDrop zone"
+    );
+}
+
+#[test]
 fn finder_file_urls_are_accepted_but_text_drags_are_not() {
     assert!(accepts_file_drag(&["public.file-url".into()]));
     assert!(accepts_file_drag(&[

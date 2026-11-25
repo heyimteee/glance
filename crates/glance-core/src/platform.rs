@@ -10,6 +10,7 @@ use crate::display::{DisplayFullscreenState, DisplayGeometry};
 use crate::drop::DropZone;
 use crate::machine::NotchTab;
 use crate::media::{MediaCommand, MediaProvider, MediaTrack, OklchAccent};
+use crate::media_adapter::MediaHelperInfo;
 use crate::share::{ShareAnchor, ShareFileSpec, ShareTarget};
 use crate::shelf::{ShelfItem, ThumbnailImage};
 
@@ -96,7 +97,8 @@ pub enum PlatformEvent {
         active: bool,
         zone: Option<DropZone>,
     },
-    /// A file drop landed in `zone`; only [`DropZone::Shelf`] stages in ticket #14.
+    /// A file drop landed in `zone`; [`DropZone::Shelf`] stages and [`DropZone::AirDrop`]
+    /// starts a native share.
     DropFilesDropped { zone: DropZone, paths: Vec<PathBuf> },
     /// Primary click inside the notch silhouette.
     NotchClicked,
@@ -203,6 +205,8 @@ pub enum PlatformEvent {
         accent: OklchAccent,
         fingerprint: u64,
     },
+    /// Lazy Browser & System Media helper lifecycle/status changed.
+    MediaHelperStatusChanged(MediaHelperInfo),
     /// User triggered a playback transport control or seek scrubber interaction.
     MediaTransport {
         command: MediaCommand,

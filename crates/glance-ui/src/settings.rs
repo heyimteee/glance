@@ -68,6 +68,7 @@ pub const KEY_SETTINGS_TOGGLE_CAPTURE: &str = "settings-toggle-capture";
 pub const KEY_SETTINGS_TOGGLE_MENUBAR: &str = "settings-toggle-menubar";
 
 pub const KEY_SETTINGS_TOGGLE_MEDIAREMOTE: &str = "settings-toggle-mediaremote";
+pub const KEY_SETTINGS_MEDIA_HELPER_STATUS: &str = "settings-media-helper-status";
 pub const KEY_SETTINGS_TOGGLE_CALENDAR: &str = "settings-toggle-calendar";
 pub const KEY_SETTINGS_CALENDAR_AUTH_BADGE: &str = "settings-calendar-auth-badge";
 pub const KEY_SETTINGS_CALENDAR_REQUEST_BTN: &str = "settings-calendar-request-btn";
@@ -1162,6 +1163,34 @@ fn step_nudge_button(
 fn media_and_calendar_tab(state: &SettingsWindowState) -> El {
     let cfg = state.model.config();
     let auth = state.model.calendar_auth();
+    let helper = state.model.media_helper();
+    let (helper_text, helper_dot) = match helper.status {
+        glance_core::media_adapter::MediaHelperStatus::Disabled => (
+            "Disabled · zero helper cost".to_string(),
+            theme::ink_tertiary(),
+        ),
+        glance_core::media_adapter::MediaHelperStatus::Idle => (
+            "Idle · helper stopped, zero processes".to_string(),
+            theme::status_sage(),
+        ),
+        glance_core::media_adapter::MediaHelperStatus::Starting => {
+            ("Starting helper…".to_string(), theme::status_sand())
+        }
+        glance_core::media_adapter::MediaHelperStatus::Active => (
+            helper
+                .memory_bytes
+                .map(|bytes| format!("Active · {} helper", format_compact_bytes(bytes)))
+                .unwrap_or_else(|| "Active · measuring memory…".to_string()),
+            theme::status_sage(),
+        ),
+        glance_core::media_adapter::MediaHelperStatus::Unavailable => (
+            format!(
+                "Unavailable · {}",
+                helper.detail.as_deref().unwrap_or("adapter failed")
+            ),
+            theme::status_clay(),
+        ),
+    };
 
     let media_panel = section_card()
         .py(11.0)
@@ -1222,8 +1251,8 @@ fn media_and_calendar_tab(state: &SettingsWindowState) -> El {
         )
         .child(hairline(theme::hairline_subtle()))
         .child(setting_row(
-            "Universal MediaRemote",
-            "Opt-in playback transport for browsers and third-party players",
+            "Browser & System Media",
+            "Lazy browser/player Now Playing through the bundled BSD-3 adapter",
             toggle_switch(
                 KEY_SETTINGS_TOGGLE_MEDIAREMOTE,
                 cfg.universal_media_remote,
@@ -1235,10 +1264,26 @@ fn media_and_calendar_tab(state: &SettingsWindowState) -> El {
             ),
         ))
         .child(
-            text("Loaded lazily on opt-in; system Now Playing metadata remains Apple-entitled.")
-                .font(TextStyle::new(9.5, 450.0))
-                .color(theme::ink_tertiary())
-                .truncate(),
+            row()
+                .key(KEY_SETTINGS_MEDIA_HELPER_STATUS)
+                .w_full()
+                .items_center()
+                .gap(5.5)
+                .child(el().size(5.5, 5.5).radius(2.75).fill(helper_dot))
+                .child(
+                    text(helper_text)
+                        .font(TextStyle::new(9.5, 500.0))
+                        .color(theme::ink_secondary())
+                        .truncate(),
+                ),
+        )
+        .child(
+            text(
+                "Runs only while browser/system audio plays; stops after an idle grace. Measured helper memory is shown above.",
+            )
+            .font(TextStyle::new(9.5, 450.0))
+            .color(theme::ink_tertiary())
+            .truncate(),
         );
 
     let (auth_label, auth_dot) = match auth {

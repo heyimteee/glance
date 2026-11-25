@@ -77,7 +77,7 @@ fn airdrop_zone_highlight_is_zone_explicit_and_staged_share_fences_collapse_unti
     assert!(session.machine().drop().is_airdrop_highlighted());
     assert!(!session.machine().drop().is_shelf_highlighted());
 
-    // Ticket #14: an AirDrop-zone drop must neither stage nor start a share yet.
+    // Ticket #15: an AirDrop-zone drop starts the native share without staging.
     session.platform_mut().clear_commands();
     let p1 = PathBuf::from("/Users/tester/Desktop/Deck.pdf");
     let p2 = PathBuf::from("/Users/tester/Desktop/Photo.png");
@@ -89,16 +89,51 @@ fn airdrop_zone_highlight_is_zone_explicit_and_staged_share_fences_collapse_unti
         session.machine().shelf().is_empty(),
         "dropping onto AirDrop zone must not stage onto the Shelf"
     );
+    assert!(!session.machine().drop().is_active());
+    let dropped_session_id = session
+        .platform()
+        .commands()
+        .iter()
+        .find_map(|c| match c {
+            PlatformCommand::ShareItems {
+                session_id,
+                target,
+                items,
+                anchor,
+            } => {
+                assert_eq!(*target, ShareTarget::AirDrop);
+                assert!(anchor.is_some(), "drop share must anchor to the overlay");
+                assert_eq!(
+                    items,
+                    &vec![
+                        ShareFileSpec {
+                            path: p1.clone(),
+                            bookmark_b64: None,
+                        },
+                        ShareFileSpec {
+                            path: p2.clone(),
+                            bookmark_b64: None,
+                        },
+                    ]
+                );
+                Some(*session_id)
+            }
+            _ => None,
+        })
+        .expect("AirDrop-zone drops must emit ShareItems { target: AirDrop }");
+    assert!(session.machine().share().is_active());
+    assert!(session.machine().is_close_fenced());
     assert!(
         !session.platform().commands().iter().any(|c| matches!(
             c,
-            PlatformCommand::SaveShelf(_)
-                | PlatformCommand::PrepareShelfItem { .. }
-                | PlatformCommand::ShareItems { .. }
+            PlatformCommand::SaveShelf(_) | PlatformCommand::PrepareShelfItem { .. }
         )),
-        "ticket #14 must neither persist Shelf items nor start AirDrop"
+        "AirDrop-zone drops must never persist Shelf items"
     );
-    assert!(!session.machine().drop().is_active());
+    session.dispatch(PlatformEvent::ShareCompleted {
+        session_id: dropped_session_id,
+    });
+    assert!(!session.machine().is_close_fenced());
 
     // Quick AirDrop of already-staged items still fences auto-collapse until completion.
     session.dispatch(PlatformEvent::ShelfItemsLoaded(vec![
