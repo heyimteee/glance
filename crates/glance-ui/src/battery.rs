@@ -1,11 +1,11 @@
 //! Memoized Battery live-activity views (compact transient alert pill + expanded header pill).
 //!
 //! Built strictly from Rune uber-quad rounded rects and compile-time static vector `Icon`s:
-//! zero offscreen `Rgba16Float` layers, zero `.clip_rounded()` / `.blur()`, and wrapped in
+//! zero offscreen `Rgba16Float` layers, no rounded clips or blur passes, and wrapped in
 //! `rune::memo` keyed on `battery.revision()` so unchanged commits incur zero allocations.
 
 use glance_core::battery::{BatteryAccent, BatteryAlertKind, BatterySnapshot, BatteryState};
-use rune::{Color, El, TextStyle, el, memo, row, spacer, text};
+use rune::{Color, El, el, memo, row, spacer, text};
 
 use crate::{icons, theme};
 
@@ -41,7 +41,7 @@ fn label_color(accent: BatteryAccent) -> Color {
 
 /// Pure uber-quad proportional battery capsule (body border + proportional inset fill + right nub).
 ///
-/// Never uses `.clip_rounded()` or `.clip_corners()`: the fill width is clamped strictly
+/// Never uses rounded/corner clips: the fill width is clamped strictly
 /// inside `body_w - 2 * inset` so Metal renders every piece in the single instanced uber pass.
 fn battery_gauge(
     snapshot: BatterySnapshot,
@@ -131,7 +131,7 @@ pub fn compact_alert_view(battery: &BatteryState) -> El {
 
         let left_wing = row().key(KEY_COMPACT_BATTERY_LEFT).items_center().child(
             text(alert.status_label(snapshot))
-                .font(TextStyle::new(11.0, 600.0))
+                .font(theme::heading(11.0, 650.0))
                 .color(status_col)
                 .single_line(),
         );
@@ -142,7 +142,7 @@ pub fn compact_alert_view(battery: &BatteryState) -> El {
             .gap(4.5)
             .child(
                 text(format!("{}%", effective.level_pct))
-                    .font(TextStyle::new(11.0, 600.0))
+                    .font(theme::number(11.0, 600.0))
                     .color(pct_col)
                     .single_line(),
             )
@@ -185,23 +185,19 @@ pub fn header_pill_view(battery: &BatteryState) -> Option<El> {
     Some(memo(KEY_BATTERY_HEADER_PILL, rev, move || {
         let accent = snapshot.accent();
         let tint = label_color(accent);
-        let (pill_bg, pill_border_top, pill_border_bot) = match accent {
-            BatteryAccent::Normal => (
-                theme::notch::notch_well_fill(),
-                theme::notch::border_specular_top(),
-                theme::notch::border_specular_bottom(),
-            ),
+        let (pill_bg, pill_border) = match accent {
+            BatteryAccent::Normal => (theme::notch::surface_well(), theme::notch::hairline()),
             BatteryAccent::Charging | BatteryAccent::LowPower | BatteryAccent::LowBattery => {
-                (tint.alpha(0.11), tint.alpha(0.26), tint.alpha(0.08))
+                (tint.alpha(0.11), tint.alpha(0.28))
             }
         };
 
         let mut pill = row()
             .px(7.5)
             .py(3.0)
-            .radius(7.0)
+            .radius(100.0)
             .fill(pill_bg)
-            .border_gradient(1.0, pill_border_top, pill_border_bot)
+            .border(1.0, pill_border)
             .items_center()
             .gap(4.5);
 
@@ -217,7 +213,7 @@ pub fn header_pill_view(battery: &BatteryState) -> Option<El> {
             .child(battery_gauge(snapshot, 20.0, 10.0, KEY_BATTERY_HEADER_FILL))
             .child(
                 text(format!("{}%", snapshot.level_pct))
-                    .font(TextStyle::new(10.5, 600.0))
+                    .font(theme::number(10.5, 600.0))
                     .color(match accent {
                         BatteryAccent::Normal => theme::notch::ink_primary(),
                         _ => tint,
@@ -228,7 +224,7 @@ pub fn header_pill_view(battery: &BatteryState) -> Option<El> {
         if let Some(ttf) = snapshot.time_to_full_label() {
             pill = pill.child(
                 text(format!("\u{00B7} {ttf}"))
-                    .font(TextStyle::new(10.0, 500.0))
+                    .font(theme::number(10.0, 500.0))
                     .color(theme::notch::ink_tertiary())
                     .single_line(),
             );

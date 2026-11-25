@@ -18,7 +18,7 @@
 //!   the next install replaces it. [`clear_media_time_overlay`] is explicit teardown only, not a
 //!   park path.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 #[cfg(not(target_os = "macos"))]
 use glance_core::media_time::MediaTimeUpdate;
@@ -71,7 +71,7 @@ pub fn thumb_origin_x(
 }
 
 /// Counters and last native frame, for live probes and tests. Cheap atomics only.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MediaTimeOverlayStats {
     pub installed: bool,
     pub visible: bool,
@@ -82,6 +82,16 @@ pub struct MediaTimeOverlayStats {
     pub last_elapsed_ms: u64,
     pub last_duration_ms: u64,
     pub last_progress_bp: u64,
+    /// Native row top in the Rune card's top-down points.
+    pub row_top: f32,
+    /// Parent content-view height used by the last apply.
+    pub parent_height: f32,
+    /// Whether that parent view was flipped (`WinitView` is).
+    pub parent_flipped: bool,
+    /// Frame origin actually assigned to the native view in parent coordinates.
+    pub view_frame_y: f32,
+    /// Frame origin that keeps the row at `row_top` in the parent's coordinates.
+    pub expected_view_y: f32,
 }
 
 /// Pure data view of the native layer for live tests and probes.
@@ -94,6 +104,12 @@ pub struct MediaTimeOverlaySnapshot {
     pub progress: f32,
     pub elapsed_secs: f64,
     pub sublayers: usize,
+    /// Elapsed label frame in the native view's bottom-up points (`x, y, w, h`).
+    pub elapsed_frame: [f32; 4],
+    /// Duration label frame in the native view's bottom-up points (`x, y, w, h`).
+    pub duration_frame: [f32; 4],
+    /// Resolved native label font size in points.
+    pub font_size: f32,
 }
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -105,6 +121,21 @@ static UPDATES: AtomicU64 = AtomicU64::new(0);
 static LAST_ELAPSED_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_DURATION_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_PROGRESS_BP: AtomicU64 = AtomicU64::new(0);
+static ROW_TOP_BITS: AtomicU32 = AtomicU32::new(0);
+static PARENT_HEIGHT_BITS: AtomicU32 = AtomicU32::new(0);
+static VIEW_FRAME_Y_BITS: AtomicU32 = AtomicU32::new(0);
+static EXPECTED_VIEW_Y_BITS: AtomicU32 = AtomicU32::new(0);
+static PARENT_FLIPPED: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn store_f32(slot: &AtomicU32, value: f32) {
+    slot.store(value.to_bits(), Ordering::Relaxed);
+}
+
+#[inline]
+fn load_f32(slot: &AtomicU32) -> f32 {
+    f32::from_bits(slot.load(Ordering::Relaxed))
+}
 
 pub fn media_time_overlay_stats() -> MediaTimeOverlayStats {
     MediaTimeOverlayStats {
@@ -117,6 +148,11 @@ pub fn media_time_overlay_stats() -> MediaTimeOverlayStats {
         last_elapsed_ms: LAST_ELAPSED_MS.load(Ordering::Relaxed),
         last_duration_ms: LAST_DURATION_MS.load(Ordering::Relaxed),
         last_progress_bp: LAST_PROGRESS_BP.load(Ordering::Relaxed),
+        row_top: load_f32(&ROW_TOP_BITS),
+        parent_height: load_f32(&PARENT_HEIGHT_BITS),
+        parent_flipped: PARENT_FLIPPED.load(Ordering::Relaxed),
+        view_frame_y: load_f32(&VIEW_FRAME_Y_BITS),
+        expected_view_y: load_f32(&EXPECTED_VIEW_Y_BITS),
     }
 }
 
@@ -132,12 +168,13 @@ mod imp {
     use objc2::runtime::{AnyObject, NSObjectProtocol};
     use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
     use objc2_app_kit::{
-        NSAutoresizingMaskOptions, NSFont, NSFontWeightBold, NSFontWeightMedium,
-        NSFontWeightRegular, NSFontWeightSemibold, NSView, NSWindow,
+        NSAutoresizingMaskOptions, NSBitmapImageFileType, NSBitmapImageRepPropertyKey, NSFont,
+        NSFontWeightBold, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSView,
+        NSWindow,
     };
     use objc2_core_foundation::CGFloat;
     use objc2_core_graphics::CGColor;
-    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+    use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
     use objc2_quartz_core::{
         CALayer, CATextLayer, CATransaction, kCAAlignmentLeft, kCAAlignmentRight, kCATruncationNone,
     };
@@ -145,8 +182,10 @@ mod imp {
 
     use super::MediaTimeOverlaySnapshot;
     use super::{
-        HIDES, INSTALLED, INSTALLS, LAST_DURATION_MS, LAST_ELAPSED_MS, LAST_PROGRESS_BP, SHOWS,
-        UPDATES, VISIBLE, local_layer_y, overlay_frame_origin_y, thumb_origin_x,
+        EXPECTED_VIEW_Y_BITS, HIDES, INSTALLED, INSTALLS, LAST_DURATION_MS, LAST_ELAPSED_MS,
+        LAST_PROGRESS_BP, PARENT_FLIPPED, PARENT_HEIGHT_BITS, ROW_TOP_BITS, SHOWS, UPDATES,
+        VIEW_FRAME_Y_BITS, VISIBLE, local_layer_y, overlay_frame_origin_y, store_f32,
+        thumb_origin_x,
     };
 
     /// Row height of the Rune scrubber row, used for vertically centering native labels.
@@ -233,20 +272,27 @@ mod imp {
             // the frame origin there. An unflipped parent needs the bottom-up conversion.
             // SAFETY: the view is attached to the live panel's content view on the main thread.
             let parent = unsafe { self.superview() };
-            let row = geometry.scrubber;
-            let parent_is_flipped = parent
-                .as_ref()
-                .map(|parent| parent.isFlipped())
-                .unwrap_or(true);
             let parent_height = parent
                 .as_ref()
                 .map(|parent| parent.bounds().size.height)
-                .unwrap_or(f64::from(row.height));
+                .unwrap_or(geometry.scrubber.height as f64);
+            let parent_flipped = parent.as_ref().is_some_and(|parent| parent.isFlipped());
+            let row = geometry.scrubber;
+            let assigned_y =
+                overlay_frame_origin_y(row.y, row.height, parent_height, parent_flipped);
+            let expected_y = if parent_flipped {
+                f64::from(row.y)
+            } else {
+                parent_height - f64::from(row.y + row.height)
+            };
+            // Diagnostic-only placement evidence for #30/#33/#37 (cheap relaxed atomics).
+            store_f32(&ROW_TOP_BITS, row.y);
+            store_f32(&PARENT_HEIGHT_BITS, parent_height as f32);
+            store_f32(&VIEW_FRAME_Y_BITS, assigned_y as f32);
+            store_f32(&EXPECTED_VIEW_Y_BITS, expected_y as f32);
+            PARENT_FLIPPED.store(parent_flipped, Ordering::Relaxed);
             self.setFrame(NSRect::new(
-                NSPoint::new(
-                    row.x as f64,
-                    overlay_frame_origin_y(row.y, row.height, parent_height, parent_is_flipped),
-                ),
+                NSPoint::new(row.x as f64, assigned_y),
                 NSSize::new(row.width as f64, row.height as f64),
             ));
 
@@ -618,9 +664,48 @@ mod imp {
                         })
                         .map(|layers| layers.len())
                         .unwrap_or(0),
+                    elapsed_frame: layer_frame(&ivars.elapsed),
+                    duration_frame: layer_frame(&ivars.duration),
+                    font_size: ivars.elapsed.fontSize() as f32,
                 }
             })
         })
+    }
+
+    /// Renders the live native layer to a PNG for font/baseline QA (`ticket #30/#33`).
+    ///
+    /// Diagnostic only: the view is cached through AppKit into an in-memory bitmap; no
+    /// screenshot permission, offscreen GPU layer, timer or thread is involved.
+    pub fn capture_media_time_overlay_png(path: &str) -> bool {
+        VIEW.with_borrow(|slot| {
+            let Some(view) = slot.as_ref() else {
+                return false;
+            };
+            let bounds = view.bounds();
+            let Some(rep) = view.bitmapImageRepForCachingDisplayInRect(bounds) else {
+                return false;
+            };
+            view.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
+            let properties: Retained<NSDictionary<NSBitmapImageRepPropertyKey, AnyObject>> =
+                NSDictionary::new();
+            // SAFETY: the property dictionary is empty and has the documented key/value types.
+            let Some(png) = (unsafe {
+                rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &properties)
+            }) else {
+                return false;
+            };
+            png.writeToFile_atomically(&NSString::from_str(path), true)
+        })
+    }
+
+    fn layer_frame(layer: &CATextLayer) -> [f32; 4] {
+        let frame = layer.frame();
+        [
+            frame.origin.x as f32,
+            frame.origin.y as f32,
+            frame.size.width as f32,
+            frame.size.height as f32,
+        ]
     }
 
     /// A live window for the harness: creates a transparent borderless NSWindow and returns it.
@@ -650,11 +735,11 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 pub use imp::{
-    apply_media_time_update, clear_media_time_overlay, install_media_time_overlay,
-    media_time_overlay_frame, media_time_overlay_hit_test_is_transparent,
-    media_time_overlay_parent_is_flipped, media_time_overlay_screen_frame,
-    media_time_overlay_snapshot, media_time_overlay_sublayer_count,
-    media_time_overlay_sublayer_frames, test_window,
+    apply_media_time_update, capture_media_time_overlay_png, clear_media_time_overlay,
+    install_media_time_overlay, media_time_overlay_frame,
+    media_time_overlay_hit_test_is_transparent, media_time_overlay_parent_is_flipped,
+    media_time_overlay_screen_frame, media_time_overlay_snapshot,
+    media_time_overlay_sublayer_count, media_time_overlay_sublayer_frames, test_window,
 };
 
 #[cfg(not(target_os = "macos"))]
