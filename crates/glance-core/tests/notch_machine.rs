@@ -200,7 +200,7 @@ fn hovering_from_warm_dormant_cancels_deep_dormant_fences_stale_attempts_and_rea
 }
 
 #[test]
-fn hovering_from_deep_dormant_keeps_gpu_parked_on_brief_brush_and_wakes_after_hover_delay() {
+fn hovering_from_deep_dormant_prewarms_then_parks_on_brief_brush_and_wakes_after_hover_delay() {
     let config = NotchConfig {
         hover_delay: Duration::from_millis(200),
         leave_delay: Duration::from_millis(250),
@@ -215,12 +215,22 @@ fn hovering_from_deep_dormant_keeps_gpu_parked_on_brief_brush_and_wakes_after_ho
     assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
     session.platform_mut().clear_commands();
 
-    // Brief cursor brush enters and leaves before hover delay -> never wakes GPU.
+    // Brief cursor brush enters and leaves before the hover delay: the surface is prewarmed
+    // (GPU unparked) but the notch never shows, and leaving parks it again.
     session.dispatch(PlatformEvent::PointerEnteredNotch);
     assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
-    assert!(session.platform().gpu_parked());
+    assert!(!session.platform().overlay_visible());
+    assert!(session.platform().surface_warm());
+    assert!(!session.platform().gpu_parked());
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::PrewarmOverlay)
+    );
     session.dispatch(PlatformEvent::PointerLeftNotch);
     assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
+    assert!(!session.platform().surface_warm());
     assert!(session.platform().gpu_parked());
     assert!(session.platform().pending_timers().is_empty());
 
@@ -555,8 +565,8 @@ fn exhaustive_event_walk_maintains_zero_illegal_states_and_strict_platform_invar
         );
         assert_eq!(
             p.gpu_parked(),
-            m.is_deep_dormant(),
-            "step {step} ({event:?}): gpu_parked mismatch in {:?}",
+            m.is_deep_dormant() && !p.surface_warm(),
+            "step {step} ({event:?}): parking must match DeepDormant or an in-flight prewarm in {:?}",
             m.phase()
         );
         assert_eq!(

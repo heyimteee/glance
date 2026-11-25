@@ -20,3 +20,4 @@ pub mod settings;
 pub mod share;
 pub mod shelf;
 pub mod telemetry;
+pub mod wake;

@@ -560,6 +560,12 @@ fn notch_app_spec() -> AppSpec<NotchShellState> {
             ("compact-pill", |s| {
                 s.set_scene_phase(NotchPhase::CompactPill);
             }),
+            ("wake-priming", |s| {
+                s.set_scene_wake_priming();
+            }),
+            ("wake-collapsing", |s| {
+                s.set_scene_wake_collapsing();
+            }),
             ("compact-music", |s| {
                 s.set_scene_phase(NotchPhase::CompactPill);
                 s.set_music_scene(Some(sample_playing_track()), sample_horizon_artwork(), 0.42);
@@ -1308,6 +1314,12 @@ fn wire_overlay_command_sink(
             };
             cmd_overlay.set_input(input);
         }
+        PlatformCommand::PrewarmOverlay => {
+            // Create/warm the panel and GPU surface during the hover delay. The view is still
+            // the empty dormant root, so nothing visible changes; the live phase stays Deep
+            // Dormant until the expand's own ShowOverlay.
+            cmd_overlay.show();
+        }
         PlatformCommand::ShowOverlay => {
             cmd_phase.store(encode_phase(NotchPhase::CompactPill), Ordering::Relaxed);
             cmd_overlay.show();
@@ -1798,6 +1810,12 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
             let overlay = slot.lock().ok().and_then(|guard| guard.clone());
             if let Some(overlay) = overlay {
                 install_overlay_drop_target(&overlay, created.window_number);
+                // The native surface now exists for a prewarmed or first-shown panel. Feed the
+                // bounded wake trace without redrawing: this is evidence, not view state.
+                overlay.update_if(|state, tx| {
+                    state.note_overlay_surface_ready(tx.clock());
+                    false
+                });
                 let _ = glance_macos::media_time::install_media_time_overlay(created.window_number);
             }
         }
@@ -1993,6 +2011,73 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
         spawn_media_time_probe(overlay, app_handle);
     } else if std::env::var_os("GLANCE_DORMANT_PROBE").is_some() {
         spawn_dormant_probe(overlay, app_handle);
+    } else if let Some(trials) = wake_autopilot_trials() {
+        spawn_wake_autopilot(overlay, app_handle, trials);
+    }
+}
+
+/// `GLANCE_WAKE_AUTOPILOT=<n>` runs `n` real deep-dormant wake cycles for live diagnostics.
+///
+/// It drives the same pointer state events the passive monitor emits, so the real overlay
+/// surface is prewarmed, shown and parked each time; `GLANCE_WAKE_TRACE=1` prints one line per
+/// settled wake. Intended for QA on a GUI session, never for normal runs.
+fn wake_autopilot_trials() -> Option<usize> {
+    std::env::var("GLANCE_WAKE_AUTOPILOT")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|n| *n > 0)
+}
+
+fn spawn_wake_autopilot(
+    overlay: OverlayHandle<NotchShellState>,
+    app_handle: AppHandle<()>,
+    trials: usize,
+) {
+    if let Err(err) = std::thread::Builder::new()
+        .name("glance-wake-autopilot".into())
+        .spawn(move || {
+            let warm = std::env::var_os("GLANCE_WAKE_AUTOPILOT_WARM").is_some();
+            std::thread::sleep(Duration::from_millis(1000));
+            for trial in 0..trials {
+                // Park whatever the last cycle left, then clear the deliberate-dismissal
+                // latch with a real leave before entering the wake band again.
+                let force_deep = !warm;
+                overlay.update(move |state, tx| {
+                    let _ = state.dispatch(PlatformEvent::PointerLeftNotch, tx);
+                    if force_deep {
+                        let _ = state.dispatch(PlatformEvent::ForceDeepDormant, tx);
+                    }
+                });
+                std::thread::sleep(Duration::from_millis(if warm { 450 } else { 700 }));
+                overlay.update(|state, tx| {
+                    let _ = state.dispatch(PlatformEvent::PointerLeftNotch, tx);
+                });
+                std::thread::sleep(Duration::from_millis(100));
+                overlay.update(|state, tx| {
+                    let _ = state.dispatch(PlatformEvent::PointerEnteredNotch, tx);
+                });
+                // Hover delay + grow spring + one frame of margin.
+                std::thread::sleep(Duration::from_millis(800));
+                if let Some(snapshot) = procwatch::snapshot() {
+                    eprintln!(
+                        "GLANCE_WAKE_AUTOPILOT_MEM trial={} expanded_mb={:.2}",
+                        trial + 1,
+                        snapshot.footprint as f64 / 1_048_576.0
+                    );
+                }
+                overlay.update(|state, tx| {
+                    let _ = state.dispatch(PlatformEvent::PointerLeftNotch, tx);
+                });
+                std::thread::sleep(Duration::from_millis(700));
+                if trial % 20 == 19 {
+                    eprintln!("GLANCE_WAKE_AUTOPILOT progress={}", trial + 1);
+                }
+            }
+            eprintln!("GLANCE_WAKE_AUTOPILOT_DONE trials={trials}");
+            app_handle.quit();
+        })
+    {
+        eprintln!("glance: failed to spawn wake autopilot: {err}");
     }
 }
 
@@ -2054,8 +2139,12 @@ fn spawn_dormant_probe(overlay: OverlayHandle<NotchShellState>, app_handle: AppH
             }
             std::thread::sleep(Duration::from_millis(2500));
             let expanded_m = glance_macos::memory::current_process_metrics().unwrap_or_default();
+            let expanded_procwatch = procwatch::snapshot()
+                .map(|s| s.footprint as f64 / (1024.0 * 1024.0))
+                .unwrap_or(-1.0);
             println!(
-                "PROBE expanded footprint_mb={:.2} cold_first_reveal_ms={:.3} window_number={:?}",
+                "PROBE expanded footprint_mb={:.2} procwatch_mb={expanded_procwatch:.2} \
+                 cold_first_reveal_ms={:.3} window_number={:?}",
                 mb(expanded_m.phys_footprint_bytes),
                 cold_reveal_ms,
                 overlay.window_number(),

@@ -176,6 +176,50 @@ fn assert_zero_blurs_and_warnings(tree: &Value) {
     }
 }
 
+fn assert_pixels_only_inside(png: &Path, logical_rect: [f64; 4], label: &str) {
+    let image = image::open(png)
+        .unwrap_or_else(|err| panic!("decode {}: {err}", png.display()))
+        .to_rgba8();
+    let (width, height) = image.dimensions();
+    let scale = f64::from(width) / 680.0;
+    let bounds = [
+        logical_rect[0] * scale,
+        logical_rect[1] * scale,
+        (logical_rect[0] + logical_rect[2]) * scale,
+        (logical_rect[1] + logical_rect[3]) * scale,
+    ];
+    let mut outside = 0usize;
+    let mut inside = 0usize;
+    for y in 0..height {
+        for x in 0..width {
+            let alpha = image.get_pixel(x, y).0[3];
+            if alpha <= 8 {
+                continue;
+            }
+            let px = f64::from(x) + 0.5;
+            let py = f64::from(y) + 0.5;
+            if px < bounds[0] - 1.0
+                || px > bounds[2] + 1.0
+                || py < bounds[1] - 1.0
+                || py > bounds[3] + 1.0
+            {
+                outside += 1;
+            } else {
+                inside += 1;
+            }
+        }
+    }
+    assert_eq!(
+        outside, 0,
+        "{label}: {outside} painted pixels spilled outside the shell {logical_rect:?} \
+         ({width}x{height})"
+    );
+    assert!(
+        inside > 0,
+        "{label}: the shell bounds contain no painted pixels"
+    );
+}
+
 #[test]
 fn headless_dormant_scenes_render_transparent_root_with_no_silhouette() {
     for scene in ["warm-dormant", "deep-dormant"] {
@@ -416,6 +460,86 @@ fn headless_script_click_hover_and_escape_lifecycle_verified_end_to_end() {
         !has_element(&after_esc, "notch-silhouette"),
         "Escape with no live activity must enter WarmDormant with no silhouette"
     );
+}
+
+#[test]
+fn headless_first_grow_and_collapse_frames_keep_content_inside_the_shell() {
+    let tmp = TempDir::new("wake-grow-pixels");
+
+    // 1. The first visible grow frame: compact shell primed, body mounted at target size and
+    // clipped to the small shell. No content pixel may reach the desktop.
+    let grow_png = tmp.path().join("first-grow.png");
+    let grow_tree_path = tmp.path().join("first-grow.json");
+    run_glance(&[
+        "--scene",
+        "wake-priming",
+        "--at",
+        "0.0",
+        "--snap",
+        grow_png.to_str().expect("utf8"),
+        "--tree",
+        grow_tree_path.to_str().expect("utf8"),
+    ]);
+    assert_valid_png(&grow_png);
+    let grow = read_tree(&grow_tree_path);
+    assert_zero_blurs_and_warnings(&grow);
+    let silhouette = find_element_rect(&grow, "notch-silhouette");
+    assert_rect_approx(silhouette, [180.0, 0.0, 320.0, 38.0], 0.6);
+    assert!(
+        has_element(&grow, "notch-expanded-body"),
+        "the expanded body must already be mounted on the first visible grow frame"
+    );
+    assert!(
+        has_element(&grow, "notch-content"),
+        "the player/calendar content must be mounted on the grow frame"
+    );
+    let grow_body = find_element_rect(&grow, "notch-expanded-body");
+    assert!(
+        (grow_body[0] - 39.0).abs() <= 1.0
+            && (grow_body[2] - 602.0).abs() <= 1.0
+            && (grow_body[3] - 190.0).abs() <= 1.0,
+        "the body keeps its target size and center while the shell is still compact: {grow_body:?}"
+    );
+    assert!(
+        has_element(&grow, "notch-header"),
+        "the header is the first content slice inside the small shell"
+    );
+    assert_pixels_only_inside(&grow_png, silhouette, "first-grow");
+
+    // 2. A collapsing shell: the body stays at its target x and is clipped by the closed
+    // notch; content must not slide right or spill.
+    let collapse_png = tmp.path().join("mid-collapse.png");
+    let collapse_tree_path = tmp.path().join("mid-collapse.json");
+    run_glance(&[
+        "--scene",
+        "wake-collapsing",
+        "--at",
+        "0.0",
+        "--snap",
+        collapse_png.to_str().expect("utf8"),
+        "--tree",
+        collapse_tree_path.to_str().expect("utf8"),
+    ]);
+    assert_valid_png(&collapse_png);
+    let collapse = read_tree(&collapse_tree_path);
+    assert_zero_blurs_and_warnings(&collapse);
+    let shrinking = find_element_rect(&collapse, "notch-silhouette");
+    assert_rect_approx(shrinking, [233.0, 0.0, 214.0, 38.0], 0.6);
+    assert!(
+        has_element(&collapse, "notch-content"),
+        "the body stays mounted while the shell shrinks over it"
+    );
+    assert_rect_approx(
+        find_element_rect(&collapse, "notch-expanded-body"),
+        [39.0, 0.0, 602.0, 190.0],
+        1.0,
+    );
+    assert_rect_approx(
+        find_element_rect(&collapse, "notch-content"),
+        [57.0, 59.4, 566.0, 114.6],
+        1.0,
+    );
+    assert_pixels_only_inside(&collapse_png, shrinking, "mid-collapse");
 }
 
 fn assert_rect_contained_in(child: [f64; 4], parent: [f64; 4], label: &str) {

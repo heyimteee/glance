@@ -705,6 +705,65 @@ fn expanded_playing_media_time_ticks_at_one_hz_without_a_rune_frame_timer() {
 }
 
 #[test]
+fn native_layer_waits_for_the_grow_to_settle_then_hides_immediately_on_collapse() {
+    let (mut rt, log) = make_runtime_with_native(true);
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::MediaPlaybackUpdated(sample_track(PlaybackState::Playing)),
+            tx,
+        );
+        let _ = state.dispatch(PlatformEvent::NotchClicked, tx);
+    });
+
+    // First visible grow frame: the AppKit sibling would sit at the full expanded row, so it
+    // must stay hidden; the shell-clipped Rune fallback owns the seek row.
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::ExpandedNotch);
+    assert!(!rt.state.native_media_time_visible());
+    assert!(!rt.state.native_media_time_active());
+    assert_eq!(rt.state.next_media_time_deadline(), None);
+    assert_eq!(rt.state.music_visuals_opacity(), 1.0);
+    assert!(matches!(
+        native_updates(&log).last(),
+        Some(MediaTimeUpdate::Hide)
+    ));
+
+    // Still growing at 0.3 s: no native Show or 1 Hz wake.
+    step_seconds(&mut rt, 0.30);
+    assert!(!rt.state.native_media_time_visible());
+    assert!(!rt.state.native_media_time_active());
+    assert_eq!(rt.state.next_media_time_deadline(), None);
+    assert!(
+        native_updates(&log)
+            .iter()
+            .all(|update| !matches!(update, MediaTimeUpdate::Show { .. }))
+    );
+
+    // Past the grow settle: the native layer appears once, and the Rune fallback hides.
+    step_seconds(&mut rt, 0.15);
+    assert!(rt.state.native_media_time_visible());
+    assert!(rt.state.native_media_time_active());
+    assert!(rt.state.next_media_time_deadline().is_some());
+    assert_eq!(rt.state.music_visuals_opacity(), 0.0);
+    assert!(matches!(
+        native_updates(&log).last(),
+        Some(MediaTimeUpdate::Show { .. })
+    ));
+
+    // Collapse hides the sibling immediately, before the shell shrinks over the fallback.
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::EscapePressed, tx);
+    });
+    assert!(!rt.state.native_media_time_active());
+    assert_eq!(rt.state.next_media_time_deadline(), None);
+    assert_eq!(rt.state.music_visuals_opacity(), 1.0);
+    assert!(matches!(
+        native_updates(&log).last(),
+        Some(MediaTimeUpdate::Hide)
+    ));
+}
+
+#[test]
 fn native_layer_hides_on_compact_tab_collapse_and_during_drag_then_resyncs() {
     let (mut rt, log) = make_runtime_with_native(true);
     rt.update(|state, tx| {
