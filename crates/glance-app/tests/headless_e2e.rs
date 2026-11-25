@@ -381,7 +381,7 @@ fn assert_rect_contained_in(child: [f64; 4], parent: [f64; 4], label: &str) {
 }
 
 #[test]
-fn headless_expanded_calendar_scene_renders_metal_png_and_toggles_reminder_inline() {
+fn headless_expanded_calendar_scene_renders_week_bar_and_selected_day_schedule() {
     let tmp = TempDir::new("expanded-calendar");
     let snap = tmp.path().join("expanded-calendar.png");
     let tree_path = tmp.path().join("expanded-calendar.json");
@@ -400,51 +400,122 @@ fn headless_expanded_calendar_scene_renders_metal_png_and_toggles_reminder_inlin
     assert_zero_blurs_and_warnings(&tree);
 
     let card = find_element_rect(&tree, "slot-calendar");
+    let bar = find_element_rect(&tree, "calendar-week-bar");
     let list = find_element_rect(&tree, "calendar-list");
+    assert_rect_contained_in(bar, card, "calendar-week-bar");
     assert_rect_contained_in(list, card, "calendar-list");
 
+    for index in 0..7 {
+        let key = format!("calendar-day-{index}");
+        assert_rect_contained_in(find_element_rect(&tree, &key), bar, &key);
+    }
+    let today = find_element_rect(&tree, "calendar-today-marker");
+    let tuesday = find_element_rect(&tree, "calendar-day-1");
+    assert_rect_contained_in(today, tuesday, "calendar-today-marker");
+    let selected = find_element_rect(&tree, "calendar-day-selected");
+    assert_rect_contained_in(selected, tuesday, "calendar-day-selected");
+
+    // Every event on the selected day is built, even when the bounded viewport clips it.
     for key in [
         "calendar-item-ev-standup",
         "calendar-item-ev-design",
         "calendar-item-rem-pr",
+        "calendar-item-ev-late",
     ] {
-        assert_rect_contained_in(find_element_rect(&tree, key), card, key);
+        assert!(has_element(&tree, key), "missing selected-day item {key}");
     }
+    assert!(
+        !has_element(&tree, "calendar-item-ev-planning"),
+        "items from other days must not render in the selected day's list"
+    );
 
-    // Scripted click on reminder toggles completion inline without collapsing the notch.
-    let toggle_script = tmp.path().join("toggle-reminder.json");
-    let toggle_snap = tmp.path().join("expanded-calendar-toggled.png");
-    let toggle_tree = tmp.path().join("expanded-calendar-toggled.json");
+    // The week bar selects Friday with one click and swaps the schedule, no EventKit command.
+    let select_script = tmp.path().join("select-friday.json");
+    let select_tree_path = tmp.path().join("expanded-calendar-friday.json");
     fs::write(
-        &toggle_script,
-        r#"[{"t": 0.05, "type": "click", "key": "calendar-item-rem-pr"}]"#,
+        &select_script,
+        r#"[{"t": 0.05, "type": "click", "key": "calendar-day-4"}]"#,
     )
-    .expect("write toggle reminder script");
+    .expect("write select friday script");
     run_glance(&[
         "--scene",
         "expanded-calendar",
         "--script",
-        toggle_script.to_str().expect("utf8"),
+        select_script.to_str().expect("utf8"),
         "--at",
-        "0.3",
-        "--snap",
-        toggle_snap.to_str().expect("utf8"),
+        "0.9",
         "--tree",
-        toggle_tree.to_str().expect("utf8"),
+        select_tree_path.to_str().expect("utf8"),
+    ]);
+    let selected_tree = read_tree(&select_tree_path);
+    assert_zero_blurs_and_warnings(&selected_tree);
+    assert!(has_element(&selected_tree, "calendar-item-ev-planning"));
+    assert!(!has_element(&selected_tree, "calendar-item-ev-standup"));
+    assert_rect_contained_in(
+        find_element_rect(&selected_tree, "calendar-day-selected"),
+        find_element_rect(&selected_tree, "calendar-day-4"),
+        "calendar-day-selected",
+    );
+}
+
+#[test]
+fn headless_calendar_busy_day_scrolls_to_reveal_every_item() {
+    let tmp = TempDir::new("expanded-calendar-busy");
+    let snap = tmp.path().join("expanded-calendar-busy.png");
+    let tree_path = tmp.path().join("expanded-calendar-busy.json");
+
+    run_glance(&[
+        "--scene",
+        "expanded-calendar-busy",
+        "--snap",
+        snap.to_str().expect("utf8"),
+        "--tree",
+        tree_path.to_str().expect("utf8"),
+    ]);
+    assert_valid_png(&snap);
+    let tree = read_tree(&tree_path);
+    assert_zero_blurs_and_warnings(&tree);
+    let list = find_element_rect(&tree, "calendar-list");
+    let last = find_element_rect(&tree, "calendar-item-ev-busy-13");
+    assert!(
+        last[1] >= list[1] + list[3] - 1.0,
+        "the last busy-day item should start below the bounded viewport"
+    );
+
+    let scroll_script = tmp.path().join("scroll-day.json");
+    let scrolled_tree_path = tmp.path().join("expanded-calendar-busy-scrolled.json");
+    let wheels: Vec<String> = (0..12)
+        .map(|index| {
+            format!(
+                r#"{{"t": {}, "type": "wheel", "key": "calendar-list", "dy": -120}}"#,
+                0.05 + index as f64 * 0.03
+            )
+        })
+        .collect();
+    fs::write(&scroll_script, format!("[{}]", wheels.join(","))).expect("write scroll script");
+    run_glance(&[
+        "--scene",
+        "expanded-calendar-busy",
+        "--script",
+        scroll_script.to_str().expect("utf8"),
+        "--at",
+        "0.9",
+        "--snap",
+        tmp.path()
+            .join("expanded-calendar-busy-scrolled.png")
+            .to_str()
+            .expect("utf8"),
+        "--tree",
+        scrolled_tree_path.to_str().expect("utf8"),
     ]);
 
-    assert_valid_png(&toggle_snap);
-    let toggled = read_tree(&toggle_tree);
-    assert_zero_blurs_and_warnings(&toggled);
-    assert_rect_approx(
-        find_element_rect(&toggled, "notch-silhouette"),
-        [20.0, 0.0, 640.0, 190.0],
-        0.5,
-    );
-    assert_rect_contained_in(
-        find_element_rect(&toggled, "calendar-reminder-toggle-rem-pr"),
-        find_element_rect(&toggled, "slot-calendar"),
-        "calendar-reminder-toggle-rem-pr",
+    let scrolled = read_tree(&scrolled_tree_path);
+    assert_zero_blurs_and_warnings(&scrolled);
+    let scrolled_list = find_element_rect(&scrolled, "calendar-list");
+    let last = find_element_rect(&scrolled, "calendar-item-ev-busy-13");
+    assert!(
+        last[1] < scrolled_list[1] + scrolled_list[3] && last[1] + last[3] > scrolled_list[1],
+        "scrolling must reveal the final busy-day item inside the viewport: {last:?} vs {scrolled_list:?}"
     );
 }
 
@@ -476,6 +547,20 @@ fn headless_calendar_permission_and_empty_scenes_render_cleanly() {
             find_element_rect(&tree, "slot-calendar"),
             expected_key,
         );
+        if scene == "expanded-calendar-empty" {
+            let bar = find_element_rect(&tree, "calendar-week-bar");
+            assert_rect_contained_in(
+                bar,
+                find_element_rect(&tree, "slot-calendar"),
+                "calendar-week-bar",
+            );
+            let today = find_element_rect(&tree, "calendar-today-marker");
+            assert_rect_contained_in(
+                today,
+                find_element_rect(&tree, "calendar-day-1"),
+                "calendar-today-marker",
+            );
+        }
     }
 }
 
