@@ -8,18 +8,10 @@
 //! platform to resize or hide the overlay.
 
 use crate::display::{NotchDimensions, Rect};
-
-/// Delay after the entrance begins before the expanded body is mounted.
-///
-/// The grow spring is nearly settled by 300 ms; mounting later keeps the target-sized body
-/// inside the painted shell without a clip layer.
-pub const CONTENT_MOUNT_DELAY_SECS: f64 = 0.30;
+use crate::motion::MotionSpec;
 
 /// One display frame; the priming commit schedules its retarget one frame later.
 pub const PRIME_RETARGET_SECS: f64 = 1.0 / 120.0;
-
-/// Time after collapse begins before the platform may resize or hide the overlay.
-pub const COLLAPSE_SETTLE_SECS: f64 = 0.26;
 
 /// Visible stage of the shell presentation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -58,6 +50,8 @@ pub struct ShellPresentation {
     content_ready: bool,
     /// The first visible commit has not happened yet, so `advance` must not retarget.
     first_frame_pending: bool,
+    /// Shared springs and presentation gates for the active speed / Reduce Motion setting.
+    motion: MotionSpec,
 }
 
 impl Default for ShellPresentation {
@@ -69,6 +63,7 @@ impl Default for ShellPresentation {
             started_at: 0.0,
             content_ready: false,
             first_frame_pending: false,
+            motion: MotionSpec::STANDARD,
         }
     }
 }
@@ -76,6 +71,16 @@ impl Default for ShellPresentation {
 impl ShellPresentation {
     pub const fn mode(&self) -> ShellPresentationMode {
         self.mode
+    }
+
+    /// Replaces the shared motion language used for the content and collapse deadlines.
+    pub fn set_motion(&mut self, motion: MotionSpec) {
+        self.motion = motion;
+    }
+
+    /// The shared motion language currently in use.
+    pub const fn motion(&self) -> MotionSpec {
+        self.motion
     }
 
     pub const fn is_priming(&self) -> bool {
@@ -157,7 +162,7 @@ impl ShellPresentation {
             }
             ShellPresentationMode::Growing => {}
             ShellPresentationMode::Collapsing => {
-                if now >= self.started_at + COLLAPSE_SETTLE_SECS {
+                if now >= self.started_at + self.motion.collapse_settle_secs {
                     self.mode = ShellPresentationMode::Idle;
                     tick.collapse_finished = true;
                     return tick;
@@ -170,7 +175,7 @@ impl ShellPresentation {
         // priming frame must not mount the body under a still-closed shell.
         if self.mode == ShellPresentationMode::Growing
             && !self.content_ready
-            && now >= self.started_at + CONTENT_MOUNT_DELAY_SECS
+            && now >= self.started_at + self.motion.content_mount_delay_secs
         {
             self.content_ready = true;
             tick.content_mounted = true;
@@ -183,9 +188,11 @@ impl ShellPresentation {
         match self.mode {
             ShellPresentationMode::Priming => Some(self.started_at + PRIME_RETARGET_SECS),
             ShellPresentationMode::Growing if !self.content_ready => {
-                Some(self.started_at + CONTENT_MOUNT_DELAY_SECS)
+                Some(self.started_at + self.motion.content_mount_delay_secs)
             }
-            ShellPresentationMode::Collapsing => Some(self.started_at + COLLAPSE_SETTLE_SECS),
+            ShellPresentationMode::Collapsing => {
+                Some(self.started_at + self.motion.collapse_settle_secs)
+            }
             _ => None,
         }
     }

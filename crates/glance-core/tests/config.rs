@@ -7,6 +7,7 @@ use glance_core::config::{
     AppConfig, ConfigLoadStatus, ConfigStore, FullscreenAutoHide, config_path_for_home,
 };
 use glance_core::machine::NotchConfig;
+use glance_core::motion::{MotionSpeed, MotionSpeedTier};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -54,6 +55,11 @@ fn default_config_uses_safe_low_memory_defaults() {
         cfg.universal_media_remote,
         "Browser & System Media is enabled by default for fresh installs"
     );
+    assert_eq!(
+        cfg.motion_speed,
+        MotionSpeed::new(1.0),
+        "motion defaults to Balanced"
+    );
 
     assert_eq!(
         cfg.notch_config(),
@@ -85,6 +91,7 @@ fn toml_round_trips_every_v1_field_and_enum_variant() {
             calendar_enabled: true,
             selected_calendar_ids: vec!["cal-work".into(), "cal-personal".into()],
             universal_media_remote: true,
+            motion_speed: MotionSpeed::new(1.5),
         };
 
         let encoded = original.to_toml_string().expect("serialize config to TOML");
@@ -117,6 +124,7 @@ fn partial_and_forward_compatible_toml_fills_missing_fields_with_defaults() {
     assert!(!decoded.calendar_enabled);
     assert!(decoded.selected_calendar_ids.is_empty());
     assert!(decoded.universal_media_remote);
+    assert_eq!(decoded.motion_speed, MotionSpeed::default());
 }
 
 #[test]
@@ -130,6 +138,45 @@ fn existing_users_keep_their_stored_browser_system_media_preference() {
         !decoded.universal_media_remote,
         "an explicitly stored opt-out must survive the new default"
     );
+}
+
+#[test]
+fn motion_speed_persists_alongside_an_independent_hover_delay() {
+    let raw = r#"
+        hover_delay_ms = 240
+        motion_speed = 2.0
+    "#;
+    let decoded = AppConfig::from_toml_str(raw).expect("parse stored motion speed");
+    assert_eq!(decoded.motion_speed, MotionSpeed::new(2.0));
+    assert_eq!(decoded.motion_speed.tier(), MotionSpeedTier::Snappy);
+    assert_eq!(
+        decoded.hover_delay_ms, 240,
+        "hover reveal delay stays separate from animation speed"
+    );
+    assert_eq!(
+        decoded.notch_config().hover_delay,
+        Duration::from_millis(240)
+    );
+    assert_eq!(decoded.motion_speed.get(), 2.0);
+
+    let clamped_high =
+        AppConfig::from_toml_str("motion_speed = 9.0").expect("parse out-of-range speed");
+    assert_eq!(clamped_high.motion_speed.get(), 2.0);
+    let clamped_low =
+        AppConfig::from_toml_str("motion_speed = 0.1").expect("parse out-of-range speed");
+    assert_eq!(clamped_low.motion_speed.get(), 0.5);
+
+    let original = AppConfig {
+        motion_speed: MotionSpeed::new(0.5),
+        ..AppConfig::default()
+    };
+    let encoded = original.to_toml_string().expect("serialize motion speed");
+    assert!(
+        encoded.contains("motion_speed = 0.5"),
+        "motion_speed must persist as a plain TOML float: {encoded}"
+    );
+    let decoded = AppConfig::from_toml_str(&encoded).expect("parse serialized motion speed");
+    assert_eq!(decoded, original);
 }
 
 #[test]
@@ -175,6 +222,7 @@ fn store_saves_atomically_creates_parent_dirs_and_leaves_no_temp_files() {
         calendar_enabled: true,
         selected_calendar_ids: vec!["work".into()],
         universal_media_remote: true,
+        motion_speed: MotionSpeed::new(0.75),
     };
 
     store.save(&first).expect("save first config");

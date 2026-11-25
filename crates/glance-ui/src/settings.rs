@@ -16,6 +16,7 @@ use glance_core::calendar::CalendarAuthStatus;
 use glance_core::config::{AppConfig, FullscreenAutoHide};
 use glance_core::display::DisplayGeometry;
 use glance_core::machine::NotchPhase;
+use glance_core::motion::{MotionSpec, MotionSpeedTier};
 use glance_core::platform::SettingsTab;
 use glance_core::settings::{
     DEEP_DORMANT_PRESETS_SECS, HOVER_DELAY_MS_MAX, HOVER_DELAY_MS_MIN, HOVER_DELAY_STEP_MS,
@@ -26,8 +27,8 @@ use glance_core::telemetry::{
     format_compact_bytes, format_mb, phase_label,
 };
 use rune::{
-    Align, Color, Cursor, Cx, Drag, El, Icon, Key, KeyEvent, Phase, Shadow, TextStyle, Transition,
-    Tx, col, el, hairline, row, spacer, text,
+    Align, Color, Cursor, Cx, Drag, El, Icon, Key, KeyEvent, Phase, Shadow, SpringPair, TextStyle,
+    Transition, Tx, col, el, hairline, row, spacer, text,
 };
 
 use crate::{icons, theme};
@@ -62,6 +63,13 @@ pub const KEY_SETTINGS_FS_ANY_APP: &str = "settings-fs-any-app";
 pub const KEY_SETTINGS_HOVER_SLIDER: &str = "settings-slider-hover-delay";
 pub const KEY_SETTINGS_HOVER_DEC: &str = "settings-hover-dec";
 pub const KEY_SETTINGS_HOVER_INC: &str = "settings-hover-inc";
+pub const KEY_SETTINGS_MOTION_CALM: &str = "settings-motion-calm";
+pub const KEY_SETTINGS_MOTION_BALANCED: &str = "settings-motion-balanced";
+pub const KEY_SETTINGS_MOTION_SNAPPY: &str = "settings-motion-snappy";
+pub const KEY_SETTINGS_MOTION_SPEED_VALUE: &str = "settings-motion-speed-value";
+pub const KEY_SETTINGS_MOTION_REDUCE_NOTE: &str = "settings-motion-reduce-note";
+pub const KEY_SETTINGS_MOTION_PREVIEW: &str = "settings-motion-preview";
+pub const KEY_SETTINGS_MOTION_PREVIEW_KNOB: &str = "settings-motion-preview-knob";
 pub const KEY_SETTINGS_DORMANT_15: &str = "settings-dormant-15";
 pub const KEY_SETTINGS_DORMANT_30: &str = "settings-dormant-30";
 pub const KEY_SETTINGS_DORMANT_60: &str = "settings-dormant-60";
@@ -126,6 +134,8 @@ pub struct SettingsWindowState {
     /// First unaccounted-bytes sample after the current open, so the live readout can show a
     /// true leak delta instead of the absolute OS/Metal floor.
     unaccounted_baseline: Option<i64>,
+    /// Local state for the "Preview Motion" track; never persisted and timer-free.
+    motion_preview_on: bool,
 }
 
 impl Default for SettingsWindowState {
@@ -145,6 +155,7 @@ impl SettingsWindowState {
             settle_sample_due: None,
             rapid_sample_due: None,
             unaccounted_baseline: None,
+            motion_preview_on: false,
         }
     }
 
@@ -172,6 +183,16 @@ impl SettingsWindowState {
 
     pub const fn model(&self) -> &SettingsModel {
         &self.model
+    }
+
+    /// The shared motion language for this animation-speed preference.
+    pub fn motion_spec(&self, reduced_motion: bool) -> MotionSpec {
+        self.model.motion_spec(reduced_motion)
+    }
+
+    /// Flips the local preview track without touching configuration or scheduling a timer.
+    pub fn toggle_motion_preview(&mut self) {
+        self.motion_preview_on = !self.motion_preview_on;
     }
 
     pub fn model_mut(&mut self) -> &mut SettingsModel {
@@ -386,15 +407,17 @@ pub fn on_visibility(state: &mut SettingsWindowState, visible: bool, tx: &mut Tx
 }
 
 /// Declarative Preferences window view (`720×500 pt`).
-pub fn view(state: &SettingsWindowState, _cx: &mut Cx<SettingsWindowState>) -> El {
+pub fn view(state: &SettingsWindowState, cx: &mut Cx<SettingsWindowState>) -> El {
     let active_tab = state.model.active_tab();
     let (title, subtitle) = tab_header(active_tab);
+    let motion = state.motion_spec(cx.is_reduced_motion());
 
     let body = match active_tab {
-        SettingsTab::General => general_tab(state),
-        SettingsTab::MediaAndCalendar => media_and_calendar_tab(state),
-        SettingsTab::MemoryAndPerformance => memory_and_performance_tab(state),
-    };
+        SettingsTab::General => general_tab(state, motion),
+        SettingsTab::MediaAndCalendar => media_and_calendar_tab(state, motion),
+        SettingsTab::MemoryAndPerformance => memory_and_performance_tab(state, motion),
+    }
+    .transition(settings_tab_transition(motion));
 
     // A single full-width drag header makes moving the borderless window discoverable. Its
     // only interactive control (close) is marked `.no_window_drag()` so it still presses.
@@ -410,18 +433,22 @@ pub fn view(state: &SettingsWindowState, _cx: &mut Cx<SettingsWindowState>) -> E
         )
         .child(page_header(title, subtitle))
         .child(
-            row().w_full().grow(1.0).child(sidebar(state)).child(
-                col()
-                    .key(KEY_SETTINGS_CONTENT)
-                    .grow(1.0)
-                    .shrink()
-                    .h_full()
-                    .px(24.0)
-                    .pt(10.0)
-                    .pb(14.0)
-                    .transition(Transition::none())
-                    .child(body),
-            ),
+            row()
+                .w_full()
+                .grow(1.0)
+                .child(sidebar(state, motion))
+                .child(
+                    col()
+                        .key(KEY_SETTINGS_CONTENT)
+                        .grow(1.0)
+                        .shrink()
+                        .h_full()
+                        .px(24.0)
+                        .pt(3.0)
+                        .pb(3.0)
+                        .transition(Transition::none())
+                        .child(body),
+                ),
         )
 }
 
@@ -442,7 +469,14 @@ const fn tab_header(tab: SettingsTab) -> (&'static str, &'static str) {
     }
 }
 
-fn sidebar(state: &SettingsWindowState) -> El {
+fn settings_tab_transition(motion: MotionSpec) -> Transition {
+    if motion.is_reduced() {
+        return Transition::none();
+    }
+    Transition::offset(0.0, 4.0).springs(SpringPair::new(motion.settings_tab, motion.settings_tab))
+}
+
+fn sidebar(state: &SettingsWindowState, motion: MotionSpec) -> El {
     let active = state.model.active_tab();
     let phase = state.model.notch_phase();
 
@@ -504,6 +538,7 @@ fn sidebar(state: &SettingsWindowState) -> El {
             "General",
             &icons::SLIDERS_ICON,
             active == SettingsTab::General,
+            motion,
         ))
         .child(nav_item(
             KEY_SETTINGS_NAV_MEDIA,
@@ -511,6 +546,7 @@ fn sidebar(state: &SettingsWindowState) -> El {
             "Media & Calendar",
             &icons::MUSIC_NOTE_ICON,
             active == SettingsTab::MediaAndCalendar,
+            motion,
         ))
         .child(nav_item(
             KEY_SETTINGS_NAV_MEMORY,
@@ -518,6 +554,7 @@ fn sidebar(state: &SettingsWindowState) -> El {
             "Memory & Perf",
             &icons::ACTIVITY_ICON,
             active == SettingsTab::MemoryAndPerformance,
+            motion,
         ));
 
     let footer = col()
@@ -567,6 +604,7 @@ fn nav_item(
     label: &'static str,
     glyph: &'static Icon,
     selected: bool,
+    motion: MotionSpec,
 ) -> El {
     let mut btn = row()
         .key(key)
@@ -597,7 +635,7 @@ fn nav_item(
                     theme::border_specular_bottom(),
                 )
                 .matched("settings-nav-pill")
-                .motion(theme::PILL_SPRING),
+                .motion(motion.control),
         );
     }
 
@@ -653,7 +691,7 @@ fn page_header(title: &'static str, subtitle: &'static str) -> El {
         .items_start()
         .justify_between()
         .px(24.0)
-        .pt(10.0)
+        .pt(8.0)
         .pb(8.0)
         .gap(12.0)
         .window_drag()
@@ -731,6 +769,7 @@ fn setting_row(title: &'static str, detail: &'static str, control: El) -> El {
 fn toggle_switch(
     key: &'static str,
     checked: bool,
+    motion: MotionSpec,
     on_toggle: impl Fn(&mut SettingsWindowState, &mut Tx) + 'static,
 ) -> El {
     let track_fill = if checked {
@@ -772,11 +811,11 @@ fn toggle_switch(
                     color: Color::BLACK.alpha(0.28),
                     inset: false,
                 })
-                .motion(theme::TOGGLE_SPRING),
+                .motion(motion.toggle),
         )
 }
 
-fn general_tab(state: &SettingsWindowState) -> El {
+fn general_tab(state: &SettingsWindowState, motion: MotionSpec) -> El {
     let cfg = state.model.config();
     let displays = state.model.displays();
     let preferred_uuid = cfg.preferred_display_uuid.as_deref();
@@ -814,7 +853,7 @@ fn general_tab(state: &SettingsWindowState) -> El {
     }
 
     let display_section = section_card()
-        .py(8.0)
+        .py(7.0)
         .gap(5.5)
         .child(section_kicker("DISPLAY & VISIBILITY"))
         .child(display_rows)
@@ -825,6 +864,7 @@ fn general_tab(state: &SettingsWindowState) -> El {
             toggle_switch(
                 KEY_SETTINGS_TOGGLE_AUTO_SWITCH,
                 cfg.auto_switch_display,
+                motion,
                 |s, _tx| {
                     let next = !s.model.config().auto_switch_display;
                     let act = s.model.set_auto_switch_display(next);
@@ -836,7 +876,7 @@ fn general_tab(state: &SettingsWindowState) -> El {
         .child(setting_row(
             "Full-Screen Auto-Hide",
             "Hide compact pill when apps enter full screen",
-            fullscreen_segmented_control(cfg.fullscreen_auto_hide),
+            fullscreen_segmented_control(cfg.fullscreen_auto_hide, motion),
         ));
 
     // Timing & Dormancy card
@@ -908,7 +948,7 @@ fn general_tab(state: &SettingsWindowState) -> El {
         );
 
     let timing_section = section_card()
-        .py(8.0)
+        .py(7.0)
         .gap(5.5)
         .child(section_kicker("TIMING & DORMANCY"))
         .child(setting_row(
@@ -920,12 +960,22 @@ fn general_tab(state: &SettingsWindowState) -> El {
         .child(setting_row(
             "Deep Dormant Timeout",
             "Release Metal GPU surface after quiet period",
-            dormant_presets_control(cfg.deep_dormant_secs),
+            dormant_presets_control(cfg.deep_dormant_secs, motion),
+        ))
+        .child(hairline(theme::hairline_subtle()))
+        .child(setting_row(
+            "Animation Speed",
+            if motion.is_reduced() {
+                "Reduce Motion is on — animation speed is locked"
+            } else {
+                "Calm, Balanced or Snappy; tap the track to preview"
+            },
+            motion_speed_control(state, motion),
         ));
 
     // Privacy & System card
     let privacy_section = section_card()
-        .py(8.0)
+        .py(7.0)
         .gap(5.5)
         .child(section_kicker("PRIVACY & SYSTEM"))
         .child(setting_row(
@@ -934,6 +984,7 @@ fn general_tab(state: &SettingsWindowState) -> El {
             toggle_switch(
                 KEY_SETTINGS_TOGGLE_CAPTURE,
                 cfg.exclude_from_capture,
+                motion,
                 |s, _tx| {
                     let next = !s.model.config().exclude_from_capture;
                     let act = s.model.set_exclude_from_capture(next);
@@ -948,6 +999,7 @@ fn general_tab(state: &SettingsWindowState) -> El {
             toggle_switch(
                 KEY_SETTINGS_TOGGLE_MENUBAR,
                 cfg.show_menu_bar_icon,
+                motion,
                 |s, _tx| {
                     let next = !s.model.config().show_menu_bar_icon;
                     let act = s.model.set_show_menu_bar_icon(next);
@@ -960,7 +1012,7 @@ fn general_tab(state: &SettingsWindowState) -> El {
         .key("settings-tab-general")
         .w_full()
         .grow(1.0)
-        .gap(8.0)
+        .gap(2.0)
         .child(display_section)
         .child(timing_section)
         .child(privacy_section)
@@ -989,7 +1041,7 @@ fn display_option_row(
     let mut r = row()
         .key(key)
         .w_full()
-        .h(26.0)
+        .h(25.0)
         .px(9.0)
         .radius(7.5)
         .continuous_corners()
@@ -1068,7 +1120,7 @@ fn display_option_row(
     )
 }
 
-fn fullscreen_segmented_control(current: FullscreenAutoHide) -> El {
+fn fullscreen_segmented_control(current: FullscreenAutoHide, motion: MotionSpec) -> El {
     let opts = [
         (KEY_SETTINGS_FS_NEVER, FullscreenAutoHide::Never, "Never"),
         (
@@ -1110,7 +1162,7 @@ fn fullscreen_segmented_control(current: FullscreenAutoHide) -> El {
                         theme::border_specular_bottom(),
                     )
                     .matched("settings-fs-pill")
-                    .motion(theme::PILL_SPRING),
+                    .motion(motion.control),
             );
         }
         item = item.child(
@@ -1130,7 +1182,7 @@ fn fullscreen_segmented_control(current: FullscreenAutoHide) -> El {
     seg
 }
 
-fn dormant_presets_control(current_secs: u64) -> El {
+fn dormant_presets_control(current_secs: u64, motion: MotionSpec) -> El {
     let keys = [
         KEY_SETTINGS_DORMANT_15,
         KEY_SETTINGS_DORMANT_30,
@@ -1166,7 +1218,7 @@ fn dormant_presets_control(current_secs: u64) -> El {
                         theme::border_specular_bottom(),
                     )
                     .matched("settings-dormant-pill")
-                    .motion(theme::PILL_SPRING),
+                    .motion(motion.control),
             );
         }
         item = item.child(
@@ -1183,6 +1235,123 @@ fn dormant_presets_control(current_secs: u64) -> El {
         seg = seg.child(item);
     }
     seg
+}
+
+fn motion_speed_control(state: &SettingsWindowState, motion: MotionSpec) -> El {
+    let current = state.model.config().motion_speed;
+    let reduced = motion.is_reduced();
+    let active_tier = current.tier();
+    let mut seg = row().p_seg_track().gap(2.0);
+
+    for tier in MotionSpeedTier::ALL {
+        let key = match tier {
+            MotionSpeedTier::Calm => KEY_SETTINGS_MOTION_CALM,
+            MotionSpeedTier::Balanced => KEY_SETTINGS_MOTION_BALANCED,
+            MotionSpeedTier::Snappy => KEY_SETTINGS_MOTION_SNAPPY,
+        };
+        let active = active_tier == tier;
+        let mut item = el().key(key).px(8.5).py(3.5).radius(6.0);
+        if reduced {
+            item = item.cursor(Cursor::Default);
+        } else {
+            item = item.press_scale(0.96).cursor(Cursor::Pointer).on_press_tx(
+                move |s: &mut SettingsWindowState, _tx| {
+                    let act = s.model.set_motion_speed_tier(tier);
+                    s.emit(act);
+                },
+            );
+        }
+        if active {
+            item = item.child(
+                el().key("settings-motion-active-pill")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .radius(6.0)
+                    .fill(theme::surface_raised())
+                    .border_gradient(
+                        1.0,
+                        theme::border_specular_top(),
+                        theme::border_specular_bottom(),
+                    )
+                    .matched("settings-motion-pill")
+                    .motion(motion.control),
+            );
+        }
+        item = item.child(
+            text(tier.label())
+                .font(TextStyle::new(10.0, if active { 600.0 } else { 500.0 }))
+                .color(if reduced {
+                    theme::ink_tertiary()
+                } else if active {
+                    theme::ink_primary()
+                } else {
+                    theme::ink_secondary()
+                })
+                .paint_order(1)
+                .single_line(),
+        );
+        seg = seg.child(item);
+    }
+
+    let mut control = row().items_center().gap(6.0).child(seg).child(
+        text(format!("{:.1}×", current.get()))
+            .key(KEY_SETTINGS_MOTION_SPEED_VALUE)
+            .font(TextStyle::new(10.5, 600.0))
+            .color(if reduced {
+                theme::ink_tertiary()
+            } else {
+                theme::ink_primary()
+            })
+            .w(30.0)
+            .align(Align::End)
+            .single_line(),
+    );
+    if reduced {
+        control = control.child(
+            text("Reduce Motion")
+                .key(KEY_SETTINGS_MOTION_REDUCE_NOTE)
+                .font(TextStyle::new(9.0, 550.0))
+                .color(theme::status_sand())
+                .single_line(),
+        );
+    } else {
+        control = control.child(motion_preview_control(state, motion));
+    }
+    control
+}
+
+fn motion_preview_control(state: &SettingsWindowState, motion: MotionSpec) -> El {
+    let mut track = row()
+        .key(KEY_SETTINGS_MOTION_PREVIEW)
+        .size(50.0, 20.0)
+        .padding(3.0)
+        .radius(10.0)
+        .fill(theme::surface_well())
+        .hover(theme::ink_primary().alpha(0.08))
+        .border(1.0, theme::hairline_subtle())
+        .items_center()
+        .press_scale(0.96)
+        .cursor(Cursor::Pointer)
+        .on_press_tx(|s: &mut SettingsWindowState, _tx| {
+            s.toggle_motion_preview();
+        });
+
+    let knob = el()
+        .key(KEY_SETTINGS_MOTION_PREVIEW_KNOB)
+        .size(14.0, 14.0)
+        .radius(7.0)
+        .fill(if state.motion_preview_on {
+            theme::accent_platinum()
+        } else {
+            theme::ink_secondary()
+        })
+        .motion(motion.control);
+
+    if state.motion_preview_on {
+        track = track.child(spacer()).child(knob);
+    } else {
+        track = track.child(knob).child(spacer());
+    }
+    track
 }
 
 fn step_nudge_button(
@@ -1208,7 +1377,7 @@ fn step_nudge_button(
         )
 }
 
-fn media_and_calendar_tab(state: &SettingsWindowState) -> El {
+fn media_and_calendar_tab(state: &SettingsWindowState, motion: MotionSpec) -> El {
     let cfg = state.model.config();
     let auth = state.model.calendar_auth();
     let helper = state.model.media_helper();
@@ -1304,6 +1473,7 @@ fn media_and_calendar_tab(state: &SettingsWindowState) -> El {
             toggle_switch(
                 KEY_SETTINGS_TOGGLE_MEDIAREMOTE,
                 cfg.universal_media_remote,
+                motion,
                 |s, _tx| {
                     let next = !s.model.config().universal_media_remote;
                     let act = s.model.set_universal_media_remote(next);
@@ -1414,6 +1584,7 @@ fn media_and_calendar_tab(state: &SettingsWindowState) -> El {
             toggle_switch(
                 KEY_SETTINGS_TOGGLE_CALENDAR,
                 cfg.calendar_enabled,
+                motion,
                 |s, _tx| {
                     let next = !s.model.config().calendar_enabled;
                     let act = s.model.set_calendar_enabled(next);
@@ -1481,7 +1652,7 @@ fn media_and_calendar_tab(state: &SettingsWindowState) -> El {
         .child(calendar_panel)
 }
 
-fn memory_and_performance_tab(state: &SettingsWindowState) -> El {
+fn memory_and_performance_tab(state: &SettingsWindowState, _motion: MotionSpec) -> El {
     let t = state.model.telemetry();
     let health = t.budget_health();
     let health_tint = health_color(health);

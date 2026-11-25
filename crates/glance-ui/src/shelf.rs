@@ -63,14 +63,22 @@ pub fn view(state: &NotchShellState) -> El {
     let share = state.machine().share();
 
     let drop_revision = state.machine().drop().revision();
+    let motion = state.motion_spec();
     let airdrop_slot = memo(
         KEY_AIRDROP_SLOT,
-        (share.revision(), shelf.items().len(), drop_revision),
+        (
+            share.revision(),
+            shelf.items().len(),
+            drop_revision,
+            motion.speed(),
+        ),
         || build_airdrop_slot(state),
     );
-    let tray_slot = memo(KEY_SHELF_SLOT, (shelf.revision(), drop_revision), || {
-        build_file_tray(state)
-    });
+    let tray_slot = memo(
+        KEY_SHELF_SLOT,
+        (shelf.revision(), drop_revision, motion.speed()),
+        || build_file_tray(state),
+    );
 
     row()
         .key(KEY_NOTCH_CONTENT)
@@ -83,6 +91,7 @@ pub fn view(state: &NotchShellState) -> El {
 }
 
 fn build_airdrop_slot(state: &NotchShellState) -> El {
+    let motion = state.motion_spec();
     let share = state.machine().share();
     let staged_count = state.machine().shelf().items().len();
     let drop_hovered = state.machine().drop().is_airdrop_highlighted();
@@ -237,6 +246,7 @@ fn build_airdrop_slot(state: &NotchShellState) -> El {
         .continuous_corners()
         .fill(fill_color)
         .border(border_width, border_color)
+        .motion(motion.drop_zone)
         .transition(Transition::none())
         .center()
         .gap(5.5)
@@ -300,6 +310,7 @@ fn build_airdrop_slot(state: &NotchShellState) -> El {
 }
 
 fn build_file_tray(state: &NotchShellState) -> El {
+    let motion = state.motion_spec();
     let shelf = state.machine().shelf();
     let highlighted = state.machine().drop().is_shelf_highlighted();
     let slate = theme::accent_slate();
@@ -344,6 +355,7 @@ fn build_file_tray(state: &NotchShellState) -> El {
         .radius(14.0)
         .continuous_corners()
         .fill(fill_color)
+        .motion(motion.drop_zone)
         .transition(Transition::none())
         .on_drop_hover(|s: &mut NotchShellState, hovering, tx| {
             s.dispatch(
@@ -631,6 +643,7 @@ fn populated_tray_grid(state: &NotchShellState, items: &[ShelfItem]) -> El {
 }
 
 fn shelf_item_card(state: &NotchShellState, item: &ShelfItem) -> El {
+    let motion = state.motion_spec();
     let (cat_icon, cat_color) = category_visual(item.category);
     let preview = if let Some(pixels) = state.shelf_pixels(&item.id) {
         el().key(shelf_thumb_key(&item.id))
@@ -673,6 +686,7 @@ fn shelf_item_card(state: &NotchShellState, item: &ShelfItem) -> El {
             theme::border_specular_bottom(),
         )
         .press_scale(0.96)
+        .motion(motion.shelf_card)
         .items_center()
         .justify_center()
         .gap(3.0)
