@@ -1510,7 +1510,6 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
             xwayland_input: false,
         })
         .release_gpu_when_hidden()
-        .animate_reveal()
         .poll(notch_shell::poll)
         .on_key(notch_shell::on_key);
 

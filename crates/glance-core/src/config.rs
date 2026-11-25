@@ -94,7 +94,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            hover_delay_ms: 250,
+            hover_delay_ms: 100,
             leave_delay_ms: 300,
             deep_dormant_secs: 60,
             show_menu_bar_icon: true,

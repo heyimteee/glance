@@ -276,7 +276,8 @@ fn waking_from_deep_dormant_via_drag_opens_shelf_and_escape_returns_to_warm_dorm
             .contains(&PlatformCommand::ShowOverlay)
     );
 
-    // Pressing Escape collapses straight into WarmDormant (zero hit regions + DeepDormant armed).
+    // Pressing Escape begins a shrink first; the warm resize/hide is deferred until the
+    // shell has landed in the closed notch shape.
     commands.lock().expect("commands lock").clear();
     rt.key(KeyEvent {
         key: Key::Escape,
@@ -286,23 +287,37 @@ fn waking_from_deep_dormant_via_drag_opens_shelf_and_escape_returns_to_warm_dorm
 
     assert_eq!(rt.state.machine().phase(), NotchPhase::WarmDormant);
     assert!(rt.hit_regions().is_empty());
-    assert!(rt.wake_deadline().is_some());
     assert!(
-        commands
+        rt.presented(KEY_NOTCH_SILHOUETTE).is_some(),
+        "the shell must stay visible while it shrinks into the notch"
+    );
+    assert!(
+        !commands
             .lock()
             .expect("commands lock")
-            .contains(&PlatformCommand::EnterWarmDormant)
+            .contains(&PlatformCommand::EnterWarmDormant),
+        "collapse must defer the warm handoff until the shell lands"
     );
+
+    step_seconds(&mut rt, 0.30);
+    assert!(rt.presented(KEY_NOTCH_SILHOUETTE).is_none());
+    assert!(rt.wake_deadline().is_some());
+    let log = commands.lock().expect("commands lock");
+    assert!(log.contains(&PlatformCommand::ResizeOverlay {
+        width: NotchDimensions::WARM_DORMANT_CANVAS_WIDTH,
+        height: NotchDimensions::WARM_DORMANT_CANVAS_HEIGHT,
+    }));
+    assert!(log.contains(&PlatformCommand::EnterWarmDormant));
 }
 
 #[test]
-fn collapsing_mid_spring_into_warm_dormant_settles_immediately_with_no_residual_animation() {
+fn collapsing_mid_spring_shrinks_the_shell_then_settles_into_warm_dormant() {
     let config = NotchConfig {
         hover_delay: Duration::ZERO,
         leave_delay: Duration::ZERO,
         deep_dormant_timeout: Duration::from_secs(60),
     };
-    let (mut rt, _) = make_runtime(config, NotchGeometry::macbook_pro_default());
+    let (mut rt, commands) = make_runtime(config, NotchGeometry::macbook_pro_default());
 
     rt.update(|state, tx| {
         let _ = state.dispatch(PlatformEvent::MediaActivityChanged { active: true }, tx);
@@ -317,6 +332,7 @@ fn collapsing_mid_spring_into_warm_dormant_settles_immediately_with_no_residual_
     assert_eq!(rt.state.machine().phase(), NotchPhase::ExpandedNotch);
 
     // Clear live activity and collapse immediately while spring is still mid-flight.
+    commands.lock().expect("commands lock").clear();
     rt.update(|state, tx| {
         let _ = state.dispatch(PlatformEvent::MediaActivityChanged { active: false }, tx);
         let _ = state.dispatch(PlatformEvent::EscapePressed, tx);
@@ -324,10 +340,27 @@ fn collapsing_mid_spring_into_warm_dormant_settles_immediately_with_no_residual_
     let animating = rt.frame(1.0 / 120.0);
     assert_eq!(rt.state.machine().phase(), NotchPhase::WarmDormant);
     assert!(
-        !animating,
-        "collapsing into WarmDormant must settle all running spring tracks immediately"
+        animating,
+        "collapse must animate the shell down before the overlay resizes or hides"
     );
     assert!(rt.hit_regions().is_empty());
+    assert!(rt.presented(KEY_NOTCH_SILHOUETTE).is_some());
+    assert!(
+        !commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::EnterWarmDormant)
+    );
+
+    // The single presentation wake lands the shrink; then WarmDormant's 60 s timer remains.
+    step_seconds(&mut rt, 0.30);
+    assert!(rt.presented(KEY_NOTCH_SILHOUETTE).is_none());
+    assert!(
+        commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::EnterWarmDormant)
+    );
     let due = rt
         .wake_deadline()
         .expect("only the 60s DeepDormant one-shot wake should remain");

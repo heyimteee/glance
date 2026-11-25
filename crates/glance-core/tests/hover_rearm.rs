@@ -1,0 +1,241 @@
+use std::time::Duration;
+
+use glance_core::display::{DisplayGeometry, Rect};
+use glance_core::machine::{NotchConfig, NotchPhase, NotchSession, SYNTHETIC_HOVER_DEBOUNCE};
+use glance_core::platform::{FakePlatform, PlatformCommand, PlatformEvent, TimerKind};
+
+fn macbook_display() -> DisplayGeometry {
+    DisplayGeometry {
+        uuid: "MACBOOK-UUID".into(),
+        display_id: 42,
+        name: Some("Built-in Retina Display".into()),
+        frame: Rect::new(0.0, 0.0, 1512.0, 982.0),
+        visible_frame: Rect::new(0.0, 38.0, 1512.0, 944.0),
+        scale: 2.0,
+        safe_area_top: 38.0,
+        aux_top_left_width: 657.0,
+        aux_top_right_width: 657.0,
+        is_primary: true,
+    }
+}
+
+fn session() -> NotchSession<FakePlatform> {
+    NotchSession::start(
+        NotchConfig::default(),
+        FakePlatform::new(vec![macbook_display()]),
+    )
+}
+
+#[test]
+fn default_edge_hover_delay_is_100_ms() {
+    assert_eq!(
+        NotchConfig::default().hover_delay,
+        Duration::from_millis(100)
+    );
+    assert_eq!(SYNTHETIC_HOVER_DEBOUNCE, Duration::from_millis(120));
+}
+
+#[test]
+fn armed_with_pointer_inside_synthesizes_entry_after_debounce_then_hover_delay_opens() {
+    let mut session = session();
+    session.platform_mut().clear_commands();
+
+    session.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: true,
+    });
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(!session.machine().is_hovered());
+    let (synthetic_attempt, synthetic_delay) = session
+        .platform()
+        .pending_timer(TimerKind::SyntheticHoverEnter)
+        .expect("inside re-arm must debounce a synthetic entry");
+    assert_eq!(synthetic_delay, SYNTHETIC_HOVER_DEBOUNCE);
+    assert_ne!(synthetic_attempt.0, 0);
+
+    let synthetic = session
+        .platform_mut()
+        .fire_timer(TimerKind::SyntheticHoverEnter)
+        .expect("synthetic entry fires");
+    session.dispatch(synthetic);
+    assert!(
+        session.machine().is_hovered(),
+        "synthetic entry marks the pointer hovered"
+    );
+    let (_, hover_delay) = session
+        .platform()
+        .pending_timer(TimerKind::HoverEnter)
+        .expect("synthetic entry starts the normal hover delay");
+    assert_eq!(hover_delay, Duration::from_millis(100));
+
+    let hover = session
+        .platform_mut()
+        .fire_timer(TimerKind::HoverEnter)
+        .expect("normal hover delay fires");
+    session.dispatch(hover);
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+}
+
+#[test]
+fn synthetic_entry_is_cancelled_when_the_pointer_leaves_before_the_debounce() {
+    let mut session = session();
+    session.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: true,
+    });
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::SyntheticHoverEnter)
+            .is_some()
+    );
+
+    session.dispatch(PlatformEvent::PointerLeftNotch);
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::SyntheticHoverEnter)
+            .is_none(),
+        "leaving must cancel a pending synthetic entry"
+    );
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+}
+
+#[test]
+fn deliberate_escape_dismissal_requires_a_leave_before_reopening() {
+    let mut session = session();
+    session.dispatch(PlatformEvent::ToggleNotch);
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+
+    session.dispatch(PlatformEvent::EscapePressed);
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(!session.machine().is_hovered());
+
+    // Re-arming with the cursor still parked inside must not synthesize an entry.
+    session.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: true,
+    });
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::SyntheticHoverEnter)
+            .is_none(),
+        "a deliberate dismissal fences synthetic entry"
+    );
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    assert_eq!(
+        session.machine().phase(),
+        NotchPhase::WarmDormant,
+        "no enter may reopen while the dismissal fence stands"
+    );
+
+    // A real leave releases the fence; the next inside re-arm may synthesize again.
+    session.dispatch(PlatformEvent::PointerLeftNotch);
+    session.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: true,
+    });
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::SyntheticHoverEnter)
+            .is_some(),
+        "after the leave, a parked cursor may be synthesized again"
+    );
+}
+
+#[test]
+fn arming_outside_clears_the_dismissal_fence() {
+    let mut session = session();
+    session.dispatch(PlatformEvent::ToggleNotch);
+    session.dispatch(PlatformEvent::EscapePressed);
+
+    // The cursor was outside the wake band when the monitor re-armed: nothing to leave.
+    session.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: false,
+    });
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::SyntheticHoverEnter)
+            .is_none()
+    );
+
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    assert!(
+        session.machine().is_hovered(),
+        "an outside re-arm releases the fence so a real entry works"
+    );
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::HoverEnter)
+            .is_some()
+    );
+}
+
+#[test]
+fn a_phase_transition_resets_hovered_so_stale_hover_cannot_suppress_the_next_open() {
+    let mut session = NotchSession::start(
+        NotchConfig {
+            hover_delay: Duration::from_millis(200),
+            ..NotchConfig::default()
+        },
+        FakePlatform::new(vec![macbook_display()]),
+    );
+    session.dispatch(PlatformEvent::MediaActivityChanged { active: true });
+    assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
+
+    // Hover the pill; the hover timer is armed while the pointer stays inside.
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    assert!(session.machine().is_hovered());
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::HoverEnter)
+            .is_some()
+    );
+
+    // Media stops before the timer fires: the transition into WarmDormant must reset hover
+    // state so a stale `hovered = true` cannot swallow the next pointer entry.
+    session.dispatch(PlatformEvent::MediaActivityChanged { active: false });
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(!session.machine().is_hovered());
+
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    assert!(session.machine().is_hovered());
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::HoverEnter)
+            .is_some(),
+        "the next open must not be suppressed by stale hover state"
+    );
+}
+
+#[test]
+fn expanding_clears_the_dismissal_fence_and_synthetic_timer() {
+    let mut session = session();
+    session.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: true,
+    });
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::SyntheticHoverEnter)
+            .is_some()
+    );
+
+    // An explicit open wins over the debounce and leaves no synthetic timer behind.
+    session.dispatch(PlatformEvent::ToggleNotch);
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::SyntheticHoverEnter)
+            .is_none()
+    );
+    assert!(session.platform().commands().iter().any(|c| matches!(
+        c,
+        PlatformCommand::CancelTimer {
+            kind: TimerKind::SyntheticHoverEnter
+        }
+    )));
+}

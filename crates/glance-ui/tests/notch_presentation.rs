@@ -1,0 +1,210 @@
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use glance_core::display::{NotchDimensions, NotchGeometry};
+use glance_core::machine::{NotchConfig, NotchPhase};
+use glance_core::platform::{PlatformCommand, PlatformEvent};
+use glance_ui::notch_shell::{
+    KEY_NOTCH_CONTENT, KEY_NOTCH_SILHOUETTE, NotchShellState, on_key, poll, view,
+};
+use rune::{Env, Runtime};
+
+fn make_runtime() -> (Runtime<NotchShellState>, Arc<Mutex<Vec<PlatformCommand>>>) {
+    let commands = Arc::new(Mutex::new(Vec::new()));
+    let sink_log = Arc::clone(&commands);
+    let state = NotchShellState::new(
+        NotchConfig {
+            hover_delay: Duration::ZERO,
+            leave_delay: Duration::ZERO,
+            deep_dormant_timeout: Duration::from_secs(60),
+        },
+        NotchGeometry::macbook_pro_default(),
+    )
+    .with_command_sink(Arc::new(move |cmd| {
+        if let Ok(mut guard) = sink_log.lock() {
+            guard.push(cmd);
+        }
+    }));
+    let mut rt = Runtime::new(
+        state,
+        view,
+        NotchDimensions::overlay_canvas_size(),
+        Env::new(true, 2.0),
+    );
+    rt.poll = Some(poll);
+    rt.on_key = Some(on_key);
+    rt.frame(0.0);
+    (rt, commands)
+}
+
+fn step_seconds(rt: &mut Runtime<NotchShellState>, seconds: f64) {
+    let steps = (seconds * 120.0).ceil() as usize;
+    for _ in 0..steps {
+        rt.frame(1.0 / 120.0);
+    }
+}
+
+fn rect_approx(actual: [f32; 4], expected: [f32; 4], eps: f32) {
+    for i in 0..4 {
+        assert!(
+            (actual[i] - expected[i]).abs() <= eps,
+            "rect mismatch at index {i}: actual={actual:?}, expected={expected:?}"
+        );
+    }
+}
+
+fn expand_from_compact(rt: &mut Runtime<NotchShellState>) {
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaActivityChanged { active: true }, tx);
+    });
+    step_seconds(rt, 0.3);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::CompactPill);
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::ToggleNotch, tx);
+    });
+}
+
+#[test]
+fn expansion_trace_keeps_the_previous_shape_then_grows_with_a_fixed_center_and_top() {
+    let (mut rt, _) = make_runtime();
+    expand_from_compact(&mut rt);
+
+    // First visible expanded frame: exactly the compact pill shape, centered in 680 x 220.
+    rt.frame(1.0 / 120.0);
+    let (first, _) = rt
+        .presented(KEY_NOTCH_SILHOUETTE)
+        .expect("first expanded frame must show the shell");
+    rect_approx(first, [180.0, 0.0, 320.0, 38.0], 0.6);
+    assert!(
+        rt.presented(KEY_NOTCH_CONTENT).is_none(),
+        "expanded content must not mount before the shell is substantially open"
+    );
+
+    let mut last = first;
+    let mut content_seen = false;
+    let mut frames = 0;
+    while frames < 120 {
+        rt.frame(1.0 / 120.0);
+        let (rect, _) = rt
+            .presented(KEY_NOTCH_SILHOUETTE)
+            .expect("the shell must stay present while growing");
+        assert!(
+            rect[2] + 0.05 >= last[2],
+            "width must grow monotonically: prev={last:?} now={rect:?} frame={frames}"
+        );
+        assert!(
+            rect[3] + 0.05 >= last[3],
+            "height must grow monotonically: prev={last:?} now={rect:?} frame={frames}"
+        );
+        assert!(
+            (rect[0] + rect[2] * 0.5 - 340.0).abs() <= 0.6,
+            "the shell center must stay fixed at x=340: {rect:?} frame={frames}"
+        );
+        assert!(
+            (rect[1] - 0.0).abs() <= 0.01,
+            "the shell must stay flush with the display top: {rect:?}"
+        );
+        if let Some((content, _)) = rt.presented(KEY_NOTCH_CONTENT) {
+            content_seen = true;
+            assert!(
+                content[0] >= 20.0 - 0.6
+                    && content[0] + content[2] <= 660.0 + 0.6
+                    && content[1] + content[3] <= 190.0 + 0.6,
+                "expanded content is laid out for the final shell, and the shell's rectangular \
+                 clip keeps it inside during the grow: content={content:?} shell={rect:?}"
+            );
+            assert!(
+                rect[2] > 560.0,
+                "content must not mount until the shell is substantially open: {rect:?}"
+            );
+        }
+        last = rect;
+        frames += 1;
+        if rect[2] >= 639.5 && rect[3] >= 189.5 && content_seen {
+            break;
+        }
+    }
+
+    rect_approx(last, [20.0, 0.0, 640.0, 190.0], 0.6);
+    assert!(content_seen, "expanded content must mount once open");
+    assert!(
+        rt.elements().iter().all(|e| e.blur == 0.0),
+        "the grow presentation must not allocate offscreen blur layers"
+    );
+}
+
+#[test]
+fn collapse_shrinks_in_place_before_resizing_or_hiding_the_overlay() {
+    let (mut rt, commands) = make_runtime();
+    expand_from_compact(&mut rt);
+    step_seconds(&mut rt, 0.6);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::ExpandedNotch);
+
+    commands.lock().expect("commands lock").clear();
+    rt.update(|state, tx| {
+        // Stop live media while expanded so Escape shrinks all the way into the closed notch.
+        let _ = state.dispatch(PlatformEvent::MediaActivityChanged { active: false }, tx);
+    });
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(1.0 / 120.0);
+
+    assert_eq!(rt.state.machine().phase(), NotchPhase::WarmDormant);
+    let (shrinking, _) = rt
+        .presented(KEY_NOTCH_SILHOUETTE)
+        .expect("collapse must keep the shell visible while it shrinks");
+    assert!(
+        shrinking[2] > 0.0,
+        "the collapse frame still renders the shell"
+    );
+    assert!(
+        rt.hit_regions().is_empty(),
+        "a collapsing shell must not accept pointer input"
+    );
+    assert!(
+        !commands.lock().expect("commands lock").iter().any(|cmd| {
+            matches!(
+                cmd,
+                PlatformCommand::ResizeOverlay { width, .. } if *width < 680.0
+            ) || matches!(cmd, PlatformCommand::EnterWarmDormant)
+        }),
+        "the overlay must not resize or hide before the shell has landed"
+    );
+
+    // Within the collapse settle window the platform handoff runs exactly once.
+    step_seconds(&mut rt, 0.30);
+    assert!(rt.presented(KEY_NOTCH_SILHOUETTE).is_none());
+    let log = commands.lock().expect("commands lock");
+    assert!(log.iter().any(|cmd| matches!(
+        cmd,
+        PlatformCommand::ResizeOverlay { width, height }
+            if (*width, *height) == NotchDimensions::warm_dormant_canvas_size()
+    )));
+    assert!(log.contains(&PlatformCommand::EnterWarmDormant));
+}
+
+#[test]
+fn reduced_motion_settles_on_the_expanded_shape_without_a_grow_trace() {
+    let (mut rt, _) = make_runtime();
+    rt.set_system_reduced_motion(true);
+    expand_from_compact(&mut rt);
+
+    rt.frame(1.0 / 120.0);
+    let (first, _) = rt
+        .presented(KEY_NOTCH_SILHOUETTE)
+        .expect("reduced motion shows the shell immediately");
+    rect_approx(first, [20.0, 0.0, 640.0, 190.0], 0.6);
+    assert!(
+        rt.presented(KEY_NOTCH_CONTENT).is_some(),
+        "reduced motion mounts the expanded content with the shell"
+    );
+    for _ in 0..10 {
+        rt.frame(1.0 / 120.0);
+        let (rect, _) = rt
+            .presented(KEY_NOTCH_SILHOUETTE)
+            .expect("reduced motion keeps the shell");
+        rect_approx(rect, [20.0, 0.0, 640.0, 190.0], 0.6);
+    }
+}

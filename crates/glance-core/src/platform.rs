@@ -17,6 +17,9 @@ use crate::shelf::{ShelfItem, ThumbnailImage};
 pub enum TimerKind {
     /// Hover-to-expand delay before opening from dormant or compact pill.
     HoverEnter,
+    /// Short debounce after the passive edge monitor re-arms with the cursor already inside,
+    /// synthesizing a pointer entry so a parked cursor reliably opens the notch.
+    SyntheticHoverEnter,
     /// Grace delay after pointer leaves the expanded notch before collapsing.
     HoverLeave,
     /// Quiet window in `WarmDormant` before parking the Metal surface in `DeepDormant`.
@@ -77,6 +80,9 @@ pub enum PlatformEvent {
     PointerEnteredNotch,
     /// Pointer left the notch silhouette or top-center passive wake zone.
     PointerLeftNotch,
+    /// The passive edge monitor just re-armed; `pointer_inside` reports whether the cursor is
+    /// already within the wake band (used to debounce a synthetic entry).
+    PointerWakeArmed { pointer_inside: bool },
     /// A file/content drag entered the top-center notch wake zone or drop target.
     DragEnteredNotch,
     /// The active file/content drag left the notch wake zone or finished.
