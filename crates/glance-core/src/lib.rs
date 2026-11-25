@@ -8,6 +8,7 @@ pub mod drop;
 pub mod machine;
 pub mod media;
 pub mod platform;
+pub mod presentation;
 pub mod settings;
 pub mod share;
 pub mod shelf;
