@@ -144,6 +144,16 @@ impl MusicLiveVisuals {
         self.spectrum_burst_until = None;
     }
 
+    /// Shortens an in-flight intro burst to at most `max_secs` from `now_secs`.
+    ///
+    /// When Reduce Motion turns on mid-burst, the burst may not restart or extend: it only
+    /// finishes on the reduced feedback window. `min` keeps repeated calls idempotent.
+    pub fn clamp_spectrum_burst(&mut self, now_secs: f64, max_secs: f64) {
+        if let Some(until) = self.spectrum_burst_until {
+            self.spectrum_burst_until = Some(until.min(now_secs + max_secs.max(0.0)));
+        }
+    }
+
     pub fn artwork_pixel_size(&self) -> (u32, u32) {
         self.artwork.size()
     }
