@@ -1327,11 +1327,10 @@ fn wire_overlay_command_sink(
         PlatformCommand::ParkGpuSurface => {
             cmd_phase.store(encode_phase(NotchPhase::DeepDormant), Ordering::Relaxed);
             // Configured with `release_gpu_when_hidden()`: hiding immediately drops the Metal
-            // surface, CAMetalLayer drawables, NSPanel, Gpu, and Renderer on macOS.
+            // surface, CAMetalLayer drawables, NSPanel, Gpu, and Renderer on macOS. The native
+            // elapsed/seek view is retained only until the panel's next recreation installs a
+            // fresh one; it holds no window and no backing store while hidden.
             cmd_overlay.hide();
-            // Release the native elapsed/seek view together with the panel; on_created installs
-            // a fresh one on the next show.
-            glance_macos::media_time::clear_media_time_overlay();
             // Return pages freed by the dropped surface/renderer to XNU promptly.
             glance_macos::memory::schedule_deferred_malloc_trim(200);
         }
