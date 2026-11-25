@@ -4,6 +4,7 @@ pub mod battery;
 pub mod calendar;
 pub mod config;
 pub mod display;
+pub mod drop;
 pub mod machine;
 pub mod media;
 pub mod platform;

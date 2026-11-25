@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use glance_core::display::{DisplayGeometry, Rect};
+use glance_core::drop::DropZone;
 use glance_core::machine::{NotchConfig, NotchPhase, NotchSession, NotchTab};
 use glance_core::platform::{FakePlatform, PlatformCommand, PlatformEvent, TimerKind, TrayAction};
 use glance_core::share::{ShareAnchor, ShareFileSpec, ShareOutcome, ShareTarget};
@@ -64,42 +65,51 @@ fn startup_and_idle_emit_zero_sharing_commands() {
 }
 
 #[test]
-fn dropping_files_on_airdrop_invokes_airdrop_without_staging_fences_collapse_and_clears_on_completion()
- {
+fn airdrop_zone_highlight_is_zone_explicit_and_staged_share_fences_collapse_until_done() {
     let mut session = NotchSession::start(fast_config(), FakePlatform::new(vec![mbp_display()]));
     session.dispatch(PlatformEvent::ToggleNotch);
     session.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf));
     session.dispatch(PlatformEvent::PointerEnteredNotch);
-    session.dispatch(PlatformEvent::AirDropDropHoverChanged { hovering: true });
-    assert!(session.machine().share().is_drop_hovered());
+    session.dispatch(PlatformEvent::DropSessionChanged {
+        active: true,
+        zone: Some(DropZone::AirDrop),
+    });
+    assert!(session.machine().drop().is_airdrop_highlighted());
+    assert!(!session.machine().drop().is_shelf_highlighted());
 
+    // Ticket #14: an AirDrop-zone drop must neither stage nor start a share yet.
     session.platform_mut().clear_commands();
     let p1 = PathBuf::from("/Users/tester/Desktop/Deck.pdf");
     let p2 = PathBuf::from("/Users/tester/Desktop/Photo.png");
-    let p1_dup = PathBuf::from("/Users/tester/Desktop/./Deck.pdf");
-
-    session.dispatch(PlatformEvent::AirDropFilesDropped {
-        paths: vec![p1.clone(), p2.clone(), p1_dup],
+    session.dispatch(PlatformEvent::DropFilesDropped {
+        zone: DropZone::AirDrop,
+        paths: vec![p1.clone(), p2.clone()],
     });
-
-    // Must NOT stage dropped files onto the File Shelf.
     assert!(
         session.machine().shelf().is_empty(),
-        "dropping onto AirDrop zone must not require or trigger Shelf staging"
+        "dropping onto AirDrop zone must not stage onto the Shelf"
     );
     assert!(
         !session.platform().commands().iter().any(|c| matches!(
             c,
-            PlatformCommand::SaveShelf(_) | PlatformCommand::PrepareShelfItem { .. }
+            PlatformCommand::SaveShelf(_)
+                | PlatformCommand::PrepareShelfItem { .. }
+                | PlatformCommand::ShareItems { .. }
         )),
-        "AirDrop drop must not persist or prepare Shelf items"
+        "ticket #14 must neither persist Shelf items nor start AirDrop"
     );
-    assert!(!session.machine().share().is_drop_hovered());
-    assert!(session.machine().share().is_active());
-    assert!(
-        session.machine().is_close_fenced(),
-        "active AirDrop session must activate auto-close fence"
-    );
+    assert!(!session.machine().drop().is_active());
+
+    // Quick AirDrop of already-staged items still fences auto-collapse until completion.
+    session.dispatch(PlatformEvent::ShelfItemsLoaded(vec![
+        ShelfItem::from_path(&p1),
+        ShelfItem::from_path(&p2),
+    ]));
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::ShareStagedShelfItems {
+        target: ShareTarget::AirDrop,
+        anchor: None,
+    });
 
     let session_id = session
         .platform()
@@ -131,7 +141,11 @@ fn dropping_files_on_airdrop_invokes_airdrop_without_staging_fences_collapse_and
             }
             _ => None,
         })
-        .expect("AirDrop drop must emit ShareItems { target: AirDrop }");
+        .expect("staged quick AirDrop must emit ShareItems { target: AirDrop }");
+    assert!(
+        session.machine().is_close_fenced(),
+        "active AirDrop session must activate auto-close fence"
+    );
 
     // Moving pointer outside the notch while AirDrop sheet is open must NOT collapse Glance!
     session.dispatch(PlatformEvent::PointerLeftNotch);
@@ -171,8 +185,13 @@ fn share_cancelled_and_share_failed_clear_fence_cleanly_and_resume_collapse() {
 
     // 1. Cancelled share resets quietly and resumes collapse on pointer leave.
     session.platform_mut().clear_commands();
-    session.dispatch(PlatformEvent::AirDropFilesDropped {
-        paths: vec![PathBuf::from("/Users/tester/Desktop/Notes.txt")],
+    let notes = ShelfItem::from_path("/Users/tester/Desktop/Notes.txt");
+    let notes_id = notes.id.clone();
+    session.dispatch(PlatformEvent::ShelfItemsLoaded(vec![notes]));
+    session.dispatch(PlatformEvent::ShareShelfItem {
+        id: notes_id,
+        target: ShareTarget::AirDrop,
+        anchor: None,
     });
     let s1 = session
         .machine()
@@ -203,8 +222,13 @@ fn share_cancelled_and_share_failed_clear_fence_cleanly_and_resume_collapse() {
     session.dispatch(PlatformEvent::ToggleNotch);
     session.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf));
     session.dispatch(PlatformEvent::PointerEnteredNotch);
-    session.dispatch(PlatformEvent::AirDropFilesDropped {
-        paths: vec![PathBuf::from("/Users/tester/Desktop/Missing.pdf")],
+    let missing = ShelfItem::from_path("/Users/tester/Desktop/Missing.pdf");
+    let missing_id = missing.id.clone();
+    session.dispatch(PlatformEvent::ShelfItemsLoaded(vec![missing]));
+    session.dispatch(PlatformEvent::ShareShelfItem {
+        id: missing_id,
+        target: ShareTarget::AirDrop,
+        anchor: None,
     });
     let s2 = session
         .machine()
@@ -350,7 +374,10 @@ fn quick_share_of_staged_items_empty_guards_reentrant_fencing_and_teardown_clean
         target: ShareTarget::AirDrop,
         anchor: None,
     });
-    session.dispatch(PlatformEvent::AirDropFilesDropped { paths: Vec::new() });
+    session.dispatch(PlatformEvent::DropFilesDropped {
+        zone: DropZone::AirDrop,
+        paths: Vec::new(),
+    });
     session.dispatch(PlatformEvent::ShareShelfItem {
         id: "nonexistent".into(),
         target: ShareTarget::SystemShare,

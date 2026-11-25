@@ -10,6 +10,7 @@ use crate::display::{
     DisplayFullscreenState, DisplayGeometry, DisplaySelection, NotchDimensions, NotchGeometry,
     resolve_target_display, should_auto_hide_for_fullscreen,
 };
+use crate::drop::{DropState, DropTarget, DropZone};
 use crate::media::{MediaCommand, MediaProvider, MediaState, MediaTrack, OklchAccent};
 use crate::platform::{
     OverlayInputMode, PlatformBridge, PlatformCommand, PlatformEvent, SettingsTab, TimerKind,
@@ -94,7 +95,7 @@ pub struct NotchMachine {
     phase: NotchPhase,
     active_tab: NotchTab,
     hovered: bool,
-    dragging: bool,
+    drop: DropState,
     /// Set by a deliberate dismissal (Escape or explicit toggle-close); cleared only by a
     /// real pointer leave or by re-arming the monitor with the cursor outside the band.
     dismissed: bool,
@@ -152,7 +153,7 @@ impl NotchMachine {
             phase: NotchPhase::WarmDormant,
             active_tab: NotchTab::Home,
             hovered: false,
-            dragging: false,
+            drop: DropState::new(),
             dismissed: false,
             media_active: false,
             close_fenced: false,
@@ -260,7 +261,17 @@ impl NotchMachine {
     }
 
     pub const fn is_dragging(&self) -> bool {
-        self.dragging
+        self.drop.is_active()
+    }
+
+    /// The single drop truth: active drag + explicit zone under the pointer.
+    pub const fn drop(&self) -> &DropState {
+        &self.drop
+    }
+
+    /// Directly configures the drop target for deterministic headless `--scene` snapshots.
+    pub fn set_drop_for_scene(&mut self, target: DropTarget) {
+        self.drop.apply(target);
     }
 
     pub const fn has_live_activity(&self) -> bool {
@@ -417,10 +428,10 @@ impl NotchMachine {
     pub fn set_phase_for_scene(&mut self, phase: NotchPhase) {
         self.phase = phase;
         self.hovered = false;
-        self.dragging = false;
+        self.drop.clear();
         self.dismissed = false;
         self.close_fenced = false;
-        self.share.set_for_scene(false, None, None);
+        self.share.set_for_scene(None, None);
         self.display_suspended = false;
         self.fullscreen_states.clear();
         self.media_active = matches!(phase, NotchPhase::CompactPill);
@@ -450,8 +461,14 @@ impl NotchMachine {
             PlatformEvent::PointerWakeArmed { pointer_inside } => {
                 self.on_pointer_wake_armed(pointer_inside)
             }
-            PlatformEvent::DragEnteredNotch => self.on_drag_entered(),
-            PlatformEvent::DragLeftNotch => self.on_drag_left(),
+            PlatformEvent::DragEnteredNotch => self.on_drag_wake(),
+            PlatformEvent::DragLeftNotch => self.on_drop_session_changed(false, None),
+            PlatformEvent::DropSessionChanged { active, zone } => {
+                self.on_drop_session_changed(active, zone)
+            }
+            PlatformEvent::DropFilesDropped { zone, paths } => {
+                self.on_drop_files_dropped(zone, paths)
+            }
             PlatformEvent::NotchClicked | PlatformEvent::ToggleNotch => self.on_toggle(),
             PlatformEvent::EscapePressed => self.on_escape(),
             PlatformEvent::MediaActivityChanged { active } => self.on_media_activity(active),
@@ -499,35 +516,6 @@ impl NotchMachine {
                 }
                 effects
             }
-            PlatformEvent::ShelfDropHoverChanged { hovering } => {
-                self.shelf.on_drop_hover_changed(hovering);
-                if self.phase != NotchPhase::ExpandedNotch {
-                    Effects::none()
-                } else if hovering {
-                    self.cancel_hover_leave()
-                } else {
-                    self.maybe_schedule_collapse()
-                }
-            }
-            PlatformEvent::ShelfFilesDropped { paths } => {
-                let was_shelf = self.is_expanded() && self.active_tab == NotchTab::Shelf;
-                self.dragging = false;
-                self.hovered = true;
-                self.share.on_drop_hover_changed(false);
-                self.active_tab = NotchTab::Shelf;
-                let drop_effects = self.shelf.on_files_dropped(paths);
-                let mut effects = if self.phase != NotchPhase::ExpandedNotch {
-                    self.expand()
-                } else {
-                    let mut e = self.cancel_hover_leave();
-                    if !was_shelf {
-                        e.extend(self.shelf.request_visible_thumbnails());
-                    }
-                    e
-                };
-                effects.extend(drop_effects);
-                effects
-            }
             PlatformEvent::ShelfItemPrepared {
                 id,
                 canonical_path,
@@ -552,17 +540,6 @@ impl NotchMachine {
                 page,
                 self.is_expanded() && self.active_tab == NotchTab::Shelf,
             ),
-            PlatformEvent::AirDropDropHoverChanged { hovering } => {
-                self.share.on_drop_hover_changed(hovering);
-                if self.phase != NotchPhase::ExpandedNotch {
-                    Effects::none()
-                } else if hovering {
-                    self.cancel_hover_leave()
-                } else {
-                    self.maybe_schedule_collapse()
-                }
-            }
-            PlatformEvent::AirDropFilesDropped { paths } => self.on_airdrop_files_dropped(paths),
             PlatformEvent::ShareShelfItem { id, target, anchor } => {
                 self.on_share_shelf_item(&id, target, anchor)
             }
@@ -711,7 +688,7 @@ impl NotchMachine {
                 }
                 if cleared_hover
                     && self.phase == NotchPhase::WarmDormant
-                    && !self.dragging
+                    && !self.drop.is_active()
                     && self.pending_deep_dormant.is_none()
                 {
                     if self.config.deep_dormant_timeout.is_zero() {
@@ -737,13 +714,12 @@ impl NotchMachine {
 
     fn enter_suspended(&mut self) -> Effects<PlatformCommand> {
         self.hovered = false;
-        self.dragging = false;
+        self.drop.clear();
         self.dismissed = false;
         self.close_fenced = false;
         let mut effects = self.share.cancel_active();
         effects.extend(self.cancel_all_timers());
         self.phase = NotchPhase::DeepDormant;
-        self.shelf.set_notch_dragging(false);
         let _ = self.shelf.clear_thumbnails();
         self.media.clear_artwork_cache();
         effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
@@ -762,7 +738,7 @@ impl NotchMachine {
         }
         if self.dismissed
             || self.hovered
-            || self.dragging
+            || self.drop.is_active()
             || self.display_suspended
             || self.is_fullscreen_auto_hidden()
             || !self.phase.is_dormant()
@@ -811,7 +787,7 @@ impl NotchMachine {
         effects.extend(match self.phase {
             NotchPhase::WarmDormant => {
                 let mut e = self.cancel_hover_enter();
-                if !self.dragging && self.pending_deep_dormant.is_none() {
+                if !self.drop.is_active() && self.pending_deep_dormant.is_none() {
                     if self.config.deep_dormant_timeout.is_zero() {
                         e.extend(self.enter_deep_dormant(false));
                     } else {
@@ -826,52 +802,102 @@ impl NotchMachine {
         effects
     }
 
-    fn on_drag_entered(&mut self) -> Effects<PlatformCommand> {
+    /// Passive top-edge drag wake. It must never downgrade an already zone-accurate session
+    /// reported by the native drop view back to the neutral shell.
+    fn on_drag_wake(&mut self) -> Effects<PlatformCommand> {
+        if self.drop.is_active() {
+            return Effects::none();
+        }
+        self.on_drop_session_changed(true, None)
+    }
+
+    fn on_drop_session_changed(
+        &mut self,
+        active: bool,
+        zone: Option<DropZone>,
+    ) -> Effects<PlatformCommand> {
         if self.display_suspended {
             return Effects::none();
         }
-        if self.dragging
-            && self.phase == NotchPhase::ExpandedNotch
-            && self.active_tab == NotchTab::Shelf
-        {
+        let was_active = self.drop.is_active();
+        let changed = self.drop.apply(DropTarget { active, zone });
+        if !active {
+            if !changed {
+                return Effects::none();
+            }
+            return match self.phase {
+                NotchPhase::ExpandedNotch => self.maybe_schedule_collapse(),
+                NotchPhase::WarmDormant if !self.hovered && self.pending_deep_dormant.is_none() => {
+                    if self.config.deep_dormant_timeout.is_zero() {
+                        self.enter_deep_dormant(false)
+                    } else {
+                        self.arm_deep_dormant()
+                    }
+                }
+                NotchPhase::WarmDormant | NotchPhase::DeepDormant | NotchPhase::CompactPill => {
+                    Effects::none()
+                }
+            };
+        }
+
+        if was_active {
+            // Zone-only changes are pure highlight revisions; keeping the open shell and its
+            // thumbnails untouched is what makes drag tracking cheap and flicker-free.
             return Effects::none();
         }
-        self.dragging = true;
+
+        let was_shelf = self.is_expanded() && self.active_tab == NotchTab::Shelf;
         self.active_tab = NotchTab::Shelf;
-        self.shelf.set_notch_dragging(true);
         match self.phase {
             NotchPhase::WarmDormant | NotchPhase::DeepDormant | NotchPhase::CompactPill => {
                 self.expand()
             }
             NotchPhase::ExpandedNotch => {
                 let mut effects = self.cancel_hover_leave();
-                effects.extend(self.shelf.request_visible_thumbnails());
+                if !was_shelf {
+                    effects.extend(self.shelf.request_visible_thumbnails());
+                }
                 effects
             }
         }
     }
 
-    fn on_drag_left(&mut self) -> Effects<PlatformCommand> {
-        if !self.dragging {
-            self.shelf.set_notch_dragging(false);
+    fn on_drop_files_dropped(
+        &mut self,
+        zone: DropZone,
+        paths: Vec<std::path::PathBuf>,
+    ) -> Effects<PlatformCommand> {
+        if self.display_suspended {
             return Effects::none();
         }
-        self.dragging = false;
-        self.shelf.set_notch_dragging(false);
-        match self.phase {
-            NotchPhase::ExpandedNotch => self.maybe_schedule_collapse(),
-            NotchPhase::WarmDormant => {
-                if !self.hovered && self.pending_deep_dormant.is_none() {
-                    if self.config.deep_dormant_timeout.is_zero() {
-                        self.enter_deep_dormant(false)
-                    } else {
-                        self.arm_deep_dormant()
+        let was_shelf = self.is_expanded() && self.active_tab == NotchTab::Shelf;
+        self.drop.clear();
+        self.hovered = true;
+        self.active_tab = NotchTab::Shelf;
+        match zone {
+            DropZone::Shelf => {
+                let drop_effects = self.shelf.on_files_dropped(paths);
+                let mut effects = if self.phase != NotchPhase::ExpandedNotch {
+                    self.expand()
+                } else {
+                    let mut e = self.cancel_hover_leave();
+                    if !was_shelf {
+                        e.extend(self.shelf.request_visible_thumbnails());
                     }
+                    e
+                };
+                effects.extend(drop_effects);
+                effects
+            }
+            DropZone::AirDrop => {
+                // Ticket #15 owns AirDrop drop routing. Until then an AirDrop-zone drop is
+                // deliberately inert: never staged, never shared, never persisted.
+                if self.phase == NotchPhase::ExpandedNotch {
+                    self.maybe_schedule_collapse()
                 } else {
                     Effects::none()
                 }
             }
-            NotchPhase::DeepDormant | NotchPhase::CompactPill => Effects::none(),
         }
     }
 
@@ -885,9 +911,8 @@ impl NotchMachine {
             }
             NotchPhase::ExpandedNotch => {
                 self.hovered = false;
-                self.dragging = false;
+                self.drop.clear();
                 self.dismissed = true;
-                self.shelf.set_notch_dragging(false);
                 let mut effects = self.share.cancel_active();
                 effects.extend(self.collapse_from_expanded());
                 effects
@@ -899,9 +924,8 @@ impl NotchMachine {
         match self.phase {
             NotchPhase::ExpandedNotch => {
                 self.hovered = false;
-                self.dragging = false;
+                self.drop.clear();
                 self.dismissed = true;
-                self.shelf.set_notch_dragging(false);
                 let mut effects = self.share.cancel_active();
                 effects.extend(self.collapse_from_expanded());
                 effects
@@ -910,40 +934,6 @@ impl NotchMachine {
                 Effects::none()
             }
         }
-    }
-
-    fn on_airdrop_files_dropped(
-        &mut self,
-        paths: Vec<std::path::PathBuf>,
-    ) -> Effects<PlatformCommand> {
-        if self.display_suspended {
-            return Effects::none();
-        }
-        self.dragging = false;
-        self.shelf.set_notch_dragging(false);
-        let items: Vec<ShareFileSpec> = paths
-            .into_iter()
-            .map(|path| ShareFileSpec {
-                path,
-                bookmark_b64: None,
-            })
-            .collect();
-        let share_effects = self.share.begin_share(ShareTarget::AirDrop, items, None);
-        if share_effects.is_empty() {
-            return if self.phase == NotchPhase::ExpandedNotch {
-                self.maybe_schedule_collapse()
-            } else {
-                Effects::none()
-            };
-        }
-        self.active_tab = NotchTab::Shelf;
-        let mut effects = if self.phase != NotchPhase::ExpandedNotch {
-            self.expand()
-        } else {
-            self.cancel_hover_leave()
-        };
-        effects.extend(share_effects);
-        effects
     }
 
     fn on_share_shelf_item(
@@ -1132,9 +1122,8 @@ impl NotchMachine {
 
     fn on_force_deep_dormant(&mut self) -> Effects<PlatformCommand> {
         self.hovered = false;
-        self.dragging = false;
+        self.drop.clear();
         self.close_fenced = false;
-        self.shelf.set_notch_dragging(false);
         let mut effects = self.share.cancel_active();
         effects.extend(self.battery.dismiss_alert());
         if self.phase == NotchPhase::DeepDormant {
@@ -1277,9 +1266,7 @@ impl NotchMachine {
             TimerKind::HoverLeave => {
                 if self.phase == NotchPhase::ExpandedNotch
                     && !self.hovered
-                    && !self.dragging
-                    && !self.shelf.is_drop_hovered()
-                    && !self.share.is_drop_hovered()
+                    && !self.drop.is_active()
                     && !self.is_close_fenced()
                     && self.pending_hover_leave == Some(attempt)
                 {
@@ -1293,7 +1280,7 @@ impl NotchMachine {
                 if self.phase == NotchPhase::WarmDormant
                     && !self.should_show_compact_pill()
                     && !self.hovered
-                    && !self.dragging
+                    && !self.drop.is_active()
                     && self.pending_deep_dormant == Some(attempt)
                 {
                     self.pending_deep_dormant = None;
@@ -1322,12 +1309,7 @@ impl NotchMachine {
     }
 
     fn maybe_schedule_collapse(&mut self) -> Effects<PlatformCommand> {
-        if self.hovered
-            || self.dragging
-            || self.shelf.is_drop_hovered()
-            || self.share.is_drop_hovered()
-            || self.is_close_fenced()
-        {
+        if self.hovered || self.drop.is_active() || self.is_close_fenced() {
             return Effects::none();
         }
         if self.config.leave_delay.is_zero() {
@@ -1393,7 +1375,7 @@ impl NotchMachine {
         self.hovered = false;
         effects.extend(self.cancel_hover_enter());
 
-        if !self.hovered && !self.dragging && self.config.deep_dormant_timeout.is_zero() {
+        if !self.hovered && !self.drop.is_active() && self.config.deep_dormant_timeout.is_zero() {
             effects.extend(self.enter_deep_dormant(true));
             return effects;
         }
@@ -1404,7 +1386,7 @@ impl NotchMachine {
         effects.push(PlatformCommand::ResizeOverlay { width, height });
         effects.push(PlatformCommand::EnterWarmDormant);
         effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: true });
-        if !self.hovered && !self.dragging {
+        if !self.hovered && !self.drop.is_active() {
             effects.extend(self.arm_deep_dormant());
         }
         effects
@@ -1414,7 +1396,6 @@ impl NotchMachine {
         let mut effects = self.cancel_all_timers();
         self.phase = NotchPhase::DeepDormant;
         self.hovered = false;
-        self.shelf.set_notch_dragging(false);
         let _ = self.shelf.clear_thumbnails();
         self.media.clear_artwork_cache();
         if reset_overlay_input {

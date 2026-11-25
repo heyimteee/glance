@@ -4,6 +4,7 @@ pub mod airdrop;
 pub mod battery;
 pub mod calendar;
 pub mod display;
+pub mod drop;
 pub mod fullscreen;
 pub mod hover;
 pub mod media;
