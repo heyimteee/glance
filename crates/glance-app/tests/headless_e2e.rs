@@ -809,6 +809,9 @@ fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
     let core = find_element_rect(&empty_tree, "notch-core");
     let airdrop = find_element_rect(&empty_tree, "slot-airdrop");
     let shelf = find_element_rect(&empty_tree, "slot-shelf");
+    // The rendered zones must match the shared core drop layout exactly.
+    assert_rect_approx(airdrop, [57.0, 59.4, 154.0, 114.6], 0.6);
+    assert_rect_approx(shelf, [223.0, 59.4, 400.0, 114.6], 0.6);
     assert_rect_contained_in(airdrop, core, "slot-airdrop");
     assert_rect_contained_in(shelf, core, "slot-shelf");
     assert!(
@@ -828,7 +831,26 @@ fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
     assert!(!has_element(&empty_tree, "shelf-drop-badge"));
     assert!(!has_element(&empty_tree, "shelf-grid"));
 
-    // 2. Drop-hover shelf scene: active highlight badge & clear drop feedback.
+    // 2. Neutral drop-ready scene: a drag over the notch shows only the neutral rim.
+    let ready_snap = tmp.path().join("expanded-shelf-drop-ready.png");
+    let ready_tree_path = tmp.path().join("expanded-shelf-drop-ready.json");
+    run_glance(&[
+        "--scene",
+        "expanded-shelf-drop-ready",
+        "--snap",
+        ready_snap.to_str().expect("utf8"),
+        "--tree",
+        ready_tree_path.to_str().expect("utf8"),
+    ]);
+    assert_valid_png(&ready_snap);
+    let ready_tree = read_tree(&ready_tree_path);
+    assert_zero_blurs_and_warnings(&ready_tree);
+    assert!(has_element(&ready_tree, "notch-drop-ready-rim"));
+    assert!(!has_element(&ready_tree, "shelf-drop-badge"));
+    assert!(!has_element(&ready_tree, "airdrop-drop-badge"));
+    assert!(!has_element(&ready_tree, "shelf-grid"));
+
+    // 3. Drop-hover shelf scene: active highlight badge & clear drop feedback.
     let hover_snap = tmp.path().join("expanded-shelf-hover.png");
     let hover_tree_path = tmp.path().join("expanded-shelf-hover.json");
     run_glance(&[
@@ -853,8 +875,38 @@ fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
         hover_shelf,
         "shelf-empty",
     );
+    assert!(has_element(&hover_tree, "notch-drop-ready-rim"));
+    assert!(
+        !has_element(&hover_tree, "airdrop-drop-badge"),
+        "Shelf hover must not highlight AirDrop"
+    );
 
-    // 3. Populated shelf scene: 4 staged cards (2 QuickLook RGBA thumbnails + 2 vector icons).
+    // 4. AirDrop hover scene: only AirDrop highlights.
+    let airdrop_snap = tmp.path().join("expanded-shelf-airdrop-hover.png");
+    let airdrop_tree_path = tmp.path().join("expanded-shelf-airdrop-hover.json");
+    run_glance(&[
+        "--scene",
+        "expanded-shelf-airdrop-hover",
+        "--snap",
+        airdrop_snap.to_str().expect("utf8"),
+        "--tree",
+        airdrop_tree_path.to_str().expect("utf8"),
+    ]);
+    assert_valid_png(&airdrop_snap);
+    let airdrop_tree = read_tree(&airdrop_tree_path);
+    assert_zero_blurs_and_warnings(&airdrop_tree);
+    let airdrop_slot = find_element_rect(&airdrop_tree, "slot-airdrop");
+    assert_rect_contained_in(
+        find_element_rect(&airdrop_tree, "airdrop-drop-badge"),
+        airdrop_slot,
+        "airdrop-drop-badge",
+    );
+    assert!(
+        !has_element(&airdrop_tree, "shelf-drop-badge"),
+        "AirDrop hover must not highlight the Shelf"
+    );
+
+    // 5. Populated shelf scene: 4 staged cards (2 QuickLook RGBA thumbnails + 2 vector icons).
     let pop_snap = tmp.path().join("expanded-shelf-populated.png");
     let pop_tree_path = tmp.path().join("expanded-shelf-populated.json");
     run_glance(&[
@@ -1058,14 +1110,13 @@ fn headless_expanded_shelf_airdrop_hover_and_sharing_scenes_render_cleanly() {
 }
 
 #[test]
-fn headless_script_airdrop_drop_and_context_menu_hold_close_fence_until_dismissed() {
+fn headless_script_airdrop_zone_drop_is_inert_and_quick_share_fences_collapse() {
     let tmp = TempDir::new("airdrop-script");
     let deck_path = "/Users/tester/Desktop/Deck.pdf";
 
-    // 1. Drop onto slot-airdrop, move pointer completely outside notch, wait past 300ms leave_delay:
-    //    notch MUST stay expanded with active sharing badge and empty shelf (no staging!).
+    // 1. Ticket #14: dropping onto the AirDrop zone neither stages nor shares, so the notch
+    //    resumes normal collapse once the pointer leaves.
     let drop_script = tmp.path().join("airdrop-drop.json");
-    let drop_snap = tmp.path().join("airdrop-after-drop.png");
     let drop_tree_path = tmp.path().join("airdrop-after-drop.json");
     fs::write(
         &drop_script,
@@ -1085,44 +1136,67 @@ fn headless_script_airdrop_drop_and_context_menu_hold_close_fence_until_dismisse
         drop_script.to_str().expect("utf8"),
         "--at",
         "0.90",
-        "--snap",
-        drop_snap.to_str().expect("utf8"),
         "--tree",
         drop_tree_path.to_str().expect("utf8"),
     ]);
-    assert_valid_png(&drop_snap);
     let drop_tree = read_tree(&drop_tree_path);
     assert_zero_blurs_and_warnings(&drop_tree);
+    assert!(
+        !has_element(&drop_tree, "notch-silhouette"),
+        "an inert AirDrop-zone drop must not fence auto-collapse"
+    );
+
+    // 2. Quick AirDrop of staged items holds the close fence until Escape dismisses it.
+    let share_script = tmp.path().join("airdrop-quick-share.json");
+    let share_tree_path = tmp.path().join("airdrop-quick-share-tree.json");
+    fs::write(
+        &share_script,
+        r#"[
+            {"t": 0.05, "type": "click", "key": "airdrop-send-staged"},
+            {"t": 0.25, "type": "move", "x": 8, "y": 205}
+        ]"#,
+    )
+    .expect("write quick share script");
+    run_glance(&[
+        "--scene",
+        "expanded-shelf-populated",
+        "--script",
+        share_script.to_str().expect("utf8"),
+        "--at",
+        "0.90",
+        "--snap",
+        tmp.path()
+            .join("airdrop-quick-share.png")
+            .to_str()
+            .expect("utf8"),
+        "--tree",
+        share_tree_path.to_str().expect("utf8"),
+    ]);
+    let share_tree = read_tree(&share_tree_path);
+    assert_zero_blurs_and_warnings(&share_tree);
     assert_rect_approx(
-        find_element_rect(&drop_tree, "notch-silhouette"),
+        find_element_rect(&share_tree, "notch-silhouette"),
         [20.0, 0.0, 640.0, 190.0],
         0.5,
     );
     assert!(
-        has_element(&drop_tree, "airdrop-status-badge"),
-        "dropping onto AirDrop must show active sharing status and fence auto-collapse"
-    );
-    assert!(
-        has_element(&drop_tree, "shelf-empty"),
-        "dropping onto AirDrop must NOT stage files onto the File Shelf"
+        has_element(&share_tree, "airdrop-status-badge"),
+        "active quick AirDrop must hold the close fence"
     );
 
-    // 2. Pressing Escape after AirDrop drop cancels active share and collapses to WarmDormant.
     let esc_script = tmp.path().join("airdrop-escape.json");
     let esc_tree_path = tmp.path().join("airdrop-escape.json.tree");
     fs::write(
         &esc_script,
-        format!(
-            r#"[
-                {{"t": 0.05, "drop_files": {{"paths": ["{deck_path}"], "key": "slot-airdrop", "hover": 0.05}}}},
-                {{"t": 0.20, "type": "key", "name": "Escape"}}
-            ]"#
-        ),
+        r#"[
+            {"t": 0.05, "type": "click", "key": "airdrop-send-staged"},
+            {"t": 0.20, "type": "key", "name": "Escape"}
+        ]"#,
     )
     .expect("write escape script");
     run_glance(&[
         "--scene",
-        "expanded-shelf-empty",
+        "expanded-shelf-populated",
         "--script",
         esc_script.to_str().expect("utf8"),
         "--at",

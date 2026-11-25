@@ -9,8 +9,8 @@ use glance_core::share::ShareTarget;
 use glance_core::shelf::ShelfItem;
 use glance_ui::notch_shell::{KEY_NOTCH_CORE, NotchShellState, on_key, poll, view};
 use glance_ui::shelf::{
-    KEY_AIRDROP_DROP_BADGE, KEY_AIRDROP_SLOT, KEY_AIRDROP_STATUS_BADGE, KEY_SHELF_SHARE_ALL,
-    KEY_SHELF_SLOT, shelf_item_key,
+    KEY_AIRDROP_DROP_BADGE, KEY_AIRDROP_SEND_STAGED, KEY_AIRDROP_SLOT, KEY_AIRDROP_STATUS_BADGE,
+    KEY_SHELF_SHARE_ALL, KEY_SHELF_SLOT, shelf_item_key,
 };
 use rune::{Env, Runtime};
 
@@ -84,7 +84,7 @@ fn assert_contained_in(child: [f32; 4], parent: [f32; 4], label: &str) {
 }
 
 #[test]
-fn airdrop_zone_drop_hover_and_drop_files_invoke_airdrop_fence_collapse_and_clear_on_done() {
+fn airdrop_zone_highlight_is_exclusive_and_zone_drops_do_not_stage_or_share() {
     let config = NotchConfig {
         hover_delay: Duration::from_millis(100),
         leave_delay: Duration::from_millis(120),
@@ -96,7 +96,7 @@ fn airdrop_zone_drop_hover_and_drop_files_invoke_airdrop_fence_collapse_and_clea
     let (airdrop, _) = rt.presented(KEY_AIRDROP_SLOT).expect("airdrop slot");
     assert_contained_in(airdrop, core, KEY_AIRDROP_SLOT);
 
-    // 1. Drag files over AirDrop zone -> highlights AirDrop drop badge with zero blurs.
+    // 1. Drag files over AirDrop zone -> only AirDrop highlights, with zero blurs.
     let cx = airdrop[0] + airdrop[2] * 0.5;
     let cy = airdrop[1] + airdrop[3] * 0.5;
     let dropped_path = PathBuf::from("/Users/tester/Desktop/PitchDeck.pdf");
@@ -104,14 +104,15 @@ fn airdrop_zone_drop_hover_and_drop_files_invoke_airdrop_fence_collapse_and_clea
     rt.frame(1.0 / 120.0);
     rt.frame(1.0 / 120.0);
 
-    assert!(rt.state.machine().share().is_drop_hovered());
+    assert!(rt.state.machine().drop().is_airdrop_highlighted());
+    assert!(!rt.state.machine().drop().is_shelf_highlighted());
     let (drop_badge, _) = rt
         .presented(KEY_AIRDROP_DROP_BADGE)
         .expect("airdrop drop badge should render on hover");
     assert_contained_in(drop_badge, airdrop, KEY_AIRDROP_DROP_BADGE);
     assert!(rt.elements().iter().all(|e| e.blur == 0.0));
 
-    // 2. Drop files onto AirDrop zone -> invokes AirDrop directly without staging onto Shelf!
+    // 2. Ticket #14: a drop on the AirDrop zone neither stages nor starts a share yet.
     commands.lock().expect("commands lock").clear();
     rt.drop_files(vec![dropped_path.clone()], Some((cx, cy)));
     rt.frame(1.0 / 120.0);
@@ -121,6 +122,32 @@ fn airdrop_zone_drop_hover_and_drop_files_invoke_airdrop_fence_collapse_and_clea
         rt.state.machine().shelf().is_empty(),
         "dropping onto AirDrop must NOT stage files onto the Shelf"
     );
+    assert!(!rt.state.machine().share().is_active());
+    assert!(!rt.state.machine().is_close_fenced());
+    assert!(
+        !commands
+            .lock()
+            .expect("commands lock")
+            .iter()
+            .any(|c| matches!(
+                c,
+                PlatformCommand::SaveShelf(_)
+                    | PlatformCommand::PrepareShelfItem { .. }
+                    | PlatformCommand::ShareItems { .. }
+            )),
+        "ticket #14 AirDrop drops are inert"
+    );
+
+    // 3. Quick AirDrop of a staged item still fences auto-collapse until completion.
+    let staged = ShelfItem::from_path("/Users/tester/Desktop/PitchDeck.pdf");
+    rt.update(|state, _tx| {
+        state.set_shelf_scene(vec![staged], Vec::new());
+    });
+    rt.frame(1.0 / 120.0);
+    commands.lock().expect("commands lock").clear();
+    click_key(&mut rt, KEY_AIRDROP_SEND_STAGED);
+    rt.frame(1.0 / 120.0);
+
     assert!(rt.state.machine().share().is_active());
     assert!(rt.state.machine().is_close_fenced());
     let (status_badge, _) = rt
@@ -139,12 +166,12 @@ fn airdrop_zone_drop_hover_and_drop_files_invoke_airdrop_fence_collapse_and_clea
                 target: ShareTarget::AirDrop,
                 items,
                 ..
-            } if items.len() == 1 && items[0].path == dropped_path => Some(*session_id),
+            } if items.len() == 1 => Some(*session_id),
             _ => None,
         })
-        .expect("dropping on AirDrop slot must emit ShareItems { target: AirDrop }");
+        .expect("quick AirDrop must emit ShareItems { target: AirDrop }");
 
-    // 3. Pointer moves away outside notch while AirDrop sheet is open -> MUST NOT collapse!
+    // 4. Pointer moves away outside notch while AirDrop is active -> MUST NOT collapse!
     rt.pointer_move(4.0, 200.0);
     step_seconds(&mut rt, 0.4);
     assert_eq!(
@@ -153,7 +180,7 @@ fn airdrop_zone_drop_hover_and_drop_files_invoke_airdrop_fence_collapse_and_clea
         "close fence must keep notch expanded while AirDrop is active"
     );
 
-    // 4. AirDrop completes -> clears fence and auto-collapses cleanly after leave_delay!
+    // 5. AirDrop completes -> clears fence and auto-collapses cleanly after leave_delay!
     rt.update(|state, tx| {
         let _ = state.dispatch(PlatformEvent::ShareCompleted { session_id }, tx);
     });
@@ -182,7 +209,7 @@ fn shelf_context_menu_and_quick_actions_invoke_airdrop_and_system_share_with_boo
     let item_id = item.id.clone();
 
     rt.update(|state, _tx| {
-        state.set_shelf_scene(vec![item], false, Vec::new());
+        state.set_shelf_scene(vec![item], Vec::new());
     });
     rt.frame(1.0 / 120.0);
 
