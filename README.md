@@ -35,7 +35,7 @@ Notch utilities stay resident for days at a time. Traditional SwiftUI notch apps
 - **Two-Stage Tier 0 Dormant Mode:** When closed with no active media or alert, Glance hides its overlay (`0` wakes/s, `~0.002%` CPU) with **~0.4 ms** warm reveal, then parks its Metal drawables after 60 seconds of quiet to sit at **~16–18 MB** cold. Once the notch has painted text and media, Rune keeps a fixed 4 MB glyph atlas + 1 MB image atlas warm, so the honest steady state is **~22 MB**, or **≤30 MB** after Settings has been opened once (its runtime is reused for instant reopen).
 - **Bounded Image & Cache Budgets:** Album artwork is decoded off-thread and downscaled to `≤ 180×180 px` (`126 KB` max) with `16×16` OKLCH color extraction (`1 KB`, no `CIContext`); Shelf thumbnails live in a strict **16-item LRU cache** (`≤ 576 KB`).
 - **Zero Eager Bloat, Zero Child Processes:** Settings windows are created lazily and drop their GPU device on close (`release_gpu_when_closed()`); Calendar (`EventKit`) and AirDrop (`NSSharingService`) initialize strictly on demand; Apple Music, Spotify, and IOKit Battery run in-process with zero XPC or Perl subprocesses.
-- **Built-In Live Memory Telemetry:** Ships with an integrated [`procwatch`](https://github.com/anomalyco/rune) monitor inside Settings displaying real-time `ri_phys_footprint`, peak memory, resident size, CPU %, open FDs, and unaccounted-byte leak checks.
+- **Built-In On-Demand Memory Telemetry:** Ships with an integrated [`procwatch`](https://github.com/anomalyco/rune) monitor inside Settings displaying `ri_phys_footprint`, peak memory, resident size, CPU %, open FDs, and unaccounted-byte leak checks. It samples on open, on Refresh, and after the Trim & Park action; there is no periodic repaint loop.
 
 ### Memory Footprint Target
 
@@ -46,6 +46,7 @@ Notch utilities stay resident for days at a time. Traditional SwiftUI notch apps
 | **Tier 0a — Warm Dormant** *(0–60s quiet, hidden surface)* | **~19–22 MB** | ~0.4 ms | ~0.002% |
 | **Tier 1 — Compact Live Activity** *(320×44 pt pill)* | **~22–25 MB** | Live (0 ms) | < 0.05% *(static)* |
 | **Tier 2 — Expanded Notch** *(680×220 pt interactive)* | **~30–46 MB** | Live (0 ms) | < 0.05% *(static)* |
+| **Settings window open** *(Memory tab, on-demand sample)* | **~43 MB** | n/a | 0% *(no timer)* |
 
 > For comparison, our baseline audit of `TheBoringNotch` measured **365.5 MB** physical footprint (excluding its external `XPC` and `perl` helper processes). See [implementation_plan.md](./implementation_plan.md) for the full forensic breakdown.
 
@@ -61,7 +62,7 @@ Notch utilities stay resident for days at a time. Traditional SwiftUI notch apps
 - **AirDrop & Quick Share** — Drop files straight onto the notch AirDrop zone or share staged shelf items via macOS's native `NSSharingService`, initialized lazily on use.
 - **Calendar & Reminders** — Lazy `EventKit` integration surfacing today's upcoming events and checkable reminders alongside media controls.
 - **Multi-Monitor & Full-Screen Auto-Hide** — Persistent per-display UUID targeting with automatic screen-change adaptation and full-screen media auto-hide so video playback stays unobstructed.
-- **Lazy Settings & Live `procwatch` Monitor** — Secondary window with zero GPU cost when closed, providing notch tuning and a real-time process footprint/CPU/FD inspector.
+- **Lazy Settings & On-Demand `procwatch` Monitor** — Secondary window with zero GPU cost when closed, providing notch tuning and an on-demand process footprint/CPU/FD inspector.
 - **Minimal Permission Footprint** — v1 requires **no Accessibility permission** and **no Camera permission**.
 
 ---
@@ -149,7 +150,7 @@ cargo build --release -p glance-app
 - [ ] Battery live activity (IOKit)
 - [ ] File Shelf (`on_drop_files` / `drag_out` / 16-item LRU thumbnails) & AirDrop
 - [ ] Lazy Calendar & Reminders (`EventKit`)
-- [ ] Lazy Settings window & live `procwatch` memory dashboard
+- [ ] Lazy Settings window & on-demand `procwatch` memory dashboard
 
 ### v2 (Planned)
 - [ ] On-demand Webcam Mirror via zero-copy `CVMetalTextureCache` (`NativeSurface`)

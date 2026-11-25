@@ -83,7 +83,7 @@ PROC_MB_FILE="${FP_DIR}/procwatch-mb.txt"
 sed -n 's/^GATE_STAGE stage=\([a-z_]*\) .*footprint_mb=\([0-9.]*\).*/\1 \2/p' "${LOG_FILE}" > "${PROC_MB_FILE}"
 
 CROSSCHECK_FAILED=0
-for stage in warm_dormant deep_dormant compact_music compact_music_warm expanded deep_dormant_pre_settings settings_open settings_closed settings_closed_warm post_churn_deep_dormant; do
+for stage in warm_dormant deep_dormant compact_music compact_music_warm expanded deep_dormant_pre_settings settings_open settings_open_warm settings_closed settings_closed_warm post_churn_deep_dormant; do
   if [[ -f "${FP_DIR}/${stage}.txt" ]]; then
     summary="$(grep -E 'phys_footprint:' "${FP_DIR}/${stage}.txt" | head -n 1 || true)"
     fp_mb="$(sed -n 's/.*phys_footprint: \([0-9][0-9]*\) MB.*/\1/p' "${FP_DIR}/${stage}.txt" | head -n 1)"
@@ -102,11 +102,21 @@ for stage in warm_dormant deep_dormant compact_music compact_music_warm expanded
       deep_dormant) ceiling=18 ;;
       compact_music|compact_music_warm) ceiling=30 ;;
       expanded) ceiling=46 ;;
+      settings_open|settings_open_warm) ceiling=55 ;;
       settings_closed|settings_closed_warm|post_churn_deep_dormant) ceiling=30 ;;
     esac
     if [[ -n "${ceiling}" && -n "${fp_mb}" ]] && (( fp_mb > ceiling )); then
       echo "  CROSS-CHECK FAILED: ${stage} /usr/bin/footprint ${fp_mb} MB exceeds ${ceiling} MB" >&2
       CROSSCHECK_FAILED=1
+    fi
+    if [[ "${stage}" == "settings_open" || "${stage}" == "settings_open_warm" ]]; then
+      # The visible Settings window's driver pages are dormant/reclaimable once the on-demand
+      # sample settles. Fail only on dirty graphics pages; reclaimable ones are not a leak.
+      gfx_mb="$(awk '$NF == "(graphics)" && /Owned physical footprint/ { v=$1; if ($2=="KB") v/=1024; else if ($2=="GB") v*=1024; if (v>max) max=v } END { printf "%.0f", max }' "${FP_DIR}/${stage}.txt")"
+      if [[ -n "${gfx_mb}" ]] && (( gfx_mb > 15 )); then
+        echo "  CROSS-CHECK FAILED: ${stage} dirty graphics ${gfx_mb} MB exceeds 15 MB" >&2
+        CROSSCHECK_FAILED=1
+      fi
     fi
     if [[ "${stage}" == "deep_dormant" || "${stage}" == "settings_closed" || "${stage}" == "post_churn_deep_dormant" ]]; then
       # A hidden native window keeps a sub-megabyte backing surface; a live Metal drawable is
@@ -118,7 +128,7 @@ for stage in warm_dormant deep_dormant compact_music compact_music_warm expanded
       fi
     fi
     if [[ "${VERBOSE}" -eq 1 ]] || [[ "${GATE_EXIT}" -ne 0 ]]; then
-      if [[ "${stage}" == "deep_dormant" || "${stage}" == "warm_dormant" || "${stage}" == "expanded" || "${stage}" == "deep_dormant_pre_settings" || "${stage}" == "settings_closed" || "${stage}" == "post_churn_deep_dormant" ]]; then
+      if [[ "${stage}" == "deep_dormant" || "${stage}" == "warm_dormant" || "${stage}" == "expanded" || "${stage}" == "deep_dormant_pre_settings" || "${stage}" == "settings_open" || "${stage}" == "settings_open_warm" || "${stage}" == "settings_closed" || "${stage}" == "post_churn_deep_dormant" ]]; then
         echo "--- /usr/bin/footprint detail (${stage}) ---"
         head -n 38 "${FP_DIR}/${stage}.txt"
       fi
