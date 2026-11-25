@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use glance_core::battery::{BatteryAlertKind, BatterySnapshot};
-use glance_core::calendar::{CalendarAuthStatus, CalendarDaySnapshot};
+use glance_core::calendar::{CalendarAuthStatus, CalendarWeekSnapshot};
 use glance_core::config::AppConfig;
 use glance_core::display::{DisplayGeometry, NotchGeometry};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
@@ -345,14 +345,14 @@ impl NotchShellState {
     pub fn set_calendar_scene(
         &mut self,
         auth_status: CalendarAuthStatus,
-        snapshot: Option<CalendarDaySnapshot>,
+        snapshot: Option<CalendarWeekSnapshot>,
         now_epoch_secs: i64,
     ) {
         self.calendar_midnight = None;
         self.calendar_now_epoch_secs = now_epoch_secs;
         self.machine
             .calendar_mut()
-            .set_for_scene(auth_status, snapshot);
+            .set_for_scene(auth_status, snapshot, now_epoch_secs);
     }
 
     /// Updates connected displays through the core state machine.
@@ -519,7 +519,7 @@ impl NotchShellState {
                 | PlatformCommand::RequestOverlayKeys
                 | PlatformCommand::InitCalendar
                 | PlatformCommand::RequestCalendarAccess
-                | PlatformCommand::RefreshCalendar
+                | PlatformCommand::RefreshCalendar { .. }
                 | PlatformCommand::SetReminderCompleted { .. }
                 | PlatformCommand::ShutdownCalendar
                 | PlatformCommand::SaveShelf(_)

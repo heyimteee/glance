@@ -12,7 +12,8 @@ static RELEASE_GATE_FAILED: AtomicBool = AtomicBool::new(false);
 
 use glance_core::battery::{BatteryAlertKind, BatterySnapshot};
 use glance_core::calendar::{
-    CalendarAuthStatus, CalendarColor, CalendarDaySnapshot, CalendarItem, CalendarItemKind,
+    CalendarAuthStatus, CalendarColor, CalendarDayBounds, CalendarItem, CalendarItemKind,
+    CalendarWeekSnapshot, DAYS_PER_WEEK,
 };
 use glance_core::config::{AppConfig, ConfigLoadStatus, ConfigStore};
 use glance_core::display::{
@@ -108,14 +109,40 @@ fn notch_config_with_env_overrides(app_config: &AppConfig) -> NotchConfig {
     cfg
 }
 
-// Deterministic scene timestamp: 2026-11-24 10:15:00 UTC.
+// Deterministic scene timestamp: 2026-11-24 10:15:00 UTC (Tuesday of the week starting
+// Monday 2026-11-23 00:00 UTC).
 const SCENE_DAY_START_UTC: i64 = 1_795_478_400;
+const SCENE_WEEK_START_UTC: i64 = SCENE_DAY_START_UTC - 24 * 3_600;
 const SCENE_NOW_UTC: i64 = SCENE_DAY_START_UTC + 10 * 3_600 + 15 * 60;
 
-fn sample_calendar_scene_snapshot() -> CalendarDaySnapshot {
-    CalendarDaySnapshot::from_epoch_and_offset(
-        SCENE_NOW_UTC,
+fn scene_week_bounds() -> Vec<CalendarDayBounds> {
+    const LABELS: [(&str, &str); DAYS_PER_WEEK] = [
+        ("MON", "23"),
+        ("TUE", "24"),
+        ("WED", "25"),
+        ("THU", "26"),
+        ("FRI", "27"),
+        ("SAT", "28"),
+        ("SUN", "29"),
+    ];
+    LABELS
+        .into_iter()
+        .enumerate()
+        .map(|(index, (weekday, date))| CalendarDayBounds {
+            start_epoch_secs: SCENE_WEEK_START_UTC + index as i64 * 24 * 3_600,
+            end_epoch_secs: SCENE_WEEK_START_UTC + (index as i64 + 1) * 24 * 3_600,
+            utc_offset_secs: 0,
+            weekday_label: weekday.into(),
+            date_label: date.into(),
+        })
+        .collect()
+}
+
+fn sample_calendar_scene_snapshot() -> CalendarWeekSnapshot {
+    CalendarWeekSnapshot::new(
         0,
+        SCENE_DAY_START_UTC + 24 * 3_600,
+        scene_week_bounds(),
         vec![
             CalendarItem {
                 id: "ev-standup".into(),
@@ -157,7 +184,51 @@ fn sample_calendar_scene_snapshot() -> CalendarDaySnapshot {
                 is_all_day: false,
                 kind: CalendarItemKind::Event,
             },
+            CalendarItem {
+                id: "ev-planning".into(),
+                calendar_id: "cal-work".into(),
+                title: "Friday Planning".into(),
+                color: CalendarColor::DEFAULT_PURPLE,
+                start_epoch_secs: SCENE_WEEK_START_UTC + 4 * 24 * 3_600 + 15 * 3_600,
+                end_epoch_secs: SCENE_WEEK_START_UTC + 4 * 24 * 3_600 + 16 * 3_600,
+                is_all_day: false,
+                kind: CalendarItemKind::Event,
+            },
         ],
+        SCENE_NOW_UTC,
+    )
+}
+
+fn sample_busy_calendar_scene_snapshot() -> CalendarWeekSnapshot {
+    let tuesday = SCENE_DAY_START_UTC;
+    let items = (0..14)
+        .map(|index| CalendarItem {
+            id: format!("ev-busy-{index}"),
+            calendar_id: "cal-work".into(),
+            title: format!("Deep Work Block {index}"),
+            color: CalendarColor::DEFAULT_BLUE,
+            start_epoch_secs: tuesday + (8 + index / 2) * 3_600 + (index % 2) * 30 * 60,
+            end_epoch_secs: tuesday + (8 + index / 2) * 3_600 + (index % 2) * 30 * 60 + 20 * 60,
+            is_all_day: false,
+            kind: CalendarItemKind::Event,
+        })
+        .collect();
+    CalendarWeekSnapshot::new(
+        0,
+        SCENE_DAY_START_UTC + 24 * 3_600,
+        scene_week_bounds(),
+        items,
+        SCENE_NOW_UTC,
+    )
+}
+
+fn sample_empty_calendar_scene_snapshot() -> CalendarWeekSnapshot {
+    CalendarWeekSnapshot::new(
+        0,
+        SCENE_DAY_START_UTC + 24 * 3_600,
+        scene_week_bounds(),
+        Vec::new(),
+        SCENE_NOW_UTC,
     )
 }
 
@@ -512,11 +583,16 @@ fn notch_app_spec() -> AppSpec<NotchShellState> {
                 s.set_scene_phase(NotchPhase::ExpandedNotch);
                 s.set_calendar_scene(
                     CalendarAuthStatus::Authorized,
-                    Some(CalendarDaySnapshot::from_epoch_and_offset(
-                        SCENE_NOW_UTC,
-                        0,
-                        Vec::new(),
-                    )),
+                    Some(sample_empty_calendar_scene_snapshot()),
+                    SCENE_NOW_UTC,
+                );
+            }),
+            ("expanded-calendar-busy", |s| {
+                s.set_scene_tab(NotchTab::Home);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                s.set_calendar_scene(
+                    CalendarAuthStatus::Authorized,
+                    Some(sample_busy_calendar_scene_snapshot()),
                     SCENE_NOW_UTC,
                 );
             }),
@@ -1150,9 +1226,13 @@ fn wire_overlay_command_sink(
                 adapter.request_access();
             });
         }
-        PlatformCommand::RefreshCalendar => {
+        PlatformCommand::RefreshCalendar { week_offset_weeks } => {
             #[cfg(target_os = "macos")]
-            with_lazy_calendar(&calendar_slot, &cmd_overlay, |adapter| adapter.refresh());
+            with_lazy_calendar(&calendar_slot, &cmd_overlay, |adapter| {
+                adapter.refresh(week_offset_weeks);
+            });
+            #[cfg(not(target_os = "macos"))]
+            let _ = week_offset_weeks;
         }
         PlatformCommand::SetReminderCompleted { id, completed } => {
             #[cfg(target_os = "macos")]
