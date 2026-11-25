@@ -430,6 +430,8 @@ fn multimonitor_switch_and_fullscreen_auto_hide_recalculate_bounds_stop_live_tic
         let _ = s.dispatch(
             PlatformEvent::MediaPlaybackUpdated(MediaTrack {
                 provider: MediaProvider::Spotify,
+                source_bundle_id: Some("com.spotify.client".into()),
+                source_label: "Spotify".into(),
                 track_id: "sp-ui-1".into(),
                 title: "Midnight City".into(),
                 artist: "M83".into(),

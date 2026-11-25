@@ -25,6 +25,8 @@ fn macbook_display() -> DisplayGeometry {
 fn sample_track(provider: MediaProvider, state: PlaybackState) -> MediaTrack {
     MediaTrack {
         provider,
+        source_bundle_id: provider.bundle_id().map(str::to_string),
+        source_label: provider.display_name().to_string(),
         track_id: "track-1".into(),
         title: "Midnight City".into(),
         artist: "M83".into(),
