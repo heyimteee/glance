@@ -281,3 +281,29 @@ fn a_parked_cursor_synthesizes_an_open_after_an_automatic_collapse() {
         "a parked cursor must open after a non-deliberate collapse"
     );
 }
+
+#[test]
+fn cold_warm_dormant_entrance_primes_the_closed_notch_before_growing() {
+    let (mut rt, _) = make_runtime();
+    assert_eq!(rt.state.machine().phase(), NotchPhase::WarmDormant);
+    assert!(rt.presented(KEY_NOTCH_SILHOUETTE).is_none());
+
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::ToggleNotch, tx);
+    });
+
+    // The very first visible frame is the closed 214 x 38 notch, not the expanded shell.
+    rt.frame(1.0 / 120.0);
+    let (first, _) = rt
+        .presented(KEY_NOTCH_SILHOUETTE)
+        .expect("first visible frame");
+    rect_approx(first, [233.0, 0.0, 214.0, 38.0], 0.6);
+    assert!(rt.presented(KEY_NOTCH_CONTENT).is_none());
+
+    step_seconds(&mut rt, 0.6);
+    let (settled, _) = rt
+        .presented(KEY_NOTCH_SILHOUETTE)
+        .expect("settled expanded shell");
+    rect_approx(settled, [20.0, 0.0, 640.0, 190.0], 0.6);
+    assert!(rt.presented(KEY_NOTCH_CONTENT).is_some());
+}
