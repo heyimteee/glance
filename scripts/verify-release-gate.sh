@@ -153,5 +153,11 @@ if ! grep -q "GATE_SUMMARY passed=true" "${LOG_FILE}"; then
   exit 1
 fi
 
+if ! grep -q "GATE_SETTINGS_SETTLED .*pending_timer=false" "${LOG_FILE}"; then
+  echo ""
+  echo "RELEASE GATE FAILED: Settings window still has a pending telemetry timer after settle" >&2
+  exit 1
+fi
+
 echo ""
 echo "RELEASE GATE PASSED: All Glance v1.1.0 Apple M4 ceilings verified!"

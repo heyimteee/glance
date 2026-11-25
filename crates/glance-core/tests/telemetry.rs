@@ -1,8 +1,9 @@
 use glance_core::machine::NotchPhase;
 use glance_core::telemetry::{
-    BudgetHealth, GAUGE_ARTWORK_RGBA, GAUGE_SHELF_THUMBNAILS, MemoryTelemetry, ReleaseGateMetrics,
-    V1MemoryCeilings, artwork_rgba_bytes, format_compact_bytes, format_mb, set_artwork_rgba_bytes,
-    set_shelf_thumbnail_bytes, shelf_thumbnail_bytes,
+    BudgetHealth, CURRENT_FOOTPRINT_LABEL, GAUGE_ARTWORK_RGBA, GAUGE_SHELF_THUMBNAILS,
+    LIFETIME_PEAK_LABEL, MemoryTelemetry, ReleaseGateMetrics, V1MemoryCeilings, artwork_rgba_bytes,
+    format_compact_bytes, format_mb, set_artwork_rgba_bytes, set_shelf_thumbnail_bytes,
+    shelf_thumbnail_bytes,
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -56,6 +57,8 @@ fn release_gate_metrics_evaluate_passes_within_all_v1_ceilings_and_fails_any_bre
         expanded_mb: 33.4,
         settings_open_mb: 42.0,
         settings_open_warm_mb: 42.0,
+        settings_idle_no_timer: true,
+        settings_idle_cpu_pct: 0.00,
         deep_idle_cpu_pct: 0.01,
         warm_idle_cpu_pct: 0.02,
         post_churn_delta_mb: 0.45,
@@ -104,6 +107,15 @@ fn release_gate_metrics_evaluate_passes_within_all_v1_ceilings_and_fails_any_bre
     bad_cpu.deep_idle_cpu_pct = 0.05;
     assert!(!bad_cpu.evaluate().passed);
 
+    // A pending Settings telemetry wake or idle Settings CPU >= 0.05% fails the gate.
+    let mut bad_settings_timer = passing.clone();
+    bad_settings_timer.settings_idle_no_timer = false;
+    assert!(!bad_settings_timer.evaluate().passed);
+
+    let mut bad_settings_cpu = passing.clone();
+    bad_settings_cpu.settings_idle_cpu_pct = 0.05;
+    assert!(!bad_settings_cpu.evaluate().passed);
+
     // Post-churn delta >= 2.0 MB fails the gate.
     let mut bad_churn = passing.clone();
     bad_churn.post_churn_delta_mb = 2.0;
@@ -150,6 +162,27 @@ fn static_procwatch_gauges_track_artwork_and_shelf_thumbnails_accurately() {
     set_shelf_thumbnail_bytes(0);
     assert_eq!(artwork_rgba_bytes(), 0);
     assert_eq!(shelf_thumbnail_bytes(), 0);
+}
+
+#[test]
+fn current_footprint_and_lifetime_peak_labels_are_distinct_and_unambiguous() {
+    assert_ne!(CURRENT_FOOTPRINT_LABEL, LIFETIME_PEAK_LABEL);
+    assert_eq!(CURRENT_FOOTPRINT_LABEL, "CURRENT FOOTPRINT");
+    assert_eq!(LIFETIME_PEAK_LABEL, "Lifetime peak");
+    assert_ne!(CURRENT_FOOTPRINT_LABEL.to_ascii_lowercase(), "peak");
+
+    let settled = MemoryTelemetry {
+        footprint_bytes: 42_860_000,
+        footprint_peak_bytes: 200_000_000,
+        phase: NotchPhase::WarmDormant,
+        ..MemoryTelemetry::default()
+    };
+    assert_eq!(format_mb(settled.footprint_bytes), "40.9 MB");
+    assert_eq!(format_mb(settled.footprint_peak_bytes), "190.7 MB");
+    assert_ne!(
+        format_mb(settled.footprint_bytes),
+        format_mb(settled.footprint_peak_bytes)
+    );
 }
 
 #[test]
