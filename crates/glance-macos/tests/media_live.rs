@@ -33,6 +33,12 @@ fn main() {
     .expect("parse Spotify notification");
     assert_eq!(spotify_track.provider, MediaProvider::Spotify);
     assert_eq!(spotify_track.playback_state, PlaybackState::Playing);
+    assert_eq!(
+        spotify_track.source_bundle_id.as_deref(),
+        Some(SPOTIFY_BUNDLE_ID),
+        "native Spotify tracks must expose their real source bundle"
+    );
+    assert_eq!(spotify_track.source_label, "Spotify");
     assert!((spotify_track.duration_secs - 200.04).abs() < 1e-3);
     assert!((spotify_track.position_secs - 32.5).abs() < 1e-6);
 
@@ -53,6 +59,11 @@ fn main() {
     .expect("parse Apple Music notification");
     assert_eq!(am_track.provider, MediaProvider::AppleMusic);
     assert_eq!(am_track.playback_state, PlaybackState::Paused);
+    assert_eq!(
+        am_track.source_bundle_id.as_deref(),
+        Some(APPLE_MUSIC_BUNDLE_ID)
+    );
+    assert_eq!(am_track.source_label, "Apple Music");
     assert!((am_track.duration_secs - 369.626).abs() < 1e-3);
 
     // 2. Snapshot whether Music / Spotify are currently running BEFORE creating MediaMonitor.

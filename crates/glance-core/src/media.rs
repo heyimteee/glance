@@ -155,6 +155,18 @@ impl Default for OklchAccent {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MediaTrack {
     pub provider: MediaProvider,
+    /// Real macOS bundle identifier of the app that owns this media session.
+    ///
+    /// Native Apple Music/Spotify tracks carry their provider bundle; system Now Playing
+    /// tracks carry the reporting browser/app bundle when macOS exposes one. `None` means
+    /// the source is unknown (e.g. a generic Now Playing session).
+    #[serde(default)]
+    pub source_bundle_id: Option<String>,
+    /// Human-readable source label shown instead of a generic "Now Playing".
+    ///
+    /// Empty labels resolve to the provider's display name via [`Self::resolved_source_label`].
+    #[serde(default)]
+    pub source_label: String,
     pub track_id: String,
     pub title: String,
     pub artist: String,
@@ -183,6 +195,26 @@ impl MediaTrack {
     /// Returns normalized playback progress in `0.0..=1.0` at `now_secs`.
     pub fn progress_at(&self, now_secs: f64) -> f32 {
         progress_fraction(self.estimated_position_at(now_secs), self.duration_secs)
+    }
+
+    /// Returns the real source bundle identifier, falling back to the provider's known
+    /// bundle for native tracks that were constructed without explicit source identity.
+    pub fn resolved_bundle_id(&self) -> Option<&str> {
+        self.source_bundle_id
+            .as_deref()
+            .filter(|bundle| !bundle.is_empty())
+            .or_else(|| self.provider.bundle_id())
+    }
+
+    /// Returns a display-ready source label, falling back to the provider name and then
+    /// to the generic "Now Playing" label for unknown system sources.
+    pub fn resolved_source_label(&self) -> &str {
+        let label = self.source_label.trim();
+        if label.is_empty() {
+            self.provider.display_name()
+        } else {
+            label
+        }
     }
 }
 
@@ -482,11 +514,28 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     if hash == 0 { 1 } else { hash }
 }
 
+/// Distinguishes native Apple Music/Spotify from system Now Playing reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MediaSourceSlot {
+    Native,
+    System,
+}
+
+fn source_slot(provider: MediaProvider) -> MediaSourceSlot {
+    match provider {
+        MediaProvider::AppleMusic | MediaProvider::Spotify => MediaSourceSlot::Native,
+        MediaProvider::MediaRemote => MediaSourceSlot::System,
+    }
+}
+
 /// Event-driven state machine managing active media metadata, OKLCH ambient tint,
-/// pause-idle-grace dormancy fencing, transport dispatch, and opt-in MediaRemote mode.
+/// pause-idle-grace dormancy fencing, transport dispatch, source arbitration, and
+/// opt-in MediaRemote mode.
 #[derive(Clone, Debug)]
 pub struct MediaState {
     track: Option<MediaTrack>,
+    native_source: Option<MediaTrack>,
+    system_source: Option<MediaTrack>,
     accent: OklchAccent,
     artwork_fingerprint: Option<u64>,
     pause_idle_grace: Duration,
@@ -506,6 +555,8 @@ impl MediaState {
     pub fn new(universal_media_remote: bool) -> Self {
         Self {
             track: None,
+            native_source: None,
+            system_source: None,
             accent: OklchAccent::DEFAULT_NEUTRAL,
             artwork_fingerprint: None,
             pause_idle_grace: DEFAULT_PAUSE_IDLE_GRACE,
@@ -571,7 +622,16 @@ impl MediaState {
         accent: OklchAccent,
         has_artwork: bool,
     ) {
-        self.track = track;
+        self.native_source = None;
+        self.system_source = None;
+        self.track = None;
+        if let Some(track) = track {
+            match source_slot(track.provider) {
+                MediaSourceSlot::Native => self.native_source = Some(track.clone()),
+                MediaSourceSlot::System => self.system_source = Some(track.clone()),
+            }
+            self.track = Some(track);
+        }
         self.accent = accent;
         self.artwork_fingerprint = has_artwork.then_some(1);
         self.pending_pause_grace = None;
@@ -579,38 +639,114 @@ impl MediaState {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    pub(crate) fn set_universal_media_remote(&mut self, enabled: bool) -> Effects<PlatformCommand> {
-        if self.universal_media_remote == enabled {
-            return Effects::none();
-        }
-        self.universal_media_remote = enabled;
-        self.revision = self.revision.wrapping_add(1);
-        Effects::one(PlatformCommand::SetUniversalMediaRemote { enabled })
-    }
-
     /// Applies an incoming playback metadata/state update and returns `(desired_media_active, effects)`.
+    ///
+    /// Native Apple Music/Spotify and system Now Playing reports are stored independently and
+    /// arbitrated: a playing native source beats a paused system source, a playing system
+    /// source beats a paused native source, and a Music/Spotify report on the system path is
+    /// deduplicated while the matching native provider has a session.
     pub(crate) fn on_playback_updated(
         &mut self,
         next: MediaTrack,
         currently_active: bool,
     ) -> (bool, Effects<PlatformCommand>) {
-        let track_changed = self.track.as_ref().is_none_or(|prev| {
-            prev.provider != next.provider
-                || prev.track_id != next.track_id
-                || prev.artwork_key != next.artwork_key
-        });
-        if track_changed {
+        let slot = source_slot(next.provider);
+        if slot == MediaSourceSlot::System
+            && next.resolved_bundle_id().is_some_and(|bundle| {
+                self.native_source
+                    .as_ref()
+                    .and_then(|native| native.resolved_bundle_id())
+                    .is_some_and(|native| native.eq_ignore_ascii_case(bundle))
+            })
+        {
+            return (currently_active, Effects::none());
+        }
+
+        match slot {
+            MediaSourceSlot::Native => self.native_source = Some(next),
+            MediaSourceSlot::System => self.system_source = Some(next),
+        }
+        self.reconcile_selection(currently_active)
+    }
+
+    /// Clears one provider's source slot (e.g. Spotify quit) while leaving other sources intact.
+    pub(crate) fn on_source_cleared(
+        &mut self,
+        provider: MediaProvider,
+        currently_active: bool,
+    ) -> (bool, Effects<PlatformCommand>) {
+        let removed = match source_slot(provider) {
+            MediaSourceSlot::Native => self.native_source.take().is_some(),
+            MediaSourceSlot::System => self.system_source.take().is_some(),
+        };
+        if !removed {
+            return (currently_active, Effects::none());
+        }
+        self.reconcile_selection(currently_active)
+    }
+
+    /// Clears the active media session (player exited or stopped) and cancels pause grace.
+    pub(crate) fn on_playback_cleared(&mut self) -> Effects<PlatformCommand> {
+        let had_data = self.track.is_some()
+            || self.artwork_fingerprint.is_some()
+            || self.native_source.is_some()
+            || self.system_source.is_some();
+        self.track = None;
+        self.native_source = None;
+        self.system_source = None;
+        self.artwork_fingerprint = None;
+        self.accent = OklchAccent::DEFAULT_NEUTRAL;
+        if had_data {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        self.cancel_pause_grace()
+    }
+
+    /// Arbitration order: playing native > playing system > paused native > paused system.
+    /// Stopped or absent sources are never selected.
+    fn select_source(&self) -> Option<&MediaTrack> {
+        let native = self
+            .native_source
+            .as_ref()
+            .filter(|track| track.playback_state != PlaybackState::Stopped);
+        let system = self
+            .system_source
+            .as_ref()
+            .filter(|track| track.playback_state != PlaybackState::Stopped);
+
+        native
+            .filter(|track| track.playback_state == PlaybackState::Playing)
+            .or_else(|| system.filter(|track| track.playback_state == PlaybackState::Playing))
+            .or(native)
+            .or(system)
+    }
+
+    fn reconcile_selection(&mut self, currently_active: bool) -> (bool, Effects<PlatformCommand>) {
+        let previous = self.track.take();
+        let selected = self.select_source().cloned();
+        let identity_changed = match (&previous, &selected) {
+            (None, None) => false,
+            (Some(prev), Some(next)) => {
+                prev.provider != next.provider
+                    || prev.track_id != next.track_id
+                    || prev.artwork_key != next.artwork_key
+                    || prev.source_bundle_id != next.source_bundle_id
+            }
+            _ => true,
+        };
+        if identity_changed {
             self.artwork_fingerprint = None;
             self.accent = OklchAccent::DEFAULT_NEUTRAL;
         }
+        if previous != selected {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        self.track = selected;
 
-        let state = next.playback_state;
-        self.track = Some(next);
-        self.revision = self.revision.wrapping_add(1);
-
+        let state = self.track.as_ref().map(|track| track.playback_state);
         match state {
-            PlaybackState::Playing => (true, self.cancel_pause_grace()),
-            PlaybackState::Paused => {
+            Some(PlaybackState::Playing) => (true, self.cancel_pause_grace()),
+            Some(PlaybackState::Paused) => {
                 if self.pause_idle_grace.is_zero() {
                     (false, self.cancel_pause_grace())
                 } else if currently_active {
@@ -624,20 +760,32 @@ impl MediaState {
                     (false, Effects::none())
                 }
             }
-            PlaybackState::Stopped => (false, self.cancel_pause_grace()),
+            Some(PlaybackState::Stopped) | None => (false, self.cancel_pause_grace()),
         }
     }
 
-    /// Clears the active media session (player exited or stopped) and cancels pause grace.
-    pub(crate) fn on_playback_cleared(&mut self) -> Effects<PlatformCommand> {
-        let had_data = self.track.is_some() || self.artwork_fingerprint.is_some();
-        self.track = None;
-        self.artwork_fingerprint = None;
-        self.accent = OklchAccent::DEFAULT_NEUTRAL;
-        if had_data {
-            self.revision = self.revision.wrapping_add(1);
+    fn mirror_selected_track(&mut self) {
+        let Some(track) = self.track.clone() else {
+            return;
+        };
+        let slot = match source_slot(track.provider) {
+            MediaSourceSlot::Native => self.native_source.as_mut(),
+            MediaSourceSlot::System => self.system_source.as_mut(),
+        };
+        if let Some(entry) = slot
+            && entry.provider == track.provider
+        {
+            *entry = track;
         }
-        self.cancel_pause_grace()
+    }
+
+    pub(crate) fn set_universal_media_remote(&mut self, enabled: bool) -> Effects<PlatformCommand> {
+        if self.universal_media_remote == enabled {
+            return Effects::none();
+        }
+        self.universal_media_remote = enabled;
+        self.revision = self.revision.wrapping_add(1);
+        Effects::one(PlatformCommand::SetUniversalMediaRemote { enabled })
     }
 
     /// Updates OKLCH accent & artwork presence when an off-thread artwork decode finishes.
@@ -668,8 +816,6 @@ impl MediaState {
             return (None, Effects::none());
         };
         let provider = track.provider;
-        let mut effects = Effects::none();
-        let mut desired_active: Option<bool> = None;
         let mut outbound = command;
 
         match command {
@@ -677,24 +823,11 @@ impl MediaState {
                 let elapsed = track.estimated_position_at(now_secs);
                 track.position_secs = elapsed;
                 track.position_timestamp_secs = now_secs;
-                match track.playback_state {
-                    PlaybackState::Playing => {
-                        track.playback_state = PlaybackState::Paused;
-                        self.revision = self.revision.wrapping_add(1);
-                        if self.pause_idle_grace.is_zero() {
-                            effects.extend(self.cancel_pause_grace());
-                            desired_active = Some(false);
-                        } else if currently_active && self.pending_pause_grace.is_none() {
-                            effects.extend(self.arm_pause_grace());
-                        }
-                    }
-                    PlaybackState::Paused | PlaybackState::Stopped => {
-                        track.playback_state = PlaybackState::Playing;
-                        self.revision = self.revision.wrapping_add(1);
-                        effects.extend(self.cancel_pause_grace());
-                        desired_active = Some(true);
-                    }
-                }
+                track.playback_state = match track.playback_state {
+                    PlaybackState::Playing => PlaybackState::Paused,
+                    PlaybackState::Paused | PlaybackState::Stopped => PlaybackState::Playing,
+                };
+                self.revision = self.revision.wrapping_add(1);
             }
             MediaCommand::Play => {
                 let elapsed = track.estimated_position_at(now_secs);
@@ -702,8 +835,6 @@ impl MediaState {
                 track.position_timestamp_secs = now_secs;
                 track.playback_state = PlaybackState::Playing;
                 self.revision = self.revision.wrapping_add(1);
-                effects.extend(self.cancel_pause_grace());
-                desired_active = Some(true);
             }
             MediaCommand::Pause => {
                 let elapsed = track.estimated_position_at(now_secs);
@@ -711,12 +842,6 @@ impl MediaState {
                 track.position_timestamp_secs = now_secs;
                 track.playback_state = PlaybackState::Paused;
                 self.revision = self.revision.wrapping_add(1);
-                if self.pause_idle_grace.is_zero() {
-                    effects.extend(self.cancel_pause_grace());
-                    desired_active = Some(false);
-                } else if currently_active && self.pending_pause_grace.is_none() {
-                    effects.extend(self.arm_pause_grace());
-                }
             }
             MediaCommand::Seek { position_secs } => {
                 let clamped = if position_secs.is_finite() {
@@ -746,11 +871,16 @@ impl MediaState {
             MediaCommand::NextTrack | MediaCommand::PreviousTrack => {}
         }
 
+        // Keep the source slot in sync with optimistic UI state, then re-arbitrate so a
+        // paused native player hands the notch over to a still-playing system source.
+        self.mirror_selected_track();
+        let (desired_active, mut effects) = self.reconcile_selection(currently_active);
         effects.push(PlatformCommand::SendMediaCommand {
             provider,
             command: outbound,
         });
-        (desired_active, effects)
+        let transition = (desired_active != currently_active).then_some(desired_active);
+        (transition, effects)
     }
 
     /// Validates a firing `MediaPauseIdleGrace` timer against its fencing [`Attempt`].

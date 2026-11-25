@@ -360,6 +360,8 @@ fn arrangement_and_resolution_change_on_same_display_recalculates_notch_geometry
 fn playing_track(provider: MediaProvider, id: &str) -> MediaTrack {
     MediaTrack {
         provider,
+        source_bundle_id: provider.bundle_id().map(str::to_string),
+        source_label: provider.display_name().to_string(),
         track_id: id.into(),
         title: "Test Track".into(),
         artist: "Test Artist".into(),

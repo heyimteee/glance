@@ -184,6 +184,8 @@ pub enum PlatformEvent {
     MediaPlaybackUpdated(MediaTrack),
     /// Active media session ended or player quit.
     MediaPlaybackCleared,
+    /// One media provider's session ended while other sources may remain active.
+    MediaSourceCleared { provider: MediaProvider },
     /// Off-thread bounded artwork decode finished with a fresh OKLCH accent color.
     MediaArtworkUpdated {
         accent: OklchAccent,
