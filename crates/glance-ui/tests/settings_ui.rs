@@ -10,7 +10,7 @@ use glance_core::platform::SettingsTab;
 use glance_core::settings::SettingsAction;
 use glance_core::telemetry::MemoryTelemetry;
 use glance_ui::settings::{
-    KEY_SETTINGS_BTN_FORCE_DEEP_DORMANT, KEY_SETTINGS_CALENDAR_REQUEST_BTN, KEY_SETTINGS_CLOSE_BTN,
+    KEY_SETTINGS_BTN_FORCE_DEEP_DORMANT, KEY_SETTINGS_BTN_REFRESH, KEY_SETTINGS_CALENDAR_REQUEST_BTN, KEY_SETTINGS_CLOSE_BTN,
     KEY_SETTINGS_DORMANT_120, KEY_SETTINGS_FS_NOW_PLAYING, KEY_SETTINGS_HOVER_INC,
     KEY_SETTINGS_MEDIA_HELPER_STATUS, KEY_SETTINGS_NAV_GENERAL, KEY_SETTINGS_NAV_MEDIA,
     KEY_SETTINGS_NAV_MEMORY, KEY_SETTINGS_ROOT, KEY_SETTINGS_TOGGLE_AUTO_SWITCH,
@@ -114,7 +114,7 @@ fn click_key(rt: &mut Runtime<SettingsWindowState>, key: &str) {
 }
 
 #[test]
-fn settings_window_schedules_zero_timers_when_closed_or_on_non_memory_tabs() {
+fn settings_window_samples_on_demand_and_schedules_zero_periodic_timers() {
     let (mut rt, _actions, sample_calls) = make_settings_runtime();
 
     // Initially hidden: zero timers, zero samples.
@@ -137,57 +137,55 @@ fn settings_window_schedules_zero_timers_when_closed_or_on_non_memory_tabs() {
     assert_eq!(rt.wake_deadline(), None);
     assert_eq!(sample_calls.load(Ordering::Relaxed), 0);
 
-    // Switch to Memory & Performance while visible -> immediate sample + 1.0s wake!
+    // Switch to Memory & Performance: one immediate sample, deliberately no periodic wake.
     click_key(&mut rt, KEY_SETTINGS_NAV_MEMORY);
     assert_eq!(
         rt.state.model().active_tab(),
         SettingsTab::MemoryAndPerformance
     );
     assert_eq!(sample_calls.load(Ordering::Relaxed), 1);
-    let due = rt
-        .wake_deadline()
-        .expect("Memory tab while visible must schedule 1.0s procwatch wake");
-    assert!(
-        (due - (rt.clock + 1.0)).abs() < 0.15,
-        "expected ~1.0s wake, got due={due:.3} clock={:.3}",
-        rt.clock
+    assert_eq!(
+        rt.wake_deadline(),
+        None,
+        "on-demand Memory tab must not schedule a periodic procwatch wake"
     );
+    assert!(!rt.state.has_pending_telemetry_timer());
 
-    // Advance 1.1s -> second sample lands.
-    for _ in 0..66 {
-        rt.frame(1.0 / 60.0);
-    }
-    assert!(
-        sample_calls.load(Ordering::Relaxed) >= 2,
-        "expected periodic 1.0s sample on Memory tab"
-    );
-
-    // Switch back to General -> telemetry timer is immediately cancelled; stepping past the
-    // already-queued Rune deadline runs zero procwatch samples and leaves wake_deadline == None.
-    let samples_before_switch = sample_calls.load(Ordering::Relaxed);
-    click_key(&mut rt, KEY_SETTINGS_NAV_GENERAL);
-    assert_eq!(rt.state.model().active_tab(), SettingsTab::General);
-    assert!(
-        !rt.state.has_pending_telemetry_timer(),
-        "switching off Memory tab must immediately clear internal telemetry timer"
-    );
+    // Time passing runs no further samples: no 1s/5s repaint loop.
     for _ in 0..70 {
         rt.frame(1.0 / 60.0);
     }
     assert_eq!(
         sample_calls.load(Ordering::Relaxed),
-        samples_before_switch,
-        "switching off Memory tab must never invoke procwatch::snapshot again"
+        1,
+        "no periodic procwatch sample on the Memory tab"
     );
-    assert_eq!(
-        rt.wake_deadline(),
-        None,
-        "after stale wake passes, zero timers must remain on General tab"
-    );
+    assert_eq!(rt.wake_deadline(), None);
 
-    // Return to Memory, then hide -> immediately cancels timer, zero samples & wake_deadline == None.
+    // Refresh samples once more and schedules nothing.
+    click_key(&mut rt, KEY_SETTINGS_BTN_REFRESH);
+    assert_eq!(sample_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(rt.wake_deadline(), None);
+    for _ in 0..70 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(sample_calls.load(Ordering::Relaxed), 2);
+
+    // Switch back to General: no timer, no further samples.
+    let samples_before_switch = sample_calls.load(Ordering::Relaxed);
+    click_key(&mut rt, KEY_SETTINGS_NAV_GENERAL);
+    assert_eq!(rt.state.model().active_tab(), SettingsTab::General);
+    assert!(!rt.state.has_pending_telemetry_timer());
+    for _ in 0..70 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(sample_calls.load(Ordering::Relaxed), samples_before_switch);
+    assert_eq!(rt.wake_deadline(), None);
+
+    // Return to Memory, then hide: no timer and no samples while hidden.
     click_key(&mut rt, KEY_SETTINGS_NAV_MEMORY);
-    assert!(rt.state.has_pending_telemetry_timer());
+    assert!(!rt.state.has_pending_telemetry_timer());
+    assert_eq!(rt.wake_deadline(), None);
     let samples_before_hide = sample_calls.load(Ordering::Relaxed);
     rt.update(|state, tx| on_visibility(state, false, tx));
     rt.frame(1.0 / 60.0);
@@ -196,16 +194,12 @@ fn settings_window_schedules_zero_timers_when_closed_or_on_non_memory_tabs() {
         rt.frame(1.0 / 60.0);
     }
     assert_eq!(sample_calls.load(Ordering::Relaxed), samples_before_hide);
-    assert_eq!(
-        rt.wake_deadline(),
-        None,
-        "hiding Settings window must leave zero telemetry timers"
-    );
+    assert_eq!(rt.wake_deadline(), None);
 
-    // Re-open on Memory, then close -> immediately cancels timer, zero samples & wake_deadline == None.
+    // Re-open on Memory, then close: zero timers remain.
     rt.update(|state, tx| state.open_on_tab(SettingsTab::MemoryAndPerformance, tx));
     rt.frame(1.0 / 60.0);
-    assert!(rt.state.has_pending_telemetry_timer());
+    assert!(!rt.state.has_pending_telemetry_timer());
     let samples_before_close = sample_calls.load(Ordering::Relaxed);
     rt.update(on_close);
     rt.frame(1.0 / 60.0);
@@ -214,11 +208,7 @@ fn settings_window_schedules_zero_timers_when_closed_or_on_non_memory_tabs() {
         rt.frame(1.0 / 60.0);
     }
     assert_eq!(sample_calls.load(Ordering::Relaxed), samples_before_close);
-    assert_eq!(
-        rt.wake_deadline(),
-        None,
-        "closing Settings window must leave zero telemetry timers"
-    );
+    assert_eq!(rt.wake_deadline(), None);
 }
 
 #[test]
@@ -302,6 +292,8 @@ fn settings_memory_tab_force_deep_dormant_emits_action_and_schedules_rapid_follo
         rt.frame(1.0 / 60.0);
     }
     assert!(sample_calls.load(Ordering::Relaxed) > before_samples);
+    assert!(!rt.state.has_pending_telemetry_timer());
+    assert_eq!(rt.wake_deadline(), None, "the follow-up must not schedule another sample");
 }
 
 #[test]
@@ -313,10 +305,10 @@ fn settings_frameless_close_button_and_escape_invoke_close_handler_and_cancel_ti
         counter.fetch_add(1, Ordering::Relaxed);
     }));
 
-    // Open on Memory tab so telemetry timer is active, then click integrated frameless close button.
+    // Open on the Memory tab (one on-demand sample, no periodic timer), then click close.
     rt.update(|state, tx| state.open_on_tab(SettingsTab::MemoryAndPerformance, tx));
     rt.frame(1.0 / 60.0);
-    assert!(rt.state.has_pending_telemetry_timer());
+    assert!(!rt.state.has_pending_telemetry_timer());
     click_key(&mut rt, KEY_SETTINGS_CLOSE_BTN);
 
     assert_eq!(close_count.load(Ordering::Relaxed), 1);

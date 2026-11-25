@@ -1,7 +1,7 @@
 //! Pure, deterministic Settings window controller across General, Media & Calendar,
 //! and Memory & Performance tabs.
 //!
-//! Enforces the zero-timer invariant: live `procwatch` polling is permitted ONLY while
+//! Enforces the zero-timer invariant: on-demand `procwatch` sampling is permitted ONLY while
 //! `visible && active_tab == SettingsTab::MemoryAndPerformance`.
 
 use crate::calendar::CalendarAuthStatus;

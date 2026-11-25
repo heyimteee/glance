@@ -2279,6 +2279,7 @@ fn spawn_release_gate(
             });
             std::thread::sleep(Duration::from_millis(2600));
             let during_settings = snap_now();
+            let settings_open_mb = mb(during_settings.footprint);
             checkpoint("settings_open", &during_settings);
 
             close_open_settings(&settings_slot);
@@ -2297,6 +2298,9 @@ fn spawn_release_gate(
                 let _ = state.dispatch(PlatformEvent::TrayAction(TrayAction::OpenMemoryMonitor), tx);
             });
             std::thread::sleep(Duration::from_millis(1800));
+            let during_settings_warm = snap_now();
+            let settings_open_warm_mb = mb(during_settings_warm.footprint);
+            checkpoint("settings_open_warm", &during_settings_warm);
             close_open_settings(&settings_slot);
             wait_for_settings_closed(&settings_slot);
             std::thread::sleep(Duration::from_millis(2200));
@@ -2412,6 +2416,8 @@ fn spawn_release_gate(
                 warm_dormant_mb,
                 compact_music_mb,
                 expanded_mb,
+                settings_open_mb,
+                settings_open_warm_mb,
                 deep_idle_cpu_pct,
                 warm_idle_cpu_pct,
                 post_churn_delta_mb,
@@ -2423,7 +2429,7 @@ fn spawn_release_gate(
             let result = metrics.evaluate();
             println!("\n{}", result.to_markdown_table());
             println!(
-                "GATE_SUMMARY passed={} deep_mb={:.2} deep_init_mb={:.2} deep_final_mb={:.2} warm_mb={:.2} compact_mb={:.2} expanded_mb={:.2} deep_cpu={:.4} warm_cpu={:.4} churn_delta_mb={:+.2} settings_first_delta_mb={:+.2} settings_delta_mb={:+.2} fd_delta={:+} art_peak_b={} shelf_peak_b={}",
+                "GATE_SUMMARY passed={} deep_mb={:.2} deep_init_mb={:.2} deep_final_mb={:.2} warm_mb={:.2} compact_mb={:.2} expanded_mb={:.2} settings_open_mb={:.2} settings_open_warm_mb={:.2} deep_cpu={:.4} warm_cpu={:.4} churn_delta_mb={:+.2} settings_first_delta_mb={:+.2} settings_delta_mb={:+.2} fd_delta={:+} art_peak_b={} shelf_peak_b={}",
                 result.passed,
                 metrics.deep_dormant_mb,
                 deep_dormant_initial_mb,
@@ -2431,6 +2437,8 @@ fn spawn_release_gate(
                 metrics.warm_dormant_mb,
                 metrics.compact_music_mb,
                 metrics.expanded_mb,
+                metrics.settings_open_mb,
+                metrics.settings_open_warm_mb,
                 metrics.deep_idle_cpu_pct,
                 metrics.warm_idle_cpu_pct,
                 metrics.post_churn_delta_mb,

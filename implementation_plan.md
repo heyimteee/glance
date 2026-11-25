@@ -15,7 +15,7 @@ Glance v1 targets **~16–18 MB cold dormant idle (~22 MB once Rune's fixed 5 MB
 | Decision | Finalized Choice |
 | :--- | :--- |
 | **Target Platform** | **macOS-only** for v1 (Apple Silicon & Intel, macOS 14+ Sonoma / 15+ Sequoia) — enables tightest binary size, native `metal-backend`, zero cross-platform bloat. |
-| **v1 Feature Scope** | 1. **Notch Shell** (concave `NotchShape`, hover/click expansion, level-27 overlay, click-through outside silhouette, `NSStatusItem` tray)<br>2. **Multi-Monitor Display Switching & Full-Screen Media Auto-Hide** (display UUID targeting, automatic display-switch on connect/disconnect, auto-hide during full-screen media)<br>3. **Music Live Activity + Controls** (native zero-subprocess Apple Music & Spotify, optional lean universal MediaRemote adapter, 180px downscaled art, 16×16 OKLCH tint, `Live<f32>` spectrum & scrubber)<br>4. **Battery Live Activity** (event-driven IOKit charging, percentage, low-power alerts)<br>5. **Lazy Settings + Live `procwatch` Memory View** (`release_gpu_when_closed()`, real-time `ri_phys_footprint`, peak, resident, CPU %, FDs, gauges, unaccounted leak check)<br>6. **File Shelf** (`on_drop_files`, `drag_out`, JSON bookmark persistence, 16-item bounded LRU QuickLook thumbnail cache)<br>7. **AirDrop & Quick Share** (lazy `NSSharingService` / AirDrop on drop or click, zero startup TIFF caching)<br>8. **Calendar & Reminders** (lazy `EventKit` `EKEventStore` reader for today's events & reminders) |
+| **v1 Feature Scope** | 1. **Notch Shell** (concave `NotchShape`, hover/click expansion, level-27 overlay, click-through outside silhouette, `NSStatusItem` tray)<br>2. **Multi-Monitor Display Switching & Full-Screen Media Auto-Hide** (display UUID targeting, automatic display-switch on connect/disconnect, auto-hide during full-screen media)<br>3. **Music Live Activity + Controls** (native zero-subprocess Apple Music & Spotify, optional lean universal MediaRemote adapter, 180px downscaled art, 16×16 OKLCH tint, `Live<f32>` spectrum & scrubber)<br>4. **Battery Live Activity** (event-driven IOKit charging, percentage, low-power alerts)<br>5. **Lazy Settings + On-Demand `procwatch` Memory View** (`release_gpu_when_closed()`, `ri_phys_footprint`, peak, resident, CPU %, FDs, gauges, unaccounted leak check; sampled on open/Refresh with no periodic repaint)<br>6. **File Shelf** (`on_drop_files`, `drag_out`, JSON bookmark persistence, 16-item bounded LRU QuickLook thumbnail cache)<br>7. **AirDrop & Quick Share** (lazy `NSSharingService` / AirDrop on drop or click, zero startup TIFF caching)<br>8. **Calendar & Reminders** (lazy `EventKit` `EKEventStore` reader for today's events & reminders) |
 | **Deferred to v2 / Out of Scope** | **v2:** Webcam Mirror (`NativeSurface`), Lock Screen SkyLight, trackpad swipe gestures.<br>**Omitted (Not Planned):** System HUD replacement (Volume/Brightness/Backlight `CGEventTap`). *(v1 needs **zero Accessibility** and **zero Camera** permissions.)* |
 | **Idle Strategy** | **Tier 0 Dormant Mode + Instant Wake** (Two-stage: Warm Dormant `alpha=0` with 0.4 ms wake → Deep Dormant GPU park after 60 s quiet at ~16–18 MB cold (~22 MB once Rune atlases are warm)). |
 | **Build & Profile Host** | **Verified via `ssh macbook`**: Apple M4 (`arm64`), macOS `27.2.1`, full Xcode + `metal` compiler, `rsync`, active `console` GUI session. Currently has `rustc 1.99.1` with `1.100.0` (latest stable, 2026-11-09) available via `rustup update stable`. Code edited locally in `/home/tristan/dev/glance`, synced via `rsync` to `macbook:~/dev/glance` for builds, headless Metal snapshots, and live `procwatch` profiling. |
@@ -56,6 +56,10 @@ Grounded directly in Rune's `dev` internals (`metal-backend`, `ATLAS_START_ROWS 
 
 > [!NOTE]
 > Because v1 omits Webcam Mirror and System HUD `CGEventTap`, **zero AVFoundation/CoreMediaIO camera buffers** and **zero XPC helpers** ever load into memory, keeping even worst-case expanded memory firmly under **46 MB** (measured 43.3–45.4 MB across runs) and cold dormant under **18 MB**.
+
+### Settings window open (v1.1)
+
+Measured **42.9 MB** with the on-demand Memory tab sample, down from **143–173 MB** with the old 1 s telemetry repaint loop. The sample runs on open, on Refresh, and after Trim & Park; no periodic frame keeps the visible window's compositor pages dirty. The closed residual stays **≤30 MB**. General/Media tabs were already **~41 MB**; this makes the Memory tab match them.
 
 ---
 
@@ -266,7 +270,7 @@ All native integrations run in-process via `objc2` / direct C FFI — **zero XPC
 
 #### [NEW] `crates/glance-ui/src/settings.rs`
 - Secondary `App::window` created with `visible: false` and **`release_gpu_when_closed()`** (0 MB GPU cost when closed).
-- Tabs: **General** (display target, hover delay, deep-dormant timer, screen-capture exclusion), **Media & Calendar** (music backend, calendar selection), and **Memory & Performance** (live `procwatch::snapshot()` telemetry: Physical Footprint MB, Lifetime Peak MB, Resident MB, CPU %, Open FDs, per-subsystem `Gauge` breakdown, Unaccounted bytes, and one-click "Force Deep Dormant / Trim Caches" button).
+- Tabs: **General** (display target, hover delay, deep-dormant timer, screen-capture exclusion), **Media & Calendar** (music backend, calendar selection), and **Memory & Performance** (on-demand `procwatch::snapshot()` telemetry sampled on open/Refresh: Physical Footprint MB, Lifetime Peak MB, Resident MB, CPU %, Open FDs, per-subsystem `Gauge` breakdown, Unaccounted bytes, and one-click "Force Deep Dormant / Trim Caches" button).
 
 ---
 
@@ -318,4 +322,4 @@ ssh macbook 'export PATH="$HOME/.cargo/bin:$PATH"; cd ~/dev/glance && cargo buil
   - **Expanded Churn Test** (100 open/close cycles, 50 track artwork changes, 25 shelf file drops/removals, 10 Settings open/close cycles): Peak **≤ 46 MB**, post-settle delta **< 2 MB** (`unaccounted()` flat, 0 leaked FDs).
 
 ### 3. Manual macOS Verification
-- Notch aligns cleanly with MacBook hardware notch (`level = 27`), passes clicks outside silhouette to menu bar items, wakes instantaneously on top-edge hover or file drag, AirDrop sheet keeps notch open until dismissed, Calendar shows today's events, and Settings live `procwatch` readout matches macOS Activity Monitor.
+- Notch aligns cleanly with MacBook hardware notch (`level = 27`), passes clicks outside silhouette to menu bar items, wakes instantaneously on top-edge hover or file drag, AirDrop sheet keeps notch open until dismissed, Calendar shows today's events, and Settings on-demand `procwatch` readout matches macOS Activity Monitor.
