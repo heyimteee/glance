@@ -2,30 +2,55 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use glance_core::display::{NotchDimensions, NotchGeometry};
-use glance_core::machine::{NotchConfig, NotchPhase};
+use glance_core::machine::{NotchConfig, NotchPhase, NotchTab};
 use glance_core::media::{
     ARTWORK_MAX_DIM, MediaCommand, MediaProvider, MediaTrack, PlaybackState, RepeatMode,
     bound_rgba_and_extract_accent,
 };
+use glance_core::media_time::{MediaTimeUpdate, NATIVE_MEDIA_TIME_TICK_SECS};
 use glance_core::platform::{PlatformCommand, PlatformEvent};
 use glance_ui::music::{
     KEY_COMPACT_ART, KEY_COMPACT_SPECTRUM, KEY_EXPANDED_ART, KEY_MUSIC_BTN_NEXT,
     KEY_MUSIC_BTN_PLAY_PAUSE, KEY_MUSIC_BTN_PREV, KEY_MUSIC_BTN_REPEAT, KEY_MUSIC_BTN_SHUFFLE,
     KEY_MUSIC_CARD, KEY_MUSIC_FALLBACK_ART, KEY_MUSIC_META_SUBTITLE, KEY_MUSIC_SEEK_BAR,
-    KEY_MUSIC_SEEK_FILL, KEY_MUSIC_SOURCE_LABEL, SCRUBBER_TICK_SECS,
+    KEY_MUSIC_SEEK_FILL, KEY_MUSIC_SOURCE_LABEL,
 };
 use glance_ui::notch_shell::{KEY_NOTCH_CORE, NotchShellState, on_key, poll, view};
 use rune::{Env, Runtime};
 
 fn make_runtime() -> (Runtime<NotchShellState>, Arc<Mutex<Vec<PlatformCommand>>>) {
+    make_runtime_inner(None)
+}
+
+type NativeLog = Arc<Mutex<Vec<MediaTimeUpdate>>>;
+
+fn make_runtime_with_native(active: bool) -> (Runtime<NotchShellState>, NativeLog) {
+    let log: NativeLog = Arc::new(Mutex::new(Vec::new()));
+    let sink_log = Arc::clone(&log);
+    let (rt, _commands) = make_runtime_inner(Some(Arc::new(move |update| {
+        if let Ok(mut guard) = sink_log.lock() {
+            guard.push(update);
+        }
+        active
+    })));
+    (rt, log)
+}
+
+fn make_runtime_inner(
+    native_sink: Option<glance_core::media_time::MediaTimeSink>,
+) -> (Runtime<NotchShellState>, Arc<Mutex<Vec<PlatformCommand>>>) {
     let commands = Arc::new(Mutex::new(Vec::new()));
     let sink_log = Arc::clone(&commands);
-    let state = NotchShellState::new(NotchConfig::default(), NotchGeometry::macbook_pro_default())
-        .with_command_sink(Arc::new(move |cmd| {
-            if let Ok(mut guard) = sink_log.lock() {
-                guard.push(cmd);
-            }
-        }));
+    let mut state =
+        NotchShellState::new(NotchConfig::default(), NotchGeometry::macbook_pro_default())
+            .with_command_sink(Arc::new(move |cmd| {
+                if let Ok(mut guard) = sink_log.lock() {
+                    guard.push(cmd);
+                }
+            }));
+    if let Some(sink) = native_sink {
+        state.set_native_media_time_sink(sink);
+    }
 
     let mut rt = Runtime::new(
         state,
@@ -279,17 +304,21 @@ fn paused_player_has_zero_timers_and_deep_dormant_trims_reused_artwork_slot() {
         let _ = state.dispatch(PlatformEvent::NotchClicked, tx);
     });
     step_seconds(&mut rt, 0.8);
-    assert!(rt.wake_deadline().is_some());
+    assert_eq!(
+        rt.wake_deadline(),
+        None,
+        "headless expanded playback has no native sink and therefore no repaint wake"
+    );
 
     // Pause while expanded -> ZERO animation/seek timers re-arm once any previously queued
-    // scrubber wake passes!
+    // native wake passes!
     rt.update(|state, tx| {
         let _ = state.dispatch(
             PlatformEvent::MediaPlaybackUpdated(sample_track(PlaybackState::Paused)),
             tx,
         );
     });
-    step_seconds(&mut rt, SCRUBBER_TICK_SECS + 0.15);
+    step_seconds(&mut rt, 1.2);
     assert_eq!(
         rt.wake_deadline(),
         None,
@@ -562,9 +591,37 @@ fn art_fingerprint(state: &NotchShellState) -> u64 {
         .expect("retained artwork fingerprint")
 }
 
+fn native_updates(log: &NativeLog) -> Vec<MediaTimeUpdate> {
+    log.lock().expect("native log").clone()
+}
+
+fn last_native_show(
+    log: &NativeLog,
+) -> Option<(
+    glance_core::media_time::MediaTimeGeometry,
+    glance_core::media_time::MediaTimeFrame,
+)> {
+    native_updates(log)
+        .into_iter()
+        .rev()
+        .find_map(|update| match update {
+            MediaTimeUpdate::Show {
+                geometry, frame, ..
+            } => Some((geometry, frame)),
+            MediaTimeUpdate::Hide => None,
+        })
+}
+
+fn native_show_count(log: &NativeLog) -> usize {
+    native_updates(log)
+        .iter()
+        .filter(|update| matches!(update, MediaTimeUpdate::Show { .. }))
+        .count()
+}
+
 #[test]
-fn expanded_playing_scrubber_keeps_the_fifteen_second_cadence_until_ticket_30() {
-    let (mut rt, _commands) = make_runtime();
+fn expanded_playing_media_time_ticks_at_one_hz_without_a_rune_frame_timer() {
+    let (mut rt, log) = make_runtime_with_native(true);
     rt.update(|state, tx| {
         let _ = state.dispatch(
             PlatformEvent::MediaPlaybackUpdated(sample_track(PlaybackState::Playing)),
@@ -574,27 +631,228 @@ fn expanded_playing_scrubber_keeps_the_fifteen_second_cadence_until_ticket_30() 
     });
     step_seconds(&mut rt, 0.8);
     assert_eq!(rt.state.machine().phase(), NotchPhase::ExpandedNotch);
+    assert!(
+        rt.state.native_media_time_active(),
+        "an accepted native frame must own the elapsed/seek display"
+    );
+    assert_eq!(
+        rt.state.music_visuals_opacity(),
+        0.0,
+        "Rune seek visuals hide behind the accepted native layer"
+    );
 
+    let (geometry, first) = last_native_show(&log).expect("first native frame");
+    assert_eq!(first.elapsed_text, "0:46");
+    assert!(geometry.track.width > 180.0);
+
+    // The next wake lands on the whole-second boundary, not 15 s later.
     let deadline = rt
         .wake_deadline()
-        .expect("expanded playback arms a scrubber wake");
+        .expect("playing native layer arms one wake");
     let remaining = deadline - rt.clock;
     assert!(
-        (SCRUBBER_TICK_SECS - 1.5..=SCRUBBER_TICK_SECS).contains(&remaining),
-        "expanded playback must keep the 15 s Rune scrubber cadence (remaining={remaining:.2}s)"
+        remaining > 0.0 && remaining <= NATIVE_MEDIA_TIME_TICK_SECS,
+        "native cadence must be <= 1 Hz, remaining={remaining:.3}s"
     );
 
-    // Metadata-only updates do not introduce a faster repaint loop.
-    let mut metadata_only = sample_track(PlaybackState::Playing);
-    metadata_only.artwork_key = None;
-    rt.update(|state, tx| {
-        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(metadata_only), tx);
-    });
-    step_seconds(&mut rt, 0.2);
-    let deadline = rt.wake_deadline().expect("scrubber wake remains armed");
-    let remaining = deadline - rt.clock;
-    assert!(
-        remaining > SCRUBBER_TICK_SECS - 2.0,
-        "metadata-only snapshots must not reintroduce a 1 Hz scrubber loop (remaining={remaining:.2}s)"
+    let before = native_show_count(&log);
+    step_seconds(&mut rt, 0.25);
+    assert_eq!(
+        native_show_count(&log),
+        before + 1,
+        "exactly one label transition at the 0:47 boundary"
     );
+    let (_, second) = last_native_show(&log).expect("second native frame");
+    assert_eq!(second.elapsed_text, "0:47");
+    assert!(
+        (second.elapsed_secs - 47.0).abs() < 0.25,
+        "displayed elapsed must match real playback within 250 ms"
+    );
+
+    // Five more seconds produce five more transitions, never a 0:09 -> 0:12 jump.
+    let before = native_show_count(&log);
+    step_seconds(&mut rt, 5.0);
+    let shows = native_show_count(&log) - before;
+    assert!(
+        (5..=6).contains(&shows),
+        "five seconds of playback must update about five times, got {shows}"
+    );
+    let (_, latest) = last_native_show(&log).expect("latest native frame");
+    let clock_elapsed = rt.state.machine().media().clock().elapsed_at(rt.clock);
+    assert!(
+        (latest.elapsed_secs - clock_elapsed).abs() < NATIVE_MEDIA_TIME_TICK_SECS,
+        "native label follows the shared clock"
+    );
+
+    // Paused playback keeps the frozen frame visible and arms no native timer.
+    rt.state
+        .machine_mut()
+        .media_mut()
+        .set_pause_idle_grace(Duration::ZERO);
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::MediaPlaybackUpdated(sample_track(PlaybackState::Paused)),
+            tx,
+        );
+    });
+    step_seconds(&mut rt, 1.2);
+    let frozen = native_show_count(&log);
+    step_seconds(&mut rt, 2.0);
+    assert_eq!(native_show_count(&log), frozen);
+    assert_eq!(rt.state.next_media_time_deadline(), None);
+    assert_eq!(rt.wake_deadline(), None);
+    assert!(rt.state.native_media_time_active());
+}
+
+#[test]
+fn native_layer_hides_on_compact_tab_collapse_and_during_drag_then_resyncs() {
+    let (mut rt, log) = make_runtime_with_native(true);
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::MediaPlaybackUpdated(sample_track(PlaybackState::Playing)),
+            tx,
+        );
+        let _ = state.dispatch(PlatformEvent::NotchClicked, tx);
+    });
+    step_seconds(&mut rt, 0.8);
+    assert!(rt.state.native_media_time_active());
+    let shown_progress = last_native_show(&log).expect("expanded frame").1.progress;
+    assert!(shown_progress > 0.0);
+
+    // Tab switch hides the layer immediately and disarms its wake.
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf), tx);
+    });
+    assert!(matches!(
+        native_updates(&log).last(),
+        Some(MediaTimeUpdate::Hide)
+    ));
+    assert!(!rt.state.native_media_time_active());
+    assert_eq!(rt.state.music_visuals_opacity(), 1.0);
+    assert_eq!(rt.state.next_media_time_deadline(), None);
+
+    // Back to Home shows it again from the same clock.
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::SelectTab(NotchTab::Home), tx);
+    });
+    step_seconds(&mut rt, 0.1);
+    assert!(rt.state.native_media_time_active());
+    assert_eq!(rt.state.music_visuals_opacity(), 0.0);
+
+    // Pointer down hides it; the 120 Hz Rune Live seek owns the drag.
+    let (bar_rect, _) = rt.presented(KEY_MUSIC_SEEK_BAR).expect("seek bar");
+    let start_x = bar_rect[0] + bar_rect[2] * 0.2;
+    let target_x = bar_rect[0] + bar_rect[2] * 0.72;
+    let mid_y = bar_rect[1] + bar_rect[3] * 0.5;
+    rt.pointer_move(start_x, mid_y);
+    rt.pointer_down(start_x, mid_y);
+    rt.frame(1.0 / 60.0);
+    assert!(matches!(
+        native_updates(&log).last(),
+        Some(MediaTimeUpdate::Hide)
+    ));
+    assert!(!rt.state.native_media_time_active());
+    assert_eq!(rt.state.music_visuals_opacity(), 1.0);
+
+    // Release: the native layer comes back from the new clock position.
+    rt.pointer_move(target_x, mid_y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(target_x, mid_y);
+    step_seconds(&mut rt, 0.1);
+    assert!(rt.state.native_media_time_active());
+    let (_, released) = last_native_show(&log).expect("resynced frame");
+    assert!(
+        (released.progress - 0.72).abs() < 0.1,
+        "native progress must resync on release, got {:.3}",
+        released.progress
+    );
+
+    // Collapse and Deep Dormant leave no native layer and no timer.
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::EscapePressed, tx);
+    });
+    step_seconds(&mut rt, 0.5);
+    assert!(!rt.state.native_media_time_active());
+    assert_eq!(rt.state.next_media_time_deadline(), None);
+    assert!(matches!(
+        native_updates(&log).last(),
+        Some(MediaTimeUpdate::Hide)
+    ));
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::ForceDeepDormant, tx);
+    });
+    step_seconds(&mut rt, 0.1);
+    assert_eq!(rt.state.next_media_time_deadline(), None);
+    assert_eq!(rt.wake_deadline(), None);
+}
+
+#[test]
+fn seek_resyncs_native_labels_immediately_and_clamps_to_duration() {
+    let (mut rt, log) = make_runtime_with_native(true);
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::MediaPlaybackUpdated(sample_track(PlaybackState::Playing)),
+            tx,
+        );
+        let _ = state.dispatch(PlatformEvent::NotchClicked, tx);
+    });
+    step_seconds(&mut rt, 0.8);
+
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::MediaTransport {
+                command: MediaCommand::Seek {
+                    position_secs: 120.0,
+                },
+                now_secs: tx.clock(),
+            },
+            tx,
+        );
+    });
+    let (_, seeked) = last_native_show(&log).expect("seeked frame");
+    assert_eq!(seeked.elapsed_text, "2:00");
+    assert!((seeked.progress - 120.0 / 230.0).abs() < 1e-4);
+    let due = rt
+        .state
+        .next_media_time_deadline()
+        .expect("seek replans the next whole second");
+    assert!((due - (rt.clock + 1.0)).abs() < 0.15);
+
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::MediaTransport {
+                command: MediaCommand::Seek {
+                    position_secs: 9_000.0,
+                },
+                now_secs: tx.clock(),
+            },
+            tx,
+        );
+    });
+    let (_, clamped) = last_native_show(&log).expect("clamped frame");
+    assert_eq!(clamped.elapsed_text, "3:50");
+    assert_eq!(clamped.progress, 1.0);
+}
+
+#[test]
+fn without_a_native_sink_the_rune_seek_visuals_stay_visible_and_no_timer_runs() {
+    let (mut rt, _commands) = make_runtime();
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::MediaPlaybackUpdated(sample_track(PlaybackState::Playing)),
+            tx,
+        );
+        let _ = state.dispatch(PlatformEvent::NotchClicked, tx);
+    });
+    step_seconds(&mut rt, 1.2);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::ExpandedNotch);
+    assert!(!rt.state.native_media_time_active());
+    assert_eq!(rt.state.music_visuals_opacity(), 1.0);
+    assert_eq!(
+        rt.wake_deadline(),
+        None,
+        "headless fallback must not re-introduce a Rune repaint loop"
+    );
+    let (fill_rect, _) = rt.presented(KEY_MUSIC_SEEK_FILL).expect("Rune seek fill");
+    assert!(fill_rect[2] > 0.0, "Rune fallback fill remains drawn");
 }

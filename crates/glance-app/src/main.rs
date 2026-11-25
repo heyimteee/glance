@@ -23,7 +23,7 @@ use glance_core::display::{
 use glance_core::drop::{DropTarget, DropZone};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
 use glance_core::media::{
-    DecodedArtwork, MediaProvider, MediaTrack, PlaybackState, RepeatMode,
+    DecodedArtwork, MediaCommand, MediaProvider, MediaTrack, PlaybackState, RepeatMode,
     bound_rgba_and_extract_accent,
 };
 use glance_core::platform::{
@@ -1327,7 +1327,9 @@ fn wire_overlay_command_sink(
         PlatformCommand::ParkGpuSurface => {
             cmd_phase.store(encode_phase(NotchPhase::DeepDormant), Ordering::Relaxed);
             // Configured with `release_gpu_when_hidden()`: hiding immediately drops the Metal
-            // surface, CAMetalLayer drawables, NSPanel, Gpu, and Renderer on macOS.
+            // surface, CAMetalLayer drawables, NSPanel, Gpu, and Renderer on macOS. The native
+            // elapsed/seek view is retained only until the panel's next recreation installs a
+            // fresh one; it holds no window and no backing store while hidden.
             cmd_overlay.hide();
             // Return pages freed by the dropped surface/renderer to XNU promptly.
             glance_macos::memory::schedule_deferred_malloc_trim(200);
@@ -1796,6 +1798,7 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
             let overlay = slot.lock().ok().and_then(|guard| guard.clone());
             if let Some(overlay) = overlay {
                 install_overlay_drop_target(&overlay, created.window_number);
+                let _ = glance_macos::media_time::install_media_time_overlay(created.window_number);
             }
         }
     });
@@ -1823,7 +1826,16 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
         // A prewarmed panel may already exist before the event loop's first `on_created`.
         if let Some(window_number) = overlay.window_number() {
             install_overlay_drop_target(&overlay, Some(window_number));
+            let _ = glance_macos::media_time::install_media_time_overlay(Some(window_number));
         }
+        // The native elapsed/seek layer is pure AppKit: the sink captures no Rune handle, so
+        // it cannot form a state/overlay reference cycle, and it returns whether the layer
+        // accepted the frame (the Rune `Live` preview stays visible when it did not).
+        overlay.update(|state, _tx| {
+            state.set_native_media_time_sink(std::sync::Arc::new(
+                glance_macos::media_time::apply_media_time_update,
+            ));
+        });
     }
 
     let mut initial_fullscreen_states = Vec::new();
@@ -1977,6 +1989,8 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
 
     if std::env::var_os("GLANCE_RELEASE_GATE").is_some() {
         spawn_release_gate(overlay, app_handle, settings_slot);
+    } else if std::env::var_os("GLANCE_MEDIA_TIME_PROBE").is_some() {
+        spawn_media_time_probe(overlay, app_handle);
     } else if std::env::var_os("GLANCE_DORMANT_PROBE").is_some() {
         spawn_dormant_probe(overlay, app_handle);
     }
@@ -2166,6 +2180,218 @@ fn spawn_dormant_probe(overlay: OverlayHandle<NotchShellState>, app_handle: AppH
         })
     {
         eprintln!("failed to spawn dormant probe thread: {err}");
+    }
+}
+
+/// Targeted live probe for ticket #30 (`GLANCE_MEDIA_TIME_PROBE=1`).
+///
+/// Expands the Home media card with a deterministic playing track, then measures for 20 s:
+/// native 1 Hz label accuracy, expanded footprint/peak, Rune presents/redraws (must stay flat),
+/// pause/seek resync, tab-switch/collapse hide, and FD stability. Never runs the release gate.
+fn spawn_media_time_probe(overlay: OverlayHandle<NotchShellState>, app_handle: AppHandle<()>) {
+    use std::time::Instant;
+
+    if let Err(err) = std::thread::Builder::new()
+        .name("glance-media-time-probe".into())
+        .spawn(move || {
+            let mb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+            let stats = || glance_macos::media_time::media_time_overlay_stats();
+            let snap = || procwatch::snapshot().unwrap_or_default();
+
+            // Settle startup past Metal shader-cache init and any lazy media-monitor pages, then
+            // clear any host full-screen state so the expanded media card is the only draw.
+            std::thread::sleep(Duration::from_millis(10_000));
+            overlay.update(|state, tx| {
+                let _ = state.dispatch(PlatformEvent::FullscreenStateChanged(Vec::new()), tx);
+            });
+
+            overlay.update(|state, tx| {
+                let now = tx.clock();
+                let mut track = sample_playing_track();
+                track.receipt_at(now, 0.0);
+                let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
+                let _ = state.dispatch(PlatformEvent::ToggleNotch, tx);
+                let _ = state.dispatch(PlatformEvent::SelectTab(NotchTab::Home), tx);
+            });
+
+            let ready_start = Instant::now();
+            while ready_start.elapsed() < Duration::from_secs(4) {
+                let s = stats();
+                if s.installed && s.visible {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let ready = stats();
+            println!(
+                "MEDIA_TIME_PROBE ready installed={} visible={} ready_ms={:.1} updates={}",
+                ready.installed,
+                ready.visible,
+                ready_start.elapsed().as_secs_f64() * 1000.0,
+                ready.updates
+            );
+            if !(ready.installed && ready.visible) {
+                println!("MEDIA_TIME_PROBE failed=no_native_layer");
+                app_handle.quit();
+                return;
+            }
+
+            // Let the mount spring and first paint settle, then take the expanded baseline.
+            std::thread::sleep(Duration::from_millis(2000));
+            let base_snap = snap();
+            let base_stats = overlay.surface_stats().totals;
+            let baseline_mb = mb(base_snap.footprint);
+            let fds_before = i64::from(base_snap.fds);
+
+            let mut max_footprint = base_snap.footprint;
+            let mut max_delta_ms = 0i64;
+            let mut updates_seen = stats().updates;
+            let mut first_elapsed_ms: Option<(u64, Instant)> = None;
+            let mut last_elapsed_ms = 0u64;
+            let started = Instant::now();
+            let mut next_snap = Instant::now();
+            while started.elapsed() < Duration::from_secs(20) {
+                let s = stats();
+                if s.updates != updates_seen {
+                    updates_seen = s.updates;
+                    if s.last_elapsed_ms != last_elapsed_ms {
+                        last_elapsed_ms = s.last_elapsed_ms;
+                        let host = Instant::now();
+                        let (first_elapsed, first_host) =
+                            *first_elapsed_ms.get_or_insert((s.last_elapsed_ms, host));
+                        let expected_ms = i64::try_from(first_elapsed)
+                            .unwrap_or_default()
+                            + i64::try_from(host.duration_since(first_host).as_millis())
+                                .unwrap_or_default();
+                        let error = (expected_ms - i64::try_from(s.last_elapsed_ms).unwrap_or_default())
+                            .abs();
+                        max_delta_ms = max_delta_ms.max(error);
+                    }
+                }
+                if Instant::now() >= next_snap {
+                    next_snap = Instant::now() + Duration::from_millis(50);
+                    max_footprint = max_footprint.max(snap().footprint);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let end_stats = overlay.surface_stats().totals;
+            let playing_stats = stats();
+            let presents_delta = end_stats.presents.saturating_sub(base_stats.presents);
+            let redraws_delta = end_stats.redraws.saturating_sub(base_stats.redraws);
+            let wakes_delta = end_stats.wakes.saturating_sub(base_stats.wakes);
+            let expanded_max_mb = mb(max_footprint);
+            let expanded_delta_mb = expanded_max_mb - baseline_mb;
+
+            // Pause the same track: one frozen native frame, then zero updates and zero presents
+            // once the card's static rebuild and spring settle.
+            overlay.update(|state, tx| {
+                let now = tx.clock();
+                let mut track = sample_playing_track();
+                track.playback_state = PlaybackState::Paused;
+                track.playback_rate = 0.0;
+                track.position_secs = 92.0;
+                track.receipt_at(now, 0.0);
+                let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
+            });
+            std::thread::sleep(Duration::from_secs(1));
+            let paused_updates = stats().updates;
+            let pause_presents = overlay.surface_stats().totals.presents;
+            std::thread::sleep(Duration::from_millis(1500));
+            let pause_idle_updates = stats().updates.saturating_sub(paused_updates);
+            let pause_presents_delta = overlay
+                .surface_stats()
+                .totals
+                .presents
+                .saturating_sub(pause_presents);
+
+            // Seek while paused resyncs the label immediately (2:00 of a 4:03 track).
+            overlay.update(|state, tx| {
+                let _ = state.dispatch(
+                    PlatformEvent::MediaTransport {
+                        command: MediaCommand::Seek {
+                            position_secs: 120.0,
+                        },
+                        now_secs: tx.clock(),
+                    },
+                    tx,
+                );
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            let seek_stats = stats();
+
+            // Tab switch hides the layer and stops native updates.
+            overlay.update(|state, tx| {
+                let _ = state.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf), tx);
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            let shelf_stats = stats();
+            let shelf_updates = shelf_stats.updates;
+            std::thread::sleep(Duration::from_secs(1));
+            let shelf_idle_updates = stats().updates.saturating_sub(shelf_updates);
+
+            // Back to Home shows it again, then collapse hides it for good.
+            overlay.update(|state, tx| {
+                let _ = state.dispatch(PlatformEvent::SelectTab(NotchTab::Home), tx);
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            let home_stats = stats();
+            overlay.update(|state, tx| {
+                let _ = state.dispatch(PlatformEvent::EscapePressed, tx);
+            });
+            std::thread::sleep(Duration::from_secs(3));
+            let collapsed_stats = stats();
+            let collapsed_updates = collapsed_stats.updates;
+            let collapsed_presents = overlay.surface_stats().totals.presents;
+            std::thread::sleep(Duration::from_secs(2));
+            let collapsed_idle_updates = stats().updates.saturating_sub(collapsed_updates);
+            let collapsed_presents_delta = overlay
+                .surface_stats()
+                .totals
+                .presents
+                .saturating_sub(collapsed_presents);
+            let final_snap = snap();
+            let fds_after = i64::from(final_snap.fds);
+
+            let elapsed_ok = max_delta_ms <= 250;
+            let memory_ok = expanded_max_mb <= 46.0 && expanded_delta_mb <= 8.0;
+            let presents_ok = presents_delta <= 2;
+            let updates_ok = playing_stats.updates.saturating_sub(ready.updates) >= 18;
+            let lifecycle_ok = playing_stats.visible
+                && pause_idle_updates == 0
+                && pause_presents_delta <= 2
+                && !shelf_stats.visible
+                && shelf_idle_updates == 0
+                && home_stats.visible
+                && !collapsed_stats.visible
+                && collapsed_idle_updates == 0
+                && collapsed_presents_delta <= 2;
+            let seek_ok = seek_stats.visible
+                && seek_stats.last_elapsed_ms == 120_000
+                && seek_stats
+                    .last_progress_bp
+                    .abs_diff(4938)
+                    < 5;
+            let fd_ok = fds_after <= fds_before;
+
+            println!(
+                "MEDIA_TIME_PROBE result elapsed_err_ms={max_delta_ms} expanded_mb={expanded_max_mb:.2} baseline_mb={baseline_mb:.2} delta_mb={expanded_delta_mb:+.2} presents={presents_delta} redraws={redraws_delta} wakes={wakes_delta} updates={} pause_updates={pause_idle_updates} pause_presents={pause_presents_delta} shelf_visible={} shelf_updates={shelf_idle_updates} home_visible={} collapsed_visible={} collapsed_updates={collapsed_idle_updates} collapsed_presents={collapsed_presents_delta} seek_elapsed={:?} seek={:?} fds_before={fds_before} fds_after={fds_after} ok={}",
+                playing_stats.updates.saturating_sub(ready.updates),
+                shelf_stats.visible,
+                home_stats.visible,
+                collapsed_stats.visible,
+                seek_stats.last_elapsed_ms,
+                seek_stats.visible,
+                elapsed_ok && memory_ok && presents_ok && updates_ok && lifecycle_ok && seek_ok && fd_ok,
+            );
+            println!(
+                "MEDIA_TIME_PROBE checks elapsed={elapsed_ok} memory={memory_ok} presents={presents_ok} updates={updates_ok} lifecycle={lifecycle_ok} seek={seek_ok} fds={fd_ok}"
+            );
+
+            std::thread::sleep(Duration::from_millis(150));
+            app_handle.quit();
+        })
+    {
+        eprintln!("failed to spawn media time probe thread: {err}");
     }
 }
 
