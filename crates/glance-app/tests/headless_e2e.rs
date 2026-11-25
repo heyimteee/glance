@@ -961,6 +961,7 @@ fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
     let hover_tree = read_tree(&hover_tree_path);
     assert_zero_blurs_and_warnings(&hover_tree);
     let hover_shelf = find_element_rect(&hover_tree, "slot-shelf");
+    assert_rect_approx(hover_shelf, [223.0, 59.4, 400.0, 114.6], 0.6);
     assert_rect_contained_in(
         find_element_rect(&hover_tree, "shelf-drop-badge"),
         hover_shelf,

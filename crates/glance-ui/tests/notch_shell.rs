@@ -9,8 +9,8 @@ use glance_core::machine::{NotchConfig, NotchPhase, NotchTab};
 use glance_core::media::{MediaProvider, MediaTrack, PlaybackState, RepeatMode};
 use glance_core::platform::{OverlayInputMode, PlatformCommand, PlatformEvent};
 use glance_ui::notch_shell::{
-    KEY_NOTCH_CORE, KEY_NOTCH_SHOULDER_LEFT, KEY_NOTCH_SHOULDER_RIGHT, KEY_NOTCH_SILHOUETTE,
-    NotchShellState, on_key, poll, view,
+    KEY_NOTCH_CORE, KEY_NOTCH_DROP_READY_RIM, KEY_NOTCH_SHOULDER_LEFT, KEY_NOTCH_SHOULDER_RIGHT,
+    KEY_NOTCH_SILHOUETTE, NotchShellState, on_key, poll, view,
 };
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
@@ -265,6 +265,15 @@ fn waking_from_deep_dormant_via_drag_opens_shelf_and_escape_returns_to_warm_dorm
 
     assert_eq!(rt.state.machine().phase(), NotchPhase::ExpandedNotch);
     assert_eq!(rt.state.machine().active_tab(), NotchTab::Shelf);
+    assert!(rt.state.machine().drop().is_active());
+    assert!(
+        !rt.state.machine().drop().is_shelf_highlighted(),
+        "entering the notch must not highlight the Shelf by itself"
+    );
+    assert!(
+        rt.presented(KEY_NOTCH_DROP_READY_RIM).is_some(),
+        "an active drag must show the neutral drop-ready rim"
+    );
     let (expanded_rect, _) = rt
         .presented(KEY_NOTCH_SILHOUETTE)
         .expect("expanded shelf silhouette");

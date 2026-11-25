@@ -442,7 +442,7 @@ impl NotchMachine {
             }
             PlatformEvent::PointerEnteredNotch => self.on_pointer_entered(),
             PlatformEvent::PointerLeftNotch => self.on_pointer_left(),
-            PlatformEvent::DragEnteredNotch => self.on_drop_session_changed(true, None),
+            PlatformEvent::DragEnteredNotch => self.on_drag_wake(),
             PlatformEvent::DragLeftNotch => self.on_drop_session_changed(false, None),
             PlatformEvent::DropSessionChanged { active, zone } => {
                 self.on_drop_session_changed(active, zone)
@@ -749,6 +749,15 @@ impl NotchMachine {
             NotchPhase::DeepDormant | NotchPhase::CompactPill => self.cancel_hover_enter(),
             NotchPhase::ExpandedNotch => self.maybe_schedule_collapse(),
         }
+    }
+
+    /// Passive top-edge drag wake. It must never downgrade an already zone-accurate session
+    /// reported by the native drop view back to the neutral shell.
+    fn on_drag_wake(&mut self) -> Effects<PlatformCommand> {
+        if self.drop.is_active() {
+            return Effects::none();
+        }
+        self.on_drop_session_changed(true, None)
     }
 
     fn on_drop_session_changed(

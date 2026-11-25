@@ -263,6 +263,20 @@ mod machine {
     }
 
     #[test]
+    fn a_stale_passive_drag_wake_never_downgrades_the_zone_highlight() {
+        let mut session = NotchSession::start(config(), FakePlatform::new(vec![display()]));
+        session.dispatch(PlatformEvent::DropSessionChanged {
+            active: true,
+            zone: Some(DropZone::Shelf),
+        });
+        assert!(session.machine().drop().is_shelf_highlighted());
+
+        session.dispatch(PlatformEvent::DragEnteredNotch);
+        assert!(session.machine().drop().is_shelf_highlighted());
+        assert_eq!(session.machine().drop().zone(), Some(DropZone::Shelf));
+    }
+
+    #[test]
     fn moving_the_drag_to_the_other_zone_swaps_the_highlight_without_reopening() {
         let mut session = NotchSession::start(config(), FakePlatform::new(vec![display()]));
         session.dispatch(PlatformEvent::ToggleNotch);
