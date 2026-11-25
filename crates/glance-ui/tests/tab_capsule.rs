@@ -261,8 +261,8 @@ fn only_the_active_tab_draws_the_capsule_and_inactive_tabs_stay_plain() {
         );
         assert_eq!(
             capsule.fill,
-            theme::surface_raised(),
-            "the capsule keeps the Machined Obsidian raised-surface token"
+            theme::notch::surface_raised(),
+            "the capsule keeps the black-bezel notch raised-surface token"
         );
         assert!(
             is_descendant_of(&els, capsule, KEY_TAB_HOME),

@@ -1188,9 +1188,9 @@ fn open_or_focus_settings_from_overlay(
                 settings.open_on_tab(tab, tx);
             });
 
-            // Frameless Machined Obsidian window (`borderless: true`): matches Glance's dark
-            // studio aesthetic with an integrated drag header + close control while avoiding
-            // macOS 27's one-time Liquid Glass NSTitlebarView / SwiftUI chrome overhead (~6 MB).
+            // Frameless Soft Studio window (`borderless: true`): follows the system light/dark
+            // appearance with an integrated drag header + close control while avoiding macOS 27's
+            // one-time Liquid Glass NSTitlebarView / SwiftUI chrome overhead (~6 MB).
             let spec = WindowSpec::from_app("settings", settings_app).options(WindowOptions {
                 visible: true,
                 borderless: true,

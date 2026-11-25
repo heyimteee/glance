@@ -23,19 +23,19 @@ pub const KEY_BATTERY_HEADER_PLUG: &str = "battery-header-plug";
 
 fn accent_color(accent: BatteryAccent) -> Color {
     match accent {
-        BatteryAccent::Normal => theme::ink_primary().alpha(0.90),
-        BatteryAccent::Charging => theme::status_sage(),
-        BatteryAccent::LowPower => theme::status_sand(),
-        BatteryAccent::LowBattery => theme::status_clay(),
+        BatteryAccent::Normal => theme::notch::ink_primary().alpha(0.90),
+        BatteryAccent::Charging => theme::notch::status_sage(),
+        BatteryAccent::LowPower => theme::notch::status_sand(),
+        BatteryAccent::LowBattery => theme::notch::status_clay(),
     }
 }
 
 fn label_color(accent: BatteryAccent) -> Color {
     match accent {
-        BatteryAccent::Normal => theme::ink_primary(),
-        BatteryAccent::Charging => theme::status_sage(),
-        BatteryAccent::LowPower => theme::status_sand(),
-        BatteryAccent::LowBattery => theme::status_clay(),
+        BatteryAccent::Normal => theme::notch::ink_primary(),
+        BatteryAccent::Charging => theme::notch::status_sage(),
+        BatteryAccent::LowPower => theme::notch::status_sand(),
+        BatteryAccent::LowBattery => theme::notch::status_clay(),
     }
 }
 
@@ -52,13 +52,13 @@ fn battery_gauge(
     let accent = snapshot.accent();
     let fill_col = accent_color(accent);
     let border_col = match accent {
-        BatteryAccent::Normal => theme::ink_primary().alpha(0.42),
+        BatteryAccent::Normal => theme::notch::ink_primary().alpha(0.42),
         BatteryAccent::Charging | BatteryAccent::LowPower | BatteryAccent::LowBattery => {
             fill_col.alpha(0.54)
         }
     };
     let nub_col = match accent {
-        BatteryAccent::Normal => theme::ink_primary().alpha(0.38),
+        BatteryAccent::Normal => theme::notch::ink_primary().alpha(0.38),
         BatteryAccent::Charging | BatteryAccent::LowPower | BatteryAccent::LowBattery => {
             fill_col.alpha(0.48)
         }
@@ -125,7 +125,7 @@ pub fn compact_alert_view(battery: &BatteryState) -> El {
         };
         let status_col = label_color(accent);
         let pct_col = match accent {
-            BatteryAccent::Normal => theme::ink_primary(),
+            BatteryAccent::Normal => theme::notch::ink_primary(),
             _ => status_col,
         };
 
@@ -187,9 +187,9 @@ pub fn header_pill_view(battery: &BatteryState) -> Option<El> {
         let tint = label_color(accent);
         let (pill_bg, pill_border_top, pill_border_bot) = match accent {
             BatteryAccent::Normal => (
-                theme::notch_well_fill(),
-                theme::border_specular_top(),
-                theme::border_specular_bottom(),
+                theme::notch::notch_well_fill(),
+                theme::notch::border_specular_top(),
+                theme::notch::border_specular_bottom(),
             ),
             BatteryAccent::Charging | BatteryAccent::LowPower | BatteryAccent::LowBattery => {
                 (tint.alpha(0.11), tint.alpha(0.26), tint.alpha(0.08))
@@ -219,7 +219,7 @@ pub fn header_pill_view(battery: &BatteryState) -> Option<El> {
                 text(format!("{}%", snapshot.level_pct))
                     .font(TextStyle::new(10.5, 600.0))
                     .color(match accent {
-                        BatteryAccent::Normal => theme::ink_primary(),
+                        BatteryAccent::Normal => theme::notch::ink_primary(),
                         _ => tint,
                     })
                     .single_line(),
@@ -229,7 +229,7 @@ pub fn header_pill_view(battery: &BatteryState) -> Option<El> {
             pill = pill.child(
                 text(format!("\u{00B7} {ttf}"))
                     .font(TextStyle::new(10.0, 500.0))
-                    .color(theme::ink_tertiary())
+                    .color(theme::notch::ink_tertiary())
                     .single_line(),
             );
         }

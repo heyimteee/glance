@@ -886,7 +886,7 @@ pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
         .motion(shell_spring);
 
     if expanded {
-        core = core.border_sides([0.0, 0.75, 0.75, 0.75], theme::hairline_subtle());
+        core = core.border_sides([0.0, 0.75, 0.75, 0.75], theme::notch::hairline_subtle());
         if show_expanded_body {
             core = core.child(expanded_body(state, motion));
         }
@@ -905,7 +905,10 @@ pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
             el().key(KEY_NOTCH_DROP_READY_RIM)
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .corners([0.0, 0.0, bottom_r, bottom_r])
-                .border_sides([0.0, 1.0, 1.0, 1.0], theme::ink_primary().alpha(0.30))
+                .border_sides(
+                    [0.0, 1.0, 1.0, 1.0],
+                    theme::notch::ink_primary().alpha(0.30),
+                )
                 .transition(Transition::none()),
         );
     }
@@ -967,7 +970,7 @@ fn tab_button(spec: &TabSpec, active: bool, count: usize, motion: MotionSpec) ->
         .radius(7.0)
         .items_center()
         // The active capsule paints its own opaque fill above this wash, as the old pill did.
-        .hover(theme::ink_primary().alpha(if active { 0.14 } else { 0.06 }))
+        .hover(theme::notch::ink_primary().alpha(if active { 0.14 } else { 0.06 }))
         .press_scale(0.96)
         .cursor(Cursor::Pointer)
         .on_press_tx(move |s: &mut NotchShellState, tx| {
@@ -990,11 +993,11 @@ fn tab_button(spec: &TabSpec, active: bool, count: usize, motion: MotionSpec) ->
         .transition(Transition::none());
     if active {
         content = content
-            .fill(theme::surface_raised())
+            .fill(theme::notch::surface_raised())
             .border_gradient(
                 1.0,
-                theme::border_specular_top(),
-                theme::border_specular_bottom(),
+                theme::notch::border_specular_top(),
+                theme::notch::border_specular_bottom(),
             )
             .matched(KEY_TAB_ACTIVE_CAPSULE)
             .matched_crop()
@@ -1006,9 +1009,9 @@ fn tab_button(spec: &TabSpec, active: bool, count: usize, motion: MotionSpec) ->
                 spec.glyph,
                 11.0,
                 if active {
-                    theme::ink_primary()
+                    theme::notch::ink_primary()
                 } else {
-                    theme::ink_tertiary()
+                    theme::notch::ink_tertiary()
                 },
             )
             .key(spec.icon_key)
@@ -1019,9 +1022,9 @@ fn tab_button(spec: &TabSpec, active: bool, count: usize, motion: MotionSpec) ->
                 .key(spec.label_key)
                 .font(TextStyle::new(11.5, if active { 600.0 } else { 500.0 }))
                 .color(if active {
-                    theme::ink_primary()
+                    theme::notch::ink_primary()
                 } else {
-                    theme::ink_secondary()
+                    theme::notch::ink_secondary()
                 })
                 .transition(Transition::none())
                 .single_line(),
@@ -1031,13 +1034,13 @@ fn tab_button(spec: &TabSpec, active: bool, count: usize, motion: MotionSpec) ->
             el().px(5.0)
                 .py(1.0)
                 .radius(5.0)
-                .fill(theme::ink_primary().alpha(0.14))
+                .fill(theme::notch::ink_primary().alpha(0.14))
                 .transition(Transition::none())
                 .child(
                     text(count.to_string())
                         .key(spec.count_key)
                         .font(TextStyle::new(9.5, 600.0))
-                        .color(theme::ink_primary())
+                        .color(theme::notch::ink_primary())
                         .transition(Transition::none())
                         .single_line(),
                 ),
@@ -1088,8 +1091,8 @@ fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
         .key("notch-tab-track")
         .padding(2.5)
         .radius(9.5)
-        .fill(theme::notch_well_fill())
-        .border(1.0, theme::hairline_subtle())
+        .fill(theme::notch::notch_well_fill())
+        .border(1.0, theme::notch::hairline_subtle())
         .items_center()
         .gap(2.0)
         .child(tab_home)
@@ -1099,9 +1102,9 @@ fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
         .key(KEY_NOTCH_SETTINGS_BTN)
         .size(22.0, 22.0)
         .radius(6.5)
-        .fill(theme::notch_well_fill())
-        .hover(theme::ink_primary().alpha(0.12))
-        .border(1.0, theme::border_subtle())
+        .fill(theme::notch::notch_well_fill())
+        .hover(theme::notch::ink_primary().alpha(0.12))
+        .border(1.0, theme::notch::border_subtle())
         .motion(motion.control)
         .press_scale(0.94)
         .cursor(Cursor::Pointer)
@@ -1112,7 +1115,7 @@ fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
         .child(icons::icon(
             &icons::SETTINGS_GEAR_ICON,
             11.5,
-            theme::ink_secondary(),
+            theme::notch::ink_secondary(),
         ));
 
     let esc_badge = el()
@@ -1120,9 +1123,9 @@ fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
         .h(22.0)
         .px(7.5)
         .radius(6.5)
-        .fill(theme::notch_well_fill())
-        .hover(theme::ink_primary().alpha(0.12))
-        .border(1.0, theme::border_subtle())
+        .fill(theme::notch::notch_well_fill())
+        .hover(theme::notch::ink_primary().alpha(0.12))
+        .border(1.0, theme::notch::border_subtle())
         .motion(motion.control)
         .press_scale(0.94)
         .cursor(Cursor::Pointer)
@@ -1133,7 +1136,7 @@ fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
         .child(
             text("ESC")
                 .font(TextStyle::new(9.5, 600.0))
-                .color(theme::ink_secondary())
+                .color(theme::notch::ink_secondary())
                 .single_line(),
         );
 
@@ -1144,12 +1147,12 @@ fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
             .child(icons::icon(
                 &icons::GLANCE_MARK_ICON,
                 12.0,
-                theme::ink_tertiary(),
+                theme::notch::ink_tertiary(),
             ))
             .child(
                 text("Glance")
                     .font(TextStyle::new(10.5, 500.0))
-                    .color(theme::ink_tertiary())
+                    .color(theme::notch::ink_tertiary())
                     .single_line(),
             )
     });
@@ -1189,6 +1192,6 @@ fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
         .gap(DropLayout::INNER_GAP)
         .transition(Transition::none())
         .child(header)
-        .child(hairline(theme::hairline_subtle()))
+        .child(hairline(theme::notch::hairline_subtle()))
         .child(content)
 }
