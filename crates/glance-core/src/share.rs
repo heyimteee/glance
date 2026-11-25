@@ -68,7 +68,6 @@ pub enum ShareOutcome {
 pub struct ShareState {
     active: Option<ActiveShareSession>,
     last_outcome: Option<ShareOutcome>,
-    drop_hovered: bool,
     next_session_id: u64,
     revision: u64,
 }
@@ -91,11 +90,6 @@ impl ShareState {
         self.active.as_ref().map(|s| s.session_id)
     }
 
-    /// `true` strictly while a file drag is hovering directly over the AirDrop drop zone.
-    pub const fn is_drop_hovered(&self) -> bool {
-        self.drop_hovered
-    }
-
     pub const fn last_outcome(&self) -> Option<&ShareOutcome> {
         self.last_outcome.as_ref()
     }
@@ -105,26 +99,16 @@ impl ShareState {
         self.revision
     }
 
-    /// Directly configures AirDrop hover/sharing state for deterministic headless `--scene`
-    /// snapshots and UI tests.
+    /// Directly configures sharing state for deterministic headless `--scene` snapshots and
+    /// UI tests. Drop-zone highlight state lives on the machine's single drop state.
     pub fn set_for_scene(
         &mut self,
-        drop_hovered: bool,
         active: Option<ActiveShareSession>,
         last_outcome: Option<ShareOutcome>,
     ) {
-        self.drop_hovered = drop_hovered;
         self.active = active;
         self.last_outcome = last_outcome;
         self.bump_revision();
-    }
-
-    pub(crate) fn on_drop_hover_changed(&mut self, hovering: bool) {
-        let cleared_outcome = hovering && self.last_outcome.take().is_some();
-        if self.drop_hovered != hovering || cleared_outcome {
-            self.drop_hovered = hovering;
-            self.bump_revision();
-        }
     }
 
     /// Starts a lazy sharing session for `items` (normalized & deduplicated).
@@ -137,14 +121,8 @@ impl ShareState {
         raw_items: Vec<ShareFileSpec>,
         anchor: Option<ShareAnchor>,
     ) -> Effects<PlatformCommand> {
-        let was_hovered = self.drop_hovered;
-        self.drop_hovered = false;
-
         let items = deduplicate_share_items(raw_items);
         if items.is_empty() {
-            if was_hovered {
-                self.bump_revision();
-            }
             return Effects::none();
         }
 
@@ -234,28 +212,24 @@ impl ShareState {
     /// Unconditionally cancels any active sharing session (e.g., on Quit or ForceDeepDormant),
     /// emitting [`PlatformCommand::CancelShare`] so macOS releases native handles immediately.
     pub(crate) fn cancel_active(&mut self) -> Effects<PlatformCommand> {
-        let had_hover = self.drop_hovered;
         let had_outcome = self.last_outcome.take().is_some();
-        self.drop_hovered = false;
         if let Some(sess) = self.active.take() {
             self.bump_revision();
             Effects::one(PlatformCommand::CancelShare {
                 session_id: sess.session_id,
             })
         } else {
-            if had_hover || had_outcome {
+            if had_outcome {
                 self.bump_revision();
             }
             Effects::none()
         }
     }
 
-    /// Clears transient hover & outcome status on collapse or tab reset without touching
-    /// an active session.
+    /// Clears transient outcome status on collapse or tab reset without touching an active
+    /// session.
     pub(crate) fn clear_transient_on_collapse(&mut self) {
-        let changed = self.drop_hovered || self.last_outcome.take().is_some();
-        self.drop_hovered = false;
-        if changed {
+        if self.last_outcome.take().is_some() {
             self.bump_revision();
         }
     }

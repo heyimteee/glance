@@ -8,6 +8,7 @@ use glance_core::battery::{BatteryAlertKind, BatterySnapshot};
 use glance_core::calendar::{CalendarAuthStatus, CalendarWeekSnapshot};
 use glance_core::config::AppConfig;
 use glance_core::display::{DisplayGeometry, NotchGeometry};
+use glance_core::drop::{DropLayout, DropTarget};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
 use glance_core::media::{DecodedArtwork, MediaCommand, MediaTrack, OklchAccent};
 use glance_core::platform::{PlatformCommand, PlatformEvent, TimerKind, TrayAction};
@@ -45,6 +46,7 @@ pub const KEY_NOTCH_CORE: &str = "notch-core";
 pub const KEY_NOTCH_SHOULDER_RIGHT: &str = "notch-shoulder-right";
 pub const KEY_NOTCH_HEADER: &str = "notch-header";
 pub const KEY_NOTCH_CONTENT: &str = "notch-content";
+pub const KEY_NOTCH_DROP_READY_RIM: &str = "notch-drop-ready-rim";
 pub const KEY_NOTCH_SETTINGS_BTN: &str = "notch-settings-btn";
 
 type CommandSink = Arc<dyn Fn(PlatformCommand) + Send + Sync>;
@@ -178,35 +180,35 @@ impl NotchShellState {
         self.shelf_pixels.insert(id, px);
     }
 
-    /// Directly configures File Shelf items, drop-hover state, and optional thumbnails for
-    /// deterministic headless `--scene` snapshots and UI tests.
+    /// Directly configures File Shelf items and optional thumbnails for deterministic
+    /// headless `--scene` snapshots and UI tests. Drop state is configured separately.
     pub fn set_shelf_scene(
         &mut self,
         items: Vec<ShelfItem>,
-        drop_hovered: bool,
         thumbnails: Vec<(String, ThumbnailImage)>,
     ) {
         self.clear_shelf_pixels();
         for (id, thumb) in &thumbnails {
             self.upload_shelf_pixel(id.clone(), thumb.width, thumb.height, thumb.rgba.clone());
         }
-        self.machine
-            .shelf_mut()
-            .set_for_scene(items, drop_hovered, thumbnails);
+        self.machine.shelf_mut().set_for_scene(items, thumbnails);
         self.sync_shelf_pixels();
     }
 
-    /// Directly configures AirDrop hover / active sharing state for deterministic headless `--scene`
+    /// Directly configures the shared drop target for deterministic headless `--scene`
     /// snapshots and UI tests.
+    pub fn set_drop_scene(&mut self, target: DropTarget) {
+        self.machine.set_drop_for_scene(target);
+    }
+
+    /// Directly configures AirDrop sharing state for deterministic headless `--scene` snapshots
+    /// and UI tests. Drop-zone highlight state lives on the machine's single drop state.
     pub fn set_share_scene(
         &mut self,
-        drop_hovered: bool,
         active: Option<ActiveShareSession>,
         last_outcome: Option<ShareOutcome>,
     ) {
-        self.machine
-            .share_mut()
-            .set_for_scene(drop_hovered, active, last_outcome);
+        self.machine.share_mut().set_for_scene(active, last_outcome);
     }
 
     fn sync_shelf_pixels(&mut self) {
@@ -721,6 +723,18 @@ pub fn view(state: &NotchShellState, _cx: &mut Cx<NotchShellState>) -> El {
         core = core.child(music::compact_pill_view(state));
     }
 
+    // A neutral drop-ready rim appears for any drag over the notch; only the explicit zone
+    // under the pointer receives the strong accent (inside the Shelf/AirDrop slots).
+    if expanded && state.machine.drop().is_active() {
+        core = core.child(
+            el().key(KEY_NOTCH_DROP_READY_RIM)
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .corners([0.0, 0.0, bottom_r, bottom_r])
+                .border_sides([0.0, 1.0, 1.0, 1.0], theme::ink_primary().alpha(0.30))
+                .transition(Transition::none()),
+        );
+    }
+
     let silhouette = row()
         .key(KEY_NOTCH_SILHOUETTE)
         .items_start()
@@ -733,22 +747,6 @@ pub fn view(state: &NotchShellState, _cx: &mut Cx<NotchShellState>) -> El {
                 PlatformEvent::PointerLeftNotch
             };
             s.dispatch(event, tx);
-        })
-        .on_drop_hover(|s: &mut NotchShellState, entered, tx| {
-            let event = if entered {
-                PlatformEvent::DragEnteredNotch
-            } else {
-                PlatformEvent::DragLeftNotch
-            };
-            s.dispatch(event, tx);
-        })
-        .on_drop_files(|s: &mut NotchShellState, paths, tx| {
-            s.dispatch(
-                PlatformEvent::ShelfFilesDropped {
-                    paths: paths.to_vec(),
-                },
-                tx,
-            );
         })
         .on_press_tx(|s: &mut NotchShellState, tx| {
             if !s.machine().is_expanded() {
@@ -976,6 +974,7 @@ fn expanded_body(state: &NotchShellState) -> El {
     let header = row()
         .key(KEY_NOTCH_HEADER)
         .w_full()
+        .h(DropLayout::HEADER_HEIGHT)
         .items_center()
         .gap(6.0)
         .child(segmented_tabs)
@@ -1000,10 +999,10 @@ fn expanded_body(state: &NotchShellState) -> El {
         .key("notch-expanded-inner")
         .w_full()
         .h_full()
-        .px(18.0)
-        .pt(12.0)
-        .pb(16.0)
-        .gap(10.0)
+        .px(DropLayout::CONTENT_PADDING)
+        .pt(DropLayout::INNER_TOP_PADDING)
+        .pb(DropLayout::INNER_BOTTOM_PADDING)
+        .gap(DropLayout::INNER_GAP)
         .child(header)
         .child(hairline(theme::hairline_subtle()))
         .child(content)

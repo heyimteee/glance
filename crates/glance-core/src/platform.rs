@@ -7,6 +7,7 @@ use crate::battery::BatterySnapshot;
 use crate::calendar::{CalendarAuthStatus, CalendarWeekSnapshot};
 use crate::config::AppConfig;
 use crate::display::{DisplayFullscreenState, DisplayGeometry};
+use crate::drop::DropZone;
 use crate::machine::NotchTab;
 use crate::media::{MediaCommand, MediaProvider, MediaTrack, OklchAccent};
 use crate::share::{ShareAnchor, ShareFileSpec, ShareTarget};
@@ -81,6 +82,16 @@ pub enum PlatformEvent {
     DragEnteredNotch,
     /// The active file/content drag left the notch wake zone or finished.
     DragLeftNotch,
+    /// Native drop hit-testing moved the drag over the notch. `active: false` ends the drag.
+    ///
+    /// `zone: None` with `active: true` is the neutral drop-ready shell; explicit zones select
+    /// the one destination that may highlight and accept the drop.
+    DropSessionChanged {
+        active: bool,
+        zone: Option<DropZone>,
+    },
+    /// A file drop landed in `zone`; only [`DropZone::Shelf`] stages in ticket #14.
+    DropFilesDropped { zone: DropZone, paths: Vec<PathBuf> },
     /// Primary click inside the notch silhouette.
     NotchClicked,
     /// Explicit open/collapse toggle (e.g., menu bar item or global shortcut).
@@ -135,10 +146,6 @@ pub enum PlatformEvent {
     SelectTab(NotchTab),
     /// Startup-validated shelf items loaded from `shelf.json` (zero eager thumbnails).
     ShelfItemsLoaded(Vec<ShelfItem>),
-    /// File drag entered or exited the File Shelf drop target.
-    ShelfDropHoverChanged { hovering: bool },
-    /// One or more files were dropped onto the File Shelf drop tray.
-    ShelfFilesDropped { paths: Vec<PathBuf> },
     /// macOS worker finished resolving canonical path, file size, and security-scoped bookmark.
     ShelfItemPrepared {
         id: String,
@@ -161,11 +168,6 @@ pub enum PlatformEvent {
     RemoveShelfItem { id: String },
     /// User navigated to a different page of staged File Shelf items.
     SetShelfPage { page: usize },
-    /// File drag entered or exited the Shelf tab's AirDrop drop zone.
-    AirDropDropHoverChanged { hovering: bool },
-    /// One or more files were dropped directly onto the Shelf tab's AirDrop zone
-    /// (invokes macOS AirDrop immediately without staging onto the File Shelf).
-    AirDropFilesDropped { paths: Vec<PathBuf> },
     /// User invoked AirDrop or System Share for a single staged Shelf item
     /// (e.g. from its native right-click context menu).
     ShareShelfItem {

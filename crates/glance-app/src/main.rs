@@ -20,6 +20,7 @@ use glance_core::display::{
     DisplayFullscreenState, DisplayGeometry, NotchDimensions, NotchGeometry, Rect,
     resolve_target_display,
 };
+use glance_core::drop::{DropTarget, DropZone};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
 use glance_core::media::{
     DecodedArtwork, MediaProvider, MediaTrack, PlaybackState, RepeatMode,
@@ -597,32 +598,47 @@ fn notch_app_spec() -> AppSpec<NotchShellState> {
             ("expanded-shelf-empty", |s| {
                 s.set_scene_tab(NotchTab::Shelf);
                 s.set_scene_phase(NotchPhase::ExpandedNotch);
-                s.set_shelf_scene(Vec::new(), false, Vec::new());
+                s.set_shelf_scene(Vec::new(), Vec::new());
+            }),
+            ("expanded-shelf-drop-ready", |s| {
+                s.set_scene_tab(NotchTab::Shelf);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                s.set_shelf_scene(Vec::new(), Vec::new());
+                s.set_drop_scene(DropTarget {
+                    active: true,
+                    zone: None,
+                });
             }),
             ("expanded-shelf-hover", |s| {
                 s.set_scene_tab(NotchTab::Shelf);
                 s.set_scene_phase(NotchPhase::ExpandedNotch);
-                s.set_shelf_scene(Vec::new(), true, Vec::new());
+                s.set_shelf_scene(Vec::new(), Vec::new());
+                s.set_drop_scene(DropTarget {
+                    active: true,
+                    zone: Some(DropZone::Shelf),
+                });
             }),
             ("expanded-shelf-populated", |s| {
                 s.set_scene_tab(NotchTab::Shelf);
                 s.set_scene_phase(NotchPhase::ExpandedNotch);
                 let (items, thumbs) = sample_populated_shelf_scene();
-                s.set_shelf_scene(items, false, thumbs);
+                s.set_shelf_scene(items, thumbs);
             }),
             ("expanded-shelf-airdrop-hover", |s| {
                 s.set_scene_tab(NotchTab::Shelf);
                 s.set_scene_phase(NotchPhase::ExpandedNotch);
-                s.set_shelf_scene(Vec::new(), false, Vec::new());
-                s.set_share_scene(true, None, None);
+                s.set_shelf_scene(Vec::new(), Vec::new());
+                s.set_drop_scene(DropTarget {
+                    active: true,
+                    zone: Some(DropZone::AirDrop),
+                });
             }),
             ("expanded-shelf-sharing", |s| {
                 s.set_scene_tab(NotchTab::Shelf);
                 s.set_scene_phase(NotchPhase::ExpandedNotch);
                 let (items, thumbs) = sample_populated_shelf_scene();
-                s.set_shelf_scene(items, false, thumbs);
+                s.set_shelf_scene(items, thumbs);
                 s.set_share_scene(
-                    false,
                     Some(ActiveShareSession {
                         session_id: 1,
                         target: ShareTarget::AirDrop,
@@ -1606,6 +1622,22 @@ fn on_quit(_state: &mut (), _tx: &mut Tx) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn install_overlay_drop_target(
+    overlay: &OverlayHandle<NotchShellState>,
+    window_number: Option<u32>,
+) {
+    let overlay = overlay.clone();
+    let sink: Arc<dyn Fn(PlatformEvent) + Send + Sync> = Arc::new(move |event| {
+        overlay.update(move |state, tx| {
+            let _ = state.dispatch(event, tx);
+        });
+    });
+    if !glance_macos::drop::install_overlay_drop_view(window_number, sink) {
+        eprintln!("glance: failed to install overlay drop destination");
+    }
+}
+
 fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
     let live_phase = Arc::new(AtomicU8::new(encode_phase(NotchPhase::WarmDormant)));
     let settings_slot: SettingsWindowSlot = Arc::new(Mutex::new(None));
@@ -1644,6 +1676,10 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
     overlay_spec.inset = 0.0;
     overlay_spec.interactive = true;
 
+    #[cfg(target_os = "macos")]
+    let drop_overlay_slot: Arc<Mutex<Option<OverlayHandle<NotchShellState>>>> =
+        Arc::new(Mutex::new(None));
+
     let configured = overlay_spec
         .options(OverlayOptions {
             placement: Some(OverlayPlacement::Edge {
@@ -1666,6 +1702,19 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
         .poll(notch_shell::poll)
         .on_key(notch_shell::on_key);
 
+    // Glance owns the overlay's macOS drag destination: every panel (including each recreated
+    // one) gets a transparent drop view that routes file drags by the shared core layout.
+    #[cfg(target_os = "macos")]
+    let configured = configured.on_created({
+        let slot = Arc::clone(&drop_overlay_slot);
+        move |created| {
+            let overlay = slot.lock().ok().and_then(|guard| guard.clone());
+            if let Some(overlay) = overlay {
+                install_overlay_drop_target(&overlay, created.window_number);
+            }
+        }
+    });
+
     #[cfg(target_os = "macos")]
     let universal_media_remote = initial_config.universal_media_remote;
     #[cfg(target_os = "macos")]
@@ -1681,6 +1730,16 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
             .set_config(effective_notch_config);
     }
     let overlay = app.overlay(configured, initial_state);
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(mut guard) = drop_overlay_slot.lock() {
+            *guard = Some(overlay.clone());
+        }
+        // A prewarmed panel may already exist before the event loop's first `on_created`.
+        if let Some(window_number) = overlay.window_number() {
+            install_overlay_drop_target(&overlay, Some(window_number));
+        }
+    }
 
     let mut initial_fullscreen_states = Vec::new();
 
@@ -2142,7 +2201,7 @@ fn spawn_release_gate(
                 let _ = state.dispatch(PlatformEvent::ToggleNotch, tx);
                 let _ = state.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf), tx);
                 let (items, thumbs) = sample_populated_shelf_scene();
-                state.set_shelf_scene(items, false, thumbs);
+                state.set_shelf_scene(items, thumbs);
             });
             std::thread::sleep(Duration::from_millis(900));
             shelf_peak = shelf_peak.max(shelf_thumbnail_bytes());
@@ -2231,7 +2290,7 @@ fn spawn_release_gate(
                         let _ = state.set_artwork(a, tx);
                     }
                     let (items, thumbs) = sample_populated_shelf_scene();
-                    state.set_shelf_scene(items, false, thumbs);
+                    state.set_shelf_scene(items, thumbs);
                 });
                 std::thread::sleep(Duration::from_millis(520));
                 artwork_peak = artwork_peak.max(artwork_rgba_bytes());
