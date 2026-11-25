@@ -14,11 +14,61 @@
 //! - The style (font, colors, track geometry) is passed in from `glance-ui`; this module never
 //!   imports the theme.
 //! - Hidden whenever the app hides it (compact/collapse/tab switch/paused) with no work.
+//! - Retained hidden across prewarmed-panel reuse: it holds no window and no backing store, and
+//!   the next install replaces it. [`clear_media_time_overlay`] is explicit teardown only, not a
+//!   park path.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[cfg(not(target_os = "macos"))]
 use glance_core::media_time::MediaTimeUpdate;
+
+/// Y origin of the native row in its parent view's coordinate space.
+///
+/// Rune lays the card out top-down from the content view's top edge. A flipped AppKit parent
+/// (winit's `WinitView` returns `isFlipped == true`) already uses that axis, so the row's `y` is
+/// the view's frame origin. An unflipped parent is bottom-up, so the row's top edge must be
+/// measured from the parent's bottom edge instead.
+pub fn overlay_frame_origin_y(
+    row_y: f32,
+    row_height: f32,
+    parent_height: f64,
+    parent_is_flipped: bool,
+) -> f64 {
+    let row_y = f64::from(row_y);
+    let row_height = f64::from(row_height);
+    if parent_is_flipped {
+        row_y
+    } else {
+        parent_height - row_y - row_height
+    }
+}
+
+/// Converts a top-down offset inside the native view into its layer's bottom-up y.
+///
+/// The native `NSView` itself is **not** flipped, so its four sublayers keep a bottom-up axis
+/// regardless of how the parent content view is oriented. The row's frame is the only value
+/// that crosses the parent's coordinate system.
+pub fn local_layer_y(top: f64, height: f64, view_height: f64) -> f64 {
+    view_height - top - height
+}
+
+/// Local x of the seek thumb inside the native view.
+///
+/// The thumb is centered on the fill's leading edge, clamped to the track, then moved by the
+/// track's offset inside the row (the same `track.x - row.x` the fill layer uses). Missing that
+/// offset draws the thumb from x = 0, over the elapsed label (#37 P1-3).
+pub fn thumb_origin_x(
+    track_x: f32,
+    row_x: f32,
+    track_width: f32,
+    fill_width: f64,
+    thumb: f64,
+) -> f64 {
+    let track_offset = f64::from(track_x - row_x);
+    let track_width = f64::from(track_width);
+    track_offset + (fill_width - thumb * 0.5).clamp(0.0, (track_width - thumb).max(0.0))
+}
 
 /// Counters and last native frame, for live probes and tests. Cheap atomics only.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -96,7 +146,7 @@ mod imp {
     use super::MediaTimeOverlaySnapshot;
     use super::{
         HIDES, INSTALLED, INSTALLS, LAST_DURATION_MS, LAST_ELAPSED_MS, LAST_PROGRESS_BP, SHOWS,
-        UPDATES, VISIBLE,
+        UPDATES, VISIBLE, local_layer_y, overlay_frame_origin_y, thumb_origin_x,
     };
 
     /// Row height of the Rune scrubber row, used for vertically centering native labels.
@@ -178,15 +228,25 @@ mod imp {
             self.apply_style(style);
             let ivars = self.ivars();
 
-            // Anchor this view over the whole scrubber row in the content view's bottom-up
-            // AppKit space; Rune reports the row top-down.
+            // Anchor this view over the whole scrubber row. Rune reports the row top-down; the
+            // panel's content view is winit's flipped `WinitView`, so the row's `y` is already
+            // the frame origin there. An unflipped parent needs the bottom-up conversion.
             // SAFETY: the view is attached to the live panel's content view on the main thread.
-            let parent_height = unsafe { self.superview() }
-                .map(|parent| parent.bounds().size.height)
-                .unwrap_or(geometry.scrubber.height as f64);
+            let parent = unsafe { self.superview() };
             let row = geometry.scrubber;
+            let parent_is_flipped = parent
+                .as_ref()
+                .map(|parent| parent.isFlipped())
+                .unwrap_or(true);
+            let parent_height = parent
+                .as_ref()
+                .map(|parent| parent.bounds().size.height)
+                .unwrap_or(f64::from(row.height));
             self.setFrame(NSRect::new(
-                NSPoint::new(row.x as f64, parent_height - f64::from(row.y + row.height)),
+                NSPoint::new(
+                    row.x as f64,
+                    overlay_frame_origin_y(row.y, row.height, parent_height, parent_is_flipped),
+                ),
                 NSSize::new(row.width as f64, row.height as f64),
             ));
 
@@ -222,12 +282,12 @@ mod imp {
                 f64::from(track.height),
             ));
             let thumb = f64::from(style.thumb_size);
-            let thumb_x = (fill_w - thumb * 0.5).clamp(0.0, (track_w - thumb).max(0.0));
+            let thumb_x = thumb_origin_x(track.x, row.x, track.width, fill_w, thumb);
             let thumb_top = f64::from(track.y) + (f64::from(track.height) - thumb) * 0.5;
             ivars.thumb.setFrame(NSRect::new(
                 NSPoint::new(
                     thumb_x,
-                    f64::from(row.height) - (thumb_top - f64::from(row.y)) - thumb,
+                    local_layer_y(thumb_top - f64::from(row.y), thumb, f64::from(row.height)),
                 ),
                 NSSize::new(thumb, thumb),
             ));
@@ -326,7 +386,7 @@ mod imp {
             f64::from(rect.height)
         };
         NSRect::new(
-            NSPoint::new(x, f64::from(row.height) - top - height),
+            NSPoint::new(x, local_layer_y(top, height, f64::from(row.height))),
             NSSize::new(f64::from(rect.width), height),
         )
     }
@@ -455,7 +515,11 @@ mod imp {
         })
     }
 
-    /// Removes the native layer (Deep Dormant / panel teardown).
+    /// Explicit teardown for the native layer (tests, or a future real panel teardown).
+    ///
+    /// Intentionally **not** called from `ParkGpuSurface`: the hidden view holds no window and
+    /// no backing store, survives prewarmed-panel reuse, and is replaced by the next
+    /// [`install_media_time_overlay`] when the panel is recreated (#30 polish).
     pub fn clear_media_time_overlay() {
         VIEW.with_borrow_mut(|slot| {
             if let Some(view) = slot.take() {
@@ -472,6 +536,45 @@ mod imp {
             slot.as_ref()
                 .map(|view| view.hitTest(NSPoint::new(1.0, 1.0)).is_none())
                 .unwrap_or(false)
+        })
+    }
+
+    /// Live-test seam: whether the installed view's parent uses a top-down axis.
+    pub fn media_time_overlay_parent_is_flipped() -> Option<bool> {
+        VIEW.with_borrow(|slot| {
+            let view = slot.as_ref()?;
+            // SAFETY: reading the live view's hierarchy on the main thread.
+            unsafe { view.superview() }.map(|parent| parent.isFlipped())
+        })
+    }
+
+    /// Live-test seam: the installed view's frame in its superview's coordinate space.
+    pub fn media_time_overlay_frame() -> Option<NSRect> {
+        VIEW.with_borrow(|slot| slot.as_ref().map(|view| view.frame()))
+    }
+
+    /// Live-test seam: sublayer frames in view coordinates (elapsed, duration, fill, thumb).
+    pub fn media_time_overlay_sublayer_frames() -> Option<[NSRect; 4]> {
+        VIEW.with_borrow(|slot| {
+            let view = slot.as_ref()?;
+            let ivars = view.ivars();
+            Some([
+                ivars.elapsed.frame(),
+                ivars.duration.frame(),
+                ivars.fill.frame(),
+                ivars.thumb.frame(),
+            ])
+        })
+    }
+
+    /// Live-test seam: the installed view's frame converted to screen coordinates.
+    pub fn media_time_overlay_screen_frame() -> Option<NSRect> {
+        VIEW.with_borrow(|slot| {
+            let view = slot.as_ref()?;
+            let window = view.window()?;
+            // `NSView` exposes no screen conversion here; go through the window's base space.
+            let in_window = view.convertRect_toView(view.bounds(), None);
+            Some(window.convertRectToScreen(in_window))
         })
     }
 
@@ -548,8 +651,10 @@ mod imp {
 #[cfg(target_os = "macos")]
 pub use imp::{
     apply_media_time_update, clear_media_time_overlay, install_media_time_overlay,
-    media_time_overlay_hit_test_is_transparent, media_time_overlay_snapshot,
-    media_time_overlay_sublayer_count, test_window,
+    media_time_overlay_frame, media_time_overlay_hit_test_is_transparent,
+    media_time_overlay_parent_is_flipped, media_time_overlay_screen_frame,
+    media_time_overlay_snapshot, media_time_overlay_sublayer_count,
+    media_time_overlay_sublayer_frames, test_window,
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -578,4 +683,75 @@ pub fn media_time_overlay_sublayer_count() -> usize {
 #[cfg(not(target_os = "macos"))]
 pub fn media_time_overlay_snapshot() -> Option<MediaTimeOverlaySnapshot> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{local_layer_y, overlay_frame_origin_y, thumb_origin_x};
+
+    #[test]
+    fn flipped_parent_uses_the_row_y_directly() {
+        // The real panel content view is winit's flipped `WinitView`: a row 120 pt below the
+        // canvas top must land at frame.y == 120, not at 220 - 120 - 14.
+        assert_eq!(overlay_frame_origin_y(120.0, 14.0, 220.0, true), 120.0);
+        assert_eq!(overlay_frame_origin_y(0.0, 14.0, 220.0, true), 0.0);
+        assert_eq!(overlay_frame_origin_y(206.0, 14.0, 220.0, true), 206.0);
+    }
+
+    #[test]
+    fn unflipped_parent_keeps_the_bottom_up_conversion() {
+        assert_eq!(overlay_frame_origin_y(120.0, 14.0, 220.0, false), 86.0);
+        assert_eq!(overlay_frame_origin_y(0.0, 14.0, 220.0, false), 206.0);
+        assert_eq!(overlay_frame_origin_y(206.0, 14.0, 220.0, false), 0.0);
+    }
+
+    #[test]
+    fn flipped_and_unflipped_parents_differ_for_the_same_row() {
+        // Regression guard for #37: the pre-fix code always took the unflipped branch.
+        let flipped = overlay_frame_origin_y(120.0, 14.0, 220.0, true);
+        let unflipped = overlay_frame_origin_y(120.0, 14.0, 220.0, false);
+        assert_eq!(flipped - unflipped, 34.0);
+    }
+
+    #[test]
+    fn native_sublayers_keep_their_bottom_up_local_axis() {
+        // The view is not flipped, so a 3 pt track 5.5 pt below the row's top sits at y 5.5
+        // in a 14 pt view, and the 8 pt thumb 3 pt down sits at y 3.
+        assert_eq!(local_layer_y(5.5, 3.0, 14.0), 5.5);
+        assert_eq!(local_layer_y(3.0, 8.0, 14.0), 3.0);
+        assert_eq!(local_layer_y(1.0, 12.0, 14.0), 1.0);
+        // Not a top-down pass-through for asymmetric boxes.
+        assert_ne!(local_layer_y(3.0, 8.0, 14.0), 3.0 + 8.0);
+    }
+
+    #[test]
+    fn thumb_is_offset_into_the_track_not_the_elapsed_label() {
+        // Known expanded-card geometry: 253 pt row, 26 pt elapsed label, 6.5 pt gap, 188 pt
+        // track at local x 32.5. At 40% the fill is 75.2 pt, so the 8 pt thumb starts at
+        // 32.5 + 75.2 - 4 = 103.7 and stays inside the track.
+        let (row_x, track_x, track_w) = (180.0f32, 212.5f32, 188.0f32);
+        let thumb = 8.0;
+        let fill_w = 0.4 * f64::from(track_w);
+        let x = thumb_origin_x(track_x, row_x, track_w, fill_w, thumb);
+        assert!((x - 103.7).abs() < 1e-9, "thumb x {x}");
+        assert!((x - (f64::from(track_x - row_x) + fill_w - thumb * 0.5)).abs() < 1e-9);
+        assert!(
+            x >= f64::from(track_x - row_x),
+            "thumb starts inside the track"
+        );
+        assert!(
+            x + thumb <= f64::from(track_x - row_x) + f64::from(track_w),
+            "thumb ends inside the track"
+        );
+        assert!(x > 26.0, "thumb must not overlap the 26 pt elapsed label");
+
+        // Clamped to the track ends at 0% and 100%.
+        assert_eq!(thumb_origin_x(track_x, row_x, track_w, 0.0, thumb), 32.5);
+        assert_eq!(
+            thumb_origin_x(track_x, row_x, track_w, f64::from(track_w), thumb),
+            212.5
+        );
+        // A track narrower than the thumb still starts at the track, never at the row origin.
+        assert_eq!(thumb_origin_x(40.0, 10.0, 4.0, 0.0, thumb), 30.0);
+    }
 }
