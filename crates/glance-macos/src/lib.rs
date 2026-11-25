@@ -10,6 +10,7 @@ pub mod fullscreen;
 pub mod hover;
 pub mod media;
 pub mod media_adapter;
+pub mod media_time;
 pub mod memory;
 pub mod shelf;
 pub mod tray;

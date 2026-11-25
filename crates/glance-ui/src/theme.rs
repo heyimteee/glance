@@ -11,6 +11,7 @@
 
 use glance_core::calendar::CalendarColor;
 use glance_core::media::OklchAccent;
+use glance_core::media_time::{MediaTimeStyle, RgbaSrgb};
 use rune::color::srgb_decode;
 use rune::{Color, Family, TextStyle};
 
@@ -330,5 +331,45 @@ pub mod notch {
     #[inline]
     pub fn notch_well_fill() -> Color {
         ink_primary().alpha(0.062)
+    }
+}
+
+/// The native elapsed/seek layer's style, filled from the current notch theme.
+///
+/// `glance-macos` never imports this module: the values cross the seam as plain
+/// [`MediaTimeStyle`] data, so the Soft Studio notch restyle only edits this function.
+pub fn media_time_style() -> MediaTimeStyle {
+    MediaTimeStyle {
+        font_family: String::from("System Font"),
+        font_size: 9.5,
+        font_weight: 500.0,
+        elapsed_color: to_srgb(notch::ink_secondary()),
+        duration_color: to_srgb(notch::ink_tertiary()),
+        fill_color: to_srgb(notch::ink_primary().alpha(0.84)),
+        thumb_color: to_srgb(notch::ink_primary()),
+        track_height: 3.0,
+        thumb_size: 8.0,
+        corner_radius: 1.5,
+    }
+}
+
+/// Converts Rune's linear-light [`Color`] into straight sRGB components for Core Animation.
+#[inline]
+pub fn to_srgb(color: Color) -> RgbaSrgb {
+    RgbaSrgb::new(
+        encode_srgb(color.r),
+        encode_srgb(color.g),
+        encode_srgb(color.b),
+        color.a.clamp(0.0, 1.0),
+    )
+}
+
+#[inline]
+fn encode_srgb(linear: f32) -> f32 {
+    let channel = linear.clamp(0.0, 1.0);
+    if channel <= 0.003_130_8 {
+        12.92 * channel
+    } else {
+        1.055 * channel.powf(1.0 / 2.4) - 0.055
     }
 }
