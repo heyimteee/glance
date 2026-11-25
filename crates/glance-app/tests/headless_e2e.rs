@@ -693,6 +693,46 @@ fn headless_calendar_busy_day_scrolls_to_reveal_every_item() {
 }
 
 #[test]
+fn headless_calendar_truncation_is_attributed_to_the_selected_day() {
+    let tmp = TempDir::new("calendar-truncated");
+    let snap = tmp.path().join("expanded-calendar-truncated.png");
+    let tree_path = tmp.path().join("expanded-calendar-truncated.json");
+
+    run_glance(&[
+        "--scene",
+        "expanded-calendar-truncated",
+        "--snap",
+        snap.to_str().expect("utf8"),
+        "--tree",
+        tree_path.to_str().expect("utf8"),
+    ]);
+    assert_valid_png(&snap);
+    let tree = read_tree(&tree_path);
+    assert_zero_blurs_and_warnings(&tree);
+    let card = find_element_rect(&tree, "slot-calendar");
+    let count = find_element_rect(&tree, "calendar-count");
+    assert_rect_contained_in(count, card, "calendar-count");
+    assert_eq!(find_element_text(&tree, "calendar-count"), "96 · +4");
+
+    // The same truncated week with a complete day selected: the +N must disappear.
+    let complete_tree_path = tmp.path().join("expanded-calendar-truncated-complete.json");
+    run_glance(&[
+        "--scene",
+        "expanded-calendar-truncated-complete",
+        "--tree",
+        complete_tree_path.to_str().expect("utf8"),
+    ]);
+    let complete = read_tree(&complete_tree_path);
+    assert_zero_blurs_and_warnings(&complete);
+    assert_eq!(find_element_text(&complete, "calendar-count"), "1 item");
+    assert_rect_contained_in(
+        find_element_rect(&complete, "calendar-day-selected"),
+        find_element_rect(&complete, "calendar-day-4"),
+        "calendar-day-selected",
+    );
+}
+
+#[test]
 fn headless_calendar_permission_and_empty_scenes_render_cleanly() {
     let tmp = TempDir::new("calendar-states");
     let cases = [

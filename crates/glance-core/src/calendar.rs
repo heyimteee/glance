@@ -207,11 +207,18 @@ pub struct CalendarDayBucket {
     weekday_label: String,
     date_label: String,
     items: Vec<CalendarItem>,
+    /// Rows dropped from *this* day by the per-day/week caps.
+    #[serde(default)]
+    truncated_items: u32,
 }
 
 impl CalendarDayBucket {
     /// Builds a canonically sorted bucket from its explicit local boundaries.
-    pub fn new(bounds: CalendarDayBounds, mut items: Vec<CalendarItem>) -> Self {
+    pub fn new(
+        bounds: CalendarDayBounds,
+        mut items: Vec<CalendarItem>,
+        truncated_items: u32,
+    ) -> Self {
         items.sort_by(canonical_item_order);
         items.shrink_to_fit();
         Self {
@@ -221,6 +228,7 @@ impl CalendarDayBucket {
             weekday_label: bounds.weekday_label,
             date_label: bounds.date_label,
             items,
+            truncated_items,
         }
     }
 
@@ -254,6 +262,14 @@ impl CalendarDayBucket {
 
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
+    }
+
+    /// Number of rows dropped from this day by the bounded item/byte caps.
+    ///
+    /// Zero for a complete day. The strip uses this instead of the week total so a complete
+    /// day can never display another day's `+N`.
+    pub const fn truncated_items(&self) -> u32 {
+        self.truncated_items
     }
 
     fn contains(&self, epoch_secs: i64) -> bool {
@@ -365,6 +381,7 @@ impl CalendarWeekSnapshot {
             retained_bytes +=
                 day_bounds.weekday_label.capacity() + day_bounds.date_label.capacity();
             let mut day_items = Vec::new();
+            let mut day_truncated_items = 0u32;
             for &item_index in &day_indices[day_index] {
                 let item = &items[item_index];
                 let item_bytes = std::mem::size_of::<CalendarItem>() + item.estimated_heap_bytes();
@@ -373,13 +390,18 @@ impl CalendarWeekSnapshot {
                     || retained_bytes.saturating_add(item_bytes) > MAX_WEEK_HEAP_BYTES
                 {
                     truncated_items = truncated_items.saturating_add(1);
+                    day_truncated_items = day_truncated_items.saturating_add(1);
                     continue;
                 }
                 retained_items += 1;
                 retained_bytes += item_bytes;
                 day_items.push(item.clone());
             }
-            days.push(CalendarDayBucket::new(day_bounds, day_items));
+            days.push(CalendarDayBucket::new(
+                day_bounds,
+                day_items,
+                day_truncated_items,
+            ));
         }
         while days.len() < DAYS_PER_WEEK {
             days.push(CalendarDayBucket::default());
@@ -613,6 +635,26 @@ impl CalendarState {
         self.snapshot = snapshot;
         self.pending_midnight = None;
         let _ = self.midnight_seq.next();
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Selects a day directly for deterministic headless scenes (no EventKit work, no events).
+    pub fn select_day_for_scene(&mut self, index: usize) {
+        let index = index.min(DAYS_PER_WEEK - 1);
+        if self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.day(index))
+            .is_none()
+        {
+            return;
+        }
+        self.selected_day = index;
+        self.selection_follows_today = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.today_index(self.now_epoch_secs))
+            == Some(index);
         self.revision = self.revision.wrapping_add(1);
     }
 

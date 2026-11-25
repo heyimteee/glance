@@ -262,7 +262,7 @@ fn only_the_active_tab_draws_the_capsule_and_inactive_tabs_stay_plain() {
         assert_eq!(
             capsule.fill,
             theme::notch::surface_raised(),
-            "the capsule keeps the black-bezel notch raised-surface token"
+            "the capsule keeps the warm notch raised-surface token"
         );
         assert!(
             is_descendant_of(&els, capsule, KEY_TAB_HOME),
@@ -272,7 +272,7 @@ fn only_the_active_tab_draws_the_capsule_and_inactive_tabs_stay_plain() {
             live(&els, KEY_TAB_HOME).fill.a < 0.01 && live(&els, KEY_TAB_SHELF).fill.a < 0.01,
             "the tab slots themselves draw no background"
         );
-        assert_eq!(capsule.radius, 7.0);
+        assert_eq!(capsule.radius, 8.0);
         assert_eq!(
             count_key(&els, "tab-active-pill-bg"),
             0,

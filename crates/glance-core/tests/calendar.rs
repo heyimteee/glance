@@ -505,3 +505,55 @@ fn midnight_rollover_helper_still_handles_offsets_and_exact_midnight() {
         WEEK_START_UTC + 8 * HOUR
     );
 }
+
+#[test]
+fn truncation_is_attributed_to_the_day_it_affects_and_complete_days_stay_zero() {
+    let now = WEEK_START_UTC + 10 * HOUR;
+    let tuesday = WEEK_START_UTC + 24 * HOUR;
+    let friday = WEEK_START_UTC + 4 * 24 * HOUR;
+    let mut items = Vec::new();
+    for index in 0..(MAX_ITEMS_PER_DAY + 4) {
+        let start = tuesday + index as i64 * MIN;
+        items.push(event_at(
+            &format!("ev-tue-{index}"),
+            "Busy Tuesday",
+            start,
+            start + 30 * MIN,
+        ));
+    }
+    items.push(event_at(
+        "ev-fri-complete",
+        "Friday Retro",
+        friday + 15 * HOUR,
+        friday + 16 * HOUR,
+    ));
+
+    let snap = snapshot(WEEK_START_UTC, 0, now, items);
+    let tuesday_bucket = snap.day(1).expect("tuesday bucket");
+    let friday_bucket = snap.day(4).expect("friday bucket");
+    let monday_bucket = snap.day(0).expect("monday bucket");
+
+    assert_eq!(tuesday_bucket.item_count(), MAX_ITEMS_PER_DAY);
+    assert_eq!(
+        tuesday_bucket.truncated_items(),
+        4,
+        "the busy day must report exactly the rows dropped from that day"
+    );
+    assert_eq!(
+        friday_bucket.truncated_items(),
+        0,
+        "a complete day must never inherit another day's truncation"
+    );
+    assert_eq!(monday_bucket.truncated_items(), 0);
+    assert_eq!(snap.truncated_items(), 4, "week total stays for the gate");
+    let per_day_total: u32 = snap
+        .days()
+        .iter()
+        .map(glance_core::calendar::CalendarDayBucket::truncated_items)
+        .sum();
+    assert_eq!(per_day_total, snap.truncated_items());
+
+    let empty = snapshot(WEEK_START_UTC, 0, now, Vec::new());
+    assert!(empty.days().iter().all(|day| day.truncated_items() == 0));
+    assert_eq!(empty.truncated_items(), 0);
+}

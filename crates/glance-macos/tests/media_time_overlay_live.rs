@@ -11,9 +11,10 @@ fn main() {
         MediaTimeFrame, MediaTimeGeometry, MediaTimeStyle, MediaTimeUpdate,
     };
     use glance_macos::media_time::{
-        apply_media_time_update, clear_media_time_overlay, install_media_time_overlay,
-        media_time_overlay_hit_test_is_transparent, media_time_overlay_snapshot,
-        media_time_overlay_stats, media_time_overlay_sublayer_count, test_window,
+        apply_media_time_update, capture_media_time_overlay_png, clear_media_time_overlay,
+        install_media_time_overlay, media_time_overlay_hit_test_is_transparent,
+        media_time_overlay_snapshot, media_time_overlay_stats, media_time_overlay_sublayer_count,
+        test_window,
     };
     use objc2_app_kit::NSWindow;
 
@@ -69,6 +70,24 @@ fn main() {
     assert_eq!(snapshot.elapsed, "0:09");
     assert_eq!(snapshot.duration, "4:03");
     assert_eq!(snapshot.sublayers, 4);
+    let native_png = std::env::temp_dir().join("glance-native-media-time-qa.png");
+    assert!(
+        capture_media_time_overlay_png(native_png.to_str().expect("utf8 native png path")),
+        "native layer must be capturable for baseline QA"
+    );
+    // Baseline QA: the native labels use a 12 pt line centred in the 14 pt Rune scrubber row
+    // (Rune lays the 9.5/500 text box at y+1.07, 11.88 high), and both labels stay inside the
+    // fixed 26 pt time columns.
+    assert_eq!(snapshot.font_size, 9.5);
+    for (frame, expected_x) in [
+        (snapshot.elapsed_frame, 0.0_f32),
+        (snapshot.duration_frame, 227.0_f32),
+    ] {
+        assert!((frame[0] - expected_x).abs() < 1e-4, "label x: {frame:?}");
+        assert!((frame[1] - 1.0).abs() < 1e-4, "label y: {frame:?}");
+        assert!((frame[2] - 26.0).abs() < 1e-4, "label width: {frame:?}");
+        assert!((frame[3] - 12.0).abs() < 1e-4, "label height: {frame:?}");
+    }
 
     // Resync to the real playback position, exactly the ticket's 0:09 -> 0:36 case.
     assert!(apply_media_time_update(MediaTimeUpdate::Show {
@@ -111,8 +130,8 @@ fn main() {
     clear_media_time_overlay();
     window.close();
     eprintln!(
-        "media_time_overlay_live OK: sublayers=4 hit_test_transparent=true updates={} delta_mb={delta_mb:+.2}",
-        stats.updates
+        "media_time_overlay_live OK: sublayers=4 hit_test_transparent=true updates={} delta_mb={delta_mb:+.2} font_size={:.1} label_line=12pt",
+        stats.updates, snapshot.font_size,
     );
 }
 

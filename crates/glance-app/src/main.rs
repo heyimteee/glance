@@ -13,7 +13,7 @@ static RELEASE_GATE_FAILED: AtomicBool = AtomicBool::new(false);
 use glance_core::battery::{BatteryAlertKind, BatterySnapshot};
 use glance_core::calendar::{
     CalendarAuthStatus, CalendarColor, CalendarDayBounds, CalendarItem, CalendarItemKind,
-    CalendarWeekSnapshot, DAYS_PER_WEEK,
+    CalendarWeekSnapshot, DAYS_PER_WEEK, MAX_ITEMS_PER_DAY,
 };
 use glance_core::config::{AppConfig, ConfigLoadStatus, ConfigStore};
 use glance_core::display::{
@@ -262,6 +262,42 @@ fn sample_busy_calendar_scene_snapshot() -> CalendarWeekSnapshot {
             kind: CalendarItemKind::Event,
         })
         .collect();
+    CalendarWeekSnapshot::new(
+        0,
+        SCENE_DAY_START_UTC + 24 * 3_600,
+        scene_week_bounds(),
+        items,
+        SCENE_NOW_UTC,
+    )
+}
+
+fn sample_truncated_calendar_scene_snapshot() -> CalendarWeekSnapshot {
+    let tuesday = SCENE_DAY_START_UTC;
+    let friday = SCENE_WEEK_START_UTC + 4 * 24 * 3_600;
+    let mut items: Vec<CalendarItem> = (0..MAX_ITEMS_PER_DAY + 4)
+        .map(|index| CalendarItem {
+            id: format!("ev-truncated-{index}"),
+            calendar_id: "cal-work".into(),
+            title: format!("Deep Work Block {index}"),
+            color: CalendarColor::DEFAULT_BLUE,
+            start_epoch_secs: tuesday + 7 * 3_600 + index as i64 * 10 * 60,
+            end_epoch_secs: tuesday + 7 * 3_600 + index as i64 * 10 * 60 + 8 * 60,
+            is_all_day: false,
+            utc_offset_secs: None,
+            kind: CalendarItemKind::Event,
+        })
+        .collect();
+    items.push(CalendarItem {
+        id: "ev-friday-retro".into(),
+        calendar_id: "cal-work".into(),
+        title: "Friday Retro".into(),
+        color: CalendarColor::DEFAULT_GREEN,
+        start_epoch_secs: friday + 15 * 3_600,
+        end_epoch_secs: friday + 16 * 3_600,
+        is_all_day: false,
+        utc_offset_secs: None,
+        kind: CalendarItemKind::Event,
+    });
     CalendarWeekSnapshot::new(
         0,
         SCENE_DAY_START_UTC + 24 * 3_600,
@@ -754,6 +790,26 @@ fn notch_app_spec() -> AppSpec<NotchShellState> {
                     Some(sample_busy_calendar_scene_snapshot()),
                     SCENE_NOW_UTC,
                 );
+            }),
+            ("expanded-calendar-truncated", |s| {
+                s.set_scene_tab(NotchTab::Home);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                s.set_calendar_scene(
+                    CalendarAuthStatus::Authorized,
+                    Some(sample_truncated_calendar_scene_snapshot()),
+                    SCENE_NOW_UTC,
+                );
+            }),
+            ("expanded-calendar-truncated-complete", |s| {
+                s.set_scene_tab(NotchTab::Home);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                s.set_calendar_scene(
+                    CalendarAuthStatus::Authorized,
+                    Some(sample_truncated_calendar_scene_snapshot()),
+                    SCENE_NOW_UTC,
+                );
+                // Friday is complete in the same truncated week: it must not show "+N".
+                s.set_calendar_selected_day_scene(4);
             }),
             ("compact-non-notched", |s| {
                 *s.machine_mut() =
@@ -2355,6 +2411,15 @@ fn spawn_media_time_probe(overlay: OverlayHandle<NotchShellState>, app_handle: A
                 app_handle.quit();
                 return;
             }
+            println!(
+                "MEDIA_TIME_PROBE native_placement row_top={:.2} parent_height={:.2} flipped={} actual_y={:.2} expected_y={:.2} matches={}",
+                ready.row_top,
+                ready.parent_height,
+                ready.parent_flipped,
+                ready.view_frame_y,
+                ready.expected_view_y,
+                (ready.view_frame_y - ready.expected_view_y).abs() < 0.5,
+            );
 
             // Let the mount spring and first paint settle, then take the expanded baseline.
             std::thread::sleep(Duration::from_millis(2000));

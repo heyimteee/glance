@@ -5,8 +5,9 @@
 //! 1 px hairline, generous rounding and negative space instead of gradients, specular rims,
 //! embossing, glass or drop shadows.
 //!
-//! The notch still blends with the MacBook bezel, so its black-bezel palette lives in
-//! [`notch`] unchanged until the notch restyle lands. Motion springs live in
+//! The notch still blends with the MacBook bezel: `NOTCH_BLACK` owns the outer silhouette, while
+//! [`notch`] carries the flat warm-charcoal internal surface/ink tokens used by the media,
+//! calendar, Shelf and compact-pill views. Motion springs live in
 //! [`glance_core::motion::MotionSpec`], not here.
 
 use glance_core::calendar::CalendarColor;
@@ -206,131 +207,109 @@ pub fn harmonize_calendar_color(c: CalendarColor) -> Color {
     }
 }
 
-/// The black-bezel notch palette.
+/// Flat warm-charcoal palette for the notch's internal surfaces.
 ///
-/// The notch sits on a true-black hardware silhouette, so it keeps its warm-obsidian surface
-/// values and specular rims until the notch restyle. Settings must use [`Palette`] instead.
+/// `NOTCH_BLACK` remains reserved for the outer silhouette that blends into the MacBook bezel.
+/// Everything drawn *inside* the notch uses these opaque warm surfaces, one quiet hairline and
+/// the single dusty-peach accent; [`status_sage`]/[`status_sand`]/[`status_clay`] mark semantic
+/// state only. No token carries a gradient, specular rim, emboss or shadow.
 pub mod notch {
     use super::{Color, srgb};
 
-    /// `#111113` — Warm obsidian main canvas.
+    /// `#141210` — Warm-black canvas behind internal cards.
     #[inline]
     pub fn canvas_bg() -> Color {
-        srgb(17, 17, 19)
+        srgb(20, 18, 16)
     }
 
-    /// `#0D0D0F` — Recessed sidebar rail.
-    #[inline]
-    pub fn sidebar_bg() -> Color {
-        srgb(13, 13, 15)
-    }
-
-    /// `#18181B` — Grouped inset card surface.
+    /// `#1B1815` — Flat card and row surface.
     #[inline]
     pub fn surface_card() -> Color {
-        srgb(24, 24, 27)
+        srgb(27, 24, 21)
     }
 
-    /// `#212125` — Subtle raised hover/active surface.
+    /// `#24201C` — Raised hover / selected fill.
     #[inline]
     pub fn surface_raised() -> Color {
-        srgb(33, 33, 37)
+        srgb(36, 32, 28)
     }
 
-    /// `#0E0E11` — Recessed slider/segmented track trough.
+    /// `#0F0E0C` — Recessed well, trough and track.
     #[inline]
     pub fn surface_well() -> Color {
-        srgb(14, 14, 17)
+        srgb(15, 14, 12)
     }
 
-    /// `#F3F2EE` — Warm alabaster primary ink.
+    /// `#F2ECE4` — Warm primary ink.
     #[inline]
     pub fn ink_primary() -> Color {
-        srgb(243, 242, 238)
+        srgb(242, 236, 228)
     }
 
-    /// `#A3A19B` — Warm stone secondary ink.
+    /// `#B7ACA0` — Warm secondary ink.
     #[inline]
     pub fn ink_secondary() -> Color {
-        srgb(163, 161, 155)
+        srgb(183, 172, 160)
     }
 
-    /// `#6D6C67` — Muted graphite tertiary ink.
+    /// `#93897D` — Quiet tertiary ink (AA on every internal surface).
     #[inline]
     pub fn ink_tertiary() -> Color {
-        srgb(109, 108, 103)
+        srgb(147, 137, 125)
     }
 
-    /// `#111113` — Crisp dark ink rendered atop warm-platinum active controls.
+    /// `#241F1B` — Dark ink rendered on the dusty-peach accent.
     #[inline]
-    pub fn ink_inverse() -> Color {
-        srgb(17, 17, 19)
+    pub fn on_accent() -> Color {
+        srgb(36, 31, 27)
     }
 
-    /// `#EAE8E1` — Warm platinum primary active control fill.
+    /// `#E2A47F` — The single dusty-peach accent.
     #[inline]
-    pub fn accent_platinum() -> Color {
-        srgb(234, 232, 225)
+    pub fn accent() -> Color {
+        srgb(226, 164, 127)
     }
 
-    /// `#8A9BB0` — Calm Nordic slate-steel for AirDrop/drop highlight.
+    /// `#EDB592` — Accent hover.
     #[inline]
-    pub fn accent_slate() -> Color {
-        srgb(138, 155, 176)
+    pub fn accent_hover() -> Color {
+        srgb(237, 181, 146)
     }
 
-    /// `#7FAF8E` — Muted eucalyptus sage.
+    /// `#D9976F` — Accent press.
+    #[inline]
+    pub fn accent_pressed() -> Color {
+        srgb(217, 151, 111)
+    }
+
+    /// `#9BC5A4` — Semantic healthy / charging.
     #[inline]
     pub fn status_sage() -> Color {
-        srgb(127, 175, 142)
+        srgb(155, 197, 164)
     }
 
-    /// `#C9A46C` — Warm brushed ochre/sand.
+    /// `#D9B97E` — Semantic pending / low power.
     #[inline]
     pub fn status_sand() -> Color {
-        srgb(201, 164, 108)
+        srgb(217, 185, 126)
     }
 
-    /// `#C4786E` — Muted terracotta clay.
+    /// `#DE978D` — Semantic error / low battery.
     #[inline]
     pub fn status_clay() -> Color {
-        srgb(196, 120, 110)
+        srgb(222, 151, 141)
     }
 
-    /// Subtle warm structural hairline separator (`1 px`).
+    /// The single warm 1 px hairline (primary ink at `0.08` alpha).
     #[inline]
-    pub fn hairline_subtle() -> Color {
-        ink_primary().alpha(0.075)
+    pub fn hairline() -> Color {
+        ink_primary().alpha(0.08)
     }
 
-    /// Quiet card border tone.
+    /// A quiet peach wash for selected fills and drop highlights.
     #[inline]
-    pub fn border_subtle() -> Color {
-        ink_primary().alpha(0.085)
-    }
-
-    /// Top specular edge for the notch's rim lighting.
-    #[inline]
-    pub fn border_specular_top() -> Color {
-        ink_primary().alpha(0.125)
-    }
-
-    /// Bottom specular fade paired with [`border_specular_top`].
-    #[inline]
-    pub fn border_specular_bottom() -> Color {
-        ink_primary().alpha(0.035)
-    }
-
-    /// Subtle elevated panel fill inside the pure-black hardware notch bezel.
-    #[inline]
-    pub fn notch_card_fill() -> Color {
-        ink_primary().alpha(0.042)
-    }
-
-    /// Subtle recessed control well inside the pure-black hardware notch bezel.
-    #[inline]
-    pub fn notch_well_fill() -> Color {
-        ink_primary().alpha(0.062)
+    pub fn accent_wash(alpha: f32) -> Color {
+        accent().alpha(alpha.clamp(0.0, 1.0))
     }
 }
 
@@ -338,6 +317,11 @@ pub mod notch {
 ///
 /// `glance-macos` never imports this module: the values cross the seam as plain
 /// [`MediaTimeStyle`] data, so the Soft Studio notch restyle only edits this function.
+///
+/// SF Pro Text at `9.5/500` is deliberately used instead of SF Mono: the row's labels are
+/// fixed at [`crate::music::SEEK_LABEL_WIDTH`], and the mono face widens an hours label past
+/// that box. The native `CATextLayer` and the Rune fallback therefore resolve the same system
+/// face, size and weight and land on the same baseline at settle.
 pub fn media_time_style() -> MediaTimeStyle {
     MediaTimeStyle {
         font_family: String::from("System Font"),
@@ -345,8 +329,8 @@ pub fn media_time_style() -> MediaTimeStyle {
         font_weight: 500.0,
         elapsed_color: to_srgb(notch::ink_secondary()),
         duration_color: to_srgb(notch::ink_tertiary()),
-        fill_color: to_srgb(notch::ink_primary().alpha(0.84)),
-        thumb_color: to_srgb(notch::ink_primary()),
+        fill_color: to_srgb(notch::accent()),
+        thumb_color: to_srgb(notch::accent()),
         track_height: 3.0,
         thumb_size: 8.0,
         corner_radius: 1.5,
