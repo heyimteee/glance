@@ -78,10 +78,45 @@ cat "${LOG_FILE}"
 
 echo ""
 echo "=== /usr/bin/footprint Cross-Check ==="
-for stage in warm_dormant deep_dormant compact_music expanded deep_dormant_pre_settings settings_open settings_closed post_churn_deep_dormant; do
+# procwatch's own reading per stage, for an independent cross-check (bash 3.2 on macOS).
+PROC_MB_FILE="${FP_DIR}/procwatch-mb.txt"
+sed -n 's/^GATE_STAGE stage=\([a-z_]*\) .*footprint_mb=\([0-9.]*\).*/\1 \2/p' "${LOG_FILE}" > "${PROC_MB_FILE}"
+
+CROSSCHECK_FAILED=0
+for stage in warm_dormant deep_dormant compact_music compact_music_warm expanded deep_dormant_pre_settings settings_open settings_closed settings_closed_warm post_churn_deep_dormant; do
   if [[ -f "${FP_DIR}/${stage}.txt" ]]; then
     summary="$(grep -E 'phys_footprint:' "${FP_DIR}/${stage}.txt" | head -n 1 || true)"
-    echo "  ${stage}: ${summary:-<process exited before sample>}"
+    fp_mb="$(sed -n 's/.*phys_footprint: \([0-9][0-9]*\) MB.*/\1/p' "${FP_DIR}/${stage}.txt" | head -n 1)"
+    proc_mb="$(awk -v s="${stage}" '$1 == s { print $2; exit }' "${PROC_MB_FILE}")"
+    echo "  ${stage}: ${summary:-<process exited before sample>} (procwatch ${proc_mb:-?} MB)"
+    if [[ -n "${fp_mb}" && -n "${proc_mb}" ]]; then
+      delta="$(awk -v a="${fp_mb}" -v b="${proc_mb}" 'BEGIN { d=a-b; if (d<0) d=-d; printf "%.0f", d }')"
+      if (( delta > 4 )); then
+        echo "  CROSS-CHECK FAILED: ${stage} footprint ${fp_mb} MB vs procwatch ${proc_mb} MB" >&2
+        CROSSCHECK_FAILED=1
+      fi
+    fi
+    ceiling=""
+    case "${stage}" in
+      warm_dormant) ceiling=22 ;;
+      deep_dormant) ceiling=18 ;;
+      compact_music|compact_music_warm) ceiling=30 ;;
+      expanded) ceiling=46 ;;
+      settings_closed|settings_closed_warm|post_churn_deep_dormant) ceiling=30 ;;
+    esac
+    if [[ -n "${ceiling}" && -n "${fp_mb}" ]] && (( fp_mb > ceiling )); then
+      echo "  CROSS-CHECK FAILED: ${stage} /usr/bin/footprint ${fp_mb} MB exceeds ${ceiling} MB" >&2
+      CROSSCHECK_FAILED=1
+    fi
+    if [[ "${stage}" == "deep_dormant" || "${stage}" == "settings_closed" || "${stage}" == "post_churn_deep_dormant" ]]; then
+      # A hidden native window keeps a sub-megabyte backing surface; a live Metal drawable is
+      # megabytes, so fail only when dirty IOSurface pages reach 1 MB.
+      io_kb="$(awk '$NF == "IOSurface" { if ($2 == "MB") kb += $1 * 1024; else if ($2 == "KB") kb += $1; else kb += 0 } END { printf "%.0f", kb }' "${FP_DIR}/${stage}.txt")"
+      if (( io_kb >= 1024 )); then
+        echo "  CROSS-CHECK FAILED: ${stage} still holds ${io_kb} KB of IOSurface pages" >&2
+        CROSSCHECK_FAILED=1
+      fi
+    fi
     if [[ "${VERBOSE}" -eq 1 ]] || [[ "${GATE_EXIT}" -ne 0 ]]; then
       if [[ "${stage}" == "deep_dormant" || "${stage}" == "warm_dormant" || "${stage}" == "expanded" || "${stage}" == "deep_dormant_pre_settings" || "${stage}" == "settings_closed" || "${stage}" == "post_churn_deep_dormant" ]]; then
         echo "--- /usr/bin/footprint detail (${stage}) ---"
@@ -90,6 +125,11 @@ for stage in warm_dormant deep_dormant compact_music expanded deep_dormant_pre_s
     fi
   fi
 done
+if [[ "${CROSSCHECK_FAILED}" -ne 0 ]]; then
+  echo ""
+  echo "RELEASE GATE FAILED: /usr/bin/footprint cross-check disagreed with procwatch or a ceiling" >&2
+  exit 1
+fi
 
 if [[ "${GATE_EXIT}" -ne 0 ]]; then
   echo ""

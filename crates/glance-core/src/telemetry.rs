@@ -47,7 +47,7 @@ impl V1MemoryCeilings {
     pub const DEEP_DORMANT_MB: f64 = 18.0;
     pub const WARM_DORMANT_MB: f64 = 22.0;
     pub const COMPACT_MUSIC_MB: f64 = 30.0;
-    /// Expanded notch ceiling. The app's own surfaces, caches and live heap fit under 40 MB;
+    /// Expanded notch ceiling. The app's own surfaces, caches and live heap fit under 41 MB;
     /// the extra 4 MB is Rune's immutable `2048x2048` CPU glyph-atlas page, which the framework
     /// allocates on the first text mask and never returns while the overlay stays warm.
     pub const EXPANDED_MB: f64 = 46.0;

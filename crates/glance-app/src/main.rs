@@ -48,9 +48,9 @@ struct OpenSettingsWindow {
     window: WindowHandle,
 }
 
-/// Whether the reused Settings window is currently shown. The window and its Rune runtime are
-/// created once, then hidden and shown again so opening Settings never re-allocates its glyph
-/// atlas, CoreAnimation scaffolding, or AppKit wiring.
+/// Cross-thread mirror of the Settings window's visibility (its `SettingsModel` lives on the
+/// Rune thread). The runtime and its atlases are created once; Rune destroys the native window
+/// and GPU on hide and recreates them on show, so each close still gives back every IOSurface.
 static SETTINGS_VISIBLE: AtomicBool = AtomicBool::new(false);
 
 fn on_settings_visibility(state: &mut SettingsWindowState, visible: bool, tx: &mut Tx) {
@@ -902,10 +902,11 @@ fn open_or_focus_settings_from_overlay(
                 return;
             }
 
-            // Instantiate Settings 100% lazily on first open (`0 MB` at startup) without
-            // `.keep_running()` and with `.release_gpu_when_closed()`: hiding releases NSWindow,
-            // CAMetalLayer, 5.76 MB IOSurface, and Gpu immediately, and closing drops the entire
-            // Host + Runtime + 4 MB glyph atlas back to zero residual footprint.
+            // Instantiate Settings 100% lazily on first open (0 MB at startup) with
+            // `.release_gpu_when_closed()`: hiding gives back the NSWindow, CAMetalLayer,
+            // IOSurface and Gpu at once. The Host/Runtime (and its glyph atlas) stay resident so
+            // the next open skips EventKit/AppKit wiring and atlas rebuild; only the native
+            // window is recreated.
             let settings_app = App::new(settings_app_spec())
                 .release_gpu_when_closed()
                 .gpu_backend(GpuBackend::Metal)

@@ -96,7 +96,7 @@ stateDiagram-v2
     CompactPill: Tier 1 — Compact Pill (~22-28 MB)
     CompactPill: 320x44 pt live music / battery activity
 
-    ExpandedNotch: Tier 2 — Expanded Notch (~30-44 MB)
+    ExpandedNotch: Tier 2 — Expanded Notch (~30-46 MB)
     ExpandedNotch: 640x210 pt Home (Music + Calendar) & Shelf (Drop + AirDrop)
 
     WarmDormant --> DeepDormant: 60s quiet

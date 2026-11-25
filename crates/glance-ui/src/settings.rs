@@ -115,6 +115,9 @@ pub struct SettingsWindowState {
     close_handler: Option<CloseHandler>,
     sample_seq: u64,
     next_telemetry_due: Option<f64>,
+    /// First unaccounted-bytes sample after the current open, so the live readout can show a
+    /// true leak delta instead of the absolute OS/Metal floor.
+    unaccounted_baseline: Option<i64>,
 }
 
 impl Default for SettingsWindowState {
@@ -132,6 +135,7 @@ impl SettingsWindowState {
             close_handler: None,
             sample_seq: 0,
             next_telemetry_due: None,
+            unaccounted_baseline: None,
         }
     }
 
@@ -202,6 +206,9 @@ impl SettingsWindowState {
 
     /// Handles window visibility transitions (`App::on_visibility`).
     pub fn handle_visibility(&mut self, visible: bool, tx: &mut Tx) {
+        if visible {
+            self.unaccounted_baseline = None;
+        }
         self.model.set_visible(visible);
         self.reconcile_telemetry_timer(tx, visible);
         if !visible {
@@ -213,6 +220,7 @@ impl SettingsWindowState {
     pub fn handle_close(&mut self, tx: &mut Tx) {
         self.model.set_visible(false);
         self.next_telemetry_due = None;
+        self.unaccounted_baseline = None;
         tx.settle();
     }
 
@@ -230,7 +238,16 @@ impl SettingsWindowState {
         };
         self.sample_seq = self.sample_seq.wrapping_add(1);
         let sample = sampler(self.model.notch_phase(), self.sample_seq);
+        if self.unaccounted_baseline.is_none() {
+            self.unaccounted_baseline = sample.unaccounted_bytes;
+        }
         self.model.update_telemetry(sample)
+    }
+
+    /// Unaccounted bytes grown since this Settings open (`0` until the first sample).
+    pub fn unaccounted_delta_bytes(&self) -> i64 {
+        let current = self.model.telemetry().unaccounted_bytes.unwrap_or(0);
+        current - self.unaccounted_baseline.unwrap_or(current)
     }
 
     fn reconcile_telemetry_timer(&mut self, tx: &mut Tx, sample_immediately: bool) {
@@ -283,8 +300,8 @@ impl SettingsWindowState {
         }
     }
 
-    /// Requests closing Settings, ensuring native macOS calls `hide()` + `close()` when a close
-    /// handler is installed so both the `IOSurface` and `Host`/`Runtime` release immediately.
+    /// Requests closing Settings: the app's close handler hides the window, which releases its
+    /// `IOSurface` and GPU while keeping the Host/Runtime warm for an instant reopen.
     pub fn request_close(&mut self, tx: &mut Tx) {
         self.handle_close(tx);
         if let Some(handler) = &self.close_handler {
@@ -724,7 +741,7 @@ fn general_tab(state: &SettingsWindowState) -> El {
         None,
     ));
 
-    for disp in displays.iter().take(2) {
+    for disp in displays.iter() {
         let name = disp
             .name
             .as_deref()
@@ -1243,6 +1260,12 @@ fn media_and_calendar_tab(state: &SettingsWindowState) -> El {
             .cursor(Cursor::Pointer)
             .on_press_tx(|s: &mut SettingsWindowState, _tx| {
                 let act = s.model.request_calendar_access();
+                if act.is_some() {
+                    // `RequestCalendarAccess` only drives the EventKit prompt; persist the
+                    // now-enabled calendar preference so it survives a restart.
+                    let cfg = s.model.config().clone();
+                    s.emit(Some(SettingsAction::ConfigChanged(Box::new(cfg))));
+                }
                 s.emit(act);
             })
             .child(
@@ -1545,7 +1568,16 @@ fn memory_and_performance_tab(state: &SettingsWindowState) -> El {
             unaccounted_bytes,
             (unaccounted_bytes as f64 / total_ref) as f32,
             theme::ink_secondary().alpha(0.55),
-        ));
+        ))
+        .child(
+            text(format!(
+                "Unaccounted \u{0394} {:+} KB since open \u{00b7} growth is the leak signal",
+                state.unaccounted_delta_bytes() / 1024
+            ))
+            .font(TextStyle::new(9.0, 450.0))
+            .color(theme::ink_tertiary())
+            .single_line(),
+        );
 
     // 3. Quiet inline v1 budget ledger + warm-platinum primary CTA button.
     let ledger_sep = || {
@@ -1561,22 +1593,22 @@ fn memory_and_performance_tab(state: &SettingsWindowState) -> El {
         .items_center()
         .gap(7.0)
         .child(budget_ledger_item(
-            "Deep \u{2264} 18",
+            format!("Deep \u{2264} {:.0}", V1MemoryCeilings::DEEP_DORMANT_MB),
             t.phase == NotchPhase::DeepDormant,
         ))
         .child(ledger_sep())
         .child(budget_ledger_item(
-            "Warm \u{2264} 22",
+            format!("Warm \u{2264} {:.0}", V1MemoryCeilings::WARM_DORMANT_MB),
             t.phase == NotchPhase::WarmDormant,
         ))
         .child(ledger_sep())
         .child(budget_ledger_item(
-            "Compact \u{2264} 30",
+            format!("Compact \u{2264} {:.0}", V1MemoryCeilings::COMPACT_MUSIC_MB),
             t.phase == NotchPhase::CompactPill,
         ))
         .child(ledger_sep())
         .child(budget_ledger_item(
-            "Expanded \u{2264} 46 MB",
+            format!("Expanded \u{2264} {:.0} MB", V1MemoryCeilings::EXPANDED_MB),
             t.phase == NotchPhase::ExpandedNotch,
         ));
 
@@ -1702,7 +1734,7 @@ fn subsystem_bar_row(label: &'static str, bytes: u64, fraction: f32, tint: Color
         )
 }
 
-fn budget_ledger_item(label: &'static str, active: bool) -> El {
+fn budget_ledger_item(label: impl Into<String>, active: bool) -> El {
     text(label)
         .font(TextStyle::new(9.5, if active { 600.0 } else { 450.0 }))
         .color(if active {

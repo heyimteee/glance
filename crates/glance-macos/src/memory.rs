@@ -210,16 +210,8 @@ pub fn sample_procwatch_telemetry(
         _ => 0.0,
     };
 
-    let artwork_bytes = snap
-        .gauges
-        .iter()
-        .find(|&&(name, _)| name == GAUGE_ARTWORK_RGBA)
-        .map_or(artwork_fallback, |&(_, v)| v.max(0) as u64);
-    let shelf_thumbnail_bytes = snap
-        .gauges
-        .iter()
-        .find(|&&(name, _)| name == GAUGE_SHELF_THUMBNAILS)
-        .map_or(shelf_fallback, |&(_, v)| v.max(0) as u64);
+    let artwork_bytes = gauge_bytes(&snap, GAUGE_ARTWORK_RGBA, artwork_fallback);
+    let shelf_thumbnail_bytes = gauge_bytes(&snap, GAUGE_SHELF_THUMBNAILS, shelf_fallback);
     let heap_live_bytes = snap.heap.as_ref().map_or(0, |h| h.live.max(0) as u64);
     let unaccounted_bytes = snap.unaccounted();
 
@@ -238,4 +230,12 @@ pub fn sample_procwatch_telemetry(
     };
 
     (telemetry, (snap.cpu_s, now_secs))
+}
+
+/// Reads one named `procwatch::Gauge` from `snap`, falling back when the gauge was never set.
+fn gauge_bytes(snap: &procwatch::Snapshot, name: &str, fallback: u64) -> u64 {
+    snap.gauges
+        .iter()
+        .find(|&&(gauge, _)| gauge == name)
+        .map_or(fallback, |&(_, value)| value.max(0) as u64)
 }
