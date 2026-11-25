@@ -55,9 +55,22 @@ struct OpenSettingsWindow {
 /// and GPU on hide and recreates them on show, so each close still gives back every IOSurface.
 static SETTINGS_VISIBLE: AtomicBool = AtomicBool::new(false);
 
+/// Cross-thread mirror of whether the Settings window has an outstanding one-shot telemetry
+/// wake. The release gate asserts this is false after the settle sample, proving no periodic
+/// timer was reintroduced.
+static SETTINGS_PENDING_TIMER: AtomicBool = AtomicBool::new(false);
+
 fn on_settings_visibility(state: &mut SettingsWindowState, visible: bool, tx: &mut Tx) {
     SETTINGS_VISIBLE.store(visible, Ordering::Relaxed);
     settings_ui::on_visibility(state, visible, tx);
+    SETTINGS_PENDING_TIMER.store(state.has_pending_telemetry_timer(), Ordering::Relaxed);
+}
+
+/// Settings `poll` entrypoint that also publishes the one-shot timer state to the release gate.
+fn poll_settings(state: &mut SettingsWindowState, now: f64, tx: &mut Tx) -> bool {
+    let changed = settings_ui::poll(state, now, tx);
+    SETTINGS_PENDING_TIMER.store(state.has_pending_telemetry_timer(), Ordering::Relaxed);
+    changed
 }
 
 type SettingsWindowSlot = Arc<Mutex<Option<OpenSettingsWindow>>>;
@@ -458,6 +471,8 @@ fn sample_playing_track() -> MediaTrack {
         duration_secs: 243.0,
         position_secs: 92.0,
         position_timestamp_secs: 0.0,
+        position_known: true,
+        playback_rate: 1.0,
         playback_state: PlaybackState::Playing,
         shuffle: false,
         repeat: RepeatMode::Off,
@@ -477,6 +492,8 @@ fn sample_paused_track() -> MediaTrack {
         duration_secs: 337.0,
         position_secs: 184.0,
         position_timestamp_secs: 0.0,
+        position_known: true,
+        playback_rate: 1.0,
         playback_state: PlaybackState::Paused,
         shuffle: true,
         repeat: RepeatMode::One,
@@ -496,6 +513,8 @@ fn sample_system_track() -> MediaTrack {
         duration_secs: 3_600.0,
         position_secs: 1_200.0,
         position_timestamp_secs: 0.0,
+        position_known: true,
+        playback_rate: 1.0,
         playback_state: PlaybackState::Playing,
         shuffle: false,
         repeat: RepeatMode::Off,
@@ -515,6 +534,8 @@ fn sample_unknown_system_track() -> MediaTrack {
         duration_secs: 0.0,
         position_secs: 0.0,
         position_timestamp_secs: 0.0,
+        position_known: true,
+        playback_rate: 1.0,
         playback_state: PlaybackState::Playing,
         shuffle: false,
         repeat: RepeatMode::Off,
@@ -915,7 +936,7 @@ fn settings_app_spec() -> AppSpec<SettingsWindowState> {
             "SF Mono, Menlo, monospace",
         ),
         setup: None,
-        poll: Some(settings_ui::poll),
+        poll: Some(poll_settings),
         on_key: Some(settings_ui::on_key),
     }
 }
@@ -1007,6 +1028,7 @@ fn trim_ephemeral_caches() {
 
 fn on_settings_close(state: &mut SettingsWindowState, tx: &mut Tx) {
     SETTINGS_VISIBLE.store(false, Ordering::Relaxed);
+    SETTINGS_PENDING_TIMER.store(false, Ordering::Relaxed);
     settings_ui::on_close(state, tx);
     ACTIVE_SETTINGS_SLOT.with(|slot| {
         if let Ok(guard) = slot.try_borrow()
@@ -1027,6 +1049,7 @@ fn close_open_settings(settings_slot: &SettingsWindowSlot) {
     });
     if let Some((app, window)) = open {
         SETTINGS_VISIBLE.store(false, Ordering::Relaxed);
+        SETTINGS_PENDING_TIMER.store(false, Ordering::Relaxed);
         app.update(settings_ui::on_close);
         window.hide();
     }
@@ -1099,6 +1122,23 @@ fn open_or_focus_settings_from_overlay(
             let settings_app = App::new(settings_app_spec())
                 .release_gpu_when_closed()
                 .gpu_backend(GpuBackend::Metal)
+                // The borderless window needs explicit drag-region scoping for Rune's
+                // `.window_drag()` header, and AppKit needs `setMovable` on every native
+                // creation (borderless windows default to non-movable).
+                .chrome(rune::Chrome {
+                    drag_regions: true,
+                    ..rune::Chrome::DEFAULT
+                })
+                .on_window(|window| {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let _ = glance_macos::window::enable_settings_window_movement(
+                            window.window_number(),
+                        );
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = window;
+                })
                 .on_close(on_settings_close)
                 .on_visibility(on_settings_visibility);
             let app_handle = settings_app.handle();
@@ -1154,9 +1194,9 @@ fn open_or_focus_settings_from_overlay(
                 settings.open_on_tab(tab, tx);
             });
 
-            // Frameless Machined Obsidian window (`borderless: true`): matches Glance's dark
-            // studio aesthetic with an integrated drag header + close control while avoiding
-            // macOS 27's one-time Liquid Glass NSTitlebarView / SwiftUI chrome overhead (~6 MB).
+            // Frameless Soft Studio window (`borderless: true`): follows the system light/dark
+            // appearance with an integrated drag header + close control while avoiding macOS 27's
+            // one-time Liquid Glass NSTitlebarView / SwiftUI chrome overhead (~6 MB).
             let spec = WindowSpec::from_app("settings", settings_app).options(WindowOptions {
                 visible: true,
                 borderless: true,
@@ -1512,6 +1552,16 @@ fn wire_overlay_command_sink(
             });
             #[cfg(not(target_os = "macos"))]
             let _ = enabled;
+        }
+        PlatformCommand::ProbeMediaNowPlaying => {
+            #[cfg(target_os = "macos")]
+            MEDIA_MONITOR.with(|slot| {
+                if let Ok(guard) = slot.try_borrow()
+                    && let Some(monitor) = guard.as_ref()
+                {
+                    monitor.probe_now_playing();
+                }
+            });
         }
         PlatformCommand::ScheduleTimer { .. } | PlatformCommand::CancelTimer { .. } => {}
     });
@@ -1878,7 +1928,7 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                     captured_age_secs,
                 } => {
                     media_overlay.update(move |state, tx| {
-                        track.position_timestamp_secs = (tx.clock() - captured_age_secs).max(0.0);
+                        track.receipt_at(tx.clock(), captured_age_secs);
                         let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
                     });
                 }
@@ -2351,10 +2401,24 @@ fn spawn_release_gate(
             overlay.update(|state, tx| {
                 let _ = state.dispatch(PlatformEvent::TrayAction(TrayAction::OpenMemoryMonitor), tx);
             });
-            std::thread::sleep(Duration::from_millis(2600));
+            // The immediate sample lands at open; wait past the one-shot 2.5 s settle sample so
+            // the gate records the settled footprint, then prove no further telemetry wake exists.
+            std::thread::sleep(Duration::from_millis(2800));
             let during_settings = snap_now();
             let settings_open_mb = mb(during_settings.footprint);
+            let settings_idle_no_timer = !SETTINGS_PENDING_TIMER.load(Ordering::Relaxed);
+            let settings_cpu_t0 = snap_now();
+            let settings_cpu_clock = Instant::now();
+            std::thread::sleep(Duration::from_millis(1000));
+            let settings_cpu_t1 = snap_now();
+            let settings_idle_cpu_pct = ((settings_cpu_t1.cpu_s - settings_cpu_t0.cpu_s).max(0.0)
+                / settings_cpu_clock.elapsed().as_secs_f64())
+                * 100.0;
             checkpoint("settings_open", &during_settings);
+            println!(
+                "GATE_SETTINGS_SETTLED settled_mb={:.2} pending_timer={} idle_cpu_pct={:.4}",
+                settings_open_mb, !settings_idle_no_timer, settings_idle_cpu_pct
+            );
 
             close_open_settings(&settings_slot);
             wait_for_settings_closed(&settings_slot);
@@ -2371,7 +2435,8 @@ fn spawn_release_gate(
             overlay.update(|state, tx| {
                 let _ = state.dispatch(PlatformEvent::TrayAction(TrayAction::OpenMemoryMonitor), tx);
             });
-            std::thread::sleep(Duration::from_millis(1800));
+            // Wait past the same one-shot settle sample so the repeat reading is comparable.
+            std::thread::sleep(Duration::from_millis(2800));
             let during_settings_warm = snap_now();
             let settings_open_warm_mb = mb(during_settings_warm.footprint);
             checkpoint("settings_open_warm", &during_settings_warm);
@@ -2492,6 +2557,8 @@ fn spawn_release_gate(
                 expanded_mb,
                 settings_open_mb,
                 settings_open_warm_mb,
+                settings_idle_no_timer,
+                settings_idle_cpu_pct,
                 deep_idle_cpu_pct,
                 warm_idle_cpu_pct,
                 post_churn_delta_mb,
@@ -2503,7 +2570,7 @@ fn spawn_release_gate(
             let result = metrics.evaluate();
             println!("\n{}", result.to_markdown_table());
             println!(
-                "GATE_SUMMARY passed={} deep_mb={:.2} deep_init_mb={:.2} deep_final_mb={:.2} warm_mb={:.2} compact_mb={:.2} expanded_mb={:.2} settings_open_mb={:.2} settings_open_warm_mb={:.2} deep_cpu={:.4} warm_cpu={:.4} churn_delta_mb={:+.2} settings_first_delta_mb={:+.2} settings_delta_mb={:+.2} fd_delta={:+} art_peak_b={} shelf_peak_b={}",
+                "GATE_SUMMARY passed={} deep_mb={:.2} deep_init_mb={:.2} deep_final_mb={:.2} warm_mb={:.2} compact_mb={:.2} expanded_mb={:.2} settings_open_mb={:.2} settings_open_warm_mb={:.2} settings_idle_timer={} settings_cpu={:.4} deep_cpu={:.4} warm_cpu={:.4} churn_delta_mb={:+.2} settings_first_delta_mb={:+.2} settings_delta_mb={:+.2} fd_delta={:+} art_peak_b={} shelf_peak_b={}",
                 result.passed,
                 metrics.deep_dormant_mb,
                 deep_dormant_initial_mb,
@@ -2513,6 +2580,8 @@ fn spawn_release_gate(
                 metrics.expanded_mb,
                 metrics.settings_open_mb,
                 metrics.settings_open_warm_mb,
+                metrics.settings_idle_no_timer,
+                metrics.settings_idle_cpu_pct,
                 metrics.deep_idle_cpu_pct,
                 metrics.warm_idle_cpu_pct,
                 metrics.post_churn_delta_mb,

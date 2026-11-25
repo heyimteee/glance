@@ -7,6 +7,7 @@
 //! system Now Playing payload can never grow Glance's heap without limit.
 
 use std::fmt;
+use std::time::Instant;
 
 use base64::Engine as _;
 use serde::Deserialize;
@@ -43,6 +44,16 @@ pub enum AdapterEvent {
 pub struct AdapterNowPlaying {
     pub track: MediaTrack,
     pub artwork: Option<DecodedArtwork>,
+    /// Bounded `http(s)` artwork URL when the source supplies a link instead of bytes.
+    pub artwork_url: Option<String>,
+    /// Bounded source mime type (`image/*`) when supplied.
+    pub artwork_mime_type: Option<String>,
+    /// Whether the payload actually carried `elapsedTime`.
+    ///
+    /// Metadata-only events must not look like a seek to `0:00`.
+    pub position_known: bool,
+    /// Local monotonic receipt instant; never the adapter's own `timestamp`.
+    pub captured_at: Instant,
 }
 
 /// Health/lifecycle status of the lazy Browser & System Media helper.
@@ -51,8 +62,10 @@ pub enum MediaHelperStatus {
     /// Browser & System Media is disabled by the user.
     #[default]
     Disabled,
-    /// Enabled, helper stopped, waiting for audio activity.
+    /// Enabled, helper stopped, waiting for audio activity or a notch probe.
     Idle,
+    /// A now-playing probe is in flight after the notch opened/woke.
+    Probing,
     /// Audio activity was detected and the adapter is being health-checked.
     Starting,
     /// Adapter process is streaming system Now Playing metadata.
@@ -66,6 +79,7 @@ impl MediaHelperStatus {
         match self {
             Self::Disabled => "Disabled",
             Self::Idle => "Idle",
+            Self::Probing => "Probing",
             Self::Starting => "Starting",
             Self::Active => "Active",
             Self::Unavailable => "Unavailable",
@@ -101,6 +115,14 @@ impl MediaHelperInfo {
     pub const fn starting() -> Self {
         Self {
             status: MediaHelperStatus::Starting,
+            memory_bytes: None,
+            detail: None,
+        }
+    }
+
+    pub const fn probing() -> Self {
+        Self {
+            status: MediaHelperStatus::Probing,
             memory_bytes: None,
             detail: None,
         }
@@ -177,6 +199,8 @@ struct RawPayload {
     playback_rate: Option<f64>,
     #[serde(default, rename = "artworkData")]
     artwork_data: Option<String>,
+    #[serde(default, rename = "artworkUrl")]
+    artwork_url: Option<String>,
     #[serde(default, rename = "artworkMimeType")]
     artwork_mime_type: Option<String>,
 }
@@ -187,6 +211,15 @@ struct RawPayload {
 /// oversized, or metadata-free payloads are dropped/cleared instead of surfacing an
 /// unbounded or partial track.
 pub fn parse_adapter_line(line: &str) -> AdapterEvent {
+    parse_adapter_line_at(line, Instant::now())
+}
+
+/// Parses one adapter line, stamping the local monotonic receipt instant.
+///
+/// The adapter's own `timestamp` field is intentionally ignored: it belongs to another
+/// clock and may describe the moment metadata changed, not the moment playback time was
+/// sampled. Only the local receipt instant feeds [`crate::media::PlaybackClock`].
+pub fn parse_adapter_line_at(line: &str, captured_at: Instant) -> AdapterEvent {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.len() > ADAPTER_MAX_LINE_BYTES {
         return AdapterEvent::Ignored;
@@ -194,6 +227,9 @@ pub fn parse_adapter_line(line: &str) -> AdapterEvent {
     let Ok(mut root) = serde_json::from_str::<serde_json::Value>(trimmed) else {
         return AdapterEvent::Ignored;
     };
+    if root.is_null() {
+        return AdapterEvent::Cleared;
+    }
     if !root.is_object() {
         return AdapterEvent::Ignored;
     }
@@ -206,16 +242,17 @@ pub fn parse_adapter_line(line: &str) -> AdapterEvent {
     }
     let payload_value = match root.get_mut("payload") {
         Some(payload) if payload.is_object() => std::mem::take(payload),
+        Some(payload) if payload.is_null() => return AdapterEvent::Cleared,
         Some(_) => return AdapterEvent::Ignored,
         None => root,
     };
     let Ok(raw) = serde_json::from_value::<RawPayload>(payload_value) else {
         return AdapterEvent::Ignored;
     };
-    parse_payload(raw)
+    parse_payload(raw, captured_at)
 }
 
-fn parse_payload(raw: RawPayload) -> AdapterEvent {
+fn parse_payload(raw: RawPayload, captured_at: Instant) -> AdapterEvent {
     let title = raw
         .title
         .as_deref()
@@ -245,12 +282,28 @@ fn parse_payload(raw: RawPayload) -> AdapterEvent {
     let source_label = system_source_label(bundle_identifier.as_deref());
 
     let duration_secs = bounded_secs(raw.duration.unwrap_or(0.0));
-    let position_secs = bounded_position(raw.elapsed_time.unwrap_or(0.0), duration_secs);
+    let position_known = raw
+        .elapsed_time
+        .is_some_and(|position| position.is_finite());
+    let position_secs = bounded_position(
+        raw.elapsed_time
+            .filter(|position| position.is_finite())
+            .unwrap_or(0.0),
+        duration_secs,
+    );
     let playing = raw.playing.unwrap_or(false) || raw.playback_rate.unwrap_or(0.0) > 0.0;
     let playback_state = if playing {
         PlaybackState::Playing
     } else {
         PlaybackState::Paused
+    };
+    let playback_rate = if playing {
+        raw.playback_rate
+            .filter(|rate| rate.is_finite() && *rate > 0.0)
+            .unwrap_or(1.0)
+            .clamp(0.1, 4.0)
+    } else {
+        0.0
     };
 
     let track_id = raw
@@ -262,7 +315,7 @@ fn parse_payload(raw: RawPayload) -> AdapterEvent {
         .unwrap_or_else(|| {
             let bundle = bundle_identifier.as_deref().unwrap_or("system");
             bound_text(
-                &format!("sys:{bundle}:{title}|{artist}|{album}"),
+                &format!("sys:{bundle}:{title}|{artist}"),
                 ADAPTER_MAX_TEXT_CHARS,
             )
         });
@@ -271,26 +324,68 @@ fn parse_payload(raw: RawPayload) -> AdapterEvent {
         raw.artwork_data.as_deref(),
         raw.artwork_mime_type.as_deref(),
     );
+    let artwork_mime_type = bounded_mime_type(raw.artwork_mime_type.as_deref());
+    let mime_blocks_url = raw
+        .artwork_mime_type
+        .as_deref()
+        .is_some_and(|mime| !mime.trim().is_empty())
+        && artwork_mime_type.is_none();
+    let artwork_url = bounded_artwork_url(
+        raw.artwork_url.as_deref(),
+        artwork.is_some() || mime_blocks_url,
+    );
+    let artwork_key = artwork
+        .as_ref()
+        .map(|art| format!("fp:{}", art.fingerprint))
+        .or_else(|| artwork_url.as_ref().map(|url| format!("url:{url}")));
 
     AdapterEvent::Snapshot(Box::new(AdapterNowPlaying {
         track: MediaTrack {
             provider: MediaProvider::MediaRemote,
             source_bundle_id: bundle_identifier,
             source_label,
-            track_id: track_id.clone(),
+            track_id,
             title,
             artist,
             album,
             duration_secs,
             position_secs,
             position_timestamp_secs: 0.0,
+            position_known,
             playback_state,
+            playback_rate,
             shuffle: false,
             repeat: RepeatMode::Off,
-            artwork_key: artwork.as_ref().map(|_| track_id),
+            artwork_key,
         },
         artwork,
+        artwork_url,
+        artwork_mime_type,
+        position_known,
+        captured_at,
     }))
+}
+
+fn bounded_artwork_url(value: Option<&str>, have_bytes: bool) -> Option<String> {
+    if have_bytes {
+        return None;
+    }
+    let url = value.map(str::trim).filter(|url| !url.is_empty())?;
+    if url.len() > 2_048 {
+        return None;
+    }
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return None;
+    }
+    Some(url.to_string())
+}
+
+fn bounded_mime_type(value: Option<&str>) -> Option<String> {
+    let mime = value.map(str::trim).filter(|mime| !mime.is_empty())?;
+    if mime.len() > 64 || !mime.starts_with("image/") {
+        return None;
+    }
+    Some(mime.to_string())
 }
 
 fn decode_artwork(data: Option<&str>, mime_type: Option<&str>) -> Option<DecodedArtwork> {

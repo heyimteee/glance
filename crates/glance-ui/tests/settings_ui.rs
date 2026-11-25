@@ -10,14 +10,16 @@ use glance_core::platform::SettingsTab;
 use glance_core::settings::SettingsAction;
 use glance_core::telemetry::MemoryTelemetry;
 use glance_ui::settings::{
-    KEY_SETTINGS_BTN_FORCE_DEEP_DORMANT, KEY_SETTINGS_BTN_REFRESH,
-    KEY_SETTINGS_CALENDAR_REQUEST_BTN, KEY_SETTINGS_CLOSE_BTN, KEY_SETTINGS_DORMANT_120,
-    KEY_SETTINGS_FS_NOW_PLAYING, KEY_SETTINGS_HOVER_INC, KEY_SETTINGS_MEDIA_HELPER_STATUS,
-    KEY_SETTINGS_NAV_GENERAL, KEY_SETTINGS_NAV_MEDIA, KEY_SETTINGS_NAV_MEMORY, KEY_SETTINGS_ROOT,
+    APP_VERSION_LABEL, KEY_SETTINGS_BTN_FORCE_DEEP_DORMANT, KEY_SETTINGS_BTN_REFRESH,
+    KEY_SETTINGS_CALENDAR_PRIVACY_BTN, KEY_SETTINGS_CALENDAR_REQUEST_BTN, KEY_SETTINGS_CLOSE_BTN,
+    KEY_SETTINGS_DORMANT_120, KEY_SETTINGS_DRAG_HEADER, KEY_SETTINGS_FS_NOW_PLAYING,
+    KEY_SETTINGS_HOVER_INC, KEY_SETTINGS_MEDIA_HELPER_STATUS, KEY_SETTINGS_NAV_GENERAL,
+    KEY_SETTINGS_NAV_MEDIA, KEY_SETTINGS_NAV_MEMORY, KEY_SETTINGS_ROOT,
     KEY_SETTINGS_TOGGLE_AUTO_SWITCH, KEY_SETTINGS_TOGGLE_CALENDAR, KEY_SETTINGS_TOGGLE_CAPTURE,
     KEY_SETTINGS_TOGGLE_MEDIAREMOTE, KEY_SETTINGS_TOGGLE_MENUBAR, SETTINGS_WINDOW_SIZE,
-    SettingsWindowState, on_close, on_key, on_visibility, poll, view,
+    SETTLE_SAMPLE_SECS, SettingsWindowState, on_close, on_key, on_visibility, poll, view,
 };
+use glance_ui::theme::Palette;
 use rune::{Env, Runtime};
 
 fn sample_displays() -> Vec<DisplayGeometry> {
@@ -50,6 +52,16 @@ fn sample_displays() -> Vec<DisplayGeometry> {
 }
 
 fn make_settings_runtime() -> (
+    Runtime<SettingsWindowState>,
+    Arc<Mutex<Vec<SettingsAction>>>,
+    Arc<AtomicU64>,
+) {
+    make_settings_runtime_for_appearance(true)
+}
+
+fn make_settings_runtime_for_appearance(
+    dark: bool,
+) -> (
     Runtime<SettingsWindowState>,
     Arc<Mutex<Vec<SettingsAction>>>,
     Arc<AtomicU64>,
@@ -94,7 +106,7 @@ fn make_settings_runtime() -> (
         NotchPhase::WarmDormant,
     );
 
-    let mut rt = Runtime::new(state, view, SETTINGS_WINDOW_SIZE, Env::new(true, 2.0));
+    let mut rt = Runtime::new(state, view, SETTINGS_WINDOW_SIZE, Env::new(dark, 2.0));
     rt.poll = Some(poll);
     rt.on_key = Some(on_key);
     rt.frame(0.0);
@@ -113,8 +125,80 @@ fn click_key(rt: &mut Runtime<SettingsWindowState>, key: &str) {
     rt.frame(1.0 / 60.0);
 }
 
+fn advance(rt: &mut Runtime<SettingsWindowState>, seconds: f64) {
+    let steps = (seconds * 60.0).ceil() as usize;
+    for _ in 0..steps {
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+fn has_text(rt: &Runtime<SettingsWindowState>, needle: &str) -> bool {
+    rt.elements()
+        .iter()
+        .any(|element| element.text.as_deref() == Some(needle))
+}
+
+fn has_text_containing(rt: &Runtime<SettingsWindowState>, needle: &str) -> bool {
+    rt.elements()
+        .iter()
+        .any(|element| element.text.as_deref().is_some_and(|t| t.contains(needle)))
+}
+
+fn element(rt: &Runtime<SettingsWindowState>, key: &str) -> rune::ElementInfo {
+    rt.elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing element {key:?}"))
+}
+
 #[test]
-fn settings_window_samples_on_demand_and_schedules_zero_periodic_timers() {
+fn settings_full_width_drag_header_moves_the_window_and_close_button_does_not() {
+    let (mut rt, _actions, _sample_calls) = make_settings_runtime();
+    rt.update(|state, tx| state.open_on_tab(SettingsTab::General, tx));
+    rt.frame(1.0 / 60.0);
+
+    let (root, _) = rt.presented(KEY_SETTINGS_ROOT).expect("settings root");
+    let (header, _) = rt
+        .presented(KEY_SETTINGS_DRAG_HEADER)
+        .expect("full-width drag header must render");
+    assert!(
+        (header[0] - root[0]).abs() < 0.5 && (header[2] - root[2]).abs() < 0.5,
+        "drag header must span the full window width: header={header:?} root={root:?}"
+    );
+    assert!(
+        header[1] <= root[1] + 0.5,
+        "drag header must sit at the top of the window: header={header:?} root={root:?}"
+    );
+
+    // A press on bare header space asks the native host to move the window.
+    rt.pointer_move(360.0, header[1] + header[3] * 0.5);
+    rt.pointer_down(360.0, header[1] + header[3] * 0.5);
+    assert_eq!(
+        rt.take_titlebar_action(),
+        Some(rune::TitlebarAction::Drag),
+        "pressing the full-width header must request a native window drag"
+    );
+    rt.pointer_up(360.0, header[1] + header[3] * 0.5);
+
+    // The interactive close control keeps its press; it never starts a window drag.
+    let (close, _) = rt
+        .presented(KEY_SETTINGS_CLOSE_BTN)
+        .expect("close control in the drag header");
+    let cx = close[0] + close[2] * 0.5;
+    let cy = close[1] + close[3] * 0.5;
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    assert_ne!(
+        rt.take_titlebar_action(),
+        Some(rune::TitlebarAction::Drag),
+        "the close control is marked no-drag and must keep its own press"
+    );
+    rt.pointer_up(cx, cy);
+    rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn settings_window_samples_immediately_once_and_settles_once_with_zero_periodic_timers() {
     let (mut rt, _actions, sample_calls) = make_settings_runtime();
 
     // Initially hidden: zero timers, zero samples.
@@ -137,78 +221,210 @@ fn settings_window_samples_on_demand_and_schedules_zero_periodic_timers() {
     assert_eq!(rt.wake_deadline(), None);
     assert_eq!(sample_calls.load(Ordering::Relaxed), 0);
 
-    // Switch to Memory & Performance: one immediate sample, deliberately no periodic wake.
+    // Switch to Memory & Performance: one immediate sample + one one-shot settle sample.
     click_key(&mut rt, KEY_SETTINGS_NAV_MEMORY);
     assert_eq!(
         rt.state.model().active_tab(),
         SettingsTab::MemoryAndPerformance
     );
     assert_eq!(sample_calls.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        rt.wake_deadline(),
-        None,
-        "on-demand Memory tab must not schedule a periodic procwatch wake"
+    let settle_due = rt
+        .wake_deadline()
+        .expect("Memory tab must schedule exactly one settle sample");
+    assert!(
+        (settle_due - rt.clock - SETTLE_SAMPLE_SECS).abs() < 0.02,
+        "expected the settle sample ~{SETTLE_SAMPLE_SECS}s after visibility, got dt={:.3}s",
+        settle_due - rt.clock
     );
-    assert!(!rt.state.has_pending_telemetry_timer());
+    assert!(rt.state.has_pending_telemetry_timer());
 
-    // Time passing runs no further samples: no 1s/5s repaint loop.
-    for _ in 0..70 {
-        rt.frame(1.0 / 60.0);
-    }
+    // The immediate value still shows the first-paint peak; the settle sample replaces it.
+    assert_eq!(sample_calls.load(Ordering::Relaxed), 1);
+    advance(&mut rt, SETTLE_SAMPLE_SECS - 0.2);
     assert_eq!(
         sample_calls.load(Ordering::Relaxed),
         1,
+        "the settle sample must not fire early"
+    );
+    advance(&mut rt, 0.35);
+    assert_eq!(
+        sample_calls.load(Ordering::Relaxed),
+        2,
+        "exactly one settle sample replaces the first-paint readout"
+    );
+    assert!(!rt.state.has_pending_telemetry_timer());
+    assert_eq!(
+        rt.wake_deadline(),
+        None,
+        "the settle sample must not schedule a periodic procwatch wake"
+    );
+
+    // Time passing runs no further samples: no 1s/5s repaint loop.
+    advance(&mut rt, 3.0);
+    assert_eq!(
+        sample_calls.load(Ordering::Relaxed),
+        2,
         "no periodic procwatch sample on the Memory tab"
     );
     assert_eq!(rt.wake_deadline(), None);
 
     // Refresh samples once more and schedules nothing.
     click_key(&mut rt, KEY_SETTINGS_BTN_REFRESH);
-    assert_eq!(sample_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(sample_calls.load(Ordering::Relaxed), 3);
     assert_eq!(rt.wake_deadline(), None);
-    for _ in 0..70 {
-        rt.frame(1.0 / 60.0);
-    }
-    assert_eq!(sample_calls.load(Ordering::Relaxed), 2);
+    advance(&mut rt, 1.2);
+    assert_eq!(sample_calls.load(Ordering::Relaxed), 3);
 
     // Switch back to General: no timer, no further samples.
     let samples_before_switch = sample_calls.load(Ordering::Relaxed);
     click_key(&mut rt, KEY_SETTINGS_NAV_GENERAL);
     assert_eq!(rt.state.model().active_tab(), SettingsTab::General);
     assert!(!rt.state.has_pending_telemetry_timer());
-    for _ in 0..70 {
-        rt.frame(1.0 / 60.0);
-    }
+    advance(&mut rt, 3.0);
     assert_eq!(sample_calls.load(Ordering::Relaxed), samples_before_switch);
     assert_eq!(rt.wake_deadline(), None);
 
-    // Return to Memory, then hide: no timer and no samples while hidden.
+    // Return to Memory (immediate + settle), then hide: both cancelled, no sample while hidden.
     click_key(&mut rt, KEY_SETTINGS_NAV_MEMORY);
-    assert!(!rt.state.has_pending_telemetry_timer());
-    assert_eq!(rt.wake_deadline(), None);
+    assert!(rt.state.has_pending_telemetry_timer());
     let samples_before_hide = sample_calls.load(Ordering::Relaxed);
     rt.update(|state, tx| on_visibility(state, false, tx));
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.has_pending_telemetry_timer());
-    for _ in 0..70 {
-        rt.frame(1.0 / 60.0);
-    }
+    advance(&mut rt, 3.0);
     assert_eq!(sample_calls.load(Ordering::Relaxed), samples_before_hide);
     assert_eq!(rt.wake_deadline(), None);
 
     // Re-open on Memory, then close: zero timers remain.
     rt.update(|state, tx| state.open_on_tab(SettingsTab::MemoryAndPerformance, tx));
     rt.frame(1.0 / 60.0);
-    assert!(!rt.state.has_pending_telemetry_timer());
+    assert!(rt.state.has_pending_telemetry_timer());
     let samples_before_close = sample_calls.load(Ordering::Relaxed);
     rt.update(on_close);
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.has_pending_telemetry_timer());
-    for _ in 0..70 {
-        rt.frame(1.0 / 60.0);
-    }
+    advance(&mut rt, 3.0);
     assert_eq!(sample_calls.load(Ordering::Relaxed), samples_before_close);
     assert_eq!(rt.wake_deadline(), None);
+}
+
+#[test]
+fn settings_settle_sample_is_cancelled_by_tab_change_hide_and_close() {
+    let (mut rt, _actions, sample_calls) = make_settings_runtime();
+    rt.update(|state, tx| state.open_on_tab(SettingsTab::MemoryAndPerformance, tx));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(sample_calls.load(Ordering::Relaxed), 1);
+    assert!(rt.wake_deadline().is_some());
+
+    // Tab change before 2.5 s cancels the pending settle sample: even if Rune keeps the
+    // already-scheduled one-shot wake, its poll takes no sample.
+    click_key(&mut rt, KEY_SETTINGS_NAV_GENERAL);
+    assert!(!rt.state.has_pending_telemetry_timer());
+    advance(&mut rt, 3.0);
+    assert_eq!(sample_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(rt.wake_deadline(), None);
+
+    // Re-entering Memory takes a fresh immediate sample and reschedules one settle.
+    click_key(&mut rt, KEY_SETTINGS_NAV_MEMORY);
+    assert_eq!(sample_calls.load(Ordering::Relaxed), 2);
+    assert!(rt.wake_deadline().is_some());
+    advance(&mut rt, 2.6);
+    assert_eq!(sample_calls.load(Ordering::Relaxed), 3);
+    assert_eq!(rt.wake_deadline(), None);
+
+    // A hidden window never samples; showing it again takes a fresh immediate + settle pair.
+    rt.update(|state, tx| on_visibility(state, false, tx));
+    advance(&mut rt, 3.0);
+    assert_eq!(sample_calls.load(Ordering::Relaxed), 3);
+    rt.update(|state, tx| on_visibility(state, true, tx));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(sample_calls.load(Ordering::Relaxed), 4);
+    assert!(rt.wake_deadline().is_some());
+
+    // Closing cancels the outstanding settle sample for good.
+    rt.update(on_close);
+    assert!(!rt.state.has_pending_telemetry_timer());
+    advance(&mut rt, 3.0);
+    assert_eq!(sample_calls.load(Ordering::Relaxed), 4);
+    assert_eq!(rt.wake_deadline(), None);
+}
+
+#[test]
+fn settings_memory_readout_labels_current_footprint_and_lifetime_peak_separately() {
+    let (mut rt, _actions, _sample_calls) = make_settings_runtime();
+    rt.update(|state, tx| state.open_on_tab(SettingsTab::MemoryAndPerformance, tx));
+    rt.frame(1.0 / 60.0);
+
+    assert!(
+        has_text(&rt, "CURRENT FOOTPRINT"),
+        "the current physical footprint must be labelled as current"
+    );
+    assert!(
+        has_text(&rt, "Lifetime peak"),
+        "the process lifetime maximum must be labelled as a lifetime peak"
+    );
+    assert!(
+        !has_text(&rt, "Peak"),
+        "the bare 'Peak' label must be gone so it cannot be read as the current footprint"
+    );
+    assert!(has_text(&rt, "17.0 MB"), "current footprint value missing");
+    assert!(
+        has_text(&rt, "34.0 MB"),
+        "lifetime peak value must stay visibly separate from the current value"
+    );
+}
+
+#[test]
+fn settings_first_paint_peak_is_replaced_by_the_settled_current_footprint() {
+    const MIB: u64 = 1024 * 1024;
+    let (mut rt, _actions, _sample_calls) = make_settings_runtime();
+    rt.state.set_telemetry_sampler(Arc::new(|phase, seq| {
+        // The first open samples the compositor's first-paint peak; the one-shot settle
+        // sample reads the real steady footprint while the lifetime peak keeps the maximum.
+        let footprint_bytes = if seq <= 1 {
+            180 * MIB
+        } else {
+            (42.9 * MIB as f64) as u64
+        };
+        MemoryTelemetry {
+            footprint_bytes,
+            footprint_peak_bytes: 210 * MIB,
+            resident_bytes: footprint_bytes + 4 * MIB,
+            cpu_pct: 0.02,
+            open_fds: 18,
+            heap_live_bytes: 2 * MIB,
+            artwork_bytes: 123_904,
+            shelf_thumbnail_bytes: 147_456,
+            unaccounted_bytes: Some((footprint_bytes - 2 * MIB) as i64),
+            phase,
+            sample_seq: seq,
+        }
+    }));
+
+    rt.update(|state, tx| state.open_on_tab(SettingsTab::MemoryAndPerformance, tx));
+    rt.frame(1.0 / 60.0);
+    assert!(
+        has_text(&rt, "180.0 MB"),
+        "first-paint value must show at open"
+    );
+    assert!(
+        has_text(&rt, "210.0 MB"),
+        "lifetime peak stays visible beside the transient current value"
+    );
+
+    advance(&mut rt, SETTLE_SAMPLE_SECS + 0.2);
+    assert!(
+        has_text(&rt, "42.9 MB"),
+        "the settle sample must replace the first-paint current footprint"
+    );
+    assert!(
+        !has_text(&rt, "180.0 MB"),
+        "the stale first-paint peak must no longer be shown as the current footprint"
+    );
+    assert!(
+        has_text(&rt, "210.0 MB"),
+        "the lifetime peak remains a separate stat"
+    );
 }
 
 #[test]
@@ -270,6 +486,9 @@ fn settings_memory_tab_force_deep_dormant_emits_action_and_schedules_rapid_follo
     rt.frame(1.0 / 60.0);
 
     let before_samples = sample_calls.load(Ordering::Relaxed);
+    let settle_at = rt
+        .wake_deadline()
+        .expect("the initial settle sample must be pending");
     click_key(&mut rt, KEY_SETTINGS_BTN_FORCE_DEEP_DORMANT);
 
     assert!(
@@ -287,16 +506,23 @@ fn settings_memory_tab_force_deep_dormant_emits_action_and_schedules_rapid_follo
         due - rt.clock
     );
 
-    // Advance 0.35s -> follow-up sample runs and refreshes telemetry!
-    for _ in 0..22 {
-        rt.frame(1.0 / 60.0);
-    }
+    // Advance 0.35s -> the rapid follow-up sample runs and refreshes telemetry; the one
+    // settle sample is still pending and must not be rescheduled into a loop.
+    advance(&mut rt, 0.35);
     assert!(sample_calls.load(Ordering::Relaxed) > before_samples);
+    let settle_due = rt
+        .wake_deadline()
+        .expect("the one settle sample is still pending");
+    assert!(
+        (settle_due - settle_at).abs() < 0.02,
+        "the rapid sample must leave the original settle sample untouched, got {settle_due:.3} vs {settle_at:.3}"
+    );
+    advance(&mut rt, SETTLE_SAMPLE_SECS);
     assert!(!rt.state.has_pending_telemetry_timer());
     assert_eq!(
         rt.wake_deadline(),
         None,
-        "the follow-up must not schedule another sample"
+        "neither one-shot sample may schedule another sample"
     );
 }
 
@@ -309,10 +535,10 @@ fn settings_frameless_close_button_and_escape_invoke_close_handler_and_cancel_ti
         counter.fetch_add(1, Ordering::Relaxed);
     }));
 
-    // Open on the Memory tab (one on-demand sample, no periodic timer), then click close.
+    // Open on the Memory tab (one immediate sample + one pending settle), then click close.
     rt.update(|state, tx| state.open_on_tab(SettingsTab::MemoryAndPerformance, tx));
     rt.frame(1.0 / 60.0);
-    assert!(!rt.state.has_pending_telemetry_timer());
+    assert!(rt.state.has_pending_telemetry_timer());
     click_key(&mut rt, KEY_SETTINGS_CLOSE_BTN);
 
     assert_eq!(close_count.load(Ordering::Relaxed), 1);
@@ -363,5 +589,179 @@ fn media_tab_discloses_browser_system_helper_status_and_measured_memory() {
     assert_eq!(
         rt.state.model().media_helper().status,
         MediaHelperStatus::Unavailable
+    );
+}
+
+#[test]
+fn settings_version_is_current_in_both_appearances() {
+    assert_eq!(APP_VERSION_LABEL, "1.2.0");
+    for dark in [false, true] {
+        let (mut rt, _actions, _samples) = make_settings_runtime_for_appearance(dark);
+        rt.update(|state, tx| state.open_on_tab(SettingsTab::General, tx));
+        rt.frame(1.0 / 60.0);
+        assert!(
+            has_text(&rt, "1.2.0"),
+            "Settings must show the current version label"
+        );
+        assert!(
+            !has_text(&rt, "1.0.0"),
+            "the stale 1.0.0 version label must be gone"
+        );
+    }
+}
+
+#[test]
+fn settings_tabs_follow_light_and_dark_appearance_without_overflow() {
+    for dark in [false, true] {
+        let palette = Palette::for_appearance(dark);
+        let (mut rt, _actions, _samples) = make_settings_runtime_for_appearance(dark);
+        rt.update(|state, tx| state.open_on_tab(SettingsTab::General, tx));
+        rt.frame(1.0 / 60.0);
+
+        let root = element(&rt, KEY_SETTINGS_ROOT);
+        assert_eq!(root.rect, [0.0, 0.0, 720.0, 500.0]);
+        assert_eq!(
+            root.fill, palette.canvas_bg,
+            "the Settings canvas must resolve from the system appearance"
+        );
+        let nav_pill = element(&rt, "settings-nav-active-pill");
+        assert_eq!(
+            nav_pill.fill, palette.accent,
+            "the selected nav pill must use the one dusty-peach accent"
+        );
+
+        for (tab, nav_key) in [
+            (SettingsTab::General, KEY_SETTINGS_NAV_GENERAL),
+            (SettingsTab::MediaAndCalendar, KEY_SETTINGS_NAV_MEDIA),
+            (SettingsTab::MemoryAndPerformance, KEY_SETTINGS_NAV_MEMORY),
+        ] {
+            if rt.state.model().active_tab() != tab {
+                click_key(&mut rt, nav_key);
+            }
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.model().active_tab(), tab);
+            assert!(
+                rt.elements().iter().all(|e| e.blur == 0.0),
+                "{tab:?} must stay on the single uber pass (zero blurs)"
+            );
+            for e in rt.elements() {
+                let [x, y, w, h] = e.rect;
+                if e.text.is_some() && w > 0.0 && h > 0.0 {
+                    assert!(
+                        x >= -0.5
+                            && y >= -0.5
+                            && x + w <= SETTINGS_WINDOW_SIZE.0 + 0.5
+                            && y + h <= SETTINGS_WINDOW_SIZE.1 + 0.5,
+                        "{tab:?} text {:?} overflows 720x500: rect={:?}",
+                        e.text,
+                        e.rect
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn settings_reduce_motion_disables_the_motion_speed_row_without_hiding_it() {
+    let (mut rt, _actions, _samples) = make_settings_runtime();
+    rt.set_system_reduced_motion(true);
+    rt.update(|state, tx| state.open_on_tab(SettingsTab::General, tx));
+    rt.frame(1.0 / 60.0);
+
+    assert!(
+        has_text(&rt, "Animation Speed"),
+        "the motion-speed row must survive Reduce Motion"
+    );
+    assert!(
+        has_text(&rt, "Locked"),
+        "Reduce Motion must visibly disable the speed row"
+    );
+    assert!(
+        has_text(&rt, "Reduce Motion is on"),
+        "the row detail must explain why the control is disabled"
+    );
+    assert!(
+        has_text(&rt, "1.0×"),
+        "the persisted speed value stays visible while disabled"
+    );
+    for key in [
+        "settings-motion-calm",
+        "settings-motion-balanced",
+        "settings-motion-snappy",
+    ] {
+        assert!(
+            rt.presented(key).is_some(),
+            "disabled motion detent {key} must still render"
+        );
+    }
+}
+
+#[test]
+fn settings_media_and_calendar_error_states_are_visible_and_actionable() {
+    let (mut rt, _actions, _samples) = make_settings_runtime();
+    rt.update(|state, tx| {
+        state
+            .model_mut()
+            .sync_media_helper(MediaHelperInfo::unavailable("health check failed", None));
+        state.model_mut().sync_from_notch(
+            AppConfig::default(),
+            sample_displays(),
+            CalendarAuthStatus::Denied,
+            NotchPhase::WarmDormant,
+        );
+        state.open_on_tab(SettingsTab::MediaAndCalendar, tx);
+    });
+    rt.frame(1.0 / 60.0);
+
+    assert!(has_text_containing(&rt, "Unavailable"));
+    assert!(
+        has_text(&rt, "Glance retries when audio starts again."),
+        "the unavailable helper must explain recovery"
+    );
+    assert!(has_text(&rt, "Denied"));
+    assert!(has_text(&rt, "Open Privacy Settings"));
+    assert!(
+        rt.presented(KEY_SETTINGS_CALENDAR_PRIVACY_BTN).is_some(),
+        "denied calendar access must offer the privacy-settings action"
+    );
+}
+
+#[test]
+fn settings_keyboard_tab_focuses_a_visible_control() {
+    let (mut rt, _actions, _samples) = make_settings_runtime();
+    rt.update(|state, tx| state.open_on_tab(SettingsTab::General, tx));
+    rt.frame(1.0 / 60.0);
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Tab,
+        mods: Default::default(),
+    });
+    rt.frame(1.0 / 60.0);
+
+    let focused = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.focused)
+        .expect("Tab must move keyboard focus onto a Settings control");
+    assert_eq!(
+        focused.key.as_deref(),
+        Some(KEY_SETTINGS_CLOSE_BTN),
+        "the first Tab stop is the close control in the drag header"
+    );
+
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Tab,
+        mods: Default::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    let focused = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.focused)
+        .expect("Tab must continue into the sidebar");
+    assert_eq!(
+        focused.key.as_deref(),
+        Some(KEY_SETTINGS_NAV_GENERAL),
+        "the second Tab stop is the active Settings tab"
     );
 }

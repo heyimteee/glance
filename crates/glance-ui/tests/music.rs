@@ -11,8 +11,8 @@ use glance_core::platform::{PlatformCommand, PlatformEvent};
 use glance_ui::music::{
     KEY_COMPACT_ART, KEY_COMPACT_SPECTRUM, KEY_EXPANDED_ART, KEY_MUSIC_BTN_NEXT,
     KEY_MUSIC_BTN_PLAY_PAUSE, KEY_MUSIC_BTN_PREV, KEY_MUSIC_BTN_REPEAT, KEY_MUSIC_BTN_SHUFFLE,
-    KEY_MUSIC_CARD, KEY_MUSIC_META_SUBTITLE, KEY_MUSIC_SEEK_BAR, KEY_MUSIC_SEEK_FILL,
-    KEY_MUSIC_SOURCE_LABEL, SCRUBBER_TICK_SECS,
+    KEY_MUSIC_CARD, KEY_MUSIC_FALLBACK_ART, KEY_MUSIC_META_SUBTITLE, KEY_MUSIC_SEEK_BAR,
+    KEY_MUSIC_SEEK_FILL, KEY_MUSIC_SOURCE_LABEL, SCRUBBER_TICK_SECS,
 };
 use glance_ui::notch_shell::{KEY_NOTCH_CORE, NotchShellState, on_key, poll, view};
 use rune::{Env, Runtime};
@@ -51,6 +51,8 @@ fn sample_track(state: PlaybackState) -> MediaTrack {
         duration_secs: 230.0,
         position_secs: 46.0,
         position_timestamp_secs: 0.0,
+        position_known: true,
+        playback_rate: 1.0,
         playback_state: state,
         shuffle: false,
         repeat: RepeatMode::Off,
@@ -374,6 +376,8 @@ fn system_media_track(bundle: Option<&str>, label: &str, state: PlaybackState) -
         duration_secs: 3_600.0,
         position_secs: 120.0,
         position_timestamp_secs: 0.0,
+        position_known: true,
+        playback_rate: 1.0,
         playback_state: state,
         shuffle: false,
         repeat: RepeatMode::Off,
@@ -459,4 +463,138 @@ fn paused_native_source_keeps_source_label_visible_with_paused_status() {
     assert_eq!(rt.state.machine().phase(), NotchPhase::ExpandedNotch);
     assert_eq!(element_text(&rt, KEY_MUSIC_META_SUBTITLE), "Apple Music");
     assert_eq!(element_text(&rt, KEY_MUSIC_SOURCE_LABEL), "Paused");
+}
+
+#[test]
+fn no_artwork_source_renders_a_generated_initial_cover_instead_of_a_blank_card() {
+    let (mut rt, _commands) = make_runtime();
+    let mut track = sample_track(PlaybackState::Playing);
+    track.artwork_key = None;
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
+    });
+    step_seconds(&mut rt, 0.4);
+
+    assert_eq!(rt.state.machine().phase(), NotchPhase::CompactPill);
+    assert!(!rt.state.machine().media().has_artwork());
+    assert!(
+        rt.presented(KEY_MUSIC_FALLBACK_ART).is_some(),
+        "a track without artwork must show the generated fallback cover"
+    );
+
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::NotchClicked, tx);
+    });
+    step_seconds(&mut rt, 0.6);
+    let (card, _) = rt.presented(KEY_MUSIC_CARD).expect("expanded music card");
+    let (fallback, _) = rt
+        .presented(KEY_MUSIC_FALLBACK_ART)
+        .expect("expanded generated fallback cover");
+    assert_contained_in(fallback, card, KEY_MUSIC_FALLBACK_ART);
+}
+
+#[test]
+fn metadata_only_track_updates_keep_the_uploaded_cover_and_deep_reopen_reuploads_it() {
+    let (mut rt, _commands) = make_runtime();
+    let art = sample_large_artwork();
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::MediaPlaybackUpdated(sample_track(PlaybackState::Playing)),
+            tx,
+        );
+        let _ = state.set_artwork(art, tx);
+    });
+    step_seconds(&mut rt, 0.4);
+    assert_eq!(
+        rt.state.artwork_pixel_size(),
+        (ARTWORK_MAX_DIM, ARTWORK_MAX_DIM)
+    );
+
+    // Same stable track, no artwork key, no bytes: a metadata-only snapshot.
+    let mut metadata_only = sample_track(PlaybackState::Paused);
+    metadata_only.artwork_key = None;
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(metadata_only), tx);
+    });
+    step_seconds(&mut rt, 0.1);
+    assert!(
+        rt.state.machine().media().has_artwork(),
+        "metadata-only snapshots must preserve the retained cover"
+    );
+    assert_eq!(
+        rt.state.artwork_pixel_size(),
+        (ARTWORK_MAX_DIM, ARTWORK_MAX_DIM),
+        "metadata-only snapshots must not clear the uploaded GPU cover"
+    );
+
+    // Deep Dormant releases the GPU slot but the durable store keeps the 126 KB cover.
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::ForceDeepDormant, tx);
+    });
+    step_seconds(&mut rt, 0.1);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::DeepDormant);
+    assert_eq!(rt.state.artwork_pixel_size(), (1, 1));
+    assert!(rt.state.machine().media().has_artwork());
+
+    // Reopen: the cover is re-uploaded from the store without another decode/event.
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::NotchClicked, tx);
+    });
+    step_seconds(&mut rt, 0.8);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::ExpandedNotch);
+    assert_eq!(
+        rt.state.artwork_pixel_size(),
+        (ARTWORK_MAX_DIM, ARTWORK_MAX_DIM),
+        "reopening after Deep Dormant must re-upload the retained cover"
+    );
+    assert_eq!(
+        rt.state.machine().media().artwork_fingerprint(),
+        Some(art_fingerprint(&rt.state)),
+    );
+    assert!(rt.presented(KEY_EXPANDED_ART).is_some());
+}
+
+fn art_fingerprint(state: &NotchShellState) -> u64 {
+    state
+        .machine()
+        .media()
+        .artwork_fingerprint()
+        .expect("retained artwork fingerprint")
+}
+
+#[test]
+fn expanded_playing_scrubber_keeps_the_fifteen_second_cadence_until_ticket_30() {
+    let (mut rt, _commands) = make_runtime();
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::MediaPlaybackUpdated(sample_track(PlaybackState::Playing)),
+            tx,
+        );
+        let _ = state.dispatch(PlatformEvent::NotchClicked, tx);
+    });
+    step_seconds(&mut rt, 0.8);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::ExpandedNotch);
+
+    let deadline = rt
+        .wake_deadline()
+        .expect("expanded playback arms a scrubber wake");
+    let remaining = deadline - rt.clock;
+    assert!(
+        (SCRUBBER_TICK_SECS - 1.5..=SCRUBBER_TICK_SECS).contains(&remaining),
+        "expanded playback must keep the 15 s Rune scrubber cadence (remaining={remaining:.2}s)"
+    );
+
+    // Metadata-only updates do not introduce a faster repaint loop.
+    let mut metadata_only = sample_track(PlaybackState::Playing);
+    metadata_only.artwork_key = None;
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(metadata_only), tx);
+    });
+    step_seconds(&mut rt, 0.2);
+    let deadline = rt.wake_deadline().expect("scrubber wake remains armed");
+    let remaining = deadline - rt.clock;
+    assert!(
+        remaining > SCRUBBER_TICK_SECS - 2.0,
+        "metadata-only snapshots must not reintroduce a 1 Hz scrubber loop (remaining={remaining:.2}s)"
+    );
 }

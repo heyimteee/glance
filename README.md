@@ -46,7 +46,7 @@ Notch utilities stay resident for days at a time. Traditional SwiftUI notch apps
 | **Tier 0a — Warm Dormant** *(0–60s quiet, hidden surface)* | **~19–22 MB** | ~0.4 ms | ~0.002% |
 | **Tier 1 — Compact Live Activity** *(320×44 pt pill)* | **~22–25 MB** | Live (0 ms) | < 0.05% *(static)* |
 | **Tier 2 — Expanded Notch** *(640×190 pt interactive)* | **~30–46 MB** | Live (0 ms) | < 0.05% *(static)* |
-| **Settings window open** *(Memory tab, on-demand sample)* | **~42.9–43.5 MB** | n/a | 0% *(no timer)* |
+| **Settings window open** *(Memory tab, immediate + 2.5 s settle sample)* | **~42.9–43.5 MB** | n/a | 0% *(one-shot settle only)* |
 
 > For comparison, our baseline audit of `TheBoringNotch` measured **365.5 MB** physical footprint (excluding its external `XPC` and `perl` helper processes). See [implementation_plan.md](./implementation_plan.md) for the full forensic breakdown.
 >
@@ -62,11 +62,11 @@ Notch utilities stay resident for days at a time. Traditional SwiftUI notch apps
 - **Music Live Activity & Controls** — Event-driven Apple Music and Spotify tracking, plus a lazy Browser & System Media source (bundled BSD-3 MediaRemote adapter that runs only while browser/system audio plays), compact mini-art + 4-bar GPU `Live<f32>` spectrum, expanded playback controls, OKLCH ambient gradient tint, and interactive seek scrubber.
 - **Battery Live Activity** — Event-driven IOKit power-source notifications for plug/unplug, charging state, percentage, and Low Power Mode without polling.
 - **Native Drop Zones & File Shelf** — A Glance-owned AppKit drag destination installs on the notch overlay, routes Finder files, file promises, and bounded image payloads by pointer zone, highlights only the zone under the pointer, and shows a neutral drop-ready rim elsewhere. Shelf items keep persisted security-scoped bookmarks and 96 px LRU QuickLook thumbnails with native drag-out.
-- **AirDrop & Quick Share** — Drop onto the AirDrop zone to start macOS's native `NSSharingService` immediately (never staged onto the Shelf), or share staged shelf items lazily; the sheet is anchored to the overlay and completions/cancels/failures stay in the zone.
+- **AirDrop & Quick Share** — Drop onto the AirDrop zone to start macOS's native `NSSharingService` immediately (never staged onto the Shelf), or share staged shelf items lazily; direct AirDrop is centered on the active display through a lazy transparent host while the Share picker stays notch-anchored, and completions/cancels/failures stay in the zone.
 - **Week Calendar & Scrollable Day** — Lazy `EventKit` integration loads one week in a single predicate, shows a seven-date bar with today marker, previous/next-week and Today controls, and a bounded scrollable list of every event/reminder for the selected day with DST-correct day boundaries.
 - **Content-Carrying Tab Capsule** — The active Home/Shelf tab is one matched capsule containing its fill, icon, label, and count, so the destination icon is legible for the entire flight.
 - **Multi-Monitor & Full-Screen Auto-Hide** — Persistent per-display UUID targeting with automatic screen-change adaptation and full-screen media auto-hide so video playback stays unobstructed, including browser media through its real source bundle.
-- **Lazy Settings & On-Demand `procwatch` Monitor** — Secondary window with zero GPU cost when closed, providing notch tuning, Browser & System Media status/memory, and an on-demand process footprint/CPU/FD inspector sampled on open, Refresh, and Trim & Park.
+- **Lazy Settings & On-Demand `procwatch` Monitor** — Secondary window with zero GPU cost when closed, providing notch tuning, Browser & System Media status/memory, and an on-demand process footprint/CPU/FD inspector sampled on open, once at ~2.5 s after the window settles, on Refresh, and after Trim & Park.
 - **Minimal Permission Footprint** — v1.1 requires **no Accessibility permission** and **no Camera permission**.
 - **Honest Media-Helper Budget** — The helper-off gate preserves the v1 cold/warm ceilings. While browser media is active, Settings discloses the helper's measured memory; the v1.1 reference measurement was **20.5 MB resident / 5.6 MB phys_footprint** while streaming, and helper-inclusive totals are reported as app + helper separately.
 

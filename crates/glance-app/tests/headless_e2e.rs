@@ -108,6 +108,42 @@ fn find_element_label(tree: &Value, key: &str) -> String {
         .to_string()
 }
 
+fn find_element_fill(tree: &Value, key: &str) -> String {
+    let elements = tree["elements"].as_array().expect("elements array");
+    let el = elements
+        .iter()
+        .find(|e| e["key"].as_str() == Some(key))
+        .unwrap_or_else(|| panic!("missing element with key {key:?} in tree"));
+    el["fill"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing fill for element {key:?}"))
+        .to_string()
+}
+
+fn assert_all_text_inside_window(tree: &Value) {
+    for element in tree["elements"].as_array().expect("elements array") {
+        let has_text = element["text"].as_str().is_some_and(|t| !t.is_empty());
+        if !has_text {
+            continue;
+        }
+        let rect = element["rect"].as_array().expect("element rect");
+        let (x, y, w, h) = (
+            rect[0].as_f64().unwrap_or(0.0),
+            rect[1].as_f64().unwrap_or(0.0),
+            rect[2].as_f64().unwrap_or(0.0),
+            rect[3].as_f64().unwrap_or(0.0),
+        );
+        if w <= 0.0 || h <= 0.0 {
+            continue;
+        }
+        assert!(
+            x >= -0.5 && y >= -0.5 && x + w <= 720.5 && y + h <= 500.5,
+            "text {:?} overflows 720x500 at {rect:?}",
+            element["text"].as_str().unwrap_or("")
+        );
+    }
+}
+
 fn assert_rect_approx(actual: [f64; 4], expected: [f64; 4], eps: f64) {
     for i in 0..4 {
         assert!(
@@ -1843,4 +1879,52 @@ fn headless_settings_window_scenes_and_scripted_interactions_render_with_zero_bl
     assert_zero_blurs_and_warnings(&nav_tree);
     assert!(has_element(&nav_tree, "settings-memory-footprint"));
     assert!(has_element(&nav_tree, "settings-btn-force-deep-dormant"));
+}
+
+#[test]
+fn headless_settings_soft_studio_tabs_cover_light_and_dark_without_clipping() {
+    let tmp = TempDir::new("settings-soft-studio");
+
+    for (theme, canvas, accent) in [
+        ("light", "#f6f1e9ff", "#c97a52ff"),
+        ("dark", "#211f1dff", "#e2a47fff"),
+    ] {
+        for scene in [
+            "settings-general",
+            "settings-media-calendar",
+            "settings-memory",
+        ] {
+            let snap = tmp.path().join(format!("{scene}-{theme}.png"));
+            let tree_path = tmp.path().join(format!("{scene}-{theme}.json"));
+            run_glance(&[
+                "--window",
+                "settings",
+                "--scene",
+                scene,
+                "--theme",
+                theme,
+                "--snap",
+                snap.to_str().expect("utf8"),
+                "--tree",
+                tree_path.to_str().expect("utf8"),
+            ]);
+            assert_valid_png(&snap);
+            let tree = read_tree(&tree_path);
+            assert_zero_blurs_and_warnings(&tree);
+
+            let root = find_element_rect(&tree, "settings-root");
+            assert_rect_approx(root, [0.0, 0.0, 720.0, 500.0], 0.5);
+            assert_eq!(
+                find_element_fill(&tree, "settings-root"),
+                canvas,
+                "{scene} must use the {theme} porcelain/charcoal canvas"
+            );
+            assert_eq!(
+                find_element_fill(&tree, "settings-nav-active-pill"),
+                accent,
+                "{scene} must mark the active tab with the dusty-peach accent"
+            );
+            assert_all_text_inside_window(&tree);
+        }
+    }
 }

@@ -448,6 +448,8 @@ fn multimonitor_switch_and_fullscreen_auto_hide_recalculate_bounds_stop_live_tic
                 duration_secs: 240.0,
                 position_secs: 30.0,
                 position_timestamp_secs: 0.0,
+                position_known: true,
+                playback_rate: 1.0,
                 playback_state: PlaybackState::Playing,
                 shuffle: false,
                 repeat: RepeatMode::Off,

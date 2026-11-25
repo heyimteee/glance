@@ -9,6 +9,7 @@ description = "Thin macOS FFI adapters implementing Glance's PlatformBridge seam
 [dependencies]
 glance-core = { path = "../glance-core" }
 procwatch = { workspace = true }
+rune-core = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = { workspace = true }
@@ -23,6 +24,7 @@ objc2-app-kit = { workspace = true, features = [
     "NSBitmapImageRep",
     "NSButton",
     "NSCell",
+    "NSColor",
     "NSControl",
     "NSEvent",
     "NSGraphics",
@@ -165,4 +167,8 @@ harness = false
 
 [[test]]
 name = "memory_live"
+harness = false
+
+[[test]]
+name = "settings_window_live"
 harness = false

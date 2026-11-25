@@ -10,7 +10,7 @@ use glance_core::config::AppConfig;
 use glance_core::display::{DisplayGeometry, NotchDimensions, NotchGeometry};
 use glance_core::drop::{DropLayout, DropTarget, DropZone};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
-use glance_core::media::{DecodedArtwork, MediaCommand, MediaTrack, OklchAccent};
+use glance_core::media::{DecodedArtwork, MediaCommand, MediaTrack};
 use glance_core::motion::MotionSpec;
 use glance_core::platform::{PlatformCommand, PlatformEvent, TimerKind, TrayAction};
 use glance_core::presentation::ShellPresentation;
@@ -298,18 +298,12 @@ impl NotchShellState {
         self.music_visuals.artwork_pixel_size()
     }
 
-    /// Uploads bounded (`<= 180×180`, `<= 126 KB`) off-thread decoded artwork into the single
-    /// reused GPU pixel slot and applies its OKLCH accent color through `PlatformEvent`.
+    /// Stores the bounded decoded cover in the durable [`glance_core::media::ArtworkStore`]
+    /// and uploads it into the single reused GPU pixel slot when a media surface is visible.
     pub fn set_artwork(&mut self, decoded: DecodedArtwork, tx: &mut Tx) -> bool {
-        self.music_visuals
-            .set_artwork(decoded.width, decoded.height, decoded.rgba);
-        self.dispatch(
-            PlatformEvent::MediaArtworkUpdated {
-                accent: decoded.accent,
-                fingerprint: decoded.fingerprint,
-            },
-            tx,
-        )
+        let changed = self.dispatch(PlatformEvent::MediaArtworkUpdated(decoded), tx);
+        self.sync_artwork_pixels();
+        changed
     }
 
     /// Directly configures Music state, optional bounded artwork, and clock for headless scenes.
@@ -320,29 +314,38 @@ impl NotchShellState {
         now_secs: f64,
     ) {
         self.media_pause_grace = None;
-        let (accent, has_artwork) = match artwork {
-            Some(art) => {
-                let accent = art.accent;
-                self.music_visuals
-                    .set_artwork(art.width, art.height, art.rgba);
-                (accent, true)
-            }
-            None => {
-                self.music_visuals.clear_artwork();
-                (OklchAccent::DEFAULT_NEUTRAL, false)
-            }
-        };
         self.machine
             .media_mut()
-            .set_for_scene(track, accent, has_artwork);
+            .set_for_scene(track, artwork, now_secs);
         self.next_spectrum_due = None;
         self.next_scrubber_due = None;
+        self.sync_artwork_pixels();
         self.music_visuals.sync_from_track(
             self.machine.media().track(),
             now_secs,
             true,
+            Some(self.machine.media().clock()),
             self.motion_spec(),
         );
+    }
+
+    /// Re-uploads the retained cover into the GPU slot after Deep Dormant/reopen, and
+    /// clears it when a real track change or source clear removed the current cover.
+    fn sync_artwork_pixels(&mut self) {
+        if self.machine.is_dormant() {
+            return;
+        }
+        let fingerprint = self.machine.media().artwork_fingerprint();
+        if let Some(artwork) = self.machine.media().artwork() {
+            if self.music_visuals.artwork_fingerprint() != Some(artwork.fingerprint) {
+                let (width, height) = (artwork.width, artwork.height);
+                let rgba = artwork.rgba.clone();
+                self.music_visuals
+                    .set_artwork(width, height, rgba, artwork.fingerprint);
+            }
+        } else if fingerprint.is_none() && self.music_visuals.artwork_pixel_size() != (1, 1) {
+            self.music_visuals.clear_artwork();
+        }
     }
 
     pub(crate) fn handle_music_scrub_drag(&mut self, drag: &Drag, tx: &mut Tx) {
@@ -538,10 +541,12 @@ impl NotchShellState {
                 self.machine.media().track(),
                 now,
                 entered_compact_music,
+                Some(self.machine.media().clock()),
                 self.motion_spec(),
             );
             self.schedule_music_live_tick_if_needed(now, tx);
         }
+        self.sync_artwork_pixels();
 
         if cancel_wake {
             self.wake_trace.cancel_if_pending(now);
@@ -751,7 +756,8 @@ impl NotchShellState {
             | PlatformCommand::OpenSettings { .. }
             | PlatformCommand::QuitApp
             | PlatformCommand::SendMediaCommand { .. }
-            | PlatformCommand::SetUniversalMediaRemote { .. }) => {
+            | PlatformCommand::SetUniversalMediaRemote { .. }
+            | PlatformCommand::ProbeMediaNowPlaying) => {
                 if let Some(sink) = &self.command_sink {
                     sink(other);
                 }
@@ -880,7 +886,11 @@ impl NotchShellState {
                         tx.wake_at(due);
                     }
                     _ => {
-                        self.music_visuals.tick_scrubber(track, now);
+                        self.music_visuals.tick_scrubber(
+                            track,
+                            now,
+                            Some(self.machine.media().clock()),
+                        );
                         if !changed {
                             tx.live_only();
                         }
@@ -994,7 +1004,7 @@ pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
         .motion(shell_spring);
 
     if expanded {
-        core = core.border_sides([0.0, 0.75, 0.75, 0.75], theme::hairline_subtle());
+        core = core.border_sides([0.0, 0.75, 0.75, 0.75], theme::notch::hairline_subtle());
     }
     if show_expanded_body {
         let body = expanded_body_frame(state, motion, reduced_motion, body_during_collapse);
@@ -1014,7 +1024,10 @@ pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
             el().key(KEY_NOTCH_DROP_READY_RIM)
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .corners([0.0, 0.0, bottom_r, bottom_r])
-                .border_sides([0.0, 1.0, 1.0, 1.0], theme::ink_primary().alpha(0.30))
+                .border_sides(
+                    [0.0, 1.0, 1.0, 1.0],
+                    theme::notch::ink_primary().alpha(0.30),
+                )
                 .transition(Transition::none()),
         );
     }
@@ -1076,7 +1089,7 @@ fn tab_button(spec: &TabSpec, active: bool, count: usize, motion: MotionSpec) ->
         .radius(7.0)
         .items_center()
         // The active capsule paints its own opaque fill above this wash, as the old pill did.
-        .hover(theme::ink_primary().alpha(if active { 0.14 } else { 0.06 }))
+        .hover(theme::notch::ink_primary().alpha(if active { 0.14 } else { 0.06 }))
         .press_scale(0.96)
         .cursor(Cursor::Pointer)
         .on_press_tx(move |s: &mut NotchShellState, tx| {
@@ -1099,11 +1112,11 @@ fn tab_button(spec: &TabSpec, active: bool, count: usize, motion: MotionSpec) ->
         .transition(Transition::none());
     if active {
         content = content
-            .fill(theme::surface_raised())
+            .fill(theme::notch::surface_raised())
             .border_gradient(
                 1.0,
-                theme::border_specular_top(),
-                theme::border_specular_bottom(),
+                theme::notch::border_specular_top(),
+                theme::notch::border_specular_bottom(),
             )
             .matched(KEY_TAB_ACTIVE_CAPSULE)
             .matched_crop()
@@ -1115,9 +1128,9 @@ fn tab_button(spec: &TabSpec, active: bool, count: usize, motion: MotionSpec) ->
                 spec.glyph,
                 11.0,
                 if active {
-                    theme::ink_primary()
+                    theme::notch::ink_primary()
                 } else {
-                    theme::ink_tertiary()
+                    theme::notch::ink_tertiary()
                 },
             )
             .key(spec.icon_key)
@@ -1128,9 +1141,9 @@ fn tab_button(spec: &TabSpec, active: bool, count: usize, motion: MotionSpec) ->
                 .key(spec.label_key)
                 .font(TextStyle::new(11.5, if active { 600.0 } else { 500.0 }))
                 .color(if active {
-                    theme::ink_primary()
+                    theme::notch::ink_primary()
                 } else {
-                    theme::ink_secondary()
+                    theme::notch::ink_secondary()
                 })
                 .transition(Transition::none())
                 .single_line(),
@@ -1140,13 +1153,13 @@ fn tab_button(spec: &TabSpec, active: bool, count: usize, motion: MotionSpec) ->
             el().px(5.0)
                 .py(1.0)
                 .radius(5.0)
-                .fill(theme::ink_primary().alpha(0.14))
+                .fill(theme::notch::ink_primary().alpha(0.14))
                 .transition(Transition::none())
                 .child(
                     text(count.to_string())
                         .key(spec.count_key)
                         .font(TextStyle::new(9.5, 600.0))
-                        .color(theme::ink_primary())
+                        .color(theme::notch::ink_primary())
                         .transition(Transition::none())
                         .single_line(),
                 ),
@@ -1240,8 +1253,8 @@ fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
         .key("notch-tab-track")
         .padding(2.5)
         .radius(9.5)
-        .fill(theme::notch_well_fill())
-        .border(1.0, theme::hairline_subtle())
+        .fill(theme::notch::notch_well_fill())
+        .border(1.0, theme::notch::hairline_subtle())
         .items_center()
         .gap(2.0)
         .child(tab_home)
@@ -1251,9 +1264,9 @@ fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
         .key(KEY_NOTCH_SETTINGS_BTN)
         .size(22.0, 22.0)
         .radius(6.5)
-        .fill(theme::notch_well_fill())
-        .hover(theme::ink_primary().alpha(0.12))
-        .border(1.0, theme::border_subtle())
+        .fill(theme::notch::notch_well_fill())
+        .hover(theme::notch::ink_primary().alpha(0.12))
+        .border(1.0, theme::notch::border_subtle())
         .motion(motion.control)
         .press_scale(0.94)
         .cursor(Cursor::Pointer)
@@ -1264,7 +1277,7 @@ fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
         .child(icons::icon(
             &icons::SETTINGS_GEAR_ICON,
             11.5,
-            theme::ink_secondary(),
+            theme::notch::ink_secondary(),
         ));
 
     let esc_badge = el()
@@ -1272,9 +1285,9 @@ fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
         .h(22.0)
         .px(7.5)
         .radius(6.5)
-        .fill(theme::notch_well_fill())
-        .hover(theme::ink_primary().alpha(0.12))
-        .border(1.0, theme::border_subtle())
+        .fill(theme::notch::notch_well_fill())
+        .hover(theme::notch::ink_primary().alpha(0.12))
+        .border(1.0, theme::notch::border_subtle())
         .motion(motion.control)
         .press_scale(0.94)
         .cursor(Cursor::Pointer)
@@ -1285,7 +1298,7 @@ fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
         .child(
             text("ESC")
                 .font(TextStyle::new(9.5, 600.0))
-                .color(theme::ink_secondary())
+                .color(theme::notch::ink_secondary())
                 .single_line(),
         );
 
@@ -1296,12 +1309,12 @@ fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
             .child(icons::icon(
                 &icons::GLANCE_MARK_ICON,
                 12.0,
-                theme::ink_tertiary(),
+                theme::notch::ink_tertiary(),
             ))
             .child(
                 text("Glance")
                     .font(TextStyle::new(10.5, 500.0))
-                    .color(theme::ink_tertiary())
+                    .color(theme::notch::ink_tertiary())
                     .single_line(),
             )
     });
@@ -1341,6 +1354,6 @@ fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
         .gap(DropLayout::INNER_GAP)
         .transition(Transition::none())
         .child(header)
-        .child(hairline(theme::hairline_subtle()))
+        .child(hairline(theme::notch::hairline_subtle()))
         .child(content)
 }
