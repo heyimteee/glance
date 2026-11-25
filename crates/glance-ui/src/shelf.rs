@@ -4,7 +4,7 @@
 //! and native right-click context menus (AirDrop, Share…, Reveal in Finder, Remove)
 //! with seamless auto-close fencing.
 //!
-//! Strictly avoids `.clip_rounded()`, `.clip_corners()`, `.blur()`, and `Transition::opacity()`
+//! Strictly avoids rounded/corner clips, blur passes and opacity transitions
 //! so Rune never allocates per-frame `Rgba16Float` offscreen layers during spring motion.
 
 use glance_core::drop::{DropLayout, DropZone};
@@ -12,8 +12,8 @@ use glance_core::platform::PlatformEvent;
 use glance_core::share::{ShareAnchor, ShareOutcome, ShareTarget};
 use glance_core::shelf::{ShelfFileCategory, ShelfItem};
 use rune::{
-    Align, Color, Cursor, DragImage, DragItem, El, Icon, PopupItem, PopupMenu, Shadow, SurfaceFit,
-    TextStyle, Transition, col, el, memo, row, spacer, text,
+    Align, Color, Cursor, DragImage, DragItem, El, Icon, PopupItem, PopupMenu, SurfaceFit,
+    Transition, col, el, memo, row, spacer, text,
 };
 
 use crate::notch_shell::{KEY_NOTCH_CONTENT, NotchShellState};
@@ -44,15 +44,16 @@ pub fn shelf_thumb_key(id: &str) -> String {
     format!("shelf-thumb-{id}")
 }
 
+/// One accent + semantic status tints only; the glyph carries the file-type identity.
 fn category_visual(category: ShelfFileCategory) -> (&'static Icon, Color) {
     match category {
-        ShelfFileCategory::Folder => (&icons::FILE_FOLDER_ICON, theme::notch::accent_slate()),
+        ShelfFileCategory::Folder => (&icons::FILE_FOLDER_ICON, theme::notch::accent()),
         ShelfFileCategory::Image => (&icons::FILE_IMAGE_ICON, theme::notch::status_sage()),
         ShelfFileCategory::Document => (&icons::FILE_DOC_ICON, theme::notch::status_sand()),
         ShelfFileCategory::Audio => (&icons::FILE_AUDIO_ICON, theme::notch::status_clay()),
-        ShelfFileCategory::Video => (&icons::FILE_VIDEO_ICON, theme::srgb(154, 134, 168)),
-        ShelfFileCategory::Archive => (&icons::FILE_ARCHIVE_ICON, theme::srgb(168, 146, 122)),
-        ShelfFileCategory::Code => (&icons::FILE_CODE_ICON, theme::srgb(134, 166, 168)),
+        ShelfFileCategory::Video => (&icons::FILE_VIDEO_ICON, theme::notch::accent()),
+        ShelfFileCategory::Archive => (&icons::FILE_ARCHIVE_ICON, theme::notch::status_sand()),
+        ShelfFileCategory::Code => (&icons::FILE_CODE_ICON, theme::notch::status_sage()),
         ShelfFileCategory::Other => (&icons::FILE_GENERIC_ICON, theme::notch::ink_secondary()),
     }
 }
@@ -102,29 +103,39 @@ fn build_airdrop_slot(state: &NotchShellState) -> El {
         .drop()
         .rejection()
         .filter(|rejection| rejection.zone() == DropZone::AirDrop);
-    let slate = theme::notch::accent_slate();
+    let accent = theme::notch::accent();
 
     let (fill_color, border_width, border_color, dashed) = if drop_hovered {
-        (slate.alpha(0.14), 1.35, slate.alpha(0.68), true)
+        (
+            theme::notch::accent_wash(0.12),
+            1.35,
+            accent.alpha(0.62),
+            true,
+        )
     } else if active.is_some() {
-        (slate.alpha(0.11), 1.25, slate.alpha(0.52), false)
+        (
+            theme::notch::accent_wash(0.09),
+            1.25,
+            accent.alpha(0.46),
+            false,
+        )
     } else {
         (
-            theme::notch::notch_card_fill(),
+            theme::notch::canvas_bg(),
             1.0,
-            theme::notch::border_subtle(),
+            theme::notch::hairline(),
             true,
         )
     };
 
     let (badge_fill, badge_border, glyph_color) = if drop_hovered || active.is_some() {
         (
-            slate.alpha(0.22),
-            slate.alpha(0.45),
+            theme::notch::accent_wash(0.20),
+            accent.alpha(0.40),
             theme::notch::ink_primary(),
         )
     } else {
-        (slate.alpha(0.12), slate.alpha(0.22), slate)
+        (theme::notch::accent_wash(0.12), accent.alpha(0.24), accent)
     };
 
     let headline = match active {
@@ -137,12 +148,12 @@ fn build_airdrop_slot(state: &NotchShellState) -> El {
             .px(7.5)
             .py(2.0)
             .radius(5.5)
-            .fill(slate.alpha(0.24))
-            .border(1.0, slate.alpha(0.40))
+            .fill(theme::notch::accent_wash(0.22))
+            .border(1.0, accent.alpha(0.40))
             .transition(Transition::none())
             .child(
                 text("Release to AirDrop")
-                    .font(TextStyle::new(9.0, 600.0))
+                    .font(theme::body(9.0, 600.0))
                     .color(theme::notch::ink_primary())
                     .single_line(),
             )
@@ -155,12 +166,12 @@ fn build_airdrop_slot(state: &NotchShellState) -> El {
             .px(7.5)
             .py(2.0)
             .radius(5.5)
-            .fill(slate.alpha(0.22))
-            .border(1.0, slate.alpha(0.38))
+            .fill(theme::notch::accent_wash(0.20))
+            .border(1.0, accent.alpha(0.38))
             .transition(Transition::none())
             .child(
                 text(label)
-                    .font(TextStyle::new(8.5, 600.0))
+                    .font(theme::body(8.5, 600.0))
                     .color(theme::notch::ink_primary())
                     .single_line(),
             )
@@ -176,7 +187,7 @@ fn build_airdrop_slot(state: &NotchShellState) -> El {
             .transition(Transition::none())
             .child(
                 text(rejection.message())
-                    .font(TextStyle::new(8.5, 600.0))
+                    .font(theme::body(8.5, 600.0))
                     .color(sand)
                     .truncate(),
             )
@@ -197,7 +208,7 @@ fn build_airdrop_slot(state: &NotchShellState) -> El {
                     .transition(Transition::none())
                     .child(
                         text(label)
-                            .font(TextStyle::new(8.5, 600.0))
+                            .font(theme::body(8.5, 600.0))
                             .color(sage)
                             .single_line(),
                     )
@@ -214,7 +225,7 @@ fn build_airdrop_slot(state: &NotchShellState) -> El {
                     .transition(Transition::none())
                     .child(
                         text(reason)
-                            .font(TextStyle::new(8.5, 600.0))
+                            .font(theme::body(8.5, 600.0))
                             .color(sand)
                             .truncate(),
                     )
@@ -230,17 +241,17 @@ fn build_airdrop_slot(state: &NotchShellState) -> El {
             .px(9.0)
             .py(2.5)
             .radius(6.0)
-            .fill(theme::notch::accent_platinum())
+            .fill(theme::notch::accent())
             .transition(Transition::none())
             .child(
                 text(label)
-                    .font(TextStyle::new(9.0, 650.0))
-                    .color(theme::notch::ink_inverse())
+                    .font(theme::body(9.0, 650.0))
+                    .color(theme::notch::on_accent())
                     .single_line(),
             )
     } else {
         text("Drop to share nearby")
-            .font(TextStyle::new(9.5, 400.0))
+            .font(theme::body(9.5, 450.0))
             .color(theme::notch::ink_tertiary())
             .align(Align::Center)
             .truncate()
@@ -288,7 +299,7 @@ fn build_airdrop_slot(state: &NotchShellState) -> El {
         )
         .child(
             text(headline)
-                .font(TextStyle::new(12.0, 600.0))
+                .font(theme::heading(12.0, 650.0))
                 .color(theme::notch::ink_primary())
                 .single_line(),
         )
@@ -322,17 +333,17 @@ fn build_file_tray(state: &NotchShellState) -> El {
     let motion = state.motion_spec();
     let shelf = state.machine().shelf();
     let highlighted = state.machine().drop().is_shelf_highlighted();
-    let slate = theme::notch::accent_slate();
+    let accent = theme::notch::accent();
 
     let fill_color = if highlighted {
-        slate.alpha(0.12)
+        theme::notch::accent_wash(0.10)
     } else {
-        theme::notch::notch_card_fill()
+        theme::notch::canvas_bg()
     };
     let border_color = if highlighted {
-        slate.alpha(0.68)
+        accent.alpha(0.62)
     } else {
-        theme::notch::border_subtle()
+        theme::notch::hairline()
     };
     let border_width = if highlighted { 1.35 } else { 1.0 };
 
@@ -392,11 +403,7 @@ fn build_file_tray(state: &NotchShellState) -> El {
             .border(border_width, border_color)
             .border_dash(5.0, 3.0);
     } else {
-        tray = tray.border_gradient(
-            1.0,
-            theme::notch::border_specular_top(),
-            theme::notch::border_specular_bottom(),
-        );
+        tray = tray.border(1.0, border_color);
     }
 
     tray
@@ -409,7 +416,7 @@ fn tray_header(
     highlighted: bool,
     rejection: Option<&glance_core::drop::DropRejection>,
 ) -> El {
-    let slate = theme::notch::accent_slate();
+    let accent = theme::notch::accent();
 
     let mut header = row()
         .key(KEY_SHELF_HEADER)
@@ -419,9 +426,9 @@ fn tray_header(
         .gap(6.0)
         .child(
             text("FILE SHELF")
-                .font(TextStyle::new(9.5, 650.0))
+                .font(theme::body(9.5, 700.0).tracking(0.7))
                 .color(if highlighted {
-                    slate
+                    accent
                 } else {
                     theme::notch::ink_tertiary()
                 })
@@ -434,12 +441,12 @@ fn tray_header(
                 .px(6.0)
                 .py(1.0)
                 .radius(4.0)
-                .fill(slate.alpha(0.22))
-                .border(1.0, slate.alpha(0.36))
+                .fill(theme::notch::accent_wash(0.20))
+                .border(1.0, accent.alpha(0.36))
                 .transition(Transition::none())
                 .child(
                     text("Release to stage")
-                        .font(TextStyle::new(9.0, 600.0))
+                        .font(theme::body(9.0, 600.0))
                         .color(theme::notch::ink_primary())
                         .single_line(),
                 ),
@@ -459,7 +466,7 @@ fn tray_header(
                 .transition(Transition::none())
                 .child(
                     text(rejection.message())
-                        .font(TextStyle::new(8.5, 600.0))
+                        .font(theme::body(8.5, 600.0))
                         .color(sand)
                         .truncate(),
                 ),
@@ -477,7 +484,7 @@ fn tray_header(
         let mut prev_btn = el()
             .key(KEY_SHELF_PAGE_PREV)
             .size(16.0, 14.0)
-            .radius(4.0)
+            .radius(6.0)
             .center()
             .child(icons::icon(
                 &icons::CHEVRON_LEFT_ICON,
@@ -490,8 +497,8 @@ fn tray_header(
             ));
         if can_prev {
             prev_btn = prev_btn
-                .fill(theme::notch::notch_well_fill())
-                .hover(theme::notch::ink_primary().alpha(0.14))
+                .fill(theme::notch::surface_well())
+                .hover(theme::notch::surface_raised())
                 .cursor(Cursor::Pointer)
                 .on_press_tx(move |s: &mut NotchShellState, tx| {
                     s.dispatch(PlatformEvent::SetShelfPage { page: prev_page }, tx);
@@ -501,7 +508,7 @@ fn tray_header(
         let mut next_btn = el()
             .key(KEY_SHELF_PAGE_NEXT)
             .size(16.0, 14.0)
-            .radius(4.0)
+            .radius(6.0)
             .center()
             .child(icons::icon(
                 &icons::CHEVRON_RIGHT_ICON,
@@ -514,8 +521,8 @@ fn tray_header(
             ));
         if can_next {
             next_btn = next_btn
-                .fill(theme::notch::notch_well_fill())
-                .hover(theme::notch::ink_primary().alpha(0.14))
+                .fill(theme::notch::surface_well())
+                .hover(theme::notch::surface_raised())
                 .cursor(Cursor::Pointer)
                 .on_press_tx(move |s: &mut NotchShellState, tx| {
                     s.dispatch(PlatformEvent::SetShelfPage { page: next_page }, tx);
@@ -525,7 +532,7 @@ fn tray_header(
         header = header
             .child(
                 text(format!("{}/{}", page + 1, page_count))
-                    .font(TextStyle::new(9.0, 500.0))
+                    .font(theme::number(9.0, 500.0))
                     .color(theme::notch::ink_tertiary())
                     .single_line(),
             )
@@ -537,9 +544,9 @@ fn tray_header(
         header = header.child(
             el().key(KEY_SHELF_SHARE_ALL)
                 .size(18.0, 14.0)
-                .radius(4.0)
-                .fill(theme::notch::notch_well_fill())
-                .hover(theme::notch::ink_primary().alpha(0.16))
+                .radius(6.0)
+                .fill(theme::notch::surface_well())
+                .hover(theme::notch::surface_raised())
                 .press_scale(0.93)
                 .cursor(Cursor::Pointer)
                 .center()
@@ -570,7 +577,7 @@ fn tray_header(
     header.child(
         text(count_label)
             .key("shelf-count")
-            .font(TextStyle::new(9.5, 500.0))
+            .font(theme::number(9.5, 500.0))
             .color(theme::notch::ink_tertiary())
             .single_line()
             .transition(Transition::none()),
@@ -578,9 +585,9 @@ fn tray_header(
 }
 
 fn empty_tray_body(highlighted: bool) -> El {
-    let slate = theme::notch::accent_slate();
+    let accent = theme::notch::accent();
     let icon_color = if highlighted {
-        slate
+        accent
     } else {
         theme::notch::ink_secondary()
     };
@@ -607,16 +614,16 @@ fn empty_tray_body(highlighted: bool) -> El {
                 .radius(8.0)
                 .continuous_corners()
                 .fill(if highlighted {
-                    slate.alpha(0.18)
+                    theme::notch::accent_wash(0.18)
                 } else {
-                    theme::notch::notch_well_fill()
+                    theme::notch::surface_well()
                 })
                 .center()
                 .child(icons::icon(&icons::SHELF_DROP_ICON, 16.0, icon_color)),
         )
         .child(
             text(headline)
-                .font(TextStyle::new(11.5, 600.0))
+                .font(theme::heading(11.5, 650.0))
                 .color(if highlighted {
                     theme::notch::ink_primary()
                 } else {
@@ -626,7 +633,7 @@ fn empty_tray_body(highlighted: bool) -> El {
         )
         .child(
             text(subline)
-                .font(TextStyle::new(9.5, 400.0))
+                .font(theme::body(9.5, 450.0))
                 .color(if highlighted {
                     theme::notch::ink_secondary()
                 } else {
@@ -657,21 +664,16 @@ fn shelf_item_card(state: &NotchShellState, item: &ShelfItem) -> El {
     let preview = if let Some(pixels) = state.shelf_pixels(&item.id) {
         el().key(shelf_thumb_key(&item.id))
             .size(38.0, 38.0)
+            .radius(8.0)
+            .continuous_corners()
             .pixels_fit(pixels, SurfaceFit::Fit)
-            .box_shadow(Shadow {
-                x: 0.0,
-                y: 3.0,
-                blur: 8.0,
-                spread: 0.0,
-                color: Color::BLACK.alpha(0.36),
-                inset: false,
-            })
+            .border(1.0, theme::notch::hairline())
     } else {
         el().size(38.0, 38.0)
-            .radius(8.5)
+            .radius(8.0)
             .continuous_corners()
             .fill(cat_color.alpha(0.12))
-            .border_gradient(1.0, cat_color.alpha(0.28), cat_color.alpha(0.08))
+            .border(1.0, theme::notch::hairline())
             .center()
             .child(icons::icon(cat_icon, 19.0, cat_color))
     };
@@ -685,15 +687,11 @@ fn shelf_item_card(state: &NotchShellState, item: &ShelfItem) -> El {
         .h_full()
         .px(6.0)
         .py(5.0)
-        .radius(10.0)
+        .radius(12.0)
         .continuous_corners()
-        .fill(theme::notch::notch_card_fill())
-        .hover(theme::notch::ink_primary().alpha(0.09))
-        .border_gradient(
-            1.0,
-            theme::notch::border_specular_top(),
-            theme::notch::border_specular_bottom(),
-        )
+        .fill(theme::notch::surface_card())
+        .hover(theme::notch::surface_raised())
+        .border(1.0, theme::notch::hairline())
         .press_scale(0.96)
         .motion(motion.shelf_card)
         .items_center()
@@ -769,7 +767,7 @@ fn shelf_item_card(state: &NotchShellState, item: &ShelfItem) -> El {
         .child(preview)
         .child(
             text(&item.display_name)
-                .font(TextStyle::new(10.0, 500.0))
+                .font(theme::body(10.0, 550.0))
                 .color(theme::notch::ink_primary())
                 .w_full()
                 .align(Align::Center)
@@ -777,7 +775,7 @@ fn shelf_item_card(state: &NotchShellState, item: &ShelfItem) -> El {
         )
         .child(
             text(item.subtitle_label())
-                .font(TextStyle::new(8.5, 500.0))
+                .font(theme::number(8.5, 500.0))
                 .color(theme::notch::ink_tertiary())
                 .single_line(),
         )

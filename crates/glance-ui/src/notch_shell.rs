@@ -24,8 +24,8 @@ use glance_core::telemetry::set_shelf_thumbnail_bytes;
 use glance_core::wake::{WakeStage, WakeTrace};
 use rune::machine::{Attempt, Effects};
 use rune::{
-    Cursor, Cx, Drag, El, Icon, Key, KeyEvent, Pixels, Spring, TextStyle, Transition, Tx, col, el,
-    hairline, row, spacer, text,
+    Cursor, Cx, Drag, El, Icon, Key, KeyEvent, Pixels, Spring, Transition, Tx, col, el, hairline,
+    row, spacer, text,
 };
 
 use crate::music::{MusicLiveVisuals, SEEK_LABEL_WIDTH, SEEK_TRACK_WIDTH, SPECTRUM_TICK_SECS};
@@ -612,6 +612,11 @@ impl NotchShellState {
             .set_for_scene(auth_status, snapshot, now_epoch_secs);
     }
 
+    /// Directly selects a day for deterministic headless scenes (calendar snapshots/tests).
+    pub fn set_calendar_selected_day_scene(&mut self, index: usize) {
+        self.machine.calendar_mut().select_day_for_scene(index);
+    }
+
     /// Updates connected displays through the core state machine.
     pub fn set_displays(&mut self, displays: Vec<DisplayGeometry>, tx: &mut Tx) -> bool {
         self.dispatch(PlatformEvent::DisplaysChanged(displays), tx)
@@ -1157,7 +1162,7 @@ pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
         .motion(shell_spring);
 
     if expanded {
-        core = core.border_sides([0.0, 0.75, 0.75, 0.75], theme::notch::hairline_subtle());
+        core = core.border_sides([0.0, 0.75, 0.75, 0.75], theme::notch::hairline());
     }
     if show_expanded_body {
         let body = expanded_body_frame(state, motion, reduced_motion, body_during_collapse);
@@ -1177,10 +1182,7 @@ pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
             el().key(KEY_NOTCH_DROP_READY_RIM)
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .corners([0.0, 0.0, bottom_r, bottom_r])
-                .border_sides(
-                    [0.0, 1.0, 1.0, 1.0],
-                    theme::notch::ink_primary().alpha(0.30),
-                )
+                .border_sides([0.0, 1.0, 1.0, 1.0], theme::notch::accent_wash(0.55))
                 .transition(Transition::none()),
         );
     }
@@ -1239,10 +1241,14 @@ fn tab_button(spec: &TabSpec, active: bool, count: usize, motion: MotionSpec) ->
     let tab = spec.tab;
     let slot = row()
         .key(spec.slot_key)
-        .radius(7.0)
+        .radius(8.0)
         .items_center()
         // The active capsule paints its own opaque fill above this wash, as the old pill did.
-        .hover(theme::notch::ink_primary().alpha(if active { 0.14 } else { 0.06 }))
+        .hover(if active {
+            theme::notch::surface_raised()
+        } else {
+            theme::notch::ink_primary().alpha(0.05)
+        })
         .press_scale(0.96)
         .cursor(Cursor::Pointer)
         .on_press_tx(move |s: &mut NotchShellState, tx| {
@@ -1259,18 +1265,14 @@ fn tab_button(spec: &TabSpec, active: bool, count: usize, motion: MotionSpec) ->
         })
         .px(9.5)
         .py(3.5)
-        .radius(7.0)
+        .radius(8.0)
         .items_center()
         .gap(5.0)
         .transition(Transition::none());
     if active {
         content = content
             .fill(theme::notch::surface_raised())
-            .border_gradient(
-                1.0,
-                theme::notch::border_specular_top(),
-                theme::notch::border_specular_bottom(),
-            )
+            .border(1.0, theme::notch::hairline())
             .matched(KEY_TAB_ACTIVE_CAPSULE)
             .matched_crop()
             .motion(motion.tab_capsule);
@@ -1292,7 +1294,7 @@ fn tab_button(spec: &TabSpec, active: bool, count: usize, motion: MotionSpec) ->
         .child(
             text(spec.label)
                 .key(spec.label_key)
-                .font(TextStyle::new(11.5, if active { 600.0 } else { 500.0 }))
+                .font(theme::body(11.5, if active { 600.0 } else { 500.0 }))
                 .color(if active {
                     theme::notch::ink_primary()
                 } else {
@@ -1306,13 +1308,13 @@ fn tab_button(spec: &TabSpec, active: bool, count: usize, motion: MotionSpec) ->
             el().px(5.0)
                 .py(1.0)
                 .radius(5.0)
-                .fill(theme::notch::ink_primary().alpha(0.14))
+                .fill(theme::notch::accent_wash(0.16))
                 .transition(Transition::none())
                 .child(
                     text(count.to_string())
                         .key(spec.count_key)
-                        .font(TextStyle::new(9.5, 600.0))
-                        .color(theme::notch::ink_primary())
+                        .font(theme::number(9.5, 600.0))
+                        .color(theme::notch::accent())
                         .transition(Transition::none())
                         .single_line(),
                 ),
@@ -1405,9 +1407,9 @@ fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
     let segmented_tabs = row()
         .key("notch-tab-track")
         .padding(2.5)
-        .radius(9.5)
-        .fill(theme::notch::notch_well_fill())
-        .border(1.0, theme::notch::hairline_subtle())
+        .radius(10.0)
+        .fill(theme::notch::surface_well())
+        .border(1.0, theme::notch::hairline())
         .items_center()
         .gap(2.0)
         .child(tab_home)
@@ -1416,10 +1418,10 @@ fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
     let settings_btn = el()
         .key(KEY_NOTCH_SETTINGS_BTN)
         .size(22.0, 22.0)
-        .radius(6.5)
-        .fill(theme::notch::notch_well_fill())
-        .hover(theme::notch::ink_primary().alpha(0.12))
-        .border(1.0, theme::notch::border_subtle())
+        .radius(8.0)
+        .fill(theme::notch::surface_well())
+        .hover(theme::notch::surface_raised())
+        .border(1.0, theme::notch::hairline())
         .motion(motion.control)
         .press_scale(0.94)
         .cursor(Cursor::Pointer)
@@ -1437,10 +1439,10 @@ fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
         .key("notch-esc-hint")
         .h(22.0)
         .px(7.5)
-        .radius(6.5)
-        .fill(theme::notch::notch_well_fill())
-        .hover(theme::notch::ink_primary().alpha(0.12))
-        .border(1.0, theme::notch::border_subtle())
+        .radius(8.0)
+        .fill(theme::notch::surface_well())
+        .hover(theme::notch::surface_raised())
+        .border(1.0, theme::notch::hairline())
         .motion(motion.control)
         .press_scale(0.94)
         .cursor(Cursor::Pointer)
@@ -1450,7 +1452,7 @@ fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
         })
         .child(
             text("ESC")
-                .font(TextStyle::new(9.5, 600.0))
+                .font(theme::body(9.5, 600.0))
                 .color(theme::notch::ink_secondary())
                 .single_line(),
         );
@@ -1466,7 +1468,7 @@ fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
             ))
             .child(
                 text("Glance")
-                    .font(TextStyle::new(10.5, 500.0))
+                    .font(theme::heading(10.5, 650.0))
                     .color(theme::notch::ink_tertiary())
                     .single_line(),
             )
@@ -1507,6 +1509,6 @@ fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
         .gap(DropLayout::INNER_GAP)
         .transition(Transition::none())
         .child(header)
-        .child(hairline(theme::notch::hairline_subtle()))
+        .child(hairline(theme::notch::hairline()))
         .child(content)
 }

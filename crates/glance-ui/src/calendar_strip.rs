@@ -11,13 +11,14 @@ use glance_core::calendar::{
 };
 use glance_core::motion::MotionSpec;
 use glance_core::platform::PlatformEvent;
-use rune::{Cursor, El, ScrollSpec, TextStyle, col, el, memo, row, spacer, text};
+use rune::{Cursor, El, ScrollSpec, col, el, memo, row, spacer, text};
 
 use crate::notch_shell::NotchShellState;
 use crate::{icons, theme};
 
 pub const KEY_CALENDAR_CARD: &str = "slot-calendar";
 pub const KEY_CALENDAR_HEADER: &str = "calendar-header";
+pub const KEY_CALENDAR_COUNT: &str = "calendar-count";
 pub const KEY_CALENDAR_WEEK_BAR: &str = "calendar-week-bar";
 pub const KEY_CALENDAR_PREV_WEEK: &str = "calendar-week-prev";
 pub const KEY_CALENDAR_NEXT_WEEK: &str = "calendar-week-next";
@@ -73,7 +74,7 @@ fn build_card(state: &NotchShellState, now_secs: i64, motion: MotionSpec) -> El 
         ),
     };
 
-    // Avoid `.clip_rounded()` here: the scroll viewport only clips its own axis, and combining a
+    // Avoid a rounded clip here: the scroll viewport only clips its own axis, and combining a
     // rounded clip with child text would force per-frame offscreen `Rgba16Float` layers.
     col()
         .grow(1.0)
@@ -84,12 +85,8 @@ fn build_card(state: &NotchShellState, now_secs: i64, motion: MotionSpec) -> El 
         .py(8.0)
         .radius(14.0)
         .continuous_corners()
-        .fill(theme::notch::notch_card_fill())
-        .border_gradient(
-            1.0,
-            theme::notch::border_specular_top(),
-            theme::notch::border_specular_bottom(),
-        )
+        .fill(theme::notch::surface_card())
+        .border(1.0, theme::notch::hairline())
         .child(inner)
 }
 
@@ -98,10 +95,9 @@ fn disabled_view() -> El {
         .key(KEY_CALENDAR_ENABLE_BTN)
         .px(10.0)
         .py(4.0)
-        .radius(7.0)
-        .fill(theme::notch::surface_raised())
-        .hover(theme::notch::ink_primary().alpha(0.14))
-        .border(1.0, theme::notch::border_subtle())
+        .radius(8.0)
+        .fill(theme::notch::accent())
+        .hover(theme::notch::accent_hover())
         .press_scale(0.96)
         .cursor(Cursor::Pointer)
         .on_press_tx(|s: &mut NotchShellState, tx| {
@@ -109,8 +105,8 @@ fn disabled_view() -> El {
         })
         .child(
             text("Enable Calendar")
-                .font(TextStyle::new(10.5, 600.0))
-                .color(theme::notch::ink_primary())
+                .font(theme::body(10.5, 600.0))
+                .color(theme::notch::on_accent())
                 .single_line(),
         );
 
@@ -131,14 +127,14 @@ fn disabled_view() -> El {
                 ))
                 .child(
                     text("Up Next")
-                        .font(TextStyle::new(12.5, 600.0))
+                        .font(theme::heading(12.5, 650.0))
                         .color(theme::notch::ink_primary())
                         .single_line(),
                 ),
         )
         .child(
             text("Events & reminders on demand")
-                .font(TextStyle::new(10.5, 400.0))
+                .font(theme::body(10.5, 400.0))
                 .color(theme::notch::ink_tertiary())
                 .truncate(),
         )
@@ -150,9 +146,9 @@ fn request_access_view() -> El {
         .key(KEY_CALENDAR_REQUEST_BTN)
         .px(10.0)
         .py(4.0)
-        .radius(7.0)
-        .fill(theme::notch::accent_platinum())
-        .hover(theme::notch::ink_primary())
+        .radius(8.0)
+        .fill(theme::notch::accent())
+        .hover(theme::notch::accent_hover())
         .press_scale(0.96)
         .cursor(Cursor::Pointer)
         .on_press_tx(|s: &mut NotchShellState, tx| {
@@ -160,8 +156,8 @@ fn request_access_view() -> El {
         })
         .child(
             text("Allow Access")
-                .font(TextStyle::new(10.5, 600.0))
-                .color(theme::notch::ink_inverse())
+                .font(theme::body(10.5, 600.0))
+                .color(theme::notch::on_accent())
                 .single_line(),
         );
 
@@ -182,14 +178,14 @@ fn request_access_view() -> El {
                 ))
                 .child(
                     text("Calendar & Reminders")
-                        .font(TextStyle::new(12.5, 600.0))
+                        .font(theme::heading(12.5, 650.0))
                         .color(theme::notch::ink_primary())
                         .single_line(),
                 ),
         )
         .child(
             text("Grant access to show your schedule")
-                .font(TextStyle::new(10.5, 400.0))
+                .font(theme::body(10.5, 400.0))
                 .color(theme::notch::ink_tertiary())
                 .truncate(),
         )
@@ -201,10 +197,10 @@ fn denied_view() -> El {
         .key(KEY_CALENDAR_SETTINGS_BTN)
         .px(10.0)
         .py(4.0)
-        .radius(7.0)
+        .radius(8.0)
         .fill(theme::notch::surface_raised())
-        .hover(theme::notch::ink_primary().alpha(0.14))
-        .border(1.0, theme::notch::border_subtle())
+        .hover(theme::notch::ink_primary().alpha(0.13))
+        .border(1.0, theme::notch::hairline())
         .press_scale(0.96)
         .cursor(Cursor::Pointer)
         .on_press_tx(|_s: &mut NotchShellState, tx| {
@@ -214,7 +210,7 @@ fn denied_view() -> El {
         })
         .child(
             text("Open Privacy Settings")
-                .font(TextStyle::new(10.5, 600.0))
+                .font(theme::body(10.5, 600.0))
                 .color(theme::notch::ink_primary())
                 .single_line(),
         );
@@ -237,14 +233,14 @@ fn denied_view() -> El {
                 ))
                 .child(
                     text("Calendar Access Denied")
-                        .font(TextStyle::new(12.0, 600.0))
+                        .font(theme::heading(12.0, 650.0))
                         .color(theme::notch::ink_primary())
                         .single_line(),
                 ),
         )
         .child(
             text("Allow Glance in System Settings")
-                .font(TextStyle::new(10.5, 400.0))
+                .font(theme::body(10.5, 400.0))
                 .color(theme::notch::ink_tertiary())
                 .truncate(),
         )
@@ -267,6 +263,9 @@ fn week_view(
     let selected_bucket = snapshot.day(selected_day);
     let selected_is_today = today_index == Some(selected_day);
     let item_count = selected_bucket.map_or(0, CalendarDayBucket::item_count);
+    // Truncation belongs to the day it affects: a complete day never borrows another day's
+    // dropped-row count. The week snapshot total stays available for the release gate.
+    let truncated_items = selected_bucket.map_or(0, CalendarDayBucket::truncated_items);
 
     let title = match selected_bucket {
         Some(_) if selected_is_today => String::from("TODAY"),
@@ -279,8 +278,8 @@ fn week_view(
     };
     let count_label = if item_count == 0 {
         String::from("Clear")
-    } else if snapshot.truncated_items() > 0 {
-        format!("{item_count} · +{}", snapshot.truncated_items())
+    } else if truncated_items > 0 {
+        format!("{item_count} · +{truncated_items}")
     } else if item_count == 1 {
         String::from("1 item")
     } else {
@@ -296,14 +295,15 @@ fn week_view(
         .gap(6.0)
         .child(
             text(title)
-                .font(TextStyle::new(9.5, 650.0))
+                .font(theme::body(9.5, 650.0).tracking(0.4))
                 .color(theme::notch::ink_tertiary())
                 .single_line(),
         )
         .child(spacer())
         .child(
             text(count_label)
-                .font(TextStyle::new(9.5, 500.0))
+                .key(KEY_CALENDAR_COUNT)
+                .font(theme::number(9.5, 500.0))
                 .color(theme::notch::ink_tertiary())
                 .single_line(),
         )
@@ -340,13 +340,13 @@ fn loading_view() -> El {
         .px(4.0)
         .child(
             text("Loading week…")
-                .font(TextStyle::new(12.0, 600.0))
+                .font(theme::heading(12.0, 650.0))
                 .color(theme::notch::ink_secondary())
                 .single_line(),
         )
         .child(
             text("Syncing events & reminders")
-                .font(TextStyle::new(10.5, 400.0))
+                .font(theme::body(10.5, 400.0))
                 .color(theme::notch::ink_tertiary())
                 .single_line(),
         )
@@ -407,8 +407,8 @@ fn week_arrow(key: &'static str, previous: bool, week_offset: i32) -> El {
 
     el().key(key)
         .size(15.0, DAY_CHIP_HEIGHT)
-        .radius(7.0)
-        .hover(theme::notch::ink_primary().alpha(0.08))
+        .radius(8.0)
+        .hover(theme::notch::surface_raised())
         .press_scale(0.92)
         .cursor(Cursor::Pointer)
         .center()
@@ -448,13 +448,13 @@ fn day_chip(
         .gap(0.5)
         .child(
             text(day.weekday_label())
-                .font(TextStyle::new(7.5, 600.0))
+                .font(theme::body(7.5, 650.0).tracking(0.2))
                 .color(weekday_color)
                 .truncate(),
         )
         .child(
             text(day.date_label())
-                .font(TextStyle::new(
+                .font(theme::number(
                     11.5,
                     if selected || today { 650.0 } else { 550.0 },
                 ))
@@ -476,8 +476,8 @@ fn day_chip(
         .grow(1.0)
         .min_w(0.0)
         .h(DAY_CHIP_HEIGHT)
-        .radius(7.0)
-        .hover(theme::notch::ink_primary().alpha(0.07))
+        .radius(8.0)
+        .hover(theme::notch::surface_raised())
         .motion(motion.calendar_selection)
         .press_scale(0.95)
         .cursor(Cursor::Pointer)
@@ -488,14 +488,14 @@ fn day_chip(
 
     if selected {
         chip = chip
-            .fill(theme::notch::ink_primary().alpha(0.10))
-            .border(1.0, theme::notch::border_subtle());
+            .fill(theme::notch::surface_raised())
+            .border(1.0, theme::notch::hairline());
         content = content.child(
             el().key(KEY_CALENDAR_DAY_SELECTED)
                 .w(12.0)
                 .h(1.5)
                 .radius(0.75)
-                .fill(theme::notch::accent_platinum()),
+                .fill(theme::notch::accent()),
         );
     }
 
@@ -507,7 +507,7 @@ fn today_button(already_today: bool) -> El {
         .key(KEY_CALENDAR_TODAY)
         .px(6.5)
         .py(2.5)
-        .radius(6.0)
+        .radius(8.0)
         .press_scale(0.95)
         .cursor(Cursor::Pointer)
         .on_press_tx(|s: &mut NotchShellState, tx| {
@@ -516,17 +516,17 @@ fn today_button(already_today: bool) -> El {
         });
 
     if already_today {
-        button = button.fill(theme::notch::ink_primary().alpha(0.05));
+        button = button.fill(theme::notch::surface_well());
     } else {
         button = button
             .fill(theme::notch::surface_raised())
-            .hover(theme::notch::ink_primary().alpha(0.12))
-            .border(1.0, theme::notch::border_subtle());
+            .hover(theme::notch::accent_wash(0.16))
+            .border(1.0, theme::notch::hairline());
     }
 
     button.child(
         text("Today")
-            .font(TextStyle::new(9.5, 600.0))
+            .font(theme::body(9.5, 600.0))
             .color(if already_today {
                 theme::notch::ink_tertiary()
             } else {
@@ -576,13 +576,13 @@ fn empty_day_view(selected_is_today: bool) -> El {
         .gap(2.0)
         .child(
             text(headline)
-                .font(TextStyle::new(11.5, 600.0))
+                .font(theme::body(11.5, 600.0))
                 .color(theme::notch::ink_secondary())
                 .single_line(),
         )
         .child(
             text("Enjoy the space")
-                .font(TextStyle::new(9.5, 400.0))
+                .font(theme::body(9.5, 450.0))
                 .color(theme::notch::ink_tertiary())
                 .single_line(),
         )
@@ -606,21 +606,21 @@ fn item_row(
                 .w_full()
                 .h(ITEM_ROW_HEIGHT)
                 .px(6.0)
-                .radius(7.0)
+                .radius(8.0)
                 .items_center()
                 .gap(7.0);
 
             if active {
                 r = r
-                    .fill(theme::notch::ink_primary().alpha(0.065))
-                    .border(1.0, theme::notch::ink_primary().alpha(0.11));
+                    .fill(theme::notch::accent_wash(0.10))
+                    .border(1.0, theme::notch::hairline());
             }
 
             // Refined 5.5 px editorial circular dot (never a thick left accent stripe).
             let dot = el().size(5.5, 5.5).radius(2.75).fill(dot_tint);
 
             let title = text(&item.title)
-                .font(TextStyle::new(11.5, if active { 600.0 } else { 500.0 }))
+                .font(theme::body(11.5, if active { 600.0 } else { 500.0 }))
                 .color(if active {
                     theme::notch::ink_primary()
                 } else {
@@ -637,18 +637,18 @@ fn item_row(
                     el().px(4.5)
                         .py(1.0)
                         .radius(4.0)
-                        .fill(theme::notch::ink_primary().alpha(0.12))
+                        .fill(theme::notch::accent_wash(0.18))
                         .child(
                             text("NOW")
-                                .font(TextStyle::new(8.0, 650.0))
-                                .color(theme::notch::ink_primary())
+                                .font(theme::body(8.0, 650.0).tracking(0.3))
+                                .color(theme::notch::accent())
                                 .single_line(),
                         ),
                 );
             }
 
             let time_el = text(time_str)
-                .font(TextStyle::new(10.0, 500.0))
+                .font(theme::number(9.5, 500.0))
                 .color(if active {
                     theme::notch::ink_primary().alpha(0.86)
                 } else {
@@ -665,23 +665,23 @@ fn item_row(
             let checkbox = if completed {
                 el().key(toggle_key)
                     .size(12.5, 12.5)
-                    .radius(3.5)
+                    .radius(4.0)
                     .fill(dot_tint)
                     .center()
                     .child(icons::icon(
                         &icons::CHECK_ICON,
                         8.5,
-                        theme::notch::ink_inverse(),
+                        theme::notch::on_accent(),
                     ))
             } else {
                 el().key(toggle_key)
                     .size(12.5, 12.5)
-                    .radius(3.5)
+                    .radius(4.0)
                     .border(1.35, dot_tint.alpha(0.88))
             };
 
             let mut title = text(&item.title)
-                .font(TextStyle::new(11.5, 500.0))
+                .font(theme::body(11.5, 500.0))
                 .color(if completed {
                     theme::notch::ink_tertiary()
                 } else {
@@ -695,7 +695,7 @@ fn item_row(
             }
 
             let time_el = text(time_str)
-                .font(TextStyle::new(10.0, 500.0))
+                .font(theme::number(9.5, 500.0))
                 .color(if completed {
                     theme::notch::ink_tertiary().alpha(0.65)
                 } else {
@@ -708,8 +708,8 @@ fn item_row(
                 .w_full()
                 .h(ITEM_ROW_HEIGHT)
                 .px(6.0)
-                .radius(7.0)
-                .hover(theme::notch::ink_primary().alpha(0.06))
+                .radius(8.0)
+                .hover(theme::notch::surface_raised())
                 .press_scale(0.96)
                 .cursor(Cursor::Pointer)
                 .items_center()

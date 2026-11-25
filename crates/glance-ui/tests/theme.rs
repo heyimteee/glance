@@ -328,3 +328,185 @@ fn harmonize_calendar_color_softens_raw_eventkit_primaries_toward_warm_stone() {
         );
     }
 }
+
+fn composite_over(fg: Color, bg: Color) -> Color {
+    let a = fg.a.clamp(0.0, 1.0);
+    Color {
+        r: fg.r * a + bg.r * (1.0 - a),
+        g: fg.g * a + bg.g * (1.0 - a),
+        b: fg.b * a + bg.b * (1.0 - a),
+        a: 1.0,
+    }
+}
+
+#[test]
+fn notch_surfaces_are_flat_warm_and_meet_wcag_aa() {
+    use glance_ui::theme::notch;
+
+    let tokens = [
+        ("canvas_bg", notch::canvas_bg()),
+        ("surface_card", notch::surface_card()),
+        ("surface_raised", notch::surface_raised()),
+        ("surface_well", notch::surface_well()),
+        ("ink_primary", notch::ink_primary()),
+        ("ink_secondary", notch::ink_secondary()),
+        ("ink_tertiary", notch::ink_tertiary()),
+        ("on_accent", notch::on_accent()),
+        ("accent", notch::accent()),
+        ("accent_hover", notch::accent_hover()),
+        ("accent_pressed", notch::accent_pressed()),
+        ("status_sage", notch::status_sage()),
+        ("status_sand", notch::status_sand()),
+        ("status_clay", notch::status_clay()),
+        ("hairline", notch::hairline()),
+    ];
+    for (name, color) in tokens {
+        assert_valid_color(color, name);
+    }
+
+    // Warm neutrals keep a narrow channel spread; only the peach accent and semantic status
+    // inks carry noticeable chroma.
+    for (name, color) in [
+        ("canvas_bg", notch::canvas_bg()),
+        ("surface_card", notch::surface_card()),
+        ("surface_raised", notch::surface_raised()),
+        ("surface_well", notch::surface_well()),
+        ("ink_primary", notch::ink_primary()),
+        ("ink_secondary", notch::ink_secondary()),
+        ("ink_tertiary", notch::ink_tertiary()),
+    ] {
+        assert!(
+            srgb_channel_spread(color) < 0.12,
+            "{name} must stay a warm neutral, spread={:.3}",
+            srgb_channel_spread(color)
+        );
+    }
+
+    let lum = |c: Color| relative_luminance(c);
+    assert!(lum(notch::surface_well()) < lum(notch::canvas_bg()));
+    assert!(lum(notch::canvas_bg()) < lum(notch::surface_card()));
+    assert!(lum(notch::surface_card()) < lum(notch::surface_raised()));
+
+    for (surface_name, surface) in [
+        ("canvas", notch::canvas_bg()),
+        ("card", notch::surface_card()),
+        ("raised", notch::surface_raised()),
+        ("well", notch::surface_well()),
+    ] {
+        for (ink_name, ink) in [
+            ("primary", notch::ink_primary()),
+            ("secondary", notch::ink_secondary()),
+            ("tertiary", notch::ink_tertiary()),
+        ] {
+            let ratio = contrast(ink, surface);
+            assert!(
+                ratio >= 4.5,
+                "notch {ink_name} on {surface_name} is {ratio:.2}:1, below WCAG AA"
+            );
+        }
+    }
+    assert!(
+        contrast(notch::ink_primary(), notch::surface_card()) >= 7.0,
+        "notch primary ink should reach AAA on cards"
+    );
+    for (name, accent) in [
+        ("accent", notch::accent()),
+        ("accent_hover", notch::accent_hover()),
+        ("accent_pressed", notch::accent_pressed()),
+    ] {
+        let ratio = contrast(notch::on_accent(), accent);
+        assert!(
+            ratio >= 4.5,
+            "notch on_accent over {name} is {ratio:.2}:1, below 4.5:1"
+        );
+    }
+    for (name, status) in [
+        ("sage", notch::status_sage()),
+        ("sand", notch::status_sand()),
+        ("clay", notch::status_clay()),
+    ] {
+        let ratio = contrast(status, notch::surface_card());
+        assert!(
+            ratio >= 4.5,
+            "notch {name} status on a card is {ratio:.2}:1, below 4.5:1"
+        );
+    }
+    let hairline = contrast(
+        composite_over(notch::hairline(), notch::surface_card()),
+        notch::surface_card(),
+    );
+    assert!(
+        (1.15..=2.2).contains(&hairline),
+        "notch hairline {hairline:.2}:1 must be visible but quiet"
+    );
+}
+
+#[test]
+fn notch_surfaces_have_no_specular_emboss_glass_or_gradient_treatment() {
+    for (name, source) in [
+        ("music", include_str!("../src/music.rs")),
+        ("calendar_strip", include_str!("../src/calendar_strip.rs")),
+        ("shelf", include_str!("../src/shelf.rs")),
+        ("battery", include_str!("../src/battery.rs")),
+        ("notch_shell", include_str!("../src/notch_shell.rs")),
+    ] {
+        for banned in [
+            "border_gradient",
+            "box_shadow",
+            "border_specular",
+            "accent_platinum",
+            "accent_slate",
+            "ink_inverse",
+            "notch_card_fill",
+            "notch_well_fill",
+            "radial_gradient",
+            "linear_gradient",
+            ".clip_rounded(",
+            ".clip_corners(",
+            "Transition::opacity",
+        ] {
+            assert!(
+                !source.contains(banned),
+                "{name}.rs must not use the old `{banned}` treatment"
+            );
+        }
+    }
+
+    // `tx.blur()` in the shell is a text-layout invalidation, not a visual blur pass.
+    for (name, source) in [
+        ("music", include_str!("../src/music.rs")),
+        ("calendar_strip", include_str!("../src/calendar_strip.rs")),
+        ("shelf", include_str!("../src/shelf.rs")),
+        ("battery", include_str!("../src/battery.rs")),
+    ] {
+        assert!(
+            !source.contains(".blur("),
+            "{name}.rs must not allocate a visual blur pass"
+        );
+    }
+
+    // The outer silhouette is still the one deliberate hardware-black token.
+    let shell = include_str!("../src/notch_shell.rs");
+    assert!(shell.contains("theme::NOTCH_BLACK"));
+}
+
+#[test]
+fn media_time_style_matches_the_rune_fallback_font_and_accent() {
+    let style = theme::media_time_style();
+    assert_eq!(style.font_family, "System Font");
+    assert_eq!(style.font_size, 9.5);
+    assert_eq!(style.font_weight, 500.0);
+    assert_eq!(
+        style.elapsed_color,
+        theme::to_srgb(theme::notch::ink_secondary())
+    );
+    assert_eq!(
+        style.duration_color,
+        theme::to_srgb(theme::notch::ink_tertiary())
+    );
+    assert_eq!(style.fill_color, theme::to_srgb(theme::notch::accent()));
+    assert_eq!(style.thumb_color, theme::to_srgb(theme::notch::accent()));
+    assert_eq!(style.track_height, 3.0);
+    assert_eq!(style.thumb_size, 8.0);
+    assert_eq!(style.corner_radius, 1.5);
+}

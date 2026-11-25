@@ -44,6 +44,12 @@ pub struct MediaTimeOverlaySnapshot {
     pub progress: f32,
     pub elapsed_secs: f64,
     pub sublayers: usize,
+    /// Elapsed label frame in the native view's bottom-up points (`x, y, w, h`).
+    pub elapsed_frame: [f32; 4],
+    /// Duration label frame in the native view's bottom-up points (`x, y, w, h`).
+    pub duration_frame: [f32; 4],
+    /// Resolved native label font size in points.
+    pub font_size: f32,
 }
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -82,12 +88,13 @@ mod imp {
     use objc2::runtime::{AnyObject, NSObjectProtocol};
     use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
     use objc2_app_kit::{
-        NSAutoresizingMaskOptions, NSFont, NSFontWeightBold, NSFontWeightMedium,
-        NSFontWeightRegular, NSFontWeightSemibold, NSView, NSWindow,
+        NSAutoresizingMaskOptions, NSBitmapImageFileType, NSBitmapImageRepPropertyKey, NSFont,
+        NSFontWeightBold, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSView,
+        NSWindow,
     };
     use objc2_core_foundation::CGFloat;
     use objc2_core_graphics::CGColor;
-    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+    use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
     use objc2_quartz_core::{
         CALayer, CATextLayer, CATransaction, kCAAlignmentLeft, kCAAlignmentRight, kCATruncationNone,
     };
@@ -515,9 +522,48 @@ mod imp {
                         })
                         .map(|layers| layers.len())
                         .unwrap_or(0),
+                    elapsed_frame: layer_frame(&ivars.elapsed),
+                    duration_frame: layer_frame(&ivars.duration),
+                    font_size: ivars.elapsed.fontSize() as f32,
                 }
             })
         })
+    }
+
+    /// Renders the live native layer to a PNG for font/baseline QA (`ticket #30/#33`).
+    ///
+    /// Diagnostic only: the view is cached through AppKit into an in-memory bitmap; no
+    /// screenshot permission, offscreen GPU layer, timer or thread is involved.
+    pub fn capture_media_time_overlay_png(path: &str) -> bool {
+        VIEW.with_borrow(|slot| {
+            let Some(view) = slot.as_ref() else {
+                return false;
+            };
+            let bounds = view.bounds();
+            let Some(rep) = view.bitmapImageRepForCachingDisplayInRect(bounds) else {
+                return false;
+            };
+            view.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
+            let properties: Retained<NSDictionary<NSBitmapImageRepPropertyKey, AnyObject>> =
+                NSDictionary::new();
+            // SAFETY: the property dictionary is empty and has the documented key/value types.
+            let Some(png) = (unsafe {
+                rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &properties)
+            }) else {
+                return false;
+            };
+            png.writeToFile_atomically(&NSString::from_str(path), true)
+        })
+    }
+
+    fn layer_frame(layer: &CATextLayer) -> [f32; 4] {
+        let frame = layer.frame();
+        [
+            frame.origin.x as f32,
+            frame.origin.y as f32,
+            frame.size.width as f32,
+            frame.size.height as f32,
+        ]
     }
 
     /// A live window for the harness: creates a transparent borderless NSWindow and returns it.
@@ -547,9 +593,9 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 pub use imp::{
-    apply_media_time_update, clear_media_time_overlay, install_media_time_overlay,
-    media_time_overlay_hit_test_is_transparent, media_time_overlay_snapshot,
-    media_time_overlay_sublayer_count, test_window,
+    apply_media_time_update, capture_media_time_overlay_png, clear_media_time_overlay,
+    install_media_time_overlay, media_time_overlay_hit_test_is_transparent,
+    media_time_overlay_snapshot, media_time_overlay_sublayer_count, test_window,
 };
 
 #[cfg(not(target_os = "macos"))]
