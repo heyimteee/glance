@@ -94,7 +94,7 @@ pub fn parse_notification_fields(
 
     let position_known = fields
         .position_secs
-        .is_some_and(|position| position.is_finite());
+        .is_some_and(|position| position.is_finite() && position >= 0.0);
     let position_secs = if position_known {
         let position = fields.position_secs.unwrap_or(0.0).max(0.0);
         if duration_secs > 0.0 {
@@ -1216,10 +1216,7 @@ mod imp {
             let updates = Arc::new(Mutex::new(Vec::new()));
             let sink_updates = Arc::clone(&updates);
             let sink: super::UpdateSink = Arc::new(move |update| {
-                sink_updates
-                    .lock()
-                    .expect("test update sink")
-                    .push(update);
+                sink_updates.lock().expect("test update sink").push(update);
             });
             let mut state = WorkerState::new();
 
@@ -1291,5 +1288,18 @@ mod tests {
             .expect("notification with metadata parses");
         assert!(track.position_known);
         assert_eq!(track.position_secs, 0.0);
+    }
+
+    #[test]
+    fn a_negative_or_non_finite_position_is_unknown() {
+        for invalid in [Some(-1.0), Some(f64::NAN), Some(f64::INFINITY)] {
+            let track = parse_notification_fields(MediaProvider::AppleMusic, &fields(invalid))
+                .expect("notification with metadata parses");
+            assert!(
+                !track.position_known,
+                "invalid position {invalid:?} is not known"
+            );
+            assert_eq!(track.position_secs, 0.0);
+        }
     }
 }

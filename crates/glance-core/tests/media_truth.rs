@@ -60,6 +60,14 @@ fn artwork(seed: u8) -> DecodedArtwork {
     bound_rgba_and_extract_accent(&rgba, 16, 16).expect("bounded artwork")
 }
 
+fn native_track(title: &str, position: f64, timestamp: f64) -> MediaTrack {
+    let mut track = track(title, position, timestamp, PlaybackState::Playing, None);
+    track.provider = MediaProvider::AppleMusic;
+    track.source_bundle_id = Some("com.apple.Music".into());
+    track.source_label = "Apple Music".into();
+    track
+}
+
 #[test]
 fn the_notch_clock_is_the_single_source_of_elapsed_time_through_pause_resume_and_seek() {
     let mut session =
@@ -309,6 +317,47 @@ fn disabling_browser_and_system_media_clears_the_selected_media_remote_card() {
     assert!(!session.machine().media().has_artwork());
     assert!(!session.machine().media().is_playing());
     assert!(!session.machine().is_media_active());
+}
+
+#[test]
+fn disabling_browser_and_system_media_keeps_an_actively_playing_native_track() {
+    let mut session =
+        NotchSession::start(NotchConfig::default(), FakePlatform::new(vec![display()]));
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(track(
+        "Midnight City",
+        10.0,
+        100.0,
+        PlaybackState::Playing,
+        Some("art-1"),
+    )));
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(native_track(
+        "Outro", 20.0, 101.0,
+    )));
+    assert_eq!(
+        session
+            .machine()
+            .media()
+            .track()
+            .map(|track| track.provider),
+        Some(MediaProvider::AppleMusic)
+    );
+
+    let config = AppConfig {
+        universal_media_remote: false,
+        ..AppConfig::default()
+    };
+    session.dispatch(PlatformEvent::ConfigUpdated(Box::new(config)));
+
+    assert_eq!(
+        session
+            .machine()
+            .media()
+            .track()
+            .map(|track| (track.provider, track.title.as_str())),
+        Some((MediaProvider::AppleMusic, "Outro")),
+        "disabling only the MediaRemote source must not erase a native track"
+    );
+    assert!(session.machine().is_media_active());
 }
 
 #[test]
