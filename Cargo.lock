@@ -702,6 +702,7 @@ dependencies = [
  "image",
  "procwatch",
  "rune-core",
+ "rune-motion",
  "serde",
  "serde_json",
  "toml",

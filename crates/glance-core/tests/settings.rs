@@ -2,6 +2,7 @@ use glance_core::calendar::CalendarAuthStatus;
 use glance_core::config::{AppConfig, FullscreenAutoHide};
 use glance_core::display::{DisplayGeometry, Rect};
 use glance_core::machine::NotchPhase;
+use glance_core::motion::MotionSpeedTier;
 use glance_core::platform::SettingsTab;
 use glance_core::settings::{
     DEEP_DORMANT_SECS_MAX, DEEP_DORMANT_SECS_MIN, HOVER_DELAY_MS_MAX, HOVER_DELAY_MS_MIN,
@@ -136,6 +137,36 @@ fn general_settings_edits_mutate_config_clamp_bounds_and_emit_live_actions() {
     let action = model.set_show_menu_bar_icon(false);
     assert!(
         matches!(action, Some(SettingsAction::ConfigChanged(ref cfg)) if !cfg.show_menu_bar_icon)
+    );
+}
+
+#[test]
+fn animation_speed_edits_clamp_and_stay_independent_of_hover_delay() {
+    let mut model = SettingsModel::new(AppConfig::default());
+    assert_eq!(model.config().motion_speed.get(), 1.0);
+    assert_eq!(model.config().hover_delay_ms, 100);
+
+    let action = model.set_motion_speed_tier(MotionSpeedTier::Snappy);
+    assert!(
+        matches!(action, Some(SettingsAction::ConfigChanged(ref cfg)) if cfg.motion_speed.get() == 2.0),
+        "Snappy must persist 2.0x through ConfigChanged"
+    );
+    assert_eq!(model.config().hover_delay_ms, 100);
+    assert_eq!(model.set_motion_speed(2.0), None, "same value is a no-op");
+
+    let action = model.set_motion_speed(9.0);
+    assert_eq!(action, None, "clamping to the current value emits nothing");
+    let action = model.set_motion_speed(0.1);
+    assert!(
+        matches!(action, Some(SettingsAction::ConfigChanged(ref cfg)) if cfg.motion_speed.get() == 0.5),
+        "out-of-range speeds clamp to Calm"
+    );
+
+    model.set_hover_delay_ms(250);
+    assert_eq!(
+        model.config().motion_speed.get(),
+        0.5,
+        "changing hover delay must not change animation speed"
     );
 }
 

@@ -1,8 +1,9 @@
 use glance_core::display::{NotchDimensions, NotchGeometry, Rect};
-use glance_core::presentation::{
-    COLLAPSE_SETTLE_SECS, CONTENT_MOUNT_DELAY_SECS, PRIME_RETARGET_SECS, ShellPresentation,
-    ShellPresentationMode,
-};
+use glance_core::motion::{MotionSpec, MotionSpeed};
+use glance_core::presentation::{PRIME_RETARGET_SECS, ShellPresentation, ShellPresentationMode};
+
+const CONTENT_MOUNT_DELAY_SECS: f64 = MotionSpec::STANDARD.content_mount_delay_secs;
+const COLLAPSE_SETTLE_SECS: f64 = MotionSpec::STANDARD.collapse_settle_secs;
 
 fn closed() -> NotchDimensions {
     NotchDimensions::closed(NotchGeometry::macbook_pro_default())
@@ -205,6 +206,38 @@ fn content_cannot_mount_while_the_priming_frame_is_still_pending() {
     assert!(second.content_mounted);
     assert_eq!(presentation.dimensions(), Some(expanded()));
     assert!(presentation.shows_content(false));
+}
+
+#[test]
+fn content_and_collapse_deadlines_follow_the_shared_motion_speed() {
+    let mut presentation = ShellPresentation::default();
+    presentation.set_motion(MotionSpec::from_speed(MotionSpeed::new(2.0)));
+    presentation.begin_expand(closed(), expanded(), 60.0);
+    presentation.advance(60.0);
+    presentation.advance(60.0 + PRIME_RETARGET_SECS);
+    assert_eq!(
+        presentation.next_deadline(),
+        Some(60.0 + 0.15),
+        "Snappy mounts content at half the Balanced delay"
+    );
+    presentation.advance(60.0 + 0.15);
+    assert!(presentation.shows_content(false));
+
+    presentation.begin_collapse(expanded(), compact(), 61.0);
+    assert_eq!(
+        presentation.next_deadline(),
+        Some(61.0 + 0.13),
+        "Snappy settles the collapse at half the Balanced delay"
+    );
+    let finished = presentation.advance(61.0 + 0.13);
+    assert!(finished.collapse_finished);
+
+    let mut calm = ShellPresentation::default();
+    calm.set_motion(MotionSpec::from_speed(MotionSpeed::new(0.5)));
+    calm.begin_expand(closed(), expanded(), 70.0);
+    calm.advance(70.0);
+    calm.advance(70.0 + PRIME_RETARGET_SECS);
+    assert_eq!(calm.next_deadline(), Some(70.0 + 0.60));
 }
 
 #[test]

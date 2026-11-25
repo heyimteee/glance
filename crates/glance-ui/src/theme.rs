@@ -3,26 +3,15 @@
 //! Inspired by Braun, Leica, and Apple Studio hardware: warm obsidian surfaces, warm alabaster
 //! typography, crisp warm-platinum primary controls, calm Nordic slate accents, and muted
 //! botanical/mineral status tones (sage, sand, terracotta clay) — strictly zero neon colors.
+//! Motion springs live in [`glance_core::motion::MotionSpec`], not here.
 
 use glance_core::calendar::CalendarColor;
 use glance_core::media::OklchAccent;
+use rune::Color;
 use rune::color::srgb_decode;
-use rune::{Color, Spring};
 
 /// Pure hardware black used strictly for the MacBook notch silhouette bezel blend.
 pub const NOTCH_BLACK: Color = Color::BLACK;
-
-/// Precision 120 Hz unified expansion spring: width and height grow together, height-led,
-/// so the notch reads as one shape opening downward rather than a sideways slide.
-pub const NOTCH_SPRING_EXPAND: Spring = Spring::new(0.36, 0.0);
-/// Poised spring for compact live-activity pill appearances.
-pub const NOTCH_SPRING_COMPACT: Spring = Spring::new(0.30, 0.04);
-/// Brisk, critically damped collapse spring (faster exit than enter, zero bezel wobble).
-pub const NOTCH_SPRING_COLLAPSE: Spring = Spring::new(0.24, 0.0);
-/// Critically damped spring for `.matched(...)` sliding pills in headers, sidebar, and segments.
-pub const PILL_SPRING: Spring = Spring::new(0.22, 0.0);
-/// Tactile toggle knob spring with minimal authoritative settle.
-pub const TOGGLE_SPRING: Spring = Spring::new(0.20, 0.04);
 
 /// Converts 8-bit sRGB channels into Rune's linear sRGB [`Color`].
 #[inline]

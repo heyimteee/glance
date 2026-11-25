@@ -11,6 +11,7 @@ use glance_core::display::{DisplayGeometry, NotchGeometry};
 use glance_core::drop::{DropLayout, DropTarget, DropZone};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
 use glance_core::media::{DecodedArtwork, MediaCommand, MediaTrack, OklchAccent};
+use glance_core::motion::MotionSpec;
 use glance_core::platform::{PlatformCommand, PlatformEvent, TimerKind, TrayAction};
 use glance_core::presentation::ShellPresentation;
 use glance_core::share::{ActiveShareSession, ShareOutcome};
@@ -24,18 +25,6 @@ use rune::{
 
 use crate::music::{MusicLiveVisuals, SCRUBBER_TICK_SECS, SPECTRUM_TICK_SECS};
 use crate::{battery, calendar_strip, icons, music, shelf, theme};
-
-/// Precision 120 Hz unified expansion spring: width and height grow together, height-led,
-/// so the notch reads as one shape opening downward rather than a sideways slide.
-pub const NOTCH_SPRING_EXPAND: Spring = theme::NOTCH_SPRING_EXPAND;
-/// Poised spring for compact live-activity pill appearances.
-pub const NOTCH_SPRING_COMPACT: Spring = theme::NOTCH_SPRING_COMPACT;
-/// Brisk, critically damped collapse spring (faster exit than enter, zero bounce off bezel).
-pub const NOTCH_SPRING_COLLAPSE: Spring = theme::NOTCH_SPRING_COLLAPSE;
-/// Critically damped spring for the single content-carrying active tab capsule.
-pub const TAB_CAPSULE_SPRING: Spring = theme::PILL_SPRING;
-/// Default public notch spring alias.
-pub const NOTCH_SPRING: Spring = NOTCH_SPRING_EXPAND;
 
 pub const KEY_NOTCH_ROOT: &str = "notch-root";
 pub const KEY_NOTCH_SILHOUETTE: &str = "notch-silhouette";
@@ -97,7 +86,7 @@ pub struct NotchShellState {
 
 impl NotchShellState {
     pub fn new(config: NotchConfig, geometry: NotchGeometry) -> Self {
-        Self {
+        let mut state = Self {
             machine: NotchMachine::with_geometry(config, geometry),
             hover_enter: None,
             synthetic_hover: None,
@@ -117,11 +106,13 @@ impl NotchShellState {
             park_settle_frames: 0,
             park_settle_dims: None,
             command_sink: None,
-        }
+        };
+        state.presentation.set_motion(state.motion_spec());
+        state
     }
 
     pub fn from_app_config(config: AppConfig, geometry: NotchGeometry) -> Self {
-        Self {
+        let mut state = Self {
             machine: NotchMachine::from_app_config(config, geometry),
             hover_enter: None,
             synthetic_hover: None,
@@ -141,12 +132,24 @@ impl NotchShellState {
             park_settle_frames: 0,
             park_settle_dims: None,
             command_sink: None,
-        }
+        };
+        state.presentation.set_motion(state.motion_spec());
+        state
     }
 
     pub fn with_command_sink(mut self, sink: CommandSink) -> Self {
         self.command_sink = Some(sink);
         self
+    }
+
+    /// The shared motion language for this animation-speed preference.
+    pub fn motion_spec(&self) -> MotionSpec {
+        self.machine.app_config().motion_spec()
+    }
+
+    /// The shared motion language after Reduce Motion is applied.
+    pub fn motion_spec_for(&self, reduced_motion: bool) -> MotionSpec {
+        self.machine.app_config().motion_spec_for(reduced_motion)
     }
 
     pub fn set_command_sink(&mut self, sink: CommandSink) {
@@ -301,8 +304,12 @@ impl NotchShellState {
             .set_for_scene(track, accent, has_artwork);
         self.next_spectrum_due = None;
         self.next_scrubber_due = None;
-        self.music_visuals
-            .sync_from_track(self.machine.media().track(), now_secs, true);
+        self.music_visuals.sync_from_track(
+            self.machine.media().track(),
+            now_secs,
+            true,
+            self.motion_spec(),
+        );
     }
 
     pub(crate) fn handle_music_scrub_drag(&mut self, drag: &Drag, tx: &mut Tx) {
@@ -456,6 +463,7 @@ impl NotchShellState {
                 self.machine.media().track(),
                 now,
                 entered_compact_music,
+                self.motion_spec(),
             );
             self.schedule_music_live_tick_if_needed(now, tx);
         }
@@ -512,6 +520,7 @@ impl NotchShellState {
         prev_dims: glance_core::display::NotchDimensions,
         tx: &mut Tx,
     ) -> bool {
+        self.presentation.set_motion(self.motion_spec());
         let next_phase = self.machine.phase();
         if next_phase == prev_phase {
             return self.presentation.is_collapsing();
@@ -817,6 +826,7 @@ pub fn on_key(state: &mut NotchShellState, event: &KeyEvent, tx: &mut Tx) -> boo
 /// leaving all surrounding transparent space 100% click-through under `OverlayInput::Regions`.
 pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
     let reduced_motion = cx.is_reduced_motion();
+    let motion = state.motion_spec_for(reduced_motion);
     let park_settle = state.park_settle_dims;
     let presentation_dims = state.presentation.dimensions_for_motion(reduced_motion);
     let Some(dims) = presentation_dims
@@ -838,14 +848,14 @@ pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
 
     let top_r = dims.top_corner_radius;
     let bottom_r = dims.bottom_corner_radius;
-    let shell_spring = if reduced_motion || park_settle.is_some() {
+    let shell_spring = if park_settle.is_some() {
         Spring::NONE
     } else if collapsing {
-        NOTCH_SPRING_COLLAPSE
+        motion.notch_exit
     } else if expanded {
-        NOTCH_SPRING_EXPAND
+        motion.notch_enter
     } else {
-        NOTCH_SPRING_COMPACT
+        motion.compact_pill
     };
 
     let left_shoulder = icons::icon(&icons::NOTCH_SHOULDER_LEFT, top_r, theme::NOTCH_BLACK)
@@ -868,7 +878,7 @@ pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
     if expanded {
         core = core.border_sides([0.0, 0.75, 0.75, 0.75], theme::hairline_subtle());
         if show_expanded_body {
-            core = core.child(expanded_body(state));
+            core = core.child(expanded_body(state, motion));
         }
     } else if show_compact_body {
         if state.machine.battery().has_active_alert() {
@@ -940,7 +950,7 @@ struct TabSpec {
     tab: NotchTab,
 }
 
-fn tab_button(spec: &TabSpec, active: bool, count: usize) -> El {
+fn tab_button(spec: &TabSpec, active: bool, count: usize, motion: MotionSpec) -> El {
     let tab = spec.tab;
     let slot = row()
         .key(spec.slot_key)
@@ -978,7 +988,7 @@ fn tab_button(spec: &TabSpec, active: bool, count: usize) -> El {
             )
             .matched(KEY_TAB_ACTIVE_CAPSULE)
             .matched_crop()
-            .motion(TAB_CAPSULE_SPRING);
+            .motion(motion.tab_capsule);
     }
     content = content
         .child(
@@ -1026,7 +1036,7 @@ fn tab_button(spec: &TabSpec, active: bool, count: usize) -> El {
     slot.child(content)
 }
 
-fn expanded_body(state: &NotchShellState) -> El {
+fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
     let active_tab = state.machine.active_tab();
     let home_active = active_tab == NotchTab::Home;
     let shelf_active = active_tab == NotchTab::Shelf;
@@ -1044,6 +1054,7 @@ fn expanded_body(state: &NotchShellState) -> El {
         },
         home_active,
         0,
+        motion,
     );
 
     let shelf_count = state.machine.shelf().items().len();
@@ -1060,6 +1071,7 @@ fn expanded_body(state: &NotchShellState) -> El {
         },
         shelf_active,
         shelf_count,
+        motion,
     );
 
     let segmented_tabs = row()
@@ -1080,6 +1092,7 @@ fn expanded_body(state: &NotchShellState) -> El {
         .fill(theme::notch_well_fill())
         .hover(theme::ink_primary().alpha(0.12))
         .border(1.0, theme::border_subtle())
+        .motion(motion.control)
         .press_scale(0.94)
         .cursor(Cursor::Pointer)
         .center()
@@ -1100,6 +1113,7 @@ fn expanded_body(state: &NotchShellState) -> El {
         .fill(theme::notch_well_fill())
         .hover(theme::ink_primary().alpha(0.12))
         .border(1.0, theme::border_subtle())
+        .motion(motion.control)
         .press_scale(0.94)
         .cursor(Cursor::Pointer)
         .center()
@@ -1158,6 +1172,7 @@ fn expanded_body(state: &NotchShellState) -> El {
         .key("notch-expanded-inner")
         .w_full()
         .h_full()
+        .motion(motion.content_reveal)
         .px(DropLayout::CONTENT_PADDING)
         .pt(DropLayout::INNER_TOP_PADDING)
         .pb(DropLayout::INNER_BOTTOM_PADDING)
