@@ -36,7 +36,7 @@ pub enum MediaUpdate {
         captured_age_secs: f64,
     },
     /// Active player stopped completely or quit.
-    Cleared,
+    Cleared { provider: MediaProvider },
     /// Off-thread bounded (`<= 180×180`, `<= 126 KB`) RGBA artwork + `16×16` OKLCH accent.
     Artwork(DecodedArtwork),
 }
@@ -107,6 +107,8 @@ pub fn parse_notification_fields(
 
     Some(MediaTrack {
         provider,
+        source_bundle_id: provider.bundle_id().map(str::to_string),
+        source_label: provider.display_name().to_string(),
         track_id: track_id.clone(),
         title,
         artist,
@@ -508,7 +510,7 @@ mod imp {
                     .as_deref()
                     .is_some_and(|s| s.eq_ignore_ascii_case("stopped"))
                 {
-                    sink(MediaUpdate::Cleared);
+                    sink(MediaUpdate::Cleared { provider });
                 }
             }))
             .is_err()
@@ -796,7 +798,9 @@ mod imp {
 
         if title.is_empty() && artist.is_empty() {
             if !is_playing {
-                sink(MediaUpdate::Cleared);
+                sink(MediaUpdate::Cleared {
+                    provider: MediaProvider::AppleMusic,
+                });
             }
             return;
         }
@@ -804,6 +808,8 @@ mod imp {
         let track_key = format!("am:{title}|{artist}|{album}");
         let track = MediaTrack {
             provider: MediaProvider::AppleMusic,
+            source_bundle_id: Some(APPLE_MUSIC_BUNDLE_ID.to_string()),
+            source_label: MediaProvider::AppleMusic.display_name().to_string(),
             track_id: track_key.clone(),
             title,
             artist,
@@ -902,7 +908,9 @@ mod imp {
 
         if title.is_empty() && artist.is_empty() {
             if !is_playing {
-                sink(MediaUpdate::Cleared);
+                sink(MediaUpdate::Cleared {
+                    provider: MediaProvider::Spotify,
+                });
             }
             return;
         }
@@ -915,6 +923,8 @@ mod imp {
         };
         let track = MediaTrack {
             provider: MediaProvider::Spotify,
+            source_bundle_id: Some(SPOTIFY_BUNDLE_ID.to_string()),
+            source_label: MediaProvider::Spotify.display_name().to_string(),
             track_id: track_key,
             title,
             artist,

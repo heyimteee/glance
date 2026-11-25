@@ -442,6 +442,8 @@ fn sample_amber_artwork() -> Option<DecodedArtwork> {
 fn sample_playing_track() -> MediaTrack {
     MediaTrack {
         provider: MediaProvider::Spotify,
+        source_bundle_id: Some("com.spotify.client".into()),
+        source_label: "Spotify".into(),
         track_id: "spotify:track:midnight-city".into(),
         title: "Midnight City".into(),
         artist: "M83".into(),
@@ -459,6 +461,8 @@ fn sample_playing_track() -> MediaTrack {
 fn sample_paused_track() -> MediaTrack {
     MediaTrack {
         provider: MediaProvider::AppleMusic,
+        source_bundle_id: Some("com.apple.Music".into()),
+        source_label: "Apple Music".into(),
         track_id: "am:instant-crush".into(),
         title: "Instant Crush (feat. Julian Casablancas)".into(),
         artist: "Daft Punk".into(),
@@ -470,6 +474,44 @@ fn sample_paused_track() -> MediaTrack {
         shuffle: true,
         repeat: RepeatMode::One,
         artwork_key: Some("scene:instant-crush".into()),
+    }
+}
+
+fn sample_system_track() -> MediaTrack {
+    MediaTrack {
+        provider: MediaProvider::MediaRemote,
+        source_bundle_id: Some("net.imput.helium".into()),
+        source_label: "Helium".into(),
+        track_id: "system:helium:lofi".into(),
+        title: "Lofi Beats to Relax To".into(),
+        artist: "Chill Channel".into(),
+        album: "YouTube".into(),
+        duration_secs: 3_600.0,
+        position_secs: 1_200.0,
+        position_timestamp_secs: 0.0,
+        playback_state: PlaybackState::Playing,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        artwork_key: Some("scene:horizon".into()),
+    }
+}
+
+fn sample_unknown_system_track() -> MediaTrack {
+    MediaTrack {
+        provider: MediaProvider::MediaRemote,
+        source_bundle_id: None,
+        source_label: String::new(),
+        track_id: "system:unknown:browser".into(),
+        title: "Now Playing Video".into(),
+        artist: "Some Channel".into(),
+        album: String::new(),
+        duration_secs: 0.0,
+        position_secs: 0.0,
+        position_timestamp_secs: 0.0,
+        playback_state: PlaybackState::Playing,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        artwork_key: None,
     }
 }
 
@@ -494,6 +536,10 @@ fn notch_app_spec() -> AppSpec<NotchShellState> {
                 s.set_scene_phase(NotchPhase::CompactPill);
                 s.set_music_scene(Some(sample_playing_track()), sample_horizon_artwork(), 0.42);
             }),
+            ("compact-music-system", |s| {
+                s.set_scene_phase(NotchPhase::CompactPill);
+                s.set_music_scene(Some(sample_system_track()), sample_horizon_artwork(), 0.42);
+            }),
             ("expanded", |s| {
                 s.set_scene_tab(NotchTab::Home);
                 s.set_scene_phase(NotchPhase::ExpandedNotch);
@@ -512,6 +558,26 @@ fn notch_app_spec() -> AppSpec<NotchShellState> {
                 s.set_scene_tab(NotchTab::Home);
                 s.set_scene_phase(NotchPhase::ExpandedNotch);
                 s.set_music_scene(Some(sample_paused_track()), sample_amber_artwork(), 0.0);
+                s.set_calendar_scene(
+                    CalendarAuthStatus::Authorized,
+                    Some(sample_calendar_scene_snapshot()),
+                    SCENE_NOW_UTC,
+                );
+            }),
+            ("expanded-music-system", |s| {
+                s.set_scene_tab(NotchTab::Home);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                s.set_music_scene(Some(sample_system_track()), sample_horizon_artwork(), 0.42);
+                s.set_calendar_scene(
+                    CalendarAuthStatus::Authorized,
+                    Some(sample_calendar_scene_snapshot()),
+                    SCENE_NOW_UTC,
+                );
+            }),
+            ("expanded-music-unknown", |s| {
+                s.set_scene_tab(NotchTab::Home);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                s.set_music_scene(Some(sample_unknown_system_track()), None, 0.0);
                 s.set_calendar_scene(
                     CalendarAuthStatus::Authorized,
                     Some(sample_calendar_scene_snapshot()),
@@ -1697,9 +1763,9 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                         let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
                     });
                 }
-                glance_macos::media::MediaUpdate::Cleared => {
-                    media_overlay.update(|state, tx| {
-                        let _ = state.dispatch(PlatformEvent::MediaPlaybackCleared, tx);
+                glance_macos::media::MediaUpdate::Cleared { provider } => {
+                    media_overlay.update(move |state, tx| {
+                        let _ = state.dispatch(PlatformEvent::MediaSourceCleared { provider }, tx);
                     });
                 }
                 glance_macos::media::MediaUpdate::Artwork(decoded) => {

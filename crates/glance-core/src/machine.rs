@@ -10,7 +10,7 @@ use crate::display::{
     DisplayFullscreenState, DisplayGeometry, DisplaySelection, NotchDimensions, NotchGeometry,
     resolve_target_display, should_auto_hide_for_fullscreen,
 };
-use crate::media::{MediaCommand, MediaState, MediaTrack, OklchAccent};
+use crate::media::{MediaCommand, MediaProvider, MediaState, MediaTrack, OklchAccent};
 use crate::platform::{
     OverlayInputMode, PlatformBridge, PlatformCommand, PlatformEvent, SettingsTab, TimerKind,
     TrayAction,
@@ -354,7 +354,9 @@ impl NotchMachine {
         if !self.media_active {
             return None;
         }
-        self.media.track().and_then(|t| t.provider.bundle_id())
+        self.media
+            .track()
+            .and_then(|track| track.resolved_bundle_id())
     }
 
     pub fn should_show_compact_pill(&self) -> bool {
@@ -573,6 +575,9 @@ impl NotchMachine {
             }
             PlatformEvent::MediaPlaybackUpdated(track) => self.on_media_playback_updated(track),
             PlatformEvent::MediaPlaybackCleared => self.on_media_playback_cleared(),
+            PlatformEvent::MediaSourceCleared { provider } => {
+                self.on_media_source_cleared(provider)
+            }
             PlatformEvent::MediaArtworkUpdated {
                 accent,
                 fingerprint,
@@ -966,6 +971,19 @@ impl NotchMachine {
         let mut effects = self.media.on_playback_cleared();
         let active_changed = self.media_active;
         self.media_active = false;
+        if active_changed || self.is_fullscreen_auto_hidden() != prev_auto_hidden {
+            effects.extend(self.reconcile_live_activity(prev_alert));
+        }
+        effects
+    }
+
+    fn on_media_source_cleared(&mut self, provider: MediaProvider) -> Effects<PlatformCommand> {
+        let prev_alert = self.battery.has_active_alert();
+        let prev_auto_hidden = self.is_fullscreen_auto_hidden();
+        let (desired_active, mut effects) =
+            self.media.on_source_cleared(provider, self.media_active);
+        let active_changed = self.media_active != desired_active;
+        self.media_active = desired_active;
         if active_changed || self.is_fullscreen_auto_hidden() != prev_auto_hidden {
             effects.extend(self.reconcile_live_activity(prev_alert));
         }
