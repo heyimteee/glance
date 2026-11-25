@@ -208,3 +208,76 @@ fn reduced_motion_settles_on_the_expanded_shape_without_a_grow_trace() {
         rect_approx(rect, [20.0, 0.0, 640.0, 190.0], 0.6);
     }
 }
+
+#[test]
+fn escape_dismissal_survives_shell_pruning_and_a_parked_cursor_rearm() {
+    let (mut rt, _) = make_runtime();
+    expand_from_compact(&mut rt);
+    step_seconds(&mut rt, 0.4);
+
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaActivityChanged { active: false }, tx);
+    });
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    step_seconds(&mut rt, 0.35);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::WarmDormant);
+
+    // The monitor re-arms with the cursor still parked where the notch was. Escape is a
+    // deliberate dismissal, so no synthetic entry may reopen it until the pointer leaves.
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::PointerWakeArmed {
+                pointer_inside: true,
+            },
+            tx,
+        );
+    });
+    step_seconds(&mut rt, 0.3);
+    assert_eq!(
+        rt.state.machine().phase(),
+        NotchPhase::WarmDormant,
+        "Escape dismissal must survive the shell's hover-node prune"
+    );
+}
+
+#[test]
+fn a_parked_cursor_synthesizes_an_open_after_an_automatic_collapse() {
+    let (mut rt, _) = make_runtime();
+    expand_from_compact(&mut rt);
+    step_seconds(&mut rt, 0.4);
+
+    // A real hover first, so Rune tracks the pointer inside the open shell and later
+    // prunes its hover node when the collapsing shell drops its hit region.
+    rt.pointer_move(340.0, 95.0);
+    rt.frame(1.0 / 120.0);
+    rt.frame(1.0 / 120.0);
+    assert!(rt.state.machine().is_hovered());
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaActivityChanged { active: false }, tx);
+    });
+    rt.pointer_move(10.0, 210.0);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::WarmDormant);
+
+    // The shell lands at 260 ms; arm the monitor at that instant, before the next commit
+    // prunes the hover node, matching production's handoff order.
+    step_seconds(&mut rt, 0.27);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::WarmDormant);
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::PointerWakeArmed {
+                pointer_inside: true,
+            },
+            tx,
+        );
+    });
+    step_seconds(&mut rt, 0.3);
+    assert_eq!(
+        rt.state.machine().phase(),
+        NotchPhase::ExpandedNotch,
+        "a parked cursor must open after a non-deliberate collapse"
+    );
+}
