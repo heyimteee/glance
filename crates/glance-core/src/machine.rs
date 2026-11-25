@@ -70,12 +70,16 @@ pub struct NotchConfig {
 impl Default for NotchConfig {
     fn default() -> Self {
         Self {
-            hover_delay: Duration::from_millis(250),
+            hover_delay: Duration::from_millis(100),
             leave_delay: Duration::from_millis(300),
             deep_dormant_timeout: Duration::from_secs(60),
         }
     }
 }
+
+/// Debounce before a re-armed passive edge monitor synthesizes a pointer entry when the
+/// cursor is already within the wake band.
+pub const SYNTHETIC_HOVER_DEBOUNCE: Duration = Duration::from_millis(120);
 
 /// Pure, allocation-minimal state machine driving the two-stage Tier 0 Dormant and
 /// expanded notch lifecycle.
@@ -92,6 +96,9 @@ pub struct NotchMachine {
     active_tab: NotchTab,
     hovered: bool,
     drop: DropState,
+    /// Set by a deliberate dismissal (Escape or explicit toggle-close); cleared only by a
+    /// real pointer leave or by re-arming the monitor with the cursor outside the band.
+    dismissed: bool,
     media_active: bool,
     close_fenced: bool,
     connected_displays: Vec<DisplayGeometry>,
@@ -102,6 +109,8 @@ pub struct NotchMachine {
     geometry: NotchGeometry,
     hover_enter_seq: Seq,
     pending_hover_enter: Option<Attempt>,
+    synthetic_hover_seq: Seq,
+    pending_synthetic_hover: Option<Attempt>,
     hover_leave_seq: Seq,
     pending_hover_leave: Option<Attempt>,
     deep_dormant_seq: Seq,
@@ -145,6 +154,7 @@ impl NotchMachine {
             active_tab: NotchTab::Home,
             hovered: false,
             drop: DropState::new(),
+            dismissed: false,
             media_active: false,
             close_fenced: false,
             connected_displays: Vec::new(),
@@ -155,6 +165,8 @@ impl NotchMachine {
             geometry,
             hover_enter_seq: Seq::default(),
             pending_hover_enter: None,
+            synthetic_hover_seq: Seq::default(),
+            pending_synthetic_hover: None,
             hover_leave_seq: Seq::default(),
             pending_hover_leave: None,
             deep_dormant_seq: Seq::default(),
@@ -276,6 +288,7 @@ impl NotchMachine {
 
     pub const fn has_pending_timers(&self) -> bool {
         self.pending_hover_enter.is_some()
+            || self.pending_synthetic_hover.is_some()
             || self.pending_hover_leave.is_some()
             || self.pending_deep_dormant.is_some()
             || self.calendar.has_pending_timer()
@@ -416,6 +429,7 @@ impl NotchMachine {
         self.phase = phase;
         self.hovered = false;
         self.drop.clear();
+        self.dismissed = false;
         self.close_fenced = false;
         self.share.set_for_scene(None, None);
         self.display_suspended = false;
@@ -423,9 +437,11 @@ impl NotchMachine {
         self.media_active = matches!(phase, NotchPhase::CompactPill);
         let _ = self.battery.dismiss_alert();
         self.pending_hover_enter = None;
+        self.pending_synthetic_hover = None;
         self.pending_hover_leave = None;
         self.pending_deep_dormant = None;
         let _ = self.hover_enter_seq.next();
+        let _ = self.synthetic_hover_seq.next();
         let _ = self.hover_leave_seq.next();
         let _ = self.deep_dormant_seq.next();
     }
@@ -442,6 +458,9 @@ impl NotchMachine {
             }
             PlatformEvent::PointerEnteredNotch => self.on_pointer_entered(),
             PlatformEvent::PointerLeftNotch => self.on_pointer_left(),
+            PlatformEvent::PointerWakeArmed { pointer_inside } => {
+                self.on_pointer_wake_armed(pointer_inside)
+            }
             PlatformEvent::DragEnteredNotch => self.on_drag_wake(),
             PlatformEvent::DragLeftNotch => self.on_drop_session_changed(false, None),
             PlatformEvent::DropSessionChanged { active, zone } => {
@@ -651,6 +670,7 @@ impl NotchMachine {
                         cleared_hover = true;
                     }
                     effects.extend(self.cancel_hover_enter());
+                    effects.extend(self.cancel_synthetic_hover());
                 }
                 if target_changed {
                     effects.push(PlatformCommand::SetOverlayDisplay {
@@ -695,6 +715,7 @@ impl NotchMachine {
     fn enter_suspended(&mut self) -> Effects<PlatformCommand> {
         self.hovered = false;
         self.drop.clear();
+        self.dismissed = false;
         self.close_fenced = false;
         let mut effects = self.share.cancel_active();
         effects.extend(self.cancel_all_timers());
@@ -708,20 +729,41 @@ impl NotchMachine {
         effects
     }
 
+    fn on_pointer_wake_armed(&mut self, pointer_inside: bool) -> Effects<PlatformCommand> {
+        let mut effects = self.cancel_synthetic_hover();
+        if !pointer_inside {
+            // The cursor was outside when tracking resumed, so there is nothing to leave.
+            self.dismissed = false;
+            return effects;
+        }
+        if self.dismissed
+            || self.hovered
+            || self.drop.is_active()
+            || self.display_suspended
+            || self.is_fullscreen_auto_hidden()
+            || !self.phase.is_dormant()
+        {
+            return effects;
+        }
+        effects.extend(self.arm_synthetic_hover());
+        effects
+    }
+
     fn on_pointer_entered(&mut self) -> Effects<PlatformCommand> {
-        if self.display_suspended || self.hovered {
-            return Effects::none();
+        let mut effects = self.cancel_synthetic_hover();
+        if self.display_suspended || self.dismissed || self.hovered {
+            return effects;
         }
         self.hovered = true;
-        match self.phase {
+        effects.extend(match self.phase {
             NotchPhase::WarmDormant => {
-                let mut effects = self.cancel_deep_dormant();
+                let mut e = self.cancel_deep_dormant();
                 if self.config.hover_delay.is_zero() {
-                    effects.extend(self.expand());
+                    e.extend(self.expand());
                 } else {
-                    effects.extend(self.arm_hover_enter());
+                    e.extend(self.arm_hover_enter());
                 }
-                effects
+                e
             }
             NotchPhase::DeepDormant | NotchPhase::CompactPill => {
                 if self.config.hover_delay.is_zero() {
@@ -731,29 +773,33 @@ impl NotchMachine {
                 }
             }
             NotchPhase::ExpandedNotch => self.cancel_hover_leave(),
-        }
+        });
+        effects
     }
 
     fn on_pointer_left(&mut self) -> Effects<PlatformCommand> {
+        self.dismissed = false;
+        let mut effects = self.cancel_synthetic_hover();
         if !self.hovered {
-            return Effects::none();
+            return effects;
         }
         self.hovered = false;
-        match self.phase {
+        effects.extend(match self.phase {
             NotchPhase::WarmDormant => {
-                let mut effects = self.cancel_hover_enter();
+                let mut e = self.cancel_hover_enter();
                 if !self.drop.is_active() && self.pending_deep_dormant.is_none() {
                     if self.config.deep_dormant_timeout.is_zero() {
-                        effects.extend(self.enter_deep_dormant(false));
+                        e.extend(self.enter_deep_dormant(false));
                     } else {
-                        effects.extend(self.arm_deep_dormant());
+                        e.extend(self.arm_deep_dormant());
                     }
                 }
-                effects
+                e
             }
             NotchPhase::DeepDormant | NotchPhase::CompactPill => self.cancel_hover_enter(),
             NotchPhase::ExpandedNotch => self.maybe_schedule_collapse(),
-        }
+        });
+        effects
     }
 
     /// Passive top-edge drag wake. It must never downgrade an already zone-accurate session
@@ -866,6 +912,7 @@ impl NotchMachine {
             NotchPhase::ExpandedNotch => {
                 self.hovered = false;
                 self.drop.clear();
+                self.dismissed = true;
                 let mut effects = self.share.cancel_active();
                 effects.extend(self.collapse_from_expanded());
                 effects
@@ -878,6 +925,7 @@ impl NotchMachine {
             NotchPhase::ExpandedNotch => {
                 self.hovered = false;
                 self.drop.clear();
+                self.dismissed = true;
                 let mut effects = self.share.cancel_active();
                 effects.extend(self.collapse_from_expanded());
                 effects
@@ -1203,6 +1251,18 @@ impl NotchMachine {
                     Effects::none()
                 }
             }
+            TimerKind::SyntheticHoverEnter => {
+                if !self.dismissed
+                    && !self.hovered
+                    && !self.phase.is_expanded()
+                    && self.pending_synthetic_hover == Some(attempt)
+                {
+                    self.pending_synthetic_hover = None;
+                    self.on_pointer_entered()
+                } else {
+                    Effects::none()
+                }
+            }
             TimerKind::HoverLeave => {
                 if self.phase == NotchPhase::ExpandedNotch
                     && !self.hovered
@@ -1267,6 +1327,7 @@ impl NotchMachine {
 
     fn expand(&mut self) -> Effects<PlatformCommand> {
         let mut effects = self.cancel_all_timers();
+        self.dismissed = false;
         self.phase = NotchPhase::ExpandedNotch;
         let (width, height) = NotchDimensions::overlay_canvas_size();
         effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: false });
@@ -1295,6 +1356,9 @@ impl NotchMachine {
     fn enter_compact_pill(&mut self) -> Effects<PlatformCommand> {
         let mut effects = self.cancel_deep_dormant();
         effects.extend(self.cancel_hover_leave());
+        effects.extend(self.cancel_hover_enter());
+        effects.extend(self.cancel_synthetic_hover());
+        self.hovered = false;
         self.phase = NotchPhase::CompactPill;
         let (width, height) = self.compact_pill_canvas_size();
         effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: false });
@@ -1307,9 +1371,9 @@ impl NotchMachine {
     fn enter_warm_dormant(&mut self) -> Effects<PlatformCommand> {
         let mut effects = self.cancel_hover_leave();
         effects.extend(self.cancel_deep_dormant());
-        if !self.hovered {
-            effects.extend(self.cancel_hover_enter());
-        }
+        effects.extend(self.cancel_synthetic_hover());
+        self.hovered = false;
+        effects.extend(self.cancel_hover_enter());
 
         if !self.hovered && !self.drop.is_active() && self.config.deep_dormant_timeout.is_zero() {
             effects.extend(self.enter_deep_dormant(true));
@@ -1331,6 +1395,7 @@ impl NotchMachine {
     fn enter_deep_dormant(&mut self, reset_overlay_input: bool) -> Effects<PlatformCommand> {
         let mut effects = self.cancel_all_timers();
         self.phase = NotchPhase::DeepDormant;
+        self.hovered = false;
         let _ = self.shelf.clear_thumbnails();
         self.media.clear_artwork_cache();
         if reset_overlay_input {
@@ -1364,6 +1429,7 @@ impl NotchMachine {
 
     fn cancel_all_timers(&mut self) -> Effects<PlatformCommand> {
         let mut effects = self.cancel_hover_enter();
+        effects.extend(self.cancel_synthetic_hover());
         effects.extend(self.cancel_hover_leave());
         effects.extend(self.cancel_deep_dormant());
         effects
@@ -1374,6 +1440,27 @@ impl NotchMachine {
             let _ = self.hover_enter_seq.next();
             Effects::one(PlatformCommand::CancelTimer {
                 kind: TimerKind::HoverEnter,
+            })
+        } else {
+            Effects::none()
+        }
+    }
+
+    fn arm_synthetic_hover(&mut self) -> Effects<PlatformCommand> {
+        let attempt = self.synthetic_hover_seq.next();
+        self.pending_synthetic_hover = Some(attempt);
+        Effects::one(PlatformCommand::ScheduleTimer {
+            kind: TimerKind::SyntheticHoverEnter,
+            attempt,
+            delay: SYNTHETIC_HOVER_DEBOUNCE,
+        })
+    }
+
+    fn cancel_synthetic_hover(&mut self) -> Effects<PlatformCommand> {
+        if self.pending_synthetic_hover.take().is_some() {
+            let _ = self.synthetic_hover_seq.next();
+            Effects::one(PlatformCommand::CancelTimer {
+                kind: TimerKind::SyntheticHoverEnter,
             })
         } else {
             Effects::none()

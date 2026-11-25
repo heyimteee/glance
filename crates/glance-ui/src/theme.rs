@@ -12,12 +12,9 @@ use rune::{Color, Spring};
 /// Pure hardware black used strictly for the MacBook notch silhouette bezel blend.
 pub const NOTCH_BLACK: Color = Color::BLACK;
 
-/// Precision 120 Hz spring governing organic Dynamic Island expansion bloom.
-pub const NOTCH_SPRING_EXPAND: Spring = Spring::new(0.36, 0.05);
-/// Width-leading spring on notch expansion so the bezel opens wide before dropping down.
-pub const NOTCH_SPRING_EXPAND_WIDTH: Spring = Spring::new(0.32, 0.05);
-/// Trailing vertical settle spring paired with [`NOTCH_SPRING_EXPAND_WIDTH`].
-pub const NOTCH_SPRING_EXPAND_HEIGHT: Spring = Spring::new(0.40, 0.03);
+/// Precision 120 Hz unified expansion spring: width and height grow together, height-led,
+/// so the notch reads as one shape opening downward rather than a sideways slide.
+pub const NOTCH_SPRING_EXPAND: Spring = Spring::new(0.36, 0.0);
 /// Poised spring for compact live-activity pill appearances.
 pub const NOTCH_SPRING_COMPACT: Spring = Spring::new(0.30, 0.04);
 /// Brisk, critically damped collapse spring (faster exit than enter, zero bezel wobble).

@@ -16,6 +16,10 @@ pub enum EdgeWakeEvent {
     PointerLeft,
     DragEntered,
     DragLeft,
+    /// Tracking (re)armed; `pointer_inside` reports a cursor already within the wake band.
+    Armed {
+        pointer_inside: bool,
+    },
 }
 
 impl EdgeWakeEvent {
@@ -25,6 +29,7 @@ impl EdgeWakeEvent {
             Self::PointerLeft => PlatformEvent::PointerLeftNotch,
             Self::DragEntered => PlatformEvent::DragEnteredNotch,
             Self::DragLeft => PlatformEvent::DragLeftNotch,
+            Self::Armed { pointer_inside } => PlatformEvent::PointerWakeArmed { pointer_inside },
         }
     }
 }
@@ -36,6 +41,7 @@ impl EdgeWakeEvent {
 #[derive(Clone, Debug)]
 pub struct PassiveEdgeTracker {
     wake_rect: Option<Rect>,
+    leave_rect: Option<Rect>,
     primary_height: f32,
     pointer_inside: bool,
     drag_baseline: Option<isize>,
@@ -51,6 +57,7 @@ impl PassiveEdgeTracker {
     pub fn new(displays: &[DisplayGeometry], target_display_id: Option<u32>) -> Self {
         let mut tracker = Self {
             wake_rect: None,
+            leave_rect: None,
             primary_height: 0.0,
             pointer_inside: false,
             drag_baseline: None,
@@ -77,8 +84,10 @@ impl PassiveEdgeTracker {
         };
 
         let next_rect = active.map(DisplayGeometry::top_edge_wake_rect);
-        if next_rect != self.wake_rect {
+        let next_leave = active.map(DisplayGeometry::top_edge_hysteresis_rect);
+        if next_rect != self.wake_rect || next_leave != self.leave_rect {
             self.wake_rect = next_rect;
+            self.leave_rect = next_leave;
             self.pointer_inside = false;
             self.drag_inside = false;
         }
@@ -88,31 +97,40 @@ impl PassiveEdgeTracker {
         self.wake_rect
     }
 
+    /// Inset band the pointer must leave once it is already inside the wake zone.
+    pub const fn leave_rect(&self) -> Option<Rect> {
+        self.leave_rect
+    }
+
     pub const fn primary_height(&self) -> f32 {
         self.primary_height
     }
 
     /// Synchronizes initial inside/outside state from the current top-down pointer position
-    /// when arming the monitor (e.g., right after Escape dismissal) so a cursor already
-    /// parked over the notch does not spuriously re-open until it exits and re-enters.
-    pub fn sync_initial_pointer_top_down(&mut self, x: f32, y: f32) {
-        self.pointer_inside = self.contains_point(x, y);
+    /// when arming the monitor and returns whether the pointer is already inside the band.
+    ///
+    /// A cursor already inside is tracked as inside so a synthetic entry (if the core allows
+    /// one) can be debounced rather than firing instantly; a deliberate dismissal still
+    /// requires leaving the wake zone first.
+    pub fn sync_initial_pointer_top_down(&mut self, x: f32, y: f32) -> bool {
+        self.pointer_inside = self.contains_point(x, y, false);
         self.drag_baseline = None;
         self.content_drag_active = false;
         self.drag_inside = false;
+        self.pointer_inside
     }
 
     /// AppKit bottom-up variant of [`Self::sync_initial_pointer_top_down`].
-    pub fn sync_initial_pointer_appkit(&mut self, x: f32, y: f32) {
+    pub fn sync_initial_pointer_appkit(&mut self, x: f32, y: f32) -> bool {
         let (tx, ty) = appkit_point_to_top_down(self.primary_height, x, y);
-        self.sync_initial_pointer_top_down(tx, ty);
+        self.sync_initial_pointer_top_down(tx, ty)
     }
 
     /// Processes a passive `MouseMoved` sample in top-down screen points.
     ///
     /// Returns `Some` strictly on `outside -> inside` or `inside -> outside` crossings.
     pub fn on_mouse_moved_top_down(&mut self, x: f32, y: f32) -> Option<EdgeWakeEvent> {
-        let inside = self.contains_point(x, y);
+        let inside = self.contains_point(x, y, self.pointer_inside);
         if inside == self.pointer_inside {
             return None;
         }
@@ -163,7 +181,7 @@ impl PassiveEdgeTracker {
             }
         }
 
-        let inside = self.contains_point(x, y);
+        let inside = self.contains_point(x, y, self.drag_inside);
         if inside == self.drag_inside {
             return None;
         }
@@ -199,8 +217,13 @@ impl PassiveEdgeTracker {
         }
     }
 
-    fn contains_point(&self, x: f32, y: f32) -> bool {
-        let Some(rect) = self.wake_rect else {
+    fn contains_point(&self, x: f32, y: f32, already_inside: bool) -> bool {
+        let rect = if already_inside {
+            self.leave_rect
+        } else {
+            self.wake_rect
+        };
+        let Some(rect) = rect else {
             return false;
         };
         x >= rect.x
@@ -288,13 +311,21 @@ mod imp {
             let mut state = self.state.borrow_mut();
             let target = state.target_display_id;
             state.tracker.set_displays(&displays, target);
-            if self.token.is_some() {
+            let armed_inside = if self.token.is_some() {
                 let loc = NSEvent::mouseLocation();
-                state
-                    .tracker
-                    .sync_initial_pointer_appkit(loc.x as f32, loc.y as f32);
-            }
+                Some(
+                    state
+                        .tracker
+                        .sync_initial_pointer_appkit(loc.x as f32, loc.y as f32),
+                )
+            } else {
+                None
+            };
             state.displays = displays;
+            drop(state);
+            if let Some(pointer_inside) = armed_inside {
+                self.announce_armed(pointer_inside);
+            }
         }
 
         pub fn set_target_display(&mut self, display_id: Option<u32>) {
@@ -302,11 +333,19 @@ mod imp {
             state.target_display_id = display_id;
             let displays = state.displays.clone();
             state.tracker.set_displays(&displays, display_id);
-            if self.token.is_some() {
+            let armed_inside = if self.token.is_some() {
                 let loc = NSEvent::mouseLocation();
-                state
-                    .tracker
-                    .sync_initial_pointer_appkit(loc.x as f32, loc.y as f32);
+                Some(
+                    state
+                        .tracker
+                        .sync_initial_pointer_appkit(loc.x as f32, loc.y as f32),
+                )
+            } else {
+                None
+            };
+            drop(state);
+            if let Some(pointer_inside) = armed_inside {
+                self.announce_armed(pointer_inside);
             }
         }
 
@@ -317,7 +356,8 @@ mod imp {
                     return;
                 }
                 let loc = NSEvent::mouseLocation();
-                self.state
+                let pointer_inside = self
+                    .state
                     .borrow_mut()
                     .tracker
                     .sync_initial_pointer_appkit(loc.x as f32, loc.y as f32);
@@ -383,6 +423,7 @@ mod imp {
                     | NSEventMask::LeftMouseUp;
 
                 self.token = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &block);
+                self.announce_armed(pointer_inside);
             } else if let Some(token) = self.token.take() {
                 // SAFETY: `token` was returned by `addGlobalMonitorForEventsMatchingMask_handler`
                 // and is removed exactly once on the main thread.
@@ -390,6 +431,11 @@ mod imp {
                     NSEvent::removeMonitor(&token);
                 }
             }
+        }
+
+        fn announce_armed(&self, pointer_inside: bool) {
+            let callback = Rc::clone(&self.state.borrow().on_event);
+            callback(EdgeWakeEvent::Armed { pointer_inside });
         }
     }
 

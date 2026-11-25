@@ -3,8 +3,11 @@
 
 #[cfg(target_os = "macos")]
 fn main() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
     use glance_macos::display::connected_displays;
-    use glance_macos::hover::GlobalEdgeMonitor;
+    use glance_macos::hover::{EdgeWakeEvent, GlobalEdgeMonitor};
     use objc2::MainThreadMarker;
 
     let mtm = MainThreadMarker::new().expect("hover_live test must run on macOS main thread");
@@ -16,7 +19,13 @@ fn main() {
 
     let primary_id = displays.iter().find(|d| d.is_primary).map(|d| d.display_id);
 
-    let mut monitor = GlobalEdgeMonitor::new(mtm, displays.clone(), primary_id, |_event| {});
+    let armed = Rc::new(Cell::new(0usize));
+    let armed_callback = Rc::clone(&armed);
+    let mut monitor = GlobalEdgeMonitor::new(mtm, displays.clone(), primary_id, move |event| {
+        if matches!(event, EdgeWakeEvent::Armed { .. }) {
+            armed_callback.set(armed_callback.get() + 1);
+        }
+    });
     assert!(!monitor.is_enabled(), "monitor starts disabled");
 
     // Enable -> installs AppKit global mouse monitor without requiring Accessibility permissions.
@@ -24,6 +33,10 @@ fn main() {
     assert!(
         monitor.is_enabled(),
         "NSEvent global mouse monitor must install cleanly on macOS"
+    );
+    assert!(
+        armed.get() >= 1,
+        "arming must announce whether the cursor is already inside the wake band"
     );
 
     // Idempotent re-enable, display updates, target switch, disable, and Drop teardown.
