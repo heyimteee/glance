@@ -96,7 +96,8 @@ pub enum PlatformEvent {
         active: bool,
         zone: Option<DropZone>,
     },
-    /// A file drop landed in `zone`; only [`DropZone::Shelf`] stages in ticket #14.
+    /// A file drop landed in `zone`; [`DropZone::Shelf`] stages and [`DropZone::AirDrop`]
+    /// starts a native share.
     DropFilesDropped { zone: DropZone, paths: Vec<PathBuf> },
     /// Primary click inside the notch silhouette.
     NotchClicked,
