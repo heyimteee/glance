@@ -12,7 +12,8 @@
 //!   wakes/s) so Apple Silicon Metal driver pools reclaim cleanly.
 
 use glance_core::media::{
-    MediaCommand, MediaTrack, PlaybackState, RepeatMode, format_media_time, progress_fraction,
+    MediaCommand, MediaTrack, PlaybackClock, PlaybackState, RepeatMode, format_media_time,
+    progress_fraction,
 };
 use glance_core::motion::MotionSpec;
 use glance_core::platform::PlatformEvent;
@@ -29,6 +30,7 @@ pub const KEY_COMPACT_ART: &str = "music-compact-art";
 pub const KEY_COMPACT_SPECTRUM: &str = "music-compact-spectrum";
 pub const KEY_MUSIC_CARD: &str = "slot-media";
 pub const KEY_EXPANDED_ART: &str = "music-expanded-art";
+pub const KEY_MUSIC_FALLBACK_ART: &str = "music-fallback-art";
 pub const KEY_MUSIC_META_SUBTITLE: &str = "music-meta-subtitle";
 pub const KEY_MUSIC_SOURCE_LABEL: &str = "music-source-label";
 pub const KEY_MUSIC_SEEK_BAR: &str = "music-seek-bar";
@@ -81,6 +83,7 @@ pub struct MusicLiveVisuals {
     settled_playing_heights: [f32; 4],
     last_playing_track_id: Option<String>,
     was_playing: bool,
+    artwork_fingerprint: Option<u64>,
 }
 
 impl Default for MusicLiveVisuals {
@@ -107,6 +110,7 @@ impl MusicLiveVisuals {
             settled_playing_heights: SPECTRUM_DEFAULT_PLAYING_HEIGHTS,
             last_playing_track_id: None,
             was_playing: false,
+            artwork_fingerprint: None,
         }
     }
 
@@ -131,17 +135,23 @@ impl MusicLiveVisuals {
         self.artwork.size()
     }
 
+    pub const fn artwork_fingerprint(&self) -> Option<u64> {
+        self.artwork_fingerprint
+    }
+
     /// Uploads bounded (`<= 180×180`, `<= 126 KB`) straight-alpha RGBA8 pixels in place into
     /// the single reused GPU [`Pixels`] slot and reports exact bytes to `procwatch`.
-    pub fn set_artwork(&self, width: u32, height: u32, rgba: Vec<u8>) {
+    pub fn set_artwork(&mut self, width: u32, height: u32, rgba: Vec<u8>, fingerprint: u64) {
         set_artwork_rgba_bytes(rgba.len());
         self.artwork.set(width, height, rgba);
+        self.artwork_fingerprint = Some(fingerprint);
     }
 
     /// Reclaims GPU texture memory back to a 4-byte `1×1` transparent pixel on Deep Dormant,
     /// skipping redundant uploads when already trimmed so `ImageAtlas` slots never churn.
-    pub fn clear_artwork(&self) {
+    pub fn clear_artwork(&mut self) {
         set_artwork_rgba_bytes(0);
+        self.artwork_fingerprint = None;
         if self.artwork.size() != (1, 1) {
             self.artwork.set(1, 1, vec![0, 0, 0, 0]);
         }
@@ -162,6 +172,7 @@ impl MusicLiveVisuals {
         track: Option<&MediaTrack>,
         now_secs: f64,
         entered_compact_music: bool,
+        clock: Option<&PlaybackClock>,
         motion: MotionSpec,
     ) {
         self.spectrum_settle_blend_secs = motion.spectrum_settle_blend_secs.max(1e-6);
@@ -189,7 +200,9 @@ impl MusicLiveVisuals {
                 }
 
                 if self.scrub_fraction.is_none() {
-                    let elapsed = t.estimated_position_at(now_secs);
+                    let elapsed = clock
+                        .map(|clock| clock.elapsed_at(now_secs))
+                        .unwrap_or_else(|| t.estimated_position_at(now_secs));
                     let frac = progress_fraction(elapsed, t.duration_secs);
                     self.apply_seek_visuals(frac, elapsed, t.duration_secs);
                 }
@@ -264,11 +277,13 @@ impl MusicLiveVisuals {
     }
 
     /// Updates expanded seek bar fill, thumb position, and `LiveText` time labels while playing.
-    pub fn tick_scrubber(&self, track: &MediaTrack, now_secs: f64) {
+    pub fn tick_scrubber(&self, track: &MediaTrack, now_secs: f64, clock: Option<&PlaybackClock>) {
         if self.scrub_fraction.is_some() {
             return;
         }
-        let elapsed = track.estimated_position_at(now_secs);
+        let elapsed = clock
+            .map(|clock| clock.elapsed_at(now_secs))
+            .unwrap_or_else(|| track.estimated_position_at(now_secs));
         let frac = progress_fraction(elapsed, track.duration_secs);
         self.apply_seek_visuals(frac, elapsed, track.duration_secs);
     }
@@ -362,6 +377,20 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
             .continuous_corners()
             .pixels_fit(&visuals.artwork, SurfaceFit::Fill)
             .border(0.85, theme::notch::ink_primary().alpha(0.16))
+    } else if let Some(fallback) = media.fallback_cover() {
+        el().key(KEY_MUSIC_FALLBACK_ART)
+            .size(22.0, 22.0)
+            .radius(5.5)
+            .continuous_corners()
+            .fill(theme::harmonize_artwork_accent(fallback.accent, 0.32))
+            .border(0.85, theme::notch::ink_primary().alpha(0.14))
+            .center()
+            .child(
+                text(fallback.initial.as_str())
+                    .font(TextStyle::new(10.5, 650.0))
+                    .color(theme::notch::ink_primary().alpha(0.92))
+                    .single_line(),
+            )
     } else {
         el().key(KEY_COMPACT_ART)
             .size(22.0, 22.0)
@@ -456,6 +485,32 @@ fn build_player_card(state: &NotchShellState) -> El {
                 color: Color::BLACK.alpha(0.36),
                 inset: false,
             })
+    } else if let Some(fallback) = media.fallback_cover() {
+        el().key(KEY_MUSIC_FALLBACK_ART)
+            .size(48.0, 48.0)
+            .radius(10.0)
+            .continuous_corners()
+            .fill(theme::harmonize_artwork_accent(fallback.accent, 0.34))
+            .border_gradient(
+                1.0,
+                theme::notch::ink_primary().alpha(0.16),
+                theme::notch::ink_primary().alpha(0.04),
+            )
+            .box_shadow(Shadow {
+                x: 0.0,
+                y: 3.0,
+                blur: 8.0,
+                spread: 0.0,
+                color: Color::BLACK.alpha(0.34),
+                inset: false,
+            })
+            .center()
+            .child(
+                text(fallback.initial.as_str())
+                    .font(TextStyle::new(19.0, 650.0))
+                    .color(theme::notch::ink_primary().alpha(0.92))
+                    .single_line(),
+            )
     } else {
         el().key(KEY_EXPANDED_ART)
             .size(48.0, 48.0)

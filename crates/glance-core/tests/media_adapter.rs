@@ -1,8 +1,10 @@
+use std::time::{Duration, Instant};
+
 use glance_core::config::AppConfig;
-use glance_core::media::PlaybackState;
+use glance_core::media::{ArtworkKey, MediaIdentity, PlaybackState};
 use glance_core::media_adapter::{
     ADAPTER_MAX_ARTWORK_BYTES, ADAPTER_MAX_LINE_BYTES, AdapterEvent, MediaHelperInfo,
-    MediaHelperStatus, parse_adapter_line, system_source_label,
+    MediaHelperStatus, parse_adapter_line, parse_adapter_line_at, system_source_label,
 };
 
 const HELIUM_BUNDLE: &str = "net.imput.helium";
@@ -21,13 +23,17 @@ fn parse_track(line: &str) -> AdapterEvent {
     parse_adapter_line(line)
 }
 
+fn parse_snapshot(line: &str) -> glance_core::media_adapter::AdapterNowPlaying {
+    let AdapterEvent::Snapshot(snapshot) = parse_track(line) else {
+        panic!("expected parsed snapshot");
+    };
+    *snapshot
+}
+
 #[test]
 fn parses_browser_now_playing_payload_with_source_identity() {
     let line = payload("Imagination and Counters", "Chill Channel", true);
-    let AdapterEvent::Snapshot(snapshot) = parse_track(&line) else {
-        panic!("expected parsed browser snapshot");
-    };
-    let snapshot = *snapshot;
+    let snapshot = parse_snapshot(&line);
     let track = snapshot.track;
     assert_eq!(track.title, "Imagination and Counters");
     assert_eq!(track.artist, "Chill Channel");
@@ -37,12 +43,54 @@ fn parses_browser_now_playing_payload_with_source_identity() {
     assert_eq!(track.track_id, "5A0F9E90-4AAB-45BF-A35D-FD9B7B036BD6");
     assert!((track.duration_secs - 1420.04).abs() < 1e-3);
     assert!((track.position_secs - 21.046602).abs() < 1e-3);
+    assert_eq!(track.playback_rate, 1.0);
+    assert!(snapshot.position_known);
     assert_eq!(track.resolved_bundle_id(), Some(HELIUM_BUNDLE));
     assert_eq!(track.resolved_source_label(), "Helium");
     assert_eq!(
         track.provider,
         glance_core::media::MediaProvider::MediaRemote
     );
+    assert!(snapshot.captured_at <= Instant::now());
+}
+
+#[test]
+fn elapsed_rate_and_state_are_preserved_independently() {
+    let line = format!(
+        r#"{{"playbackRate":1.25,"album":"","elapsedTime":95.5,"bundleIdentifier":"{HELIUM_BUNDLE}","title":"Speed","duration":600,"artist":"","contentItemIdentifier":"rate-1","playing":true}}"#
+    );
+    let parsed = parse_snapshot(&line);
+    assert_eq!(parsed.track.playback_state, PlaybackState::Playing);
+    assert!((parsed.track.playback_rate - 1.25).abs() < 1e-9);
+    assert!((parsed.track.position_secs - 95.5).abs() < 1e-9);
+
+    let paused = format!(
+        r#"{{"playbackRate":0,"album":"","elapsedTime":95.5,"bundleIdentifier":"{HELIUM_BUNDLE}","title":"Speed","duration":600,"artist":"","contentItemIdentifier":"rate-1","playing":false}}"#
+    );
+    let parsed = parse_snapshot(&paused);
+    assert_eq!(parsed.track.playback_state, PlaybackState::Paused);
+    assert_eq!(parsed.track.playback_rate, 0.0);
+    assert!((parsed.track.position_secs - 95.5).abs() < 1e-9);
+
+    // A metadata event without elapsed time must not claim a position of zero.
+    let metadata_only = format!(
+        r#"{{"album":"","bundleIdentifier":"{HELIUM_BUNDLE}","title":"Speed","duration":600,"artist":"","contentItemIdentifier":"rate-1"}}"#
+    );
+    let parsed = parse_snapshot(&metadata_only);
+    assert!(!parsed.position_known);
+    assert_eq!(parsed.track.position_secs, 0.0);
+}
+
+#[test]
+fn captured_at_is_stamped_at_local_receipt_not_from_the_adapter_timestamp() {
+    let line = payload("Receipt Truth", "", true);
+    let captured = Instant::now() - Duration::from_millis(250);
+    let AdapterEvent::Snapshot(snapshot) = parse_adapter_line_at(&line, captured) else {
+        panic!("expected parsed snapshot");
+    };
+    assert_eq!(snapshot.captured_at, captured);
+    let age = snapshot.captured_at.elapsed();
+    assert!(age >= Duration::from_millis(200));
 }
 
 #[test]
@@ -50,24 +98,72 @@ fn parses_stream_wrapper_and_decodes_bounded_artwork() {
     let line = format!(
         r#"{{"type":"data","diff":false,"payload":{{"playbackRate":1,"album":"","elapsedTime":5.0,"timestamp":"2026-11-25T08:53:44Z","bundleIdentifier":"{HELIUM_BUNDLE}","processIdentifier":1603,"title":"Streamed","duration":120.0,"artist":"","contentItemIdentifier":"item-1","playing":true,"artworkData":"{ONE_PIXEL_PNG_B64}","artworkMimeType":"image/png"}}}}"#
     );
-    let AdapterEvent::Snapshot(snapshot) = parse_track(&line) else {
-        panic!("expected parsed stream snapshot");
-    };
-    let snapshot = *snapshot;
+    let snapshot = parse_snapshot(&line);
     assert_eq!(snapshot.track.title, "Streamed");
     let artwork = snapshot.artwork.expect("valid 1px PNG must decode");
     assert_eq!(artwork.width, 1);
     assert_eq!(artwork.height, 1);
     assert!(artwork.rgba.len() <= glance_core::media::ARTWORK_MAX_BYTES);
+    assert_eq!(
+        snapshot.track.artwork_key.as_deref(),
+        Some(ArtworkKey::from_fingerprint(artwork.fingerprint).as_str())
+    );
+    assert!(snapshot.artwork_url.is_none());
+}
+
+#[test]
+fn metadata_only_snapshot_has_no_artwork_key_but_the_same_stable_identity() {
+    let with_art = format!(
+        r#"{{"playbackRate":1,"album":"Album","elapsedTime":12.0,"bundleIdentifier":"{HELIUM_BUNDLE}","title":"Same Track","duration":180,"artist":"Artist","contentItemIdentifier":"same-1","playing":true,"artworkData":"{ONE_PIXEL_PNG_B64}","artworkMimeType":"image/png"}}"#
+    );
+    let without_art = format!(
+        r#"{{"playbackRate":1,"album":"","elapsedTime":12.4,"bundleIdentifier":"{HELIUM_BUNDLE}","title":"Same Track","duration":180,"artist":"Artist","contentItemIdentifier":"same-1","playing":true}}"#
+    );
+    let first = parse_snapshot(&with_art);
+    let second = parse_snapshot(&without_art);
+    assert!(first.track.artwork_key.is_some());
+    assert!(second.track.artwork_key.is_none());
+    assert_eq!(
+        MediaIdentity::from_track(&first.track),
+        MediaIdentity::from_track(&second.track),
+        "a metadata-only snapshot is the same track, not a track change"
+    );
+}
+
+#[test]
+fn artwork_url_and_mime_are_bounded_and_http_only() {
+    let line = format!(
+        r#"{{"playbackRate":1,"album":"","elapsedTime":2.0,"bundleIdentifier":"{HELIUM_BUNDLE}","title":"URL Art","duration":180,"artist":"","contentItemIdentifier":"url-1","playing":true,"artworkUrl":"https://example.com/cover.png","artworkMimeType":"image/png"}}"#
+    );
+    let snapshot = parse_snapshot(&line);
+    assert_eq!(
+        snapshot.artwork_url.as_deref(),
+        Some("https://example.com/cover.png")
+    );
+    assert_eq!(snapshot.artwork_mime_type.as_deref(), Some("image/png"));
+    assert_eq!(
+        snapshot.track.artwork_key.as_deref(),
+        Some("url:https://example.com/cover.png")
+    );
+
+    let unsafe_line = format!(
+        r#"{{"title":"Bad URL","artist":"","playing":true,"bundleIdentifier":"{HELIUM_BUNDLE}","artworkUrl":"file:///etc/passwd","artworkMimeType":"image/png"}}"#
+    );
+    let snapshot = parse_snapshot(&unsafe_line);
+    assert!(snapshot.artwork_url.is_none());
+    assert!(snapshot.track.artwork_key.is_none());
+
+    let non_image_mime = format!(
+        r#"{{"title":"Bad Mime","artist":"","playing":true,"bundleIdentifier":"{HELIUM_BUNDLE}","artworkUrl":"https://example.com/cover.png","artworkMimeType":"text/html"}}"#
+    );
+    let snapshot = parse_snapshot(&non_image_mime);
+    assert!(snapshot.artwork_url.is_none());
 }
 
 #[test]
 fn paused_browser_payload_stays_paused_with_elapsed_position() {
     let line = payload("Paused Track", "", false);
-    let AdapterEvent::Snapshot(snapshot) = parse_track(&line) else {
-        panic!("expected parsed paused snapshot");
-    };
-    let snapshot = *snapshot;
+    let snapshot = parse_snapshot(&line);
     assert_eq!(snapshot.track.playback_state, PlaybackState::Paused);
     assert!((snapshot.track.position_secs - 21.046602).abs() < 1e-3);
     assert!(snapshot.artwork.is_none());
@@ -78,6 +174,8 @@ fn empty_or_metadata_free_payload_clears_the_system_source() {
     for line in [
         r#"{"type":"data","diff":false,"payload":{}}"#,
         r#"{"playbackRate":0,"playing":false,"title":"","artist":"","bundleIdentifier":""}"#,
+        "null",
+        r#"{"type":"data","diff":false,"payload":null}"#,
     ] {
         assert!(
             matches!(parse_adapter_line(line), AdapterEvent::Cleared),
@@ -132,6 +230,7 @@ fn oversized_and_malformed_artwork_is_dropped_but_track_survives() {
     let snapshot = *snapshot;
     assert_eq!(snapshot.track.title, "Bad Art");
     assert!(snapshot.artwork.is_none());
+    assert!(snapshot.track.artwork_key.is_none());
 }
 
 #[test]

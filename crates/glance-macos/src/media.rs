@@ -120,7 +120,13 @@ pub fn parse_notification_fields(
         duration_secs,
         position_secs,
         position_timestamp_secs: 0.0,
+        position_known: true,
         playback_state,
+        playback_rate: if playback_state == PlaybackState::Playing {
+            1.0
+        } else {
+            0.0
+        },
         shuffle: false,
         repeat: RepeatMode::Off,
         artwork_key: Some(track_id),
@@ -411,6 +417,12 @@ mod imp {
                     );
                 }
             }
+        }
+
+        /// Notch-open/wake now-playing probe for Browser & System Media. Never spawns the
+        /// adapter unconditionally; the supervisor decides based on its enabled/idle state.
+        pub fn probe_now_playing(&self) {
+            self.system.probe_now_playing();
         }
 
         /// Dispatches a transport command off the UI thread, strictly guarded so non-running
@@ -832,6 +844,8 @@ mod imp {
             duration_secs,
             position_secs,
             position_timestamp_secs: 0.0,
+            position_known: true,
+            playback_rate: if is_playing { 1.0 } else { 0.0 },
             playback_state: if is_playing {
                 PlaybackState::Playing
             } else {
@@ -947,6 +961,8 @@ mod imp {
             duration_secs,
             position_secs,
             position_timestamp_secs: 0.0,
+            position_known: true,
+            playback_rate: if is_playing { 1.0 } else { 0.0 },
             playback_state: if is_playing {
                 PlaybackState::Playing
             } else {

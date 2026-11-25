@@ -10,7 +10,7 @@ use glance_core::config::AppConfig;
 use glance_core::display::{DisplayGeometry, NotchGeometry};
 use glance_core::drop::{DropLayout, DropTarget, DropZone};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
-use glance_core::media::{DecodedArtwork, MediaCommand, MediaTrack, OklchAccent};
+use glance_core::media::{DecodedArtwork, MediaCommand, MediaTrack};
 use glance_core::motion::MotionSpec;
 use glance_core::platform::{PlatformCommand, PlatformEvent, TimerKind, TrayAction};
 use glance_core::presentation::ShellPresentation;
@@ -265,18 +265,12 @@ impl NotchShellState {
         self.music_visuals.artwork_pixel_size()
     }
 
-    /// Uploads bounded (`<= 180×180`, `<= 126 KB`) off-thread decoded artwork into the single
-    /// reused GPU pixel slot and applies its OKLCH accent color through `PlatformEvent`.
+    /// Stores the bounded decoded cover in the durable [`glance_core::media::ArtworkStore`]
+    /// and uploads it into the single reused GPU pixel slot when a media surface is visible.
     pub fn set_artwork(&mut self, decoded: DecodedArtwork, tx: &mut Tx) -> bool {
-        self.music_visuals
-            .set_artwork(decoded.width, decoded.height, decoded.rgba);
-        self.dispatch(
-            PlatformEvent::MediaArtworkUpdated {
-                accent: decoded.accent,
-                fingerprint: decoded.fingerprint,
-            },
-            tx,
-        )
+        let changed = self.dispatch(PlatformEvent::MediaArtworkUpdated(decoded), tx);
+        self.sync_artwork_pixels();
+        changed
     }
 
     /// Directly configures Music state, optional bounded artwork, and clock for headless scenes.
@@ -287,29 +281,38 @@ impl NotchShellState {
         now_secs: f64,
     ) {
         self.media_pause_grace = None;
-        let (accent, has_artwork) = match artwork {
-            Some(art) => {
-                let accent = art.accent;
-                self.music_visuals
-                    .set_artwork(art.width, art.height, art.rgba);
-                (accent, true)
-            }
-            None => {
-                self.music_visuals.clear_artwork();
-                (OklchAccent::DEFAULT_NEUTRAL, false)
-            }
-        };
         self.machine
             .media_mut()
-            .set_for_scene(track, accent, has_artwork);
+            .set_for_scene(track, artwork, now_secs);
         self.next_spectrum_due = None;
         self.next_scrubber_due = None;
+        self.sync_artwork_pixels();
         self.music_visuals.sync_from_track(
             self.machine.media().track(),
             now_secs,
             true,
+            Some(self.machine.media().clock()),
             self.motion_spec(),
         );
+    }
+
+    /// Re-uploads the retained cover into the GPU slot after Deep Dormant/reopen, and
+    /// clears it when a real track change or source clear removed the current cover.
+    fn sync_artwork_pixels(&mut self) {
+        if self.machine.is_dormant() {
+            return;
+        }
+        let fingerprint = self.machine.media().artwork_fingerprint();
+        if let Some(artwork) = self.machine.media().artwork() {
+            if self.music_visuals.artwork_fingerprint() != Some(artwork.fingerprint) {
+                let (width, height) = (artwork.width, artwork.height);
+                let rgba = artwork.rgba.clone();
+                self.music_visuals
+                    .set_artwork(width, height, rgba, artwork.fingerprint);
+            }
+        } else if fingerprint.is_none() && self.music_visuals.artwork_pixel_size() != (1, 1) {
+            self.music_visuals.clear_artwork();
+        }
     }
 
     pub(crate) fn handle_music_scrub_drag(&mut self, drag: &Drag, tx: &mut Tx) {
@@ -463,10 +466,12 @@ impl NotchShellState {
                 self.machine.media().track(),
                 now,
                 entered_compact_music,
+                Some(self.machine.media().clock()),
                 self.motion_spec(),
             );
             self.schedule_music_live_tick_if_needed(now, tx);
         }
+        self.sync_artwork_pixels();
 
         self.machine.phase() != prev_phase
             || self.machine.geometry() != prev_geom
@@ -660,7 +665,8 @@ impl NotchShellState {
             | PlatformCommand::OpenSettings { .. }
             | PlatformCommand::QuitApp
             | PlatformCommand::SendMediaCommand { .. }
-            | PlatformCommand::SetUniversalMediaRemote { .. }) => {
+            | PlatformCommand::SetUniversalMediaRemote { .. }
+            | PlatformCommand::ProbeMediaNowPlaying) => {
                 if let Some(sink) = &self.command_sink {
                     sink(other);
                 }
@@ -770,7 +776,11 @@ impl NotchShellState {
                         tx.wake_at(due);
                     }
                     _ => {
-                        self.music_visuals.tick_scrubber(track, now);
+                        self.music_visuals.tick_scrubber(
+                            track,
+                            now,
+                            Some(self.machine.media().clock()),
+                        );
                         if !changed {
                             tx.live_only();
                         }

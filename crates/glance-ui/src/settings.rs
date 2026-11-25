@@ -1445,6 +1445,11 @@ fn media_and_calendar_tab(
             palette.status_sand,
             "Waiting for the first now-playing snapshot.",
         ),
+        glance_core::media_adapter::MediaHelperStatus::Probing => (
+            "Probing now playing…".to_string(),
+            palette.status_sand,
+            "Looking for the active track after the notch opened.",
+        ),
         glance_core::media_adapter::MediaHelperStatus::Active => (
             helper
                 .memory_bytes
