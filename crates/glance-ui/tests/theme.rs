@@ -158,6 +158,7 @@ fn soft_studio_text_status_and_focus_meet_wcag_aa() {
             ("canvas", p.canvas_bg),
             ("card", p.surface_card),
             ("sidebar", p.sidebar_bg),
+            ("raised", p.surface_raised),
         ] {
             for (ink_name, ink) in [
                 ("primary", p.ink_primary),
@@ -191,11 +192,13 @@ fn soft_studio_text_status_and_focus_meet_wcag_aa() {
             ("sand", p.status_sand),
             ("clay", p.status_clay),
         ] {
-            let ratio = contrast(status, p.surface_card);
-            assert!(
-                ratio >= 4.5,
-                "{appearance}.{name} status on a card is {ratio:.2}:1, below 4.5:1"
-            );
+            for (surface, bg) in [("card", p.surface_card), ("raised", p.surface_raised)] {
+                let ratio = contrast(status, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{appearance}.{name} status on {surface} is {ratio:.2}:1, below 4.5:1"
+                );
+            }
         }
         let focus = contrast(p.focus, p.surface_card);
         assert!(
