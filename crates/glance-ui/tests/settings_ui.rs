@@ -10,15 +10,16 @@ use glance_core::platform::SettingsTab;
 use glance_core::settings::SettingsAction;
 use glance_core::telemetry::MemoryTelemetry;
 use glance_ui::settings::{
-    KEY_SETTINGS_BTN_FORCE_DEEP_DORMANT, KEY_SETTINGS_BTN_REFRESH,
-    KEY_SETTINGS_CALENDAR_REQUEST_BTN, KEY_SETTINGS_CLOSE_BTN, KEY_SETTINGS_DORMANT_120,
-    KEY_SETTINGS_DRAG_HEADER, KEY_SETTINGS_FS_NOW_PLAYING, KEY_SETTINGS_HOVER_INC,
-    KEY_SETTINGS_MEDIA_HELPER_STATUS, KEY_SETTINGS_NAV_GENERAL, KEY_SETTINGS_NAV_MEDIA,
-    KEY_SETTINGS_NAV_MEMORY, KEY_SETTINGS_ROOT, KEY_SETTINGS_TOGGLE_AUTO_SWITCH,
-    KEY_SETTINGS_TOGGLE_CALENDAR, KEY_SETTINGS_TOGGLE_CAPTURE, KEY_SETTINGS_TOGGLE_MEDIAREMOTE,
-    KEY_SETTINGS_TOGGLE_MENUBAR, SETTINGS_WINDOW_SIZE, SETTLE_SAMPLE_SECS, SettingsWindowState,
-    on_close, on_key, on_visibility, poll, view,
+    APP_VERSION_LABEL, KEY_SETTINGS_BTN_FORCE_DEEP_DORMANT, KEY_SETTINGS_BTN_REFRESH,
+    KEY_SETTINGS_CALENDAR_PRIVACY_BTN, KEY_SETTINGS_CALENDAR_REQUEST_BTN, KEY_SETTINGS_CLOSE_BTN,
+    KEY_SETTINGS_DORMANT_120, KEY_SETTINGS_DRAG_HEADER, KEY_SETTINGS_FS_NOW_PLAYING,
+    KEY_SETTINGS_HOVER_INC, KEY_SETTINGS_MEDIA_HELPER_STATUS, KEY_SETTINGS_NAV_GENERAL,
+    KEY_SETTINGS_NAV_MEDIA, KEY_SETTINGS_NAV_MEMORY, KEY_SETTINGS_ROOT,
+    KEY_SETTINGS_TOGGLE_AUTO_SWITCH, KEY_SETTINGS_TOGGLE_CALENDAR, KEY_SETTINGS_TOGGLE_CAPTURE,
+    KEY_SETTINGS_TOGGLE_MEDIAREMOTE, KEY_SETTINGS_TOGGLE_MENUBAR, SETTINGS_WINDOW_SIZE,
+    SETTLE_SAMPLE_SECS, SettingsWindowState, on_close, on_key, on_visibility, poll, view,
 };
+use glance_ui::theme::Palette;
 use rune::{Env, Runtime};
 
 fn sample_displays() -> Vec<DisplayGeometry> {
@@ -51,6 +52,16 @@ fn sample_displays() -> Vec<DisplayGeometry> {
 }
 
 fn make_settings_runtime() -> (
+    Runtime<SettingsWindowState>,
+    Arc<Mutex<Vec<SettingsAction>>>,
+    Arc<AtomicU64>,
+) {
+    make_settings_runtime_for_appearance(true)
+}
+
+fn make_settings_runtime_for_appearance(
+    dark: bool,
+) -> (
     Runtime<SettingsWindowState>,
     Arc<Mutex<Vec<SettingsAction>>>,
     Arc<AtomicU64>,
@@ -95,7 +106,7 @@ fn make_settings_runtime() -> (
         NotchPhase::WarmDormant,
     );
 
-    let mut rt = Runtime::new(state, view, SETTINGS_WINDOW_SIZE, Env::new(true, 2.0));
+    let mut rt = Runtime::new(state, view, SETTINGS_WINDOW_SIZE, Env::new(dark, 2.0));
     rt.poll = Some(poll);
     rt.on_key = Some(on_key);
     rt.frame(0.0);
@@ -125,6 +136,19 @@ fn has_text(rt: &Runtime<SettingsWindowState>, needle: &str) -> bool {
     rt.elements()
         .iter()
         .any(|element| element.text.as_deref() == Some(needle))
+}
+
+fn has_text_containing(rt: &Runtime<SettingsWindowState>, needle: &str) -> bool {
+    rt.elements()
+        .iter()
+        .any(|element| element.text.as_deref().is_some_and(|t| t.contains(needle)))
+}
+
+fn element(rt: &Runtime<SettingsWindowState>, key: &str) -> rune::ElementInfo {
+    rt.elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing element {key:?}"))
 }
 
 #[test]
@@ -565,5 +589,140 @@ fn media_tab_discloses_browser_system_helper_status_and_measured_memory() {
     assert_eq!(
         rt.state.model().media_helper().status,
         MediaHelperStatus::Unavailable
+    );
+}
+
+#[test]
+fn settings_version_is_current_in_both_appearances() {
+    assert_eq!(APP_VERSION_LABEL, "1.2.0");
+    for dark in [false, true] {
+        let (mut rt, _actions, _samples) = make_settings_runtime_for_appearance(dark);
+        rt.update(|state, tx| state.open_on_tab(SettingsTab::General, tx));
+        rt.frame(1.0 / 60.0);
+        assert!(
+            has_text(&rt, "1.2.0"),
+            "Settings must show the current version label"
+        );
+        assert!(
+            !has_text(&rt, "1.0.0"),
+            "the stale 1.0.0 version label must be gone"
+        );
+    }
+}
+
+#[test]
+fn settings_tabs_follow_light_and_dark_appearance_without_overflow() {
+    for dark in [false, true] {
+        let palette = Palette::for_appearance(dark);
+        let (mut rt, _actions, _samples) = make_settings_runtime_for_appearance(dark);
+        rt.update(|state, tx| state.open_on_tab(SettingsTab::General, tx));
+        rt.frame(1.0 / 60.0);
+
+        let root = element(&rt, KEY_SETTINGS_ROOT);
+        assert_eq!(root.rect, [0.0, 0.0, 720.0, 500.0]);
+        assert_eq!(
+            root.fill, palette.canvas_bg,
+            "the Settings canvas must resolve from the system appearance"
+        );
+        let nav_general = element(&rt, KEY_SETTINGS_NAV_GENERAL);
+        assert_eq!(
+            nav_general.fill, palette.accent,
+            "the selected nav pill must use the one dusty-peach accent"
+        );
+
+        for (tab, nav_key) in [
+            (SettingsTab::General, KEY_SETTINGS_NAV_GENERAL),
+            (SettingsTab::MediaAndCalendar, KEY_SETTINGS_NAV_MEDIA),
+            (SettingsTab::MemoryAndPerformance, KEY_SETTINGS_NAV_MEMORY),
+        ] {
+            if rt.state.model().active_tab() != tab {
+                click_key(&mut rt, nav_key);
+            }
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.model().active_tab(), tab);
+            assert!(
+                rt.elements().iter().all(|e| e.blur == 0.0),
+                "{tab:?} must stay on the single uber pass (zero blurs)"
+            );
+            for e in rt.elements() {
+                let [x, y, w, h] = e.rect;
+                if e.text.is_some() && w > 0.0 && h > 0.0 {
+                    assert!(
+                        x >= -0.5
+                            && y >= -0.5
+                            && x + w <= SETTINGS_WINDOW_SIZE.0 + 0.5
+                            && y + h <= SETTINGS_WINDOW_SIZE.1 + 0.5,
+                        "{tab:?} text {:?} overflows 720x500: rect={:?}",
+                        e.text,
+                        e.rect
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn settings_reduce_motion_disables_the_motion_speed_row_without_hiding_it() {
+    let (mut rt, _actions, _samples) = make_settings_runtime();
+    rt.set_system_reduced_motion(true);
+    rt.update(|state, tx| state.open_on_tab(SettingsTab::General, tx));
+    rt.frame(1.0 / 60.0);
+
+    assert!(
+        has_text(&rt, "Animation Speed"),
+        "the motion-speed row must survive Reduce Motion"
+    );
+    assert!(
+        has_text(&rt, "Locked"),
+        "Reduce Motion must visibly disable the speed row"
+    );
+    assert!(
+        has_text(&rt, "Reduce Motion is on"),
+        "the row detail must explain why the control is disabled"
+    );
+    assert!(
+        has_text(&rt, "1.0×"),
+        "the persisted speed value stays visible while disabled"
+    );
+    for key in [
+        "settings-motion-calm",
+        "settings-motion-balanced",
+        "settings-motion-snappy",
+    ] {
+        assert!(
+            rt.presented(key).is_some(),
+            "disabled motion detent {key} must still render"
+        );
+    }
+}
+
+#[test]
+fn settings_media_and_calendar_error_states_are_visible_and_actionable() {
+    let (mut rt, _actions, _samples) = make_settings_runtime();
+    rt.update(|state, tx| {
+        state
+            .model_mut()
+            .sync_media_helper(MediaHelperInfo::unavailable("health check failed", None));
+        state.model_mut().sync_from_notch(
+            AppConfig::default(),
+            sample_displays(),
+            CalendarAuthStatus::Denied,
+            NotchPhase::WarmDormant,
+        );
+        state.open_on_tab(SettingsTab::MediaAndCalendar, tx);
+    });
+    rt.frame(1.0 / 60.0);
+
+    assert!(has_text_containing(&rt, "Unavailable"));
+    assert!(
+        has_text(&rt, "Glance retries when audio starts again."),
+        "the unavailable helper must explain recovery"
+    );
+    assert!(has_text(&rt, "Denied"));
+    assert!(has_text(&rt, "Open Privacy Settings"));
+    assert!(
+        rt.presented(KEY_SETTINGS_CALENDAR_PRIVACY_BTN).is_some(),
+        "denied calendar access must offer the privacy-settings action"
     );
 }

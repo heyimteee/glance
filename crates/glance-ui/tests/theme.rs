@@ -1,7 +1,7 @@
 use glance_core::calendar::CalendarColor;
 use glance_core::media::OklchAccent;
-use glance_ui::theme;
-use rune::Color;
+use glance_ui::theme::{self, Palette};
+use rune::{Color, Family};
 
 fn assert_valid_color(c: Color, name: &str) {
     for (ch, v) in [("r", c.r), ("g", c.g), ("b", c.b), ("a", c.a)] {
@@ -28,44 +28,246 @@ fn srgb_channel_spread(c: Color) -> f32 {
     r.max(g).max(b) - r.min(g).min(b)
 }
 
-#[test]
-fn palette_tokens_are_valid_warm_obsidian_and_never_neon() {
-    let tokens = [
-        ("notch_black", theme::NOTCH_BLACK),
-        ("canvas_bg", theme::canvas_bg()),
-        ("sidebar_bg", theme::sidebar_bg()),
-        ("surface_card", theme::surface_card()),
-        ("surface_raised", theme::surface_raised()),
-        ("surface_well", theme::surface_well()),
-        ("ink_primary", theme::ink_primary()),
-        ("ink_secondary", theme::ink_secondary()),
-        ("ink_tertiary", theme::ink_tertiary()),
-        ("ink_inverse", theme::ink_inverse()),
-        ("accent_platinum", theme::accent_platinum()),
-        ("accent_slate", theme::accent_slate()),
-        ("status_sage", theme::status_sage()),
-        ("status_sand", theme::status_sand()),
-        ("status_clay", theme::status_clay()),
-        ("hairline_subtle", theme::hairline_subtle()),
-    ];
+/// WCAG relative luminance. Rune stores linear sRGB, so the coefficients apply directly.
+fn relative_luminance(c: Color) -> f32 {
+    (0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b).clamp(0.0, 1.0)
+}
 
-    for (name, color) in tokens {
-        assert_valid_color(color, name);
-        // No token may be a hyper-saturated neon (e.g. #0A84FF has sRGB spread = 0.96).
+fn contrast(a: Color, b: Color) -> f32 {
+    let (la, lb) = (relative_luminance(a), relative_luminance(b));
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn palette_tokens(p: Palette) -> [(&'static str, Color); 19] {
+    [
+        ("canvas_bg", p.canvas_bg),
+        ("sidebar_bg", p.sidebar_bg),
+        ("surface_card", p.surface_card),
+        ("surface_raised", p.surface_raised),
+        ("surface_well", p.surface_well),
+        ("ink_primary", p.ink_primary),
+        ("ink_secondary", p.ink_secondary),
+        ("ink_tertiary", p.ink_tertiary),
+        ("on_accent", p.on_accent),
+        ("accent", p.accent),
+        ("accent_hover", p.accent_hover),
+        ("accent_pressed", p.accent_pressed),
+        ("status_sage", p.status_sage),
+        ("status_sand", p.status_sand),
+        ("status_clay", p.status_clay),
+        ("hairline", p.hairline),
+        ("focus", p.focus),
+        ("knob", p.knob),
+        ("notch_black", theme::NOTCH_BLACK),
+    ]
+}
+
+#[test]
+fn soft_studio_palettes_are_valid_flat_and_never_neon() {
+    for (appearance, p) in [("light", Palette::light()), ("dark", Palette::dark())] {
+        for (name, color) in palette_tokens(p) {
+            assert_valid_color(color, &format!("{appearance}.{name}"));
+        }
+
+        // Neutral surfaces stay within a narrow, warm channel spread; only the accent and
+        // semantic status inks may carry noticeable chroma.
+        for (name, color) in [
+            ("canvas_bg", p.canvas_bg),
+            ("sidebar_bg", p.sidebar_bg),
+            ("surface_card", p.surface_card),
+            ("surface_raised", p.surface_raised),
+            ("surface_well", p.surface_well),
+            ("ink_primary", p.ink_primary),
+            ("ink_secondary", p.ink_secondary),
+            ("ink_tertiary", p.ink_tertiary),
+        ] {
+            assert!(
+                srgb_channel_spread(color) < 0.12,
+                "{appearance}.{name} must be a warm neutral, spread={:.3}",
+                srgb_channel_spread(color)
+            );
+        }
+        for (name, color) in [
+            ("accent", p.accent),
+            ("accent_hover", p.accent_hover),
+            ("accent_pressed", p.accent_pressed),
+            ("status_sage", p.status_sage),
+            ("status_sand", p.status_sand),
+            ("status_clay", p.status_clay),
+        ] {
+            assert!(
+                srgb_channel_spread(color) < 0.55,
+                "{appearance}.{name} is too saturated for Soft Studio, spread={:.3}",
+                srgb_channel_spread(color)
+            );
+        }
+
+        // One accent, three semantic inks: every status is distinct from the accent.
+        assert_ne!(p.accent, p.status_sage);
+        assert_ne!(p.accent, p.status_sand);
+        assert_ne!(p.accent, p.status_clay);
+        assert_ne!(p.status_sage, p.status_sand);
+        assert_ne!(p.status_sand, p.status_clay);
+    }
+}
+
+#[test]
+fn soft_studio_surfaces_keep_a_readable_luminance_order() {
+    for (appearance, p) in [("light", Palette::light()), ("dark", Palette::dark())] {
+        let lum = |c: Color| relative_luminance(c);
+        let card = lum(p.surface_card);
+        let canvas = lum(p.canvas_bg);
+        let sidebar = lum(p.sidebar_bg);
+        let raised = lum(p.surface_raised);
+        let well = lum(p.surface_well);
+
         assert!(
-            srgb_channel_spread(color) < 0.42,
-            "token {name} is overly saturated (sRGB spread={:.3})",
-            srgb_channel_spread(color)
+            well < sidebar,
+            "{appearance}: well must sit below the sidebar"
+        );
+        assert!(
+            sidebar < canvas,
+            "{appearance}: sidebar must sit below the canvas"
+        );
+        assert!(
+            canvas < card,
+            "{appearance}: cards must lift off the canvas"
+        );
+        assert!(
+            (card - raised).abs() < 0.16,
+            "{appearance}: raised fill must stay close to the card (flat, no emboss)"
+        );
+
+        // Ink recedes primary -> secondary -> tertiary.
+        assert!(
+            contrast(p.ink_primary, p.surface_card) > contrast(p.ink_secondary, p.surface_card),
+            "{appearance}: primary ink must lead secondary ink"
+        );
+        assert!(
+            contrast(p.ink_secondary, p.surface_card) > contrast(p.ink_tertiary, p.surface_card),
+            "{appearance}: secondary ink must lead tertiary ink"
         );
     }
+}
 
-    // Surface luminance climbs monotonically from sidebar -> canvas -> card -> raised -> primary ink.
-    assert!(theme::sidebar_bg().r < theme::canvas_bg().r);
-    assert!(theme::canvas_bg().r < theme::surface_card().r);
-    assert!(theme::surface_card().r < theme::surface_raised().r);
-    assert!(theme::surface_raised().r < theme::ink_tertiary().r);
-    assert!(theme::ink_tertiary().r < theme::ink_secondary().r);
-    assert!(theme::ink_secondary().r < theme::ink_primary().r);
+#[test]
+fn soft_studio_text_status_and_focus_meet_wcag_aa() {
+    for (appearance, p) in [("light", Palette::light()), ("dark", Palette::dark())] {
+        for (name, bg) in [
+            ("canvas", p.canvas_bg),
+            ("card", p.surface_card),
+            ("sidebar", p.sidebar_bg),
+        ] {
+            for (ink_name, ink) in [
+                ("primary", p.ink_primary),
+                ("secondary", p.ink_secondary),
+                ("tertiary", p.ink_tertiary),
+            ] {
+                let ratio = contrast(ink, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{appearance}.{ink_name} on {name} is {ratio:.2}:1, below WCAG AA 4.5:1"
+                );
+            }
+        }
+        assert!(
+            contrast(p.ink_primary, p.surface_card) >= 7.0,
+            "{appearance}: primary ink should reach AAA on cards"
+        );
+        for (name, accent) in [
+            ("accent", p.accent),
+            ("accent_hover", p.accent_hover),
+            ("accent_pressed", p.accent_pressed),
+        ] {
+            let ratio = contrast(p.on_accent, accent);
+            assert!(
+                ratio >= 4.5,
+                "{appearance}.{name} text contrast is {ratio:.2}:1, below 4.5:1"
+            );
+        }
+        for (name, status) in [
+            ("sage", p.status_sage),
+            ("sand", p.status_sand),
+            ("clay", p.status_clay),
+        ] {
+            let ratio = contrast(status, p.surface_card);
+            assert!(
+                ratio >= 4.5,
+                "{appearance}.{name} status on a card is {ratio:.2}:1, below 4.5:1"
+            );
+        }
+        let focus = contrast(p.focus, p.surface_card);
+        assert!(
+            focus >= 3.0,
+            "{appearance}: focus ring is {focus:.2}:1, below 3:1"
+        );
+        let hairline = contrast(p.hairline, p.surface_card);
+        assert!(
+            (1.15..=2.2).contains(&hairline),
+            "{appearance}: hairline {hairline:.2}:1 must be visible but quiet"
+        );
+    }
+}
+
+#[test]
+fn palette_follows_the_system_appearance() {
+    let light = Palette::for_appearance(false);
+    let dark = Palette::for_appearance(true);
+    assert!(!light.is_dark);
+    assert!(dark.is_dark);
+    assert_eq!(light, Palette::light());
+    assert_eq!(dark, Palette::dark());
+    assert_ne!(light.canvas_bg, dark.canvas_bg);
+    assert_eq!(Palette::default(), Palette::light());
+}
+
+#[test]
+fn typography_uses_rounded_headings_body_text_and_tabular_numbers() {
+    let heading = theme::heading(20.0, 650.0);
+    assert_eq!(heading.family, Family::Named("SF Pro Rounded"));
+    assert_eq!(heading.size, 20.0);
+    assert_eq!(heading.weight, 650.0);
+
+    let body = theme::body(12.0, 550.0);
+    assert_eq!(body.family, Family::Sans);
+    assert_eq!(body.size, 12.0);
+
+    let number = theme::number(30.0, 600.0);
+    assert_eq!(number.family, Family::Mono);
+    assert_eq!(number.features, "'tnum' 1");
+}
+
+#[test]
+fn settings_path_has_no_specular_emboss_glass_or_gradient_tokens() {
+    let source = include_str!("../src/settings.rs");
+    for banned in [
+        "border_gradient",
+        "box_shadow",
+        "border_specular",
+        "accent_platinum",
+        "accent_slate",
+        ".blur(",
+        "Shadow",
+        "linear_gradient",
+        "radial_gradient",
+        "surface_card()",
+        "canvas_bg()",
+        "ink_primary()",
+    ] {
+        assert!(
+            !source.contains(banned),
+            "the Settings path must not use `{banned}` any more"
+        );
+    }
+    assert!(
+        source.contains("Palette::for_appearance(cx.system_dark())"),
+        "Settings must resolve its palette from the system appearance"
+    );
+    assert!(
+        source.contains("cx.focus_ring"),
+        "Settings must set a visible focus ring"
+    );
 }
 
 #[test]
@@ -88,7 +290,7 @@ fn harmonize_artwork_accent_desaturates_neon_cover_art_to_quiet_gallery_tone() {
             srgb_channel_spread(harmonized)
         );
         // Readable lightness floor/ceiling (OKLCH L in 0.66..=0.76 -> linear luminance ~0.26..=0.56).
-        let luma = 0.2126 * harmonized.r + 0.7152 * harmonized.g + 0.0722 * harmonized.b;
+        let luma = relative_luminance(harmonized);
         assert!(
             (0.20..=0.62).contains(&luma),
             "{label} harmonized luminance {luma:.3} outside quiet gallery band"

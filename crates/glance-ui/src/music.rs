@@ -361,19 +361,19 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
             .radius(5.5)
             .continuous_corners()
             .pixels_fit(&visuals.artwork, SurfaceFit::Fill)
-            .border(0.85, theme::ink_primary().alpha(0.16))
+            .border(0.85, theme::notch::ink_primary().alpha(0.16))
     } else {
         el().key(KEY_COMPACT_ART)
             .size(22.0, 22.0)
             .radius(5.5)
             .continuous_corners()
-            .fill(theme::notch_well_fill())
-            .border(0.85, theme::border_subtle())
+            .fill(theme::notch::notch_well_fill())
+            .border(0.85, theme::notch::border_subtle())
             .center()
             .child(icons::icon(
                 &icons::MUSIC_NOTE_ICON,
                 11.5,
-                theme::ink_secondary(),
+                theme::notch::ink_secondary(),
             ))
     };
 
@@ -381,10 +381,10 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
         if media.track().is_some() {
             theme::harmonize_artwork_accent(accent, 0.90)
         } else {
-            theme::ink_primary().alpha(0.82)
+            theme::notch::ink_primary().alpha(0.82)
         }
     } else {
-        theme::ink_tertiary().alpha(0.70)
+        theme::notch::ink_tertiary().alpha(0.70)
     };
 
     let mut spectrum = el()
@@ -445,8 +445,8 @@ fn build_player_card(state: &NotchShellState) -> El {
             .pixels_fit(&visuals.artwork, SurfaceFit::Fill)
             .border_gradient(
                 1.0,
-                theme::ink_primary().alpha(0.18),
-                theme::ink_primary().alpha(0.05),
+                theme::notch::ink_primary().alpha(0.18),
+                theme::notch::ink_primary().alpha(0.05),
             )
             .box_shadow(Shadow {
                 x: 0.0,
@@ -461,11 +461,11 @@ fn build_player_card(state: &NotchShellState) -> El {
             .size(48.0, 48.0)
             .radius(10.0)
             .continuous_corners()
-            .fill(theme::notch_well_fill())
+            .fill(theme::notch::notch_well_fill())
             .border_gradient(
                 1.0,
-                theme::border_specular_top(),
-                theme::border_specular_bottom(),
+                theme::notch::border_specular_top(),
+                theme::notch::border_specular_bottom(),
             )
             .box_shadow(Shadow {
                 x: 0.0,
@@ -479,7 +479,7 @@ fn build_player_card(state: &NotchShellState) -> El {
             .child(icons::icon(
                 &icons::MUSIC_NOTE_ICON,
                 20.0,
-                theme::ink_secondary(),
+                theme::notch::ink_secondary(),
             ))
     };
 
@@ -493,7 +493,7 @@ fn build_player_card(state: &NotchShellState) -> El {
     let status_color = if playing {
         theme::harmonize_artwork_accent(accent, 0.86)
     } else {
-        theme::ink_tertiary()
+        theme::notch::ink_tertiary()
     };
 
     let meta_col = col()
@@ -508,14 +508,14 @@ fn build_player_card(state: &NotchShellState) -> El {
                 &track.title
             })
             .font(TextStyle::new(12.5, 600.0))
-            .color(theme::ink_primary())
+            .color(theme::notch::ink_primary())
             .truncate(),
         )
         .child(
             text(subtitle)
                 .key(KEY_MUSIC_META_SUBTITLE)
                 .font(TextStyle::new(10.5, 450.0))
-                .color(theme::ink_secondary())
+                .color(theme::notch::ink_secondary())
                 .truncate(),
         )
         .child(
@@ -547,20 +547,20 @@ fn build_player_card(state: &NotchShellState) -> El {
                 .w(SEEK_TRACK_WIDTH)
                 .h(SEEK_TRACK_HEIGHT)
                 .radius(1.5)
-                .fill(theme::ink_primary().alpha(0.13)),
+                .fill(theme::notch::ink_primary().alpha(0.13)),
         )
         .child(
             el().key(KEY_MUSIC_SEEK_FILL)
                 .absolute(0.0, 0.0)
                 .radius(1.5)
-                .fill(theme::ink_primary().alpha(0.84))
+                .fill(theme::notch::ink_primary().alpha(0.84))
                 .live_rect(&visuals.seek_fill_rect),
         )
         .child(
             el().key(KEY_MUSIC_SEEK_THUMB)
                 .absolute(0.0, 0.0)
                 .radius(SEEK_THUMB_SIZE * 0.5)
-                .fill(theme::ink_primary())
+                .fill(theme::notch::ink_primary())
                 .box_shadow(Shadow {
                     x: 0.0,
                     y: 1.0,
@@ -575,14 +575,14 @@ fn build_player_card(state: &NotchShellState) -> El {
     let elapsed_el = text("")
         .live_text(&visuals.elapsed_label)
         .font(TextStyle::new(9.5, 500.0))
-        .color(theme::ink_secondary())
+        .color(theme::notch::ink_secondary())
         .w(26.0)
         .single_line();
 
     let duration_el = text("")
         .live_text(&visuals.duration_label)
         .font(TextStyle::new(9.5, 500.0))
-        .color(theme::ink_tertiary())
+        .color(theme::notch::ink_tertiary())
         .w(26.0)
         .align(rune::Align::End)
         .single_line();
@@ -598,8 +598,8 @@ fn build_player_card(state: &NotchShellState) -> El {
         .child(duration_el);
 
     // Tactile transport bar with warm-platinum Play/Pause hero disc and dark inverse glyph.
-    let active_tint = theme::accent_platinum();
-    let muted_tint = theme::ink_tertiary();
+    let active_tint = theme::notch::accent_platinum();
+    let muted_tint = theme::notch::ink_tertiary();
 
     let shuffle_btn = transport_icon_button(
         KEY_MUSIC_BTN_SHUFFLE,
@@ -618,7 +618,7 @@ fn build_player_card(state: &NotchShellState) -> El {
         KEY_MUSIC_BTN_PREV,
         &icons::PREV_TRACK_ICON,
         13.0,
-        theme::ink_primary().alpha(0.88),
+        theme::notch::ink_primary().alpha(0.88),
         false,
         MediaCommand::PreviousTrack,
     );
@@ -627,8 +627,8 @@ fn build_player_card(state: &NotchShellState) -> El {
         .key(KEY_MUSIC_BTN_PLAY_PAUSE)
         .size(28.0, 28.0)
         .radius(14.0)
-        .fill(theme::accent_platinum())
-        .hover(theme::ink_primary())
+        .fill(theme::notch::accent_platinum())
+        .hover(theme::notch::ink_primary())
         .box_shadow(Shadow {
             x: 0.0,
             y: 2.0,
@@ -657,14 +657,14 @@ fn build_player_card(state: &NotchShellState) -> El {
                 &icons::PLAY_ICON
             },
             12.0,
-            theme::ink_inverse(),
+            theme::notch::ink_inverse(),
         ));
 
     let next_btn = transport_icon_button(
         KEY_MUSIC_BTN_NEXT,
         &icons::NEXT_TRACK_ICON,
         13.0,
-        theme::ink_primary().alpha(0.88),
+        theme::notch::ink_primary().alpha(0.88),
         false,
         MediaCommand::NextTrack,
     );
@@ -698,7 +698,7 @@ fn build_player_card(state: &NotchShellState) -> El {
     let glow_stops = [
         (0.0, theme::harmonize_artwork_accent(accent, 0.14)),
         (0.50, theme::harmonize_artwork_accent(accent, 0.045)),
-        (1.0, theme::notch_card_fill()),
+        (1.0, theme::notch::notch_card_fill()),
     ];
 
     col()
@@ -712,8 +712,8 @@ fn build_player_card(state: &NotchShellState) -> El {
         .radial_gradient([0.14, 0.24], RadialRadius([0.96, 1.25]), glow_stops)
         .border_gradient(
             1.0,
-            theme::border_specular_top(),
-            theme::border_specular_bottom(),
+            theme::notch::border_specular_top(),
+            theme::notch::border_specular_bottom(),
         )
         .justify_between()
         .gap(3.0)
@@ -734,7 +734,7 @@ fn transport_icon_button(
         .key(key)
         .size(24.0, 24.0)
         .radius(7.0)
-        .hover(theme::ink_primary().alpha(0.09))
+        .hover(theme::notch::ink_primary().alpha(0.09))
         .press_scale(0.92)
         .cursor(Cursor::Pointer)
         .center()
@@ -766,11 +766,11 @@ fn empty_player_card() -> El {
         .py(12.0)
         .radius(14.0)
         .continuous_corners()
-        .fill(theme::notch_card_fill())
+        .fill(theme::notch::notch_card_fill())
         .border_gradient(
             1.0,
-            theme::border_specular_top(),
-            theme::border_specular_bottom(),
+            theme::notch::border_specular_top(),
+            theme::notch::border_specular_bottom(),
         )
         .justify_center()
         .items_start()
@@ -782,19 +782,19 @@ fn empty_player_card() -> El {
                 .child(icons::icon(
                     &icons::MUSIC_NOTE_ICON,
                     13.0,
-                    theme::ink_secondary(),
+                    theme::notch::ink_secondary(),
                 ))
                 .child(
                     text("Now Playing")
                         .font(TextStyle::new(12.5, 600.0))
-                        .color(theme::ink_primary())
+                        .color(theme::notch::ink_primary())
                         .single_line(),
                 ),
         )
         .child(
             text("No active media session")
                 .font(TextStyle::new(10.5, 400.0))
-                .color(theme::ink_tertiary())
+                .color(theme::notch::ink_tertiary())
                 .single_line(),
         )
 }
