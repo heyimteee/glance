@@ -6,6 +6,7 @@ pub mod config;
 pub mod display;
 pub mod machine;
 pub mod media;
+pub mod media_adapter;
 pub mod platform;
 pub mod settings;
 pub mod share;

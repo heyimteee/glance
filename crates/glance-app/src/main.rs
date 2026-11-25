@@ -930,10 +930,12 @@ fn sync_open_settings_from_overlay(
         let displays = machine.connected_displays().to_vec();
         let cal_auth = machine.calendar().auth_status();
         let phase = machine.phase();
+        let media_helper = machine.media().helper_info().clone();
         target_settings.update(move |settings, _tx| {
             settings
                 .model_mut()
                 .sync_from_notch(cfg, displays, cal_auth, phase);
+            settings.model_mut().sync_media_helper(media_helper);
         });
     });
 }
@@ -953,6 +955,7 @@ fn open_or_focus_settings_from_overlay(
         let displays = machine.connected_displays().to_vec();
         let cal_auth = machine.calendar().auth_status();
         let phase = machine.phase();
+        let media_helper = machine.media().helper_info().clone();
 
         if let Ok(mut guard) = slot.lock() {
             if let Some(existing) = guard.as_ref() {
@@ -961,6 +964,7 @@ fn open_or_focus_settings_from_overlay(
                     settings
                         .model_mut()
                         .sync_from_notch(cfg, displays, cal_auth, phase);
+                    settings.model_mut().sync_media_helper(media_helper);
                     settings.open_on_tab(tab, tx);
                 });
                 existing.window.show();
@@ -1027,6 +1031,7 @@ fn open_or_focus_settings_from_overlay(
                 settings
                     .model_mut()
                     .sync_from_notch(cfg, displays, cal_auth, phase);
+                settings.model_mut().sync_media_helper(media_helper);
                 settings.open_on_tab(tab, tx);
             });
 
@@ -1671,6 +1676,7 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
         }
 
         let media_overlay = overlay.clone();
+        let settings_slot_for_media = Arc::clone(&settings_slot);
         let media_monitor = glance_macos::media::MediaMonitor::new(
             universal_media_remote,
             Arc::new(move |update| match update {
@@ -1692,6 +1698,13 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                     media_overlay.update(move |state, tx| {
                         let _ = state.set_artwork(decoded, tx);
                     });
+                }
+                glance_macos::media::MediaUpdate::HelperStatus(info) => {
+                    let status_overlay = media_overlay.clone();
+                    media_overlay.update(move |state, tx| {
+                        let _ = state.dispatch(PlatformEvent::MediaHelperStatusChanged(info), tx);
+                    });
+                    sync_open_settings_from_overlay(&status_overlay, &settings_slot_for_media);
                 }
             }),
         );

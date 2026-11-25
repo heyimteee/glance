@@ -113,7 +113,12 @@ mod imp {
 
     /// Reads the current process's `ri_phys_footprint`, resident size, and CPU seconds.
     pub fn current_process_metrics() -> Option<ProcessMetrics> {
-        let pid = std::process::id() as i32;
+        process_metrics_for_pid(std::process::id())
+    }
+
+    /// Reads another process's `rusage_info_v4` metrics (helper RSS measurement).
+    pub fn process_metrics_for_pid(pid: u32) -> Option<ProcessMetrics> {
+        let pid = i32::try_from(pid).ok()?;
         let mut info = MaybeUninit::<RusageInfoV4>::zeroed();
         // SAFETY: `info` matches macOS `struct rusage_info_v4` for `RUSAGE_INFO_V4`.
         let rc = unsafe { proc_pid_rusage(pid, RUSAGE_INFO_V4, info.as_mut_ptr().cast()) };
@@ -164,10 +169,18 @@ mod imp {
 }
 
 #[cfg(target_os = "macos")]
-pub use imp::{current_process_metrics, schedule_deferred_malloc_trim, trim_malloc_zones};
+pub use imp::{
+    current_process_metrics, process_metrics_for_pid, schedule_deferred_malloc_trim,
+    trim_malloc_zones,
+};
 
 #[cfg(not(target_os = "macos"))]
 pub fn current_process_metrics() -> Option<ProcessMetrics> {
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn process_metrics_for_pid(_pid: u32) -> Option<ProcessMetrics> {
     None
 }
 

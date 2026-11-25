@@ -580,6 +580,10 @@ impl NotchMachine {
                 self.on_media_artwork_updated(accent, fingerprint);
                 Effects::none()
             }
+            PlatformEvent::MediaHelperStatusChanged(info) => {
+                self.media.on_helper_status(info);
+                Effects::none()
+            }
             PlatformEvent::MediaTransport { command, now_secs } => {
                 self.on_media_transport(command, now_secs)
             }

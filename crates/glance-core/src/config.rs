@@ -87,7 +87,7 @@ pub struct AppConfig {
     pub calendar_enabled: bool,
     /// Optional allow-list of EventKit calendar identifiers (empty = all user calendars).
     pub selected_calendar_ids: Vec<String>,
-    /// Opt-in flag enabling lean universal MediaRemote tracking beyond Apple Music & Spotify.
+    /// Whether the lazy Browser & System Media helper is enabled.
     pub universal_media_remote: bool,
 }
 
@@ -104,7 +104,7 @@ impl Default for AppConfig {
             fullscreen_auto_hide: FullscreenAutoHide::AnyApp,
             calendar_enabled: false,
             selected_calendar_ids: Vec::new(),
-            universal_media_remote: false,
+            universal_media_remote: true,
         }
     }
 }
