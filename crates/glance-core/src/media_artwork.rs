@@ -18,6 +18,43 @@ use crate::media::{
 /// Number of recently played covers retained for quick back-to-back track changes.
 pub const ARTWORK_RECENT_CACHE_CAP: usize = 2;
 
+/// Delivery dedupe key for artwork crossing the platform boundary.
+///
+/// Covers are identical across many tracks in one album, so a fingerprint alone is not
+/// enough: a new track identity must always receive its cover even when the bytes match
+/// the previous track's cover. The reverse is also true: a metadata-only snapshot of the
+/// same track must not resend the same bytes to the UI.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ArtworkDeliveryDedupe {
+    last: Option<(MediaIdentity, u64)>,
+}
+
+impl ArtworkDeliveryDedupe {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Records a delivery and returns whether the caller should send it.
+    pub fn should_send(&mut self, identity: &MediaIdentity, fingerprint: u64) -> bool {
+        if self
+            .last
+            .as_ref()
+            .is_some_and(|(last_identity, last_fingerprint)| {
+                last_identity == identity && *last_fingerprint == fingerprint
+            })
+        {
+            return false;
+        }
+        self.last = Some((identity.clone(), fingerprint));
+        true
+    }
+
+    /// A real source clear forgets the last delivery so a replay sends its cover again.
+    pub fn reset(&mut self) {
+        self.last = None;
+    }
+}
+
 /// Stable identity of one media track, independent of artwork availability and source ids.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MediaIdentity {

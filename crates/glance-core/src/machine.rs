@@ -1329,10 +1329,16 @@ impl NotchMachine {
             );
         }
         if media_remote_changed {
-            effects.extend(
-                self.media
-                    .set_universal_media_remote(universal_media_remote),
-            );
+            let prev_auto_hidden = self.is_fullscreen_auto_hidden();
+            let (desired_active, media_effects) = self
+                .media
+                .set_universal_media_remote(universal_media_remote, self.media_active);
+            let active_changed = self.media_active != desired_active;
+            self.media_active = desired_active;
+            effects.extend(media_effects);
+            if active_changed || self.is_fullscreen_auto_hidden() != prev_auto_hidden {
+                effects.extend(self.reconcile_live_activity(prev_alert));
+            }
         }
         if deep_dormant_changed {
             effects.extend(self.reschedule_deep_dormant_if_needed(prev_deep_timeout));

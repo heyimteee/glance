@@ -2,7 +2,7 @@
 
 - Status: Accepted for Glance v1.2
 - Date: 2026-11-26
-- Ticket: #28
+- Ticket: #28 (v1.2 review fixes: #37)
 - Related: [ADR 0001](0001-browser-media-adapter.md)
 
 ## Context
@@ -38,11 +38,19 @@ produce metadata-only snapshots, and Deep Dormant used to clear the current artw
 - A loaded track keeps the helper through a bounded pause grace (`30 s`); no track stops
   after the short idle grace (`8 s`). Playing state is never torn down by an audio edge
   alone.
+- `track_loaded` is helper-session state, not metadata retention. It is cleared on grace
+  expiry, helper exit/retry, health failure and a missed probe, so the next audio-started
+  helper with no track always gets its confirmation stop. Metadata and artwork retention
+  stay in `MediaState`.
 - Health/start failures retry with exponential backoff (`1 s`, `2 s`, `4 s`), then fail
   closed as `Unavailable` for the current macOS version.
 - Every adapter process gets a parent-death watchdog process. Normal shutdown kills the
   child; SIGTERM/SIGKILL re-parents the watchdog, which terminates the adapter. No helper
-  survives app exit.
+  survives app exit. A watchdog that cannot spawn fails the helper start (backoff/fail
+  closed) instead of running the adapter unprotected.
+- One-shot `get`/`test` processes drain stdout **and** stderr concurrently into bounded
+  readers. An artwork-bearing JSON line larger than the pipe buffer therefore cannot
+  deadlock the probe; its `captured_at` is the spawn instant, not the post-exit time.
 - An idle helper stop is **not** a source clear. It emits no `Cleared` event, so the last
   track metadata and cover stay retained for the next probe/reopen.
 
@@ -52,10 +60,28 @@ produce metadata-only snapshots, and Deep Dormant used to clear the current artw
   ids, positions, album churn and artwork keys never define identity, so notification and
   AppleScript refresh paths resolve to the same track.
 - `ArtworkKey` is separate (fingerprint or URL).
+- Artwork delivery is deduped by `(stable track identity, content fingerprint)`, not by
+  fingerprint alone. A same-cover consecutive track still receives its cover because the
+  identity changed; a replay after a real `Cleared` receives it because the dedupe reset.
+  The adapter and the native Apple Music/Spotify worker both use this rule.
 - `ArtworkStore` keeps the current decoded cover (`<= 176×176`, `<= 126 KB`) and a bounded
   recent cache of two covers. A metadata-only snapshot never clears the current cover; a
   real track change may release it (the recent cache allows an immediate skip-back); a
   real source clear releases everything.
+- Decode bounds are checked before the full frame is allocated: encoded input `<= 16 MiB`,
+  source dimensions `<= 4096 px`, decoder working allocation `<= 64 MiB`. The final cover
+  remains `<= 176×176` / `<= 126 KB`.
+- URL artwork uses a bounded, non-blocking HTTPS fetch (3 s request timeout). URLs must be
+  HTTPS, `<= 2048` chars and point at a public host; literal loopback, private, link-local
+  and unique-local addresses are rejected. Playback metadata is delivered before the
+  asynchronous fetch starts, and the response is length-checked before copying.
+- A native distributed-notification `Player Position`/`Playback Position` is position-known
+  only when the field is present and finite. A metadata-only notification can no longer
+  claim `0:00` and re-anchor the clock.
+- Same-identity snapshots that only change position/timestamp do not bump the media
+  revision; the native clock consumes the new position without a Rune repaint.
+- Disabling Browser & System Media removes the selected MediaRemote source, clock and cover
+  immediately, even if no source-clear event follows from a stopped helper.
 - Deep Dormant trims the recent cache but keeps the current cover; reopening re-uploads it
   to the single reused GPU pixel slot. The GPU slot itself remains zero-cost while parked.
 - A source with no artwork gets a deterministic generated cover (initial + bounded pastel
@@ -64,8 +90,8 @@ produce metadata-only snapshots, and Deep Dormant used to clear the current artw
 ### Adapter contract
 
 - `parse_adapter_line_at` stamps the local receipt instant and accepts elapsed time, rate,
-  amplitude state, stable content identity, artwork bytes or an `http(s)` URL, and mime
-  type.
+  amplitude state, stable content identity, artwork bytes or a bounded public `https` URL,
+  and mime type.
 - Missing artwork is metadata-only, not a clear. Missing elapsed time marks the position
   unknown. Malformed/oversized lines and artwork are dropped without retaining bytes.
 - The MediaRemote helper keeps the existing `stream --no-diff --debounce=250` source.

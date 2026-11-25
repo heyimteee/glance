@@ -4,7 +4,8 @@ use glance_core::config::AppConfig;
 use glance_core::media::{ArtworkKey, MediaIdentity, PlaybackState};
 use glance_core::media_adapter::{
     ADAPTER_MAX_ARTWORK_BYTES, ADAPTER_MAX_LINE_BYTES, AdapterEvent, MediaHelperInfo,
-    MediaHelperStatus, parse_adapter_line, parse_adapter_line_at, system_source_label,
+    MediaHelperStatus, artwork_url_is_fetchable, parse_adapter_line, parse_adapter_line_at,
+    system_source_label,
 };
 
 const HELIUM_BUNDLE: &str = "net.imput.helium";
@@ -158,6 +159,36 @@ fn artwork_url_and_mime_are_bounded_and_http_only() {
     );
     let snapshot = parse_snapshot(&non_image_mime);
     assert!(snapshot.artwork_url.is_none());
+}
+
+#[test]
+fn artwork_urls_require_public_https_hosts() {
+    assert!(artwork_url_is_fetchable("https://example.com/cover.png"));
+    assert!(artwork_url_is_fetchable(
+        "https://cdn.example.co.uk:8443/cover.jpg?size=600"
+    ));
+    for blocked in [
+        "http://example.com/cover.png",
+        "file:///etc/passwd",
+        "https://localhost/cover.png",
+        "https://media.local/cover.png",
+        "https://127.0.0.1/cover.png",
+        "https://10.0.0.7/cover.png",
+        "https://172.16.0.3/cover.png",
+        "https://192.168.1.4/cover.png",
+        "https://169.254.20.1/cover.png",
+        "https://[::1]/cover.png",
+        "https://[fd00::1]/cover.png",
+        "https://user:pass@example.com/cover.png",
+        "https://example.com\\@127.0.0.1/cover.png",
+        "https:///cover.png",
+        "https://intranet/cover.png",
+    ] {
+        assert!(
+            !artwork_url_is_fetchable(blocked),
+            "unsafe artwork URL must be rejected: {blocked}"
+        );
+    }
 }
 
 #[test]
