@@ -9,6 +9,7 @@ use glance_core::calendar::{
     CalendarAuthStatus, CalendarDayBucket, CalendarItem, CalendarItemKind, CalendarWeekSnapshot,
     DAYS_PER_WEEK,
 };
+use glance_core::motion::MotionSpec;
 use glance_core::platform::PlatformEvent;
 use rune::{Cursor, El, ScrollSpec, TextStyle, col, el, memo, row, spacer, text};
 
@@ -43,12 +44,20 @@ const ITEM_ROW_HEIGHT: f32 = 22.0;
 pub fn view(state: &NotchShellState) -> El {
     let cal = state.machine().calendar();
     let now_secs = state.calendar_now_epoch_secs();
-    let memo_key = (cal.revision(), cal.selected_day(), now_secs.div_euclid(60));
+    let motion = state.motion_spec();
+    let memo_key = (
+        cal.revision(),
+        cal.selected_day(),
+        now_secs.div_euclid(60),
+        motion.speed(),
+    );
 
-    memo(KEY_CALENDAR_CARD, memo_key, || build_card(state, now_secs))
+    memo(KEY_CALENDAR_CARD, memo_key, || {
+        build_card(state, now_secs, motion)
+    })
 }
 
-fn build_card(state: &NotchShellState, now_secs: i64) -> El {
+fn build_card(state: &NotchShellState, now_secs: i64, motion: MotionSpec) -> El {
     let cal = state.machine().calendar();
 
     let inner = match cal.auth_status() {
@@ -60,6 +69,7 @@ fn build_card(state: &NotchShellState, now_secs: i64) -> El {
             cal.selected_day(),
             cal.week_offset_weeks(),
             now_secs,
+            motion,
         ),
     };
 
@@ -242,6 +252,7 @@ fn week_view(
     selected_day: usize,
     week_offset_weeks: i32,
     now_secs: i64,
+    motion: MotionSpec,
 ) -> El {
     let Some(snapshot) = snapshot else {
         return loading_view();
@@ -310,6 +321,7 @@ fn week_view(
             selected_day,
             today_index,
             week_offset_weeks,
+            motion,
         ))
         .child(body)
 }
@@ -341,6 +353,7 @@ fn week_bar(
     selected_day: usize,
     today_index: Option<usize>,
     week_offset_weeks: i32,
+    motion: MotionSpec,
 ) -> El {
     let mut days = row()
         .key(KEY_CALENDAR_WEEK_BAR)
@@ -359,6 +372,7 @@ fn week_bar(
             day,
             index == selected_day,
             today_index == Some(index),
+            motion,
         ));
     }
 
@@ -401,7 +415,13 @@ fn week_arrow(key: &'static str, previous: bool, week_offset: i32) -> El {
         .child(icons::icon(icon, 9.0, theme::ink_tertiary()))
 }
 
-fn day_chip(index: usize, day: &CalendarDayBucket, selected: bool, today: bool) -> El {
+fn day_chip(
+    index: usize,
+    day: &CalendarDayBucket,
+    selected: bool,
+    today: bool,
+    motion: MotionSpec,
+) -> El {
     let key = format!("calendar-day-{index}");
     let weekday_color = if selected {
         theme::ink_primary()
@@ -454,6 +474,7 @@ fn day_chip(index: usize, day: &CalendarDayBucket, selected: bool, today: bool) 
         .h(DAY_CHIP_HEIGHT)
         .radius(7.0)
         .hover(theme::ink_primary().alpha(0.07))
+        .motion(motion.calendar_selection)
         .press_scale(0.95)
         .cursor(Cursor::Pointer)
         .on_press_tx(move |s: &mut NotchShellState, tx| {

@@ -16,17 +16,19 @@ use glance_core::calendar::CalendarAuthStatus;
 use glance_core::config::{AppConfig, FullscreenAutoHide};
 use glance_core::display::DisplayGeometry;
 use glance_core::machine::NotchPhase;
+use glance_core::motion::{MotionSpec, MotionSpeedTier};
 use glance_core::platform::SettingsTab;
 use glance_core::settings::{
     DEEP_DORMANT_PRESETS_SECS, HOVER_DELAY_MS_MAX, HOVER_DELAY_MS_MIN, HOVER_DELAY_STEP_MS,
     SettingsAction, SettingsModel,
 };
 use glance_core::telemetry::{
-    BudgetHealth, MemoryTelemetry, V1MemoryCeilings, format_compact_bytes, format_mb, phase_label,
+    BudgetHealth, CURRENT_FOOTPRINT_LABEL, LIFETIME_PEAK_LABEL, MemoryTelemetry, V1MemoryCeilings,
+    format_compact_bytes, format_mb, phase_label,
 };
 use rune::{
-    Align, Color, Cursor, Cx, Drag, El, Icon, Key, KeyEvent, Phase, Shadow, TextStyle, Transition,
-    Tx, col, el, hairline, row, spacer, text,
+    Align, Color, Cursor, Cx, Drag, El, Icon, Key, KeyEvent, Phase, Shadow, SpringPair, TextStyle,
+    Transition, Tx, col, el, hairline, row, spacer, text,
 };
 
 use crate::{icons, theme};
@@ -37,10 +39,15 @@ pub const SETTINGS_WINDOW_SIZE: (f32, f32) = (720.0, 500.0);
 /// Rapid follow-up sample delay after clicking "Trim & Park Now".
 pub const FORCE_DORMANT_FOLLOWUP_SECS: f64 = 0.30;
 
+/// One-shot delay after the Memory tab becomes visible, so the readout settles past the
+/// Settings window's first-paint compositor peak. Never rescheduled into a periodic loop.
+pub const SETTLE_SAMPLE_SECS: f64 = 2.5;
+
 const PRIVACY_CALENDARS_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars";
 
 pub const KEY_SETTINGS_ROOT: &str = "settings-root";
+pub const KEY_SETTINGS_DRAG_HEADER: &str = "settings-drag-header";
 pub const KEY_SETTINGS_SIDEBAR: &str = "settings-sidebar";
 pub const KEY_SETTINGS_CONTENT: &str = "settings-content";
 
@@ -56,6 +63,13 @@ pub const KEY_SETTINGS_FS_ANY_APP: &str = "settings-fs-any-app";
 pub const KEY_SETTINGS_HOVER_SLIDER: &str = "settings-slider-hover-delay";
 pub const KEY_SETTINGS_HOVER_DEC: &str = "settings-hover-dec";
 pub const KEY_SETTINGS_HOVER_INC: &str = "settings-hover-inc";
+pub const KEY_SETTINGS_MOTION_CALM: &str = "settings-motion-calm";
+pub const KEY_SETTINGS_MOTION_BALANCED: &str = "settings-motion-balanced";
+pub const KEY_SETTINGS_MOTION_SNAPPY: &str = "settings-motion-snappy";
+pub const KEY_SETTINGS_MOTION_SPEED_VALUE: &str = "settings-motion-speed-value";
+pub const KEY_SETTINGS_MOTION_REDUCE_NOTE: &str = "settings-motion-reduce-note";
+pub const KEY_SETTINGS_MOTION_PREVIEW: &str = "settings-motion-preview";
+pub const KEY_SETTINGS_MOTION_PREVIEW_KNOB: &str = "settings-motion-preview-knob";
 pub const KEY_SETTINGS_DORMANT_15: &str = "settings-dormant-15";
 pub const KEY_SETTINGS_DORMANT_30: &str = "settings-dormant-30";
 pub const KEY_SETTINGS_DORMANT_60: &str = "settings-dormant-60";
@@ -113,10 +127,15 @@ pub struct SettingsWindowState {
     telemetry_sampler: Option<TelemetrySampler>,
     close_handler: Option<CloseHandler>,
     sample_seq: u64,
-    next_telemetry_due: Option<f64>,
+    /// One one-shot sample after the window has settled (see [`SETTLE_SAMPLE_SECS`]).
+    settle_sample_due: Option<f64>,
+    /// One rapid follow-up sample after "Trim & Park Now"; never rescheduled.
+    rapid_sample_due: Option<f64>,
     /// First unaccounted-bytes sample after the current open, so the live readout can show a
     /// true leak delta instead of the absolute OS/Metal floor.
     unaccounted_baseline: Option<i64>,
+    /// Local state for the "Preview Motion" track; never persisted and timer-free.
+    motion_preview_on: bool,
 }
 
 impl Default for SettingsWindowState {
@@ -133,8 +152,10 @@ impl SettingsWindowState {
             telemetry_sampler: None,
             close_handler: None,
             sample_seq: 0,
-            next_telemetry_due: None,
+            settle_sample_due: None,
+            rapid_sample_due: None,
             unaccounted_baseline: None,
+            motion_preview_on: false,
         }
     }
 
@@ -164,12 +185,22 @@ impl SettingsWindowState {
         &self.model
     }
 
+    /// The shared motion language for this animation-speed preference.
+    pub fn motion_spec(&self, reduced_motion: bool) -> MotionSpec {
+        self.model.motion_spec(reduced_motion)
+    }
+
+    /// Flips the local preview track without touching configuration or scheduling a timer.
+    pub fn toggle_motion_preview(&mut self) {
+        self.motion_preview_on = !self.motion_preview_on;
+    }
+
     pub fn model_mut(&mut self) -> &mut SettingsModel {
         &mut self.model
     }
 
     pub const fn has_pending_telemetry_timer(&self) -> bool {
-        self.next_telemetry_due.is_some()
+        self.settle_sample_due.is_some() || self.rapid_sample_due.is_some()
     }
 
     /// Configures deterministic scene state for headless `--window settings --scene ...` snaps.
@@ -182,7 +213,7 @@ impl SettingsWindowState {
         phase: NotchPhase,
         telemetry: MemoryTelemetry,
     ) {
-        self.next_telemetry_due = None;
+        self.cancel_telemetry_timers();
         self.model.set_visible(false);
         self.model.select_tab(tab);
         self.model
@@ -190,17 +221,19 @@ impl SettingsWindowState {
         self.model.update_telemetry(telemetry);
     }
 
-    /// Opens Settings visibly onto `tab`, immediately sampling once if `MemoryAndPerformance`.
-    pub fn open_on_tab(&mut self, tab: SettingsTab, _tx: &mut Tx) {
+    /// Opens Settings visibly onto `tab`: one immediate sample plus one one-shot settle sample
+    /// when the Memory tab is showing.
+    pub fn open_on_tab(&mut self, tab: SettingsTab, tx: &mut Tx) {
         self.model.set_visible(true);
         self.model.select_tab(tab);
-        self.sample_if_visible();
+        self.sample_if_visible(tx);
     }
 
     /// Switches tabs interactively from the sidebar.
-    pub fn select_tab(&mut self, tab: SettingsTab, _tx: &mut Tx) {
-        self.model.select_tab(tab);
-        self.sample_if_visible();
+    pub fn select_tab(&mut self, tab: SettingsTab, tx: &mut Tx) {
+        if self.model.select_tab(tab) {
+            self.sample_if_visible(tx);
+        }
     }
 
     /// Handles window visibility transitions (`App::on_visibility`).
@@ -210,9 +243,9 @@ impl SettingsWindowState {
         }
         self.model.set_visible(visible);
         if visible {
-            self.sample_if_visible();
+            self.sample_if_visible(tx);
         } else {
-            self.next_telemetry_due = None;
+            self.cancel_telemetry_timers();
             tx.settle();
         }
     }
@@ -220,7 +253,7 @@ impl SettingsWindowState {
     /// Handles window close (`App::on_close`), immediately cancelling all live telemetry timers.
     pub fn handle_close(&mut self, tx: &mut Tx) {
         self.model.set_visible(false);
-        self.next_telemetry_due = None;
+        self.cancel_telemetry_timers();
         self.unaccounted_baseline = None;
         tx.settle();
     }
@@ -251,11 +284,20 @@ impl SettingsWindowState {
         current - self.unaccounted_baseline.unwrap_or(current)
     }
 
-    /// Samples once when the Memory tab becomes visible; deliberately schedules no timer.
-    fn sample_if_visible(&mut self) {
-        self.next_telemetry_due = None;
+    fn cancel_telemetry_timers(&mut self) {
+        self.settle_sample_due = None;
+        self.rapid_sample_due = None;
+    }
+
+    /// Samples once when the Memory tab becomes visible and schedules exactly one settle sample.
+    /// Every hide, close or tab change cancels it; a fired sample schedules nothing further.
+    fn sample_if_visible(&mut self, tx: &mut Tx) {
+        self.cancel_telemetry_timers();
         if self.model.should_poll_telemetry() {
             let _ = self.sample_now();
+            let settle_due = tx.clock() + SETTLE_SAMPLE_SECS;
+            self.settle_sample_due = Some(settle_due);
+            tx.wake_at(settle_due);
         }
     }
 
@@ -273,28 +315,36 @@ impl SettingsWindowState {
         self.emit(Some(action));
         if self.model.should_poll_telemetry() {
             let rapid_due = tx.clock() + FORCE_DORMANT_FOLLOWUP_SECS;
-            self.next_telemetry_due = Some(rapid_due);
+            self.rapid_sample_due = Some(rapid_due);
             tx.wake_at(rapid_due);
         }
     }
 
-    /// Rune `poll` hook for the single Trim & Park follow-up sample; no periodic reschedule.
+    /// Rune `poll` hook for the one-shot settle and Trim & Park follow-up samples. Neither
+    /// reschedules itself, so no periodic telemetry timer can exist.
     pub fn poll_telemetry(&mut self, now: f64, tx: &mut Tx) -> bool {
         const EPS: f64 = 1e-6;
         if !self.model.should_poll_telemetry() {
-            self.next_telemetry_due = None;
+            self.cancel_telemetry_timers();
             return false;
         }
-        let Some(due) = self.next_telemetry_due else {
-            return false;
-        };
-        if now + EPS >= due {
-            self.next_telemetry_due = None;
-            self.sample_now()
-        } else {
-            tx.wake_at(due);
-            false
+        let settle_ready = self.settle_sample_due.is_some_and(|due| now + EPS >= due);
+        let rapid_ready = self.rapid_sample_due.is_some_and(|due| now + EPS >= due);
+        if settle_ready {
+            self.settle_sample_due = None;
         }
+        if rapid_ready {
+            self.rapid_sample_due = None;
+        }
+        if settle_ready || rapid_ready {
+            return self.sample_now();
+        }
+        match (self.settle_sample_due, self.rapid_sample_due) {
+            (Some(settle), Some(rapid)) => tx.wake_at(settle.min(rapid)),
+            (Some(due), None) | (None, Some(due)) => tx.wake_at(due),
+            (None, None) => {}
+        }
+        false
     }
 
     /// Requests closing Settings: the app's close handler hides the window, which releases its
@@ -357,16 +407,21 @@ pub fn on_visibility(state: &mut SettingsWindowState, visible: bool, tx: &mut Tx
 }
 
 /// Declarative Preferences window view (`720×500 pt`).
-pub fn view(state: &SettingsWindowState, _cx: &mut Cx<SettingsWindowState>) -> El {
+pub fn view(state: &SettingsWindowState, cx: &mut Cx<SettingsWindowState>) -> El {
     let active_tab = state.model.active_tab();
+    let (title, subtitle) = tab_header(active_tab);
+    let motion = state.motion_spec(cx.is_reduced_motion());
 
     let body = match active_tab {
-        SettingsTab::General => general_tab(state),
-        SettingsTab::MediaAndCalendar => media_and_calendar_tab(state),
-        SettingsTab::MemoryAndPerformance => memory_and_performance_tab(state),
-    };
+        SettingsTab::General => general_tab(state, motion),
+        SettingsTab::MediaAndCalendar => media_and_calendar_tab(state, motion),
+        SettingsTab::MemoryAndPerformance => memory_and_performance_tab(state, motion),
+    }
+    .transition(settings_tab_transition(motion));
 
-    row()
+    // A single full-width drag header makes moving the borderless window discoverable. Its
+    // only interactive control (close) is marked `.no_window_drag()` so it still presses.
+    col()
         .key(KEY_SETTINGS_ROOT)
         .w_full()
         .h_full()
@@ -376,21 +431,52 @@ pub fn view(state: &SettingsWindowState, _cx: &mut Cx<SettingsWindowState>) -> E
             theme::border_specular_top(),
             theme::border_specular_bottom(),
         )
-        .child(sidebar(state))
+        .child(page_header(title, subtitle))
         .child(
-            col()
-                .key(KEY_SETTINGS_CONTENT)
+            row()
+                .w_full()
                 .grow(1.0)
-                .shrink()
-                .h_full()
-                .px(24.0)
-                .py(18.0)
-                .transition(Transition::none())
-                .child(body),
+                .child(sidebar(state, motion))
+                .child(
+                    col()
+                        .key(KEY_SETTINGS_CONTENT)
+                        .grow(1.0)
+                        .shrink()
+                        .h_full()
+                        .px(24.0)
+                        .pt(3.0)
+                        .pb(3.0)
+                        .transition(Transition::none())
+                        .child(body),
+                ),
         )
 }
 
-fn sidebar(state: &SettingsWindowState) -> El {
+const fn tab_header(tab: SettingsTab) -> (&'static str, &'static str) {
+    match tab {
+        SettingsTab::General => (
+            "General",
+            "Display targeting, reveal timing, and privacy defaults",
+        ),
+        SettingsTab::MediaAndCalendar => (
+            "Media & Calendar",
+            "Event-driven music playback and strictly lazy EventKit schedule",
+        ),
+        SettingsTab::MemoryAndPerformance => (
+            "Memory & Performance",
+            "Apple Silicon footprint \u{00b7} includes this Settings window",
+        ),
+    }
+}
+
+fn settings_tab_transition(motion: MotionSpec) -> Transition {
+    if motion.is_reduced() {
+        return Transition::none();
+    }
+    Transition::offset(0.0, 4.0).springs(SpringPair::new(motion.settings_tab, motion.settings_tab))
+}
+
+fn sidebar(state: &SettingsWindowState, motion: MotionSpec) -> El {
     let active = state.model.active_tab();
     let phase = state.model.notch_phase();
 
@@ -452,6 +538,7 @@ fn sidebar(state: &SettingsWindowState) -> El {
             "General",
             &icons::SLIDERS_ICON,
             active == SettingsTab::General,
+            motion,
         ))
         .child(nav_item(
             KEY_SETTINGS_NAV_MEDIA,
@@ -459,6 +546,7 @@ fn sidebar(state: &SettingsWindowState) -> El {
             "Media & Calendar",
             &icons::MUSIC_NOTE_ICON,
             active == SettingsTab::MediaAndCalendar,
+            motion,
         ))
         .child(nav_item(
             KEY_SETTINGS_NAV_MEMORY,
@@ -466,6 +554,7 @@ fn sidebar(state: &SettingsWindowState) -> El {
             "Memory & Perf",
             &icons::ACTIVITY_ICON,
             active == SettingsTab::MemoryAndPerformance,
+            motion,
         ));
 
     let footer = col()
@@ -515,6 +604,7 @@ fn nav_item(
     label: &'static str,
     glyph: &'static Icon,
     selected: bool,
+    motion: MotionSpec,
 ) -> El {
     let mut btn = row()
         .key(key)
@@ -545,7 +635,7 @@ fn nav_item(
                     theme::border_specular_bottom(),
                 )
                 .matched("settings-nav-pill")
-                .motion(theme::PILL_SPRING),
+                .motion(motion.control),
         );
     }
 
@@ -596,9 +686,13 @@ fn page_header(title: &'static str, subtitle: &'static str) -> El {
         ));
 
     row()
+        .key(KEY_SETTINGS_DRAG_HEADER)
         .w_full()
         .items_start()
         .justify_between()
+        .px(24.0)
+        .pt(8.0)
+        .pb(8.0)
         .gap(12.0)
         .window_drag()
         .child(
@@ -675,6 +769,7 @@ fn setting_row(title: &'static str, detail: &'static str, control: El) -> El {
 fn toggle_switch(
     key: &'static str,
     checked: bool,
+    motion: MotionSpec,
     on_toggle: impl Fn(&mut SettingsWindowState, &mut Tx) + 'static,
 ) -> El {
     let track_fill = if checked {
@@ -716,11 +811,11 @@ fn toggle_switch(
                     color: Color::BLACK.alpha(0.28),
                     inset: false,
                 })
-                .motion(theme::TOGGLE_SPRING),
+                .motion(motion.toggle),
         )
 }
 
-fn general_tab(state: &SettingsWindowState) -> El {
+fn general_tab(state: &SettingsWindowState, motion: MotionSpec) -> El {
     let cfg = state.model.config();
     let displays = state.model.displays();
     let preferred_uuid = cfg.preferred_display_uuid.as_deref();
@@ -758,7 +853,7 @@ fn general_tab(state: &SettingsWindowState) -> El {
     }
 
     let display_section = section_card()
-        .py(8.0)
+        .py(7.0)
         .gap(5.5)
         .child(section_kicker("DISPLAY & VISIBILITY"))
         .child(display_rows)
@@ -769,6 +864,7 @@ fn general_tab(state: &SettingsWindowState) -> El {
             toggle_switch(
                 KEY_SETTINGS_TOGGLE_AUTO_SWITCH,
                 cfg.auto_switch_display,
+                motion,
                 |s, _tx| {
                     let next = !s.model.config().auto_switch_display;
                     let act = s.model.set_auto_switch_display(next);
@@ -780,7 +876,7 @@ fn general_tab(state: &SettingsWindowState) -> El {
         .child(setting_row(
             "Full-Screen Auto-Hide",
             "Hide compact pill when apps enter full screen",
-            fullscreen_segmented_control(cfg.fullscreen_auto_hide),
+            fullscreen_segmented_control(cfg.fullscreen_auto_hide, motion),
         ));
 
     // Timing & Dormancy card
@@ -852,7 +948,7 @@ fn general_tab(state: &SettingsWindowState) -> El {
         );
 
     let timing_section = section_card()
-        .py(8.0)
+        .py(7.0)
         .gap(5.5)
         .child(section_kicker("TIMING & DORMANCY"))
         .child(setting_row(
@@ -864,12 +960,22 @@ fn general_tab(state: &SettingsWindowState) -> El {
         .child(setting_row(
             "Deep Dormant Timeout",
             "Release Metal GPU surface after quiet period",
-            dormant_presets_control(cfg.deep_dormant_secs),
+            dormant_presets_control(cfg.deep_dormant_secs, motion),
+        ))
+        .child(hairline(theme::hairline_subtle()))
+        .child(setting_row(
+            "Animation Speed",
+            if motion.is_reduced() {
+                "Reduce Motion is on — animation speed is locked"
+            } else {
+                "Calm, Balanced or Snappy; tap the track to preview"
+            },
+            motion_speed_control(state, motion),
         ));
 
     // Privacy & System card
     let privacy_section = section_card()
-        .py(8.0)
+        .py(7.0)
         .gap(5.5)
         .child(section_kicker("PRIVACY & SYSTEM"))
         .child(setting_row(
@@ -878,6 +984,7 @@ fn general_tab(state: &SettingsWindowState) -> El {
             toggle_switch(
                 KEY_SETTINGS_TOGGLE_CAPTURE,
                 cfg.exclude_from_capture,
+                motion,
                 |s, _tx| {
                     let next = !s.model.config().exclude_from_capture;
                     let act = s.model.set_exclude_from_capture(next);
@@ -892,6 +999,7 @@ fn general_tab(state: &SettingsWindowState) -> El {
             toggle_switch(
                 KEY_SETTINGS_TOGGLE_MENUBAR,
                 cfg.show_menu_bar_icon,
+                motion,
                 |s, _tx| {
                     let next = !s.model.config().show_menu_bar_icon;
                     let act = s.model.set_show_menu_bar_icon(next);
@@ -904,11 +1012,7 @@ fn general_tab(state: &SettingsWindowState) -> El {
         .key("settings-tab-general")
         .w_full()
         .grow(1.0)
-        .gap(8.0)
-        .child(page_header(
-            "General",
-            "Display targeting, reveal timing, and privacy defaults",
-        ))
+        .gap(2.0)
         .child(display_section)
         .child(timing_section)
         .child(privacy_section)
@@ -937,7 +1041,7 @@ fn display_option_row(
     let mut r = row()
         .key(key)
         .w_full()
-        .h(26.0)
+        .h(25.0)
         .px(9.0)
         .radius(7.5)
         .continuous_corners()
@@ -1016,7 +1120,7 @@ fn display_option_row(
     )
 }
 
-fn fullscreen_segmented_control(current: FullscreenAutoHide) -> El {
+fn fullscreen_segmented_control(current: FullscreenAutoHide, motion: MotionSpec) -> El {
     let opts = [
         (KEY_SETTINGS_FS_NEVER, FullscreenAutoHide::Never, "Never"),
         (
@@ -1058,7 +1162,7 @@ fn fullscreen_segmented_control(current: FullscreenAutoHide) -> El {
                         theme::border_specular_bottom(),
                     )
                     .matched("settings-fs-pill")
-                    .motion(theme::PILL_SPRING),
+                    .motion(motion.control),
             );
         }
         item = item.child(
@@ -1078,7 +1182,7 @@ fn fullscreen_segmented_control(current: FullscreenAutoHide) -> El {
     seg
 }
 
-fn dormant_presets_control(current_secs: u64) -> El {
+fn dormant_presets_control(current_secs: u64, motion: MotionSpec) -> El {
     let keys = [
         KEY_SETTINGS_DORMANT_15,
         KEY_SETTINGS_DORMANT_30,
@@ -1114,7 +1218,7 @@ fn dormant_presets_control(current_secs: u64) -> El {
                         theme::border_specular_bottom(),
                     )
                     .matched("settings-dormant-pill")
-                    .motion(theme::PILL_SPRING),
+                    .motion(motion.control),
             );
         }
         item = item.child(
@@ -1131,6 +1235,123 @@ fn dormant_presets_control(current_secs: u64) -> El {
         seg = seg.child(item);
     }
     seg
+}
+
+fn motion_speed_control(state: &SettingsWindowState, motion: MotionSpec) -> El {
+    let current = state.model.config().motion_speed;
+    let reduced = motion.is_reduced();
+    let active_tier = current.tier();
+    let mut seg = row().p_seg_track().gap(2.0);
+
+    for tier in MotionSpeedTier::ALL {
+        let key = match tier {
+            MotionSpeedTier::Calm => KEY_SETTINGS_MOTION_CALM,
+            MotionSpeedTier::Balanced => KEY_SETTINGS_MOTION_BALANCED,
+            MotionSpeedTier::Snappy => KEY_SETTINGS_MOTION_SNAPPY,
+        };
+        let active = active_tier == tier;
+        let mut item = el().key(key).px(8.5).py(3.5).radius(6.0);
+        if reduced {
+            item = item.cursor(Cursor::Default);
+        } else {
+            item = item.press_scale(0.96).cursor(Cursor::Pointer).on_press_tx(
+                move |s: &mut SettingsWindowState, _tx| {
+                    let act = s.model.set_motion_speed_tier(tier);
+                    s.emit(act);
+                },
+            );
+        }
+        if active {
+            item = item.child(
+                el().key("settings-motion-active-pill")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .radius(6.0)
+                    .fill(theme::surface_raised())
+                    .border_gradient(
+                        1.0,
+                        theme::border_specular_top(),
+                        theme::border_specular_bottom(),
+                    )
+                    .matched("settings-motion-pill")
+                    .motion(motion.control),
+            );
+        }
+        item = item.child(
+            text(tier.label())
+                .font(TextStyle::new(10.0, if active { 600.0 } else { 500.0 }))
+                .color(if reduced {
+                    theme::ink_tertiary()
+                } else if active {
+                    theme::ink_primary()
+                } else {
+                    theme::ink_secondary()
+                })
+                .paint_order(1)
+                .single_line(),
+        );
+        seg = seg.child(item);
+    }
+
+    let mut control = row().items_center().gap(6.0).child(seg).child(
+        text(format!("{:.1}×", current.get()))
+            .key(KEY_SETTINGS_MOTION_SPEED_VALUE)
+            .font(TextStyle::new(10.5, 600.0))
+            .color(if reduced {
+                theme::ink_tertiary()
+            } else {
+                theme::ink_primary()
+            })
+            .w(30.0)
+            .align(Align::End)
+            .single_line(),
+    );
+    if reduced {
+        control = control.child(
+            text("Reduce Motion")
+                .key(KEY_SETTINGS_MOTION_REDUCE_NOTE)
+                .font(TextStyle::new(9.0, 550.0))
+                .color(theme::status_sand())
+                .single_line(),
+        );
+    } else {
+        control = control.child(motion_preview_control(state, motion));
+    }
+    control
+}
+
+fn motion_preview_control(state: &SettingsWindowState, motion: MotionSpec) -> El {
+    let mut track = row()
+        .key(KEY_SETTINGS_MOTION_PREVIEW)
+        .size(50.0, 20.0)
+        .padding(3.0)
+        .radius(10.0)
+        .fill(theme::surface_well())
+        .hover(theme::ink_primary().alpha(0.08))
+        .border(1.0, theme::hairline_subtle())
+        .items_center()
+        .press_scale(0.96)
+        .cursor(Cursor::Pointer)
+        .on_press_tx(|s: &mut SettingsWindowState, _tx| {
+            s.toggle_motion_preview();
+        });
+
+    let knob = el()
+        .key(KEY_SETTINGS_MOTION_PREVIEW_KNOB)
+        .size(14.0, 14.0)
+        .radius(7.0)
+        .fill(if state.motion_preview_on {
+            theme::accent_platinum()
+        } else {
+            theme::ink_secondary()
+        })
+        .motion(motion.control);
+
+    if state.motion_preview_on {
+        track = track.child(spacer()).child(knob);
+    } else {
+        track = track.child(knob).child(spacer());
+    }
+    track
 }
 
 fn step_nudge_button(
@@ -1156,7 +1377,7 @@ fn step_nudge_button(
         )
 }
 
-fn media_and_calendar_tab(state: &SettingsWindowState) -> El {
+fn media_and_calendar_tab(state: &SettingsWindowState, motion: MotionSpec) -> El {
     let cfg = state.model.config();
     let auth = state.model.calendar_auth();
     let helper = state.model.media_helper();
@@ -1255,6 +1476,7 @@ fn media_and_calendar_tab(state: &SettingsWindowState) -> El {
             toggle_switch(
                 KEY_SETTINGS_TOGGLE_MEDIAREMOTE,
                 cfg.universal_media_remote,
+                motion,
                 |s, _tx| {
                     let next = !s.model.config().universal_media_remote;
                     let act = s.model.set_universal_media_remote(next);
@@ -1365,6 +1587,7 @@ fn media_and_calendar_tab(state: &SettingsWindowState) -> El {
             toggle_switch(
                 KEY_SETTINGS_TOGGLE_CALENDAR,
                 cfg.calendar_enabled,
+                motion,
                 |s, _tx| {
                     let next = !s.model.config().calendar_enabled;
                     let act = s.model.set_calendar_enabled(next);
@@ -1428,15 +1651,11 @@ fn media_and_calendar_tab(state: &SettingsWindowState) -> El {
         .w_full()
         .grow(1.0)
         .gap(12.0)
-        .child(page_header(
-            "Media & Calendar",
-            "Event-driven music playback and strictly lazy EventKit schedule",
-        ))
         .child(media_panel)
         .child(calendar_panel)
 }
 
-fn memory_and_performance_tab(state: &SettingsWindowState) -> El {
+fn memory_and_performance_tab(state: &SettingsWindowState, _motion: MotionSpec) -> El {
     let t = state.model.telemetry();
     let health = t.budget_health();
     let health_tint = health_color(health);
@@ -1462,12 +1681,18 @@ fn memory_and_performance_tab(state: &SettingsWindowState) -> El {
                 .child(
                     col()
                         .gap(1.5)
-                        .child(section_kicker("PHYSICAL FOOTPRINT"))
+                        .child(section_kicker(CURRENT_FOOTPRINT_LABEL))
                         .child(
                             text(format_mb(t.footprint_bytes))
                                 .key(KEY_SETTINGS_MEMORY_FOOTPRINT)
                                 .font(TextStyle::new(28.0, 650.0))
                                 .color(theme::ink_primary())
+                                .single_line(),
+                        )
+                        .child(
+                            text("Settles after 2.5 s \u{00b7} Refresh to re-sample")
+                                .font(TextStyle::new(9.0, 450.0))
+                                .color(theme::ink_tertiary())
                                 .single_line(),
                         ),
                 )
@@ -1518,7 +1743,7 @@ fn memory_and_performance_tab(state: &SettingsWindowState) -> El {
         .items_center()
         .child(cockpit_stat_col(
             KEY_SETTINGS_STAT_PEAK,
-            "Peak",
+            LIFETIME_PEAK_LABEL,
             format_mb(t.footprint_peak_bytes),
         ))
         .child(stat_divider())
@@ -1739,10 +1964,6 @@ fn memory_and_performance_tab(state: &SettingsWindowState) -> El {
         .w_full()
         .grow(1.0)
         .gap(11.0)
-        .child(page_header(
-            "Memory & Performance",
-            "Apple Silicon footprint \u{00b7} includes this Settings window",
-        ))
         .child(cockpit_panel)
         .child(breakdown_panel)
         .child(el().pt(4.0).w_full().child(footer_row))

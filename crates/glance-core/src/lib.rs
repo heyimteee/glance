@@ -12,6 +12,7 @@ pub mod media_adapter;
 pub mod media_artwork;
 pub mod media_clock;
 pub mod media_session;
+pub mod motion;
 pub mod platform;
 pub mod presentation;
 pub mod settings;

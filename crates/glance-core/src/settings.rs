@@ -9,6 +9,7 @@ use crate::config::{AppConfig, FullscreenAutoHide};
 use crate::display::DisplayGeometry;
 use crate::machine::NotchPhase;
 use crate::media_adapter::MediaHelperInfo;
+use crate::motion::{MotionSpec, MotionSpeed, MotionSpeedTier};
 use crate::platform::SettingsTab;
 use crate::telemetry::MemoryTelemetry;
 
@@ -191,6 +192,27 @@ impl SettingsModel {
         self.config.hover_delay_ms = clamped;
         self.bump_revision();
         Some(SettingsAction::ConfigChanged(Box::new(self.config.clone())))
+    }
+
+    /// Sets the shared animation-speed multiplier, clamped to `0.5×`–`2.0×`.
+    pub fn set_motion_speed(&mut self, speed: f32) -> Option<SettingsAction> {
+        let speed = MotionSpeed::new(speed);
+        if self.config.motion_speed == speed {
+            return None;
+        }
+        self.config.motion_speed = speed;
+        self.bump_revision();
+        Some(SettingsAction::ConfigChanged(Box::new(self.config.clone())))
+    }
+
+    /// Selects one of the Calm / Balanced / Snappy detents.
+    pub fn set_motion_speed_tier(&mut self, tier: MotionSpeedTier) -> Option<SettingsAction> {
+        self.set_motion_speed(tier.speed())
+    }
+
+    /// The shared motion language for this preference after Reduce Motion is applied.
+    pub fn motion_spec(&self, reduced_motion: bool) -> MotionSpec {
+        self.config.motion_spec_for(reduced_motion)
     }
 
     pub fn set_deep_dormant_secs(&mut self, secs: u64) -> Option<SettingsAction> {

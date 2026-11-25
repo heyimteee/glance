@@ -17,6 +17,7 @@ license = "MIT"
 procwatch = { git = "https://github.com/anomalyco/rune", rev = "b9a0563e79e01c9170eb43b5255d03bad383a56d", features = ["release-gauges"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "b9a0563e79e01c9170eb43b5255d03bad383a56d", default-features = false, features = ["metal-backend"] }
 rune-core = { git = "https://github.com/anomalyco/rune", rev = "b9a0563e79e01c9170eb43b5255d03bad383a56d" }
+rune-motion = { git = "https://github.com/anomalyco/rune", rev = "b9a0563e79e01c9170eb43b5255d03bad383a56d", default-features = false }
 rune-text = { git = "https://github.com/anomalyco/rune", rev = "b9a0563e79e01c9170eb43b5255d03bad383a56d", default-features = false }
 
 # Shared macOS FFI crates unified with Rune's objc2 0.6 / 0.3.x graph

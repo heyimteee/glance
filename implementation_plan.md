@@ -77,7 +77,7 @@ Grounded directly in Rune's `dev` internals (`metal-backend`, `ATLAS_START_ROWS 
 
 ### Settings window open (v1.1)
 
-Measured **42.92 MB** on open and **43.47 MB** on warm reopen with the on-demand Memory tab sample — both under the 55 MB Settings-open ceiling, with dirty graphics below 15 MB — down from **143–173 MB** with the old 1 s telemetry repaint loop. The sample runs on open, on Refresh, and after Trim & Park; no periodic frame keeps the visible window's compositor pages dirty. The closed residual stays **≤30 MB**. General/Media tabs were already **~41 MB**; this makes the Memory tab match them.
+Measured **42.92 MB** on open and **43.47 MB** on warm reopen with the on-demand Memory tab sample — both under the 55 MB Settings-open ceiling, with dirty graphics below 15 MB — down from **143–173 MB** with the old 1 s telemetry repaint loop. The sample runs immediately on open, once more at ~2.5 s after the window settles, on Refresh, and after Trim & Park; no periodic frame keeps the visible window's compositor pages dirty. The closed residual stays **≤30 MB**. General/Media tabs were already **~41 MB**; this makes the Memory tab match them.
 
 ---
 
@@ -253,7 +253,7 @@ All native integrations run in-process via `objc2` / direct C FFI — **zero XPC
 - On-demand `QLThumbnailGenerator` (`QuickLookThumbnailing`) generating `96×96` RGBA thumbnails asynchronously into `ThumbnailCache`.
 
 #### [NEW] `crates/glance-macos/src/airdrop.rs`
-- **Lazy** `NSSharingService(named: .sendViaAirDrop)` + `NSSharingServicePicker` — instantiated strictly when the user drops files onto the AirDrop zone or clicks Share on shelf items; notifies state machine (`prevent_close = true`) while the AirDrop sheet is open and drops references immediately on completion.
+- **Lazy** `NSSharingService(named: .sendViaAirDrop)` + `NSSharingServicePicker` — instantiated strictly when the user drops files onto the AirDrop zone or clicks Share on shelf items; direct AirDrop sources its sheet from a lazy, transparent host centered on the active display while the Share picker stays notch-anchored; notifies state machine (`prevent_close = true`) while the share is open and releases the host and references immediately on completion.
 
 #### [NEW] `crates/glance-macos/src/calendar.rs`
 - **Lazy** `EKEventStore` initialized only when Calendar is enabled and first requested; observes `EKEventStoreChangedNotification` and refreshes only today's window.
@@ -288,7 +288,7 @@ All native integrations run in-process via `objc2` / direct C FFI — **zero XPC
 
 #### [NEW] `crates/glance-ui/src/settings.rs`
 - Secondary `App::window` created with `visible: false` and **`release_gpu_when_closed()`** (0 MB GPU cost when closed).
-- Tabs: **General** (display target, hover delay, deep-dormant timer, screen-capture exclusion), **Media & Calendar** (music backend, calendar selection), and **Memory & Performance** (on-demand `procwatch::snapshot()` telemetry sampled on open/Refresh: Physical Footprint MB, Lifetime Peak MB, Resident MB, CPU %, Open FDs, per-subsystem `Gauge` breakdown, Unaccounted bytes, and one-click "Force Deep Dormant / Trim Caches" button).
+- Tabs: **General** (display target, hover delay, deep-dormant timer, screen-capture exclusion), **Media & Calendar** (music backend, calendar selection), and **Memory & Performance** (on-demand `procwatch::snapshot()` telemetry sampled on open, once at ~2.5 s settle, and on Refresh: Current Footprint MB, Lifetime Peak MB, Resident MB, CPU %, Open FDs, per-subsystem `Gauge` breakdown, Unaccounted bytes, and one-click "Force Deep Dormant / Trim Caches" button). The window is explicitly movable (`setMovable` + background movement) with a full-width drag header.
 
 ---
 

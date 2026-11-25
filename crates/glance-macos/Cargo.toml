@@ -24,6 +24,7 @@ objc2-app-kit = { workspace = true, features = [
     "NSBitmapImageRep",
     "NSButton",
     "NSCell",
+    "NSColor",
     "NSControl",
     "NSEvent",
     "NSGraphics",
@@ -166,4 +167,8 @@ harness = false
 
 [[test]]
 name = "memory_live"
+harness = false
+
+[[test]]
+name = "settings_window_live"
 harness = false
