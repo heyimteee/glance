@@ -100,6 +100,9 @@ pub enum PlatformEvent {
     /// A file drop landed in `zone`; [`DropZone::Shelf`] stages and [`DropZone::AirDrop`]
     /// starts a native share.
     DropFilesDropped { zone: DropZone, paths: Vec<PathBuf> },
+    /// A promised file or pasteboard image was refused before it could be staged or shared.
+    /// The platform reports a short, user-facing reason; the core bounds and displays it.
+    DropPayloadRejected { zone: DropZone, message: String },
     /// Primary click inside the notch silhouette.
     NotchClicked,
     /// Explicit open/collapse toggle (e.g., menu bar item or global shortcut).

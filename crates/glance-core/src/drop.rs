@@ -137,14 +137,39 @@ impl Default for DropLayout {
     }
 }
 
+/// User-facing reason a materialized drop payload was refused.
+///
+/// The message is bounded so the notch never lays out an unbounded error string, and it
+/// remains visible until the next drag enters the notch or a drop succeeds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DropRejection {
+    zone: DropZone,
+    message: String,
+}
+
+impl DropRejection {
+    pub const fn zone(&self) -> DropZone {
+        self.zone
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+/// Maximum characters retained from a platform rejection reason.
+pub const DROP_REJECTION_MAX_CHARS: usize = 96;
+
 /// The only drop truth on [`crate::machine::NotchMachine`].
 ///
-/// `revision` changes strictly when the visible drop target changes (active/zone), so grounded
-/// `rune::memo` subtrees only rebuild on real highlight transitions.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// `revision` changes when the visible drop target (active/zone) or the shown rejection
+/// changes, so grounded `rune::memo` subtrees only rebuild on real highlight/outcome
+/// transitions.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DropState {
     active: bool,
     zone: Option<DropZone>,
+    rejection: Option<DropRejection>,
     revision: u64,
 }
 
@@ -153,6 +178,7 @@ impl DropState {
         Self {
             active: false,
             zone: None,
+            rejection: None,
             revision: 0,
         }
     }
@@ -180,18 +206,56 @@ impl DropState {
         self.revision
     }
 
+    /// Most recent payload rejection, if its message should still be shown.
+    pub fn rejection(&self) -> Option<&DropRejection> {
+        self.rejection.as_ref()
+    }
+
+    /// Stores a bounded rejection outcome. Returns `true` when the visible state changed.
+    pub fn reject(&mut self, zone: DropZone, message: &str) -> bool {
+        let message: String = message
+            .trim()
+            .chars()
+            .take(DROP_REJECTION_MAX_CHARS)
+            .collect();
+        let message = if message.is_empty() {
+            String::from("That drop wasn’t accepted")
+        } else {
+            message
+        };
+        let next = DropRejection { zone, message };
+        if self.rejection.as_ref() == Some(&next) {
+            return false;
+        }
+        self.rejection = Some(next);
+        self.bump_revision();
+        true
+    }
+
+    /// Dismisses a previous rejection (successful drop or explicit reset).
+    pub fn clear_rejection(&mut self) -> bool {
+        if self.rejection.take().is_none() {
+            return false;
+        }
+        self.bump_revision();
+        true
+    }
+
     /// Applies a pointer hit-test result. Returns `true` when visible state changed.
     pub fn apply(&mut self, target: DropTarget) -> bool {
         if !target.active {
             return self.clear();
         }
-        if self.active && self.zone == target.zone {
-            return false;
+        let mut changed = self.rejection.take().is_some();
+        if !(self.active && self.zone == target.zone) {
+            self.active = true;
+            self.zone = target.zone;
+            changed = true;
         }
-        self.active = true;
-        self.zone = target.zone;
-        self.bump_revision();
-        true
+        if changed {
+            self.bump_revision();
+        }
+        changed
     }
 
     /// Clears the drag session. Returns `true` when it was active.

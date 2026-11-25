@@ -1305,6 +1305,136 @@ fn headless_expanded_shelf_airdrop_hover_and_sharing_scenes_render_cleanly() {
 }
 
 #[test]
+fn headless_drop_payload_rejections_render_in_the_matching_zone() {
+    let tmp = TempDir::new("drop-payload-errors");
+
+    let shelf_snap = tmp.path().join("shelf-drop-error.png");
+    let shelf_tree_path = tmp.path().join("shelf-drop-error.json");
+    run_glance(&[
+        "--scene",
+        "expanded-shelf-drop-error",
+        "--snap",
+        shelf_snap.to_str().expect("utf8"),
+        "--tree",
+        shelf_tree_path.to_str().expect("utf8"),
+    ]);
+    assert_valid_png(&shelf_snap);
+    let shelf_tree = read_tree(&shelf_tree_path);
+    assert_zero_blurs_and_warnings(&shelf_tree);
+    let shelf_slot = find_element_rect(&shelf_tree, "slot-shelf");
+    assert_rect_contained_in(
+        find_element_rect(&shelf_tree, "shelf-drop-error"),
+        shelf_slot,
+        "shelf-drop-error",
+    );
+    assert!(
+        !has_element(&shelf_tree, "airdrop-drop-error"),
+        "a Shelf rejection must not paint an AirDrop badge"
+    );
+
+    let airdrop_snap = tmp.path().join("airdrop-drop-error.png");
+    let airdrop_tree_path = tmp.path().join("airdrop-drop-error.json");
+    run_glance(&[
+        "--scene",
+        "expanded-shelf-airdrop-drop-error",
+        "--snap",
+        airdrop_snap.to_str().expect("utf8"),
+        "--tree",
+        airdrop_tree_path.to_str().expect("utf8"),
+    ]);
+    assert_valid_png(&airdrop_snap);
+    let airdrop_tree = read_tree(&airdrop_tree_path);
+    assert_zero_blurs_and_warnings(&airdrop_tree);
+    let airdrop_slot = find_element_rect(&airdrop_tree, "slot-airdrop");
+    assert_rect_contained_in(
+        find_element_rect(&airdrop_tree, "airdrop-drop-error"),
+        airdrop_slot,
+        "airdrop-drop-error",
+    );
+    assert!(
+        !has_element(&airdrop_tree, "shelf-drop-error"),
+        "an AirDrop rejection must not paint a Shelf badge"
+    );
+}
+
+#[test]
+fn headless_materialized_image_path_is_accepted_by_both_zones() {
+    let tmp = TempDir::new("materialized-image");
+    let image_path = tmp.path().join("Pasted Image.png");
+    // Header-only PNG: enough for the bounded probe and for real QuickLook staging.
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    png.extend_from_slice(&13u32.to_be_bytes());
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&32u32.to_be_bytes());
+    png.extend_from_slice(&32u32.to_be_bytes());
+    png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    fs::write(&image_path, png).expect("write materialized image");
+
+    let image_id = glance_core::shelf::stable_path_id(&image_path);
+    let image_key = format!("shelf-item-{image_id}");
+
+    // Shelf zone: the materialized path stages exactly like a Finder file.
+    let shelf_script = tmp.path().join("materialized-shelf.json");
+    let shelf_tree_path = tmp.path().join("materialized-shelf-tree.json");
+    fs::write(
+        &shelf_script,
+        format!(
+            r#"[{{"t": 0.05, "drop_files": {{"paths": ["{}"], "key": "slot-shelf", "hover": 0.08}}}}]"#,
+            image_path.display()
+        ),
+    )
+    .expect("write shelf script");
+    run_glance(&[
+        "--scene",
+        "expanded-shelf-empty",
+        "--script",
+        shelf_script.to_str().expect("utf8"),
+        "--at",
+        "0.45",
+        "--tree",
+        shelf_tree_path.to_str().expect("utf8"),
+    ]);
+    let shelf_tree = read_tree(&shelf_tree_path);
+    assert_zero_blurs_and_warnings(&shelf_tree);
+    assert!(
+        has_element(&shelf_tree, &image_key),
+        "a materialized image path must stage on the Shelf"
+    );
+
+    // AirDrop zone: the same materialized path shares directly and never stages.
+    let airdrop_script = tmp.path().join("materialized-airdrop.json");
+    let airdrop_tree_path = tmp.path().join("materialized-airdrop-tree.json");
+    fs::write(
+        &airdrop_script,
+        format!(
+            r#"[{{"t": 0.05, "drop_files": {{"paths": ["{}"], "key": "slot-airdrop", "hover": 0.08}}}}]"#,
+            image_path.display()
+        ),
+    )
+    .expect("write airdrop script");
+    run_glance(&[
+        "--scene",
+        "expanded-shelf-empty",
+        "--script",
+        airdrop_script.to_str().expect("utf8"),
+        "--at",
+        "0.45",
+        "--tree",
+        airdrop_tree_path.to_str().expect("utf8"),
+    ]);
+    let airdrop_tree = read_tree(&airdrop_tree_path);
+    assert_zero_blurs_and_warnings(&airdrop_tree);
+    assert!(
+        has_element(&airdrop_tree, "airdrop-status-badge"),
+        "a materialized image path must start the AirDrop share"
+    );
+    assert!(
+        has_element(&airdrop_tree, "shelf-empty"),
+        "an AirDrop drop must not stage the materialized image"
+    );
+}
+
+#[test]
 fn headless_script_airdrop_zone_drop_starts_share_without_staging_and_fences_collapse() {
     let tmp = TempDir::new("airdrop-script");
     let deck_path = "/Users/tester/Desktop/Deck.pdf";
