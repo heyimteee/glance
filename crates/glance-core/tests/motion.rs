@@ -135,10 +135,11 @@ fn every_named_spring_and_duration_scales_with_speed() {
         approx(f64::from(snappy), f64::from(balanced) * 0.5);
     }
 
-    // The presentation gates are part of the same spec, not hard-coded in the shell.
-    approx(calm.content_mount_delay_secs, 0.60);
-    approx(balanced.content_mount_delay_secs, 0.30);
-    approx(snappy.content_mount_delay_secs, 0.15);
+    // The presentation gates are part of the same spec, not hard-coded in the shell. The
+    // first-frame content path has no mount gate at any speed; its reveal is content_reveal.
+    approx(calm.content_mount_delay_secs, 0.0);
+    approx(balanced.content_mount_delay_secs, 0.0);
+    approx(snappy.content_mount_delay_secs, 0.0);
     approx(calm.collapse_settle_secs, 0.52);
     approx(balanced.collapse_settle_secs, 0.26);
     approx(snappy.collapse_settle_secs, 0.13);

@@ -102,6 +102,9 @@ pub struct NotchMachine {
     /// Set by a deliberate dismissal (Escape or explicit toggle-close); cleared only by a
     /// real pointer leave or by re-arming the monitor with the cursor outside the band.
     dismissed: bool,
+    /// A hidden overlay surface was created during the hover delay and is waiting for the
+    /// expand's `ShowOverlay`; a leave before then parks it again.
+    prewarmed_surface: bool,
     media_active: bool,
     close_fenced: bool,
     connected_displays: Vec<DisplayGeometry>,
@@ -159,6 +162,7 @@ impl NotchMachine {
             drop: DropState::new(),
             pending_airdrop_drop: None,
             dismissed: false,
+            prewarmed_surface: false,
             media_active: false,
             close_fenced: false,
             connected_displays: Vec::new(),
@@ -293,6 +297,11 @@ impl NotchMachine {
 
     pub const fn is_close_fenced(&self) -> bool {
         self.close_fenced || self.share.is_active()
+    }
+
+    /// Whether a hidden surface was prewarmed and is waiting for the hover delay to expire.
+    pub const fn has_prewarmed_surface(&self) -> bool {
+        self.prewarmed_surface
     }
 
     pub const fn has_pending_timers(&self) -> bool {
@@ -440,6 +449,7 @@ impl NotchMachine {
         self.drop.clear();
         self.pending_airdrop_drop = None;
         self.dismissed = false;
+        self.prewarmed_surface = false;
         self.close_fenced = false;
         self.share.set_for_scene(None, None);
         self.display_suspended = false;
@@ -734,6 +744,7 @@ impl NotchMachine {
         self.drop.clear();
         self.pending_airdrop_drop = None;
         self.dismissed = false;
+        self.prewarmed_surface = false;
         self.close_fenced = false;
         let mut effects = self.share.cancel_active();
         effects.extend(self.cancel_all_timers());
@@ -750,8 +761,10 @@ impl NotchMachine {
     fn on_pointer_wake_armed(&mut self, pointer_inside: bool) -> Effects<PlatformCommand> {
         let mut effects = self.cancel_synthetic_hover();
         if !pointer_inside {
-            // The cursor was outside when tracking resumed, so there is nothing to leave.
+            // The cursor was outside when tracking resumed, so there is nothing to leave; a
+            // surface warmed for an entry the monitor missed must not stay hidden-but-live.
             self.dismissed = false;
+            effects.extend(self.park_prewarmed_surface());
             return effects;
         }
         if self.dismissed
@@ -763,6 +776,9 @@ impl NotchMachine {
         {
             return effects;
         }
+        // A parked cursor synthesizes an entry after a short debounce; warm the surface now so
+        // that debounce overlaps surface creation rather than following it.
+        effects.extend(self.prewarm_for_wake(false));
         effects.extend(self.arm_synthetic_hover());
         effects
     }
@@ -783,7 +799,16 @@ impl NotchMachine {
                 }
                 e
             }
-            NotchPhase::DeepDormant | NotchPhase::CompactPill => {
+            NotchPhase::DeepDormant => {
+                let mut e = self.prewarm_for_wake(true);
+                if self.config.hover_delay.is_zero() {
+                    e.extend(self.expand());
+                } else {
+                    e.extend(self.arm_hover_enter());
+                }
+                e
+            }
+            NotchPhase::CompactPill => {
                 if self.config.hover_delay.is_zero() {
                     self.expand()
                 } else {
@@ -799,6 +824,9 @@ impl NotchMachine {
         self.dismissed = false;
         let mut effects = self.cancel_synthetic_hover();
         if !self.hovered {
+            // A wake-armed prewarm exists before the synthetic entry marks the notch hovered;
+            // leaving the band in that window must still release the surface.
+            effects.extend(self.park_prewarmed_surface());
             return effects;
         }
         self.hovered = false;
@@ -814,7 +842,12 @@ impl NotchMachine {
                 }
                 e
             }
-            NotchPhase::DeepDormant | NotchPhase::CompactPill => self.cancel_hover_enter(),
+            NotchPhase::DeepDormant => {
+                let mut e = self.cancel_hover_enter();
+                e.extend(self.park_prewarmed_surface());
+                e
+            }
+            NotchPhase::CompactPill => self.cancel_hover_enter(),
             NotchPhase::ExpandedNotch => self.maybe_schedule_collapse(),
         });
         effects
@@ -1205,6 +1238,7 @@ impl NotchMachine {
         effects.extend(self.battery.dismiss_alert());
         if self.phase == NotchPhase::DeepDormant {
             effects.extend(self.cancel_all_timers());
+            effects.extend(self.park_prewarmed_surface());
             let _ = self.shelf.clear_thumbnails();
             self.media.clear_artwork_cache();
             effects.push(PlatformCommand::TrimEphemeralCaches);
@@ -1405,6 +1439,7 @@ impl NotchMachine {
     fn expand(&mut self) -> Effects<PlatformCommand> {
         let mut effects = self.cancel_all_timers();
         self.dismissed = false;
+        self.prewarmed_surface = false;
         self.phase = NotchPhase::ExpandedNotch;
         let (width, height) = NotchDimensions::overlay_canvas_size();
         effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: false });
@@ -1436,6 +1471,7 @@ impl NotchMachine {
     }
 
     fn enter_compact_pill(&mut self) -> Effects<PlatformCommand> {
+        self.prewarmed_surface = false;
         let mut effects = self.cancel_deep_dormant();
         effects.extend(self.cancel_hover_leave());
         effects.extend(self.cancel_hover_enter());
@@ -1451,6 +1487,7 @@ impl NotchMachine {
     }
 
     fn enter_warm_dormant(&mut self) -> Effects<PlatformCommand> {
+        self.prewarmed_surface = false;
         let mut effects = self.cancel_hover_leave();
         effects.extend(self.cancel_deep_dormant());
         effects.extend(self.cancel_synthetic_hover());
@@ -1478,6 +1515,7 @@ impl NotchMachine {
         let mut effects = self.cancel_all_timers();
         self.phase = NotchPhase::DeepDormant;
         self.hovered = false;
+        self.prewarmed_surface = false;
         let _ = self.shelf.clear_thumbnails();
         self.media.clear_artwork_cache();
         if reset_overlay_input {
@@ -1487,6 +1525,33 @@ impl NotchMachine {
         effects.push(PlatformCommand::TrimEphemeralCaches);
         effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: true });
         effects
+    }
+
+    /// Warms the overlay surface before a hover/expand can show content.
+    ///
+    /// Only Deep Dormant has no surface; Warm Dormant retains one and Compact Pill is already
+    /// visible. `require_hover_delay` is false for the synthetic wake-armed path, whose own
+    /// debounce already provides lead time even when the hover delay is zero.
+    fn prewarm_for_wake(&mut self, require_hover_delay: bool) -> Effects<PlatformCommand> {
+        if self.phase != NotchPhase::DeepDormant
+            || self.prewarmed_surface
+            || self.display_suspended
+            || self.is_fullscreen_auto_hidden()
+            || (require_hover_delay && self.config.hover_delay.is_zero())
+        {
+            return Effects::none();
+        }
+        self.prewarmed_surface = true;
+        Effects::one(PlatformCommand::PrewarmOverlay)
+    }
+
+    /// Parks a prewarmed-but-never-shown surface after the pointer leaves or a wake is cancelled.
+    fn park_prewarmed_surface(&mut self) -> Effects<PlatformCommand> {
+        if !self.prewarmed_surface {
+            return Effects::none();
+        }
+        self.prewarmed_surface = false;
+        Effects::one(PlatformCommand::ParkGpuSurface)
     }
 
     fn arm_hover_enter(&mut self) -> Effects<PlatformCommand> {

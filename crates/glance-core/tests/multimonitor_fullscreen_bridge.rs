@@ -857,7 +857,10 @@ fn randomized_multimonitor_and_fullscreen_walk_preserves_dormancy_and_hover_inva
                     }
                 }
                 NotchPhase::DeepDormant => {
-                    assert!(p.gpu_parked(), "step {step}");
+                    assert!(
+                        p.gpu_parked() || p.surface_warm(),
+                        "step {step}: DeepDormant is parked unless a hover prewarmed the surface"
+                    );
                     assert!(!p.overlay_visible(), "step {step}");
                     assert_eq!(p.overlay_input(), OverlayInputMode::None, "step {step}");
                     assert!(p.passive_edge_monitor_enabled(), "step {step}");

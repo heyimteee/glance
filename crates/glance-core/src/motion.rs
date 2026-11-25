@@ -195,7 +195,10 @@ pub struct MotionSpec {
     pub calendar_selection: Spring,
     /// The compact media equalizer's burst.
     pub media_spectrum: Spring,
-    /// Delay before the expanded body mounts while the shell grows, in seconds.
+    /// Legacy delay before the expanded body mounts while the shell grows, in seconds.
+    ///
+    /// The v1.2 first-frame content path mounts the body on the first visible grow frame and
+    /// clips it to the shell, so this gate is zero at every speed (and under Reduce Motion).
     pub content_mount_delay_secs: f64,
     /// Time the shell may take to land before a deferred collapse command runs, in seconds.
     pub collapse_settle_secs: f64,
@@ -222,7 +225,7 @@ impl MotionSpec {
         shelf_card: Spring::new(0.20, 0.0),
         calendar_selection: Spring::new(0.18, 0.0),
         media_spectrum: Spring::new(0.24, 0.0),
-        content_mount_delay_secs: 0.30,
+        content_mount_delay_secs: 0.0,
         collapse_settle_secs: 0.26,
         spectrum_burst_secs: 1.8,
         spectrum_settle_blend_secs: 0.35,

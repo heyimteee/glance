@@ -226,6 +226,10 @@ pub enum PlatformCommand {
     ResizeOverlay { width: f32, height: f32 },
     /// Configure overlay pointer hit-testing mode (`None` in Dormant eliminates 120 Hz poll).
     SetOverlayInput(OverlayInputMode),
+    /// Create/warm the hidden overlay surface during the hover delay, without showing notch
+    /// content. The app shows an empty transparent panel and reuses that surface for the
+    /// following [`ShowOverlay`].
+    PrewarmOverlay,
     /// Show/reveal the overlay surface (instant ~0.4 ms from WarmDormant, unpark from DeepDormant).
     ShowOverlay,
     /// Enter Tier 0a Warm Dormant: visually hidden compact retained surface with zero drawable
@@ -328,6 +332,8 @@ pub struct FakePlatform {
     pending_timers: Vec<(TimerKind, Attempt, Duration)>,
     overlay_visible: bool,
     gpu_parked: bool,
+    surface_warm: bool,
+    prewarm_requests: u32,
     passive_edge_monitor_enabled: bool,
     overlay_input: OverlayInputMode,
     overlay_size: Option<(f32, f32)>,
@@ -355,6 +361,8 @@ impl FakePlatform {
             pending_timers: Vec::new(),
             overlay_visible: false,
             gpu_parked: false,
+            surface_warm: false,
+            prewarm_requests: 0,
             passive_edge_monitor_enabled: false,
             overlay_input: OverlayInputMode::None,
             overlay_size: None,
@@ -387,6 +395,16 @@ impl FakePlatform {
 
     pub const fn gpu_parked(&self) -> bool {
         self.gpu_parked
+    }
+
+    /// Whether a native overlay surface exists (prewarmed or shown), even while invisible.
+    pub const fn surface_warm(&self) -> bool {
+        self.surface_warm
+    }
+
+    /// How many prewarm requests the machine emitted.
+    pub const fn prewarm_requests(&self) -> u32 {
+        self.prewarm_requests
     }
 
     pub const fn passive_edge_monitor_enabled(&self) -> bool {
@@ -481,17 +499,26 @@ impl PlatformBridge for FakePlatform {
             PlatformCommand::SetOverlayInput(mode) => {
                 self.overlay_input = *mode;
             }
+            PlatformCommand::PrewarmOverlay => {
+                // The surface exists but no notch content is shown yet.
+                self.prewarm_requests = self.prewarm_requests.saturating_add(1);
+                self.gpu_parked = false;
+                self.surface_warm = true;
+            }
             PlatformCommand::ShowOverlay => {
                 self.overlay_visible = true;
                 self.gpu_parked = false;
+                self.surface_warm = true;
             }
             PlatformCommand::EnterWarmDormant => {
                 self.overlay_visible = false;
                 self.gpu_parked = false;
+                self.surface_warm = true;
             }
             PlatformCommand::ParkGpuSurface => {
                 self.overlay_visible = false;
                 self.gpu_parked = true;
+                self.surface_warm = false;
             }
             PlatformCommand::TrimEphemeralCaches => {
                 self.cache_trim_count = self.cache_trim_count.saturating_add(1);

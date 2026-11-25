@@ -3,9 +3,10 @@
 //! The shell is never rebuilt from an empty root for an entrance. The first visible commit
 //! renders the previous notch geometry centered in the new overlay canvas; the next commit
 //! retargets the same keyed shell to the expanded geometry so Rune's spring can grow it from
-//! the shape the user was already looking at. Content mounts only after the shell is
-//! substantially open; collapse renders the target shape first and only then asks the
-//! platform to resize or hide the overlay.
+//! the shape the user was already looking at. The expanded body mounts on that first visible
+//! frame and is clipped to the growing shell, so the user never sees a blank shell. Collapse
+//! keeps the content in place while the shell shrinks, then asks the platform to resize or
+//! hide the overlay once it has landed.
 
 use crate::display::{NotchDimensions, Rect};
 use crate::motion::MotionSpec;
@@ -38,6 +39,8 @@ pub struct PresentationTick {
     pub content_mounted: bool,
     /// The collapse reached its target shape; deferred platform commands may run.
     pub collapse_finished: bool,
+    /// The grow spring reached its nominal duration; content may animate normally again.
+    pub growth_settled: bool,
 }
 
 /// Pure, allocation-free presentation state shared by the UI renderer and tests.
@@ -50,6 +53,8 @@ pub struct ShellPresentation {
     content_ready: bool,
     /// The first visible commit has not happened yet, so `advance` must not retarget.
     first_frame_pending: bool,
+    /// The grow spring has run for its nominal duration; first-mount content may animate again.
+    growth_settled: bool,
     /// Shared springs and presentation gates for the active speed / Reduce Motion setting.
     motion: MotionSpec,
 }
@@ -63,6 +68,7 @@ impl Default for ShellPresentation {
             started_at: 0.0,
             content_ready: false,
             first_frame_pending: false,
+            growth_settled: true,
             motion: MotionSpec::STANDARD,
         }
     }
@@ -103,6 +109,15 @@ impl ShellPresentation {
         self.content_ready
     }
 
+    /// Whether the grow spring has run for its nominal duration.
+    ///
+    /// Used to keep the body's first mount from playing per-node entrance fades (which would
+    /// need offscreen layers) while still letting the settled notch animate tab/control motion
+    /// normally.
+    pub const fn growth_settled(&self) -> bool {
+        self.growth_settled
+    }
+
     /// Starts an entrance from the geometry that was on screen before the phase change.
     ///
     /// The first visible commit renders `from`; the following commit renders `to` and lets
@@ -113,7 +128,11 @@ impl ShellPresentation {
         self.from = from;
         self.to = to;
         self.started_at = now;
-        self.content_ready = false;
+        // The v1.2 spec has no content gate: the body is eligible on the same visible commit
+        // that starts the grow, and the shell's own clip reveals it. A non-zero gate is still
+        // honoured for a custom spec, but never mounts content on a still-closed shell.
+        self.content_ready = self.motion.content_mount_delay_secs <= 0.0;
+        self.growth_settled = false;
         if already_visible {
             self.mode = ShellPresentationMode::Growing;
             self.first_frame_pending = false;
@@ -132,8 +151,10 @@ impl ShellPresentation {
         self.from = from;
         self.to = to;
         self.started_at = now;
-        self.content_ready = false;
+        // Keep the body mounted while the shell shrinks. It is laid out at the expanded size
+        // and clipped to the shrinking core, so it stays put instead of sliding right.
         self.first_frame_pending = false;
+        self.growth_settled = true;
         self.mode = ShellPresentationMode::Collapsing;
         true
     }
@@ -143,6 +164,7 @@ impl ShellPresentation {
         self.mode = ShellPresentationMode::Idle;
         self.content_ready = false;
         self.first_frame_pending = false;
+        self.growth_settled = true;
     }
 
     /// Advances one frame and reports the work that became due.
@@ -160,7 +182,15 @@ impl ShellPresentation {
                     tick.shape_advanced = true;
                 }
             }
-            ShellPresentationMode::Growing => {}
+            ShellPresentationMode::Growing => {
+                if !self.growth_settled
+                    && let Some(due) = self.growth_settle_deadline()
+                    && now >= due
+                {
+                    self.growth_settled = true;
+                    tick.growth_settled = true;
+                }
+            }
             ShellPresentationMode::Collapsing => {
                 if now >= self.started_at + self.motion.collapse_settle_secs {
                     self.mode = ShellPresentationMode::Idle;
@@ -187,7 +217,9 @@ impl ShellPresentation {
     pub fn next_deadline(&self) -> Option<f64> {
         match self.mode {
             ShellPresentationMode::Priming => Some(self.started_at + PRIME_RETARGET_SECS),
-            ShellPresentationMode::Growing if !self.content_ready => {
+            ShellPresentationMode::Growing
+                if !self.content_ready && self.motion.content_mount_delay_secs > 0.0 =>
+            {
                 Some(self.started_at + self.motion.content_mount_delay_secs)
             }
             ShellPresentationMode::Collapsing => {
@@ -195,6 +227,19 @@ impl ShellPresentation {
             }
             _ => None,
         }
+    }
+
+    /// When the grow spring is expected to have landed, for wake diagnostics.
+    ///
+    /// This is only read while a frame is already running; it never schedules its own wake.
+    pub fn growth_settle_deadline(&self) -> Option<f64> {
+        matches!(
+            self.mode,
+            ShellPresentationMode::Priming | ShellPresentationMode::Growing
+        )
+        .then(|| {
+            self.started_at + PRIME_RETARGET_SECS + f64::from(self.motion.notch_enter.duration)
+        })
     }
 
     /// Geometry the shell should render this commit.
@@ -222,11 +267,17 @@ impl ShellPresentation {
     }
 
     /// Whether the expanded body should be mounted this commit.
+    ///
+    /// The body is present from the first visible grow frame (and stays mounted while the
+    /// shell collapses in place). It is the shell's rectangular clip, not a delayed mount,
+    /// that keeps it from spilling.
     pub const fn shows_content(&self, reduced_motion: bool) -> bool {
         matches!(
             self.mode,
-            ShellPresentationMode::Priming | ShellPresentationMode::Growing
-        ) && (reduced_motion || self.content_ready)
+            ShellPresentationMode::Priming
+                | ShellPresentationMode::Growing
+                | ShellPresentationMode::Collapsing
+        ) && (reduced_motion || self.content_ready || self.is_collapsing())
     }
 
     /// Centered shell rect in an overlay canvas of `canvas_width`.

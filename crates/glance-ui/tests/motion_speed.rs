@@ -290,39 +290,29 @@ fn the_motion_preview_track_moves_faster_at_snappy_than_at_calm() {
 }
 
 #[test]
-fn content_mount_timing_doubles_from_snappy_to_calm() {
-    let (mut snappy, _) = make_notch_runtime();
-    set_speed(&mut snappy, 2.0);
-    expand_from_compact(&mut snappy);
-    let snappy_frames = frames_until_content(&mut snappy);
+fn content_is_on_the_first_grow_frame_at_every_speed() {
+    // Ticket #31 removes the blank content gate: the body must be visible on the very first
+    // frame after expansion starts, whether the shell grows at Calm, Balanced or Snappy.
+    for speed in [0.5, 1.0, 2.0] {
+        let (mut rt, _) = make_notch_runtime();
+        set_speed(&mut rt, speed);
+        expand_from_compact(&mut rt);
 
-    let (mut balanced, _) = make_notch_runtime();
-    set_speed(&mut balanced, 1.0);
-    expand_from_compact(&mut balanced);
-    let balanced_frames = frames_until_content(&mut balanced);
-
-    let (mut calm, _) = make_notch_runtime();
-    set_speed(&mut calm, 0.5);
-    expand_from_compact(&mut calm);
-    let calm_frames = frames_until_content(&mut calm);
-
-    assert!(
-        snappy_frames < balanced_frames && balanced_frames < calm_frames,
-        "content mount must follow the shared speed: snappy={snappy_frames} \
-         balanced={balanced_frames} calm={calm_frames} frames"
-    );
-    assert!(
-        (14..=28).contains(&snappy_frames),
-        "2.0x should mount content near 0.15s, got {snappy_frames} frames"
-    );
-    assert!(
-        (30..=48).contains(&balanced_frames),
-        "1.0x should mount content near 0.30s, got {balanced_frames} frames"
-    );
-    assert!(
-        (60..=90).contains(&calm_frames),
-        "0.5x should mount content near 0.60s, got {calm_frames} frames"
-    );
+        rt.frame(1.0 / 120.0);
+        assert!(
+            rt.presented(KEY_NOTCH_SILHOUETTE).is_some(),
+            "{speed}x: the first grow frame must be visible"
+        );
+        assert!(
+            rt.presented(KEY_NOTCH_CONTENT).is_some(),
+            "{speed}x: expanded content must be present on the first grow frame"
+        );
+        assert_eq!(
+            frames_until_content(&mut rt),
+            0,
+            "{speed}x: content was already visible before stepping"
+        );
+    }
 }
 
 #[test]

@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use glance_core::battery::{BatteryAlertKind, BatterySnapshot};
 use glance_core::calendar::{CalendarAuthStatus, CalendarWeekSnapshot};
 use glance_core::config::AppConfig;
-use glance_core::display::{DisplayGeometry, NotchGeometry};
+use glance_core::display::{DisplayGeometry, NotchDimensions, NotchGeometry};
 use glance_core::drop::{DropLayout, DropTarget, DropZone};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
 use glance_core::media::{DecodedArtwork, MediaCommand, MediaTrack, OklchAccent};
@@ -17,6 +17,7 @@ use glance_core::presentation::ShellPresentation;
 use glance_core::share::{ActiveShareSession, ShareOutcome};
 use glance_core::shelf::{ShelfItem, ThumbnailImage};
 use glance_core::telemetry::set_shelf_thumbnail_bytes;
+use glance_core::wake::{WakeStage, WakeTrace};
 use rune::machine::{Attempt, Effects};
 use rune::{
     Cursor, Cx, Drag, El, Icon, Key, KeyEvent, Pixels, Spring, TextStyle, Transition, Tx, col, el,
@@ -33,6 +34,9 @@ pub const KEY_NOTCH_CORE: &str = "notch-core";
 pub const KEY_NOTCH_SHOULDER_RIGHT: &str = "notch-shoulder-right";
 pub const KEY_NOTCH_HEADER: &str = "notch-header";
 pub const KEY_NOTCH_CONTENT: &str = "notch-content";
+/// The expanded body's fixed-size frame, centered in the growing/shrinking shell and clipped
+/// to it so the content never spills or slides sideways.
+pub const KEY_NOTCH_EXPANDED_BODY: &str = "notch-expanded-body";
 pub const KEY_NOTCH_DROP_READY_RIM: &str = "notch-drop-ready-rim";
 pub const KEY_NOTCH_SETTINGS_BTN: &str = "notch-settings-btn";
 /// The one matched Home/Shelf capsule that flies between the two tab slots.
@@ -81,6 +85,10 @@ pub struct NotchShellState {
     /// Closed shell held for one settled frame before an explicit park hides the overlay.
     park_settle_frames: u8,
     park_settle_dims: Option<glance_core::display::NotchDimensions>,
+    /// Bounded enter → prewarm → surface → first frame → content → settled evidence.
+    wake_trace: WakeTrace,
+    /// `GLANCE_WAKE_TRACE` opts into one diagnostics line per settled wake.
+    wake_trace_logging: bool,
     command_sink: Option<CommandSink>,
 }
 
@@ -105,6 +113,8 @@ impl NotchShellState {
             deferred_collapse: Vec::new(),
             park_settle_frames: 0,
             park_settle_dims: None,
+            wake_trace: WakeTrace::default(),
+            wake_trace_logging: std::env::var_os("GLANCE_WAKE_TRACE").is_some(),
             command_sink: None,
         };
         state.presentation.set_motion(state.motion_spec());
@@ -131,6 +141,8 @@ impl NotchShellState {
             deferred_collapse: Vec::new(),
             park_settle_frames: 0,
             park_settle_dims: None,
+            wake_trace: WakeTrace::default(),
+            wake_trace_logging: std::env::var_os("GLANCE_WAKE_TRACE").is_some(),
             command_sink: None,
         };
         state.presentation.set_motion(state.motion_spec());
@@ -166,6 +178,27 @@ impl NotchShellState {
 
     pub const fn calendar_now_epoch_secs(&self) -> i64 {
         self.calendar_now_epoch_secs
+    }
+
+    /// Bounded recent wake evidence (oldest first).
+    pub const fn wake_trace(&self) -> &WakeTrace {
+        &self.wake_trace
+    }
+
+    /// The current shell presentation (entrance/collapse stage and geometry).
+    pub const fn presentation(&self) -> &ShellPresentation {
+        &self.presentation
+    }
+
+    /// Records that the native overlay surface exists. The app calls this from Rune's
+    /// `on_created`, which fires for a prewarmed or first-shown panel before it draws.
+    pub fn note_overlay_surface_ready(&mut self, now: f64) {
+        self.wake_trace.mark(WakeStage::Surface, now);
+    }
+
+    /// Enables the one-line-per-settled-wake diagnostics for tests and live harnesses.
+    pub fn set_wake_trace_logging(&mut self, enabled: bool) {
+        self.wake_trace_logging = enabled;
     }
 
     /// Returns the bounded GPU `Pixels` thumbnail handle for shelf item `id`, if cached.
@@ -354,6 +387,25 @@ impl NotchShellState {
         self.machine.set_active_tab(tab);
     }
 
+    /// Deterministic first visible grow frame: compact shell primed toward the expanded target,
+    /// with the body mounted and clipped. Used by headless pixel evidence for #31.
+    pub fn set_scene_wake_priming(&mut self) {
+        self.set_scene_phase(NotchPhase::ExpandedNotch);
+        let from = NotchDimensions::compact_pill(self.machine.geometry());
+        self.presentation
+            .begin_expand(from, NotchDimensions::expanded(), 0.0);
+    }
+
+    /// Deterministic mid-collapse frame: expanded body kept fixed while the shell has already
+    /// been retargeted to the closed notch. Used by headless pixel evidence for #31.
+    pub fn set_scene_wake_collapsing(&mut self) {
+        self.set_scene_phase(NotchPhase::ExpandedNotch);
+        let from = NotchDimensions::expanded();
+        let to = NotchDimensions::closed(self.machine.geometry());
+        self.presentation.begin_expand(from, from, 0.0);
+        let _ = self.presentation.begin_collapse(from, to, 0.0);
+    }
+
     /// Directly configures Battery snapshot and optional active alert for deterministic `--scene` snapshots.
     pub fn set_battery_scene(
         &mut self,
@@ -419,6 +471,29 @@ impl NotchShellState {
         let was_compact_music =
             prev_phase == NotchPhase::CompactPill && !self.machine.battery().has_active_alert();
 
+        // Wake evidence starts at the earliest pointer event that can lead to an expansion.
+        // A prewarm command later reuses this sample rather than starting a second one.
+        if !prev_phase.is_expanded()
+            && matches!(
+                &event,
+                PlatformEvent::PointerEnteredNotch
+                    | PlatformEvent::TimerFired {
+                        kind: TimerKind::SyntheticHoverEnter,
+                        ..
+                    }
+            )
+        {
+            self.wake_trace.begin_if_idle(prev_phase, tx.clock());
+        }
+        let cancel_wake = matches!(
+            &event,
+            PlatformEvent::PointerLeftNotch
+                | PlatformEvent::ForceDeepDormant
+                | PlatformEvent::PointerWakeArmed {
+                    pointer_inside: false
+                }
+        );
+
         if let PlatformEvent::CalendarUpdated { now_epoch_secs, .. } = &event {
             self.calendar_now_epoch_secs = *now_epoch_secs;
         }
@@ -466,6 +541,10 @@ impl NotchShellState {
                 self.motion_spec(),
             );
             self.schedule_music_live_tick_if_needed(now, tx);
+        }
+
+        if cancel_wake {
+            self.wake_trace.cancel_if_pending(now);
         }
 
         self.machine.phase() != prev_phase
@@ -527,8 +606,10 @@ impl NotchShellState {
         }
         if next_phase == NotchPhase::ExpandedNotch && !prev_phase.is_expanded() {
             self.deferred_collapse.clear();
+            let now = tx.clock();
+            self.wake_trace.begin_if_idle(prev_phase, now);
             self.presentation
-                .begin_expand(prev_dims, self.machine.dimensions(), tx.clock());
+                .begin_expand(prev_dims, self.machine.dimensions(), now);
             if let Some(due) = self.presentation.next_deadline() {
                 tx.wake_at(due);
             }
@@ -637,6 +718,16 @@ impl NotchShellState {
                     sink(PlatformCommand::TrimEphemeralCaches);
                 }
             }
+            PlatformCommand::PrewarmOverlay => {
+                // The overlay surface is created now, but the dormant view stays empty: only the
+                // following ShowOverlay reveals the notch.
+                self.wake_trace
+                    .begin_if_idle(self.machine.phase(), tx.clock());
+                self.wake_trace.mark(WakeStage::Prewarm, tx.clock());
+                if let Some(sink) = &self.command_sink {
+                    sink(PlatformCommand::PrewarmOverlay);
+                }
+            }
             other @ (PlatformCommand::SetOverlayDisplay { .. }
             | PlatformCommand::ResizeOverlay { .. }
             | PlatformCommand::SetOverlayInput(_)
@@ -702,7 +793,7 @@ impl NotchShellState {
             tx.wake_at(now + glance_core::presentation::PRIME_RETARGET_SECS);
             changed = true;
         }
-        if tick.shape_advanced || tick.content_mounted {
+        if tick.shape_advanced || tick.content_mounted || tick.growth_settled {
             changed = true;
         }
         if tick.collapse_finished {
@@ -734,6 +825,25 @@ impl NotchShellState {
                     tx.wake_at(timer.due);
                 }
             }
+        }
+
+        // Wake evidence for this frame, after any timer above started the expand. These marks
+        // only read state the animation already advances; they never schedule an extra wake or
+        // allocate on the idle path.
+        if self.wake_trace.is_pending() && self.presentation.is_visible() {
+            self.wake_trace.mark(WakeStage::FirstFrame, now);
+            if self.presentation.shows_content(false) {
+                self.wake_trace.mark(WakeStage::Content, now);
+            }
+        }
+        if self.wake_trace.is_pending()
+            && let Some(due) = self.presentation.growth_settle_deadline()
+            && now >= due
+            && self.wake_trace.mark(WakeStage::Settled, now)
+            && self.wake_trace_logging
+            && let Some(line) = self.wake_trace.settled_diagnostics()
+        {
+            eprintln!("{line}");
         }
 
         if self.machine.media().is_playing() {
@@ -838,12 +948,16 @@ pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
 
     let collapsing = state.presentation.is_collapsing() || park_settle.is_some();
     let expanded = state.machine.is_expanded() && !collapsing;
-    let show_expanded_body = expanded
-        && if state.presentation.is_visible() {
-            state.presentation.shows_content(reduced_motion)
-        } else {
-            true
-        };
+    // The body is present from the first visible grow frame and stays in place while the
+    // shell shrinks, so the clip — not a late mount — is the only reveal/exit.
+    let body_during_collapse = state.presentation.is_collapsing();
+    let show_expanded_body = body_during_collapse
+        || (expanded
+            && if state.presentation.is_visible() {
+                state.presentation.shows_content(reduced_motion)
+            } else {
+                true
+            });
     let show_compact_body = !expanded && !state.presentation.is_visible() && park_settle.is_none();
 
     let top_r = dims.top_corner_radius;
@@ -873,13 +987,18 @@ pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
         .fill(theme::NOTCH_BLACK)
         .corners([0.0, 0.0, bottom_r, bottom_r])
         .continuous_corners()
+        // A hard rectangular instance clip on the animated core: descendants are clipped to
+        // the present shell bounds each frame, with no offscreen layer and no rounded mask.
+        .clip_fade(0.0, 0.0, 0.0, 0.0)
+        .items_center()
         .motion(shell_spring);
 
     if expanded {
         core = core.border_sides([0.0, 0.75, 0.75, 0.75], theme::hairline_subtle());
-        if show_expanded_body {
-            core = core.child(expanded_body(state, motion));
-        }
+    }
+    if show_expanded_body {
+        let body = expanded_body_frame(state, motion, reduced_motion, body_during_collapse);
+        core = core.child(body);
     } else if show_compact_body {
         if state.machine.battery().has_active_alert() {
             core = core.child(battery::compact_alert_view(state.machine.battery()));
@@ -1034,6 +1153,49 @@ fn tab_button(spec: &TabSpec, active: bool, count: usize, motion: MotionSpec) ->
         );
     }
     slot.child(content)
+}
+
+/// The expanded body's fixed target-size frame.
+///
+/// It is laid out once at the expanded core size and centered inside the animated core, so a
+/// growing or shrinking shell only changes how much of it the core's clip reveals. The body
+/// never reflows with the shell and never translates horizontally. While collapsing it stays
+/// mounted but inert; the shell closes over it.
+fn expanded_body_frame(
+    state: &NotchShellState,
+    motion: MotionSpec,
+    reduced_motion: bool,
+    inert: bool,
+) -> El {
+    let target = NotchDimensions::expanded();
+    // The priming frame draws the body 5 pt low; the retarget frame moves it to 0 and the
+    // MotionSpec's content_reveal spring lifts it into place. A layout offset (not a presence
+    // opacity) keeps this off the offscreen-layer path, and the shell clip does the reveal.
+    let reveal_offset = if reduced_motion || !state.presentation.is_priming() {
+        0.0
+    } else {
+        5.0
+    };
+    let mut body = expanded_body(state, motion);
+    if !state.presentation.growth_settled() {
+        // While the shell is opening, mount the body's whole first-mount subtree at once.
+        // Per-node entrance fades would each need an offscreen opacity layer; the shell's
+        // rectangular clip is the only reveal we want. Once settled, normal content motion
+        // (tab capsule, calendar selection, controls) animates as usual.
+        body = body.instant_changes();
+    }
+    let mut frame = col()
+        .key(KEY_NOTCH_EXPANDED_BODY)
+        .w(target.core_width)
+        .h(target.height)
+        .offset(0.0, reveal_offset)
+        .offset_motion(motion.content_reveal)
+        .transition(Transition::none())
+        .child(body);
+    if inert {
+        frame = frame.inert();
+    }
+    frame
 }
 
 fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
