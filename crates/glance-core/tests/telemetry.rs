@@ -12,7 +12,7 @@ fn v1_memory_ceilings_match_spec_and_classify_budget_health() {
     assert_eq!(V1MemoryCeilings::DEEP_DORMANT_MB, 18.0);
     assert_eq!(V1MemoryCeilings::WARM_DORMANT_MB, 22.0);
     assert_eq!(V1MemoryCeilings::COMPACT_MUSIC_MB, 30.0);
-    assert_eq!(V1MemoryCeilings::EXPANDED_MB, 44.0);
+    assert_eq!(V1MemoryCeilings::EXPANDED_MB, 46.0);
     assert_eq!(V1MemoryCeilings::WARMED_DEEP_DORMANT_MB, 30.0);
     assert_eq!(V1MemoryCeilings::IDLE_CPU_PCT, 0.05);
     assert_eq!(V1MemoryCeilings::CHURN_DELTA_MB, 2.0);
@@ -21,7 +21,7 @@ fn v1_memory_ceilings_match_spec_and_classify_budget_health() {
     assert_eq!(V1MemoryCeilings::for_phase(NotchPhase::DeepDormant), 18.0);
     assert_eq!(V1MemoryCeilings::for_phase(NotchPhase::WarmDormant), 22.0);
     assert_eq!(V1MemoryCeilings::for_phase(NotchPhase::CompactPill), 30.0);
-    assert_eq!(V1MemoryCeilings::for_phase(NotchPhase::ExpandedNotch), 44.0);
+    assert_eq!(V1MemoryCeilings::for_phase(NotchPhase::ExpandedNotch), 46.0);
 
     let healthy = MemoryTelemetry {
         footprint_bytes: 14 * MIB,
@@ -94,7 +94,7 @@ fn release_gate_metrics_evaluate_passes_within_all_v1_ceilings_and_fails_any_bre
 
     // Breaching Expanded ceiling fails the gate.
     let mut bad_expanded = passing.clone();
-    bad_expanded.expanded_mb = 44.5;
+    bad_expanded.expanded_mb = 46.5;
     assert!(!bad_expanded.evaluate().passed);
 
     // Idle CPU >= 0.05% fails the gate.

@@ -45,7 +45,7 @@ Notch utilities stay resident for days at a time. Traditional SwiftUI notch apps
 | **Tier 0b — Deep Dormant (warm caches)** *(after text/media/Settings)* | **~22 MB**, **≤30 MB** with Settings runtime reused | ~15–30 ms | ~0.002% |
 | **Tier 0a — Warm Dormant** *(0–60s quiet, hidden surface)* | **~19–22 MB** | ~0.4 ms | ~0.002% |
 | **Tier 1 — Compact Live Activity** *(320×44 pt pill)* | **~22–25 MB** | Live (0 ms) | < 0.05% *(static)* |
-| **Tier 2 — Expanded Notch** *(680×220 pt interactive)* | **~30–44 MB** | Live (0 ms) | < 0.05% *(static)* |
+| **Tier 2 — Expanded Notch** *(680×220 pt interactive)* | **~30–46 MB** | Live (0 ms) | < 0.05% *(static)* |
 
 > For comparison, our baseline audit of `TheBoringNotch` measured **365.5 MB** physical footprint (excluding its external `XPC` and `perl` helper processes). See [implementation_plan.md](./implementation_plan.md) for the full forensic breakdown.
 

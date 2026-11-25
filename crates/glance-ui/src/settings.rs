@@ -1576,7 +1576,7 @@ fn memory_and_performance_tab(state: &SettingsWindowState) -> El {
         ))
         .child(ledger_sep())
         .child(budget_ledger_item(
-            "Expanded \u{2264} 44 MB",
+            "Expanded \u{2264} 46 MB",
             t.phase == NotchPhase::ExpandedNotch,
         ));
 

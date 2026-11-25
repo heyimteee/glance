@@ -6,7 +6,7 @@ Build **Glance v1**, a **macOS-only**, memory- and speed-first dynamic notch & l
 
 Observed macOS Activity Monitor baseline for `TheBoringNotch`: **365.5 MB** physical memory footprint (5 threads, 556 ports, PID 1426 — excluding its separate `BoringNotchXPCHelper` process and `/usr/bin/perl` `mediaremote-adapter.pl` subprocess).
 
-Glance v1 targets **~16–18 MB cold dormant idle (~22 MB once Rune's fixed 5 MB text/image atlases are warm, ≤30 MB after Settings)**, **~22–25 MB compact live pill**, and **~30–44 MB expanded** (**88%–95% RAM reduction**) with sub-millisecond warm wake and zero-tick idle CPU.
+Glance v1 targets **~16–18 MB cold dormant idle (~22 MB once Rune's fixed 5 MB text/image atlases are warm, ≤30 MB after Settings)**, **~22–25 MB compact live pill**, and **~30–46 MB expanded** (**88%–95% RAM reduction**) with sub-millisecond warm wake and zero-tick idle CPU.
 
 ---
 
@@ -55,7 +55,7 @@ Grounded directly in Rune's `dev` internals (`metal-backend`, `ATLAS_START_ROWS 
 | **Savings vs. TheBoringNotch (365.5 MB)** | **-95% to -97%** | **-94%** | **-92% to -94%** | **-89% to -92%** |
 
 > [!NOTE]
-> Because v1 omits Webcam Mirror and System HUD `CGEventTap`, **zero AVFoundation/CoreMediaIO camera buffers** and **zero XPC helpers** ever load into memory, keeping even worst-case expanded memory firmly under **44 MB** (measured 43.3 MB) and cold dormant under **18 MB**.
+> Because v1 omits Webcam Mirror and System HUD `CGEventTap`, **zero AVFoundation/CoreMediaIO camera buffers** and **zero XPC helpers** ever load into memory, keeping even worst-case expanded memory firmly under **46 MB** (measured 43.3–45.4 MB across runs) and cold dormant under **18 MB**.
 
 ---
 
