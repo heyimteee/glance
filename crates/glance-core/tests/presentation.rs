@@ -1,6 +1,7 @@
 use glance_core::display::{NotchDimensions, NotchGeometry, Rect};
 use glance_core::presentation::{
-    COLLAPSE_SETTLE_SECS, CONTENT_MOUNT_DELAY_SECS, ShellPresentation, ShellPresentationMode,
+    COLLAPSE_SETTLE_SECS, CONTENT_MOUNT_DELAY_SECS, PRIME_RETARGET_SECS, ShellPresentation,
+    ShellPresentationMode,
 };
 
 fn closed() -> NotchDimensions {
@@ -35,6 +36,7 @@ fn first_expanded_frame_keeps_previous_geometry_centered_in_the_new_canvas() {
 
     // The first committed frame consumes the priming state; the next poll retargets.
     let first = presentation.advance(10.0);
+    assert!(first.priming_committed);
     assert!(
         !first.shape_advanced,
         "the first visible frame must render at the previous geometry"
@@ -81,7 +83,7 @@ fn content_mounts_only_after_the_shell_is_substantially_open() {
     presentation.advance(5.0);
     presentation.advance(1.0 / 120.0);
 
-    assert_eq!(CONTENT_MOUNT_DELAY_SECS, 0.16);
+    assert_eq!(CONTENT_MOUNT_DELAY_SECS, 0.30);
     assert!(!presentation.shows_content(false));
     let mid = presentation.advance(5.0 + CONTENT_MOUNT_DELAY_SECS - 0.001);
     assert!(!mid.content_mounted);
@@ -160,6 +162,17 @@ fn deadlines_expose_exactly_one_shot_wakes() {
     presentation.begin_expand(closed(), expanded(), 40.0);
     assert_eq!(
         presentation.next_deadline(),
+        Some(40.0 + PRIME_RETARGET_SECS)
+    );
+    presentation.advance(40.0);
+    assert_eq!(
+        presentation.next_deadline(),
+        Some(40.0 + PRIME_RETARGET_SECS),
+        "the priming frame keeps its retarget deadline"
+    );
+    presentation.advance(40.0 + PRIME_RETARGET_SECS);
+    assert_eq!(
+        presentation.next_deadline(),
         Some(40.0 + CONTENT_MOUNT_DELAY_SECS)
     );
     presentation.advance(40.0 + CONTENT_MOUNT_DELAY_SECS);
@@ -172,6 +185,26 @@ fn deadlines_expose_exactly_one_shot_wakes() {
     );
     presentation.advance(41.0 + COLLAPSE_SETTLE_SECS);
     assert_eq!(presentation.next_deadline(), None);
+}
+
+#[test]
+fn content_cannot_mount_while_the_priming_frame_is_still_pending() {
+    let mut presentation = ShellPresentation::default();
+    presentation.begin_expand(closed(), expanded(), 50.0);
+
+    // A stalled first frame past the content deadline must still commit the old geometry
+    // first, without mounting target-sized content under a closed shell.
+    let first = presentation.advance(50.0 + CONTENT_MOUNT_DELAY_SECS);
+    assert!(first.priming_committed);
+    assert!(!first.content_mounted);
+    assert!(!presentation.shows_content(false));
+    assert_eq!(presentation.dimensions(), Some(closed()));
+
+    let second = presentation.advance(50.0 + CONTENT_MOUNT_DELAY_SECS + PRIME_RETARGET_SECS);
+    assert!(second.shape_advanced);
+    assert!(second.content_mounted);
+    assert_eq!(presentation.dimensions(), Some(expanded()));
+    assert!(presentation.shows_content(false));
 }
 
 #[test]

@@ -10,7 +10,13 @@
 use crate::display::{NotchDimensions, Rect};
 
 /// Delay after the entrance begins before the expanded body is mounted.
-pub const CONTENT_MOUNT_DELAY_SECS: f64 = 0.16;
+///
+/// The grow spring is nearly settled by 300 ms; mounting later keeps the target-sized body
+/// inside the painted shell without a clip layer.
+pub const CONTENT_MOUNT_DELAY_SECS: f64 = 0.30;
+
+/// One display frame; the priming commit schedules its retarget one frame later.
+pub const PRIME_RETARGET_SECS: f64 = 1.0 / 120.0;
 
 /// Time after collapse begins before the platform may resize or hide the overlay.
 pub const COLLAPSE_SETTLE_SECS: f64 = 0.26;
@@ -32,6 +38,8 @@ pub enum ShellPresentationMode {
 /// Work completed by one presentation tick.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PresentationTick {
+    /// The priming frame was committed; the next frame must be scheduled to retarget.
+    pub priming_committed: bool,
     /// The priming frame was committed and the next frame retargets to the expanded shape.
     pub shape_advanced: bool,
     /// The expanded body became eligible to mount on this tick.
@@ -138,8 +146,10 @@ impl ShellPresentation {
         match self.mode {
             ShellPresentationMode::Priming => {
                 if self.first_frame_pending {
-                    // The current commit is the first visible frame at `from`.
+                    // The current commit is the first visible frame at `from`. The caller
+                    // must schedule one more frame so the next poll can retarget.
                     self.first_frame_pending = false;
+                    tick.priming_committed = true;
                 } else {
                     self.mode = ShellPresentationMode::Growing;
                     tick.shape_advanced = true;
@@ -156,10 +166,10 @@ impl ShellPresentation {
             ShellPresentationMode::Idle => return tick,
         }
 
-        if matches!(
-            self.mode,
-            ShellPresentationMode::Priming | ShellPresentationMode::Growing
-        ) && !self.content_ready
+        // Content is only ever eligible once the shell is growing; a long stall during the
+        // priming frame must not mount the body under a still-closed shell.
+        if self.mode == ShellPresentationMode::Growing
+            && !self.content_ready
             && now >= self.started_at + CONTENT_MOUNT_DELAY_SECS
         {
             self.content_ready = true;
@@ -171,9 +181,8 @@ impl ShellPresentation {
     /// The single one-shot wake still needed by this presentation, if any.
     pub fn next_deadline(&self) -> Option<f64> {
         match self.mode {
-            ShellPresentationMode::Priming | ShellPresentationMode::Growing
-                if !self.content_ready =>
-            {
+            ShellPresentationMode::Priming => Some(self.started_at + PRIME_RETARGET_SECS),
+            ShellPresentationMode::Growing if !self.content_ready => {
                 Some(self.started_at + CONTENT_MOUNT_DELAY_SECS)
             }
             ShellPresentationMode::Collapsing => Some(self.started_at + COLLAPSE_SETTLE_SECS),

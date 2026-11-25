@@ -334,3 +334,33 @@ fn one_hundred_hover_cycles_all_open_and_return_to_dormant_without_stale_state()
         );
     }
 }
+
+#[test]
+fn force_deep_dormant_does_not_synthesize_under_a_parked_cursor() {
+    let mut session = session();
+    session.dispatch(PlatformEvent::ForceDeepDormant);
+    assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
+
+    session.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: true,
+    });
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::SyntheticHoverEnter)
+            .is_none(),
+        "an explicit park must stay parked under a stationary cursor"
+    );
+
+    // Leaving and re-arming may synthesize again.
+    session.dispatch(PlatformEvent::PointerLeftNotch);
+    session.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: true,
+    });
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::SyntheticHoverEnter)
+            .is_some()
+    );
+}

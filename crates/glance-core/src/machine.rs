@@ -1197,6 +1197,7 @@ impl NotchMachine {
 
     fn on_force_deep_dormant(&mut self) -> Effects<PlatformCommand> {
         self.hovered = false;
+        self.dismissed = true;
         self.drop.clear();
         self.pending_airdrop_drop = None;
         self.close_fenced = false;

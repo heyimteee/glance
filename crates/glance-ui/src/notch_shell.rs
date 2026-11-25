@@ -89,6 +89,12 @@ pub struct NotchShellState {
     presentation: ShellPresentation,
     /// Collapse commands held until the shell has shrunk into its target shape.
     deferred_collapse: Vec<PlatformCommand>,
+    /// One settled closed-shell frame is drawn before an explicit park hides the overlay,
+    /// so the release gate does not retain the live surface or its display-link pacing.
+    defer_next_park: bool,
+    park_pending: bool,
+    park_due: Option<f64>,
+    park_settle_dims: Option<glance_core::display::NotchDimensions>,
     command_sink: Option<CommandSink>,
 }
 
@@ -111,6 +117,10 @@ impl NotchShellState {
             next_scrubber_due: None,
             presentation: ShellPresentation::default(),
             deferred_collapse: Vec::new(),
+            defer_next_park: false,
+            park_pending: false,
+            park_due: None,
+            park_settle_dims: None,
             command_sink: None,
         }
     }
@@ -133,6 +143,10 @@ impl NotchShellState {
             next_scrubber_due: None,
             presentation: ShellPresentation::default(),
             deferred_collapse: Vec::new(),
+            defer_next_park: false,
+            park_pending: false,
+            park_due: None,
+            park_settle_dims: None,
             command_sink: None,
         }
     }
@@ -330,6 +344,10 @@ impl NotchShellState {
         self.battery_alert_dismiss = None;
         self.presentation.reset();
         self.deferred_collapse.clear();
+        self.defer_next_park = false;
+        self.park_pending = false;
+        self.park_due = None;
+        self.park_settle_dims = None;
         self.machine.set_phase_for_scene(phase);
     }
 
@@ -507,7 +525,6 @@ impl NotchShellState {
         if next_phase == prev_phase {
             return self.presentation.is_collapsing();
         }
-
         if next_phase == NotchPhase::ExpandedNotch && !prev_phase.is_expanded() {
             self.deferred_collapse.clear();
             self.presentation
@@ -535,7 +552,14 @@ impl NotchShellState {
 
         // A direct park or an override while collapsing: the new phase's own resize/show/
         // park commands are authoritative, so drop anything the previous collapse held.
+        let was_visible = self.presentation.is_visible();
         self.deferred_collapse.clear();
+        if next_phase == NotchPhase::DeepDormant && was_visible {
+            // Hide only after one settled closed-shell frame; parking mid-spring retains the
+            // live surface and leaves the display-link pacing stat behind.
+            self.defer_next_park = true;
+            self.park_settle_dims = Some(self.machine.dimensions());
+        }
         self.presentation.reset();
         false
     }
@@ -587,11 +611,25 @@ impl NotchShellState {
             PlatformCommand::CancelTimer { kind } => {
                 *self.timer_slot_mut(kind) = None;
             }
-            other @ (PlatformCommand::EnterWarmDormant | PlatformCommand::ParkGpuSurface) => {
+            other @ PlatformCommand::EnterWarmDormant => {
                 tx.settle();
                 tx.blur();
                 if let Some(sink) = &self.command_sink {
                     sink(other);
+                }
+            }
+            PlatformCommand::ParkGpuSurface => {
+                tx.settle();
+                tx.blur();
+                if std::mem::take(&mut self.defer_next_park) {
+                    self.park_pending = true;
+                    let due = tx.clock() + 2.0 / 120.0;
+                    self.park_due = Some(due);
+                    tx.wake_at(due);
+                    return;
+                }
+                if let Some(sink) = &self.command_sink {
+                    sink(PlatformCommand::ParkGpuSurface);
                 }
             }
             PlatformCommand::TrimEphemeralCaches => {
@@ -655,7 +693,23 @@ impl NotchShellState {
         const EPS: f64 = 1e-6;
         let mut changed = false;
 
+        if self.park_pending && self.park_due.is_some_and(|due| now + EPS >= due) {
+            self.park_pending = false;
+            self.park_due = None;
+            self.park_settle_dims = None;
+            if let Some(sink) = &self.command_sink {
+                sink(PlatformCommand::ParkGpuSurface);
+            }
+            changed = true;
+        }
+
         let tick = self.presentation.advance(now);
+        if tick.priming_committed {
+            // The first visible frame is committed at the old geometry. Ask for exactly one
+            // more frame so the retarget starts the spring instead of waiting for content.
+            tx.wake_at(now + glance_core::presentation::PRIME_RETARGET_SECS);
+            changed = true;
+        }
         if tick.shape_advanced || tick.content_mounted {
             changed = true;
         }
@@ -780,14 +834,16 @@ pub fn on_key(state: &mut NotchShellState, event: &KeyEvent, tx: &mut Tx) -> boo
 /// leaving all surrounding transparent space 100% click-through under `OverlayInput::Regions`.
 pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
     let reduced_motion = cx.is_reduced_motion();
+    let park_settle = state.park_settle_dims;
     let presentation_dims = state.presentation.dimensions_for_motion(reduced_motion);
     let Some(dims) = presentation_dims
+        .or(park_settle)
         .or_else(|| (!state.machine.is_dormant()).then(|| state.machine.dimensions()))
     else {
         return col().key(KEY_NOTCH_ROOT).w_full().h_full();
     };
 
-    let collapsing = state.presentation.is_collapsing();
+    let collapsing = state.presentation.is_collapsing() || park_settle.is_some();
     let expanded = state.machine.is_expanded() && !collapsing;
     let show_expanded_body = expanded
         && if state.presentation.is_visible() {
@@ -795,11 +851,11 @@ pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
         } else {
             true
         };
-    let show_compact_body = !expanded && !state.presentation.is_visible();
+    let show_compact_body = !expanded && !state.presentation.is_visible() && park_settle.is_none();
 
     let top_r = dims.top_corner_radius;
     let bottom_r = dims.bottom_corner_radius;
-    let shell_spring = if reduced_motion {
+    let shell_spring = if reduced_motion || park_settle.is_some() {
         Spring::NONE
     } else if collapsing {
         NOTCH_SPRING_COLLAPSE
@@ -827,11 +883,7 @@ pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
         .motion(shell_spring);
 
     if expanded {
-        // A rectangular clip keeps target-sized content inside the shell while its paint
-        // springs open; it is a per-instance clip, not an offscreen layer.
-        core = core
-            .clip_fade(0.0, 0.0, 0.0, 0.0)
-            .border_sides([0.0, 0.75, 0.75, 0.75], theme::hairline_subtle());
+        core = core.border_sides([0.0, 0.75, 0.75, 0.75], theme::hairline_subtle());
         if show_expanded_body {
             core = core.child(expanded_body(state));
         }
@@ -1127,6 +1179,7 @@ fn expanded_body(state: &NotchShellState) -> El {
         .pt(DropLayout::INNER_TOP_PADDING)
         .pb(DropLayout::INNER_BOTTOM_PADDING)
         .gap(DropLayout::INNER_GAP)
+        .transition(Transition::none())
         .child(header)
         .child(hairline(theme::hairline_subtle()))
         .child(content)
