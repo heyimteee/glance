@@ -1,7 +1,6 @@
 use glance_core::display::{NotchDimensions, NotchGeometry, Rect};
 use glance_core::presentation::{
-    COLLAPSE_SETTLE_SECS, CONTENT_MOUNT_DELAY_SECS, PresentationTick, ShellPresentation,
-    ShellPresentationMode,
+    COLLAPSE_SETTLE_SECS, CONTENT_MOUNT_DELAY_SECS, ShellPresentation, ShellPresentationMode,
 };
 
 fn closed() -> NotchDimensions {
@@ -176,7 +175,11 @@ fn deadlines_expose_exactly_one_shot_wakes() {
 }
 
 #[test]
-fn tick_default_is_quiet() {
-    assert_eq!(PresentationTick::default(), PresentationTick::default());
-    assert!(!PresentationTick::default().collapse_finished);
+fn idle_presentation_has_no_geometry_or_deadline() {
+    let presentation = ShellPresentation::default();
+    assert_eq!(presentation.mode(), ShellPresentationMode::Idle);
+    assert_eq!(presentation.dimensions(), None);
+    assert!(!presentation.is_visible());
+    assert_eq!(presentation.shell_rect(680.0), None);
+    assert_eq!(presentation.next_deadline(), None);
 }

@@ -759,6 +759,7 @@ impl NotchMachine {
             || self.hovered
             || self.dragging
             || self.display_suspended
+            || self.is_fullscreen_auto_hidden()
             || !self.phase.is_dormant()
         {
             return effects;

@@ -1,6 +1,7 @@
 use std::time::Duration;
 
-use glance_core::display::{DisplayGeometry, Rect};
+use glance_core::config::{AppConfig, FullscreenAutoHide};
+use glance_core::display::{DisplayFullscreenState, DisplayGeometry, Rect};
 use glance_core::machine::{NotchConfig, NotchPhase, NotchSession, SYNTHETIC_HOVER_DEBOUNCE};
 use glance_core::platform::{FakePlatform, PlatformCommand, PlatformEvent, TimerKind};
 
@@ -238,4 +239,98 @@ fn expanding_clears_the_dismissal_fence_and_synthetic_timer() {
             kind: TimerKind::SyntheticHoverEnter
         }
     )));
+}
+
+#[test]
+fn fullscreen_auto_hide_does_not_synthesize_an_entry_under_a_parked_cursor() {
+    let config = AppConfig {
+        fullscreen_auto_hide: FullscreenAutoHide::AnyApp,
+        ..AppConfig::default()
+    };
+    let mut session =
+        NotchSession::start_with_config(config, FakePlatform::new(vec![macbook_display()]));
+    session.dispatch(PlatformEvent::MediaActivityChanged { active: true });
+    assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
+
+    session.dispatch(PlatformEvent::FullscreenStateChanged(vec![
+        DisplayFullscreenState {
+            display_uuid: "MACBOOK-UUID".into(),
+            is_fullscreen: true,
+            app_bundle_ids: vec!["com.apple.Safari".into()],
+        },
+    ]));
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(session.machine().is_fullscreen_auto_hidden());
+
+    // The monitor arms with the cursor parked where the pill was; auto-hide must keep the
+    // notch hidden until the user deliberately moves into the wake band.
+    session.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: true,
+    });
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::SyntheticHoverEnter)
+            .is_none(),
+        "fullscreen auto-hide must not synthesize an open under a parked cursor"
+    );
+
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    assert!(
+        session.machine().is_hovered(),
+        "a real move into the band still starts the normal hover open"
+    );
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::HoverEnter)
+            .is_some()
+    );
+}
+
+#[test]
+fn one_hundred_hover_cycles_all_open_and_return_to_dormant_without_stale_state() {
+    let mut session = NotchSession::start(
+        NotchConfig {
+            hover_delay: Duration::from_millis(100),
+            leave_delay: Duration::ZERO,
+            deep_dormant_timeout: Duration::from_secs(60),
+        },
+        FakePlatform::new(vec![macbook_display()]),
+    );
+
+    for trial in 0..100 {
+        session.dispatch(PlatformEvent::PointerEnteredNotch);
+        assert!(session.machine().is_hovered(), "trial {trial}");
+        let (_, delay) = session
+            .platform()
+            .pending_timer(TimerKind::HoverEnter)
+            .unwrap_or_else(|| panic!("trial {trial}: no hover timer"));
+        assert_eq!(delay, Duration::from_millis(100));
+        let fired = session
+            .platform_mut()
+            .fire_timer(TimerKind::HoverEnter)
+            .expect("hover timer fires");
+        session.dispatch(fired);
+        assert_eq!(
+            session.machine().phase(),
+            NotchPhase::ExpandedNotch,
+            "trial {trial}"
+        );
+
+        session.dispatch(PlatformEvent::PointerLeftNotch);
+        assert_eq!(
+            session.machine().phase(),
+            NotchPhase::WarmDormant,
+            "trial {trial}: immediate leave delay must collapse"
+        );
+        assert!(!session.machine().is_hovered(), "trial {trial}");
+        assert!(
+            session
+                .platform()
+                .pending_timer(TimerKind::HoverEnter)
+                .is_none(),
+            "trial {trial}: no stale hover timer"
+        );
+    }
 }
