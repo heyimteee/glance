@@ -14,6 +14,7 @@
 use glance_core::media::{
     MediaCommand, MediaTrack, PlaybackState, RepeatMode, format_media_time, progress_fraction,
 };
+use glance_core::motion::MotionSpec;
 use glance_core::platform::PlatformEvent;
 use glance_core::telemetry::set_artwork_rgba_bytes;
 use rune::{
@@ -45,7 +46,6 @@ const SPECTRUM_BAR_WIDTH: f32 = 2.5;
 const SPECTRUM_BAR_STRIDE: f32 = 4.5;
 const SPECTRUM_PAUSED_HEIGHTS: [f32; 4] = [3.8, 5.2, 4.4, 3.4];
 const SPECTRUM_DEFAULT_PLAYING_HEIGHTS: [f32; 4] = [6.5, 11.0, 8.5, 5.5];
-const SPECTRUM_SETTLE_BLEND_SECS: f64 = 0.35;
 
 /// Seek track dimensions inside the expanded Home card (`277 pt` card - `24 pt` px - `64 pt` labels/gaps).
 pub const SEEK_TRACK_WIDTH: f32 = 188.0;
@@ -57,8 +57,6 @@ const SEEK_THUMB_TOP: f32 = (SEEK_HIT_HEIGHT - SEEK_THUMB_SIZE) * 0.5;
 
 /// Cadence for the compact equalizer's kinetic intro burst (`30 Hz` via `tx.live_only()`).
 pub const SPECTRUM_TICK_SECS: f64 = 1.0 / 30.0;
-/// Duration of the kinetic equalizer burst before settling onto poised harmonic equilibrium.
-pub const SPECTRUM_BURST_SECS: f64 = 1.8;
 /// Hands-off expanded playback scrubber cadence (`15.0 s` so Apple Silicon AGX reclaims its
 /// unmapped graphics driver pool completely between ticks without spiking to 135 MB; interactive
 /// drag scrubbing stays 120 Hz zero-commit `Live` and opening the notch syncs immediately).
@@ -79,6 +77,7 @@ pub struct MusicLiveVisuals {
     seek_track_width: f32,
     scrub_fraction: Option<f32>,
     spectrum_burst_until: Option<f64>,
+    spectrum_settle_blend_secs: f64,
     settled_playing_heights: [f32; 4],
     last_playing_track_id: Option<String>,
     was_playing: bool,
@@ -104,6 +103,7 @@ impl MusicLiveVisuals {
             seek_track_width: SEEK_TRACK_WIDTH,
             scrub_fraction: None,
             spectrum_burst_until: None,
+            spectrum_settle_blend_secs: MotionSpec::STANDARD.spectrum_settle_blend_secs,
             settled_playing_heights: SPECTRUM_DEFAULT_PLAYING_HEIGHTS,
             last_playing_track_id: None,
             was_playing: false,
@@ -147,10 +147,11 @@ impl MusicLiveVisuals {
         }
     }
 
-    /// Arms a fresh 1.8-second kinetic equalizer intro burst seeded by `track_id`.
-    pub fn arm_spectrum_burst(&mut self, now_secs: f64, track_id: &str) {
+    /// Arms a fresh kinetic equalizer intro burst seeded by `track_id`, sized by the
+    /// shared [`MotionSpec`] duration.
+    pub fn arm_spectrum_burst(&mut self, now_secs: f64, track_id: &str, burst_secs: f64) {
         self.settled_playing_heights = track_harmonic_heights(track_id);
-        self.spectrum_burst_until = Some(now_secs + SPECTRUM_BURST_SECS);
+        self.spectrum_burst_until = Some(now_secs + burst_secs.max(0.0));
         let _ = self.tick_spectrum(now_secs);
     }
 
@@ -161,7 +162,9 @@ impl MusicLiveVisuals {
         track: Option<&MediaTrack>,
         now_secs: f64,
         entered_compact_music: bool,
+        motion: MotionSpec,
     ) {
+        self.spectrum_settle_blend_secs = motion.spectrum_settle_blend_secs.max(1e-6);
         match track {
             Some(t) => {
                 if t.playback_state == PlaybackState::Playing {
@@ -173,7 +176,7 @@ impl MusicLiveVisuals {
                         self.last_playing_track_id = Some(t.track_id.clone());
                     }
                     if should_burst {
-                        self.arm_spectrum_burst(now_secs, &t.track_id);
+                        self.arm_spectrum_burst(now_secs, &t.track_id, motion.spectrum_burst_secs);
                     } else if self.spectrum_burst_until.is_some() {
                         let _ = self.tick_spectrum(now_secs);
                     } else {
@@ -225,8 +228,9 @@ impl MusicLiveVisuals {
         }
 
         let remaining = (until - now_secs).max(0.0);
-        let settle_blend = if remaining < SPECTRUM_SETTLE_BLEND_SECS {
-            let t = (1.0 - remaining / SPECTRUM_SETTLE_BLEND_SECS).clamp(0.0, 1.0) as f32;
+        let blend_secs = self.spectrum_settle_blend_secs;
+        let settle_blend = if remaining < blend_secs {
+            let t = (1.0 - remaining / blend_secs).clamp(0.0, 1.0) as f32;
             // Smoothstep ease-out into the poised harmonic equilibrium (zero snap).
             t * t * (3.0 - 2.0 * t)
         } else {
@@ -383,7 +387,10 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
         theme::ink_tertiary().alpha(0.70)
     };
 
-    let mut spectrum = el().key(KEY_COMPACT_SPECTRUM).size(16.0, SPECTRUM_HEIGHT);
+    let mut spectrum = el()
+        .key(KEY_COMPACT_SPECTRUM)
+        .size(16.0, SPECTRUM_HEIGHT)
+        .motion(state.motion_spec().media_spectrum);
     for (idx, live_bar) in visuals.spectrum_bars.iter().enumerate() {
         spectrum = spectrum.child(
             el().key(format!("music-spectrum-bar-{idx}"))

@@ -8,6 +8,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::machine::NotchConfig;
+use crate::motion::{MotionSpec, MotionSpeed};
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -89,6 +90,8 @@ pub struct AppConfig {
     pub selected_calendar_ids: Vec<String>,
     /// Whether the lazy Browser & System Media helper is enabled.
     pub universal_media_remote: bool,
+    /// Animation-speed multiplier shared by every Glance surface (`0.5×`–`2.0×`).
+    pub motion_speed: MotionSpeed,
 }
 
 impl Default for AppConfig {
@@ -105,6 +108,7 @@ impl Default for AppConfig {
             calendar_enabled: false,
             selected_calendar_ids: Vec::new(),
             universal_media_remote: true,
+            motion_speed: MotionSpeed::DEFAULT,
         }
     }
 }
@@ -117,6 +121,16 @@ impl AppConfig {
             leave_delay: Duration::from_millis(self.leave_delay_ms),
             deep_dormant_timeout: self.deep_dormant_timeout(),
         }
+    }
+
+    /// The shared motion language for this animation-speed preference.
+    pub fn motion_spec(&self) -> MotionSpec {
+        MotionSpec::from_speed(self.motion_speed)
+    }
+
+    /// The shared motion language for this preference after Reduce Motion is applied.
+    pub fn motion_spec_for(&self, reduced_motion: bool) -> MotionSpec {
+        MotionSpec::resolved(self.motion_speed, reduced_motion)
     }
 
     /// Returns the configured Deep Dormant quiet window as a [`Duration`].
