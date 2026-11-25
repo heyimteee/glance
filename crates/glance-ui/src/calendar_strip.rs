@@ -84,11 +84,11 @@ fn build_card(state: &NotchShellState, now_secs: i64, motion: MotionSpec) -> El 
         .py(8.0)
         .radius(14.0)
         .continuous_corners()
-        .fill(theme::notch_card_fill())
+        .fill(theme::notch::notch_card_fill())
         .border_gradient(
             1.0,
-            theme::border_specular_top(),
-            theme::border_specular_bottom(),
+            theme::notch::border_specular_top(),
+            theme::notch::border_specular_bottom(),
         )
         .child(inner)
 }
@@ -99,9 +99,9 @@ fn disabled_view() -> El {
         .px(10.0)
         .py(4.0)
         .radius(7.0)
-        .fill(theme::surface_raised())
-        .hover(theme::ink_primary().alpha(0.14))
-        .border(1.0, theme::border_subtle())
+        .fill(theme::notch::surface_raised())
+        .hover(theme::notch::ink_primary().alpha(0.14))
+        .border(1.0, theme::notch::border_subtle())
         .press_scale(0.96)
         .cursor(Cursor::Pointer)
         .on_press_tx(|s: &mut NotchShellState, tx| {
@@ -110,7 +110,7 @@ fn disabled_view() -> El {
         .child(
             text("Enable Calendar")
                 .font(TextStyle::new(10.5, 600.0))
-                .color(theme::ink_primary())
+                .color(theme::notch::ink_primary())
                 .single_line(),
         );
 
@@ -127,19 +127,19 @@ fn disabled_view() -> El {
                 .child(icons::icon(
                     &icons::CALENDAR_ICON,
                     13.0,
-                    theme::ink_secondary(),
+                    theme::notch::ink_secondary(),
                 ))
                 .child(
                     text("Up Next")
                         .font(TextStyle::new(12.5, 600.0))
-                        .color(theme::ink_primary())
+                        .color(theme::notch::ink_primary())
                         .single_line(),
                 ),
         )
         .child(
             text("Events & reminders on demand")
                 .font(TextStyle::new(10.5, 400.0))
-                .color(theme::ink_tertiary())
+                .color(theme::notch::ink_tertiary())
                 .truncate(),
         )
         .child(el().pt(2.0).child(cta))
@@ -151,8 +151,8 @@ fn request_access_view() -> El {
         .px(10.0)
         .py(4.0)
         .radius(7.0)
-        .fill(theme::accent_platinum())
-        .hover(theme::ink_primary())
+        .fill(theme::notch::accent_platinum())
+        .hover(theme::notch::ink_primary())
         .press_scale(0.96)
         .cursor(Cursor::Pointer)
         .on_press_tx(|s: &mut NotchShellState, tx| {
@@ -161,7 +161,7 @@ fn request_access_view() -> El {
         .child(
             text("Allow Access")
                 .font(TextStyle::new(10.5, 600.0))
-                .color(theme::ink_inverse())
+                .color(theme::notch::ink_inverse())
                 .single_line(),
         );
 
@@ -178,19 +178,19 @@ fn request_access_view() -> El {
                 .child(icons::icon(
                     &icons::CALENDAR_ICON,
                     13.0,
-                    theme::ink_secondary(),
+                    theme::notch::ink_secondary(),
                 ))
                 .child(
                     text("Calendar & Reminders")
                         .font(TextStyle::new(12.5, 600.0))
-                        .color(theme::ink_primary())
+                        .color(theme::notch::ink_primary())
                         .single_line(),
                 ),
         )
         .child(
             text("Grant access to show your schedule")
                 .font(TextStyle::new(10.5, 400.0))
-                .color(theme::ink_tertiary())
+                .color(theme::notch::ink_tertiary())
                 .truncate(),
         )
         .child(el().pt(2.0).child(cta))
@@ -202,9 +202,9 @@ fn denied_view() -> El {
         .px(10.0)
         .py(4.0)
         .radius(7.0)
-        .fill(theme::surface_raised())
-        .hover(theme::ink_primary().alpha(0.14))
-        .border(1.0, theme::border_subtle())
+        .fill(theme::notch::surface_raised())
+        .hover(theme::notch::ink_primary().alpha(0.14))
+        .border(1.0, theme::notch::border_subtle())
         .press_scale(0.96)
         .cursor(Cursor::Pointer)
         .on_press_tx(|_s: &mut NotchShellState, tx| {
@@ -215,7 +215,7 @@ fn denied_view() -> El {
         .child(
             text("Open Privacy Settings")
                 .font(TextStyle::new(10.5, 600.0))
-                .color(theme::ink_primary())
+                .color(theme::notch::ink_primary())
                 .single_line(),
         );
 
@@ -230,18 +230,22 @@ fn denied_view() -> El {
             row()
                 .items_center()
                 .gap(6.0)
-                .child(icons::icon(&icons::LOCK_ICON, 13.0, theme::status_sand()))
+                .child(icons::icon(
+                    &icons::LOCK_ICON,
+                    13.0,
+                    theme::notch::status_sand(),
+                ))
                 .child(
                     text("Calendar Access Denied")
                         .font(TextStyle::new(12.0, 600.0))
-                        .color(theme::ink_primary())
+                        .color(theme::notch::ink_primary())
                         .single_line(),
                 ),
         )
         .child(
             text("Allow Glance in System Settings")
                 .font(TextStyle::new(10.5, 400.0))
-                .color(theme::ink_tertiary())
+                .color(theme::notch::ink_tertiary())
                 .truncate(),
         )
         .child(el().pt(2.0).child(cta))
@@ -293,14 +297,14 @@ fn week_view(
         .child(
             text(title)
                 .font(TextStyle::new(9.5, 650.0))
-                .color(theme::ink_tertiary())
+                .color(theme::notch::ink_tertiary())
                 .single_line(),
         )
         .child(spacer())
         .child(
             text(count_label)
                 .font(TextStyle::new(9.5, 500.0))
-                .color(theme::ink_tertiary())
+                .color(theme::notch::ink_tertiary())
                 .single_line(),
         )
         .child(today_button(selected_is_today && week_offset_weeks == 0));
@@ -337,13 +341,13 @@ fn loading_view() -> El {
         .child(
             text("Loading week…")
                 .font(TextStyle::new(12.0, 600.0))
-                .color(theme::ink_secondary())
+                .color(theme::notch::ink_secondary())
                 .single_line(),
         )
         .child(
             text("Syncing events & reminders")
                 .font(TextStyle::new(10.5, 400.0))
-                .color(theme::ink_tertiary())
+                .color(theme::notch::ink_tertiary())
                 .single_line(),
         )
 }
@@ -404,7 +408,7 @@ fn week_arrow(key: &'static str, previous: bool, week_offset: i32) -> El {
     el().key(key)
         .size(15.0, DAY_CHIP_HEIGHT)
         .radius(7.0)
-        .hover(theme::ink_primary().alpha(0.08))
+        .hover(theme::notch::ink_primary().alpha(0.08))
         .press_scale(0.92)
         .cursor(Cursor::Pointer)
         .center()
@@ -412,7 +416,7 @@ fn week_arrow(key: &'static str, previous: bool, week_offset: i32) -> El {
             s.dispatch(PlatformEvent::SelectCalendarWeek { week_offset }, tx);
             tx.scroll_to_y(KEY_CALENDAR_LIST, 0.0);
         })
-        .child(icons::icon(icon, 9.0, theme::ink_tertiary()))
+        .child(icons::icon(icon, 9.0, theme::notch::ink_tertiary()))
 }
 
 fn day_chip(
@@ -424,16 +428,16 @@ fn day_chip(
 ) -> El {
     let key = format!("calendar-day-{index}");
     let weekday_color = if selected {
-        theme::ink_primary()
+        theme::notch::ink_primary()
     } else if today {
-        theme::status_sand()
+        theme::notch::status_sand()
     } else {
-        theme::ink_tertiary()
+        theme::notch::ink_tertiary()
     };
     let date_color = if selected || today {
-        theme::ink_primary()
+        theme::notch::ink_primary()
     } else {
-        theme::ink_secondary()
+        theme::notch::ink_secondary()
     };
 
     let mut content = col()
@@ -463,7 +467,7 @@ fn day_chip(
             el().key(KEY_CALENDAR_TODAY_MARKER)
                 .size(2.5, 2.5)
                 .radius(1.25)
-                .fill(theme::status_sand()),
+                .fill(theme::notch::status_sand()),
         );
     }
 
@@ -473,7 +477,7 @@ fn day_chip(
         .min_w(0.0)
         .h(DAY_CHIP_HEIGHT)
         .radius(7.0)
-        .hover(theme::ink_primary().alpha(0.07))
+        .hover(theme::notch::ink_primary().alpha(0.07))
         .motion(motion.calendar_selection)
         .press_scale(0.95)
         .cursor(Cursor::Pointer)
@@ -484,14 +488,14 @@ fn day_chip(
 
     if selected {
         chip = chip
-            .fill(theme::ink_primary().alpha(0.10))
-            .border(1.0, theme::border_subtle());
+            .fill(theme::notch::ink_primary().alpha(0.10))
+            .border(1.0, theme::notch::border_subtle());
         content = content.child(
             el().key(KEY_CALENDAR_DAY_SELECTED)
                 .w(12.0)
                 .h(1.5)
                 .radius(0.75)
-                .fill(theme::accent_platinum()),
+                .fill(theme::notch::accent_platinum()),
         );
     }
 
@@ -512,21 +516,21 @@ fn today_button(already_today: bool) -> El {
         });
 
     if already_today {
-        button = button.fill(theme::ink_primary().alpha(0.05));
+        button = button.fill(theme::notch::ink_primary().alpha(0.05));
     } else {
         button = button
-            .fill(theme::surface_raised())
-            .hover(theme::ink_primary().alpha(0.12))
-            .border(1.0, theme::border_subtle());
+            .fill(theme::notch::surface_raised())
+            .hover(theme::notch::ink_primary().alpha(0.12))
+            .border(1.0, theme::notch::border_subtle());
     }
 
     button.child(
         text("Today")
             .font(TextStyle::new(9.5, 600.0))
             .color(if already_today {
-                theme::ink_tertiary()
+                theme::notch::ink_tertiary()
             } else {
-                theme::ink_secondary()
+                theme::notch::ink_secondary()
             })
             .single_line(),
     )
@@ -573,13 +577,13 @@ fn empty_day_view(selected_is_today: bool) -> El {
         .child(
             text(headline)
                 .font(TextStyle::new(11.5, 600.0))
-                .color(theme::ink_secondary())
+                .color(theme::notch::ink_secondary())
                 .single_line(),
         )
         .child(
             text("Enjoy the space")
                 .font(TextStyle::new(9.5, 400.0))
-                .color(theme::ink_tertiary())
+                .color(theme::notch::ink_tertiary())
                 .single_line(),
         )
 }
@@ -608,8 +612,8 @@ fn item_row(
 
             if active {
                 r = r
-                    .fill(theme::ink_primary().alpha(0.065))
-                    .border(1.0, theme::ink_primary().alpha(0.11));
+                    .fill(theme::notch::ink_primary().alpha(0.065))
+                    .border(1.0, theme::notch::ink_primary().alpha(0.11));
             }
 
             // Refined 5.5 px editorial circular dot (never a thick left accent stripe).
@@ -618,9 +622,9 @@ fn item_row(
             let title = text(&item.title)
                 .font(TextStyle::new(11.5, if active { 600.0 } else { 500.0 }))
                 .color(if active {
-                    theme::ink_primary()
+                    theme::notch::ink_primary()
                 } else {
-                    theme::ink_primary().alpha(0.86)
+                    theme::notch::ink_primary().alpha(0.86)
                 })
                 .grow(1.0)
                 .shrink()
@@ -633,11 +637,11 @@ fn item_row(
                     el().px(4.5)
                         .py(1.0)
                         .radius(4.0)
-                        .fill(theme::ink_primary().alpha(0.12))
+                        .fill(theme::notch::ink_primary().alpha(0.12))
                         .child(
                             text("NOW")
                                 .font(TextStyle::new(8.0, 650.0))
-                                .color(theme::ink_primary())
+                                .color(theme::notch::ink_primary())
                                 .single_line(),
                         ),
                 );
@@ -646,9 +650,9 @@ fn item_row(
             let time_el = text(time_str)
                 .font(TextStyle::new(10.0, 500.0))
                 .color(if active {
-                    theme::ink_primary().alpha(0.86)
+                    theme::notch::ink_primary().alpha(0.86)
                 } else {
-                    theme::ink_tertiary()
+                    theme::notch::ink_tertiary()
                 })
                 .single_line();
 
@@ -664,7 +668,11 @@ fn item_row(
                     .radius(3.5)
                     .fill(dot_tint)
                     .center()
-                    .child(icons::icon(&icons::CHECK_ICON, 8.5, theme::ink_inverse()))
+                    .child(icons::icon(
+                        &icons::CHECK_ICON,
+                        8.5,
+                        theme::notch::ink_inverse(),
+                    ))
             } else {
                 el().key(toggle_key)
                     .size(12.5, 12.5)
@@ -675,23 +683,23 @@ fn item_row(
             let mut title = text(&item.title)
                 .font(TextStyle::new(11.5, 500.0))
                 .color(if completed {
-                    theme::ink_tertiary()
+                    theme::notch::ink_tertiary()
                 } else {
-                    theme::ink_primary().alpha(0.88)
+                    theme::notch::ink_primary().alpha(0.88)
                 })
                 .grow(1.0)
                 .shrink()
                 .truncate();
             if completed && !item.title.is_empty() {
-                title = title.strike(0, item.title.len(), Some(theme::ink_tertiary()));
+                title = title.strike(0, item.title.len(), Some(theme::notch::ink_tertiary()));
             }
 
             let time_el = text(time_str)
                 .font(TextStyle::new(10.0, 500.0))
                 .color(if completed {
-                    theme::ink_tertiary().alpha(0.65)
+                    theme::notch::ink_tertiary().alpha(0.65)
                 } else {
-                    theme::ink_tertiary()
+                    theme::notch::ink_tertiary()
                 })
                 .single_line();
 
@@ -701,7 +709,7 @@ fn item_row(
                 .h(ITEM_ROW_HEIGHT)
                 .px(6.0)
                 .radius(7.0)
-                .hover(theme::ink_primary().alpha(0.06))
+                .hover(theme::notch::ink_primary().alpha(0.06))
                 .press_scale(0.96)
                 .cursor(Cursor::Pointer)
                 .items_center()

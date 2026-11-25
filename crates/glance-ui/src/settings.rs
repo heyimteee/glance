@@ -1,12 +1,16 @@
 //! Lazy secondary Settings & on-demand `procwatch` Memory Dashboard window (`720×500 pt`).
 //!
+//! Soft Studio: flat warm surfaces, one 1 px hairline, one dusty-peach accent and semantic
+//! sage/sand/clay status. Light and dark follow `Cx::system_dark()`.
+//!
 //! GPU & memory invariants:
 //! - Instantiated lazily on first open via `rune::open_window` with `.keep_running()` and
 //!   `.release_gpu_when_closed()` so startup GPU cost is strictly `0 MB` and closing Settings
 //!   immediately destroys its `NSWindow`, `CAMetalLayer`, `IOSurface`, and Metal device.
-//! - Zero offscreen `Rgba16Float` layers: strictly avoids `.blur()`, `.clip_rounded()`,
-//!   `.clip_corners()`, and `Transition::opacity()`, rendering every surface, specular hairline,
-//!   toggle thumb, and proportional bar inside Rune's single instanced Metal uber pass.
+//! - Zero offscreen `Rgba16Float` layers: strictly avoids blur passes, `.clip_rounded()`,
+//!   `.clip_corners()`, box shadows, gradients and `Transition::opacity()`, rendering every
+//!   surface, hairline, toggle thumb, focus ring and proportional bar inside Rune's single
+//!   instanced Metal uber pass.
 //! - Zero background timers: the Memory & Performance sample runs on open, on Refresh, and on
 //!   the Trim & Park follow-up only. No periodic `Tx::wake_at` keeps the window repainting.
 
@@ -27,8 +31,8 @@ use glance_core::telemetry::{
     format_compact_bytes, format_mb, phase_label,
 };
 use rune::{
-    Align, Color, Cursor, Cx, Drag, El, Icon, Key, KeyEvent, Phase, Shadow, SpringPair, TextStyle,
-    Transition, Tx, col, el, hairline, row, spacer, text,
+    Align, Color, Cursor, Cx, Drag, El, Icon, Key, KeyEvent, Phase, SpringPair, Transition, Tx,
+    col, el, hairline, row, spacer, text,
 };
 
 use crate::{icons, theme};
@@ -95,28 +99,33 @@ pub const KEY_SETTINGS_BTN_REFRESH: &str = "settings-btn-refresh";
 pub const KEY_SETTINGS_BTN_FORCE_DEEP_DORMANT: &str = "settings-btn-force-deep-dormant";
 pub const KEY_SETTINGS_CLOSE_BTN: &str = "settings-btn-close";
 
-const SIDEBAR_WIDTH: f32 = 186.0;
-const HOVER_SLIDER_WIDTH: f32 = 136.0;
-const COCKPIT_BAR_WIDTH: f32 = 454.0;
-const SUBSYSTEM_BAR_WIDTH: f32 = 216.0;
+const SIDEBAR_WIDTH: f32 = 188.0;
+const CONTENT_PAD: f32 = 24.0;
+const HOVER_SLIDER_WIDTH: f32 = 148.0;
+const COCKPIT_BAR_WIDTH: f32 = 430.0;
+const SUBSYSTEM_BAR_WIDTH: f32 = 180.0;
+
+/// Displayed application version. The workspace release bump lands with the release ticket;
+/// Settings must never show a stale major version.
+pub const APP_VERSION_LABEL: &str = "1.2.0";
 
 type ActionSink = Arc<dyn Fn(SettingsAction) + Send + Sync>;
 type TelemetrySampler = Arc<dyn Fn(NotchPhase, u64) -> MemoryTelemetry + Send + Sync>;
 type CloseHandler = Arc<dyn Fn() + Send + Sync>;
 
-fn health_color(health: BudgetHealth) -> Color {
+fn health_color(palette: &theme::Palette, health: BudgetHealth) -> Color {
     match health {
-        BudgetHealth::Healthy => theme::status_sage(),
-        BudgetHealth::NearLimit => theme::status_sand(),
-        BudgetHealth::OverBudget => theme::status_clay(),
+        BudgetHealth::Healthy => palette.status_sage,
+        BudgetHealth::NearLimit => palette.status_sand,
+        BudgetHealth::OverBudget => palette.status_clay,
     }
 }
 
-fn phase_dot_color(phase: NotchPhase) -> Color {
+fn phase_dot_color(palette: &theme::Palette, phase: NotchPhase) -> Color {
     match phase {
-        NotchPhase::DeepDormant => theme::status_sage(),
-        NotchPhase::WarmDormant => theme::ink_secondary(),
-        NotchPhase::CompactPill | NotchPhase::ExpandedNotch => theme::accent_slate(),
+        NotchPhase::DeepDormant => palette.status_sage,
+        NotchPhase::WarmDormant => palette.ink_tertiary,
+        NotchPhase::CompactPill | NotchPhase::ExpandedNotch => palette.accent,
     }
 }
 
@@ -405,17 +414,19 @@ pub fn on_close(state: &mut SettingsWindowState, tx: &mut Tx) {
 pub fn on_visibility(state: &mut SettingsWindowState, visible: bool, tx: &mut Tx) {
     state.handle_visibility(visible, tx);
 }
-
 /// Declarative Preferences window view (`720×500 pt`).
 pub fn view(state: &SettingsWindowState, cx: &mut Cx<SettingsWindowState>) -> El {
+    let palette = theme::Palette::for_appearance(cx.system_dark());
+    cx.focus_ring(1.5, 1.0, palette.focus);
+
     let active_tab = state.model.active_tab();
     let (title, subtitle) = tab_header(active_tab);
     let motion = state.motion_spec(cx.is_reduced_motion());
 
     let body = match active_tab {
-        SettingsTab::General => general_tab(state, motion),
-        SettingsTab::MediaAndCalendar => media_and_calendar_tab(state, motion),
-        SettingsTab::MemoryAndPerformance => memory_and_performance_tab(state, motion),
+        SettingsTab::General => general_tab(state, &palette, motion),
+        SettingsTab::MediaAndCalendar => media_and_calendar_tab(state, &palette, motion),
+        SettingsTab::MemoryAndPerformance => memory_and_performance_tab(state, &palette),
     }
     .transition(settings_tab_transition(motion));
 
@@ -425,27 +436,23 @@ pub fn view(state: &SettingsWindowState, cx: &mut Cx<SettingsWindowState>) -> El
         .key(KEY_SETTINGS_ROOT)
         .w_full()
         .h_full()
-        .fill(theme::canvas_bg())
-        .border_gradient(
-            1.0,
-            theme::border_specular_top(),
-            theme::border_specular_bottom(),
-        )
-        .child(page_header(title, subtitle))
+        .fill(palette.canvas_bg)
+        .border(1.0, palette.hairline)
+        .child(page_header(&palette, title, subtitle))
         .child(
             row()
                 .w_full()
                 .grow(1.0)
-                .child(sidebar(state, motion))
+                .child(sidebar(state, &palette, motion))
                 .child(
                     col()
                         .key(KEY_SETTINGS_CONTENT)
                         .grow(1.0)
                         .shrink()
                         .h_full()
-                        .px(24.0)
-                        .pt(3.0)
-                        .pb(3.0)
+                        .px(CONTENT_PAD)
+                        .pt(8.0)
+                        .pb(10.0)
                         .transition(Transition::none())
                         .child(body),
                 ),
@@ -460,11 +467,11 @@ const fn tab_header(tab: SettingsTab) -> (&'static str, &'static str) {
         ),
         SettingsTab::MediaAndCalendar => (
             "Media & Calendar",
-            "Event-driven music playback and strictly lazy EventKit schedule",
+            "Event-driven music playback and a strictly lazy schedule",
         ),
         SettingsTab::MemoryAndPerformance => (
             "Memory & Performance",
-            "Apple Silicon footprint \u{00b7} includes this Settings window",
+            "Apple Silicon footprint · includes this Settings window",
         ),
     }
 }
@@ -476,38 +483,27 @@ fn settings_tab_transition(motion: MotionSpec) -> Transition {
     Transition::offset(0.0, 4.0).springs(SpringPair::new(motion.settings_tab, motion.settings_tab))
 }
 
-fn sidebar(state: &SettingsWindowState, motion: MotionSpec) -> El {
+fn sidebar(state: &SettingsWindowState, palette: &theme::Palette, motion: MotionSpec) -> El {
     let active = state.model.active_tab();
     let phase = state.model.notch_phase();
 
-    // Refined double-bezel brand emblem featuring Glance's official tilted-arc mark.
+    // One flat emblem, one hairline: no double bezel and no specular rim.
     let brand_emblem = el()
-        .size(30.0, 30.0)
-        .radius(8.5)
+        .size(34.0, 34.0)
+        .radius(11.0)
         .continuous_corners()
-        .fill(theme::surface_card())
-        .border_gradient(
-            1.0,
-            theme::border_specular_top(),
-            theme::border_specular_bottom(),
-        )
+        .fill(palette.surface_card)
+        .border(1.0, palette.hairline)
         .center()
-        .child(
-            el().size(24.0, 24.0)
-                .radius(6.0)
-                .continuous_corners()
-                .fill(theme::surface_well())
-                .center()
-                .child(icons::icon(
-                    &icons::GLANCE_MARK_ICON,
-                    15.0,
-                    theme::ink_primary(),
-                )),
-        );
+        .child(icons::icon(
+            &icons::GLANCE_MARK_ICON,
+            17.0,
+            palette.ink_primary,
+        ));
 
     let brand = row()
         .w_full()
-        .px(6.0)
+        .px(4.0)
         .items_center()
         .gap(10.0)
         .window_drag()
@@ -517,22 +513,23 @@ fn sidebar(state: &SettingsWindowState, motion: MotionSpec) -> El {
                 .gap(1.0)
                 .child(
                     text("Glance")
-                        .font(TextStyle::new(14.0, 600.0))
-                        .color(theme::ink_primary())
+                        .font(theme::heading(15.0, 650.0).lh(18.0))
+                        .color(palette.ink_primary)
                         .single_line(),
                 )
                 .child(
-                    text("1.0.0")
-                        .font(TextStyle::new(10.0, 500.0))
-                        .color(theme::ink_tertiary())
+                    text(APP_VERSION_LABEL)
+                        .font(theme::number(9.5, 500.0))
+                        .color(palette.ink_tertiary)
                         .single_line(),
                 ),
         );
 
     let nav = col()
         .w_full()
-        .gap(3.0)
+        .gap(4.0)
         .child(nav_item(
+            palette,
             KEY_SETTINGS_NAV_GENERAL,
             SettingsTab::General,
             "General",
@@ -541,6 +538,7 @@ fn sidebar(state: &SettingsWindowState, motion: MotionSpec) -> El {
             motion,
         ))
         .child(nav_item(
+            palette,
             KEY_SETTINGS_NAV_MEDIA,
             SettingsTab::MediaAndCalendar,
             "Media & Calendar",
@@ -549,9 +547,10 @@ fn sidebar(state: &SettingsWindowState, motion: MotionSpec) -> El {
             motion,
         ))
         .child(nav_item(
+            palette,
             KEY_SETTINGS_NAV_MEMORY,
             SettingsTab::MemoryAndPerformance,
-            "Memory & Perf",
+            "Memory",
             &icons::ACTIVITY_ICON,
             active == SettingsTab::MemoryAndPerformance,
             motion,
@@ -560,25 +559,29 @@ fn sidebar(state: &SettingsWindowState, motion: MotionSpec) -> El {
     let footer = col()
         .w_full()
         .pt(12.0)
-        .px(6.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], theme::hairline_subtle())
-        .gap(3.0)
+        .px(4.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], palette.hairline)
+        .gap(4.0)
         .child(
             row()
                 .items_center()
-                .gap(6.5)
-                .child(el().size(6.0, 6.0).radius(3.0).fill(phase_dot_color(phase)))
+                .gap(7.0)
+                .child(
+                    el().size(6.0, 6.0)
+                        .radius(3.0)
+                        .fill(phase_dot_color(palette, phase)),
+                )
                 .child(
                     text(phase_label(phase))
-                        .font(TextStyle::new(10.5, 550.0))
-                        .color(theme::ink_primary().alpha(0.88))
+                        .font(theme::body(10.5, 550.0))
+                        .color(palette.ink_primary)
                         .single_line(),
                 ),
         )
         .child(
             text("Native Metal")
-                .font(TextStyle::new(9.5, 450.0))
-                .color(theme::ink_tertiary())
+                .font(theme::body(9.5, 450.0))
+                .color(palette.ink_tertiary)
                 .single_line(),
         );
 
@@ -586,19 +589,20 @@ fn sidebar(state: &SettingsWindowState, motion: MotionSpec) -> El {
         .key(KEY_SETTINGS_SIDEBAR)
         .w(SIDEBAR_WIDTH)
         .h_full()
-        .fill(theme::sidebar_bg())
-        .border_sides([0.0, 1.0, 0.0, 0.0], theme::hairline_subtle())
-        .px(12.0)
+        .fill(palette.sidebar_bg)
+        .border_sides([0.0, 1.0, 0.0, 0.0], palette.hairline)
+        .px(14.0)
         .py(18.0)
-        .gap(14.0)
+        .gap(12.0)
         .child(brand)
-        .child(hairline(theme::hairline_subtle()))
+        .child(hairline(palette.hairline))
         .child(nav)
         .child(spacer())
         .child(footer)
 }
 
 fn nav_item(
+    palette: &theme::Palette,
     key: &'static str,
     tab: SettingsTab,
     label: &'static str,
@@ -609,31 +613,32 @@ fn nav_item(
     let mut btn = row()
         .key(key)
         .w_full()
-        .h(32.0)
-        .px(10.0)
-        .radius(8.0)
+        .h(34.0)
+        .px(12.0)
+        .radius(14.0)
         .continuous_corners()
         .items_center()
-        .gap(9.0)
-        .hover(theme::ink_primary().alpha(if selected { 0.09 } else { 0.045 }))
-        .press_scale(0.97)
+        .gap(10.0)
+        .hover(if selected {
+            palette.accent_hover
+        } else {
+            palette.surface_raised
+        })
+        .press_scale(0.98)
         .cursor(Cursor::Pointer)
+        .focusable(true)
+        .focus_ring(1.5, 1.0, palette.focus)
         .on_press_tx(move |s: &mut SettingsWindowState, tx| {
             s.select_tab(tab, tx);
         });
 
     if selected {
-        btn = btn.child(
+        btn = btn.fill(palette.accent).child(
             el().key("settings-nav-active-pill")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .radius(8.0)
+                .radius(14.0)
                 .continuous_corners()
-                .fill(theme::surface_raised())
-                .border_gradient(
-                    1.0,
-                    theme::border_specular_top(),
-                    theme::border_specular_bottom(),
-                )
+                .fill(palette.accent)
                 .matched("settings-nav-pill")
                 .motion(motion.control),
         );
@@ -642,57 +647,56 @@ fn nav_item(
     btn.child(
         icons::icon(
             glyph,
-            13.0,
+            14.0,
             if selected {
-                theme::ink_primary()
+                palette.on_accent
             } else {
-                theme::ink_tertiary()
+                palette.ink_tertiary
             },
         )
         .paint_order(1),
     )
     .child(
         text(label)
-            .font(TextStyle::new(12.0, if selected { 600.0 } else { 500.0 }))
+            .font(theme::body(12.5, if selected { 650.0 } else { 500.0 }))
             .color(if selected {
-                theme::ink_primary()
+                palette.on_accent
             } else {
-                theme::ink_secondary()
+                palette.ink_secondary
             })
             .paint_order(1)
             .single_line(),
     )
 }
 
-fn page_header(title: &'static str, subtitle: &'static str) -> El {
+fn page_header(palette: &theme::Palette, title: &'static str, subtitle: &'static str) -> El {
     let close_btn = el()
         .key(KEY_SETTINGS_CLOSE_BTN)
-        .size(24.0, 24.0)
-        .radius(12.0)
-        .fill(theme::surface_card())
-        .hover(theme::surface_raised())
-        .border(1.0, theme::hairline_subtle())
+        .label("Close Settings")
+        .size(26.0, 26.0)
+        .radius(13.0)
+        .fill(Color::TRANSPARENT)
+        .hover(palette.surface_raised)
+        .border(1.0, palette.hairline)
         .press_scale(0.92)
         .cursor(Cursor::Pointer)
         .no_window_drag()
+        .focusable(true)
+        .focus_ring(1.5, 1.0, palette.focus)
         .center()
         .on_press_tx(|s: &mut SettingsWindowState, tx| {
             s.request_close(tx);
         })
-        .child(icons::icon(
-            &icons::CLOSE_ICON,
-            10.5,
-            theme::ink_secondary(),
-        ));
+        .child(icons::icon(&icons::CLOSE_ICON, 10.5, palette.ink_secondary));
 
     row()
         .key(KEY_SETTINGS_DRAG_HEADER)
         .w_full()
         .items_start()
         .justify_between()
-        .px(24.0)
-        .pt(8.0)
-        .pb(8.0)
+        .px(CONTENT_PAD)
+        .pt(10.0)
+        .pb(7.0)
         .gap(12.0)
         .window_drag()
         .child(
@@ -702,49 +706,47 @@ fn page_header(title: &'static str, subtitle: &'static str) -> El {
                 .gap(2.0)
                 .child(
                     text(title)
-                        .font(TextStyle::new(18.0, 600.0))
-                        .color(theme::ink_primary())
+                        .font(theme::heading(20.0, 650.0).lh(24.0))
+                        .color(palette.ink_primary)
                         .single_line(),
                 )
                 .child(
                     text(subtitle)
-                        .font(TextStyle::new(11.0, 450.0))
-                        .color(theme::ink_secondary())
+                        .font(theme::body(11.0, 450.0).lh(13.0))
+                        .color(palette.ink_secondary)
                         .single_line(),
                 ),
         )
         .child(close_btn)
 }
 
-fn section_card() -> El {
+fn panel(palette: &theme::Palette) -> El {
     col()
         .w_full()
-        .px(14.0)
-        .py(9.0)
-        .radius(12.0)
+        .radius(16.0)
         .continuous_corners()
-        .fill(theme::surface_card())
-        .border_gradient(
-            1.0,
-            theme::border_specular_top(),
-            theme::border_specular_bottom(),
-        )
-        .gap(6.0)
+        .fill(palette.surface_card)
+        .border(1.0, palette.hairline)
 }
 
-fn section_kicker(label: &'static str) -> El {
+fn section_kicker(palette: &theme::Palette, label: &'static str) -> El {
     text(label)
-        .font(TextStyle::new(9.0, 650.0))
-        .color(theme::ink_tertiary())
+        .font(theme::body(9.5, 700.0).tracking(0.8))
+        .color(palette.ink_tertiary)
         .single_line()
 }
 
-fn setting_row(title: &'static str, detail: &'static str, control: El) -> El {
+fn setting_row(
+    palette: &theme::Palette,
+    title: &'static str,
+    detail: &'static str,
+    control: El,
+) -> El {
     row()
         .w_full()
         .items_center()
         .justify_between()
-        .gap(12.0)
+        .gap(14.0)
         .child(
             col()
                 .grow(1.0)
@@ -752,79 +754,117 @@ fn setting_row(title: &'static str, detail: &'static str, control: El) -> El {
                 .gap(1.0)
                 .child(
                     text(title)
-                        .font(TextStyle::new(12.0, 550.0))
-                        .color(theme::ink_primary())
+                        .font(theme::body(12.0, 550.0))
+                        .color(palette.ink_primary)
                         .single_line(),
                 )
                 .child(
                     text(detail)
-                        .font(TextStyle::new(10.0, 450.0))
-                        .color(theme::ink_tertiary())
+                        .font(theme::body(10.0, 450.0))
+                        .color(palette.ink_secondary)
                         .truncate(),
                 ),
         )
         .child(control)
 }
 
+fn tag(palette: &theme::Palette, label: &'static str) -> El {
+    el().px(7.0)
+        .py(2.0)
+        .radius(100.0)
+        .fill(palette.surface_raised)
+        .child(
+            text(label)
+                .font(theme::body(9.0, 600.0))
+                .color(palette.ink_secondary)
+                .single_line(),
+        )
+}
+
+fn status_chip(
+    palette: &theme::Palette,
+    key: Option<&'static str>,
+    dot: Color,
+    label: impl Into<String>,
+    tone: Color,
+) -> El {
+    let mut chip = row()
+        .px(8.0)
+        .py(3.0)
+        .radius(100.0)
+        .fill(palette.surface_raised)
+        .items_center()
+        .gap(5.5);
+    if let Some(key) = key {
+        chip = chip.key(key);
+    }
+    chip.child(el().size(5.5, 5.5).radius(2.75).fill(dot))
+        .child(
+            text(label)
+                .font(theme::body(9.5, 550.0))
+                .color(tone)
+                .single_line(),
+        )
+}
+
 fn toggle_switch(
+    palette: &theme::Palette,
     key: &'static str,
+    label: &'static str,
     checked: bool,
     motion: MotionSpec,
     on_toggle: impl Fn(&mut SettingsWindowState, &mut Tx) + 'static,
 ) -> El {
     let track_fill = if checked {
-        theme::accent_platinum()
+        palette.accent
     } else {
-        theme::surface_well()
+        palette.surface_well
     };
     let track_border = if checked {
-        theme::accent_platinum()
+        palette.accent
     } else {
-        theme::ink_primary().alpha(0.14)
+        palette.hairline
     };
-    let knob_fill = if checked {
-        theme::ink_inverse()
-    } else {
-        theme::ink_secondary()
-    };
-    let knob_x = if checked { 17.0 } else { 3.0 };
+    let knob_x = if checked { 18.0 } else { 3.0 };
 
     el().key(key)
-        .size(34.0, 20.0)
-        .radius(10.0)
+        .label(label)
+        .size(40.0, 24.0)
+        .radius(12.0)
         .fill(track_fill)
         .border(1.0, track_border)
-        .press_scale(0.95)
+        .press_scale(0.96)
         .cursor(Cursor::Pointer)
+        .focusable(true)
+        .focus_ring(1.5, 1.0, palette.focus)
+        .checked(checked)
         .on_press_tx(on_toggle)
-        .child(
-            el().key(format!("{key}-knob"))
+        .child({
+            let mut knob = el()
+                .key(format!("{key}-knob"))
                 .absolute(knob_x, 3.0)
-                .size(14.0, 14.0)
-                .radius(7.0)
-                .fill(knob_fill)
-                .box_shadow(Shadow {
-                    x: 0.0,
-                    y: 1.0,
-                    blur: 2.5,
-                    spread: 0.0,
-                    color: Color::BLACK.alpha(0.28),
-                    inset: false,
-                })
-                .motion(motion.toggle),
-        )
+                .size(18.0, 18.0)
+                .radius(9.0)
+                .fill(palette.knob)
+                .motion(motion.toggle);
+            if !checked {
+                knob = knob.border(1.0, palette.ink_tertiary.alpha(0.30));
+            }
+            knob
+        })
 }
 
-fn general_tab(state: &SettingsWindowState, motion: MotionSpec) -> El {
+fn general_tab(state: &SettingsWindowState, palette: &theme::Palette, motion: MotionSpec) -> El {
     let cfg = state.model.config();
     let displays = state.model.displays();
     let preferred_uuid = cfg.preferred_display_uuid.as_deref();
 
     // Full-width compact display selector rows so long macOS display names like
     // "Built-in Liquid Retina XDR" never truncate awkwardly.
-    let mut display_rows = col().w_full().gap(3.5);
+    let mut display_rows = col().w_full().gap(3.0);
     let auto_selected = preferred_uuid.is_none();
     display_rows = display_rows.child(display_option_row(
+        palette,
         KEY_SETTINGS_DISPLAY_AUTO,
         "Primary (Auto)",
         "System main display",
@@ -843,6 +883,7 @@ fn general_tab(state: &SettingsWindowState, motion: MotionSpec) -> El {
         let selected = preferred_uuid.is_some_and(|u| u.eq_ignore_ascii_case(&disp.uuid));
         let key = format!("settings-display-{}", disp.uuid);
         display_rows = display_rows.child(display_option_row(
+            palette,
             key,
             name,
             &dims,
@@ -852,17 +893,20 @@ fn general_tab(state: &SettingsWindowState, motion: MotionSpec) -> El {
         ));
     }
 
-    let display_section = section_card()
-        .py(7.0)
-        .gap(5.5)
-        .child(section_kicker("DISPLAY & VISIBILITY"))
+    let display_section = col()
+        .w_full()
+        .gap(4.25)
+        .child(section_kicker(palette, "DISPLAY & VISIBILITY"))
         .child(display_rows)
-        .child(hairline(theme::hairline_subtle()))
+        .child(hairline(palette.hairline))
         .child(setting_row(
+            palette,
             "Auto-Switch Display",
-            "Follow active monitor when preferred display disconnects",
+            "Follow the active display on disconnect",
             toggle_switch(
+                palette,
                 KEY_SETTINGS_TOGGLE_AUTO_SWITCH,
+                "Auto-Switch Display",
                 cfg.auto_switch_display,
                 motion,
                 |s, _tx| {
@@ -872,117 +916,129 @@ fn general_tab(state: &SettingsWindowState, motion: MotionSpec) -> El {
                 },
             ),
         ))
-        .child(hairline(theme::hairline_subtle()))
+        .child(hairline(palette.hairline))
         .child(setting_row(
+            palette,
             "Full-Screen Auto-Hide",
-            "Hide compact pill when apps enter full screen",
-            fullscreen_segmented_control(cfg.fullscreen_auto_hide, motion),
+            "Hide the compact pill in full-screen apps",
+            fullscreen_segmented_control(palette, cfg.fullscreen_auto_hide, motion),
         ));
 
-    // Timing & Dormancy card
     let hover_ms = cfg.hover_delay_ms;
     let hover_frac = (hover_ms as f32 / HOVER_DELAY_MS_MAX as f32).clamp(0.0, 1.0);
     let fill_w = hover_frac * HOVER_SLIDER_WIDTH;
-    let thumb_x = (fill_w - 5.5).clamp(0.0, HOVER_SLIDER_WIDTH - 11.0);
+    let thumb_x = (fill_w - 7.0).clamp(0.0, HOVER_SLIDER_WIDTH - 14.0);
 
     let hover_control = row()
         .items_center()
         .gap(6.0)
-        .child(step_nudge_button(KEY_SETTINGS_HOVER_DEC, "−", move |s| {
-            let cur = s.model.config().hover_delay_ms;
-            let next = cur.saturating_sub(HOVER_DELAY_STEP_MS);
-            let act = s.model.set_hover_delay_ms(next);
-            s.emit(act);
-        }))
+        .child(step_nudge_button(
+            palette,
+            KEY_SETTINGS_HOVER_DEC,
+            "Decrease Hover Reveal Delay",
+            "−",
+            move |s| {
+                let cur = s.model.config().hover_delay_ms;
+                let next = cur.saturating_sub(HOVER_DELAY_STEP_MS);
+                let act = s.model.set_hover_delay_ms(next);
+                s.emit(act);
+            },
+        ))
         .child(
             el().key(KEY_SETTINGS_HOVER_SLIDER)
+                .label("Hover Reveal Delay")
                 .w(HOVER_SLIDER_WIDTH)
-                .h(18.0)
+                .h(22.0)
                 .cursor(Cursor::Pointer)
+                .focusable(true)
+                .focus_ring(1.5, 1.0, palette.focus)
                 .on_drag(|s: &mut SettingsWindowState, drag: &mut Drag, _tx| {
                     s.handle_hover_slider_drag(drag);
                 })
                 .child(
-                    el().absolute(0.0, 7.0)
+                    el().absolute(0.0, 8.5)
                         .w(HOVER_SLIDER_WIDTH)
-                        .h(4.0)
-                        .radius(2.0)
-                        .fill(theme::surface_well())
-                        .border(0.75, theme::hairline_subtle()),
+                        .h(5.0)
+                        .radius(2.5)
+                        .fill(palette.surface_well),
                 )
                 .child(
-                    el().absolute(0.0, 7.0)
+                    el().absolute(0.0, 8.5)
                         .w(fill_w.max(0.0))
-                        .h(4.0)
-                        .radius(2.0)
-                        .fill(theme::accent_platinum()),
+                        .h(5.0)
+                        .radius(2.5)
+                        .fill(palette.accent),
                 )
                 .child(
-                    el().absolute(thumb_x, 3.5)
-                        .size(11.0, 11.0)
-                        .radius(5.5)
-                        .fill(theme::ink_primary())
-                        .box_shadow(Shadow {
-                            x: 0.0,
-                            y: 1.0,
-                            blur: 3.5,
-                            spread: 0.0,
-                            color: Color::BLACK.alpha(0.45),
-                            inset: false,
-                        }),
+                    el().absolute(thumb_x, 4.0)
+                        .size(14.0, 14.0)
+                        .radius(7.0)
+                        .fill(palette.knob)
+                        .border(1.0, palette.hairline),
                 ),
         )
-        .child(step_nudge_button(KEY_SETTINGS_HOVER_INC, "+", move |s| {
-            let cur = s.model.config().hover_delay_ms;
-            let next = (cur + HOVER_DELAY_STEP_MS).min(HOVER_DELAY_MS_MAX);
-            let act = s.model.set_hover_delay_ms(next);
-            s.emit(act);
-        }))
+        .child(step_nudge_button(
+            palette,
+            KEY_SETTINGS_HOVER_INC,
+            "Increase Hover Reveal Delay",
+            "+",
+            move |s| {
+                let cur = s.model.config().hover_delay_ms;
+                let next = (cur + HOVER_DELAY_STEP_MS).min(HOVER_DELAY_MS_MAX);
+                let act = s.model.set_hover_delay_ms(next);
+                s.emit(act);
+            },
+        ))
         .child(
             text(format!("{hover_ms} ms"))
-                .font(TextStyle::new(10.5, 600.0))
-                .color(theme::ink_primary())
-                .w(42.0)
+                .font(theme::number(10.5, 600.0))
+                .color(palette.ink_primary)
+                .w(46.0)
                 .align(Align::End)
                 .single_line(),
         );
 
-    let timing_section = section_card()
-        .py(7.0)
-        .gap(5.5)
-        .child(section_kicker("TIMING & DORMANCY"))
+    let timing_section = col()
+        .w_full()
+        .gap(4.25)
+        .child(section_kicker(palette, "TIMING & DORMANCY"))
         .child(setting_row(
+            palette,
             "Hover Reveal Delay",
             "Delay before hover opens Glance",
             hover_control,
         ))
-        .child(hairline(theme::hairline_subtle()))
+        .child(hairline(palette.hairline))
         .child(setting_row(
+            palette,
             "Deep Dormant Timeout",
-            "Release Metal GPU surface after quiet period",
-            dormant_presets_control(cfg.deep_dormant_secs, motion),
+            "Release Metal after a quiet period",
+            dormant_presets_control(palette, cfg.deep_dormant_secs, motion),
         ))
-        .child(hairline(theme::hairline_subtle()))
+        .child(hairline(palette.hairline))
         .child(setting_row(
+            palette,
             "Animation Speed",
             if motion.is_reduced() {
-                "Reduce Motion is on — animation speed is locked"
+                "Reduce Motion is on"
             } else {
-                "Calm, Balanced or Snappy; tap the track to preview"
+                "Tap the track to preview"
             },
-            motion_speed_control(state, motion),
+            motion_speed_control(state, palette, motion),
         ));
 
-    // Privacy & System card
-    let privacy_section = section_card()
-        .py(7.0)
-        .gap(5.5)
-        .child(section_kicker("PRIVACY & SYSTEM"))
+    let privacy_section = col()
+        .w_full()
+        .gap(4.25)
+        .child(section_kicker(palette, "PRIVACY & SYSTEM"))
         .child(setting_row(
+            palette,
             "Exclude from Screen Capture",
-            "Omit notch overlay from screenshots and recordings",
+            "Omit Glance from screenshots and recordings",
             toggle_switch(
+                palette,
                 KEY_SETTINGS_TOGGLE_CAPTURE,
+                "Exclude from Screen Capture",
                 cfg.exclude_from_capture,
                 motion,
                 |s, _tx| {
@@ -992,12 +1048,15 @@ fn general_tab(state: &SettingsWindowState, motion: MotionSpec) -> El {
                 },
             ),
         ))
-        .child(hairline(theme::hairline_subtle()))
+        .child(hairline(palette.hairline))
         .child(setting_row(
+            palette,
             "Show Menu Bar Icon",
-            "Keep Glance template icon in the macOS menu bar",
+            "Keep the template icon in the menu bar",
             toggle_switch(
+                palette,
                 KEY_SETTINGS_TOGGLE_MENUBAR,
+                "Show Menu Bar Icon",
                 cfg.show_menu_bar_icon,
                 motion,
                 |s, _tx| {
@@ -1008,17 +1067,20 @@ fn general_tab(state: &SettingsWindowState, motion: MotionSpec) -> El {
             ),
         ));
 
-    col()
-        .key("settings-tab-general")
-        .w_full()
-        .grow(1.0)
-        .gap(2.0)
-        .child(display_section)
-        .child(timing_section)
-        .child(privacy_section)
+    col().key("settings-tab-general").w_full().grow(1.0).child(
+        panel(palette)
+            .px(20.0)
+            .py(7.0)
+            .child(display_section)
+            .child(el().h(14.0))
+            .child(timing_section)
+            .child(el().h(14.0))
+            .child(privacy_section),
+    )
 }
 
 fn display_option_row(
+    palette: &theme::Palette,
     key: impl Into<String>,
     title: &str,
     meta: &str,
@@ -1027,46 +1089,44 @@ fn display_option_row(
     target_uuid: Option<String>,
 ) -> El {
     let radio = if selected {
-        el().size(12.0, 12.0)
-            .radius(6.0)
-            .fill(theme::accent_platinum())
+        el().size(14.0, 14.0)
+            .radius(7.0)
+            .fill(palette.accent)
             .center()
-            .child(el().size(4.5, 4.5).radius(2.25).fill(theme::ink_inverse()))
+            .child(el().size(5.0, 5.0).radius(2.5).fill(palette.on_accent))
     } else {
-        el().size(12.0, 12.0)
-            .radius(6.0)
-            .border(1.15, theme::ink_tertiary().alpha(0.75))
+        el().size(14.0, 14.0)
+            .radius(7.0)
+            .border(1.25, palette.ink_tertiary)
     };
+
+    let selected_fill = palette.wash(palette.accent, if palette.is_dark { 0.18 } else { 0.14 });
+    let selected_hover = palette.wash(palette.accent, if palette.is_dark { 0.24 } else { 0.20 });
 
     let mut r = row()
         .key(key)
         .w_full()
-        .h(25.0)
-        .px(9.0)
-        .radius(7.5)
+        .h(23.5)
+        .px(8.0)
+        .radius(14.0)
         .continuous_corners()
         .fill(if selected {
-            theme::surface_raised()
+            selected_fill
         } else {
-            theme::surface_well().alpha(0.55)
+            Color::TRANSPARENT
         })
         .hover(if selected {
-            theme::surface_raised()
+            selected_hover
         } else {
-            theme::ink_primary().alpha(0.05)
+            palette.surface_raised
         })
-        .border(
-            1.0,
-            if selected {
-                theme::ink_primary().alpha(0.28)
-            } else {
-                theme::hairline_subtle()
-            },
-        )
-        .press_scale(0.98)
+        .press_scale(0.985)
         .cursor(Cursor::Pointer)
+        .focusable(true)
+        .focus_ring(1.5, 1.0, palette.focus)
         .items_center()
-        .gap(7.5)
+        .gap(8.0)
+        .checked(selected)
         .on_press_tx(move |s: &mut SettingsWindowState, _tx| {
             let act = s.model.select_display(target_uuid.clone());
             s.emit(act);
@@ -1074,53 +1134,42 @@ fn display_option_row(
         .child(radio)
         .child(icons::icon(
             &icons::DISPLAY_ICON,
-            11.5,
+            12.0,
             if selected {
-                theme::ink_primary()
+                palette.ink_primary
             } else {
-                theme::ink_tertiary()
+                palette.ink_tertiary
             },
         ))
         .child(
             text(title)
-                .font(TextStyle::new(11.0, if selected { 600.0 } else { 500.0 }))
+                .font(theme::body(11.5, if selected { 600.0 } else { 500.0 }))
                 .color(if selected {
-                    theme::ink_primary()
+                    palette.ink_primary
                 } else {
-                    theme::ink_secondary()
+                    palette.ink_secondary
                 })
-                .single_line(),
+                .truncate(),
         )
         .child(spacer());
 
     if has_notch {
-        r = r.child(
-            el().px(5.0)
-                .py(1.0)
-                .radius(4.0)
-                .fill(theme::ink_primary().alpha(0.08))
-                .child(
-                    text("Notch")
-                        .font(TextStyle::new(8.5, 600.0))
-                        .color(theme::ink_secondary())
-                        .single_line(),
-                ),
-        );
+        r = r.child(tag(palette, "Notch"));
     }
 
     r.child(
         text(meta)
-            .font(TextStyle::new(9.5, 450.0))
-            .color(if selected {
-                theme::ink_secondary()
-            } else {
-                theme::ink_tertiary()
-            })
+            .font(theme::body(9.5, 450.0))
+            .color(palette.ink_tertiary)
             .single_line(),
     )
 }
 
-fn fullscreen_segmented_control(current: FullscreenAutoHide, motion: MotionSpec) -> El {
+fn fullscreen_segmented_control(
+    palette: &theme::Palette,
+    current: FullscreenAutoHide,
+    motion: MotionSpec,
+) -> El {
     let opts = [
         (KEY_SETTINGS_FS_NEVER, FullscreenAutoHide::Never, "Never"),
         (
@@ -1135,17 +1184,20 @@ fn fullscreen_segmented_control(current: FullscreenAutoHide, motion: MotionSpec)
         ),
     ];
 
-    let mut seg = row().p_seg_track().gap(2.0);
+    let mut seg = segmented_track(palette);
 
     for (key, policy, label) in opts {
         let active = current == policy;
         let mut item = el()
             .key(key)
-            .px(8.5)
-            .py(3.5)
-            .radius(6.0)
+            .px(9.0)
+            .py(4.0)
+            .radius(11.0)
             .press_scale(0.96)
             .cursor(Cursor::Pointer)
+            .focusable(true)
+            .checked(active)
+            .focus_ring(1.5, 1.0, palette.focus)
             .on_press_tx(move |s: &mut SettingsWindowState, _tx| {
                 let act = s.model.set_fullscreen_auto_hide(policy);
                 s.emit(act);
@@ -1154,24 +1206,22 @@ fn fullscreen_segmented_control(current: FullscreenAutoHide, motion: MotionSpec)
             item = item.child(
                 el().key("settings-fs-active-pill")
                     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                    .radius(6.0)
-                    .fill(theme::surface_raised())
-                    .border_gradient(
-                        1.0,
-                        theme::border_specular_top(),
-                        theme::border_specular_bottom(),
-                    )
+                    .radius(11.0)
+                    .fill(palette.surface_card)
+                    .border(1.0, palette.hairline)
                     .matched("settings-fs-pill")
                     .motion(motion.control),
             );
+        } else {
+            item = item.hover(palette.surface_raised);
         }
         item = item.child(
             text(label)
-                .font(TextStyle::new(10.0, if active { 600.0 } else { 500.0 }))
+                .font(theme::body(10.0, if active { 600.0 } else { 500.0 }))
                 .color(if active {
-                    theme::ink_primary()
+                    palette.ink_primary
                 } else {
-                    theme::ink_secondary()
+                    palette.ink_secondary
                 })
                 .paint_order(1)
                 .single_line(),
@@ -1182,7 +1232,7 @@ fn fullscreen_segmented_control(current: FullscreenAutoHide, motion: MotionSpec)
     seg
 }
 
-fn dormant_presets_control(current_secs: u64, motion: MotionSpec) -> El {
+fn dormant_presets_control(palette: &theme::Palette, current_secs: u64, motion: MotionSpec) -> El {
     let keys = [
         KEY_SETTINGS_DORMANT_15,
         KEY_SETTINGS_DORMANT_30,
@@ -1192,16 +1242,19 @@ fn dormant_presets_control(current_secs: u64, motion: MotionSpec) -> El {
     ];
     let labels = ["15s", "30s", "60s", "2m", "5m"];
 
-    let mut seg = row().p_seg_track().gap(2.0);
+    let mut seg = segmented_track(palette);
     for ((&secs, key), label) in DEEP_DORMANT_PRESETS_SECS.iter().zip(keys).zip(labels) {
         let active = current_secs == secs;
         let mut item = el()
             .key(key)
             .px(8.0)
-            .py(3.5)
-            .radius(6.0)
+            .py(4.0)
+            .radius(11.0)
             .press_scale(0.96)
             .cursor(Cursor::Pointer)
+            .focusable(true)
+            .checked(active)
+            .focus_ring(1.5, 1.0, palette.focus)
             .on_press_tx(move |s: &mut SettingsWindowState, _tx| {
                 let act = s.model.set_deep_dormant_secs(secs);
                 s.emit(act);
@@ -1210,24 +1263,22 @@ fn dormant_presets_control(current_secs: u64, motion: MotionSpec) -> El {
             item = item.child(
                 el().key("settings-dormant-active-pill")
                     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                    .radius(6.0)
-                    .fill(theme::surface_raised())
-                    .border_gradient(
-                        1.0,
-                        theme::border_specular_top(),
-                        theme::border_specular_bottom(),
-                    )
+                    .radius(11.0)
+                    .fill(palette.surface_card)
+                    .border(1.0, palette.hairline)
                     .matched("settings-dormant-pill")
                     .motion(motion.control),
             );
+        } else {
+            item = item.hover(palette.surface_raised);
         }
         item = item.child(
             text(label)
-                .font(TextStyle::new(10.0, if active { 600.0 } else { 500.0 }))
+                .font(theme::body(10.0, if active { 600.0 } else { 500.0 }))
                 .color(if active {
-                    theme::ink_primary()
+                    palette.ink_primary
                 } else {
-                    theme::ink_secondary()
+                    palette.ink_secondary
                 })
                 .paint_order(1)
                 .single_line(),
@@ -1237,11 +1288,15 @@ fn dormant_presets_control(current_secs: u64, motion: MotionSpec) -> El {
     seg
 }
 
-fn motion_speed_control(state: &SettingsWindowState, motion: MotionSpec) -> El {
+fn motion_speed_control(
+    state: &SettingsWindowState,
+    palette: &theme::Palette,
+    motion: MotionSpec,
+) -> El {
     let current = state.model.config().motion_speed;
     let reduced = motion.is_reduced();
     let active_tier = current.tier();
-    let mut seg = row().p_seg_track().gap(2.0);
+    let mut seg = segmented_track(palette);
 
     for tier in MotionSpeedTier::ALL {
         let key = match tier {
@@ -1250,41 +1305,43 @@ fn motion_speed_control(state: &SettingsWindowState, motion: MotionSpec) -> El {
             MotionSpeedTier::Snappy => KEY_SETTINGS_MOTION_SNAPPY,
         };
         let active = active_tier == tier;
-        let mut item = el().key(key).px(8.5).py(3.5).radius(6.0);
+        let mut item = el().key(key).px(9.0).py(4.0).radius(11.0);
         if reduced {
-            item = item.cursor(Cursor::Default);
+            item = item.cursor(Cursor::Default).disabled(true);
         } else {
-            item = item.press_scale(0.96).cursor(Cursor::Pointer).on_press_tx(
-                move |s: &mut SettingsWindowState, _tx| {
+            item = item
+                .press_scale(0.96)
+                .cursor(Cursor::Pointer)
+                .focusable(true)
+                .checked(active)
+                .focus_ring(1.5, 1.0, palette.focus)
+                .on_press_tx(move |s: &mut SettingsWindowState, _tx| {
                     let act = s.model.set_motion_speed_tier(tier);
                     s.emit(act);
-                },
-            );
+                });
         }
         if active {
             item = item.child(
                 el().key("settings-motion-active-pill")
                     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                    .radius(6.0)
-                    .fill(theme::surface_raised())
-                    .border_gradient(
-                        1.0,
-                        theme::border_specular_top(),
-                        theme::border_specular_bottom(),
-                    )
+                    .radius(11.0)
+                    .fill(palette.surface_card)
+                    .border(1.0, palette.hairline)
                     .matched("settings-motion-pill")
                     .motion(motion.control),
             );
+        } else if !reduced {
+            item = item.hover(palette.surface_raised);
         }
         item = item.child(
             text(tier.label())
-                .font(TextStyle::new(10.0, if active { 600.0 } else { 500.0 }))
+                .font(theme::body(10.0, if active { 600.0 } else { 500.0 }))
                 .color(if reduced {
-                    theme::ink_tertiary()
+                    palette.ink_tertiary
                 } else if active {
-                    theme::ink_primary()
+                    palette.ink_primary
                 } else {
-                    theme::ink_secondary()
+                    palette.ink_secondary
                 })
                 .paint_order(1)
                 .single_line(),
@@ -1295,55 +1352,70 @@ fn motion_speed_control(state: &SettingsWindowState, motion: MotionSpec) -> El {
     let mut control = row().items_center().gap(6.0).child(seg).child(
         text(format!("{:.1}×", current.get()))
             .key(KEY_SETTINGS_MOTION_SPEED_VALUE)
-            .font(TextStyle::new(10.5, 600.0))
+            .font(theme::number(10.5, 600.0))
             .color(if reduced {
-                theme::ink_tertiary()
+                palette.ink_tertiary
             } else {
-                theme::ink_primary()
+                palette.ink_primary
             })
-            .w(30.0)
+            .w(34.0)
             .align(Align::End)
             .single_line(),
     );
     if reduced {
         control = control.child(
-            text("Reduce Motion")
+            text("Locked")
                 .key(KEY_SETTINGS_MOTION_REDUCE_NOTE)
-                .font(TextStyle::new(9.0, 550.0))
-                .color(theme::status_sand())
+                .font(theme::body(9.0, 550.0))
+                .color(palette.status_sand)
                 .single_line(),
         );
     } else {
-        control = control.child(motion_preview_control(state, motion));
+        control = control.child(motion_preview_control(state, palette, motion));
     }
     control
 }
 
-fn motion_preview_control(state: &SettingsWindowState, motion: MotionSpec) -> El {
+fn motion_preview_control(
+    state: &SettingsWindowState,
+    palette: &theme::Palette,
+    motion: MotionSpec,
+) -> El {
     let mut track = row()
         .key(KEY_SETTINGS_MOTION_PREVIEW)
-        .size(50.0, 20.0)
+        .label("Preview Animation Speed")
+        .size(48.0, 22.0)
         .padding(3.0)
-        .radius(10.0)
-        .fill(theme::surface_well())
-        .hover(theme::ink_primary().alpha(0.08))
-        .border(1.0, theme::hairline_subtle())
+        .radius(11.0)
+        .fill(palette.surface_well)
+        .hover(palette.surface_raised)
+        .border(1.0, palette.hairline)
         .items_center()
         .press_scale(0.96)
         .cursor(Cursor::Pointer)
+        .focusable(true)
+        .focus_ring(1.5, 1.0, palette.focus)
         .on_press_tx(|s: &mut SettingsWindowState, _tx| {
             s.toggle_motion_preview();
         });
 
     let knob = el()
         .key(KEY_SETTINGS_MOTION_PREVIEW_KNOB)
-        .size(14.0, 14.0)
-        .radius(7.0)
+        .size(16.0, 16.0)
+        .radius(8.0)
         .fill(if state.motion_preview_on {
-            theme::accent_platinum()
+            palette.accent
         } else {
-            theme::ink_secondary()
+            palette.knob
         })
+        .border(
+            1.0,
+            if state.motion_preview_on {
+                palette.accent
+            } else {
+                palette.ink_tertiary.alpha(0.30)
+            },
+        )
         .motion(motion.control);
 
     if state.motion_preview_on {
@@ -1355,126 +1427,140 @@ fn motion_preview_control(state: &SettingsWindowState, motion: MotionSpec) -> El
 }
 
 fn step_nudge_button(
+    palette: &theme::Palette,
     key: &'static str,
+    label: &'static str,
     symbol: &'static str,
     on_press: impl Fn(&mut SettingsWindowState) + 'static,
 ) -> El {
     el().key(key)
-        .size(20.0, 20.0)
-        .radius(5.5)
-        .fill(theme::surface_raised())
-        .hover(theme::ink_primary().alpha(0.14))
-        .border(1.0, theme::border_subtle())
+        .label(label)
+        .size(24.0, 24.0)
+        .radius(10.0)
+        .fill(palette.surface_raised)
+        .hover(palette.wash(palette.accent, 0.16))
+        .border(1.0, palette.hairline)
         .press_scale(0.92)
         .cursor(Cursor::Pointer)
+        .focusable(true)
+        .focus_ring(1.5, 1.0, palette.focus)
         .center()
         .on_press(on_press)
         .child(
             text(symbol)
-                .font(TextStyle::new(11.5, 600.0))
-                .color(theme::ink_primary())
+                .font(theme::body(12.0, 600.0))
+                .color(palette.ink_primary)
                 .single_line(),
         )
 }
 
-fn media_and_calendar_tab(state: &SettingsWindowState, motion: MotionSpec) -> El {
+fn media_and_calendar_tab(
+    state: &SettingsWindowState,
+    palette: &theme::Palette,
+    motion: MotionSpec,
+) -> El {
     let cfg = state.model.config();
     let auth = state.model.calendar_auth();
     let helper = state.model.media_helper();
-    let (helper_text, helper_dot) = match helper.status {
+
+    let (helper_label, helper_tone, helper_note) = match helper.status {
         glance_core::media_adapter::MediaHelperStatus::Disabled => (
-            "Disabled · zero helper cost".to_string(),
-            theme::ink_tertiary(),
+            "Media helper is off".to_string(),
+            palette.ink_tertiary,
+            "No helper process starts until a media source plays.",
         ),
         glance_core::media_adapter::MediaHelperStatus::Idle => (
-            "Idle · helper stopped, zero processes".to_string(),
-            theme::status_sage(),
+            "Helper stopped".to_string(),
+            palette.status_sage,
+            "Starts when browser or system audio plays.",
         ),
-        glance_core::media_adapter::MediaHelperStatus::Starting => {
-            ("Starting helper…".to_string(), theme::status_sand())
-        }
-        glance_core::media_adapter::MediaHelperStatus::Probing => {
-            ("Probing now playing…".to_string(), theme::status_sand())
-        }
+        glance_core::media_adapter::MediaHelperStatus::Starting => (
+            "Starting helper…".to_string(),
+            palette.status_sand,
+            "Waiting for the first now-playing snapshot.",
+        ),
+        glance_core::media_adapter::MediaHelperStatus::Probing => (
+            "Probing now playing…".to_string(),
+            palette.status_sand,
+            "Looking for the active track after the notch opened.",
+        ),
         glance_core::media_adapter::MediaHelperStatus::Active => (
             helper
                 .memory_bytes
                 .map(|bytes| format!("Active · {} helper", format_compact_bytes(bytes)))
-                .unwrap_or_else(|| "Active · measuring memory…".to_string()),
-            theme::status_sage(),
+                .unwrap_or_else(|| "Active · measuring helper".to_string()),
+            palette.status_sage,
+            "Stops after an idle grace when playback ends.",
         ),
         glance_core::media_adapter::MediaHelperStatus::Unavailable => (
             format!(
                 "Unavailable · {}",
                 helper.detail.as_deref().unwrap_or("adapter failed")
             ),
-            theme::status_clay(),
+            palette.status_clay,
+            "Glance retries when audio starts again.",
         ),
     };
+    let helper_dot = if helper.status == glance_core::media_adapter::MediaHelperStatus::Disabled {
+        palette.ink_tertiary
+    } else {
+        helper_tone
+    };
 
-    let media_panel = section_card()
-        .py(11.0)
-        .gap(9.0)
-        .child(section_kicker("MEDIA SOURCES"))
+    let media_section = col()
+        .w_full()
+        .gap(7.0)
+        .child(section_kicker(palette, "MEDIA SOURCES"))
         .child(
             row()
                 .w_full()
                 .items_center()
                 .justify_between()
-                .gap(10.0)
+                .gap(12.0)
                 .child(
                     row()
                         .items_center()
                         .gap(10.0)
                         .child(
-                            el().size(28.0, 28.0)
-                                .radius(7.5)
+                            el().size(34.0, 34.0)
+                                .radius(11.0)
                                 .continuous_corners()
-                                .fill(theme::surface_raised())
-                                .border(1.0, theme::border_subtle())
+                                .fill(palette.surface_raised)
                                 .center()
                                 .child(icons::icon(
                                     &icons::MUSIC_NOTE_ICON,
-                                    13.5,
-                                    theme::ink_primary(),
+                                    15.0,
+                                    palette.ink_primary,
                                 )),
                         )
                         .child(
                             col()
-                                .gap(1.5)
+                                .gap(1.0)
                                 .child(
                                     text("Apple Music & Spotify")
-                                        .font(TextStyle::new(12.5, 600.0))
-                                        .color(theme::ink_primary())
+                                        .font(theme::body(12.5, 600.0))
+                                        .color(palette.ink_primary)
                                         .single_line(),
                                 )
                                 .child(
-                                    text("Distributed notifications · Bounded 126 KB artwork")
-                                        .font(TextStyle::new(10.0, 450.0))
-                                        .color(theme::ink_tertiary())
+                                    text("Now Playing · 126 KB artwork cap")
+                                        .font(theme::body(10.0, 450.0))
+                                        .color(palette.ink_secondary)
                                         .single_line(),
                                 ),
                         ),
                 )
-                .child(
-                    row()
-                        .items_center()
-                        .gap(5.5)
-                        .child(el().size(5.5, 5.5).radius(2.75).fill(theme::status_sage()))
-                        .child(
-                            text("Active · Zero subprocesses")
-                                .font(TextStyle::new(10.0, 500.0))
-                                .color(theme::ink_secondary())
-                                .single_line(),
-                        ),
-                ),
+                .child(tag(palette, "On-device")),
         )
-        .child(hairline(theme::hairline_subtle()))
+        .child(hairline(palette.hairline))
         .child(setting_row(
+            palette,
             "Browser & System Media",
-            "Lazy browser/player Now Playing through the bundled BSD-3 adapter",
+            "Browser and player Now Playing via the BSD-3 adapter",
             toggle_switch(
+                palette,
                 KEY_SETTINGS_TOGGLE_MEDIAREMOTE,
+                "Browser & System Media",
                 cfg.universal_media_remote,
                 motion,
                 |s, _tx| {
@@ -1489,42 +1575,38 @@ fn media_and_calendar_tab(state: &SettingsWindowState, motion: MotionSpec) -> El
                 .key(KEY_SETTINGS_MEDIA_HELPER_STATUS)
                 .w_full()
                 .items_center()
-                .gap(5.5)
+                .gap(6.0)
                 .child(el().size(5.5, 5.5).radius(2.75).fill(helper_dot))
                 .child(
-                    text(helper_text)
-                        .font(TextStyle::new(9.5, 500.0))
-                        .color(theme::ink_secondary())
+                    text(helper_label)
+                        .font(theme::body(10.0, 500.0))
+                        .color(helper_tone)
                         .truncate(),
                 ),
         )
         .child(
-            text(
-                "Runs only while browser/system audio plays; stops after an idle grace. Measured helper memory is shown above.",
-            )
-            .font(TextStyle::new(9.5, 450.0))
-            .color(theme::ink_tertiary())
-            .truncate(),
+            text(helper_note)
+                .font(theme::body(9.5, 450.0))
+                .color(palette.ink_secondary)
+                .single_line(),
         );
 
-    let (auth_label, auth_dot) = match auth {
-        CalendarAuthStatus::Disabled => ("Disabled", theme::ink_tertiary()),
-        CalendarAuthStatus::NotDetermined => ("Not Determined", theme::status_sand()),
-        CalendarAuthStatus::Authorized => ("Authorized", theme::status_sage()),
-        CalendarAuthStatus::Denied => ("Denied", theme::status_clay()),
+    let (auth_label, auth_dot, auth_tone) = match auth {
+        CalendarAuthStatus::Disabled => ("Unloaded", palette.ink_tertiary, palette.ink_tertiary),
+        CalendarAuthStatus::NotDetermined => {
+            ("Not Determined", palette.status_sand, palette.status_sand)
+        }
+        CalendarAuthStatus::Authorized => ("Authorized", palette.status_sage, palette.status_sage),
+        CalendarAuthStatus::Denied => ("Denied", palette.status_clay, palette.status_clay),
     };
 
     let auth_cta = match auth {
-        CalendarAuthStatus::NotDetermined => el()
-            .key(KEY_SETTINGS_CALENDAR_REQUEST_BTN)
-            .px(11.0)
-            .py(5.0)
-            .radius(7.0)
-            .fill(theme::accent_platinum())
-            .hover(theme::ink_primary())
-            .press_scale(0.96)
-            .cursor(Cursor::Pointer)
-            .on_press_tx(|s: &mut SettingsWindowState, _tx| {
+        CalendarAuthStatus::NotDetermined => primary_button(
+            palette,
+            KEY_SETTINGS_CALENDAR_REQUEST_BTN,
+            "Request Access",
+            None,
+            |s, _tx| {
                 let act = s.model.request_calendar_access();
                 if act.is_some() {
                     // `RequestCalendarAccess` only drives the EventKit prompt; persist the
@@ -1533,59 +1615,47 @@ fn media_and_calendar_tab(state: &SettingsWindowState, motion: MotionSpec) -> El
                     s.emit(Some(SettingsAction::ConfigChanged(Box::new(cfg))));
                 }
                 s.emit(act);
-            })
-            .child(
-                text("Request Access")
-                    .font(TextStyle::new(10.5, 600.0))
-                    .color(theme::ink_inverse())
-                    .single_line(),
-            ),
-        CalendarAuthStatus::Denied => el()
-            .key(KEY_SETTINGS_CALENDAR_PRIVACY_BTN)
-            .px(11.0)
-            .py(5.0)
-            .radius(7.0)
-            .fill(theme::surface_raised())
-            .hover(theme::ink_primary().alpha(0.14))
-            .border(1.0, theme::border_subtle())
-            .press_scale(0.96)
-            .cursor(Cursor::Pointer)
-            .on_press_tx(|_s: &mut SettingsWindowState, tx| {
+            },
+        ),
+        CalendarAuthStatus::Denied => secondary_button(
+            palette,
+            KEY_SETTINGS_CALENDAR_PRIVACY_BTN,
+            "Open Privacy Settings",
+            |_s, tx| {
                 if tx.open_url(PRIVACY_CALENDARS_URL).is_err() {
                     // Headless runtimes may not expose a URL opener.
                 }
-            })
-            .child(
-                text("Open Privacy Settings")
-                    .font(TextStyle::new(10.5, 600.0))
-                    .color(theme::ink_primary())
-                    .single_line(),
-            ),
-        CalendarAuthStatus::Authorized => row()
-            .items_center()
-            .gap(4.5)
-            .child(icons::icon(&icons::CHECK_ICON, 11.0, theme::status_sage()))
-            .child(
-                text("Connected")
-                    .font(TextStyle::new(10.5, 550.0))
-                    .color(theme::status_sage())
-                    .single_line(),
-            ),
-        CalendarAuthStatus::Disabled => text("EventKit unloaded · 0 MB")
-            .font(TextStyle::new(10.0, 500.0))
-            .color(theme::ink_tertiary())
-            .single_line(),
+            },
+        ),
+        CalendarAuthStatus::Authorized => status_chip(
+            palette,
+            None,
+            palette.status_sage,
+            "Connected",
+            palette.status_sage,
+        ),
+        CalendarAuthStatus::Disabled => tag(palette, "EventKit off"),
     };
 
-    let calendar_panel = section_card()
-        .py(11.0)
-        .gap(9.0)
-        .child(section_kicker("CALENDAR & REMINDERS"))
+    let calendar_note = match auth {
+        CalendarAuthStatus::Disabled => "EventKit stays unloaded while this is off.",
+        CalendarAuthStatus::NotDetermined => "macOS asks only when you request access.",
+        CalendarAuthStatus::Authorized => "Reads the local calendar only; no network.",
+        CalendarAuthStatus::Denied => "Enable Calendar access in System Settings to restore it.",
+    };
+
+    let calendar_section = col()
+        .w_full()
+        .gap(7.0)
+        .child(section_kicker(palette, "CALENDAR & REMINDERS"))
         .child(setting_row(
+            palette,
             "Today's Schedule & Reminders",
-            "Show upcoming events and inline reminders in the expanded notch",
+            "Events and inline reminders in the expanded notch",
             toggle_switch(
+                palette,
                 KEY_SETTINGS_TOGGLE_CALENDAR,
+                "Today's Schedule & Reminders",
                 cfg.calendar_enabled,
                 motion,
                 |s, _tx| {
@@ -1595,381 +1665,297 @@ fn media_and_calendar_tab(state: &SettingsWindowState, motion: MotionSpec) -> El
                 },
             ),
         ))
-        .child(hairline(theme::hairline_subtle()))
+        .child(hairline(palette.hairline))
         .child(
             row()
                 .w_full()
-                .px(11.0)
-                .py(8.5)
-                .radius(8.5)
-                .fill(theme::surface_well())
-                .border(1.0, theme::hairline_subtle())
                 .items_center()
                 .justify_between()
+                .gap(12.0)
                 .child(
                     row()
                         .items_center()
                         .gap(8.0)
                         .child(
                             text("EventKit")
-                                .font(TextStyle::new(10.5, 500.0))
-                                .color(theme::ink_secondary())
+                                .font(theme::body(11.0, 500.0))
+                                .color(palette.ink_secondary)
                                 .single_line(),
                         )
-                        .child(
-                            row()
-                                .key(KEY_SETTINGS_CALENDAR_AUTH_BADGE)
-                                .px(7.0)
-                                .py(2.0)
-                                .radius(5.0)
-                                .fill(theme::surface_card())
-                                .border(1.0, theme::border_subtle())
-                                .items_center()
-                                .gap(5.0)
-                                .child(el().size(5.5, 5.5).radius(2.75).fill(auth_dot))
-                                .child(
-                                    text(auth_label)
-                                        .font(TextStyle::new(10.0, 550.0))
-                                        .color(theme::ink_primary().alpha(0.90))
-                                        .single_line(),
-                                ),
-                        ),
+                        .child(status_chip(
+                            palette,
+                            Some(KEY_SETTINGS_CALENDAR_AUTH_BADGE),
+                            auth_dot,
+                            auth_label,
+                            auth_tone,
+                        )),
                 )
                 .child(auth_cta),
         )
         .child(
-            text(
-                "While off, EKEventStore stays unloaded with zero background calendar connections.",
-            )
-            .font(TextStyle::new(9.5, 450.0))
-            .color(theme::ink_tertiary())
-            .truncate(),
+            text(calendar_note)
+                .font(theme::body(9.5, 450.0))
+                .color(palette.ink_secondary)
+                .single_line(),
         );
 
     col()
         .key("settings-tab-media-calendar")
         .w_full()
         .grow(1.0)
-        .gap(12.0)
-        .child(media_panel)
-        .child(calendar_panel)
+        .child(
+            panel(palette)
+                .px(20.0)
+                .py(18.0)
+                .child(media_section)
+                .child(el().h(20.0))
+                .child(calendar_section),
+        )
 }
 
-fn memory_and_performance_tab(state: &SettingsWindowState, _motion: MotionSpec) -> El {
+fn memory_and_performance_tab(state: &SettingsWindowState, palette: &theme::Palette) -> El {
     let t = state.model.telemetry();
     let health = t.budget_health();
-    let health_tint = health_color(health);
+    let health_tint = health_color(palette, health);
     let ratio = t.ceiling_ratio().clamp(0.0, 1.0) as f32;
 
-    // 1. Unified Telemetry Cockpit Panel (1 architectural container with hairline dividers).
     let bar_fill_w = (COCKPIT_BAR_WIDTH * ratio).clamp(
         if t.footprint_bytes > 0 { 4.0 } else { 0.0 },
         COCKPIT_BAR_WIDTH,
     );
 
+    let trim_btn = primary_button(
+        palette,
+        KEY_SETTINGS_BTN_FORCE_DEEP_DORMANT,
+        "Trim & Park Now",
+        Some(&icons::PARK_ICON),
+        |s, tx| {
+            s.trigger_force_deep_dormant(tx);
+        },
+    );
+    let refresh_btn = secondary_button(palette, KEY_SETTINGS_BTN_REFRESH, "Refresh", |s, tx| {
+        s.refresh_telemetry(tx);
+    });
+
     let cockpit_upper = col()
         .w_full()
-        .px(16.0)
-        .pt(13.0)
+        .px(20.0)
+        .pt(16.0)
         .pb(12.0)
-        .gap(9.0)
+        .gap(10.0)
         .child(
             row()
                 .w_full()
                 .items_end()
                 .justify_between()
+                .gap(16.0)
                 .child(
                     col()
-                        .gap(1.5)
-                        .child(section_kicker(CURRENT_FOOTPRINT_LABEL))
+                        .grow(1.0)
+                        .shrink()
+                        .gap(2.0)
+                        .child(section_kicker(palette, CURRENT_FOOTPRINT_LABEL))
                         .child(
                             text(format_mb(t.footprint_bytes))
                                 .key(KEY_SETTINGS_MEMORY_FOOTPRINT)
-                                .font(TextStyle::new(28.0, 650.0))
-                                .color(theme::ink_primary())
+                                .font(theme::number(30.0, 600.0).lh(34.0))
+                                .color(palette.ink_primary)
                                 .single_line(),
                         )
                         .child(
-                            text("Settles after 2.5 s \u{00b7} Refresh to re-sample")
-                                .font(TextStyle::new(9.0, 450.0))
-                                .color(theme::ink_tertiary())
+                            text("Settles after 2.5 s · Refresh re-samples")
+                                .font(theme::body(10.0, 450.0))
+                                .color(palette.ink_secondary)
                                 .single_line(),
                         ),
                 )
                 .child(
                     col()
                         .items_end()
-                        .gap(4.0)
+                        .gap(5.0)
                         .child(
                             row()
-                                .key(KEY_SETTINGS_MEMORY_PHASE_BADGE)
-                                .px(8.0)
-                                .py(3.0)
-                                .radius(6.0)
-                                .fill(theme::surface_well())
-                                .border(1.0, theme::border_subtle())
                                 .items_center()
-                                .gap(5.5)
-                                .child(el().size(6.0, 6.0).radius(3.0).fill(health_tint))
+                                .gap(8.0)
+                                .child(status_chip(
+                                    palette,
+                                    Some(KEY_SETTINGS_MEMORY_PHASE_BADGE),
+                                    health_tint,
+                                    format!("Notch: {}", phase_label(t.phase)),
+                                    palette.ink_primary,
+                                ))
                                 .child(
-                                    text(format!("Notch: {}", phase_label(t.phase)))
-                                        .font(TextStyle::new(10.0, 550.0))
-                                        .color(theme::ink_primary())
+                                    text(format!("≤ {:.0} MB", t.active_ceiling_mb()))
+                                        .font(theme::number(10.0, 500.0))
+                                        .color(palette.ink_tertiary)
                                         .single_line(),
                                 ),
                         )
                         .child(
-                            text(format!("Ceiling \u{2264} {:.0} MB", t.active_ceiling_mb()))
-                                .font(TextStyle::new(10.0, 450.0))
-                                .color(theme::ink_tertiary())
-                                .single_line(),
+                            row()
+                                .items_center()
+                                .gap(6.0)
+                                .child(refresh_btn)
+                                .child(trim_btn),
                         ),
                 ),
         )
         .child(
             el().w(COCKPIT_BAR_WIDTH)
-                .h(4.0)
-                .radius(2.0)
-                .fill(theme::surface_well())
-                .child(el().w(bar_fill_w).h(4.0).radius(2.0).fill(health_tint)),
+                .h(6.0)
+                .radius(3.0)
+                .fill(palette.surface_well)
+                .child(el().w(bar_fill_w).h(6.0).radius(3.0).fill(health_tint)),
         );
 
-    let stat_divider = || el().w(1.0).h(26.0).fill(theme::hairline_subtle());
+    let stat_divider = || el().w(1.0).h(28.0).fill(palette.hairline);
 
     let cockpit_stats = row()
         .w_full()
-        .px(8.0)
+        .px(10.0)
         .py(10.0)
         .items_center()
         .child(cockpit_stat_col(
+            palette,
             KEY_SETTINGS_STAT_PEAK,
             LIFETIME_PEAK_LABEL,
             format_mb(t.footprint_peak_bytes),
         ))
         .child(stat_divider())
         .child(cockpit_stat_col(
+            palette,
             KEY_SETTINGS_STAT_RESIDENT,
             "Resident",
             format_mb(t.resident_bytes),
         ))
         .child(stat_divider())
         .child(cockpit_stat_col(
+            palette,
             KEY_SETTINGS_STAT_CPU,
             "CPU",
             format!("{:.2}%", t.cpu_pct),
         ))
         .child(stat_divider())
         .child(cockpit_stat_col(
+            palette,
             KEY_SETTINGS_STAT_FDS,
             "Open FDs",
             t.open_fds.to_string(),
         ));
 
-    let cockpit_panel = col()
-        .w_full()
-        .radius(12.0)
-        .continuous_corners()
-        .fill(theme::surface_card())
-        .border_gradient(
-            1.0,
-            theme::border_specular_top(),
-            theme::border_specular_bottom(),
-        )
+    let cockpit_panel = panel(palette)
         .child(cockpit_upper)
-        .child(hairline(theme::hairline_subtle()))
+        .child(hairline(palette.hairline))
         .child(cockpit_stats);
 
-    // 2. Subsystem Breakdown Panel (monochrome warm-platinum & muted-slate proportional bars).
     let total_ref = t.footprint_bytes.max(1) as f64;
     let unaccounted_bytes = t.unaccounted_non_neg_bytes();
 
-    let breakdown_panel = col()
-        .w_full()
-        .px(16.0)
-        .py(11.0)
-        .radius(12.0)
-        .continuous_corners()
-        .fill(theme::surface_card())
-        .border_gradient(
-            1.0,
-            theme::border_specular_top(),
-            theme::border_specular_bottom(),
-        )
-        .gap(5.5)
+    let breakdown_panel = panel(palette)
+        .px(20.0)
+        .py(14.0)
+        .gap(6.0)
         .child(
             row()
                 .w_full()
                 .items_center()
                 .justify_between()
                 .pb(2.0)
-                .child(section_kicker("SUBSYSTEM BREAKDOWN"))
+                .child(section_kicker(palette, "SUBSYSTEM BREAKDOWN"))
                 .child(
-                    text("On-demand sample \u{00b7} Refresh")
-                        .font(TextStyle::new(9.5, 450.0))
-                        .color(theme::ink_tertiary())
+                    text("On-demand sample · Refresh")
+                        .font(theme::body(9.5, 450.0))
+                        .color(palette.ink_tertiary)
                         .single_line(),
                 ),
         )
         .child(subsystem_bar_row(
+            palette,
             "Rust Heap",
             t.heap_live_bytes,
             (t.heap_live_bytes as f64 / total_ref) as f32,
-            theme::accent_platinum().alpha(0.86),
+            palette.wash(palette.accent, 0.90),
         ))
-        .child(hairline(theme::hairline_subtle()))
+        .child(hairline(palette.hairline))
         .child(subsystem_bar_row(
+            palette,
             "Album Artwork",
             t.artwork_bytes,
             (t.artwork_bytes as f64 / V1MemoryCeilings::ARTWORK_MAX_BYTES as f64) as f32,
-            theme::accent_slate().alpha(0.86),
+            palette.wash(palette.ink_secondary, 0.55),
         ))
-        .child(hairline(theme::hairline_subtle()))
+        .child(hairline(palette.hairline))
         .child(subsystem_bar_row(
+            palette,
             "Shelf Thumbnails",
             t.shelf_thumbnail_bytes,
             (t.shelf_thumbnail_bytes as f64 / V1MemoryCeilings::SHELF_THUMBNAILS_MAX_BYTES as f64)
                 as f32,
-            theme::accent_slate().alpha(0.68),
+            palette.wash(palette.ink_tertiary, 0.55),
         ))
-        .child(hairline(theme::hairline_subtle()))
+        .child(hairline(palette.hairline))
         .child(subsystem_bar_row(
+            palette,
             "OS & Metal Runtime",
             unaccounted_bytes,
             (unaccounted_bytes as f64 / total_ref) as f32,
-            theme::ink_secondary().alpha(0.55),
+            palette.wash(palette.ink_secondary, 0.30),
         ))
-        .child(
-            text(format!(
-                "Unaccounted \u{0394} {:+} KB since open \u{00b7} growth is the leak signal",
-                state.unaccounted_delta_bytes() / 1024
-            ))
-            .font(TextStyle::new(9.0, 450.0))
-            .color(theme::ink_tertiary())
-            .single_line(),
-        );
-
-    // 3. Quiet inline v1 budget ledger + warm-platinum primary CTA button.
-    let ledger_sep = || {
-        text("·")
-            .font(TextStyle::new(10.0, 500.0))
-            .color(theme::ink_tertiary().alpha(0.65))
-            .single_line()
-    };
-
-    let budget_ledger = row()
-        .w_full()
-        .px(2.0)
-        .items_center()
-        .gap(7.0)
-        .child(budget_ledger_item(
-            format!("Deep \u{2264} {:.0}", V1MemoryCeilings::DEEP_DORMANT_MB),
-            t.phase == NotchPhase::DeepDormant,
-        ))
-        .child(ledger_sep())
-        .child(budget_ledger_item(
-            format!("Warm \u{2264} {:.0}", V1MemoryCeilings::WARM_DORMANT_MB),
-            t.phase == NotchPhase::WarmDormant,
-        ))
-        .child(ledger_sep())
-        .child(budget_ledger_item(
-            format!("Compact \u{2264} {:.0}", V1MemoryCeilings::COMPACT_MUSIC_MB),
-            t.phase == NotchPhase::CompactPill,
-        ))
-        .child(ledger_sep())
-        .child(budget_ledger_item(
-            format!("Expanded \u{2264} {:.0} MB", V1MemoryCeilings::EXPANDED_MB),
-            t.phase == NotchPhase::ExpandedNotch,
-        ));
-
-    let trim_btn = row()
-        .key(KEY_SETTINGS_BTN_FORCE_DEEP_DORMANT)
-        .pl(8.0)
-        .pr(13.0)
-        .py(6.0)
-        .radius(8.5)
-        .continuous_corners()
-        .fill(theme::accent_platinum())
-        .hover(theme::ink_primary())
-        .press_scale(0.96)
-        .cursor(Cursor::Pointer)
-        .items_center()
-        .gap(7.5)
-        .on_press_tx(|s: &mut SettingsWindowState, tx| {
-            s.trigger_force_deep_dormant(tx);
-        })
-        .child(
-            el().size(18.0, 18.0)
-                .radius(9.0)
-                .fill(theme::ink_inverse().alpha(0.10))
-                .center()
-                .child(icons::icon(&icons::PARK_ICON, 10.5, theme::ink_inverse())),
-        )
-        .child(
-            text("Trim & Park Now")
-                .font(TextStyle::new(11.0, 600.0))
-                .color(theme::ink_inverse())
-                .single_line(),
-        );
-
-    let refresh_btn = row()
-        .key(KEY_SETTINGS_BTN_REFRESH)
-        .px(10.0)
-        .py(6.0)
-        .radius(8.5)
-        .continuous_corners()
-        .fill(theme::surface_raised())
-        .border(1.0, theme::border_subtle())
-        .hover(theme::surface_card())
-        .press_scale(0.96)
-        .cursor(Cursor::Pointer)
-        .items_center()
-        .on_press_tx(|s: &mut SettingsWindowState, tx| {
-            s.refresh_telemetry(tx);
-        })
-        .child(
-            text("Refresh")
-                .font(TextStyle::new(10.5, 550.0))
-                .color(theme::ink_primary())
-                .single_line(),
-        );
-
-    let footer_row = row()
-        .w_full()
-        .items_center()
-        .justify_between()
-        .gap(10.0)
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .gap(3.0)
-                .child(budget_ledger)
-                .child(
-                    text("Parks Metal surface and clears ephemeral caches")
-                        .font(TextStyle::new(9.5, 450.0))
-                        .color(theme::ink_tertiary())
-                        .truncate(),
-                ),
-        )
+        .child(hairline(palette.hairline))
         .child(
             row()
+                .w_full()
                 .items_center()
-                .gap(8.0)
-                .child(refresh_btn)
-                .child(trim_btn),
+                .gap(6.0)
+                .child(budget_ledger_item(
+                    palette,
+                    format!("Deep ≤ {:.0}", V1MemoryCeilings::DEEP_DORMANT_MB),
+                    t.phase == NotchPhase::DeepDormant,
+                ))
+                .child(ledger_sep(palette))
+                .child(budget_ledger_item(
+                    palette,
+                    format!("Warm ≤ {:.0}", V1MemoryCeilings::WARM_DORMANT_MB),
+                    t.phase == NotchPhase::WarmDormant,
+                ))
+                .child(ledger_sep(palette))
+                .child(budget_ledger_item(
+                    palette,
+                    format!("Compact ≤ {:.0}", V1MemoryCeilings::COMPACT_MUSIC_MB),
+                    t.phase == NotchPhase::CompactPill,
+                ))
+                .child(ledger_sep(palette))
+                .child(budget_ledger_item(
+                    palette,
+                    format!("Expanded ≤ {:.0} MB", V1MemoryCeilings::EXPANDED_MB),
+                    t.phase == NotchPhase::ExpandedNotch,
+                )),
+        )
+        .child(
+            text(format!(
+                "Unaccounted Δ {:+} KB since open · growth is the leak signal",
+                state.unaccounted_delta_bytes() / 1024
+            ))
+            .font(theme::body(9.0, 450.0))
+            .color(palette.ink_tertiary)
+            .single_line(),
         );
 
     col()
         .key("settings-tab-memory")
         .w_full()
         .grow(1.0)
-        .gap(11.0)
+        .gap(10.0)
         .child(cockpit_panel)
         .child(breakdown_panel)
-        .child(el().pt(4.0).w_full().child(footer_row))
 }
 
-fn cockpit_stat_col(key: &'static str, label: &'static str, value: String) -> El {
+fn cockpit_stat_col(
+    palette: &theme::Palette,
+    key: &'static str,
+    label: &'static str,
+    value: String,
+) -> El {
     col()
         .key(key)
         .grow(1.0)
@@ -1978,19 +1964,25 @@ fn cockpit_stat_col(key: &'static str, label: &'static str, value: String) -> El
         .gap(2.0)
         .child(
             text(label)
-                .font(TextStyle::new(9.5, 500.0))
-                .color(theme::ink_tertiary())
+                .font(theme::body(9.5, 500.0))
+                .color(palette.ink_secondary)
                 .single_line(),
         )
         .child(
             text(value)
-                .font(TextStyle::new(13.5, 600.0))
-                .color(theme::ink_primary())
+                .font(theme::number(13.5, 600.0))
+                .color(palette.ink_primary)
                 .single_line(),
         )
 }
 
-fn subsystem_bar_row(label: &'static str, bytes: u64, fraction: f32, tint: Color) -> El {
+fn subsystem_bar_row(
+    palette: &theme::Palette,
+    label: &'static str,
+    bytes: u64,
+    fraction: f32,
+    tint: Color,
+) -> El {
     let clamped = fraction.clamp(0.0, 1.0);
     let fill_w = if bytes == 0 {
         0.0
@@ -2000,54 +1992,125 @@ fn subsystem_bar_row(label: &'static str, bytes: u64, fraction: f32, tint: Color
 
     row()
         .w_full()
-        .h(20.0)
+        .h(22.0)
         .items_center()
         .gap(10.0)
         .child(
             text(label)
-                .font(TextStyle::new(11.0, 500.0))
-                .color(theme::ink_secondary())
-                .w(140.0)
+                .font(theme::body(11.0, 500.0))
+                .color(palette.ink_secondary)
+                .w(150.0)
                 .truncate(),
         )
         .child(
             el().w(SUBSYSTEM_BAR_WIDTH)
-                .h(3.5)
-                .radius(1.75)
-                .fill(theme::surface_well())
-                .child(el().w(fill_w).h(3.5).radius(1.75).fill(tint)),
+                .h(5.0)
+                .radius(2.5)
+                .fill(palette.surface_well)
+                .child(el().w(fill_w).h(5.0).radius(2.5).fill(tint)),
         )
         .child(
             text(format_compact_bytes(bytes))
-                .font(TextStyle::new(10.5, 600.0))
-                .color(theme::ink_primary())
+                .font(theme::number(10.5, 600.0))
+                .color(palette.ink_primary)
                 .grow(1.0)
                 .align(Align::End)
                 .single_line(),
         )
 }
 
-fn budget_ledger_item(label: impl Into<String>, active: bool) -> El {
+fn ledger_sep(palette: &theme::Palette) -> El {
+    text("·")
+        .font(theme::body(10.0, 500.0))
+        .color(palette.ink_tertiary)
+        .single_line()
+}
+
+fn budget_ledger_item(palette: &theme::Palette, label: impl Into<String>, active: bool) -> El {
     text(label)
-        .font(TextStyle::new(9.5, if active { 600.0 } else { 450.0 }))
+        .font(theme::number(9.5, if active { 600.0 } else { 450.0 }))
         .color(if active {
-            theme::ink_primary()
+            palette.ink_primary
         } else {
-            theme::ink_tertiary()
+            palette.ink_tertiary
         })
         .single_line()
 }
 
-trait SegTrackExt {
-    fn p_seg_track(self) -> Self;
+fn segmented_track(palette: &theme::Palette) -> El {
+    row()
+        .padding(3.0)
+        .radius(14.0)
+        .fill(palette.surface_well)
+        .border(1.0, palette.hairline)
+        .items_center()
+        .gap(2.0)
 }
 
-impl SegTrackExt for El {
-    fn p_seg_track(self) -> Self {
-        self.padding(2.5)
-            .radius(8.0)
-            .fill(theme::surface_well())
-            .border(1.0, theme::hairline_subtle())
-            .items_center()
+fn primary_button(
+    palette: &theme::Palette,
+    key: &'static str,
+    label: &'static str,
+    icon: Option<&'static Icon>,
+    on_press: impl Fn(&mut SettingsWindowState, &mut Tx) + 'static,
+) -> El {
+    let mut button = row()
+        .key(key)
+        .px(13.0)
+        .py(6.0)
+        .radius(14.0)
+        .continuous_corners()
+        .fill(palette.accent)
+        .hover(palette.accent_hover)
+        .press_scale(0.96)
+        .cursor(Cursor::Pointer)
+        .focusable(true)
+        .focus_ring(1.5, 1.0, palette.focus)
+        .items_center()
+        .gap(7.0)
+        .on_press_tx(on_press);
+    if let Some(icon) = icon {
+        button = button.child(
+            el().size(18.0, 18.0)
+                .radius(9.0)
+                .fill(palette.wash(palette.on_accent, 0.12))
+                .center()
+                .child(icons::icon(icon, 10.5, palette.on_accent)),
+        );
     }
+    button.child(
+        text(label)
+            .font(theme::body(11.0, 600.0))
+            .color(palette.on_accent)
+            .single_line(),
+    )
+}
+
+fn secondary_button(
+    palette: &theme::Palette,
+    key: &'static str,
+    label: &'static str,
+    on_press: impl Fn(&mut SettingsWindowState, &mut Tx) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .px(11.0)
+        .py(6.0)
+        .radius(14.0)
+        .continuous_corners()
+        .fill(palette.surface_raised)
+        .border(1.0, palette.hairline)
+        .hover(palette.wash(palette.accent, 0.14))
+        .press_scale(0.96)
+        .cursor(Cursor::Pointer)
+        .focusable(true)
+        .focus_ring(1.5, 1.0, palette.focus)
+        .items_center()
+        .on_press_tx(on_press)
+        .child(
+            text(label)
+                .font(theme::body(10.5, 550.0))
+                .color(palette.ink_primary)
+                .single_line(),
+        )
 }
