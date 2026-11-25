@@ -198,6 +198,10 @@ fn the_active_tab_flies_as_one_capsule_carrying_the_destination_icon_and_label()
             0,
             "frame {frame}: the old sibling pill flight is removed"
         );
+        assert!(
+            els.iter().all(|e| e.blur == 0.0),
+            "frame {frame}: the capsule flight must not allocate an offscreen blur layer"
+        );
 
         if let Some(previous) = previous_x {
             assert!(
@@ -276,6 +280,13 @@ fn only_the_active_tab_draws_the_capsule_and_inactive_tabs_stay_plain() {
         );
         assert_eq!(count_text(&els, "Home"), 1);
         assert_eq!(count_text(&els, "Shelf"), 1);
+        assert_eq!(
+            count_key(&els, KEY_SHELF_COUNT),
+            0,
+            "inactive tabs render plain icon/label only; the count belongs to the capsule"
+        );
+        assert_eq!(live(&els, KEY_SHELF_ICON).opacity, 1.0);
+        assert_eq!(live(&els, KEY_SHELF_LABEL).text.as_deref(), Some("Shelf"));
     }
 
     click_key(&mut rt, KEY_TAB_SHELF);
@@ -299,6 +310,7 @@ fn only_the_active_tab_draws_the_capsule_and_inactive_tabs_stay_plain() {
 
     let count = live(&els, KEY_SHELF_COUNT);
     assert_eq!(count.text.as_deref(), Some("2"));
+    assert_eq!(count_key(&els, KEY_SHELF_COUNT), 1);
     assert!(
         is_descendant_of(&els, count, KEY_ACTIVE_CAPSULE),
         "the active count must ride inside the capsule"

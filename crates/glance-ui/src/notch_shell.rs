@@ -966,22 +966,18 @@ fn tab_button(spec: &TabSpec, active: bool, count: usize) -> El {
                 .transition(Transition::none())
                 .single_line(),
         );
-    if count > 0 {
+    if active && count > 0 {
         content = content.child(
             el().px(5.0)
                 .py(1.0)
                 .radius(5.0)
-                .fill(theme::ink_primary().alpha(if active { 0.14 } else { 0.08 }))
+                .fill(theme::ink_primary().alpha(0.14))
                 .transition(Transition::none())
                 .child(
                     text(count.to_string())
                         .key(spec.count_key)
                         .font(TextStyle::new(9.5, 600.0))
-                        .color(if active {
-                            theme::ink_primary()
-                        } else {
-                            theme::ink_secondary()
-                        })
+                        .color(theme::ink_primary())
                         .transition(Transition::none())
                         .single_line(),
                 ),
