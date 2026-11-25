@@ -154,17 +154,29 @@ fn computes_top_edge_wake_rect_centered_on_notch_and_matches_top_screen_pixel() 
         is_primary: true,
     };
 
-    // Total closed width = 202 + 2 * 6 = 214 pt, centered at x = 756 -> [649, 863], y = [0, 38].
+    // Closed silhouette is 202 + 2 * 6 = 214 pt wide, centered at x = 756 -> [649, 863].
+    let silhouette = macbook.top_edge_silhouette_rect();
+    assert_eq!(silhouette, Rect::new(649.0, 0.0, 214.0, 38.0));
+
+    // The passive wake band adds 48 pt of width and 8 pt of height around that silhouette.
     let wake = macbook.top_edge_wake_rect();
-    assert_eq!(wake, Rect::new(649.0, 0.0, 214.0, 38.0));
+    assert_eq!(wake, Rect::new(625.0, 0.0, 262.0, 46.0));
+
+    // The hysteresis exit is slightly larger than the entry band so a pointer already
+    // inside survives small outward jitter at the entry boundary.
+    let leave = macbook.top_edge_hysteresis_rect();
+    assert_eq!(leave, Rect::new(619.0, 0.0, 274.0, 50.0));
 
     // AppKit cursor slammed to the very top edge (y == primary_height == 982.0) maps to y = 0.0.
     let (top_x, top_y) = appkit_point_to_top_down(982.0, 756.0, 982.0);
     assert_eq!((top_x, top_y), (756.0, 0.0));
     assert!(wake.contains(top_x, top_y));
-    assert!(!wake.contains(648.0, 10.0));
-    assert!(!wake.contains(863.0, 10.0));
-    assert!(!wake.contains(756.0, 38.0));
+    assert!(!wake.contains(624.0, 10.0));
+    assert!(!wake.contains(888.0, 10.0));
+    assert!(!wake.contains(756.0, 46.0));
+    // 20 pt left of the silhouette is inside the wake band but outside the exit band.
+    assert!(wake.contains(629.0, 10.0));
+    assert!(!leave.contains(618.0, 10.0));
 
     // Secondary monitor positioned to the right (x = 1512, non-notched 2560x1440, 25pt menu bar).
     let external = DisplayGeometry {
@@ -179,7 +191,13 @@ fn computes_top_edge_wake_rect_centered_on_notch_and_matches_top_screen_pixel() 
         aux_top_right_width: 0.0,
         is_primary: false,
     };
-    // Total closed width = 185 + 12 = 197 pt, centered at 1512 + 1280 = 2792 -> x = 2693.5, h = 25.
-    let ext_wake = external.top_edge_wake_rect();
-    assert_eq!(ext_wake, Rect::new(2693.5, 0.0, 197.0, 25.0));
+    // Silhouette 197 x 25 centered at 2792 -> [2693.5, 2890.5]; band 245 x 33.
+    assert_eq!(
+        external.top_edge_wake_rect(),
+        Rect::new(2669.5, 0.0, 245.0, 33.0)
+    );
+    assert_eq!(
+        external.top_edge_hysteresis_rect(),
+        Rect::new(2663.5, 0.0, 257.0, 37.0)
+    );
 }

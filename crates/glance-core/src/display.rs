@@ -52,17 +52,59 @@ pub struct DisplayGeometry {
 }
 
 impl DisplayGeometry {
-    /// Top-center passive wake hit zone for this display in top-down global screen points.
+    /// Horizontal tolerance added to the closed silhouette for the passive wake band.
+    pub const WAKE_BAND_EXTRA_WIDTH: f32 = 48.0;
+    /// Vertical tolerance added to the closed silhouette for the passive wake band.
+    pub const WAKE_BAND_EXTRA_HEIGHT: f32 = 8.0;
+    /// Inset from the wake band used once the pointer is already inside (hysteresis).
+    pub const WAKE_BAND_HYSTERESIS_X: f32 = 6.0;
+    /// Vertical hysteresis added to the wake band once the pointer is inside.
+    pub const WAKE_BAND_HYSTERESIS_Y: f32 = 4.0;
+
+    /// Exact closed concave notch silhouette in top-down global screen points.
     ///
-    /// Sized to the closed concave notch silhouette (core + left/right concave shoulders)
-    /// flush with the top edge of this display's frame so crossing into the notch wakes
-    /// Glance from Warm or Deep Dormant without false triggers across the flanking menu bar.
-    pub fn top_edge_wake_rect(&self) -> Rect {
+    /// This stays the visual and interactive silhouette; only the passive wake monitor uses
+    /// the wider band around it.
+    pub fn top_edge_silhouette_rect(&self) -> Rect {
         let notch = NotchGeometry::from_display(self);
         let closed = NotchDimensions::closed(notch);
         let total_w = closed.total_width().min(self.frame.width);
         let x = self.frame.x + (self.frame.width - total_w) * 0.5;
         Rect::new(x, self.frame.y, total_w, closed.height)
+    }
+
+    /// Top-center passive wake band for this display in top-down global screen points.
+    ///
+    /// The band is slightly larger than the closed silhouette (about 48 pt wider and 8 pt
+    /// taller) so a pointer landing just beside or below the notch still wakes Glance. The
+    /// visible silhouette hit rect stays exact.
+    pub fn top_edge_wake_rect(&self) -> Rect {
+        Self::band_from_silhouette(
+            self.top_edge_silhouette_rect(),
+            Self::WAKE_BAND_EXTRA_WIDTH,
+            Self::WAKE_BAND_EXTRA_HEIGHT,
+        )
+    }
+
+    /// Exit band used while the pointer is already inside the wake zone.
+    ///
+    /// Slightly larger than [`Self::top_edge_wake_rect`] so jitter across the outer entry
+    /// boundary cannot spam leave/enter events; a deliberate move away still leaves promptly.
+    pub fn top_edge_hysteresis_rect(&self) -> Rect {
+        Self::band_from_silhouette(
+            self.top_edge_silhouette_rect(),
+            Self::WAKE_BAND_EXTRA_WIDTH + 2.0 * Self::WAKE_BAND_HYSTERESIS_X,
+            Self::WAKE_BAND_EXTRA_HEIGHT + Self::WAKE_BAND_HYSTERESIS_Y,
+        )
+    }
+
+    fn band_from_silhouette(silhouette: Rect, extra_width: f32, extra_height: f32) -> Rect {
+        Rect::new(
+            silhouette.x - extra_width * 0.5,
+            silhouette.y,
+            (silhouette.width + extra_width).max(silhouette.width),
+            silhouette.height + extra_height,
+        )
     }
 }
 

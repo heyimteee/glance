@@ -38,20 +38,39 @@ fn emits_events_strictly_on_top_edge_boundary_crossings_with_zero_noise_outside_
     let mut tracker = PassiveEdgeTracker::new(&displays, Some(1));
     assert_eq!(
         tracker.wake_rect(),
-        Some(Rect::new(649.0, 0.0, 214.0, 38.0))
+        Some(Rect::new(625.0, 0.0, 262.0, 46.0))
     );
 
-    // Moving anywhere outside the top-center notch produces zero wake events.
+    // Moving anywhere outside the top-center notch wake band produces zero wake events.
     for (x, y) in [
         (100.0, 500.0),
         (756.0, 100.0),
         (400.0, 10.0),
         (1200.0, 10.0),
-        (648.5, 10.0),
-        (863.0, 10.0),
+        (624.5, 10.0),
+        (887.0, 10.0),
+        (756.0, 46.5),
     ] {
         assert_eq!(tracker.on_mouse_moved_top_down(x, y), None);
     }
+
+    // The band tolerates a pointer slightly outside the closed silhouette (left shoulder).
+    assert_eq!(
+        tracker.on_mouse_moved_top_down(630.0, 10.0),
+        Some(EdgeWakeEvent::PointerEntered)
+    );
+    // Hysteresis: the exit band is slightly larger than the entry band, so a small outward
+    // jitter across the entry boundary stays inside and emits no leave.
+    assert_eq!(
+        tracker.on_mouse_moved_top_down(620.0, 20.0),
+        None,
+        "a pointer already inside survives outward jitter at the entry boundary"
+    );
+    assert_eq!(
+        tracker.on_mouse_moved_top_down(618.0, 20.0),
+        Some(EdgeWakeEvent::PointerLeft)
+    );
+    tracker.sync_initial_pointer_top_down(756.0, 100.0);
 
     // Crossing into the notch fires PointerEntered exactly once.
     assert_eq!(
@@ -173,10 +192,10 @@ fn retargeting_active_display_switches_passive_wake_zone_to_secondary_monitor() 
     let displays = vec![macbook_display(), external_display()];
     let mut tracker = PassiveEdgeTracker::new(&displays, Some(2));
 
-    // Secondary monitor wake rect: [2693.5, 0.0, 197.0, 25.0].
+    // Secondary monitor wake band: [2669.5, 0.0, 245.0, 33.0].
     assert_eq!(
         tracker.wake_rect(),
-        Some(Rect::new(2693.5, 0.0, 197.0, 25.0))
+        Some(Rect::new(2669.5, 0.0, 245.0, 33.0))
     );
     assert_eq!(tracker.on_mouse_moved_top_down(756.0, 10.0), None);
     assert_eq!(
@@ -207,7 +226,7 @@ fn disconnecting_or_retargeting_display_clears_stale_wake_rect_and_resets_inside
     tracker.set_displays(&[macbook_display()], Some(1));
     assert_eq!(
         tracker.wake_rect(),
-        Some(Rect::new(649.0, 0.0, 214.0, 38.0))
+        Some(Rect::new(625.0, 0.0, 262.0, 46.0))
     );
     assert_eq!(
         tracker.on_mouse_moved_top_down(756.0, 10.0),

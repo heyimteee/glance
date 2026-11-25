@@ -7,6 +7,7 @@
 //! Strictly avoids `.clip_rounded()`, `.clip_corners()`, `.blur()`, and `Transition::opacity()`
 //! so Rune never allocates per-frame `Rgba16Float` offscreen layers during spring motion.
 
+use glance_core::drop::{DropLayout, DropZone};
 use glance_core::platform::PlatformEvent;
 use glance_core::share::{ShareAnchor, ShareOutcome, ShareTarget};
 use glance_core::shelf::{ShelfFileCategory, ShelfItem};
@@ -59,22 +60,21 @@ pub fn view(state: &NotchShellState) -> El {
     let shelf = state.machine().shelf();
     let share = state.machine().share();
 
+    let drop_revision = state.machine().drop().revision();
     let airdrop_slot = memo(
         KEY_AIRDROP_SLOT,
-        (share.revision(), shelf.items().len()),
+        (share.revision(), shelf.items().len(), drop_revision),
         || build_airdrop_slot(state),
     );
-    let tray_slot = memo(
-        KEY_SHELF_SLOT,
-        (shelf.revision(), share.is_drop_hovered()),
-        || build_file_tray(state),
-    );
+    let tray_slot = memo(KEY_SHELF_SLOT, (shelf.revision(), drop_revision), || {
+        build_file_tray(state)
+    });
 
     row()
         .key(KEY_NOTCH_CONTENT)
         .w_full()
         .grow(1.0)
-        .gap(12.0)
+        .gap(DropLayout::ZONE_GAP)
         .transition(Transition::none())
         .child(airdrop_slot)
         .child(tray_slot)
@@ -83,7 +83,7 @@ pub fn view(state: &NotchShellState) -> El {
 fn build_airdrop_slot(state: &NotchShellState) -> El {
     let share = state.machine().share();
     let staged_count = state.machine().shelf().items().len();
-    let drop_hovered = share.is_drop_hovered();
+    let drop_hovered = state.machine().drop().is_airdrop_highlighted();
     let active = share.active();
     let last_outcome = share.last_outcome();
     let slate = theme::accent_slate();
@@ -206,7 +206,7 @@ fn build_airdrop_slot(state: &NotchShellState) -> El {
     };
 
     let mut slot = col()
-        .w(154.0)
+        .w(DropLayout::AIRDROP_WIDTH)
         .h_full()
         .px(10.0)
         .py(10.0)
@@ -218,11 +218,18 @@ fn build_airdrop_slot(state: &NotchShellState) -> El {
         .center()
         .gap(5.5)
         .on_drop_hover(|s: &mut NotchShellState, hovering, tx| {
-            s.dispatch(PlatformEvent::AirDropDropHoverChanged { hovering }, tx);
+            s.dispatch(
+                PlatformEvent::DropSessionChanged {
+                    active: hovering,
+                    zone: hovering.then_some(DropZone::AirDrop),
+                },
+                tx,
+            );
         })
         .on_drop_files(|s: &mut NotchShellState, paths, tx| {
             s.dispatch(
-                PlatformEvent::AirDropFilesDropped {
+                PlatformEvent::DropFilesDropped {
+                    zone: DropZone::AirDrop,
                     paths: paths.to_vec(),
                 },
                 tx,
@@ -271,8 +278,7 @@ fn build_airdrop_slot(state: &NotchShellState) -> El {
 
 fn build_file_tray(state: &NotchShellState) -> El {
     let shelf = state.machine().shelf();
-    let airdrop_hovered = state.machine().share().is_drop_hovered();
-    let highlighted = shelf.is_drop_highlighted() && !airdrop_hovered;
+    let highlighted = state.machine().drop().is_shelf_highlighted();
     let slate = theme::accent_slate();
 
     let fill_color = if highlighted {
@@ -311,11 +317,18 @@ fn build_file_tray(state: &NotchShellState) -> El {
         .fill(fill_color)
         .transition(Transition::none())
         .on_drop_hover(|s: &mut NotchShellState, hovering, tx| {
-            s.dispatch(PlatformEvent::ShelfDropHoverChanged { hovering }, tx);
+            s.dispatch(
+                PlatformEvent::DropSessionChanged {
+                    active: hovering,
+                    zone: hovering.then_some(DropZone::Shelf),
+                },
+                tx,
+            );
         })
         .on_drop_files(|s: &mut NotchShellState, paths, tx| {
             s.dispatch(
-                PlatformEvent::ShelfFilesDropped {
+                PlatformEvent::DropFilesDropped {
+                    zone: DropZone::Shelf,
                     paths: paths.to_vec(),
                 },
                 tx,

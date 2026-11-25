@@ -4,9 +4,10 @@ use std::time::Duration;
 use rune_core::machine::Attempt;
 
 use crate::battery::BatterySnapshot;
-use crate::calendar::{CalendarAuthStatus, CalendarDaySnapshot};
+use crate::calendar::{CalendarAuthStatus, CalendarWeekSnapshot};
 use crate::config::AppConfig;
 use crate::display::{DisplayFullscreenState, DisplayGeometry};
+use crate::drop::DropZone;
 use crate::machine::NotchTab;
 use crate::media::{MediaCommand, MediaProvider, MediaTrack, OklchAccent};
 use crate::media_adapter::MediaHelperInfo;
@@ -18,11 +19,14 @@ use crate::shelf::{ShelfItem, ThumbnailImage};
 pub enum TimerKind {
     /// Hover-to-expand delay before opening from dormant or compact pill.
     HoverEnter,
+    /// Short debounce after the passive edge monitor re-arms with the cursor already inside,
+    /// synthesizing a pointer entry so a parked cursor reliably opens the notch.
+    SyntheticHoverEnter,
     /// Grace delay after pointer leaves the expanded notch before collapsing.
     HoverLeave,
     /// Quiet window in `WarmDormant` before parking the Metal surface in `DeepDormant`.
     DeepDormant,
-    /// One-shot midnight day-rollover wake to refresh today's Calendar & Reminders window.
+    /// One-shot midnight day-rollover wake to refresh the loaded Calendar week.
     CalendarMidnightRollover,
     /// Short idle grace window after playback pauses before returning CompactPill to Dormant.
     MediaPauseIdleGrace,
@@ -78,10 +82,23 @@ pub enum PlatformEvent {
     PointerEnteredNotch,
     /// Pointer left the notch silhouette or top-center passive wake zone.
     PointerLeftNotch,
+    /// The passive edge monitor just re-armed; `pointer_inside` reports whether the cursor is
+    /// already within the wake band (used to debounce a synthetic entry).
+    PointerWakeArmed { pointer_inside: bool },
     /// A file/content drag entered the top-center notch wake zone or drop target.
     DragEnteredNotch,
     /// The active file/content drag left the notch wake zone or finished.
     DragLeftNotch,
+    /// Native drop hit-testing moved the drag over the notch. `active: false` ends the drag.
+    ///
+    /// `zone: None` with `active: true` is the neutral drop-ready shell; explicit zones select
+    /// the one destination that may highlight and accept the drop.
+    DropSessionChanged {
+        active: bool,
+        zone: Option<DropZone>,
+    },
+    /// A file drop landed in `zone`; only [`DropZone::Shelf`] stages in ticket #14.
+    DropFilesDropped { zone: DropZone, paths: Vec<PathBuf> },
     /// Primary click inside the notch silhouette.
     NotchClicked,
     /// Explicit open/collapse toggle (e.g., menu bar item or global shortcut).
@@ -112,13 +129,19 @@ pub enum PlatformEvent {
     CalendarAccessRequested,
     /// Host OS reported updated EventKit authorization status.
     CalendarAuthChanged(CalendarAuthStatus),
-    /// Fresh today's Calendar & Reminders snapshot loaded off-thread.
+    /// Fresh week Calendar & Reminders snapshot loaded off-thread.
     CalendarUpdated {
-        snapshot: CalendarDaySnapshot,
+        snapshot: CalendarWeekSnapshot,
         now_epoch_secs: i64,
     },
     /// EventKit emitted `EKEventStoreChangedNotification`.
     CalendarStoreChanged,
+    /// User selected a day bucket (`0` = week start) in the loaded week.
+    SelectCalendarDay { index: usize },
+    /// User requested the week at `week_offset` (`0` = current week, `-1` = previous week).
+    SelectCalendarWeek { week_offset: i32 },
+    /// User requested the current week with today selected.
+    CalendarToday,
     /// User toggled a reminder's checkbox inline in the Calendar strip.
     ToggleReminder { id: String },
     /// EventKit failed to persist a reminder completion toggle; revert optimistic UI state.
@@ -130,10 +153,6 @@ pub enum PlatformEvent {
     SelectTab(NotchTab),
     /// Startup-validated shelf items loaded from `shelf.json` (zero eager thumbnails).
     ShelfItemsLoaded(Vec<ShelfItem>),
-    /// File drag entered or exited the File Shelf drop target.
-    ShelfDropHoverChanged { hovering: bool },
-    /// One or more files were dropped onto the File Shelf drop tray.
-    ShelfFilesDropped { paths: Vec<PathBuf> },
     /// macOS worker finished resolving canonical path, file size, and security-scoped bookmark.
     ShelfItemPrepared {
         id: String,
@@ -156,11 +175,6 @@ pub enum PlatformEvent {
     RemoveShelfItem { id: String },
     /// User navigated to a different page of staged File Shelf items.
     SetShelfPage { page: usize },
-    /// File drag entered or exited the Shelf tab's AirDrop drop zone.
-    AirDropDropHoverChanged { hovering: bool },
-    /// One or more files were dropped directly onto the Shelf tab's AirDrop zone
-    /// (invokes macOS AirDrop immediately without staging onto the File Shelf).
-    AirDropFilesDropped { paths: Vec<PathBuf> },
     /// User invoked AirDrop or System Share for a single staged Shelf item
     /// (e.g. from its native right-click context menu).
     ShareShelfItem {
@@ -243,8 +257,8 @@ pub enum PlatformCommand {
     InitCalendar,
     /// Prompt the user for macOS EventKit Calendar & Reminders full access.
     RequestCalendarAccess,
-    /// Query today's events & due reminders off the main thread.
-    RefreshCalendar,
+    /// Query one week of events & due reminders off the main thread.
+    RefreshCalendar { week_offset_weeks: i32 },
     /// Persist a reminder's toggled completion state in EventKit.
     SetReminderCompleted { id: String, completed: bool },
     /// Tear down EventKit store & observer when Calendar is disabled.
@@ -505,7 +519,7 @@ impl PlatformBridge for FakePlatform {
             PlatformCommand::RequestOverlayKeys
             | PlatformCommand::InitCalendar
             | PlatformCommand::RequestCalendarAccess
-            | PlatformCommand::RefreshCalendar
+            | PlatformCommand::RefreshCalendar { .. }
             | PlatformCommand::SetReminderCompleted { .. }
             | PlatformCommand::ShutdownCalendar
             | PlatformCommand::PrepareShelfItem { .. }

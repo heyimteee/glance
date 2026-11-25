@@ -243,7 +243,7 @@ fn settings_general_and_media_controls_emit_live_actions_through_seam() {
     );
     assert!(!cfg.auto_switch_display);
     assert_eq!(cfg.fullscreen_auto_hide, FullscreenAutoHide::NowPlayingOnly);
-    assert_eq!(cfg.hover_delay_ms, 300);
+    assert_eq!(cfg.hover_delay_ms, 150);
     assert_eq!(cfg.deep_dormant_secs, 120);
     assert!(cfg.exclude_from_capture);
     assert!(!cfg.show_menu_bar_icon);

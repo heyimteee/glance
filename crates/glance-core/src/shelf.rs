@@ -881,8 +881,6 @@ pub struct ShelfState {
     thumbnails: ThumbnailCache,
     requested_thumbnails: HashSet<String>,
     thumbnail_epoch: u64,
-    drop_hovered: bool,
-    notch_dragging: bool,
     page: usize,
     revision: u64,
 }
@@ -930,17 +928,6 @@ impl ShelfState {
         self.page + 1 < self.page_count()
     }
 
-    /// `true` strictly when a file drag is hovering directly over the File Shelf drop tray.
-    pub const fn is_drop_hovered(&self) -> bool {
-        self.drop_hovered
-    }
-
-    /// `true` whenever the File Shelf drop target should visually highlight (either direct
-    /// tray drop-hover or top-edge file drag wake onto the Shelf tab).
-    pub const fn is_drop_highlighted(&self) -> bool {
-        self.drop_hovered || self.notch_dragging
-    }
-
     pub fn thumbnail(&self, id: &str) -> Option<&ThumbnailImage> {
         self.thumbnails.peek(id)
     }
@@ -962,12 +949,11 @@ impl ShelfState {
         self.revision
     }
 
-    /// Directly populates shelf items, drop-hover flag, and optional thumbnails for deterministic
-    /// headless `--scene` snapshots and UI tests.
+    /// Directly populates shelf items and optional thumbnails for deterministic headless
+    /// `--scene` snapshots and UI tests. Drop state lives on the machine.
     pub fn set_for_scene(
         &mut self,
         items: Vec<ShelfItem>,
-        drop_hovered: bool,
         thumbnails: Vec<(String, ThumbnailImage)>,
     ) {
         self.items = items;
@@ -976,8 +962,6 @@ impl ShelfState {
         for (id, img) in thumbnails {
             let _ = self.thumbnails.insert(id, img);
         }
-        self.drop_hovered = drop_hovered;
-        self.notch_dragging = false;
         self.page = 0;
         self.bump_revision();
     }
@@ -1006,29 +990,7 @@ impl ShelfState {
         }
     }
 
-    pub(crate) fn on_drop_hover_changed(&mut self, hovering: bool) {
-        if self.drop_hovered != hovering {
-            self.drop_hovered = hovering;
-            self.bump_revision();
-        }
-    }
-
-    pub(crate) fn set_notch_dragging(&mut self, dragging: bool) {
-        let changed = self.notch_dragging != dragging || (!dragging && self.drop_hovered);
-        self.notch_dragging = dragging;
-        if !dragging {
-            self.drop_hovered = false;
-        }
-        if changed {
-            self.bump_revision();
-        }
-    }
-
     pub(crate) fn on_files_dropped(&mut self, paths: Vec<PathBuf>) -> Effects<PlatformCommand> {
-        let prev_highlight = self.is_drop_highlighted();
-        self.drop_hovered = false;
-        self.notch_dragging = false;
-
         let mut existing_keys: HashSet<String> =
             self.items.iter().map(ShelfItem::identity_key).collect();
         let mut added: Vec<ShelfItem> = Vec::new();
@@ -1045,9 +1007,6 @@ impl ShelfState {
         }
 
         if added.is_empty() {
-            if prev_highlight {
-                self.bump_revision();
-            }
             return Effects::none();
         }
 

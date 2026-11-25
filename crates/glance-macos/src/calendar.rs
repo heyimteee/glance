@@ -1,4 +1,4 @@
-//! Strictly lazy macOS EventKit adapter for today's Calendar events and due Reminders.
+//! Strictly lazy macOS EventKit adapter for one week of Calendar events and due Reminders.
 //!
 //! Safety & memory invariants:
 //! - Never instantiates `EKEventStore` at startup or while Calendar is `Disabled`,
@@ -20,8 +20,8 @@ mod imp {
 
     use block2::RcBlock;
     use glance_core::calendar::{
-        CalendarAuthStatus, CalendarColor, CalendarDaySnapshot, CalendarItem, CalendarItemKind,
-        SECONDS_PER_DAY,
+        CalendarAuthStatus, CalendarColor, CalendarDayBounds, CalendarItem, CalendarItemKind,
+        CalendarWeekSnapshot, DAYS_PER_WEEK, MAX_WEEK_ITEMS, SECONDS_PER_DAY,
     };
     use glance_core::platform::PlatformEvent;
     use objc2::rc::Retained;
@@ -33,8 +33,8 @@ mod imp {
     };
     use objc2_foundation::{
         NSArray, NSBundle, NSCalendar, NSCalendarOptions, NSCalendarUnit, NSDate,
-        NSDateComponentUndefined, NSError, NSNotification, NSNotificationCenter, NSObjectProtocol,
-        NSString, NSTimeZone,
+        NSDateComponentUndefined, NSDateFormatter, NSError, NSNotification, NSNotificationCenter,
+        NSObjectProtocol, NSString, NSTimeZone,
     };
 
     type EventSink = Arc<dyn Fn(PlatformEvent) + Send + Sync>;
@@ -101,7 +101,7 @@ mod imp {
 
     enum WorkerMsg {
         RequestAccess,
-        Refresh,
+        Refresh { week_offset_weeks: i32 },
         StoreChanged,
         SetReminderCompleted { id: String, completed: bool },
         Shutdown,
@@ -171,8 +171,8 @@ mod imp {
             self.send(WorkerMsg::RequestAccess);
         }
 
-        /// Handles `PlatformCommand::RefreshCalendar`.
-        pub fn refresh(&mut self) {
+        /// Handles `PlatformCommand::RefreshCalendar` for the requested week.
+        pub fn refresh(&mut self, week_offset_weeks: i32) {
             if current_authorization_status() != CalendarAuthStatus::Authorized {
                 (self.sink)(PlatformEvent::CalendarAuthChanged(
                     current_authorization_status(),
@@ -180,7 +180,7 @@ mod imp {
                 return;
             }
             self.ensure_worker_started();
-            self.send(WorkerMsg::Refresh);
+            self.send(WorkerMsg::Refresh { week_offset_weeks });
         }
 
         /// Handles `PlatformCommand::SetReminderCompleted`.
@@ -310,8 +310,8 @@ mod imp {
                     let status = request_full_access_sync(&store);
                     sink(PlatformEvent::CalendarAuthChanged(status));
                 }
-                WorkerMsg::Refresh => {
-                    deliver_today_snapshot(&store, &sink);
+                WorkerMsg::Refresh { week_offset_weeks } => {
+                    deliver_week_snapshot(&store, &sink, week_offset_weeks);
                 }
                 WorkerMsg::StoreChanged => {
                     // Coalesce bursts of back-to-back EventKit change notifications cleanly.
@@ -323,7 +323,7 @@ mod imp {
                                 drop(observer);
                                 return;
                             }
-                            WorkerMsg::StoreChanged | WorkerMsg::Refresh => {}
+                            WorkerMsg::StoreChanged | WorkerMsg::Refresh { .. } => {}
                             WorkerMsg::RequestAccess => {
                                 let status = request_full_access_sync(&store);
                                 sink(PlatformEvent::CalendarAuthChanged(status));
@@ -432,26 +432,129 @@ mod imp {
         current_authorization_status()
     }
 
-    fn deliver_today_snapshot(store: &EKEventStore, sink: &EventSink) {
-        let now = NSDate::now();
-        let now_epoch_secs = now.timeIntervalSince1970().floor() as i64;
-        let cal = NSCalendar::currentCalendar();
-        let day_start = cal.startOfDayForDate(&now);
-        let day_start_epoch_secs = day_start.timeIntervalSince1970().floor() as i64;
-        let next_midnight_date = cal
+    struct WeekRange {
+        bounds: Vec<CalendarDayBounds>,
+        start: Retained<NSDate>,
+        end: Retained<NSDate>,
+        next_midnight_epoch_secs: i64,
+    }
+
+    fn week_range(
+        cal: &NSCalendar,
+        time_zone: &NSTimeZone,
+        now: &NSDate,
+        week_offset_weeks: i32,
+    ) -> WeekRange {
+        let today_start = cal.startOfDayForDate(now);
+        let today_start_epoch_secs = today_start.timeIntervalSince1970().floor() as i64;
+        let weekday = cal.component_fromDate(NSCalendarUnit::Weekday, &today_start) as i64;
+        let first_weekday = cal.firstWeekday() as i64;
+        let days_since_week_start = (weekday - first_weekday).rem_euclid(7);
+        let week_start = cal
             .dateByAddingUnit_value_toDate_options(
                 NSCalendarUnit::Day,
-                1,
-                &day_start,
+                -days_since_week_start as isize,
+                &today_start,
                 NSCalendarOptions::empty(),
             )
             .unwrap_or_else(|| {
                 NSDate::dateWithTimeIntervalSince1970(
-                    (day_start_epoch_secs + SECONDS_PER_DAY) as f64,
+                    (today_start_epoch_secs - days_since_week_start * SECONDS_PER_DAY) as f64,
                 )
             });
-        let next_midnight_epoch_secs = next_midnight_date.timeIntervalSince1970().floor() as i64;
-        let utc_offset_secs = NSTimeZone::localTimeZone().secondsFromGMTForDate(&now) as i32;
+        let week_start = if week_offset_weeks == 0 {
+            week_start
+        } else {
+            cal.dateByAddingUnit_value_toDate_options(
+                NSCalendarUnit::Day,
+                i64::from(week_offset_weeks) as isize * 7,
+                &week_start,
+                NSCalendarOptions::empty(),
+            )
+            .unwrap_or(week_start)
+        };
+        let next_midnight = cal
+            .dateByAddingUnit_value_toDate_options(
+                NSCalendarUnit::Day,
+                1,
+                &today_start,
+                NSCalendarOptions::empty(),
+            )
+            .unwrap_or_else(|| {
+                NSDate::dateWithTimeIntervalSince1970(
+                    (today_start_epoch_secs + SECONDS_PER_DAY) as f64,
+                )
+            });
+
+        // `EEE` and `d` are localized by the user's locale; the UI owns the layout.
+        let weekday_formatter = NSDateFormatter::new();
+        weekday_formatter.setDateFormat(Some(&NSString::from_str("EEE")));
+        weekday_formatter.setTimeZone(Some(time_zone));
+        let date_formatter = NSDateFormatter::new();
+        date_formatter.setDateFormat(Some(&NSString::from_str("d")));
+        date_formatter.setTimeZone(Some(time_zone));
+
+        let mut bounds = Vec::with_capacity(DAYS_PER_WEEK);
+        let mut cursor = week_start.clone();
+        for _ in 0..DAYS_PER_WEEK {
+            let start_epoch_secs = cursor.timeIntervalSince1970().floor() as i64;
+            let next_day = cal
+                .dateByAddingUnit_value_toDate_options(
+                    NSCalendarUnit::Day,
+                    1,
+                    &cursor,
+                    NSCalendarOptions::empty(),
+                )
+                .unwrap_or_else(|| {
+                    NSDate::dateWithTimeIntervalSince1970(
+                        (start_epoch_secs + SECONDS_PER_DAY) as f64,
+                    )
+                });
+            bounds.push(CalendarDayBounds {
+                start_epoch_secs,
+                end_epoch_secs: next_day.timeIntervalSince1970().floor() as i64,
+                utc_offset_secs: time_zone.secondsFromGMTForDate(&cursor) as i32,
+                weekday_label: weekday_formatter.stringFromDate(&cursor).to_string(),
+                date_label: date_formatter.stringFromDate(&cursor).to_string(),
+            });
+            cursor = next_day;
+        }
+
+        WeekRange {
+            bounds,
+            start: week_start,
+            end: cursor,
+            next_midnight_epoch_secs: next_midnight.timeIntervalSince1970().floor() as i64,
+        }
+    }
+
+    /// Pure `NSCalendar` week-boundary computation used by the lazy adapter and live tests.
+    ///
+    /// Returns `(seven day bounds, week end epoch, next local midnight epoch)` for
+    /// `week_offset_weeks` relative to `now` in `time_zone`, using explicit system calendar
+    /// day arithmetic so 23/25-hour DST days and non-local zones land correctly.
+    pub fn week_day_bounds(
+        calendar: &NSCalendar,
+        time_zone: &NSTimeZone,
+        now: &NSDate,
+        week_offset_weeks: i32,
+    ) -> (Vec<CalendarDayBounds>, i64, i64) {
+        let range = week_range(calendar, time_zone, now, week_offset_weeks);
+        (
+            range.bounds,
+            range.end.timeIntervalSince1970().floor() as i64,
+            range.next_midnight_epoch_secs,
+        )
+    }
+
+    fn deliver_week_snapshot(store: &EKEventStore, sink: &EventSink, week_offset_weeks: i32) {
+        let now = NSDate::now();
+        let now_epoch_secs = now.timeIntervalSince1970().floor() as i64;
+        let cal = NSCalendar::currentCalendar();
+        let time_zone = NSTimeZone::localTimeZone();
+        let range = week_range(&cal, &time_zone, &now, week_offset_weeks);
+        let today_start_epoch_secs =
+            cal.startOfDayForDate(&now).timeIntervalSince1970().floor() as i64;
 
         // SAFETY: `authorizationStatusForEntityType` is a thread-safe class method.
         let (events_auth, reminders_auth) = unsafe {
@@ -463,21 +566,28 @@ mod imp {
 
         let mut items = Vec::new();
         if events_auth == EKAuthorizationStatus::FullAccess {
-            items.extend(fetch_today_events(store, &day_start, &next_midnight_date));
+            items.extend(fetch_week_events(
+                store,
+                &range.start,
+                &range.end,
+                &time_zone,
+            ));
         }
         if reminders_auth == EKAuthorizationStatus::FullAccess {
             items.extend(fetch_due_reminders(
                 store,
-                &next_midnight_date,
-                day_start_epoch_secs,
+                &range.end,
+                today_start_epoch_secs,
+                &time_zone,
             ));
         }
 
-        let snapshot = CalendarDaySnapshot::new(
-            day_start_epoch_secs,
-            next_midnight_epoch_secs,
-            utc_offset_secs,
+        let snapshot = CalendarWeekSnapshot::new(
+            week_offset_weeks,
+            range.next_midnight_epoch_secs,
+            range.bounds,
             items,
+            now_epoch_secs,
         );
         sink(PlatformEvent::CalendarUpdated {
             snapshot,
@@ -485,10 +595,11 @@ mod imp {
         });
     }
 
-    fn fetch_today_events(
+    fn fetch_week_events(
         store: &EKEventStore,
-        day_start: &NSDate,
-        next_midnight: &NSDate,
+        week_start: &NSDate,
+        week_end: &NSDate,
+        time_zone: &NSTimeZone,
     ) -> Vec<CalendarItem> {
         // SAFETY: `store` is owned exclusively by this worker thread and access is authorized.
         let calendars = unsafe { store.calendarsForEntityType(EKEntityType::Event) };
@@ -497,28 +608,42 @@ mod imp {
             return Vec::new();
         }
 
-        // SAFETY: `day_start`, `next_midnight`, and non-empty `calendars` are valid ObjC objects.
+        // SAFETY: `week_start`, `week_end`, and non-empty `calendars` are valid ObjC objects.
         let events: Retained<NSArray<EKEvent>> = unsafe {
             let pred = store.predicateForEventsWithStartDate_endDate_calendars(
-                day_start,
-                next_midnight,
+                week_start,
+                week_end,
                 Some(&calendars),
             );
             store.eventsMatchingPredicate(&pred)
         };
 
-        let mut out = Vec::with_capacity(events.count());
+        let mut out = Vec::with_capacity(events.count().min(MAX_WEEK_ITEMS));
         for i in 0..events.count() {
+            if out.len() > MAX_WEEK_ITEMS {
+                break;
+            }
             let ev = events.objectAtIndex(i);
             // SAFETY: EventKit getters on live `EKEvent` owned by `store` on this worker thread.
-            let (id, title, start_secs, end_secs, is_all_day, cal_id, color) = unsafe {
+            let (id, title, start_secs, end_secs, is_all_day, cal_id, color, utc_offset_secs) = unsafe {
                 let id = ev.calendarItemIdentifier().to_string();
                 let title = ev.title().to_string();
-                let start_secs = ev.startDate().timeIntervalSince1970().floor() as i64;
+                let start_date = ev.startDate();
+                let start_secs = start_date.timeIntervalSince1970().floor() as i64;
                 let end_secs = ev.endDate().timeIntervalSince1970().floor() as i64;
                 let is_all_day = ev.isAllDay();
                 let (cal_id, color) = calendar_meta(ev.calendar().as_deref());
-                (id, title, start_secs, end_secs, is_all_day, cal_id, color)
+                let utc_offset_secs = time_zone.secondsFromGMTForDate(&start_date) as i32;
+                (
+                    id,
+                    title,
+                    start_secs,
+                    end_secs,
+                    is_all_day,
+                    cal_id,
+                    color,
+                    utc_offset_secs,
+                )
             };
             out.push(CalendarItem {
                 id,
@@ -529,6 +654,7 @@ mod imp {
                 end_epoch_secs: end_secs.max(start_secs),
                 is_all_day,
                 kind: CalendarItemKind::Event,
+                utc_offset_secs: Some(utc_offset_secs),
             });
         }
         out
@@ -536,8 +662,9 @@ mod imp {
 
     fn fetch_due_reminders(
         store: &EKEventStore,
-        next_midnight: &NSDate,
-        day_start_epoch_secs: i64,
+        week_end: &NSDate,
+        today_start_epoch_secs: i64,
+        time_zone: &Retained<NSTimeZone>,
     ) -> Vec<CalendarItem> {
         // SAFETY: `store` is owned by this worker thread and reminder access is authorized.
         let calendars = unsafe { store.calendarsForEntityType(EKEntityType::Reminder) };
@@ -546,11 +673,13 @@ mod imp {
             return Vec::new();
         }
 
-        // SAFETY: `next_midnight` and non-empty `calendars` are valid ObjC objects.
+        // One bounded fetch: `start = None` includes overdue and undated reminders, while the
+        // explicit week end excludes everything due later. The callback caps retained rows.
+        // SAFETY: `week_end` and non-empty `calendars` are valid ObjC objects.
         let pred = unsafe {
             store.predicateForIncompleteRemindersWithDueDateStarting_ending_calendars(
                 None,
-                Some(next_midnight),
+                Some(week_end),
                 Some(&calendars),
             )
         };
@@ -558,7 +687,8 @@ mod imp {
         let result: Arc<(Mutex<Option<Vec<CalendarItem>>>, Condvar)> =
             Arc::new((Mutex::new(None), Condvar::new()));
         let result_cb = Arc::clone(&result);
-        let fallback_start = day_start_epoch_secs;
+        let fallback_start = today_start_epoch_secs;
+        let time_zone = time_zone.clone();
 
         let block = RcBlock::new(move |reminders_ptr: *mut NSArray<EKReminder>| {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -567,8 +697,11 @@ mod imp {
                 // duration of the completion callback.
                 if let Some(arr) = unsafe { reminders_ptr.as_ref() } {
                     let cb_cal = NSCalendar::currentCalendar();
-                    parsed.reserve(arr.count());
+                    parsed.reserve(arr.count().min(MAX_WEEK_ITEMS));
                     for i in 0..arr.count() {
+                        if parsed.len() > MAX_WEEK_ITEMS {
+                            break;
+                        }
                         let rem = arr.objectAtIndex(i);
                         // SAFETY: Live `EKReminder` getters inside completion callback.
                         let item = unsafe {
@@ -576,16 +709,35 @@ mod imp {
                             let title = rem.title().to_string();
                             let completed = rem.isCompleted();
                             let (cal_id, color) = calendar_meta(rem.calendar().as_deref());
-                            let (due_secs, is_all_day) = match rem.dueDateComponents() {
+                            let (due_secs, is_all_day, utc_offset_secs) = match rem
+                                .dueDateComponents()
+                            {
                                 Some(comps) => {
                                     let is_all_day = comps.hour() == NSDateComponentUndefined;
-                                    let secs = cb_cal
-                                        .dateFromComponents(&comps)
+                                    let due_date = cb_cal.dateFromComponents(&comps);
+                                    let secs = due_date
+                                        .as_ref()
                                         .map(|d| d.timeIntervalSince1970().floor() as i64)
                                         .unwrap_or(fallback_start);
-                                    (secs, is_all_day)
+                                    let offset = due_date.as_ref().map_or_else(
+                                        || {
+                                            time_zone.secondsFromGMTForDate(
+                                                &NSDate::dateWithTimeIntervalSince1970(secs as f64),
+                                            ) as i32
+                                        },
+                                        |d| time_zone.secondsFromGMTForDate(d) as i32,
+                                    );
+                                    (secs, is_all_day, offset)
                                 }
-                                None => (fallback_start, true),
+                                // Undated reminders belong to today.
+                                None => {
+                                    let today_offset = time_zone.secondsFromGMTForDate(
+                                        &NSDate::dateWithTimeIntervalSince1970(
+                                            fallback_start as f64,
+                                        ),
+                                    ) as i32;
+                                    (fallback_start, true, today_offset)
+                                }
                             };
                             CalendarItem {
                                 id,
@@ -596,6 +748,7 @@ mod imp {
                                 end_epoch_secs: due_secs,
                                 is_all_day,
                                 kind: CalendarItemKind::Reminder { completed },
+                                utc_offset_secs: Some(utc_offset_secs),
                             }
                         };
                         parsed.push(item);
@@ -715,5 +868,5 @@ mod imp {
 #[cfg(target_os = "macos")]
 pub use imp::{
     LazyEventKitAdapter, combine_auth_statuses, current_authorization_status,
-    has_calendar_usage_description, has_reminders_usage_description,
+    has_calendar_usage_description, has_reminders_usage_description, week_day_bounds,
 };

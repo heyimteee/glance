@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use glance_core::display::{DisplayGeometry, Rect};
+use glance_core::drop::DropZone;
 use glance_core::machine::{NotchConfig, NotchPhase, NotchSession, NotchTab};
 use glance_core::platform::{FakePlatform, PlatformCommand, PlatformEvent, TimerKind};
 use glance_core::shelf::{
@@ -32,7 +33,7 @@ fn fast_config() -> NotchConfig {
 }
 
 #[test]
-fn drag_enter_from_deep_dormant_wakes_directly_to_shelf_and_highlights_drop_target() {
+fn drag_enter_from_deep_dormant_wakes_directly_to_shelf_without_highlighting_until_in_zone() {
     let mut session = NotchSession::start(fast_config(), FakePlatform::new(vec![mbp_display()]));
     let deep_fire = session
         .platform_mut()
@@ -46,9 +47,11 @@ fn drag_enter_from_deep_dormant_wakes_directly_to_shelf_and_highlights_drop_targ
 
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
     assert_eq!(session.machine().active_tab(), NotchTab::Shelf);
+    assert!(session.machine().drop().is_active());
+    assert_eq!(session.machine().drop().zone(), None);
     assert!(
-        session.machine().shelf().is_drop_highlighted(),
-        "waking via drag must highlight the File Shelf drop target immediately"
+        !session.machine().drop().is_shelf_highlighted(),
+        "merely entering the notch must not highlight the File Shelf"
     );
     assert!(
         session
@@ -57,9 +60,18 @@ fn drag_enter_from_deep_dormant_wakes_directly_to_shelf_and_highlights_drop_targ
             .contains(&PlatformCommand::ShowOverlay)
     );
 
+    // Entering the explicit File Shelf zone highlights only it.
+    session.dispatch(PlatformEvent::DropSessionChanged {
+        active: true,
+        zone: Some(DropZone::Shelf),
+    });
+    assert!(session.machine().drop().is_shelf_highlighted());
+    assert!(!session.machine().drop().is_airdrop_highlighted());
+
     // Leaving drag without dropping clears highlight and schedules collapse.
     session.dispatch(PlatformEvent::DragLeftNotch);
-    assert!(!session.machine().shelf().is_drop_highlighted());
+    assert!(!session.machine().drop().is_shelf_highlighted());
+    assert!(!session.machine().drop().is_active());
     assert!(
         session
             .platform()
@@ -78,14 +90,12 @@ fn dropping_files_deduplicates_persists_prepares_bookmarks_and_supports_reveal_a
     let p2 = PathBuf::from("/Users/tester/Desktop/Design.png");
     let p1_dup = PathBuf::from("/Users/tester/Desktop/./Proposal.pdf");
 
-    session.dispatch(PlatformEvent::ShelfFilesDropped {
+    session.dispatch(PlatformEvent::DropFilesDropped {
+        zone: DropZone::Shelf,
         paths: vec![p1.clone(), p2.clone(), p1_dup],
     });
 
-    assert!(
-        !session.machine().shelf().is_drop_highlighted(),
-        "dropping files clears drop-hover highlight"
-    );
+    assert!(session.machine().drop().zone().is_none());
     assert_eq!(
         session.machine().shelf().items().len(),
         2,
@@ -113,7 +123,8 @@ fn dropping_files_deduplicates_persists_prepares_bookmarks_and_supports_reveal_a
 
     // Dropping an already-staged file does not duplicate or emit redundant PrepareShelfItem.
     session.platform_mut().clear_commands();
-    session.dispatch(PlatformEvent::ShelfFilesDropped {
+    session.dispatch(PlatformEvent::DropFilesDropped {
+        zone: DropZone::Shelf,
         paths: vec![p1.clone()],
     });
     assert_eq!(session.machine().shelf().items().len(), 2);
@@ -328,7 +339,8 @@ fn dropping_files_onto_compact_pill_expands_onto_shelf_and_startup_load_merges_w
 
     // Direct file drop while in CompactPill must expand onto Shelf and stage the file.
     let dropped = PathBuf::from("/Users/tester/Desktop/Urgent.pdf");
-    session.dispatch(PlatformEvent::ShelfFilesDropped {
+    session.dispatch(PlatformEvent::DropFilesDropped {
+        zone: DropZone::Shelf,
         paths: vec![dropped.clone()],
     });
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);

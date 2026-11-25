@@ -40,7 +40,7 @@ impl Drop for TempDir {
 fn default_config_uses_safe_low_memory_defaults() {
     let cfg = AppConfig::default();
 
-    assert_eq!(cfg.hover_delay_ms, 250);
+    assert_eq!(cfg.hover_delay_ms, 100);
     assert_eq!(cfg.leave_delay_ms, 300);
     assert_eq!(cfg.deep_dormant_secs, 60);
     assert!(cfg.show_menu_bar_icon);
@@ -58,7 +58,7 @@ fn default_config_uses_safe_low_memory_defaults() {
     assert_eq!(
         cfg.notch_config(),
         NotchConfig {
-            hover_delay: Duration::from_millis(250),
+            hover_delay: Duration::from_millis(100),
             leave_delay: Duration::from_millis(300),
             deep_dormant_timeout: Duration::from_secs(60),
         }
