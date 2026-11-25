@@ -299,6 +299,8 @@ fn paused_player_has_zero_timers_and_deep_dormant_trims_reused_artwork_slot() {
         let _ = state.dispatch(PlatformEvent::ForceDeepDormant, tx);
     });
     rt.frame(1.0 / 60.0);
+    // The one-shot park-settle frame lands the closed shell before hiding the surface.
+    step_seconds(&mut rt, 0.05);
     assert_eq!(rt.state.machine().phase(), NotchPhase::DeepDormant);
     assert_eq!(rt.wake_deadline(), None);
     assert_eq!(

@@ -82,9 +82,11 @@ fn expansion_trace_keeps_the_previous_shape_then_grows_with_a_fixed_center_and_t
 
     let mut last = first;
     let mut content_seen = false;
+    let mut intermediate_seen = false;
+    let mut animated = false;
     let mut frames = 0;
     while frames < 120 {
-        rt.frame(1.0 / 120.0);
+        animated |= rt.frame(1.0 / 120.0);
         let (rect, _) = rt
             .presented(KEY_NOTCH_SILHOUETTE)
             .expect("the shell must stay present while growing");
@@ -104,17 +106,20 @@ fn expansion_trace_keeps_the_previous_shape_then_grows_with_a_fixed_center_and_t
             (rect[1] - 0.0).abs() <= 0.01,
             "the shell must stay flush with the display top: {rect:?}"
         );
+        if rect[2] > 320.5 && rect[2] < 639.5 && rect[3] > 38.5 && rect[3] < 189.5 {
+            intermediate_seen = true;
+        }
         if let Some((content, _)) = rt.presented(KEY_NOTCH_CONTENT) {
             content_seen = true;
             assert!(
-                content[0] >= 20.0 - 0.6
-                    && content[0] + content[2] <= 660.0 + 0.6
-                    && content[1] + content[3] <= 190.0 + 0.6,
-                "expanded content is laid out for the final shell, and the shell's rectangular \
-                 clip keeps it inside during the grow: content={content:?} shell={rect:?}"
+                content[0] >= rect[0] - 0.6
+                    && content[0] + content[2] <= rect[0] + rect[2] + 0.6
+                    && content[1] + content[3] <= rect[1] + rect[3] + 0.6,
+                "expanded content must stay inside the painted shell without a clip: \
+                 content={content:?} shell={rect:?}"
             );
             assert!(
-                rect[2] > 560.0,
+                rect[2] > 620.0,
                 "content must not mount until the shell is substantially open: {rect:?}"
             );
         }
@@ -127,6 +132,14 @@ fn expansion_trace_keeps_the_previous_shape_then_grows_with_a_fixed_center_and_t
 
     rect_approx(last, [20.0, 0.0, 640.0, 190.0], 0.6);
     assert!(content_seen, "expanded content must mount once open");
+    assert!(
+        intermediate_seen,
+        "the grow must show intermediate widths/heights, not snap from 320x38 to 640x190"
+    );
+    assert!(
+        animated,
+        "the grow must run an animation across multiple frames"
+    );
     assert!(
         rt.elements().iter().all(|e| e.blur == 0.0),
         "the grow presentation must not allocate offscreen blur layers"
@@ -141,6 +154,9 @@ fn collapse_shrinks_in_place_before_resizing_or_hiding_the_overlay() {
     assert_eq!(rt.state.machine().phase(), NotchPhase::ExpandedNotch);
 
     commands.lock().expect("commands lock").clear();
+    let (content_before, _) = rt
+        .presented(KEY_NOTCH_CONTENT)
+        .expect("expanded Home content before collapse");
     rt.update(|state, tx| {
         // Stop live media while expanded so Escape shrinks all the way into the closed notch.
         let _ = state.dispatch(PlatformEvent::MediaActivityChanged { active: false }, tx);
@@ -152,6 +168,10 @@ fn collapse_shrinks_in_place_before_resizing_or_hiding_the_overlay() {
     rt.frame(1.0 / 120.0);
 
     assert_eq!(rt.state.machine().phase(), NotchPhase::WarmDormant);
+    assert!(
+        rt.presented(KEY_NOTCH_CONTENT).is_none(),
+        "expanded content must not survive into the collapsing shell"
+    );
     let (shrinking, _) = rt
         .presented(KEY_NOTCH_SILHOUETTE)
         .expect("collapse must keep the shell visible while it shrinks");
@@ -173,8 +193,19 @@ fn collapse_shrinks_in_place_before_resizing_or_hiding_the_overlay() {
         "the overlay must not resize or hide before the shell has landed"
     );
 
+    // Trace the whole shrink: if any exiting content frame is still presented, it must not
+    // translate to the right relative to the canvas.
+    for _ in 0..36 {
+        rt.frame(1.0 / 120.0);
+        if let Some((content, _)) = rt.presented(KEY_NOTCH_CONTENT) {
+            assert!(
+                content[0] <= content_before[0] + 0.6,
+                "collapsing content must not slide right: before={content_before:?} now={content:?}"
+            );
+        }
+    }
+
     // Within the collapse settle window the platform handoff runs exactly once.
-    step_seconds(&mut rt, 0.30);
     assert!(rt.presented(KEY_NOTCH_SILHOUETTE).is_none());
     let log = commands.lock().expect("commands lock");
     assert!(log.iter().any(|cmd| matches!(
@@ -342,5 +373,68 @@ fn deep_park_during_a_collapse_discards_the_deferred_warm_handoff() {
     assert!(
         !log.contains(&PlatformCommand::EnterWarmDormant),
         "a parked overlay must not receive the stale warm handoff"
+    );
+}
+
+#[test]
+fn force_deep_dormant_during_a_collapse_discards_the_deferred_handoff() {
+    let (mut rt, commands) = make_runtime();
+    expand_from_compact(&mut rt);
+    step_seconds(&mut rt, 0.4);
+
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaActivityChanged { active: false }, tx);
+    });
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::WarmDormant);
+    commands.lock().expect("commands lock").clear();
+
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::ForceDeepDormant, tx);
+    });
+    assert_eq!(rt.state.machine().phase(), NotchPhase::DeepDormant);
+    step_seconds(&mut rt, 0.4);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::DeepDormant);
+    assert!(rt.presented(KEY_NOTCH_SILHOUETTE).is_none());
+
+    let log = commands.lock().expect("commands lock");
+    assert!(log.contains(&PlatformCommand::ParkGpuSurface));
+    assert!(!log.contains(&PlatformCommand::EnterWarmDormant));
+    assert!(!log.iter().any(|cmd| matches!(
+        cmd,
+        PlatformCommand::ResizeOverlay { width, .. } if *width < 680.0
+    )));
+}
+
+#[test]
+fn an_explicit_park_stays_parked_when_the_monitor_rearms_inside() {
+    let (mut rt, _) = make_runtime();
+    expand_from_compact(&mut rt);
+    step_seconds(&mut rt, 0.4);
+
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaActivityChanged { active: false }, tx);
+        let _ = state.dispatch(PlatformEvent::ForceDeepDormant, tx);
+    });
+    step_seconds(&mut rt, 0.2);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::DeepDormant);
+
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::PointerWakeArmed {
+                pointer_inside: true,
+            },
+            tx,
+        );
+    });
+    step_seconds(&mut rt, 0.5);
+    assert_eq!(
+        rt.state.machine().phase(),
+        NotchPhase::DeepDormant,
+        "ForceDeepDormant must not synthesize an open under a parked cursor"
     );
 }
