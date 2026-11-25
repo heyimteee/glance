@@ -5,16 +5,18 @@ use glance_core::calendar::CalendarAuthStatus;
 use glance_core::config::{AppConfig, FullscreenAutoHide};
 use glance_core::display::{DisplayGeometry, Rect};
 use glance_core::machine::NotchPhase;
+use glance_core::media_adapter::{MediaHelperInfo, MediaHelperStatus};
 use glance_core::platform::SettingsTab;
 use glance_core::settings::SettingsAction;
 use glance_core::telemetry::MemoryTelemetry;
 use glance_ui::settings::{
     KEY_SETTINGS_BTN_FORCE_DEEP_DORMANT, KEY_SETTINGS_CALENDAR_REQUEST_BTN, KEY_SETTINGS_CLOSE_BTN,
     KEY_SETTINGS_DORMANT_120, KEY_SETTINGS_FS_NOW_PLAYING, KEY_SETTINGS_HOVER_INC,
-    KEY_SETTINGS_NAV_GENERAL, KEY_SETTINGS_NAV_MEDIA, KEY_SETTINGS_NAV_MEMORY, KEY_SETTINGS_ROOT,
-    KEY_SETTINGS_TOGGLE_AUTO_SWITCH, KEY_SETTINGS_TOGGLE_CALENDAR, KEY_SETTINGS_TOGGLE_CAPTURE,
-    KEY_SETTINGS_TOGGLE_MEDIAREMOTE, KEY_SETTINGS_TOGGLE_MENUBAR, SETTINGS_WINDOW_SIZE,
-    SettingsWindowState, on_close, on_key, on_visibility, poll, view,
+    KEY_SETTINGS_MEDIA_HELPER_STATUS, KEY_SETTINGS_NAV_GENERAL, KEY_SETTINGS_NAV_MEDIA,
+    KEY_SETTINGS_NAV_MEMORY, KEY_SETTINGS_ROOT, KEY_SETTINGS_TOGGLE_AUTO_SWITCH,
+    KEY_SETTINGS_TOGGLE_CALENDAR, KEY_SETTINGS_TOGGLE_CAPTURE, KEY_SETTINGS_TOGGLE_MEDIAREMOTE,
+    KEY_SETTINGS_TOGGLE_MENUBAR, SETTINGS_WINDOW_SIZE, SettingsWindowState, on_close, on_key,
+    on_visibility, poll, view,
 };
 use rune::{Env, Runtime};
 
@@ -262,7 +264,7 @@ fn settings_general_and_media_controls_emit_live_actions_through_seam() {
     let log = actions.lock().expect("actions").clone();
     assert!(
         log.iter()
-            .any(|a| matches!(a, SettingsAction::ConfigChanged(c) if c.universal_media_remote))
+            .any(|a| matches!(a, SettingsAction::ConfigChanged(c) if !c.universal_media_remote))
     );
     assert!(
         log.iter()
@@ -332,4 +334,38 @@ fn settings_frameless_close_button_and_escape_invoke_close_handler_and_cancel_ti
     });
     rt.frame(1.0 / 60.0);
     assert_eq!(close_count.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn media_tab_discloses_browser_system_helper_status_and_measured_memory() {
+    let (mut rt, _actions, _sample_calls) = make_settings_runtime();
+
+    rt.update(|state, tx| {
+        state
+            .model_mut()
+            .sync_media_helper(MediaHelperInfo::active(24 * 1024 * 1024));
+        state.open_on_tab(SettingsTab::MediaAndCalendar, tx);
+    });
+    rt.frame(1.0 / 60.0);
+
+    assert!(rt.presented(KEY_SETTINGS_MEDIA_HELPER_STATUS).is_some());
+    assert_eq!(
+        rt.state.model().media_helper().status,
+        MediaHelperStatus::Active
+    );
+    assert_eq!(
+        rt.state.model().media_helper().memory_bytes,
+        Some(24 * 1024 * 1024)
+    );
+
+    rt.update(|state, _tx| {
+        state
+            .model_mut()
+            .sync_media_helper(MediaHelperInfo::unavailable("health check failed", None));
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.model().media_helper().status,
+        MediaHelperStatus::Unavailable
+    );
 }

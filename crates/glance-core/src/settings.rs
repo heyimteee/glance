@@ -8,6 +8,7 @@ use crate::calendar::CalendarAuthStatus;
 use crate::config::{AppConfig, FullscreenAutoHide};
 use crate::display::DisplayGeometry;
 use crate::machine::NotchPhase;
+use crate::media_adapter::MediaHelperInfo;
 use crate::platform::SettingsTab;
 use crate::telemetry::MemoryTelemetry;
 
@@ -46,6 +47,7 @@ pub struct SettingsModel {
     calendar_auth: CalendarAuthStatus,
     notch_phase: NotchPhase,
     telemetry: MemoryTelemetry,
+    media_helper: MediaHelperInfo,
     revision: u64,
 }
 
@@ -62,6 +64,11 @@ impl SettingsModel {
         } else {
             CalendarAuthStatus::Disabled
         };
+        let media_helper = if config.universal_media_remote {
+            MediaHelperInfo::idle()
+        } else {
+            MediaHelperInfo::disabled()
+        };
         Self {
             active_tab: SettingsTab::General,
             visible: false,
@@ -70,6 +77,7 @@ impl SettingsModel {
             calendar_auth,
             notch_phase: NotchPhase::WarmDormant,
             telemetry: MemoryTelemetry::default(),
+            media_helper,
             revision: 0,
         }
     }
@@ -100,6 +108,20 @@ impl SettingsModel {
 
     pub const fn telemetry(&self) -> &MemoryTelemetry {
         &self.telemetry
+    }
+
+    pub const fn media_helper(&self) -> &MediaHelperInfo {
+        &self.media_helper
+    }
+
+    /// Synchronizes lazy Browser & System Media helper state pushed from the notch host.
+    pub fn sync_media_helper(&mut self, info: MediaHelperInfo) -> bool {
+        if self.media_helper == info {
+            return false;
+        }
+        self.media_helper = info;
+        self.bump_revision();
+        true
     }
 
     pub const fn revision(&self) -> u64 {
@@ -204,6 +226,11 @@ impl SettingsModel {
             return None;
         }
         self.config.universal_media_remote = enabled;
+        self.media_helper = if enabled {
+            MediaHelperInfo::idle()
+        } else {
+            MediaHelperInfo::disabled()
+        };
         self.bump_revision();
         Some(SettingsAction::ConfigChanged(Box::new(self.config.clone())))
     }

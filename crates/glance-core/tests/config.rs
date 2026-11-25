@@ -50,7 +50,10 @@ fn default_config_uses_safe_low_memory_defaults() {
     assert_eq!(cfg.fullscreen_auto_hide, FullscreenAutoHide::AnyApp);
     assert!(!cfg.calendar_enabled);
     assert!(cfg.selected_calendar_ids.is_empty());
-    assert!(!cfg.universal_media_remote);
+    assert!(
+        cfg.universal_media_remote,
+        "Browser & System Media is enabled by default for fresh installs"
+    );
 
     assert_eq!(
         cfg.notch_config(),
@@ -113,7 +116,20 @@ fn partial_and_forward_compatible_toml_fills_missing_fields_with_defaults() {
     );
     assert!(!decoded.calendar_enabled);
     assert!(decoded.selected_calendar_ids.is_empty());
-    assert!(!decoded.universal_media_remote);
+    assert!(decoded.universal_media_remote);
+}
+
+#[test]
+fn existing_users_keep_their_stored_browser_system_media_preference() {
+    let raw = r#"
+        hover_delay_ms = 100
+        universal_media_remote = false
+    "#;
+    let decoded = AppConfig::from_toml_str(raw).expect("parse stored preference");
+    assert!(
+        !decoded.universal_media_remote,
+        "an explicitly stored opt-out must survive the new default"
+    );
 }
 
 #[test]

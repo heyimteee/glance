@@ -1495,6 +1495,7 @@ fn headless_settings_window_scenes_and_scripted_interactions_render_with_zero_bl
                 "settings-sidebar",
                 "settings-content",
                 "settings-toggle-mediaremote",
+                "settings-media-helper-status",
                 "settings-toggle-calendar",
                 "settings-calendar-auth-badge",
                 "settings-calendar-request-btn",
