@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use rune_core::machine::{Attempt, Effects, Seq};
+use serde::{Deserialize, Serialize};
 
 use crate::battery::{BatterySnapshot, BatteryState};
 use crate::calendar::CalendarState;
@@ -18,7 +19,7 @@ use crate::share::{ShareAnchor, ShareFileSpec, ShareState, ShareTarget};
 use crate::shelf::ShelfState;
 
 /// High-level lifecycle and visual tier of the Glance notch shell.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NotchPhase {
     /// Tier 0a: Hidden compact retained surface (`alpha = 0`, zero drawable callbacks,
     /// zero 120 Hz pointer polling, sub-5 ms instant reveal).

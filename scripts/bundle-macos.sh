@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Packages the stripped release binary into a verified, ad-hoc signed macOS .app bundle
+# (`dist/Glance.app`) with Glance.icns built from assets/app-icon.png (1024x1024) and all
+# required macOS 14+ TCC usage descriptions.
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+VERSION="1.0.0"
+APP_NAME="Glance"
+BUNDLE_ID="com.heyimteee.glance"
+DIST_DIR="${ROOT_DIR}/dist"
+APP_DIR="${DIST_DIR}/${APP_NAME}.app"
+TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
+BIN_PATH="${TARGET_DIR}/release/glance-app"
+ICON_SRC="${ROOT_DIR}/assets/app-icon.png"
+
+if [[ "$(uname -s)" != "Darwin" ]]; then
+  echo "error: scripts/bundle-macos.sh must run on macOS" >&2
+  exit 1
+fi
+
+if [[ ! -f "${ICON_SRC}" ]]; then
+  echo "error: missing app icon source at ${ICON_SRC}" >&2
+  exit 1
+fi
+
+echo "==> Building release binary (glance-app v${VERSION})..."
+(cd "${ROOT_DIR}" && cargo build --release --locked -p glance-app)
+
+if [[ ! -x "${BIN_PATH}" ]]; then
+  echo "error: release binary not found at ${BIN_PATH}" >&2
+  exit 1
+fi
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/glance-iconset.XXXXXX")"
+trap 'rm -rf "${TMP_DIR}"' EXIT
+
+ICONSET_DIR="${TMP_DIR}/${APP_NAME}.iconset"
+ICNS_OUT="${TMP_DIR}/${APP_NAME}.icns"
+mkdir -p "${ICONSET_DIR}"
+
+echo "==> Generating ${APP_NAME}.icns from ${ICON_SRC}..."
+render_icon() {
+  local px="$1"
+  local name="$2"
+  sips -z "${px}" "${px}" "${ICON_SRC}" --out "${ICONSET_DIR}/${name}" >/dev/null
+}
+
+render_icon 16   "icon_16x16.png"
+render_icon 32   "icon_16x16@2x.png"
+render_icon 32   "icon_32x32.png"
+render_icon 64   "icon_32x32@2x.png"
+render_icon 128  "icon_128x128.png"
+render_icon 256  "icon_128x128@2x.png"
+render_icon 256  "icon_256x256.png"
+render_icon 512  "icon_256x256@2x.png"
+render_icon 512  "icon_512x512.png"
+render_icon 1024 "icon_512x512@2x.png"
+
+iconutil -c icns "${ICONSET_DIR}" -o "${ICNS_OUT}"
+
+echo "==> Assembling ${APP_DIR}..."
+rm -rf "${APP_DIR}"
+mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
+
+cp "${BIN_PATH}" "${APP_DIR}/Contents/MacOS/${APP_NAME}"
+chmod +x "${APP_DIR}/Contents/MacOS/${APP_NAME}"
+cp "${ICNS_OUT}" "${APP_DIR}/Contents/Resources/${APP_NAME}.icns"
+
+cat > "${APP_DIR}/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>${APP_NAME}</string>
+    <key>CFBundleExecutable</key>
+    <string>${APP_NAME}</string>
+    <key>CFBundleIconFile</key>
+    <string>${APP_NAME}</string>
+    <key>CFBundleIdentifier</key>
+    <string>${BUNDLE_ID}</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>${APP_NAME}</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>${VERSION}</string>
+    <key>CFBundleVersion</key>
+    <string>${VERSION}</string>
+    <key>LSApplicationCategoryType</key>
+    <string>public.app-category.utilities</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <true/>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>Glance reads today's calendar events on demand to display your upcoming schedule inside the notch.</string>
+    <key>NSCalendarsUsageDescription</key>
+    <string>Glance reads today's calendar events on demand to display your upcoming schedule inside the notch.</string>
+    <key>NSRemindersFullAccessUsageDescription</key>
+    <string>Glance reads due reminders and toggles completion status inline inside the notch.</string>
+    <key>NSRemindersUsageDescription</key>
+    <string>Glance reads due reminders and toggles completion status inline inside the notch.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Glance sends lightweight playback controls and reads active track info from Apple Music and Spotify when they are running.</string>
+</dict>
+</plist>
+EOF
+
+plutil -lint "${APP_DIR}/Contents/Info.plist"
+
+echo "==> Ad-hoc code signing ${APP_DIR}..."
+codesign --force --deep --sign - "${APP_DIR}"
+codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
+
+BIN_SIZE="$(ls -lh "${APP_DIR}/Contents/MacOS/${APP_NAME}" | awk '{print $5}')"
+APP_SIZE="$(du -sh "${APP_DIR}" | awk '{print $1}')"
+echo "==> Bundle ready: ${APP_DIR} (binary=${BIN_SIZE}, bundle=${APP_SIZE})"

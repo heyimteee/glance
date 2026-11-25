@@ -1,7 +1,14 @@
-//! Low-overhead macOS process footprint sampling and allocator pressure relief.
+//! Low-overhead macOS process footprint sampling, `procwatch` telemetry aggregation,
+//! and allocator pressure relief.
 //!
 //! Uses only public Apple system libraries (`libSystem` / `<libproc.h>` / `<malloc/malloc.h>`)
-//! with zero extra crate dependencies.
+//! and `procwatch` (zero extra daemons or polling threads).
+
+use glance_core::machine::NotchPhase;
+use glance_core::telemetry::{
+    GAUGE_ARTWORK_RGBA, GAUGE_SHELF_THUMBNAILS, MemoryTelemetry, artwork_rgba_bytes,
+    shelf_thumbnail_bytes,
+};
 
 /// Snapshot of the current process's physical footprint and cumulative CPU time.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -169,3 +176,66 @@ pub fn trim_malloc_zones() {}
 
 #[cfg(not(target_os = "macos"))]
 pub fn schedule_deferred_malloc_trim(_delay_ms: u64) {}
+
+/// Captures one live [`MemoryTelemetry`] sample from `procwatch::snapshot()`, computing
+/// instantaneous CPU utilization percentage against `prev_cpu_s = Some((prev_cpu_secs, prev_time_secs))`.
+///
+/// Falls back cleanly on non-macOS hosts where `procwatch::snapshot()` returns `None`.
+pub fn sample_procwatch_telemetry(
+    prev_cpu_s: Option<(f64, f64)>,
+    now_secs: f64,
+    phase: NotchPhase,
+    sample_seq: u64,
+) -> (MemoryTelemetry, (f64, f64)) {
+    let artwork_fallback = artwork_rgba_bytes();
+    let shelf_fallback = shelf_thumbnail_bytes();
+
+    let Some(snap) = procwatch::snapshot() else {
+        let fallback = MemoryTelemetry {
+            artwork_bytes: artwork_fallback,
+            shelf_thumbnail_bytes: shelf_fallback,
+            phase,
+            sample_seq,
+            ..MemoryTelemetry::default()
+        };
+        let prev_cpu = prev_cpu_s.map_or(0.0, |(cpu, _)| cpu);
+        return (fallback, (prev_cpu, now_secs));
+    };
+
+    let cpu_pct = match prev_cpu_s {
+        Some((prev_cpu, prev_time)) if now_secs > prev_time => {
+            let dt = now_secs - prev_time;
+            ((snap.cpu_s - prev_cpu).max(0.0) / dt) * 100.0
+        }
+        _ => 0.0,
+    };
+
+    let artwork_bytes = snap
+        .gauges
+        .iter()
+        .find(|&&(name, _)| name == GAUGE_ARTWORK_RGBA)
+        .map_or(artwork_fallback, |&(_, v)| v.max(0) as u64);
+    let shelf_thumbnail_bytes = snap
+        .gauges
+        .iter()
+        .find(|&&(name, _)| name == GAUGE_SHELF_THUMBNAILS)
+        .map_or(shelf_fallback, |&(_, v)| v.max(0) as u64);
+    let heap_live_bytes = snap.heap.as_ref().map_or(0, |h| h.live.max(0) as u64);
+    let unaccounted_bytes = snap.unaccounted();
+
+    let telemetry = MemoryTelemetry {
+        footprint_bytes: snap.footprint,
+        footprint_peak_bytes: snap.footprint_peak,
+        resident_bytes: snap.resident,
+        cpu_pct,
+        open_fds: snap.fds,
+        heap_live_bytes,
+        artwork_bytes,
+        shelf_thumbnail_bytes,
+        unaccounted_bytes,
+        phase,
+        sample_seq,
+    };
+
+    (telemetry, (snap.cpu_s, now_secs))
+}

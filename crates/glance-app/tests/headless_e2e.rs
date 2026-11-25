@@ -1175,3 +1175,111 @@ fn headless_script_airdrop_drop_and_context_menu_hold_close_fence_until_dismisse
         "picking Share… from context menu must keep close-fence held while pointer is outside"
     );
 }
+
+#[test]
+fn headless_settings_window_scenes_and_scripted_interactions_render_with_zero_blurs() {
+    let tmp = TempDir::new("settings-scenes");
+
+    // 1. All 3 Settings scenes render crisp 720x500 Metal PNGs with zero blurs/warnings and exact bounds.
+    let cases = [
+        (
+            "settings-general",
+            &[
+                "settings-sidebar",
+                "settings-content",
+                "settings-display-auto",
+                "settings-toggle-auto-switch",
+                "settings-fs-any-app",
+                "settings-slider-hover-delay",
+                "settings-dormant-60",
+                "settings-toggle-capture",
+                "settings-toggle-menubar",
+            ][..],
+        ),
+        (
+            "settings-media-calendar",
+            &[
+                "settings-sidebar",
+                "settings-content",
+                "settings-toggle-mediaremote",
+                "settings-toggle-calendar",
+                "settings-calendar-auth-badge",
+                "settings-calendar-request-btn",
+            ][..],
+        ),
+        (
+            "settings-memory",
+            &[
+                "settings-sidebar",
+                "settings-content",
+                "settings-memory-footprint",
+                "settings-memory-phase-badge",
+                "settings-stat-peak",
+                "settings-stat-resident",
+                "settings-stat-cpu",
+                "settings-stat-fds",
+                "settings-btn-force-deep-dormant",
+            ][..],
+        ),
+    ];
+
+    for (scene, expected_keys) in cases {
+        let snap = tmp.path().join(format!("{scene}.png"));
+        let tree_path = tmp.path().join(format!("{scene}.json"));
+        run_glance(&[
+            "--window",
+            "settings",
+            "--scene",
+            scene,
+            "--snap",
+            snap.to_str().expect("utf8"),
+            "--tree",
+            tree_path.to_str().expect("utf8"),
+        ]);
+        assert_valid_png(&snap);
+        let tree = read_tree(&tree_path);
+        assert_zero_blurs_and_warnings(&tree);
+
+        let root = find_element_rect(&tree, "settings-root");
+        assert_rect_approx(root, [0.0, 0.0, 720.0, 500.0], 0.5);
+        for key in expected_keys {
+            assert_rect_contained_in(find_element_rect(&tree, key), root, key);
+        }
+    }
+
+    // 2. Scripted navigation from General -> Media & Calendar -> Memory & Performance + Force Deep Dormant!
+    let nav_script = tmp.path().join("settings-nav.json");
+    let nav_snap = tmp.path().join("settings-nav-after.png");
+    let nav_tree_path = tmp.path().join("settings-nav-after.json");
+    fs::write(
+        &nav_script,
+        r#"[
+            {"t": 0.05, "type": "click", "key": "settings-toggle-capture"},
+            {"t": 0.12, "type": "click", "key": "settings-fs-now-playing"},
+            {"t": 0.20, "type": "click", "key": "settings-nav-media"},
+            {"t": 0.30, "type": "click", "key": "settings-toggle-mediaremote"},
+            {"t": 0.40, "type": "click", "key": "settings-nav-memory"},
+            {"t": 0.55, "type": "click", "key": "settings-btn-force-deep-dormant"}
+        ]"#,
+    )
+    .expect("write settings nav script");
+    run_glance(&[
+        "--window",
+        "settings",
+        "--scene",
+        "settings-general",
+        "--script",
+        nav_script.to_str().expect("utf8"),
+        "--at",
+        "0.85",
+        "--snap",
+        nav_snap.to_str().expect("utf8"),
+        "--tree",
+        nav_tree_path.to_str().expect("utf8"),
+    ]);
+    assert_valid_png(&nav_snap);
+    let nav_tree = read_tree(&nav_tree_path);
+    assert_zero_blurs_and_warnings(&nav_tree);
+    assert!(has_element(&nav_tree, "settings-memory-footprint"));
+    assert!(has_element(&nav_tree, "settings-btn-force-deep-dormant"));
+}

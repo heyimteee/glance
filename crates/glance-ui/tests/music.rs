@@ -11,7 +11,7 @@ use glance_core::platform::{PlatformCommand, PlatformEvent};
 use glance_ui::music::{
     KEY_COMPACT_ART, KEY_COMPACT_SPECTRUM, KEY_EXPANDED_ART, KEY_MUSIC_BTN_NEXT,
     KEY_MUSIC_BTN_PLAY_PAUSE, KEY_MUSIC_BTN_PREV, KEY_MUSIC_BTN_REPEAT, KEY_MUSIC_BTN_SHUFFLE,
-    KEY_MUSIC_CARD, KEY_MUSIC_SEEK_BAR, KEY_MUSIC_SEEK_FILL,
+    KEY_MUSIC_CARD, KEY_MUSIC_SEEK_BAR, KEY_MUSIC_SEEK_FILL, SCRUBBER_TICK_SECS,
 };
 use glance_ui::notch_shell::{KEY_NOTCH_CORE, NotchShellState, on_key, poll, view};
 use rune::{Env, Runtime};
@@ -276,14 +276,15 @@ fn paused_player_has_zero_timers_and_deep_dormant_trims_reused_artwork_slot() {
     step_seconds(&mut rt, 0.8);
     assert!(rt.wake_deadline().is_some());
 
-    // Pause while expanded -> ZERO animation/seek timers remain!
+    // Pause while expanded -> ZERO animation/seek timers re-arm once any previously queued
+    // scrubber wake passes!
     rt.update(|state, tx| {
         let _ = state.dispatch(
             PlatformEvent::MediaPlaybackUpdated(sample_track(PlaybackState::Paused)),
             tx,
         );
     });
-    step_seconds(&mut rt, 0.2);
+    step_seconds(&mut rt, SCRUBBER_TICK_SECS + 0.15);
     assert_eq!(
         rt.wake_deadline(),
         None,
@@ -301,5 +302,57 @@ fn paused_player_has_zero_timers_and_deep_dormant_trims_reused_artwork_slot() {
         rt.state.artwork_pixel_size(),
         (1, 1),
         "Deep Dormant must trim the reused artwork Pixels slot"
+    );
+}
+
+#[test]
+fn compact_music_spectrum_burst_settles_to_zero_wakes_and_rearms_on_track_change() {
+    let (mut rt, _commands) = make_runtime();
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::MediaPlaybackUpdated(sample_track(PlaybackState::Playing)),
+            tx,
+        );
+    });
+
+    // During the 1.8s intro burst, live ticks run and spectrum bars animate.
+    step_seconds(&mut rt, 0.4);
+    assert!(
+        rt.wake_deadline().is_some(),
+        "compact music must tick during the 1.8s kinetic intro burst"
+    );
+
+    // After the 1.8s burst completes, bars settle to poised equilibrium with ZERO continuous wakes
+    // so Apple Silicon AGXMetalG16G reclaims its driver pool cleanly.
+    step_seconds(&mut rt, 1.7);
+    assert_eq!(
+        rt.wake_deadline(),
+        None,
+        "after 1.8s burst settles, compact music must schedule ZERO continuous GPU wakes"
+    );
+    let settled_bars: Vec<[f32; 4]> = (0..4)
+        .map(|i| {
+            rt.presented(&format!("music-spectrum-bar-{i}"))
+                .expect("settled spectrum bar")
+                .0
+        })
+        .collect();
+    // Settled playing bars remain distinctly elevated above minimal resting bars.
+    assert!(
+        settled_bars.iter().any(|r| r[3] >= 7.0),
+        "settled playing equilibrium waveform should remain visibly poised: {settled_bars:?}"
+    );
+
+    // Changing tracks immediately re-arms a fresh 1.8s kinetic burst!
+    let mut next_track = sample_track(PlaybackState::Playing);
+    next_track.track_id = "am-99".into();
+    next_track.title = "Blinding Lights".into();
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(next_track), tx);
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.wake_deadline().is_some(),
+        "changing track must re-arm the 1.8s kinetic equalizer burst"
     );
 }

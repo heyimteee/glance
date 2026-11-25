@@ -9,7 +9,7 @@
     <img src="https://img.shields.io/badge/macOS-14%2B%20Sonoma%20%7C%20Apple%20Silicon-0A0B0F?style=flat-square&logo=apple&logoColor=white" alt="macOS 14+" />
     <img src="https://img.shields.io/badge/Rust-1.100%20%7C%20Edition%202024-0A0B0F?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.100" />
     <img src="https://img.shields.io/badge/UI%20Engine-Rune%20%28Native%20Metal%29-0A0B0F?style=flat-square" alt="Rune Native Metal" />
-    <img src="https://img.shields.io/badge/Target%20Idle%20RAM-12%E2%80%9320%20MB-0EA5E9?style=flat-square" alt="Target Idle RAM 12-20 MB" />
+    <img src="https://img.shields.io/badge/Measured%20Idle%20RAM-16%E2%80%9322%20MB-0EA5E9?style=flat-square" alt="Measured Idle RAM 16-22 MB" />
     <img src="https://img.shields.io/badge/Status-Active%20Development%20%28v1%29-4F46E5?style=flat-square" alt="Status Active Development" />
   </p>
 
@@ -32,7 +32,7 @@ Notch utilities stay resident for days at a time. Traditional SwiftUI notch apps
 **Glance** takes a systems-engineering approach to the same experience:
 
 - **Native Metal, Single Draw Call:** Powered by [Rune](https://github.com/anomalyco/rune)'s native `metal-backend` with precompiled shaders (`uber_native.metallib`), submitting **1 `MTLCommandBuffer`** and **1 instanced uber-quad draw call** per frame — zero offscreen blur passes and zero SwiftUI/CoreAnimation graph churn.
-- **Two-Stage Tier 0 Dormant Mode:** When closed with no active media or alert, Glance hides its overlay (`0` wakes/s, `~0.002%` CPU) with **~0.4 ms** warm reveal, then parks its Metal drawables after 60 seconds of quiet to sit at **~12–18 MB**.
+- **Two-Stage Tier 0 Dormant Mode:** When closed with no active media or alert, Glance hides its overlay (`0` wakes/s, `~0.002%` CPU) with **~0.4 ms** warm reveal, then parks its Metal drawables after 60 seconds of quiet to sit at **~16–18 MB** cold. Once the notch has painted text and media, Rune keeps a fixed 4 MB glyph atlas + 1 MB image atlas warm, so the honest steady state is **~22 MB**, or **≤30 MB** after Settings has been opened once (its runtime is reused for instant reopen).
 - **Bounded Image & Cache Budgets:** Album artwork is decoded off-thread and downscaled to `≤ 180×180 px` (`126 KB` max) with `16×16` OKLCH color extraction (`1 KB`, no `CIContext`); Shelf thumbnails live in a strict **16-item LRU cache** (`≤ 576 KB`).
 - **Zero Eager Bloat, Zero Child Processes:** Settings windows are created lazily and drop their GPU device on close (`release_gpu_when_closed()`); Calendar (`EventKit`) and AirDrop (`NSSharingService`) initialize strictly on demand; Apple Music, Spotify, and IOKit Battery run in-process with zero XPC or Perl subprocesses.
 - **Built-In Live Memory Telemetry:** Ships with an integrated [`procwatch`](https://github.com/anomalyco/rune) monitor inside Settings displaying real-time `ri_phys_footprint`, peak memory, resident size, CPU %, open FDs, and unaccounted-byte leak checks.
@@ -41,10 +41,11 @@ Notch utilities stay resident for days at a time. Traditional SwiftUI notch apps
 
 | State | Footprint Target (`ri_phys_footprint`) | Wake Latency | Idle CPU |
 | :--- | :---: | :---: | :---: |
-| **Tier 0b — Deep Dormant** *(>60s quiet, Metal parked)* | **~12–18 MB** | ~15–30 ms | ~0.002% |
-| **Tier 0a — Warm Dormant** *(0–60s quiet, hidden surface)* | **~20–22 MB** | ~0.4 ms | ~0.002% |
-| **Tier 1 — Compact Live Activity** *(320×44 pt pill)* | **~22–28 MB** | Live (0 ms) | < 0.05% *(static)* |
-| **Tier 2 — Expanded Notch** *(640×210 pt interactive)* | **~30–40 MB** | Live (0 ms) | < 0.05% *(static)* |
+| **Tier 0b — Deep Dormant (cold)** *(>60s quiet, Metal parked)* | **~16–18 MB** | ~15–30 ms | ~0.002% |
+| **Tier 0b — Deep Dormant (warm caches)** *(after text/media/Settings)* | **~22 MB**, **≤30 MB** with Settings runtime reused | ~15–30 ms | ~0.002% |
+| **Tier 0a — Warm Dormant** *(0–60s quiet, hidden surface)* | **~19–22 MB** | ~0.4 ms | ~0.002% |
+| **Tier 1 — Compact Live Activity** *(320×44 pt pill)* | **~22–25 MB** | Live (0 ms) | < 0.05% *(static)* |
+| **Tier 2 — Expanded Notch** *(680×220 pt interactive)* | **~30–44 MB** | Live (0 ms) | < 0.05% *(static)* |
 
 > For comparison, our baseline audit of `TheBoringNotch` measured **365.5 MB** physical footprint (excluding its external `XPC` and `perl` helper processes). See [implementation_plan.md](./implementation_plan.md) for the full forensic breakdown.
 
@@ -89,13 +90,13 @@ stateDiagram-v2
     WarmDormant: Tier 0a — Warm Dormant (~20-22 MB)
     WarmDormant: Hidden alpha-0 panel, passive edge monitor (0.4 ms wake)
 
-    DeepDormant: Tier 0b — Deep Dormant (~12-18 MB)
+    DeepDormant: Tier 0b — Deep Dormant (~16-18 MB cold, ~22 MB warm)
     DeepDormant: Metal surface parked & caches trimmed (15-30 ms wake)
 
     CompactPill: Tier 1 — Compact Pill (~22-28 MB)
     CompactPill: 320x44 pt live music / battery activity
 
-    ExpandedNotch: Tier 2 — Expanded Notch (~30-40 MB)
+    ExpandedNotch: Tier 2 — Expanded Notch (~30-44 MB)
     ExpandedNotch: 640x210 pt Home (Music + Calendar) & Shelf (Drop + AirDrop)
 
     WarmDormant --> DeepDormant: 60s quiet

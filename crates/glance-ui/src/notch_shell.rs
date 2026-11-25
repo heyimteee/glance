@@ -13,17 +13,30 @@ use glance_core::media::{DecodedArtwork, MediaCommand, MediaTrack, OklchAccent};
 use glance_core::platform::{PlatformCommand, PlatformEvent, TimerKind, TrayAction};
 use glance_core::share::{ActiveShareSession, ShareOutcome};
 use glance_core::shelf::{ShelfItem, ThumbnailImage};
+use glance_core::telemetry::set_shelf_thumbnail_bytes;
 use rune::machine::{Attempt, Effects};
 use rune::{
-    Color, Cursor, Cx, Drag, El, Key, KeyEvent, Pixels, Spring, TextStyle, Transition, Tx, col, el,
-    hairline, icon, row, spacer, text,
+    Cursor, Cx, Drag, El, Key, KeyEvent, Pixels, Spring, TextStyle, Transition, Tx, col, el,
+    hairline, row, spacer, text,
 };
 
 use crate::music::{MusicLiveVisuals, SCRUBBER_TICK_SECS, SPECTRUM_TICK_SECS};
-use crate::{battery, calendar_strip, icons, music, shelf};
+use crate::{battery, calendar_strip, icons, music, shelf, theme};
 
-/// 120 Hz analytic spring governing concave notch expansion and collapse.
-pub const NOTCH_SPRING: Spring = Spring::SNAPPY;
+/// Precision 120 Hz analytic spring governing organic Dynamic Island expansion bloom.
+pub const NOTCH_SPRING_EXPAND: Spring = theme::NOTCH_SPRING_EXPAND;
+/// Width-leading spring on notch expansion so the bezel opens wide before dropping down.
+pub const NOTCH_SPRING_EXPAND_WIDTH: Spring = theme::NOTCH_SPRING_EXPAND_WIDTH;
+/// Trailing vertical settle spring paired with [`NOTCH_SPRING_EXPAND_WIDTH`].
+pub const NOTCH_SPRING_EXPAND_HEIGHT: Spring = theme::NOTCH_SPRING_EXPAND_HEIGHT;
+/// Poised spring for compact live-activity pill appearances.
+pub const NOTCH_SPRING_COMPACT: Spring = theme::NOTCH_SPRING_COMPACT;
+/// Brisk, critically damped collapse spring (faster exit than enter, zero bounce off bezel).
+pub const NOTCH_SPRING_COLLAPSE: Spring = theme::NOTCH_SPRING_COLLAPSE;
+/// Critically damped sliding segmented tab pill spring.
+pub const TAB_PILL_SPRING: Spring = theme::PILL_SPRING;
+/// Default public notch spring alias.
+pub const NOTCH_SPRING: Spring = NOTCH_SPRING_EXPAND;
 
 pub const KEY_NOTCH_ROOT: &str = "notch-root";
 pub const KEY_NOTCH_SILHOUETTE: &str = "notch-silhouette";
@@ -32,6 +45,7 @@ pub const KEY_NOTCH_CORE: &str = "notch-core";
 pub const KEY_NOTCH_SHOULDER_RIGHT: &str = "notch-shoulder-right";
 pub const KEY_NOTCH_HEADER: &str = "notch-header";
 pub const KEY_NOTCH_CONTENT: &str = "notch-content";
+pub const KEY_NOTCH_SETTINGS_BTN: &str = "notch-settings-btn";
 
 type CommandSink = Arc<dyn Fn(PlatformCommand) + Send + Sync>;
 
@@ -62,7 +76,15 @@ pub struct NotchShellState {
     /// Bounded GPU `Pixels` handles mirrored 1-to-1 with `machine.shelf().thumbnails`
     /// (`<= 16` entries, flushed 100% on `TrimEphemeralCaches` / `DeepDormant`).
     shelf_pixels: HashMap<String, Pixels>,
+    /// Reusable `Pixels` handle pool (`<= 16` trimmed `1×1` handles) so repeated Shelf opens and
+    /// DeepDormant trims reuse the exact same `ImageAtlas` slots in-place without growing page 0.
+    shelf_pixel_pool: Vec<Pixels>,
     music_visuals: MusicLiveVisuals,
+    next_spectrum_due: Option<f64>,
+    next_scrubber_due: Option<f64>,
+    /// Tracks whether the previous visible state was `ExpandedNotch` so collapse uses the
+    /// brisk critically-damped exit spring while wake uses the organic entrance spring.
+    last_transition_was_collapse: bool,
     command_sink: Option<CommandSink>,
 }
 
@@ -78,7 +100,11 @@ impl NotchShellState {
             battery_alert_dismiss: None,
             calendar_now_epoch_secs: current_unix_epoch_secs(),
             shelf_pixels: HashMap::new(),
+            shelf_pixel_pool: Vec::new(),
             music_visuals: MusicLiveVisuals::new(),
+            next_spectrum_due: None,
+            next_scrubber_due: None,
+            last_transition_was_collapse: false,
             command_sink: None,
         }
     }
@@ -94,7 +120,11 @@ impl NotchShellState {
             battery_alert_dismiss: None,
             calendar_now_epoch_secs: current_unix_epoch_secs(),
             shelf_pixels: HashMap::new(),
+            shelf_pixel_pool: Vec::new(),
             music_visuals: MusicLiveVisuals::new(),
+            next_spectrum_due: None,
+            next_scrubber_due: None,
+            last_transition_was_collapse: false,
             command_sink: None,
         }
     }
@@ -130,6 +160,24 @@ impl NotchShellState {
         self.shelf_pixels.len()
     }
 
+    fn recycle_shelf_pixel(&mut self, px: Pixels) {
+        if px.size() != (1, 1) {
+            px.set(1, 1, vec![0, 0, 0, 0]);
+        }
+        if self.shelf_pixel_pool.len() < glance_core::shelf::THUMBNAIL_MAX_ENTRIES {
+            self.shelf_pixel_pool.push(px);
+        }
+    }
+
+    fn upload_shelf_pixel(&mut self, id: String, width: u32, height: u32, rgba: Vec<u8>) {
+        let px = match self.shelf_pixels.remove(&id) {
+            Some(existing) => existing,
+            None => self.shelf_pixel_pool.pop().unwrap_or_default(),
+        };
+        px.set(width, height, rgba);
+        self.shelf_pixels.insert(id, px);
+    }
+
     /// Directly configures File Shelf items, drop-hover state, and optional thumbnails for
     /// deterministic headless `--scene` snapshots and UI tests.
     pub fn set_shelf_scene(
@@ -138,11 +186,9 @@ impl NotchShellState {
         drop_hovered: bool,
         thumbnails: Vec<(String, ThumbnailImage)>,
     ) {
-        self.shelf_pixels.clear();
+        self.clear_shelf_pixels();
         for (id, thumb) in &thumbnails {
-            let px = Pixels::new();
-            px.set(thumb.width, thumb.height, thumb.rgba.clone());
-            self.shelf_pixels.insert(id.clone(), px);
+            self.upload_shelf_pixel(id.clone(), thumb.width, thumb.height, thumb.rgba.clone());
         }
         self.machine
             .shelf_mut()
@@ -164,13 +210,27 @@ impl NotchShellState {
     }
 
     fn sync_shelf_pixels(&mut self) {
-        self.shelf_pixels
-            .retain(|id, _| self.machine.shelf().thumbnail(id).is_some());
+        let stale_ids: Vec<String> = self
+            .shelf_pixels
+            .keys()
+            .filter(|id| self.machine.shelf().thumbnail(id).is_none())
+            .cloned()
+            .collect();
+        for id in stale_ids {
+            if let Some(px) = self.shelf_pixels.remove(&id) {
+                self.recycle_shelf_pixel(px);
+            }
+        }
+        set_shelf_thumbnail_bytes(self.machine.shelf().thumbnail_cache_bytes());
     }
 
     fn clear_shelf_pixels(&mut self) {
-        self.shelf_pixels.clear();
+        let drained: Vec<Pixels> = self.shelf_pixels.drain().map(|(_, px)| px).collect();
+        for px in drained {
+            self.recycle_shelf_pixel(px);
+        }
         self.shelf_pixels.shrink_to_fit();
+        set_shelf_thumbnail_bytes(0);
     }
 
     pub(crate) const fn music_visuals(&self) -> &MusicLiveVisuals {
@@ -219,8 +279,10 @@ impl NotchShellState {
         self.machine
             .media_mut()
             .set_for_scene(track, accent, has_artwork);
+        self.next_spectrum_due = None;
+        self.next_scrubber_due = None;
         self.music_visuals
-            .sync_from_track(self.machine.media().track(), now_secs);
+            .sync_from_track(self.machine.media().track(), now_secs, true);
     }
 
     pub(crate) fn handle_music_scrub_drag(&mut self, drag: &Drag, tx: &mut Tx) {
@@ -317,6 +379,8 @@ impl NotchShellState {
         let prev_bat_rev = self.machine.battery().revision();
         let prev_shelf_rev = self.machine.shelf().revision();
         let prev_share_rev = self.machine.share().revision();
+        let was_compact_music =
+            prev_phase == NotchPhase::CompactPill && !self.machine.battery().has_active_alert();
 
         if let PlatformEvent::CalendarUpdated { now_epoch_secs, .. } = &event {
             self.calendar_now_epoch_secs = *now_epoch_secs;
@@ -333,18 +397,43 @@ impl NotchShellState {
             if let Some(id) = thumb_upload_id
                 && let Some(thumb) = self.machine.shelf().thumbnail(&id)
             {
-                let px = self.shelf_pixels.entry(id).or_default();
-                px.set(thumb.width, thumb.height, thumb.rgba.clone());
+                let (w, h, rgba) = (thumb.width, thumb.height, thumb.rgba.clone());
+                self.upload_shelf_pixel(id, w, h, rgba);
             }
             self.sync_shelf_pixels();
         }
 
         self.apply_effects(effects, tx);
 
+        let next_phase = self.machine.phase();
+        if next_phase != prev_phase {
+            self.last_transition_was_collapse =
+                prev_phase == NotchPhase::ExpandedNotch && next_phase == NotchPhase::CompactPill;
+        }
+
         let now = tx.clock();
-        self.music_visuals
-            .sync_from_track(self.machine.media().track(), now);
-        self.schedule_music_live_tick_if_needed(now, tx);
+        let is_compact_music =
+            self.machine.is_compact_pill() && !self.machine.battery().has_active_alert();
+        let entered_compact_music = is_compact_music && !was_compact_music;
+        let entered_expanded_home = self.machine.is_expanded()
+            && self.machine.active_tab() == NotchTab::Home
+            && (prev_phase != NotchPhase::ExpandedNotch || prev_tab != NotchTab::Home);
+
+        if self.machine.is_dormant() {
+            self.music_visuals.disarm_spectrum_burst();
+            self.next_spectrum_due = None;
+            self.next_scrubber_due = None;
+        } else {
+            if entered_expanded_home {
+                self.next_scrubber_due = None;
+            }
+            self.music_visuals.sync_from_track(
+                self.machine.media().track(),
+                now,
+                entered_compact_music,
+            );
+            self.schedule_music_live_tick_if_needed(now, tx);
+        }
 
         self.machine.phase() != prev_phase
             || self.machine.geometry() != prev_geom
@@ -356,17 +445,35 @@ impl NotchShellState {
             || self.machine.share().revision() != prev_share_rev
     }
 
-    fn schedule_music_live_tick_if_needed(&self, now: f64, tx: &mut Tx) {
+    fn schedule_music_live_tick_if_needed(&mut self, now: f64, tx: &mut Tx) {
         if !self.machine.media().is_playing() {
+            self.next_spectrum_due = None;
+            self.next_scrubber_due = None;
             return;
         }
         if self.machine.is_compact_pill() && !self.machine.battery().has_active_alert() {
-            tx.wake_at(now + SPECTRUM_TICK_SECS);
+            self.next_scrubber_due = None;
+            if self.music_visuals.is_spectrum_burst_active(now) {
+                let due = now + SPECTRUM_TICK_SECS;
+                self.next_spectrum_due = Some(due);
+                tx.wake_at(due);
+            } else {
+                self.next_spectrum_due = None;
+            }
         } else if self.machine.is_expanded()
             && self.machine.active_tab() == NotchTab::Home
             && !self.music_visuals.is_scrubbing()
         {
-            tx.wake_at(now + SCRUBBER_TICK_SECS);
+            self.next_spectrum_due = None;
+            let due = self
+                .next_scrubber_due
+                .filter(|&d| d > now)
+                .unwrap_or(now + SCRUBBER_TICK_SECS);
+            self.next_scrubber_due = Some(due);
+            tx.wake_at(due);
+        } else {
+            self.next_spectrum_due = None;
+            self.next_scrubber_due = None;
         }
     }
 
@@ -397,6 +504,9 @@ impl NotchShellState {
                     // so Deep Dormant memory returns cleanly to baseline.
                     self.clear_shelf_pixels();
                     self.music_visuals.clear_artwork();
+                    self.music_visuals.disarm_spectrum_burst();
+                    self.next_spectrum_due = None;
+                    self.next_scrubber_due = None;
                     if let Some(sink) = &self.command_sink {
                         sink(PlatformCommand::TrimEphemeralCaches);
                     }
@@ -477,22 +587,54 @@ impl NotchShellState {
 
         if self.machine.media().is_playing() {
             if self.machine.is_compact_pill() && !self.machine.battery().has_active_alert() {
-                self.music_visuals.tick_spectrum(now);
-                if !changed {
-                    tx.live_only();
+                self.next_scrubber_due = None;
+                if self.music_visuals.has_spectrum_burst() {
+                    let due = self.next_spectrum_due.unwrap_or(now);
+                    if now + EPS >= due {
+                        let still_active = self.music_visuals.tick_spectrum(now);
+                        if !changed {
+                            tx.live_only();
+                        }
+                        if still_active {
+                            let next_due = now + SPECTRUM_TICK_SECS;
+                            self.next_spectrum_due = Some(next_due);
+                            tx.wake_at(next_due);
+                        } else {
+                            self.next_spectrum_due = None;
+                        }
+                    } else {
+                        tx.wake_at(due);
+                    }
+                } else {
+                    self.next_spectrum_due = None;
                 }
-                tx.wake_at(now + SPECTRUM_TICK_SECS);
             } else if self.machine.is_expanded()
                 && self.machine.active_tab() == NotchTab::Home
                 && !self.music_visuals.is_scrubbing()
                 && let Some(track) = self.machine.media().track()
             {
-                self.music_visuals.tick_scrubber(track, now);
-                if !changed {
-                    tx.live_only();
+                self.next_spectrum_due = None;
+                match self.next_scrubber_due {
+                    Some(due) if now + EPS < due => {
+                        tx.wake_at(due);
+                    }
+                    _ => {
+                        self.music_visuals.tick_scrubber(track, now);
+                        if !changed {
+                            tx.live_only();
+                        }
+                        let next_due = now + SCRUBBER_TICK_SECS;
+                        self.next_scrubber_due = Some(next_due);
+                        tx.wake_at(next_due);
+                    }
                 }
-                tx.wake_at(now + SCRUBBER_TICK_SECS);
+            } else {
+                self.next_spectrum_due = None;
+                self.next_scrubber_due = None;
             }
+        } else {
+            self.next_spectrum_due = None;
+            self.next_scrubber_due = None;
         }
 
         changed
@@ -540,25 +682,36 @@ pub fn view(state: &NotchShellState, _cx: &mut Cx<NotchShellState>) -> El {
     let expanded = state.machine.is_expanded();
     let top_r = dims.top_corner_radius;
     let bottom_r = dims.bottom_corner_radius;
+    let shell_spring = if expanded {
+        NOTCH_SPRING_EXPAND
+    } else if state.last_transition_was_collapse {
+        NOTCH_SPRING_COLLAPSE
+    } else {
+        NOTCH_SPRING_COMPACT
+    };
 
-    let left_shoulder = icon(&icons::NOTCH_SHOULDER_LEFT, top_r)
+    let left_shoulder = icons::icon(&icons::NOTCH_SHOULDER_LEFT, top_r, theme::NOTCH_BLACK)
         .key(KEY_NOTCH_SHOULDER_LEFT)
-        .color(Color::BLACK)
-        .motion(NOTCH_SPRING);
+        .motion(shell_spring);
 
-    let right_shoulder = icon(&icons::NOTCH_SHOULDER_RIGHT, top_r)
+    let right_shoulder = icons::icon(&icons::NOTCH_SHOULDER_RIGHT, top_r, theme::NOTCH_BLACK)
         .key(KEY_NOTCH_SHOULDER_RIGHT)
-        .color(Color::BLACK)
-        .motion(NOTCH_SPRING);
+        .motion(shell_spring);
 
     let mut core = col()
         .key(KEY_NOTCH_CORE)
         .w(dims.core_width)
         .h(dims.height)
-        .fill(Color::BLACK)
+        .fill(theme::NOTCH_BLACK)
         .corners([0.0, 0.0, bottom_r, bottom_r])
         .continuous_corners()
-        .motion(NOTCH_SPRING);
+        .motion(shell_spring);
+
+    if expanded {
+        core = core
+            .lead(NOTCH_SPRING_EXPAND_WIDTH, NOTCH_SPRING_EXPAND_HEIGHT)
+            .border_sides([0.0, 0.75, 0.75, 0.75], theme::hairline_subtle());
+    }
 
     if expanded {
         core = core.child(expanded_body(state));
@@ -572,7 +725,7 @@ pub fn view(state: &NotchShellState, _cx: &mut Cx<NotchShellState>) -> El {
         .key(KEY_NOTCH_SILHOUETTE)
         .items_start()
         .hit()
-        .motion(NOTCH_SPRING)
+        .motion(shell_spring)
         .on_hover_change(|s: &mut NotchShellState, entered, tx| {
             let event = if entered {
                 PlatformEvent::PointerEnteredNotch
@@ -620,88 +773,204 @@ fn expanded_body(state: &NotchShellState) -> El {
     let home_active = active_tab == NotchTab::Home;
     let shelf_active = active_tab == NotchTab::Shelf;
 
-    let tab_home = el()
+    let mut tab_home = row()
         .key("tab-home")
-        .px(10.0)
-        .py(4.0)
-        .radius(8.0)
-        .fill(if home_active {
-            Color::WHITE.alpha(0.14)
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover(Color::WHITE.alpha(if home_active { 0.16 } else { 0.08 }))
+        .px(9.5)
+        .py(3.5)
+        .radius(7.0)
+        .items_center()
+        .gap(5.0)
+        .hover(theme::ink_primary().alpha(if home_active { 0.14 } else { 0.06 }))
+        .press_scale(0.96)
         .cursor(Cursor::Pointer)
         .on_press_tx(|s: &mut NotchShellState, tx| {
             s.dispatch(PlatformEvent::SelectTab(NotchTab::Home), tx);
-        })
+        });
+    if home_active {
+        tab_home = tab_home.child(
+            el().key("tab-active-pill-bg")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .radius(7.0)
+                .fill(theme::surface_raised())
+                .border_gradient(
+                    1.0,
+                    theme::border_specular_top(),
+                    theme::border_specular_bottom(),
+                )
+                .matched("tab-active-pill")
+                .motion(TAB_PILL_SPRING),
+        );
+    }
+    tab_home = tab_home
+        .child(
+            icons::icon(
+                &icons::HOME_ICON,
+                11.0,
+                if home_active {
+                    theme::ink_primary()
+                } else {
+                    theme::ink_tertiary()
+                },
+            )
+            .paint_order(1),
+        )
         .child(
             text("Home")
                 .font(TextStyle::new(
-                    12.0,
+                    11.5,
                     if home_active { 600.0 } else { 500.0 },
                 ))
-                .color(Color::WHITE.alpha(if home_active { 1.0 } else { 0.55 })),
+                .color(if home_active {
+                    theme::ink_primary()
+                } else {
+                    theme::ink_secondary()
+                })
+                .paint_order(1)
+                .single_line(),
         );
 
     let shelf_count = state.machine.shelf().items().len();
     let mut tab_shelf = row()
         .key("tab-shelf")
-        .px(10.0)
-        .py(4.0)
-        .radius(8.0)
+        .px(9.5)
+        .py(3.5)
+        .radius(7.0)
         .items_center()
         .gap(5.0)
-        .fill(if shelf_active {
-            Color::WHITE.alpha(0.14)
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover(Color::WHITE.alpha(if shelf_active { 0.16 } else { 0.08 }))
+        .hover(theme::ink_primary().alpha(if shelf_active { 0.14 } else { 0.06 }))
+        .press_scale(0.96)
         .cursor(Cursor::Pointer)
         .on_press_tx(|s: &mut NotchShellState, tx| {
             s.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf), tx);
-        })
+        });
+    if shelf_active {
+        tab_shelf = tab_shelf.child(
+            el().key("tab-active-pill-bg")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .radius(7.0)
+                .fill(theme::surface_raised())
+                .border_gradient(
+                    1.0,
+                    theme::border_specular_top(),
+                    theme::border_specular_bottom(),
+                )
+                .matched("tab-active-pill")
+                .motion(TAB_PILL_SPRING),
+        );
+    }
+    tab_shelf = tab_shelf
+        .child(
+            icons::icon(
+                &icons::SHELF_TRAY_ICON,
+                11.0,
+                if shelf_active {
+                    theme::ink_primary()
+                } else {
+                    theme::ink_tertiary()
+                },
+            )
+            .paint_order(1),
+        )
         .child(
             text("Shelf")
                 .font(TextStyle::new(
-                    12.0,
+                    11.5,
                     if shelf_active { 600.0 } else { 500.0 },
                 ))
-                .color(Color::WHITE.alpha(if shelf_active { 1.0 } else { 0.55 })),
+                .color(if shelf_active {
+                    theme::ink_primary()
+                } else {
+                    theme::ink_secondary()
+                })
+                .paint_order(1)
+                .single_line(),
         );
     if shelf_count > 0 {
         tab_shelf = tab_shelf.child(
             el().px(5.0)
                 .py(1.0)
                 .radius(5.0)
-                .fill(Color::WHITE.alpha(if shelf_active { 0.18 } else { 0.10 }))
+                .fill(theme::ink_primary().alpha(if shelf_active { 0.14 } else { 0.08 }))
+                .paint_order(1)
                 .child(
                     text(shelf_count.to_string())
                         .font(TextStyle::new(9.5, 600.0))
-                        .color(Color::WHITE.alpha(if shelf_active { 0.92 } else { 0.65 }))
+                        .color(if shelf_active {
+                            theme::ink_primary()
+                        } else {
+                            theme::ink_secondary()
+                        })
                         .single_line(),
                 ),
         );
     }
 
+    let segmented_tabs = row()
+        .key("notch-tab-track")
+        .padding(2.5)
+        .radius(9.5)
+        .fill(theme::notch_well_fill())
+        .border(1.0, theme::hairline_subtle())
+        .items_center()
+        .gap(2.0)
+        .child(tab_home)
+        .child(tab_shelf);
+
+    let settings_btn = el()
+        .key(KEY_NOTCH_SETTINGS_BTN)
+        .size(22.0, 22.0)
+        .radius(6.5)
+        .fill(theme::notch_well_fill())
+        .hover(theme::ink_primary().alpha(0.12))
+        .border(1.0, theme::border_subtle())
+        .press_scale(0.94)
+        .cursor(Cursor::Pointer)
+        .center()
+        .on_press_tx(|s: &mut NotchShellState, tx| {
+            s.dispatch(PlatformEvent::TrayAction(TrayAction::OpenSettings), tx);
+        })
+        .child(icons::icon(
+            &icons::SETTINGS_GEAR_ICON,
+            11.5,
+            theme::ink_secondary(),
+        ));
+
     let esc_badge = el()
         .key("notch-esc-hint")
-        .px(7.0)
-        .py(3.0)
-        .radius(6.0)
-        .fill(Color::WHITE.alpha(0.08))
-        .border(1.0, Color::WHITE.alpha(0.10))
+        .h(22.0)
+        .px(7.5)
+        .radius(6.5)
+        .fill(theme::notch_well_fill())
+        .hover(theme::ink_primary().alpha(0.12))
+        .border(1.0, theme::border_subtle())
+        .press_scale(0.94)
+        .cursor(Cursor::Pointer)
+        .center()
+        .on_press_tx(|s: &mut NotchShellState, tx| {
+            s.dispatch(PlatformEvent::EscapePressed, tx);
+        })
         .child(
             text("ESC")
-                .font(TextStyle::new(10.0, 600.0))
-                .color(Color::WHITE.alpha(0.60)),
+                .font(TextStyle::new(9.5, 600.0))
+                .color(theme::ink_secondary())
+                .single_line(),
         );
 
     let header_status = battery::header_pill_view(state.machine.battery()).unwrap_or_else(|| {
-        text("Glance")
-            .font(TextStyle::new(11.0, 500.0))
-            .color(Color::WHITE.alpha(0.45))
+        row()
+            .items_center()
+            .gap(5.0)
+            .child(icons::icon(
+                &icons::GLANCE_MARK_ICON,
+                12.0,
+                theme::ink_tertiary(),
+            ))
+            .child(
+                text("Glance")
+                    .font(TextStyle::new(10.5, 500.0))
+                    .color(theme::ink_tertiary())
+                    .single_line(),
+            )
     });
 
     let header = row()
@@ -709,10 +978,10 @@ fn expanded_body(state: &NotchShellState) -> El {
         .w_full()
         .items_center()
         .gap(6.0)
-        .child(tab_home)
-        .child(tab_shelf)
+        .child(segmented_tabs)
         .child(spacer())
         .child(header_status)
+        .child(settings_btn)
         .child(esc_badge);
 
     let content = match active_tab {
@@ -736,6 +1005,6 @@ fn expanded_body(state: &NotchShellState) -> El {
         .pb(16.0)
         .gap(10.0)
         .child(header)
-        .child(hairline(Color::WHITE.alpha(0.08)))
+        .child(hairline(theme::hairline_subtle()))
         .child(content)
 }

@@ -2,15 +2,14 @@
 //!
 //! Uses `rune::memo` keyed on `(calendar.revision(), display_minute_bucket)` so unchanged
 //! animation frames and unrelated commits skip building this subtree entirely (zero allocations),
-//! with zero offscreen blurs and crisp native macOS typography.
+//! with zero offscreen blurs and restrained editorial typography.
 
-use glance_core::calendar::{CalendarAuthStatus, CalendarColor, CalendarItem, CalendarItemKind};
+use glance_core::calendar::{CalendarAuthStatus, CalendarItem, CalendarItemKind};
 use glance_core::platform::PlatformEvent;
-use rune::color::srgb_decode;
-use rune::{Color, Cursor, El, TextStyle, col, el, icon, memo, row, spacer, text};
+use rune::{Cursor, El, TextStyle, col, el, memo, row, spacer, text};
 
-use crate::icons;
 use crate::notch_shell::NotchShellState;
+use crate::{icons, theme};
 
 /// Maximum rows displayed simultaneously inside the compact expanded Home card (`~117 pt` high).
 pub const MAX_VISIBLE_ITEMS: usize = 3;
@@ -26,16 +25,6 @@ pub const KEY_CALENDAR_SETTINGS_BTN: &str = "calendar-open-settings";
 
 const PRIVACY_CALENDARS_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars";
-
-/// Converts a compact 8-bit sRGB [`CalendarColor`] into Rune's linear sRGB [`Color`].
-fn calendar_color_to_rune(c: CalendarColor) -> Color {
-    Color {
-        r: srgb_decode(f32::from(c.r) / 255.0),
-        g: srgb_decode(f32::from(c.g) / 255.0),
-        b: srgb_decode(f32::from(c.b) / 255.0),
-        a: 1.0,
-    }
-}
 
 /// Renders the right-column Calendar & Reminders strip inside the expanded Home view.
 ///
@@ -70,8 +59,12 @@ fn build_card(state: &NotchShellState, now_secs: i64) -> El {
         .py(9.0)
         .radius(14.0)
         .continuous_corners()
-        .fill(Color::WHITE.alpha(0.045))
-        .border(1.0, Color::WHITE.alpha(0.07))
+        .fill(theme::notch_card_fill())
+        .border_gradient(
+            1.0,
+            theme::border_specular_top(),
+            theme::border_specular_bottom(),
+        )
         .child(inner)
 }
 
@@ -81,9 +74,10 @@ fn disabled_view() -> El {
         .px(10.0)
         .py(4.0)
         .radius(7.0)
-        .fill(Color::WHITE.alpha(0.11))
-        .hover(Color::WHITE.alpha(0.17))
-        .border(1.0, Color::WHITE.alpha(0.12))
+        .fill(theme::surface_raised())
+        .hover(theme::ink_primary().alpha(0.14))
+        .border(1.0, theme::border_subtle())
+        .press_scale(0.96)
         .cursor(Cursor::Pointer)
         .on_press_tx(|s: &mut NotchShellState, tx| {
             s.dispatch(PlatformEvent::SetCalendarEnabled(true), tx);
@@ -91,7 +85,7 @@ fn disabled_view() -> El {
         .child(
             text("Enable Calendar")
                 .font(TextStyle::new(10.5, 600.0))
-                .color(Color::WHITE.alpha(0.92))
+                .color(theme::ink_primary())
                 .single_line(),
         );
 
@@ -105,33 +99,36 @@ fn disabled_view() -> El {
             row()
                 .items_center()
                 .gap(6.0)
-                .child(icon(&icons::CALENDAR_ICON, 13.0).color(Color::WHITE.alpha(0.62)))
+                .child(icons::icon(
+                    &icons::CALENDAR_ICON,
+                    13.0,
+                    theme::ink_secondary(),
+                ))
                 .child(
                     text("Up Next")
                         .font(TextStyle::new(12.5, 600.0))
-                        .color(Color::WHITE.alpha(0.90))
+                        .color(theme::ink_primary())
                         .single_line(),
                 ),
         )
         .child(
             text("Events & reminders on demand")
                 .font(TextStyle::new(10.5, 400.0))
-                .color(Color::WHITE.alpha(0.48))
+                .color(theme::ink_tertiary())
                 .truncate(),
         )
         .child(el().pt(2.0).child(cta))
 }
 
 fn request_access_view() -> El {
-    let accent = calendar_color_to_rune(CalendarColor::DEFAULT_BLUE);
     let cta = el()
         .key(KEY_CALENDAR_REQUEST_BTN)
         .px(10.0)
         .py(4.0)
         .radius(7.0)
-        .fill(accent.alpha(0.24))
-        .hover(accent.alpha(0.36))
-        .border(1.0, accent.alpha(0.45))
+        .fill(theme::accent_platinum())
+        .hover(theme::ink_primary())
+        .press_scale(0.96)
         .cursor(Cursor::Pointer)
         .on_press_tx(|s: &mut NotchShellState, tx| {
             s.dispatch(PlatformEvent::CalendarAccessRequested, tx);
@@ -139,7 +136,7 @@ fn request_access_view() -> El {
         .child(
             text("Allow Access")
                 .font(TextStyle::new(10.5, 600.0))
-                .color(Color::WHITE.alpha(0.96))
+                .color(theme::ink_inverse())
                 .single_line(),
         );
 
@@ -153,33 +150,37 @@ fn request_access_view() -> El {
             row()
                 .items_center()
                 .gap(6.0)
-                .child(icon(&icons::CALENDAR_ICON, 13.0).color(accent))
+                .child(icons::icon(
+                    &icons::CALENDAR_ICON,
+                    13.0,
+                    theme::ink_secondary(),
+                ))
                 .child(
                     text("Calendar & Reminders")
                         .font(TextStyle::new(12.5, 600.0))
-                        .color(Color::WHITE.alpha(0.92))
+                        .color(theme::ink_primary())
                         .single_line(),
                 ),
         )
         .child(
             text("Grant access to show today's schedule")
                 .font(TextStyle::new(10.5, 400.0))
-                .color(Color::WHITE.alpha(0.50))
+                .color(theme::ink_tertiary())
                 .truncate(),
         )
         .child(el().pt(2.0).child(cta))
 }
 
 fn denied_view() -> El {
-    let amber = calendar_color_to_rune(CalendarColor::DEFAULT_ORANGE);
     let cta = el()
         .key(KEY_CALENDAR_SETTINGS_BTN)
         .px(10.0)
         .py(4.0)
         .radius(7.0)
-        .fill(Color::WHITE.alpha(0.09))
-        .hover(Color::WHITE.alpha(0.15))
-        .border(1.0, Color::WHITE.alpha(0.11))
+        .fill(theme::surface_raised())
+        .hover(theme::ink_primary().alpha(0.14))
+        .border(1.0, theme::border_subtle())
+        .press_scale(0.96)
         .cursor(Cursor::Pointer)
         .on_press_tx(|_s: &mut NotchShellState, tx| {
             if tx.open_url(PRIVACY_CALENDARS_URL).is_err() {
@@ -189,7 +190,7 @@ fn denied_view() -> El {
         .child(
             text("Open Privacy Settings")
                 .font(TextStyle::new(10.5, 600.0))
-                .color(Color::WHITE.alpha(0.88))
+                .color(theme::ink_primary())
                 .single_line(),
         );
 
@@ -204,18 +205,18 @@ fn denied_view() -> El {
             row()
                 .items_center()
                 .gap(6.0)
-                .child(icon(&icons::LOCK_ICON, 13.0).color(amber.alpha(0.85)))
+                .child(icons::icon(&icons::LOCK_ICON, 13.0, theme::status_sand()))
                 .child(
                     text("Calendar Access Denied")
                         .font(TextStyle::new(12.0, 600.0))
-                        .color(Color::WHITE.alpha(0.90))
+                        .color(theme::ink_primary())
                         .single_line(),
                 ),
         )
         .child(
             text("Allow Glance in System Settings")
                 .font(TextStyle::new(10.5, 400.0))
-                .color(Color::WHITE.alpha(0.48))
+                .color(theme::ink_tertiary())
                 .truncate(),
         )
         .child(el().pt(2.0).child(cta))
@@ -226,7 +227,7 @@ fn authorized_view(
     now_secs: i64,
 ) -> El {
     let Some(snapshot) = snapshot else {
-        return empty_view("Loading schedule...", "Syncing today's events");
+        return empty_view("Loading schedule…", "Syncing today's events");
     };
 
     let visible_all: Vec<&CalendarItem> = snapshot.upcoming_items(now_secs).collect();
@@ -252,15 +253,15 @@ fn authorized_view(
         .items_center()
         .child(
             text("TODAY")
-                .font(TextStyle::new(9.5, 700.0))
-                .color(Color::WHITE.alpha(0.46))
+                .font(TextStyle::new(9.5, 650.0))
+                .color(theme::ink_tertiary())
                 .single_line(),
         )
         .child(spacer())
         .child(
             text(badge_text)
                 .font(TextStyle::new(9.5, 500.0))
-                .color(Color::WHITE.alpha(0.42))
+                .color(theme::ink_tertiary())
                 .single_line(),
         );
 
@@ -282,15 +283,15 @@ fn empty_view(headline: &'static str, detail: &'static str) -> El {
         .items_center()
         .child(
             text("TODAY")
-                .font(TextStyle::new(9.5, 700.0))
-                .color(Color::WHITE.alpha(0.46))
+                .font(TextStyle::new(9.5, 650.0))
+                .color(theme::ink_tertiary())
                 .single_line(),
         )
         .child(spacer())
         .child(
             text("Clear")
                 .font(TextStyle::new(9.5, 500.0))
-                .color(Color::WHITE.alpha(0.38))
+                .color(theme::ink_tertiary())
                 .single_line(),
         );
 
@@ -305,13 +306,13 @@ fn empty_view(headline: &'static str, detail: &'static str) -> El {
         .child(
             text(headline)
                 .font(TextStyle::new(12.0, 600.0))
-                .color(Color::WHITE.alpha(0.76))
+                .color(theme::ink_secondary())
                 .single_line(),
         )
         .child(
             text(detail)
                 .font(TextStyle::new(10.5, 400.0))
-                .color(Color::WHITE.alpha(0.44))
+                .color(theme::ink_tertiary())
                 .single_line(),
         );
 
@@ -319,7 +320,7 @@ fn empty_view(headline: &'static str, detail: &'static str) -> El {
 }
 
 fn item_row(item: &CalendarItem, utc_offset_secs: i32, now_secs: i64) -> El {
-    let accent = calendar_color_to_rune(item.color);
+    let dot_tint = theme::harmonize_calendar_color(item.color);
     let time_str = item.time_label(utc_offset_secs);
     let row_key = format!("calendar-item-{}", item.id);
 
@@ -336,28 +337,52 @@ fn item_row(item: &CalendarItem, utc_offset_secs: i32, now_secs: i64) -> El {
                 .gap(7.0);
 
             if active {
-                r = r.fill(Color::WHITE.alpha(0.065));
+                r = r
+                    .fill(theme::ink_primary().alpha(0.065))
+                    .border(1.0, theme::ink_primary().alpha(0.11));
             }
 
-            let bar = el().w(3.0).h(13.0).radius(1.5).fill(accent);
+            // Refined 5.5 px editorial circular dot (never a thick left accent stripe).
+            let dot = el().size(5.5, 5.5).radius(2.75).fill(dot_tint);
 
             let title = text(&item.title)
                 .font(TextStyle::new(11.5, if active { 600.0 } else { 500.0 }))
-                .color(Color::WHITE.alpha(if active { 0.96 } else { 0.88 }))
+                .color(if active {
+                    theme::ink_primary()
+                } else {
+                    theme::ink_primary().alpha(0.86)
+                })
                 .grow(1.0)
                 .shrink()
                 .truncate();
 
+            r = r.child(dot).child(title);
+
+            if active {
+                r = r.child(
+                    el().px(4.5)
+                        .py(1.0)
+                        .radius(4.0)
+                        .fill(theme::ink_primary().alpha(0.12))
+                        .child(
+                            text("NOW")
+                                .font(TextStyle::new(8.0, 650.0))
+                                .color(theme::ink_primary())
+                                .single_line(),
+                        ),
+                );
+            }
+
             let time_el = text(time_str)
                 .font(TextStyle::new(10.0, 500.0))
                 .color(if active {
-                    accent.alpha(0.95)
+                    theme::ink_primary().alpha(0.86)
                 } else {
-                    Color::WHITE.alpha(0.48)
+                    theme::ink_tertiary()
                 })
                 .single_line();
 
-            r.child(bar).child(title).child(time_el)
+            r.child(time_el)
         }
         CalendarItemKind::Reminder { completed } => {
             let toggle_key = format!("calendar-reminder-toggle-{}", item.id);
@@ -365,31 +390,39 @@ fn item_row(item: &CalendarItem, utc_offset_secs: i32, now_secs: i64) -> El {
 
             let checkbox = if completed {
                 el().key(toggle_key)
-                    .size(13.0, 13.0)
+                    .size(12.5, 12.5)
                     .radius(3.5)
-                    .fill(accent)
+                    .fill(dot_tint)
                     .center()
-                    .child(icon(&icons::CHECK_ICON, 9.0).color(Color::BLACK))
+                    .child(icons::icon(&icons::CHECK_ICON, 8.5, theme::ink_inverse()))
             } else {
                 el().key(toggle_key)
-                    .size(13.0, 13.0)
+                    .size(12.5, 12.5)
                     .radius(3.5)
-                    .border(1.5, accent.alpha(0.90))
+                    .border(1.35, dot_tint.alpha(0.88))
             };
 
             let mut title = text(&item.title)
                 .font(TextStyle::new(11.5, 500.0))
-                .color(Color::WHITE.alpha(if completed { 0.40 } else { 0.90 }))
+                .color(if completed {
+                    theme::ink_tertiary()
+                } else {
+                    theme::ink_primary().alpha(0.88)
+                })
                 .grow(1.0)
                 .shrink()
                 .truncate();
             if completed && !item.title.is_empty() {
-                title = title.strike(0, item.title.len(), Some(Color::WHITE.alpha(0.40)));
+                title = title.strike(0, item.title.len(), Some(theme::ink_tertiary()));
             }
 
             let time_el = text(time_str)
                 .font(TextStyle::new(10.0, 500.0))
-                .color(Color::WHITE.alpha(if completed { 0.30 } else { 0.48 }))
+                .color(if completed {
+                    theme::ink_tertiary().alpha(0.65)
+                } else {
+                    theme::ink_tertiary()
+                })
                 .single_line();
 
             row()
@@ -398,7 +431,8 @@ fn item_row(item: &CalendarItem, utc_offset_secs: i32, now_secs: i64) -> El {
                 .h(24.0)
                 .px(6.0)
                 .radius(7.0)
-                .hover(Color::WHITE.alpha(0.07))
+                .hover(theme::ink_primary().alpha(0.06))
+                .press_scale(0.96)
                 .cursor(Cursor::Pointer)
                 .items_center()
                 .gap(7.0)

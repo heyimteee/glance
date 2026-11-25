@@ -1,0 +1,161 @@
+use glance_core::machine::NotchPhase;
+use glance_core::telemetry::{
+    BudgetHealth, GAUGE_ARTWORK_RGBA, GAUGE_SHELF_THUMBNAILS, MemoryTelemetry, ReleaseGateMetrics,
+    V1MemoryCeilings, artwork_rgba_bytes, format_compact_bytes, format_mb, set_artwork_rgba_bytes,
+    set_shelf_thumbnail_bytes, shelf_thumbnail_bytes,
+};
+
+const MIB: u64 = 1024 * 1024;
+
+#[test]
+fn v1_memory_ceilings_match_spec_and_classify_budget_health() {
+    assert_eq!(V1MemoryCeilings::DEEP_DORMANT_MB, 18.0);
+    assert_eq!(V1MemoryCeilings::WARM_DORMANT_MB, 22.0);
+    assert_eq!(V1MemoryCeilings::COMPACT_MUSIC_MB, 30.0);
+    assert_eq!(V1MemoryCeilings::EXPANDED_MB, 44.0);
+    assert_eq!(V1MemoryCeilings::WARMED_DEEP_DORMANT_MB, 30.0);
+    assert_eq!(V1MemoryCeilings::IDLE_CPU_PCT, 0.05);
+    assert_eq!(V1MemoryCeilings::CHURN_DELTA_MB, 2.0);
+    assert_eq!(V1MemoryCeilings::FD_LEAK_MAX, 0);
+
+    assert_eq!(V1MemoryCeilings::for_phase(NotchPhase::DeepDormant), 18.0);
+    assert_eq!(V1MemoryCeilings::for_phase(NotchPhase::WarmDormant), 22.0);
+    assert_eq!(V1MemoryCeilings::for_phase(NotchPhase::CompactPill), 30.0);
+    assert_eq!(V1MemoryCeilings::for_phase(NotchPhase::ExpandedNotch), 44.0);
+
+    let healthy = MemoryTelemetry {
+        footprint_bytes: 14 * MIB,
+        phase: NotchPhase::DeepDormant,
+        ..MemoryTelemetry::default()
+    };
+    assert_eq!(healthy.budget_health(), BudgetHealth::Healthy);
+    assert_eq!(healthy.active_ceiling_mb(), 18.0);
+
+    let near = MemoryTelemetry {
+        footprint_bytes: (16.5 * MIB as f64) as u64,
+        phase: NotchPhase::DeepDormant,
+        ..MemoryTelemetry::default()
+    };
+    assert_eq!(near.budget_health(), BudgetHealth::NearLimit);
+
+    let over = MemoryTelemetry {
+        footprint_bytes: (18.5 * MIB as f64) as u64,
+        phase: NotchPhase::DeepDormant,
+        ..MemoryTelemetry::default()
+    };
+    assert_eq!(over.budget_health(), BudgetHealth::OverBudget);
+}
+
+#[test]
+fn release_gate_metrics_evaluate_passes_within_all_v1_ceilings_and_fails_any_breach() {
+    let passing = ReleaseGateMetrics {
+        deep_dormant_mb: 14.8,
+        deep_dormant_warmed_mb: 24.0,
+        warm_dormant_mb: 18.2,
+        compact_music_mb: 24.5,
+        expanded_mb: 33.4,
+        deep_idle_cpu_pct: 0.01,
+        warm_idle_cpu_pct: 0.02,
+        post_churn_delta_mb: 0.45,
+        fd_delta: 0,
+        settings_closed_delta_mb: Some(0.20),
+        artwork_peak_bytes: 123_904,
+        shelf_thumbnails_peak_bytes: 294_912,
+    };
+
+    let result = passing.evaluate();
+    assert!(result.passed, "expected all checks to pass: {result:?}");
+    assert!(result.checks.iter().all(|c| c.passed));
+    let md = result.to_markdown_table();
+    assert!(md.contains("Deep Dormant"));
+    assert!(md.contains("PASS"));
+    assert!(!md.contains("FAIL"));
+
+    // Breaching Deep Dormant ceiling fails the gate.
+    let mut bad_deep = passing.clone();
+    bad_deep.deep_dormant_mb = 18.1;
+    let res = bad_deep.evaluate();
+    assert!(!res.passed);
+    assert!(
+        res.checks
+            .iter()
+            .any(|c| !c.passed && c.name.contains("Deep Dormant"))
+    );
+
+    // Breaching Warm Dormant ceiling fails the gate.
+    let mut bad_warm = passing.clone();
+    bad_warm.warm_dormant_mb = 22.1;
+    assert!(!bad_warm.evaluate().passed);
+
+    // Breaching Compact Live Music ceiling fails the gate.
+    let mut bad_compact = passing.clone();
+    bad_compact.compact_music_mb = 30.2;
+    assert!(!bad_compact.evaluate().passed);
+
+    // Breaching Expanded ceiling fails the gate.
+    let mut bad_expanded = passing.clone();
+    bad_expanded.expanded_mb = 44.5;
+    assert!(!bad_expanded.evaluate().passed);
+
+    // Idle CPU >= 0.05% fails the gate.
+    let mut bad_cpu = passing.clone();
+    bad_cpu.deep_idle_cpu_pct = 0.05;
+    assert!(!bad_cpu.evaluate().passed);
+
+    // Post-churn delta >= 2.0 MB fails the gate.
+    let mut bad_churn = passing.clone();
+    bad_churn.post_churn_delta_mb = 2.0;
+    assert!(!bad_churn.evaluate().passed);
+
+    // Any leaked FD (> 0) fails the gate.
+    let mut bad_fd = passing.clone();
+    bad_fd.fd_delta = 1;
+    assert!(!bad_fd.evaluate().passed);
+
+    // Oversized artwork (> 126 KiB) or shelf cache (> 576 KiB) fails the gate.
+    let mut bad_art = passing.clone();
+    bad_art.artwork_peak_bytes = 126 * 1024 + 4;
+    assert!(!bad_art.evaluate().passed);
+
+    let mut bad_thumbs = passing;
+    bad_thumbs.shelf_thumbnails_peak_bytes = 576 * 1024 + 4;
+    assert!(!bad_thumbs.evaluate().passed);
+}
+
+#[test]
+fn static_procwatch_gauges_track_artwork_and_shelf_thumbnails_accurately() {
+    set_artwork_rgba_bytes(123_904);
+    set_shelf_thumbnail_bytes(294_912);
+
+    assert_eq!(artwork_rgba_bytes(), 123_904);
+    assert_eq!(shelf_thumbnail_bytes(), 294_912);
+
+    let gauges = procwatch::gauges();
+    assert!(
+        gauges
+            .iter()
+            .any(|&(name, val)| name == GAUGE_ARTWORK_RGBA && val == 123_904),
+        "expected {GAUGE_ARTWORK_RGBA} gauge in {gauges:?}"
+    );
+    assert!(
+        gauges
+            .iter()
+            .any(|&(name, val)| name == GAUGE_SHELF_THUMBNAILS && val == 294_912),
+        "expected {GAUGE_SHELF_THUMBNAILS} gauge in {gauges:?}"
+    );
+
+    set_artwork_rgba_bytes(0);
+    set_shelf_thumbnail_bytes(0);
+    assert_eq!(artwork_rgba_bytes(), 0);
+    assert_eq!(shelf_thumbnail_bytes(), 0);
+}
+
+#[test]
+fn telemetry_formatting_produces_clean_tabular_readouts() {
+    assert_eq!(format_mb(15 * MIB), "15.0 MB");
+    assert_eq!(format_mb(0), "0.0 MB");
+    assert_eq!(format_compact_bytes(0), "0 B");
+    assert_eq!(format_compact_bytes(512), "512 B");
+    assert_eq!(format_compact_bytes(123_904), "121 KB");
+    assert_eq!(format_compact_bytes(2 * MIB + 512 * 1024), "2.5 MB");
+}

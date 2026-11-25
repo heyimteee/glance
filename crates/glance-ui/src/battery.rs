@@ -5,10 +5,9 @@
 //! `rune::memo` keyed on `battery.revision()` so unchanged commits incur zero allocations.
 
 use glance_core::battery::{BatteryAccent, BatteryAlertKind, BatterySnapshot, BatteryState};
-use rune::color::srgb_decode;
-use rune::{Color, El, TextStyle, el, icon, memo, row, spacer, text};
+use rune::{Color, El, TextStyle, el, memo, row, spacer, text};
 
-use crate::icons;
+use crate::{icons, theme};
 
 pub const KEY_COMPACT_BATTERY: &str = "notch-compact-battery";
 pub const KEY_COMPACT_BATTERY_LEFT: &str = "compact-battery-left-wing";
@@ -22,30 +21,21 @@ pub const KEY_BATTERY_HEADER_FILL: &str = "battery-header-fill";
 pub const KEY_BATTERY_HEADER_BOLT: &str = "battery-header-bolt";
 pub const KEY_BATTERY_HEADER_PLUG: &str = "battery-header-plug";
 
-fn srgb(r: u8, g: u8, b: u8) -> Color {
-    Color {
-        r: srgb_decode(f32::from(r) / 255.0),
-        g: srgb_decode(f32::from(g) / 255.0),
-        b: srgb_decode(f32::from(b) / 255.0),
-        a: 1.0,
-    }
-}
-
 fn accent_color(accent: BatteryAccent) -> Color {
     match accent {
-        BatteryAccent::Normal => Color::WHITE.alpha(0.92),
-        BatteryAccent::Charging => srgb(48, 209, 88),
-        BatteryAccent::LowPower => srgb(255, 204, 10),
-        BatteryAccent::LowBattery => srgb(255, 69, 58),
+        BatteryAccent::Normal => theme::ink_primary().alpha(0.90),
+        BatteryAccent::Charging => theme::status_sage(),
+        BatteryAccent::LowPower => theme::status_sand(),
+        BatteryAccent::LowBattery => theme::status_clay(),
     }
 }
 
 fn label_color(accent: BatteryAccent) -> Color {
     match accent {
-        BatteryAccent::Normal => Color::WHITE.alpha(0.88),
-        BatteryAccent::Charging => srgb(48, 209, 88),
-        BatteryAccent::LowPower => srgb(255, 204, 10),
-        BatteryAccent::LowBattery => srgb(255, 69, 58),
+        BatteryAccent::Normal => theme::ink_primary(),
+        BatteryAccent::Charging => theme::status_sage(),
+        BatteryAccent::LowPower => theme::status_sand(),
+        BatteryAccent::LowBattery => theme::status_clay(),
     }
 }
 
@@ -62,19 +52,19 @@ fn battery_gauge(
     let accent = snapshot.accent();
     let fill_col = accent_color(accent);
     let border_col = match accent {
-        BatteryAccent::Normal => Color::WHITE.alpha(0.46),
+        BatteryAccent::Normal => theme::ink_primary().alpha(0.42),
         BatteryAccent::Charging | BatteryAccent::LowPower | BatteryAccent::LowBattery => {
-            fill_col.alpha(0.60)
+            fill_col.alpha(0.54)
         }
     };
     let nub_col = match accent {
-        BatteryAccent::Normal => Color::WHITE.alpha(0.42),
+        BatteryAccent::Normal => theme::ink_primary().alpha(0.38),
         BatteryAccent::Charging | BatteryAccent::LowPower | BatteryAccent::LowBattery => {
-            fill_col.alpha(0.55)
+            fill_col.alpha(0.48)
         }
     };
 
-    let border_w = 1.2;
+    let border_w = 1.15;
     let pad = 2.0;
     let inner_w = (body_w - 2.0 * pad).max(0.0);
     let inner_h = (body_h - 2.0 * pad).max(1.0);
@@ -135,7 +125,7 @@ pub fn compact_alert_view(battery: &BatteryState) -> El {
         };
         let status_col = label_color(accent);
         let pct_col = match accent {
-            BatteryAccent::Normal => Color::WHITE.alpha(0.92),
+            BatteryAccent::Normal => theme::ink_primary(),
             _ => status_col,
         };
 
@@ -165,15 +155,11 @@ pub fn compact_alert_view(battery: &BatteryState) -> El {
 
         if effective.is_charging {
             right_wing = right_wing.child(
-                icon(&icons::BOLT_ICON, 10.5)
-                    .key(KEY_COMPACT_BATTERY_BOLT)
-                    .color(status_col),
+                icons::icon(&icons::BOLT_ICON, 10.5, status_col).key(KEY_COMPACT_BATTERY_BOLT),
             );
         } else if effective.is_plugged {
             right_wing = right_wing.child(
-                icon(&icons::PLUG_ICON, 10.0)
-                    .key(KEY_COMPACT_BATTERY_PLUG)
-                    .color(status_col),
+                icons::icon(&icons::PLUG_ICON, 10.0, status_col).key(KEY_COMPACT_BATTERY_PLUG),
             );
         }
 
@@ -199,10 +185,14 @@ pub fn header_pill_view(battery: &BatteryState) -> Option<El> {
     Some(memo(KEY_BATTERY_HEADER_PILL, rev, move || {
         let accent = snapshot.accent();
         let tint = label_color(accent);
-        let (pill_bg, pill_border) = match accent {
-            BatteryAccent::Normal => (Color::WHITE.alpha(0.065), Color::WHITE.alpha(0.095)),
+        let (pill_bg, pill_border_top, pill_border_bot) = match accent {
+            BatteryAccent::Normal => (
+                theme::notch_well_fill(),
+                theme::border_specular_top(),
+                theme::border_specular_bottom(),
+            ),
             BatteryAccent::Charging | BatteryAccent::LowPower | BatteryAccent::LowBattery => {
-                (tint.alpha(0.11), tint.alpha(0.24))
+                (tint.alpha(0.11), tint.alpha(0.26), tint.alpha(0.08))
             }
         };
 
@@ -211,22 +201,16 @@ pub fn header_pill_view(battery: &BatteryState) -> Option<El> {
             .py(3.0)
             .radius(7.0)
             .fill(pill_bg)
-            .border(1.0, pill_border)
+            .border_gradient(1.0, pill_border_top, pill_border_bot)
             .items_center()
             .gap(4.5);
 
         if snapshot.is_charging {
-            pill = pill.child(
-                icon(&icons::BOLT_ICON, 10.0)
-                    .key(KEY_BATTERY_HEADER_BOLT)
-                    .color(tint),
-            );
+            pill =
+                pill.child(icons::icon(&icons::BOLT_ICON, 10.0, tint).key(KEY_BATTERY_HEADER_BOLT));
         } else if snapshot.is_plugged {
-            pill = pill.child(
-                icon(&icons::PLUG_ICON, 9.5)
-                    .key(KEY_BATTERY_HEADER_PLUG)
-                    .color(tint),
-            );
+            pill =
+                pill.child(icons::icon(&icons::PLUG_ICON, 9.5, tint).key(KEY_BATTERY_HEADER_PLUG));
         }
 
         pill = pill
@@ -235,7 +219,7 @@ pub fn header_pill_view(battery: &BatteryState) -> Option<El> {
                 text(format!("{}%", snapshot.level_pct))
                     .font(TextStyle::new(10.5, 600.0))
                     .color(match accent {
-                        BatteryAccent::Normal => Color::WHITE.alpha(0.86),
+                        BatteryAccent::Normal => theme::ink_primary(),
                         _ => tint,
                     })
                     .single_line(),
@@ -245,7 +229,7 @@ pub fn header_pill_view(battery: &BatteryState) -> Option<El> {
             pill = pill.child(
                 text(format!("\u{00B7} {ttf}"))
                     .font(TextStyle::new(10.0, 500.0))
-                    .color(Color::WHITE.alpha(0.46))
+                    .color(theme::ink_tertiary())
                     .single_line(),
             );
         }

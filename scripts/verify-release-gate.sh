@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Automated Apple M4 v1.0.0 memory footprint, idle CPU, Settings GPU release, and 10-cycle
+# churn release gate against the real bundled `dist/Glance.app/Contents/MacOS/Glance`.
+# Cross-checks `procwatch::snapshot()` against macOS `/usr/bin/footprint --pid <pid>`.
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+APP_BIN="${ROOT_DIR}/dist/Glance.app/Contents/MacOS/Glance"
+VERBOSE=0
+REBUILD=0
+
+for arg in "$@"; do
+  case "${arg}" in
+    --verbose) VERBOSE=1 ;;
+    --build) REBUILD=1 ;;
+    *)
+      echo "usage: $0 [--build] [--verbose]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ "$(uname -s)" != "Darwin" ]]; then
+  echo "error: scripts/verify-release-gate.sh must run on macOS" >&2
+  exit 1
+fi
+
+if [[ "${REBUILD}" -eq 1 ]] || [[ ! -x "${APP_BIN}" ]]; then
+  "${ROOT_DIR}/scripts/bundle-macos.sh"
+fi
+
+LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/glance-release-gate.XXXXXX.log")"
+FP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/glance-footprint.XXXXXX")"
+trap 'rm -f "${LOG_FILE}"; rm -rf "${FP_DIR}"' EXIT
+
+echo "==> Running Apple M4 v1.0.0 release gate against ${APP_BIN}..."
+
+# Keep display/idle sleep awake during automated gate sampling so macOS battery App Nap /
+# display dim does not stall Apple Silicon AGXMetalG16G background pool reclamation.
+CAFFEINATE_PID=""
+if command -v caffeinate >/dev/null 2>&1; then
+  caffeinate -di &
+  CAFFEINATE_PID=$!
+fi
+trap '[[ -n "${CAFFEINATE_PID}" ]] && kill "${CAFFEINATE_PID}" 2>/dev/null || true; rm -f "${LOG_FILE}"; rm -rf "${FP_DIR}"' EXIT
+
+# Run Glance.app in automated gate mode, reading checkpoints live to run `/usr/bin/footprint`.
+GLANCE_RELEASE_GATE=1 GLANCE_GATE_HOLD_MS=1200 "${APP_BIN}" >"${LOG_FILE}" 2>&1 &
+APP_PID=$!
+
+SAMPLED_STAGES=""
+while kill -0 "${APP_PID}" 2>/dev/null; do
+  if [[ -f "${LOG_FILE}" ]]; then
+    while IFS= read -r line; do
+      if [[ "${line}" == GATE_STAGE\ * ]]; then
+        stage="$(echo "${line}" | sed -n 's/.*stage=\([^ ]*\).*/\1/p')"
+        if [[ -n "${stage}" ]] && [[ "${SAMPLED_STAGES}" != *"|${stage}|"* ]]; then
+          SAMPLED_STAGES="${SAMPLED_STAGES}|${stage}|"
+          if kill -0 "${APP_PID}" 2>/dev/null; then
+            /usr/bin/footprint --pid "${APP_PID}" >"${FP_DIR}/${stage}.txt" 2>&1 || true
+          fi
+        fi
+      fi
+    done < "${LOG_FILE}"
+  fi
+  sleep 0.25
+done
+
+set +e
+wait "${APP_PID}"
+GATE_EXIT=$?
+set -e
+
+echo ""
+echo "=== procwatch Release Gate Output ==="
+cat "${LOG_FILE}"
+
+echo ""
+echo "=== /usr/bin/footprint Cross-Check ==="
+for stage in warm_dormant deep_dormant compact_music expanded deep_dormant_pre_settings settings_open settings_closed post_churn_deep_dormant; do
+  if [[ -f "${FP_DIR}/${stage}.txt" ]]; then
+    summary="$(grep -E 'phys_footprint:' "${FP_DIR}/${stage}.txt" | head -n 1 || true)"
+    echo "  ${stage}: ${summary:-<process exited before sample>}"
+    if [[ "${VERBOSE}" -eq 1 ]] || [[ "${GATE_EXIT}" -ne 0 ]]; then
+      if [[ "${stage}" == "deep_dormant" || "${stage}" == "warm_dormant" || "${stage}" == "expanded" || "${stage}" == "deep_dormant_pre_settings" || "${stage}" == "settings_closed" || "${stage}" == "post_churn_deep_dormant" ]]; then
+        echo "--- /usr/bin/footprint detail (${stage}) ---"
+        head -n 38 "${FP_DIR}/${stage}.txt"
+      fi
+    fi
+  fi
+done
+
+if [[ "${GATE_EXIT}" -ne 0 ]]; then
+  echo ""
+  echo "RELEASE GATE FAILED (exit=${GATE_EXIT})" >&2
+  exit "${GATE_EXIT}"
+fi
+
+if ! grep -q "GATE_SUMMARY passed=true" "${LOG_FILE}"; then
+  echo ""
+  echo "RELEASE GATE FAILED: missing GATE_SUMMARY passed=true" >&2
+  exit 1
+fi
+
+echo ""
+echo "RELEASE GATE PASSED: All Glance v1.0.0 Apple M4 ceilings verified!"

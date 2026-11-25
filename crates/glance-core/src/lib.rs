@@ -7,5 +7,7 @@ pub mod display;
 pub mod machine;
 pub mod media;
 pub mod platform;
+pub mod settings;
 pub mod share;
 pub mod shelf;
+pub mod telemetry;

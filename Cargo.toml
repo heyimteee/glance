@@ -8,14 +8,16 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
 
 [workspace.dependencies]
+procwatch = { git = "https://github.com/anomalyco/rune", rev = "b9a0563e79e01c9170eb43b5255d03bad383a56d", features = ["release-gauges"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "b9a0563e79e01c9170eb43b5255d03bad383a56d", default-features = false, features = ["metal-backend"] }
 rune-core = { git = "https://github.com/anomalyco/rune", rev = "b9a0563e79e01c9170eb43b5255d03bad383a56d" }
+rune-text = { git = "https://github.com/anomalyco/rune", rev = "b9a0563e79e01c9170eb43b5255d03bad383a56d", default-features = false }
 
 # Shared macOS FFI crates unified with Rune's objc2 0.6 / 0.3.x graph
 objc2 = "0.6"
