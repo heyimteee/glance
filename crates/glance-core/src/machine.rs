@@ -477,6 +477,11 @@ impl NotchMachine {
                 now_epoch_secs,
             } => self.calendar.on_updated(snapshot, now_epoch_secs),
             PlatformEvent::CalendarStoreChanged => self.calendar.on_store_changed(),
+            PlatformEvent::SelectCalendarDay { index } => self.calendar.on_select_day(index),
+            PlatformEvent::SelectCalendarWeek { week_offset } => {
+                self.calendar.on_select_week(week_offset)
+            }
+            PlatformEvent::CalendarToday => self.calendar.on_return_to_today(),
             PlatformEvent::ToggleReminder { id } => self.calendar.on_toggle_reminder(id),
             PlatformEvent::CalendarReminderSaveFailed {
                 id,

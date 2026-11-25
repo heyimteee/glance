@@ -4,7 +4,7 @@ use std::time::Duration;
 use rune_core::machine::Attempt;
 
 use crate::battery::BatterySnapshot;
-use crate::calendar::{CalendarAuthStatus, CalendarDaySnapshot};
+use crate::calendar::{CalendarAuthStatus, CalendarWeekSnapshot};
 use crate::config::AppConfig;
 use crate::display::{DisplayFullscreenState, DisplayGeometry};
 use crate::machine::NotchTab;
@@ -24,7 +24,7 @@ pub enum TimerKind {
     HoverLeave,
     /// Quiet window in `WarmDormant` before parking the Metal surface in `DeepDormant`.
     DeepDormant,
-    /// One-shot midnight day-rollover wake to refresh today's Calendar & Reminders window.
+    /// One-shot midnight day-rollover wake to refresh the loaded Calendar week.
     CalendarMidnightRollover,
     /// Short idle grace window after playback pauses before returning CompactPill to Dormant.
     MediaPauseIdleGrace,
@@ -117,13 +117,19 @@ pub enum PlatformEvent {
     CalendarAccessRequested,
     /// Host OS reported updated EventKit authorization status.
     CalendarAuthChanged(CalendarAuthStatus),
-    /// Fresh today's Calendar & Reminders snapshot loaded off-thread.
+    /// Fresh week Calendar & Reminders snapshot loaded off-thread.
     CalendarUpdated {
-        snapshot: CalendarDaySnapshot,
+        snapshot: CalendarWeekSnapshot,
         now_epoch_secs: i64,
     },
     /// EventKit emitted `EKEventStoreChangedNotification`.
     CalendarStoreChanged,
+    /// User selected a day bucket (`0` = week start) in the loaded week.
+    SelectCalendarDay { index: usize },
+    /// User requested the week at `week_offset` (`0` = current week, `-1` = previous week).
+    SelectCalendarWeek { week_offset: i32 },
+    /// User requested the current week with today selected.
+    CalendarToday,
     /// User toggled a reminder's checkbox inline in the Calendar strip.
     ToggleReminder { id: String },
     /// EventKit failed to persist a reminder completion toggle; revert optimistic UI state.
@@ -246,8 +252,8 @@ pub enum PlatformCommand {
     InitCalendar,
     /// Prompt the user for macOS EventKit Calendar & Reminders full access.
     RequestCalendarAccess,
-    /// Query today's events & due reminders off the main thread.
-    RefreshCalendar,
+    /// Query one week of events & due reminders off the main thread.
+    RefreshCalendar { week_offset_weeks: i32 },
     /// Persist a reminder's toggled completion state in EventKit.
     SetReminderCompleted { id: String, completed: bool },
     /// Tear down EventKit store & observer when Calendar is disabled.
@@ -508,7 +514,7 @@ impl PlatformBridge for FakePlatform {
             PlatformCommand::RequestOverlayKeys
             | PlatformCommand::InitCalendar
             | PlatformCommand::RequestCalendarAccess
-            | PlatformCommand::RefreshCalendar
+            | PlatformCommand::RefreshCalendar { .. }
             | PlatformCommand::SetReminderCompleted { .. }
             | PlatformCommand::ShutdownCalendar
             | PlatformCommand::PrepareShelfItem { .. }
