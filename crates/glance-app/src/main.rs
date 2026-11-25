@@ -70,10 +70,14 @@ const SETTINGS_DISPLAYED_MEASURING: u64 = u64::MAX;
 static SETTINGS_DISPLAYED_MB_BITS: AtomicU64 = AtomicU64::new(SETTINGS_DISPLAYED_MEASURING);
 
 fn publish_settings_displayed(state: &SettingsWindowState) {
-    let bits = state
-        .displayed_current_mb()
-        .map(f64::to_bits)
-        .unwrap_or(SETTINGS_DISPLAYED_MEASURING);
+    let bits = if SETTINGS_VISIBLE.load(Ordering::Relaxed) {
+        state
+            .displayed_current_mb()
+            .map(f64::to_bits)
+            .unwrap_or(SETTINGS_DISPLAYED_MEASURING)
+    } else {
+        SETTINGS_DISPLAYED_MEASURING
+    };
     SETTINGS_DISPLAYED_MB_BITS.store(bits, Ordering::Relaxed);
 }
 
