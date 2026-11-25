@@ -633,6 +633,21 @@ fn notch_app_spec() -> AppSpec<NotchShellState> {
                     zone: Some(DropZone::AirDrop),
                 });
             }),
+            ("expanded-shelf-drop-error", |s| {
+                s.set_scene_tab(NotchTab::Shelf);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                s.set_shelf_scene(Vec::new(), Vec::new());
+                s.set_drop_rejection_scene(DropZone::Shelf, "Payload too large (max 64.0 MB)");
+            }),
+            ("expanded-shelf-airdrop-drop-error", |s| {
+                s.set_scene_tab(NotchTab::Shelf);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                s.set_shelf_scene(Vec::new(), Vec::new());
+                s.set_drop_rejection_scene(
+                    DropZone::AirDrop,
+                    "That image can’t be dropped (unknown image format)",
+                );
+            }),
             ("expanded-shelf-sharing", |s| {
                 s.set_scene_tab(NotchTab::Shelf);
                 s.set_scene_phase(NotchPhase::ExpandedNotch);
@@ -1339,9 +1354,14 @@ fn wire_overlay_command_sink(
         }
         PlatformCommand::SaveShelf(items) => {
             #[cfg(target_os = "macos")]
-            with_lazy_shelf(&shelf_slot, &shelf_store, &cmd_overlay, |adapter| {
-                adapter.save_items(items);
-            });
+            {
+                let retained_paths: Vec<std::path::PathBuf> =
+                    items.iter().map(|item| item.path.clone()).collect();
+                glance_macos::drop::retain_cached_paths(&retained_paths);
+                with_lazy_shelf(&shelf_slot, &shelf_store, &cmd_overlay, |adapter| {
+                    adapter.save_items(items);
+                });
+            }
             #[cfg(not(target_os = "macos"))]
             let _ = items;
         }
@@ -1382,15 +1402,20 @@ fn wire_overlay_command_sink(
             anchor,
         } => {
             #[cfg(target_os = "macos")]
-            with_lazy_airdrop(&cmd_overlay, |controller| {
-                controller.share_items(
-                    session_id,
-                    target,
-                    &items,
-                    anchor,
-                    cmd_overlay.window_number(),
-                );
-            });
+            {
+                let shared_paths: Vec<std::path::PathBuf> =
+                    items.iter().map(|item| item.path.clone()).collect();
+                glance_macos::drop::mark_share_pending(&shared_paths);
+                with_lazy_airdrop(&cmd_overlay, |controller| {
+                    controller.share_items(
+                        session_id,
+                        target,
+                        &items,
+                        anchor,
+                        cmd_overlay.window_number(),
+                    );
+                });
+            }
             #[cfg(not(target_os = "macos"))]
             let _ = (session_id, target, items, anchor);
         }
@@ -1403,6 +1428,8 @@ fn wire_overlay_command_sink(
                     controller.cancel_session(Some(session_id));
                 }
             });
+            #[cfg(target_os = "macos")]
+            glance_macos::drop::release_share_pending();
             #[cfg(not(target_os = "macos"))]
             let _ = session_id;
         }
@@ -1544,6 +1571,7 @@ fn with_lazy_airdrop(
                 let cb_overlay = overlay.clone();
                 *guard = glance_macos::airdrop::create_lazy_share_controller(Arc::new(
                     move |ev: PlatformEvent| {
+                        glance_macos::drop::on_share_event(&ev);
                         cb_overlay.update(move |state, tx| {
                             let _ = state.dispatch(ev, tx);
                         });
@@ -1568,6 +1596,7 @@ fn on_quit(_state: &mut (), _tx: &mut Tx) {
     });
     #[cfg(target_os = "macos")]
     {
+        glance_macos::drop::shutdown_drop_cache();
         EDGE_MONITOR.with(|slot| {
             if let Ok(mut guard) = slot.try_borrow_mut() {
                 let _ = guard.take();

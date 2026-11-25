@@ -278,6 +278,11 @@ impl NotchMachine {
         self.drop.apply(target);
     }
 
+    /// Directly shows a rejected payload outcome in deterministic headless scenes.
+    pub fn set_drop_rejection_for_scene(&mut self, zone: DropZone, message: &str) {
+        self.drop.reject(zone, message);
+    }
+
     pub const fn has_live_activity(&self) -> bool {
         self.media_active || self.battery.has_active_alert()
     }
@@ -473,6 +478,9 @@ impl NotchMachine {
             }
             PlatformEvent::DropFilesDropped { zone, paths } => {
                 self.on_drop_files_dropped(zone, paths)
+            }
+            PlatformEvent::DropPayloadRejected { zone, message } => {
+                self.on_drop_payload_rejected(zone, message)
             }
             PlatformEvent::NotchClicked | PlatformEvent::ToggleNotch => self.on_toggle(),
             PlatformEvent::EscapePressed => self.on_escape(),
@@ -878,6 +886,7 @@ impl NotchMachine {
         }
         let was_shelf = self.is_expanded() && self.active_tab == NotchTab::Shelf;
         self.drop.clear();
+        self.drop.clear_rejection();
         if zone == DropZone::AirDrop && paths.is_empty() {
             return match self.phase {
                 NotchPhase::ExpandedNotch => self.maybe_schedule_collapse(),
@@ -915,6 +924,28 @@ impl NotchMachine {
                 effects.extend(self.begin_airdrop_drop_share(paths));
                 effects
             }
+        }
+    }
+
+    /// Shows a refused promise/image payload by opening the Shelf tab with a bounded reason.
+    ///
+    /// A rejection arrives after `performDragOperation`, so the drag session may have ended
+    /// already; opening here is what makes an otherwise silent failure visible.
+    fn on_drop_payload_rejected(
+        &mut self,
+        zone: DropZone,
+        message: String,
+    ) -> Effects<PlatformCommand> {
+        if self.display_suspended {
+            return Effects::none();
+        }
+        self.drop.reject(zone, &message);
+        self.hovered = true;
+        self.active_tab = NotchTab::Shelf;
+        if self.phase != NotchPhase::ExpandedNotch {
+            self.expand()
+        } else {
+            self.cancel_hover_leave()
         }
     }
 

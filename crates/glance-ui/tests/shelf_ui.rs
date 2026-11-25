@@ -8,8 +8,9 @@ use glance_core::platform::{PlatformCommand, PlatformEvent};
 use glance_core::shelf::{ShelfItem, ThumbnailImage};
 use glance_ui::notch_shell::{KEY_NOTCH_CORE, NotchShellState, on_key, poll, view};
 use glance_ui::shelf::{
-    KEY_AIRDROP_SLOT, KEY_SHELF_EMPTY, KEY_SHELF_GRID, KEY_SHELF_PAGE_NEXT, KEY_SHELF_PAGE_PREV,
-    KEY_SHELF_SLOT, shelf_item_key, shelf_thumb_key,
+    KEY_AIRDROP_DROP_ERROR, KEY_AIRDROP_SLOT, KEY_SHELF_DROP_ERROR, KEY_SHELF_EMPTY,
+    KEY_SHELF_GRID, KEY_SHELF_PAGE_NEXT, KEY_SHELF_PAGE_PREV, KEY_SHELF_SLOT, shelf_item_key,
+    shelf_thumb_key,
 };
 use rune::{Env, Runtime};
 
@@ -115,6 +116,43 @@ fn empty_and_drop_hover_shelf_render_within_bounds_with_zero_blurs() {
     rt.drag_files_leave();
     rt.frame(1.0 / 120.0);
     assert!(!rt.state.machine().drop().is_shelf_highlighted());
+}
+
+#[test]
+fn rejected_payloads_show_a_bounded_message_in_the_destination_zone() {
+    let (mut rt, _) = make_runtime(NotchConfig::default());
+    rt.update(|state, _tx| {
+        state.set_drop_rejection_scene(
+            glance_core::drop::DropZone::Shelf,
+            "Payload too large (max 64.0 MB)",
+        );
+    });
+    rt.frame(1.0 / 120.0);
+
+    let (shelf, _) = rt.presented(KEY_SHELF_SLOT).expect("shelf slot");
+    let (badge, _) = rt
+        .presented(KEY_SHELF_DROP_ERROR)
+        .expect("shelf drop error");
+    assert_contained_in(badge, shelf, KEY_SHELF_DROP_ERROR);
+    assert!(rt.presented(KEY_AIRDROP_DROP_ERROR).is_none());
+    assert!(rt.elements().iter().all(|e| e.blur == 0.0));
+
+    let (mut rt, _) = make_runtime(NotchConfig::default());
+    rt.update(|state, _tx| {
+        state.set_drop_rejection_scene(
+            glance_core::drop::DropZone::AirDrop,
+            "That image can’t be dropped (unknown image format)",
+        );
+    });
+    rt.frame(1.0 / 120.0);
+
+    let (airdrop, _) = rt.presented(KEY_AIRDROP_SLOT).expect("airdrop slot");
+    let (badge, _) = rt
+        .presented(KEY_AIRDROP_DROP_ERROR)
+        .expect("airdrop drop error");
+    assert_contained_in(badge, airdrop, KEY_AIRDROP_DROP_ERROR);
+    assert!(rt.presented(KEY_SHELF_DROP_ERROR).is_none());
+    assert!(rt.elements().iter().all(|e| e.blur == 0.0));
 }
 
 #[test]

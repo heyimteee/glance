@@ -22,6 +22,7 @@ use crate::{icons, theme};
 /// Left-column interactive AirDrop drop-target & quick-send key.
 pub const KEY_AIRDROP_SLOT: &str = "slot-airdrop";
 pub const KEY_AIRDROP_DROP_BADGE: &str = "airdrop-drop-badge";
+pub const KEY_AIRDROP_DROP_ERROR: &str = "airdrop-drop-error";
 pub const KEY_AIRDROP_STATUS_BADGE: &str = "airdrop-status-badge";
 pub const KEY_AIRDROP_SEND_STAGED: &str = "airdrop-send-staged";
 /// Right-column interactive File Tray drop-target key.
@@ -30,6 +31,7 @@ pub const KEY_SHELF_HEADER: &str = "shelf-header";
 pub const KEY_SHELF_EMPTY: &str = "shelf-empty";
 pub const KEY_SHELF_GRID: &str = "shelf-grid";
 pub const KEY_SHELF_DROP_BADGE: &str = "shelf-drop-badge";
+pub const KEY_SHELF_DROP_ERROR: &str = "shelf-drop-error";
 pub const KEY_SHELF_SHARE_ALL: &str = "shelf-share-all";
 pub const KEY_SHELF_PAGE_PREV: &str = "shelf-page-prev";
 pub const KEY_SHELF_PAGE_NEXT: &str = "shelf-page-next";
@@ -86,6 +88,11 @@ fn build_airdrop_slot(state: &NotchShellState) -> El {
     let drop_hovered = state.machine().drop().is_airdrop_highlighted();
     let active = share.active();
     let last_outcome = share.last_outcome();
+    let rejection = state
+        .machine()
+        .drop()
+        .rejection()
+        .filter(|rejection| rejection.zone() == DropZone::AirDrop);
     let slate = theme::accent_slate();
 
     let (fill_color, border_width, border_color, dashed) = if drop_hovered {
@@ -138,6 +145,22 @@ fn build_airdrop_slot(state: &NotchShellState) -> El {
                     .font(TextStyle::new(8.5, 600.0))
                     .color(theme::ink_primary())
                     .single_line(),
+            )
+    } else if let Some(rejection) = rejection {
+        let sand = theme::status_sand();
+        el().key(KEY_AIRDROP_DROP_ERROR)
+            .max_w(134.0)
+            .px(7.5)
+            .py(2.0)
+            .radius(5.5)
+            .fill(sand.alpha(0.16))
+            .border(1.0, sand.alpha(0.34))
+            .transition(Transition::none())
+            .child(
+                text(rejection.message())
+                    .font(TextStyle::new(8.5, 600.0))
+                    .color(sand)
+                    .truncate(),
             )
     } else if let Some(outcome) = last_outcome {
         match outcome {
@@ -293,11 +316,17 @@ fn build_file_tray(state: &NotchShellState) -> El {
     };
     let border_width = if highlighted { 1.35 } else { 1.0 };
 
+    let rejection = state
+        .machine()
+        .drop()
+        .rejection()
+        .filter(|rejection| rejection.zone() == DropZone::Shelf);
     let header = tray_header(
         shelf.items().len(),
         shelf.page(),
         shelf.page_count(),
         highlighted,
+        rejection,
     );
     let body = if shelf.is_empty() {
         empty_tray_body(highlighted)
@@ -352,7 +381,13 @@ fn build_file_tray(state: &NotchShellState) -> El {
     tray
 }
 
-fn tray_header(total_items: usize, page: usize, page_count: usize, highlighted: bool) -> El {
+fn tray_header(
+    total_items: usize,
+    page: usize,
+    page_count: usize,
+    highlighted: bool,
+    rejection: Option<&glance_core::drop::DropRejection>,
+) -> El {
     let slate = theme::accent_slate();
 
     let mut header = row()
@@ -386,6 +421,26 @@ fn tray_header(total_items: usize, page: usize, page_count: usize, highlighted: 
                         .font(TextStyle::new(9.0, 600.0))
                         .color(theme::ink_primary())
                         .single_line(),
+                ),
+        );
+    }
+
+    if let Some(rejection) = rejection {
+        let sand = theme::status_sand();
+        header = header.child(
+            el().key(KEY_SHELF_DROP_ERROR)
+                .max_w(230.0)
+                .px(6.0)
+                .py(1.0)
+                .radius(4.0)
+                .fill(sand.alpha(0.16))
+                .border(1.0, sand.alpha(0.34))
+                .transition(Transition::none())
+                .child(
+                    text(rejection.message())
+                        .font(TextStyle::new(8.5, 600.0))
+                        .color(sand)
+                        .truncate(),
                 ),
         );
     }

@@ -8,7 +8,7 @@ use glance_core::battery::{BatteryAlertKind, BatterySnapshot};
 use glance_core::calendar::{CalendarAuthStatus, CalendarWeekSnapshot};
 use glance_core::config::AppConfig;
 use glance_core::display::{DisplayGeometry, NotchGeometry};
-use glance_core::drop::{DropLayout, DropTarget};
+use glance_core::drop::{DropLayout, DropTarget, DropZone};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
 use glance_core::media::{DecodedArtwork, MediaCommand, MediaTrack, OklchAccent};
 use glance_core::platform::{PlatformCommand, PlatformEvent, TimerKind, TrayAction};
@@ -203,6 +203,11 @@ impl NotchShellState {
     /// snapshots and UI tests.
     pub fn set_drop_scene(&mut self, target: DropTarget) {
         self.machine.set_drop_for_scene(target);
+    }
+
+    /// Directly shows a refused promised/image payload in deterministic scenes and tests.
+    pub fn set_drop_rejection_scene(&mut self, zone: DropZone, message: &str) {
+        self.machine.set_drop_rejection_for_scene(zone, message);
     }
 
     /// Directly configures AirDrop sharing state for deterministic headless `--scene` snapshots

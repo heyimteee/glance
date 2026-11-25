@@ -1,7 +1,7 @@
 use glance_core::display::Rect;
 use glance_core::drop::{DropLayout, DropZone};
 use glance_macos::drop::{
-    accepts_file_drag, canvas_point, expanded_layout, shell_rect, target_at_view_point,
+    accepts_drop_payload, canvas_point, expanded_layout, shell_rect, target_at_view_point,
 };
 
 const EPS: f32 = 0.01;
@@ -79,14 +79,21 @@ fn airdrop_drop_anchor_maps_into_the_airdrop_zone_on_the_visible_overlay() {
 }
 
 #[test]
-fn finder_file_urls_are_accepted_but_text_drags_are_not() {
-    assert!(accepts_file_drag(&["public.file-url".into()]));
-    assert!(accepts_file_drag(&[
+fn file_urls_promises_and_images_are_accepted_but_text_drags_are_not() {
+    assert!(accepts_drop_payload(&["public.file-url".into()]));
+    assert!(accepts_drop_payload(&[
         "public.utf8-plain-text".into(),
         "NSFilenamesPboardType".into()
     ]));
-    assert!(!accepts_file_drag(&["public.utf8-plain-text".into()]));
-    assert!(!accepts_file_drag(&[]));
+    assert!(accepts_drop_payload(&[
+        "com.apple.pasteboard.promised-file-content-type".into(),
+        "public.utf8-plain-text".into()
+    ]));
+    assert!(accepts_drop_payload(&["public.png".into()]));
+    assert!(accepts_drop_payload(&["public.tiff".into()]));
+    assert!(!accepts_drop_payload(&["public.utf8-plain-text".into()]));
+    assert!(!accepts_drop_payload(&["public.url".into()]));
+    assert!(!accepts_drop_payload(&[]));
 }
 
 fn assert_rect_eq(actual: Rect, expected: Rect) {
