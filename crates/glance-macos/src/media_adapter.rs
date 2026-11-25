@@ -28,6 +28,8 @@ use crate::memory::process_metrics_for_pid;
 pub const HELPER_SUSTAINED_OUTPUT: Duration = Duration::from_millis(500);
 /// Production idle grace after audio stops before terminating the helper.
 pub const HELPER_IDLE_GRACE: Duration = Duration::from_secs(8);
+/// Production refresh cadence for the helper's measured memory while active.
+pub const HELPER_MEMORY_REFRESH: Duration = Duration::from_secs(5);
 /// Hard timeout for the adapter health check (`test`).
 pub const ADAPTER_HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
 /// Hard timeout for a one-shot `get`.
@@ -39,11 +41,13 @@ pub const ADAPTER_RESOURCE_DIR: &str = "MediaRemoteAdapter";
 
 type UpdateSink = Arc<dyn Fn(MediaUpdate) + Send + Sync>;
 
-/// Resolved locations of the vendored adapter script and framework.
+/// Resolved locations of the vendored adapter script, framework, and entitlement
+/// test client used by the `test` health check.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdapterPaths {
     pub script: PathBuf,
     pub framework: PathBuf,
+    pub test_client: PathBuf,
 }
 
 impl AdapterPaths {
@@ -52,6 +56,7 @@ impl AdapterPaths {
         Self {
             script: root.join("mediaremote-adapter.pl"),
             framework: root.join("MediaRemoteAdapter.framework"),
+            test_client: root.join("MediaRemoteAdapterTestClient"),
         }
     }
 
@@ -94,7 +99,9 @@ impl AdapterPaths {
     }
 
     pub fn is_complete(&self) -> bool {
-        self.script.is_file() && self.framework.join("MediaRemoteAdapter").exists()
+        self.script.is_file()
+            && self.framework.join("MediaRemoteAdapter").exists()
+            && self.test_client.is_file()
     }
 }
 
@@ -116,6 +123,8 @@ fn bundled_resource_dir() -> Option<PathBuf> {
 pub struct HelperTimings {
     pub sustained_output: Duration,
     pub idle_grace: Duration,
+    /// How often the active helper's measured memory is refreshed.
+    pub memory_refresh: Duration,
 }
 
 impl Default for HelperTimings {
@@ -123,6 +132,7 @@ impl Default for HelperTimings {
         Self {
             sustained_output: HELPER_SUSTAINED_OUTPUT,
             idle_grace: HELPER_IDLE_GRACE,
+            memory_refresh: HELPER_MEMORY_REFRESH,
         }
     }
 }
@@ -133,6 +143,7 @@ pub fn health_check(paths: &AdapterPaths) -> Result<(), String> {
         return Err("adapter files are missing from the app bundle".to_string());
     }
     let mut command = perl_command(paths);
+    command.arg(&paths.test_client);
     command.arg("test");
     let output = run_with_timeout(command, ADAPTER_HEALTH_TIMEOUT)?;
     if output.status.success() {
@@ -242,6 +253,7 @@ struct Shared {
     timings: HelperTimings,
     sink: UpdateSink,
     enabled: AtomicBool,
+    stopping: AtomicBool,
     status: Mutex<MediaHelperInfo>,
     tx: Sender<Msg>,
     failed_os: Mutex<Option<String>>,
@@ -300,6 +312,7 @@ pub struct SystemMediaSupervisor {
     thread: Mutex<Option<JoinHandle<()>>>,
     receiver: Mutex<Option<Receiver<Msg>>>,
     audio: Mutex<Option<AudioActivityMonitor>>,
+    audio_trigger: bool,
 }
 
 impl SystemMediaSupervisor {
@@ -309,12 +322,34 @@ impl SystemMediaSupervisor {
         timings: HelperTimings,
         sink: UpdateSink,
     ) -> Self {
+        Self::create(enabled, paths, timings, sink, true)
+    }
+
+    /// Deterministic construction for tests and harnesses: the CoreAudio listener is not
+    /// installed, so callers must inject transitions with [`Self::on_audio_output`].
+    pub fn new_injected(
+        enabled: bool,
+        paths: Option<AdapterPaths>,
+        timings: HelperTimings,
+        sink: UpdateSink,
+    ) -> Self {
+        Self::create(enabled, paths, timings, sink, false)
+    }
+
+    fn create(
+        enabled: bool,
+        paths: Option<AdapterPaths>,
+        timings: HelperTimings,
+        sink: UpdateSink,
+        audio_trigger: bool,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(Shared {
             paths,
             timings,
             sink,
             enabled: AtomicBool::new(enabled),
+            stopping: AtomicBool::new(false),
             status: Mutex::new(if enabled {
                 MediaHelperInfo::idle()
             } else {
@@ -328,6 +363,7 @@ impl SystemMediaSupervisor {
             thread: Mutex::new(None),
             receiver: Mutex::new(Some(rx)),
             audio: Mutex::new(None),
+            audio_trigger,
         };
         if enabled {
             supervisor.ensure_thread();
@@ -404,6 +440,9 @@ impl SystemMediaSupervisor {
     }
 
     fn install_audio_monitor(&self) {
+        if !self.audio_trigger {
+            return;
+        }
         if self.audio.lock().is_ok_and(|audio| audio.is_some()) {
             return;
         }
@@ -434,6 +473,7 @@ impl SystemMediaSupervisor {
     }
 
     pub fn shutdown(&self) {
+        self.shared.stopping.store(true, Ordering::SeqCst);
         drop(self.shared.tx.send(Msg::Stop));
         if let Ok(mut audio) = self.audio.lock() {
             *audio = None;
@@ -458,6 +498,9 @@ impl Drop for SystemMediaSupervisor {
 
 fn run_supervisor(shared: Arc<Shared>, rx: Receiver<Msg>) {
     loop {
+        if shared.stopping.load(Ordering::Relaxed) {
+            return;
+        }
         // Idle: block without a timer until CoreAudio or Settings sends an event.
         let mut active = loop {
             match rx.recv() {
@@ -572,22 +615,24 @@ fn run_helper_session(shared: &Arc<Shared>, rx: &Receiver<Msg>) {
         }
     };
     shared.set_status(MediaHelperInfo::active_unmeasured());
-    if let Some(metrics) = process_metrics_for_pid(helper_pid) {
-        shared.set_status(MediaHelperInfo::active(
-            metrics.phys_footprint_bytes.max(metrics.resident_bytes),
-        ));
-    }
 
+    let memory_refresh = shared
+        .timings
+        .memory_refresh
+        .max(Duration::from_millis(100));
     let mut last_artwork: Option<u64> = None;
     let mut idle_since: Option<Instant> = None;
+    let mut next_memory_sample = Instant::now() + memory_refresh;
     let mut measured_memory = false;
     let mut stop_reason: Option<String> = None;
     let mut had_snapshot = false;
 
     loop {
-        let wait = idle_since
+        let idle_wait = idle_since
             .map(|since| shared.timings.idle_grace.saturating_sub(since.elapsed()))
             .unwrap_or(shared.timings.idle_grace);
+        let memory_wait = next_memory_sample.saturating_duration_since(Instant::now());
+        let wait = idle_wait.min(memory_wait);
         match rx.recv_timeout(wait) {
             Ok(Msg::OutputActive(active)) => {
                 if active {
@@ -611,12 +656,12 @@ fn run_helper_session(shared: &Arc<Shared>, rx: &Receiver<Msg>) {
                         shared.sink_ref()(MediaUpdate::Artwork(artwork));
                     }
                     if !measured_memory {
+                        // The helper has loaded the framework and read a real snapshot,
+                        // so its footprint now reflects the streaming process rather
+                        // than the ~0.1 MB resident immediately after fork/exec.
                         measured_memory = true;
-                        if let Some(metrics) = process_metrics_for_pid(helper_pid) {
-                            shared.set_status(MediaHelperInfo::active(
-                                metrics.phys_footprint_bytes.max(metrics.resident_bytes),
-                            ));
-                        }
+                        sample_helper_memory(shared, helper_pid);
+                        next_memory_sample = Instant::now() + memory_refresh;
                     }
                 }
                 AdapterEvent::Cleared => {
@@ -651,6 +696,14 @@ fn run_helper_session(shared: &Arc<Shared>, rx: &Receiver<Msg>) {
                 return;
             }
             Err(RecvTimeoutError::Timeout) => {
+                let now = Instant::now();
+                if now >= next_memory_sample {
+                    // Covers adapters that stay active without a now-playing snapshot,
+                    // and keeps the Settings value honest while media is playing.
+                    measured_memory = true;
+                    sample_helper_memory(shared, helper_pid);
+                    next_memory_sample = now + memory_refresh;
+                }
                 if idle_since.is_some_and(|since| since.elapsed() >= shared.timings.idle_grace) {
                     break;
                 }
@@ -686,6 +739,17 @@ fn stop_helper(child: &mut Child, reader: JoinHandle<()>) {
     drop(child.wait());
     if reader.join().is_err() {
         // Reader already exited; child wait above is authoritative.
+    }
+}
+
+/// Samples the live adapter process and publishes the measured memory. A failed
+/// `proc_pid_rusage` (process already exited) leaves the previous status untouched.
+fn sample_helper_memory(shared: &Shared, pid: u32) {
+    if let Some(metrics) = process_metrics_for_pid(pid) {
+        let bytes = metrics.phys_footprint_bytes.max(metrics.resident_bytes);
+        if bytes > 0 {
+            shared.set_status(MediaHelperInfo::active(bytes));
+        }
     }
 }
 

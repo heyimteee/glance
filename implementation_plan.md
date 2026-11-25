@@ -1,4 +1,4 @@
-# Glance v1 — Ultra-Low-Memory macOS Notch & Live Activity App on Rune
+# Glance v1.1.0 — Ultra-Low-Memory macOS Notch & Live Activity App on Rune
 
 ## Goal Description
 
@@ -7,6 +7,21 @@ Build **Glance v1**, a **macOS-only**, memory- and speed-first dynamic notch & l
 Observed macOS Activity Monitor baseline for `TheBoringNotch`: **365.5 MB** physical memory footprint (5 threads, 556 ports, PID 1426 — excluding its separate `BoringNotchXPCHelper` process and `/usr/bin/perl` `mediaremote-adapter.pl` subprocess).
 
 Glance v1 targets **~16–18 MB cold dormant idle (~22 MB once Rune's fixed 5 MB text/image atlases are warm, ≤30 MB after Settings)**, **~22–25 MB compact live pill**, and **~30–46 MB expanded** (**88%–95% RAM reduction**) with sub-millisecond warm wake and zero-tick idle CPU.
+
+## v1.1.0 Release Delta (2026-11-25)
+
+v1.1 keeps the v1 memory architecture and closes the interaction gaps that made the notch feel unreliable. The release adds:
+
+| Area | v1.1 decision | Verification |
+| :--- | :--- | :--- |
+| **Drops** | Glance-owned AppKit drop destination on the overlay panel; one shared `DropLayout` feeds hit-testing and rendering; zone-explicit Shelf/AirDrop routing; neutral drop-ready rim; Finder URLs, file promises, and header-probed PNG/TIFF into a 32-entry / 256 MiB app cache. | Core drop/rejection tests, macOS pasteboard + geometry tests, headless drop scenes, live Finder QA checklist. |
+| **Hover & entrance** | Passive wake band is the closed silhouette +48 pt wide / +8 pt tall with 12/4 pt exit hysteresis; 100 ms default edge-hover delay; synthetic re-arm after a 120 ms debounce; deliberate-dismissal fence; two-frame shell presentation captures the previous geometry, then a height-led 0.36 s grow with a fixed top/center; collapse shrinks before the overlay resize; Reduce Motion settles immediately. | `hover_rearm`, `presentation`, `display_geometry`, `hover_tracker`, `notch_presentation`, live hover harness, headless grow trace. |
+| **Tabs** | One matched capsule carries the active tab fill, icon, label, and count; the old sibling pill is removed; `matched_crop` keeps children at final size and `Transition::none()` avoids a replay fade. | `tab_capsule` frame strips (48 frames), headless expanded snapshot. |
+| **Calendar** | `CalendarWeekSnapshot` with seven `CalendarDayBounds` from `NSCalendar`/`dateByAddingUnit(.Day)` (23/25 h DST days exact); one week event predicate + one bounded reminder fetch; a seven-date bar, previous/next-week and Today controls, and a bounded scrollable selected-day list. Caps: 512 items/week, 96/day, 128 KiB. | Core DST/time-zone grouping, macOS `calendar_live` boundaries, UI week/scroll tests, headless week/scroll scenes. |
+| **Browser media** | `MediaProvider::MediaRemote` tracks with a real source bundle/label; a media hub arbitrates native vs system sources; a lazy CoreAudio process-output watcher starts Apple-signed Perl + the vendored BSD-3 MediaRemote adapter only after ~500 ms of sustained non-system audio, health-checks first, stops after an 8 s idle grace, and reports measured memory after the first snapshot (refreshed every 5 s while active). | `media_adapter` parsing, `media_source_arbitration`, live `media_adapter_live`, deterministic `media_supervisor_trigger`, Settings status tests. |
+| **Budgets** | The helper-off gate keeps the v1 deep/warm/compact/expanded and post-churn ceilings; the Settings-open stages use a 55 MB ceiling with a ≤15 MB dirty-graphics check. Helper-on totals are reported separately as app + helper: the reference helper measured **20.5 MB resident / 5.6 MB phys_footprint** while streaming (no live Now Playing track was available; the first-snapshot track measurement remains live QA). On the long-running loaded reference Mac the post-#17 tree measured **25.24 MB compact / 44.91 MB expanded**; the final clean-reboot gate is still pending. | `scripts/verify-release-gate.sh` + `/usr/bin/footprint` cross-check; helper RSS measured after stream load. |
+
+The browser-extension + loopback bridge remains the v1.2 successor; v1.1's adapter is a bounded bridge, not an App Store path (ADR 0001).
 
 ---
 
@@ -41,7 +56,7 @@ A direct inspection of [`/home/tristan/dev/boring.notch`](file:///home/tristan/d
 
 Grounded directly in Rune's `dev` internals (`metal-backend`, `ATLAS_START_ROWS = 256`, `IMAGE_PAGE_START_ROWS = 128`, `OverlayLevel::AboveOverlays`, `OverlayInput::Regions`, `release_gpu_when_hidden`, `research/30-overlay-gpu-cost.md`, `research/34-own-gpu-plan.md`):
 
-| Memory Component (`ri_phys_footprint`) | Tier 0b: Deep Dormant (>60s) | Tier 0a: Warm Dormant (0–60s) | Tier 1: Compact Pill (`320×44 pt`) | Tier 2: Expanded Notch (`640×210 pt`) |
+| Memory Component (`ri_phys_footprint`) | Tier 0b: Deep Dormant (>60s) | Tier 0a: Warm Dormant (0–60s) | Tier 1: Compact Pill (`320×44 pt`) | Tier 2: Expanded Notch (`640×190 pt`) |
 | :--- | ---: | ---: | ---: | ---: |
 | Rust binary dirty pages + AppKit/Foundation base | 5.0 MB | 5.2 MB | 5.5 MB | 6.0 MB |
 | Rune native Metal device + precompiled `uber_native.metallib` | 0–4.0 MB | 8.0 MB | 8.5 MB | 9.0 MB |
@@ -51,15 +66,18 @@ Grounded directly in Rune's `dev` internals (`metal-backend`, `ATLAS_START_ROWS 
 | State, Taffy layout tree, springs, shelf bookmarks, EventKit cache | 2.0 MB | 2.5 MB | 2.5 MB | 4.0–5.5 MB |
 | Allocator / Metal driver / IOSurface alignment headroom | 5.0–7.0 MB | 3.0–5.0 MB | 4.0–7.0 MB | 6.0–10.0 MB |
 | **Measured Apple M4 v1.0.0 (`ri_phys_footprint`)** | **16.5 MB** | **19.5 MB** | **23.3 MB** | **43.3 MB** |
+| **Measured Apple M4 v1.1.0 (helper off, loaded long-running Mac, 2026-11-25)** | **16.6 MB** | **20.5 MB** | **25.2 MB** | **44.9 MB** |
 | **Wake-to-Visible Latency** | **~15–30 ms** | **~0.4 ms** | **0 ms (live)** | **0 ms (live)** |
 | **Savings vs. TheBoringNotch (365.5 MB)** | **-95% to -97%** | **-94%** | **-92% to -94%** | **-89% to -92%** |
 
 > [!NOTE]
-> Because v1 omits Webcam Mirror and System HUD `CGEventTap`, **zero AVFoundation/CoreMediaIO camera buffers** and **zero XPC helpers** ever load into memory, keeping even worst-case expanded memory firmly under **46 MB** (measured 43.3–45.4 MB across runs) and cold dormant under **18 MB**.
+> Because v1 omits Webcam Mirror and System HUD `CGEventTap`, **zero AVFoundation/CoreMediaIO camera buffers** and **zero XPC helpers** ever load into memory, keeping even worst-case expanded memory firmly under **46 MB** (measured 43.3–45.4 MB across runs) and cold dormant under **18 MB**. The one bounded exception is the opt-in Browser & System Media helper, which exists only while non-system audio is actually playing and is accounted for separately.
+>
+> **v1.1.0 gate note (\*):** measured on the long-running loaded reference Mac (macOS 27.2.1, built-in Liquid Retina XDR) after the #17 memory rebuild: deep **16.6 MB**, warm **20.5 MB**, compact **25.24 MB**, expanded **44.91 MB**, Settings open **42.92 MB** / warm **43.47 MB**, with the Settings dirty-graphics check under **15 MB**. Deep, warm, compact and expanded pass their v1 ceilings. The 10-cycle post-churn warmed-deep sample drifted to **34.30 MB** (ceiling 30) under host load, so the final clean-reboot gate is still pending; 1.1.0 is not declared gate-green until that run passes. Ceilings and thresholds are unchanged.
 
 ### Settings window open (v1.1)
 
-Measured **42.9 MB** with the on-demand Memory tab sample, down from **143–173 MB** with the old 1 s telemetry repaint loop. The sample runs on open, on Refresh, and after Trim & Park; no periodic frame keeps the visible window's compositor pages dirty. The closed residual stays **≤30 MB**. General/Media tabs were already **~41 MB**; this makes the Memory tab match them.
+Measured **42.92 MB** on open and **43.47 MB** on warm reopen with the on-demand Memory tab sample — both under the 55 MB Settings-open ceiling, with dirty graphics below 15 MB — down from **143–173 MB** with the old 1 s telemetry repaint loop. The sample runs on open, on Refresh, and after Trim & Park; no periodic frame keeps the visible window's compositor pages dirty. The closed residual stays **≤30 MB**. General/Media tabs were already **~41 MB**; this makes the Memory tab match them.
 
 ---
 

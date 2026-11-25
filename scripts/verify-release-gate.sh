@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Automated Apple M4 v1.0.0 memory footprint, idle CPU, Settings GPU release, and 10-cycle
+# Automated Apple M4 v1.1.0 memory footprint, idle CPU, Settings GPU release, and 10-cycle
 # churn release gate against the real bundled `dist/Glance.app/Contents/MacOS/Glance`.
 # Cross-checks `procwatch::snapshot()` against macOS `/usr/bin/footprint --pid <pid>`.
 
@@ -34,7 +34,7 @@ LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/glance-release-gate.XXXXXX.log")"
 FP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/glance-footprint.XXXXXX")"
 trap 'rm -f "${LOG_FILE}"; rm -rf "${FP_DIR}"' EXIT
 
-echo "==> Running Apple M4 v1.0.0 release gate against ${APP_BIN}..."
+echo "==> Running Apple M4 v1.1.0 release gate against ${APP_BIN}..."
 
 # Keep display/idle sleep awake during automated gate sampling so macOS battery App Nap /
 # display dim does not stall Apple Silicon AGXMetalG16G background pool reclamation.
@@ -154,4 +154,4 @@ if ! grep -q "GATE_SUMMARY passed=true" "${LOG_FILE}"; then
 fi
 
 echo ""
-echo "RELEASE GATE PASSED: All Glance v1.0.0 Apple M4 ceilings verified!"
+echo "RELEASE GATE PASSED: All Glance v1.1.0 Apple M4 ceilings verified!"

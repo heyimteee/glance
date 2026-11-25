@@ -3,8 +3,11 @@
 //!
 //! Uses the public HAL process-object API (`kAudioHardwarePropertyProcessObjectList`,
 //! `kAudioProcessPropertyPID`, `kAudioProcessPropertyIsRunningOutput`) with property
-//! listeners on the process list and each process object. No polling timers, no
-//! always-running helper process, and no audio capture.
+//! listeners on the process list and each process object, plus the default output
+//! device's `DeviceIsRunningSomewhere` property as a reliable wake-up for processes
+//! that begin output immediately after they appear. Audibility is always confirmed
+//! from the process list, so a system-only sound never starts the helper. No polling
+//! timers, no always-running helper process, and no audio capture.
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, c_void};
@@ -90,6 +93,21 @@ const ADDRESS_RUNNING_OUTPUT: AudioObjectPropertyAddress = AudioObjectPropertyAd
     scope: SCOPE_GLOBAL,
     element: ELEMENT_MAIN,
 };
+const ADDRESS_PROCESS_RUNNING: AudioObjectPropertyAddress = AudioObjectPropertyAddress {
+    selector: fourcc(b"piri"),
+    scope: SCOPE_GLOBAL,
+    element: ELEMENT_MAIN,
+};
+const ADDRESS_DEFAULT_OUTPUT_DEVICE: AudioObjectPropertyAddress = AudioObjectPropertyAddress {
+    selector: fourcc(b"dOut"),
+    scope: SCOPE_GLOBAL,
+    element: ELEMENT_MAIN,
+};
+const ADDRESS_DEVICE_RUNNING_SOMEWHERE: AudioObjectPropertyAddress = AudioObjectPropertyAddress {
+    selector: fourcc(b"gone"),
+    scope: SCOPE_GLOBAL,
+    element: ELEMENT_MAIN,
+};
 
 struct ListenerContext {
     inner: Arc<WatcherInner>,
@@ -99,6 +117,7 @@ struct WatcherInner {
     sink: Arc<dyn Fn(bool) + Send + Sync>,
     last_active: AtomicBool,
     listeners: Mutex<HashMap<AudioObjectID, Arc<ListenerContext>>>,
+    device: Mutex<Option<AudioObjectID>>,
     /// Removed listener contexts retained until the watcher drops so an in-flight
     /// CoreAudio callback can never observe freed memory.
     retired: Mutex<Vec<Arc<ListenerContext>>>,
@@ -118,11 +137,13 @@ impl AudioActivityMonitor {
             sink,
             last_active: AtomicBool::new(false),
             listeners: Mutex::new(HashMap::new()),
+            device: Mutex::new(None),
             retired: Mutex::new(Vec::new()),
         });
         let root_context = Arc::new(ListenerContext {
             inner: Arc::clone(&inner),
         });
+        let root_ptr: *mut c_void = Arc::as_ptr(&root_context).cast_mut().cast();
         // SAFETY: `ADDRESS_PROCESS_LIST` is a valid HAL property address, `process_list_changed`
         // has the documented listener signature, and `root_context` outlives the registration.
         let status = unsafe {
@@ -130,10 +151,33 @@ impl AudioActivityMonitor {
                 SYSTEM_OBJECT,
                 &ADDRESS_PROCESS_LIST,
                 process_list_changed,
-                Arc::as_ptr(&root_context).cast_mut().cast(),
+                root_ptr,
             )
         };
         if status != 0 {
+            return None;
+        }
+        // SAFETY: `ADDRESS_DEFAULT_OUTPUT_DEVICE` is a valid HAL property address,
+        // `default_device_changed` has the documented listener signature, and `root_context`
+        // outlives the registration.
+        let device_status = unsafe {
+            AudioObjectAddPropertyListener(
+                SYSTEM_OBJECT,
+                &ADDRESS_DEFAULT_OUTPUT_DEVICE,
+                default_device_changed,
+                root_ptr,
+            )
+        };
+        if device_status != 0 {
+            // SAFETY: The process-list listener above used this address, callback, and context.
+            unsafe {
+                AudioObjectRemovePropertyListener(
+                    SYSTEM_OBJECT,
+                    &ADDRESS_PROCESS_LIST,
+                    process_list_changed,
+                    root_ptr,
+                );
+            }
             return None;
         }
         let monitor = Self {
@@ -153,6 +197,10 @@ impl AudioActivityMonitor {
         let process_objects = process_object_list();
         if install_new {
             install_process_listeners(&self.inner, &process_objects);
+            install_device_listener(
+                &self.inner,
+                Arc::as_ptr(&self.root_context).cast_mut().cast(),
+            );
         }
         let active = process_objects
             .iter()
@@ -165,6 +213,7 @@ impl AudioActivityMonitor {
 
 impl Drop for AudioActivityMonitor {
     fn drop(&mut self) {
+        let root_ptr: *mut c_void = Arc::as_ptr(&self.root_context).cast_mut().cast();
         // SAFETY: The root listener was registered in `install` with this exact address,
         // callback, and context pointer; the context is still alive here.
         unsafe {
@@ -172,8 +221,27 @@ impl Drop for AudioActivityMonitor {
                 SYSTEM_OBJECT,
                 &ADDRESS_PROCESS_LIST,
                 process_list_changed,
-                Arc::as_ptr(&self.root_context).cast_mut().cast(),
+                root_ptr,
             );
+            AudioObjectRemovePropertyListener(
+                SYSTEM_OBJECT,
+                &ADDRESS_DEFAULT_OUTPUT_DEVICE,
+                default_device_changed,
+                root_ptr,
+            );
+        }
+        if let Ok(mut device) = self.inner.device.lock()
+            && let Some(device) = device.take()
+        {
+            // SAFETY: `device` was registered above with this address, callback, and context.
+            unsafe {
+                AudioObjectRemovePropertyListener(
+                    device,
+                    &ADDRESS_DEVICE_RUNNING_SOMEWHERE,
+                    device_running_changed,
+                    root_ptr,
+                );
+            }
         }
         let entries: Vec<(AudioObjectID, Arc<ListenerContext>)> = {
             let Ok(mut listeners) = self.inner.listeners.lock() else {
@@ -182,12 +250,18 @@ impl Drop for AudioActivityMonitor {
             listeners.drain().collect()
         };
         for (object, context) in entries {
-            // SAFETY: `context` was registered for `object` with `process_output_changed`;
-            // it is kept alive by this local until after the removal call.
+            // SAFETY: `context` was registered for `object` with `process_output_changed` on
+            // both addresses; it is kept alive by this local until after the removal calls.
             unsafe {
                 AudioObjectRemovePropertyListener(
                     object,
                     &ADDRESS_RUNNING_OUTPUT,
+                    process_output_changed,
+                    Arc::as_ptr(&context).cast_mut().cast(),
+                );
+                AudioObjectRemovePropertyListener(
+                    object,
+                    &ADDRESS_PROCESS_RUNNING,
                     process_output_changed,
                     Arc::as_ptr(&context).cast_mut().cast(),
                 );
@@ -196,7 +270,10 @@ impl Drop for AudioActivityMonitor {
     }
 }
 
-/// Installs one `IsRunningOutput` listener for every live process object.
+/// Installs `IsRunning` and `IsRunningOutput` listeners for every live process object.
+/// The `IsRunning` change is only a wake-up hint; audibility is always determined from
+/// `IsRunningOutput`, so a browser process that exists without playing never starts the
+/// helper.
 fn install_process_listeners(inner: &Arc<WatcherInner>, process_objects: &[AudioObjectID]) {
     let Ok(mut listeners) = inner.listeners.lock() else {
         return;
@@ -215,12 +292,18 @@ fn install_process_listeners(inner: &Arc<WatcherInner>, process_objects: &[Audio
     });
     if let Some(retired) = retired.as_mut() {
         for (object, context) in removed {
-            // SAFETY: `context` was registered for `object` with `process_output_changed` and
-            // remains alive in `retired` after removal.
+            // SAFETY: `context` was registered for `object` with `process_output_changed` on
+            // both addresses and remains alive in `retired` after removal.
             unsafe {
                 AudioObjectRemovePropertyListener(
                     object,
                     &ADDRESS_RUNNING_OUTPUT,
+                    process_output_changed,
+                    Arc::as_ptr(&context).cast_mut().cast(),
+                );
+                AudioObjectRemovePropertyListener(
+                    object,
+                    &ADDRESS_PROCESS_RUNNING,
                     process_output_changed,
                     Arc::as_ptr(&context).cast_mut().cast(),
                 );
@@ -236,21 +319,107 @@ fn install_process_listeners(inner: &Arc<WatcherInner>, process_objects: &[Audio
         let context = Arc::new(ListenerContext {
             inner: Arc::clone(inner),
         });
-        // SAFETY: `object` is a live HAL process object, the address is valid, the callback
-        // has the documented signature, and `context` is retained in `listeners`/`retired`
-        // for at least as long as the registration.
-        let status = unsafe {
-            AudioObjectAddPropertyListener(
-                object,
-                &ADDRESS_RUNNING_OUTPUT,
-                process_output_changed,
-                Arc::as_ptr(&context).cast_mut().cast(),
-            )
-        };
-        if status == 0 {
+        let output_status = add_process_listener(object, &ADDRESS_RUNNING_OUTPUT, &context);
+        let running_status = add_process_listener(object, &ADDRESS_PROCESS_RUNNING, &context);
+        if output_status == 0 || running_status == 0 {
             listeners.insert(object, context);
         }
     }
+}
+
+fn add_process_listener(
+    object: AudioObjectID,
+    address: &AudioObjectPropertyAddress,
+    context: &Arc<ListenerContext>,
+) -> OSStatus {
+    // SAFETY: `object` is a live HAL process object, `address` is a valid static property
+    // address, `process_output_changed` has the documented listener signature, and
+    // `context` is retained in the caller's `listeners`/`retired` storage.
+    unsafe {
+        AudioObjectAddPropertyListener(
+            object,
+            address,
+            process_output_changed,
+            Arc::as_ptr(context).cast_mut().cast(),
+        )
+    }
+}
+
+/// Tracks the default output device's `DeviceIsRunningSomewhere` property. This is a
+/// reliable wake-up when a long-lived process starts output; the process-object
+/// `IsRunningOutput` listeners are advisory and can miss a process that begins output
+/// immediately after it appears.
+fn install_device_listener(inner: &Arc<WatcherInner>, context_ptr: *mut c_void) {
+    let Ok(mut device) = inner.device.lock() else {
+        return;
+    };
+    let next = default_output_device();
+    if *device == next {
+        return;
+    }
+    if let Some(old) = device.take() {
+        // SAFETY: `old` was registered with this address, callback, and context pointer.
+        unsafe {
+            AudioObjectRemovePropertyListener(
+                old,
+                &ADDRESS_DEVICE_RUNNING_SOMEWHERE,
+                device_running_changed,
+                context_ptr,
+            );
+        }
+    }
+    if let Some(new) = next {
+        // SAFETY: `new` is a live HAL output device, the address is valid, and
+        // `device_running_changed` has the documented listener signature.
+        let status = unsafe {
+            AudioObjectAddPropertyListener(
+                new,
+                &ADDRESS_DEVICE_RUNNING_SOMEWHERE,
+                device_running_changed,
+                context_ptr,
+            )
+        };
+        if status == 0 {
+            *device = Some(new);
+        }
+    }
+}
+
+fn default_output_device() -> Option<AudioObjectID> {
+    let mut device = 0u32;
+    let mut size = 4u32;
+    // SAFETY: `device` is a 4-byte buffer for the documented default-output-device property.
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            SYSTEM_OBJECT,
+            &ADDRESS_DEFAULT_OUTPUT_DEVICE,
+            0,
+            std::ptr::null(),
+            &mut size,
+            (&mut device as *mut u32).cast(),
+        )
+    };
+    (status == 0 && size == 4 && device != 0).then_some(device)
+}
+
+fn recompute_active(inner: &WatcherInner) {
+    let active = process_object_list()
+        .iter()
+        .any(|&object| process_is_audible(object));
+    if inner.last_active.swap(active, Ordering::Relaxed) != active {
+        (inner.sink)(active);
+    }
+}
+
+/// Returns PIDs currently exposing non-system running output. Used by live
+/// diagnostics to distinguish "the session has no audio device" from "the listener
+/// failed to deliver an event the HAL actually reported".
+pub fn non_system_output_pids() -> Vec<u32> {
+    process_object_list()
+        .into_iter()
+        .filter(|&object| process_is_audible(object))
+        .filter_map(|object| read_u32(object, &ADDRESS_PROCESS_PID).filter(|pid| *pid != 0))
+        .collect()
 }
 
 fn process_object_list() -> Vec<AudioObjectID> {
@@ -363,12 +532,7 @@ unsafe extern "C" fn process_list_changed(
     let context = unsafe { &*client_data.cast::<ListenerContext>() };
     let process_objects = process_object_list();
     install_process_listeners(&context.inner, &process_objects);
-    let active = process_objects
-        .iter()
-        .any(|&object| process_is_audible(object));
-    if context.inner.last_active.swap(active, Ordering::Relaxed) != active {
-        (context.inner.sink)(active);
-    }
+    recompute_active(&context.inner);
     0
 }
 
@@ -383,11 +547,37 @@ unsafe extern "C" fn process_output_changed(
     }
     // SAFETY: `client_data` is a retained `Arc<ListenerContext>` registered with this callback.
     let context = unsafe { &*client_data.cast::<ListenerContext>() };
-    let active = process_object_list()
-        .iter()
-        .any(|&object| process_is_audible(object));
-    if context.inner.last_active.swap(active, Ordering::Relaxed) != active {
-        (context.inner.sink)(active);
+    recompute_active(&context.inner);
+    0
+}
+
+unsafe extern "C" fn default_device_changed(
+    _object_id: AudioObjectID,
+    _number_addresses: u32,
+    _addresses: *const AudioObjectPropertyAddress,
+    client_data: *mut c_void,
+) -> OSStatus {
+    if client_data.is_null() {
+        return 0;
     }
+    // SAFETY: `client_data` is a retained `Arc<ListenerContext>` registered with this callback.
+    let context = unsafe { &*client_data.cast::<ListenerContext>() };
+    install_device_listener(&context.inner, client_data);
+    recompute_active(&context.inner);
+    0
+}
+
+unsafe extern "C" fn device_running_changed(
+    _object_id: AudioObjectID,
+    _number_addresses: u32,
+    _addresses: *const AudioObjectPropertyAddress,
+    client_data: *mut c_void,
+) -> OSStatus {
+    if client_data.is_null() {
+        return 0;
+    }
+    // SAFETY: `client_data` is a retained `Arc<ListenerContext>` registered with this callback.
+    let context = unsafe { &*client_data.cast::<ListenerContext>() };
+    recompute_active(&context.inner);
     0
 }

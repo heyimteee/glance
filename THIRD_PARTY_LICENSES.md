@@ -2,7 +2,8 @@
 
 ## MediaRemoteAdapter
 
-Vendored in `vendor/mediaremote-adapter/` and bundled with Glance.
+Vendored in `vendor/mediaremote-adapter/` as the framework, driver script, and
+entitlement test client, and bundled with Glance.
 
 Copyright (c) 2025, Jonas van den Berg and contributors
 

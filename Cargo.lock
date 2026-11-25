@@ -684,7 +684,7 @@ dependencies = [
 
 [[package]]
 name = "glance-app"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "glance-core",
  "glance-macos",
@@ -696,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "glance-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "base64",
  "image",
@@ -709,7 +709,7 @@ dependencies = [
 
 [[package]]
 name = "glance-macos"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "block2 0.6.2",
  "glance-core",
@@ -725,7 +725,7 @@ dependencies = [
 
 [[package]]
 name = "glance-ui"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "glance-core",
  "rune",

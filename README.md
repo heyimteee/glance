@@ -10,7 +10,7 @@
     <img src="https://img.shields.io/badge/Rust-1.100%20%7C%20Edition%202024-0A0B0F?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.100" />
     <img src="https://img.shields.io/badge/UI%20Engine-Rune%20%28Native%20Metal%29-0A0B0F?style=flat-square" alt="Rune Native Metal" />
     <img src="https://img.shields.io/badge/Measured%20Idle%20RAM-16%E2%80%9322%20MB-0EA5E9?style=flat-square" alt="Measured Idle RAM 16-22 MB" />
-    <img src="https://img.shields.io/badge/Status-Active%20Development%20%28v1%29-4F46E5?style=flat-square" alt="Status Active Development" />
+    <img src="https://img.shields.io/badge/Status-Active%20Development%20%28v1.1.0%29-4F46E5?style=flat-square" alt="Status Active Development" />
   </p>
 
   <p>
@@ -34,7 +34,7 @@ Notch utilities stay resident for days at a time. Traditional SwiftUI notch apps
 - **Native Metal, Single Draw Call:** Powered by [Rune](https://github.com/anomalyco/rune)'s native `metal-backend` with precompiled shaders (`uber_native.metallib`), submitting **1 `MTLCommandBuffer`** and **1 instanced uber-quad draw call** per frame — zero offscreen blur passes and zero SwiftUI/CoreAnimation graph churn.
 - **Two-Stage Tier 0 Dormant Mode:** When closed with no active media or alert, Glance hides its overlay (`0` wakes/s, `~0.002%` CPU) with **~0.4 ms** warm reveal, then parks its Metal drawables after 60 seconds of quiet to sit at **~16–18 MB** cold. Once the notch has painted text and media, Rune keeps a fixed 4 MB glyph atlas + 1 MB image atlas warm, so the honest steady state is **~22 MB**, or **≤30 MB** after Settings has been opened once (its runtime is reused for instant reopen).
 - **Bounded Image & Cache Budgets:** Album artwork is decoded off-thread and downscaled to `≤ 180×180 px` (`126 KB` max) with `16×16` OKLCH color extraction (`1 KB`, no `CIContext`); Shelf thumbnails live in a strict **16-item LRU cache** (`≤ 576 KB`).
-- **Zero Eager Bloat, Zero Child Processes:** Settings windows are created lazily and drop their GPU device on close (`release_gpu_when_closed()`); Calendar (`EventKit`) and AirDrop (`NSSharingService`) initialize strictly on demand; Apple Music, Spotify, and IOKit Battery run in-process with zero XPC or Perl subprocesses.
+- **Zero Eager Bloat, No Idle Helper Processes:** Settings windows are created lazily and drop their GPU device on close (`release_gpu_when_closed()`); Calendar (`EventKit`) and AirDrop (`NSSharingService`) initialize strictly on demand; Apple Music, Spotify, and IOKit Battery run in-process. Browser & System Media is the one opt-out-able exception: a bundled BSD-3 MediaRemote helper runs **only while non-system browser/system audio is actually playing**, stops after an 8 s idle grace, and never exists at launch or at idle.
 - **Built-In On-Demand Memory Telemetry:** Ships with an integrated [`procwatch`](https://github.com/anomalyco/rune) monitor inside Settings displaying `ri_phys_footprint`, peak memory, resident size, CPU %, open FDs, and unaccounted-byte leak checks. It samples on open, on Refresh, and after the Trim & Park action; there is no periodic repaint loop.
 
 ### Memory Footprint Target
@@ -45,25 +45,30 @@ Notch utilities stay resident for days at a time. Traditional SwiftUI notch apps
 | **Tier 0b — Deep Dormant (warm caches)** *(after text/media/Settings)* | **~22 MB**, **≤30 MB** with Settings runtime reused | ~15–30 ms | ~0.002% |
 | **Tier 0a — Warm Dormant** *(0–60s quiet, hidden surface)* | **~19–22 MB** | ~0.4 ms | ~0.002% |
 | **Tier 1 — Compact Live Activity** *(320×44 pt pill)* | **~22–25 MB** | Live (0 ms) | < 0.05% *(static)* |
-| **Tier 2 — Expanded Notch** *(680×220 pt interactive)* | **~30–46 MB** | Live (0 ms) | < 0.05% *(static)* |
-| **Settings window open** *(Memory tab, on-demand sample)* | **~43 MB** | n/a | 0% *(no timer)* |
+| **Tier 2 — Expanded Notch** *(640×190 pt interactive)* | **~30–46 MB** | Live (0 ms) | < 0.05% *(static)* |
+| **Settings window open** *(Memory tab, on-demand sample)* | **~42.9–43.5 MB** | n/a | 0% *(no timer)* |
 
 > For comparison, our baseline audit of `TheBoringNotch` measured **365.5 MB** physical footprint (excluding its external `XPC` and `perl` helper processes). See [implementation_plan.md](./implementation_plan.md) for the full forensic breakdown.
+>
+> **v1.1.0 measured on the Apple M4 reference Mac (macOS 27.2.1, built-in Liquid Retina XDR):** the post-#17 v1.1 tree measured deep dormant **16.6 MB**, warm dormant **20.5 MB**, compact **25.24 MB**, expanded **44.91 MB**, and Settings open **42.92 MB** / warm **43.47 MB**, with dirty graphics under 15 MB. The 10-cycle post-churn warmed-deep sample drifted to **34.30 MB** (ceiling 30) on the long-running, loaded host, so the final clean-reboot gate is still pending and 1.1.0 is not declared gate-green yet. See the v1.1 release-gate section in [implementation_plan.md](./implementation_plan.md).
 
 ---
 
 ## Features
 
-### v1 Core Scope
+### v1.1 Scope
 - **Concave Dynamic Notch Shell** — Native non-activating `NSPanel` floating flush above the macOS menu bar (`level = 27`), joining all Spaces including full-screen apps, with exact per-element click-through (`OverlayInput::Regions`), hardware notch geometry detection, and 120 Hz analytic spring physics.
+- **Reliable Hover & Grow Entrance** — A 48×8 pt passive wake band with hysteresis, a 100 ms configurable edge-hover default, synthetic re-arm for a cursor already at the notch, and deliberate-dismissal fencing. The shell opens as a two-frame grow from the exact previous notch geometry (height-led, fixed top/center) and collapses before the overlay resizes; Reduce Motion settles immediately.
 - **Music Live Activity & Controls** — Event-driven Apple Music and Spotify tracking, plus a lazy Browser & System Media source (bundled BSD-3 MediaRemote adapter that runs only while browser/system audio plays), compact mini-art + 4-bar GPU `Live<f32>` spectrum, expanded playback controls, OKLCH ambient gradient tint, and interactive seek scrubber.
 - **Battery Live Activity** — Event-driven IOKit power-source notifications for plug/unplug, charging state, percentage, and Low Power Mode without polling.
-- **File Shelf** — Drag files directly into the notch (`on_drop_files`) to stage temporary items with persisted security-scoped bookmarks, 96 px LRU QuickLook thumbnails, and native drag-out (`drag_out`) into Finder, Mail, or any app.
-- **AirDrop & Quick Share** — Drop files straight onto the notch AirDrop zone or share staged shelf items via macOS's native `NSSharingService`, initialized lazily on use.
-- **Calendar & Reminders** — Lazy `EventKit` integration surfacing today's upcoming events and checkable reminders alongside media controls.
-- **Multi-Monitor & Full-Screen Auto-Hide** — Persistent per-display UUID targeting with automatic screen-change adaptation and full-screen media auto-hide so video playback stays unobstructed.
-- **Lazy Settings & On-Demand `procwatch` Monitor** — Secondary window with zero GPU cost when closed, providing notch tuning and an on-demand process footprint/CPU/FD inspector.
-- **Minimal Permission Footprint** — v1 requires **no Accessibility permission** and **no Camera permission**.
+- **Native Drop Zones & File Shelf** — A Glance-owned AppKit drag destination installs on the notch overlay, routes Finder files, file promises, and bounded image payloads by pointer zone, highlights only the zone under the pointer, and shows a neutral drop-ready rim elsewhere. Shelf items keep persisted security-scoped bookmarks and 96 px LRU QuickLook thumbnails with native drag-out.
+- **AirDrop & Quick Share** — Drop onto the AirDrop zone to start macOS's native `NSSharingService` immediately (never staged onto the Shelf), or share staged shelf items lazily; the sheet is anchored to the overlay and completions/cancels/failures stay in the zone.
+- **Week Calendar & Scrollable Day** — Lazy `EventKit` integration loads one week in a single predicate, shows a seven-date bar with today marker, previous/next-week and Today controls, and a bounded scrollable list of every event/reminder for the selected day with DST-correct day boundaries.
+- **Content-Carrying Tab Capsule** — The active Home/Shelf tab is one matched capsule containing its fill, icon, label, and count, so the destination icon is legible for the entire flight.
+- **Multi-Monitor & Full-Screen Auto-Hide** — Persistent per-display UUID targeting with automatic screen-change adaptation and full-screen media auto-hide so video playback stays unobstructed, including browser media through its real source bundle.
+- **Lazy Settings & On-Demand `procwatch` Monitor** — Secondary window with zero GPU cost when closed, providing notch tuning, Browser & System Media status/memory, and an on-demand process footprint/CPU/FD inspector sampled on open, Refresh, and Trim & Park.
+- **Minimal Permission Footprint** — v1.1 requires **no Accessibility permission** and **no Camera permission**.
+- **Honest Media-Helper Budget** — The helper-off gate preserves the v1 cold/warm ceilings. While browser media is active, Settings discloses the helper's measured memory; the v1.1 reference measurement was **20.5 MB resident / 5.6 MB phys_footprint** while streaming, and helper-inclusive totals are reported as app + helper separately.
 
 ---
 
@@ -98,7 +103,7 @@ stateDiagram-v2
     CompactPill: 320x44 pt live music / battery activity
 
     ExpandedNotch: Tier 2 — Expanded Notch (~30-46 MB)
-    ExpandedNotch: 640x210 pt Home (Music + Calendar) & Shelf (Drop + AirDrop)
+    ExpandedNotch: 640x190 pt Home (Music + Calendar) & Shelf (Drop + AirDrop)
 
     WarmDormant --> DeepDormant: 60s quiet
     WarmDormant --> CompactPill: Media / Battery event
@@ -135,22 +140,37 @@ cargo run -p glance-app --features dev-tooling -- \
 # Build optimized release binary & package Glance.app
 cargo build --release -p glance-app
 ./scripts/bundle-macos.sh
+
+# Run the helper-off memory release gate against dist/Glance.app (macOS)
+./scripts/verify-release-gate.sh
+
+# Build the signed app and Glance-v1.1.0-arm64.dmg installer
+./scripts/package-dmg.sh
 ```
 
 ---
 
 ## Roadmap
 
-### v1 (Current Milestone)
+### v1.1.0 (Current Release)
+- [x] Native overlay drop destination with zone-accurate Shelf/AirDrop highlighting and promise/image payloads
+- [x] 100 ms wake-band hover, synthetic re-arm, two-frame grow entrance, deferred collapse, Reduce Motion
+- [x] Content-carrying matched Home/Shelf tab capsule
+- [x] One-week calendar with seven-date bar, week navigation, Today, day selection, and scrollable schedule
+- [x] Browser & System Media through a lazy, bundled BSD-3 MediaRemote adapter with helper status/memory disclosure
+- [x] Helper-off release gate preserved; helper-on totals reported separately
+- [ ] `Glance-v1.1.0-arm64.dmg` package (ad-hoc signed) — rebuild after the final clean-reboot gate
+
+### v1.0 (Shipped)
 - [x] Architecture blueprint, forensic memory audit & brand identity
-- [ ] Rust workspace scaffold (`1.100.0`) + Rune `metal-backend` integration
-- [ ] Concave `NotchShape` shell, Tier 0 two-stage Dormant mode & passive top-edge wake
-- [ ] Multi-monitor display switching & full-screen media auto-hide
-- [ ] Music live activity & controls (Apple Music / Spotify native)
-- [ ] Battery live activity (IOKit)
-- [ ] File Shelf (`on_drop_files` / `drag_out` / 16-item LRU thumbnails) & AirDrop
-- [ ] Lazy Calendar & Reminders (`EventKit`)
-- [ ] Lazy Settings window & on-demand `procwatch` memory dashboard
+- [x] Rust workspace scaffold (`1.100.0`) + Rune `metal-backend` integration
+- [x] Concave `NotchShape` shell, Tier 0 two-stage Dormant mode & passive top-edge wake
+- [x] Multi-monitor display switching & full-screen media auto-hide
+- [x] Music live activity & controls (Apple Music / Spotify native)
+- [x] Battery live activity (IOKit)
+- [x] File Shelf (`on_drop_files` / `drag_out` / 16-item LRU thumbnails) & AirDrop
+- [x] Lazy Calendar & Reminders (`EventKit`)
+- [x] Lazy Settings window & on-demand `procwatch` memory dashboard
 
 ### v2 (Planned)
 - [ ] On-demand Webcam Mirror via zero-copy `CVMetalTextureCache` (`NativeSurface`)

@@ -19,25 +19,37 @@ providers.
 - Vendor the BSD-3 `MediaRemoteAdapter.framework` and driver script, bundle them in
   `Glance.app/Contents/Resources/MediaRemoteAdapter/`, and ship the BSD-3 notice.
 - Never start the adapter at launch or keep it running all day. A public, event-driven
-  CoreAudio process-object listener watches `IsRunningOutput` for non-system processes.
-  Sustained output (~500 ms) starts the helper; after audio stops it is stopped after an
-  idle grace (8 s).
+  CoreAudio watcher combines process-object listeners with the default output device's
+  `DeviceIsRunningSomewhere` property (a reliable wake-up when a process starts output).
+  Audibility is always confirmed from `kAudioProcessPropertyIsRunningOutput` for a
+  non-system process, so a system-only sound never starts the helper. Sustained output
+  (~500 ms) starts the helper; after audio stops it is stopped after an idle grace (8 s).
 - Stream adapter output as bounded JSON lines (`--no-diff --debounce=250`), decode
   artwork off-main through the existing `<=176×176`, `<=126 KB` pipeline, and drop
   malformed or oversized payloads.
 - Feed tracks through the existing `MediaProvider::MediaRemote` / `source_bundle_id` /
   `source_label` seam (#20). Native-playing still beats system-paused and vice versa.
   Transport continues through the existing MediaRemote command path.
-- Health-check the adapter before each start. A failure marks Browser & System Media
-  `Unavailable` in Settings and suppresses automatic retries for the current macOS
-  version; disabling and re-enabling is the explicit retry.
+- Health-check the adapter before each start with the vendored entitlement test client.
+  A failure marks Browser & System Media `Unavailable` in Settings and suppresses
+  automatic retries for the current macOS version; disabling and re-enabling is the
+  explicit retry.
 - The setting is on by default for fresh installs. A stored opt-out is preserved.
-  Settings shows helper status and measured helper RSS while streaming.
+  Settings shows helper status and measured helper RSS while streaming. Memory is sampled
+  after the first real stream snapshot (not immediately after spawn, when the process is
+  still ~0.1 MB) and refreshed every 5 s while the helper stays active.
 
 ## Consequences
 
-- Browser media costs ~24 MB RSS only while media is actually playing; the helper-off
-  memory gate is unchanged and no helper process exists at idle.
+- Browser media costs **20.5 MB resident / 5.6 MB phys_footprint** while streaming on the
+  reference Mac (measured after stream load with no live Now Playing track; a real-track
+  first-snapshot reading is live QA). The helper-off memory gate is unchanged and no helper
+  process exists at idle. Helper-on totals are reported separately from the v1 deep/warm
+  ceilings (cold 18 / warm 22 MB, post-churn delta < 2 MB); on the long-running loaded
+  reference Mac the post-#17 tree measured compact **25.24 MB** / expanded **44.91 MB**
+  (under the 30/46 ceilings), and Settings open **42.92 MB** / warm **43.47 MB** under the
+  55 MB Settings-open ceiling with dirty graphics below 15 MB. The final clean-reboot gate
+  is still pending.
 - The adapter depends on Apple-signed Perl and private MediaRemote behavior. A macOS
   update can break it; the app fails closed with a visible status instead of retrying.
 - The long-term successor is the v1.2 browser-extension + loopback bridge, which removes

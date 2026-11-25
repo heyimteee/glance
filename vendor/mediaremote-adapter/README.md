@@ -10,6 +10,8 @@ Jonas van den Berg and contributors. See `LICENSE`.
   `perl mediaremote-adapter.pl <framework> stream --no-diff --debounce=250`
   only while non-system audio output is active, and stops it after an idle
   grace.
+- `MediaRemoteAdapterTestClient` — entitlement probe used only by the `test`
+  health check before each helper start.
 
 Glance does not modify the vendor sources. The framework and script are copied
 into `Glance.app/Contents/Resources/MediaRemoteAdapter/` by
