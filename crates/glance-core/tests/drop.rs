@@ -299,7 +299,7 @@ mod machine {
     }
 
     #[test]
-    fn airdrop_zone_drops_are_not_staged_by_this_ticket() {
+    fn airdrop_zone_drops_share_without_staging() {
         let mut session = NotchSession::start(config(), FakePlatform::new(vec![display()]));
         session.dispatch(PlatformEvent::ToggleNotch);
         session.dispatch(PlatformEvent::DropSessionChanged {
@@ -318,13 +318,21 @@ mod machine {
         assert!(session.machine().shelf().is_empty());
         assert!(!session.machine().drop().is_active());
         assert!(
+            session.platform().commands().iter().any(|c| matches!(
+                c,
+                PlatformCommand::ShareItems {
+                    target: glance_core::share::ShareTarget::AirDrop,
+                    ..
+                }
+            )),
+            "ticket #15 routes AirDrop-zone drops to the native share"
+        );
+        assert!(
             !session.platform().commands().iter().any(|c| matches!(
                 c,
-                PlatformCommand::SaveShelf(_)
-                    | PlatformCommand::PrepareShelfItem { .. }
-                    | PlatformCommand::ShareItems { .. }
+                PlatformCommand::SaveShelf(_) | PlatformCommand::PrepareShelfItem { .. }
             )),
-            "ticket #14 must neither stage nor start an AirDrop share"
+            "AirDrop-zone drops must never stage Shelf items"
         );
     }
 
