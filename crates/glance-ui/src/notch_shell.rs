@@ -7,10 +7,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use glance_core::battery::{BatteryAlertKind, BatterySnapshot};
 use glance_core::calendar::{CalendarAuthStatus, CalendarWeekSnapshot};
 use glance_core::config::AppConfig;
-use glance_core::display::{DisplayGeometry, NotchGeometry};
+use glance_core::display::{DisplayGeometry, NotchGeometry, Rect};
 use glance_core::drop::{DropLayout, DropTarget, DropZone};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
 use glance_core::media::{DecodedArtwork, MediaCommand, MediaTrack};
+use glance_core::media_time::{
+    MediaTimeFrame, MediaTimeGeometry, MediaTimeSink, MediaTimeStyle, MediaTimeUpdate,
+    next_update_due,
+};
 use glance_core::motion::MotionSpec;
 use glance_core::platform::{PlatformCommand, PlatformEvent, TimerKind, TrayAction};
 use glance_core::presentation::ShellPresentation;
@@ -23,7 +27,7 @@ use rune::{
     hairline, row, spacer, text,
 };
 
-use crate::music::{MusicLiveVisuals, SCRUBBER_TICK_SECS, SPECTRUM_TICK_SECS};
+use crate::music::{MusicLiveVisuals, SEEK_LABEL_WIDTH, SEEK_TRACK_WIDTH, SPECTRUM_TICK_SECS};
 use crate::{battery, calendar_strip, icons, music, shelf, theme};
 
 pub const KEY_NOTCH_ROOT: &str = "notch-root";
@@ -73,7 +77,13 @@ pub struct NotchShellState {
     shelf_pixel_pool: Vec<Pixels>,
     music_visuals: MusicLiveVisuals,
     next_spectrum_due: Option<f64>,
-    next_scrubber_due: Option<f64>,
+    /// 1 Hz native elapsed/seek wake while the expanded media card is visible and playing.
+    next_media_time_due: Option<f64>,
+    native_media_time_sink: Option<MediaTimeSink>,
+    native_media_time_style: MediaTimeStyle,
+    native_media_time_geometry: Option<MediaTimeGeometry>,
+    native_media_time_active: bool,
+    native_media_time_last: Option<MediaTimeUpdate>,
     /// Two-frame shell presentation: previous geometry first, then the unified grow spring.
     presentation: ShellPresentation,
     /// Collapse commands held until the shell has shrunk into its target shape.
@@ -100,7 +110,12 @@ impl NotchShellState {
             shelf_pixel_pool: Vec::new(),
             music_visuals: MusicLiveVisuals::new(),
             next_spectrum_due: None,
-            next_scrubber_due: None,
+            next_media_time_due: None,
+            native_media_time_sink: None,
+            native_media_time_style: theme::media_time_style(),
+            native_media_time_geometry: None,
+            native_media_time_active: false,
+            native_media_time_last: None,
             presentation: ShellPresentation::default(),
             deferred_collapse: Vec::new(),
             park_settle_frames: 0,
@@ -126,7 +141,12 @@ impl NotchShellState {
             shelf_pixel_pool: Vec::new(),
             music_visuals: MusicLiveVisuals::new(),
             next_spectrum_due: None,
-            next_scrubber_due: None,
+            next_media_time_due: None,
+            native_media_time_sink: None,
+            native_media_time_style: theme::media_time_style(),
+            native_media_time_geometry: None,
+            native_media_time_active: false,
+            native_media_time_last: None,
             presentation: ShellPresentation::default(),
             deferred_collapse: Vec::new(),
             park_settle_frames: 0,
@@ -154,6 +174,126 @@ impl NotchShellState {
 
     pub fn set_command_sink(&mut self, sink: CommandSink) {
         self.command_sink = Some(sink);
+    }
+
+    /// Installs the native elapsed/seek sink (the macOS app wires this to `glance-macos`).
+    pub fn with_native_media_time_sink(mut self, sink: MediaTimeSink) -> Self {
+        self.native_media_time_sink = Some(sink);
+        self
+    }
+
+    pub fn set_native_media_time_sink(&mut self, sink: MediaTimeSink) {
+        self.native_media_time_sink = Some(sink);
+    }
+
+    /// Whether the expanded Home media card is currently showing the native seek row.
+    pub fn native_media_time_visible(&self) -> bool {
+        self.machine.is_expanded()
+            && self.machine.active_tab() == NotchTab::Home
+            && self.machine.media().track().is_some()
+            && !self.presentation.is_collapsing()
+            && (!self.presentation.is_visible() || self.presentation.shows_content(false))
+            && !self.music_visuals.is_scrubbing()
+    }
+
+    /// Whether the last native update was accepted (Rune seek visuals are hidden behind it).
+    pub const fn native_media_time_active(&self) -> bool {
+        self.native_media_time_active
+    }
+
+    pub fn native_media_time_last_update(&self) -> Option<&MediaTimeUpdate> {
+        self.native_media_time_last.as_ref()
+    }
+
+    pub const fn next_media_time_deadline(&self) -> Option<f64> {
+        self.next_media_time_due
+    }
+
+    pub const fn media_time_geometry(&self) -> Option<MediaTimeGeometry> {
+        self.native_media_time_geometry
+    }
+
+    pub fn media_time_style(&self) -> &MediaTimeStyle {
+        &self.native_media_time_style
+    }
+
+    /// Current opacity of the Rune seek fallback (`0` = native layer owns the display).
+    pub fn music_visuals_opacity(&self) -> f32 {
+        self.music_visuals.seek_visual_opacity()
+    }
+
+    /// Layout seam from the expanded card: derives every native box from one laid-out row.
+    pub fn set_media_time_scrubber_layout(&mut self, rect: [f32; 4], tx: &mut Tx) {
+        let row = Rect::new(rect[0], rect[1], rect[2], rect[3]);
+        self.native_media_time_geometry = Some(MediaTimeGeometry::from_scrubber_row(
+            row,
+            SEEK_TRACK_WIDTH,
+            SEEK_LABEL_WIDTH,
+            self.native_media_time_style.track_height,
+        ));
+        self.refresh_native_media_time(tx.clock(), true);
+        if let Some(due) = self.next_media_time_due {
+            tx.wake_at(due);
+        }
+        tx.live_only();
+    }
+
+    /// Recomputes the native frame from [`glance_core::media::PlaybackClock`] and hands it to
+    /// the sink. Pure UI-thread work: no timer, thread or GPU submit is created here.
+    fn refresh_native_media_time(&mut self, now: f64, force: bool) {
+        let Some(sink) = self.native_media_time_sink.clone() else {
+            self.native_media_time_active = false;
+            self.music_visuals.set_native_seek_visible(false);
+            self.next_media_time_due = None;
+            return;
+        };
+
+        if !self.native_media_time_visible() {
+            if !self
+                .native_media_time_last
+                .as_ref()
+                .is_some_and(|update| matches!(update, MediaTimeUpdate::Hide))
+            {
+                let _ = sink(MediaTimeUpdate::Hide);
+                self.native_media_time_last = Some(MediaTimeUpdate::Hide);
+            }
+            self.native_media_time_active = false;
+            self.music_visuals.set_native_seek_visible(false);
+            self.next_media_time_due = None;
+            return;
+        }
+
+        let (Some(geometry), Some(track)) = (
+            self.native_media_time_geometry,
+            self.machine.media().track(),
+        ) else {
+            return;
+        };
+        let frame = MediaTimeFrame::at(track, self.machine.media().clock(), now);
+        let playing = frame.playing;
+        let elapsed = frame.elapsed_secs;
+        let update = MediaTimeUpdate::Show {
+            style: self.native_media_time_style.clone(),
+            geometry,
+            frame,
+        };
+        if force || self.native_media_time_last.as_ref() != Some(&update) {
+            let accepted = sink(update.clone());
+            self.native_media_time_active = accepted;
+            self.music_visuals.set_native_seek_visible(accepted);
+            self.native_media_time_last = Some(update);
+            if !accepted {
+                // No native layer (headless scene or failed install): keep the Rune `Live`
+                // fallback visible and do not arm a timer nothing can display.
+                self.next_media_time_due = None;
+                return;
+            }
+        }
+        self.next_media_time_due = if playing {
+            next_update_due(now, elapsed, true, false)
+        } else {
+            None
+        };
     }
 
     pub const fn machine(&self) -> &NotchMachine {
@@ -285,7 +425,11 @@ impl NotchShellState {
             .media_mut()
             .set_for_scene(track, artwork, now_secs);
         self.next_spectrum_due = None;
-        self.next_scrubber_due = None;
+        self.next_media_time_due = None;
+        self.native_media_time_geometry = None;
+        self.native_media_time_last = None;
+        self.native_media_time_active = false;
+        self.music_visuals.set_native_seek_visible(false);
         self.sync_artwork_pixels();
         self.music_visuals.sync_from_track(
             self.machine.media().track(),
@@ -321,8 +465,10 @@ impl NotchShellState {
             .media()
             .track()
             .map_or(0.0, |t| t.duration_secs);
-        if let Some(target_secs) = self.music_visuals.handle_scrub_drag(drag, duration) {
-            let now = tx.clock();
+        let was_scrubbing = self.music_visuals.is_scrubbing();
+        let target = self.music_visuals.handle_scrub_drag(drag, duration);
+        let now = tx.clock();
+        if let Some(target_secs) = target {
             let _ = self.dispatch(
                 PlatformEvent::MediaTransport {
                     command: MediaCommand::Seek {
@@ -332,7 +478,17 @@ impl NotchShellState {
                 },
                 tx,
             );
-        } else {
+        }
+        let scrubbing = self.music_visuals.is_scrubbing();
+        if target.is_none() && was_scrubbing != scrubbing {
+            // Hide the native layer for the drag (the 120 Hz Rune `Live` preview owns it) and
+            // resync the native frame from the clock when the drag is cancelled.
+            self.refresh_native_media_time(now, true);
+            if let Some(due) = self.next_media_time_due {
+                tx.wake_at(due);
+            }
+        }
+        if target.is_none() {
             tx.live_only();
         }
     }
@@ -349,6 +505,11 @@ impl NotchShellState {
         self.deferred_collapse.clear();
         self.park_settle_frames = 0;
         self.park_settle_dims = None;
+        self.next_media_time_due = None;
+        self.native_media_time_geometry = None;
+        self.native_media_time_last = None;
+        self.native_media_time_active = false;
+        self.music_visuals.set_native_seek_visible(false);
         self.machine.set_phase_for_scene(phase);
     }
 
@@ -375,6 +536,7 @@ impl NotchShellState {
         let effects = self.machine.start_dormant();
         let defer_collapse = self.sync_shell_presentation(prev_phase, prev_dims, tx);
         self.apply_effects(effects, tx, defer_collapse);
+        self.refresh_native_media_time(tx.clock(), true);
         self.machine.phase() != prev_phase
     }
 
@@ -450,18 +612,12 @@ impl NotchShellState {
         let is_compact_music =
             self.machine.is_compact_pill() && !self.machine.battery().has_active_alert();
         let entered_compact_music = is_compact_music && !was_compact_music;
-        let entered_expanded_home = self.machine.is_expanded()
-            && self.machine.active_tab() == NotchTab::Home
-            && (prev_phase != NotchPhase::ExpandedNotch || prev_tab != NotchTab::Home);
 
         if self.machine.is_dormant() {
             self.music_visuals.disarm_spectrum_burst();
             self.next_spectrum_due = None;
-            self.next_scrubber_due = None;
+            self.next_media_time_due = None;
         } else {
-            if entered_expanded_home {
-                self.next_scrubber_due = None;
-            }
             self.music_visuals.sync_from_track(
                 self.machine.media().track(),
                 now,
@@ -470,6 +626,10 @@ impl NotchShellState {
                 self.motion_spec(),
             );
             self.schedule_music_live_tick_if_needed(now, tx);
+        }
+        self.refresh_native_media_time(now, true);
+        if let Some(due) = self.next_media_time_due {
+            tx.wake_at(due);
         }
         self.sync_artwork_pixels();
 
@@ -486,11 +646,9 @@ impl NotchShellState {
     fn schedule_music_live_tick_if_needed(&mut self, now: f64, tx: &mut Tx) {
         if !self.machine.media().is_playing() {
             self.next_spectrum_due = None;
-            self.next_scrubber_due = None;
             return;
         }
         if self.machine.is_compact_pill() && !self.machine.battery().has_active_alert() {
-            self.next_scrubber_due = None;
             if self.music_visuals.is_spectrum_burst_active(now) {
                 let due = now + SPECTRUM_TICK_SECS;
                 self.next_spectrum_due = Some(due);
@@ -498,20 +656,8 @@ impl NotchShellState {
             } else {
                 self.next_spectrum_due = None;
             }
-        } else if self.machine.is_expanded()
-            && self.machine.active_tab() == NotchTab::Home
-            && !self.music_visuals.is_scrubbing()
-        {
-            self.next_spectrum_due = None;
-            let due = self
-                .next_scrubber_due
-                .filter(|&d| d > now)
-                .unwrap_or(now + SCRUBBER_TICK_SECS);
-            self.next_scrubber_due = Some(due);
-            tx.wake_at(due);
         } else {
             self.next_spectrum_due = None;
-            self.next_scrubber_due = None;
         }
     }
 
@@ -637,7 +783,13 @@ impl NotchShellState {
                 self.music_visuals.clear_artwork();
                 self.music_visuals.disarm_spectrum_burst();
                 self.next_spectrum_due = None;
-                self.next_scrubber_due = None;
+                self.next_media_time_due = None;
+                self.native_media_time_active = false;
+                self.music_visuals.set_native_seek_visible(false);
+                if let Some(sink) = self.native_media_time_sink.clone() {
+                    let _ = sink(MediaTimeUpdate::Hide);
+                    self.native_media_time_last = Some(MediaTimeUpdate::Hide);
+                }
                 if let Some(sink) = &self.command_sink {
                     sink(PlatformCommand::TrimEphemeralCaches);
                 }
@@ -742,9 +894,22 @@ impl NotchShellState {
             }
         }
 
+        // Native elapsed/seek: one wake at the next whole second while the expanded media
+        // card is visible and playing. This updates only the small AppKit layer, so it never
+        // commits a Rune/Metal frame; paused or hidden playback leaves no deadline at all.
+        if let Some(due) = self.next_media_time_due {
+            if now + EPS >= due {
+                self.refresh_native_media_time(now, true);
+                if let Some(next) = self.next_media_time_due {
+                    tx.wake_at(next);
+                }
+            } else {
+                tx.wake_at(due);
+            }
+        }
+
         if self.machine.media().is_playing() {
             if self.machine.is_compact_pill() && !self.machine.battery().has_active_alert() {
-                self.next_scrubber_due = None;
                 if self.music_visuals.has_spectrum_burst() {
                     let due = self.next_spectrum_due.unwrap_or(now);
                     if now + EPS >= due {
@@ -765,37 +930,11 @@ impl NotchShellState {
                 } else {
                     self.next_spectrum_due = None;
                 }
-            } else if self.machine.is_expanded()
-                && self.machine.active_tab() == NotchTab::Home
-                && !self.music_visuals.is_scrubbing()
-                && let Some(track) = self.machine.media().track()
-            {
-                self.next_spectrum_due = None;
-                match self.next_scrubber_due {
-                    Some(due) if now + EPS < due => {
-                        tx.wake_at(due);
-                    }
-                    _ => {
-                        self.music_visuals.tick_scrubber(
-                            track,
-                            now,
-                            Some(self.machine.media().clock()),
-                        );
-                        if !changed {
-                            tx.live_only();
-                        }
-                        let next_due = now + SCRUBBER_TICK_SECS;
-                        self.next_scrubber_due = Some(next_due);
-                        tx.wake_at(next_due);
-                    }
-                }
             } else {
                 self.next_spectrum_due = None;
-                self.next_scrubber_due = None;
             }
         } else {
             self.next_spectrum_due = None;
-            self.next_scrubber_due = None;
         }
 
         changed

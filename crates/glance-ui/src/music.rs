@@ -59,10 +59,9 @@ const SEEK_THUMB_TOP: f32 = (SEEK_HIT_HEIGHT - SEEK_THUMB_SIZE) * 0.5;
 
 /// Cadence for the compact equalizer's kinetic intro burst (`30 Hz` via `tx.live_only()`).
 pub const SPECTRUM_TICK_SECS: f64 = 1.0 / 30.0;
-/// Hands-off expanded playback scrubber cadence (`15.0 s` so Apple Silicon AGX reclaims its
-/// unmapped graphics driver pool completely between ticks without spiking to 135 MB; interactive
-/// drag scrubbing stays 120 Hz zero-commit `Live` and opening the notch syncs immediately).
-pub const SCRUBBER_TICK_SECS: f64 = 15.0;
+
+/// Width of each time label beside the interactive seek track (`26 pt`).
+pub const SEEK_LABEL_WIDTH: f32 = 26.0;
 
 /// GPU-side live handles for the Music vertical slice.
 ///
@@ -74,6 +73,7 @@ pub struct MusicLiveVisuals {
     spectrum_bars: [Live<[f32; 4]>; 4],
     seek_fill_rect: Live<[f32; 4]>,
     seek_thumb_rect: Live<[f32; 4]>,
+    seek_visual_opacity: Live<f32>,
     elapsed_label: LiveText,
     duration_label: LiveText,
     seek_track_width: f32,
@@ -101,6 +101,7 @@ impl MusicLiveVisuals {
             spectrum_bars: std::array::from_fn(|i| Live::new(spectrum_bar_rect(i, 4.5))),
             seek_fill_rect: Live::new([0.0, SEEK_TRACK_TOP, 0.0, SEEK_TRACK_HEIGHT]),
             seek_thumb_rect: Live::new([0.0, SEEK_THUMB_TOP, SEEK_THUMB_SIZE, SEEK_THUMB_SIZE]),
+            seek_visual_opacity: Live::new(1.0),
             elapsed_label: LiveText::new("0:00"),
             duration_label: LiveText::new("0:00"),
             seek_track_width: SEEK_TRACK_WIDTH,
@@ -120,6 +121,19 @@ impl MusicLiveVisuals {
 
     pub const fn has_spectrum_burst(&self) -> bool {
         self.spectrum_burst_until.is_some()
+    }
+
+    /// Opacity of the Rune seek fill/thumb/time labels (`0` while the native layer covers them,
+    /// `1` while dragging or when no native layer accepted the update).
+    pub fn seek_visual_opacity(&self) -> f32 {
+        self.seek_visual_opacity.get()
+    }
+
+    /// Hides or restores the Rune seek visuals as one GPU-only `Live` update.
+    pub fn set_native_seek_visible(&self, native_visible: bool) {
+        let _ = self
+            .seek_visual_opacity
+            .set(if native_visible { 0.0 } else { 1.0 });
     }
 
     pub fn is_spectrum_burst_active(&self, now_secs: f64) -> bool {
@@ -274,18 +288,6 @@ impl MusicLiveVisuals {
         for (i, &h) in SPECTRUM_PAUSED_HEIGHTS.iter().enumerate() {
             let _ = self.spectrum_bars[i].set(spectrum_bar_rect(i, h));
         }
-    }
-
-    /// Updates expanded seek bar fill, thumb position, and `LiveText` time labels while playing.
-    pub fn tick_scrubber(&self, track: &MediaTrack, now_secs: f64, clock: Option<&PlaybackClock>) {
-        if self.scrub_fraction.is_some() {
-            return;
-        }
-        let elapsed = clock
-            .map(|clock| clock.elapsed_at(now_secs))
-            .unwrap_or_else(|| track.estimated_position_at(now_secs));
-        let frac = progress_fraction(elapsed, track.duration_secs);
-        self.apply_seek_visuals(frac, elapsed, track.duration_secs);
     }
 
     /// Handles pointer down/move/up dragging on the interactive seek scrubber at full 120 Hz.
@@ -609,7 +611,8 @@ fn build_player_card(state: &NotchShellState) -> El {
                 .absolute(0.0, 0.0)
                 .radius(1.5)
                 .fill(theme::ink_primary().alpha(0.84))
-                .live_rect(&visuals.seek_fill_rect),
+                .live_rect(&visuals.seek_fill_rect)
+                .live_opacity(&visuals.seek_visual_opacity),
         )
         .child(
             el().key(KEY_MUSIC_SEEK_THUMB)
@@ -624,23 +627,26 @@ fn build_player_card(state: &NotchShellState) -> El {
                     color: Color::BLACK.alpha(0.45),
                     inset: false,
                 })
-                .live_rect(&visuals.seek_thumb_rect),
+                .live_rect(&visuals.seek_thumb_rect)
+                .live_opacity(&visuals.seek_visual_opacity),
         );
 
     let elapsed_el = text("")
         .live_text(&visuals.elapsed_label)
         .font(TextStyle::new(9.5, 500.0))
         .color(theme::ink_secondary())
-        .w(26.0)
-        .single_line();
+        .w(SEEK_LABEL_WIDTH)
+        .single_line()
+        .live_opacity(&visuals.seek_visual_opacity);
 
     let duration_el = text("")
         .live_text(&visuals.duration_label)
         .font(TextStyle::new(9.5, 500.0))
         .color(theme::ink_tertiary())
-        .w(26.0)
+        .w(SEEK_LABEL_WIDTH)
         .align(rune::Align::End)
-        .single_line();
+        .single_line()
+        .live_opacity(&visuals.seek_visual_opacity);
 
     let scrubber_row = row()
         .w_full()
@@ -650,7 +656,12 @@ fn build_player_card(state: &NotchShellState) -> El {
         .gap(6.0)
         .child(elapsed_el)
         .child(seek_track)
-        .child(duration_el);
+        .child(duration_el)
+        // The native layer follows this row's laid-out rect; the handler only moves native
+        // values, so it never re-runs the memoized card.
+        .on_layout_tx(|s: &mut NotchShellState, rect: [f32; 4], tx| {
+            s.set_media_time_scrubber_layout(rect, tx);
+        });
 
     // Tactile transport bar with warm-platinum Play/Pause hero disc and dark inverse glyph.
     let active_tint = theme::accent_platinum();
