@@ -124,6 +124,26 @@ fn reduced_motion_skips_the_priming_frame_and_shows_content_immediately() {
 }
 
 #[test]
+fn reduced_motion_collapse_finishes_on_the_first_advance_without_the_260ms_hold() {
+    let mut presentation = ShellPresentation::default();
+    presentation.set_motion(MotionSpec::reduced());
+    presentation.begin_expand(compact(), expanded(), 20.0);
+    presentation.advance(20.0);
+    presentation.advance(20.0 + PRIME_RETARGET_SECS);
+
+    assert!(presentation.begin_collapse(expanded(), closed(), 21.0));
+    assert_eq!(
+        presentation.next_deadline(),
+        Some(21.0),
+        "Reduce Motion must hand off immediately, not after the full-motion settle"
+    );
+    let tick = presentation.advance(21.0);
+    assert!(tick.collapse_finished);
+    assert_eq!(presentation.mode(), ShellPresentationMode::Idle);
+    assert_eq!(presentation.dimensions(), None);
+}
+
+#[test]
 fn collapse_renders_the_target_shape_until_the_settle_deadline() {
     let mut presentation = ShellPresentation::default();
     presentation.begin_expand(compact(), expanded(), 20.0);

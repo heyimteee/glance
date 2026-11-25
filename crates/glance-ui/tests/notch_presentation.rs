@@ -352,11 +352,24 @@ fn reduced_motion_settles_on_the_expanded_shape_without_a_grow_trace() {
     rt.set_system_reduced_motion(true);
     expand_from_compact(&mut rt);
 
+    assert!(
+        rt.state.reduced_motion(),
+        "view must record the system Reduce Motion preference for dispatch"
+    );
     rt.frame(1.0 / 120.0);
     let (first, _) = rt
         .presented(KEY_NOTCH_SILHOUETTE)
         .expect("reduced motion shows the shell immediately");
     rect_approx(first, [20.0, 0.0, 640.0, 190.0], 0.6);
+    assert!(
+        rt.state.presentation().motion().is_reduced(),
+        "the shell presentation must consume the reduced spec, not the full spring"
+    );
+    assert_eq!(
+        rt.state.presentation().motion().content_mount_delay_secs,
+        0.0,
+        "Reduce Motion must not reintroduce a content gate"
+    );
     assert!(
         rt.presented(KEY_NOTCH_CONTENT).is_some(),
         "reduced motion mounts the expanded content with the shell"
@@ -368,6 +381,51 @@ fn reduced_motion_settles_on_the_expanded_shape_without_a_grow_trace() {
             .expect("reduced motion keeps the shell");
         rect_approx(rect, [20.0, 0.0, 640.0, 190.0], 0.6);
     }
+}
+
+#[test]
+fn reduce_motion_collapse_skips_the_260ms_hold() {
+    let (mut rt, commands) = make_runtime();
+    rt.set_system_reduced_motion(true);
+    expand_from_compact(&mut rt);
+    step_seconds(&mut rt, 0.6);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::ExpandedNotch);
+    assert!(rt.state.presentation().motion().is_reduced());
+    assert_eq!(
+        rt.state.presentation().motion().collapse_settle_secs,
+        0.0,
+        "Reduce Motion lands the collapse without the full-motion hold"
+    );
+
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaActivityChanged { active: false }, tx);
+    });
+    commands.lock().expect("commands lock").clear();
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    });
+
+    // The first frame dispatches Escape and starts the collapse; the next poll advances the
+    // reduced spec's zero settle and releases the deferred warm handoff. The full-motion path
+    // would still be shrinking for 260 ms.
+    rt.frame(1.0 / 120.0);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::WarmDormant);
+    assert!(
+        rt.presented(KEY_NOTCH_SILHOUETTE).is_none(),
+        "the reduced collapse must not keep the shell visible for 260 ms"
+    );
+    let log = commands.lock().expect("commands lock");
+    assert!(
+        log.contains(&PlatformCommand::EnterWarmDormant),
+        "the warm handoff must run on the first frame after a reduced collapse"
+    );
+    assert!(log.iter().any(|cmd| matches!(
+        cmd,
+        PlatformCommand::ResizeOverlay { width, height }
+            if (*width, *height) == NotchDimensions::warm_dormant_canvas_size()
+    )));
 }
 
 #[test]

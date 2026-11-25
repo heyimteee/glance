@@ -415,7 +415,7 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
     let mut spectrum = el()
         .key(KEY_COMPACT_SPECTRUM)
         .size(16.0, SPECTRUM_HEIGHT)
-        .motion(state.motion_spec().media_spectrum);
+        .motion(state.motion_spec_for(state.reduced_motion()).media_spectrum);
     for (idx, live_bar) in visuals.spectrum_bars.iter().enumerate() {
         spectrum = spectrum.child(
             el().key(format!("music-spectrum-bar-{idx}"))

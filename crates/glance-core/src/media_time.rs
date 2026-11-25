@@ -29,6 +29,23 @@ pub const NATIVE_MEDIA_TIME_MIN_DELAY_SECS: f64 = 0.05;
 /// Guard added past each whole-second boundary so a floating-point `elapsed` a hair below the
 /// boundary never schedules a second wake in the same second.
 pub const NATIVE_MEDIA_TIME_BOUNDARY_GUARD_SECS: f64 = 0.002;
+/// Slowest playback rate the native cadence divides by (`0.1×`).
+pub const NATIVE_MEDIA_TIME_RATE_MIN: f64 = 0.1;
+/// Fastest playback rate the native cadence divides by (`8×`).
+pub const NATIVE_MEDIA_TIME_RATE_MAX: f64 = 8.0;
+
+/// Clamps a provider playback rate into the range the native cadence can schedule.
+///
+/// Media seconds advance by this rate per wall second, so the delay to the next whole media
+/// second is divided by it. Missing, paused (`0.0`) and non-finite rates fall back to `1×`
+/// rather than arming an unbounded timer.
+pub fn clamp_playback_rate(playback_rate: f64) -> f64 {
+    if playback_rate.is_finite() && playback_rate > 0.0 {
+        playback_rate.clamp(NATIVE_MEDIA_TIME_RATE_MIN, NATIVE_MEDIA_TIME_RATE_MAX)
+    } else {
+        1.0
+    }
+}
 
 /// Straight sRGB components in `0.0..=1.0` for `CGColor`/`CALayer`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -191,16 +208,21 @@ pub enum MediaTimeUpdate {
 /// visible, so headless scenes and a failed native install never show a blank seek row.
 pub type MediaTimeSink = std::sync::Arc<dyn Fn(MediaTimeUpdate) -> bool + Send + Sync>;
 
-/// Next whole-second boundary of the displayed position, or a `4 Hz` tick while scrubbing.
+/// Next whole-second boundary of the displayed position in wall time, or a `4 Hz` tick while
+/// scrubbing.
 ///
-/// Whole-second scheduling means every wake lands exactly when the label must change, so the
-/// label never trails real playback by an arbitrary fraction of a second. Paused or stopped
-/// playback returns `None`: no timer is armed.
+/// Media seconds advance `playback_rate` times faster (or slower) than wall seconds, so the
+/// delay to the next whole media second is divided by the rate: `2×` arms a ~0.5 s tick and
+/// `0.5×` arms a ~2 s tick. Without that division a `2×` label skips every other second while
+/// a `0.5×` label wakes twice for an unchanged second. Whole-second scheduling still means
+/// every wake lands exactly when the label must change. Paused or stopped playback returns
+/// `None`: no timer is armed.
 pub fn next_update_due(
     now_secs: f64,
     elapsed_secs: f64,
     playing: bool,
     scrubbing: bool,
+    playback_rate: f64,
 ) -> Option<f64> {
     if !now_secs.is_finite() {
         return None;
@@ -217,7 +239,9 @@ pub fn next_update_due(
         0.0
     };
     let fraction = position - position.floor();
-    let delay = (1.0 - fraction).max(0.0) + NATIVE_MEDIA_TIME_BOUNDARY_GUARD_SECS;
+    let media_delay = (1.0 - fraction).max(0.0);
+    let wall_delay = media_delay / clamp_playback_rate(playback_rate);
+    let delay = wall_delay + NATIVE_MEDIA_TIME_BOUNDARY_GUARD_SECS;
     Some(now_secs + delay.max(NATIVE_MEDIA_TIME_MIN_DELAY_SECS))
 }
 
