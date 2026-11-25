@@ -41,8 +41,8 @@ mod imp {
         window.setMovableByWindowBackground(true);
     }
 
-    /// Enables native movement for the window with `window_number` (or the key window when the
-    /// native number is not known yet). Returns whether a window was found.
+    /// Enables native movement for the window with `window_number`. Returns whether the window
+    /// was found; a missing number never falls back to an unrelated window.
     pub fn enable_settings_window_movement(window_number: Option<u32>) -> bool {
         let Some(mtm) = MainThreadMarker::new() else {
             return false;
