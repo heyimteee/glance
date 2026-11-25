@@ -84,6 +84,30 @@ fn find_element_rect(tree: &Value, key: &str) -> [f64; 4] {
     ]
 }
 
+fn find_element_text(tree: &Value, key: &str) -> String {
+    let elements = tree["elements"].as_array().expect("elements array");
+    let el = elements
+        .iter()
+        .find(|e| e["key"].as_str() == Some(key))
+        .unwrap_or_else(|| panic!("missing element with key {key:?} in tree"));
+    el["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing text for element {key:?}"))
+        .to_string()
+}
+
+fn find_element_label(tree: &Value, key: &str) -> String {
+    let elements = tree["elements"].as_array().expect("elements array");
+    let el = elements
+        .iter()
+        .find(|e| e["key"].as_str() == Some(key))
+        .unwrap_or_else(|| panic!("missing element with key {key:?} in tree"));
+    el["label"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing label for element {key:?}"))
+        .to_string()
+}
+
 fn assert_rect_approx(actual: [f64; 4], expected: [f64; 4], eps: f64) {
     for i in 0..4 {
         assert!(
@@ -479,6 +503,11 @@ fn headless_compact_music_scene_renders_metal_png_with_art_and_4bar_spectrum() {
         [180.0, 0.0, 320.0, 38.0],
         0.5,
     );
+    assert_eq!(
+        find_element_label(&tree, "notch-compact-inner"),
+        "Spotify",
+        "compact pill must expose the real source label to accessibility"
+    );
     let core = find_element_rect(&tree, "notch-core");
     assert_rect_contained_in(
         find_element_rect(&tree, "music-compact-art"),
@@ -519,6 +548,11 @@ fn headless_expanded_music_scenes_render_player_and_handle_scripted_controls() {
         find_element_rect(&tree, "notch-silhouette"),
         [20.0, 0.0, 640.0, 190.0],
         0.5,
+    );
+    assert_eq!(
+        find_element_text(&tree, "music-source-label"),
+        "Spotify",
+        "playing provider label must use the real source label"
     );
     let card = find_element_rect(&tree, "slot-media");
     for key in [
@@ -584,10 +618,72 @@ fn headless_expanded_music_scenes_render_player_and_handle_scripted_controls() {
     assert_valid_png(&paused_snap);
     let paused_tree = read_tree(&paused_tree_path);
     assert_zero_blurs_and_warnings(&paused_tree);
+    assert_eq!(
+        find_element_text(&paused_tree, "music-source-label"),
+        "Paused"
+    );
     assert_rect_contained_in(
         find_element_rect(&paused_tree, "music-expanded-art"),
         find_element_rect(&paused_tree, "slot-media"),
         "music-expanded-art",
+    );
+}
+
+#[test]
+fn headless_system_now_playing_scenes_show_real_source_labels() {
+    let tmp = TempDir::new("system-media");
+    let compact_snap = tmp.path().join("compact-music-system.png");
+    let compact_tree_path = tmp.path().join("compact-music-system.json");
+    run_glance(&[
+        "--scene",
+        "compact-music-system",
+        "--snap",
+        compact_snap.to_str().expect("utf8 snap path"),
+        "--tree",
+        compact_tree_path.to_str().expect("utf8 tree path"),
+    ]);
+    assert_valid_png(&compact_snap);
+    let compact_tree = read_tree(&compact_tree_path);
+    assert_zero_blurs_and_warnings(&compact_tree);
+    assert_eq!(
+        find_element_label(&compact_tree, "notch-compact-inner"),
+        "Helium"
+    );
+
+    let system_snap = tmp.path().join("expanded-music-system.png");
+    let system_tree_path = tmp.path().join("expanded-music-system.json");
+    run_glance(&[
+        "--scene",
+        "expanded-music-system",
+        "--snap",
+        system_snap.to_str().expect("utf8 snap path"),
+        "--tree",
+        system_tree_path.to_str().expect("utf8 tree path"),
+    ]);
+    assert_valid_png(&system_snap);
+    let system_tree = read_tree(&system_tree_path);
+    assert_zero_blurs_and_warnings(&system_tree);
+    assert_eq!(
+        find_element_text(&system_tree, "music-source-label"),
+        "Helium"
+    );
+
+    let unknown_snap = tmp.path().join("expanded-music-unknown.png");
+    let unknown_tree_path = tmp.path().join("expanded-music-unknown.json");
+    run_glance(&[
+        "--scene",
+        "expanded-music-unknown",
+        "--snap",
+        unknown_snap.to_str().expect("utf8 snap path"),
+        "--tree",
+        unknown_tree_path.to_str().expect("utf8 tree path"),
+    ]);
+    assert_valid_png(&unknown_snap);
+    let unknown_tree = read_tree(&unknown_tree_path);
+    assert_zero_blurs_and_warnings(&unknown_tree);
+    assert_eq!(
+        find_element_text(&unknown_tree, "music-source-label"),
+        "Now Playing"
     );
 }
 
