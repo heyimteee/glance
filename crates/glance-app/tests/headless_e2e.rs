@@ -228,6 +228,19 @@ fn headless_expanded_scenes_render_metal_png_and_exact_expanded_bounds() {
     assert_zero_blurs_and_warnings(&tree);
     assert!(has_element(&tree, "slot-media"));
     assert!(has_element(&tree, "slot-calendar"));
+    assert!(
+        has_element(&tree, "tab-active-capsule"),
+        "the expanded snapshot must render the single matched active tab capsule"
+    );
+    assert!(
+        !has_element(&tree, "tab-active-pill-bg"),
+        "the old sibling pill background must not render"
+    );
+    assert_eq!(
+        find_element_text(&tree, "tab-home-label"),
+        "Home",
+        "the active capsule carries the Home label"
+    );
 
     assert_rect_approx(
         find_element_rect(&tree, "notch-silhouette"),
