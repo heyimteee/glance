@@ -13,6 +13,9 @@
 //!   instanced Metal uber pass.
 //! - Zero background timers: the Memory & Performance sample runs on open, on Refresh, and on
 //!   the Trim & Park follow-up only. No periodic `Tx::wake_at` keeps the window repainting.
+//! - The current footprint is never the first-paint compositor peak: an open/show shows a
+//!   neutral `Measuring…` placeholder until the single one-shot settle sample lands, while the
+//!   immediate sample still feeds the lifetime peak, subsystem gauges and sample sequence.
 
 use std::sync::Arc;
 
@@ -46,6 +49,11 @@ pub const FORCE_DORMANT_FOLLOWUP_SECS: f64 = 0.30;
 /// One-shot delay after the Memory tab becomes visible, so the readout settles past the
 /// Settings window's first-paint compositor peak. Never rescheduled into a periodic loop.
 pub const SETTLE_SAMPLE_SECS: f64 = 2.5;
+
+/// Neutral placeholder shown as `CURRENT FOOTPRINT` until the one-shot settle sample lands.
+/// The immediate sample still feeds the lifetime peak, subsystem gauges and sample sequence,
+/// but its compositor-inflated value is never presented as the current footprint.
+pub const MEASURING_FOOTPRINT_LABEL: &str = "Measuring…";
 
 const PRIVACY_CALENDARS_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars";
@@ -140,6 +148,9 @@ pub struct SettingsWindowState {
     settle_sample_due: Option<f64>,
     /// One rapid follow-up sample after "Trim & Park Now"; never rescheduled.
     rapid_sample_due: Option<f64>,
+    /// `true` after an open/show until the one-shot settle sample lands: the current footprint
+    /// renders as [`MEASURING_FOOTPRINT_LABEL`] instead of the first-paint compositor peak.
+    measuring_footprint: bool,
     /// First unaccounted-bytes sample after the current open, so the live readout can show a
     /// true leak delta instead of the absolute OS/Metal floor.
     unaccounted_baseline: Option<i64>,
@@ -163,6 +174,7 @@ impl SettingsWindowState {
             sample_seq: 0,
             settle_sample_due: None,
             rapid_sample_due: None,
+            measuring_footprint: false,
             unaccounted_baseline: None,
             motion_preview_on: false,
         }
@@ -212,6 +224,43 @@ impl SettingsWindowState {
         self.settle_sample_due.is_some() || self.rapid_sample_due.is_some()
     }
 
+    /// True while the Memory tab is waiting for its one-shot settle sample after an open/show.
+    pub const fn is_measuring(&self) -> bool {
+        self.measuring_footprint
+    }
+
+    /// The value the Memory tab currently shows as `CURRENT FOOTPRINT`. `None` while measuring,
+    /// so neither the UI nor the release gate can ever publish the first-paint peak.
+    pub fn displayed_current_mb(&self) -> Option<f64> {
+        if self.measuring_footprint {
+            None
+        } else {
+            Some(self.model.telemetry().footprint_mb())
+        }
+    }
+
+    /// Budget shown by the Memory tab: the 55 MB Settings-open ceiling, not the notch-phase
+    /// ceiling. The visible Settings window is part of the measured footprint, so comparing
+    /// ~43 MB against Deep Dormant's 18 MB would falsely flag it over budget. The notch phase
+    /// stays visible as a separate label.
+    pub const fn memory_budget_ceiling_mb(&self) -> f64 {
+        V1MemoryCeilings::SETTINGS_OPEN_MB
+    }
+
+    /// Fraction of the Settings-open budget consumed by the current footprint.
+    pub fn memory_budget_ratio(&self) -> f64 {
+        self.model
+            .telemetry()
+            .ceiling_ratio_for(self.memory_budget_ceiling_mb())
+    }
+
+    /// Health of the Memory tab readout against the Settings-open budget.
+    pub fn memory_budget_health(&self) -> BudgetHealth {
+        self.model
+            .telemetry()
+            .budget_health_for_ceiling(self.memory_budget_ceiling_mb())
+    }
+
     /// Configures deterministic scene state for headless `--window settings --scene ...` snaps.
     pub fn set_for_scene(
         &mut self,
@@ -223,6 +272,7 @@ impl SettingsWindowState {
         telemetry: MemoryTelemetry,
     ) {
         self.cancel_telemetry_timers();
+        self.measuring_footprint = false;
         self.model.set_visible(false);
         self.model.select_tab(tab);
         self.model
@@ -231,17 +281,21 @@ impl SettingsWindowState {
     }
 
     /// Opens Settings visibly onto `tab`: one immediate sample plus one one-shot settle sample
-    /// when the Memory tab is showing.
+    /// when the Memory tab is showing. The immediate value stays hidden from the current
+    /// footprint until the settle sample lands, so the first-paint compositor peak is never
+    /// rendered as `CURRENT FOOTPRINT`.
     pub fn open_on_tab(&mut self, tab: SettingsTab, tx: &mut Tx) {
         self.model.set_visible(true);
         self.model.select_tab(tab);
-        self.sample_if_visible(tx);
+        self.sample_if_visible(tx, true);
     }
 
-    /// Switches tabs interactively from the sidebar.
+    /// Switches tabs interactively from the sidebar. Entering the Memory tab samples
+    /// immediately and shows that value; the window has already painted, so no compositor
+    /// first-paint peak is involved.
     pub fn select_tab(&mut self, tab: SettingsTab, tx: &mut Tx) {
         if self.model.select_tab(tab) {
-            self.sample_if_visible(tx);
+            self.sample_if_visible(tx, false);
         }
     }
 
@@ -252,9 +306,12 @@ impl SettingsWindowState {
         }
         self.model.set_visible(visible);
         if visible {
-            self.sample_if_visible(tx);
+            // A hidden window is destroyed and recreated on show, so its first paint has the
+            // same compositor peak: measure again before publishing a current footprint.
+            self.sample_if_visible(tx, true);
         } else {
             self.cancel_telemetry_timers();
+            self.measuring_footprint = false;
             tx.settle();
         }
     }
@@ -263,6 +320,7 @@ impl SettingsWindowState {
     pub fn handle_close(&mut self, tx: &mut Tx) {
         self.model.set_visible(false);
         self.cancel_telemetry_timers();
+        self.measuring_footprint = false;
         self.unaccounted_baseline = None;
         tx.settle();
     }
@@ -300,29 +358,39 @@ impl SettingsWindowState {
 
     /// Samples once when the Memory tab becomes visible and schedules exactly one settle sample.
     /// Every hide, close or tab change cancels it; a fired sample schedules nothing further.
-    fn sample_if_visible(&mut self, tx: &mut Tx) {
+    /// `hold_current_display` is set on an open/show so the immediate sample only feeds the
+    /// lifetime peak and gauges until the settle sample replaces the measuring placeholder.
+    fn sample_if_visible(&mut self, tx: &mut Tx, hold_current_display: bool) {
         self.cancel_telemetry_timers();
         if self.model.should_poll_telemetry() {
+            self.measuring_footprint = hold_current_display;
             let _ = self.sample_now();
             let settle_due = tx.clock() + SETTLE_SAMPLE_SECS;
             self.settle_sample_due = Some(settle_due);
             tx.wake_at(settle_due);
+        } else {
+            self.measuring_footprint = false;
         }
     }
 
-    /// Samples the live telemetry on demand (Refresh); no background timer follows.
+    /// Samples the live telemetry on demand (Refresh) and shows the value immediately; no
+    /// background timer follows. Any pending settle sample still fires once.
     pub fn refresh_telemetry(&mut self, _tx: &mut Tx) {
         if self.model.should_poll_telemetry() {
             let _ = self.sample_now();
+            self.measuring_footprint = false;
         }
     }
 
-    /// Triggers Force Deep Dormant + trims caches and schedules a rapid +300 ms follow-up sample
-    /// so the live telemetry cockpit visibly reflects the drop right after parking Metal.
+    /// Triggers Force Deep Dormant + trims caches, shows an immediate sample, and schedules a
+    /// rapid +300 ms follow-up sample so the live cockpit visibly reflects the drop right after
+    /// parking Metal.
     pub fn trigger_force_deep_dormant(&mut self, tx: &mut Tx) {
         let action = self.model.force_deep_dormant();
         self.emit(Some(action));
         if self.model.should_poll_telemetry() {
+            let _ = self.sample_now();
+            self.measuring_footprint = false;
             let rapid_due = tx.clock() + FORCE_DORMANT_FOLLOWUP_SECS;
             self.rapid_sample_due = Some(rapid_due);
             tx.wake_at(rapid_due);
@@ -335,6 +403,7 @@ impl SettingsWindowState {
         const EPS: f64 = 1e-6;
         if !self.model.should_poll_telemetry() {
             self.cancel_telemetry_timers();
+            self.measuring_footprint = false;
             return false;
         }
         let settle_ready = self.settle_sample_due.is_some_and(|due| now + EPS >= due);
@@ -346,6 +415,7 @@ impl SettingsWindowState {
             self.rapid_sample_due = None;
         }
         if settle_ready || rapid_ready {
+            self.measuring_footprint = false;
             return self.sample_now();
         }
         match (self.settle_sample_due, self.rapid_sample_due) {
@@ -1715,14 +1785,48 @@ fn media_and_calendar_tab(
 
 fn memory_and_performance_tab(state: &SettingsWindowState, palette: &theme::Palette) -> El {
     let t = state.model.telemetry();
-    let health = t.budget_health();
-    let health_tint = health_color(palette, health);
-    let ratio = t.ceiling_ratio().clamp(0.0, 1.0) as f32;
+    let measuring = state.is_measuring();
+    let displayed_mb = state.displayed_current_mb();
+    // Settings is visible and part of the footprint, so its cockpit uses the 55 MB
+    // Settings-open budget. The notch phase remains a separate badge.
+    let settings_ceiling_mb = state.memory_budget_ceiling_mb();
+    let health = state.memory_budget_health();
+    // While measuring, nothing derived from the immediate sample is presented as the current
+    // footprint or budget health: the status dot and cockpit bar stay neutral.
+    let health_tint = if measuring {
+        palette.ink_tertiary
+    } else {
+        health_color(palette, health)
+    };
+    let ratio = if measuring {
+        0.0
+    } else {
+        state.memory_budget_ratio().clamp(0.0, 1.0) as f32
+    };
 
-    let bar_fill_w = (COCKPIT_BAR_WIDTH * ratio).clamp(
-        if t.footprint_bytes > 0 { 4.0 } else { 0.0 },
-        COCKPIT_BAR_WIDTH,
+    let bar_fill_w = if measuring {
+        0.0
+    } else {
+        (COCKPIT_BAR_WIDTH * ratio).clamp(
+            if t.footprint_bytes > 0 { 4.0 } else { 0.0 },
+            COCKPIT_BAR_WIDTH,
+        )
+    };
+
+    let footprint_value = displayed_mb.map_or_else(
+        || MEASURING_FOOTPRINT_LABEL.to_string(),
+        |mb| format!("{mb:.1} MB"),
     );
+    let footprint_tone = if measuring {
+        palette.ink_secondary
+    } else {
+        palette.ink_primary
+    };
+    let settle_note = if measuring {
+        "First-paint peak excluded · settles in 2.5 s"
+    } else {
+        "Settled after 2.5 s · Refresh re-samples"
+    };
 
     let trim_btn = primary_button(
         palette,
@@ -1756,14 +1860,14 @@ fn memory_and_performance_tab(state: &SettingsWindowState, palette: &theme::Pale
                         .gap(2.0)
                         .child(section_kicker(palette, CURRENT_FOOTPRINT_LABEL))
                         .child(
-                            text(format_mb(t.footprint_bytes))
+                            text(footprint_value)
                                 .key(KEY_SETTINGS_MEMORY_FOOTPRINT)
                                 .font(theme::number(30.0, 600.0).lh(34.0))
-                                .color(palette.ink_primary)
+                                .color(footprint_tone)
                                 .single_line(),
                         )
                         .child(
-                            text("Settles after 2.5 s · Refresh re-samples")
+                            text(settle_note)
                                 .font(theme::body(10.0, 450.0))
                                 .color(palette.ink_secondary)
                                 .single_line(),
@@ -1785,7 +1889,7 @@ fn memory_and_performance_tab(state: &SettingsWindowState, palette: &theme::Pale
                                     palette.ink_primary,
                                 ))
                                 .child(
-                                    text(format!("≤ {:.0} MB", t.active_ceiling_mb()))
+                                    text(format!("≤ {settings_ceiling_mb:.0} MB"))
                                         .font(theme::number(10.0, 500.0))
                                         .color(palette.ink_tertiary)
                                         .single_line(),

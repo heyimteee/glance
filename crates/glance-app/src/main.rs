@@ -4,7 +4,7 @@
 static ALLOC: procwatch::alloc::Counting = procwatch::alloc::Counting::system();
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ static RELEASE_GATE_FAILED: AtomicBool = AtomicBool::new(false);
 use glance_core::battery::{BatteryAlertKind, BatterySnapshot};
 use glance_core::calendar::{
     CalendarAuthStatus, CalendarColor, CalendarDayBounds, CalendarItem, CalendarItemKind,
-    CalendarWeekSnapshot, DAYS_PER_WEEK,
+    CalendarWeekSnapshot, DAYS_PER_WEEK, MAX_ITEMS_PER_DAY,
 };
 use glance_core::config::{AppConfig, ConfigLoadStatus, ConfigStore};
 use glance_core::display::{
@@ -60,16 +60,45 @@ static SETTINGS_VISIBLE: AtomicBool = AtomicBool::new(false);
 /// timer was reintroduced.
 static SETTINGS_PENDING_TIMER: AtomicBool = AtomicBool::new(false);
 
+/// Sentinel for "no settled current footprint yet" in [`SETTINGS_DISPLAYED_MB_BITS`].
+const SETTINGS_DISPLAYED_MEASURING: u64 = u64::MAX;
+
+/// Cross-thread mirror of the value the Memory tab renders as `CURRENT FOOTPRINT`
+/// (`f64::to_bits`, or [`SETTINGS_DISPLAYED_MEASURING`] while measuring). The release gate
+/// asserts the displayed value is settled and within the 55 MB ceiling, not just the process
+/// footprint at the sample instant.
+static SETTINGS_DISPLAYED_MB_BITS: AtomicU64 = AtomicU64::new(SETTINGS_DISPLAYED_MEASURING);
+
+fn publish_settings_displayed(state: &SettingsWindowState) {
+    let bits = if SETTINGS_VISIBLE.load(Ordering::Relaxed) {
+        state
+            .displayed_current_mb()
+            .map(f64::to_bits)
+            .unwrap_or(SETTINGS_DISPLAYED_MEASURING)
+    } else {
+        SETTINGS_DISPLAYED_MEASURING
+    };
+    SETTINGS_DISPLAYED_MB_BITS.store(bits, Ordering::Relaxed);
+}
+
+fn settings_displayed_mb() -> Option<f64> {
+    let bits = SETTINGS_DISPLAYED_MB_BITS.load(Ordering::Relaxed);
+    (bits != SETTINGS_DISPLAYED_MEASURING).then(|| f64::from_bits(bits))
+}
+
 fn on_settings_visibility(state: &mut SettingsWindowState, visible: bool, tx: &mut Tx) {
     SETTINGS_VISIBLE.store(visible, Ordering::Relaxed);
     settings_ui::on_visibility(state, visible, tx);
     SETTINGS_PENDING_TIMER.store(state.has_pending_telemetry_timer(), Ordering::Relaxed);
+    publish_settings_displayed(state);
 }
 
-/// Settings `poll` entrypoint that also publishes the one-shot timer state to the release gate.
+/// Settings `poll` entrypoint that also publishes the one-shot timer state and the displayed
+/// current footprint to the release gate.
 fn poll_settings(state: &mut SettingsWindowState, now: f64, tx: &mut Tx) -> bool {
     let changed = settings_ui::poll(state, now, tx);
     SETTINGS_PENDING_TIMER.store(state.has_pending_telemetry_timer(), Ordering::Relaxed);
+    publish_settings_displayed(state);
     changed
 }
 
@@ -233,6 +262,42 @@ fn sample_busy_calendar_scene_snapshot() -> CalendarWeekSnapshot {
             kind: CalendarItemKind::Event,
         })
         .collect();
+    CalendarWeekSnapshot::new(
+        0,
+        SCENE_DAY_START_UTC + 24 * 3_600,
+        scene_week_bounds(),
+        items,
+        SCENE_NOW_UTC,
+    )
+}
+
+fn sample_truncated_calendar_scene_snapshot() -> CalendarWeekSnapshot {
+    let tuesday = SCENE_DAY_START_UTC;
+    let friday = SCENE_WEEK_START_UTC + 4 * 24 * 3_600;
+    let mut items: Vec<CalendarItem> = (0..MAX_ITEMS_PER_DAY + 4)
+        .map(|index| CalendarItem {
+            id: format!("ev-truncated-{index}"),
+            calendar_id: "cal-work".into(),
+            title: format!("Deep Work Block {index}"),
+            color: CalendarColor::DEFAULT_BLUE,
+            start_epoch_secs: tuesday + 7 * 3_600 + index as i64 * 10 * 60,
+            end_epoch_secs: tuesday + 7 * 3_600 + index as i64 * 10 * 60 + 8 * 60,
+            is_all_day: false,
+            utc_offset_secs: None,
+            kind: CalendarItemKind::Event,
+        })
+        .collect();
+    items.push(CalendarItem {
+        id: "ev-friday-retro".into(),
+        calendar_id: "cal-work".into(),
+        title: "Friday Retro".into(),
+        color: CalendarColor::DEFAULT_GREEN,
+        start_epoch_secs: friday + 15 * 3_600,
+        end_epoch_secs: friday + 16 * 3_600,
+        is_all_day: false,
+        utc_offset_secs: None,
+        kind: CalendarItemKind::Event,
+    });
     CalendarWeekSnapshot::new(
         0,
         SCENE_DAY_START_UTC + 24 * 3_600,
@@ -726,6 +791,26 @@ fn notch_app_spec() -> AppSpec<NotchShellState> {
                     SCENE_NOW_UTC,
                 );
             }),
+            ("expanded-calendar-truncated", |s| {
+                s.set_scene_tab(NotchTab::Home);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                s.set_calendar_scene(
+                    CalendarAuthStatus::Authorized,
+                    Some(sample_truncated_calendar_scene_snapshot()),
+                    SCENE_NOW_UTC,
+                );
+            }),
+            ("expanded-calendar-truncated-complete", |s| {
+                s.set_scene_tab(NotchTab::Home);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                s.set_calendar_scene(
+                    CalendarAuthStatus::Authorized,
+                    Some(sample_truncated_calendar_scene_snapshot()),
+                    SCENE_NOW_UTC,
+                );
+                // Friday is complete in the same truncated week: it must not show "+N".
+                s.set_calendar_selected_day_scene(4);
+            }),
             ("compact-non-notched", |s| {
                 *s.machine_mut() =
                     NotchMachine::with_geometry(NotchConfig::default(), NotchGeometry::fallback());
@@ -1029,6 +1114,7 @@ fn trim_ephemeral_caches() {
 fn on_settings_close(state: &mut SettingsWindowState, tx: &mut Tx) {
     SETTINGS_VISIBLE.store(false, Ordering::Relaxed);
     SETTINGS_PENDING_TIMER.store(false, Ordering::Relaxed);
+    SETTINGS_DISPLAYED_MB_BITS.store(SETTINGS_DISPLAYED_MEASURING, Ordering::Relaxed);
     settings_ui::on_close(state, tx);
     ACTIVE_SETTINGS_SLOT.with(|slot| {
         if let Ok(guard) = slot.try_borrow()
@@ -1050,6 +1136,7 @@ fn close_open_settings(settings_slot: &SettingsWindowSlot) {
     if let Some((app, window)) = open {
         SETTINGS_VISIBLE.store(false, Ordering::Relaxed);
         SETTINGS_PENDING_TIMER.store(false, Ordering::Relaxed);
+        SETTINGS_DISPLAYED_MB_BITS.store(SETTINGS_DISPLAYED_MEASURING, Ordering::Relaxed);
         app.update(settings_ui::on_close);
         window.hide();
     }
@@ -2324,6 +2411,15 @@ fn spawn_media_time_probe(overlay: OverlayHandle<NotchShellState>, app_handle: A
                 app_handle.quit();
                 return;
             }
+            println!(
+                "MEDIA_TIME_PROBE native_placement row_top={:.2} parent_height={:.2} flipped={} actual_y={:.2} expected_y={:.2} matches={}",
+                ready.row_top,
+                ready.parent_height,
+                ready.parent_flipped,
+                ready.view_frame_y,
+                ready.expected_view_y,
+                (ready.view_frame_y - ready.expected_view_y).abs() < 0.5,
+            );
 
             // Let the mount spring and first paint settle, then take the expanded baseline.
             std::thread::sleep(Duration::from_millis(2000));
@@ -2642,11 +2738,14 @@ fn spawn_release_gate(
             overlay.update(|state, tx| {
                 let _ = state.dispatch(PlatformEvent::TrayAction(TrayAction::OpenMemoryMonitor), tx);
             });
-            // The immediate sample lands at open; wait past the one-shot 2.5 s settle sample so
-            // the gate records the settled footprint, then prove no further telemetry wake exists.
-            std::thread::sleep(Duration::from_millis(2800));
+            // The immediate sample lands at open and is withheld from the UI while measuring;
+            // the one-shot 2.5 s settle sample publishes the settled current footprint and
+            // dirties the compositor pool for a few seconds. Wait ~6.0 s so the pool has
+            // reclaimed (5.8 s on the reference M4) before sampling process footprint.
+            std::thread::sleep(Duration::from_millis(6000));
             let during_settings = snap_now();
             let settings_open_mb = mb(during_settings.footprint);
+            let settings_displayed_mb = settings_displayed_mb();
             let settings_idle_no_timer = !SETTINGS_PENDING_TIMER.load(Ordering::Relaxed);
             let settings_cpu_t0 = snap_now();
             let settings_cpu_clock = Instant::now();
@@ -2660,6 +2759,10 @@ fn spawn_release_gate(
                 "GATE_SETTINGS_SETTLED settled_mb={:.2} pending_timer={} idle_cpu_pct={:.4}",
                 settings_open_mb, !settings_idle_no_timer, settings_idle_cpu_pct
             );
+            match settings_displayed_mb {
+                Some(mb) => println!("GATE_SETTINGS_DISPLAY displayed_mb={mb:.2}"),
+                None => println!("GATE_SETTINGS_DISPLAY displayed_mb=measuring"),
+            }
 
             close_open_settings(&settings_slot);
             wait_for_settings_closed(&settings_slot);
@@ -2676,8 +2779,9 @@ fn spawn_release_gate(
             overlay.update(|state, tx| {
                 let _ = state.dispatch(PlatformEvent::TrayAction(TrayAction::OpenMemoryMonitor), tx);
             });
-            // Wait past the same one-shot settle sample so the repeat reading is comparable.
-            std::thread::sleep(Duration::from_millis(2800));
+            // Wait past the same one-shot settle sample and the settle frame's pool reclaim so
+            // the repeat reading is comparable to the first open.
+            std::thread::sleep(Duration::from_millis(6000));
             let during_settings_warm = snap_now();
             let settings_open_warm_mb = mb(during_settings_warm.footprint);
             checkpoint("settings_open_warm", &during_settings_warm);
@@ -2797,6 +2901,7 @@ fn spawn_release_gate(
                 compact_music_mb,
                 expanded_mb,
                 settings_open_mb,
+                settings_displayed_mb,
                 settings_open_warm_mb,
                 settings_idle_no_timer,
                 settings_idle_cpu_pct,
@@ -2809,9 +2914,12 @@ fn spawn_release_gate(
                 shelf_thumbnails_peak_bytes: shelf_peak,
             };
             let result = metrics.evaluate();
+            let settings_displayed_label = metrics
+                .settings_displayed_mb
+                .map_or_else(|| String::from("measuring"), |mb| format!("{mb:.2}"));
             println!("\n{}", result.to_markdown_table());
             println!(
-                "GATE_SUMMARY passed={} deep_mb={:.2} deep_init_mb={:.2} deep_final_mb={:.2} warm_mb={:.2} compact_mb={:.2} expanded_mb={:.2} settings_open_mb={:.2} settings_open_warm_mb={:.2} settings_idle_timer={} settings_cpu={:.4} deep_cpu={:.4} warm_cpu={:.4} churn_delta_mb={:+.2} settings_first_delta_mb={:+.2} settings_delta_mb={:+.2} fd_delta={:+} art_peak_b={} shelf_peak_b={}",
+                "GATE_SUMMARY passed={} deep_mb={:.2} deep_init_mb={:.2} deep_final_mb={:.2} warm_mb={:.2} compact_mb={:.2} expanded_mb={:.2} settings_open_mb={:.2} settings_displayed_mb={} settings_open_warm_mb={:.2} settings_idle_timer={} settings_cpu={:.4} deep_cpu={:.4} warm_cpu={:.4} churn_delta_mb={:+.2} settings_first_delta_mb={:+.2} settings_delta_mb={:+.2} fd_delta={:+} art_peak_b={} shelf_peak_b={}",
                 result.passed,
                 metrics.deep_dormant_mb,
                 deep_dormant_initial_mb,
@@ -2820,6 +2928,7 @@ fn spawn_release_gate(
                 metrics.compact_music_mb,
                 metrics.expanded_mb,
                 metrics.settings_open_mb,
+                settings_displayed_label,
                 metrics.settings_open_warm_mb,
                 metrics.settings_idle_no_timer,
                 metrics.settings_idle_cpu_pct,

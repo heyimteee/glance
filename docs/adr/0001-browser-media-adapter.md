@@ -49,7 +49,11 @@ providers.
   reference Mac the post-#17 tree measured compact **25.24 MB** / expanded **44.91 MB**
   (under the 30/46 ceilings), and Settings open **42.92 MB** / warm **43.47 MB** under the
   55 MB Settings-open ceiling with dirty graphics below 15 MB. The final clean-reboot gate
-  is still pending.
+  is still pending. In v1.2 the Settings Memory tab withholds its first-paint compositor peak
+  behind a `Measuring…` placeholder until the single one-shot ~2.5 s settle sample publishes
+  the settled footprint, and the release gate samples both Settings opens at ~6.0 s so the
+  settle frame's graphics pool has reclaimed before the process footprint, displayed value and
+  `/usr/bin/footprint` dirty-graphics checks are read. The 55 MB ceiling is unchanged.
 - The adapter depends on Apple-signed Perl and private MediaRemote behavior. A macOS
   update can break it; the app fails closed with a visible status instead of retrying.
 - The long-term successor is the v1.2 browser-extension + loopback bridge, which removes
