@@ -212,6 +212,30 @@ fn airdrop_drop_while_deep_dormant_expands_first_then_starts_the_share() {
 }
 
 #[test]
+fn airdrop_drop_completion_without_pointer_hover_resumes_collapse() {
+    let mut session = session();
+    session.dispatch(PlatformEvent::ToggleNotch);
+    // No `PointerEnteredNotch`: a Finder drag/drop may hand us the file without Rune ever
+    // reporting a pointer hover, so the drop must not synthesize one that never clears.
+    session.dispatch(PlatformEvent::DropFilesDropped {
+        zone: DropZone::AirDrop,
+        paths: vec![PathBuf::from("/Users/tester/Desktop/NoHover.pdf")],
+    });
+    let (session_id, _, _) = share_command(&session);
+    assert!(!session.machine().is_hovered());
+
+    session.dispatch(PlatformEvent::ShareCompleted { session_id });
+    assert!(!session.machine().share().is_active());
+    assert!(!session.machine().is_close_fenced());
+    let leave = session
+        .platform_mut()
+        .fire_timer(TimerKind::HoverLeave)
+        .expect("completion without a pointer hover must resume auto-collapse");
+    session.dispatch(leave);
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+}
+
+#[test]
 fn airdrop_drop_completion_shows_feedback_and_releases_the_close_fence() {
     let mut session = session();
     session.dispatch(PlatformEvent::ToggleNotch);
@@ -266,6 +290,12 @@ fn airdrop_drop_cancellation_clears_the_session_quietly() {
     assert!(!session.machine().share().is_active());
     assert!(!session.machine().is_close_fenced());
     assert_eq!(session.machine().share().last_outcome(), None);
+    let leave = session
+        .platform_mut()
+        .fire_timer(TimerKind::HoverLeave)
+        .expect("cancellation without a pointer hover must resume auto-collapse");
+    session.dispatch(leave);
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
 }
 
 #[test]

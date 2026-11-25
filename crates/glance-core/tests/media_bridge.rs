@@ -293,7 +293,10 @@ fn transport_commands_dispatch_to_active_provider_and_update_optimistic_state() 
 #[test]
 fn artwork_update_and_opt_in_universal_media_remote_config_toggle_cleanly() {
     let mut session = NotchSession::start_with_config(
-        AppConfig::default(),
+        AppConfig {
+            universal_media_remote: false,
+            ..AppConfig::default()
+        },
         FakePlatform::new(vec![macbook_display()]),
     );
     assert!(!session.machine().media().universal_media_remote());
@@ -303,7 +306,7 @@ fn artwork_update_and_opt_in_universal_media_remote_config_toggle_cleanly() {
             .commands()
             .iter()
             .any(|c| matches!(c, PlatformCommand::SetUniversalMediaRemote { .. })),
-        "default universal_media_remote=false must emit zero MediaRemote activation commands"
+        "an explicit universal_media_remote=false must emit zero MediaRemote activation commands"
     );
 
     // Artwork update records OKLCH accent and bumps revision once.

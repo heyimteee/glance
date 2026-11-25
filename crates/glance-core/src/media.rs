@@ -12,6 +12,7 @@ use image::{DynamicImage, GenericImageView, ImageReader, RgbaImage};
 use rune_core::machine::{Attempt, Effects, Seq};
 use serde::{Deserialize, Serialize};
 
+use crate::media_adapter::MediaHelperInfo;
 use crate::platform::{PlatformCommand, TimerKind};
 
 /// Default pause idle grace window before a paused music compact pill returns to Tier 0 Dormant.
@@ -542,6 +543,7 @@ pub struct MediaState {
     pause_grace_seq: Seq,
     pending_pause_grace: Option<Attempt>,
     universal_media_remote: bool,
+    helper_info: MediaHelperInfo,
     revision: u64,
 }
 
@@ -553,6 +555,11 @@ impl Default for MediaState {
 
 impl MediaState {
     pub fn new(universal_media_remote: bool) -> Self {
+        let helper_info = if universal_media_remote {
+            MediaHelperInfo::idle()
+        } else {
+            MediaHelperInfo::disabled()
+        };
         Self {
             track: None,
             native_source: None,
@@ -563,6 +570,7 @@ impl MediaState {
             pause_grace_seq: Seq::default(),
             pending_pause_grace: None,
             universal_media_remote,
+            helper_info,
             revision: 0,
         }
     }
@@ -597,6 +605,19 @@ impl MediaState {
 
     pub const fn universal_media_remote(&self) -> bool {
         self.universal_media_remote
+    }
+
+    pub const fn helper_info(&self) -> &MediaHelperInfo {
+        &self.helper_info
+    }
+
+    pub(crate) fn on_helper_status(&mut self, info: MediaHelperInfo) -> bool {
+        if self.helper_info == info {
+            return false;
+        }
+        self.helper_info = info;
+        self.revision = self.revision.wrapping_add(1);
+        true
     }
 
     pub const fn revision(&self) -> u64 {
@@ -784,6 +805,11 @@ impl MediaState {
             return Effects::none();
         }
         self.universal_media_remote = enabled;
+        self.helper_info = if enabled {
+            MediaHelperInfo::idle()
+        } else {
+            MediaHelperInfo::disabled()
+        };
         self.revision = self.revision.wrapping_add(1);
         Effects::one(PlatformCommand::SetUniversalMediaRemote { enabled })
     }

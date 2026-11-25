@@ -55,7 +55,7 @@ Notch utilities stay resident for days at a time. Traditional SwiftUI notch apps
 
 ### v1 Core Scope
 - **Concave Dynamic Notch Shell** — Native non-activating `NSPanel` floating flush above the macOS menu bar (`level = 27`), joining all Spaces including full-screen apps, with exact per-element click-through (`OverlayInput::Regions`), hardware notch geometry detection, and 120 Hz analytic spring physics.
-- **Music Live Activity & Controls** — Event-driven Apple Music and Spotify tracking (plus an optional lean universal MediaRemote toggle), compact mini-art + 4-bar GPU `Live<f32>` spectrum, expanded playback controls, OKLCH ambient gradient tint, and interactive seek scrubber.
+- **Music Live Activity & Controls** — Event-driven Apple Music and Spotify tracking, plus a lazy Browser & System Media source (bundled BSD-3 MediaRemote adapter that runs only while browser/system audio plays), compact mini-art + 4-bar GPU `Live<f32>` spectrum, expanded playback controls, OKLCH ambient gradient tint, and interactive seek scrubber.
 - **Battery Live Activity** — Event-driven IOKit power-source notifications for plug/unplug, charging state, percentage, and Low Power Mode without polling.
 - **File Shelf** — Drag files directly into the notch (`on_drop_files`) to stage temporary items with persisted security-scoped bookmarks, 96 px LRU QuickLook thumbnails, and native drag-out (`drag_out`) into Finder, Mail, or any app.
 - **AirDrop & Quick Share** — Drop files straight onto the notch AirDrop zone or share staged shelf items via macOS's native `NSSharingService`, initialized lazily on use.

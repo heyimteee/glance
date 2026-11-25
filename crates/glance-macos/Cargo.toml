@@ -144,6 +144,10 @@ name = "media_live"
 harness = false
 
 [[test]]
+name = "media_adapter_live"
+harness = false
+
+[[test]]
 name = "battery_live"
 harness = false
 

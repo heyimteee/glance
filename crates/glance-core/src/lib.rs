@@ -8,6 +8,7 @@ pub mod drop;
 pub mod drop_payload;
 pub mod machine;
 pub mod media;
+pub mod media_adapter;
 pub mod platform;
 pub mod presentation;
 pub mod settings;

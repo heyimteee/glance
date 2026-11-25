@@ -10,6 +10,7 @@ use crate::display::{DisplayFullscreenState, DisplayGeometry};
 use crate::drop::DropZone;
 use crate::machine::NotchTab;
 use crate::media::{MediaCommand, MediaProvider, MediaTrack, OklchAccent};
+use crate::media_adapter::MediaHelperInfo;
 use crate::share::{ShareAnchor, ShareFileSpec, ShareTarget};
 use crate::shelf::{ShelfItem, ThumbnailImage};
 
@@ -207,6 +208,8 @@ pub enum PlatformEvent {
         accent: OklchAccent,
         fingerprint: u64,
     },
+    /// Lazy Browser & System Media helper lifecycle/status changed.
+    MediaHelperStatusChanged(MediaHelperInfo),
     /// User triggered a playback transport control or seek scrubber interaction.
     MediaTransport {
         command: MediaCommand,

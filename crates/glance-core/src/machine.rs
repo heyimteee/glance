@@ -594,6 +594,10 @@ impl NotchMachine {
                 self.on_media_artwork_updated(accent, fingerprint);
                 Effects::none()
             }
+            PlatformEvent::MediaHelperStatusChanged(info) => {
+                self.media.on_helper_status(info);
+                Effects::none()
+            }
             PlatformEvent::MediaTransport { command, now_secs } => {
                 self.on_media_transport(command, now_secs)
             }
@@ -895,10 +899,11 @@ impl NotchMachine {
                 }
             };
         }
-        self.hovered = true;
         self.active_tab = NotchTab::Shelf;
         match zone {
             DropZone::Shelf => {
+                // Staging a file keeps the notch open for confirmation.
+                self.hovered = true;
                 let drop_effects = self.shelf.on_files_dropped(paths);
                 let mut effects = if self.phase != NotchPhase::ExpandedNotch {
                     self.expand()
@@ -920,6 +925,7 @@ impl NotchMachine {
                     self.pending_airdrop_drop = Some(paths);
                     return self.expand();
                 }
+                self.pending_airdrop_drop = None;
                 let mut effects = self.cancel_hover_leave();
                 effects.extend(self.begin_airdrop_drop_share(paths));
                 effects

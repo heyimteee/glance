@@ -18,7 +18,7 @@ use glance_core::shelf::{ShelfItem, ThumbnailImage};
 use glance_core::telemetry::set_shelf_thumbnail_bytes;
 use rune::machine::{Attempt, Effects};
 use rune::{
-    Cursor, Cx, Drag, El, Key, KeyEvent, Pixels, Spring, TextStyle, Transition, Tx, col, el,
+    Cursor, Cx, Drag, El, Icon, Key, KeyEvent, Pixels, Spring, TextStyle, Transition, Tx, col, el,
     hairline, row, spacer, text,
 };
 
@@ -32,8 +32,8 @@ pub const NOTCH_SPRING_EXPAND: Spring = theme::NOTCH_SPRING_EXPAND;
 pub const NOTCH_SPRING_COMPACT: Spring = theme::NOTCH_SPRING_COMPACT;
 /// Brisk, critically damped collapse spring (faster exit than enter, zero bounce off bezel).
 pub const NOTCH_SPRING_COLLAPSE: Spring = theme::NOTCH_SPRING_COLLAPSE;
-/// Critically damped sliding segmented tab pill spring.
-pub const TAB_PILL_SPRING: Spring = theme::PILL_SPRING;
+/// Critically damped spring for the single content-carrying active tab capsule.
+pub const TAB_CAPSULE_SPRING: Spring = theme::PILL_SPRING;
 /// Default public notch spring alias.
 pub const NOTCH_SPRING: Spring = NOTCH_SPRING_EXPAND;
 
@@ -46,6 +46,8 @@ pub const KEY_NOTCH_HEADER: &str = "notch-header";
 pub const KEY_NOTCH_CONTENT: &str = "notch-content";
 pub const KEY_NOTCH_DROP_READY_RIM: &str = "notch-drop-ready-rim";
 pub const KEY_NOTCH_SETTINGS_BTN: &str = "notch-settings-btn";
+/// The one matched Home/Shelf capsule that flies between the two tab slots.
+pub const KEY_TAB_ACTIVE_CAPSULE: &str = "tab-active-capsule";
 
 type CommandSink = Arc<dyn Fn(PlatformCommand) + Send + Sync>;
 
@@ -888,142 +890,142 @@ pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
         .child(silhouette)
 }
 
+/// One Home/Shelf tab slot. The active slot mounts one matched capsule whose own box carries
+/// the pill background and border and whose children are its icon, label and count, so the
+/// whole content flies as one object and no sibling pill can cover the destination icon. The
+/// inactive slot mounts a plain icon/label row.
+struct TabSpec {
+    slot_key: &'static str,
+    content_key: &'static str,
+    icon_key: &'static str,
+    label_key: &'static str,
+    count_key: &'static str,
+    glyph: &'static Icon,
+    label: &'static str,
+    tab: NotchTab,
+}
+
+fn tab_button(spec: &TabSpec, active: bool, count: usize) -> El {
+    let tab = spec.tab;
+    let slot = row()
+        .key(spec.slot_key)
+        .radius(7.0)
+        .items_center()
+        // The active capsule paints its own opaque fill above this wash, as the old pill did.
+        .hover(theme::ink_primary().alpha(if active { 0.14 } else { 0.06 }))
+        .press_scale(0.96)
+        .cursor(Cursor::Pointer)
+        .on_press_tx(move |s: &mut NotchShellState, tx| {
+            s.dispatch(PlatformEvent::SelectTab(tab), tx);
+        });
+
+    // The active capsule is a distinct child of its slot, so it unmounts from the old slot and
+    // mounts in the new one, letting Rune match it. Inactive content is a separate plain row.
+    let mut content = row()
+        .key(if active {
+            KEY_TAB_ACTIVE_CAPSULE
+        } else {
+            spec.content_key
+        })
+        .px(9.5)
+        .py(3.5)
+        .radius(7.0)
+        .items_center()
+        .gap(5.0)
+        .transition(Transition::none());
+    if active {
+        content = content
+            .fill(theme::surface_raised())
+            .border_gradient(
+                1.0,
+                theme::border_specular_top(),
+                theme::border_specular_bottom(),
+            )
+            .matched(KEY_TAB_ACTIVE_CAPSULE)
+            .matched_crop()
+            .motion(TAB_CAPSULE_SPRING);
+    }
+    content = content
+        .child(
+            icons::icon(
+                spec.glyph,
+                11.0,
+                if active {
+                    theme::ink_primary()
+                } else {
+                    theme::ink_tertiary()
+                },
+            )
+            .key(spec.icon_key)
+            .transition(Transition::none()),
+        )
+        .child(
+            text(spec.label)
+                .key(spec.label_key)
+                .font(TextStyle::new(11.5, if active { 600.0 } else { 500.0 }))
+                .color(if active {
+                    theme::ink_primary()
+                } else {
+                    theme::ink_secondary()
+                })
+                .transition(Transition::none())
+                .single_line(),
+        );
+    if active && count > 0 {
+        content = content.child(
+            el().px(5.0)
+                .py(1.0)
+                .radius(5.0)
+                .fill(theme::ink_primary().alpha(0.14))
+                .transition(Transition::none())
+                .child(
+                    text(count.to_string())
+                        .key(spec.count_key)
+                        .font(TextStyle::new(9.5, 600.0))
+                        .color(theme::ink_primary())
+                        .transition(Transition::none())
+                        .single_line(),
+                ),
+        );
+    }
+    slot.child(content)
+}
+
 fn expanded_body(state: &NotchShellState) -> El {
     let active_tab = state.machine.active_tab();
     let home_active = active_tab == NotchTab::Home;
     let shelf_active = active_tab == NotchTab::Shelf;
 
-    let mut tab_home = row()
-        .key("tab-home")
-        .px(9.5)
-        .py(3.5)
-        .radius(7.0)
-        .items_center()
-        .gap(5.0)
-        .hover(theme::ink_primary().alpha(if home_active { 0.14 } else { 0.06 }))
-        .press_scale(0.96)
-        .cursor(Cursor::Pointer)
-        .on_press_tx(|s: &mut NotchShellState, tx| {
-            s.dispatch(PlatformEvent::SelectTab(NotchTab::Home), tx);
-        });
-    if home_active {
-        tab_home = tab_home.child(
-            el().key("tab-active-pill-bg")
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .radius(7.0)
-                .fill(theme::surface_raised())
-                .border_gradient(
-                    1.0,
-                    theme::border_specular_top(),
-                    theme::border_specular_bottom(),
-                )
-                .matched("tab-active-pill")
-                .motion(TAB_PILL_SPRING),
-        );
-    }
-    tab_home = tab_home
-        .child(
-            icons::icon(
-                &icons::HOME_ICON,
-                11.0,
-                if home_active {
-                    theme::ink_primary()
-                } else {
-                    theme::ink_tertiary()
-                },
-            )
-            .paint_order(1),
-        )
-        .child(
-            text("Home")
-                .font(TextStyle::new(
-                    11.5,
-                    if home_active { 600.0 } else { 500.0 },
-                ))
-                .color(if home_active {
-                    theme::ink_primary()
-                } else {
-                    theme::ink_secondary()
-                })
-                .paint_order(1)
-                .single_line(),
-        );
+    let tab_home = tab_button(
+        &TabSpec {
+            slot_key: "tab-home",
+            content_key: "tab-home-content",
+            icon_key: "tab-home-icon",
+            label_key: "tab-home-label",
+            count_key: "tab-home-count",
+            glyph: &icons::HOME_ICON,
+            label: "Home",
+            tab: NotchTab::Home,
+        },
+        home_active,
+        0,
+    );
 
     let shelf_count = state.machine.shelf().items().len();
-    let mut tab_shelf = row()
-        .key("tab-shelf")
-        .px(9.5)
-        .py(3.5)
-        .radius(7.0)
-        .items_center()
-        .gap(5.0)
-        .hover(theme::ink_primary().alpha(if shelf_active { 0.14 } else { 0.06 }))
-        .press_scale(0.96)
-        .cursor(Cursor::Pointer)
-        .on_press_tx(|s: &mut NotchShellState, tx| {
-            s.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf), tx);
-        });
-    if shelf_active {
-        tab_shelf = tab_shelf.child(
-            el().key("tab-active-pill-bg")
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .radius(7.0)
-                .fill(theme::surface_raised())
-                .border_gradient(
-                    1.0,
-                    theme::border_specular_top(),
-                    theme::border_specular_bottom(),
-                )
-                .matched("tab-active-pill")
-                .motion(TAB_PILL_SPRING),
-        );
-    }
-    tab_shelf = tab_shelf
-        .child(
-            icons::icon(
-                &icons::SHELF_TRAY_ICON,
-                11.0,
-                if shelf_active {
-                    theme::ink_primary()
-                } else {
-                    theme::ink_tertiary()
-                },
-            )
-            .paint_order(1),
-        )
-        .child(
-            text("Shelf")
-                .font(TextStyle::new(
-                    11.5,
-                    if shelf_active { 600.0 } else { 500.0 },
-                ))
-                .color(if shelf_active {
-                    theme::ink_primary()
-                } else {
-                    theme::ink_secondary()
-                })
-                .paint_order(1)
-                .single_line(),
-        );
-    if shelf_count > 0 {
-        tab_shelf = tab_shelf.child(
-            el().px(5.0)
-                .py(1.0)
-                .radius(5.0)
-                .fill(theme::ink_primary().alpha(if shelf_active { 0.14 } else { 0.08 }))
-                .paint_order(1)
-                .child(
-                    text(shelf_count.to_string())
-                        .font(TextStyle::new(9.5, 600.0))
-                        .color(if shelf_active {
-                            theme::ink_primary()
-                        } else {
-                            theme::ink_secondary()
-                        })
-                        .single_line(),
-                ),
-        );
-    }
+    let tab_shelf = tab_button(
+        &TabSpec {
+            slot_key: "tab-shelf",
+            content_key: "tab-shelf-content",
+            icon_key: "tab-shelf-icon",
+            label_key: "tab-shelf-label",
+            count_key: "tab-shelf-count",
+            glyph: &icons::SHELF_TRAY_ICON,
+            label: "Shelf",
+            tab: NotchTab::Shelf,
+        },
+        shelf_active,
+        shelf_count,
+    );
 
     let segmented_tabs = row()
         .key("notch-tab-track")
