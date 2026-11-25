@@ -152,6 +152,7 @@ fn sample_calendar_scene_snapshot() -> CalendarWeekSnapshot {
                 start_epoch_secs: SCENE_DAY_START_UTC + 10 * 3_600,
                 end_epoch_secs: SCENE_DAY_START_UTC + 10 * 3_600 + 30 * 60,
                 is_all_day: false,
+                utc_offset_secs: None,
                 kind: CalendarItemKind::Event,
             },
             CalendarItem {
@@ -162,6 +163,7 @@ fn sample_calendar_scene_snapshot() -> CalendarWeekSnapshot {
                 start_epoch_secs: SCENE_DAY_START_UTC + 11 * 3_600,
                 end_epoch_secs: SCENE_DAY_START_UTC + 12 * 3_600,
                 is_all_day: false,
+                utc_offset_secs: None,
                 kind: CalendarItemKind::Event,
             },
             CalendarItem {
@@ -172,6 +174,7 @@ fn sample_calendar_scene_snapshot() -> CalendarWeekSnapshot {
                 start_epoch_secs: SCENE_DAY_START_UTC + 14 * 3_600,
                 end_epoch_secs: SCENE_DAY_START_UTC + 14 * 3_600,
                 is_all_day: false,
+                utc_offset_secs: None,
                 kind: CalendarItemKind::Reminder { completed: false },
             },
             CalendarItem {
@@ -182,6 +185,7 @@ fn sample_calendar_scene_snapshot() -> CalendarWeekSnapshot {
                 start_epoch_secs: SCENE_DAY_START_UTC + 16 * 3_600,
                 end_epoch_secs: SCENE_DAY_START_UTC + 17 * 3_600,
                 is_all_day: false,
+                utc_offset_secs: None,
                 kind: CalendarItemKind::Event,
             },
             CalendarItem {
@@ -192,6 +196,7 @@ fn sample_calendar_scene_snapshot() -> CalendarWeekSnapshot {
                 start_epoch_secs: SCENE_WEEK_START_UTC + 4 * 24 * 3_600 + 15 * 3_600,
                 end_epoch_secs: SCENE_WEEK_START_UTC + 4 * 24 * 3_600 + 16 * 3_600,
                 is_all_day: false,
+                utc_offset_secs: None,
                 kind: CalendarItemKind::Event,
             },
         ],
@@ -210,6 +215,7 @@ fn sample_busy_calendar_scene_snapshot() -> CalendarWeekSnapshot {
             start_epoch_secs: tuesday + (8 + index / 2) * 3_600 + (index % 2) * 30 * 60,
             end_epoch_secs: tuesday + (8 + index / 2) * 3_600 + (index % 2) * 30 * 60 + 20 * 60,
             is_all_day: false,
+            utc_offset_secs: None,
             kind: CalendarItemKind::Event,
         })
         .collect();

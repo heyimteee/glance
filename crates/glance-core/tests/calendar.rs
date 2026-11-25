@@ -47,6 +47,7 @@ fn event_at(id: &str, title: &str, start: i64, end: i64) -> CalendarItem {
         start_epoch_secs: start,
         end_epoch_secs: end,
         is_all_day: false,
+        utc_offset_secs: None,
         kind: CalendarItemKind::Event,
     }
 }
@@ -60,6 +61,7 @@ fn all_day_event(id: &str, title: &str, start: i64, end: i64) -> CalendarItem {
         start_epoch_secs: start,
         end_epoch_secs: end,
         is_all_day: true,
+        utc_offset_secs: None,
         kind: CalendarItemKind::Event,
     }
 }
@@ -73,6 +75,7 @@ fn reminder_at(id: &str, title: &str, due: i64, completed: bool) -> CalendarItem
         start_epoch_secs: due,
         end_epoch_secs: due,
         is_all_day: false,
+        utc_offset_secs: None,
         kind: CalendarItemKind::Reminder { completed },
     }
 }
@@ -229,6 +232,40 @@ fn reminders_group_by_due_day_and_overdue_or_undated_land_on_today() {
             .all(|day| day.items().iter().all(|item| item.id != "rem-next-week")),
         "reminders due after the loaded week must not leak into it"
     );
+}
+
+#[test]
+fn time_labels_format_compact_ranges_and_prefer_the_items_own_dst_offset() {
+    let ev = event_at(
+        "ev-1",
+        "Standup",
+        WEEK_START_UTC + 10 * HOUR,
+        WEEK_START_UTC + 10 * HOUR + 30 * MIN,
+    );
+    let allday = all_day_event(
+        "ev-all",
+        "Holiday",
+        WEEK_START_UTC,
+        WEEK_START_UTC + 24 * HOUR,
+    );
+    let rem = reminder_at(
+        "rem-1",
+        "File taxes",
+        WEEK_START_UTC + 14 * HOUR + 15 * MIN,
+        false,
+    );
+
+    assert_eq!(ev.time_label(0), "10:00\u{2013}10:30");
+    assert_eq!(allday.time_label(0), "All day");
+    assert_eq!(rem.time_label(0), "14:15");
+    assert_eq!(ev.time_label(-8 * HOUR as i32), "02:00\u{2013}02:30");
+    assert_eq!(rem.time_label(-8 * HOUR as i32), "06:15");
+    assert_eq!(ev.time_label(7 * HOUR as i32), "17:00\u{2013}17:30");
+
+    // On a spring-forward day the bucket starts at -8 but a 10:00 UTC event is already -7.
+    let mut dst_event = ev.clone();
+    dst_event.utc_offset_secs = Some(-7 * HOUR as i32);
+    assert_eq!(dst_event.time_label(-8 * HOUR as i32), "03:00\u{2013}03:30");
 }
 
 #[test]

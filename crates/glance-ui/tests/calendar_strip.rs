@@ -89,6 +89,7 @@ fn event(id: &str, title: &str, start: i64, end: i64) -> CalendarItem {
         start_epoch_secs: start,
         end_epoch_secs: end,
         is_all_day: false,
+        utc_offset_secs: None,
         kind: CalendarItemKind::Event,
     }
 }
@@ -102,6 +103,7 @@ fn reminder(id: &str, title: &str, due: i64) -> CalendarItem {
         start_epoch_secs: due,
         end_epoch_secs: due,
         is_all_day: false,
+        utc_offset_secs: None,
         kind: CalendarItemKind::Reminder { completed: false },
     }
 }

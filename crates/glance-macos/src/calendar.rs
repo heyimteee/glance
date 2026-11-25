@@ -566,13 +566,19 @@ mod imp {
 
         let mut items = Vec::new();
         if events_auth == EKAuthorizationStatus::FullAccess {
-            items.extend(fetch_week_events(store, &range.start, &range.end));
+            items.extend(fetch_week_events(
+                store,
+                &range.start,
+                &range.end,
+                &time_zone,
+            ));
         }
         if reminders_auth == EKAuthorizationStatus::FullAccess {
             items.extend(fetch_due_reminders(
                 store,
                 &range.end,
                 today_start_epoch_secs,
+                &time_zone,
             ));
         }
 
@@ -593,6 +599,7 @@ mod imp {
         store: &EKEventStore,
         week_start: &NSDate,
         week_end: &NSDate,
+        time_zone: &NSTimeZone,
     ) -> Vec<CalendarItem> {
         // SAFETY: `store` is owned exclusively by this worker thread and access is authorized.
         let calendars = unsafe { store.calendarsForEntityType(EKEntityType::Event) };
@@ -618,14 +625,25 @@ mod imp {
             }
             let ev = events.objectAtIndex(i);
             // SAFETY: EventKit getters on live `EKEvent` owned by `store` on this worker thread.
-            let (id, title, start_secs, end_secs, is_all_day, cal_id, color) = unsafe {
+            let (id, title, start_secs, end_secs, is_all_day, cal_id, color, utc_offset_secs) = unsafe {
                 let id = ev.calendarItemIdentifier().to_string();
                 let title = ev.title().to_string();
-                let start_secs = ev.startDate().timeIntervalSince1970().floor() as i64;
+                let start_date = ev.startDate();
+                let start_secs = start_date.timeIntervalSince1970().floor() as i64;
                 let end_secs = ev.endDate().timeIntervalSince1970().floor() as i64;
                 let is_all_day = ev.isAllDay();
                 let (cal_id, color) = calendar_meta(ev.calendar().as_deref());
-                (id, title, start_secs, end_secs, is_all_day, cal_id, color)
+                let utc_offset_secs = time_zone.secondsFromGMTForDate(&start_date) as i32;
+                (
+                    id,
+                    title,
+                    start_secs,
+                    end_secs,
+                    is_all_day,
+                    cal_id,
+                    color,
+                    utc_offset_secs,
+                )
             };
             out.push(CalendarItem {
                 id,
@@ -636,6 +654,7 @@ mod imp {
                 end_epoch_secs: end_secs.max(start_secs),
                 is_all_day,
                 kind: CalendarItemKind::Event,
+                utc_offset_secs: Some(utc_offset_secs),
             });
         }
         out
@@ -645,6 +664,7 @@ mod imp {
         store: &EKEventStore,
         week_end: &NSDate,
         today_start_epoch_secs: i64,
+        time_zone: &Retained<NSTimeZone>,
     ) -> Vec<CalendarItem> {
         // SAFETY: `store` is owned by this worker thread and reminder access is authorized.
         let calendars = unsafe { store.calendarsForEntityType(EKEntityType::Reminder) };
@@ -668,6 +688,7 @@ mod imp {
             Arc::new((Mutex::new(None), Condvar::new()));
         let result_cb = Arc::clone(&result);
         let fallback_start = today_start_epoch_secs;
+        let time_zone = time_zone.clone();
 
         let block = RcBlock::new(move |reminders_ptr: *mut NSArray<EKReminder>| {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -688,17 +709,35 @@ mod imp {
                             let title = rem.title().to_string();
                             let completed = rem.isCompleted();
                             let (cal_id, color) = calendar_meta(rem.calendar().as_deref());
-                            let (due_secs, is_all_day) = match rem.dueDateComponents() {
+                            let (due_secs, is_all_day, utc_offset_secs) = match rem
+                                .dueDateComponents()
+                            {
                                 Some(comps) => {
                                     let is_all_day = comps.hour() == NSDateComponentUndefined;
-                                    let secs = cb_cal
-                                        .dateFromComponents(&comps)
+                                    let due_date = cb_cal.dateFromComponents(&comps);
+                                    let secs = due_date
+                                        .as_ref()
                                         .map(|d| d.timeIntervalSince1970().floor() as i64)
                                         .unwrap_or(fallback_start);
-                                    (secs, is_all_day)
+                                    let offset = due_date.as_ref().map_or_else(
+                                        || {
+                                            time_zone.secondsFromGMTForDate(
+                                                &NSDate::dateWithTimeIntervalSince1970(secs as f64),
+                                            ) as i32
+                                        },
+                                        |d| time_zone.secondsFromGMTForDate(d) as i32,
+                                    );
+                                    (secs, is_all_day, offset)
                                 }
                                 // Undated reminders belong to today.
-                                None => (fallback_start, true),
+                                None => {
+                                    let today_offset = time_zone.secondsFromGMTForDate(
+                                        &NSDate::dateWithTimeIntervalSince1970(
+                                            fallback_start as f64,
+                                        ),
+                                    ) as i32;
+                                    (fallback_start, true, today_offset)
+                                }
                             };
                             CalendarItem {
                                 id,
@@ -709,6 +748,7 @@ mod imp {
                                 end_epoch_secs: due_secs,
                                 is_all_day,
                                 kind: CalendarItemKind::Reminder { completed },
+                                utc_offset_secs: Some(utc_offset_secs),
                             }
                         };
                         parsed.push(item);

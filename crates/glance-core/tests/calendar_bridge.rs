@@ -76,6 +76,7 @@ fn sample_snapshot(now: i64) -> CalendarWeekSnapshot {
                 start_epoch_secs: DAY_START_UTC + 10 * HOUR,
                 end_epoch_secs: DAY_START_UTC + 10 * HOUR + 30 * MIN,
                 is_all_day: false,
+                utc_offset_secs: None,
                 kind: CalendarItemKind::Event,
             },
             CalendarItem {
@@ -86,6 +87,7 @@ fn sample_snapshot(now: i64) -> CalendarWeekSnapshot {
                 start_epoch_secs: DAY_START_UTC + 14 * HOUR,
                 end_epoch_secs: DAY_START_UTC + 14 * HOUR,
                 is_all_day: false,
+                utc_offset_secs: None,
                 kind: CalendarItemKind::Reminder { completed: false },
             },
         ],

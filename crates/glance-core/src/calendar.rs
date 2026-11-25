@@ -89,6 +89,13 @@ pub struct CalendarItem {
     pub end_epoch_secs: i64,
     pub is_all_day: bool,
     pub kind: CalendarItemKind,
+    /// Local UTC offset at this event's start (or reminder's due instant) when known.
+    ///
+    /// Keeping the offset per item makes time labels correct on DST transition days, where the
+    /// day bucket's start offset differs from the offset later in the day. `None` falls back to
+    /// the bucket offset for deterministic scene/test snapshots.
+    #[serde(default)]
+    pub utc_offset_secs: Option<i32>,
 }
 
 impl CalendarItem {
@@ -115,13 +122,17 @@ impl CalendarItem {
     }
 
     /// Formats a compact single-line time label (`"All day"`, `"10:00–10:30"`, or `"14:15"`).
+    ///
+    /// Prefers the item's own local offset (DST-aware, from EventKit) and falls back to
+    /// `utc_offset_secs` for fixed-offset test/scene snapshots.
     pub fn time_label(&self, utc_offset_secs: i32) -> String {
         if self.is_all_day {
             return String::from("All day");
         }
-        let (sh, sm) = local_hour_minute(self.start_epoch_secs, utc_offset_secs);
+        let offset = self.utc_offset_secs.unwrap_or(utc_offset_secs);
+        let (sh, sm) = local_hour_minute(self.start_epoch_secs, offset);
         if self.is_event() && self.end_epoch_secs > self.start_epoch_secs {
-            let (eh, em) = local_hour_minute(self.end_epoch_secs, utc_offset_secs);
+            let (eh, em) = local_hour_minute(self.end_epoch_secs, offset);
             format!("{sh:02}:{sm:02}\u{2013}{eh:02}:{em:02}")
         } else {
             format!("{sh:02}:{sm:02}")
