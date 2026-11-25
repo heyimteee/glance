@@ -268,6 +268,14 @@ fn settings_path_has_no_specular_emboss_glass_or_gradient_tokens() {
         source.contains("cx.focus_ring"),
         "Settings must set a visible focus ring"
     );
+    assert!(
+        source.contains(".focusable(true)"),
+        "Settings controls must be reachable from the keyboard"
+    );
+    assert!(
+        source.contains(".label("),
+        "Settings controls must expose an accessible name"
+    );
 }
 
 #[test]

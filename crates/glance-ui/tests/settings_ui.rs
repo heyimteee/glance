@@ -624,9 +624,9 @@ fn settings_tabs_follow_light_and_dark_appearance_without_overflow() {
             root.fill, palette.canvas_bg,
             "the Settings canvas must resolve from the system appearance"
         );
-        let nav_general = element(&rt, KEY_SETTINGS_NAV_GENERAL);
+        let nav_pill = element(&rt, "settings-nav-active-pill");
         assert_eq!(
-            nav_general.fill, palette.accent,
+            nav_pill.fill, palette.accent,
             "the selected nav pill must use the one dusty-peach accent"
         );
 
@@ -724,5 +724,44 @@ fn settings_media_and_calendar_error_states_are_visible_and_actionable() {
     assert!(
         rt.presented(KEY_SETTINGS_CALENDAR_PRIVACY_BTN).is_some(),
         "denied calendar access must offer the privacy-settings action"
+    );
+}
+
+#[test]
+fn settings_keyboard_tab_focuses_a_visible_control() {
+    let (mut rt, _actions, _samples) = make_settings_runtime();
+    rt.update(|state, tx| state.open_on_tab(SettingsTab::General, tx));
+    rt.frame(1.0 / 60.0);
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Tab,
+        mods: Default::default(),
+    });
+    rt.frame(1.0 / 60.0);
+
+    let focused = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.focused)
+        .expect("Tab must move keyboard focus onto a Settings control");
+    assert_eq!(
+        focused.key.as_deref(),
+        Some(KEY_SETTINGS_CLOSE_BTN),
+        "the first Tab stop is the close control in the drag header"
+    );
+
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Tab,
+        mods: Default::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    let focused = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.focused)
+        .expect("Tab must continue into the sidebar");
+    assert_eq!(
+        focused.key.as_deref(),
+        Some(KEY_SETTINGS_NAV_GENERAL),
+        "the second Tab stop is the active Settings tab"
     );
 }

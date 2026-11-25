@@ -1795,13 +1795,8 @@ fn headless_settings_soft_studio_tabs_cover_light_and_dark_without_clipping() {
                 canvas,
                 "{scene} must use the {theme} porcelain/charcoal canvas"
             );
-            let nav = match scene {
-                "settings-general" => "settings-nav-general",
-                "settings-media-calendar" => "settings-nav-media",
-                _ => "settings-nav-memory",
-            };
             assert_eq!(
-                find_element_fill(&tree, nav),
+                find_element_fill(&tree, "settings-nav-active-pill"),
                 accent,
                 "{scene} must mark the active tab with the dusty-peach accent"
             );

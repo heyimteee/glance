@@ -626,6 +626,7 @@ fn nav_item(
         })
         .press_scale(0.98)
         .cursor(Cursor::Pointer)
+        .focusable(true)
         .focus_ring(1.5, 1.0, palette.focus)
         .on_press_tx(move |s: &mut SettingsWindowState, tx| {
             s.select_tab(tab, tx);
@@ -671,6 +672,7 @@ fn nav_item(
 fn page_header(palette: &theme::Palette, title: &'static str, subtitle: &'static str) -> El {
     let close_btn = el()
         .key(KEY_SETTINGS_CLOSE_BTN)
+        .label("Close Settings")
         .size(26.0, 26.0)
         .radius(13.0)
         .fill(Color::TRANSPARENT)
@@ -679,6 +681,7 @@ fn page_header(palette: &theme::Palette, title: &'static str, subtitle: &'static
         .press_scale(0.92)
         .cursor(Cursor::Pointer)
         .no_window_drag()
+        .focusable(true)
         .focus_ring(1.5, 1.0, palette.focus)
         .center()
         .on_press_tx(|s: &mut SettingsWindowState, tx| {
@@ -772,7 +775,7 @@ fn tag(palette: &theme::Palette, label: &'static str) -> El {
         .fill(palette.surface_raised)
         .child(
             text(label)
-                .font(theme::body(8.5, 600.0))
+                .font(theme::body(9.0, 600.0))
                 .color(palette.ink_secondary)
                 .single_line(),
         )
@@ -807,6 +810,7 @@ fn status_chip(
 fn toggle_switch(
     palette: &theme::Palette,
     key: &'static str,
+    label: &'static str,
     checked: bool,
     motion: MotionSpec,
     on_toggle: impl Fn(&mut SettingsWindowState, &mut Tx) + 'static,
@@ -824,12 +828,14 @@ fn toggle_switch(
     let knob_x = if checked { 18.0 } else { 3.0 };
 
     el().key(key)
+        .label(label)
         .size(40.0, 24.0)
         .radius(12.0)
         .fill(track_fill)
         .border(1.0, track_border)
         .press_scale(0.96)
         .cursor(Cursor::Pointer)
+        .focusable(true)
         .focus_ring(1.5, 1.0, palette.focus)
         .checked(checked)
         .on_press_tx(on_toggle)
@@ -900,6 +906,7 @@ fn general_tab(state: &SettingsWindowState, palette: &theme::Palette, motion: Mo
             toggle_switch(
                 palette,
                 KEY_SETTINGS_TOGGLE_AUTO_SWITCH,
+                "Auto-Switch Display",
                 cfg.auto_switch_display,
                 motion,
                 |s, _tx| {
@@ -928,6 +935,7 @@ fn general_tab(state: &SettingsWindowState, palette: &theme::Palette, motion: Mo
         .child(step_nudge_button(
             palette,
             KEY_SETTINGS_HOVER_DEC,
+            "Decrease Hover Reveal Delay",
             "−",
             move |s| {
                 let cur = s.model.config().hover_delay_ms;
@@ -938,9 +946,11 @@ fn general_tab(state: &SettingsWindowState, palette: &theme::Palette, motion: Mo
         ))
         .child(
             el().key(KEY_SETTINGS_HOVER_SLIDER)
+                .label("Hover Reveal Delay")
                 .w(HOVER_SLIDER_WIDTH)
                 .h(22.0)
                 .cursor(Cursor::Pointer)
+                .focusable(true)
                 .focus_ring(1.5, 1.0, palette.focus)
                 .on_drag(|s: &mut SettingsWindowState, drag: &mut Drag, _tx| {
                     s.handle_hover_slider_drag(drag);
@@ -970,6 +980,7 @@ fn general_tab(state: &SettingsWindowState, palette: &theme::Palette, motion: Mo
         .child(step_nudge_button(
             palette,
             KEY_SETTINGS_HOVER_INC,
+            "Increase Hover Reveal Delay",
             "+",
             move |s| {
                 let cur = s.model.config().hover_delay_ms;
@@ -1027,6 +1038,7 @@ fn general_tab(state: &SettingsWindowState, palette: &theme::Palette, motion: Mo
             toggle_switch(
                 palette,
                 KEY_SETTINGS_TOGGLE_CAPTURE,
+                "Exclude from Screen Capture",
                 cfg.exclude_from_capture,
                 motion,
                 |s, _tx| {
@@ -1044,6 +1056,7 @@ fn general_tab(state: &SettingsWindowState, palette: &theme::Palette, motion: Mo
             toggle_switch(
                 palette,
                 KEY_SETTINGS_TOGGLE_MENUBAR,
+                "Show Menu Bar Icon",
                 cfg.show_menu_bar_icon,
                 motion,
                 |s, _tx| {
@@ -1095,7 +1108,7 @@ fn display_option_row(
         .w_full()
         .h(23.5)
         .px(8.0)
-        .radius(12.0)
+        .radius(14.0)
         .continuous_corners()
         .fill(if selected {
             selected_fill
@@ -1109,9 +1122,11 @@ fn display_option_row(
         })
         .press_scale(0.985)
         .cursor(Cursor::Pointer)
+        .focusable(true)
         .focus_ring(1.5, 1.0, palette.focus)
         .items_center()
         .gap(8.0)
+        .checked(selected)
         .on_press_tx(move |s: &mut SettingsWindowState, _tx| {
             let act = s.model.select_display(target_uuid.clone());
             s.emit(act);
@@ -1177,9 +1192,11 @@ fn fullscreen_segmented_control(
             .key(key)
             .px(9.0)
             .py(4.0)
-            .radius(9.0)
+            .radius(11.0)
             .press_scale(0.96)
             .cursor(Cursor::Pointer)
+            .focusable(true)
+            .checked(active)
             .focus_ring(1.5, 1.0, palette.focus)
             .on_press_tx(move |s: &mut SettingsWindowState, _tx| {
                 let act = s.model.set_fullscreen_auto_hide(policy);
@@ -1189,7 +1206,7 @@ fn fullscreen_segmented_control(
             item = item.child(
                 el().key("settings-fs-active-pill")
                     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                    .radius(9.0)
+                    .radius(11.0)
                     .fill(palette.surface_card)
                     .border(1.0, palette.hairline)
                     .matched("settings-fs-pill")
@@ -1232,9 +1249,11 @@ fn dormant_presets_control(palette: &theme::Palette, current_secs: u64, motion: 
             .key(key)
             .px(8.0)
             .py(4.0)
-            .radius(9.0)
+            .radius(11.0)
             .press_scale(0.96)
             .cursor(Cursor::Pointer)
+            .focusable(true)
+            .checked(active)
             .focus_ring(1.5, 1.0, palette.focus)
             .on_press_tx(move |s: &mut SettingsWindowState, _tx| {
                 let act = s.model.set_deep_dormant_secs(secs);
@@ -1244,7 +1263,7 @@ fn dormant_presets_control(palette: &theme::Palette, current_secs: u64, motion: 
             item = item.child(
                 el().key("settings-dormant-active-pill")
                     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                    .radius(9.0)
+                    .radius(11.0)
                     .fill(palette.surface_card)
                     .border(1.0, palette.hairline)
                     .matched("settings-dormant-pill")
@@ -1286,13 +1305,15 @@ fn motion_speed_control(
             MotionSpeedTier::Snappy => KEY_SETTINGS_MOTION_SNAPPY,
         };
         let active = active_tier == tier;
-        let mut item = el().key(key).px(9.0).py(4.0).radius(9.0);
+        let mut item = el().key(key).px(9.0).py(4.0).radius(11.0);
         if reduced {
             item = item.cursor(Cursor::Default).disabled(true);
         } else {
             item = item
                 .press_scale(0.96)
                 .cursor(Cursor::Pointer)
+                .focusable(true)
+                .checked(active)
                 .focus_ring(1.5, 1.0, palette.focus)
                 .on_press_tx(move |s: &mut SettingsWindowState, _tx| {
                     let act = s.model.set_motion_speed_tier(tier);
@@ -1303,7 +1324,7 @@ fn motion_speed_control(
             item = item.child(
                 el().key("settings-motion-active-pill")
                     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                    .radius(9.0)
+                    .radius(11.0)
                     .fill(palette.surface_card)
                     .border(1.0, palette.hairline)
                     .matched("settings-motion-pill")
@@ -1362,6 +1383,7 @@ fn motion_preview_control(
 ) -> El {
     let mut track = row()
         .key(KEY_SETTINGS_MOTION_PREVIEW)
+        .label("Preview Animation Speed")
         .size(48.0, 22.0)
         .padding(3.0)
         .radius(11.0)
@@ -1371,6 +1393,7 @@ fn motion_preview_control(
         .items_center()
         .press_scale(0.96)
         .cursor(Cursor::Pointer)
+        .focusable(true)
         .focus_ring(1.5, 1.0, palette.focus)
         .on_press_tx(|s: &mut SettingsWindowState, _tx| {
             s.toggle_motion_preview();
@@ -1383,8 +1406,16 @@ fn motion_preview_control(
         .fill(if state.motion_preview_on {
             palette.accent
         } else {
-            palette.ink_tertiary
+            palette.knob
         })
+        .border(
+            1.0,
+            if state.motion_preview_on {
+                palette.accent
+            } else {
+                palette.ink_tertiary.alpha(0.30)
+            },
+        )
         .motion(motion.control);
 
     if state.motion_preview_on {
@@ -1398,17 +1429,20 @@ fn motion_preview_control(
 fn step_nudge_button(
     palette: &theme::Palette,
     key: &'static str,
+    label: &'static str,
     symbol: &'static str,
     on_press: impl Fn(&mut SettingsWindowState) + 'static,
 ) -> El {
     el().key(key)
+        .label(label)
         .size(24.0, 24.0)
-        .radius(8.0)
+        .radius(10.0)
         .fill(palette.surface_raised)
         .hover(palette.wash(palette.accent, 0.16))
         .border(1.0, palette.hairline)
         .press_scale(0.92)
         .cursor(Cursor::Pointer)
+        .focusable(true)
         .focus_ring(1.5, 1.0, palette.focus)
         .center()
         .on_press(on_press)
@@ -1526,6 +1560,7 @@ fn media_and_calendar_tab(
             toggle_switch(
                 palette,
                 KEY_SETTINGS_TOGGLE_MEDIAREMOTE,
+                "Browser & System Media",
                 cfg.universal_media_remote,
                 motion,
                 |s, _tx| {
@@ -1620,6 +1655,7 @@ fn media_and_calendar_tab(
             toggle_switch(
                 palette,
                 KEY_SETTINGS_TOGGLE_CALENDAR,
+                "Today's Schedule & Reminders",
                 cfg.calendar_enabled,
                 motion,
                 |s, _tx| {
@@ -2004,7 +2040,7 @@ fn budget_ledger_item(palette: &theme::Palette, label: impl Into<String>, active
 fn segmented_track(palette: &theme::Palette) -> El {
     row()
         .padding(3.0)
-        .radius(12.0)
+        .radius(14.0)
         .fill(palette.surface_well)
         .border(1.0, palette.hairline)
         .items_center()
@@ -2022,12 +2058,13 @@ fn primary_button(
         .key(key)
         .px(13.0)
         .py(6.0)
-        .radius(12.0)
+        .radius(14.0)
         .continuous_corners()
         .fill(palette.accent)
         .hover(palette.accent_hover)
         .press_scale(0.96)
         .cursor(Cursor::Pointer)
+        .focusable(true)
         .focus_ring(1.5, 1.0, palette.focus)
         .items_center()
         .gap(7.0)
@@ -2059,13 +2096,14 @@ fn secondary_button(
         .key(key)
         .px(11.0)
         .py(6.0)
-        .radius(12.0)
+        .radius(14.0)
         .continuous_corners()
         .fill(palette.surface_raised)
         .border(1.0, palette.hairline)
         .hover(palette.wash(palette.accent, 0.14))
         .press_scale(0.96)
         .cursor(Cursor::Pointer)
+        .focusable(true)
         .focus_ring(1.5, 1.0, palette.focus)
         .items_center()
         .on_press_tx(on_press)

@@ -116,7 +116,7 @@ impl Palette {
             status_sand: srgb(138, 100, 40),
             status_clay: srgb(156, 79, 69),
             hairline: srgb(226, 215, 199),
-            focus: srgb(201, 122, 82),
+            focus: srgb(44, 40, 35),
             knob: srgb(255, 253, 249),
         }
     }
@@ -141,7 +141,7 @@ impl Palette {
             status_sand: srgb(217, 185, 126),
             status_clay: srgb(222, 151, 141),
             hairline: srgb(61, 57, 52),
-            focus: srgb(226, 164, 127),
+            focus: srgb(241, 234, 225),
             knob: srgb(244, 237, 228),
         }
     }
