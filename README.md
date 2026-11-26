@@ -108,7 +108,7 @@ stateDiagram-v2
     DeepDormant: Tier 0b — Deep Dormant (~16-18 MB cold, ~22 MB warm)
     DeepDormant: Metal surface parked & caches trimmed (15-30 ms wake)
 
-    CompactPill: Tier 1 — Compact Pill (~22-28 MB)
+    CompactPill: Tier 1 — Compact Pill (~22-25 MB)
     CompactPill: 460x38 pt live music / 408x38 battery activity (460x52 canvas)
 
     ExpandedNotch: Tier 2 — Expanded Notch (~30-46 MB)

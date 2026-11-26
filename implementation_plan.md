@@ -77,7 +77,7 @@ A direct inspection of [`/home/tristan/dev/boring.notch`](file:///home/tristan/d
 
 Grounded directly in Rune's `dev` internals (`metal-backend`, `ATLAS_START_ROWS = 256`, `IMAGE_PAGE_START_ROWS = 128`, `OverlayLevel::AboveOverlays`, `OverlayInput::Regions`, `release_gpu_when_hidden`, `research/30-overlay-gpu-cost.md`, `research/34-own-gpu-plan.md`):
 
-| Memory Component (`ri_phys_footprint`) | Tier 0b: Deep Dormant (>60s) | Tier 0a: Warm Dormant (0–60s) | Tier 1: Compact Pill (`408×38 pt`) | Tier 2: Expanded Notch (`640×190 pt`) |
+| Memory Component (`ri_phys_footprint`) | Tier 0b: Deep Dormant (>60s) | Tier 0a: Warm Dormant (0–60s) | Tier 1: Compact Pill (`460×38 pt` music; `408×38 pt` battery) | Tier 2: Expanded Notch (`640×190 pt`) |
 | :--- | ---: | ---: | ---: | ---: |
 | Rust binary dirty pages + AppKit/Foundation base | 5.0 MB | 5.2 MB | 5.5 MB | 6.0 MB |
 | Rune native Metal device + precompiled `uber_native.metallib` | 0–4.0 MB | 8.0 MB | 8.5 MB | 9.0 MB |
@@ -166,12 +166,12 @@ stateDiagram-v2
     DeepDormant: Passive top-edge NSEvent monitor (0 wakes/s)
     DeepDormant: 15-30 ms fast wake
 
-    CompactPill: Tier 1 — Compact Live Activity (~22-28 MB)
-    CompactPill: Panel sized tightly (~408x38 pt; 460x52 canvas)
+    CompactPill: Tier 1 — Compact Live Activity (~22-25 MB)
+    CompactPill: Symmetric 460x38 pt music pill (408x38 pt battery; 460x52 canvas)
     CompactPill: Music mini-pill or Battery charging alert
 
     ExpandedNotch: Tier 2 — Expanded Notch (~30-46 MB)
-    ExpandedNotch: Panel smoothly resizes to 640x210 pt
+    ExpandedNotch: Panel smoothly resizes to 640x190 pt
     ExpandedNotch: Home (Music + Calendar) or Shelf (Drop + AirDrop)
 
     WarmDormant --> DeepDormant: 60s quiet with no live activity
@@ -301,13 +301,13 @@ All native integrations run in-process via `objc2` / direct C FFI — **zero XPC
   - **Battery Alert Pill**: `408×38 pt` alert silhouette; charging/plugged status text on the left wing, animated battery fill gauge + bolt icon on the right wing.
 
 #### [NEW] `crates/glance-ui/src/home.rs`
-- Expanded `640×210 pt` Home tab:
+- Expanded `640×190 pt` Home tab:
   - Header bar: tab switcher (`Home` / `Shelf`), battery pill, settings button.
   - Left column: `90×90` album art with single-pass `.radial_gradient()` OKLCH ambient glow (0 extra textures), track title/artist, `Live<f32>` interactive seek slider, playback transport buttons.
   - Right column: compact **Calendar & Reminders** list (today's upcoming events + checkable reminders, lazy-loaded via `memo()`).
 
 #### [NEW] `crates/glance-ui/src/shelf.rs`
-- Expanded `640×210 pt` Shelf tab:
+- Expanded `640×190 pt` Shelf tab:
   - Left: **AirDrop drop zone** (`on_drop_files` + `on_drop_hover` highlight → invokes `glance-macos::airdrop` immediately on drop).
   - Right: **File Tray** with `.drag_out(...)` support (drag files straight out of Glance into Finder/Slack/Mail), 96px LRU thumbnails, right-click native `PopupMenu` (AirDrop, Share, Reveal in Finder, Remove).
 
