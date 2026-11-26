@@ -14,7 +14,8 @@ use glance_ui::music::{
     KEY_COMPACT_ART, KEY_COMPACT_SPECTRUM, KEY_EXPANDED_ART, KEY_MUSIC_BTN_NEXT,
     KEY_MUSIC_BTN_PLAY_PAUSE, KEY_MUSIC_BTN_PREV, KEY_MUSIC_BTN_REPEAT, KEY_MUSIC_BTN_SHUFFLE,
     KEY_MUSIC_CARD, KEY_MUSIC_FALLBACK_ART, KEY_MUSIC_META_SUBTITLE, KEY_MUSIC_SEEK_BAR,
-    KEY_MUSIC_SEEK_FILL, KEY_MUSIC_SOURCE_LABEL,
+    KEY_MUSIC_SEEK_FILL, KEY_MUSIC_SOURCE_LABEL, PLAYER_CONTENT_WIDTH, SEEK_LABEL_WIDTH,
+    SEEK_TRACK_WIDTH,
 };
 use glance_ui::notch_shell::{KEY_NOTCH_CORE, NotchShellState, on_key, poll, view};
 use rune::{Env, Runtime};
@@ -123,7 +124,7 @@ fn assert_contained_in(child: [f32; 4], parent: [f32; 4], label: &str) {
 }
 
 #[test]
-fn compact_music_pill_renders_bounded_art_and_4bar_live_spectrum_inside_concave_bounds() {
+fn compact_music_pill_renders_bounded_art_and_3bar_live_spectrum_inside_concave_bounds() {
     let (mut rt, _commands) = make_runtime();
     let art = sample_large_artwork();
     assert_eq!(art.width, ARTWORK_MAX_DIM);
@@ -152,13 +153,13 @@ fn compact_music_pill_renders_bounded_art_and_4bar_live_spectrum_inside_concave_
     let (art_rect, _) = rt.presented(KEY_COMPACT_ART).expect("compact mini art");
     let (spec_rect, _) = rt
         .presented(KEY_COMPACT_SPECTRUM)
-        .expect("compact 4-bar spectrum");
+        .expect("compact 3-bar spectrum");
     assert_contained_in(art_rect, core_rect, KEY_COMPACT_ART);
     assert_contained_in(spec_rect, core_rect, KEY_COMPACT_SPECTRUM);
     assert!(rt.elements().iter().all(|e| e.blur == 0.0));
 
-    // Confirm 4-bar GPU Live spectrum actually moves without view rebuilds.
-    let before_bars: Vec<[f32; 4]> = (0..4)
+    // Confirm 3-bar GPU Live spectrum actually moves without view rebuilds.
+    let before_bars: Vec<[f32; 4]> = (0..3)
         .map(|i| {
             rt.presented(&format!("music-spectrum-bar-{i}"))
                 .expect("spectrum bar")
@@ -166,7 +167,7 @@ fn compact_music_pill_renders_bounded_art_and_4bar_live_spectrum_inside_concave_
         })
         .collect();
     step_seconds(&mut rt, 0.25);
-    let after_bars: Vec<[f32; 4]> = (0..4)
+    let after_bars: Vec<[f32; 4]> = (0..3)
         .map(|i| {
             rt.presented(&format!("music-spectrum-bar-{i}"))
                 .expect("spectrum bar")
@@ -175,7 +176,7 @@ fn compact_music_pill_renders_bounded_art_and_4bar_live_spectrum_inside_concave_
         .collect();
     assert_ne!(
         before_bars, after_bars,
-        "live 4-bar spectrum heights must animate while playing"
+        "live 3-bar spectrum heights must animate while playing"
     );
 }
 
@@ -367,7 +368,7 @@ fn compact_music_spectrum_burst_settles_to_zero_wakes_and_rearms_on_track_change
         None,
         "after 1.8s burst settles, compact music must schedule ZERO continuous GPU wakes"
     );
-    let settled_bars: Vec<[f32; 4]> = (0..4)
+    let settled_bars: Vec<[f32; 4]> = (0..3)
         .map(|i| {
             rt.presented(&format!("music-spectrum-bar-{i}"))
                 .expect("settled spectrum bar")
@@ -726,7 +727,15 @@ fn expanded_playing_media_time_ticks_at_one_hz_without_a_rune_frame_timer() {
 
     let (geometry, first) = last_native_show(&log).expect("first native frame");
     assert_eq!(first.elapsed_text, "0:46");
-    assert!(geometry.track.width > 180.0);
+    // The native layer must follow the centered 270 pt player block, not the old full pane:
+    // 15 pt gutter, 30 pt elapsed, 6 pt gap, 198 pt track, 6 pt gap, 30 pt duration.
+    assert!((geometry.scrubber.x - 72.0).abs() < 0.01);
+    assert!((geometry.scrubber.width - PLAYER_CONTENT_WIDTH).abs() < 0.01);
+    assert!((geometry.track.x - 108.0).abs() < 0.01);
+    assert!((geometry.track.width - SEEK_TRACK_WIDTH).abs() < 0.01);
+    assert!((geometry.elapsed.width - SEEK_LABEL_WIDTH).abs() < 0.01);
+    assert!((geometry.duration.x - 312.0).abs() < 0.01);
+    assert!((geometry.duration.width - SEEK_LABEL_WIDTH).abs() < 0.01);
 
     // The next wake lands on the whole-second boundary, not 15 s later.
     let deadline = rt

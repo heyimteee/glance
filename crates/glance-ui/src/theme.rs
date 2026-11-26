@@ -1,14 +1,14 @@
-//! Soft Studio design tokens for Glance.
+//! Monochrome Studio design tokens for Glance.
 //!
-//! Warm porcelain in light appearance, soft charcoal in dark appearance, one dusty-peach
-//! accent, and muted sage/sand/clay reserved for semantic status. Surfaces are flat: one warm
-//! 1 px hairline, generous rounding and negative space instead of gradients, specular rims,
-//! embossing, glass or drop shadows.
+//! System-aware neutral Settings surfaces, a near-black cardless notch interior, off-white ink,
+//! neutral cool grays and one glacier-blue accent. Surfaces stay flat: one 1 px hairline and
+//! negative space carry structure instead of gradients, specular rims, embossing, glass or
+//! shadows.
 //!
 //! The notch still blends with the MacBook bezel: `NOTCH_BLACK` owns the outer silhouette, while
-//! [`notch`] carries the flat warm-charcoal internal surface/ink tokens used by the media,
-//! calendar, Shelf and compact-pill views. Motion springs live in
-//! [`glance_core::motion::MotionSpec`], not here.
+//! [`notch`] carries the near-black internal canvas/ink tokens used by the media, calendar,
+//! Shelf and compact-pill views. Motion springs live in [`glance_core::motion::MotionSpec`],
+//! not here.
 
 use glance_core::calendar::CalendarColor;
 use glance_core::media::OklchAccent;
@@ -18,9 +18,6 @@ use rune::{Color, Family, TextStyle};
 
 /// Pure hardware black used strictly for the MacBook notch silhouette bezel blend.
 pub const NOTCH_BLACK: Color = Color::BLACK;
-
-/// SF Pro Rounded, falling back to the app's sans slot off macOS.
-pub const ROUNDED_FAMILY: Family = Family::Named("SF Pro Rounded");
 
 /// Converts 8-bit sRGB channels into Rune's linear sRGB [`Color`].
 #[inline]
@@ -33,25 +30,28 @@ pub fn srgb(r: u8, g: u8, b: u8) -> Color {
     }
 }
 
-/// Heading face: SF Pro Rounded where macOS provides it, otherwise the sans slot.
+/// Heading face: the system SF Pro Display/Text face through the sans slot.
 #[inline]
 pub const fn heading(size: f32, weight: f32) -> TextStyle {
-    TextStyle::new(size, weight).family(ROUNDED_FAMILY)
+    TextStyle::new(size, weight).family(Family::Sans)
 }
 
-/// Body face: SF Pro Text through the app's sans slot.
+/// Body face: the system SF Pro Text face through the app's sans slot.
 #[inline]
 pub const fn body(size: f32, weight: f32) -> TextStyle {
     TextStyle::new(size, weight)
 }
 
-/// Tabular figures: SF Mono through the app's mono slot, with tabular numerals enabled.
+/// Tabular figures: the system SF Pro Text face with tabular numerals enabled.
+///
+/// A dedicated mono face is deliberately avoided: the system face is sleeker and does not add
+/// another font page to the Glyph atlas.
 #[inline]
 pub const fn number(size: f32, weight: f32) -> TextStyle {
-    TextStyle::new(size, weight).mono().features("'tnum' 1")
+    TextStyle::new(size, weight).features("'tnum' 1")
 }
 
-/// One resolved Soft Studio palette for a light or dark appearance.
+/// One resolved Monochrome palette for a light or dark appearance.
 ///
 /// Keep every surface flat: use [`Palette::hairline`] for the single 1 px border and
 /// [`Palette::surface_raised`] for hover/selected fills. No token carries a gradient.
@@ -59,7 +59,7 @@ pub const fn number(size: f32, weight: f32) -> TextStyle {
 pub struct Palette {
     /// Whether this palette is the dark appearance.
     pub is_dark: bool,
-    /// Warm porcelain / soft charcoal main canvas.
+    /// Neutral main canvas.
     pub canvas_bg: Color,
     /// Slightly deeper sidebar rail.
     pub sidebar_bg: Color,
@@ -75,9 +75,9 @@ pub struct Palette {
     pub ink_secondary: Color,
     /// Tertiary ink for quiet metadata.
     pub ink_tertiary: Color,
-    /// Ink rendered on the dusty-peach accent.
+    /// Ink rendered on the glacier accent.
     pub on_accent: Color,
-    /// The single dusty-peach accent.
+    /// The single glacier-blue accent.
     pub accent: Color,
     /// Accent hover.
     pub accent_hover: Color,
@@ -89,62 +89,68 @@ pub struct Palette {
     pub status_sand: Color,
     /// Semantic error / denied / over budget.
     pub status_clay: Color,
-    /// The one warm 1 px structural hairline.
+    /// The one neutral 1 px structural hairline.
     pub hairline: Color,
     /// Visible keyboard focus ring.
     pub focus: Color,
-    /// Toggle thumb and slider thumb porcelain.
+    /// Toggle thumb and slider thumb.
     pub knob: Color,
 }
 
 impl Palette {
-    /// Warm porcelain light appearance.
+    /// Neutral light appearance.
     pub fn light() -> Self {
         Self {
             is_dark: false,
-            canvas_bg: srgb(246, 241, 233),
-            sidebar_bg: srgb(240, 233, 223),
-            surface_card: srgb(255, 252, 247),
-            surface_raised: srgb(244, 236, 225),
-            surface_well: srgb(234, 225, 212),
-            ink_primary: srgb(44, 40, 35),
-            ink_secondary: srgb(92, 84, 75),
-            ink_tertiary: srgb(111, 99, 85),
-            on_accent: srgb(33, 28, 23),
-            accent: srgb(201, 122, 82),
-            accent_hover: srgb(208, 132, 92),
-            accent_pressed: srgb(190, 112, 72),
-            status_sage: srgb(78, 114, 86),
+            canvas_bg: srgb(245, 245, 245),
+            sidebar_bg: srgb(239, 239, 239),
+            surface_card: srgb(255, 255, 255),
+            surface_raised: srgb(240, 240, 240),
+            surface_well: srgb(232, 232, 232),
+            ink_primary: srgb(22, 22, 22),
+            ink_secondary: srgb(95, 95, 95),
+            // Slightly deeper than the raw spec swatch so tertiary metadata clears WCAG AA on
+            // the recessed well as well as the canvas and cards.
+            ink_tertiary: srgb(104, 104, 104),
+            on_accent: srgb(255, 255, 255),
+            accent: srgb(63, 116, 146),
+            accent_hover: srgb(72, 124, 155),
+            accent_pressed: srgb(55, 105, 131),
+            // A touch deeper than the showcase swatch so semantic text clears AA on raised
+            // Settings fills.
+            status_sage: srgb(59, 116, 81),
             status_sand: srgb(138, 100, 40),
             status_clay: srgb(156, 79, 69),
-            hairline: srgb(226, 215, 199),
-            focus: srgb(44, 40, 35),
-            knob: srgb(255, 253, 249),
+            hairline: srgb(226, 226, 226),
+            focus: srgb(22, 22, 22),
+            knob: srgb(255, 255, 255),
         }
     }
 
-    /// Soft charcoal dark appearance.
+    /// Neutral dark appearance.
     pub fn dark() -> Self {
         Self {
             is_dark: true,
-            canvas_bg: srgb(33, 31, 29),
-            sidebar_bg: srgb(27, 25, 24),
-            surface_card: srgb(42, 39, 36),
-            surface_raised: srgb(52, 48, 44),
-            surface_well: srgb(25, 23, 22),
-            ink_primary: srgb(241, 234, 225),
-            ink_secondary: srgb(183, 174, 162),
-            ink_tertiary: srgb(163, 153, 140),
-            on_accent: srgb(36, 31, 27),
-            accent: srgb(226, 164, 127),
-            accent_hover: srgb(237, 181, 146),
-            accent_pressed: srgb(217, 151, 111),
-            status_sage: srgb(155, 197, 164),
-            status_sand: srgb(217, 185, 126),
-            status_clay: srgb(222, 151, 141),
-            hairline: srgb(61, 57, 52),
-            focus: srgb(241, 234, 225),
-            knob: srgb(244, 237, 228),
+            canvas_bg: srgb(10, 10, 10),
+            sidebar_bg: srgb(7, 7, 7),
+            surface_card: srgb(20, 20, 20),
+            surface_raised: srgb(29, 29, 29),
+            surface_well: srgb(5, 5, 5),
+            ink_primary: srgb(242, 242, 242),
+            ink_secondary: srgb(163, 163, 163),
+            // Lifted from the raw spec swatch so tertiary metadata clears AA on the raised
+            // surface as well as the card.
+            ink_tertiary: srgb(138, 138, 138),
+            on_accent: srgb(10, 10, 10),
+            accent: srgb(169, 199, 220),
+            accent_hover: srgb(191, 216, 232),
+            accent_pressed: srgb(143, 180, 204),
+            status_sage: srgb(143, 209, 158),
+            status_sand: srgb(230, 193, 122),
+            status_clay: srgb(224, 155, 147),
+            hairline: srgb(38, 38, 38),
+            focus: srgb(242, 242, 242),
+            knob: srgb(242, 242, 242),
         }
     }
 
@@ -173,7 +179,7 @@ impl Default for Palette {
 
 /// Harmonizes extracted album-art [`OklchAccent`] into a restrained gallery-grade wash:
 /// clamps perceptual chroma to `<= 0.065` and constrains lightness to `0.66..=0.76` so cover art
-/// casts a quiet, tailored warm tint without ever flashing neon.
+/// casts a quiet, tailored tint without ever flashing neon.
 #[inline]
 pub fn harmonize_artwork_accent(accent: OklchAccent, alpha: f32) -> Color {
     let harmonized = OklchAccent::new(
@@ -190,123 +196,123 @@ pub fn harmonize_artwork_accent(accent: OklchAccent, alpha: f32) -> Color {
     }
 }
 
-/// Softens raw EventKit sRGB [`CalendarColor`] ~45% toward warm stone (`#A3A19B`) in linear
-/// light space so calendar indicator dots and reminder checkboxes sit effortlessly inside
-/// the black notch bezel without harsh saturation.
+/// Softens raw EventKit sRGB [`CalendarColor`] ~45% toward neutral secondary ink in linear
+/// light space. Calendar rows now use neutral dots, so this only serves any future colored
+/// indicator that must sit inside the black notch without harsh saturation.
 #[inline]
 pub fn harmonize_calendar_color(c: CalendarColor) -> Color {
-    let stone = notch::ink_secondary();
+    let neutral = notch::ink_secondary();
     let r = srgb_decode(f32::from(c.r) / 255.0);
     let g = srgb_decode(f32::from(c.g) / 255.0);
     let b = srgb_decode(f32::from(c.b) / 255.0);
     Color {
-        r: (0.55 * r + 0.45 * stone.r).clamp(0.0, 1.0),
-        g: (0.55 * g + 0.45 * stone.g).clamp(0.0, 1.0),
-        b: (0.55 * b + 0.45 * stone.b).clamp(0.0, 1.0),
+        r: (0.55 * r + 0.45 * neutral.r).clamp(0.0, 1.0),
+        g: (0.55 * g + 0.45 * neutral.g).clamp(0.0, 1.0),
+        b: (0.55 * b + 0.45 * neutral.b).clamp(0.0, 1.0),
         a: 1.0,
     }
 }
 
-/// Flat warm-charcoal palette for the notch's internal surfaces.
+/// Flat near-black palette for the notch's internal canvas.
 ///
 /// `NOTCH_BLACK` remains reserved for the outer silhouette that blends into the MacBook bezel.
-/// Everything drawn *inside* the notch uses these opaque warm surfaces, one quiet hairline and
-/// the single dusty-peach accent; [`status_sage`]/[`status_sand`]/[`status_clay`] mark semantic
-/// state only. No token carries a gradient, specular rim, emboss or shadow.
+/// Everything drawn *inside* the notch uses these opaque near-black surfaces, one quiet
+/// hairline and the single glacier-blue accent; [`status_sage`]/[`status_sand`]/[`status_clay`]
+/// mark semantic state only. No token carries a gradient, specular rim, emboss or shadow.
 pub mod notch {
     use super::{Color, srgb};
 
-    /// `#141210` — Warm-black canvas behind internal cards.
+    /// `#050505` — Near-black canvas; content floats directly on it.
     #[inline]
     pub fn canvas_bg() -> Color {
-        srgb(20, 18, 16)
+        srgb(5, 5, 5)
     }
 
-    /// `#1B1815` — Flat card and row surface.
+    /// `#0A0A0A` — Rare functional well, never a section card.
     #[inline]
     pub fn surface_card() -> Color {
-        srgb(27, 24, 21)
+        srgb(10, 10, 10)
     }
 
-    /// `#24201C` — Raised hover / selected fill.
+    /// `#121212` — Hover / selected row wash.
     #[inline]
     pub fn surface_raised() -> Color {
-        srgb(36, 32, 28)
+        srgb(18, 18, 18)
     }
 
-    /// `#0F0E0C` — Recessed well, trough and track.
+    /// `#000000` — Seek trough / recessed control.
     #[inline]
     pub fn surface_well() -> Color {
-        srgb(15, 14, 12)
+        srgb(0, 0, 0)
     }
 
-    /// `#F2ECE4` — Warm primary ink.
+    /// `#F5F5F5` — Off-white primary ink.
     #[inline]
     pub fn ink_primary() -> Color {
-        srgb(242, 236, 228)
+        srgb(245, 245, 245)
     }
 
-    /// `#B7ACA0` — Warm secondary ink.
+    /// `#A3A3A3` — Cool secondary ink.
     #[inline]
     pub fn ink_secondary() -> Color {
-        srgb(183, 172, 160)
+        srgb(163, 163, 163)
     }
 
-    /// `#93897D` — Quiet tertiary ink (AA on every internal surface).
+    /// `#7E7E7E` — Quiet tertiary ink (AA on the canvas, card and raised row).
     #[inline]
     pub fn ink_tertiary() -> Color {
-        srgb(147, 137, 125)
+        srgb(126, 126, 126)
     }
 
-    /// `#241F1B` — Dark ink rendered on the dusty-peach accent.
+    /// `#050505` — Near-black ink rendered on the glacier accent.
     #[inline]
     pub fn on_accent() -> Color {
-        srgb(36, 31, 27)
+        srgb(5, 5, 5)
     }
 
-    /// `#E2A47F` — The single dusty-peach accent.
+    /// `#A9C7DC` — The single glacier-blue accent.
     #[inline]
     pub fn accent() -> Color {
-        srgb(226, 164, 127)
+        srgb(169, 199, 220)
     }
 
-    /// `#EDB592` — Accent hover.
+    /// `#BFD8E8` — Accent hover.
     #[inline]
     pub fn accent_hover() -> Color {
-        srgb(237, 181, 146)
+        srgb(191, 216, 232)
     }
 
-    /// `#D9976F` — Accent press.
+    /// `#8FB4CC` — Accent press.
     #[inline]
     pub fn accent_pressed() -> Color {
-        srgb(217, 151, 111)
+        srgb(143, 180, 204)
     }
 
-    /// `#9BC5A4` — Semantic healthy / charging.
+    /// `#8FD19E` — Semantic healthy / charging.
     #[inline]
     pub fn status_sage() -> Color {
-        srgb(155, 197, 164)
+        srgb(143, 209, 158)
     }
 
-    /// `#D9B97E` — Semantic pending / low power.
+    /// `#E6C17A` — Semantic pending / low power.
     #[inline]
     pub fn status_sand() -> Color {
-        srgb(217, 185, 126)
+        srgb(230, 193, 122)
     }
 
-    /// `#DE978D` — Semantic error / low battery.
+    /// `#E09B93` — Semantic error / low battery.
     #[inline]
     pub fn status_clay() -> Color {
-        srgb(222, 151, 141)
+        srgb(224, 155, 147)
     }
 
-    /// The single warm 1 px hairline (primary ink at `0.08` alpha).
+    /// The one neutral 1 px hairline (primary ink at `0.10` alpha).
     #[inline]
     pub fn hairline() -> Color {
-        ink_primary().alpha(0.08)
+        ink_primary().alpha(0.10)
     }
 
-    /// A quiet peach wash for selected fills and drop highlights.
+    /// A quiet glacier wash for selected fills and drop highlights.
     #[inline]
     pub fn accent_wash(alpha: f32) -> Color {
         accent().alpha(alpha.clamp(0.0, 1.0))
@@ -316,12 +322,13 @@ pub mod notch {
 /// The native elapsed/seek layer's style, filled from the current notch theme.
 ///
 /// `glance-macos` never imports this module: the values cross the seam as plain
-/// [`MediaTimeStyle`] data, so the Soft Studio notch restyle only edits this function.
+/// [`MediaTimeStyle`] data, so the Monochrome notch restyle only edits this function.
 ///
-/// SF Pro Text at `9.5/500` is deliberately used instead of SF Mono: the row's labels are
-/// fixed at [`crate::music::SEEK_LABEL_WIDTH`], and the mono face widens an hours label past
-/// that box. The native `CATextLayer` and the Rune fallback therefore resolve the same system
-/// face, size and weight and land on the same baseline at settle.
+/// The system SF Pro Text face at `9.5/500` is deliberately used instead of a mono face: the
+/// row's labels are fixed at [`crate::music::SEEK_LABEL_WIDTH`], and the system face is sleeker
+/// while tabular figures keep the clock from jittering. The native `CATextLayer` and the Rune
+/// fallback therefore resolve the same system face, size and weight and land on the same
+/// baseline at settle.
 pub fn media_time_style() -> MediaTimeStyle {
     MediaTimeStyle {
         font_family: String::from("System Font"),
@@ -331,9 +338,9 @@ pub fn media_time_style() -> MediaTimeStyle {
         duration_color: to_srgb(notch::ink_tertiary()),
         fill_color: to_srgb(notch::accent()),
         thumb_color: to_srgb(notch::accent()),
-        track_height: 3.0,
-        thumb_size: 8.0,
-        corner_radius: 1.5,
+        track_height: 2.0,
+        thumb_size: 6.0,
+        corner_radius: 1.0,
     }
 }
 

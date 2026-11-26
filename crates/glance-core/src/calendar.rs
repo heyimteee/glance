@@ -139,6 +139,20 @@ impl CalendarItem {
         }
     }
 
+    /// Formats the agenda's clean start-only label (`"All day"`, `"10:00"`, or `"14:15"`).
+    ///
+    /// The expanded notch gives the agenda a fixed 44 pt time column; a start-only label keeps
+    /// every row on one line without bleeding into the title. The full range remains available
+    /// through [`Self::time_label`] for other surfaces.
+    pub fn start_time_label(&self, utc_offset_secs: i32) -> String {
+        if self.is_all_day {
+            return String::from("All day");
+        }
+        let offset = self.utc_offset_secs.unwrap_or(utc_offset_secs);
+        let (sh, sm) = local_hour_minute(self.start_epoch_secs, offset);
+        format!("{sh:02}:{sm:02}")
+    }
+
     fn estimated_heap_bytes(&self) -> usize {
         self.id.capacity() + self.calendar_id.capacity() + self.title.capacity()
     }

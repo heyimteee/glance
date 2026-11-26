@@ -839,7 +839,7 @@ fn settings_tabs_follow_light_and_dark_appearance_without_overflow() {
         let nav_pill = element(&rt, "settings-nav-active-pill");
         assert_eq!(
             nav_pill.fill, palette.accent,
-            "the selected nav pill must use the one dusty-peach accent"
+            "the selected nav pill must use the one glacier accent"
         );
 
         for (tab, nav_key) in [

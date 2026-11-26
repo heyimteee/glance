@@ -136,13 +136,13 @@ fn compact_pill_lays_out_exact_concave_bounds_and_ignores_clicks_outside() {
         .expect("right concave shoulder must be present");
 
     // Compact pill total width = 320 pt centered in 680 pt canvas -> x = 180..500, h = 38.
-    assert_rect_approx(sil_rect, [180.0, 0.0, 320.0, 38.0], 0.5);
-    assert_rect_approx(left_rect, [180.0, 0.0, 6.0, 6.0], 0.5);
-    assert_rect_approx(core_rect, [186.0, 0.0, 308.0, 38.0], 0.5);
-    assert_rect_approx(right_rect, [494.0, 0.0, 6.0, 6.0], 0.5);
+    assert_rect_approx(sil_rect, [136.0, 0.0, 408.0, 38.0], 0.5);
+    assert_rect_approx(left_rect, [136.0, 0.0, 6.0, 6.0], 0.5);
+    assert_rect_approx(core_rect, [142.0, 0.0, 396.0, 38.0], 0.5);
+    assert_rect_approx(right_rect, [538.0, 0.0, 6.0, 6.0], 0.5);
 
     assert_eq!(rt.hit_regions().len(), 1);
-    assert_rect_approx(rt.hit_regions()[0], [180.0, 0.0, 500.0, 38.0], 0.5);
+    assert_rect_approx(rt.hit_regions()[0], [136.0, 0.0, 544.0, 38.0], 0.5);
 
     assert!(
         rt.elements().iter().all(|e| e.blur == 0.0),
@@ -237,7 +237,7 @@ fn hovering_from_compact_pill_expands_on_springs_and_leaving_returns_cleanly() {
     let (pill_rect, _) = rt
         .presented(KEY_NOTCH_SILHOUETTE)
         .expect("re-collapsed compact pill silhouette");
-    assert_rect_approx(pill_rect, [180.0, 0.0, 320.0, 38.0], 0.5);
+    assert_rect_approx(pill_rect, [136.0, 0.0, 408.0, 38.0], 0.5);
     assert_eq!(rt.wake_deadline(), None);
 }
 
@@ -463,7 +463,7 @@ fn multimonitor_switch_and_fullscreen_auto_hide_recalculate_bounds_stop_live_tic
     let (mac_sil, _) = rt
         .presented(KEY_NOTCH_SILHOUETTE)
         .expect("CompactPill silhouette on MacBook");
-    assert_rect_approx(mac_sil, [169.0, 0.0, 342.0, 38.0], 0.5);
+    assert_rect_approx(mac_sil, [125.0, 0.0, 430.0, 38.0], 0.5);
 
     // 2. Switch display to non-notched Studio Display (macbook disconnects) -> height recalculates to 25pt.
     commands.lock().expect("commands lock").clear();
@@ -480,7 +480,7 @@ fn multimonitor_switch_and_fullscreen_auto_hide_recalculate_bounds_stop_live_tic
     let (studio_sil, _) = rt
         .presented(KEY_NOTCH_SILHOUETTE)
         .expect("CompactPill silhouette on Studio");
-    assert_rect_approx(studio_sil, [180.0, 0.0, 320.0, 25.0], 0.5);
+    assert_rect_approx(studio_sil, [136.0, 0.0, 408.0, 25.0], 0.5);
 
     // 3. Studio enters full-screen -> auto-hides to WarmDormant, strips hit regions & stops 12 Hz spectrum ticks.
     commands.lock().expect("commands lock").clear();

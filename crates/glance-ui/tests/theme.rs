@@ -64,14 +64,14 @@ fn palette_tokens(p: Palette) -> [(&'static str, Color); 19] {
 }
 
 #[test]
-fn soft_studio_palettes_are_valid_flat_and_never_neon() {
+fn monochrome_palettes_are_valid_flat_and_never_neon() {
     for (appearance, p) in [("light", Palette::light()), ("dark", Palette::dark())] {
         for (name, color) in palette_tokens(p) {
             assert_valid_color(color, &format!("{appearance}.{name}"));
         }
 
-        // Neutral surfaces stay within a narrow, warm channel spread; only the accent and
-        // semantic status inks may carry noticeable chroma.
+        // Neutral surfaces stay within a narrow channel spread; only the accent and semantic
+        // status inks may carry noticeable chroma.
         for (name, color) in [
             ("canvas_bg", p.canvas_bg),
             ("sidebar_bg", p.sidebar_bg),
@@ -84,7 +84,7 @@ fn soft_studio_palettes_are_valid_flat_and_never_neon() {
         ] {
             assert!(
                 srgb_channel_spread(color) < 0.12,
-                "{appearance}.{name} must be a warm neutral, spread={:.3}",
+                "{appearance}.{name} must be a neutral gray, spread={:.3}",
                 srgb_channel_spread(color)
             );
         }
@@ -98,7 +98,7 @@ fn soft_studio_palettes_are_valid_flat_and_never_neon() {
         ] {
             assert!(
                 srgb_channel_spread(color) < 0.55,
-                "{appearance}.{name} is too saturated for Soft Studio, spread={:.3}",
+                "{appearance}.{name} is too saturated for Monochrome Studio, spread={:.3}",
                 srgb_channel_spread(color)
             );
         }
@@ -113,7 +113,7 @@ fn soft_studio_palettes_are_valid_flat_and_never_neon() {
 }
 
 #[test]
-fn soft_studio_surfaces_keep_a_readable_luminance_order() {
+fn monochrome_surfaces_keep_a_readable_luminance_order() {
     for (appearance, p) in [("light", Palette::light()), ("dark", Palette::dark())] {
         let lum = |c: Color| relative_luminance(c);
         let card = lum(p.surface_card);
@@ -152,7 +152,7 @@ fn soft_studio_surfaces_keep_a_readable_luminance_order() {
 }
 
 #[test]
-fn soft_studio_text_status_and_focus_meet_wcag_aa() {
+fn monochrome_text_status_and_focus_meet_wcag_aa() {
     for (appearance, p) in [("light", Palette::light()), ("dark", Palette::dark())] {
         for (name, bg) in [
             ("canvas", p.canvas_bg),
@@ -226,19 +226,25 @@ fn palette_follows_the_system_appearance() {
 }
 
 #[test]
-fn typography_uses_rounded_headings_body_text_and_tabular_numbers() {
-    let heading = theme::heading(20.0, 650.0);
-    assert_eq!(heading.family, Family::Named("SF Pro Rounded"));
+fn typography_uses_system_faces_and_tabular_numbers_without_extra_font_pages() {
+    let heading = theme::heading(20.0, 600.0);
+    assert_eq!(heading.family, Family::Sans);
     assert_eq!(heading.size, 20.0);
-    assert_eq!(heading.weight, 650.0);
+    assert_eq!(heading.weight, 600.0);
 
-    let body = theme::body(12.0, 550.0);
+    let body = theme::body(12.0, 500.0);
     assert_eq!(body.family, Family::Sans);
     assert_eq!(body.size, 12.0);
 
     let number = theme::number(30.0, 600.0);
-    assert_eq!(number.family, Family::Mono);
+    assert_eq!(number.family, Family::Sans);
     assert_eq!(number.features, "'tnum' 1");
+
+    // No extra Rounded or Mono face pages: the notch stays lean and system-native.
+    for style in [heading, body, number] {
+        assert_ne!(style.family, Family::Mono);
+        assert_ne!(style.family, Family::Named("SF Pro Rounded"));
+    }
 }
 
 #[test]
@@ -310,7 +316,7 @@ fn harmonize_artwork_accent_desaturates_neon_cover_art_to_quiet_gallery_tone() {
 }
 
 #[test]
-fn harmonize_calendar_color_softens_raw_eventkit_primaries_toward_warm_stone() {
+fn harmonize_calendar_color_softens_raw_eventkit_primaries_toward_neutral_ink() {
     let raw_colors = [
         CalendarColor::DEFAULT_BLUE,
         CalendarColor::DEFAULT_PURPLE,
@@ -340,7 +346,7 @@ fn composite_over(fg: Color, bg: Color) -> Color {
 }
 
 #[test]
-fn notch_surfaces_are_flat_warm_and_meet_wcag_aa() {
+fn notch_surfaces_are_flat_near_black_and_meet_wcag_aa() {
     use glance_ui::theme::notch;
 
     let tokens = [
@@ -364,8 +370,8 @@ fn notch_surfaces_are_flat_warm_and_meet_wcag_aa() {
         assert_valid_color(color, name);
     }
 
-    // Warm neutrals keep a narrow channel spread; only the peach accent and semantic status
-    // inks carry noticeable chroma.
+    // Near-black neutrals keep a narrow channel spread; only the glacier accent and semantic
+    // status inks carry noticeable chroma.
     for (name, color) in [
         ("canvas_bg", notch::canvas_bg()),
         ("surface_card", notch::surface_card()),
@@ -377,7 +383,7 @@ fn notch_surfaces_are_flat_warm_and_meet_wcag_aa() {
     ] {
         assert!(
             srgb_channel_spread(color) < 0.12,
-            "{name} must stay a warm neutral, spread={:.3}",
+            "{name} must stay a neutral near-black, spread={:.3}",
             srgb_channel_spread(color)
         );
     }
@@ -436,7 +442,7 @@ fn notch_surfaces_are_flat_warm_and_meet_wcag_aa() {
         notch::surface_card(),
     );
     assert!(
-        (1.15..=2.2).contains(&hairline),
+        (1.15..=3.0).contains(&hairline),
         "notch hairline {hairline:.2}:1 must be visible but quiet"
     );
 }
@@ -506,7 +512,7 @@ fn media_time_style_matches_the_rune_fallback_font_and_accent() {
     );
     assert_eq!(style.fill_color, theme::to_srgb(theme::notch::accent()));
     assert_eq!(style.thumb_color, theme::to_srgb(theme::notch::accent()));
-    assert_eq!(style.track_height, 3.0);
-    assert_eq!(style.thumb_size, 8.0);
-    assert_eq!(style.corner_radius, 1.5);
+    assert_eq!(style.track_height, 2.0);
+    assert_eq!(style.thumb_size, 6.0);
+    assert_eq!(style.corner_radius, 1.0);
 }
