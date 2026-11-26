@@ -884,6 +884,15 @@ impl NotchShellState {
             PlatformCommand::CancelTimer { kind } => {
                 *self.timer_slot_mut(kind) = None;
             }
+            PlatformCommand::ReleaseOverlayKeys => {
+                // Drop element focus now and let the native sink resign the nonactivating
+                // panel's key window. The previous app was never activated, so its key window
+                // is waiting behind the notch.
+                tx.blur();
+                if let Some(sink) = &self.command_sink {
+                    sink(PlatformCommand::ReleaseOverlayKeys);
+                }
+            }
             other @ PlatformCommand::EnterWarmDormant => {
                 tx.settle();
                 tx.blur();

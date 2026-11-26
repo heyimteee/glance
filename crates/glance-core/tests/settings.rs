@@ -245,3 +245,23 @@ fn sync_from_notch_and_telemetry_updates_increment_revision_only_on_change() {
     assert!(model.revision() > rev1);
     assert_eq!(model.telemetry(), &sample);
 }
+
+#[test]
+fn settings_open_mode_exposes_focus_versus_background_without_a_gate() {
+    use glance_core::settings::SettingsOpenMode;
+
+    assert_eq!(
+        SettingsOpenMode::from_background(false),
+        SettingsOpenMode::Focused
+    );
+    assert!(SettingsOpenMode::from_background(false).should_focus());
+
+    assert_eq!(
+        SettingsOpenMode::from_background(true),
+        SettingsOpenMode::Background
+    );
+    assert!(
+        !SettingsOpenMode::from_background(true).should_focus(),
+        "a background/gate open shows the window without activating Glance"
+    );
+}

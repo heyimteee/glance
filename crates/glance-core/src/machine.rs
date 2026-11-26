@@ -612,15 +612,18 @@ impl NotchMachine {
     }
 
     fn on_select_tab(&mut self, tab: NotchTab) -> Effects<PlatformCommand> {
-        if self.active_tab == tab {
+        let changed = self.active_tab != tab;
+        self.active_tab = tab;
+        if !self.is_expanded() || tab != NotchTab::Shelf {
             return Effects::none();
         }
-        self.active_tab = tab;
-        if self.is_expanded() && tab == NotchTab::Shelf {
-            self.shelf.request_visible_thumbnails()
-        } else {
-            Effects::none()
+        // The Shelf is the notch's only keyboard mode. Re-clicking its active tab requests the
+        // keys again, so a collapse/re-expand does not need a second click to type.
+        let mut effects = Effects::one(PlatformCommand::RequestOverlayKeys);
+        if changed {
+            effects.extend(self.shelf.request_visible_thumbnails());
         }
+        effects
     }
 
     fn on_displays_changed(&mut self, displays: Vec<DisplayGeometry>) -> Effects<PlatformCommand> {
@@ -749,6 +752,7 @@ impl NotchMachine {
         let _ = self.shelf.clear_thumbnails();
         self.media.on_deep_dormant();
         effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
+        effects.push(PlatformCommand::ReleaseOverlayKeys);
         effects.push(PlatformCommand::ParkGpuSurface);
         effects.push(PlatformCommand::TrimEphemeralCaches);
         effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: false });
@@ -1452,7 +1456,8 @@ impl NotchMachine {
         effects.push(PlatformCommand::ResizeOverlay { width, height });
         effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::Regions));
         effects.push(PlatformCommand::ShowOverlay);
-        effects.push(PlatformCommand::RequestOverlayKeys);
+        // A hover/automatic reveal is mouse-only: never take the keyboard from the app the
+        // user is typing in. The Shelf tab (and Shelf item clicks) request keys explicitly.
         effects.push(PlatformCommand::ProbeMediaNowPlaying);
         effects.extend(self.calendar.on_notch_expanded());
         if self.active_tab == NotchTab::Shelf {
@@ -1486,6 +1491,7 @@ impl NotchMachine {
         self.hovered = false;
         self.phase = NotchPhase::CompactPill;
         let (width, height) = self.compact_pill_canvas_size();
+        effects.push(PlatformCommand::ReleaseOverlayKeys);
         effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: false });
         effects.push(PlatformCommand::ResizeOverlay { width, height });
         effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::Regions));
@@ -1508,6 +1514,7 @@ impl NotchMachine {
 
         self.phase = NotchPhase::WarmDormant;
         let (width, height) = NotchDimensions::warm_dormant_canvas_size();
+        effects.push(PlatformCommand::ReleaseOverlayKeys);
         effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
         effects.push(PlatformCommand::ResizeOverlay { width, height });
         effects.push(PlatformCommand::EnterWarmDormant);
@@ -1528,6 +1535,7 @@ impl NotchMachine {
         if reset_overlay_input {
             effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
         }
+        effects.push(PlatformCommand::ReleaseOverlayKeys);
         effects.push(PlatformCommand::ParkGpuSurface);
         effects.push(PlatformCommand::TrimEphemeralCaches);
         effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: true });
