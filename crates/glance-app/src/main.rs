@@ -29,7 +29,7 @@ use glance_core::media::{
 use glance_core::platform::{
     OverlayInputMode, PlatformCommand, PlatformEvent, SettingsTab, TrayAction,
 };
-use glance_core::settings::SettingsAction;
+use glance_core::settings::{SettingsAction, SettingsOpenMode};
 use glance_core::share::{ActiveShareSession, ShareTarget};
 #[cfg(target_os = "macos")]
 use glance_core::shelf::decode_base64;
@@ -1164,6 +1164,10 @@ fn trim_ephemeral_caches() {
 }
 
 fn on_settings_close(state: &mut SettingsWindowState, tx: &mut Tx) {
+    // Cooperatively hand activation back to the app Settings was opened from. A user switch
+    // already invalidated the session, so this is a no-op in that case. Runs while Glance is
+    // still active so `yieldActivation` + the previous app's `activate` are allowed.
+    glance_macos::focus::end_settings_focus();
     SETTINGS_VISIBLE.store(false, Ordering::Relaxed);
     SETTINGS_PENDING_TIMER.store(false, Ordering::Relaxed);
     SETTINGS_DISPLAYED_MB_BITS.store(SETTINGS_DISPLAYED_MEASURING, Ordering::Relaxed);
@@ -1230,6 +1234,19 @@ fn sync_open_settings_from_overlay(
     });
 }
 
+/// Whether this process runs in the background/gate mode named by #48.
+///
+/// #45 exposes the Settings decision only: a background open shows the window without
+/// activating Glance or capturing a restore target. The gate's stage contract (suppressing
+/// notch key requests, focus/cursor telemetry, functional/final modes) remains #48.
+fn background_mode_requested() -> bool {
+    std::env::var_os("GLANCE_BACKGROUND").is_some()
+}
+
+fn settings_open_mode() -> SettingsOpenMode {
+    SettingsOpenMode::from_background(background_mode_requested())
+}
+
 fn open_or_focus_settings_from_overlay(
     overlay: &OverlayHandle<NotchShellState>,
     settings_slot: &SettingsWindowSlot,
@@ -1239,6 +1256,7 @@ fn open_or_focus_settings_from_overlay(
     let slot = Arc::clone(settings_slot);
     let phase_atomic = Arc::clone(live_phase);
     let action_overlay = overlay.clone();
+    let open_mode = settings_open_mode();
     overlay.update(move |state, _tx| {
         let machine = state.machine();
         let cfg = machine.app_config().clone();
@@ -1263,8 +1281,16 @@ fn open_or_focus_settings_from_overlay(
                         .store(settings.has_pending_telemetry_timer(), Ordering::Relaxed);
                     publish_settings_displayed(settings);
                 });
-                existing.window.show();
-                existing.window.focus();
+                if open_mode.should_focus() {
+                    // Capture the user's app before Settings activates Glance; closing hands
+                    // activation back cooperatively unless the user switched meanwhile.
+                    glance_macos::focus::begin_settings_focus();
+                    existing.window.show();
+                    existing.window.focus();
+                } else {
+                    // Background/gate open: show only, never activate or capture.
+                    existing.window.show();
+                }
                 return;
             }
 
@@ -1365,8 +1391,15 @@ fn open_or_focus_settings_from_overlay(
                 resizable: false,
                 ..Default::default()
             });
+            // Capture before the first window is created: `visible: true` may make AppKit
+            // order it in, and a background open must not activate at all.
+            if open_mode.should_focus() {
+                glance_macos::focus::begin_settings_focus();
+            }
             let window = rune::open_window(spec);
-            window.focus();
+            if open_mode.should_focus() {
+                window.focus();
+            }
             *guard = Some(OpenSettingsWindow {
                 app: app_handle,
                 window,
@@ -1539,6 +1572,11 @@ fn wire_overlay_command_sink(
         PlatformCommand::RequestOverlayKeys => {
             cmd_phase.store(encode_phase(NotchPhase::ExpandedNotch), Ordering::Relaxed);
             cmd_overlay.request_keys();
+        }
+        PlatformCommand::ReleaseOverlayKeys => {
+            // Rune resigns the nonactivating panel key on macOS and drops layer-shell keyboard
+            // interactivity on Wayland. The previous app was never activated and keeps running.
+            cmd_overlay.release_keys();
         }
         PlatformCommand::InitCalendar => {
             #[cfg(target_os = "macos")]
@@ -1954,7 +1992,9 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
             follow_pointer: false,
             level: OverlayLevel::AboveOverlays,
             exclude_from_capture: initial_config.exclude_from_capture,
-            keys: KeyPolicy::OnDemand,
+            // Mouse-first: the panel may become key, but only an explicit Shelf gesture
+            // asks for the keys. Hover, expand, media and automatic reveals never do.
+            keys: KeyPolicy::Explicit,
             input: OverlayInput::None,
             prewarm: !initially_suspended,
             xwayland_input: false,
@@ -1979,6 +2019,9 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                     false
                 });
                 let _ = glance_macos::media_time::install_media_time_overlay(created.window_number);
+                // The first media click must act while Glance is inactive: pin AppKit's
+                // `acceptsFirstMouse` on the overlay view instead of trusting the winit default.
+                let _ = glance_macos::window::pin_overlay_first_mouse(created.window_number);
             }
         }
     });
@@ -2007,6 +2050,7 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
         if let Some(window_number) = overlay.window_number() {
             install_overlay_drop_target(&overlay, Some(window_number));
             let _ = glance_macos::media_time::install_media_time_overlay(Some(window_number));
+            let _ = glance_macos::window::pin_overlay_first_mouse(Some(window_number));
         }
         // The native elapsed/seek layer is pure AppKit: the sink captures no Rune handle, so
         // it cannot form a state/overlay reference cycle, and it returns whether the layer

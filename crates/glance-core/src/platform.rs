@@ -243,8 +243,15 @@ pub enum PlatformCommand {
     TrimEphemeralCaches,
     /// Enable or disable the passive global top-edge hover & drag wake monitor.
     SetPassiveEdgeMonitor { enabled: bool },
-    /// Request non-activating keyboard delivery (`KeyPolicy::OnDemand`) so Escape collapses.
+    /// Enter the overlay's explicit keyboard mode without application activation: the
+    /// nonactivating panel takes the keys (`KeyPolicy::Explicit`) and Escape reaches it.
+    ///
+    /// Only an explicit keyboard gesture (the Shelf tab, and Shelf item clicks) emits this;
+    /// hovering, expanding, media controls and automatic reveals never do.
     RequestOverlayKeys,
+    /// Leave the overlay's explicit keyboard mode and resign the panel key. The previous app
+    /// was never activated, so its key window returns without a click.
+    ReleaseOverlayKeys,
     /// Schedule a one-shot attempt-fenced timer (zero polling when idle).
     ScheduleTimer {
         kind: TimerKind,
@@ -553,6 +560,7 @@ impl PlatformBridge for FakePlatform {
                 self.overlay_display_id = *display_id;
             }
             PlatformCommand::RequestOverlayKeys
+            | PlatformCommand::ReleaseOverlayKeys
             | PlatformCommand::InitCalendar
             | PlatformCommand::RequestCalendarAccess
             | PlatformCommand::RefreshCalendar { .. }

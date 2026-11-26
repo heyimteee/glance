@@ -47,6 +47,7 @@ objc2-app-kit = { workspace = true, features = [
     "NSWindow",
     "NSWorkspace",
     "objc2-quartz-core",
+    "libc",
 ] }
 objc2-core-foundation = { workspace = true, features = [
     "std",

@@ -453,3 +453,48 @@ fn shelf_tab_activation_selects_first_item_and_selection_survives_item_removal()
     session.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf));
     assert_eq!(session.machine().shelf().selected_id(), selected.as_deref());
 }
+
+#[test]
+fn selecting_a_shelf_row_is_an_explicit_keyboard_gesture_only_while_open() {
+    let mut session = NotchSession::start(fast_config(), FakePlatform::new(vec![mbp_display()]));
+    let a = ShelfEntry::from_path("/Users/tester/Desktop/A.pdf");
+    let b = ShelfEntry::from_path("/Users/tester/Desktop/B.pdf");
+    let a_id = a.id().to_string();
+    let b_id = b.id().to_string();
+    session.dispatch(PlatformEvent::ShelfItemsLoaded(vec![a, b]));
+
+    // A hidden notch cannot take keys, even if a selection event arrives.
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::SelectShelfItem { id: a_id.clone() });
+    assert!(
+        !session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::RequestOverlayKeys)
+    );
+
+    // Open the Shelf (mouse-only), then a row click enters its explicit keyboard mode.
+    session.dispatch(PlatformEvent::ToggleNotch);
+    session.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf));
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::SelectShelfItem { id: b_id.clone() });
+    assert_eq!(session.machine().shelf().selected_id(), Some(b_id.as_str()));
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::RequestOverlayKeys),
+        "clicking a Shelf row must take the keys through KeyPolicy::Explicit"
+    );
+
+    // Home remains mouse-only: its selection path never requests keys.
+    session.dispatch(PlatformEvent::SelectTab(NotchTab::Home));
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::SelectShelfItem { id: a_id });
+    assert!(
+        !session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::RequestOverlayKeys)
+    );
+}

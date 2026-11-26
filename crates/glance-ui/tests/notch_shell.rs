@@ -198,10 +198,11 @@ fn hovering_from_compact_pill_expands_on_springs_and_leaving_returns_cleanly() {
 
     assert_eq!(rt.state.machine().phase(), NotchPhase::ExpandedNotch);
     assert!(
-        commands
+        !commands
             .lock()
             .expect("commands lock")
-            .contains(&PlatformCommand::RequestOverlayKeys)
+            .contains(&PlatformCommand::RequestOverlayKeys),
+        "hover-expanding the notch is mouse-only"
     );
 
     let (mid_rect, _) = rt
@@ -239,6 +240,48 @@ fn hovering_from_compact_pill_expands_on_springs_and_leaving_returns_cleanly() {
         .expect("re-collapsed compact pill silhouette");
     assert_rect_approx(pill_rect, [136.0, 0.0, 408.0, 38.0], 0.5);
     assert_eq!(rt.wake_deadline(), None);
+}
+
+#[test]
+fn the_shelf_tab_requests_the_overlay_keys_and_collapse_releases_them() {
+    let config = NotchConfig {
+        hover_delay: Duration::ZERO,
+        leave_delay: Duration::from_millis(100),
+        deep_dormant_timeout: Duration::from_secs(60),
+    };
+    let (mut rt, commands) = make_runtime(config, NotchGeometry::macbook_pro_default());
+    rt.update(|state, tx| {
+        let _ = state.start_dormant(tx);
+        let _ = state.dispatch(PlatformEvent::PointerEnteredNotch, tx);
+    });
+    step_seconds(&mut rt, 1.0);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::ExpandedNotch);
+
+    commands.lock().expect("commands lock").clear();
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf), tx);
+    });
+    assert!(
+        commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::RequestOverlayKeys),
+        "the Shelf tab click must reach the native request_keys seam"
+    );
+
+    commands.lock().expect("commands lock").clear();
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::PointerLeftNotch, tx);
+    });
+    step_seconds(&mut rt, 0.30);
+    assert_ne!(rt.state.machine().phase(), NotchPhase::ExpandedNotch);
+    assert!(
+        commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::ReleaseOverlayKeys),
+        "leaving the Shelf must reach the native release_keys/resign seam"
+    );
 }
 
 #[test]

@@ -56,10 +56,11 @@ fn tray_toggle_glance_expands_and_collapses_and_cancels_pending_timers() {
             })
     );
     assert!(
-        session
+        !session
             .platform()
             .commands()
-            .contains(&PlatformCommand::RequestOverlayKeys)
+            .contains(&PlatformCommand::RequestOverlayKeys),
+        "opening the notch from the tray is mouse-only: the frontmost app keeps the keys"
     );
 
     // Toggling again collapses cleanly into WarmDormant and arms only DeepDormant.
