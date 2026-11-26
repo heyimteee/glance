@@ -155,7 +155,7 @@ fn collapse_renders_the_target_shape_until_the_settle_deadline() {
     assert_eq!(presentation.dimensions(), Some(compact()));
     assert_eq!(
         geometry_of(&presentation),
-        Rect::new(136.0, 0.0, 408.0, 38.0)
+        Rect::new(110.0, 0.0, 460.0, 38.0)
     );
     assert!(
         presentation.shows_content(false),

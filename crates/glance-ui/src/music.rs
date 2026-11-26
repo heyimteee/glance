@@ -10,6 +10,7 @@
 //!   then settles onto a poised track-seeded harmonic equilibrium waveform (`0` continuous GPU
 //!   wakes/s) so Apple Silicon Metal driver pools reclaim cleanly.
 
+use glance_core::display::NotchDimensions;
 use glance_core::media::{
     MediaCommand, MediaTrack, PlaybackClock, PlaybackState, RepeatMode, format_media_time,
     progress_fraction,
@@ -29,6 +30,8 @@ pub const KEY_COMPACT_ART: &str = "music-compact-art";
 pub const KEY_COMPACT_TITLE: &str = "music-compact-title";
 pub const KEY_COMPACT_ARTIST: &str = "music-compact-artist";
 pub const KEY_COMPACT_SPECTRUM: &str = "music-compact-spectrum";
+pub const KEY_COMPACT_META: &str = "music-compact-meta";
+pub const KEY_COMPACT_TIME: &str = "music-compact-time";
 pub const KEY_MUSIC_CARD: &str = "slot-media";
 pub const KEY_EXPANDED_ART: &str = "music-expanded-art";
 pub const KEY_MUSIC_FALLBACK_ART: &str = "music-fallback-art";
@@ -66,6 +69,12 @@ const SPECTRUM_BAR_WIDTH: f32 = 2.5;
 const SPECTRUM_BAR_STRIDE: f32 = 4.5;
 const SPECTRUM_PAUSED_HEIGHTS: [f32; SPECTRUM_BARS] = [3.8, 5.2, 3.4];
 const SPECTRUM_DEFAULT_PLAYING_HEIGHTS: [f32; SPECTRUM_BARS] = [6.5, 11.0, 5.5];
+
+/// Width of the compact title/artist column inside the widened right wing (`552 - 472`).
+const COMPACT_META_WIDTH: f32 = 80.0;
+
+/// Fixed width of each compact elapsed/duration label so `LiveText` GPU updates never reflow.
+const COMPACT_TIME_LABEL_WIDTH: f32 = 30.0;
 
 /// Seek track width inside the centered player block (`270 pt` minus labels and both gaps).
 pub const SEEK_TRACK_WIDTH: f32 =
@@ -394,8 +403,9 @@ fn spectrum_bar_rect(index: usize, height: f32) -> [f32; 4] {
 }
 
 /// Renders the compact live-activity pill interior flanking the closed hardware notch:
-/// a 3-bar GPU `Live` spectrum on the left wing, then the right-wing metadata group with the
-/// mini album art (`24×24 pt`) on its left and a left-aligned two-line title/artist beside it.
+/// a 3-bar GPU `Live` spectrum and an elapsed/duration readout on the left wing, then the
+/// right-wing metadata group with the mini album art (`24×24 pt`) on its left and a
+/// left-aligned two-line title/artist beside it.
 pub fn compact_pill_view(state: &NotchShellState) -> El {
     let media = state.machine().media();
     let visuals = state.music_visuals();
@@ -445,7 +455,8 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
         .unwrap_or_default();
 
     let meta = col()
-        .w(54.0)
+        .key(KEY_COMPACT_META)
+        .w(COMPACT_META_WIDTH)
         .items_start()
         .justify_center()
         .gap(0.5)
@@ -489,6 +500,48 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
         );
     }
 
+    let duration_known =
+        track.is_some_and(|t| t.duration_secs.is_finite() && t.duration_secs > 0.0);
+    let mut time_cluster = row().key(KEY_COMPACT_TIME).items_center().gap(3.0).child(
+        text("")
+            .live_text(&visuals.elapsed_label)
+            .font(theme::number(9.0, 500.0))
+            .color(theme::notch::ink_secondary())
+            .w(COMPACT_TIME_LABEL_WIDTH)
+            .align(rune::Align::End)
+            .single_line(),
+    );
+    if duration_known {
+        time_cluster = time_cluster
+            .child(
+                text("/")
+                    .font(theme::number(9.0, 500.0))
+                    .color(theme::notch::ink_tertiary())
+                    .single_line(),
+            )
+            .child(
+                text("")
+                    .live_text(&visuals.duration_label)
+                    .font(theme::number(9.0, 500.0))
+                    .color(theme::notch::ink_tertiary())
+                    .w(COMPACT_TIME_LABEL_WIDTH)
+                    .align(rune::Align::End)
+                    .single_line(),
+            );
+    }
+
+    // The left wing reads outward-to-inward: 12 pt inset, 3 bars, flexible spacer, then the
+    // time cluster right-aligned 12 pt before the centered camera housing.
+    let geometry = state.machine().geometry();
+    let compact = NotchDimensions::compact_pill(geometry);
+    let left_wing_content_width = ((compact.core_width - geometry.width) * 0.5 - 24.0).max(0.0);
+    let left_wing = row()
+        .w(left_wing_content_width)
+        .items_center()
+        .child(spectrum)
+        .child(spacer())
+        .child(time_cluster);
+
     row()
         .key("notch-compact-inner")
         .label(
@@ -502,7 +555,7 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
         .px(12.0)
         .items_center()
         .gap(7.0)
-        .child(spectrum)
+        .child(left_wing)
         .child(spacer())
         .child(artwork)
         .child(meta)
