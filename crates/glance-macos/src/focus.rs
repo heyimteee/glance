@@ -9,7 +9,9 @@
 //! Never uses `activate(ignoringOtherApps:)`. Zero polling, threads or timers: one notification
 //! observer and a small main-thread state cell.
 
-pub use glance_core::focus::{FrontmostApp, SettingsFocusPhase, SettingsFocusSession};
+pub use glance_core::focus::{
+    CursorPosition, FocusSnapshot, FrontmostApp, SettingsFocusPhase, SettingsFocusSession,
+};
 
 #[cfg(target_os = "macos")]
 mod imp {
@@ -22,7 +24,7 @@ mod imp {
     use objc2::runtime::ProtocolObject;
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationOptions, NSApplicationDidResignActiveNotification,
-        NSRunningApplication, NSWorkspace,
+        NSEvent, NSRunningApplication, NSWorkspace,
     };
     use objc2_foundation::NSObjectProtocol;
     use objc2_foundation::{NSNotification, NSNotificationCenter, NSOperationQueue, NSString};
@@ -52,11 +54,11 @@ mod imp {
                 // A user switched to another app while Settings was open. Invalidate the
                 // restore target; a close from here on must never steal focus back. Guard the
                 // Rust state update against a panic crossing the Objective-C boundary.
-                let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                drop(std::panic::catch_unwind(AssertUnwindSafe(|| {
                     SESSION.with(|session| {
                         session.borrow_mut().user_switched();
                     });
-                }));
+                })));
             });
             // SAFETY: `NSApplicationDidResignActiveNotification` is a static AppKit
             // notification name constant, and `addObserverForName_object_queue_usingBlock`
@@ -124,10 +126,38 @@ mod imp {
     pub fn settings_focus_phase() -> SettingsFocusPhase {
         SESSION.with(|session| session.borrow().phase())
     }
+
+    /// Captures the frontmost app, Glance's key window, cursor, and activation state.
+    ///
+    /// Must run on the AppKit main thread (the release gate and live tests call it from the Rune
+    /// UI thread). A background thread gets a default snapshot rather than touching AppKit.
+    pub fn capture_focus_snapshot() -> FocusSnapshot {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return FocusSnapshot::default();
+        };
+        let workspace = NSWorkspace::sharedWorkspace();
+        let frontmost = workspace
+            .frontmostApplication()
+            .map(|app| FrontmostApp::new(app.processIdentifier(), bundle_id(&app)));
+        let key_window = NSApplication::sharedApplication(mtm)
+            .keyWindow()
+            .map(|window| window.windowNumber())
+            .and_then(|number| u32::try_from(number).ok())
+            .filter(|number| *number != 0);
+        let cursor = NSEvent::mouseLocation();
+        FocusSnapshot::new(
+            frontmost,
+            key_window,
+            CursorPosition::new(cursor.x, cursor.y),
+            NSApplication::sharedApplication(mtm).isActive(),
+        )
+    }
 }
 
 #[cfg(target_os = "macos")]
-pub use imp::{begin_settings_focus, end_settings_focus, settings_focus_phase};
+pub use imp::{
+    begin_settings_focus, capture_focus_snapshot, end_settings_focus, settings_focus_phase,
+};
 
 #[cfg(not(target_os = "macos"))]
 pub fn begin_settings_focus() -> bool {
@@ -142,4 +172,9 @@ pub fn end_settings_focus() -> bool {
 #[cfg(not(target_os = "macos"))]
 pub fn settings_focus_phase() -> SettingsFocusPhase {
     SettingsFocusPhase::Idle
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn capture_focus_snapshot() -> FocusSnapshot {
+    FocusSnapshot::default()
 }

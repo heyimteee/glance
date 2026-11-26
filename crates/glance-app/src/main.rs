@@ -10,6 +10,14 @@ use std::time::{Duration, Instant};
 
 static RELEASE_GATE_FAILED: AtomicBool = AtomicBool::new(false);
 
+/// Explicit key requests that reached the native overlay. The background gate requires zero.
+static FORWARDED_KEY_REQUESTS: AtomicU64 = AtomicU64::new(0);
+
+/// Explicit key requests dropped by `BackgroundMode`. The gate requires at least one, proving
+/// the suppression path was actually exercised by the Shelf stage.
+static SUPPRESSED_KEY_REQUESTS: AtomicU64 = AtomicU64::new(0);
+
+use glance_core::background::BackgroundMode;
 use glance_core::battery::{BatteryAlertKind, BatterySnapshot};
 use glance_core::calendar::{
     CalendarAuthStatus, CalendarColor, CalendarDayBounds, CalendarItem, CalendarItemKind,
@@ -21,6 +29,7 @@ use glance_core::display::{
     resolve_target_display,
 };
 use glance_core::drop::{DropTarget, DropZone};
+use glance_core::focus::FocusSnapshot;
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
 use glance_core::media::{
     DecodedArtwork, MediaCommand, MediaProvider, MediaTrack, PlaybackState, RepeatMode,
@@ -35,8 +44,8 @@ use glance_core::share::{ActiveShareSession, ShareTarget};
 use glance_core::shelf::decode_base64;
 use glance_core::shelf::{ShelfEntry, ShelfStore, ThumbnailImage};
 use glance_core::telemetry::{
-    GATE_SETTLE_MIN_MS, GATE_SETTLE_STEP_MS, MemoryTelemetry, ReleaseGateMetrics, SettleSample,
-    StageSettlement, artwork_rgba_bytes, shelf_thumbnail_bytes,
+    GATE_SETTLE_MIN_MS, GATE_SETTLE_STEP_MS, GateMode, MemoryTelemetry, ReleaseGateMetrics,
+    SettleSample, StageSettlement, artwork_rgba_bytes, shelf_thumbnail_bytes,
 };
 use glance_ui::notch_shell::{self, NotchShellState};
 use glance_ui::settings::{self as settings_ui, SETTINGS_WINDOW_SIZE, SettingsWindowState};
@@ -1234,17 +1243,21 @@ fn sync_open_settings_from_overlay(
     });
 }
 
-/// Whether this process runs in the background/gate mode named by #48.
+/// The process-wide background/gate policy (#48).
 ///
-/// #45 exposes the Settings decision only: a background open shows the window without
-/// activating Glance or capturing a restore target. The gate's stage contract (suppressing
-/// notch key requests, focus/cursor telemetry, functional/final modes) remains #48.
-fn background_mode_requested() -> bool {
-    std::env::var_os("GLANCE_BACKGROUND").is_some()
+/// `GLANCE_BACKGROUND` covers live harnesses. The release gate implies background mode too, so
+/// a gate launched with only `GLANCE_RELEASE_GATE` / `GLANCE_GATE_MODE` is still show-only and
+/// key-free. A foreground user run leaves both signals unset.
+fn background_mode() -> BackgroundMode {
+    BackgroundMode::from_signals(
+        std::env::var_os("GLANCE_BACKGROUND").is_some(),
+        std::env::var_os("GLANCE_RELEASE_GATE").is_some()
+            || std::env::var_os("GLANCE_GATE_MODE").is_some(),
+    )
 }
 
 fn settings_open_mode() -> SettingsOpenMode {
-    SettingsOpenMode::from_background(background_mode_requested())
+    background_mode().settings_open_mode()
 }
 
 fn open_or_focus_settings_from_overlay(
@@ -1382,8 +1395,9 @@ fn open_or_focus_settings_from_overlay(
             // Frameless Soft Studio window (`borderless: true`): follows the system light/dark
             // appearance with an integrated drag header + close control while avoiding macOS 27's
             // one-time Liquid Glass NSTitlebarView / SwiftUI chrome overhead (~6 MB).
+            let focused = open_mode.should_focus();
             let spec = WindowSpec::from_app(settings_key, settings_app).options(WindowOptions {
-                visible: true,
+                visible: focused,
                 borderless: true,
                 position: settings_last_position(),
                 min_size: Some(SETTINGS_WINDOW_SIZE),
@@ -1393,12 +1407,15 @@ fn open_or_focus_settings_from_overlay(
             });
             // Capture before the first window is created: `visible: true` may make AppKit
             // order it in, and a background open must not activate at all.
-            if open_mode.should_focus() {
+            if focused {
                 glance_macos::focus::begin_settings_focus();
             }
             let window = rune::open_window(spec);
-            if open_mode.should_focus() {
+            if focused {
                 window.focus();
+            } else {
+                // Background/gate: create hidden, then order in without activation or keys.
+                window.show();
             }
             *guard = Some(OpenSettingsWindow {
                 app: app_handle,
@@ -1481,7 +1498,7 @@ fn wire_overlay_command_sink(
         });
     }
 
-    let sink = Arc::new(move |cmd: PlatformCommand| match cmd {
+    let raw_sink = Arc::new(move |cmd: PlatformCommand| match cmd {
         PlatformCommand::SetOverlayDisplay { display_id } => {
             let target = display_id.map_or(DisplayTarget::Primary, |id| {
                 DisplayTarget::Native(NativeDisplayId::MacOS(id))
@@ -1834,6 +1851,20 @@ fn wire_overlay_command_sink(
             });
         }
         PlatformCommand::ScheduleTimer { .. } | PlatformCommand::CancelTimer { .. } => {}
+    });
+
+    // #48 background mode: drop every explicit key request before it reaches the native
+    // overlay. The gate asserts forwarded=0 and suppressed>=1 (the Shelf stage requests keys).
+    let background = background_mode();
+    let sink = Arc::new(move |cmd: PlatformCommand| {
+        if !background.forwards_command(&cmd) {
+            SUPPRESSED_KEY_REQUESTS.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if matches!(cmd, PlatformCommand::RequestOverlayKeys) {
+            FORWARDED_KEY_REQUESTS.fetch_add(1, Ordering::Relaxed);
+        }
+        raw_sink(cmd);
     });
 
     overlay.update(move |state, tx| {
@@ -2792,6 +2823,132 @@ fn gate_host_label() -> String {
         .unwrap_or_else(|| String::from("unknown"))
 }
 
+/// Captures focus evidence on the Rune UI (AppKit main) thread and waits briefly for it.
+///
+/// The gate itself runs on a worker thread, where AppKit's key-window/active reads are not
+/// valid. One queued `update` per checkpoint keeps the read on the main thread without a new
+/// timer, thread, or idle wake in the product.
+fn capture_focus_on_ui_thread(overlay: &OverlayHandle<NotchShellState>) -> Option<FocusSnapshot> {
+    let slot = Arc::new(Mutex::new(None::<FocusSnapshot>));
+    let write = Arc::clone(&slot);
+    overlay.update(move |_state, _tx| {
+        if let Ok(mut guard) = write.lock() {
+            *guard = Some(glance_macos::focus::capture_focus_snapshot());
+        }
+    });
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(1) {
+        if let Ok(guard) = slot.lock()
+            && let Some(snapshot) = guard.as_ref()
+        {
+            return Some(snapshot.clone());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    None
+}
+
+fn gate_key_label(key_window: Option<u32>) -> String {
+    key_window.map_or_else(|| String::from("none"), |number| number.to_string())
+}
+
+/// Records `GATE_FOCUS`/`GATE_CURSOR` before and after every programmatic gate stage.
+///
+/// A stage boundary is the previous checkpoint's after-state; the first is captured when the
+/// gate starts. Any frontmost-app, key-window, cursor, or activation change fails the run, and
+/// Glance being active at any checkpoint is itself a violation.
+struct GateFocusProbe {
+    capture: Box<dyn Fn() -> Option<FocusSnapshot> + Send>,
+    last: FocusSnapshot,
+    stages: u32,
+    failures: u32,
+}
+
+impl GateFocusProbe {
+    fn new(capture: Box<dyn Fn() -> Option<FocusSnapshot> + Send>) -> Self {
+        let mut probe = Self {
+            capture,
+            last: FocusSnapshot::default(),
+            stages: 0,
+            failures: 0,
+        };
+        match (probe.capture)() {
+            Some(snapshot) => {
+                let active_ok = !snapshot.glance_active;
+                println!(
+                    "GATE_FOCUS stage=start frontmost={} key={} active={} unchanged={active_ok}",
+                    snapshot.frontmost_label(),
+                    gate_key_label(snapshot.key_window),
+                    snapshot.glance_active
+                );
+                println!(
+                    "GATE_CURSOR stage=start position={} unchanged=true",
+                    snapshot.cursor_label()
+                );
+                if !active_ok {
+                    probe.failures = probe.failures.saturating_add(1);
+                    RELEASE_GATE_FAILED.store(true, Ordering::Relaxed);
+                }
+                probe.last = snapshot;
+            }
+            None => {
+                println!("GATE_FOCUS stage=start capture=timeout unchanged=false");
+                println!("GATE_CURSOR stage=start capture=timeout unchanged=false");
+                probe.failures = probe.failures.saturating_add(1);
+                RELEASE_GATE_FAILED.store(true, Ordering::Relaxed);
+            }
+        }
+        probe
+    }
+
+    fn check(&mut self, stage: &str) {
+        let before = self.last.clone();
+        let Some(after) = (self.capture)() else {
+            println!("GATE_FOCUS stage={stage} capture=timeout unchanged=false");
+            println!("GATE_CURSOR stage={stage} capture=timeout unchanged=false");
+            self.failures = self.failures.saturating_add(1);
+            RELEASE_GATE_FAILED.store(true, Ordering::Relaxed);
+            return;
+        };
+        self.stages = self.stages.saturating_add(1);
+        let change = after.changed_from(&before);
+        let focus_unchanged = !change.frontmost_app && !change.key_window && !after.glance_active;
+        let cursor_unchanged = !change.cursor;
+        let unchanged = focus_unchanged && cursor_unchanged;
+        println!(
+            "GATE_FOCUS stage={stage} frontmost_before={} key_before={} frontmost_after={} key_after={} active={} unchanged={focus_unchanged}",
+            before.frontmost_label(),
+            gate_key_label(before.key_window),
+            after.frontmost_label(),
+            gate_key_label(after.key_window),
+            after.glance_active,
+        );
+        println!(
+            "GATE_CURSOR stage={stage} before={} after={} unchanged={cursor_unchanged}",
+            before.cursor_label(),
+            after.cursor_label(),
+        );
+        if !unchanged {
+            self.failures = self.failures.saturating_add(1);
+            RELEASE_GATE_FAILED.store(true, Ordering::Relaxed);
+        }
+        self.last = after;
+    }
+
+    fn unchanged(&self) -> bool {
+        self.failures == 0
+    }
+
+    fn finish(&self) {
+        println!(
+            "GATE_FOCUS_SUMMARY unchanged={} stages={} failures={}",
+            self.unchanged(),
+            self.stages,
+            self.failures
+        );
+    }
+}
+
 /// Automated Apple M4 v1.0.0 footprint, idle CPU, Settings GPU release, and 10-cycle churn
 /// release-gate driver (`GLANCE_RELEASE_GATE=1`).
 ///
@@ -2814,6 +2971,17 @@ fn spawn_release_gate(
             let mb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
             let snap_now = || procwatch::snapshot().unwrap_or_default();
             let host = gate_host_label();
+            let gate_mode =
+                GateMode::from_env_value(std::env::var("GLANCE_GATE_MODE").ok().as_deref());
+            println!(
+                "GATE_MODE mode={} certified={}",
+                gate_mode.label(),
+                gate_mode.certifies_memory()
+            );
+            let focus_overlay = overlay.clone();
+            let mut focus_probe = GateFocusProbe::new(Box::new(move || {
+                capture_focus_on_ui_thread(&focus_overlay)
+            }));
 
             let checkpoint = |stage: &str, snap: &procwatch::Snapshot| {
                 let ov_win = overlay.window_number();
@@ -3002,6 +3170,7 @@ fn spawn_release_gate(
             let warm_dormant_mb = mb(w1.footprint);
             let warm_idle_cpu_pct = ((w1.cpu_s - w0.cpu_s).max(0.0) / wdt) * 100.0;
             checkpoint("warm_dormant", &w1);
+            focus_probe.check("warm_dormant");
 
             // 2. Park into DeepDormant, verify zero Metal panel/surface, sample 2.0s idle CPU.
             overlay.update(|state, tx| {
@@ -3017,6 +3186,7 @@ fn spawn_release_gate(
             let deep_dormant_initial_mb = mb(d1.footprint);
             let deep_idle_cpu_pct = ((d1.cpu_s - d0.cpu_s).max(0.0) / ddt) * 100.0;
             checkpoint("deep_dormant", &d1);
+            focus_probe.check("deep_dormant");
             println!(
                 "GATE_HOST_BASELINE host={host} warm_mb={warm_dormant_mb:.2} deep_mb={deep_dormant_initial_mb:.2} warm_limit_mb={:.1} deep_limit_mb={:.1}",
                 glance_core::telemetry::V1MemoryCeilings::WARM_DORMANT_MB,
@@ -3044,10 +3214,12 @@ fn spawn_release_gate(
             let compact_early = snap_now();
             let compact_early_mb = mb(compact_early.footprint);
             checkpoint("compact_music_early", &compact_early);
+            focus_probe.check("compact_music_early");
             let (cm, compact_music_settlement) =
                 sample_settled("compact_music", compact_early_mb, compact_start);
             let compact_music_mb = mb(cm.footprint);
             checkpoint("compact_music", &cm);
+            focus_probe.check("compact_music");
 
             // 4. Expanded Notch with Home + Shelf populated thumbnails. The expanded reveal pays
             //    its own first-surface graphics pool; keep the legacy 9.4 s reading as evidence
@@ -3072,10 +3244,12 @@ fn spawn_release_gate(
             let expanded_early = snap_now();
             let expanded_early_mb = mb(expanded_early.footprint);
             checkpoint("expanded_early", &expanded_early);
+            focus_probe.check("expanded_early");
             let (ex, expanded_settlement) =
                 sample_settled("expanded", expanded_early_mb, expanded_start);
             let expanded_mb = mb(ex.footprint);
             checkpoint("expanded", &ex);
+            focus_probe.check("expanded");
 
             // 5. Collapse to WarmDormant briefly so the 680x220 surface drops cleanly, then park
             //    into DeepDormant, open lazy frameless Settings on Memory tab, close it, and
@@ -3094,8 +3268,10 @@ fn spawn_release_gate(
             std::thread::sleep(Duration::from_millis(400));
             let before_settings = snap_now();
             checkpoint("deep_dormant_pre_settings", &before_settings);
+            focus_probe.check("deep_dormant_pre_settings");
 
             let settings_open_start = Instant::now();
+            focus_probe.check("settings_open_request");
             overlay.update(|state, tx| {
                 let _ = state.dispatch(PlatformEvent::TrayAction(TrayAction::OpenMemoryMonitor), tx);
             });
@@ -3124,7 +3300,9 @@ fn spawn_release_gate(
             }
             let settings_early = snap_now();
             let settings_early_mb = mb(settings_early.footprint);
+            focus_probe.check("settings_open_shown");
             checkpoint("settings_open_early", &settings_early);
+            focus_probe.check("settings_open_early");
             let (during_settings, settings_open_settlement) =
                 sample_settled("settings_open", settings_early_mb, settings_open_start);
             let settings_open_mb = mb(during_settings.footprint);
@@ -3138,6 +3316,7 @@ fn spawn_release_gate(
                 / settings_cpu_clock.elapsed().as_secs_f64())
                 * 100.0;
             checkpoint("settings_open", &during_settings);
+            focus_probe.check("settings_open");
             println!(
                 "GATE_SETTINGS_SETTLED settled_mb={:.2} pending_timer={} idle_cpu_pct={:.4}",
                 settings_open_mb, !settings_idle_no_timer, settings_idle_cpu_pct
@@ -3149,6 +3328,7 @@ fn spawn_release_gate(
 
             close_open_settings(&settings_slot);
             wait_for_settings_closed(&settings_slot, "settings_closed");
+            focus_probe.check("settings_closed_hook");
             std::thread::sleep(Duration::from_millis(3200));
             glance_macos::memory::trim_malloc_zones();
             std::thread::sleep(Duration::from_millis(500));
@@ -3156,12 +3336,14 @@ fn spawn_release_gate(
             let settings_first_delta_mb =
                 mb(after_settings.footprint) - mb(before_settings.footprint);
             checkpoint("settings_closed", &after_settings);
+            focus_probe.check("settings_closed");
 
             // Second open of the lazily recreated Settings window. Every open pays Rune's
             // App/Runtime + glyph atlas + AppKit scaffolding now, so this is the warm refill
             // path (#29/#36) rather than a retained-runtime hover; measure its reopen latency
             // and the same late settled plateau as the first open.
             let settings_warm_start = Instant::now();
+            focus_probe.check("settings_open_warm_request");
             overlay.update(|state, tx| {
                 let _ = state.dispatch(PlatformEvent::TrayAction(TrayAction::OpenMemoryMonitor), tx);
             });
@@ -3187,13 +3369,17 @@ fn spawn_release_gate(
             }
             let settings_warm_early = snap_now();
             let settings_warm_early_mb = mb(settings_warm_early.footprint);
+            focus_probe.check("settings_open_warm_shown");
             checkpoint("settings_open_warm_early", &settings_warm_early);
+            focus_probe.check("settings_open_warm_early");
             let (during_settings_warm, settings_open_warm_settlement) =
                 sample_settled("settings_open_warm", settings_warm_early_mb, settings_warm_start);
             let settings_open_warm_mb = mb(during_settings_warm.footprint);
             checkpoint("settings_open_warm", &during_settings_warm);
+            focus_probe.check("settings_open_warm");
             close_open_settings(&settings_slot);
             wait_for_settings_closed(&settings_slot, "settings_closed_warm");
+            focus_probe.check("settings_closed_warm_hook");
             std::thread::sleep(Duration::from_millis(2200));
             glance_macos::memory::trim_malloc_zones();
             std::thread::sleep(Duration::from_millis(400));
@@ -3201,6 +3387,7 @@ fn spawn_release_gate(
             let settings_closed_delta_mb =
                 mb(after_settings_warm.footprint) - mb(after_settings.footprint);
             checkpoint("settings_closed_warm", &after_settings_warm);
+            focus_probe.check("settings_closed_warm");
 
             // Post-warmup baseline for the 10-cycle leak measurement: one full cycle has already
             // paid every one-time allocation (Metal pools, Settings runtime, Rune atlases).
@@ -3248,8 +3435,10 @@ fn spawn_release_gate(
                         std::thread::sleep(Duration::from_millis(15));
                     }
                     std::thread::sleep(Duration::from_millis(220));
+                    focus_probe.check("churn_settings_open");
                     close_open_settings(&settings_slot);
                     wait_for_settings_closed(&settings_slot, "churn_cycle");
+                    focus_probe.check("churn_settings_closed");
                     std::thread::sleep(Duration::from_millis(160));
                 }
 
@@ -3286,6 +3475,7 @@ fn spawn_release_gate(
                     cyc_stats.totals.presents,
                     cyc_stats.pacing,
                 );
+                focus_probe.check(&format!("churn_cycle_{cycle}"));
             }
 
             // Settle final DeepDormant past Apple Silicon AGX pool reclaim & measure leak/churn delta.
@@ -3316,6 +3506,7 @@ fn spawn_release_gate(
             std::thread::sleep(Duration::from_millis(800));
             let final_snap = snap_now();
             checkpoint("post_churn_deep_dormant", &final_snap);
+            focus_probe.check("post_churn_deep_dormant");
 
             let deep_dormant_final_mb = mb(final_snap.footprint);
             let deep_dormant_mb = deep_dormant_initial_mb;
@@ -3329,11 +3520,13 @@ fn spawn_release_gate(
             //    generation-qualified key must let the new host start anyway, and the new host
             //    must reach its first frame.
             let rapid_first_start = Instant::now();
+            focus_probe.check("rapid_open_request");
             overlay.update(|state, tx| {
                 let _ = state.dispatch(PlatformEvent::TrayAction(TrayAction::OpenMemoryMonitor), tx);
             });
             let rapid_first_ready =
                 wait_for_settings_ready(&settings_slot, rapid_first_start, Duration::from_secs(5));
+            focus_probe.check("rapid_open_ready");
             let rapid_generation_before = SETTINGS_WINDOW_GENERATION.load(Ordering::Relaxed);
             let rapid_close_count_before = SETTINGS_HOST_CLOSE_COUNT.load(Ordering::Relaxed);
             close_open_settings(&settings_slot);
@@ -3347,6 +3540,7 @@ fn spawn_release_gate(
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
+            focus_probe.check("rapid_close");
             let rapid_reopen_start = Instant::now();
             overlay.update(|state, tx| {
                 let _ = state.dispatch(PlatformEvent::TrayAction(TrayAction::OpenMemoryMonitor), tx);
@@ -3359,6 +3553,7 @@ fn spawn_release_gate(
                 Duration::from_secs(5),
             );
             let rapid_generation_after = SETTINGS_WINDOW_GENERATION.load(Ordering::Relaxed);
+            focus_probe.check("rapid_reopen_ready");
             let rapid_close_delta =
                 SETTINGS_HOST_CLOSE_COUNT.load(Ordering::Relaxed) - rapid_close_count_before;
             let rapid_reopen_passed = rapid_first_ready.is_some()
@@ -3379,6 +3574,8 @@ fn spawn_release_gate(
             last_settings_close_count.set(SETTINGS_HOST_CLOSE_COUNT.load(Ordering::Relaxed));
             close_open_settings(&settings_slot);
             wait_for_settings_closed(&settings_slot, "rapid_reopen_closed");
+            focus_probe.check("rapid_reopen_closed");
+            focus_probe.finish();
 
             let metrics = ReleaseGateMetrics {
                 deep_dormant_mb,
@@ -3405,13 +3602,23 @@ fn spawn_release_gate(
                 shelf_thumbnails_peak_bytes: shelf_peak,
             };
             let result = metrics.evaluate();
+            let forwarded_key_requests = FORWARDED_KEY_REQUESTS.load(Ordering::Relaxed);
+            let suppressed_key_requests = SUPPRESSED_KEY_REQUESTS.load(Ordering::Relaxed);
+            let key_requests_ok = forwarded_key_requests == 0 && suppressed_key_requests > 0;
+            println!(
+                "GATE_KEYS forwarded={forwarded_key_requests} suppressed={suppressed_key_requests} unchanged={key_requests_ok}"
+            );
+            let memory_passed = result.passed_for(gate_mode);
+            let focus_ok = focus_probe.unchanged();
+            let passed = memory_passed && focus_ok && key_requests_ok;
+            let certified = gate_mode.certifies_memory() && passed;
             let settings_displayed_label = metrics
                 .settings_displayed_mb
                 .map_or_else(|| String::from("measuring"), |mb| format!("{mb:.2}"));
-            println!("\n{}", result.to_markdown_table());
+            println!("\n{}", result.to_markdown_table_for(gate_mode));
             println!(
-                "GATE_SUMMARY passed={} deep_mb={:.2} deep_init_mb={:.2} deep_final_mb={:.2} warm_mb={:.2} compact_mb={:.2} expanded_mb={:.2} settings_open_mb={:.2} settings_displayed_mb={} settings_open_warm_mb={:.2} settings_pending_timer={} settings_host_released={} settings_close_count={} settings_generation={} settings_cpu={:.4} deep_cpu={:.4} warm_cpu={:.4} churn_delta_mb={:+.2} settings_first_delta_mb={:+.2} settings_delta_mb={:+.2} fd_delta={:+} art_peak_b={} shelf_peak_b={}",
-                result.passed,
+                "GATE_SUMMARY passed={passed} certified={certified} mode={} deep_mb={:.2} deep_init_mb={:.2} deep_final_mb={:.2} warm_mb={:.2} compact_mb={:.2} expanded_mb={:.2} settings_open_mb={:.2} settings_displayed_mb={} settings_open_warm_mb={:.2} settings_pending_timer={} settings_host_released={} settings_close_count={} settings_generation={} settings_cpu={:.4} deep_cpu={:.4} warm_cpu={:.4} churn_delta_mb={:+.2} settings_first_delta_mb={:+.2} settings_delta_mb={:+.2} fd_delta={:+} art_peak_b={} shelf_peak_b={} focus_unchanged={} key_requests_ok={}",
+                gate_mode.label(),
                 metrics.deep_dormant_mb,
                 deep_dormant_initial_mb,
                 deep_dormant_final_mb,
@@ -3434,6 +3641,8 @@ fn spawn_release_gate(
                 metrics.fd_delta,
                 metrics.artwork_peak_bytes,
                 metrics.shelf_thumbnails_peak_bytes,
+                focus_ok,
+                key_requests_ok,
             );
             println!(
                 "GATE_SETTLE_SUMMARY host={host} deep_mb={deep_dormant_initial_mb:.2} warm_mb={warm_dormant_mb:.2} settings_early_mb={:.2} settings_settled={} settings_spread_mb={} settings_warm_early_mb={:.2} settings_warm_settled={} settings_warm_spread_mb={} compact_early_mb={:.2} compact_settled={} compact_spread_mb={} expanded_early_mb={:.2} expanded_settled={} expanded_spread_mb={}",
@@ -3469,7 +3678,7 @@ fn spawn_release_gate(
                     .map_or_else(|| String::from("n/a"), |spread| format!("{spread:.2}")),
             );
 
-            if !result.passed {
+            if !passed {
                 RELEASE_GATE_FAILED.store(true, Ordering::Relaxed);
             }
             std::thread::sleep(Duration::from_millis(150));

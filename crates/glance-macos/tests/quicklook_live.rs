@@ -65,7 +65,9 @@ fn main() {
 
     let mtm = MainThreadMarker::new().expect("quicklook_live must run on the macOS main thread");
     let app = NSApplication::sharedApplication(mtm);
-    let _ = app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    if !app.setActivationPolicy(NSApplicationActivationPolicy::Accessory) {
+        eprintln!("quicklook_live: accessory activation policy was not applied");
+    }
     // A CLI test binary has not run AppKit's launch sequence; key-window admission is only
     // reliable after it.
     app.finishLaunching();
@@ -182,7 +184,9 @@ fn main() {
     }
     impl Drop for PanelGuard {
         fn drop(&mut self) {
-            let _ = close_preview();
+            if !close_preview() {
+                eprintln!("quicklook_live: no preview was open during panel cleanup");
+            }
             let shelf: &AnyObject = &self.shelf;
             // SAFETY: the live panel is on the main thread.
             unsafe {
@@ -211,7 +215,9 @@ fn main() {
     }
     impl Drop for TempDir {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            if let Err(err) = fs::remove_dir_all(&self.0) {
+                eprintln!("quicklook_live: failed to remove temp dir: {err}");
+            }
         }
     }
 
