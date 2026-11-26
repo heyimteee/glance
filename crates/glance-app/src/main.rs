@@ -1613,23 +1613,33 @@ fn wire_overlay_command_sink(
                 let _ = guard.take();
             }
         }
-        PlatformCommand::ReadPasteboardText => {
-            // Cmd+V completed in the Shelf's explicit key mode: read plain text synchronously on
-            // the UI thread, bounded before it becomes a Rust allocation, then feed the existing
-            // ShelfTextsPasted flow back through the overlay on its next update. No thread,
-            // timer, or pasteboard cache is created.
+        PlatformCommand::ReadShelfPasteboard => {
+            // Cmd+V completed in the Shelf's explicit key mode: read the general pasteboard
+            // synchronously on the UI thread, bounded before it becomes a Rust allocation.
+            // File URLs win over the text fallback (our own file copy publishes both, and a
+            // Finder file copy is a file, not a snippet). The result feeds the existing
+            // ShelfFilesPasted / ShelfTextsPasted flow through the overlay on its next update.
+            // No thread, timer, FD, or pasteboard cache is created.
             #[cfg(target_os = "macos")]
-            if let Some(text) = glance_macos::pasteboard::read_general_text() {
+            {
+                let files = glance_macos::pasteboard::read_general_file_paths();
                 let overlay = cmd_overlay.clone();
-                overlay.update(move |state, tx| {
-                    let _ =
-                        state.dispatch(PlatformEvent::ShelfTextsPasted { texts: vec![text] }, tx);
-                });
+                if !files.is_empty() {
+                    overlay.update(move |state, tx| {
+                        let _ =
+                            state.dispatch(PlatformEvent::ShelfFilesPasted { paths: files }, tx);
+                    });
+                } else if let Some(text) = glance_macos::pasteboard::read_general_text() {
+                    overlay.update(move |state, tx| {
+                        let _ = state
+                            .dispatch(PlatformEvent::ShelfTextsPasted { texts: vec![text] }, tx);
+                    });
+                }
             }
         }
         PlatformCommand::WritePasteboardText { text } => {
             // Cmd+C on a selected text snippet: the exact, already-bounded snippet becomes the
-            // general pasteboard's plain-text flavor. File URLs stay in #50.
+            // general pasteboard's plain-text flavor.
             #[cfg(target_os = "macos")]
             {
                 let _ = glance_macos::pasteboard::write_general_text(&text);
@@ -1656,6 +1666,16 @@ fn wire_overlay_command_sink(
             }
             #[cfg(not(target_os = "macos"))]
             let _ = entry;
+        }
+        PlatformCommand::WritePasteboardFiles { items } => {
+            // Cmd+C on a selected file: real file URLs plus the path fallback, never a bare
+            // path-only clipboard. The original file is only referenced.
+            #[cfg(target_os = "macos")]
+            {
+                let _ = glance_macos::pasteboard::write_general_files(&items);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = items;
         }
         PlatformCommand::SaveShelf(items) => {
             #[cfg(target_os = "macos")]
