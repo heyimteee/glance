@@ -160,7 +160,7 @@ fn compact_music_pill_renders_bounded_art_and_3bar_live_spectrum_inside_concave_
     assert_contained_in(spec_rect, core_rect, KEY_COMPACT_SPECTRUM);
 
     // Mirrored compact row: synth on the left wing, then the metadata group on the right wing
-    // with the cover on its left and the right-aligned title/artist to the right of the cover.
+    // with the cover on its left and the left-aligned title/artist to the right of the cover.
     let housing_left = core_rect[0] + (core_rect[2] - 202.0) * 0.5;
     let housing_right = housing_left + 202.0;
     let meta_right = core_rect[0] + core_rect[2] - 12.0;
@@ -181,12 +181,12 @@ fn compact_music_pill_renders_bounded_art_and_3bar_live_spectrum_inside_concave_
         (KEY_COMPACT_ARTIST, artist_rect),
     ] {
         assert!(
-            meta_rect[0] >= meta_left - 0.5,
-            "{label} must sit 7 pt right of the cover: {meta_rect:?}, art {art_rect:?}"
+            (meta_rect[0] - meta_left).abs() <= 0.5,
+            "{label} must start 7 pt right of the cover: {meta_rect:?}, art {art_rect:?}"
         );
         assert!(
-            (meta_rect[0] + meta_rect[2] - meta_right).abs() <= 0.5,
-            "{label} must right-align at the inner padding: {meta_rect:?}"
+            meta_rect[0] + meta_rect[2] <= meta_right + 0.5,
+            "{label} must not overflow the inner padding: {meta_rect:?}"
         );
     }
     assert!(rt.elements().iter().all(|e| e.blur == 0.0));
