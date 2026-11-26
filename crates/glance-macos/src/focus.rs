@@ -102,13 +102,6 @@ mod imp {
         let Some(previous) = SESSION.with(|session| session.borrow_mut().closed()) else {
             return false;
         };
-        // The observer normally invalidates on the user's switch, but it is delivered on the
-        // main queue and can lag a synchronous close. If Glance is not active at close, the
-        // user moved on; never steal focus back.
-        let ns_app = NSApplication::sharedApplication(mtm);
-        if !ns_app.isActive() {
-            return false;
-        }
         let Some(app) =
             NSRunningApplication::runningApplicationWithProcessIdentifier(previous.pid())
         else {
@@ -121,6 +114,7 @@ mod imp {
         }
         // Cooperative activation: yield to the previous app first, then ask it to activate.
         // Never `activate(ignoringOtherApps:)`; that would override the user's choice.
+        let ns_app = NSApplication::sharedApplication(mtm);
         ns_app.yieldActivationToApplication(&app);
         let _ = app.activateWithOptions(NSApplicationActivationOptions::empty());
         true
