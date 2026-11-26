@@ -52,8 +52,8 @@ struct OpenSettingsWindow {
 }
 
 /// Cross-thread mirror of the Settings window's visibility (its `SettingsModel` lives on the
-/// Rune thread). The runtime and its atlases are created once; Rune destroys the native window
-/// and GPU on hide and recreates them on show, so each close still gives back every IOSurface.
+/// Rune thread). Each open creates a fresh Rune Host/Runtime and each close finishes and drops
+/// it, so the parked process holds no hidden Settings state.
 static SETTINGS_VISIBLE: AtomicBool = AtomicBool::new(false);
 
 /// Cross-thread mirror of whether the Settings window has an outstanding one-shot telemetry
@@ -69,6 +69,46 @@ const SETTINGS_DISPLAYED_MEASURING: u64 = u64::MAX;
 /// asserts the displayed value is settled and within the 55 MB ceiling, not just the process
 /// footprint at the sample instant.
 static SETTINGS_DISPLAYED_MB_BITS: AtomicU64 = AtomicU64::new(SETTINGS_DISPLAYED_MEASURING);
+
+/// Cross-thread mirror of whether the Settings Host/Runtime has been released. `true` until a
+/// host is opened, set `true` by the Rune `on_close` hook, and set `false` when the lazy open
+/// path creates the next host. The release gate waits for this (not just [`SETTINGS_VISIBLE`],
+/// which the close request clears at once) before it samples or reopens.
+static SETTINGS_HOST_CLOSED: AtomicBool = AtomicBool::new(true);
+
+/// Monotonic count of completed Settings `on_close` hooks. The gate uses the delta to prove the
+/// Rune hook ran for a close rather than merely observing an already-closed slot.
+static SETTINGS_HOST_CLOSE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic identity of each lazily created Settings window. Rune refuses a new window whose
+/// key is still registered (the closed host is dropped at the end of the turn, after a same-turn
+/// reopen is queued), so every recreate gets a generation-qualified key.
+static SETTINGS_WINDOW_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Last on-screen position of the Settings window, in the physical desktop coordinates
+/// [`WindowOptions::position`] takes. The close hook captures it before the host is dropped so a
+/// lazy recreate keeps the place the user dragged it to.
+static SETTINGS_LAST_POSITION: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+
+fn next_settings_window_key(counter: &AtomicU64) -> String {
+    let generation = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    format!("settings-{generation}")
+}
+
+fn settings_last_position() -> Option<(i32, i32)> {
+    SETTINGS_LAST_POSITION
+        .lock()
+        .ok()
+        .and_then(|position| *position)
+}
+
+fn remember_settings_position(window: &WindowHandle) {
+    if let Some(placement) = window.placement()
+        && let Ok(mut position) = SETTINGS_LAST_POSITION.lock()
+    {
+        *position = Some(placement.position);
+    }
+}
 
 fn publish_settings_displayed(state: &SettingsWindowState) {
     let bits = if SETTINGS_VISIBLE.load(Ordering::Relaxed) {
@@ -1131,9 +1171,14 @@ fn on_settings_close(state: &mut SettingsWindowState, tx: &mut Tx) {
             && let Some(shared) = guard.as_ref()
             && let Ok(mut open) = shared.lock()
         {
+            if let Some(window) = open.as_ref() {
+                remember_settings_position(&window.window);
+            }
             *open = None;
         }
     });
+    SETTINGS_HOST_CLOSED.store(true, Ordering::Relaxed);
+    SETTINGS_HOST_CLOSE_COUNT.fetch_add(1, Ordering::Relaxed);
     glance_macos::memory::schedule_deferred_malloc_trim(200);
 }
 
@@ -1148,7 +1193,11 @@ fn close_open_settings(settings_slot: &SettingsWindowSlot) {
         SETTINGS_PENDING_TIMER.store(false, Ordering::Relaxed);
         SETTINGS_DISPLAYED_MB_BITS.store(SETTINGS_DISPLAYED_MEASURING, Ordering::Relaxed);
         app.update(settings_ui::on_close);
-        window.hide();
+        // Close, not hide: the Settings App is created without `keep_running`, so Rune runs
+        // `on_settings_close` and finishes the host. The event loop then drops the Host and its
+        // Runtime (SettingsWindowState, retained tree, scene, text state). The next open takes
+        // the lazy `App::new` + `open_window` path again; `SETTINGS_HOST_CLOSED` proves it.
+        window.close();
     }
 }
 
@@ -1199,6 +1248,7 @@ fn open_or_focus_settings_from_overlay(
         if let Ok(mut guard) = slot.lock() {
             if let Some(existing) = guard.as_ref() {
                 SETTINGS_VISIBLE.store(true, Ordering::Relaxed);
+                SETTINGS_HOST_CLOSED.store(false, Ordering::Relaxed);
                 existing.app.update(move |settings, tx| {
                     settings
                         .model_mut()
@@ -1216,11 +1266,12 @@ fn open_or_focus_settings_from_overlay(
                 return;
             }
 
-            // Instantiate Settings 100% lazily on first open (0 MB at startup) with
-            // `.release_gpu_when_closed()`: hiding gives back the NSWindow, CAMetalLayer,
-            // IOSurface and Gpu at once. The Host/Runtime (and its glyph atlas) stay resident so
-            // the next open skips EventKit/AppKit wiring and atlas rebuild; only the native
-            // window is recreated.
+            // Instantiate Settings 100% lazily on first open and on every reopen (0 MB at
+            // startup). The App is created without `keep_running`, so `window.close()` finishes
+            // the Host and drops its Runtime; `.release_gpu_when_closed()` still gives back the
+            // NSWindow, CAMetalLayer, IOSurface and Gpu at once. The next open rebuilds from
+            // `settings_app_spec()`; `SETTINGS_HOST_CLOSED` proves the old Host is gone first.
+            let settings_key = next_settings_window_key(&SETTINGS_WINDOW_GENERATION);
             let settings_app = App::new(settings_app_spec())
                 .release_gpu_when_closed()
                 .gpu_backend(GpuBackend::Metal)
@@ -1285,6 +1336,7 @@ fn open_or_focus_settings_from_overlay(
             });
 
             SETTINGS_VISIBLE.store(true, Ordering::Relaxed);
+            SETTINGS_HOST_CLOSED.store(false, Ordering::Relaxed);
             app_handle.update(move |settings, tx| {
                 settings.set_action_sink(action_sink);
                 settings.set_telemetry_sampler(telemetry_sampler);
@@ -1302,9 +1354,10 @@ fn open_or_focus_settings_from_overlay(
             // Frameless Soft Studio window (`borderless: true`): follows the system light/dark
             // appearance with an integrated drag header + close control while avoiding macOS 27's
             // one-time Liquid Glass NSTitlebarView / SwiftUI chrome overhead (~6 MB).
-            let spec = WindowSpec::from_app("settings", settings_app).options(WindowOptions {
+            let spec = WindowSpec::from_app(settings_key, settings_app).options(WindowOptions {
                 visible: true,
                 borderless: true,
+                position: settings_last_position(),
                 min_size: Some(SETTINGS_WINDOW_SIZE),
                 max_size: Some(SETTINGS_WINDOW_SIZE),
                 resizable: false,
@@ -2724,14 +2777,97 @@ fn spawn_release_gate(
                 }
             };
 
-            let wait_for_settings_closed = |_slot: &SettingsWindowSlot| {
+            #[derive(Default)]
+            struct SettingsOpenTiming {
+                first_frame_ms: Option<u64>,
+                displayed_ms: Option<u64>,
+                generation: u64,
+            }
+
+            let settings_ready = |slot: &SettingsWindowSlot| {
+                slot.lock()
+                    .ok()
+                    .and_then(|guard| guard.as_ref().map(|open| open.window.clone()))
+                    .is_some_and(|window| window.is_ready())
+            };
+
+            let wait_for_settings_ready =
+                |slot: &SettingsWindowSlot, start: Instant, timeout: Duration| {
+                    while start.elapsed() < timeout {
+                        if settings_ready(slot) {
+                            return Some(start.elapsed().as_millis() as u64);
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    None
+                };
+
+            let wait_for_settings_generation_ready =
+                |slot: &SettingsWindowSlot,
+                 start: Instant,
+                 generation: u64,
+                 timeout: Duration| {
+                    while start.elapsed() < timeout {
+                        if SETTINGS_WINDOW_GENERATION.load(Ordering::Relaxed) >= generation
+                            && settings_ready(slot)
+                        {
+                            return Some(start.elapsed().as_millis() as u64);
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    None
+                };
+
+            let wait_for_settings_open =
+                |slot: &SettingsWindowSlot, start: Instant, timeout: Duration| {
+                    let mut timing = SettingsOpenTiming {
+                        generation: SETTINGS_WINDOW_GENERATION.load(Ordering::Relaxed),
+                        ..Default::default()
+                    };
+                    while start.elapsed() < timeout {
+                        if timing.first_frame_ms.is_none() && settings_ready(slot) {
+                            timing.first_frame_ms = Some(start.elapsed().as_millis() as u64);
+                            timing.generation = SETTINGS_WINDOW_GENERATION.load(Ordering::Relaxed);
+                        }
+                        if timing.displayed_ms.is_none() && settings_displayed_mb().is_some() {
+                            timing.displayed_ms = Some(start.elapsed().as_millis() as u64);
+                        }
+                        if timing.first_frame_ms.is_some() && timing.displayed_ms.is_some() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    timing
+                };
+
+            let settings_slot_open = |slot: &SettingsWindowSlot| {
+                slot.lock().map(|guard| guard.is_some()).unwrap_or(false)
+            };
+
+            let last_settings_close_count =
+                std::cell::Cell::new(SETTINGS_HOST_CLOSE_COUNT.load(Ordering::Relaxed));
+
+            let wait_for_settings_closed = |slot: &SettingsWindowSlot, stage: &str| {
                 let start = Instant::now();
+                let mut closed_ms = None;
                 while start.elapsed() < Duration::from_secs(4) {
-                    if !SETTINGS_VISIBLE.load(Ordering::Relaxed) {
+                    if SETTINGS_HOST_CLOSED.load(Ordering::Relaxed) && !settings_slot_open(slot) {
+                        closed_ms = Some(start.elapsed().as_millis() as u64);
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(20));
                 }
+                let close_count = SETTINGS_HOST_CLOSE_COUNT.load(Ordering::Relaxed);
+                let close_delta = close_count.saturating_sub(last_settings_close_count.get());
+                last_settings_close_count.set(close_count);
+                println!(
+                    "GATE_SETTINGS_HOST stage={stage} closed={} close_count={close_count} close_delta={close_delta} slot_open={} visible={} generation={} closed_ms={}",
+                    SETTINGS_HOST_CLOSED.load(Ordering::Relaxed),
+                    settings_slot_open(slot),
+                    SETTINGS_VISIBLE.load(Ordering::Relaxed),
+                    SETTINGS_WINDOW_GENERATION.load(Ordering::Relaxed),
+                    closed_ms.map_or_else(|| String::from("timeout"), |ms| ms.to_string()),
+                );
             };
 
             // 1. Clear host full-screen state transiently inside the gate so CompactPill always
@@ -2852,7 +2988,24 @@ fn spawn_release_gate(
             // dirties the compositor pool. The 6 s reading is kept only as transient evidence:
             // the owned graphics/IOAccelerator pool releases by 10–14 s, so the measured value
             // is the late plateau (>= 14 s, two readings within 1 MB).
-            std::thread::sleep(Duration::from_millis(6000));
+            let settings_open_timing =
+                wait_for_settings_open(&settings_slot, settings_open_start, Duration::from_millis(6000));
+            println!(
+                "GATE_SETTINGS_REOPEN stage=settings_open first_frame_ms={} displayed_ms={} generation={} host_closed={}",
+                settings_open_timing
+                    .first_frame_ms
+                    .map_or_else(|| String::from("timeout"), |ms| ms.to_string()),
+                settings_open_timing
+                    .displayed_ms
+                    .map_or_else(|| String::from("timeout"), |ms| ms.to_string()),
+                settings_open_timing.generation,
+                SETTINGS_HOST_CLOSED.load(Ordering::Relaxed),
+            );
+            let remaining_ms =
+                6000u64.saturating_sub(settings_open_start.elapsed().as_millis() as u64);
+            if remaining_ms > 0 {
+                std::thread::sleep(Duration::from_millis(remaining_ms));
+            }
             let settings_early = snap_now();
             let settings_early_mb = mb(settings_early.footprint);
             checkpoint("settings_open_early", &settings_early);
@@ -2879,7 +3032,7 @@ fn spawn_release_gate(
             }
 
             close_open_settings(&settings_slot);
-            wait_for_settings_closed(&settings_slot);
+            wait_for_settings_closed(&settings_slot, "settings_closed");
             std::thread::sleep(Duration::from_millis(3200));
             glance_macos::memory::trim_malloc_zones();
             std::thread::sleep(Duration::from_millis(500));
@@ -2888,15 +3041,34 @@ fn spawn_release_gate(
                 mb(after_settings.footprint) - mb(before_settings.footprint);
             checkpoint("settings_closed", &after_settings);
 
-            // Second open/close of the same reused Settings window: the first open pays Rune's
-            // one-time glyph atlas + AppKit scaffolding, so only the repeat delta is a leak.
+            // Second open of the lazily recreated Settings window. Every open pays Rune's
+            // App/Runtime + glyph atlas + AppKit scaffolding now, so this is the warm refill
+            // path (#29/#36) rather than a retained-runtime hover; measure its reopen latency
+            // and the same late settled plateau as the first open.
             let settings_warm_start = Instant::now();
             overlay.update(|state, tx| {
                 let _ = state.dispatch(PlatformEvent::TrayAction(TrayAction::OpenMemoryMonitor), tx);
             });
             // The warm reopen pays the same first-paint graphics pool; measure the late plateau
             // so the repeat reading is comparable to the first settled open.
-            std::thread::sleep(Duration::from_millis(6000));
+            let settings_warm_timing =
+                wait_for_settings_open(&settings_slot, settings_warm_start, Duration::from_millis(6000));
+            println!(
+                "GATE_SETTINGS_REOPEN stage=settings_open_warm first_frame_ms={} displayed_ms={} generation={} host_closed={}",
+                settings_warm_timing
+                    .first_frame_ms
+                    .map_or_else(|| String::from("timeout"), |ms| ms.to_string()),
+                settings_warm_timing
+                    .displayed_ms
+                    .map_or_else(|| String::from("timeout"), |ms| ms.to_string()),
+                settings_warm_timing.generation,
+                SETTINGS_HOST_CLOSED.load(Ordering::Relaxed),
+            );
+            let remaining_ms =
+                6000u64.saturating_sub(settings_warm_start.elapsed().as_millis() as u64);
+            if remaining_ms > 0 {
+                std::thread::sleep(Duration::from_millis(remaining_ms));
+            }
             let settings_warm_early = snap_now();
             let settings_warm_early_mb = mb(settings_warm_early.footprint);
             checkpoint("settings_open_warm_early", &settings_warm_early);
@@ -2905,7 +3077,7 @@ fn spawn_release_gate(
             let settings_open_warm_mb = mb(during_settings_warm.footprint);
             checkpoint("settings_open_warm", &during_settings_warm);
             close_open_settings(&settings_slot);
-            wait_for_settings_closed(&settings_slot);
+            wait_for_settings_closed(&settings_slot, "settings_closed_warm");
             std::thread::sleep(Duration::from_millis(2200));
             glance_macos::memory::trim_malloc_zones();
             std::thread::sleep(Duration::from_millis(400));
@@ -2961,7 +3133,7 @@ fn spawn_release_gate(
                     }
                     std::thread::sleep(Duration::from_millis(220));
                     close_open_settings(&settings_slot);
-                    wait_for_settings_closed(&settings_slot);
+                    wait_for_settings_closed(&settings_slot, "churn_cycle");
                     std::thread::sleep(Duration::from_millis(160));
                 }
 
@@ -3002,7 +3174,28 @@ fn spawn_release_gate(
 
             // Settle final DeepDormant past Apple Silicon AGX pool reclaim & measure leak/churn delta.
             wait_for_overlay_parked(&overlay);
-            std::thread::sleep(Duration::from_millis(6500));
+            // A real host media update can re-show the compact pill during the settle. The
+            // post-churn stage is defined as the parked overlay, so re-park as soon as it
+            // reappears and let the rest of the settle release its surface pool rather than
+            // measuring the overlay's graphics memory as Settings/churn retention.
+            let final_settle_start = Instant::now();
+            let mut re_parks = 0u32;
+            while final_settle_start.elapsed() < Duration::from_millis(6500) {
+                if overlay.window_number().is_some() || overlay.surface_description().is_some() {
+                    re_parks += 1;
+                    overlay.update(|state, tx| {
+                        let _ = state.dispatch(PlatformEvent::ForceDeepDormant, tx);
+                    });
+                    wait_for_overlay_parked(&overlay);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if re_parks > 0 {
+                println!(
+                    "GATE_POST_CHURN_REPARK count={re_parks} parked={}",
+                    overlay.window_number().is_none() && overlay.surface_description().is_none()
+                );
+            }
             glance_macos::memory::trim_malloc_zones();
             std::thread::sleep(Duration::from_millis(800));
             let final_snap = snap_now();
@@ -3012,6 +3205,64 @@ fn spawn_release_gate(
             let deep_dormant_mb = deep_dormant_initial_mb;
             let post_churn_delta_mb = deep_dormant_final_mb - churn_baseline_mb;
             let fd_delta = i64::from(final_snap.fds) - churn_baseline_fds;
+            let settings_host_released_after_churn = SETTINGS_HOST_CLOSED.load(Ordering::Relaxed);
+
+            // 7. Same-turn close→reopen proof. The close request is queued and the reopen is
+            //    queued as soon as the Rune close hook releases the slot, without the multi-second
+            //    gate wait. Rune has not necessarily dropped the finished host yet; the
+            //    generation-qualified key must let the new host start anyway, and the new host
+            //    must reach its first frame.
+            let rapid_first_start = Instant::now();
+            overlay.update(|state, tx| {
+                let _ = state.dispatch(PlatformEvent::TrayAction(TrayAction::OpenMemoryMonitor), tx);
+            });
+            let rapid_first_ready =
+                wait_for_settings_ready(&settings_slot, rapid_first_start, Duration::from_secs(5));
+            let rapid_generation_before = SETTINGS_WINDOW_GENERATION.load(Ordering::Relaxed);
+            let rapid_close_count_before = SETTINGS_HOST_CLOSE_COUNT.load(Ordering::Relaxed);
+            close_open_settings(&settings_slot);
+            let rapid_closed_start = Instant::now();
+            let mut rapid_closed = false;
+            while rapid_closed_start.elapsed() < Duration::from_secs(2) {
+                if SETTINGS_HOST_CLOSED.load(Ordering::Relaxed) && !settings_slot_open(&settings_slot)
+                {
+                    rapid_closed = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let rapid_reopen_start = Instant::now();
+            overlay.update(|state, tx| {
+                let _ = state.dispatch(PlatformEvent::TrayAction(TrayAction::OpenMemoryMonitor), tx);
+            });
+            let rapid_reopen_generation = rapid_generation_before + 1;
+            let rapid_reopen_ready = wait_for_settings_generation_ready(
+                &settings_slot,
+                rapid_reopen_start,
+                rapid_reopen_generation,
+                Duration::from_secs(5),
+            );
+            let rapid_generation_after = SETTINGS_WINDOW_GENERATION.load(Ordering::Relaxed);
+            let rapid_close_delta =
+                SETTINGS_HOST_CLOSE_COUNT.load(Ordering::Relaxed) - rapid_close_count_before;
+            let rapid_reopen_passed = rapid_first_ready.is_some()
+                && rapid_closed
+                && rapid_reopen_ready.is_some()
+                && rapid_generation_after == rapid_reopen_generation
+                && rapid_close_delta == 1
+                && !SETTINGS_HOST_CLOSED.load(Ordering::Relaxed);
+            println!(
+                "GATE_SETTINGS_RAPID_REOPEN passed={rapid_reopen_passed} first_ready_ms={} closed={rapid_closed} reopen_ready_ms={} generation_before={rapid_generation_before} generation_after={rapid_generation_after} close_delta={rapid_close_delta} host_open={}",
+                rapid_first_ready.map_or_else(|| String::from("timeout"), |ms| ms.to_string()),
+                rapid_reopen_ready.map_or_else(|| String::from("timeout"), |ms| ms.to_string()),
+                !SETTINGS_HOST_CLOSED.load(Ordering::Relaxed),
+            );
+            if !rapid_reopen_passed {
+                RELEASE_GATE_FAILED.store(true, Ordering::Relaxed);
+            }
+            last_settings_close_count.set(SETTINGS_HOST_CLOSE_COUNT.load(Ordering::Relaxed));
+            close_open_settings(&settings_slot);
+            wait_for_settings_closed(&settings_slot, "rapid_reopen_closed");
 
             let metrics = ReleaseGateMetrics {
                 deep_dormant_mb,
@@ -3027,6 +3278,7 @@ fn spawn_release_gate(
                 settings_open_warm_mb,
                 settings_open_warm_settlement,
                 settings_idle_no_timer,
+                settings_host_released: settings_host_released_after_churn,
                 settings_idle_cpu_pct,
                 deep_idle_cpu_pct,
                 warm_idle_cpu_pct,
@@ -3042,7 +3294,7 @@ fn spawn_release_gate(
                 .map_or_else(|| String::from("measuring"), |mb| format!("{mb:.2}"));
             println!("\n{}", result.to_markdown_table());
             println!(
-                "GATE_SUMMARY passed={} deep_mb={:.2} deep_init_mb={:.2} deep_final_mb={:.2} warm_mb={:.2} compact_mb={:.2} expanded_mb={:.2} settings_open_mb={:.2} settings_displayed_mb={} settings_open_warm_mb={:.2} settings_pending_timer={} settings_cpu={:.4} deep_cpu={:.4} warm_cpu={:.4} churn_delta_mb={:+.2} settings_first_delta_mb={:+.2} settings_delta_mb={:+.2} fd_delta={:+} art_peak_b={} shelf_peak_b={}",
+                "GATE_SUMMARY passed={} deep_mb={:.2} deep_init_mb={:.2} deep_final_mb={:.2} warm_mb={:.2} compact_mb={:.2} expanded_mb={:.2} settings_open_mb={:.2} settings_displayed_mb={} settings_open_warm_mb={:.2} settings_pending_timer={} settings_host_released={} settings_close_count={} settings_generation={} settings_cpu={:.4} deep_cpu={:.4} warm_cpu={:.4} churn_delta_mb={:+.2} settings_first_delta_mb={:+.2} settings_delta_mb={:+.2} fd_delta={:+} art_peak_b={} shelf_peak_b={}",
                 result.passed,
                 metrics.deep_dormant_mb,
                 deep_dormant_initial_mb,
@@ -3054,6 +3306,9 @@ fn spawn_release_gate(
                 settings_displayed_label,
                 metrics.settings_open_warm_mb,
                 !metrics.settings_idle_no_timer,
+                metrics.settings_host_released,
+                SETTINGS_HOST_CLOSE_COUNT.load(Ordering::Relaxed),
+                SETTINGS_WINDOW_GENERATION.load(Ordering::Relaxed),
                 metrics.settings_idle_cpu_pct,
                 metrics.deep_idle_cpu_pct,
                 metrics.warm_idle_cpu_pct,
@@ -3148,9 +3403,11 @@ fn main() {
         }
 
         // Native macOS runtime: ultra-lean windowless root host + notch overlay.
-        // Settings window is NOT instantiated at startup (0 MB RAM, 0 MB GPU) and opens
-        // lazily on first open with `.keep_running().release_gpu_when_closed()` so closing it
-        // immediately releases its NSWindow, CAMetalLayer, 5.76 MB IOSurface, and Metal device.
+        // Settings is NOT instantiated at startup (0 MB RAM, 0 MB GPU). The live window opens
+        // lazily with `.release_gpu_when_closed()` and without `.keep_running()`: closing it
+        // finishes the Rune Host/Runtime and immediately releases its NSWindow, CAMetalLayer,
+        // 5.76 MB IOSurface, and Metal device. The headless factory below is separate and keeps
+        // its window for scene/snapshot tooling.
         let mut root_app = App::new(native_root_app_spec())
             .accessory()
             .gpu_backend(GpuBackend::Metal)
@@ -3173,5 +3430,57 @@ fn main() {
 
     if RELEASE_GATE_FAILED.load(Ordering::Relaxed) {
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn settings_window_keys_are_unique_for_every_lazy_recreate() {
+        let counter = AtomicU64::new(0);
+        let first = next_settings_window_key(&counter);
+        let second = next_settings_window_key(&counter);
+        assert_eq!(first, "settings-1");
+        assert_eq!(second, "settings-2");
+        assert_ne!(
+            first, second,
+            "a same-turn reopen must not reuse the key of the host Rune has not dropped yet"
+        );
+    }
+
+    #[test]
+    fn settings_close_hook_releases_the_slot_and_marks_the_host_closed() {
+        let slot: SettingsWindowSlot = Arc::new(Mutex::new(None));
+        ACTIVE_SETTINGS_SLOT.with(|active| *active.borrow_mut() = Some(Arc::clone(&slot)));
+        let app = App::new(settings_app_spec()).handle();
+        let window = rune::open_window(WindowSpec::from_app(
+            "settings-test",
+            App::new(settings_app_spec()),
+        ));
+        SETTINGS_VISIBLE.store(true, Ordering::Relaxed);
+        SETTINGS_HOST_CLOSED.store(false, Ordering::Relaxed);
+        *slot.lock().expect("settings slot") = Some(OpenSettingsWindow { app, window });
+
+        let mut rt = Runtime::new(
+            SettingsWindowState::default(),
+            settings_ui::view,
+            SETTINGS_WINDOW_SIZE,
+            Env::new(true, 2.0),
+        );
+        rt.update(on_settings_close);
+
+        assert!(
+            slot.lock().expect("settings slot").is_none(),
+            "the close hook must release the AppHandle/WindowHandle slot"
+        );
+        assert!(
+            SETTINGS_HOST_CLOSED.load(Ordering::Relaxed),
+            "the close hook must mark the Host/Runtime released for the gate"
+        );
+        assert!(!SETTINGS_VISIBLE.load(Ordering::Relaxed));
+        ACTIVE_SETTINGS_SLOT.with(|active| *active.borrow_mut() = None);
     }
 }

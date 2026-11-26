@@ -248,5 +248,26 @@ if grep -q "GATE_SETTINGS_DISPLAY displayed_mb=measuring" "${LOG_FILE}"; then
   exit 1
 fi
 
+# #43: closing Settings must finish the Rune Host and drop its Runtime, not hide it. The Rune
+# on_close hook sets SETTINGS_HOST_CLOSED and clears the slot; each close must run exactly one
+# hook, and the same-turn close→reopen must create the next generation without a key collision.
+for stage in settings_closed settings_closed_warm; do
+  if ! grep -q "^GATE_SETTINGS_HOST stage=${stage} closed=true close_count=[0-9]* close_delta=1 slot_open=false " "${LOG_FILE}"; then
+    echo ""
+    echo "RELEASE GATE FAILED: ${stage} did not release the Settings Host/Runtime (or ran ${stage}'s close hook twice)" >&2
+    exit 1
+  fi
+done
+if ! grep -q "^GATE_SETTINGS_RAPID_REOPEN passed=true " "${LOG_FILE}"; then
+  echo ""
+  echo "RELEASE GATE FAILED: same-turn Settings close→reopen did not lazily recreate the host" >&2
+  exit 1
+fi
+if ! grep -q "settings_host_released=true" "${LOG_FILE}"; then
+  echo ""
+  echo "RELEASE GATE FAILED: GATE_SUMMARY reports a retained Settings host after close" >&2
+  exit 1
+fi
+
 echo ""
 echo "RELEASE GATE PASSED: All Glance v1.1.0 Apple M4 ceilings verified!"
