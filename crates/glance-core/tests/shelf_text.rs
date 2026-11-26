@@ -8,7 +8,8 @@ use glance_core::machine::{NotchConfig, NotchPhase, NotchSession, NotchTab};
 use glance_core::platform::{FakePlatform, PlatformCommand, PlatformEvent};
 use glance_core::shelf::{
     BookmarkValidation, SHELF_MAX_ITEMS, SHELF_TEXT_MAX_BYTES, SHELF_TEXT_TOTAL_MAX_BYTES,
-    ShelfEntry, ShelfFile, ShelfFileCategory, ShelfStore, ShelfText,
+    ShelfEntry, ShelfFile, ShelfFileCategory, ShelfStore, ShelfText, decode_shelf_text_utf8,
+    shelf_text_fits,
 };
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -452,6 +453,138 @@ fn shelf_tab_activation_selects_first_item_and_selection_survives_item_removal()
     session.dispatch(PlatformEvent::SelectTab(NotchTab::Home));
     session.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf));
     assert_eq!(session.machine().shelf().selected_id(), selected.as_deref());
+}
+
+#[test]
+fn pasteboard_utf8_text_is_bounded_to_64_kib_and_never_truncated() {
+    let exact = "x".repeat(SHELF_TEXT_MAX_BYTES);
+    assert_eq!(
+        decode_shelf_text_utf8(exact.as_bytes()).as_deref(),
+        Some(exact.as_str()),
+        "a snippet exactly at 64 KiB is accepted whole"
+    );
+    assert_eq!(
+        decode_shelf_text_utf8(b""),
+        None,
+        "empty text is not a snippet"
+    );
+    assert_eq!(
+        decode_shelf_text_utf8("x".repeat(SHELF_TEXT_MAX_BYTES + 1).as_bytes()),
+        None,
+        "over-cap pasteboard text is rejected whole, never truncated"
+    );
+    assert_eq!(
+        decode_shelf_text_utf8(&[0x66, 0x80, 0x67]),
+        None,
+        "non-UTF-8 pasteboard data is refused"
+    );
+    assert_eq!(
+        decode_shelf_text_utf8("line one\nline two\n— café 🎛".as_bytes()).as_deref(),
+        Some("line one\nline two\n— café 🎛"),
+        "multi-line unicode text stays exact"
+    );
+    assert!(shelf_text_fits(&exact));
+    assert!(!shelf_text_fits(""));
+    assert!(!shelf_text_fits(&"x".repeat(SHELF_TEXT_MAX_BYTES + 1)));
+}
+
+#[test]
+fn cmd_v_requests_a_pasteboard_read_only_in_the_open_shelf_keyboard_mode() {
+    let mut session = NotchSession::start(fast_config(), FakePlatform::new(vec![mbp_display()]));
+
+    // Hidden: there is no keyboard mode, so a stray request cannot read or reveal the Shelf.
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::ShelfPasteRequested);
+    assert!(
+        !session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::ReadPasteboardText),
+        "a hidden shelf must not read the pasteboard"
+    );
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+
+    // Home is mouse-only: even with the notch open, Cmd+V belongs to the app underneath.
+    session.dispatch(PlatformEvent::ToggleNotch);
+    session.dispatch(PlatformEvent::SelectTab(NotchTab::Home));
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::ShelfPasteRequested);
+    assert!(
+        !session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::ReadPasteboardText),
+        "only the Shelf keyboard mode may read the pasteboard"
+    );
+
+    // The Shelf tab requests the keys; Cmd+V hands the read to the platform adapter.
+    session.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf));
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::ShelfPasteRequested);
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::ReadPasteboardText),
+        "Cmd+V in the open Shelf must request a text pasteboard read"
+    );
+}
+
+#[test]
+fn cmd_c_writes_only_the_selected_text_snippet_to_the_general_pasteboard() {
+    let mut session = NotchSession::start(fast_config(), FakePlatform::new(vec![mbp_display()]));
+    let file = ShelfEntry::from_path("/Users/tester/Desktop/Report.pdf");
+    let file_id = file.id().to_string();
+    let text = "line one\nline two\n";
+    let snippet = ShelfEntry::text(text).expect("text");
+    let text_id = snippet.id().to_string();
+    session.dispatch(PlatformEvent::ShelfItemsLoaded(vec![file, snippet]));
+
+    session.dispatch(PlatformEvent::ToggleNotch);
+    session.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf));
+    session.dispatch(PlatformEvent::SelectShelfItem {
+        id: text_id.clone(),
+    });
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::ShelfCopyRequested);
+    assert_eq!(
+        session.platform().commands(),
+        &[PlatformCommand::WritePasteboardText {
+            text: text.to_string(),
+        }],
+        "Cmd+C must copy the exact selected snippet"
+    );
+    assert_eq!(
+        session.machine().shelf().selected_id(),
+        Some(text_id.as_str()),
+        "copying must not change the selection"
+    );
+
+    // A selected file belongs to #50; this slice must not write a path string as text.
+    session.dispatch(PlatformEvent::SelectShelfItem { id: file_id });
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::ShelfCopyRequested);
+    assert!(
+        !session
+            .platform()
+            .commands()
+            .iter()
+            .any(|command| matches!(command, PlatformCommand::WritePasteboardText { .. })),
+        "file copy is not part of the text slice"
+    );
+
+    // Hidden/Home remain mouse-only; their keys never reach the Shelf.
+    session.dispatch(PlatformEvent::ForceDeepDormant);
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::ShelfCopyRequested);
+    assert!(
+        !session
+            .platform()
+            .commands()
+            .iter()
+            .any(|command| matches!(command, PlatformCommand::WritePasteboardText { .. })),
+        "a hidden shelf must not write to the pasteboard"
+    );
 }
 
 #[test]

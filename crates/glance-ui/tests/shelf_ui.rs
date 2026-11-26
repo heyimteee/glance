@@ -14,7 +14,7 @@ use glance_ui::shelf::{
     shelf_item_name_key, shelf_thumb_key,
 };
 use glance_ui::theme;
-use rune::{Env, Runtime};
+use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
 fn make_runtime(
     config: NotchConfig,
@@ -511,6 +511,169 @@ fn mixed_shelf_header_counts_files_and_text_items() {
         .find(|el| el.key.as_deref() == Some("shelf-count"))
         .expect("shelf count");
     assert_eq!(count.text.as_deref(), Some("2 items"));
+}
+
+#[test]
+fn cmd_v_asks_for_a_pasteboard_read_only_while_the_shelf_has_keys() {
+    let (mut rt, commands) = make_runtime(NotchConfig::default());
+    let cmd_mods = Mods {
+        cmd: true,
+        ..Mods::default()
+    };
+
+    commands.lock().expect("commands lock").clear();
+    rt.key(KeyEvent {
+        key: Key::Command('v'),
+        mods: cmd_mods,
+    });
+    rt.frame(1.0 / 120.0);
+    assert!(
+        commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::ReadPasteboardText),
+        "Cmd+V in the open Shelf must hand the pasteboard read to the platform"
+    );
+
+    // Home and a hidden notch are mouse-only: the shortcut belongs to the app underneath.
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::SelectTab(NotchTab::Home), tx);
+    });
+    commands.lock().expect("commands lock").clear();
+    rt.key(KeyEvent {
+        key: Key::Command('v'),
+        mods: cmd_mods,
+    });
+    rt.frame(1.0 / 120.0);
+    assert!(
+        !commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::ReadPasteboardText),
+        "only the Shelf keyboard mode may read the pasteboard"
+    );
+
+    rt.update(|state, _tx| state.set_scene_phase(NotchPhase::WarmDormant));
+    commands.lock().expect("commands lock").clear();
+    rt.key(KeyEvent {
+        key: Key::Command('v'),
+        mods: cmd_mods,
+    });
+    rt.frame(1.0 / 120.0);
+    assert!(
+        !commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::ReadPasteboardText),
+        "a hidden shelf must not read the pasteboard"
+    );
+
+    // Another modifier turns the chord into someone else's shortcut.
+    rt.update(|state, _tx| {
+        state.set_scene_phase(NotchPhase::ExpandedNotch);
+        state.set_scene_tab(NotchTab::Shelf);
+    });
+    commands.lock().expect("commands lock").clear();
+    rt.key(KeyEvent {
+        key: Key::Command('v'),
+        mods: Mods {
+            cmd: true,
+            shift: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 120.0);
+    assert!(
+        !commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::ReadPasteboardText),
+        "Shift+Cmd+V must not be treated as a Shelf paste"
+    );
+}
+
+#[test]
+fn cmd_c_writes_the_selected_snippet_and_ignores_selected_files() {
+    let (mut rt, commands) = make_runtime(NotchConfig::default());
+    let file = ShelfEntry::from_path("/Users/tester/Desktop/Report.pdf");
+    let file_id = file.id().to_string();
+    let text = "exact snippet\nsecond line";
+    let snippet = ShelfEntry::text(text).expect("text");
+    let text_id = snippet.id().to_string();
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::ShelfItemsLoaded(vec![file, snippet]), tx);
+        let _ = state.dispatch(
+            PlatformEvent::SelectShelfItem {
+                id: text_id.clone(),
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 120.0);
+
+    let cmd_mods = Mods {
+        cmd: true,
+        ..Mods::default()
+    };
+    commands.lock().expect("commands lock").clear();
+    rt.key(KeyEvent {
+        key: Key::Command('c'),
+        mods: cmd_mods,
+    });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(
+        commands.lock().expect("commands lock").as_slice(),
+        &[PlatformCommand::WritePasteboardText {
+            text: text.to_string(),
+        }],
+        "Cmd+C must write the exact selected snippet"
+    );
+
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::SelectShelfItem { id: file_id }, tx);
+    });
+    commands.lock().expect("commands lock").clear();
+    rt.key(KeyEvent {
+        key: Key::Command('c'),
+        mods: cmd_mods,
+    });
+    rt.frame(1.0 / 120.0);
+    assert!(
+        !commands
+            .lock()
+            .expect("commands lock")
+            .iter()
+            .any(|command| matches!(command, PlatformCommand::WritePasteboardText { .. })),
+        "file copy stays in #50"
+    );
+
+    // Shift+Cmd+C is another app's chord.
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::SelectShelfItem {
+                id: text_id.clone(),
+            },
+            tx,
+        );
+    });
+    commands.lock().expect("commands lock").clear();
+    rt.key(KeyEvent {
+        key: Key::Command('c'),
+        mods: Mods {
+            cmd: true,
+            shift: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 120.0);
+    assert!(
+        !commands
+            .lock()
+            .expect("commands lock")
+            .iter()
+            .any(|command| matches!(command, PlatformCommand::WritePasteboardText { .. })),
+        "Shift+Cmd+C must not copy the Shelf selection"
+    );
 }
 
 #[test]

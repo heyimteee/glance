@@ -1628,6 +1628,30 @@ fn wire_overlay_command_sink(
                 let _ = guard.take();
             }
         }
+        PlatformCommand::ReadPasteboardText => {
+            // Cmd+V completed in the Shelf's explicit key mode: read plain text synchronously on
+            // the UI thread, bounded before it becomes a Rust allocation, then feed the existing
+            // ShelfTextsPasted flow back through the overlay on its next update. No thread,
+            // timer, or pasteboard cache is created.
+            #[cfg(target_os = "macos")]
+            if let Some(text) = glance_macos::pasteboard::read_general_text() {
+                let overlay = cmd_overlay.clone();
+                overlay.update(move |state, tx| {
+                    let _ =
+                        state.dispatch(PlatformEvent::ShelfTextsPasted { texts: vec![text] }, tx);
+                });
+            }
+        }
+        PlatformCommand::WritePasteboardText { text } => {
+            // Cmd+C on a selected text snippet: the exact, already-bounded snippet becomes the
+            // general pasteboard's plain-text flavor. File URLs stay in #50.
+            #[cfg(target_os = "macos")]
+            {
+                let _ = glance_macos::pasteboard::write_general_text(&text);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = text;
+        }
         PlatformCommand::SaveShelf(items) => {
             #[cfg(target_os = "macos")]
             {

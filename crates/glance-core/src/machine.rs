@@ -541,6 +541,8 @@ impl NotchMachine {
                 effects
             }
             PlatformEvent::ShelfTextsPasted { texts } => self.on_shelf_texts_pasted(texts),
+            PlatformEvent::ShelfPasteRequested => self.on_shelf_paste_requested(),
+            PlatformEvent::ShelfCopyRequested => self.on_shelf_copy_requested(),
             PlatformEvent::SelectShelfItem { id } => {
                 let mut effects = self.shelf.on_select_item(&id);
                 // Clicking a Shelf row selects it and enters the same explicit keyboard mode as
@@ -1054,6 +1056,35 @@ impl NotchMachine {
             NotchPhase::WarmDormant | NotchPhase::DeepDormant | NotchPhase::CompactPill => {
                 Effects::none()
             }
+        }
+    }
+
+    /// The Shelf is the notch's only keyboard mode, so a `Cmd+V` that reaches the core can
+    /// only mean "paste here" while that mode is open. The platform adapter performs the
+    /// bounded general-pasteboard read and answers with [`PlatformEvent::ShelfTextsPasted`].
+    fn on_shelf_paste_requested(&mut self) -> Effects<PlatformCommand> {
+        if self.is_expanded() && self.active_tab == NotchTab::Shelf {
+            Effects::one(PlatformCommand::ReadPasteboardText)
+        } else {
+            Effects::none()
+        }
+    }
+
+    /// `Cmd+C` in the open Shelf copies only a selected text snippet. File copy (file URLs plus
+    /// the path fallback) belongs to #50; selecting a file here is a deliberate no-op.
+    fn on_shelf_copy_requested(&mut self) -> Effects<PlatformCommand> {
+        if !self.is_expanded() || self.active_tab != NotchTab::Shelf {
+            return Effects::none();
+        }
+        let text = self
+            .shelf
+            .selected_id()
+            .and_then(|id| self.shelf.get(id))
+            .and_then(|entry| entry.text_contents())
+            .map(str::to_owned);
+        match text {
+            Some(text) => Effects::one(PlatformCommand::WritePasteboardText { text }),
+            None => Effects::none(),
         }
     }
 
