@@ -2797,8 +2797,13 @@ fn spawn_release_gate(
             let compact_music_mb = mb(cm.footprint);
             checkpoint("compact_music", &cm);
 
-            // 4. Expanded Notch with Home + Shelf populated thumbnails (settle ~6.5 s inside the
-            //    15.0 s hands-off scrubber cadence so Apple Silicon AGX reclaims its scratch pool).
+            // 4. Expanded Notch with Home + Shelf populated thumbnails. The expanded reveal pays
+            //    its own first-surface graphics pool; keep the legacy 9.4 s reading as evidence
+            //    and measure the late plateau (>= 14 s, two readings within 1 MB) so the host
+            //    pool is not reported as expanded retention. The expanded card is static while a
+            //    track plays (the native 1 Hz media-time layer adds no Rune frames), so the
+            //    scene stays valid through the late sample without pausing it.
+            let expanded_start = Instant::now();
             let mut shelf_peak = 0u64;
             overlay.update(|state, tx| {
                 let _ = state.dispatch(PlatformEvent::ToggleNotch, tx);
@@ -2812,7 +2817,11 @@ fn spawn_release_gate(
                 let _ = state.dispatch(PlatformEvent::SelectTab(NotchTab::Home), tx);
             });
             std::thread::sleep(Duration::from_millis(8500));
-            let ex = snap_now();
+            let expanded_early = snap_now();
+            let expanded_early_mb = mb(expanded_early.footprint);
+            checkpoint("expanded_early", &expanded_early);
+            let (ex, expanded_settlement) =
+                sample_settled("expanded", expanded_early_mb, expanded_start);
             let expanded_mb = mb(ex.footprint);
             checkpoint("expanded", &ex);
 
@@ -3011,6 +3020,7 @@ fn spawn_release_gate(
                 compact_music_mb,
                 compact_music_settlement,
                 expanded_mb,
+                expanded_settlement,
                 settings_open_mb,
                 settings_open_settlement,
                 settings_displayed_mb,
@@ -3055,7 +3065,7 @@ fn spawn_release_gate(
                 metrics.shelf_thumbnails_peak_bytes,
             );
             println!(
-                "GATE_SETTLE_SUMMARY host={host} deep_mb={deep_dormant_initial_mb:.2} warm_mb={warm_dormant_mb:.2} settings_early_mb={:.2} settings_settled={} settings_spread_mb={} settings_warm_early_mb={:.2} settings_warm_settled={} settings_warm_spread_mb={} compact_early_mb={:.2} compact_settled={} compact_spread_mb={}",
+                "GATE_SETTLE_SUMMARY host={host} deep_mb={deep_dormant_initial_mb:.2} warm_mb={warm_dormant_mb:.2} settings_early_mb={:.2} settings_settled={} settings_spread_mb={} settings_warm_early_mb={:.2} settings_warm_settled={} settings_warm_spread_mb={} compact_early_mb={:.2} compact_settled={} compact_spread_mb={} expanded_early_mb={:.2} expanded_settled={} expanded_spread_mb={}",
                 metrics
                     .settings_open_settlement
                     .early_mb
@@ -3078,6 +3088,12 @@ fn spawn_release_gate(
                 metrics.compact_music_settlement.settled,
                 metrics
                     .compact_music_settlement
+                    .spread_mb
+                    .map_or_else(|| String::from("n/a"), |spread| format!("{spread:.2}")),
+                metrics.expanded_settlement.early_mb.unwrap_or_default(),
+                metrics.expanded_settlement.settled,
+                metrics
+                    .expanded_settlement
                     .spread_mb
                     .map_or_else(|| String::from("n/a"), |spread| format!("{spread:.2}")),
             );

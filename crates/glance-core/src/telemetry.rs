@@ -300,6 +300,8 @@ pub struct ReleaseGateMetrics {
     /// Settled-sample evidence for [`Self::compact_music_mb`] (late plateau + spread).
     pub compact_music_settlement: StageSettlement,
     pub expanded_mb: f64,
+    /// Settled-sample evidence for [`Self::expanded_mb`] (late plateau + spread).
+    pub expanded_settlement: StageSettlement,
     /// Settings window visible with the on-demand Memory tab sample; no periodic repaint.
     pub settings_open_mb: f64,
     /// Settled-sample evidence for [`Self::settings_open_mb`].
@@ -402,6 +404,7 @@ impl ReleaseGateMetrics {
                 ceiling: format!("<= {:.1} MB", V1MemoryCeilings::EXPANDED_MB),
                 passed: self.expanded_mb <= V1MemoryCeilings::EXPANDED_MB,
             },
+            settlement_check("Expanded Settled Sample", &self.expanded_settlement),
             GateCheck {
                 name: "Settings Open Footprint",
                 measured: format!("{:.2} MB", self.settings_open_mb),

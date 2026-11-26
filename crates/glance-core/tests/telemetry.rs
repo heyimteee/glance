@@ -107,6 +107,7 @@ fn release_gate_metrics_evaluate_passes_within_all_v1_ceilings_and_fails_any_bre
         compact_music_mb: 24.5,
         compact_music_settlement: settled_stage(24.5),
         expanded_mb: 33.4,
+        expanded_settlement: settled_stage(33.4),
         settings_open_mb: 42.0,
         settings_open_settlement: settled_stage(42.0),
         settings_displayed_mb: Some(41.5),
@@ -155,6 +156,7 @@ fn release_gate_metrics_evaluate_passes_within_all_v1_ceilings_and_fails_any_bre
     // Breaching Expanded ceiling fails the gate.
     let mut bad_expanded = passing.clone();
     bad_expanded.expanded_mb = 46.5;
+    bad_expanded.expanded_settlement = settled_stage(46.5);
     assert!(!bad_expanded.evaluate().passed);
 
     // Idle CPU >= 0.05% fails the gate.
@@ -378,6 +380,7 @@ fn release_gate_distinguishes_a_transient_settings_spike_from_a_stable_overage()
         compact_music_mb: 24.5,
         compact_music_settlement: settled_stage(24.5),
         expanded_mb: 33.4,
+        expanded_settlement: settled_stage(33.4),
         settings_open_mb: 38.59,
         settings_open_settlement: StageSettlement::from_samples(
             Some(78.66),
@@ -490,5 +493,93 @@ fn release_gate_distinguishes_a_transient_settings_spike_from_a_stable_overage()
             .checks
             .iter()
             .any(|c| !c.passed && c.name == "Settings Open (warm) Footprint")
+    );
+}
+
+#[test]
+fn expanded_stage_uses_the_late_plateau_and_keeps_the_46_mb_ceiling() {
+    // Fresh host evidence: the 9.4 s expanded sample reads 56.17 MB while the first-surface
+    // graphics pool is resident, then settles at 41.48 MB from 14 s.
+    let early_mb = 56.17;
+    let expanded = StageSettlement::from_samples(
+        Some(early_mb),
+        &[
+            SettleSample {
+                elapsed_ms: 14_010,
+                footprint_mb: 41.48,
+            },
+            SettleSample {
+                elapsed_ms: 16_020,
+                footprint_mb: 41.48,
+            },
+        ],
+    );
+    assert!(expanded.settled);
+    assert!(
+        expanded.is_transient_only_over(V1MemoryCeilings::EXPANDED_MB),
+        "an early 56 MB expanded spike that settles at 41 MB is a transient, not a 46 MB breach"
+    );
+    assert!((expanded.transient_release_mb() - 14.69).abs() < 1e-9);
+
+    let metrics = ReleaseGateMetrics {
+        expanded_mb: expanded.measured_mb,
+        expanded_settlement: expanded.clone(),
+        ..ReleaseGateMetrics::default()
+    };
+    let check = metrics
+        .evaluate()
+        .checks
+        .into_iter()
+        .find(|c| c.name == "Expanded Settled Sample")
+        .expect("expanded settlement check");
+    assert!(check.passed, "expected settled expanded to pass: {check:?}");
+
+    // A late expanded reading that is still moving fails the settled contract, not the ceiling.
+    let moving = StageSettlement::from_samples(
+        Some(early_mb),
+        &[
+            SettleSample {
+                elapsed_ms: 14_000,
+                footprint_mb: 56.17,
+            },
+            SettleSample {
+                elapsed_ms: 16_000,
+                footprint_mb: 50.00,
+            },
+        ],
+    );
+    assert!(!moving.settled);
+    let metrics = ReleaseGateMetrics {
+        expanded_mb: moving.measured_mb,
+        expanded_settlement: moving,
+        ..ReleaseGateMetrics::default()
+    };
+    let check = metrics
+        .evaluate()
+        .checks
+        .into_iter()
+        .find(|c| c.name == "Expanded Settled Sample")
+        .expect("expanded settlement check");
+    assert!(!check.passed);
+
+    // A stable 47.2 MB expanded plateau is a real 46 MB ceiling breach, while the settled
+    // sample itself is stable (so the two failure modes stay distinguishable).
+    let metrics = ReleaseGateMetrics {
+        expanded_mb: 47.2,
+        expanded_settlement: settled_stage(47.2),
+        ..ReleaseGateMetrics::default()
+    };
+    let result = metrics.evaluate();
+    assert!(
+        result
+            .checks
+            .iter()
+            .any(|c| !c.passed && c.name == "Expanded Notch Footprint")
+    );
+    assert!(
+        result
+            .checks
+            .iter()
+            .any(|c| c.passed && c.name == "Expanded Settled Sample")
     );
 }

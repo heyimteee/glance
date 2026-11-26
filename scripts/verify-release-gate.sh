@@ -4,10 +4,11 @@ set -euo pipefail
 # Automated Apple M4 v1.1.0 memory footprint, idle CPU, Settings GPU release, and 10-cycle
 # churn release gate against the real bundled `dist/Glance.app/Contents/MacOS/Glance`.
 # Cross-checks `procwatch::snapshot()` against macOS `/usr/bin/footprint --pid <pid>`.
-# Settings and compact are measured on the settled late plateau (>= 14 s, two readings within
-# 1 MB), because their first-paint Glance-owned graphics/IOAccelerator pool (up to ~55 MB on
-# Settings, 43-82 MB on compact) releases by 10-14 s. The early 6 s readings are kept only as
-# `GATE_SETTLE`/`GATE_SETTLE_CATEGORY` diagnostic evidence, never as retention.
+# Settings, compact and expanded are measured on the settled late plateau (>= 14 s, two readings
+# within 1 MB), because their first-paint Glance-owned graphics/IOAccelerator pool (up to ~55 MB
+# on Settings, 43-82 MB on compact, 56-58 MB on expanded) releases by 10-14 s. The early 6 s /
+# 9.4 s readings are kept only as `GATE_SETTLE`/`GATE_SETTLE_CATEGORY` diagnostic evidence,
+# never as retention.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_BIN="${ROOT_DIR}/dist/Glance.app/Contents/MacOS/Glance"
@@ -180,7 +181,7 @@ done
 
 echo ""
 echo "=== Settled Category Diagnostic ==="
-for stage in warm_dormant deep_dormant compact_music_early compact_music settings_open_early settings_open settings_open_warm_early settings_open_warm post_churn_deep_dormant; do
+for stage in warm_dormant deep_dormant compact_music_early compact_music expanded_early expanded settings_open_early settings_open settings_open_warm_early settings_open_warm post_churn_deep_dormant; do
   emit_settle_categories "${stage}"
 done
 if grep -q "^GATE_HOST_BASELINE " "${LOG_FILE}"; then
@@ -194,7 +195,7 @@ fi
 # distinct from the retention/ceiling failures recorded by GATE_SUMMARY. The category evidence
 # above is printed even when a known post-churn ceiling failure aborts the run (#43).
 SETTLE_CONTRACT_FAILED=0
-for stage in compact_music settings_open settings_open_warm; do
+for stage in compact_music expanded settings_open settings_open_warm; do
   if ! grep -q "^GATE_SETTLE stage=${stage} .* settled=true" "${LOG_FILE}"; then
     echo "  CROSS-CHECK FAILED: ${stage} never reached a settled plateau (>= 14 s, two readings within 1 MB)" >&2
     SETTLE_CONTRACT_FAILED=1
