@@ -835,10 +835,10 @@ fn headless_calendar_permission_and_empty_scenes_render_cleanly() {
 }
 
 #[test]
-fn headless_compact_music_scene_renders_mirrored_pill_with_cover_left_of_metadata() {
-    let tmp = TempDir::new("compact-metadata-order");
-    let snap = tmp.path().join("compact-metadata-order.png");
-    let tree_path = tmp.path().join("compact-metadata-order.json");
+fn headless_compact_music_scene_renders_mirrored_pill_with_cover_left_of_left_aligned_metadata() {
+    let tmp = TempDir::new("compact-metadata-left");
+    let snap = tmp.path().join("compact-metadata-left.png");
+    let tree_path = tmp.path().join("compact-metadata-left.json");
 
     run_glance(&[
         "--scene",
@@ -865,8 +865,8 @@ fn headless_compact_music_scene_renders_mirrored_pill_with_cover_left_of_metadat
     );
     let core = find_element_rect(&tree, "notch-core");
 
-    // Corrected row: synth → spacer → right-wing group with cover on the left, then
-    // right-aligned title/artist to the right of the cover.
+    // Corrected row: synth → spacer → right-wing group with cover on the left, then the
+    // left-aligned title/artist to the right of the cover.
     let spectrum = find_element_rect(&tree, "music-compact-spectrum");
     assert_rect_approx(spectrum, [154.0, 12.5, 11.5, 13.0], 0.5);
     assert!(
@@ -884,12 +884,12 @@ fn headless_compact_music_scene_renders_mirrored_pill_with_cover_left_of_metadat
     for key in ["music-compact-title", "music-compact-artist"] {
         let meta = find_element_rect(&tree, key);
         assert!(
-            meta[0] >= meta_left - 0.5,
-            "{key} must sit 7 pt right of the cover: {meta:?}, art {art:?}"
+            (meta[0] - meta_left).abs() <= 0.5,
+            "{key} must start 7 pt right of the cover: {meta:?}, art {art:?}"
         );
         assert!(
-            (meta[0] + meta[2] - meta_right).abs() <= 0.5,
-            "{key} must right-align at the inner padding: {meta:?}"
+            meta[0] + meta[2] <= meta_right + 0.5,
+            "{key} must not overflow the inner padding: {meta:?}"
         );
     }
     assert_rect_contained_in(art, core, "music-compact-art");

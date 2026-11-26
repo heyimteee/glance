@@ -395,7 +395,7 @@ fn spectrum_bar_rect(index: usize, height: f32) -> [f32; 4] {
 
 /// Renders the compact live-activity pill interior flanking the closed hardware notch:
 /// a 3-bar GPU `Live` spectrum on the left wing, then the right-wing metadata group with the
-/// mini album art (`24×24 pt`) on its left and a right-aligned two-line title/artist beside it.
+/// mini album art (`24×24 pt`) on its left and a left-aligned two-line title/artist beside it.
 pub fn compact_pill_view(state: &NotchShellState) -> El {
     let media = state.machine().media();
     let visuals = state.music_visuals();
@@ -446,7 +446,7 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
 
     let meta = col()
         .w(54.0)
-        .items_end()
+        .items_start()
         .justify_center()
         .gap(0.5)
         .child(
@@ -454,7 +454,7 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
                 .key(KEY_COMPACT_TITLE)
                 .font(theme::body(10.5, 600.0))
                 .color(theme::notch::ink_primary())
-                .align(rune::Align::End)
+                .align(rune::Align::Start)
                 .truncate(),
         )
         .child(
@@ -462,7 +462,7 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
                 .key(KEY_COMPACT_ARTIST)
                 .font(theme::body(9.0, 400.0))
                 .color(theme::notch::ink_tertiary())
-                .align(rune::Align::End)
+                .align(rune::Align::Start)
                 .truncate(),
         );
 
