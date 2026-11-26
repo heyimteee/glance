@@ -39,7 +39,8 @@ const PRIVACY_CALENDARS_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars";
 
 const HEADER_HEIGHT: f32 = 20.0;
-const WEEK_STRIP_HEIGHT: f32 = 34.0;
+/// Compact week rule; leaves exactly three full 22 pt agenda rows in the 125 pt pane.
+const WEEK_STRIP_HEIGHT: f32 = 29.0;
 const ITEM_ROW_HEIGHT: f32 = 22.0;
 const ITEM_TIME_WIDTH: f32 = 44.0;
 
@@ -317,7 +318,7 @@ fn week_view(
         .w_full()
         .h_full()
         .min_h(0.0)
-        .gap(4.0)
+        .gap(3.0)
         .child(header)
         .child(week_bar(snapshot, selected_day, today_index, motion))
         .child(el().w_full().h(1.0).fill(theme::notch::hairline()))
@@ -506,7 +507,6 @@ fn scroll_list(day: &CalendarDayBucket, selected_is_today: bool, now_secs: i64) 
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .scroll_edge_fade(8.0)
         .gap(0.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], theme::notch::hairline());
 
@@ -555,8 +555,10 @@ fn item_row(
     now_secs: i64,
     selected_is_today: bool,
 ) -> El {
-    let time_str = item.time_label(utc_offset_secs);
+    let time_str = item.start_time_label(utc_offset_secs);
     let row_key = format!("calendar-item-{}", item.id);
+    let time_key = format!("calendar-time-{}", item.id);
+    let title_key = format!("calendar-title-{}", item.id);
 
     match item.kind {
         CalendarItemKind::Event => {
@@ -568,12 +570,14 @@ fn item_row(
             };
 
             let time_el = text(time_str)
+                .key(time_key)
                 .font(theme::number(9.5, 500.0))
                 .color(time_color)
                 .w(ITEM_TIME_WIDTH)
-                .single_line();
+                .truncate();
 
             let title = text(&item.title)
+                .key(title_key)
                 .font(theme::body(10.5, if active { 600.0 } else { 500.0 }))
                 .color(if active {
                     theme::notch::ink_primary()
@@ -599,6 +603,7 @@ fn item_row(
                     .child(title)
                     .child(
                         text("NOW")
+                            .key(format!("calendar-now-{}", item.id))
                             .font(theme::body(8.0, 600.0).tracking(0.5))
                             .color(theme::notch::accent())
                             .single_line(),
@@ -631,6 +636,7 @@ fn item_row(
             };
 
             let mut title = text(&item.title)
+                .key(title_key)
                 .font(theme::body(10.5, 500.0))
                 .color(if completed {
                     theme::notch::ink_tertiary()
@@ -664,10 +670,11 @@ fn item_row(
                 })
                 .child(
                     text(time_str)
+                        .key(time_key)
                         .font(theme::number(9.5, 500.0))
                         .color(theme::notch::ink_tertiary())
                         .w(ITEM_TIME_WIDTH)
-                        .single_line(),
+                        .truncate(),
                 )
                 .child(checkbox)
                 .child(title)

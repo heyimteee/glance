@@ -727,14 +727,14 @@ fn expanded_playing_media_time_ticks_at_one_hz_without_a_rune_frame_timer() {
 
     let (geometry, first) = last_native_show(&log).expect("first native frame");
     assert_eq!(first.elapsed_text, "0:46");
-    // The native layer must follow the centered 290 pt player block, not the old full pane:
-    // 16 pt gutter, 30 pt elapsed, 6 pt gap, 218 pt track, 6 pt gap, 30 pt duration.
-    assert!((geometry.scrubber.x - 73.0).abs() < 0.01);
+    // The native layer must follow the centered 270 pt player block, not the old full pane:
+    // 15 pt gutter, 30 pt elapsed, 6 pt gap, 198 pt track, 6 pt gap, 30 pt duration.
+    assert!((geometry.scrubber.x - 72.0).abs() < 0.01);
     assert!((geometry.scrubber.width - PLAYER_CONTENT_WIDTH).abs() < 0.01);
-    assert!((geometry.track.x - 109.0).abs() < 0.01);
+    assert!((geometry.track.x - 108.0).abs() < 0.01);
     assert!((geometry.track.width - SEEK_TRACK_WIDTH).abs() < 0.01);
     assert!((geometry.elapsed.width - SEEK_LABEL_WIDTH).abs() < 0.01);
-    assert!((geometry.duration.x - 333.0).abs() < 0.01);
+    assert!((geometry.duration.x - 312.0).abs() < 0.01);
     assert!((geometry.duration.width - SEEK_LABEL_WIDTH).abs() < 0.01);
 
     // The next wake lands on the whole-second boundary, not 15 s later.

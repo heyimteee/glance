@@ -653,6 +653,15 @@ fn notch_app_spec() -> AppSpec<NotchShellState> {
                     SCENE_NOW_UTC,
                 );
             }),
+            ("expanded-music-empty", |s| {
+                s.set_scene_tab(NotchTab::Home);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                s.set_calendar_scene(
+                    CalendarAuthStatus::Authorized,
+                    Some(sample_calendar_scene_snapshot()),
+                    SCENE_NOW_UTC,
+                );
+            }),
             ("expanded-music-paused", |s| {
                 s.set_scene_tab(NotchTab::Home);
                 s.set_scene_phase(NotchPhase::ExpandedNotch);

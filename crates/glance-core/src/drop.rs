@@ -90,8 +90,10 @@ impl DropLayout {
         let content_width = dims.core_width - 2.0 * Self::CONTENT_PADDING;
         let content_height = dims.height - Self::CONTENT_TOP - Self::INNER_BOTTOM_PADDING;
         let content = Rect::new(content_x, Self::CONTENT_TOP, content_width, content_height);
+        // The action is laid out at the right edge of the Shelf header, so the hit target must
+        // follow the rendered slot rather than the old left-aligned action rect.
         let airdrop = Rect::new(
-            content_x,
+            content_x + content_width - Self::AIRDROP_WIDTH,
             Self::CONTENT_TOP,
             Self::AIRDROP_WIDTH,
             Self::SHELF_ACTION_HEIGHT,

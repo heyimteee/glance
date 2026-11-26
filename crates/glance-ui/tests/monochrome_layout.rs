@@ -17,8 +17,8 @@ use glance_core::platform::PlatformCommand;
 use glance_core::shelf::ShelfItem;
 use glance_ui::music::{
     KEY_COMPACT_ART, KEY_COMPACT_ARTIST, KEY_COMPACT_SPECTRUM, KEY_COMPACT_TITLE, KEY_EXPANDED_ART,
-    KEY_MUSIC_SEEK_BAR, KEY_MUSIC_SEEK_DURATION, KEY_MUSIC_SEEK_ELAPSED, MEDIA_PANE_WIDTH,
-    PLAYER_CONTENT_WIDTH, SEEK_TRACK_WIDTH,
+    KEY_MUSIC_EMPTY_ROW, KEY_MUSIC_EMPTY_SUBTITLE, KEY_MUSIC_SEEK_BAR, KEY_MUSIC_SEEK_DURATION,
+    KEY_MUSIC_SEEK_ELAPSED, MEDIA_PANE_WIDTH, PLAYER_CONTENT_WIDTH, SEEK_TRACK_WIDTH,
 };
 use glance_ui::notch_shell::{
     KEY_NOTCH_CONTENT, KEY_NOTCH_HEADER, KEY_NOTCH_PANE_DIVIDER, KEY_TAB_ACTIVE_UNDERLINE,
@@ -114,6 +114,19 @@ fn sample_week() -> CalendarWeekSnapshot {
 }
 
 fn make_runtime(tab: NotchTab) -> (Runtime<NotchShellState>, Arc<Mutex<Vec<PlatformCommand>>>) {
+    make_runtime_inner(tab, true)
+}
+
+fn make_empty_media_runtime(
+    tab: NotchTab,
+) -> (Runtime<NotchShellState>, Arc<Mutex<Vec<PlatformCommand>>>) {
+    make_runtime_inner(tab, false)
+}
+
+fn make_runtime_inner(
+    tab: NotchTab,
+    with_media: bool,
+) -> (Runtime<NotchShellState>, Arc<Mutex<Vec<PlatformCommand>>>) {
     let commands = Arc::new(Mutex::new(Vec::new()));
     let sink_log = Arc::clone(&commands);
     let mut state =
@@ -123,7 +136,9 @@ fn make_runtime(tab: NotchTab) -> (Runtime<NotchShellState>, Arc<Mutex<Vec<Platf
                     guard.push(cmd);
                 }
             }));
-    state.set_music_scene(Some(sample_track()), Some(sample_artwork()), 0.42);
+    if with_media {
+        state.set_music_scene(Some(sample_track()), Some(sample_artwork()), 0.42);
+    }
     state.set_calendar_scene(CalendarAuthStatus::Authorized, Some(sample_week()), NOW_UTC);
     state.set_scene_tab(tab);
     state.set_scene_phase(NotchPhase::ExpandedNotch);
@@ -170,8 +185,8 @@ fn home_is_a_cardless_split_with_one_vertical_hairline_and_centered_media() {
     let calendar = rect(&rt, "slot-calendar");
     let divider = rect(&rt, KEY_NOTCH_PANE_DIVIDER);
     assert_eq!(media, [57.0, 49.0, MEDIA_PANE_WIDTH, 125.0]);
-    assert_eq!(calendar[0], 404.0);
-    assert_eq!(calendar[2], 219.0);
+    assert_eq!(calendar[0], 366.0);
+    assert_eq!(calendar[2], 257.0);
     assert_eq!(divider[2], 1.0);
     assert!(divider[0] > media[0] + media[2]);
     assert!(calendar[0] > divider[0] + divider[2]);
@@ -190,11 +205,11 @@ fn home_is_a_cardless_split_with_one_vertical_hairline_and_centered_media() {
         );
     }
 
-    // Art is 56 pt at a 4 pt radius; the player block is centered with equal 16 pt gutters.
+    // Art is 56 pt at a 6 pt radius; the player block is centered with equal 15 pt gutters.
     let art = rect(&rt, KEY_EXPANDED_ART);
-    assert_eq!(art, [73.0, 49.0, 56.0, 56.0]);
+    assert_eq!(art, [72.0, 49.0, 56.0, 56.0]);
     let seek = rect(&rt, KEY_MUSIC_SEEK_BAR);
-    assert_eq!(seek, [109.0, 117.5, SEEK_TRACK_WIDTH, 14.0]);
+    assert_eq!(seek, [108.0, 117.5, SEEK_TRACK_WIDTH, 14.0]);
     assert_eq!(SEEK_TRACK_WIDTH, PLAYER_CONTENT_WIDTH - 60.0 - 12.0);
     assert_contained(seek, media, "seek");
     let elapsed = rect(&rt, KEY_MUSIC_SEEK_ELAPSED);
@@ -202,8 +217,8 @@ fn home_is_a_cardless_split_with_one_vertical_hairline_and_centered_media() {
     let left_gutter = elapsed[0] - media[0];
     let right_gutter = media[0] + media[2] - (duration[0] + duration[2]);
     assert!(
-        (left_gutter - right_gutter).abs() < 0.5 && (left_gutter - 16.0).abs() < 0.5,
-        "seek row must be centered with 16 pt gutters: left={left_gutter}, right={right_gutter}"
+        (left_gutter - right_gutter).abs() < 0.5 && (left_gutter - 15.0).abs() < 0.5,
+        "seek row must be centered with 15 pt gutters: left={left_gutter}, right={right_gutter}"
     );
 
     let first = rect(&rt, "music-btn-shuffle");
@@ -211,7 +226,7 @@ fn home_is_a_cardless_split_with_one_vertical_hairline_and_centered_media() {
     let left_gap = first[0] - media[0];
     let right_gap = media[0] + media[2] - (last[0] + last[2]);
     assert!(
-        (left_gap - right_gap).abs() < 0.5 && (left_gap - 70.0).abs() < 0.5,
+        (left_gap - right_gap).abs() < 0.5 && (left_gap - 59.0).abs() < 0.5,
         "transport must be centered: left={left_gap}, right={right_gap}"
     );
     let play = rect(&rt, "music-btn-play-pause");
@@ -236,6 +251,26 @@ fn home_is_a_cardless_split_with_one_vertical_hairline_and_centered_media() {
         .find(|el| el.key.as_deref() == Some(KEY_TAB_ACTIVE_UNDERLINE) && !el.exiting)
         .expect("active underline");
     assert_eq!(underline_el.fill, theme::notch::accent());
+}
+
+#[test]
+fn empty_media_state_is_centered_on_the_player_axis() {
+    let (rt, _) = make_empty_media_runtime(NotchTab::Home);
+    let media = rect(&rt, "slot-media");
+    let row = rect(&rt, KEY_MUSIC_EMPTY_ROW);
+    let subtitle = rect(&rt, KEY_MUSIC_EMPTY_SUBTITLE);
+    let center = media[0] + media[2] * 0.5;
+
+    assert!(
+        (row[0] + row[2] * 0.5 - center).abs() < 0.5,
+        "empty-state row must center on the media pane: {row:?} vs pane {media:?}"
+    );
+    assert!(
+        (subtitle[0] + subtitle[2] * 0.5 - center).abs() < 0.5,
+        "empty-state subtitle must center on the media pane: {subtitle:?} vs pane {media:?}"
+    );
+    assert_contained(row, media, "empty-state row");
+    assert_contained(subtitle, media, "empty-state subtitle");
 }
 
 #[test]

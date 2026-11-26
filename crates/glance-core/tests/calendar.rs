@@ -262,6 +262,13 @@ fn time_labels_format_compact_ranges_and_prefer_the_items_own_dst_offset() {
     assert_eq!(rem.time_label(-8 * HOUR as i32), "06:15");
     assert_eq!(ev.time_label(7 * HOUR as i32), "17:00\u{2013}17:30");
 
+    // The agenda uses a start-only label so the fixed 44 pt column never spills.
+    assert_eq!(ev.start_time_label(0), "10:00");
+    assert_eq!(allday.start_time_label(0), "All day");
+    assert_eq!(rem.start_time_label(0), "14:15");
+    assert_eq!(ev.start_time_label(-8 * HOUR as i32), "02:00");
+    assert_eq!(rem.start_time_label(-8 * HOUR as i32), "06:15");
+
     // On a spring-forward day the bucket starts at -8 but a 10:00 UTC event is already -7.
     let mut dst_event = ev.clone();
     dst_event.utc_offset_secs = Some(-7 * HOUR as i32);

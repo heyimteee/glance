@@ -28,8 +28,8 @@ fn shared_drop_layout_matches_the_expanded_notch_and_shelf_list() {
     assert_rect_approx(layout.shell, Rect::new(20.0, 0.0, 640.0, 190.0));
     // Content is inset 18 pt from the 602 pt core, below the 24 pt header + 5 pt gaps.
     assert_rect_approx(layout.content, Rect::new(57.0, 49.0, 566.0, 125.0));
-    // AirDrop is a compact action in the top row; the list spans the full width below it.
-    assert_rect_approx(layout.airdrop, Rect::new(57.0, 49.0, 120.0, 22.0));
+    // AirDrop is the right-aligned action in the top row; the list spans the full width below.
+    assert_rect_approx(layout.airdrop, Rect::new(503.0, 49.0, 120.0, 22.0));
     assert_rect_approx(layout.shelf, Rect::new(57.0, 77.0, 566.0, 97.0));
     assert!(
         (layout.shelf.x - layout.content.x).abs() <= EPS
@@ -55,7 +55,7 @@ fn drop_layout_hit_testing_is_zone_explicit_and_neutral_inside_the_shell() {
         }
     );
     assert_eq!(
-        layout.target_at(134.0, 60.0),
+        layout.target_at(560.0, 60.0),
         DropTarget {
             active: true,
             zone: Some(DropZone::AirDrop)
@@ -87,9 +87,12 @@ fn drop_layout_hit_testing_is_zone_explicit_and_neutral_inside_the_shell() {
         "the shell area below the content row is neutral"
     );
 
-    // Exact action-row and list boundaries.
-    assert_eq!(layout.target_at(176.99, 60.0).zone, Some(DropZone::AirDrop));
-    assert_eq!(layout.target_at(177.0, 60.0).zone, None);
+    // Exact action-row and list boundaries: the visible action starts at x=503.
+    assert_eq!(layout.target_at(502.99, 60.0).zone, None);
+    assert_eq!(layout.target_at(503.0, 60.0).zone, Some(DropZone::AirDrop));
+    assert_eq!(layout.target_at(622.99, 60.0).zone, Some(DropZone::AirDrop));
+    assert_eq!(layout.target_at(623.0, 60.0).zone, None);
+    assert_eq!(layout.target_at(134.0, 60.0).zone, None);
     assert_eq!(layout.target_at(280.0, 76.99).zone, None);
     assert_eq!(layout.target_at(280.0, 77.0).zone, Some(DropZone::Shelf));
     assert_eq!(layout.target_at(623.0, 115.0).zone, None);

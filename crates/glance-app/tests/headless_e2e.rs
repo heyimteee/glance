@@ -602,6 +602,48 @@ fn headless_expanded_calendar_scene_renders_week_bar_and_selected_day_schedule()
         "items from other days must not render in the selected day's list"
     );
 
+    // Three full agenda rows fit; the fourth starts exactly below the viewport rather than
+    // being half-cut. The time column is start-only and always ends before the title.
+    for (id, expected_time) in [
+        ("ev-standup", "10:00"),
+        ("ev-design", "11:00"),
+        ("rem-pr", "14:00"),
+    ] {
+        let row_key = format!("calendar-item-{id}");
+        let row = find_element_rect(&tree, &row_key);
+        assert_rect_contained_in(row, list, &row_key);
+        assert!(
+            row[1] + row[3] <= list[1] + list[3] + 0.5,
+            "{row_key} must be fully visible: {row:?} vs {list:?}"
+        );
+        let time = find_element_rect(&tree, &format!("calendar-time-{id}"));
+        let title = find_element_rect(&tree, &format!("calendar-title-{id}"));
+        assert_eq!(
+            find_element_text(&tree, &format!("calendar-time-{id}")),
+            expected_time
+        );
+        assert!(
+            time[0] + time[2] <= title[0] + 0.5,
+            "{id} time {time:?} must end before title {title:?}"
+        );
+        assert!(
+            title[0] + title[2] <= list[0] + list[2] + 0.5,
+            "{id} title {title:?} must stay inside the list"
+        );
+        if id == "ev-standup" {
+            let now = find_element_rect(&tree, "calendar-now-ev-standup");
+            assert!(
+                title[0] + title[2] <= now[0] + 0.5,
+                "the active title {title:?} must truncate before NOW {now:?}"
+            );
+        }
+    }
+    let late = find_element_rect(&tree, "calendar-item-ev-late");
+    assert!(
+        late[1] >= list[1] + list[3] - 0.5,
+        "the fourth row must start below the viewport, not be half-visible: {late:?} vs {list:?}"
+    );
+
     // The week bar selects Friday with one click and swaps the schedule, no EventKit command.
     let select_script = tmp.path().join("select-friday.json");
     let select_tree_path = tmp.path().join("expanded-calendar-friday.json");
@@ -986,6 +1028,44 @@ fn headless_system_now_playing_scenes_show_real_source_labels() {
 }
 
 #[test]
+fn headless_expanded_music_empty_state_centers_on_the_narrower_media_pane() {
+    let tmp = TempDir::new("expanded-music-empty");
+    let snap = tmp.path().join("expanded-music-empty.png");
+    let tree_path = tmp.path().join("expanded-music-empty.json");
+    run_glance(&[
+        "--scene",
+        "expanded-music-empty",
+        "--snap",
+        snap.to_str().expect("utf8 snap path"),
+        "--tree",
+        tree_path.to_str().expect("utf8 tree path"),
+    ]);
+    assert_valid_png(&snap);
+    let tree = read_tree(&tree_path);
+    assert_zero_blurs_and_warnings(&tree);
+
+    let media = find_element_rect(&tree, "slot-media");
+    let calendar = find_element_rect(&tree, "slot-calendar");
+    assert_rect_approx(media, [57.0, 49.0, 300.0, 125.0], 0.6);
+    assert_rect_approx(calendar, [366.0, 49.0, 257.0, 125.0], 0.6);
+    assert!(!has_element(&tree, "music-seek-bar"));
+
+    let row = find_element_rect(&tree, "music-empty-row");
+    let subtitle = find_element_rect(&tree, "music-empty-subtitle");
+    let center = media[0] + media[2] * 0.5;
+    assert!(
+        (row[0] + row[2] * 0.5 - center).abs() < 0.6,
+        "empty-state row must be centered: {row:?} vs pane {media:?}"
+    );
+    assert!(
+        (subtitle[0] + subtitle[2] * 0.5 - center).abs() < 0.6,
+        "empty-state subtitle must be centered: {subtitle:?} vs pane {media:?}"
+    );
+    assert_rect_contained_in(row, media, "music-empty-row");
+    assert_rect_contained_in(subtitle, media, "music-empty-subtitle");
+}
+
+#[test]
 fn headless_compact_battery_alert_scenes_render_metal_png_clear_notch_and_click_expands() {
     let tmp = TempDir::new("compact-battery");
 
@@ -1206,7 +1286,7 @@ fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
     let shelf = find_element_rect(&empty_tree, "slot-shelf");
     // The rendered zones must match the shared core drop layout exactly.
     assert_rect_approx(header, [57.0, 49.0, 566.0, 22.0], 0.6);
-    assert_rect_approx(airdrop, [57.0, 49.0, 120.0, 22.0], 0.6);
+    assert_rect_approx(airdrop, [503.0, 49.0, 120.0, 22.0], 0.6);
     assert_rect_approx(shelf, [57.0, 77.0, 566.0, 97.0], 0.6);
     assert_rect_contained_in(airdrop, core, "slot-airdrop");
     assert_rect_contained_in(shelf, core, "slot-shelf");
@@ -1932,12 +2012,12 @@ fn headless_settings_window_scenes_and_scripted_interactions_render_with_zero_bl
 }
 
 #[test]
-fn headless_settings_soft_studio_tabs_cover_light_and_dark_without_clipping() {
-    let tmp = TempDir::new("settings-soft-studio");
+fn headless_settings_monochrome_tabs_cover_light_and_dark_without_clipping() {
+    let tmp = TempDir::new("settings-monochrome");
 
     for (theme, canvas, accent) in [
-        ("light", "#f6f1e9ff", "#c97a52ff"),
-        ("dark", "#211f1dff", "#e2a47fff"),
+        ("light", "#f5f5f5ff", "#3f7492ff"),
+        ("dark", "#0a0a0aff", "#a9c7dcff"),
     ] {
         for scene in [
             "settings-general",
@@ -1967,12 +2047,12 @@ fn headless_settings_soft_studio_tabs_cover_light_and_dark_without_clipping() {
             assert_eq!(
                 find_element_fill(&tree, "settings-root"),
                 canvas,
-                "{scene} must use the {theme} porcelain/charcoal canvas"
+                "{scene} must use the {theme} monochrome canvas"
             );
             assert_eq!(
                 find_element_fill(&tree, "settings-nav-active-pill"),
                 accent,
-                "{scene} must mark the active tab with the dusty-peach accent"
+                "{scene} must mark the active tab with the glacier accent"
             );
             assert_all_text_inside_window(&tree);
         }

@@ -39,20 +39,22 @@ pub const KEY_MUSIC_SEEK_FILL: &str = "music-seek-fill";
 pub const KEY_MUSIC_SEEK_THUMB: &str = "music-seek-thumb";
 pub const KEY_MUSIC_SEEK_ELAPSED: &str = "music-seek-elapsed";
 pub const KEY_MUSIC_SEEK_DURATION: &str = "music-seek-duration";
+pub const KEY_MUSIC_EMPTY_ROW: &str = "music-empty-row";
+pub const KEY_MUSIC_EMPTY_SUBTITLE: &str = "music-empty-subtitle";
 pub const KEY_MUSIC_BTN_SHUFFLE: &str = "music-btn-shuffle";
 pub const KEY_MUSIC_BTN_PREV: &str = "music-btn-prev";
 pub const KEY_MUSIC_BTN_PLAY_PAUSE: &str = "music-btn-play-pause";
 pub const KEY_MUSIC_BTN_NEXT: &str = "music-btn-next";
 pub const KEY_MUSIC_BTN_REPEAT: &str = "music-btn-repeat";
 
-/// Width of the cardless media pane (`58%` of the expanded core's `566 pt` content row).
-pub const MEDIA_PANE_WIDTH: f32 = 322.0;
+/// Width of the cardless media pane (54% of the expanded core's `566 pt` content row).
+pub const MEDIA_PANE_WIDTH: f32 = 300.0;
 
 /// Width of the player's centered content block inside [`MEDIA_PANE_WIDTH`].
 ///
-/// The block is centered with equal `16 pt` gutters on both sides of the pane, so the art +
+/// The block is centered with equal `15 pt` gutters on both sides of the pane, so the art +
 /// meta row, seek row and transport share one optical axis without a card or divider.
-pub const PLAYER_CONTENT_WIDTH: f32 = 290.0;
+pub const PLAYER_CONTENT_WIDTH: f32 = 270.0;
 
 /// Gap between a time label and the seek track, on each side.
 const SEEK_ROW_GAP: f32 = 6.0;
@@ -65,7 +67,7 @@ const SPECTRUM_BAR_STRIDE: f32 = 4.5;
 const SPECTRUM_PAUSED_HEIGHTS: [f32; SPECTRUM_BARS] = [3.8, 5.2, 3.4];
 const SPECTRUM_DEFAULT_PLAYING_HEIGHTS: [f32; SPECTRUM_BARS] = [6.5, 11.0, 5.5];
 
-/// Seek track width inside the centered player block (`290 pt` minus labels and both gaps).
+/// Seek track width inside the centered player block (`270 pt` minus labels and both gaps).
 pub const SEEK_TRACK_WIDTH: f32 =
     PLAYER_CONTENT_WIDTH - 2.0 * SEEK_LABEL_WIDTH - 2.0 * SEEK_ROW_GAP;
 const SEEK_HIT_HEIGHT: f32 = 14.0;
@@ -525,13 +527,13 @@ fn build_player_pane(state: &NotchShellState) -> El {
     let artwork = if media.has_artwork() {
         el().key(KEY_EXPANDED_ART)
             .size(56.0, 56.0)
-            .radius(4.0)
+            .radius(6.0)
             .continuous_corners()
             .pixels_fit(&visuals.artwork, SurfaceFit::Fill)
     } else if let Some(fallback) = media.fallback_cover() {
         el().key(KEY_MUSIC_FALLBACK_ART)
             .size(56.0, 56.0)
-            .radius(4.0)
+            .radius(6.0)
             .continuous_corners()
             .fill(theme::harmonize_artwork_accent(fallback.accent, 0.34))
             .center()
@@ -544,7 +546,7 @@ fn build_player_pane(state: &NotchShellState) -> El {
     } else {
         el().key(KEY_EXPANDED_ART)
             .size(56.0, 56.0)
-            .radius(4.0)
+            .radius(6.0)
             .continuous_corners()
             .fill(theme::notch::surface_raised())
             .center()
@@ -828,10 +830,11 @@ fn empty_player_pane() -> El {
         .h_full()
         .min_w(0.0)
         .justify_center()
-        .items_start()
+        .items_center()
         .gap(4.0)
         .child(
             row()
+                .key(KEY_MUSIC_EMPTY_ROW)
                 .items_center()
                 .gap(6.0)
                 .child(icons::icon(
@@ -848,6 +851,7 @@ fn empty_player_pane() -> El {
         )
         .child(
             text("No active media session")
+                .key(KEY_MUSIC_EMPTY_SUBTITLE)
                 .font(theme::body(10.5, 400.0))
                 .color(theme::notch::ink_tertiary())
                 .single_line(),

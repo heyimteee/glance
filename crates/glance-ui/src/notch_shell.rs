@@ -1470,7 +1470,7 @@ fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
             .w_full()
             .grow(1.0)
             .min_w(0.0)
-            .gap(12.0)
+            .gap(4.0)
             .transition(Transition::none())
             .child(music::expanded_player_view(state))
             .child(
