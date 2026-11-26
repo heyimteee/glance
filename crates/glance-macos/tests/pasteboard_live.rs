@@ -105,7 +105,18 @@ fn main() {
             .map(|app: Retained<NSRunningApplication>| app.processIdentifier())
     }
 
+    fn pasteboard_types(pasteboard: &NSPasteboard) -> Vec<String> {
+        let mut types: Vec<String> = pasteboard
+            .types()
+            .map(|types| types.to_vec().into_iter().map(|t| t.to_string()).collect())
+            .unwrap_or_default();
+        types.sort();
+        types
+    }
+
     let guard = ClipboardGuard::capture();
+    let baseline_text = read_general_text();
+    let baseline_types = pasteboard_types(&guard.pasteboard);
     let frontmost_before = frontmost_pid();
     let cursor_before = NSEvent::mouseLocation();
 
@@ -190,7 +201,19 @@ fn main() {
         "pasteboard text must not move the cursor"
     );
 
-    // Restore the user's clipboard before reporting success (and again on unwind via Drop).
+    // Restore the user's clipboard and prove the original text flavor/types came back. Drop
+    // repeats the restore harmlessly on success and runs it on unwind when an assertion fails.
+    guard.snapshot.restore(&guard.pasteboard);
+    assert_eq!(
+        read_general_text(),
+        baseline_text,
+        "the original pasteboard text must be restored"
+    );
+    assert_eq!(
+        pasteboard_types(&guard.pasteboard),
+        baseline_types,
+        "the original pasteboard types must be restored"
+    );
     drop(guard);
     eprintln!(
         "pasteboard_live OK: roundtrip={} chars, exact_cap={}B, over_cap_rejected, invalid_utf8_rejected, focus_cursor_unchanged",
