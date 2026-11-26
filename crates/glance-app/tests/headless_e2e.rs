@@ -1430,26 +1430,43 @@ fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
     assert!(!has_element(&pop_tree, "shelf-empty"));
 
     let elements = pop_tree["elements"].as_array().expect("elements array");
-    let item_keys: Vec<&str> = elements
+    // Only the row itself is a card; its icon/name/detail/thumbnail children share the
+    // `shelf-item-*`/`shelf-thumb-*` prefixes but are not separate entries.
+    let card_keys: Vec<&str> = elements
         .iter()
         .filter_map(|e| e["key"].as_str())
-        .filter(|k| k.starts_with("shelf-item-"))
+        .filter(|k| {
+            k.starts_with("shelf-item-")
+                && !k.starts_with("shelf-item-icon-")
+                && !k.starts_with("shelf-item-name-")
+                && !k.starts_with("shelf-item-detail-")
+        })
         .collect();
     let thumb_keys: Vec<&str> = elements
         .iter()
         .filter_map(|e| e["key"].as_str())
         .filter(|k| k.starts_with("shelf-thumb-"))
         .collect();
+    // The intended sample is 5 entries (4 files + 1 text). The Shelf shows 4 per page, so page 0
+    // renders the text snippet first plus three files; the count header and paging prove the
+    // fifth entry is staged on page 2.
     assert_eq!(
-        item_keys.len(),
-        5,
-        "expected 5 staged cards (1 text + 4 files), got {item_keys:?}"
+        card_keys.len(),
+        4,
+        "expected 4 visible cards on page 0, got {card_keys:?}"
+    );
+    assert_eq!(
+        find_element_text(&pop_tree, "shelf-count"),
+        "5 items",
+        "the sample must stage 4 files and 1 text snippet"
     );
     assert_eq!(
         thumb_keys.len(),
         2,
         "expected 2 RGBA thumbnail previews, got {thumb_keys:?}"
     );
+    assert!(has_element(&pop_tree, "shelf-page-prev"));
+    assert!(has_element(&pop_tree, "shelf-page-next"));
 
     // The text card is a first-class row: first-line name, character detail, and no thumbnail.
     let note = glance_core::shelf::ShelfEntry::text(
@@ -1458,8 +1475,8 @@ fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
     .expect("sample text shelf entry");
     let note_key = format!("shelf-item-{}", note.id());
     assert!(
-        item_keys.contains(&note_key.as_str()),
-        "the text snippet must render as a Shelf card: {item_keys:?}"
+        card_keys.contains(&note_key.as_str()),
+        "the text snippet must render as a Shelf card: {card_keys:?}"
     );
     assert_eq!(
         find_element_text(&pop_tree, &format!("shelf-item-name-{}", note.id())),
@@ -1473,7 +1490,7 @@ fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
         &pop_tree,
         &format!("shelf-thumb-{}", note.id())
     ));
-    for key in &item_keys {
+    for key in &card_keys {
         assert_rect_contained_in(find_element_rect(&pop_tree, key), pop_shelf, key);
     }
     for key in &thumb_keys {

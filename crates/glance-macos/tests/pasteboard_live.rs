@@ -114,6 +114,9 @@ fn main() {
         types
     }
 
+    // SAFETY: `NSPasteboardTypeString` is a process-wide AppKit constant valid for the run.
+    let string_type = unsafe { NSPasteboardTypeString };
+
     let guard = ClipboardGuard::capture();
     let baseline_text = read_general_text();
     let baseline_types = pasteboard_types(&guard.pasteboard);
@@ -131,10 +134,9 @@ fn main() {
         Some(text),
         "the reader must return the exact text the writer staged"
     );
-    // SAFETY: `NSPasteboardTypeString` is a process-wide AppKit constant.
     let plain = guard
         .pasteboard
-        .stringForType(unsafe { NSPasteboardTypeString })
+        .stringForType(string_type)
         .map(|s| s.to_string());
     assert_eq!(
         plain.as_deref(),
@@ -164,13 +166,10 @@ fn main() {
     // 3. The read side rejects over-cap raw pasteboard data before producing a snippet.
     let over_cap = "z".repeat(SHELF_TEXT_MAX_BYTES + 1);
     guard.pasteboard.clearContents();
-    // SAFETY: process-wide AppKit constant; the pasteboard is live.
     assert!(
         guard
             .pasteboard
-            .setString_forType(&NSString::from_str(&over_cap), unsafe {
-                NSPasteboardTypeString
-            },)
+            .setString_forType(&NSString::from_str(&over_cap), string_type,)
     );
     assert_eq!(read_general_text(), None, "over-cap data is refused whole");
 
@@ -178,13 +177,10 @@ fn main() {
     guard.pasteboard.clearContents();
     assert_eq!(read_general_text(), None, "an empty pasteboard has no text");
     guard.pasteboard.clearContents();
-    // SAFETY: process-wide AppKit constant; the pasteboard is live.
     assert!(
         guard
             .pasteboard
-            .setData_forType(Some(&NSData::with_bytes(&[0x66, 0x80, 0x67])), unsafe {
-                NSPasteboardTypeString
-            },)
+            .setData_forType(Some(&NSData::with_bytes(&[0x66, 0x80, 0x67])), string_type,)
     );
     assert_eq!(read_general_text(), None, "invalid UTF-8 is refused");
 
