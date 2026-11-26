@@ -114,6 +114,7 @@ fn release_gate_metrics_evaluate_passes_within_all_v1_ceilings_and_fails_any_bre
         settings_open_warm_mb: 42.0,
         settings_open_warm_settlement: settled_stage(42.0),
         settings_idle_no_timer: true,
+        settings_host_released: true,
         settings_idle_cpu_pct: 0.00,
         deep_idle_cpu_pct: 0.01,
         warm_idle_cpu_pct: 0.02,
@@ -195,6 +196,16 @@ fn release_gate_metrics_evaluate_passes_within_all_v1_ceilings_and_fails_any_bre
     let mut bad_settings_cpu = passing.clone();
     bad_settings_cpu.settings_idle_cpu_pct = 0.05;
     assert!(!bad_settings_cpu.evaluate().passed);
+
+    // A Settings host retained after close (the old hide path) fails the gate even when every
+    // footprint ceiling and timer check passes: the Runtime must be released.
+    let mut retained_settings_host = passing.clone();
+    retained_settings_host.settings_host_released = false;
+    let res = retained_settings_host.evaluate();
+    assert!(!res.passed);
+    assert!(res.checks.iter().any(|c| {
+        !c.passed && c.name == "Settings Host Released on Close" && c.measured == "retained"
+    }));
 
     // Post-churn delta >= 2.0 MB fails the gate.
     let mut bad_churn = passing.clone();
@@ -411,6 +422,7 @@ fn release_gate_distinguishes_a_transient_settings_spike_from_a_stable_overage()
             ],
         ),
         settings_idle_no_timer: true,
+        settings_host_released: true,
         settings_idle_cpu_pct: 0.00,
         deep_idle_cpu_pct: 0.01,
         warm_idle_cpu_pct: 0.02,

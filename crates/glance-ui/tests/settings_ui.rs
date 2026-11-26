@@ -1105,3 +1105,68 @@ fn settings_keyboard_tab_focuses_a_visible_control() {
         "the second Tab stop is the active Settings tab"
     );
 }
+
+#[test]
+fn settings_lazily_recreated_runtime_keeps_one_immediate_and_one_settle_per_open() {
+    // The native Settings app is closed for good on each close and recreated from
+    // `SettingsWindowState::default` on the next open (#43). This locks the #42 contract onto
+    // that fresh-state path: the first open arms exactly one immediate sample and one settle,
+    // the host's show notification for the same open adds neither, and the settle leaves no
+    // timer behind.
+    let (mut first, _actions, first_samples) = make_settings_runtime();
+    first.update(|state, tx| state.open_on_tab(SettingsTab::MemoryAndPerformance, tx));
+    first.frame(1.0 / 60.0);
+    assert_eq!(first_samples.load(Ordering::Relaxed), 1);
+    advance(&mut first, SETTLE_SAMPLE_SECS + 0.2);
+    assert_eq!(first_samples.load(Ordering::Relaxed), 2);
+    assert!(!first.state.has_pending_telemetry_timer());
+    first.update(on_close);
+    first.update(|state, tx| on_visibility(state, false, tx));
+    first.frame(1.0 / 60.0);
+    drop(first);
+
+    let (mut second, _actions, second_samples) = make_settings_runtime();
+    second.update(|state, tx| state.open_on_tab(SettingsTab::MemoryAndPerformance, tx));
+    second.frame(1.0 / 60.0);
+    assert_eq!(
+        second_samples.load(Ordering::Relaxed),
+        1,
+        "a fresh recreated runtime takes exactly one immediate sample"
+    );
+    assert!(
+        second.state.is_measuring(),
+        "the recreated open withholds the first-paint sample behind Measuring…"
+    );
+    let settle_due = second
+        .wake_deadline()
+        .expect("the recreated open arms exactly one settle");
+    second.update(|state, tx| on_visibility(state, true, tx));
+    second.frame(1.0 / 60.0);
+    assert_eq!(
+        second_samples.load(Ordering::Relaxed),
+        1,
+        "the host's show notification for the same open adds no sample"
+    );
+    assert_eq!(
+        second.wake_deadline(),
+        Some(settle_due),
+        "the host's show notification does not re-arm the settle"
+    );
+    advance(&mut second, SETTLE_SAMPLE_SECS + 0.2);
+    assert_eq!(
+        second_samples.load(Ordering::Relaxed),
+        2,
+        "the recreated open takes exactly one settle sample"
+    );
+    assert!(!second.state.has_pending_telemetry_timer());
+    assert!(!second.state.is_measuring());
+    assert_eq!(second.state.displayed_current_mb(), Some(17.0));
+    assert!(has_text(&second, "17.0 MB"));
+    assert_eq!(second.wake_deadline(), None);
+    advance(&mut second, 3.0);
+    assert_eq!(
+        second_samples.load(Ordering::Relaxed),
+        2,
+        "no periodic telemetry timer returns after the recreate"
+    );
+}
