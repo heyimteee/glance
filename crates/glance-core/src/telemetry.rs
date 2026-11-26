@@ -331,12 +331,12 @@ pub struct ReleaseGateMetrics {
 
 /// Which release-gate contract is running.
 ///
-/// The functional gate is safe on a busy host: it runs every stage and reports memory
-/// evidence, but it must not certify the absolute cold/warmed DeepDormant and post-churn
-/// ceilings. `Final` is the quiet-host release acceptance and keeps every ceiling.
+/// The functional gate is safe on a busy host: it runs every stage and reports all memory
+/// evidence, but it must not certify any memory ceiling. `Final` is the quiet-host release
+/// acceptance and certifies every ceiling.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GateMode {
-    /// Every stage, memory evidence only; absolute deep/post ceilings are informational.
+    /// Every stage, memory evidence only; all memory checks are informational.
     Functional,
     /// The quiet-host release acceptance with all v1 ceilings.
     #[default]
@@ -352,8 +352,8 @@ impl GateMode {
         }
     }
 
-    /// Whether this mode may certify the absolute deep/post ceilings.
-    pub const fn certifies_absolute_ceilings(self) -> bool {
+    /// Whether this mode may certify memory ceilings.
+    pub const fn certifies_memory(self) -> bool {
         matches!(self, Self::Final)
     }
 
@@ -376,15 +376,22 @@ pub struct GateCheck {
 }
 
 impl GateCheck {
-    /// Absolute DeepDormant/post-churn ceilings that only a quiet-host final run may certify.
+    /// Functional invariants that a busy-host functional run must still pass.
     ///
-    /// They stay in the functional table as evidence (`INFO` when over) so a busy host is not
-    /// mistaken for a release acceptance.
-    pub fn is_absolute_deep_or_post(&self) -> bool {
+    /// Everything else is memory/CPU evidence: reported by a functional run but certified only
+    /// by `--final` on a quiet host.
+    pub fn is_functional_invariant(&self) -> bool {
         matches!(
             self.name,
-            "Deep Dormant Footprint" | "Warmed Deep Dormant Footprint"
+            "Settings Idle Telemetry Timer"
+                | "Settings Host Released on Close"
+                | "Open File Descriptor Delta"
         )
+    }
+
+    /// The inverse of [`Self::is_functional_invariant`].
+    pub fn is_memory_evidence(&self) -> bool {
+        !self.is_functional_invariant()
     }
 }
 
@@ -573,13 +580,13 @@ impl ReleaseGateMetrics {
 impl ReleaseGateResult {
     /// Whether every check that `mode` may certify passed.
     ///
-    /// Functional mode keeps the absolute deep/post readings in the result as evidence but
-    /// does not fail the run on them; final mode requires every check.
+    /// Functional mode keeps all memory/CPU readings in the result as evidence but does not
+    /// fail the run on them; final mode requires every check. Functional invariants (timer,
+    /// host release, FD leak) must pass in both modes.
     pub fn passed_for(&self, mode: GateMode) -> bool {
-        self.checks.iter().all(|check| {
-            check.passed
-                || (!mode.certifies_absolute_ceilings() && check.is_absolute_deep_or_post())
-        })
+        self.checks
+            .iter()
+            .all(|check| check.passed || (!mode.certifies_memory() && check.is_memory_evidence()))
     }
 
     /// Whether this result is a release certification under `mode`.
@@ -587,7 +594,7 @@ impl ReleaseGateResult {
     /// A functional run can never certify, even when every informational ceiling happens to be
     /// clean; the quiet-host distinction is part of the contract.
     pub fn certified(&self, mode: GateMode) -> bool {
-        mode.certifies_absolute_ceilings() && self.passed
+        mode.certifies_memory() && self.passed
     }
 
     /// Renders a clean GitHub-flavored Markdown summary table for CI/release logs.
@@ -595,7 +602,7 @@ impl ReleaseGateResult {
         self.to_markdown_table_for(GateMode::Final)
     }
 
-    /// Renders the table for `mode`; absolute deep/post overages read `INFO` in a functional run.
+    /// Renders the table for `mode`; over-ceiling memory evidence reads `INFO` in a functional run.
     pub fn to_markdown_table_for(&self, mode: GateMode) -> String {
         let mut out = String::from(
             "| Gate Metric | Measured | v1 Ceiling | Status |\n| --- | --- | --- | --- |\n",
@@ -603,7 +610,7 @@ impl ReleaseGateResult {
         for check in &self.checks {
             let status = if check.passed {
                 "PASS"
-            } else if !mode.certifies_absolute_ceilings() && check.is_absolute_deep_or_post() {
+            } else if !mode.certifies_memory() && check.is_memory_evidence() {
                 "INFO"
             } else {
                 "FAIL"

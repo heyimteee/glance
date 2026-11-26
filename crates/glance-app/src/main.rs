@@ -2908,7 +2908,7 @@ fn spawn_release_gate(
             println!(
                 "GATE_MODE mode={} certified={}",
                 gate_mode.label(),
-                gate_mode.certifies_absolute_ceilings()
+                gate_mode.certifies_memory()
             );
             let focus_overlay = overlay.clone();
             let mut focus_probe = GateFocusProbe::new(Box::new(move || {
@@ -3543,7 +3543,7 @@ fn spawn_release_gate(
             let memory_passed = result.passed_for(gate_mode);
             let focus_ok = focus_probe.unchanged();
             let passed = memory_passed && focus_ok && key_requests_ok;
-            let certified = gate_mode.certifies_absolute_ceilings() && passed;
+            let certified = gate_mode.certifies_memory() && passed;
             let settings_displayed_label = metrics
                 .settings_displayed_mb
                 .map_or_else(|| String::from("measuring"), |mb| format!("{mb:.2}"));

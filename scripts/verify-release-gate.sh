@@ -11,9 +11,8 @@ set -euo pipefail
 # never as retention.
 #
 # #48 modes:
-#   --functional (default)  runs every stage in Background mode and reports memory evidence;
-#                           the absolute cold/warmed DeepDormant + post-churn ceilings are
-#                           informational (INFO), never release certification.
+#   --functional (default)  runs every stage in Background mode and reports all memory
+#                           evidence; no memory ceiling or settle plateau is certified.
 #   --final                 the quiet-host release acceptance; every ceiling must pass.
 # Both modes assert GATE_FOCUS/GATE_CURSOR unchanged, zero forwarded overlay key requests, and
 # background show-only Settings.
@@ -167,16 +166,16 @@ for stage in warm_dormant deep_dormant compact_music compact_music_warm expanded
       settings_open|settings_open_warm) ceiling=55 ;;
       settings_closed|settings_closed_warm|post_churn_deep_dormant) ceiling=30 ;;
     esac
-    # Functional mode reports these readings but does not certify the absolute cold/warmed
-    # DeepDormant or post-churn ceilings; only the quiet-host --final run may fail them.
-    if [[ "${MODE}" != "final" && ( "${stage}" == "deep_dormant" || "${stage}" == "post_churn_deep_dormant" ) ]]; then
+    # Functional mode reports all memory readings but does not certify any ceiling; only the
+    # quiet-host --final run may fail them.
+    if [[ "${MODE}" != "final" ]]; then
       ceiling=""
     fi
     if [[ -n "${ceiling}" && -n "${fp_mb}" ]] && (( fp_mb > ceiling )); then
       echo "  CROSS-CHECK FAILED: ${stage} /usr/bin/footprint ${fp_mb} MB exceeds ${ceiling} MB" >&2
       CROSSCHECK_FAILED=1
     fi
-    if [[ "${stage}" == "settings_open" || "${stage}" == "settings_open_warm" ]]; then
+    if [[ "${MODE}" == "final" && ( "${stage}" == "settings_open" || "${stage}" == "settings_open_warm" ) ]]; then
       # The visible Settings window's driver pages are dormant/reclaimable once the on-demand
       # sample settles. Fail only on dirty graphics pages; reclaimable ones are not a leak.
       gfx_mb="$(awk '$NF == "(graphics)" && /Owned physical footprint/ { v=$1; if ($2=="KB") v/=1024; else if ($2=="GB") v*=1024; if (v>max) max=v } END { printf "%.0f", max }' "${FP_DIR}/${stage}.txt")"
@@ -185,7 +184,7 @@ for stage in warm_dormant deep_dormant compact_music compact_music_warm expanded
         CROSSCHECK_FAILED=1
       fi
     fi
-    if [[ "${stage}" == "deep_dormant" || "${stage}" == "settings_closed" || "${stage}" == "post_churn_deep_dormant" ]]; then
+    if [[ "${MODE}" == "final" && ( "${stage}" == "deep_dormant" || "${stage}" == "settings_closed" || "${stage}" == "post_churn_deep_dormant" ) ]]; then
       # A hidden native window keeps a sub-megabyte backing surface; a live Metal drawable is
       # megabytes, so fail only when dirty IOSurface pages reach 1 MB.
       io_kb="$(awk '$NF == "IOSurface" { if ($2 == "MB") kb += $1 * 1024; else if ($2 == "KB") kb += $1; else kb += 0 } END { printf "%.0f", kb }' "${FP_DIR}/${stage}.txt")"
@@ -221,8 +220,12 @@ fi
 SETTLE_CONTRACT_FAILED=0
 for stage in compact_music expanded settings_open settings_open_warm; do
   if ! grep -q "^GATE_SETTLE stage=${stage} .* settled=true" "${LOG_FILE}"; then
-    echo "  CROSS-CHECK FAILED: ${stage} never reached a settled plateau (>= 14 s, two readings within 1 MB)" >&2
-    SETTLE_CONTRACT_FAILED=1
+    if [[ "${MODE}" == "final" ]]; then
+      echo "  CROSS-CHECK FAILED: ${stage} never reached a settled plateau (>= 14 s, two readings within 1 MB)" >&2
+      SETTLE_CONTRACT_FAILED=1
+    else
+      echo "  FUNCTIONAL: ${stage} did not reach a settled plateau; its memory reading is evidence only"
+    fi
   fi
 done
 if ! grep -q "^GATE_HOST_BASELINE host=" "${LOG_FILE}"; then
@@ -320,7 +323,7 @@ if ! grep -q "GATE_SETTINGS_DISPLAY displayed_mb=" "${LOG_FILE}"; then
   exit 1
 fi
 
-if grep -q "GATE_SETTINGS_DISPLAY displayed_mb=measuring" "${LOG_FILE}"; then
+if [[ "${MODE}" == "final" ]] && grep -q "GATE_SETTINGS_DISPLAY displayed_mb=measuring" "${LOG_FILE}"; then
   echo ""
   echo "RELEASE GATE FAILED: Settings Memory tab was still measuring at the gate sample" >&2
   exit 1
