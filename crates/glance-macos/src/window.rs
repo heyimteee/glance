@@ -103,6 +103,8 @@ mod imp {
     static FIRST_MOUSE_CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
 
     /// `-[NSView acceptsFirstMouse:]` override that always delivers the first click.
+    ///
+    /// `Bool` is the platform `BOOL`, matching winit's method encoding on Apple Silicon.
     extern "C-unwind" fn accepts_first_mouse(
         _view: &AnyObject,
         _cmd: objc2::runtime::Sel,
