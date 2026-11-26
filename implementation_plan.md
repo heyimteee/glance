@@ -1,12 +1,28 @@
-# Glance v1.1.0 — Ultra-Low-Memory macOS Notch & Live Activity App on Rune
+# Glance v1.2.0 — Ultra-Low-Memory macOS Notch & Live Activity App on Rune
 
 ## Goal Description
 
-Build **Glance v1**, a **macOS-only**, memory- and speed-first dynamic notch & live activity app inspired by [`boring.notch`](file:///home/tristan/dev/boring.notch), engineered on Anomaly's native GPU-rendered Rust UI framework **[Rune](https://github.com/anomalyco/rune)** (`dev` branch, pinned rev `b9a0563e79e01c9170eb43b5255d03bad383a56d`).
+Build **Glance v1**, a **macOS-only**, memory- and speed-first dynamic notch & live activity app inspired by [`boring.notch`](file:///home/tristan/dev/boring.notch), engineered on Anomaly's native GPU-rendered Rust UI framework **[Rune](https://github.com/anomalyco/rune)** (`dev` branch, pinned rev `1e56b55d8aadaacdb828268081a56daaea326ef1`).
 
 Observed macOS Activity Monitor baseline for `TheBoringNotch`: **365.5 MB** physical memory footprint (5 threads, 556 ports, PID 1426 — excluding its separate `BoringNotchXPCHelper` process and `/usr/bin/perl` `mediaremote-adapter.pl` subprocess).
 
 Glance v1 targets **~16–18 MB cold dormant idle (~22 MB once Rune's fixed 5 MB text/image atlases are warm, ≤30 MB after Settings)**, **~22–25 MB compact live pill**, and **~30–46 MB expanded** (**88%–95% RAM reduction**) with sub-millisecond warm wake and zero-tick idle CPU.
+
+## v1.2.0 Release Delta (2026-11-26)
+
+v1.2 keeps the v1 memory architecture, replaces the warm Soft Studio direction with **Monochrome Studio**, and closes the remaining media/wake/Settings truth gaps:
+
+| Area | v1.2 decision | Verification |
+| :--- | :--- | :--- |
+| **Monochrome notch** | Black-dominant near-black canvas, no per-section cards, one 54/46 media-calendar split with a single hairline, centered player and empty state, plain underline tabs, system SF Pro Text with tabular figures, one glacier accent. | `monochrome_layout`, theme/contrast tests, headless compact/Home/Shelf/Calendar snapshots. |
+| **Media truth** | Monotonic playback clock, media-session lifecycle probe/grace/parent-death watchdog, artwork retained across pause/play/helper restart/Deep Dormant/reopen. | `media_clock`, lifecycle/artwork live tests, headless scenes. |
+| **Native media time** | Native 1 Hz elapsed/seek layer (4 Hz scrubbing), no 15 s Rune scrubber cadence and no full-window repaint. | Native geometry/seek live tests; 0 Rune presents for the row. |
+| **First-frame wake** | Surface prewarm, expanded content on the first grow frame with a rectangular scissor clip, no blank shell, no right-slide collapse. | Wake p50/p95 trace, headless grow/collapse. |
+| **MotionSpec** | One persisted motion spec; animation speed 0.5×–2.0×, separate hover delay, Reduce Motion override. | Motion/speed tests, persisted config. |
+| **Settings truth** | Neutral system light/dark, one `Measuring…` → settled current footprint, movable borderless window, centered AirDrop; Host/Runtime released on close and lazily recreated. | Settings UI/live tests, settled release gate. |
+| **Memory contract** | Settled samples for Settings first/warm, compact and expanded (≥14 s, two readings ≤1 MB apart), category evidence; Rune lazy 256 KiB atlas + at-rest release; unchanged 18/22/30/46/55 MB ceilings. | `verify-release-gate.sh`, `vmmap`/`heap`, 10-cycle churn. |
+
+The final v1.2.0 quiet-host gate and DMG numbers are recorded in #34 / PR #35. Ceilings and thresholds are unchanged.
 
 ## v1.1.0 Release Delta (2026-11-25)
 
@@ -19,7 +35,7 @@ v1.1 keeps the v1 memory architecture and closes the interaction gaps that made 
 | **Tabs** | One matched capsule carries the active tab fill, icon, label, and count; the old sibling pill is removed; `matched_crop` keeps children at final size and `Transition::none()` avoids a replay fade. | `tab_capsule` frame strips (48 frames), headless expanded snapshot. |
 | **Calendar** | `CalendarWeekSnapshot` with seven `CalendarDayBounds` from `NSCalendar`/`dateByAddingUnit(.Day)` (23/25 h DST days exact); one week event predicate + one bounded reminder fetch; a seven-date bar, previous/next-week and Today controls, and a bounded scrollable selected-day list. Caps: 512 items/week, 96/day, 128 KiB. | Core DST/time-zone grouping, macOS `calendar_live` boundaries, UI week/scroll tests, headless week/scroll scenes. |
 | **Browser media** | `MediaProvider::MediaRemote` tracks with a real source bundle/label; a media hub arbitrates native vs system sources; a lazy CoreAudio process-output watcher starts Apple-signed Perl + the vendored BSD-3 MediaRemote adapter only after ~500 ms of sustained non-system audio, health-checks first, stops after an 8 s idle grace, and reports measured memory after the first snapshot (refreshed every 5 s while active). | `media_adapter` parsing, `media_source_arbitration`, live `media_adapter_live`, deterministic `media_supervisor_trigger`, Settings status tests. |
-| **Budgets** | The helper-off gate keeps the v1 deep/warm/compact/expanded and post-churn ceilings; the Settings-open stages use a 55 MB ceiling with a ≤15 MB dirty-graphics check. Helper-on totals are reported separately as app + helper: the reference helper measured **20.5 MB resident / 5.6 MB phys_footprint** while streaming (no live Now Playing track was available; the first-snapshot track measurement remains live QA). On the long-running loaded reference Mac the post-#17 tree measured **25.24 MB compact / 44.91 MB expanded**; the final clean-reboot gate is still pending. | `scripts/verify-release-gate.sh` + `/usr/bin/footprint` cross-check; helper RSS measured after stream load. |
+| **Budgets** | The helper-off gate keeps the v1 deep/warm/compact/expanded and post-churn ceilings; the Settings-open stages use a 55 MB ceiling with a ≤15 MB dirty-graphics check. Helper-on totals are reported separately as app + helper: the reference helper measured **20.5 MB resident / 5.6 MB phys_footprint** while streaming (no live Now Playing track was available; the first-snapshot track measurement remains live QA). On the long-running loaded reference Mac the post-#17 tree measured **25.24 MB compact / 44.91 MB expanded**; v1.1.0 subsequently shipped. The v1.2.0 final gate uses the settled quiet-host contract. | `scripts/verify-release-gate.sh` + `/usr/bin/footprint` cross-check; helper RSS measured after stream load. |
 
 The browser-extension + loopback bridge remains the v1.2 successor; v1.1's adapter is a bounded bridge, not an App Store path (ADR 0001).
 
@@ -56,7 +72,7 @@ A direct inspection of [`/home/tristan/dev/boring.notch`](file:///home/tristan/d
 
 Grounded directly in Rune's `dev` internals (`metal-backend`, `ATLAS_START_ROWS = 256`, `IMAGE_PAGE_START_ROWS = 128`, `OverlayLevel::AboveOverlays`, `OverlayInput::Regions`, `release_gpu_when_hidden`, `research/30-overlay-gpu-cost.md`, `research/34-own-gpu-plan.md`):
 
-| Memory Component (`ri_phys_footprint`) | Tier 0b: Deep Dormant (>60s) | Tier 0a: Warm Dormant (0–60s) | Tier 1: Compact Pill (`320×44 pt`) | Tier 2: Expanded Notch (`640×190 pt`) |
+| Memory Component (`ri_phys_footprint`) | Tier 0b: Deep Dormant (>60s) | Tier 0a: Warm Dormant (0–60s) | Tier 1: Compact Pill (`408×38 pt`) | Tier 2: Expanded Notch (`640×190 pt`) |
 | :--- | ---: | ---: | ---: | ---: |
 | Rust binary dirty pages + AppKit/Foundation base | 5.0 MB | 5.2 MB | 5.5 MB | 6.0 MB |
 | Rune native Metal device + precompiled `uber_native.metallib` | 0–4.0 MB | 8.0 MB | 8.5 MB | 9.0 MB |
@@ -73,13 +89,13 @@ Grounded directly in Rune's `dev` internals (`metal-backend`, `ATLAS_START_ROWS 
 > [!NOTE]
 > Because v1 omits Webcam Mirror and System HUD `CGEventTap`, **zero AVFoundation/CoreMediaIO camera buffers** and **zero XPC helpers** ever load into memory, keeping even worst-case expanded memory firmly under **46 MB** (measured 43.3–45.4 MB across runs) and cold dormant under **18 MB**. The one bounded exception is the opt-in Browser & System Media helper, which exists only while non-system audio is actually playing and is accounted for separately.
 >
-> **v1.1.0 gate note (\*):** measured on the long-running loaded reference Mac (macOS 27.2.1, built-in Liquid Retina XDR) after the #17 memory rebuild: deep **16.6 MB**, warm **20.5 MB**, compact **25.24 MB**, expanded **44.91 MB**, Settings open **42.92 MB** / warm **43.47 MB**, with the Settings dirty-graphics check under **15 MB**. Deep, warm, compact and expanded pass their v1 ceilings. The 10-cycle post-churn warmed-deep sample drifted to **34.30 MB** (ceiling 30) under host load, so the final clean-reboot gate is still pending; 1.1.0 is not declared gate-green until that run passes. Ceilings and thresholds are unchanged.
+> **v1.1.0 gate note (\*):** measured on the long-running loaded reference Mac (macOS 27.2.1, built-in Liquid Retina XDR) after the #17 memory rebuild: deep **16.6 MB**, warm **20.5 MB**, compact **25.24 MB**, expanded **44.91 MB**, Settings open **42.92 MB** / warm **43.47 MB**, with the Settings dirty-graphics check under **15 MB**. Deep, warm, compact and expanded pass their v1 ceilings. The 10-cycle post-churn warmed-deep sample drifted to **34.30 MB** (ceiling 30) under host load in that pre-release run; v1.1.0 subsequently shipped. The v1.2.0 final gate is the current acceptance and uses the settled quiet-host contract. Ceilings and thresholds are unchanged.
 
 ### Settings window open (v1.1 / v1.2 settle)
 
 Measured **42.92 MB** on open and **43.47 MB** on warm reopen with the on-demand Memory tab sample — both under the 55 MB Settings-open ceiling, with dirty graphics below 15 MB — down from **143–173 MB** with the old 1 s telemetry repaint loop. The immediate sample on open still feeds the lifetime peak and subsystem gauges, but it is **not** shown as `CURRENT FOOTPRINT`: the tab renders a neutral `Measuring…` until exactly one one-shot settle sample at ~2.5 s publishes the settled value. Refresh, Trim & Park and tab changes sample on demand and show their immediate value; no periodic frame keeps the visible window's compositor pages dirty. The closed residual stays **≤30 MB**; General/Media tabs were already **~41 MB**.
 
-That settle frame is a full Rune/Metal frame and leaves a transient AGX/compositor pool (~97 MB on the reference M4), which reclaims by ~5.8 s. On v1.2 integration the gate's old 2.8 s read still recorded **139/140 MB** (`settings_open`/warm) even though the UI showed the settled ~42 MB; removing the settle sample measured **41.70/44.02 MB**, confirming the pool — not resident or heap — was the delta. The gate now waits **~6.0 s** after both Settings opens so the process footprint and `/usr/bin/footprint` dirty-graphics checks are post-reclaim, and asserts the **displayed** value (cross-thread from the UI) is settled and ≤55 MB. The 55 MB ceiling and ≤15 MB dirty check are unchanged.
+That settle frame is a full Rune/Metal frame and leaves a transient AGX/compositor pool (~97 MB on the reference M4), which reclaims by ~5.8 s. On v1.2 integration the gate's old 2.8 s read still recorded **139/140 MB** (`settings_open`/warm) even though the UI showed the settled ~42 MB; removing the settle sample measured **41.70/44.02 MB**, confirming the pool — not resident or heap — was the delta. The gate now samples Settings first/warm, compact and expanded at **≥14 s** with a second reading 2 s later (≤1 MB spread), after the first-paint graphics/IOAccelerator pool releases, and asserts the **displayed** value (cross-thread from the UI) is settled and ≤55 MB. The 55 MB ceiling, 46 MB expanded ceiling and ≤15 MB dirty check are unchanged.
 
 The Memory tab rates its footprint against the **55 MB Settings-open budget** for the cockpit badge, bar and health, because this window is part of what it measures. The notch phase stays visible as a separate `Notch: Deep Dormant` badge; comparing ~43 MB against Deep Dormant's 18 MB no longer shows a false clay over-budget bar.
 
@@ -146,7 +162,7 @@ stateDiagram-v2
     DeepDormant: 15-30 ms fast wake
 
     CompactPill: Tier 1 — Compact Live Activity (~22-28 MB)
-    CompactPill: Panel sized tightly (~320x44 pt)
+    CompactPill: Panel sized tightly (~408x38 pt; 460x52 canvas)
     CompactPill: Music mini-pill or Battery charging alert
 
     ExpandedNotch: Tier 2 — Expanded Notch (~30-46 MB)
@@ -275,7 +291,7 @@ All native integrations run in-process via `objc2` / direct C FFI — **zero XPC
 - Handles hover, click, drag-in (`on_drop_files` / `on_drop_hover`), and smooth analytic spring transitions (`motion::SNAPPY`).
 
 #### [NEW] `crates/glance-ui/src/compact.rs`
-- Compact `320×44 pt` live pills:
+- Compact `408×38 pt` live pills (460×52 canvas):
   - **Music Mini-Pill**: `22×22` rounded album art (`Pixels` slot) on left wing, 4-bar `Live<f32>` spectrum on right wing (updates GPU scale transforms directly without view commits; pauses when audio stops).
   - **Battery Alert Pill**: charging/plugged status text on left wing, animated battery fill gauge + bolt icon on right wing.
 
