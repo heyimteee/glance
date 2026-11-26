@@ -160,6 +160,12 @@ pub enum PlatformEvent {
     ShelfItemsLoaded(Vec<ShelfEntry>),
     /// One or more text snippets were pasted into the Shelf (`Cmd+V` completion seam).
     ShelfTextsPasted { texts: Vec<String> },
+    /// The user pressed `Cmd+V` in Shelf keyboard mode; the platform adapter should read the
+    /// general pasteboard and answer with [`Self::ShelfTextsPasted`] (file paste is #50).
+    ShelfPasteRequested,
+    /// The user pressed `Cmd+C` in Shelf keyboard mode; the platform adapter should write the
+    /// selected Shelf payload to the general pasteboard.
+    ShelfCopyRequested,
     /// A Shelf row was clicked/selected (enters Shelf keyboard mode in #45).
     SelectShelfItem { id: String },
     /// macOS worker finished resolving canonical path, file size, and security-scoped bookmark.
@@ -283,6 +289,12 @@ pub enum PlatformCommand {
     /// Atomically persist staged shelf files and text to
     /// `~/Library/Application Support/Glance/shelf.json`.
     SaveShelf(Vec<ShelfEntry>),
+    /// Read plain UTF-8 text from the general pasteboard (bounded to
+    /// [`crate::shelf::SHELF_TEXT_MAX_BYTES`]) and answer with
+    /// [`PlatformEvent::ShelfTextsPasted`] when it holds a snippet.
+    ReadPasteboardText,
+    /// Write exact plain UTF-8 text to the general pasteboard (`Cmd+C` on a selected snippet).
+    WritePasteboardText { text: String },
     /// Resolve canonical path, create a security-scoped `NSURL` bookmark, and kick off an
     /// epoch-fenced async QuickLook thumbnail (`<= 96×96` RGBA8) for a newly dropped file.
     PrepareShelfItem {
@@ -561,6 +573,8 @@ impl PlatformBridge for FakePlatform {
             }
             PlatformCommand::RequestOverlayKeys
             | PlatformCommand::ReleaseOverlayKeys
+            | PlatformCommand::ReadPasteboardText
+            | PlatformCommand::WritePasteboardText { .. }
             | PlatformCommand::InitCalendar
             | PlatformCommand::RequestCalendarAccess
             | PlatformCommand::RefreshCalendar { .. }

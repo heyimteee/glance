@@ -36,6 +36,7 @@ objc2-app-kit = { workspace = true, features = [
     "NSDragging",
     "NSFilePromiseReceiver",
     "NSPasteboard",
+    "NSPasteboardItem",
     "NSResponder",
     "NSRunningApplication",
     "NSScreen",
@@ -177,6 +178,10 @@ harness = false
 
 [[test]]
 name = "shelf_live"
+harness = false
+
+[[test]]
+name = "pasteboard_live"
 harness = false
 
 [[test]]
