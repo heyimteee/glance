@@ -35,7 +35,8 @@ use glance_core::share::{ActiveShareSession, ShareTarget};
 use glance_core::shelf::decode_base64;
 use glance_core::shelf::{ShelfItem, ShelfStore, ThumbnailImage};
 use glance_core::telemetry::{
-    MemoryTelemetry, ReleaseGateMetrics, artwork_rgba_bytes, shelf_thumbnail_bytes,
+    GATE_SETTLE_MIN_MS, GATE_SETTLE_STEP_MS, MemoryTelemetry, ReleaseGateMetrics, SettleSample,
+    StageSettlement, artwork_rgba_bytes, shelf_thumbnail_bytes,
 };
 use glance_ui::notch_shell::{self, NotchShellState};
 use glance_ui::settings::{self as settings_ui, SETTINGS_WINDOW_SIZE, SettingsWindowState};
@@ -2597,6 +2598,31 @@ fn spawn_media_time_probe(overlay: OverlayHandle<NotchShellState>, app_handle: A
     }
 }
 
+/// Sanitised host label for the release-gate baseline evidence (`unknown` when unavailable).
+///
+/// The gate is the only caller; the one-shot `hostname` process is reaped before sampling and
+/// never runs in the product path.
+fn gate_host_label() -> String {
+    std::process::Command::new("hostname")
+        .output()
+        .ok()
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .map(|name| {
+            name.chars()
+                .map(|ch| {
+                    if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+                        ch
+                    } else {
+                        '_'
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_else(|| String::from("unknown"))
+}
+
 /// Automated Apple M4 v1.0.0 footprint, idle CPU, Settings GPU release, and 10-cycle churn
 /// release-gate driver (`GLANCE_RELEASE_GATE=1`).
 ///
@@ -2618,6 +2644,7 @@ fn spawn_release_gate(
                 .unwrap_or(0);
             let mb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
             let snap_now = || procwatch::snapshot().unwrap_or_default();
+            let host = gate_host_label();
 
             let checkpoint = |stage: &str, snap: &procwatch::Snapshot| {
                 let ov_win = overlay.window_number();
@@ -2641,6 +2668,50 @@ fn spawn_release_gate(
                 if hold_ms > 0 {
                     std::thread::sleep(Duration::from_millis(hold_ms));
                 }
+            };
+
+            // Settled-sample contract: a stage is only measured after its first-paint
+            // graphics pool releases. `early_mb` is the legacy sample (for example 6 s) kept
+            // as diagnostic evidence; the measured reading is the late plateau, accepted only
+            // when two readings at/after GATE_SETTLE_MIN_MS agree within tolerance.
+            let sample_settled = |stage: &str, early_mb: f64, stage_start: Instant| {
+                let elapsed_ms = stage_start.elapsed().as_millis() as u64;
+                if elapsed_ms < GATE_SETTLE_MIN_MS {
+                    std::thread::sleep(Duration::from_millis(GATE_SETTLE_MIN_MS - elapsed_ms));
+                }
+                let first = snap_now();
+                let first_ms = stage_start.elapsed().as_millis() as u64;
+                std::thread::sleep(Duration::from_millis(GATE_SETTLE_STEP_MS));
+                let second = snap_now();
+                let second_ms = stage_start.elapsed().as_millis() as u64;
+                let settlement = StageSettlement::from_samples(
+                    Some(early_mb),
+                    &[
+                        SettleSample {
+                            elapsed_ms: first_ms,
+                            footprint_mb: mb(first.footprint),
+                        },
+                        SettleSample {
+                            elapsed_ms: second_ms,
+                            footprint_mb: mb(second.footprint),
+                        },
+                    ],
+                );
+                println!(
+                    "GATE_SETTLE stage={stage} early_mb={early_mb:.2} first_ms={first_ms} first_mb={:.2} second_ms={second_ms} second_mb={:.2} spread_mb={} settled={} transient_release_mb={:.2} footprint_mb={:.2} resident_mb={:.2} heap_mb={:.2} fds={}",
+                    mb(first.footprint),
+                    mb(second.footprint),
+                    settlement
+                        .spread_mb
+                        .map_or_else(|| String::from("n/a"), |spread| format!("{spread:.2}")),
+                    settlement.settled,
+                    settlement.transient_release_mb(),
+                    mb(second.footprint),
+                    mb(second.resident),
+                    second.heap.as_ref().map_or(0.0, |h| mb(h.live.max(0) as u64)),
+                    second.fds,
+                );
+                (second, settlement)
             };
 
             let wait_for_overlay_parked = |ov: &OverlayHandle<NotchShellState>| {
@@ -2694,10 +2765,17 @@ fn spawn_release_gate(
             let deep_dormant_initial_mb = mb(d1.footprint);
             let deep_idle_cpu_pct = ((d1.cpu_s - d0.cpu_s).max(0.0) / ddt) * 100.0;
             checkpoint("deep_dormant", &d1);
+            println!(
+                "GATE_HOST_BASELINE host={host} warm_mb={warm_dormant_mb:.2} deep_mb={deep_dormant_initial_mb:.2} warm_limit_mb={:.1} deep_limit_mb={:.1}",
+                glance_core::telemetry::V1MemoryCeilings::WARM_DORMANT_MB,
+                glance_core::telemetry::V1MemoryCeilings::DEEP_DORMANT_MB,
+            );
 
-            // 3. Compact Live Music with bounded 176x176 artwork (settle past the 1.8 s kinetic
-            //    equalizer intro burst + Apple Silicon AGX pool reclaim so steady-state live
-            //    rendered CompactPill footprint is measured accurately).
+            // 3. Compact Live Music with bounded 176x176 artwork. The compact reveal pays the
+            //    same first-surface graphics pool as Settings (43–82 MB transient vs the
+            //    23.6–27.8 MB clean plateau), so the early 6 s reading is diagnostic only and
+            //    the measured compact stage is the late settled plateau.
+            let compact_start = Instant::now();
             let mut artwork_peak = 0u64;
             overlay.update(|state, tx| {
                 let _ = state.dispatch(PlatformEvent::FullscreenStateChanged(Vec::new()), tx);
@@ -2709,14 +2787,23 @@ fn spawn_release_gate(
                     let _ = state.set_artwork(art, tx);
                 }
             });
-            std::thread::sleep(Duration::from_millis(5200));
+            std::thread::sleep(Duration::from_millis(6000));
             artwork_peak = artwork_peak.max(artwork_rgba_bytes());
-            let cm = snap_now();
+            let compact_early = snap_now();
+            let compact_early_mb = mb(compact_early.footprint);
+            checkpoint("compact_music_early", &compact_early);
+            let (cm, compact_music_settlement) =
+                sample_settled("compact_music", compact_early_mb, compact_start);
             let compact_music_mb = mb(cm.footprint);
             checkpoint("compact_music", &cm);
 
-            // 4. Expanded Notch with Home + Shelf populated thumbnails (settle ~6.5 s inside the
-            //    15.0 s hands-off scrubber cadence so Apple Silicon AGX reclaims its scratch pool).
+            // 4. Expanded Notch with Home + Shelf populated thumbnails. The expanded reveal pays
+            //    its own first-surface graphics pool; keep the legacy 9.4 s reading as evidence
+            //    and measure the late plateau (>= 14 s, two readings within 1 MB) so the host
+            //    pool is not reported as expanded retention. The expanded card is static while a
+            //    track plays (the native 1 Hz media-time layer adds no Rune frames), so the
+            //    scene stays valid through the late sample without pausing it.
+            let expanded_start = Instant::now();
             let mut shelf_peak = 0u64;
             overlay.update(|state, tx| {
                 let _ = state.dispatch(PlatformEvent::ToggleNotch, tx);
@@ -2730,7 +2817,11 @@ fn spawn_release_gate(
                 let _ = state.dispatch(PlatformEvent::SelectTab(NotchTab::Home), tx);
             });
             std::thread::sleep(Duration::from_millis(8500));
-            let ex = snap_now();
+            let expanded_early = snap_now();
+            let expanded_early_mb = mb(expanded_early.footprint);
+            checkpoint("expanded_early", &expanded_early);
+            let (ex, expanded_settlement) =
+                sample_settled("expanded", expanded_early_mb, expanded_start);
             let expanded_mb = mb(ex.footprint);
             checkpoint("expanded", &ex);
 
@@ -2752,15 +2843,21 @@ fn spawn_release_gate(
             let before_settings = snap_now();
             checkpoint("deep_dormant_pre_settings", &before_settings);
 
+            let settings_open_start = Instant::now();
             overlay.update(|state, tx| {
                 let _ = state.dispatch(PlatformEvent::TrayAction(TrayAction::OpenMemoryMonitor), tx);
             });
             // The immediate sample lands at open and is withheld from the UI while measuring;
             // the one-shot 2.5 s settle sample publishes the settled current footprint and
-            // dirties the compositor pool for a few seconds. Wait ~6.0 s so the pool has
-            // reclaimed (5.8 s on the reference M4) before sampling process footprint.
+            // dirties the compositor pool. The 6 s reading is kept only as transient evidence:
+            // the owned graphics/IOAccelerator pool releases by 10–14 s, so the measured value
+            // is the late plateau (>= 14 s, two readings within 1 MB).
             std::thread::sleep(Duration::from_millis(6000));
-            let during_settings = snap_now();
+            let settings_early = snap_now();
+            let settings_early_mb = mb(settings_early.footprint);
+            checkpoint("settings_open_early", &settings_early);
+            let (during_settings, settings_open_settlement) =
+                sample_settled("settings_open", settings_early_mb, settings_open_start);
             let settings_open_mb = mb(during_settings.footprint);
             let settings_displayed_mb = settings_displayed_mb();
             let settings_idle_no_timer = !SETTINGS_PENDING_TIMER.load(Ordering::Relaxed);
@@ -2793,13 +2890,18 @@ fn spawn_release_gate(
 
             // Second open/close of the same reused Settings window: the first open pays Rune's
             // one-time glyph atlas + AppKit scaffolding, so only the repeat delta is a leak.
+            let settings_warm_start = Instant::now();
             overlay.update(|state, tx| {
                 let _ = state.dispatch(PlatformEvent::TrayAction(TrayAction::OpenMemoryMonitor), tx);
             });
-            // Wait past the same one-shot settle sample and the settle frame's pool reclaim so
-            // the repeat reading is comparable to the first open.
+            // The warm reopen pays the same first-paint graphics pool; measure the late plateau
+            // so the repeat reading is comparable to the first settled open.
             std::thread::sleep(Duration::from_millis(6000));
-            let during_settings_warm = snap_now();
+            let settings_warm_early = snap_now();
+            let settings_warm_early_mb = mb(settings_warm_early.footprint);
+            checkpoint("settings_open_warm_early", &settings_warm_early);
+            let (during_settings_warm, settings_open_warm_settlement) =
+                sample_settled("settings_open_warm", settings_warm_early_mb, settings_warm_start);
             let settings_open_warm_mb = mb(during_settings_warm.footprint);
             checkpoint("settings_open_warm", &during_settings_warm);
             close_open_settings(&settings_slot);
@@ -2916,10 +3018,14 @@ fn spawn_release_gate(
                 deep_dormant_warmed_mb: deep_dormant_final_mb,
                 warm_dormant_mb,
                 compact_music_mb,
+                compact_music_settlement,
                 expanded_mb,
+                expanded_settlement,
                 settings_open_mb,
+                settings_open_settlement,
                 settings_displayed_mb,
                 settings_open_warm_mb,
+                settings_open_warm_settlement,
                 settings_idle_no_timer,
                 settings_idle_cpu_pct,
                 deep_idle_cpu_pct,
@@ -2957,6 +3063,39 @@ fn spawn_release_gate(
                 metrics.fd_delta,
                 metrics.artwork_peak_bytes,
                 metrics.shelf_thumbnails_peak_bytes,
+            );
+            println!(
+                "GATE_SETTLE_SUMMARY host={host} deep_mb={deep_dormant_initial_mb:.2} warm_mb={warm_dormant_mb:.2} settings_early_mb={:.2} settings_settled={} settings_spread_mb={} settings_warm_early_mb={:.2} settings_warm_settled={} settings_warm_spread_mb={} compact_early_mb={:.2} compact_settled={} compact_spread_mb={} expanded_early_mb={:.2} expanded_settled={} expanded_spread_mb={}",
+                metrics
+                    .settings_open_settlement
+                    .early_mb
+                    .unwrap_or_default(),
+                metrics.settings_open_settlement.settled,
+                metrics
+                    .settings_open_settlement
+                    .spread_mb
+                    .map_or_else(|| String::from("n/a"), |spread| format!("{spread:.2}")),
+                metrics
+                    .settings_open_warm_settlement
+                    .early_mb
+                    .unwrap_or_default(),
+                metrics.settings_open_warm_settlement.settled,
+                metrics
+                    .settings_open_warm_settlement
+                    .spread_mb
+                    .map_or_else(|| String::from("n/a"), |spread| format!("{spread:.2}")),
+                metrics.compact_music_settlement.early_mb.unwrap_or_default(),
+                metrics.compact_music_settlement.settled,
+                metrics
+                    .compact_music_settlement
+                    .spread_mb
+                    .map_or_else(|| String::from("n/a"), |spread| format!("{spread:.2}")),
+                metrics.expanded_settlement.early_mb.unwrap_or_default(),
+                metrics.expanded_settlement.settled,
+                metrics
+                    .expanded_settlement
+                    .spread_mb
+                    .map_or_else(|| String::from("n/a"), |spread| format!("{spread:.2}")),
             );
 
             if !result.passed {

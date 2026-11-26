@@ -1,12 +1,29 @@
 use glance_core::machine::NotchPhase;
 use glance_core::telemetry::{
-    BudgetHealth, CURRENT_FOOTPRINT_LABEL, GAUGE_ARTWORK_RGBA, GAUGE_SHELF_THUMBNAILS,
-    LIFETIME_PEAK_LABEL, MemoryTelemetry, ReleaseGateMetrics, V1MemoryCeilings, artwork_rgba_bytes,
-    format_compact_bytes, format_mb, set_artwork_rgba_bytes, set_shelf_thumbnail_bytes,
-    shelf_thumbnail_bytes,
+    BudgetHealth, CURRENT_FOOTPRINT_LABEL, GATE_SETTLE_TOLERANCE_MB, GAUGE_ARTWORK_RGBA,
+    GAUGE_SHELF_THUMBNAILS, LIFETIME_PEAK_LABEL, MemoryTelemetry, ReleaseGateMetrics, SettleSample,
+    StageSettlement, V1MemoryCeilings, artwork_rgba_bytes, format_compact_bytes, format_mb,
+    set_artwork_rgba_bytes, set_shelf_thumbnail_bytes, shelf_thumbnail_bytes,
 };
 
 const MIB: u64 = 1024 * 1024;
+
+/// Builds a settlement that satisfies the late-plateau contract for tests unrelated to timing.
+fn settled_stage(footprint_mb: f64) -> StageSettlement {
+    StageSettlement::from_samples(
+        Some(footprint_mb),
+        &[
+            SettleSample {
+                elapsed_ms: 14_000,
+                footprint_mb,
+            },
+            SettleSample {
+                elapsed_ms: 16_000,
+                footprint_mb,
+            },
+        ],
+    )
+}
 
 #[test]
 fn v1_memory_ceilings_match_spec_and_classify_budget_health() {
@@ -88,10 +105,14 @@ fn release_gate_metrics_evaluate_passes_within_all_v1_ceilings_and_fails_any_bre
         deep_dormant_warmed_mb: 24.0,
         warm_dormant_mb: 18.2,
         compact_music_mb: 24.5,
+        compact_music_settlement: settled_stage(24.5),
         expanded_mb: 33.4,
+        expanded_settlement: settled_stage(33.4),
         settings_open_mb: 42.0,
+        settings_open_settlement: settled_stage(42.0),
         settings_displayed_mb: Some(41.5),
         settings_open_warm_mb: 42.0,
+        settings_open_warm_settlement: settled_stage(42.0),
         settings_idle_no_timer: true,
         settings_idle_cpu_pct: 0.00,
         deep_idle_cpu_pct: 0.01,
@@ -135,6 +156,7 @@ fn release_gate_metrics_evaluate_passes_within_all_v1_ceilings_and_fails_any_bre
     // Breaching Expanded ceiling fails the gate.
     let mut bad_expanded = passing.clone();
     bad_expanded.expanded_mb = 46.5;
+    bad_expanded.expanded_settlement = settled_stage(46.5);
     assert!(!bad_expanded.evaluate().passed);
 
     // Idle CPU >= 0.05% fails the gate.
@@ -251,4 +273,313 @@ fn telemetry_formatting_produces_clean_tabular_readouts() {
     assert_eq!(format_compact_bytes(512), "512 B");
     assert_eq!(format_compact_bytes(123_904), "121 KB");
     assert_eq!(format_compact_bytes(2 * MIB + 512 * 1024), "2.5 MB");
+}
+
+#[test]
+fn settled_gate_stage_measures_the_late_plateau_and_reports_transient_release() {
+    // #38 diagnostic: Settings first paint reads 88.56 MB at 6 s while the owned graphics
+    // pool is resident, then sits flat at 38.27 MB from 14 s onwards.
+    let settings = StageSettlement::from_samples(
+        Some(88.56),
+        &[
+            SettleSample {
+                elapsed_ms: 14_010,
+                footprint_mb: 38.27,
+            },
+            SettleSample {
+                elapsed_ms: 16_020,
+                footprint_mb: 38.27,
+            },
+        ],
+    );
+
+    assert!(settings.settled);
+    assert_eq!(settings.elapsed_ms, 16_020);
+    assert!((settings.measured_mb - 38.27).abs() < 1e-9);
+    assert!(settings.spread_mb == Some(0.0));
+    assert!((settings.transient_release_mb() - 50.29).abs() < 1e-9);
+    assert!(
+        settings.is_transient_only_over(V1MemoryCeilings::SETTINGS_OPEN_MB),
+        "an early 88 MB spike that settles at 38 MB is a transient, not a 55 MB breach"
+    );
+    assert!(
+        !settings.is_transient_only_over(V1MemoryCeilings::COMPACT_MUSIC_MB),
+        "38.27 MB exceeds the 30 MB compact ceiling even at the settled plateau"
+    );
+}
+
+#[test]
+fn settled_gate_stage_rejects_early_short_and_moving_readings() {
+    // A flat 6/8 s plateau is still the first-paint graphics pool, not the settled contract.
+    let early = StageSettlement::from_samples(
+        Some(40.11),
+        &[
+            SettleSample {
+                elapsed_ms: 6_000,
+                footprint_mb: 40.10,
+            },
+            SettleSample {
+                elapsed_ms: 8_000,
+                footprint_mb: 40.05,
+            },
+        ],
+    );
+    assert!(!early.settled);
+
+    // Two readings 200 ms apart are one reading, not a stability check.
+    let hasty = StageSettlement::from_samples(
+        None,
+        &[
+            SettleSample {
+                elapsed_ms: 14_000,
+                footprint_mb: 38.27,
+            },
+            SettleSample {
+                elapsed_ms: 14_200,
+                footprint_mb: 38.27,
+            },
+        ],
+    );
+    assert!(!hasty.settled);
+
+    // The pool is still releasing: 43.49 -> 39.00 moves more than the 1 MB tolerance.
+    let moving = StageSettlement::from_samples(
+        Some(88.56),
+        &[
+            SettleSample {
+                elapsed_ms: 14_000,
+                footprint_mb: 43.49,
+            },
+            SettleSample {
+                elapsed_ms: 16_000,
+                footprint_mb: 39.00,
+            },
+        ],
+    );
+    assert!(!moving.settled);
+    assert!(
+        moving
+            .spread_mb
+            .is_some_and(|spread| spread > GATE_SETTLE_TOLERANCE_MB)
+    );
+
+    // No late reading at all.
+    let missing = StageSettlement::from_samples(Some(40.0), &[]);
+    assert!(!missing.settled);
+    assert_eq!(missing.measured_mb, 0.0);
+    assert_eq!(missing.spread_mb, None);
+    assert_eq!(missing.transient_release_mb(), 0.0);
+}
+
+#[test]
+fn release_gate_distinguishes_a_transient_settings_spike_from_a_stable_overage() {
+    let passing = ReleaseGateMetrics {
+        deep_dormant_mb: 14.8,
+        deep_dormant_warmed_mb: 24.0,
+        warm_dormant_mb: 18.2,
+        compact_music_mb: 24.5,
+        compact_music_settlement: settled_stage(24.5),
+        expanded_mb: 33.4,
+        expanded_settlement: settled_stage(33.4),
+        settings_open_mb: 38.59,
+        settings_open_settlement: StageSettlement::from_samples(
+            Some(78.66),
+            &[
+                SettleSample {
+                    elapsed_ms: 14_000,
+                    footprint_mb: 38.59,
+                },
+                SettleSample {
+                    elapsed_ms: 16_000,
+                    footprint_mb: 38.59,
+                },
+            ],
+        ),
+        settings_displayed_mb: Some(38.0),
+        settings_open_warm_mb: 39.0,
+        settings_open_warm_settlement: StageSettlement::from_samples(
+            Some(98.56),
+            &[
+                SettleSample {
+                    elapsed_ms: 14_000,
+                    footprint_mb: 39.0,
+                },
+                SettleSample {
+                    elapsed_ms: 16_000,
+                    footprint_mb: 39.0,
+                },
+            ],
+        ),
+        settings_idle_no_timer: true,
+        settings_idle_cpu_pct: 0.00,
+        deep_idle_cpu_pct: 0.01,
+        warm_idle_cpu_pct: 0.02,
+        post_churn_delta_mb: 0.45,
+        fd_delta: 0,
+        settings_closed_delta_mb: Some(0.20),
+        artwork_peak_bytes: 123_904,
+        shelf_thumbnails_peak_bytes: 294_912,
+    };
+
+    // The 6 s graphics pool passes over 55 MB but the settled sample does not: the gate
+    // passes and the evidence classifies the excursion as transient-only.
+    let result = passing.evaluate();
+    assert!(
+        result.passed,
+        "expected settled samples to pass: {result:?}"
+    );
+    assert!(
+        result
+            .checks
+            .iter()
+            .any(|c| c.name == "Settings Settled Sample" && c.passed)
+    );
+
+    // A genuinely stable 56 MB Settings window fails the 55 MB ceiling.
+    let mut stable = passing.clone();
+    stable.settings_open_mb = 56.0;
+    stable.settings_open_settlement = settled_stage(56.0);
+    let result = stable.evaluate();
+    assert!(!result.passed);
+    assert!(
+        result
+            .checks
+            .iter()
+            .any(|c| !c.passed && c.name == "Settings Open Footprint")
+    );
+    assert!(
+        !stable
+            .settings_open_settlement
+            .is_transient_only_over(V1MemoryCeilings::SETTINGS_OPEN_MB)
+    );
+
+    // A late sample that is still moving fails the settled-sample contract, not the ceiling,
+    // so the failure is visibly a measurement race rather than a retention regression.
+    let mut moving = passing.clone();
+    moving.settings_open_mb = 39.0;
+    moving.settings_open_settlement = StageSettlement::from_samples(
+        Some(88.56),
+        &[
+            SettleSample {
+                elapsed_ms: 14_000,
+                footprint_mb: 43.49,
+            },
+            SettleSample {
+                elapsed_ms: 16_000,
+                footprint_mb: 39.00,
+            },
+        ],
+    );
+    let result = moving.evaluate();
+    assert!(!result.passed);
+    assert!(
+        result
+            .checks
+            .iter()
+            .any(|c| !c.passed && c.name == "Settings Settled Sample")
+    );
+
+    // Compact and the warm Settings open carry the same contract.
+    let mut bad_compact = passing.clone();
+    bad_compact.compact_music_settlement = StageSettlement::default();
+    assert!(!bad_compact.evaluate().passed);
+    let mut bad_warm = passing;
+    bad_warm.settings_open_warm_settlement = settled_stage(60.0);
+    bad_warm.settings_open_warm_mb = 60.0;
+    let result = bad_warm.evaluate();
+    assert!(!result.passed);
+    assert!(
+        result
+            .checks
+            .iter()
+            .any(|c| !c.passed && c.name == "Settings Open (warm) Footprint")
+    );
+}
+
+#[test]
+fn expanded_stage_uses_the_late_plateau_and_keeps_the_46_mb_ceiling() {
+    // Fresh host evidence: the 9.4 s expanded sample reads 56.17 MB while the first-surface
+    // graphics pool is resident, then settles at 41.48 MB from 14 s.
+    let early_mb = 56.17;
+    let expanded = StageSettlement::from_samples(
+        Some(early_mb),
+        &[
+            SettleSample {
+                elapsed_ms: 14_010,
+                footprint_mb: 41.48,
+            },
+            SettleSample {
+                elapsed_ms: 16_020,
+                footprint_mb: 41.48,
+            },
+        ],
+    );
+    assert!(expanded.settled);
+    assert!(
+        expanded.is_transient_only_over(V1MemoryCeilings::EXPANDED_MB),
+        "an early 56 MB expanded spike that settles at 41 MB is a transient, not a 46 MB breach"
+    );
+    assert!((expanded.transient_release_mb() - 14.69).abs() < 1e-9);
+
+    let metrics = ReleaseGateMetrics {
+        expanded_mb: expanded.measured_mb,
+        expanded_settlement: expanded.clone(),
+        ..ReleaseGateMetrics::default()
+    };
+    let check = metrics
+        .evaluate()
+        .checks
+        .into_iter()
+        .find(|c| c.name == "Expanded Settled Sample")
+        .expect("expanded settlement check");
+    assert!(check.passed, "expected settled expanded to pass: {check:?}");
+
+    // A late expanded reading that is still moving fails the settled contract, not the ceiling.
+    let moving = StageSettlement::from_samples(
+        Some(early_mb),
+        &[
+            SettleSample {
+                elapsed_ms: 14_000,
+                footprint_mb: 56.17,
+            },
+            SettleSample {
+                elapsed_ms: 16_000,
+                footprint_mb: 50.00,
+            },
+        ],
+    );
+    assert!(!moving.settled);
+    let metrics = ReleaseGateMetrics {
+        expanded_mb: moving.measured_mb,
+        expanded_settlement: moving,
+        ..ReleaseGateMetrics::default()
+    };
+    let check = metrics
+        .evaluate()
+        .checks
+        .into_iter()
+        .find(|c| c.name == "Expanded Settled Sample")
+        .expect("expanded settlement check");
+    assert!(!check.passed);
+
+    // A stable 47.2 MB expanded plateau is a real 46 MB ceiling breach, while the settled
+    // sample itself is stable (so the two failure modes stay distinguishable).
+    let metrics = ReleaseGateMetrics {
+        expanded_mb: 47.2,
+        expanded_settlement: settled_stage(47.2),
+        ..ReleaseGateMetrics::default()
+    };
+    let result = metrics.evaluate();
+    assert!(
+        result
+            .checks
+            .iter()
+            .any(|c| !c.passed && c.name == "Expanded Notch Footprint")
+    );
+    assert!(
+        result
+            .checks
+            .iter()
+            .any(|c| c.passed && c.name == "Expanded Settled Sample")
+    );
 }
