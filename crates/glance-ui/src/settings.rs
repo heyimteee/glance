@@ -13,6 +13,8 @@
 //!   instanced Metal uber pass.
 //! - Zero background timers: the Memory & Performance sample runs on open, on Refresh, and on
 //!   the Trim & Park follow-up only. No periodic `Tx::wake_at` keeps the window repainting.
+//! - One settle per open: the open/show path arms exactly one one-shot settle sample; a duplicate
+//!   host visibility notification for the same open neither samples nor re-arms it.
 //! - The current footprint is never the first-paint compositor peak: an open/show shows a
 //!   neutral `Measuring…` placeholder until the single one-shot settle sample lands, while the
 //!   immediate sample still feeds the lifetime peak, subsystem gauges and sample sequence.
@@ -287,6 +289,7 @@ impl SettingsWindowState {
     pub fn open_on_tab(&mut self, tab: SettingsTab, tx: &mut Tx) {
         self.model.set_visible(true);
         self.model.select_tab(tab);
+        self.unaccounted_baseline = None;
         self.sample_if_visible(tx, true);
     }
 
@@ -300,7 +303,15 @@ impl SettingsWindowState {
     }
 
     /// Handles window visibility transitions (`App::on_visibility`).
+    ///
+    /// Only a real transition acts. A warm open sets the model visible before the native window
+    /// is shown, so the host's subsequent "visible" notification is the same open: sampling or
+    /// re-arming there would take a second immediate sample, push the settle sample past the
+    /// readout instant, and re-enter `Measuring…` if it lands after the settle already fired.
     pub fn handle_visibility(&mut self, visible: bool, tx: &mut Tx) {
+        if self.model.is_visible() == visible {
+            return;
+        }
         if visible {
             self.unaccounted_baseline = None;
         }

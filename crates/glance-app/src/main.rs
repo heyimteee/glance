@@ -1205,6 +1205,11 @@ fn open_or_focus_settings_from_overlay(
                         .sync_from_notch(cfg, displays, cal_auth, phase);
                     settings.model_mut().sync_media_helper(media_helper);
                     settings.open_on_tab(tab, tx);
+                    // Publish the fresh open state now: the show notification that follows is
+                    // the same open, and the release gate must never read a stale timer/readout.
+                    SETTINGS_PENDING_TIMER
+                        .store(settings.has_pending_telemetry_timer(), Ordering::Relaxed);
+                    publish_settings_displayed(settings);
                 });
                 existing.window.show();
                 existing.window.focus();
@@ -1289,6 +1294,9 @@ fn open_or_focus_settings_from_overlay(
                     .sync_from_notch(cfg, displays, cal_auth, phase);
                 settings.model_mut().sync_media_helper(media_helper);
                 settings.open_on_tab(tab, tx);
+                SETTINGS_PENDING_TIMER
+                    .store(settings.has_pending_telemetry_timer(), Ordering::Relaxed);
+                publish_settings_displayed(settings);
             });
 
             // Frameless Soft Studio window (`borderless: true`): follows the system light/dark
@@ -3024,7 +3032,7 @@ fn spawn_release_gate(
                 .map_or_else(|| String::from("measuring"), |mb| format!("{mb:.2}"));
             println!("\n{}", result.to_markdown_table());
             println!(
-                "GATE_SUMMARY passed={} deep_mb={:.2} deep_init_mb={:.2} deep_final_mb={:.2} warm_mb={:.2} compact_mb={:.2} expanded_mb={:.2} settings_open_mb={:.2} settings_displayed_mb={} settings_open_warm_mb={:.2} settings_idle_timer={} settings_cpu={:.4} deep_cpu={:.4} warm_cpu={:.4} churn_delta_mb={:+.2} settings_first_delta_mb={:+.2} settings_delta_mb={:+.2} fd_delta={:+} art_peak_b={} shelf_peak_b={}",
+                "GATE_SUMMARY passed={} deep_mb={:.2} deep_init_mb={:.2} deep_final_mb={:.2} warm_mb={:.2} compact_mb={:.2} expanded_mb={:.2} settings_open_mb={:.2} settings_displayed_mb={} settings_open_warm_mb={:.2} settings_pending_timer={} settings_cpu={:.4} deep_cpu={:.4} warm_cpu={:.4} churn_delta_mb={:+.2} settings_first_delta_mb={:+.2} settings_delta_mb={:+.2} fd_delta={:+} art_peak_b={} shelf_peak_b={}",
                 result.passed,
                 metrics.deep_dormant_mb,
                 deep_dormant_initial_mb,
@@ -3035,7 +3043,7 @@ fn spawn_release_gate(
                 metrics.settings_open_mb,
                 settings_displayed_label,
                 metrics.settings_open_warm_mb,
-                metrics.settings_idle_no_timer,
+                !metrics.settings_idle_no_timer,
                 metrics.settings_idle_cpu_pct,
                 metrics.deep_idle_cpu_pct,
                 metrics.warm_idle_cpu_pct,
