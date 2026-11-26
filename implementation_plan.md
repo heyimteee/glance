@@ -8,9 +8,9 @@ Observed macOS Activity Monitor baseline for `TheBoringNotch`: **365.5 MB** phys
 
 Glance v1 targets **~16–18 MB cold dormant idle (~22 MB once Rune's fixed 5 MB text/image atlases are warm, ≤30 MB after Settings)**, **~22–25 MB compact live pill**, and **~30–46 MB expanded** (**88%–95% RAM reduction**) with sub-millisecond warm wake and zero-tick idle CPU.
 
-## v1.2.0 Release Delta (2026-11-26)
+## v1.2.0 Release Delta (2026-11-27)
 
-v1.2 keeps the v1 memory architecture, replaces the warm Soft Studio direction with **Monochrome Studio**, and closes the remaining media/wake/Settings truth gaps:
+v1.2 keeps the v1 memory architecture, replaces the warm Soft Studio direction with **Monochrome Studio**, and closes the remaining focus, Shelf, compact and media/wake/Settings truth gaps:
 
 | Area | v1.2 decision | Verification |
 | :--- | :--- | :--- |
@@ -20,6 +20,11 @@ v1.2 keeps the v1 memory architecture, replaces the warm Soft Studio direction w
 | **First-frame wake** | Surface prewarm, expanded content on the first grow frame with a rectangular scissor clip, no blank shell, no right-slide collapse. | Wake p50/p95 trace, headless grow/collapse. |
 | **MotionSpec** | One persisted motion spec; animation speed 0.5×–2.0×, separate hover delay, Reduce Motion override. | Motion/speed tests, persisted config. |
 | **Settings truth** | Neutral system light/dark, one `Measuring…` → settled current footprint, movable borderless window, centered AirDrop; Host/Runtime released on close and lazily recreated. | Settings UI/live tests, settled release gate. |
+| **Focus safety** | Rune `KeyPolicy::Explicit` plus `acceptsFirstMouse`; hover, media, compact and automatic reveals never request keys. Shelf keys only after an explicit Shelf selection; collapse releases them. Settings uses `SettingsFocusSession` to yield/restore the previous app; background gate/live opens use `show()` only. | Focus core/live tests, background gate focus/cursor/key evidence. |
+| **Shelf text & clipboard** | File/Text shelf entries (16 items, 64 KiB/text, 256 KiB total, exact-content dedupe), real file-URL `Cmd+C` with path text fallback, bounded `Cmd+V` staging, paste-into-Shelf, tab switch/highlight. | `shelf_files`, `shelf_ui`, `pasteboard_live`. |
+| **Quick Look** | Native `QLPreviewPanel` for the selected file or a private temp text snippet; Space opens, Space/Escape close, Shelf keys restored, no timer/thread/FD leak. | `shelf_quicklook`, `quicklook_live`. |
+| **Compact mirror** | Symmetric 460 total silhouette (448 core, 123 pt wings) around the centered camera housing; spectrum + live elapsed/duration on the left, cover at 441 and left-aligned title/artist at 472 with 80 pt; 460×52 canvas and expanded player unchanged. | `monochrome_layout`, `music`, headless compact snapshot. |
+| **Background-safe gate** | `BackgroundMode` drops every `RequestOverlayKeys`; Settings opens show-only. `--functional` runs all stages with memory evidence only; `--final` is the quiet-host certification. Per-stage frontmost/key-window/cursor/activation evidence. | `background`, `focus_evidence`, `gate_mode`, `verify-release-gate.sh --functional`. |
 | **Memory contract** | Settled samples for Settings first/warm, compact and expanded (≥14 s, two readings ≤1 MB apart), category evidence; Rune lazy 256 KiB atlas + at-rest release; unchanged 18/22/30/46/55 MB ceilings. | `verify-release-gate.sh`, `vmmap`/`heap`, 10-cycle churn. |
 
 The final v1.2.0 quiet-host gate and DMG numbers are recorded in #34 / PR #35. Ceilings and thresholds are unchanged.
@@ -290,10 +295,10 @@ All native integrations run in-process via `objc2` / direct C FFI — **zero XPC
 - Marks only the notch silhouette with `.hit()` under `OverlayInput::Regions` so all surrounding transparent space passes clicks cleanly to the macOS menu bar.
 - Handles hover, click, drag-in (`on_drop_files` / `on_drop_hover`), and smooth analytic spring transitions (`motion::SNAPPY`).
 
-#### [NEW] `crates/glance-ui/src/compact.rs`
-- Compact `408×38 pt` live pills (460×52 canvas):
-  - **Music Mini-Pill**: `22×22` rounded album art (`Pixels` slot) on left wing, 4-bar `Live<f32>` spectrum on right wing (updates GPU scale transforms directly without view commits; pauses when audio stops).
-  - **Battery Alert Pill**: charging/plugged status text on left wing, animated battery fill gauge + bolt icon on right wing.
+#### [UPDATED] `crates/glance-ui/src/music.rs`
+- Compact live pills (`460×52` canvas; the visible silhouette is capped to the canvas):
+  - **Music Mini-Pill**: symmetric `460×38 pt` silhouette (`448` core, `123 pt` wings) around the `202 pt` camera housing. Left wing: 3-bar `Live<f32>` spectrum at the 12 pt inset plus live elapsed/duration (`theme::number`, tabular) right-aligned before the housing. Right wing: `24×24` rounded album art at the housing edge (`x=441`) and a left-aligned title/artist column at `x=472` (`80 pt` wide).
+  - **Battery Alert Pill**: `408×38 pt` alert silhouette; charging/plugged status text on the left wing, animated battery fill gauge + bolt icon on the right wing.
 
 #### [NEW] `crates/glance-ui/src/home.rs`
 - Expanded `640×210 pt` Home tab:
