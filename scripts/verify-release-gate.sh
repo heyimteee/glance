@@ -113,14 +113,15 @@ emit_settle_categories() {
   local stage="$1"
   local file="${FP_DIR}/${stage}.txt"
   [[ -f "${file}" ]] || return 0
-  local fp ios acc gfx gfx_recl malloc_small
+  local fp ios acc acc_recl gfx gfx_recl malloc_small
   fp="$(sed -n 's/.*phys_footprint: \([0-9][0-9]*\) MB.*/\1/p' "${file}" | head -n 1)"
   ios="$(fp_column_mb "${file}" 'IOSurface')"
-  acc="$(fp_column_mb "${file}" 'IOAccelerator (graphics)')"
+  acc="$(fp_column_mb "${file}" 'IOAccelerator (graphics)' 1)"
+  acc_recl="$(fp_column_mb "${file}" 'IOAccelerator (graphics)' 5)"
   gfx="$(fp_column_mb "${file}" 'Owned physical footprint (unmapped) (graphics)' 1)"
   gfx_recl="$(fp_column_mb "${file}" 'Owned physical footprint (unmapped) (graphics)' 5)"
   malloc_small="$(fp_column_mb "${file}" 'Malloc Small')"
-  echo "GATE_SETTLE_CATEGORY stage=${stage} phys_footprint_mb=${fp:-n/a} iosurface_mb=${ios} ioaccelerator_mb=${acc} owned_graphics_dirty_mb=${gfx} owned_graphics_reclaimable_mb=${gfx_recl} malloc_small_mb=${malloc_small}"
+  echo "GATE_SETTLE_CATEGORY stage=${stage} phys_footprint_mb=${fp:-n/a} iosurface_mb=${ios} ioaccelerator_mb=${acc} ioaccelerator_reclaimable_mb=${acc_recl} owned_graphics_dirty_mb=${gfx} owned_graphics_reclaimable_mb=${gfx_recl} malloc_small_mb=${malloc_small}"
 }
 
 CROSSCHECK_FAILED=0
@@ -176,11 +177,6 @@ for stage in warm_dormant deep_dormant compact_music compact_music_warm expanded
     fi
   fi
 done
-if [[ "${CROSSCHECK_FAILED}" -ne 0 ]]; then
-  echo ""
-  echo "RELEASE GATE FAILED: /usr/bin/footprint cross-check disagreed with procwatch or a ceiling" >&2
-  exit 1
-fi
 
 echo ""
 echo "=== Settled Category Diagnostic ==="
@@ -195,7 +191,8 @@ fi
 
 # The settled-sample contract is part of the gate: a late plateau at >= 14 s with two readings
 # within 1 MB. Checking it before the exit status keeps a transient measurement race visibly
-# distinct from the retention/ceiling failures recorded by GATE_SUMMARY.
+# distinct from the retention/ceiling failures recorded by GATE_SUMMARY. The category evidence
+# above is printed even when a known post-churn ceiling failure aborts the run (#43).
 SETTLE_CONTRACT_FAILED=0
 for stage in compact_music settings_open settings_open_warm; do
   if ! grep -q "^GATE_SETTLE stage=${stage} .* settled=true" "${LOG_FILE}"; then
@@ -207,6 +204,13 @@ if ! grep -q "^GATE_HOST_BASELINE host=" "${LOG_FILE}"; then
   echo "  CROSS-CHECK FAILED: host deep/warm baseline was not recorded" >&2
   SETTLE_CONTRACT_FAILED=1
 fi
+
+if [[ "${CROSSCHECK_FAILED}" -ne 0 ]]; then
+  echo ""
+  echo "RELEASE GATE FAILED: /usr/bin/footprint cross-check disagreed with procwatch or a ceiling" >&2
+  exit 1
+fi
+
 if [[ "${SETTLE_CONTRACT_FAILED}" -ne 0 ]]; then
   echo ""
   echo "RELEASE GATE FAILED: settled-sample contract unmet (measurement race, not a ceiling breach)" >&2
