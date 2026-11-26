@@ -5,6 +5,7 @@ use std::time::Duration;
 use glance_core::display::{NotchDimensions, NotchGeometry};
 use glance_core::machine::{NotchConfig, NotchPhase, NotchTab};
 use glance_core::platform::{PlatformCommand, PlatformEvent};
+use glance_core::share::ShareFileSpec;
 use glance_core::shelf::{ShelfEntry, ThumbnailImage};
 use glance_ui::notch_shell::{KEY_NOTCH_CORE, NotchShellState, on_key, poll, view};
 use glance_ui::shelf::{
@@ -480,6 +481,20 @@ fn text_shelf_rows_show_first_line_character_detail_and_drag_as_plain_text() {
         file_drag.paths(),
         &[PathBuf::from("/Users/tester/Desktop/Notes.txt")]
     );
+    assert!(
+        file_drag.offers(rune::DragOperation::Copy),
+        "a file drag must offer a copy"
+    );
+    assert!(
+        !file_drag.allows_move(),
+        "a file drag must never offer to move or delete the original"
+    );
+    assert_eq!(
+        file_drag.plain_text(),
+        None,
+        "the file drag must keep Rune's automatic path fallback as plain text; \
+         setting it explicitly would mask the file URL for text-only targets"
+    );
 
     assert!(
         !commands
@@ -514,7 +529,7 @@ fn mixed_shelf_header_counts_files_and_text_items() {
 }
 
 #[test]
-fn cmd_v_asks_for_a_pasteboard_read_only_while_the_shelf_has_keys() {
+fn cmd_v_asks_for_a_shelf_pasteboard_read_only_while_the_shelf_has_keys() {
     let (mut rt, commands) = make_runtime(NotchConfig::default());
     let cmd_mods = Mods {
         cmd: true,
@@ -531,7 +546,7 @@ fn cmd_v_asks_for_a_pasteboard_read_only_while_the_shelf_has_keys() {
         commands
             .lock()
             .expect("commands lock")
-            .contains(&PlatformCommand::ReadPasteboardText),
+            .contains(&PlatformCommand::ReadShelfPasteboard),
         "Cmd+V in the open Shelf must hand the pasteboard read to the platform"
     );
 
@@ -549,7 +564,7 @@ fn cmd_v_asks_for_a_pasteboard_read_only_while_the_shelf_has_keys() {
         !commands
             .lock()
             .expect("commands lock")
-            .contains(&PlatformCommand::ReadPasteboardText),
+            .contains(&PlatformCommand::ReadShelfPasteboard),
         "only the Shelf keyboard mode may read the pasteboard"
     );
 
@@ -564,7 +579,7 @@ fn cmd_v_asks_for_a_pasteboard_read_only_while_the_shelf_has_keys() {
         !commands
             .lock()
             .expect("commands lock")
-            .contains(&PlatformCommand::ReadPasteboardText),
+            .contains(&PlatformCommand::ReadShelfPasteboard),
         "a hidden shelf must not read the pasteboard"
     );
 
@@ -587,13 +602,13 @@ fn cmd_v_asks_for_a_pasteboard_read_only_while_the_shelf_has_keys() {
         !commands
             .lock()
             .expect("commands lock")
-            .contains(&PlatformCommand::ReadPasteboardText),
+            .contains(&PlatformCommand::ReadShelfPasteboard),
         "Shift+Cmd+V must not be treated as a Shelf paste"
     );
 }
 
 #[test]
-fn cmd_c_writes_the_selected_snippet_and_ignores_selected_files() {
+fn cmd_c_writes_the_selected_text_or_file_payload_and_ignores_other_chords() {
     let (mut rt, commands) = make_runtime(NotchConfig::default());
     let file = ShelfEntry::from_path("/Users/tester/Desktop/Report.pdf");
     let file_id = file.id().to_string();
@@ -638,13 +653,15 @@ fn cmd_c_writes_the_selected_snippet_and_ignores_selected_files() {
         mods: cmd_mods,
     });
     rt.frame(1.0 / 120.0);
-    assert!(
-        !commands
-            .lock()
-            .expect("commands lock")
-            .iter()
-            .any(|command| matches!(command, PlatformCommand::WritePasteboardText { .. })),
-        "file copy stays in #50"
+    assert_eq!(
+        commands.lock().expect("commands lock").as_slice(),
+        &[PlatformCommand::WritePasteboardFiles {
+            items: vec![ShareFileSpec {
+                path: PathBuf::from("/Users/tester/Desktop/Report.pdf"),
+                bookmark_b64: None,
+            }],
+        }],
+        "Cmd+C on a file must hand the real file URL to the pasteboard adapter"
     );
 
     // Shift+Cmd+C is another app's chord.
