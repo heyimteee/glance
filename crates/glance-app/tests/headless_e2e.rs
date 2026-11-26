@@ -287,8 +287,8 @@ fn headless_compact_pill_scene_renders_metal_png_and_exact_concave_bounds() {
         0.5,
     );
 
-    // Mirrored compact interior: 3-bar synth on the left wing, art at the far right. The 202 pt
-    // camera housing spans x=239..441 in the 680 pt canvas.
+    // Corrected compact interior: 3-bar synth on the left wing; the right-wing metadata group
+    // puts the cover on its left. The 202 pt camera housing spans x=239..441 in the 680 pt canvas.
     let spectrum = find_element_rect(&tree, "music-compact-spectrum");
     assert_rect_approx(spectrum, [154.0, 12.5, 11.5, 13.0], 0.5);
     assert!(
@@ -296,7 +296,7 @@ fn headless_compact_pill_scene_renders_metal_png_and_exact_concave_bounds() {
         "compact spectrum must clear the left housing edge: {spectrum:?}"
     );
     let art = find_element_rect(&tree, "music-compact-art");
-    assert_rect_approx(art, [502.0, 7.0, 24.0, 24.0], 0.5);
+    assert_rect_approx(art, [441.0, 7.0, 24.0, 24.0], 0.5);
     assert!(
         art[0] >= 441.0,
         "compact art must clear the right housing edge: {art:?}"
@@ -835,10 +835,10 @@ fn headless_calendar_permission_and_empty_scenes_render_cleanly() {
 }
 
 #[test]
-fn headless_compact_music_scene_renders_mirrored_pill_with_art_and_3bar_spectrum() {
-    let tmp = TempDir::new("compact-mirror");
-    let snap = tmp.path().join("compact-mirror.png");
-    let tree_path = tmp.path().join("compact-mirror.json");
+fn headless_compact_music_scene_renders_mirrored_pill_with_cover_left_of_metadata() {
+    let tmp = TempDir::new("compact-metadata-order");
+    let snap = tmp.path().join("compact-metadata-order.png");
+    let tree_path = tmp.path().join("compact-metadata-order.json");
 
     run_glance(&[
         "--scene",
@@ -865,7 +865,8 @@ fn headless_compact_music_scene_renders_mirrored_pill_with_art_and_3bar_spectrum
     );
     let core = find_element_rect(&tree, "notch-core");
 
-    // Mirrored row: synth → spacer → right-aligned title/artist → art at the far right.
+    // Corrected row: synth → spacer → right-wing group with cover on the left, then
+    // right-aligned title/artist to the right of the cover.
     let spectrum = find_element_rect(&tree, "music-compact-spectrum");
     assert_rect_approx(spectrum, [154.0, 12.5, 11.5, 13.0], 0.5);
     assert!(
@@ -873,16 +874,22 @@ fn headless_compact_music_scene_renders_mirrored_pill_with_art_and_3bar_spectrum
         "compact spectrum must clear the left housing edge: {spectrum:?}"
     );
     let art = find_element_rect(&tree, "music-compact-art");
-    assert_rect_approx(art, [502.0, 7.0, 24.0, 24.0], 0.5);
+    assert_rect_approx(art, [441.0, 7.0, 24.0, 24.0], 0.5);
     assert!(
         art[0] >= 441.0,
         "compact art must clear the right housing edge: {art:?}"
     );
+    let meta_left = art[0] + art[2] + 7.0;
+    let meta_right = core[0] + core[2] - 12.0;
     for key in ["music-compact-title", "music-compact-artist"] {
         let meta = find_element_rect(&tree, key);
         assert!(
-            (meta[0] + meta[2] - (art[0] - 7.0)).abs() <= 0.5,
-            "{key} must right-align before the 7 pt art gap: {meta:?}, art {art:?}"
+            meta[0] >= meta_left - 0.5,
+            "{key} must sit 7 pt right of the cover: {meta:?}, art {art:?}"
+        );
+        assert!(
+            (meta[0] + meta[2] - meta_right).abs() <= 0.5,
+            "{key} must right-align at the inner padding: {meta:?}"
         );
     }
     assert_rect_contained_in(art, core, "music-compact-art");

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Automated Apple M4 memory footprint, idle CPU, Settings GPU release, and 10-cycle churn gate
-# against the real bundled `dist/Glance.app/Contents/MacOS/Glance`.
+# Automated Apple M4 v1.2.0 memory footprint, idle CPU, Settings GPU release, and 10-cycle
+# churn release gate against the real bundled `dist/Glance.app/Contents/MacOS/Glance`.
 # Cross-checks `procwatch::snapshot()` against macOS `/usr/bin/footprint --pid <pid>`.
 # Settings, compact and expanded are measured on the settled late plateau (>= 14 s, two readings
 # within 1 MB), because their first-paint Glance-owned graphics/IOAccelerator pool (up to ~55 MB
@@ -51,11 +51,18 @@ if [[ "${REBUILD}" -eq 1 ]] || [[ ! -x "${APP_BIN}" ]]; then
   "${ROOT_DIR}/scripts/bundle-macos.sh"
 fi
 
+prune_rust_artifacts() {
+  local prune="${ROOT_DIR}/scripts/prune-rust-artifacts.sh"
+  if [[ -x "${prune}" ]]; then
+    "${prune}" --apply --age-days 7 --keep glance-target-v12-base --quiet >/dev/null 2>&1 || true
+  fi
+}
+
 LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/glance-release-gate.XXXXXX.log")"
 FP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/glance-footprint.XXXXXX")"
-trap 'rm -f "${LOG_FILE}"; rm -rf "${FP_DIR}"' EXIT
+trap 'rm -f "${LOG_FILE}"; rm -rf "${FP_DIR}"; prune_rust_artifacts' EXIT
 
-echo "==> Running Apple M4 memory release gate (${MODE}) against ${APP_BIN}..."
+echo "==> Running Apple M4 v1.2.0 memory release gate (${MODE}) against ${APP_BIN}..."
 
 # Keep display/idle sleep awake during automated gate sampling so macOS battery App Nap /
 # display dim does not stall Apple Silicon AGXMetalG16G background pool reclamation.
@@ -64,7 +71,7 @@ if command -v caffeinate >/dev/null 2>&1; then
   caffeinate -di &
   CAFFEINATE_PID=$!
 fi
-trap '[[ -n "${CAFFEINATE_PID}" ]] && kill "${CAFFEINATE_PID}" 2>/dev/null || true; rm -f "${LOG_FILE}"; rm -rf "${FP_DIR}"' EXIT
+trap '[[ -n "${CAFFEINATE_PID}" ]] && kill "${CAFFEINATE_PID}" 2>/dev/null || true; rm -f "${LOG_FILE}"; rm -rf "${FP_DIR}"; prune_rust_artifacts' EXIT
 
 # Run Glance.app in automated gate mode, reading checkpoints live to run `/usr/bin/footprint`.
 # Background mode is explicit and also implied by GLANCE_RELEASE_GATE; `GLANCE_GATE_MODE`
@@ -352,9 +359,9 @@ fi
 
 if [[ "${MODE}" == "final" ]]; then
   echo ""
-  echo "RELEASE GATE PASSED: All Glance v1.2 Apple M4 ceilings verified; focus/cursor/key contract unchanged."
+  echo "RELEASE GATE PASSED: All Glance v1.2.0 Apple M4 ceilings verified; focus/cursor/key contract unchanged."
 else
   echo ""
   echo "FUNCTIONAL GATE PASSED: all stages and memory evidence reported; focus/cursor/key contract unchanged."
-  echo "NOT A RELEASE CERTIFICATION: run --final on a quiet host for the absolute deep/post ceilings."
+  echo "NOT A RELEASE CERTIFICATION: run --final on a quiet host for the memory ceilings."
 fi
