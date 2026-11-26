@@ -39,10 +39,6 @@ impl PreviewState {
 }
 
 #[cfg(target_os = "macos")]
-#[link(name = "QuickLookUI", kind = "framework")]
-unsafe extern "C" {}
-
-#[cfg(target_os = "macos")]
 mod imp {
     use std::cell::{Cell, RefCell};
     use std::fs::{self, OpenOptions};
@@ -57,14 +53,14 @@ mod imp {
     use block2::RcBlock;
     use glance_core::shelf::{ShelfEntry, shelf_text_fits};
     use objc2::rc::Retained;
-    use objc2::runtime::{AnyObject, Bool, NSObjectProtocol, ProtocolObject};
+    use objc2::runtime::{AnyClass, AnyObject, Bool, NSObjectProtocol, ProtocolObject};
     use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
     use objc2_app_kit::{
         NSApplicationDidResignActiveNotification, NSEvent, NSEventType,
         NSWindowDidResignKeyNotification, NSWindowStyleMask, NSWorkspace,
     };
     use objc2_foundation::{
-        NSNotification, NSNotificationCenter, NSOperationQueue, NSString, NSURL,
+        NSBundle, NSNotification, NSNotificationCenter, NSOperationQueue, NSString, NSURL,
     };
 
     use super::PreviewState;
@@ -308,12 +304,31 @@ mod imp {
             .map(|app| app.processIdentifier())
     }
 
+    /// Loads `QuickLookUI.framework` on the first preview instead of adding it to every launch.
+    /// Quick Look is never touched by the idle app or the default test suite.
+    fn ensure_framework() -> bool {
+        if AnyClass::get(c"QLPreviewPanel").is_some() {
+            return true;
+        }
+        let path = NSString::from_str("/System/Library/Frameworks/QuickLookUI.framework");
+        let Some(bundle) = NSBundle::bundleWithPath(&path) else {
+            return false;
+        };
+        // SAFETY: this is Apple's system QuickLookUI framework; loading it only registers the
+        // preview classes used below. The framework is not unloaded (Objective-C images cannot
+        // be safely unloaded).
+        unsafe { bundle.load() }
+    }
+
     fn shared_panel() -> Option<Retained<AnyObject>> {
-        // SAFETY: `QLPreviewPanel` is a QuickLookUI class linked into the process;
-        // `sharedPreviewPanel` returns its process-wide singleton.
+        if !ensure_framework() {
+            return None;
+        }
+        // SAFETY: `ensure_framework` registered QuickLookUI's classes;
+        // `sharedPreviewPanel` returns the process-wide singleton.
         unsafe {
-            let panel: Option<Retained<AnyObject>> =
-                msg_send![objc2::class!(QLPreviewPanel), sharedPreviewPanel];
+            let class = AnyClass::get(c"QLPreviewPanel")?;
+            let panel: Option<Retained<AnyObject>> = msg_send![class, sharedPreviewPanel];
             panel
         }
     }
