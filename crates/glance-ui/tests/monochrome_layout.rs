@@ -1,7 +1,7 @@
 //! Ticket #39/#46 layout contract: the notch is the canvas. Media, Calendar and Shelf are
 //! cardless, separated by negative space and one 1 px hairline; the compact pill reads
-//! spectrum → spacer → right-aligned title/artist → album art, with the synth and art on
-//! opposite hardware-notch-safe wings.
+//! spectrum → spacer → right-wing metadata (cover on its left, right-aligned text beside it),
+//! with the synth on the left hardware-notch-safe wing and the cover outside the housing.
 
 use std::sync::{Arc, Mutex};
 
@@ -312,7 +312,7 @@ fn shelf_action_row_sits_above_a_cardless_full_width_file_list() {
 }
 
 #[test]
-fn compact_pill_mirrors_spectrum_left_and_right_aligns_meta_before_far_right_art() {
+fn compact_pill_places_cover_left_of_right_aligned_title_on_the_right_wing() {
     let (mut rt, _) = make_runtime(NotchTab::Home);
     rt.update(|state, _tx| {
         state.set_scene_phase(NotchPhase::CompactPill);
@@ -335,7 +335,7 @@ fn compact_pill_mirrors_spectrum_left_and_right_aligns_meta_before_far_right_art
     }
 
     // The 202 pt hardware camera housing spans x=239..441 in the 680 pt canvas. The synth owns
-    // the left wing and the album art owns the right wing; only the title column runs behind it.
+    // the left wing; the metadata group owns the right wing with the cover on its left.
     let spectrum = rect(&rt, KEY_COMPACT_SPECTRUM);
     assert_eq!(spectrum, [154.0, 12.5, 11.5, 13.0]);
     assert!(
@@ -343,9 +343,7 @@ fn compact_pill_mirrors_spectrum_left_and_right_aligns_meta_before_far_right_art
         "compact spectrum must clear the housing: {spectrum:?}"
     );
     let art = rect(&rt, KEY_COMPACT_ART);
-    assert_eq!(art, [502.0, 7.0, 24.0, 24.0]);
-    assert_eq!(art[2], 24.0);
-    assert_eq!(art[3], 24.0);
+    assert_eq!(art, [441.0, 7.0, 24.0, 24.0]);
     assert!(
         art[0] >= 441.0,
         "compact art must clear the housing: {art:?}"
@@ -355,22 +353,25 @@ fn compact_pill_mirrors_spectrum_left_and_right_aligns_meta_before_far_right_art
         "the spectrum must sit left of the art: spectrum {spectrum:?}, art {art:?}"
     );
 
-    // Title/artist are right-aligned against the 7 pt gap before the far-right art, and the
-    // column still begins behind the housing the way the old left-side title did.
+    // Cover first, then right-aligned title/artist. The text begins 7 pt right of the cover and
+    // ends at the 12 pt inner padding, so the whole metadata group clears the housing.
     let title = rect(&rt, KEY_COMPACT_TITLE);
     let artist = rect(&rt, KEY_COMPACT_ARTIST);
-    let art_gap_left = art[0] - 7.0;
+    let meta_left = art[0] + art[2] + 7.0;
+    let meta_right = core[0] + core[2] - 12.0;
+    for (label, meta_rect) in [("title", title), ("artist", artist)] {
+        assert!(
+            meta_rect[0] >= meta_left - 0.5,
+            "{label} must sit 7 pt right of the cover: {meta_rect:?}, art {art:?}"
+        );
+        assert!(
+            (meta_rect[0] + meta_rect[2] - meta_right).abs() <= 0.5,
+            "{label} must right-align at the inner padding: {meta_rect:?}"
+        );
+    }
     assert!(
-        (title[0] + title[2] - art_gap_left).abs() <= 0.5,
-        "title must right-align before the art gap: title {title:?}, art {art:?}"
-    );
-    assert!(
-        (artist[0] + artist[2] - art_gap_left).abs() <= 0.5,
-        "artist must right-align before the art gap: artist {artist:?}, art {art:?}"
-    );
-    assert!(
-        title[0] < 441.0,
-        "the title column may run behind the housing: {title:?}"
+        title[0] >= 441.0,
+        "the text must stay right of the housing: {title:?}"
     );
 
     for idx in 0..3 {

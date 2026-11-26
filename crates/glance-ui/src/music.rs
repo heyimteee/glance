@@ -394,8 +394,8 @@ fn spectrum_bar_rect(index: usize, height: f32) -> [f32; 4] {
 }
 
 /// Renders the compact live-activity pill interior flanking the closed hardware notch:
-/// a 3-bar GPU `Live` spectrum on the left wing, then a right-aligned two-line title/artist
-/// block and the mini album art (`24×24 pt`) at the far right.
+/// a 3-bar GPU `Live` spectrum on the left wing, then the right-wing metadata group with the
+/// mini album art (`24×24 pt`) on its left and a right-aligned two-line title/artist beside it.
 pub fn compact_pill_view(state: &NotchShellState) -> El {
     let media = state.machine().media();
     let visuals = state.music_visuals();
@@ -445,9 +445,7 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
         .unwrap_or_default();
 
     let meta = col()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
+        .w(54.0)
         .items_end()
         .justify_center()
         .gap(0.5)
@@ -506,8 +504,8 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
         .gap(7.0)
         .child(spectrum)
         .child(spacer())
-        .child(meta)
         .child(artwork)
+        .child(meta)
 }
 
 /// Renders the centered expanded Home Music player wrapped in [`rune::memo`] so high-
