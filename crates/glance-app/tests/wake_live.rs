@@ -7,9 +7,10 @@
 //!
 //!   GLANCE_LIVE_WAKE=1 cargo test -p glance-app --test wake_live -- --nocapture
 //!
-//! The harness is cursor-safe on early return and panic: [`CursorGuard`] restores the exact
-//! pointer position from `Drop`, and the child is launched with `GLANCE_BACKGROUND=1` so the
-//! wake stages never request keys or activate Glance. It kills only its own child process.
+//! The harness is cursor-safe on early return and panic: [`CursorGuard`] restores the original
+//! pointer position from `Drop` (within the OS warp quantization of one point), and the child is
+//! launched with `GLANCE_BACKGROUND=1` so the wake stages never request keys or activate Glance.
+//! It kills only its own child process.
 
 #![cfg(target_os = "macos")]
 
@@ -33,7 +34,8 @@ fn cursor_position() -> CGPoint {
 /// Exact-pointer restore guard for a test that warps the real cursor.
 ///
 /// `Drop` runs on normal return and on panic (the dev test profile unwinds), so an assertion
-/// failure cannot leave the user's pointer at a test coordinate.
+/// failure cannot leave the user's pointer at a test coordinate. The warp lands within one point
+/// of the captured fractional position (CoreGraphics snaps the warp to a device point).
 struct CursorGuard {
     original: CGPoint,
 }
@@ -205,18 +207,23 @@ fn live_wake_trials_report_p50_and_p95_from_deep_dormant() {
     drop(child);
     drop(reader.join());
     // Explicit restore proof; the guard also does this on any earlier panic.
+    // `CGWarpMouseCursorPosition` snaps to the nearest device point, so a fractional trackpad
+    // position can differ by less than one point. That is the OS limit, not a test coordinate.
+    const CURSOR_RESTORE_TOLERANCE_POINTS: f64 = 1.0;
     drop(cursor);
     let restored = cursor_position();
+    let dx = (restored.x - original.x).abs();
+    let dy = (restored.y - original.y).abs();
     assert!(
-        (restored.x - original.x).abs() < 0.01 && (restored.y - original.y).abs() < 0.01,
-        "wake_live must restore the exact original cursor: original=({:.2},{:.2}) restored=({:.2},{:.2})",
+        dx < CURSOR_RESTORE_TOLERANCE_POINTS && dy < CURSOR_RESTORE_TOLERANCE_POINTS,
+        "wake_live must restore the original cursor within one point: original=({:.2},{:.2}) restored=({:.2},{:.2}) delta=({dx:.2},{dy:.2})",
         original.x,
         original.y,
         restored.x,
-        restored.y
+        restored.y,
     );
     eprintln!(
-        "WAKE_LIVE_CURSOR original=({:.2},{:.2}) restored=({:.2},{:.2}) unchanged=true",
+        "WAKE_LIVE_CURSOR original=({:.2},{:.2}) restored=({:.2},{:.2}) delta=({dx:.2},{dy:.2}) within_one_point=true",
         original.x, original.y, restored.x, restored.y
     );
 
