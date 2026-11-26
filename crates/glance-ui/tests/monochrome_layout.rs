@@ -1,6 +1,6 @@
 //! Ticket #39/#46 layout contract: the notch is the canvas. Media, Calendar and Shelf are
 //! cardless, separated by negative space and one 1 px hairline; the compact pill reads
-//! spectrum → spacer → right-wing metadata (cover on its left, right-aligned text beside it),
+//! spectrum → spacer → right-wing metadata (cover on its left, left-aligned text beside it),
 //! with the synth on the left hardware-notch-safe wing and the cover outside the housing.
 
 use std::sync::{Arc, Mutex};
@@ -312,7 +312,7 @@ fn shelf_action_row_sits_above_a_cardless_full_width_file_list() {
 }
 
 #[test]
-fn compact_pill_places_cover_left_of_right_aligned_title_on_the_right_wing() {
+fn compact_pill_places_cover_left_of_left_aligned_title_on_the_right_wing() {
     let (mut rt, _) = make_runtime(NotchTab::Home);
     rt.update(|state, _tx| {
         state.set_scene_phase(NotchPhase::CompactPill);
@@ -353,20 +353,24 @@ fn compact_pill_places_cover_left_of_right_aligned_title_on_the_right_wing() {
         "the spectrum must sit left of the art: spectrum {spectrum:?}, art {art:?}"
     );
 
-    // Cover first, then right-aligned title/artist. The text begins 7 pt right of the cover and
-    // ends at the 12 pt inner padding, so the whole metadata group clears the housing.
+    // Cover first, then left-aligned title/artist. The text begins 7 pt right of the cover at
+    // x=472; its 54 pt column can end before the 12 pt inner padding at x=526.
     let title = rect(&rt, KEY_COMPACT_TITLE);
     let artist = rect(&rt, KEY_COMPACT_ARTIST);
     let meta_left = art[0] + art[2] + 7.0;
     let meta_right = core[0] + core[2] - 12.0;
     for (label, meta_rect) in [("title", title), ("artist", artist)] {
         assert!(
-            meta_rect[0] >= meta_left - 0.5,
-            "{label} must sit 7 pt right of the cover: {meta_rect:?}, art {art:?}"
+            (meta_rect[0] - meta_left).abs() <= 0.5,
+            "{label} must start 7 pt right of the cover: {meta_rect:?}, art {art:?}"
         );
         assert!(
-            (meta_rect[0] + meta_rect[2] - meta_right).abs() <= 0.5,
-            "{label} must right-align at the inner padding: {meta_rect:?}"
+            meta_rect[0] + meta_rect[2] <= meta_right + 0.5,
+            "{label} must not overflow the inner padding: {meta_rect:?}"
+        );
+        assert!(
+            meta_rect[0] + meta_rect[2] > meta_rect[0],
+            "{label} must render visible text: {meta_rect:?}"
         );
     }
     assert!(
