@@ -1,0 +1,71 @@
+# Rust artifact hygiene
+
+Glance development produces three kinds of large, rebuildable Rust artifacts on the Mac:
+
+- per-worktree `target/` directories,
+- shared `CARGO_TARGET_DIR` directories such as `glance-target-*`,
+- old `cargo` git checkouts and obsolete `rustup` toolchains.
+
+They are not source and should not accumulate indefinitely. The workflow now has a
+single safe cleanup path.
+
+## The script
+
+`scripts/prune-rust-artifacts.sh`:
+
+- **Dry-run by default.** Nothing is deleted without `--apply`.
+- Removes worktree/shared targets older than `--age-days` (default `7`) that are not
+  active. A target is active if a running `cargo`/`rustc` references it or `lsof`
+  sees open files under it.
+- Keeps every `--keep` basename (default `glance-target-v12-base`, the final-gate
+  cache), recent targets, the current Rune checkout, the active/default/stable and
+  project `1.100.0` toolchains.
+- Removes old Rune/cargo git checkouts older than `--toolchain-age-days` (default
+  `30`) except the current rev from the integration `Cargo.toml`/`Cargo.lock`.
+- Optionally prunes registry cache files older than 30 days with `--cargo-cache`.
+- Refuses any path outside the worktree root, shared target glob, cargo checkouts,
+  or rustup toolchains. It never touches source, `.git`, `Cargo.toml`, `dist`, or
+  the installed app.
+- Prints a size/age report and the data-volume free space before/after.
+
+Examples:
+
+```sh
+scripts/prune-rust-artifacts.sh                 # dry-run
+scripts/prune-rust-artifacts.sh --apply         # delete stale targets
+scripts/prune-rust-artifacts.sh --apply --age-days 14 --keep glance-target-v12-base
+scripts/prune-rust-artifacts.sh --cargo-cache --apply
+```
+
+## Weekly LaunchAgent
+
+Install once on the Mac:
+
+```sh
+scripts/install-macos-prune-rust.sh
+```
+
+That creates `~/Library/LaunchAgents/com.heyimteee.glance.prune-rust.plist` and runs:
+
+```sh
+scripts/prune-rust-artifacts.sh --apply --age-days 7 \
+  --keep glance-target-v12-base --quiet
+```
+
+every **Sunday at 03:30 local**, with logs in `~/Library/Logs/glance-prune-rust.log`.
+The current/active target is skipped even if it is older than the age.
+
+## Gate hook
+
+`scripts/verify-release-gate.sh` runs the same prune on exit (trap). The gate's active
+target is skipped; the final `glance-target-v12-base` is kept; old targets are
+collected after the run. The hook never changes the gate's exit status.
+
+## What not to do
+
+- Do not `rm -rf` source, `.git`, `dist`, `Cargo.toml`/`Cargo.lock`, or the installed
+  `/Applications/Glance.app`.
+- Do not remove the current Rune checkout or the active `1.100.0` toolchain.
+- Do not clean the final `glance-target-v12-base` cache with this script.
+- Do not run `--apply` in the middle of a `cargo` build; the active check handles
+  normal cases, but the dry-run is the safe first step.

@@ -160,12 +160,24 @@ pub enum PlatformEvent {
     ShelfItemsLoaded(Vec<ShelfEntry>),
     /// One or more text snippets were pasted into the Shelf (`Cmd+V` completion seam).
     ShelfTextsPasted { texts: Vec<String> },
+    /// One or more file URLs were pasted into the Shelf (`Cmd+V` completion seam). The core
+    /// creates Shelf entries and asks the macOS adapter for security-scoped bookmarks and
+    /// thumbnails; the original files are never moved or deleted.
+    ShelfFilesPasted { paths: Vec<PathBuf> },
     /// The user pressed `Cmd+V` in Shelf keyboard mode; the platform adapter should read the
-    /// general pasteboard and answer with [`Self::ShelfTextsPasted`] (file paste is #50).
+    /// general pasteboard (file URLs first, plain text as the fallback) and answer with
+    /// [`Self::ShelfFilesPasted`] or [`Self::ShelfTextsPasted`].
     ShelfPasteRequested,
     /// The user pressed `Cmd+C` in Shelf keyboard mode; the platform adapter should write the
     /// selected Shelf payload to the general pasteboard.
     ShelfCopyRequested,
+    /// The user pressed Space in Shelf keyboard mode; the platform adapter should open the
+    /// native Quick Look panel for the selected entry.
+    ShelfQuickLookRequested,
+    /// The native Quick Look panel closed. `resume_keys` is `true` only while Glance still owns
+    /// the keyboard session (the previous app never lost focus); a close caused by the user
+    /// switching apps passes `false` so the Shelf does not steal the keys back.
+    ShelfQuickLookClosed { resume_keys: bool },
     /// A Shelf row was clicked/selected (enters Shelf keyboard mode in #45).
     SelectShelfItem { id: String },
     /// macOS worker finished resolving canonical path, file size, and security-scoped bookmark.
@@ -289,12 +301,21 @@ pub enum PlatformCommand {
     /// Atomically persist staged shelf files and text to
     /// `~/Library/Application Support/Glance/shelf.json`.
     SaveShelf(Vec<ShelfEntry>),
-    /// Read plain UTF-8 text from the general pasteboard (bounded to
-    /// [`crate::shelf::SHELF_TEXT_MAX_BYTES`]) and answer with
-    /// [`PlatformEvent::ShelfTextsPasted`] when it holds a snippet.
-    ReadPasteboardText,
+    /// Read the general pasteboard for a Shelf paste: file URLs first (bounded to
+    /// [`crate::shelf::SHELF_MAX_ITEMS`]), then plain UTF-8 text (bounded to
+    /// [`crate::shelf::SHELF_TEXT_MAX_BYTES`]). The adapter answers with
+    /// [`PlatformEvent::ShelfFilesPasted`] or [`PlatformEvent::ShelfTextsPasted`].
+    ReadShelfPasteboard,
     /// Write exact plain UTF-8 text to the general pasteboard (`Cmd+C` on a selected snippet).
     WritePasteboardText { text: String },
+    /// Write staged files to the general pasteboard as real `public.file-url` + `public.url`
+    /// representations, with the path as the `public.utf8-plain-text` fallback for text-only
+    /// targets (`Cmd+C` on a selected file).
+    WritePasteboardFiles { items: Vec<ShareFileSpec> },
+    /// Open the native `QLPreviewPanel` for one selected Shelf entry. File entries preview
+    /// through their security-scoped URL; text entries preview through a bounded temporary
+    /// `.txt` that is removed when the panel closes.
+    PreviewShelfItem { entry: Box<ShelfEntry> },
     /// Resolve canonical path, create a security-scoped `NSURL` bookmark, and kick off an
     /// epoch-fenced async QuickLook thumbnail (`<= 96×96` RGBA8) for a newly dropped file.
     PrepareShelfItem {
@@ -573,8 +594,10 @@ impl PlatformBridge for FakePlatform {
             }
             PlatformCommand::RequestOverlayKeys
             | PlatformCommand::ReleaseOverlayKeys
-            | PlatformCommand::ReadPasteboardText
+            | PlatformCommand::ReadShelfPasteboard
             | PlatformCommand::WritePasteboardText { .. }
+            | PlatformCommand::WritePasteboardFiles { .. }
+            | PlatformCommand::PreviewShelfItem { .. }
             | PlatformCommand::InitCalendar
             | PlatformCommand::RequestCalendarAccess
             | PlatformCommand::RefreshCalendar { .. }

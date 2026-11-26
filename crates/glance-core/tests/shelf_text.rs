@@ -489,7 +489,7 @@ fn pasteboard_utf8_text_is_bounded_to_64_kib_and_never_truncated() {
 }
 
 #[test]
-fn cmd_v_requests_a_pasteboard_read_only_in_the_open_shelf_keyboard_mode() {
+fn cmd_v_requests_a_shelf_pasteboard_read_only_in_the_open_shelf_keyboard_mode() {
     let mut session = NotchSession::start(fast_config(), FakePlatform::new(vec![mbp_display()]));
 
     // Hidden: there is no keyboard mode, so a stray request cannot read or reveal the Shelf.
@@ -499,7 +499,7 @@ fn cmd_v_requests_a_pasteboard_read_only_in_the_open_shelf_keyboard_mode() {
         !session
             .platform()
             .commands()
-            .contains(&PlatformCommand::ReadPasteboardText),
+            .contains(&PlatformCommand::ReadShelfPasteboard),
         "a hidden shelf must not read the pasteboard"
     );
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
@@ -513,7 +513,7 @@ fn cmd_v_requests_a_pasteboard_read_only_in_the_open_shelf_keyboard_mode() {
         !session
             .platform()
             .commands()
-            .contains(&PlatformCommand::ReadPasteboardText),
+            .contains(&PlatformCommand::ReadShelfPasteboard),
         "only the Shelf keyboard mode may read the pasteboard"
     );
 
@@ -525,7 +525,7 @@ fn cmd_v_requests_a_pasteboard_read_only_in_the_open_shelf_keyboard_mode() {
         session
             .platform()
             .commands()
-            .contains(&PlatformCommand::ReadPasteboardText),
+            .contains(&PlatformCommand::ReadShelfPasteboard),
         "Cmd+V in the open Shelf must request a text pasteboard read"
     );
 }
@@ -560,7 +560,7 @@ fn cmd_c_writes_only_the_selected_text_snippet_to_the_general_pasteboard() {
         "copying must not change the selection"
     );
 
-    // A selected file belongs to #50; this slice must not write a path string as text.
+    // A selected file must never be written as a bare path string; #50 uses real file URLs.
     session.dispatch(PlatformEvent::SelectShelfItem { id: file_id });
     session.platform_mut().clear_commands();
     session.dispatch(PlatformEvent::ShelfCopyRequested);
@@ -570,7 +570,7 @@ fn cmd_c_writes_only_the_selected_text_snippet_to_the_general_pasteboard() {
             .commands()
             .iter()
             .any(|command| matches!(command, PlatformCommand::WritePasteboardText { .. })),
-        "file copy is not part of the text slice"
+        "a file copy must not use the text payload"
     );
 
     // Hidden/Home remain mouse-only; their keys never reach the Shelf.

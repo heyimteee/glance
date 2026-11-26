@@ -947,8 +947,10 @@ impl NotchShellState {
             | PlatformCommand::SetReminderCompleted { .. }
             | PlatformCommand::ShutdownCalendar
             | PlatformCommand::SaveShelf(_)
-            | PlatformCommand::ReadPasteboardText
+            | PlatformCommand::ReadShelfPasteboard
             | PlatformCommand::WritePasteboardText { .. }
+            | PlatformCommand::WritePasteboardFiles { .. }
+            | PlatformCommand::PreviewShelfItem { .. }
             | PlatformCommand::PrepareShelfItem { .. }
             | PlatformCommand::RequestShelfThumbnail { .. }
             | PlatformCommand::RevealShelfItem { .. }
@@ -1135,20 +1137,36 @@ impl NotchShellState {
             return self.dispatch(PlatformEvent::EscapePressed, tx);
         }
         let plain_cmd = !event.mods.shift && !event.mods.alt && !event.mods.ctrl;
-        // The Shelf is the notch's only keyboard mode; Cmd+V there asks the platform for the
-        // bounded general-pasteboard text. Home, hover and media never reach this branch.
+        let plain_space = !event.mods.cmd
+            && !event.mods.shift
+            && !event.mods.alt
+            && !event.mods.ctrl
+            && event.key == Key::Text(" ".into());
+        // The Shelf is the notch's only keyboard mode; Space there asks the platform for the
+        // native Quick Look preview of the selected entry. Home, hover and media never reach it.
+        if plain_space
+            && self.machine.is_expanded()
+            && self.machine.active_tab() == NotchTab::Shelf
+            && self.machine.shelf().selected_id().is_some()
+        {
+            let _ = self.dispatch(PlatformEvent::ShelfQuickLookRequested, tx);
+            return true;
+        }
+        // The Shelf is the notch's only keyboard mode; Cmd+V there asks the platform for one
+        // bounded pasteboard read (file URLs first, text fallback) and Cmd+C copies the
+        // selected payload. Home, hover and media never reach this branch.
         if plain_cmd && self.machine.is_expanded() && self.machine.active_tab() == NotchTab::Shelf {
             if event.is_command('v') {
                 let _ = self.dispatch(PlatformEvent::ShelfPasteRequested, tx);
                 return true;
             }
-            let selected_text = self
+            let has_selection = self
                 .machine
                 .shelf()
                 .selected_id()
                 .and_then(|id| self.machine.shelf().get(id))
-                .is_some_and(ShelfEntry::is_text);
-            if event.is_command('c') && selected_text {
+                .is_some();
+            if event.is_command('c') && has_selection {
                 let _ = self.dispatch(PlatformEvent::ShelfCopyRequested, tx);
                 return true;
             }
