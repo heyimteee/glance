@@ -326,6 +326,134 @@ fn settings_window_samples_immediately_once_and_settles_once_with_zero_periodic_
 }
 
 #[test]
+fn settings_warm_reopen_host_show_notification_does_not_rearm_the_settle() {
+    let (mut rt, _actions, sample_calls) = make_settings_runtime();
+
+    // First open on Memory, settle, then close the window (hide + the host's visibility).
+    rt.update(|state, tx| state.open_on_tab(SettingsTab::MemoryAndPerformance, tx));
+    rt.frame(1.0 / 60.0);
+    advance(&mut rt, SETTLE_SAMPLE_SECS + 0.2);
+    assert_eq!(sample_calls.load(Ordering::Relaxed), 2);
+    assert!(!rt.state.has_pending_telemetry_timer());
+    rt.update(on_close);
+    rt.update(|state, tx| on_visibility(state, false, tx));
+    rt.frame(1.0 / 60.0);
+    let samples_closed = sample_calls.load(Ordering::Relaxed);
+
+    // Warm reopen: the app calls `open_on_tab` on the retained runtime and then shows the
+    // native window, which the host reports as a visibility notification. That notification is
+    // the same open, not a second one: it must not take another immediate sample, must not
+    // re-arm the settle, and must keep the warm open on the same one-shot settle.
+    rt.update(|state, tx| state.open_on_tab(SettingsTab::MemoryAndPerformance, tx));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        sample_calls.load(Ordering::Relaxed),
+        samples_closed + 1,
+        "the warm open samples once"
+    );
+    let settle_due = rt
+        .wake_deadline()
+        .expect("the warm open arms exactly one settle wake");
+    rt.update(|state, tx| on_visibility(state, true, tx));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        sample_calls.load(Ordering::Relaxed),
+        samples_closed + 1,
+        "the host's show notification must not add a second immediate sample"
+    );
+    assert_eq!(
+        rt.wake_deadline(),
+        Some(settle_due),
+        "the host's show notification must not re-arm the settle sample"
+    );
+
+    // The warm settle lands and publishes a timer-free readout.
+    advance(&mut rt, SETTLE_SAMPLE_SECS + 0.2);
+    assert_eq!(
+        sample_calls.load(Ordering::Relaxed),
+        samples_closed + 2,
+        "the warm open takes exactly one settle sample"
+    );
+    assert!(!rt.state.has_pending_telemetry_timer());
+    assert!(!rt.state.is_measuring());
+    assert_eq!(rt.state.displayed_current_mb(), Some(17.0));
+    assert!(has_text(&rt, "17.0 MB"), "the warm settle must render");
+    assert!(
+        !has_text(&rt, MEASURING_FOOTPRINT_LABEL),
+        "the warm readout must leave Measuring…"
+    );
+
+    // A macOS show notification can land after the settle has already fired. It must not
+    // restart Measuring, sample again, or leave a pending timer at the readout instant.
+    rt.update(|state, tx| on_visibility(state, true, tx));
+    rt.frame(1.0 / 60.0);
+    assert!(
+        !rt.state.is_measuring(),
+        "a duplicate show notification must not re-enter Measuring"
+    );
+    assert!(
+        !rt.state.has_pending_telemetry_timer(),
+        "a duplicate show notification must not arm another settle"
+    );
+    assert_eq!(rt.state.displayed_current_mb(), Some(17.0));
+    assert!(has_text(&rt, "17.0 MB"));
+    assert!(!has_text(&rt, MEASURING_FOOTPRINT_LABEL));
+    assert_eq!(rt.wake_deadline(), None);
+    advance(&mut rt, 3.0);
+    assert_eq!(
+        sample_calls.load(Ordering::Relaxed),
+        samples_closed + 2,
+        "a duplicate show notification takes no sample"
+    );
+}
+
+#[test]
+fn settings_delayed_show_notification_after_the_warm_settle_keeps_the_readout_timer_free() {
+    let (mut rt, _actions, sample_calls) = make_settings_runtime();
+
+    // Warm host: first open settles, then closes (hide).
+    rt.update(|state, tx| state.open_on_tab(SettingsTab::MemoryAndPerformance, tx));
+    rt.frame(1.0 / 60.0);
+    advance(&mut rt, SETTLE_SAMPLE_SECS + 0.2);
+    rt.update(on_close);
+    rt.update(|state, tx| on_visibility(state, false, tx));
+    rt.frame(1.0 / 60.0);
+
+    // Warm reopen and settle: this is the readout instant the diagnostic samples.
+    rt.update(|state, tx| state.open_on_tab(SettingsTab::MemoryAndPerformance, tx));
+    rt.frame(1.0 / 60.0);
+    advance(&mut rt, SETTLE_SAMPLE_SECS + 0.2);
+    let settled_samples = sample_calls.load(Ordering::Relaxed);
+    assert!(!rt.state.has_pending_telemetry_timer());
+    assert!(!rt.state.is_measuring());
+    let settled_display = rt
+        .state
+        .displayed_current_mb()
+        .expect("the warm settle publishes the current footprint");
+
+    // The host's show notification can arrive after that settle. It must not restart Measuring,
+    // take another sample, or leave a pending telemetry wake at the readout instant.
+    rt.update(|state, tx| on_visibility(state, true, tx));
+    rt.frame(1.0 / 60.0);
+    assert!(
+        !rt.state.is_measuring(),
+        "a delayed show notification must not re-enter Measuring"
+    );
+    assert!(
+        !rt.state.has_pending_telemetry_timer(),
+        "a delayed show notification must not leave a pending settle timer"
+    );
+    assert_eq!(rt.state.displayed_current_mb(), Some(settled_display));
+    assert_eq!(rt.wake_deadline(), None);
+    advance(&mut rt, 3.0);
+    assert_eq!(
+        sample_calls.load(Ordering::Relaxed),
+        settled_samples,
+        "a delayed show notification must not take another sample"
+    );
+}
+
+#[test]
 fn settings_settle_sample_is_cancelled_by_tab_change_hide_and_close() {
     let (mut rt, _actions, sample_calls) = make_settings_runtime();
     rt.update(|state, tx| state.open_on_tab(SettingsTab::MemoryAndPerformance, tx));
