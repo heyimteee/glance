@@ -20,7 +20,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use objc2_core_foundation::CGPoint;
-use objc2_core_graphics::{CGDisplayBounds, CGEvent, CGMainDisplayID, CGWarpMouseCursorPosition};
+use objc2_core_graphics::{
+    CGDisplayBounds, CGEvent, CGEventTapLocation, CGEventType, CGMainDisplayID, CGMouseButton,
+    CGWarpMouseCursorPosition,
+};
 
 const DEFAULT_TRIALS: usize = 100;
 
@@ -86,7 +89,16 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 }
 
 fn warp(x: f64, y: f64) {
-    CGWarpMouseCursorPosition(CGPoint { x, y });
+    let point = CGPoint { x, y };
+    let _ = CGWarpMouseCursorPosition(point);
+    // A warp alone does not reliably reach global `NSEvent` monitors on current macOS; post an
+    // explicit HID mouse-moved event so the child's passive edge monitor sees the entry. The
+    // event does not click, and the CursorGuard restores the pointer afterward.
+    if let Some(event) =
+        CGEvent::new_mouse_event(None, CGEventType::MouseMoved, point, CGMouseButton(0))
+    {
+        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+    }
     std::thread::sleep(Duration::from_millis(60));
 }
 
