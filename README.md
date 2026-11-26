@@ -143,8 +143,12 @@ cargo run -p glance-app --features dev-tooling -- \
 cargo build --release -p glance-app
 ./scripts/bundle-macos.sh
 
-# Run the helper-off memory release gate against dist/Glance.app (macOS)
+# Run the helper-off background gate against dist/Glance.app (macOS, busy-host safe;
+# reports memory evidence without certifying the absolute deep/post ceilings)
 ./scripts/verify-release-gate.sh
+
+# Quiet-host release acceptance with every v1 ceiling
+./scripts/verify-release-gate.sh --final
 
 # Build the signed app and Glance-v1.1.0-arm64.dmg installer
 ./scripts/package-dmg.sh

@@ -1,0 +1,137 @@
+//! Release-gate mode rules (#48).
+//!
+//! A functional gate runs every stage on a busy host and reports memory evidence, but only a
+//! `--final` run on a quiet host may certify the absolute deep/post ceilings. The distinction
+//! must be explicit in the pure result, not just in the shell wrapper.
+
+use glance_core::telemetry::{
+    GateMode, ReleaseGateMetrics, SettleSample, StageSettlement, V1MemoryCeilings,
+};
+
+fn settled(footprint_mb: f64) -> StageSettlement {
+    StageSettlement::from_samples(
+        Some(footprint_mb),
+        &[
+            SettleSample {
+                elapsed_ms: 14_000,
+                footprint_mb,
+            },
+            SettleSample {
+                elapsed_ms: 16_000,
+                footprint_mb,
+            },
+        ],
+    )
+}
+
+fn metrics(deep_mb: f64, warmed_deep_mb: f64) -> ReleaseGateMetrics {
+    ReleaseGateMetrics {
+        deep_dormant_mb: deep_mb,
+        deep_dormant_warmed_mb: warmed_deep_mb,
+        warm_dormant_mb: 18.0,
+        compact_music_mb: 24.0,
+        compact_music_settlement: settled(24.0),
+        expanded_mb: 34.0,
+        expanded_settlement: settled(34.0),
+        settings_open_mb: 42.0,
+        settings_open_settlement: settled(42.0),
+        settings_displayed_mb: Some(41.0),
+        settings_open_warm_mb: 42.0,
+        settings_open_warm_settlement: settled(42.0),
+        settings_idle_no_timer: true,
+        settings_host_released: true,
+        settings_idle_cpu_pct: 0.01,
+        deep_idle_cpu_pct: 0.01,
+        warm_idle_cpu_pct: 0.01,
+        post_churn_delta_mb: 0.4,
+        fd_delta: 0,
+        settings_closed_delta_mb: Some(0.2),
+        artwork_peak_bytes: 0,
+        shelf_thumbnails_peak_bytes: 0,
+    }
+}
+
+#[test]
+fn final_mode_certifies_absolute_deep_and_post_ceilings() {
+    assert_eq!(GateMode::from_env_value(Some("final")), GateMode::Final);
+    assert_eq!(GateMode::from_env_value(None), GateMode::Final);
+    assert!(GateMode::Final.certifies_absolute_ceilings());
+    assert_eq!(GateMode::Final.label(), "final");
+
+    let over = metrics(
+        V1MemoryCeilings::DEEP_DORMANT_MB + 3.0,
+        V1MemoryCeilings::WARMED_DEEP_DORMANT_MB + 3.0,
+    );
+    let result = over.evaluate();
+    assert!(!result.passed);
+    assert!(!result.passed_for(GateMode::Final));
+    assert!(
+        !result
+            .to_markdown_table_for(GateMode::Final)
+            .contains("INFO"),
+        "final mode shows real PASS/FAIL statuses"
+    );
+}
+
+#[test]
+fn functional_mode_reports_deep_and_post_evidence_without_certifying_them() {
+    assert_eq!(
+        GateMode::from_env_value(Some("functional")),
+        GateMode::Functional
+    );
+    assert_eq!(
+        GateMode::from_env_value(Some("FUNCTIONAL")),
+        GateMode::Functional
+    );
+    assert!(!GateMode::Functional.certifies_absolute_ceilings());
+    assert_eq!(GateMode::Functional.label(), "functional");
+
+    let over = metrics(
+        V1MemoryCeilings::DEEP_DORMANT_MB + 3.0,
+        V1MemoryCeilings::WARMED_DEEP_DORMANT_MB + 3.0,
+    );
+    let result = over.evaluate();
+    assert!(
+        result.passed_for(GateMode::Functional),
+        "a busy host may exceed the absolute deep/post ceilings in a functional run"
+    );
+    assert!(
+        !result.passed_for(GateMode::Final),
+        "the same evidence must not be certified as a release acceptance"
+    );
+    assert!(!result.certified(GateMode::Functional));
+    assert!(!result.certified(GateMode::Final));
+    let table = result.to_markdown_table_for(GateMode::Functional);
+    assert!(
+        table.contains("INFO"),
+        "the over-ceiling deep/post evidence is marked informational:\n{table}"
+    );
+}
+
+#[test]
+fn functional_mode_still_fails_non_absolute_invariants() {
+    let mut bad_settings = metrics(14.0, 24.0);
+    bad_settings.settings_idle_no_timer = false;
+    assert!(
+        !bad_settings.evaluate().passed_for(GateMode::Functional),
+        "the no-timer invariant is not an absolute memory ceiling"
+    );
+
+    let mut bad_compact = metrics(14.0, 24.0);
+    bad_compact.compact_music_mb = V1MemoryCeilings::COMPACT_MUSIC_MB + 5.0;
+    bad_compact.compact_music_settlement = settled(bad_compact.compact_music_mb);
+    assert!(
+        !bad_compact.evaluate().passed_for(GateMode::Functional),
+        "functional mode still reports a real compact regression"
+    );
+}
+
+#[test]
+fn a_clean_run_is_certified_in_final_mode_only() {
+    let clean = metrics(14.0, 24.0);
+    let result = clean.evaluate();
+    assert!(result.passed_for(GateMode::Functional));
+    assert!(result.passed_for(GateMode::Final));
+    assert!(!result.certified(GateMode::Functional));
+    assert!(result.certified(GateMode::Final));
+}

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod background;
 pub mod battery;
 pub mod calendar;
 pub mod config;

@@ -36,6 +36,90 @@ impl FrontmostApp {
     }
 }
 
+/// A screen/cursor point captured for focus evidence.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CursorPosition {
+    pub x: f64,
+    pub y: f64,
+}
+
+impl CursorPosition {
+    pub const fn new(x: f64, y: f64) -> Self {
+        Self { x, y }
+    }
+}
+
+/// The frontmost app, Glance's key window, cursor, and activation state at one instant.
+///
+/// The release gate captures this before and after every programmatic stage and fails on any
+/// change. Cursor equality is intentionally exact: a gate that leaves the user's pointer
+/// "almost" where it found it has still interrupted them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FocusSnapshot {
+    pub frontmost_app: Option<FrontmostApp>,
+    pub key_window: Option<u32>,
+    pub cursor: CursorPosition,
+    pub glance_active: bool,
+}
+
+impl FocusSnapshot {
+    pub const fn new(
+        frontmost_app: Option<FrontmostApp>,
+        key_window: Option<u32>,
+        cursor: CursorPosition,
+        glance_active: bool,
+    ) -> Self {
+        Self {
+            frontmost_app,
+            key_window,
+            cursor,
+            glance_active,
+        }
+    }
+
+    /// What changed between `before` and this snapshot.
+    pub fn changed_from(&self, before: &Self) -> FocusChange {
+        FocusChange {
+            frontmost_app: self.frontmost_app != before.frontmost_app,
+            key_window: self.key_window != before.key_window,
+            cursor: self.cursor != before.cursor,
+            active: self.glance_active != before.glance_active,
+        }
+    }
+
+    /// Stable `pid:bundle` label for `GATE_FOCUS` output.
+    pub fn frontmost_label(&self) -> String {
+        self.frontmost_app.as_ref().map_or_else(
+            || String::from("unknown"),
+            |app| match app.bundle_id() {
+                Some(bundle) => format!("{}:{bundle}", app.pid()),
+                None => app.pid().to_string(),
+            },
+        )
+    }
+
+    /// Stable cursor label for `GATE_CURSOR` output.
+    pub fn cursor_label(&self) -> String {
+        format!("({:.1},{:.1})", self.cursor.x, self.cursor.y)
+    }
+}
+
+/// Which parts of the focus evidence moved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FocusChange {
+    pub frontmost_app: bool,
+    pub key_window: bool,
+    pub cursor: bool,
+    pub active: bool,
+}
+
+impl FocusChange {
+    /// True when the gate may keep the stage as background-safe.
+    pub const fn unchanged(&self) -> bool {
+        !(self.frontmost_app || self.key_window || self.cursor || self.active)
+    }
+}
+
 /// Whether a Settings focus session currently holds a restore target.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsFocusPhase {

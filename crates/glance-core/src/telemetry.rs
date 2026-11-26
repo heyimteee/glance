@@ -329,6 +329,43 @@ pub struct ReleaseGateMetrics {
     pub shelf_thumbnails_peak_bytes: u64,
 }
 
+/// Which release-gate contract is running.
+///
+/// The functional gate is safe on a busy host: it runs every stage and reports memory
+/// evidence, but it must not certify the absolute cold/warmed DeepDormant and post-churn
+/// ceilings. `Final` is the quiet-host release acceptance and keeps every ceiling.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GateMode {
+    /// Every stage, memory evidence only; absolute deep/post ceilings are informational.
+    Functional,
+    /// The quiet-host release acceptance with all v1 ceilings.
+    #[default]
+    Final,
+}
+
+impl GateMode {
+    /// Parses `GLANCE_GATE_MODE`; an absent or unknown value stays the conservative `Final`.
+    pub fn from_env_value(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some(value) if value.eq_ignore_ascii_case("functional") => Self::Functional,
+            _ => Self::Final,
+        }
+    }
+
+    /// Whether this mode may certify the absolute deep/post ceilings.
+    pub const fn certifies_absolute_ceilings(self) -> bool {
+        matches!(self, Self::Final)
+    }
+
+    /// Stable machine-readable label for `GATE_MODE`/`GATE_SUMMARY`.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Functional => "functional",
+            Self::Final => "final",
+        }
+    }
+}
+
 /// Result of evaluating one individual v1 release-gate invariant.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GateCheck {
@@ -336,6 +373,19 @@ pub struct GateCheck {
     pub measured: String,
     pub ceiling: String,
     pub passed: bool,
+}
+
+impl GateCheck {
+    /// Absolute DeepDormant/post-churn ceilings that only a quiet-host final run may certify.
+    ///
+    /// They stay in the functional table as evidence (`INFO` when over) so a busy host is not
+    /// mistaken for a release acceptance.
+    pub fn is_absolute_deep_or_post(&self) -> bool {
+        matches!(
+            self.name,
+            "Deep Dormant Footprint" | "Warmed Deep Dormant Footprint"
+        )
+    }
 }
 
 /// Full release-gate evaluation outcome.
@@ -521,13 +571,43 @@ impl ReleaseGateMetrics {
 }
 
 impl ReleaseGateResult {
+    /// Whether every check that `mode` may certify passed.
+    ///
+    /// Functional mode keeps the absolute deep/post readings in the result as evidence but
+    /// does not fail the run on them; final mode requires every check.
+    pub fn passed_for(&self, mode: GateMode) -> bool {
+        self.checks.iter().all(|check| {
+            check.passed
+                || (!mode.certifies_absolute_ceilings() && check.is_absolute_deep_or_post())
+        })
+    }
+
+    /// Whether this result is a release certification under `mode`.
+    ///
+    /// A functional run can never certify, even when every informational ceiling happens to be
+    /// clean; the quiet-host distinction is part of the contract.
+    pub fn certified(&self, mode: GateMode) -> bool {
+        mode.certifies_absolute_ceilings() && self.passed
+    }
+
     /// Renders a clean GitHub-flavored Markdown summary table for CI/release logs.
     pub fn to_markdown_table(&self) -> String {
+        self.to_markdown_table_for(GateMode::Final)
+    }
+
+    /// Renders the table for `mode`; absolute deep/post overages read `INFO` in a functional run.
+    pub fn to_markdown_table_for(&self, mode: GateMode) -> String {
         let mut out = String::from(
             "| Gate Metric | Measured | v1 Ceiling | Status |\n| --- | --- | --- | --- |\n",
         );
         for check in &self.checks {
-            let status = if check.passed { "PASS" } else { "FAIL" };
+            let status = if check.passed {
+                "PASS"
+            } else if !mode.certifies_absolute_ceilings() && check.is_absolute_deep_or_post() {
+                "INFO"
+            } else {
+                "FAIL"
+            };
             out.push_str(&format!(
                 "| {} | {} | {} | {} |\n",
                 check.name, check.measured, check.ceiling, status

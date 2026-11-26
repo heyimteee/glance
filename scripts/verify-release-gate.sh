@@ -1,26 +1,37 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Automated Apple M4 v1.1.0 memory footprint, idle CPU, Settings GPU release, and 10-cycle
-# churn release gate against the real bundled `dist/Glance.app/Contents/MacOS/Glance`.
+# Automated Apple M4 memory footprint, idle CPU, Settings GPU release, and 10-cycle churn gate
+# against the real bundled `dist/Glance.app/Contents/MacOS/Glance`.
 # Cross-checks `procwatch::snapshot()` against macOS `/usr/bin/footprint --pid <pid>`.
 # Settings, compact and expanded are measured on the settled late plateau (>= 14 s, two readings
 # within 1 MB), because their first-paint Glance-owned graphics/IOAccelerator pool (up to ~55 MB
 # on Settings, 43-82 MB on compact, 56-58 MB on expanded) releases by 10-14 s. The early 6 s /
 # 9.4 s readings are kept only as `GATE_SETTLE`/`GATE_SETTLE_CATEGORY` diagnostic evidence,
 # never as retention.
+#
+# #48 modes:
+#   --functional (default)  runs every stage in Background mode and reports memory evidence;
+#                           the absolute cold/warmed DeepDormant + post-churn ceilings are
+#                           informational (INFO), never release certification.
+#   --final                 the quiet-host release acceptance; every ceiling must pass.
+# Both modes assert GATE_FOCUS/GATE_CURSOR unchanged, zero forwarded overlay key requests, and
+# background show-only Settings.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_BIN="${ROOT_DIR}/dist/Glance.app/Contents/MacOS/Glance"
 VERBOSE=0
 REBUILD=0
+MODE=functional
 
 for arg in "$@"; do
   case "${arg}" in
+    --functional) MODE=functional ;;
+    --final) MODE=final ;;
     --verbose) VERBOSE=1 ;;
     --build) REBUILD=1 ;;
     *)
-      echo "usage: $0 [--build] [--verbose]" >&2
+      echo "usage: $0 [--functional|--final] [--build] [--verbose]" >&2
       exit 2
       ;;
   esac
@@ -31,6 +42,12 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 
+if [[ "${MODE}" == "final" ]]; then
+  echo "==> FINAL mode: quiet-host release acceptance with every v1 ceiling."
+else
+  echo "==> FUNCTIONAL mode: all stages, memory evidence only (not release certification)."
+fi
+
 if [[ "${REBUILD}" -eq 1 ]] || [[ ! -x "${APP_BIN}" ]]; then
   "${ROOT_DIR}/scripts/bundle-macos.sh"
 fi
@@ -39,7 +56,7 @@ LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/glance-release-gate.XXXXXX.log")"
 FP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/glance-footprint.XXXXXX")"
 trap 'rm -f "${LOG_FILE}"; rm -rf "${FP_DIR}"' EXIT
 
-echo "==> Running Apple M4 v1.1.0 release gate against ${APP_BIN}..."
+echo "==> Running Apple M4 memory release gate (${MODE}) against ${APP_BIN}..."
 
 # Keep display/idle sleep awake during automated gate sampling so macOS battery App Nap /
 # display dim does not stall Apple Silicon AGXMetalG16G background pool reclamation.
@@ -51,7 +68,9 @@ fi
 trap '[[ -n "${CAFFEINATE_PID}" ]] && kill "${CAFFEINATE_PID}" 2>/dev/null || true; rm -f "${LOG_FILE}"; rm -rf "${FP_DIR}"' EXIT
 
 # Run Glance.app in automated gate mode, reading checkpoints live to run `/usr/bin/footprint`.
-GLANCE_RELEASE_GATE=1 GLANCE_GATE_HOLD_MS=1200 "${APP_BIN}" >"${LOG_FILE}" 2>&1 &
+# Background mode is explicit and also implied by GLANCE_RELEASE_GATE; `GLANCE_GATE_MODE`
+# selects functional evidence vs the final quiet-host certification.
+GLANCE_BACKGROUND=1 GLANCE_RELEASE_GATE=1 GLANCE_GATE_MODE="${MODE}" GLANCE_GATE_HOLD_MS=1200 "${APP_BIN}" >"${LOG_FILE}" 2>&1 &
 APP_PID=$!
 
 SAMPLED_STAGES=""
@@ -148,6 +167,11 @@ for stage in warm_dormant deep_dormant compact_music compact_music_warm expanded
       settings_open|settings_open_warm) ceiling=55 ;;
       settings_closed|settings_closed_warm|post_churn_deep_dormant) ceiling=30 ;;
     esac
+    # Functional mode reports these readings but does not certify the absolute cold/warmed
+    # DeepDormant or post-churn ceilings; only the quiet-host --final run may fail them.
+    if [[ "${MODE}" != "final" && ( "${stage}" == "deep_dormant" || "${stage}" == "post_churn_deep_dormant" ) ]]; then
+      ceiling=""
+    fi
     if [[ -n "${ceiling}" && -n "${fp_mb}" ]] && (( fp_mb > ceiling )); then
       echo "  CROSS-CHECK FAILED: ${stage} /usr/bin/footprint ${fp_mb} MB exceeds ${ceiling} MB" >&2
       CROSSCHECK_FAILED=1
@@ -224,10 +248,64 @@ if [[ "${GATE_EXIT}" -ne 0 ]]; then
   exit "${GATE_EXIT}"
 fi
 
-if ! grep -q "GATE_SUMMARY passed=true" "${LOG_FILE}"; then
+if ! grep -q "^GATE_MODE mode=${MODE} certified=" "${LOG_FILE}"; then
   echo ""
-  echo "RELEASE GATE FAILED: missing GATE_SUMMARY passed=true" >&2
+  echo "RELEASE GATE FAILED: app gate mode does not match the requested ${MODE} mode" >&2
   exit 1
+fi
+
+# #48 focus/cursor contract: every stage must leave the user's frontmost app, key window and
+# pointer exactly as found, and Glance must never become active.
+if ! grep -q "^GATE_FOCUS stage=start " "${LOG_FILE}"; then
+  echo ""
+  echo "RELEASE GATE FAILED: missing initial GATE_FOCUS evidence" >&2
+  exit 1
+fi
+if ! grep -q "^GATE_CURSOR stage=start " "${LOG_FILE}"; then
+  echo ""
+  echo "RELEASE GATE FAILED: missing initial GATE_CURSOR evidence" >&2
+  exit 1
+fi
+if ! grep -q "^GATE_FOCUS_SUMMARY unchanged=true " "${LOG_FILE}"; then
+  echo ""
+  echo "RELEASE GATE FAILED: focus evidence changed during a programmatic stage" >&2
+  exit 1
+fi
+if grep -q "^GATE_FOCUS .*unchanged=false" "${LOG_FILE}"; then
+  echo ""
+  echo "RELEASE GATE FAILED: a stage changed the frontmost app, key window, or activation" >&2
+  exit 1
+fi
+if grep -q "^GATE_CURSOR .*unchanged=false" "${LOG_FILE}"; then
+  echo ""
+  echo "RELEASE GATE FAILED: a stage moved the cursor" >&2
+  exit 1
+fi
+if grep -q "^GATE_FOCUS .*active=true" "${LOG_FILE}"; then
+  echo ""
+  echo "RELEASE GATE FAILED: Glance activated during a background gate stage" >&2
+  exit 1
+fi
+# The Shelf stage emits RequestOverlayKeys; background mode must drop it (suppressed>=1) and
+# never forward one to the native overlay.
+if ! grep -q "^GATE_KEYS forwarded=0 suppressed=[1-9][0-9]* unchanged=true" "${LOG_FILE}"; then
+  echo ""
+  echo "RELEASE GATE FAILED: background key suppression was not exercised or a key request was forwarded" >&2
+  exit 1
+fi
+
+if [[ "${MODE}" == "final" ]]; then
+  if ! grep -q "^GATE_SUMMARY passed=true certified=true mode=final " "${LOG_FILE}"; then
+    echo ""
+    echo "RELEASE GATE FAILED: missing final GATE_SUMMARY passed=true certified=true" >&2
+    exit 1
+  fi
+else
+  if ! grep -q "^GATE_SUMMARY passed=true certified=false mode=functional " "${LOG_FILE}"; then
+    echo ""
+    echo "RELEASE GATE FAILED: missing functional GATE_SUMMARY passed=true certified=false" >&2
+    exit 1
+  fi
 fi
 
 if ! grep -q "GATE_SETTINGS_SETTLED .*pending_timer=false" "${LOG_FILE}"; then
@@ -269,5 +347,11 @@ if ! grep -q "settings_host_released=true" "${LOG_FILE}"; then
   exit 1
 fi
 
-echo ""
-echo "RELEASE GATE PASSED: All Glance v1.1.0 Apple M4 ceilings verified!"
+if [[ "${MODE}" == "final" ]]; then
+  echo ""
+  echo "RELEASE GATE PASSED: All Glance v1.2 Apple M4 ceilings verified; focus/cursor/key contract unchanged."
+else
+  echo ""
+  echo "FUNCTIONAL GATE PASSED: all stages and memory evidence reported; focus/cursor/key contract unchanged."
+  echo "NOT A RELEASE CERTIFICATION: run --final on a quiet host for the absolute deep/post ceilings."
+fi

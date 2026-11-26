@@ -134,7 +134,9 @@ mod imp {
             );
         }
         let class = builder.register();
-        let _ = FIRST_MOUSE_CLASS.set((class, superclass));
+        if FIRST_MOUSE_CLASS.set((class, superclass)).is_err() {
+            // Another caller registered the same subclass between the get and the set.
+        }
         FIRST_MOUSE_CLASS.get().map(|(class, _)| *class)
     }
 
