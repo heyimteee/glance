@@ -1576,6 +1576,8 @@ fn wire_overlay_command_sink(
         PlatformCommand::ReleaseOverlayKeys => {
             // Rune resigns the nonactivating panel key on macOS and drops layer-shell keyboard
             // interactivity on Wayland. The previous app was never activated and keeps running.
+            #[cfg(target_os = "macos")]
+            glance_macos::quicklook::close_preview();
             cmd_overlay.release_keys();
         }
         PlatformCommand::InitCalendar => {
@@ -1634,6 +1636,26 @@ fn wire_overlay_command_sink(
             }
             #[cfg(not(target_os = "macos"))]
             let _ = text;
+        }
+        PlatformCommand::PreviewShelfItem { entry } => {
+            // Space in the Shelf's explicit keyboard mode. The controller is alive only while
+            // the native panel is open; on close it releases its resources and asks the core
+            // whether the Shelf may take its keys back.
+            #[cfg(target_os = "macos")]
+            {
+                let overlay = cmd_overlay.clone();
+                let _ = glance_macos::quicklook::preview_shelf_entry(
+                    &entry,
+                    Box::new(move |resume_keys| {
+                        overlay.update(move |state, tx| {
+                            let _ = state
+                                .dispatch(PlatformEvent::ShelfQuickLookClosed { resume_keys }, tx);
+                        });
+                    }),
+                );
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = entry;
         }
         PlatformCommand::SaveShelf(items) => {
             #[cfg(target_os = "macos")]
@@ -1753,6 +1775,8 @@ fn wire_overlay_command_sink(
             open_or_focus_settings_from_overlay(&cmd_overlay, &cmd_settings, &cmd_phase, tab);
         }
         PlatformCommand::QuitApp => {
+            #[cfg(target_os = "macos")]
+            glance_macos::quicklook::close_preview();
             app_handle.quit();
         }
         PlatformCommand::SendMediaCommand { provider, command } => {

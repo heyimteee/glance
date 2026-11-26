@@ -949,6 +949,7 @@ impl NotchShellState {
             | PlatformCommand::SaveShelf(_)
             | PlatformCommand::ReadPasteboardText
             | PlatformCommand::WritePasteboardText { .. }
+            | PlatformCommand::PreviewShelfItem { .. }
             | PlatformCommand::PrepareShelfItem { .. }
             | PlatformCommand::RequestShelfThumbnail { .. }
             | PlatformCommand::RevealShelfItem { .. }
@@ -1135,6 +1136,21 @@ impl NotchShellState {
             return self.dispatch(PlatformEvent::EscapePressed, tx);
         }
         let plain_cmd = !event.mods.shift && !event.mods.alt && !event.mods.ctrl;
+        let plain_space = !event.mods.cmd
+            && !event.mods.shift
+            && !event.mods.alt
+            && !event.mods.ctrl
+            && event.key == Key::Text(" ".into());
+        // The Shelf is the notch's only keyboard mode; Space there asks the platform for the
+        // native Quick Look preview of the selected entry. Home, hover and media never reach it.
+        if plain_space
+            && self.machine.is_expanded()
+            && self.machine.active_tab() == NotchTab::Shelf
+            && self.machine.shelf().selected_id().is_some()
+        {
+            let _ = self.dispatch(PlatformEvent::ShelfQuickLookRequested, tx);
+            return true;
+        }
         // The Shelf is the notch's only keyboard mode; Cmd+V there asks the platform for the
         // bounded general-pasteboard text. Home, hover and media never reach this branch.
         if plain_cmd && self.machine.is_expanded() && self.machine.active_tab() == NotchTab::Shelf {
