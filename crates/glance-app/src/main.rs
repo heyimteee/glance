@@ -33,7 +33,7 @@ use glance_core::settings::SettingsAction;
 use glance_core::share::{ActiveShareSession, ShareTarget};
 #[cfg(target_os = "macos")]
 use glance_core::shelf::decode_base64;
-use glance_core::shelf::{ShelfItem, ShelfStore, ThumbnailImage};
+use glance_core::shelf::{ShelfEntry, ShelfStore, ThumbnailImage};
 use glance_core::telemetry::{
     GATE_SETTLE_MIN_MS, GATE_SETTLE_STEP_MS, MemoryTelemetry, ReleaseGateMetrics, SettleSample,
     StageSettlement, artwork_rgba_bytes, shelf_thumbnail_bytes,
@@ -452,32 +452,34 @@ fn rounded_box_alpha(x: f32, y: f32, w: f32, h: f32, r: f32) -> u8 {
     (coverage * 255.0).round() as u8
 }
 
-fn sample_populated_shelf_scene() -> (Vec<ShelfItem>, Vec<(String, ThumbnailImage)>) {
-    let photo = ShelfItem::from_path_with_meta(
+fn sample_populated_shelf_scene() -> (Vec<ShelfEntry>, Vec<(String, ThumbnailImage)>) {
+    let photo = ShelfEntry::from_path_with_meta(
         "/Users/tester/Pictures/Sunset-Coast.png",
         2_450_000,
         false,
         None,
     );
-    let pdf = ShelfItem::from_path_with_meta(
+    let pdf = ShelfEntry::from_path_with_meta(
         "/Users/tester/Documents/Q4-Roadmap.pdf",
         842_000,
         false,
         None,
     );
-    let code = ShelfItem::from_path_with_meta("/Users/tester/Code/shelf.rs", 14_200, false, None);
+    let code = ShelfEntry::from_path_with_meta("/Users/tester/Code/shelf.rs", 14_200, false, None);
     let folder =
-        ShelfItem::from_path_with_meta("/Users/tester/Projects/Design-Assets", 0, true, None);
+        ShelfEntry::from_path_with_meta("/Users/tester/Projects/Design-Assets", 0, true, None);
+    let note = ShelfEntry::text("Remember to ship the v1.2 Shelf\nText snippets stay bounded")
+        .expect("sample text shelf entry");
 
     let mut thumbs = Vec::new();
     if let Some(img) = sample_shelf_photo_thumbnail() {
-        thumbs.push((photo.id.clone(), img));
+        thumbs.push((photo.id().to_owned(), img));
     }
     if let Some(img) = sample_shelf_pdf_thumbnail() {
-        thumbs.push((pdf.id.clone(), img));
+        thumbs.push((pdf.id().to_owned(), img));
     }
 
-    (vec![photo, pdf, code, folder], thumbs)
+    (vec![note, photo, pdf, code, folder], thumbs)
 }
 
 /// Minimalist fine-art dusk horizon album cover: warm sandstone/terracotta sun disc suspended
@@ -1574,8 +1576,10 @@ fn wire_overlay_command_sink(
         PlatformCommand::SaveShelf(items) => {
             #[cfg(target_os = "macos")]
             {
-                let retained_paths: Vec<std::path::PathBuf> =
-                    items.iter().map(|item| item.path.clone()).collect();
+                let retained_paths: Vec<std::path::PathBuf> = items
+                    .iter()
+                    .filter_map(|item| item.path().map(|p| p.to_path_buf()))
+                    .collect();
                 glance_macos::drop::retain_cached_paths(&retained_paths);
                 with_lazy_shelf(&shelf_slot, &shelf_store, &cmd_overlay, |adapter| {
                     adapter.save_items(items);

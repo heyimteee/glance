@@ -15,7 +15,7 @@ use glance_core::media::{
     MediaProvider, MediaTrack, PlaybackState, RepeatMode, bound_rgba_and_extract_accent,
 };
 use glance_core::platform::PlatformCommand;
-use glance_core::shelf::ShelfItem;
+use glance_core::shelf::ShelfEntry;
 use glance_ui::music::{
     KEY_COMPACT_ART, KEY_COMPACT_ARTIST, KEY_COMPACT_SPECTRUM, KEY_COMPACT_TITLE, KEY_EXPANDED_ART,
     KEY_MUSIC_EMPTY_ROW, KEY_MUSIC_EMPTY_SUBTITLE, KEY_MUSIC_SEEK_BAR, KEY_MUSIC_SEEK_DURATION,
@@ -277,10 +277,10 @@ fn empty_media_state_is_centered_on_the_player_axis() {
 #[test]
 fn shelf_action_row_sits_above_a_cardless_full_width_file_list() {
     let (mut rt, _) = make_runtime(NotchTab::Shelf);
-    let items: Vec<ShelfItem> = (0..4)
-        .map(|i| ShelfItem::from_path(format!("/Users/tester/Files/file-{i}.pdf")))
+    let items: Vec<ShelfEntry> = (0..4)
+        .map(|i| ShelfEntry::from_path(format!("/Users/tester/Files/file-{i}.pdf")))
         .collect();
-    let ids: Vec<String> = items.iter().map(|item| item.id.clone()).collect();
+    let ids: Vec<String> = items.iter().map(|item| item.id().to_string()).collect();
     rt.update(|state, _tx| {
         state.set_shelf_scene(items, Vec::new());
     });

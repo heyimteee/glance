@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use glance_core::display::{NotchDimensions, NotchGeometry};
 use glance_core::machine::{NotchConfig, NotchPhase, NotchTab};
 use glance_core::platform::PlatformCommand;
-use glance_core::shelf::ShelfItem;
+use glance_core::shelf::ShelfEntry;
 use glance_ui::notch_shell::{KEY_TAB_ACTIVE_UNDERLINE, NotchShellState, on_key, poll, view};
 use glance_ui::theme;
 use rune::{ElementInfo, Env, Runtime};
@@ -27,8 +27,8 @@ fn make_runtime(tab: NotchTab) -> (Runtime<NotchShellState>, Arc<Mutex<Vec<Platf
                     guard.push(cmd);
                 }
             }));
-    let items: Vec<ShelfItem> = (0..2)
-        .map(|i| ShelfItem::from_path(format!("/Users/tester/Files/file-{i}.txt")))
+    let items: Vec<ShelfEntry> = (0..2)
+        .map(|i| ShelfEntry::from_path(format!("/Users/tester/Files/file-{i}.txt")))
         .collect();
     state.set_shelf_scene(items, Vec::new());
     state.set_scene_tab(tab);

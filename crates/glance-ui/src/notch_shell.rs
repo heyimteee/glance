@@ -20,7 +20,7 @@ use glance_core::motion::MotionSpec;
 use glance_core::platform::{PlatformCommand, PlatformEvent, TimerKind, TrayAction};
 use glance_core::presentation::ShellPresentation;
 use glance_core::share::{ActiveShareSession, ShareOutcome};
-use glance_core::shelf::{ShelfItem, ThumbnailImage};
+use glance_core::shelf::{ShelfEntry, ThumbnailImage};
 use glance_core::telemetry::set_shelf_thumbnail_bytes;
 use glance_core::wake::{WakeStage, WakeTrace};
 use rune::machine::{Attempt, Effects};
@@ -396,7 +396,7 @@ impl NotchShellState {
     /// headless `--scene` snapshots and UI tests. Drop state is configured separately.
     pub fn set_shelf_scene(
         &mut self,
-        items: Vec<ShelfItem>,
+        items: Vec<ShelfEntry>,
         thumbnails: Vec<(String, ThumbnailImage)>,
     ) {
         self.clear_shelf_pixels();

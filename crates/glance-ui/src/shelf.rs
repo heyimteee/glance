@@ -1,15 +1,16 @@
-//! Expanded File Shelf tab: one quiet top action row (AirDrop, count, paging, Send) above a
-//! clean full-width file list. Rows are separated by 1 px rules; a dashed 1 px outline marks the
-//! list as a drop target instead of a rounded card.
+//! Expanded Shelf tab: one quiet top action row (AirDrop, count, paging, Send) above a
+//! clean full-width list of files and text snippets. Rows are separated by 1 px rules; a dashed
+//! 1 px outline marks the list as a drop target instead of a rounded card.
 //!
-//! Native drag-out, System Share, AirDrop, right-click context menus and auto-close fencing are
-//! preserved. The view strictly avoids rounded/corner clips, blur passes and opacity transitions
-//! so Rune never allocates per-frame `Rgba16Float` offscreen layers during spring motion.
+//! Native drag-out (files as file URLs, text as plain text), System Share, AirDrop, right-click
+//! context menus, selection/transient paste highlight and auto-close fencing are preserved. The
+//! view strictly avoids rounded/corner clips, blur passes and opacity transitions so Rune never
+//! allocates per-frame `Rgba16Float` offscreen layers during spring motion.
 
 use glance_core::drop::{DropLayout, DropZone};
 use glance_core::platform::PlatformEvent;
 use glance_core::share::{ShareAnchor, ShareOutcome, ShareTarget};
-use glance_core::shelf::{ShelfFileCategory, ShelfItem};
+use glance_core::shelf::{ShelfEntry, ShelfFileCategory, ThumbnailImage};
 use rune::{
     Align, Color, Cursor, DragImage, DragItem, El, Icon, PopupItem, PopupMenu, SurfaceFit,
     Transition, col, el, memo, row, spacer, text,
@@ -38,6 +39,11 @@ pub const KEY_SHELF_PAGE_NEXT: &str = "shelf-page-next";
 const ACTION_ROW_HEIGHT: f32 = DropLayout::SHELF_ACTION_HEIGHT;
 const ITEM_ROW_HEIGHT: f32 = 22.0;
 
+/// Hairline accent for the currently selected Shelf row.
+const SELECTED_ROW_ACCENT_ALPHA: f32 = 0.45;
+/// Stronger hairline accent for rows staged by the latest paste (cleared on selection).
+const HIGHLIGHTED_ROW_ACCENT_ALPHA: f32 = 0.72;
+
 pub fn shelf_item_key(id: &str) -> String {
     format!("shelf-item-{id}")
 }
@@ -46,14 +52,45 @@ pub fn shelf_thumb_key(id: &str) -> String {
     format!("shelf-thumb-{id}")
 }
 
-/// One neutral glyph tint per category; the glyph carries the file-type identity.
+pub fn shelf_item_icon_key(id: &str) -> String {
+    format!("shelf-item-icon-{id}")
+}
+
+pub fn shelf_item_name_key(id: &str) -> String {
+    format!("shelf-item-name-{id}")
+}
+
+pub fn shelf_item_detail_key(id: &str) -> String {
+    format!("shelf-item-detail-{id}")
+}
+
+/// Builds the native drag payload for one Shelf entry.
+///
+/// Files keep their real file URL (with the bounded thumbnail preview when available); text
+/// snippets drag as plain text and never carry a path or generate a thumbnail.
+pub fn shelf_drag_item(entry: &ShelfEntry, thumbnail: Option<&ThumbnailImage>) -> Option<DragItem> {
+    match entry {
+        ShelfEntry::File(file) => {
+            let mut drag = DragItem::new().file(&file.path);
+            if let Some(thumb) = thumbnail
+                && let Some(img) = DragImage::rgba(thumb.width, thumb.height, &thumb.rgba)
+            {
+                drag = drag.image(img.size(48.0, 48.0));
+            }
+            Some(drag)
+        }
+        ShelfEntry::Text(text) => Some(DragItem::new().text(&text.text)),
+    }
+}
+
+/// One quiet glyph tint per category; text stays monochrome.
 fn category_tint(category: ShelfFileCategory) -> Color {
     match category {
         ShelfFileCategory::Image | ShelfFileCategory::Code => theme::notch::status_sage(),
         ShelfFileCategory::Document | ShelfFileCategory::Archive => theme::notch::status_sand(),
         ShelfFileCategory::Audio => theme::notch::status_clay(),
         ShelfFileCategory::Folder | ShelfFileCategory::Video => theme::notch::accent(),
-        ShelfFileCategory::Other => theme::notch::ink_secondary(),
+        ShelfFileCategory::Text | ShelfFileCategory::Other => theme::notch::ink_secondary(),
     }
 }
 
@@ -66,6 +103,7 @@ fn category_icon(category: ShelfFileCategory) -> &'static Icon {
         ShelfFileCategory::Video => &icons::FILE_VIDEO_ICON,
         ShelfFileCategory::Archive => &icons::FILE_ARCHIVE_ICON,
         ShelfFileCategory::Code => &icons::FILE_CODE_ICON,
+        ShelfFileCategory::Text => &icons::TEXT_QUOTE_ICON,
         ShelfFileCategory::Other => &icons::FILE_GENERIC_ICON,
     }
 }
@@ -81,7 +119,8 @@ pub fn view(state: &NotchShellState) -> El {
         KEY_SHELF_HEADER,
         (
             share.revision(),
-            shelf.items().len(),
+            shelf.file_count(),
+            shelf.text_count(),
             shelf.page(),
             drop_revision,
             motion.speed(),
@@ -115,10 +154,15 @@ fn build_action_row(state: &NotchShellState) -> El {
         .rejection()
         .filter(|rejection| rejection.zone() == DropZone::Shelf);
 
-    let count_label = match shelf.items().len() {
-        0 => String::from("Empty"),
-        1 => String::from("1 file"),
-        n => format!("{n} files"),
+    let files = shelf.file_count();
+    let texts = shelf.text_count();
+    let count_label = match (files, texts) {
+        (0, 0) => String::from("Empty"),
+        (1, 0) => String::from("1 file"),
+        (n, 0) => format!("{n} files"),
+        (0, 1) => String::from("1 text"),
+        (0, n) => format!("{n} texts"),
+        (files, texts) => format!("{} items", files + texts),
     };
 
     let mut header = row()
@@ -249,7 +293,7 @@ fn build_action_row(state: &NotchShellState) -> El {
 
     header = header.child(airdrop_action(state, share));
 
-    if !shelf.is_empty() {
+    if shelf.file_count() > 0 {
         header = header.child(
             el().key(KEY_SHELF_SHARE_ALL)
                 .size(18.0, 18.0)
@@ -280,7 +324,8 @@ fn build_action_row(state: &NotchShellState) -> El {
 }
 
 fn airdrop_action(state: &NotchShellState, share: &glance_core::share::ShareState) -> El {
-    let staged_count = state.machine().shelf().items().len();
+    // Text snippets have no file representation to AirDrop/share; only files count here.
+    let staged_count = state.machine().shelf().file_count();
     let drop_hovered = state.machine().drop().is_airdrop_highlighted();
     let active = share.active();
     let last_outcome = share.last_outcome();
@@ -524,7 +569,7 @@ fn empty_list_body(highlighted: bool) -> El {
         )
 }
 
-fn populated_list(state: &NotchShellState, items: &[ShelfItem]) -> El {
+fn populated_list(state: &NotchShellState, items: &[ShelfEntry]) -> El {
     let mut list = col()
         .key(KEY_SHELF_GRID)
         .w_full()
@@ -539,41 +584,84 @@ fn populated_list(state: &NotchShellState, items: &[ShelfItem]) -> El {
     list
 }
 
-fn shelf_item_row(state: &NotchShellState, item: &ShelfItem) -> El {
-    let (cat_icon, cat_color) = (category_icon(item.category), category_tint(item.category));
-    let preview = if let Some(pixels) = state.shelf_pixels(&item.id) {
-        el().key(shelf_thumb_key(&item.id))
-            .size(18.0, 18.0)
-            .radius(3.0)
-            .continuous_corners()
-            .pixels_fit(pixels, SurfaceFit::Fit)
+fn shelf_item_row(state: &NotchShellState, entry: &ShelfEntry) -> El {
+    let id = entry.id();
+    let category = entry.category();
+    let selected = state.machine().shelf().is_selected(id);
+    let highlighted = state.machine().shelf().is_highlighted(id);
+    let border_color = if highlighted {
+        theme::notch::accent().alpha(HIGHLIGHTED_ROW_ACCENT_ALPHA)
+    } else if selected {
+        theme::notch::accent().alpha(SELECTED_ROW_ACCENT_ALPHA)
     } else {
-        icons::icon(cat_icon, 16.0, cat_color)
+        theme::notch::hairline()
+    };
+    let fill = if highlighted {
+        theme::notch::accent_wash(0.12)
+    } else if selected {
+        theme::notch::accent_wash(0.06)
+    } else {
+        Color::TRANSPARENT
     };
 
-    let drag_id = item.id.clone();
-    let menu_id = item.id.clone();
+    let preview = match entry {
+        ShelfEntry::File(_) => {
+            if let Some(pixels) = state.shelf_pixels(id) {
+                el().key(shelf_thumb_key(id))
+                    .size(18.0, 18.0)
+                    .radius(3.0)
+                    .continuous_corners()
+                    .pixels_fit(pixels, SurfaceFit::Fit)
+            } else {
+                el().key(shelf_item_icon_key(id))
+                    .size(16.0, 16.0)
+                    .child(icons::icon(
+                        category_icon(category),
+                        16.0,
+                        category_tint(category),
+                    ))
+            }
+        }
+        ShelfEntry::Text(_) => {
+            el().key(shelf_item_icon_key(id))
+                .size(16.0, 16.0)
+                .child(icons::icon(
+                    &icons::TEXT_QUOTE_ICON,
+                    16.0,
+                    category_tint(category),
+                ))
+        }
+    };
+
+    let drag_id = id.to_owned();
+    let menu_id = id.to_owned();
+    let select_id = id.to_owned();
+    let is_text = entry.is_text();
 
     row()
-        .key(shelf_item_key(&item.id))
+        .key(shelf_item_key(id))
         .w_full()
         .h(ITEM_ROW_HEIGHT)
         .items_center()
         .gap(8.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], theme::notch::hairline())
+        .fill(fill)
+        .border_sides([0.0, 0.0, 1.0, 0.0], border_color)
         .hover(theme::notch::ink_primary().alpha(0.04))
         .press_scale(0.99)
         .cursor(Cursor::Grab)
         .transition(Transition::none())
+        .on_press_tx(move |s: &mut NotchShellState, tx| {
+            s.dispatch(
+                PlatformEvent::SelectShelfItem {
+                    id: select_id.clone(),
+                },
+                tx,
+            );
+        })
         .drag_out(move |s: &NotchShellState| {
-            let item = s.machine().shelf().get(&drag_id)?;
-            let mut drag = DragItem::new().file(&item.path);
-            if let Some(thumb) = s.machine().shelf().thumbnail(&drag_id)
-                && let Some(img) = DragImage::rgba(thumb.width, thumb.height, &thumb.rgba)
-            {
-                drag = drag.image(img.size(48.0, 48.0));
-            }
-            Some(drag)
+            let entry = s.machine().shelf().get(&drag_id)?;
+            let thumbnail = s.machine().shelf().thumbnail(&drag_id);
+            shelf_drag_item(entry, thumbnail)
         })
         .on_drag_start(|s: &mut NotchShellState, tx| {
             s.dispatch(PlatformEvent::SetCloseFence { fenced: true }, tx);
@@ -582,14 +670,24 @@ fn shelf_item_row(state: &NotchShellState, item: &ShelfItem) -> El {
             s.dispatch(PlatformEvent::SetCloseFence { fenced: false }, tx);
         })
         .on_secondary_press(move |s: &mut NotchShellState, press, tx| {
+            s.dispatch(
+                PlatformEvent::SelectShelfItem {
+                    id: menu_id.clone(),
+                },
+                tx,
+            );
             s.dispatch(PlatformEvent::SetCloseFence { fenced: true }, tx);
-            let menu = PopupMenu::new()
-                .item(PopupItem::new("airdrop", "AirDrop").symbol("airdrop"))
-                .item(PopupItem::new("share", "Share…").symbol("square.and.arrow.up"))
-                .separator()
-                .item(PopupItem::new("reveal", "Reveal in Finder").symbol("folder"))
-                .separator()
-                .item(PopupItem::new("remove", "Remove").symbol("trash"));
+            let menu = if is_text {
+                PopupMenu::new().item(PopupItem::new("remove", "Remove").symbol("trash"))
+            } else {
+                PopupMenu::new()
+                    .item(PopupItem::new("airdrop", "AirDrop").symbol("airdrop"))
+                    .item(PopupItem::new("share", "Share…").symbol("square.and.arrow.up"))
+                    .separator()
+                    .item(PopupItem::new("reveal", "Reveal in Finder").symbol("folder"))
+                    .separator()
+                    .item(PopupItem::new("remove", "Remove").symbol("trash"))
+            };
             let picked_id = menu_id.clone();
             let anchor = Some(ShareAnchor {
                 x: press.x,
@@ -632,7 +730,8 @@ fn shelf_item_row(state: &NotchShellState, item: &ShelfItem) -> El {
         })
         .child(preview)
         .child(
-            text(&item.display_name)
+            text(entry.display_name())
+                .key(shelf_item_name_key(id))
                 .font(theme::body(10.5, 500.0))
                 .color(theme::notch::ink_primary())
                 .grow(1.0)
@@ -640,7 +739,8 @@ fn shelf_item_row(state: &NotchShellState, item: &ShelfItem) -> El {
                 .truncate(),
         )
         .child(
-            text(item.subtitle_label())
+            text(entry.subtitle_label())
+                .key(shelf_item_detail_key(id))
                 .font(theme::body(9.0, 400.0))
                 .color(theme::notch::ink_tertiary())
                 .align(Align::End)

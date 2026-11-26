@@ -535,10 +535,13 @@ impl NotchMachine {
             PlatformEvent::ShelfItemsLoaded(items) => {
                 let mut effects = self.shelf.on_items_loaded(items);
                 if self.is_expanded() && self.active_tab == NotchTab::Shelf {
+                    effects.extend(self.shelf.on_tab_activated());
                     effects.extend(self.shelf.request_visible_thumbnails());
                 }
                 effects
             }
+            PlatformEvent::ShelfTextsPasted { texts } => self.on_shelf_texts_pasted(texts),
+            PlatformEvent::SelectShelfItem { id } => self.shelf.on_select_item(&id),
             PlatformEvent::ShelfItemPrepared {
                 id,
                 canonical_path,
@@ -617,7 +620,9 @@ impl NotchMachine {
         }
         self.active_tab = tab;
         if self.is_expanded() && tab == NotchTab::Shelf {
-            self.shelf.request_visible_thumbnails()
+            let mut effects = self.shelf.on_tab_activated();
+            effects.extend(self.shelf.request_visible_thumbnails());
+            effects
         } else {
             Effects::none()
         }
@@ -1044,18 +1049,45 @@ impl NotchMachine {
         }
     }
 
+    /// Stages pasted text, switches to the Shelf tab, reveals the notch, and keeps the new
+    /// items on page 0. Text never requests file preparation or QuickLook thumbnails.
+    fn on_shelf_texts_pasted(&mut self, texts: Vec<String>) -> Effects<PlatformCommand> {
+        if self.display_suspended {
+            return Effects::none();
+        }
+        let paste_effects = self.shelf.on_texts_pasted(texts);
+        if paste_effects.is_empty() {
+            return Effects::none();
+        }
+        self.drop.clear();
+        self.drop.clear_rejection();
+        self.active_tab = NotchTab::Shelf;
+        self.hovered = true;
+        let mut effects = if self.phase != NotchPhase::ExpandedNotch {
+            self.expand()
+        } else {
+            self.cancel_hover_leave()
+        };
+        effects.extend(paste_effects);
+        effects
+    }
+
     fn on_share_shelf_item(
         &mut self,
         id: &str,
         target: ShareTarget,
         anchor: Option<ShareAnchor>,
     ) -> Effects<PlatformCommand> {
-        let Some(item) = self.shelf.get(id) else {
+        let Some(file) = self
+            .shelf
+            .get(id)
+            .and_then(crate::shelf::ShelfEntry::as_file)
+        else {
             return Effects::none();
         };
         let spec = ShareFileSpec {
-            path: item.path.clone(),
-            bookmark_b64: item.bookmark_b64.clone(),
+            path: file.path.clone(),
+            bookmark_b64: file.bookmark_b64.clone(),
         };
         let share_effects = self.share.begin_share(target, vec![spec], anchor);
         if share_effects.is_empty() {
@@ -1075,9 +1107,10 @@ impl NotchMachine {
             .shelf
             .items()
             .iter()
-            .map(|item| ShareFileSpec {
-                path: item.path.clone(),
-                bookmark_b64: item.bookmark_b64.clone(),
+            .filter_map(crate::shelf::ShelfEntry::as_file)
+            .map(|file| ShareFileSpec {
+                path: file.path.clone(),
+                bookmark_b64: file.bookmark_b64.clone(),
             })
             .collect();
         let share_effects = self.share.begin_share(target, specs, anchor);
