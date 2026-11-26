@@ -150,7 +150,7 @@ fn expansion_trace_keeps_the_previous_shape_then_grows_with_content_on_the_first
     let (first, _) = rt
         .presented(KEY_NOTCH_SILHOUETTE)
         .expect("first expanded frame must show the shell");
-    rect_approx(first, [136.0, 0.0, 408.0, 38.0], 0.6);
+    rect_approx(first, [110.0, 0.0, 460.0, 38.0], 0.6);
     let body_first = element_rect(&rt, KEY_NOTCH_EXPANDED_BODY);
     assert!(
         (body_first[0] - 39.0).abs() <= 0.6

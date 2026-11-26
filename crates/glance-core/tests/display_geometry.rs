@@ -131,12 +131,28 @@ fn computes_closed_and_expanded_concave_notch_dimensions_and_hit_rects() {
     );
 
     let compact = NotchDimensions::compact_pill(geom);
-    assert_eq!(compact.total_width(), 408.0);
+    assert_eq!(compact.total_width(), 460.0);
+    assert_eq!(compact.core_width, 448.0);
+    assert_eq!((compact.core_width - geom.width) * 0.5, 123.0);
     assert_eq!(compact.height, 38.0);
     assert_eq!(compact.top_corner_radius, 6.0);
     assert_eq!(compact.bottom_corner_radius, 14.0);
     assert_eq!(NotchDimensions::warm_dormant_canvas_size(), (260.0, 44.0));
     assert_eq!(NotchDimensions::compact_pill_canvas_size(), (460.0, 52.0));
+}
+
+#[test]
+fn compact_pill_caps_at_the_retained_canvas_for_a_wider_hardware_notch() {
+    let wide = NotchGeometry {
+        width: 224.0,
+        height: 38.0,
+        has_hardware_notch: true,
+        menu_bar_height: 38.0,
+    };
+    let compact = NotchDimensions::compact_pill(wide);
+    assert_eq!(compact.total_width(), 460.0);
+    assert_eq!(compact.core_width, 448.0);
+    assert_eq!((compact.core_width - wide.width) * 0.5, 112.0);
 }
 
 #[test]

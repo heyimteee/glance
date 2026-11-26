@@ -268,32 +268,41 @@ fn headless_compact_pill_scene_renders_metal_png_and_exact_concave_bounds() {
 
     assert_rect_approx(
         find_element_rect(&tree, "notch-silhouette"),
-        [136.0, 0.0, 408.0, 38.0],
+        [110.0, 0.0, 460.0, 38.0],
         0.5,
     );
     assert_rect_approx(
         find_element_rect(&tree, "notch-shoulder-left"),
-        [136.0, 0.0, 6.0, 6.0],
+        [110.0, 0.0, 6.0, 6.0],
         0.5,
     );
     assert_rect_approx(
         find_element_rect(&tree, "notch-core"),
-        [142.0, 0.0, 396.0, 38.0],
+        [116.0, 0.0, 448.0, 38.0],
         0.5,
     );
     assert_rect_approx(
         find_element_rect(&tree, "notch-shoulder-right"),
-        [538.0, 0.0, 6.0, 6.0],
+        [564.0, 0.0, 6.0, 6.0],
         0.5,
     );
 
-    // Corrected compact interior: 3-bar synth on the left wing; the right-wing metadata group
-    // puts the cover on its left. The 202 pt camera housing spans x=239..441 in the 680 pt canvas.
+    // Widened compact interior: 3-bar synth + elapsed time on the left wing; the right-wing
+    // metadata group puts the cover on its left. The 202 pt camera housing spans x=239..441.
     let spectrum = find_element_rect(&tree, "music-compact-spectrum");
-    assert_rect_approx(spectrum, [154.0, 12.5, 11.5, 13.0], 0.5);
+    assert_rect_approx(spectrum, [128.0, 12.5, 11.5, 13.0], 0.5);
     assert!(
         spectrum[0] + spectrum[2] <= 239.0,
         "compact spectrum must clear the left housing edge: {spectrum:?}"
+    );
+    let time = find_element_rect(&tree, "music-compact-time");
+    assert!(
+        time[0] > spectrum[0] + spectrum[2],
+        "compact time must sit right of the spectrum: {time:?}"
+    );
+    assert!(
+        (time[0] + time[2] - 227.0).abs() <= 0.5,
+        "compact time must end 12 pt before the housing: {time:?}"
     );
     let art = find_element_rect(&tree, "music-compact-art");
     assert_rect_approx(art, [441.0, 7.0, 24.0, 24.0], 0.5);
@@ -400,7 +409,7 @@ fn headless_script_click_hover_and_escape_lifecycle_verified_end_to_end() {
     ]);
     assert_rect_approx(
         find_element_rect(&read_tree(&outside_tree), "notch-silhouette"),
-        [136.0, 0.0, 408.0, 38.0],
+        [110.0, 0.0, 460.0, 38.0],
         0.5,
     );
 
@@ -499,7 +508,7 @@ fn headless_first_grow_and_collapse_frames_keep_content_inside_the_shell() {
     let grow = read_tree(&grow_tree_path);
     assert_zero_blurs_and_warnings(&grow);
     let silhouette = find_element_rect(&grow, "notch-silhouette");
-    assert_rect_approx(silhouette, [136.0, 0.0, 408.0, 38.0], 0.6);
+    assert_rect_approx(silhouette, [110.0, 0.0, 460.0, 38.0], 0.6);
     assert!(
         has_element(&grow, "notch-expanded-body"),
         "the expanded body must already be mounted on the first visible grow frame"
@@ -835,10 +844,10 @@ fn headless_calendar_permission_and_empty_scenes_render_cleanly() {
 }
 
 #[test]
-fn headless_compact_music_scene_renders_mirrored_pill_with_cover_left_of_left_aligned_metadata() {
-    let tmp = TempDir::new("compact-metadata-left");
-    let snap = tmp.path().join("compact-metadata-left.png");
-    let tree_path = tmp.path().join("compact-metadata-left.json");
+fn headless_compact_music_scene_renders_widened_pill_with_time_and_left_aligned_metadata() {
+    let tmp = TempDir::new("compact-wing-time");
+    let snap = tmp.path().join("compact-wing-time.png");
+    let tree_path = tmp.path().join("compact-wing-time.json");
 
     run_glance(&[
         "--scene",
@@ -855,7 +864,7 @@ fn headless_compact_music_scene_renders_mirrored_pill_with_cover_left_of_left_al
 
     assert_rect_approx(
         find_element_rect(&tree, "notch-silhouette"),
-        [136.0, 0.0, 408.0, 38.0],
+        [110.0, 0.0, 460.0, 38.0],
         0.5,
     );
     assert_eq!(
@@ -864,14 +873,24 @@ fn headless_compact_music_scene_renders_mirrored_pill_with_cover_left_of_left_al
         "compact pill must expose the real source label to accessibility"
     );
     let core = find_element_rect(&tree, "notch-core");
+    assert_rect_approx(core, [116.0, 0.0, 448.0, 38.0], 0.5);
 
-    // Corrected row: synth → spacer → right-wing group with cover on the left, then the
+    // Widened row: synth + time → spacer → right-wing group with cover on the left, then
     // left-aligned title/artist to the right of the cover.
     let spectrum = find_element_rect(&tree, "music-compact-spectrum");
-    assert_rect_approx(spectrum, [154.0, 12.5, 11.5, 13.0], 0.5);
+    assert_rect_approx(spectrum, [128.0, 12.5, 11.5, 13.0], 0.5);
     assert!(
         spectrum[0] + spectrum[2] <= 239.0,
         "compact spectrum must clear the left housing edge: {spectrum:?}"
+    );
+    let time = find_element_rect(&tree, "music-compact-time");
+    assert!(
+        time[0] > spectrum[0] + spectrum[2],
+        "compact time must sit right of the spectrum: {time:?}"
+    );
+    assert!(
+        (time[0] + time[2] - 227.0).abs() <= 0.5,
+        "compact time must end 12 pt before the housing: {time:?}"
     );
     let art = find_element_rect(&tree, "music-compact-art");
     assert_rect_approx(art, [441.0, 7.0, 24.0, 24.0], 0.5);
@@ -879,21 +898,27 @@ fn headless_compact_music_scene_renders_mirrored_pill_with_cover_left_of_left_al
         art[0] >= 441.0,
         "compact art must clear the right housing edge: {art:?}"
     );
+    let meta = find_element_rect(&tree, "music-compact-meta");
+    assert!(
+        (meta[0] - 472.0).abs() <= 0.5 && (meta[2] - 80.0).abs() <= 0.5,
+        "compact metadata column must start at 472 with an 80 pt width: {meta:?}"
+    );
     let meta_left = art[0] + art[2] + 7.0;
     let meta_right = core[0] + core[2] - 12.0;
     for key in ["music-compact-title", "music-compact-artist"] {
-        let meta = find_element_rect(&tree, key);
+        let text = find_element_rect(&tree, key);
         assert!(
-            (meta[0] - meta_left).abs() <= 0.5,
-            "{key} must start 7 pt right of the cover: {meta:?}, art {art:?}"
+            (text[0] - meta_left).abs() <= 0.5,
+            "{key} must start 7 pt right of the cover: {text:?}, art {art:?}"
         );
         assert!(
-            meta[0] + meta[2] <= meta_right + 0.5,
-            "{key} must not overflow the inner padding: {meta:?}"
+            text[0] + text[2] <= meta_right + 0.5,
+            "{key} must not overflow the inner padding: {text:?}"
         );
     }
     assert_rect_contained_in(art, core, "music-compact-art");
     assert_rect_contained_in(spectrum, core, "music-compact-spectrum");
+    assert_rect_contained_in(time, core, "music-compact-time");
     for idx in 0..3 {
         let key = format!("music-spectrum-bar-{idx}");
         assert_rect_contained_in(find_element_rect(&tree, &key), core, &key);
@@ -1271,7 +1296,7 @@ fn headless_non_notched_display_and_fullscreen_auto_hidden_scenes_render_cleanly
     assert_zero_blurs_and_warnings(&ext_tree);
     assert_rect_approx(
         find_element_rect(&ext_tree, "notch-silhouette"),
-        [136.0, 0.0, 408.0, 32.0],
+        [110.0, 0.0, 460.0, 32.0],
         0.5,
     );
 
