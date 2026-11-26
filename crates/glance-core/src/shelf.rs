@@ -1545,6 +1545,67 @@ impl ShelfState {
         Effects::one(PlatformCommand::SaveShelf(self.items.clone()))
     }
 
+    /// Stages pasted file URLs: prepends, page 0, selects the first new file, highlights every
+    /// new file, requests security-scoped bookmark + thumbnail preparation for each, and saves.
+    ///
+    /// The paths come from the general pasteboard, so this only references the original file:
+    /// nothing is copied, moved, or deleted. Empty, duplicate, and already-staged URLs are
+    /// ignored; the 16-item cap is enforced like every other staging path.
+    pub(crate) fn on_files_pasted(&mut self, paths: Vec<PathBuf>) -> Effects<PlatformCommand> {
+        let mut added: Vec<ShelfEntry> = Vec::new();
+        for raw_path in paths {
+            if raw_path.as_os_str().is_empty() || added.len() >= SHELF_MAX_ITEMS {
+                continue;
+            }
+            let entry = ShelfEntry::from_path(&raw_path);
+            if self
+                .items
+                .iter()
+                .chain(added.iter())
+                .any(|existing| existing.same_content(&entry))
+            {
+                continue;
+            }
+            added.push(entry);
+        }
+
+        if added.is_empty() {
+            return Effects::none();
+        }
+
+        let mut effects = Effects::none();
+        let epoch = self.thumbnail_epoch;
+        for entry in &added {
+            if let Some(file) = entry.as_file() {
+                self.requested_thumbnails.insert(file.id.clone());
+                effects.push(PlatformCommand::PrepareShelfItem {
+                    id: file.id.clone(),
+                    path: file.path.clone(),
+                    epoch,
+                });
+            }
+        }
+
+        let new_ids: Vec<String> = added.iter().map(|entry| entry.id().to_owned()).collect();
+        added.append(&mut self.items);
+        self.items = added;
+        let _ = sanitize_entries(&mut self.items);
+        self.page = 0;
+        self.highlighted_ids = new_ids
+            .iter()
+            .filter(|id| self.items.iter().any(|item| item.id() == id.as_str()))
+            .cloned()
+            .collect();
+        self.selected_id = new_ids
+            .into_iter()
+            .find(|id| self.items.iter().any(|item| item.id() == id.as_str()));
+        let _ = self.retain_live_selection();
+        self.bump_revision();
+
+        effects.push(PlatformCommand::SaveShelf(self.items.clone()));
+        effects
+    }
+
     /// Selects a shelf row and clears the transient paste highlight.
     pub(crate) fn on_select_item(&mut self, id: &str) -> Effects<PlatformCommand> {
         if !self.items.iter().any(|item| item.id() == id) {

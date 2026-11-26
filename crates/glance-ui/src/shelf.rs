@@ -66,8 +66,13 @@ pub fn shelf_item_detail_key(id: &str) -> String {
 
 /// Builds the native drag payload for one Shelf entry.
 ///
-/// Files keep their real file URL (with the bounded thumbnail preview when available); text
-/// snippets drag as plain text and never carry a path or generate a thumbnail.
+/// Files keep the real `public.file-url` + `public.url` representations (with the bounded
+/// thumbnail preview when available). Rune's drag pasteboard adds the bare path as the plain
+/// text fallback for targets that cannot take a file URL; `DragItem::text` is deliberately not
+/// set here, so a file-aware app never receives a path string instead of the file. Drags are
+/// copy-only: the original Shelf entry and the file on disk are never moved or deleted.
+///
+/// Text snippets drag as plain text and never carry a path or generate a thumbnail.
 pub fn shelf_drag_item(entry: &ShelfEntry, thumbnail: Option<&ThumbnailImage>) -> Option<DragItem> {
     match entry {
         ShelfEntry::File(file) => {
