@@ -38,6 +38,23 @@ pub const SHELF_TEXT_TOTAL_MAX_BYTES: usize = 256 * 1024;
 /// Maximum characters retained in a text entry's derived first-line display name.
 pub const SHELF_TEXT_DISPLAY_NAME_MAX_CHARS: usize = 48;
 
+/// Decodes plain UTF-8 bytes (such as the general pasteboard's text flavor) into an exact
+/// Shelf text payload.
+///
+/// Empty, over-cap, and invalid UTF-8 input is rejected whole; it is never truncated. Keeping
+/// this rule here lets the macOS pasteboard adapter stay a thin `NSPasteboard` wrapper.
+pub fn decode_shelf_text_utf8(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() || bytes.len() > SHELF_TEXT_MAX_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes.to_vec()).ok()
+}
+
+/// Whether `text` may be written as a Shelf text payload (non-empty and within the 64 KiB cap).
+pub fn shelf_text_fits(text: &str) -> bool {
+    !text.is_empty() && text.len() <= SHELF_TEXT_MAX_BYTES
+}
+
 /// Strict maximum number of cached QuickLook thumbnails kept in memory simultaneously.
 pub const THUMBNAIL_MAX_ENTRIES: usize = 16;
 
@@ -252,7 +269,7 @@ impl ShelfText {
     /// Constructs a [`ShelfText`] when `text` is non-empty and within [`SHELF_TEXT_MAX_BYTES`].
     pub fn new(text: impl Into<String>) -> Option<Self> {
         let text = text.into();
-        if text.is_empty() || text.len() > SHELF_TEXT_MAX_BYTES {
+        if !shelf_text_fits(&text) {
             return None;
         }
         Some(Self {
@@ -266,7 +283,7 @@ impl ShelfText {
 
     /// Returns `true` when this text can legally live on the Shelf.
     pub fn is_valid(&self) -> bool {
-        !self.text.is_empty() && self.text.len() <= SHELF_TEXT_MAX_BYTES
+        shelf_text_fits(&self.text)
     }
 
     /// Recomputes the deterministic id, first-line display name, and character count.

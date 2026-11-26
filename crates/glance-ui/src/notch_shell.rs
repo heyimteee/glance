@@ -947,6 +947,8 @@ impl NotchShellState {
             | PlatformCommand::SetReminderCompleted { .. }
             | PlatformCommand::ShutdownCalendar
             | PlatformCommand::SaveShelf(_)
+            | PlatformCommand::ReadPasteboardText
+            | PlatformCommand::WritePasteboardText { .. }
             | PlatformCommand::PrepareShelfItem { .. }
             | PlatformCommand::RequestShelfThumbnail { .. }
             | PlatformCommand::RevealShelfItem { .. }
@@ -1133,6 +1135,24 @@ impl NotchShellState {
             return self.dispatch(PlatformEvent::EscapePressed, tx);
         }
         let plain_cmd = !event.mods.shift && !event.mods.alt && !event.mods.ctrl;
+        // The Shelf is the notch's only keyboard mode; Cmd+V there asks the platform for the
+        // bounded general-pasteboard text. Home, hover and media never reach this branch.
+        if plain_cmd && self.machine.is_expanded() && self.machine.active_tab() == NotchTab::Shelf {
+            if event.is_command('v') {
+                let _ = self.dispatch(PlatformEvent::ShelfPasteRequested, tx);
+                return true;
+            }
+            let selected_text = self
+                .machine
+                .shelf()
+                .selected_id()
+                .and_then(|id| self.machine.shelf().get(id))
+                .is_some_and(ShelfEntry::is_text);
+            if event.is_command('c') && selected_text {
+                let _ = self.dispatch(PlatformEvent::ShelfCopyRequested, tx);
+                return true;
+            }
+        }
         if plain_cmd && event.is_command(',') {
             let _ = self.dispatch(PlatformEvent::TrayAction(TrayAction::OpenSettings), tx);
             return true;
