@@ -159,30 +159,34 @@ fn compact_music_pill_renders_bounded_art_and_3bar_live_spectrum_inside_concave_
     assert_contained_in(art_rect, core_rect, KEY_COMPACT_ART);
     assert_contained_in(spec_rect, core_rect, KEY_COMPACT_SPECTRUM);
 
-    // Mirrored compact row: synth on the left wing, right-aligned metadata, art on the right.
+    // Mirrored compact row: synth on the left wing, then the metadata group on the right wing
+    // with the cover on its left and the right-aligned title/artist to the right of the cover.
     let housing_left = core_rect[0] + (core_rect[2] - 202.0) * 0.5;
     let housing_right = housing_left + 202.0;
+    let meta_right = core_rect[0] + core_rect[2] - 12.0;
     assert_eq!(spec_rect[0], core_rect[0] + 12.0);
     assert!(
         spec_rect[0] + spec_rect[2] <= housing_left,
         "compact spectrum must clear the left housing edge: {spec_rect:?}"
     );
-    assert_eq!(
-        art_rect[0] + art_rect[2],
-        core_rect[0] + core_rect[2] - 12.0
-    );
+    assert_eq!(art_rect, [housing_right, 7.0, 24.0, 24.0]);
     assert!(
         art_rect[0] >= housing_right,
         "compact art must clear the right housing edge: {art_rect:?}"
     );
     assert!(spec_rect[0] + spec_rect[2] < art_rect[0]);
+    let meta_left = art_rect[0] + art_rect[2] + 7.0;
     for (label, meta_rect) in [
         (KEY_COMPACT_TITLE, title_rect),
         (KEY_COMPACT_ARTIST, artist_rect),
     ] {
         assert!(
-            (meta_rect[0] + meta_rect[2] - (art_rect[0] - 7.0)).abs() <= 0.5,
-            "{label} must right-align before the 7 pt art gap: {meta_rect:?}, art {art_rect:?}"
+            meta_rect[0] >= meta_left - 0.5,
+            "{label} must sit 7 pt right of the cover: {meta_rect:?}, art {art_rect:?}"
+        );
+        assert!(
+            (meta_rect[0] + meta_rect[2] - meta_right).abs() <= 0.5,
+            "{label} must right-align at the inner padding: {meta_rect:?}"
         );
     }
     assert!(rt.elements().iter().all(|e| e.blur == 0.0));
@@ -631,8 +635,8 @@ fn no_artwork_source_renders_a_generated_initial_cover_instead_of_a_blank_card()
         .expect("a track without artwork must show the generated fallback cover");
     assert_eq!(
         fallback,
-        [502.0, 7.0, 24.0, 24.0],
-        "the generated compact fallback cover must sit at the far right"
+        [441.0, 7.0, 24.0, 24.0],
+        "the generated compact fallback cover must sit on the left of the right-wing metadata"
     );
 
     rt.update(|state, tx| {
