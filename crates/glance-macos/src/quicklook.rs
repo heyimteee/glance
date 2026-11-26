@@ -52,6 +52,7 @@ mod imp {
     use std::path::PathBuf;
     use std::ptr::NonNull;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use block2::RcBlock;
     use glance_core::shelf::{ShelfEntry, shelf_text_fits};
@@ -174,8 +175,12 @@ mod imp {
             return None;
         }
         let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
         let path = std::env::temp_dir().join(format!(
-            "glance-shelf-preview-{}-{seq}.txt",
+            "glance-shelf-preview-{}-{seq}-{nanos}.txt",
             std::process::id()
         ));
         let mut file = OpenOptions::new()
