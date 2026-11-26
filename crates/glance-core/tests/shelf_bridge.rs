@@ -6,7 +6,7 @@ use glance_core::drop::DropZone;
 use glance_core::machine::{NotchConfig, NotchPhase, NotchSession, NotchTab};
 use glance_core::platform::{FakePlatform, PlatformCommand, PlatformEvent, TimerKind};
 use glance_core::shelf::{
-    ShelfItem, THUMBNAIL_MAX_ENTRIES, THUMBNAIL_MAX_TOTAL_BYTES, ThumbnailImage,
+    SHELF_MAX_ITEMS, ShelfEntry, THUMBNAIL_MAX_ENTRIES, THUMBNAIL_MAX_TOTAL_BYTES, ThumbnailImage,
 };
 
 fn mbp_display() -> DisplayGeometry {
@@ -102,11 +102,11 @@ fn dropping_files_deduplicates_persists_prepares_bookmarks_and_supports_reveal_a
         "duplicate paths in a single drop must be deduplicated"
     );
     assert_eq!(
-        session.machine().shelf().items()[0].display_name,
+        session.machine().shelf().items()[0].display_name(),
         "Proposal.pdf"
     );
     assert_eq!(
-        session.machine().shelf().items()[1].display_name,
+        session.machine().shelf().items()[1].display_name(),
         "Design.png"
     );
 
@@ -138,7 +138,7 @@ fn dropping_files_deduplicates_persists_prepares_bookmarks_and_supports_reveal_a
     );
 
     // Async bookmark resolution attaches security-scoped bookmark & file size, triggering SaveShelf.
-    let id_1 = session.machine().shelf().items()[0].id.clone();
+    let id_1 = session.machine().shelf().items()[0].id().to_string();
     session.platform_mut().clear_commands();
     session.dispatch(PlatformEvent::ShelfItemPrepared {
         id: id_1.clone(),
@@ -148,10 +148,16 @@ fn dropping_files_deduplicates_persists_prepares_bookmarks_and_supports_reveal_a
         is_dir: false,
     });
     assert_eq!(
-        session.machine().shelf().items()[0].bookmark_b64.as_deref(),
+        session.machine().shelf().items()[0].bookmark_b64(),
         Some("Ym9va21hcms=")
     );
-    assert_eq!(session.machine().shelf().items()[0].file_size, 42_500);
+    assert_eq!(
+        session.machine().shelf().items()[0]
+            .as_file()
+            .expect("file")
+            .file_size,
+        42_500
+    );
     assert!(
         session
             .platform()
@@ -188,7 +194,7 @@ fn dropping_files_deduplicates_persists_prepares_bookmarks_and_supports_reveal_a
     session.dispatch(PlatformEvent::RemoveShelfItem { id: id_1.clone() });
     assert_eq!(session.machine().shelf().items().len(), 1);
     assert_eq!(
-        session.machine().shelf().items()[0].display_name,
+        session.machine().shelf().items()[0].display_name(),
         "Design.png"
     );
     assert_eq!(session.machine().shelf().thumbnail_cache_bytes(), 0);
@@ -206,8 +212,8 @@ fn deep_dormant_flushes_thumbnail_cache_to_zero_fences_stale_completions_and_rel
     let mut session = NotchSession::start(fast_config(), FakePlatform::new(vec![mbp_display()]));
 
     // Startup load while dormant must NOT eagerly request any QuickLook thumbnails.
-    let loaded_items: Vec<ShelfItem> = (0..18)
-        .map(|i| ShelfItem::from_path(format!("/Users/tester/Files/doc-{i:02}.pdf")))
+    let loaded_items: Vec<ShelfEntry> = (0..SHELF_MAX_ITEMS)
+        .map(|i| ShelfEntry::from_path(format!("/Users/tester/Files/doc-{i:02}.pdf")))
         .collect();
     session.platform_mut().clear_commands();
     session.dispatch(PlatformEvent::ShelfItemsLoaded(loaded_items.clone()));
@@ -234,12 +240,12 @@ fn deep_dormant_flushes_thumbnail_cache_to_zero_fences_stale_completions_and_rel
         "opening Shelf lazily requests visible thumbnails, got {requested}"
     );
 
-    // Fill 18 thumbnails -> strict 16-entry / 576 KiB cap holds.
+    // Fill the 16 shelf slots with thumbnails -> strict 16-entry / 576 KiB cap holds.
     let epoch_before = session.machine().shelf().thumbnail_epoch();
     for item in &loaded_items {
         let thumb = ThumbnailImage::try_new(96, 96, vec![0xAA; 96 * 96 * 4]).expect("96x96");
         session.dispatch(PlatformEvent::ShelfThumbnailReady {
-            id: item.id.clone(),
+            id: item.id().to_string(),
             epoch: epoch_before,
             thumbnail: thumb,
         });
@@ -270,7 +276,7 @@ fn deep_dormant_flushes_thumbnail_cache_to_zero_fences_stale_completions_and_rel
     // A stale thumbnail completion from before DeepDormant must be rejected cleanly!
     let stale_thumb = ThumbnailImage::try_new(64, 64, vec![1; 64 * 64 * 4]).expect("64x64");
     session.dispatch(PlatformEvent::ShelfThumbnailReady {
-        id: loaded_items[0].id.clone(),
+        id: loaded_items[0].id().to_string(),
         epoch: epoch_before,
         thumbnail: stale_thumb,
     });
@@ -354,14 +360,14 @@ fn dropping_files_onto_compact_pill_expands_onto_shelf_and_startup_load_merges_w
     );
     assert_eq!(session.machine().shelf().items().len(), 1);
     assert_eq!(
-        session.machine().shelf().items()[0].display_name,
+        session.machine().shelf().items()[0].display_name(),
         "Urgent.pdf"
     );
 
     // If async startup ShelfItemsLoaded lands afterward (including a duplicate of the dropped item),
     // the newly dropped item stays preserved at the front and persisted items merge deduplicated.
-    let persisted_old = ShelfItem::from_path("/Users/tester/Documents/Archive.zip");
-    let persisted_dup = ShelfItem::from_path(&dropped);
+    let persisted_old = ShelfEntry::from_path("/Users/tester/Documents/Archive.zip");
+    let persisted_dup = ShelfEntry::from_path(&dropped);
     session.platform_mut().clear_commands();
     session.dispatch(PlatformEvent::ShelfItemsLoaded(vec![
         persisted_dup,
@@ -374,8 +380,8 @@ fn dropping_files_onto_compact_pill_expands_onto_shelf_and_startup_load_merges_w
         2,
         "must merge without losing newly dropped file"
     );
-    assert_eq!(items[0].display_name, "Urgent.pdf");
-    assert_eq!(items[1].display_name, "Archive.zip");
+    assert_eq!(items[0].display_name(), "Urgent.pdf");
+    assert_eq!(items[1].display_name(), "Archive.zip");
     assert!(
         session
             .platform()

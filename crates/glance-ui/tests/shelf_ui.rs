@@ -5,13 +5,15 @@ use std::time::Duration;
 use glance_core::display::{NotchDimensions, NotchGeometry};
 use glance_core::machine::{NotchConfig, NotchPhase, NotchTab};
 use glance_core::platform::{PlatformCommand, PlatformEvent};
-use glance_core::shelf::{ShelfItem, ThumbnailImage};
+use glance_core::shelf::{ShelfEntry, ThumbnailImage};
 use glance_ui::notch_shell::{KEY_NOTCH_CORE, NotchShellState, on_key, poll, view};
 use glance_ui::shelf::{
     KEY_AIRDROP_DROP_ERROR, KEY_AIRDROP_SLOT, KEY_SHELF_DROP_ERROR, KEY_SHELF_EMPTY,
-    KEY_SHELF_GRID, KEY_SHELF_PAGE_NEXT, KEY_SHELF_PAGE_PREV, KEY_SHELF_SLOT, shelf_item_key,
-    shelf_thumb_key,
+    KEY_SHELF_GRID, KEY_SHELF_PAGE_NEXT, KEY_SHELF_PAGE_PREV, KEY_SHELF_SHARE_ALL, KEY_SHELF_SLOT,
+    shelf_drag_item, shelf_item_detail_key, shelf_item_icon_key, shelf_item_key,
+    shelf_item_name_key, shelf_thumb_key,
 };
+use glance_ui::theme;
 use rune::{Env, Runtime};
 
 fn make_runtime(
@@ -177,8 +179,8 @@ fn dropping_files_stages_cards_mounts_pixels_and_deep_dormant_releases_100_perce
     assert!(rt.state.machine().is_expanded());
     assert_eq!(rt.state.machine().shelf().items().len(), 2);
 
-    let id_a = rt.state.machine().shelf().items()[0].id.clone();
-    let id_b = rt.state.machine().shelf().items()[1].id.clone();
+    let id_a = rt.state.machine().shelf().items()[0].id().to_string();
+    let id_b = rt.state.machine().shelf().items()[1].id().to_string();
 
     let (grid, _) = rt.presented(KEY_SHELF_GRID).expect("shelf grid");
     let (card_a, _) = rt.presented(&shelf_item_key(&id_a)).expect("card a");
@@ -238,9 +240,9 @@ fn right_click_context_menu_fences_collapse_and_handles_reveal_cancel_and_remove
     };
     let (mut rt, commands) = make_runtime(config);
 
-    let item = ShelfItem::from_path("/Users/tester/Desktop/Report.pdf");
+    let item = ShelfEntry::from_path("/Users/tester/Desktop/Report.pdf");
     let thumb = ThumbnailImage::try_new(48, 48, vec![0xCC; 48 * 48 * 4]).expect("48x48");
-    let item_id = item.id.clone();
+    let item_id = item.id().to_string();
     rt.update(|state, _tx| {
         state.set_shelf_scene(vec![item], vec![(item_id.clone(), thumb)]);
     });
@@ -314,11 +316,11 @@ fn right_click_context_menu_fences_collapse_and_handles_reveal_cancel_and_remove
 fn tab_switching_and_shelf_pagination_work_cleanly_within_bounds() {
     let (mut rt, _) = make_runtime(NotchConfig::default());
 
-    let items: Vec<ShelfItem> = (0..6)
-        .map(|i| ShelfItem::from_path(format!("/Users/tester/Files/file-{i}.txt")))
+    let items: Vec<ShelfEntry> = (0..6)
+        .map(|i| ShelfEntry::from_path(format!("/Users/tester/Files/file-{i}.txt")))
         .collect();
-    let id_0 = items[0].id.clone();
-    let id_4 = items[4].id.clone();
+    let id_0 = items[0].id().to_string();
+    let id_4 = items[4].id().to_string();
 
     rt.update(|state, _tx| {
         state.set_shelf_scene(items, Vec::new());
@@ -365,8 +367,8 @@ fn staged_shelf_cards_enable_native_drag_out_and_stale_thumbnails_never_allocate
     };
     let (mut rt, _) = make_runtime(config);
 
-    let item = ShelfItem::from_path("/Users/tester/Desktop/Deck.key");
-    let item_id = item.id.clone();
+    let item = ShelfEntry::from_path("/Users/tester/Desktop/Deck.key");
+    let item_id = item.id().to_string();
     let item_key = shelf_item_key(&item_id);
 
     rt.update(|state, _tx| {
@@ -411,5 +413,159 @@ fn staged_shelf_cards_enable_native_drag_out_and_stale_thumbnails_never_allocate
         rt.state.shelf_pixels_len(),
         0,
         "stale-epoch thumbnail completion must never allocate a GPU Pixels handle"
+    );
+}
+
+#[test]
+fn text_shelf_rows_show_first_line_character_detail_and_drag_as_plain_text() {
+    let (mut rt, commands) = make_runtime(NotchConfig::default());
+
+    let entry = ShelfEntry::text("First line\nSecond line").expect("text entry");
+    let id = entry.id().to_string();
+    let expected_text = entry.text_contents().expect("text").to_owned();
+    rt.update(|state, _tx| {
+        state.set_shelf_scene(vec![entry], Vec::new());
+    });
+    rt.frame(1.0 / 120.0);
+
+    let name = rt
+        .elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some(shelf_item_name_key(&id).as_str()))
+        .expect("text row name");
+    assert_eq!(name.text.as_deref(), Some("First line"));
+    let detail = rt
+        .elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some(shelf_item_detail_key(&id).as_str()))
+        .expect("text row detail");
+    assert_eq!(detail.text.as_deref(), Some("22 characters"));
+
+    assert!(
+        rt.presented(&shelf_item_icon_key(&id)).is_some(),
+        "text rows must show a dedicated text glyph"
+    );
+    assert!(
+        rt.presented(&shelf_thumb_key(&id)).is_none(),
+        "text rows must never mount a thumbnail image"
+    );
+    assert_eq!(rt.state.shelf_pixels_len(), 0);
+
+    let row = rt
+        .elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some(shelf_item_key(&id).as_str()))
+        .expect("text row");
+    assert!(row.drag_out, "text rows must support native drag-out");
+
+    let drag = shelf_drag_item(
+        rt.state.machine().shelf().get(&id).expect("staged text"),
+        None,
+    )
+    .expect("text drag item");
+    assert_eq!(drag.plain_text(), Some(expected_text.as_str()));
+    assert!(
+        drag.paths().is_empty(),
+        "text drag must not carry a file URL"
+    );
+
+    assert!(
+        rt.presented(KEY_SHELF_SHARE_ALL).is_none(),
+        "a text-only shelf must not advertise file sharing"
+    );
+
+    let file = ShelfEntry::from_path("/Users/tester/Desktop/Notes.txt");
+    let file_drag = shelf_drag_item(&file, None).expect("file drag item");
+    assert_eq!(
+        file_drag.paths(),
+        &[PathBuf::from("/Users/tester/Desktop/Notes.txt")]
+    );
+
+    assert!(
+        !commands
+            .lock()
+            .expect("commands")
+            .iter()
+            .any(|command| matches!(
+                command,
+                PlatformCommand::PrepareShelfItem { .. }
+                    | PlatformCommand::RequestShelfThumbnail { .. }
+            )),
+        "rendering a text row must not request file preparation or thumbnails"
+    );
+}
+
+#[test]
+fn mixed_shelf_header_counts_files_and_text_items() {
+    let (mut rt, _) = make_runtime(NotchConfig::default());
+    let file = ShelfEntry::from_path("/Users/tester/Desktop/Report.pdf");
+    let text = ShelfEntry::text("snippet").expect("text");
+    rt.update(|state, _tx| {
+        state.set_shelf_scene(vec![file, text], Vec::new());
+    });
+    rt.frame(1.0 / 120.0);
+
+    let count = rt
+        .elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some("shelf-count"))
+        .expect("shelf count");
+    assert_eq!(count.text.as_deref(), Some("2 items"));
+}
+
+#[test]
+fn selecting_a_row_uses_the_monochrome_accent_hairline_and_clears_paste_highlight() {
+    let (mut rt, _) = make_runtime(NotchConfig::default());
+
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::ShelfTextsPasted {
+                texts: vec!["alpha".into(), "beta".into()],
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 120.0);
+
+    let alpha = ShelfEntry::text("alpha").expect("alpha").id().to_string();
+    let beta = ShelfEntry::text("beta").expect("beta").id().to_string();
+    assert_eq!(
+        rt.state.machine().shelf().selected_id(),
+        Some(alpha.as_str())
+    );
+    assert!(rt.state.machine().shelf().is_highlighted(&alpha));
+    assert!(rt.state.machine().shelf().is_highlighted(&beta));
+
+    let border = |rt: &Runtime<NotchShellState>, id: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some(shelf_item_key(id).as_str()))
+            .and_then(|el| el.border_color)
+    };
+    assert_eq!(
+        border(&rt, &beta),
+        Some(theme::notch::accent().alpha(0.72)),
+        "newly pasted rows use the stronger accent hairline"
+    );
+
+    click_key(&mut rt, &shelf_item_key(&beta));
+    step_seconds(&mut rt, 0.4);
+    assert_eq!(
+        rt.state.machine().shelf().selected_id(),
+        Some(beta.as_str())
+    );
+    assert!(
+        !rt.state.machine().shelf().is_highlighted(&alpha),
+        "selecting a row clears the transient paste highlight"
+    );
+    assert_eq!(
+        border(&rt, &beta),
+        Some(theme::notch::accent().alpha(0.45)),
+        "the selected row settles to the quiet accent hairline"
+    );
+    assert_eq!(
+        border(&rt, &alpha),
+        Some(theme::notch::hairline()),
+        "unselected rows fall back to the neutral hairline"
     );
 }

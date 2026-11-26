@@ -12,7 +12,7 @@ use crate::machine::NotchTab;
 use crate::media::{DecodedArtwork, MediaCommand, MediaProvider, MediaTrack};
 use crate::media_adapter::MediaHelperInfo;
 use crate::share::{ShareAnchor, ShareFileSpec, ShareTarget};
-use crate::shelf::{ShelfItem, ThumbnailImage};
+use crate::shelf::{ShelfEntry, ThumbnailImage};
 
 /// Timer categories scheduled by the core notch state machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -155,8 +155,13 @@ pub enum PlatformEvent {
     },
     /// User selected a specific expanded notch tab (`Home` or `Shelf`).
     SelectTab(NotchTab),
-    /// Startup-validated shelf items loaded from `shelf.json` (zero eager thumbnails).
-    ShelfItemsLoaded(Vec<ShelfItem>),
+    /// Startup-validated shelf entries (files and text) loaded from `shelf.json`
+    /// (zero eager thumbnails).
+    ShelfItemsLoaded(Vec<ShelfEntry>),
+    /// One or more text snippets were pasted into the Shelf (`Cmd+V` completion seam).
+    ShelfTextsPasted { texts: Vec<String> },
+    /// A Shelf row was clicked/selected (enters Shelf keyboard mode in #45).
+    SelectShelfItem { id: String },
     /// macOS worker finished resolving canonical path, file size, and security-scoped bookmark.
     ShelfItemPrepared {
         id: String,
@@ -275,8 +280,9 @@ pub enum PlatformCommand {
     SetReminderCompleted { id: String, completed: bool },
     /// Tear down EventKit store & observer when Calendar is disabled.
     ShutdownCalendar,
-    /// Atomically persist staged shelf bookmarks to `~/Library/Application Support/Glance/shelf.json`.
-    SaveShelf(Vec<ShelfItem>),
+    /// Atomically persist staged shelf files and text to
+    /// `~/Library/Application Support/Glance/shelf.json`.
+    SaveShelf(Vec<ShelfEntry>),
     /// Resolve canonical path, create a security-scoped `NSURL` bookmark, and kick off an
     /// epoch-fenced async QuickLook thumbnail (`<= 96×96` RGBA8) for a newly dropped file.
     PrepareShelfItem {
@@ -348,7 +354,7 @@ pub struct FakePlatform {
     exclude_from_capture: bool,
     menu_bar_icon_visible: bool,
     saved_configs: Vec<AppConfig>,
-    saved_shelf_snapshots: Vec<Vec<ShelfItem>>,
+    saved_shelf_snapshots: Vec<Vec<ShelfEntry>>,
     last_opened_settings_tab: Option<SettingsTab>,
     quit_requested: bool,
 }
@@ -457,7 +463,7 @@ impl FakePlatform {
         &self.saved_configs
     }
 
-    pub fn saved_shelf_snapshots(&self) -> &[Vec<ShelfItem>] {
+    pub fn saved_shelf_snapshots(&self) -> &[Vec<ShelfEntry>] {
         &self.saved_shelf_snapshots
     }
 

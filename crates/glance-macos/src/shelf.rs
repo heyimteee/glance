@@ -21,8 +21,8 @@ mod imp {
     use block2::RcBlock;
     use glance_core::platform::PlatformEvent;
     use glance_core::shelf::{
-        BookmarkValidation, ShelfItem, ShelfStore, THUMBNAIL_MAX_DIMENSION, ThumbnailImage,
-        clamped_thumbnail_dimensions, decode_base64, encode_base64, normalize_path,
+        BookmarkValidation, ShelfEntry, ShelfFile, ShelfStore, THUMBNAIL_MAX_DIMENSION,
+        ThumbnailImage, clamped_thumbnail_dimensions, decode_base64, encode_base64, normalize_path,
         unpremultiply_rgba_in_place,
     };
     use objc2::rc::Retained;
@@ -183,9 +183,9 @@ mod imp {
         })
     }
 
-    /// Validates one persisted [`ShelfItem`] on startup using macOS security-scoped bookmark
+    /// Validates one persisted [`ShelfFile`] on startup using macOS security-scoped bookmark
     /// resolution, refreshing stale bookmarks and pruning deleted or unresolvable files.
-    pub fn validate_shelf_item(item: &ShelfItem) -> BookmarkValidation {
+    pub fn validate_shelf_item(item: &ShelfFile) -> BookmarkValidation {
         if let Some(bytes) = item.bookmark_bytes()
             && let Ok(resolved) = resolve_security_scoped_bookmark(&bytes)
         {
@@ -237,7 +237,7 @@ mod imp {
 
     /// Loads `shelf.json`, validates/refreshes all macOS security-scoped bookmarks, prunes
     /// deleted files, and atomically rewrites `shelf.json` if anything changed.
-    pub fn load_and_validate_shelf_store(store: &ShelfStore) -> Vec<ShelfItem> {
+    pub fn load_and_validate_shelf_store(store: &ShelfStore) -> Vec<ShelfEntry> {
         let validated = store.load_and_validate(validate_shelf_item);
         if validated.dirty
             && let Err(err) = store.save(&validated.items)
@@ -405,7 +405,7 @@ mod imp {
             bookmark_b64: Option<String>,
             epoch: u64,
         },
-        SaveShelf(Vec<ShelfItem>),
+        SaveShelf(Vec<ShelfEntry>),
         Shutdown,
     }
 
@@ -459,7 +459,7 @@ mod imp {
             });
         }
 
-        pub fn save_items(&mut self, items: Vec<ShelfItem>) {
+        pub fn save_items(&mut self, items: Vec<ShelfEntry>) {
             if self.store.is_none() {
                 return;
             }

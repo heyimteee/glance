@@ -229,6 +229,13 @@ pub static FILE_DOC_ICON: Icon = Icon {
     body: r#"<path d="M5.2 2.8h6.2l3.4 3.4v10a1.4 1.4 0 0 1-1.4 1.4H5.2a1.4 1.4 0 0 1-1.4-1.4V4.2a1.4 1.4 0 0 1 1.4-1.4Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><line x1="6.8" y1="9.2" x2="12.4" y2="9.2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><line x1="6.8" y1="12.0" x2="12.4" y2="12.0" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><line x1="6.8" y1="14.6" x2="10.2" y2="14.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>"#,
 };
 
+/// Text snippet card glyph with three quiet text rules.
+pub static TEXT_QUOTE_ICON: Icon = Icon {
+    name: "glance.file.text",
+    view: 20.0,
+    body: r#"<rect x="3.2" y="3.4" width="13.6" height="13.2" rx="2.0" fill="none" stroke="currentColor" stroke-width="1.4"/><line x1="6.4" y1="7.2" x2="13.6" y2="7.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><line x1="6.4" y1="10.1" x2="13.6" y2="10.1" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><line x1="6.4" y1="13.0" x2="11.0" y2="13.0" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
+};
+
 /// Source code angle-brackets glyph.
 pub static FILE_CODE_ICON: Icon = Icon {
     name: "glance.file.code",
