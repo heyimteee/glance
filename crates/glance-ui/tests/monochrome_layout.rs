@@ -17,7 +17,8 @@ use glance_core::platform::PlatformCommand;
 use glance_core::shelf::ShelfItem;
 use glance_ui::music::{
     KEY_COMPACT_ART, KEY_COMPACT_ARTIST, KEY_COMPACT_SPECTRUM, KEY_COMPACT_TITLE, KEY_EXPANDED_ART,
-    KEY_MUSIC_SEEK_BAR, MEDIA_PANE_WIDTH, SEEK_TRACK_WIDTH,
+    KEY_MUSIC_SEEK_BAR, KEY_MUSIC_SEEK_DURATION, KEY_MUSIC_SEEK_ELAPSED, MEDIA_PANE_WIDTH,
+    PLAYER_CONTENT_WIDTH, SEEK_TRACK_WIDTH,
 };
 use glance_ui::notch_shell::{
     KEY_NOTCH_CONTENT, KEY_NOTCH_HEADER, KEY_NOTCH_PANE_DIVIDER, KEY_TAB_ACTIVE_UNDERLINE,
@@ -160,7 +161,7 @@ fn assert_contained(child: [f32; 4], parent: [f32; 4], label: &str) {
 }
 
 #[test]
-fn home_is_a_cardless_split_with_one_vertical_hairline_and_left_aligned_media() {
+fn home_is_a_cardless_split_with_one_vertical_hairline_and_centered_media() {
     let (rt, _) = make_runtime(NotchTab::Home);
 
     let content = rect(&rt, KEY_NOTCH_CONTENT);
@@ -189,16 +190,34 @@ fn home_is_a_cardless_split_with_one_vertical_hairline_and_left_aligned_media() 
         );
     }
 
-    // Art is 56 pt at a 4 pt radius; the seek row spans the media pane's full inner width.
+    // Art is 56 pt at a 4 pt radius; the player block is centered with equal 16 pt gutters.
     let art = rect(&rt, KEY_EXPANDED_ART);
-    assert_eq!(art, [57.0, 49.0, 56.0, 56.0]);
+    assert_eq!(art, [73.0, 49.0, 56.0, 56.0]);
     let seek = rect(&rt, KEY_MUSIC_SEEK_BAR);
-    assert_eq!(seek[2], SEEK_TRACK_WIDTH);
+    assert_eq!(seek, [109.0, 117.5, SEEK_TRACK_WIDTH, 14.0]);
+    assert_eq!(SEEK_TRACK_WIDTH, PLAYER_CONTENT_WIDTH - 60.0 - 12.0);
     assert_contained(seek, media, "seek");
-    let transport_x = rect(&rt, "music-btn-shuffle")[0];
+    let elapsed = rect(&rt, KEY_MUSIC_SEEK_ELAPSED);
+    let duration = rect(&rt, KEY_MUSIC_SEEK_DURATION);
+    let left_gutter = elapsed[0] - media[0];
+    let right_gutter = media[0] + media[2] - (duration[0] + duration[2]);
     assert!(
-        (transport_x - media[0]).abs() < 0.5,
-        "transport is left-aligned at the pane edge"
+        (left_gutter - right_gutter).abs() < 0.5 && (left_gutter - 16.0).abs() < 0.5,
+        "seek row must be centered with 16 pt gutters: left={left_gutter}, right={right_gutter}"
+    );
+
+    let first = rect(&rt, "music-btn-shuffle");
+    let last = rect(&rt, "music-btn-repeat");
+    let left_gap = first[0] - media[0];
+    let right_gap = media[0] + media[2] - (last[0] + last[2]);
+    assert!(
+        (left_gap - right_gap).abs() < 0.5 && (left_gap - 70.0).abs() < 0.5,
+        "transport must be centered: left={left_gap}, right={right_gap}"
+    );
+    let play = rect(&rt, "music-btn-play-pause");
+    assert!(
+        (play[0] + play[2] * 0.5 - (media[0] + media[2] * 0.5)).abs() < 0.5,
+        "the play disc must sit on the pane's center axis"
     );
 
     // Slim 24 pt header with a plain nav underline, not a segmented capsule.

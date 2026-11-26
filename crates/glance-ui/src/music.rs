@@ -37,6 +37,8 @@ pub const KEY_MUSIC_SOURCE_LABEL: &str = "music-source-label";
 pub const KEY_MUSIC_SEEK_BAR: &str = "music-seek-bar";
 pub const KEY_MUSIC_SEEK_FILL: &str = "music-seek-fill";
 pub const KEY_MUSIC_SEEK_THUMB: &str = "music-seek-thumb";
+pub const KEY_MUSIC_SEEK_ELAPSED: &str = "music-seek-elapsed";
+pub const KEY_MUSIC_SEEK_DURATION: &str = "music-seek-duration";
 pub const KEY_MUSIC_BTN_SHUFFLE: &str = "music-btn-shuffle";
 pub const KEY_MUSIC_BTN_PREV: &str = "music-btn-prev";
 pub const KEY_MUSIC_BTN_PLAY_PAUSE: &str = "music-btn-play-pause";
@@ -46,6 +48,15 @@ pub const KEY_MUSIC_BTN_REPEAT: &str = "music-btn-repeat";
 /// Width of the cardless media pane (`58%` of the expanded core's `566 pt` content row).
 pub const MEDIA_PANE_WIDTH: f32 = 322.0;
 
+/// Width of the player's centered content block inside [`MEDIA_PANE_WIDTH`].
+///
+/// The block is centered with equal `16 pt` gutters on both sides of the pane, so the art +
+/// meta row, seek row and transport share one optical axis without a card or divider.
+pub const PLAYER_CONTENT_WIDTH: f32 = 290.0;
+
+/// Gap between a time label and the seek track, on each side.
+const SEEK_ROW_GAP: f32 = 6.0;
+
 /// Exact compact 3-bar spectrum geometry.
 const SPECTRUM_BARS: usize = 3;
 const SPECTRUM_HEIGHT: f32 = 13.0;
@@ -54,8 +65,9 @@ const SPECTRUM_BAR_STRIDE: f32 = 4.5;
 const SPECTRUM_PAUSED_HEIGHTS: [f32; SPECTRUM_BARS] = [3.8, 5.2, 3.4];
 const SPECTRUM_DEFAULT_PLAYING_HEIGHTS: [f32; SPECTRUM_BARS] = [6.5, 11.0, 5.5];
 
-/// Seek track dimensions inside the expanded media pane (`322 pt` - `2 × 30 pt` labels - gaps).
-pub const SEEK_TRACK_WIDTH: f32 = 250.0;
+/// Seek track width inside the centered player block (`290 pt` minus labels and both gaps).
+pub const SEEK_TRACK_WIDTH: f32 =
+    PLAYER_CONTENT_WIDTH - 2.0 * SEEK_LABEL_WIDTH - 2.0 * SEEK_ROW_GAP;
 const SEEK_HIT_HEIGHT: f32 = 14.0;
 const SEEK_TRACK_HEIGHT: f32 = 2.0;
 const SEEK_TRACK_TOP: f32 = (SEEK_HIT_HEIGHT - SEEK_TRACK_HEIGHT) * 0.5;
@@ -492,7 +504,7 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
         .child(spectrum)
 }
 
-/// Renders the left-column expanded Home Music player wrapped in [`rune::memo`] so high-
+/// Renders the centered expanded Home Music player wrapped in [`rune::memo`] so high-
 /// frequency `Live` seek updates and unrelated animation frames skip rebuilding this subtree.
 pub fn expanded_player_view(state: &NotchShellState) -> El {
     let media = state.machine().media();
@@ -633,6 +645,7 @@ fn build_player_pane(state: &NotchShellState) -> El {
         );
 
     let elapsed_el = text("")
+        .key(KEY_MUSIC_SEEK_ELAPSED)
         .live_text(&visuals.elapsed_label)
         .font(theme::number(9.5, 500.0))
         .color(theme::notch::ink_secondary())
@@ -641,6 +654,7 @@ fn build_player_pane(state: &NotchShellState) -> El {
         .live_opacity(&visuals.seek_visual_opacity);
 
     let duration_el = text("")
+        .key(KEY_MUSIC_SEEK_DURATION)
         .live_text(&visuals.duration_label)
         .font(theme::number(9.5, 500.0))
         .color(theme::notch::ink_tertiary())
@@ -654,7 +668,7 @@ fn build_player_pane(state: &NotchShellState) -> El {
         .h(SEEK_HIT_HEIGHT)
         .items_center()
         .justify_between()
-        .gap(6.0)
+        .gap(SEEK_ROW_GAP)
         .child(elapsed_el)
         .child(seek_track)
         .child(duration_el)
@@ -664,7 +678,7 @@ fn build_player_pane(state: &NotchShellState) -> El {
             s.set_media_time_scrubber_layout(rect, tx);
         });
 
-    // Left-aligned transport with one white play disc and plain secondary glyphs.
+    // Centered transport with one white play disc and plain secondary glyphs.
     let active_tint = theme::notch::accent();
     let muted_tint = theme::notch::ink_tertiary();
 
@@ -746,7 +760,7 @@ fn build_player_pane(state: &NotchShellState) -> El {
         .w_full()
         .h(30.0)
         .items_center()
-        .justify_start()
+        .justify_center()
         .gap(14.0)
         .child(shuffle_btn)
         .child(prev_btn)
@@ -758,11 +772,19 @@ fn build_player_pane(state: &NotchShellState) -> El {
         .w(MEDIA_PANE_WIDTH)
         .h_full()
         .min_w(0.0)
-        .justify_between()
-        .gap(3.0)
-        .child(top_row)
-        .child(scrubber_row)
-        .child(transport_row)
+        .items_center()
+        .justify_center()
+        .child(
+            col()
+                .w(PLAYER_CONTENT_WIDTH)
+                .h_full()
+                .min_w(0.0)
+                .justify_between()
+                .gap(3.0)
+                .child(top_row)
+                .child(scrubber_row)
+                .child(transport_row),
+        )
 }
 
 fn transport_icon_button(
