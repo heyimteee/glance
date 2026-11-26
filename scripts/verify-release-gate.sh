@@ -4,8 +4,10 @@ set -euo pipefail
 # Automated Apple M4 v1.1.0 memory footprint, idle CPU, Settings GPU release, and 10-cycle
 # churn release gate against the real bundled `dist/Glance.app/Contents/MacOS/Glance`.
 # Cross-checks `procwatch::snapshot()` against macOS `/usr/bin/footprint --pid <pid>`.
-# Settings opens are sampled ~6.0 s in, after the one-shot settle frame's graphics pool has
-# reclaimed, so the process footprint and dirty-graphics checks describe the settled window.
+# Settings and compact are measured on the settled late plateau (>= 14 s, two readings within
+# 1 MB), because their first-paint Glance-owned graphics/IOAccelerator pool (up to ~55 MB on
+# Settings, 43-82 MB on compact) releases by 10-14 s. The early 6 s readings are kept only as
+# `GATE_SETTLE`/`GATE_SETTLE_CATEGORY` diagnostic evidence, never as retention.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_BIN="${ROOT_DIR}/dist/Glance.app/Contents/MacOS/Glance"
@@ -84,6 +86,43 @@ echo "=== /usr/bin/footprint Cross-Check ==="
 PROC_MB_FILE="${FP_DIR}/procwatch-mb.txt"
 sed -n 's/^GATE_STAGE stage=\([a-z_]*\) .*footprint_mb=\([0-9.]*\).*/\1 \2/p' "${LOG_FILE}" > "${PROC_MB_FILE}"
 
+# Reads one numeric column (in MB) from the /usr/bin/footprint category table.
+# $1 = file, $2 = exact category name (for example `Malloc Small`), $3 = value column
+# (1 = dirty, 5 = reclaimable). Categories are compared field-wise so `Malloc Small (empty)`
+# and the graphics variants never alias each other.
+fp_column_mb() {
+  local file="$1" category="$2" col="${3:-1}"
+  awk -v cat="${category}" -v col="${col}" '
+    {
+      name = $8
+      for (i = 9; i <= NF; i++) name = name " " $i
+      if (name == cat) {
+        v = $col; u = $(col + 1);
+        if (u == "GB") v *= 1024; else if (u == "KB") v /= 1024;
+        printf "%.2f", v; found = 1; exit
+      }
+    }
+    END { if (!found) printf "n/a" }
+  ' "${file}"
+}
+
+# Prints the settled category breakdown (heap is in the app's GATE_SETTLE line; these are the
+# /usr/bin/footprint categories) so a transient graphics pool is distinguishable from a stable
+# overage without changing any ceiling.
+emit_settle_categories() {
+  local stage="$1"
+  local file="${FP_DIR}/${stage}.txt"
+  [[ -f "${file}" ]] || return 0
+  local fp ios acc gfx gfx_recl malloc_small
+  fp="$(sed -n 's/.*phys_footprint: \([0-9][0-9]*\) MB.*/\1/p' "${file}" | head -n 1)"
+  ios="$(fp_column_mb "${file}" 'IOSurface')"
+  acc="$(fp_column_mb "${file}" 'IOAccelerator (graphics)')"
+  gfx="$(fp_column_mb "${file}" 'Owned physical footprint (unmapped) (graphics)' 1)"
+  gfx_recl="$(fp_column_mb "${file}" 'Owned physical footprint (unmapped) (graphics)' 5)"
+  malloc_small="$(fp_column_mb "${file}" 'Malloc Small')"
+  echo "GATE_SETTLE_CATEGORY stage=${stage} phys_footprint_mb=${fp:-n/a} iosurface_mb=${ios} ioaccelerator_mb=${acc} owned_graphics_dirty_mb=${gfx} owned_graphics_reclaimable_mb=${gfx_recl} malloc_small_mb=${malloc_small}"
+}
+
 CROSSCHECK_FAILED=0
 for stage in warm_dormant deep_dormant compact_music compact_music_warm expanded deep_dormant_pre_settings settings_open settings_open_warm settings_closed settings_closed_warm post_churn_deep_dormant; do
   if [[ -f "${FP_DIR}/${stage}.txt" ]]; then
@@ -140,6 +179,37 @@ done
 if [[ "${CROSSCHECK_FAILED}" -ne 0 ]]; then
   echo ""
   echo "RELEASE GATE FAILED: /usr/bin/footprint cross-check disagreed with procwatch or a ceiling" >&2
+  exit 1
+fi
+
+echo ""
+echo "=== Settled Category Diagnostic ==="
+for stage in warm_dormant deep_dormant compact_music_early compact_music settings_open_early settings_open settings_open_warm_early settings_open_warm post_churn_deep_dormant; do
+  emit_settle_categories "${stage}"
+done
+if grep -q "^GATE_HOST_BASELINE " "${LOG_FILE}"; then
+  grep "^GATE_HOST_BASELINE " "${LOG_FILE}"
+else
+  echo "  (missing GATE_HOST_BASELINE: host deep/warm baseline not recorded)" >&2
+fi
+
+# The settled-sample contract is part of the gate: a late plateau at >= 14 s with two readings
+# within 1 MB. Checking it before the exit status keeps a transient measurement race visibly
+# distinct from the retention/ceiling failures recorded by GATE_SUMMARY.
+SETTLE_CONTRACT_FAILED=0
+for stage in compact_music settings_open settings_open_warm; do
+  if ! grep -q "^GATE_SETTLE stage=${stage} .* settled=true" "${LOG_FILE}"; then
+    echo "  CROSS-CHECK FAILED: ${stage} never reached a settled plateau (>= 14 s, two readings within 1 MB)" >&2
+    SETTLE_CONTRACT_FAILED=1
+  fi
+done
+if ! grep -q "^GATE_HOST_BASELINE host=" "${LOG_FILE}"; then
+  echo "  CROSS-CHECK FAILED: host deep/warm baseline was not recorded" >&2
+  SETTLE_CONTRACT_FAILED=1
+fi
+if [[ "${SETTLE_CONTRACT_FAILED}" -ne 0 ]]; then
+  echo ""
+  echo "RELEASE GATE FAILED: settled-sample contract unmet (measurement race, not a ceiling breach)" >&2
   exit 1
 fi
 

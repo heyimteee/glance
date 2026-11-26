@@ -80,6 +80,91 @@ impl V1MemoryCeilings {
     }
 }
 
+/// Minimum elapsed time before the release gate accepts a retained-memory sample. The
+/// Settings first paint keeps a Glance-owned graphics/IOAccelerator pool for 10–14 s on the
+/// reference Apple silicon host, so anything earlier measures scratch, not retention.
+pub const GATE_SETTLE_MIN_MS: u64 = 14_000;
+
+/// Spacing between the two late readings that close a settled gate stage.
+pub const GATE_SETTLE_STEP_MS: u64 = 2_000;
+
+/// The two late readings must agree within this many MiB to count as a plateau.
+pub const GATE_SETTLE_TOLERANCE_MB: f64 = 1.0;
+
+/// One timestamped footprint reading taken by the release gate.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SettleSample {
+    /// Milliseconds since the stage was entered (window open, compact reveal, ...).
+    pub elapsed_ms: u64,
+    /// `procwatch` physical footprint in MiB.
+    pub footprint_mb: f64,
+}
+
+/// Evidence for one release-gate stage measured on the settled plateau.
+///
+/// The legacy early sample is kept so a transient-only excursion (first paint above a
+/// ceiling that releases before the plateau) is distinguishable from a stable overage.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct StageSettlement {
+    /// Footprint at the early diagnostic sample (for example 6 s), when one was taken.
+    pub early_mb: Option<f64>,
+    /// Footprint at the measured late reading (0.0 when no late reading exists).
+    pub measured_mb: f64,
+    /// Absolute difference between the last two late readings (`None` without a pair).
+    pub spread_mb: Option<f64>,
+    /// Elapsed time of the measured late reading.
+    pub elapsed_ms: u64,
+    /// True when both late readings are at/after [`GATE_SETTLE_MIN_MS`], at least
+    /// [`GATE_SETTLE_STEP_MS`] apart, and within [`GATE_SETTLE_TOLERANCE_MB`].
+    pub settled: bool,
+}
+
+impl StageSettlement {
+    /// Evaluates the settled-sample contract for `samples` (oldest first).
+    pub fn from_samples(early_mb: Option<f64>, samples: &[SettleSample]) -> Self {
+        let Some(last) = samples.last() else {
+            return Self {
+                early_mb,
+                ..Self::default()
+            };
+        };
+        let previous = samples.len().checked_sub(2).map(|idx| samples[idx]);
+        let spread_mb = previous.map(|prev| (last.footprint_mb - prev.footprint_mb).abs());
+        let settled = previous.is_some_and(|prev| {
+            prev.elapsed_ms >= GATE_SETTLE_MIN_MS
+                && last.elapsed_ms >= GATE_SETTLE_MIN_MS
+                && last.elapsed_ms.saturating_sub(prev.elapsed_ms) >= GATE_SETTLE_STEP_MS
+                && spread_mb.is_some_and(|spread| spread <= GATE_SETTLE_TOLERANCE_MB)
+        });
+        Self {
+            early_mb,
+            measured_mb: last.footprint_mb,
+            spread_mb,
+            elapsed_ms: last.elapsed_ms,
+            settled,
+        }
+    }
+
+    /// How much of the early reading released before the plateau (0 when it was already flat).
+    pub fn transient_release_mb(&self) -> f64 {
+        if self.elapsed_ms == 0 {
+            return 0.0;
+        }
+        match self.early_mb {
+            Some(early) => (early - self.measured_mb).max(0.0),
+            None => 0.0,
+        }
+    }
+
+    /// True when the early sample crossed `ceiling_mb` only because of unreleased scratch:
+    /// the settled plateau is within the ceiling and the early reading was above it.
+    pub fn is_transient_only_over(&self, ceiling_mb: f64) -> bool {
+        self.settled
+            && self.measured_mb <= ceiling_mb
+            && self.early_mb.is_some_and(|early| early > ceiling_mb)
+    }
+}
+
 /// Color-coded budget health derived from `footprint_mb / active_ceiling_mb`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BudgetHealth {
@@ -212,14 +297,20 @@ pub struct ReleaseGateMetrics {
     pub deep_dormant_warmed_mb: f64,
     pub warm_dormant_mb: f64,
     pub compact_music_mb: f64,
+    /// Settled-sample evidence for [`Self::compact_music_mb`] (late plateau + spread).
+    pub compact_music_settlement: StageSettlement,
     pub expanded_mb: f64,
     /// Settings window visible with the on-demand Memory tab sample; no periodic repaint.
     pub settings_open_mb: f64,
+    /// Settled-sample evidence for [`Self::settings_open_mb`].
+    pub settings_open_settlement: StageSettlement,
     /// Value the Memory tab showed as `CURRENT FOOTPRINT` when the gate sampled. `None` while
     /// the window is still measuring (first-paint peak withheld), which fails the gate.
     pub settings_displayed_mb: Option<f64>,
     /// Second Settings open, proving the on-demand path does not grow.
     pub settings_open_warm_mb: f64,
+    /// Settled-sample evidence for [`Self::settings_open_warm_mb`].
+    pub settings_open_warm_settlement: StageSettlement,
     /// True when the settled Settings window has no pending telemetry wake.
     pub settings_idle_no_timer: bool,
     /// Idle CPU of the open Settings window after its one-shot settle sample has fired.
@@ -247,6 +338,33 @@ pub struct GateCheck {
 pub struct ReleaseGateResult {
     pub passed: bool,
     pub checks: Vec<GateCheck>,
+}
+
+/// Builds the gate check that guards the settled-sample contract for one stage.
+fn settlement_check(name: &'static str, settlement: &StageSettlement) -> GateCheck {
+    let spread = settlement
+        .spread_mb
+        .map_or_else(|| String::from("n/a"), |spread| format!("{spread:.2} MB"));
+    let measured = if settlement.settled {
+        format!(
+            "settled {:.2} MB, spread {spread} @ {} ms",
+            settlement.measured_mb, settlement.elapsed_ms
+        )
+    } else if settlement.elapsed_ms == 0 {
+        String::from("no late sample")
+    } else {
+        format!("unsettled, spread {spread} @ {} ms", settlement.elapsed_ms)
+    };
+    GateCheck {
+        name,
+        measured,
+        ceiling: format!(
+            ">= {:.0} s and <= {:.1} MB spread",
+            GATE_SETTLE_MIN_MS as f64 / 1000.0,
+            GATE_SETTLE_TOLERANCE_MB
+        ),
+        passed: settlement.settled,
+    }
 }
 
 impl ReleaseGateMetrics {
@@ -277,6 +395,7 @@ impl ReleaseGateMetrics {
                 ceiling: format!("<= {:.1} MB", V1MemoryCeilings::COMPACT_MUSIC_MB),
                 passed: self.compact_music_mb <= V1MemoryCeilings::COMPACT_MUSIC_MB,
             },
+            settlement_check("Compact Settled Sample", &self.compact_music_settlement),
             GateCheck {
                 name: "Expanded Notch Footprint",
                 measured: format!("{:.2} MB", self.expanded_mb),
@@ -289,6 +408,7 @@ impl ReleaseGateMetrics {
                 ceiling: format!("<= {:.1} MB", V1MemoryCeilings::SETTINGS_OPEN_MB),
                 passed: self.settings_open_mb <= V1MemoryCeilings::SETTINGS_OPEN_MB,
             },
+            settlement_check("Settings Settled Sample", &self.settings_open_settlement),
             GateCheck {
                 name: "Settings Displayed Footprint",
                 measured: self
@@ -305,6 +425,10 @@ impl ReleaseGateMetrics {
                 ceiling: format!("<= {:.1} MB", V1MemoryCeilings::SETTINGS_OPEN_MB),
                 passed: self.settings_open_warm_mb <= V1MemoryCeilings::SETTINGS_OPEN_MB,
             },
+            settlement_check(
+                "Settings Warm Settled Sample",
+                &self.settings_open_warm_settlement,
+            ),
             GateCheck {
                 name: "Settings Idle Telemetry Timer",
                 measured: if self.settings_idle_no_timer {
