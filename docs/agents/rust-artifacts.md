@@ -45,15 +45,20 @@ Install once on the Mac:
 scripts/install-macos-prune-rust.sh
 ```
 
-That creates `~/Library/LaunchAgents/com.heyimteee.glance.prune-rust.plist` and runs:
+That creates `~/Library/LaunchAgents/com.heyimteee.glance.prune-rust.plist` and installs a
+stable copy of the script at
+`~/Library/Application Support/com.heyimteee.glance/prune-rust-artifacts.sh` (so deleting a
+release worktree cannot break the job). It runs:
 
 ```sh
-scripts/prune-rust-artifacts.sh --apply --age-days 7 \
+prune-rust-artifacts.sh --apply --age-days 7 \
   --keep glance-target-v12-base --quiet
 ```
 
 every **Sunday at 03:30 local**, with logs in `~/Library/Logs/glance-prune-rust.log`.
-The current/active target is skipped even if it is older than the age.
+The current/active target is skipped even if it is older than the age. Re-run
+`scripts/install-macos-prune-rust.sh` after changing the prune script to refresh the
+installed copy.
 
 ## Gate hook
 

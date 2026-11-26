@@ -13,18 +13,24 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SCRIPT="$ROOT/scripts/prune-rust-artifacts.sh"
+SOURCE="$ROOT/scripts/prune-rust-artifacts.sh"
 LABEL="com.heyimteee.glance.prune-rust"
 PLIST="$HOME/Library/LaunchAgents/${LABEL}.plist"
 LOG="$HOME/Library/Logs/glance-prune-rust.log"
+# Install a stable copy outside the worktree: release worktrees and branches come
+# and go, but the weekly job must keep working.
+INSTALL_DIR="$HOME/Library/Application Support/com.heyimteee.glance"
+SCRIPT="$INSTALL_DIR/prune-rust-artifacts.sh"
 
-if [ ! -f "$SCRIPT" ]; then
-    echo "missing $SCRIPT" >&2
+if [ ! -f "$SOURCE" ]; then
+    echo "missing $SOURCE" >&2
     exit 1
 fi
-chmod +x "$SCRIPT"
+chmod +x "$SOURCE"
 
-mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs" "$INSTALL_DIR"
+cp "$SOURCE" "$SCRIPT"
+chmod +x "$SCRIPT"
 
 cat > "$PLIST" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -75,6 +81,7 @@ launchctl enable "gui/$(id -u)/${LABEL}" >/dev/null 2>&1 || true
 
 echo "installed ${LABEL}"
 echo "  schedule: Sunday 03:30 local"
+echo "  source:   ${SOURCE}"
 echo "  script:   ${SCRIPT}"
 echo "  log:      ${LOG}"
 echo "  dry-run:  ${SCRIPT} --dry-run"
