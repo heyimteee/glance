@@ -171,6 +171,13 @@ pub enum PlatformEvent {
     /// The user pressed `Cmd+C` in Shelf keyboard mode; the platform adapter should write the
     /// selected Shelf payload to the general pasteboard.
     ShelfCopyRequested,
+    /// The user pressed Space in Shelf keyboard mode; the platform adapter should open the
+    /// native Quick Look panel for the selected entry.
+    ShelfQuickLookRequested,
+    /// The native Quick Look panel closed. `resume_keys` is `true` only while Glance still owns
+    /// the keyboard session (the previous app never lost focus); a close caused by the user
+    /// switching apps passes `false` so the Shelf does not steal the keys back.
+    ShelfQuickLookClosed { resume_keys: bool },
     /// A Shelf row was clicked/selected (enters Shelf keyboard mode in #45).
     SelectShelfItem { id: String },
     /// macOS worker finished resolving canonical path, file size, and security-scoped bookmark.
@@ -305,6 +312,10 @@ pub enum PlatformCommand {
     /// representations, with the path as the `public.utf8-plain-text` fallback for text-only
     /// targets (`Cmd+C` on a selected file).
     WritePasteboardFiles { items: Vec<ShareFileSpec> },
+    /// Open the native `QLPreviewPanel` for one selected Shelf entry. File entries preview
+    /// through their security-scoped URL; text entries preview through a bounded temporary
+    /// `.txt` that is removed when the panel closes.
+    PreviewShelfItem { entry: Box<ShelfEntry> },
     /// Resolve canonical path, create a security-scoped `NSURL` bookmark, and kick off an
     /// epoch-fenced async QuickLook thumbnail (`<= 96×96` RGBA8) for a newly dropped file.
     PrepareShelfItem {
@@ -586,6 +597,7 @@ impl PlatformBridge for FakePlatform {
             | PlatformCommand::ReadShelfPasteboard
             | PlatformCommand::WritePasteboardText { .. }
             | PlatformCommand::WritePasteboardFiles { .. }
+            | PlatformCommand::PreviewShelfItem { .. }
             | PlatformCommand::InitCalendar
             | PlatformCommand::RequestCalendarAccess
             | PlatformCommand::RefreshCalendar { .. }

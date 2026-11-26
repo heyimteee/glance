@@ -749,3 +749,96 @@ fn selecting_a_row_uses_the_monochrome_accent_hairline_and_clears_paste_highligh
         "unselected rows fall back to the neutral hairline"
     );
 }
+
+#[test]
+fn space_opens_the_native_preview_only_in_the_shelf_keyboard_mode() {
+    let (mut rt, commands) = make_runtime(NotchConfig::default());
+    let file = ShelfEntry::from_path("/Users/tester/Desktop/Report.pdf");
+    let text = "Remember to ship the Quick Look preview";
+    let snippet = ShelfEntry::text(text).expect("text");
+    let text_id = snippet.id().to_string();
+    rt.update(|state, tx| {
+        state.set_shelf_scene(vec![file, snippet.clone()], Vec::new());
+        let _ = state.dispatch(
+            PlatformEvent::SelectShelfItem {
+                id: text_id.clone(),
+            },
+            tx,
+        );
+    });
+
+    commands.lock().expect("commands lock").clear();
+    rt.key(KeyEvent {
+        key: Key::Text(" ".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 120.0);
+    assert!(
+        commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::PreviewShelfItem {
+                entry: Box::new(snippet.clone())
+            }),
+        "Space on the selected Shelf entry must open the native Quick Look preview"
+    );
+
+    // A modifier turns Space into someone else's shortcut.
+    commands.lock().expect("commands lock").clear();
+    rt.key(KeyEvent {
+        key: Key::Text(" ".into()),
+        mods: Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 120.0);
+    assert!(
+        !commands
+            .lock()
+            .expect("commands lock")
+            .iter()
+            .any(|command| matches!(command, PlatformCommand::PreviewShelfItem { .. })),
+        "Shift+Space must not open Quick Look"
+    );
+
+    // Home is mouse-only, even with a live selection.
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::SelectShelfItem { id: text_id }, tx);
+        let _ = state.dispatch(PlatformEvent::SelectTab(NotchTab::Home), tx);
+    });
+    commands.lock().expect("commands lock").clear();
+    rt.key(KeyEvent {
+        key: Key::Text(" ".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 120.0);
+    assert!(
+        !commands
+            .lock()
+            .expect("commands lock")
+            .iter()
+            .any(|command| matches!(command, PlatformCommand::PreviewShelfItem { .. })),
+        "Home must never open Quick Look"
+    );
+
+    // Nor does a hidden notch.
+    rt.update(|state, _tx| {
+        state.set_scene_tab(NotchTab::Shelf);
+        state.set_scene_phase(NotchPhase::WarmDormant);
+    });
+    commands.lock().expect("commands lock").clear();
+    rt.key(KeyEvent {
+        key: Key::Text(" ".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 120.0);
+    assert!(
+        !commands
+            .lock()
+            .expect("commands lock")
+            .iter()
+            .any(|command| matches!(command, PlatformCommand::PreviewShelfItem { .. })),
+        "a hidden notch must not open Quick Look"
+    );
+}

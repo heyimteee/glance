@@ -544,6 +544,10 @@ impl NotchMachine {
             PlatformEvent::ShelfFilesPasted { paths } => self.on_shelf_files_pasted(paths),
             PlatformEvent::ShelfPasteRequested => self.on_shelf_paste_requested(),
             PlatformEvent::ShelfCopyRequested => self.on_shelf_copy_requested(),
+            PlatformEvent::ShelfQuickLookRequested => self.on_shelf_quicklook_requested(),
+            PlatformEvent::ShelfQuickLookClosed { resume_keys } => {
+                self.on_shelf_quicklook_closed(resume_keys)
+            }
             PlatformEvent::SelectShelfItem { id } => {
                 let mut effects = self.shelf.on_select_item(&id);
                 // Clicking a Shelf row selects it and enters the same explicit keyboard mode as
@@ -1097,6 +1101,36 @@ impl NotchMachine {
                     }],
                 })
             }
+        }
+    }
+
+    /// Space in the open Shelf previews exactly the selected entry; Home, hidden notches, and
+    /// empty shelves are silent. The entry is cloned once (text stays within its 64 KiB cap).
+    fn on_shelf_quicklook_requested(&mut self) -> Effects<PlatformCommand> {
+        if !self.is_expanded() || self.active_tab != NotchTab::Shelf {
+            return Effects::none();
+        }
+        let Some(entry) = self
+            .shelf
+            .selected_id()
+            .and_then(|id| self.shelf.get(id))
+            .cloned()
+        else {
+            return Effects::none();
+        };
+        Effects::one(PlatformCommand::PreviewShelfItem {
+            entry: Box::new(entry),
+        })
+    }
+
+    /// The native panel closed. Only when Glance still owns the keyboard session and the Shelf
+    /// keyboard mode is still open does the panel take the keys again; closing because the user
+    /// switched away must never steal them back.
+    fn on_shelf_quicklook_closed(&mut self, resume_keys: bool) -> Effects<PlatformCommand> {
+        if resume_keys && self.is_expanded() && self.active_tab == NotchTab::Shelf {
+            Effects::one(PlatformCommand::RequestOverlayKeys)
+        } else {
+            Effects::none()
         }
     }
 
