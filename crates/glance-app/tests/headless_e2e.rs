@@ -1408,7 +1408,8 @@ fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
         "AirDrop hover must not highlight the Shelf"
     );
 
-    // 5. Populated shelf scene: 4 staged cards (2 QuickLook RGBA thumbnails + 2 vector icons).
+    // 5. Populated shelf scene: 5 staged cards — one text snippet plus four files
+    //    (2 QuickLook RGBA thumbnails + 2 vector icons).
     let pop_snap = tmp.path().join("expanded-shelf-populated.png");
     let pop_tree_path = tmp.path().join("expanded-shelf-populated.json");
     run_glance(&[
@@ -1441,14 +1442,37 @@ fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
         .collect();
     assert_eq!(
         item_keys.len(),
-        4,
-        "expected 4 staged cards, got {item_keys:?}"
+        5,
+        "expected 5 staged cards (1 text + 4 files), got {item_keys:?}"
     );
     assert_eq!(
         thumb_keys.len(),
         2,
         "expected 2 RGBA thumbnail previews, got {thumb_keys:?}"
     );
+
+    // The text card is a first-class row: first-line name, character detail, and no thumbnail.
+    let note = glance_core::shelf::ShelfEntry::text(
+        "Remember to ship the v1.2 Shelf\nText snippets stay bounded",
+    )
+    .expect("sample text shelf entry");
+    let note_key = format!("shelf-item-{}", note.id());
+    assert!(
+        item_keys.contains(&note_key.as_str()),
+        "the text snippet must render as a Shelf card: {item_keys:?}"
+    );
+    assert_eq!(
+        find_element_text(&pop_tree, &format!("shelf-item-name-{}", note.id())),
+        "Remember to ship the v1.2 Shelf"
+    );
+    assert_eq!(
+        find_element_text(&pop_tree, &format!("shelf-item-detail-{}", note.id())),
+        "58 characters"
+    );
+    assert!(!has_element(
+        &pop_tree,
+        &format!("shelf-thumb-{}", note.id())
+    ));
     for key in &item_keys {
         assert_rect_contained_in(find_element_rect(&pop_tree, key), pop_shelf, key);
     }
