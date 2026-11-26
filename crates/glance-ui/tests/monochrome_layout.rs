@@ -1,6 +1,7 @@
-//! Ticket #39 layout contract: the notch is the canvas. Media, Calendar and Shelf are cardless,
-//! separated by negative space and one 1 px hairline; compact art/title/artist/3-bar spectrum
-//! fit the wider hardware-notch-safe pill.
+//! Ticket #39/#46 layout contract: the notch is the canvas. Media, Calendar and Shelf are
+//! cardless, separated by negative space and one 1 px hairline; the compact pill reads
+//! spectrum → spacer → right-aligned title/artist → album art, with the synth and art on
+//! opposite hardware-notch-safe wings.
 
 use std::sync::{Arc, Mutex};
 
@@ -311,7 +312,7 @@ fn shelf_action_row_sits_above_a_cardless_full_width_file_list() {
 }
 
 #[test]
-fn compact_pill_fits_art_title_artist_and_three_spectrum_bars_clear_of_the_housing() {
+fn compact_pill_mirrors_spectrum_left_and_right_aligns_meta_before_far_right_art() {
     let (mut rt, _) = make_runtime(NotchTab::Home);
     rt.update(|state, _tx| {
         state.set_scene_phase(NotchPhase::CompactPill);
@@ -332,20 +333,46 @@ fn compact_pill_fits_art_title_artist_and_three_spectrum_bars_clear_of_the_housi
         let el = rect(&rt, key);
         assert_contained(el, core, key);
     }
-    let art = rect(&rt, KEY_COMPACT_ART);
-    assert_eq!(art[2], 24.0);
-    assert_eq!(art[3], 24.0);
-    // The 202 pt hardware camera housing spans x=239..441 in the 680 pt canvas. Art and
-    // spectrum stay fully on their wings; only the title column may continue behind it.
-    assert!(
-        art[0] + art[2] <= 239.0,
-        "compact art must clear the housing: {art:?}"
-    );
+
+    // The 202 pt hardware camera housing spans x=239..441 in the 680 pt canvas. The synth owns
+    // the left wing and the album art owns the right wing; only the title column runs behind it.
     let spectrum = rect(&rt, KEY_COMPACT_SPECTRUM);
+    assert_eq!(spectrum, [154.0, 12.5, 11.5, 13.0]);
     assert!(
-        spectrum[0] >= 441.0,
+        spectrum[0] + spectrum[2] <= 239.0,
         "compact spectrum must clear the housing: {spectrum:?}"
     );
+    let art = rect(&rt, KEY_COMPACT_ART);
+    assert_eq!(art, [502.0, 7.0, 24.0, 24.0]);
+    assert_eq!(art[2], 24.0);
+    assert_eq!(art[3], 24.0);
+    assert!(
+        art[0] >= 441.0,
+        "compact art must clear the housing: {art:?}"
+    );
+    assert!(
+        spectrum[0] + spectrum[2] < art[0],
+        "the spectrum must sit left of the art: spectrum {spectrum:?}, art {art:?}"
+    );
+
+    // Title/artist are right-aligned against the 7 pt gap before the far-right art, and the
+    // column still begins behind the housing the way the old left-side title did.
+    let title = rect(&rt, KEY_COMPACT_TITLE);
+    let artist = rect(&rt, KEY_COMPACT_ARTIST);
+    let art_gap_left = art[0] - 7.0;
+    assert!(
+        (title[0] + title[2] - art_gap_left).abs() <= 0.5,
+        "title must right-align before the art gap: title {title:?}, art {art:?}"
+    );
+    assert!(
+        (artist[0] + artist[2] - art_gap_left).abs() <= 0.5,
+        "artist must right-align before the art gap: artist {artist:?}, art {art:?}"
+    );
+    assert!(
+        title[0] < 441.0,
+        "the title column may run behind the housing: {title:?}"
+    );
+
     for idx in 0..3 {
         let key = format!("music-spectrum-bar-{idx}");
         assert_contained(rect(&rt, &key), core, &key);
