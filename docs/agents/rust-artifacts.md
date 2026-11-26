@@ -15,8 +15,12 @@ single safe cleanup path.
 
 - **Dry-run by default.** Nothing is deleted without `--apply`.
 - Removes worktree/shared targets older than `--age-days` (default `7`) that are not
-  active. A target is active if a running `cargo`/`rustc` references it or `lsof`
+  active. A target is active if a running test binary/app references it or `lsof`
   sees open files under it.
+- **Skips the entire run if any `cargo` or `rustc` process is alive.** macOS `ps`
+  does not expose a process environment, so `CARGO_TARGET_DIR` cannot be read
+  reliably; a live cargo/rustc may be using any shared target. The weekly 03:30
+  job will simply run the next week.
 - Keeps every `--keep` basename (default `glance-target-v12-base`, the final-gate
   cache), recent targets, the current Rune checkout, the active/default/stable and
   project `1.100.0` toolchains.

@@ -2,7 +2,9 @@
 # Prune stale Rust build artifacts for Glance worktrees and shared targets.
 #
 # Safe by default: prints what it would remove. Pass --apply to delete.
-# Keeps active targets (cargo/rustc/lsof), recent targets, and every --keep name.
+# Keeps active targets (lsof/process path), recent targets, and every --keep name.
+# If any cargo/rustc process is alive, skips the whole run: macOS `ps` does not expose
+# the environment, so a shared CARGO_TARGET_DIR target could be in use.
 # Never touches source files, .git, dist, Cargo.toml/Cargo.lock, or the current Rune
 # checkout/toolchain.
 #
@@ -95,23 +97,22 @@ is_kept() {
 
 is_active() {
     local path=$1
-    # A running cargo may carry the target only in its environment, so check
-    # the process command line, actual open files, and the environment of every
-    # cargo/rustc process.
+    # A running test binary or app carries the target in its command line; cargo
+    # itself may carry it only in its environment (macOS `ps` does not expose the
+    # environment), so any live cargo/rustc is handled conservatively below.
     if pgrep -f -- "$path" >/dev/null 2>&1; then
         return 0
     fi
     if command -v lsof >/dev/null 2>&1 && lsof -nP +D "$path" >/dev/null 2>&1; then
         return 0
     fi
-    local pid
-    while IFS= read -r pid; do
-        [ -n "$pid" ] || continue
-        if ps eww -p "$pid" 2>/dev/null | tr ' ' '\n' | grep -Fq "CARGO_TARGET_DIR=$path"; then
-            return 0
-        fi
-    done < <(pgrep -f 'cargo|rustc' 2>/dev/null || true)
     return 1
+}
+
+cargo_running() {
+    # Any live cargo/rustc may be using a target through CARGO_TARGET_DIR, which
+    # is not visible in `ps` on macOS. Skip the whole run rather than guess.
+    pgrep -x cargo >/dev/null 2>&1 || pgrep -x rustc >/dev/null 2>&1
 }
 
 safe_target() {
@@ -140,6 +141,13 @@ say "  mode:       $([ "$APPLY" = 1 ] && echo APPLY || echo DRY-RUN)"
 [ -n "$current_rune_rev" ] && say "  Rune rev:   ${current_rune_rev:0:12}"
 say
 
+if cargo_running; then
+    say "active   cargo/rustc is running; skipping all target/toolchain cleanup"
+    say
+    say "no changes."
+    exit 0
+fi
+
 candidates=()
 
 # Per-worktree target dirs, and the root target if it exists.
@@ -156,6 +164,7 @@ done
 
 removed=0
 removed_bytes=0
+if [ ${#candidates[@]} -gt 0 ]; then
 for path in "${candidates[@]}"; do
     [ -d "$path" ] || continue
     if is_kept "$path"; then
@@ -182,6 +191,7 @@ for path in "${candidates[@]}"; do
         removed=$((removed + 1))
     fi
 done
+fi
 
 # Old cargo git checkouts: keep the current Rune rev and recent checkouts.
 if [ -d "$CARGO_HOME/git/checkouts" ]; then
