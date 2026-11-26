@@ -2050,6 +2050,7 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
         if let Some(window_number) = overlay.window_number() {
             install_overlay_drop_target(&overlay, Some(window_number));
             let _ = glance_macos::media_time::install_media_time_overlay(Some(window_number));
+            let _ = glance_macos::window::pin_overlay_first_mouse(Some(window_number));
         }
         // The native elapsed/seek layer is pure AppKit: the sink captures no Rune handle, so
         // it cannot form a state/overlay reference cycle, and it returns whether the layer
