@@ -11,11 +11,11 @@ use glance_core::media_time::{MediaTimeUpdate, NATIVE_MEDIA_TIME_TICK_SECS};
 use glance_core::motion::REDUCED_MOTION_FEEDBACK_SECS;
 use glance_core::platform::{PlatformCommand, PlatformEvent};
 use glance_ui::music::{
-    KEY_COMPACT_ART, KEY_COMPACT_SPECTRUM, KEY_EXPANDED_ART, KEY_MUSIC_BTN_NEXT,
-    KEY_MUSIC_BTN_PLAY_PAUSE, KEY_MUSIC_BTN_PREV, KEY_MUSIC_BTN_REPEAT, KEY_MUSIC_BTN_SHUFFLE,
-    KEY_MUSIC_CARD, KEY_MUSIC_FALLBACK_ART, KEY_MUSIC_META_SUBTITLE, KEY_MUSIC_SEEK_BAR,
-    KEY_MUSIC_SEEK_FILL, KEY_MUSIC_SOURCE_LABEL, PLAYER_CONTENT_WIDTH, SEEK_LABEL_WIDTH,
-    SEEK_TRACK_WIDTH,
+    KEY_COMPACT_ART, KEY_COMPACT_ARTIST, KEY_COMPACT_SPECTRUM, KEY_COMPACT_TITLE, KEY_EXPANDED_ART,
+    KEY_MUSIC_BTN_NEXT, KEY_MUSIC_BTN_PLAY_PAUSE, KEY_MUSIC_BTN_PREV, KEY_MUSIC_BTN_REPEAT,
+    KEY_MUSIC_BTN_SHUFFLE, KEY_MUSIC_CARD, KEY_MUSIC_FALLBACK_ART, KEY_MUSIC_META_SUBTITLE,
+    KEY_MUSIC_SEEK_BAR, KEY_MUSIC_SEEK_FILL, KEY_MUSIC_SOURCE_LABEL, PLAYER_CONTENT_WIDTH,
+    SEEK_LABEL_WIDTH, SEEK_TRACK_WIDTH,
 };
 use glance_ui::notch_shell::{KEY_NOTCH_CORE, NotchShellState, on_key, poll, view};
 use rune::{Env, Runtime};
@@ -154,8 +154,37 @@ fn compact_music_pill_renders_bounded_art_and_3bar_live_spectrum_inside_concave_
     let (spec_rect, _) = rt
         .presented(KEY_COMPACT_SPECTRUM)
         .expect("compact 3-bar spectrum");
+    let (title_rect, _) = rt.presented(KEY_COMPACT_TITLE).expect("compact title");
+    let (artist_rect, _) = rt.presented(KEY_COMPACT_ARTIST).expect("compact artist");
     assert_contained_in(art_rect, core_rect, KEY_COMPACT_ART);
     assert_contained_in(spec_rect, core_rect, KEY_COMPACT_SPECTRUM);
+
+    // Mirrored compact row: synth on the left wing, right-aligned metadata, art on the right.
+    let housing_left = core_rect[0] + (core_rect[2] - 202.0) * 0.5;
+    let housing_right = housing_left + 202.0;
+    assert_eq!(spec_rect[0], core_rect[0] + 12.0);
+    assert!(
+        spec_rect[0] + spec_rect[2] <= housing_left,
+        "compact spectrum must clear the left housing edge: {spec_rect:?}"
+    );
+    assert_eq!(
+        art_rect[0] + art_rect[2],
+        core_rect[0] + core_rect[2] - 12.0
+    );
+    assert!(
+        art_rect[0] >= housing_right,
+        "compact art must clear the right housing edge: {art_rect:?}"
+    );
+    assert!(spec_rect[0] + spec_rect[2] < art_rect[0]);
+    for (label, meta_rect) in [
+        (KEY_COMPACT_TITLE, title_rect),
+        (KEY_COMPACT_ARTIST, artist_rect),
+    ] {
+        assert!(
+            (meta_rect[0] + meta_rect[2] - (art_rect[0] - 7.0)).abs() <= 0.5,
+            "{label} must right-align before the 7 pt art gap: {meta_rect:?}, art {art_rect:?}"
+        );
+    }
     assert!(rt.elements().iter().all(|e| e.blur == 0.0));
 
     // Confirm 3-bar GPU Live spectrum actually moves without view rebuilds.

@@ -394,14 +394,15 @@ fn spectrum_bar_rect(index: usize, height: f32) -> [f32; 4] {
 }
 
 /// Renders the compact live-activity pill interior flanking the closed hardware notch:
-/// mini album art (`24×24 pt`), a two-line title/artist block and a 3-bar GPU `Live` spectrum.
+/// a 3-bar GPU `Live` spectrum on the left wing, then a right-aligned two-line title/artist
+/// block and the mini album art (`24×24 pt`) at the far right.
 pub fn compact_pill_view(state: &NotchShellState) -> El {
     let media = state.machine().media();
     let visuals = state.music_visuals();
     let playing = media.is_playing();
     let track = media.track();
 
-    let left_wing = if media.has_artwork() {
+    let artwork = if media.has_artwork() {
         el().key(KEY_COMPACT_ART)
             .size(24.0, 24.0)
             .radius(4.0)
@@ -447,6 +448,7 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
         .grow(1.0)
         .shrink()
         .min_w(0.0)
+        .items_end()
         .justify_center()
         .gap(0.5)
         .child(
@@ -454,6 +456,7 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
                 .key(KEY_COMPACT_TITLE)
                 .font(theme::body(10.5, 600.0))
                 .color(theme::notch::ink_primary())
+                .align(rune::Align::End)
                 .truncate(),
         )
         .child(
@@ -461,6 +464,7 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
                 .key(KEY_COMPACT_ARTIST)
                 .font(theme::body(9.0, 400.0))
                 .color(theme::notch::ink_tertiary())
+                .align(rune::Align::End)
                 .truncate(),
         );
 
@@ -500,10 +504,10 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
         .px(12.0)
         .items_center()
         .gap(7.0)
-        .child(left_wing)
-        .child(meta)
-        .child(spacer())
         .child(spectrum)
+        .child(spacer())
+        .child(meta)
+        .child(artwork)
 }
 
 /// Renders the centered expanded Home Music player wrapped in [`rune::memo`] so high-

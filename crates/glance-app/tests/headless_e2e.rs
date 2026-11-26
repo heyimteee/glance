@@ -286,6 +286,21 @@ fn headless_compact_pill_scene_renders_metal_png_and_exact_concave_bounds() {
         [538.0, 0.0, 6.0, 6.0],
         0.5,
     );
+
+    // Mirrored compact interior: 3-bar synth on the left wing, art at the far right. The 202 pt
+    // camera housing spans x=239..441 in the 680 pt canvas.
+    let spectrum = find_element_rect(&tree, "music-compact-spectrum");
+    assert_rect_approx(spectrum, [154.0, 12.5, 11.5, 13.0], 0.5);
+    assert!(
+        spectrum[0] + spectrum[2] <= 239.0,
+        "compact spectrum must clear the left housing edge: {spectrum:?}"
+    );
+    let art = find_element_rect(&tree, "music-compact-art");
+    assert_rect_approx(art, [502.0, 7.0, 24.0, 24.0], 0.5);
+    assert!(
+        art[0] >= 441.0,
+        "compact art must clear the right housing edge: {art:?}"
+    );
 }
 
 #[test]
@@ -820,10 +835,10 @@ fn headless_calendar_permission_and_empty_scenes_render_cleanly() {
 }
 
 #[test]
-fn headless_compact_music_scene_renders_metal_png_with_art_and_3bar_spectrum() {
-    let tmp = TempDir::new("compact-music");
-    let snap = tmp.path().join("compact-music.png");
-    let tree_path = tmp.path().join("compact-music.json");
+fn headless_compact_music_scene_renders_mirrored_pill_with_art_and_3bar_spectrum() {
+    let tmp = TempDir::new("compact-mirror");
+    let snap = tmp.path().join("compact-mirror.png");
+    let tree_path = tmp.path().join("compact-mirror.json");
 
     run_glance(&[
         "--scene",
@@ -849,16 +864,29 @@ fn headless_compact_music_scene_renders_metal_png_with_art_and_3bar_spectrum() {
         "compact pill must expose the real source label to accessibility"
     );
     let core = find_element_rect(&tree, "notch-core");
-    assert_rect_contained_in(
-        find_element_rect(&tree, "music-compact-art"),
-        core,
-        "music-compact-art",
+
+    // Mirrored row: synth → spacer → right-aligned title/artist → art at the far right.
+    let spectrum = find_element_rect(&tree, "music-compact-spectrum");
+    assert_rect_approx(spectrum, [154.0, 12.5, 11.5, 13.0], 0.5);
+    assert!(
+        spectrum[0] + spectrum[2] <= 239.0,
+        "compact spectrum must clear the left housing edge: {spectrum:?}"
     );
-    assert_rect_contained_in(
-        find_element_rect(&tree, "music-compact-spectrum"),
-        core,
-        "music-compact-spectrum",
+    let art = find_element_rect(&tree, "music-compact-art");
+    assert_rect_approx(art, [502.0, 7.0, 24.0, 24.0], 0.5);
+    assert!(
+        art[0] >= 441.0,
+        "compact art must clear the right housing edge: {art:?}"
     );
+    for key in ["music-compact-title", "music-compact-artist"] {
+        let meta = find_element_rect(&tree, key);
+        assert!(
+            (meta[0] + meta[2] - (art[0] - 7.0)).abs() <= 0.5,
+            "{key} must right-align before the 7 pt art gap: {meta:?}, art {art:?}"
+        );
+    }
+    assert_rect_contained_in(art, core, "music-compact-art");
+    assert_rect_contained_in(spectrum, core, "music-compact-spectrum");
     for idx in 0..3 {
         let key = format!("music-spectrum-bar-{idx}");
         assert_rect_contained_in(find_element_rect(&tree, &key), core, &key);
