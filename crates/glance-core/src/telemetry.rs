@@ -315,6 +315,9 @@ pub struct ReleaseGateMetrics {
     pub settings_open_warm_settlement: StageSettlement,
     /// True when the settled Settings window has no pending telemetry wake.
     pub settings_idle_no_timer: bool,
+    /// True when the last Settings close ran the Rune `on_close` hook, released the
+    /// Host/Runtime, and emptied the slot (no hidden Settings runtime parked after close).
+    pub settings_host_released: bool,
     /// Idle CPU of the open Settings window after its one-shot settle sample has fired.
     pub settings_idle_cpu_pct: f64,
     pub deep_idle_cpu_pct: f64,
@@ -441,6 +444,16 @@ impl ReleaseGateMetrics {
                 },
                 ceiling: String::from("none"),
                 passed: self.settings_idle_no_timer,
+            },
+            GateCheck {
+                name: "Settings Host Released on Close",
+                measured: if self.settings_host_released {
+                    String::from("released")
+                } else {
+                    String::from("retained")
+                },
+                ceiling: String::from("released"),
+                passed: self.settings_host_released,
             },
             GateCheck {
                 name: "Settings Idle CPU",

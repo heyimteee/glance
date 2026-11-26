@@ -4,9 +4,10 @@
 //! semantic sage/sand/clay status. Light and dark follow `Cx::system_dark()`.
 //!
 //! GPU & memory invariants:
-//! - Instantiated lazily on first open via `rune::open_window` with `.keep_running()` and
-//!   `.release_gpu_when_closed()` so startup GPU cost is strictly `0 MB` and closing Settings
-//!   immediately destroys its `NSWindow`, `CAMetalLayer`, `IOSurface`, and Metal device.
+//! - Instantiated lazily on every open via `rune::open_window` without `.keep_running()` and
+//!   with `.release_gpu_when_closed()` so startup GPU cost is strictly `0 MB`, closing Settings
+//!   finishes the Rune Host and releases its Runtime, `NSWindow`, `CAMetalLayer`, `IOSurface`
+//!   and Metal device, and the next open recreates them from the same app spec.
 //! - Zero offscreen `Rgba16Float` layers: strictly avoids blur passes, `.clip_rounded()`,
 //!   `.clip_corners()`, box shadows, gradients and `Transition::opacity()`, rendering every
 //!   surface, hairline, toggle thumb, focus ring and proportional bar inside Rune's single
@@ -437,8 +438,8 @@ impl SettingsWindowState {
         false
     }
 
-    /// Requests closing Settings: the app's close handler hides the window, which releases its
-    /// `IOSurface` and GPU while keeping the Host/Runtime warm for an instant reopen.
+    /// Requests closing Settings: the app's close handler closes the window, which finishes the
+    /// Rune Host/Runtime and releases the `IOSurface`/GPU; the next open recreates them lazily.
     pub fn request_close(&mut self, tx: &mut Tx) {
         self.handle_close(tx);
         if let Some(handler) = &self.close_handler {
