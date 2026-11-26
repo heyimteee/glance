@@ -95,14 +95,22 @@ is_kept() {
 
 is_active() {
     local path=$1
-    # A running cargo may carry the target only in its environment, so check both
-    # the process command line and actual open files.
+    # A running cargo may carry the target only in its environment, so check
+    # the process command line, actual open files, and the environment of every
+    # cargo/rustc process.
     if pgrep -f -- "$path" >/dev/null 2>&1; then
         return 0
     fi
     if command -v lsof >/dev/null 2>&1 && lsof -nP +D "$path" >/dev/null 2>&1; then
         return 0
     fi
+    local pid
+    while IFS= read -r pid; do
+        [ -n "$pid" ] || continue
+        if ps eww -p "$pid" 2>/dev/null | tr ' ' '\n' | grep -Fq "CARGO_TARGET_DIR=$path"; then
+            return 0
+        fi
+    done < <(pgrep -f 'cargo|rustc' 2>/dev/null || true)
     return 1
 }
 
