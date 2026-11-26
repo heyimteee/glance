@@ -296,8 +296,7 @@ fn collapsing_to_the_compact_pill_releases_the_keys() {
     let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
     session.dispatch(PlatformEvent::PointerEnteredNotch);
     session.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf));
-    session
-        .dispatch(PlatformEvent::MediaActivityChanged { active: true });
+    session.dispatch(PlatformEvent::MediaActivityChanged { active: true });
 
     session.platform_mut().clear_commands();
     session.dispatch(PlatformEvent::PointerLeftNotch);

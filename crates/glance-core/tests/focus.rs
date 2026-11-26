@@ -15,7 +15,11 @@ fn the_frontmost_app_is_restored_once_when_settings_closes() {
 
     assert_eq!(session.closed(), Some(previous));
     assert_eq!(session.phase(), SettingsFocusPhase::Idle);
-    assert_eq!(session.closed(), None, "a restore is handed out at most once");
+    assert_eq!(
+        session.closed(),
+        None,
+        "a restore is handed out at most once"
+    );
 }
 
 #[test]

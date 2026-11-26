@@ -17,9 +17,13 @@ pub fn centered_origin(display: (f64, f64, f64, f64), size: (f64, f64)) -> (f64,
 
 #[cfg(target_os = "macos")]
 mod imp {
+    use std::ffi::CString;
+    use std::sync::OnceLock;
+
     use objc2::MainThreadMarker;
     use objc2::rc::Retained;
-    use objc2_app_kit::{NSApplication, NSWindow};
+    use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder};
+    use objc2_app_kit::{NSApplication, NSView, NSWindow};
     use objc2_foundation::{NSPoint, NSRect};
 
     fn resolve_window(
@@ -88,12 +92,90 @@ mod imp {
         let NSRect { origin, size } = window.frame();
         (origin.x, origin.y, size.width, size.height)
     }
+
+    /// The overlay's content view, the object AppKit asks `acceptsFirstMouse:`.
+    fn overlay_content_view(window_number: Option<u32>) -> Option<Retained<NSView>> {
+        let mtm = MainThreadMarker::new()?;
+        resolve_window(mtm, window_number)?.contentView()
+    }
+
+    /// Runtime subclass state for the first-mouse pin. Registered once per process.
+    static FIRST_MOUSE_CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+
+    /// `-[NSView acceptsFirstMouse:]` override that always delivers the first click.
+    extern "C-unwind" fn accepts_first_mouse(
+        _view: &AnyObject,
+        _cmd: objc2::runtime::Sel,
+        _event: &AnyObject,
+    ) -> Bool {
+        Bool::YES
+    }
+
+    fn first_mouse_subclass(superclass: &'static AnyClass) -> Option<&'static AnyClass> {
+        if let Some(class) = FIRST_MOUSE_CLASS.get() {
+            return Some(class);
+        }
+        let name = CString::new(format!(
+            "GlanceFirstMouse{}",
+            superclass.name().to_string_lossy()
+        ))
+        .ok()?;
+        let mut builder = ClassBuilder::new(&name, superclass)?;
+        // SAFETY: `acceptsFirstMouse:` takes one object argument and returns `BOOL`; the
+        // subclass adds no ivars, so the instance layout is unchanged.
+        unsafe {
+            builder.add_method(
+                objc2::sel!(acceptsFirstMouse:),
+                accepts_first_mouse as extern "C-unwind" fn(_, _, _) -> _,
+            );
+        }
+        let class = builder.register();
+        let _ = FIRST_MOUSE_CLASS.set(class);
+        FIRST_MOUSE_CLASS.get().copied()
+    }
+
+    /// Pins `acceptsFirstMouse` to true on the overlay's content view.
+    ///
+    /// Rune's winit view already defaults to true, but the first media click while Glance is
+    /// inactive is an acceptance criterion, so Glance pins it explicitly instead of relying on
+    /// a dependency default. The runtime subclass is scoped to the overlay view (Settings keeps
+    /// native first-click behavior) and adds no ivars. Returns whether the pin holds.
+    pub fn pin_overlay_first_mouse(window_number: Option<u32>) -> bool {
+        let Some(view) = overlay_content_view(window_number) else {
+            return false;
+        };
+        if FIRST_MOUSE_CLASS
+            .get()
+            .is_some_and(|class| std::ptr::eq(*class, view.class()))
+        {
+            return true;
+        }
+        let Some(class) = first_mouse_subclass(view.class()) else {
+            return false;
+        };
+        // SAFETY: `class` is a runtime subclass of the view's current class with no extra
+        // ivars and a compatible `acceptsFirstMouse:` override; see `AnyObject::set_class`.
+        unsafe {
+            AnyObject::set_class(&view, class);
+        }
+        true
+    }
+
+    /// Whether the overlay's content view carries the explicit first-mouse pin.
+    pub fn overlay_first_mouse_pinned(window_number: Option<u32>) -> bool {
+        let Some(view) = overlay_content_view(window_number) else {
+            return false;
+        };
+        FIRST_MOUSE_CLASS
+            .get()
+            .is_some_and(|class| std::ptr::eq(*class, view.class()))
+    }
 }
 
 #[cfg(target_os = "macos")]
 pub use imp::{
-    enable_settings_window_movement, enable_window_movement, move_window_by, window_frame,
-    window_movement_flags,
+    enable_settings_window_movement, enable_window_movement, move_window_by,
+    overlay_first_mouse_pinned, pin_overlay_first_mouse, window_frame, window_movement_flags,
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -118,6 +200,16 @@ pub fn move_window_by(
     _dy: f64,
 ) -> Option<(f64, f64, f64, f64)> {
     None
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn pin_overlay_first_mouse(_window_number: Option<u32>) -> bool {
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn overlay_first_mouse_pinned(_window_number: Option<u32>) -> bool {
+    false
 }
 
 #[cfg(test)]
