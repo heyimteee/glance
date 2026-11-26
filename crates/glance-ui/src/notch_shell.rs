@@ -786,6 +786,9 @@ impl NotchShellState {
         }
         if next_phase == NotchPhase::ExpandedNotch && !prev_phase.is_expanded() {
             self.deferred_collapse.clear();
+            // A new show cancels a park still settling its closed-shell frame.
+            self.park_settle_frames = 0;
+            self.park_settle_dims = None;
             let now = tx.clock();
             self.wake_trace.begin_if_idle(prev_phase, now);
             self.presentation
@@ -813,13 +816,18 @@ impl NotchShellState {
 
         // A direct park or an override while collapsing: the new phase's own resize/show/
         // park commands are authoritative, so drop anything the previous collapse held.
-        let was_visible = self.presentation.is_visible();
+        // Anything but an already-parked DeepDormant may still have a visible overlay (the
+        // warm/compact shell has no presentation), so give it a settled empty frame. The
+        // runtime's at-rest release then keeps only the closed shell, not the expanded body.
+        let may_be_visible =
+            self.presentation.is_visible() || prev_phase != NotchPhase::DeepDormant;
         self.deferred_collapse.clear();
-        if next_phase == NotchPhase::DeepDormant && was_visible {
+        if next_phase == NotchPhase::DeepDormant && may_be_visible {
             // Hold the closed shell for one settled frame; the app hides shortly after, so
             // the surface releases cleanly and its pacing lands on idle.
             self.park_settle_frames = 1;
             self.park_settle_dims = Some(self.machine.dimensions());
+            tx.wake_at(tx.clock() + 2.0 / 120.0);
         }
         self.presentation.reset();
         false
@@ -832,7 +840,11 @@ impl NotchShellState {
         defer_collapse: bool,
     ) {
         for cmd in effects {
-            if defer_collapse && Self::defer_during_collapse(&cmd) {
+            // A direct park holds the hide until the closed shell has committed, so the last
+            // tree is empty and an overlay at rest releases the collapsed content caches.
+            let settle_park =
+                self.park_settle_frames > 0 && matches!(cmd, PlatformCommand::ParkGpuSurface);
+            if (defer_collapse && Self::defer_during_collapse(&cmd)) || settle_park {
                 self.deferred_collapse.push(cmd);
             } else {
                 self.apply_command(cmd, tx);
@@ -976,9 +988,12 @@ impl NotchShellState {
         if self.park_settle_frames == 1 {
             // This commit renders the settled closed shell; the next commit may go empty.
             self.park_settle_frames = 2;
+            changed = true;
         } else if self.park_settle_frames == 2 {
             self.park_settle_frames = 0;
             self.park_settle_dims = None;
+            // The body is gone from the last committed tree; release the surface now.
+            self.flush_deferred_collapse(tx);
             changed = true;
         }
 
