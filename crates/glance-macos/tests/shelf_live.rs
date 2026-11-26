@@ -17,7 +17,7 @@ fn main() {
 
     use glance_core::platform::PlatformEvent;
     use glance_core::shelf::{
-        BookmarkValidation, ShelfItem, ShelfStore, THUMBNAIL_MAX_DIMENSION,
+        BookmarkValidation, ShelfFile, ShelfStore, THUMBNAIL_MAX_DIMENSION,
         THUMBNAIL_MAX_ENTRY_BYTES, ThumbnailImage,
     };
     use glance_macos::shelf::{
@@ -102,7 +102,7 @@ fn main() {
     fs::rename(&file_path, &renamed_path).expect("rename sample file");
     let canonical_renamed = fs::canonicalize(&renamed_path).expect("canonicalize renamed file");
 
-    let mut staged = ShelfItem::from_path(&file_path);
+    let mut staged = ShelfFile::from_path(&file_path);
     staged.set_bookmark_bytes(Some(&bm_bytes));
     match validate_shelf_item(&staged) {
         BookmarkValidation::Valid { resolved_path, .. }
@@ -148,7 +148,7 @@ fn main() {
         "ShelfAdapter must stay dormant (zero threads) until first shelf command"
     );
 
-    let item_2 = ShelfItem::from_path(&live_file_2);
+    let item_2 = ShelfFile::from_path(&live_file_2);
     adapter.prepare_item(item_2.id.clone(), PathBuf::from(&live_file_2), 1);
     assert!(adapter.is_worker_started());
 

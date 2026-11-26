@@ -249,7 +249,7 @@ mod machine {
         assert!(!session.machine().drop().is_active());
         assert_eq!(session.machine().shelf().items().len(), 2);
         assert_eq!(
-            session.machine().shelf().items()[0].display_name,
+            session.machine().shelf().items()[0].display_name(),
             "Proposal.pdf"
         );
         assert_eq!(session.platform().saved_shelf_snapshots().len(), 1);

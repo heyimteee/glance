@@ -1,5 +1,5 @@
-//! Pure File Shelf domain model, atomic bookmark persistence (`shelf.json`),
-//! and strict 16-item LRU thumbnail cache (`<= 96×96×4` per entry, `<= 576 KiB` cap).
+//! Pure Shelf domain model (staged files and text snippets), atomic bookmark persistence
+//! (`shelf.json`), and strict 16-item LRU thumbnail cache (`<= 96×96×4` per entry, `<= 576 KiB` cap).
 //!
 //! Zero OS or AppKit dependencies; macOS bookmark creation/resolution and QuickLook
 //! thumbnail generation plug cleanly across the `PlatformBridge` seam.
@@ -18,8 +18,25 @@ use crate::platform::PlatformCommand;
 
 static SHELF_ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Number of shelf file cards displayed per horizontal tray page inside the expanded notch.
+/// Number of shelf cards displayed per horizontal tray page inside the expanded notch.
 pub const SHELF_PAGE_SIZE: usize = 4;
+
+/// Strict maximum number of staged Shelf entries (files + text) retained at once.
+pub const SHELF_MAX_ITEMS: usize = 16;
+
+/// Maximum UTF-8 byte length of one staged text snippet (`64 KiB`).
+///
+/// Text over this cap is rejected whole; it is never silently truncated.
+pub const SHELF_TEXT_MAX_BYTES: usize = 64 * 1024;
+
+/// Hard total UTF-8 byte budget for all staged text snippets (`256 KiB`).
+///
+/// Older text entries are evicted from the tail once the budget is exceeded, so the
+/// Shelf can never accumulate more than four maximum-size snippets.
+pub const SHELF_TEXT_TOTAL_MAX_BYTES: usize = 256 * 1024;
+
+/// Maximum characters retained in a text entry's derived first-line display name.
+pub const SHELF_TEXT_DISPLAY_NAME_MAX_CHARS: usize = 48;
 
 /// Strict maximum number of cached QuickLook thumbnails kept in memory simultaneously.
 pub const THUMBNAIL_MAX_ENTRIES: usize = 16;
@@ -36,7 +53,7 @@ pub const THUMBNAIL_MAX_TOTAL_BYTES: usize = THUMBNAIL_MAX_ENTRIES * THUMBNAIL_M
 
 const SHELF_SCHEMA_VERSION: u32 = 1;
 
-/// Broad file category derived from directory status and extension, used for crisp
+/// Broad shelf category derived from directory status and extension, used for crisp
 /// compile-time static vector fallback icons while thumbnails load or when unavailable.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,6 +65,8 @@ pub enum ShelfFileCategory {
     Video,
     Archive,
     Code,
+    /// Staged text snippet (never a file on disk).
+    Text,
     #[default]
     Other,
 }
@@ -82,9 +101,9 @@ impl ShelfFileCategory {
     }
 }
 
-/// Persisted metadata for a single file staged on Glance's File Shelf.
+/// Persisted metadata for a single staged file on Glance's Shelf.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ShelfItem {
+pub struct ShelfFile {
     /// Stable deterministic identifier safe for Rune element keys (`16`-char lowercase hex).
     pub id: String,
     /// Human-readable file or folder name shown beneath the thumbnail.
@@ -111,13 +130,13 @@ pub struct ShelfItem {
     pub added_epoch_secs: u64,
 }
 
-impl ShelfItem {
-    /// Constructs a [`ShelfItem`] purely from a filesystem path without blocking I/O.
+impl ShelfFile {
+    /// Constructs a [`ShelfFile`] purely from a filesystem path without blocking I/O.
     pub fn from_path(path: impl AsRef<Path>) -> Self {
         Self::from_path_with_meta(path, 0, false, None)
     }
 
-    /// Constructs a [`ShelfItem`] from a path along with resolved metadata and optional bookmark.
+    /// Constructs a [`ShelfFile`] from a path along with resolved metadata and optional bookmark.
     pub fn from_path_with_meta(
         path: impl AsRef<Path>,
         file_size: u64,
@@ -168,7 +187,7 @@ impl ShelfItem {
     }
 
     /// Updates path, display name, extension, category, size, and optional bookmark in-place
-    /// while preserving `self.id` unless `update_id` is requested.
+    /// while preserving `self.id`.
     pub fn apply_resolved_metadata(
         &mut self,
         resolved_path: PathBuf,
@@ -209,6 +228,249 @@ impl ShelfItem {
                 .unwrap_or_else(|| String::from("File"));
         }
         format_byte_size(self.file_size)
+    }
+}
+
+/// Persisted payload for a single text snippet staged on Glance's Shelf.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShelfText {
+    /// Stable deterministic identifier derived from the exact text contents.
+    pub id: String,
+    /// Derived first-line preview shown as the row title.
+    pub display_name: String,
+    /// Exact staged text (never truncated).
+    pub text: String,
+    /// Unicode scalar count of [`Self::text`], persisted for cheap detail labels.
+    #[serde(default)]
+    pub char_count: usize,
+    /// Unix epoch timestamp (seconds) when the item was staged.
+    #[serde(default)]
+    pub added_epoch_secs: u64,
+}
+
+impl ShelfText {
+    /// Constructs a [`ShelfText`] when `text` is non-empty and within [`SHELF_TEXT_MAX_BYTES`].
+    pub fn new(text: impl Into<String>) -> Option<Self> {
+        let text = text.into();
+        if text.is_empty() || text.len() > SHELF_TEXT_MAX_BYTES {
+            return None;
+        }
+        Some(Self {
+            id: stable_text_id(&text),
+            display_name: text_display_name(&text),
+            char_count: text.chars().count(),
+            text,
+            added_epoch_secs: 0,
+        })
+    }
+
+    /// Returns `true` when this text can legally live on the Shelf.
+    pub fn is_valid(&self) -> bool {
+        !self.text.is_empty() && self.text.len() <= SHELF_TEXT_MAX_BYTES
+    }
+
+    /// Recomputes the deterministic id, first-line display name, and character count.
+    /// Returns `true` when any persisted field was stale.
+    pub fn normalize(&mut self) -> bool {
+        let id = stable_text_id(&self.text);
+        let display_name = text_display_name(&self.text);
+        let char_count = self.text.chars().count();
+        let changed =
+            self.id != id || self.display_name != display_name || self.char_count != char_count;
+        self.id = id;
+        self.display_name = display_name;
+        self.char_count = char_count;
+        changed
+    }
+
+    /// Formats the character-count detail label for the text row.
+    pub fn subtitle_label(&self) -> String {
+        if self.char_count == 1 {
+            String::from("1 character")
+        } else {
+            format!("{} characters", self.char_count)
+        }
+    }
+}
+
+/// Staged Shelf payload: either a file reference or an exact text snippet.
+///
+/// Serialized untagged so existing file-only `shelf.json` documents continue to load as
+/// [`ShelfEntry::File`]; a `path` marks a file and a `text` field marks a text snippet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShelfEntry {
+    File(ShelfFile),
+    Text(ShelfText),
+}
+
+impl ShelfEntry {
+    /// Constructs a file entry purely from a filesystem path.
+    pub fn from_path(path: impl AsRef<Path>) -> Self {
+        Self::File(ShelfFile::from_path(path))
+    }
+
+    /// Constructs a file entry from a path with resolved metadata and optional bookmark.
+    pub fn from_path_with_meta(
+        path: impl AsRef<Path>,
+        file_size: u64,
+        is_dir: bool,
+        bookmark_bytes: Option<&[u8]>,
+    ) -> Self {
+        Self::File(ShelfFile::from_path_with_meta(
+            path,
+            file_size,
+            is_dir,
+            bookmark_bytes,
+        ))
+    }
+
+    /// Constructs a text entry when `text` is non-empty and within the 64 KiB cap.
+    pub fn text(text: impl Into<String>) -> Option<Self> {
+        ShelfText::new(text).map(Self::Text)
+    }
+
+    pub fn id(&self) -> &str {
+        match self {
+            Self::File(file) => &file.id,
+            Self::Text(text) => &text.id,
+        }
+    }
+
+    pub fn display_name(&self) -> &str {
+        match self {
+            Self::File(file) => &file.display_name,
+            Self::Text(text) => &text.display_name,
+        }
+    }
+
+    pub const fn category(&self) -> ShelfFileCategory {
+        match self {
+            Self::File(file) => file.category,
+            Self::Text(_) => ShelfFileCategory::Text,
+        }
+    }
+
+    pub const fn is_file(&self) -> bool {
+        matches!(self, Self::File(_))
+    }
+
+    pub const fn is_text(&self) -> bool {
+        matches!(self, Self::Text(_))
+    }
+
+    pub fn as_file(&self) -> Option<&ShelfFile> {
+        match self {
+            Self::File(file) => Some(file),
+            Self::Text(_) => None,
+        }
+    }
+
+    pub fn as_file_mut(&mut self) -> Option<&mut ShelfFile> {
+        match self {
+            Self::File(file) => Some(file),
+            Self::Text(_) => None,
+        }
+    }
+
+    pub fn as_text(&self) -> Option<&ShelfText> {
+        match self {
+            Self::File(_) => None,
+            Self::Text(text) => Some(text),
+        }
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.as_file().map(|file| file.path.as_path())
+    }
+
+    pub fn bookmark_b64(&self) -> Option<&str> {
+        self.as_file().and_then(|file| file.bookmark_b64.as_deref())
+    }
+
+    pub fn bookmark_bytes(&self) -> Option<Vec<u8>> {
+        self.as_file().and_then(ShelfFile::bookmark_bytes)
+    }
+
+    /// Encodes and stores optional raw security-scoped bookmark bytes (file entries only).
+    pub fn set_bookmark_bytes(&mut self, bytes: Option<&[u8]>) {
+        if let Some(file) = self.as_file_mut() {
+            file.set_bookmark_bytes(bytes);
+        }
+    }
+
+    pub fn text_contents(&self) -> Option<&str> {
+        self.as_text().map(|text| text.text.as_str())
+    }
+
+    pub fn text_bytes(&self) -> usize {
+        self.as_text().map_or(0, |text| text.text.len())
+    }
+
+    pub fn added_epoch_secs(&self) -> u64 {
+        match self {
+            Self::File(file) => file.added_epoch_secs,
+            Self::Text(text) => text.added_epoch_secs,
+        }
+    }
+
+    /// Stable identity key used for persistence de-duplication. Text uses the content hash;
+    /// callers that must guarantee exactness compare [`Self::same_content`].
+    pub fn identity_key(&self) -> String {
+        match self {
+            Self::File(file) => file.identity_key(),
+            Self::Text(text) => format!("text:{}", text.id),
+        }
+    }
+
+    /// Exact-content equality: normalized path for files, exact text for snippets.
+    pub fn same_content(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::File(a), Self::File(b)) => a.identity_key() == b.identity_key(),
+            (Self::Text(a), Self::Text(b)) => a.text == b.text,
+            _ => false,
+        }
+    }
+
+    /// Formats a compact human-readable type/size/count subtitle for shelf cards.
+    pub fn subtitle_label(&self) -> String {
+        match self {
+            Self::File(file) => file.subtitle_label(),
+            Self::Text(text) => text.subtitle_label(),
+        }
+    }
+}
+
+impl Serialize for ShelfEntry {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::File(file) => file.serialize(serializer),
+            Self::Text(text) => text.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ShelfEntry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            File(ShelfFile),
+            Text(ShelfText),
+        }
+
+        Ok(match Repr::deserialize(deserializer)? {
+            Repr::File(file) => Self::File(file),
+            Repr::Text(mut text) => {
+                text.normalize();
+                Self::Text(text)
+            }
+        })
     }
 }
 
@@ -261,18 +523,49 @@ pub fn normalize_path(path: &Path) -> PathBuf {
     }
 }
 
-/// Deterministic 64-bit FNV-1a lowercase hex identifier for a normalized path.
-pub fn stable_path_id(path: &Path) -> String {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
-    let normalized = normalize_path(path);
+fn fnv1a(prefix: &[u8], bytes: &[u8]) -> u64 {
     let mut hash = FNV_OFFSET;
-    for byte in normalized.as_os_str().as_encoded_bytes() {
+    for byte in prefix.iter().chain(bytes) {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(FNV_PRIME);
     }
-    format!("{hash:016x}")
+    hash
+}
+
+/// Deterministic 64-bit FNV-1a lowercase hex identifier for a normalized path.
+pub fn stable_path_id(path: &Path) -> String {
+    let normalized = normalize_path(path);
+    format!(
+        "{:016x}",
+        fnv1a(b"", normalized.as_os_str().as_encoded_bytes())
+    )
+}
+
+/// Deterministic 64-bit FNV-1a lowercase hex identifier for exact text content.
+pub fn stable_text_id(text: &str) -> String {
+    format!("{:016x}", fnv1a(b"glance:text\0", text.as_bytes()))
+}
+
+/// Derives the bounded first-line display name for a text snippet.
+fn text_display_name(text: &str) -> String {
+    let first_line = text.lines().next().unwrap_or_default().trim();
+    let first_line = if first_line.is_empty() {
+        "Text"
+    } else {
+        first_line
+    };
+    if first_line.chars().count() <= SHELF_TEXT_DISPLAY_NAME_MAX_CHARS {
+        return first_line.to_owned();
+    }
+    let mut truncated: String = first_line
+        .chars()
+        .take(SHELF_TEXT_DISPLAY_NAME_MAX_CHARS.saturating_sub(1))
+        .collect();
+    truncated.push('…');
+    truncated
 }
 
 fn display_name_for_path(path: &Path) -> String {
@@ -347,12 +640,12 @@ pub enum ShelfLoadStatus {
 /// Loaded shelf items paired with their [`ShelfLoadStatus`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadedShelf {
-    pub items: Vec<ShelfItem>,
+    pub items: Vec<ShelfEntry>,
     pub status: ShelfLoadStatus,
 }
 
-/// Result of validating one persisted [`ShelfItem`] during startup (via macOS security-scoped
-/// bookmark resolution or filesystem existence check).
+/// Result of validating one persisted [`ShelfFile`] during startup (via macOS security-scoped
+/// bookmark resolution or filesystem existence check). Text entries skip this validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BookmarkValidation {
     /// Bookmark / path resolved cleanly and still exists on disk.
@@ -375,7 +668,7 @@ pub enum BookmarkValidation {
 /// Startup validation summary produced by [`ShelfStore::load_and_validate`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidatedShelf {
-    pub items: Vec<ShelfItem>,
+    pub items: Vec<ShelfEntry>,
     pub status: ShelfLoadStatus,
     pub pruned_count: usize,
     pub refreshed_count: usize,
@@ -388,14 +681,76 @@ struct ShelfDocument {
     #[serde(default = "default_schema_version")]
     version: u32,
     #[serde(default)]
-    items: Vec<ShelfItem>,
+    items: Vec<ShelfEntry>,
 }
 
 const fn default_schema_version() -> u32 {
     SHELF_SCHEMA_VERSION
 }
 
-/// Atomic JSON persistence store for staged [`ShelfItem`] bookmarks (`shelf.json`).
+/// Enforces the Shelf's item, per-text, and total-text bounds in place.
+///
+/// Invalid or duplicate entries are dropped first, then the oldest tail entries are evicted
+/// until the 16-item cap and 256 KiB text budget hold. Returns `true` when anything changed.
+fn sanitize_entries(items: &mut Vec<ShelfEntry>) -> bool {
+    let mut changed = false;
+
+    let mut index = 0;
+    while index < items.len() {
+        let remove = {
+            match &mut items[index] {
+                ShelfEntry::Text(text) => {
+                    if text.normalize() {
+                        changed = true;
+                    }
+                    !text.is_valid()
+                }
+                ShelfEntry::File(file) => file.path.as_os_str().is_empty(),
+            }
+        };
+        if remove {
+            items.remove(index);
+            changed = true;
+        } else {
+            index += 1;
+        }
+    }
+
+    let mut index = 0;
+    while index < items.len() {
+        let duplicate = items[..index]
+            .iter()
+            .any(|previous| previous.same_content(&items[index]));
+        if duplicate {
+            items.remove(index);
+            changed = true;
+        } else {
+            index += 1;
+        }
+    }
+
+    if items.len() > SHELF_MAX_ITEMS {
+        items.truncate(SHELF_MAX_ITEMS);
+        changed = true;
+    }
+
+    let mut total_text_bytes: usize = items.iter().map(ShelfEntry::text_bytes).sum();
+    while total_text_bytes > SHELF_TEXT_TOTAL_MAX_BYTES {
+        let Some(index) = items.iter().rposition(ShelfEntry::is_text) else {
+            break;
+        };
+        if items.len() == 1 {
+            break;
+        }
+        total_text_bytes = total_text_bytes.saturating_sub(items[index].text_bytes());
+        items.remove(index);
+        changed = true;
+    }
+
+    changed
+}
+
+/// Atomic JSON persistence store for staged [`ShelfEntry`] payloads (`shelf.json`).
 ///
 /// Writes to a unique sibling temporary file in the same directory, calls `sync_all`,
 /// and atomically `rename`s onto the target path so crashes never truncate `shelf.json`.
@@ -419,7 +774,7 @@ impl ShelfStore {
     }
 
     /// Reads and parses `shelf.json` strictly without fallback.
-    pub fn load(&self) -> Result<Vec<ShelfItem>, ShelfError> {
+    pub fn load(&self) -> Result<Vec<ShelfEntry>, ShelfError> {
         let raw = fs::read_to_string(&self.path).map_err(|source| ShelfError::Io {
             path: self.path.clone(),
             source,
@@ -456,73 +811,108 @@ impl ShelfStore {
         }
     }
 
-    /// Loads `shelf.json` and validates every item using `validator` (e.g., macOS security-scoped
-    /// bookmark resolution), pruning deleted/invalid items, refreshing stale bookmarks, and
-    /// deduplicating entries that resolve to the same canonical path.
+    /// Loads `shelf.json`, validates file entries using `validator` (e.g., macOS security-scoped
+    /// bookmark resolution), keeps text entries as-is (they have no bookmark), prunes deleted or
+    /// invalid entries, refreshes stale bookmarks, and enforces the item/text caps.
     pub fn load_and_validate(
         &self,
-        mut validator: impl FnMut(&ShelfItem) -> BookmarkValidation,
+        mut validator: impl FnMut(&ShelfFile) -> BookmarkValidation,
     ) -> ValidatedShelf {
         let loaded = self.load_or_empty();
-        let mut items = Vec::with_capacity(loaded.items.len());
-        let mut seen = HashSet::with_capacity(loaded.items.len());
+        let mut items: Vec<ShelfEntry> = Vec::with_capacity(loaded.items.len());
         let mut pruned_count = 0usize;
         let mut refreshed_count = 0usize;
         let mut dirty = false;
 
-        for mut item in loaded.items {
-            match validator(&item) {
-                BookmarkValidation::Valid {
-                    resolved_path,
-                    file_size,
-                    is_dir,
-                } => {
-                    let prev_path = item.path.clone();
-                    let prev_size = item.file_size;
-                    let prev_dir = item.is_dir;
-                    item.apply_resolved_metadata(resolved_path, None, file_size, is_dir);
-                    let key = item.identity_key();
-                    if seen.insert(key) {
-                        if item.path != prev_path
-                            || item.file_size != prev_size
-                            || item.is_dir != prev_dir
+        for entry in loaded.items {
+            match entry {
+                ShelfEntry::Text(mut text) => {
+                    if !text.is_valid() {
+                        pruned_count += 1;
+                        dirty = true;
+                        continue;
+                    }
+                    if text.normalize() {
+                        dirty = true;
+                    }
+                    if items.iter().any(|existing| {
+                        existing
+                            .as_text()
+                            .is_some_and(|previous| previous.text == text.text)
+                    }) {
+                        pruned_count += 1;
+                        dirty = true;
+                        continue;
+                    }
+                    items.push(ShelfEntry::Text(text));
+                }
+                ShelfEntry::File(mut file) => match validator(&file) {
+                    BookmarkValidation::Valid {
+                        resolved_path,
+                        file_size,
+                        is_dir,
+                    } => {
+                        let prev_path = file.path.clone();
+                        let prev_size = file.file_size;
+                        let prev_dir = file.is_dir;
+                        file.apply_resolved_metadata(resolved_path, None, file_size, is_dir);
+                        let key = file.identity_key();
+                        if items.iter().any(|existing| {
+                            existing
+                                .as_file()
+                                .is_some_and(|previous| previous.identity_key() == key)
+                        }) {
+                            pruned_count += 1;
+                            dirty = true;
+                            continue;
+                        }
+                        if file.path != prev_path
+                            || file.file_size != prev_size
+                            || file.is_dir != prev_dir
                         {
                             dirty = true;
                         }
-                        items.push(item);
-                    } else {
-                        pruned_count += 1;
-                        dirty = true;
+                        items.push(ShelfEntry::File(file));
                     }
-                }
-                BookmarkValidation::Refreshed {
-                    resolved_path,
-                    bookmark_bytes,
-                    file_size,
-                    is_dir,
-                } => {
-                    item.apply_resolved_metadata(
+                    BookmarkValidation::Refreshed {
                         resolved_path,
-                        Some(bookmark_bytes),
+                        bookmark_bytes,
                         file_size,
                         is_dir,
-                    );
-                    let key = item.identity_key();
-                    if seen.insert(key) {
+                    } => {
+                        file.apply_resolved_metadata(
+                            resolved_path,
+                            Some(bookmark_bytes),
+                            file_size,
+                            is_dir,
+                        );
+                        let key = file.identity_key();
+                        if items.iter().any(|existing| {
+                            existing
+                                .as_file()
+                                .is_some_and(|previous| previous.identity_key() == key)
+                        }) {
+                            pruned_count += 1;
+                            dirty = true;
+                            continue;
+                        }
                         refreshed_count += 1;
                         dirty = true;
-                        items.push(item);
-                    } else {
+                        items.push(ShelfEntry::File(file));
+                    }
+                    BookmarkValidation::Invalid => {
                         pruned_count += 1;
                         dirty = true;
                     }
-                }
-                BookmarkValidation::Invalid => {
-                    pruned_count += 1;
-                    dirty = true;
-                }
+                },
             }
         }
+
+        let before_sanitize = items.len();
+        if sanitize_entries(&mut items) {
+            dirty = true;
+        }
+        pruned_count += before_sanitize.saturating_sub(items.len());
 
         ValidatedShelf {
             items,
@@ -535,10 +925,10 @@ impl ShelfStore {
 
     /// Convenience pure-filesystem startup validator that checks `fs::metadata` & canonicalization.
     pub fn load_and_prune_existing(&self) -> ValidatedShelf {
-        self.load_and_validate(|item| match fs::metadata(&item.path) {
+        self.load_and_validate(|file| match fs::metadata(&file.path) {
             Ok(meta) => {
                 let resolved_path =
-                    fs::canonicalize(&item.path).unwrap_or_else(|_| normalize_path(&item.path));
+                    fs::canonicalize(&file.path).unwrap_or_else(|_| normalize_path(&file.path));
                 BookmarkValidation::Valid {
                     resolved_path,
                     file_size: if meta.is_dir() { 0 } else { meta.len() },
@@ -550,7 +940,7 @@ impl ShelfStore {
     }
 
     /// Atomically persists `items` as pretty JSON via sibling temp file + `sync_all` + `rename`.
-    pub fn save(&self, items: &[ShelfItem]) -> Result<(), ShelfError> {
+    pub fn save(&self, items: &[ShelfEntry]) -> Result<(), ShelfError> {
         let doc = ShelfDocument {
             version: SHELF_SCHEMA_VERSION,
             items: items.to_vec(),
@@ -870,17 +1260,20 @@ impl ThumbnailCache {
     }
 }
 
-/// Pure, event-driven File Shelf state machine embedded in [`crate::machine::NotchMachine`].
+/// Pure, event-driven Shelf state machine embedded in [`crate::machine::NotchMachine`].
 ///
-/// Tracks staged [`ShelfItem`]s, drop-hover highlight state, paging across the 4-slot tray,
-/// and the strict 16-item LRU [`ThumbnailCache`] with monotonic epoch fencing so async
-/// QuickLook completions arriving after a `DeepDormant` flush can never repopulate memory.
+/// Tracks staged [`ShelfEntry`] payloads (files and text snippets), selection/highlight state,
+/// paging across the 4-slot tray, and the strict 16-item LRU [`ThumbnailCache`] with monotonic
+/// epoch fencing so async QuickLook completions arriving after a `DeepDormant` flush can never
+/// repopulate memory.
 #[derive(Clone, Debug, Default)]
 pub struct ShelfState {
-    items: Vec<ShelfItem>,
+    items: Vec<ShelfEntry>,
     thumbnails: ThumbnailCache,
     requested_thumbnails: HashSet<String>,
     thumbnail_epoch: u64,
+    selected_id: Option<String>,
+    highlighted_ids: HashSet<String>,
     page: usize,
     revision: u64,
 }
@@ -890,7 +1283,7 @@ impl ShelfState {
         Self::default()
     }
 
-    pub fn items(&self) -> &[ShelfItem] {
+    pub fn items(&self) -> &[ShelfEntry] {
         &self.items
     }
 
@@ -898,12 +1291,20 @@ impl ShelfState {
         self.items.is_empty()
     }
 
-    pub fn get(&self, id: &str) -> Option<&ShelfItem> {
-        self.items.iter().find(|item| item.id == id)
+    pub fn file_count(&self) -> usize {
+        self.items.iter().filter(|item| item.is_file()).count()
+    }
+
+    pub fn text_count(&self) -> usize {
+        self.items.iter().filter(|item| item.is_text()).count()
+    }
+
+    pub fn get(&self, id: &str) -> Option<&ShelfEntry> {
+        self.items.iter().find(|item| item.id() == id)
     }
 
     /// Returns the slice of staged items visible on the active tray page (up to `4`).
-    pub fn visible_items(&self) -> &[ShelfItem] {
+    pub fn visible_items(&self) -> &[ShelfEntry] {
         if self.items.is_empty() {
             return &[];
         }
@@ -926,6 +1327,29 @@ impl ShelfState {
 
     pub fn can_next_page(&self) -> bool {
         self.page + 1 < self.page_count()
+    }
+
+    /// Selected shelf entry (keyboard mode target), if any.
+    pub fn selected_id(&self) -> Option<&str> {
+        self.selected_id.as_deref()
+    }
+
+    pub fn is_selected(&self, id: &str) -> bool {
+        self.selected_id.as_deref() == Some(id)
+    }
+
+    /// `true` for items staged by the most recent paste that have not been re-selected.
+    pub fn is_highlighted(&self, id: &str) -> bool {
+        self.highlighted_ids.contains(id)
+    }
+
+    pub fn highlighted_count(&self) -> usize {
+        self.highlighted_ids.len()
+    }
+
+    /// Total resident UTF-8 bytes of all staged text snippets.
+    pub fn total_text_bytes(&self) -> usize {
+        self.items.iter().map(ShelfEntry::text_bytes).sum()
     }
 
     pub fn thumbnail(&self, id: &str) -> Option<&ThumbnailImage> {
@@ -953,37 +1377,56 @@ impl ShelfState {
     /// `--scene` snapshots and UI tests. Drop state lives on the machine.
     pub fn set_for_scene(
         &mut self,
-        items: Vec<ShelfItem>,
+        items: Vec<ShelfEntry>,
         thumbnails: Vec<(String, ThumbnailImage)>,
     ) {
         self.items = items;
+        let _ = sanitize_entries(&mut self.items);
         self.thumbnails.clear();
         self.requested_thumbnails.clear();
         for (id, img) in thumbnails {
-            let _ = self.thumbnails.insert(id, img);
+            if self.items.iter().any(|item| item.id() == id) {
+                let _ = self.thumbnails.insert(id, img);
+            }
         }
+        self.selected_id = None;
+        self.highlighted_ids.clear();
         self.page = 0;
         self.bump_revision();
     }
 
-    pub(crate) fn on_items_loaded(&mut self, incoming: Vec<ShelfItem>) -> Effects<PlatformCommand> {
+    pub(crate) fn on_items_loaded(
+        &mut self,
+        incoming: Vec<ShelfEntry>,
+    ) -> Effects<PlatformCommand> {
         let had_existing = !self.items.is_empty();
-        let mut seen: HashSet<String> = self.items.iter().map(ShelfItem::identity_key).collect();
         let mut appended = false;
 
         for item in incoming {
-            if seen.insert(item.identity_key()) {
-                self.items.push(item);
-                appended = true;
+            let valid = match &item {
+                ShelfEntry::File(file) => !file.path.as_os_str().is_empty(),
+                ShelfEntry::Text(text) => text.is_valid(),
+            };
+            if !valid
+                || self
+                    .items
+                    .iter()
+                    .any(|existing| existing.same_content(&item))
+            {
+                continue;
             }
+            self.items.push(item);
+            appended = true;
         }
 
-        if appended || !had_existing {
+        let sanitized = sanitize_entries(&mut self.items);
+        if appended || sanitized || !had_existing {
             self.clamp_page();
+            self.retain_live_selection();
             self.bump_revision();
         }
 
-        if had_existing && appended {
+        if (had_existing && appended) || sanitized {
             Effects::one(PlatformCommand::SaveShelf(self.items.clone()))
         } else {
             Effects::none()
@@ -991,19 +1434,22 @@ impl ShelfState {
     }
 
     pub(crate) fn on_files_dropped(&mut self, paths: Vec<PathBuf>) -> Effects<PlatformCommand> {
-        let mut existing_keys: HashSet<String> =
-            self.items.iter().map(ShelfItem::identity_key).collect();
-        let mut added: Vec<ShelfItem> = Vec::new();
+        let mut added: Vec<ShelfEntry> = Vec::new();
 
         for raw_path in paths {
-            if raw_path.as_os_str().is_empty() {
+            if raw_path.as_os_str().is_empty() || added.len() >= SHELF_MAX_ITEMS {
                 continue;
             }
-            let item = ShelfItem::from_path(&raw_path);
-            let key = item.identity_key();
-            if existing_keys.insert(key) {
-                added.push(item);
+            let item = ShelfEntry::from_path(&raw_path);
+            if self
+                .items
+                .iter()
+                .chain(added.iter())
+                .any(|existing| existing.same_content(&item))
+            {
+                continue;
             }
+            added.push(item);
         }
 
         if added.is_empty() {
@@ -1013,22 +1459,104 @@ impl ShelfState {
         let mut effects = Effects::none();
         let epoch = self.thumbnail_epoch;
         for item in &added {
-            self.requested_thumbnails.insert(item.id.clone());
-            effects.push(PlatformCommand::PrepareShelfItem {
-                id: item.id.clone(),
-                path: item.path.clone(),
-                epoch,
-            });
+            if let Some(file) = item.as_file() {
+                self.requested_thumbnails.insert(file.id.clone());
+                effects.push(PlatformCommand::PrepareShelfItem {
+                    id: file.id.clone(),
+                    path: file.path.clone(),
+                    epoch,
+                });
+            }
         }
 
         // Prepend newly staged items in drop order so they are immediately visible on page 0.
         added.append(&mut self.items);
         self.items = added;
+        let _ = sanitize_entries(&mut self.items);
         self.page = 0;
+        self.retain_live_selection();
         self.bump_revision();
 
         effects.push(PlatformCommand::SaveShelf(self.items.clone()));
         effects
+    }
+
+    /// Stages pasted text snippets: prepends, page 0, selects the first, highlights every new
+    /// snippet, enforces exact-content dedupe and the item/text budgets, and persists.
+    ///
+    /// Text never emits `PrepareShelfItem` or `RequestShelfThumbnail`.
+    pub(crate) fn on_texts_pasted(&mut self, texts: Vec<String>) -> Effects<PlatformCommand> {
+        let mut added: Vec<ShelfEntry> = Vec::new();
+        for text in texts {
+            if added.len() >= SHELF_MAX_ITEMS {
+                break;
+            }
+            let Some(entry) = ShelfEntry::text(text) else {
+                continue;
+            };
+            if self
+                .items
+                .iter()
+                .chain(added.iter())
+                .any(|existing| existing.same_content(&entry))
+            {
+                continue;
+            }
+            added.push(entry);
+        }
+
+        if added.is_empty() {
+            return Effects::none();
+        }
+
+        let new_ids: Vec<String> = added.iter().map(|entry| entry.id().to_owned()).collect();
+        added.append(&mut self.items);
+        self.items = added;
+        let _ = sanitize_entries(&mut self.items);
+        self.page = 0;
+        self.highlighted_ids = new_ids
+            .iter()
+            .filter(|id| self.items.iter().any(|item| item.id() == id.as_str()))
+            .cloned()
+            .collect();
+        self.selected_id = new_ids
+            .into_iter()
+            .find(|id| self.items.iter().any(|item| item.id() == id.as_str()));
+        let _ = self.retain_live_selection();
+        self.bump_revision();
+
+        Effects::one(PlatformCommand::SaveShelf(self.items.clone()))
+    }
+
+    /// Selects a shelf row and clears the transient paste highlight.
+    pub(crate) fn on_select_item(&mut self, id: &str) -> Effects<PlatformCommand> {
+        if !self.items.iter().any(|item| item.id() == id) {
+            return Effects::none();
+        }
+        let highlight_changed = !self.highlighted_ids.is_empty();
+        if self.selected_id.as_deref() == Some(id) && !highlight_changed {
+            return Effects::none();
+        }
+        self.selected_id = Some(id.to_owned());
+        self.highlighted_ids.clear();
+        self.bump_revision();
+        Effects::none()
+    }
+
+    /// Tab-switch hook: keeps the current selection when it is still live, otherwise selects
+    /// the first shelf entry so Shelf keyboard mode always has a target.
+    pub(crate) fn on_tab_activated(&mut self) -> Effects<PlatformCommand> {
+        let mut changed = self.retain_live_selection();
+        if self.selected_id.is_none()
+            && let Some(first) = self.items.first()
+        {
+            self.selected_id = Some(first.id().to_owned());
+            changed = true;
+        }
+        if changed {
+            self.bump_revision();
+        }
+        Effects::none()
     }
 
     pub(crate) fn on_item_prepared(
@@ -1039,9 +1567,12 @@ impl ShelfState {
         file_size: u64,
         is_dir: bool,
     ) -> Effects<PlatformCommand> {
-        let Some(idx) = self.items.iter().position(|item| item.id == id) else {
+        let Some(idx) = self.items.iter().position(|item| item.id() == id) else {
             return Effects::none();
         };
+        if self.items[idx].as_file().is_none() {
+            return Effects::none();
+        }
 
         let normalized = normalize_path(&canonical_path);
         let target_key = normalized.to_string_lossy().into_owned();
@@ -1053,35 +1584,37 @@ impl ShelfState {
             .items
             .iter()
             .enumerate()
-            .find(|(i, item)| *i != idx && item.identity_key() == target_key)
+            .find(|(i, item)| {
+                *i != idx
+                    && item
+                        .as_file()
+                        .is_some_and(|file| file.identity_key() == target_key)
+            })
             .map(|(i, _)| i)
         {
-            if let Some(bm) = decoded_bm {
-                self.items[dup_idx].set_bookmark_bytes(Some(&bm));
+            if let Some(bm) = decoded_bm
+                && let Some(file) = self.items[dup_idx].as_file_mut()
+            {
+                file.set_bookmark_bytes(Some(&bm));
             }
             self.items.remove(idx);
             self.thumbnails.remove(&id);
             self.requested_thumbnails.remove(&id);
             self.clamp_page();
+            self.reconcile_selection_after_removal(idx);
             self.bump_revision();
             return Effects::one(PlatformCommand::SaveShelf(self.items.clone()));
         }
 
-        self.items[idx].apply_resolved_metadata(normalized, decoded_bm, file_size, is_dir);
+        if let Some(file) = self.items[idx].as_file_mut() {
+            file.apply_resolved_metadata(normalized, decoded_bm, file_size, is_dir);
+        }
         self.bump_revision();
         Effects::one(PlatformCommand::SaveShelf(self.items.clone()))
     }
 
     pub(crate) fn on_item_invalidated(&mut self, id: &str) -> Effects<PlatformCommand> {
-        let Some(idx) = self.items.iter().position(|item| item.id == id) else {
-            return Effects::none();
-        };
-        self.items.remove(idx);
-        self.thumbnails.remove(id);
-        self.requested_thumbnails.remove(id);
-        self.clamp_page();
-        self.bump_revision();
-        Effects::one(PlatformCommand::SaveShelf(self.items.clone()))
+        self.remove_item_at_id(id)
     }
 
     pub(crate) fn on_thumbnail_ready(
@@ -1094,7 +1627,11 @@ impl ShelfState {
             return false;
         }
         self.requested_thumbnails.remove(&id);
-        if !self.items.iter().any(|item| item.id == id) {
+        if !self
+            .items
+            .iter()
+            .any(|item| item.id() == id && item.is_file())
+        {
             return false;
         }
         let _ = self.thumbnails.insert(id, thumbnail);
@@ -1103,23 +1640,28 @@ impl ShelfState {
     }
 
     pub(crate) fn on_reveal_item(&self, id: &str) -> Effects<PlatformCommand> {
-        let Some(item) = self.get(id) else {
+        let Some(file) = self.get(id).and_then(ShelfEntry::as_file) else {
             return Effects::none();
         };
         Effects::one(PlatformCommand::RevealShelfItem {
-            path: item.path.clone(),
-            bookmark_b64: item.bookmark_b64.clone(),
+            path: file.path.clone(),
+            bookmark_b64: file.bookmark_b64.clone(),
         })
     }
 
     pub(crate) fn on_remove_item(&mut self, id: &str) -> Effects<PlatformCommand> {
-        let Some(idx) = self.items.iter().position(|item| item.id == id) else {
+        self.remove_item_at_id(id)
+    }
+
+    fn remove_item_at_id(&mut self, id: &str) -> Effects<PlatformCommand> {
+        let Some(idx) = self.items.iter().position(|item| item.id() == id) else {
             return Effects::none();
         };
         self.items.remove(idx);
         self.thumbnails.remove(id);
         self.requested_thumbnails.remove(id);
         self.clamp_page();
+        self.reconcile_selection_after_removal(idx);
         self.bump_revision();
         Effects::one(PlatformCommand::SaveShelf(self.items.clone()))
     }
@@ -1142,7 +1684,8 @@ impl ShelfState {
         }
     }
 
-    /// Lazily requests QuickLook thumbnails for visible items not currently cached or in-flight.
+    /// Lazily requests QuickLook thumbnails for visible file items not cached or in-flight.
+    /// Text snippets are skipped entirely (they have no thumbnail).
     pub(crate) fn request_visible_thumbnails(&mut self) -> Effects<PlatformCommand> {
         let epoch = self.thumbnail_epoch;
         let start = (self.page * SHELF_PAGE_SIZE).min(self.items.len());
@@ -1150,13 +1693,16 @@ impl ShelfState {
 
         let mut effects = Effects::none();
         for item in &self.items[start..end] {
-            if !self.thumbnails.contains(&item.id)
-                && self.requested_thumbnails.insert(item.id.clone())
+            let Some(file) = item.as_file() else {
+                continue;
+            };
+            if !self.thumbnails.contains(&file.id)
+                && self.requested_thumbnails.insert(file.id.clone())
             {
                 effects.push(PlatformCommand::RequestShelfThumbnail {
-                    id: item.id.clone(),
-                    path: item.path.clone(),
-                    bookmark_b64: item.bookmark_b64.clone(),
+                    id: file.id.clone(),
+                    path: file.path.clone(),
+                    bookmark_b64: file.bookmark_b64.clone(),
                     epoch,
                 });
             }
@@ -1165,7 +1711,7 @@ impl ShelfState {
     }
 
     /// Flushes 100% of cached thumbnails and advances `thumbnail_epoch` to fence stale async
-    /// completions. Called on `DeepDormant` and `ForceDeepDormant`.
+    /// completions. Called on `DeepDormant` and `ForceDeepDormant`. Text entries are unaffected.
     pub(crate) fn clear_thumbnails(&mut self) -> usize {
         let cleared = self.thumbnails.clear();
         self.requested_thumbnails.clear();
@@ -1175,6 +1721,49 @@ impl ShelfState {
             self.bump_revision();
         }
         cleared
+    }
+
+    /// Clears selections/highlights whose entries no longer exist. Returns `true` if changed.
+    fn retain_live_selection(&mut self) -> bool {
+        let mut changed = false;
+        let before_highlights = self.highlighted_ids.len();
+        self.highlighted_ids
+            .retain(|id| self.items.iter().any(|item| item.id() == id));
+        if self.highlighted_ids.len() != before_highlights {
+            changed = true;
+        }
+        if self
+            .selected_id
+            .as_deref()
+            .is_some_and(|id| !self.items.iter().any(|item| item.id() == id))
+        {
+            self.selected_id = None;
+            changed = true;
+        }
+        changed
+    }
+
+    /// After removing `removed_idx`, keeps the selection on a live neighbor.
+    fn reconcile_selection_after_removal(&mut self, removed_idx: usize) {
+        if self.selected_id.is_none()
+            || self
+                .selected_id
+                .as_deref()
+                .is_some_and(|id| self.items.iter().any(|item| item.id() == id))
+        {
+            let _ = self.retain_live_selection();
+            return;
+        }
+        self.selected_id = if self.items.is_empty() {
+            None
+        } else {
+            Some(
+                self.items[removed_idx.min(self.items.len() - 1)]
+                    .id()
+                    .to_owned(),
+            )
+        };
+        let _ = self.retain_live_selection();
     }
 
     fn clamp_page(&mut self) {

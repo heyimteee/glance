@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use glance_core::shelf::{
-    BookmarkValidation, ShelfFileCategory, ShelfItem, ShelfLoadStatus, ShelfStore,
+    BookmarkValidation, ShelfEntry, ShelfFileCategory, ShelfLoadStatus, ShelfStore,
     THUMBNAIL_MAX_DIMENSION, THUMBNAIL_MAX_ENTRIES, THUMBNAIL_MAX_ENTRY_BYTES,
     THUMBNAIL_MAX_TOTAL_BYTES, ThumbnailCache, ThumbnailImage, shelf_path_for_home,
 };
@@ -59,14 +59,15 @@ fn shelf_store_atomically_persists_items_with_base64_bookmarks_and_recovers_miss
     let sample_file = tmp.path().join("Architecture Notes.pdf");
     fs::write(&sample_file, b"hello glance shelf").expect("write sample file");
 
-    let mut item = ShelfItem::from_path(&sample_file);
+    let mut item = ShelfEntry::from_path(&sample_file);
     let bookmark_bytes: Vec<u8> = (0u8..=255).collect();
     item.set_bookmark_bytes(Some(&bookmark_bytes));
-    item.file_size = 18;
+    item.as_file_mut().expect("file entry").file_size = 18;
 
-    assert_eq!(item.display_name, "Architecture Notes.pdf");
-    assert_eq!(item.extension.as_deref(), Some("pdf"));
-    assert_eq!(item.category, ShelfFileCategory::Document);
+    assert_eq!(item.display_name(), "Architecture Notes.pdf");
+    let file = item.as_file().expect("file entry");
+    assert_eq!(file.extension.as_deref(), Some("pdf"));
+    assert_eq!(file.category, ShelfFileCategory::Document);
     assert_eq!(
         item.bookmark_bytes().as_deref(),
         Some(bookmark_bytes.as_slice())
@@ -109,16 +110,16 @@ fn shelf_store_startup_validation_prunes_deleted_refreshes_stale_and_deduplicate
     fs::write(&alive_a, b"png-bytes").expect("write a");
     fs::write(&alive_b, b"moved-bytes").expect("write b");
 
-    let mut item_a = ShelfItem::from_path(&alive_a);
+    let mut item_a = ShelfEntry::from_path(&alive_a);
     item_a.set_bookmark_bytes(Some(b"bm-a"));
 
-    let mut item_dup = ShelfItem::from_path(&alive_a);
+    let mut item_dup = ShelfEntry::from_path(&alive_a);
     item_dup.set_bookmark_bytes(Some(b"bm-a-dup"));
 
-    let mut item_stale = ShelfItem::from_path(tmp.path().join("old-name.txt"));
+    let mut item_stale = ShelfEntry::from_path(tmp.path().join("old-name.txt"));
     item_stale.set_bookmark_bytes(Some(b"bm-old"));
 
-    let mut item_deleted = ShelfItem::from_path(&deleted);
+    let mut item_deleted = ShelfEntry::from_path(&deleted);
     item_deleted.set_bookmark_bytes(Some(b"bm-deleted"));
 
     store
@@ -152,15 +153,15 @@ fn shelf_store_startup_validation_prunes_deleted_refreshes_stale_and_deduplicate
     assert_eq!(validated.refreshed_count, 1);
     assert!(validated.dirty);
     assert_eq!(validated.items.len(), 2);
-    assert_eq!(validated.items[0].display_name, "photo.png");
-    assert_eq!(validated.items[0].file_size, 9);
-    assert_eq!(validated.items[1].display_name, "moved.txt");
-    assert_eq!(validated.items[1].path, alive_b);
+    assert_eq!(validated.items[0].display_name(), "photo.png");
+    assert_eq!(validated.items[0].as_file().expect("file").file_size, 9);
+    assert_eq!(validated.items[1].display_name(), "moved.txt");
+    assert_eq!(validated.items[1].path(), Some(alive_b.as_path()));
     assert_eq!(
         validated.items[1].bookmark_bytes().as_deref(),
         Some(b"bm-fresh".as_slice())
     );
-    assert_eq!(validated.items[1].file_size, 11);
+    assert_eq!(validated.items[1].as_file().expect("file").file_size, 11);
 
     // Persisting cleaned result removes pruned entries on disk.
     store.save(&validated.items).expect("resave validated");
