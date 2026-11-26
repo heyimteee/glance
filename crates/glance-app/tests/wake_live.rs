@@ -6,6 +6,7 @@
 //! `GLANCE_WAKE_TRACE` line.
 //!
 //!   GLANCE_LIVE_WAKE=1 cargo test -p glance-app --test wake_live -- --nocapture
+//!   GLANCE_LIVE_WAKE=1 GLANCE_LIVE_WAKE_CURSOR_ONLY=1 cargo test ... # cursor contract only
 //!
 //! The harness is cursor-safe on early return and panic: [`CursorGuard`] restores the original
 //! pointer position from `Drop` (within the OS warp quantization of one point), and the child is
@@ -238,6 +239,17 @@ fn live_wake_trials_report_p50_and_p95_from_deep_dormant() {
         "WAKE_LIVE_CURSOR original=({:.2},{:.2}) restored=({:.2},{:.2}) delta=({dx:.2},{dy:.2}) within_one_point=true",
         original.x, original.y, restored.x, restored.y
     );
+
+    // The real-pointer latency assertions need the child's global mouse monitor to receive the
+    // synthetic HID events. Some automation hosts (or TCC contexts) deliver warps but drop the
+    // events; the cursor-restore contract can still be exercised without pretending the latency
+    // sample ran.
+    if std::env::var_os("GLANCE_LIVE_WAKE_CURSOR_ONLY").is_some() {
+        eprintln!(
+            "WAKE_LIVE_TRACE skipped: GLANCE_LIVE_WAKE_CURSOR_ONLY=1; cursor restore contract verified"
+        );
+        return;
+    }
 
     let lines = lines.lock().expect("trace lines");
     if lines.is_empty() {
