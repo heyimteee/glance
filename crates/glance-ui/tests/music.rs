@@ -619,9 +619,13 @@ fn no_artwork_source_renders_a_generated_initial_cover_instead_of_a_blank_card()
 
     assert_eq!(rt.state.machine().phase(), NotchPhase::CompactPill);
     assert!(!rt.state.machine().media().has_artwork());
-    assert!(
-        rt.presented(KEY_MUSIC_FALLBACK_ART).is_some(),
-        "a track without artwork must show the generated fallback cover"
+    let (fallback, _) = rt
+        .presented(KEY_MUSIC_FALLBACK_ART)
+        .expect("a track without artwork must show the generated fallback cover");
+    assert_eq!(
+        fallback,
+        [502.0, 7.0, 24.0, 24.0],
+        "the generated compact fallback cover must sit at the far right"
     );
 
     rt.update(|state, tx| {
