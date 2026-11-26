@@ -1,10 +1,10 @@
 //! Zero-blur declarative Music live activity pill and expanded Home player.
 //!
 //! GPU & memory invariants:
-//! - Reuses ONE single [`rune::Pixels`] slot shared across compact mini artwork (`22×22 pt`)
-//!   and expanded album cover (`48×48 pt`), trimmed back to a 4-byte `1×1` texture on Deep Dormant.
-//! - Uses flat warm-charcoal surfaces with one 1 px hairline and the dusty-peach accent; no
-//!   gradients, shadows, offscreen `Rgba16Float` blur layers or rounded-clip containers.
+//! - Reuses ONE single [`rune::Pixels`] slot shared across compact mini artwork (`24×24 pt`)
+//!   and expanded album cover (`56×56 pt`), trimmed back to a 4-byte `1×1` texture on Deep Dormant.
+//! - Draws directly on the near-black notch canvas: no card fill, border or padding. One 1 px
+//!   hairline lives on the shell, not around the player.
 //! - Runs a silky 1.8-second kinetic 30 Hz equalizer burst via [`rune::Live`] uniforms
 //!   (`tx.live_only()`) whenever playback starts, resumes, changes track, or enters compact mode,
 //!   then settles onto a poised track-seeded harmonic equilibrium waveform (`0` continuous GPU
@@ -26,6 +26,8 @@ use crate::notch_shell::NotchShellState;
 use crate::{icons, theme};
 
 pub const KEY_COMPACT_ART: &str = "music-compact-art";
+pub const KEY_COMPACT_TITLE: &str = "music-compact-title";
+pub const KEY_COMPACT_ARTIST: &str = "music-compact-artist";
 pub const KEY_COMPACT_SPECTRUM: &str = "music-compact-spectrum";
 pub const KEY_MUSIC_CARD: &str = "slot-media";
 pub const KEY_EXPANDED_ART: &str = "music-expanded-art";
@@ -41,26 +43,30 @@ pub const KEY_MUSIC_BTN_PLAY_PAUSE: &str = "music-btn-play-pause";
 pub const KEY_MUSIC_BTN_NEXT: &str = "music-btn-next";
 pub const KEY_MUSIC_BTN_REPEAT: &str = "music-btn-repeat";
 
-/// Exact compact 4-bar spectrum geometry (`16×14 pt` box, four `2.5 pt` rounded bars).
-const SPECTRUM_HEIGHT: f32 = 14.0;
+/// Width of the cardless media pane (`58%` of the expanded core's `566 pt` content row).
+pub const MEDIA_PANE_WIDTH: f32 = 322.0;
+
+/// Exact compact 3-bar spectrum geometry.
+const SPECTRUM_BARS: usize = 3;
+const SPECTRUM_HEIGHT: f32 = 13.0;
 const SPECTRUM_BAR_WIDTH: f32 = 2.5;
 const SPECTRUM_BAR_STRIDE: f32 = 4.5;
-const SPECTRUM_PAUSED_HEIGHTS: [f32; 4] = [3.8, 5.2, 4.4, 3.4];
-const SPECTRUM_DEFAULT_PLAYING_HEIGHTS: [f32; 4] = [6.5, 11.0, 8.5, 5.5];
+const SPECTRUM_PAUSED_HEIGHTS: [f32; SPECTRUM_BARS] = [3.8, 5.2, 3.4];
+const SPECTRUM_DEFAULT_PLAYING_HEIGHTS: [f32; SPECTRUM_BARS] = [6.5, 11.0, 5.5];
 
-/// Seek track dimensions inside the expanded Home card (`277 pt` card - `24 pt` px - `64 pt` labels/gaps).
-pub const SEEK_TRACK_WIDTH: f32 = 188.0;
+/// Seek track dimensions inside the expanded media pane (`322 pt` - `2 × 30 pt` labels - gaps).
+pub const SEEK_TRACK_WIDTH: f32 = 250.0;
 const SEEK_HIT_HEIGHT: f32 = 14.0;
-const SEEK_TRACK_HEIGHT: f32 = 3.0;
+const SEEK_TRACK_HEIGHT: f32 = 2.0;
 const SEEK_TRACK_TOP: f32 = (SEEK_HIT_HEIGHT - SEEK_TRACK_HEIGHT) * 0.5;
-const SEEK_THUMB_SIZE: f32 = 8.0;
+const SEEK_THUMB_SIZE: f32 = 6.0;
 const SEEK_THUMB_TOP: f32 = (SEEK_HIT_HEIGHT - SEEK_THUMB_SIZE) * 0.5;
 
 /// Cadence for the compact equalizer's kinetic intro burst (`30 Hz` via `tx.live_only()`).
 pub const SPECTRUM_TICK_SECS: f64 = 1.0 / 30.0;
 
-/// Width of each time label beside the interactive seek track (`26 pt`).
-pub const SEEK_LABEL_WIDTH: f32 = 26.0;
+/// Width of each tabular time label beside the interactive seek track (`30 pt`).
+pub const SEEK_LABEL_WIDTH: f32 = 30.0;
 
 /// GPU-side live handles for the Music vertical slice.
 ///
@@ -69,7 +75,7 @@ pub const SEEK_LABEL_WIDTH: f32 = 26.0;
 /// rebuilds and zero Taffy relayouts.
 pub struct MusicLiveVisuals {
     artwork: Pixels,
-    spectrum_bars: [Live<[f32; 4]>; 4],
+    spectrum_bars: [Live<[f32; 4]>; SPECTRUM_BARS],
     seek_fill_rect: Live<[f32; 4]>,
     seek_thumb_rect: Live<[f32; 4]>,
     seek_visual_opacity: Live<f32>,
@@ -79,7 +85,7 @@ pub struct MusicLiveVisuals {
     scrub_fraction: Option<f32>,
     spectrum_burst_until: Option<f64>,
     spectrum_settle_blend_secs: f64,
-    settled_playing_heights: [f32; 4],
+    settled_playing_heights: [f32; SPECTRUM_BARS],
     last_playing_track_id: Option<String>,
     was_playing: bool,
     artwork_fingerprint: Option<u64>,
@@ -241,16 +247,16 @@ impl MusicLiveVisuals {
         }
     }
 
-    /// Advances the 4-bar compact audio spectrum purely via GPU [`Live`] uniform writes.
+    /// Advances the 3-bar compact audio spectrum purely via GPU [`Live`] uniform writes.
     ///
     /// Returns `true` while the kinetic 1.8 s intro burst is still active and needs another tick;
     /// returns `false` once settled cleanly onto the poised track-seeded harmonic equilibrium.
     pub fn tick_spectrum(&mut self, now_secs: f64) -> bool {
         const EPS: f64 = 1e-6;
         // Distinct harmonic frequencies & phases create an organic equalizer motion without FFT cost.
-        const FREQS: [f64; 4] = [7.4, 10.6, 8.9, 12.1];
-        const PHASES: [f64; 4] = [0.2, 1.7, 3.1, 4.6];
-        const SUB_FREQS: [f64; 4] = [3.1, 4.3, 3.7, 5.2];
+        const FREQS: [f64; SPECTRUM_BARS] = [7.4, 10.6, 8.9];
+        const PHASES: [f64; SPECTRUM_BARS] = [0.2, 1.7, 3.1];
+        const SUB_FREQS: [f64; SPECTRUM_BARS] = [3.1, 4.3, 3.7];
 
         let Some(until) = self.spectrum_burst_until else {
             self.set_settled_playing_spectrum();
@@ -273,11 +279,11 @@ impl MusicLiveVisuals {
             0.0
         };
 
-        for i in 0..4 {
+        for i in 0..SPECTRUM_BARS {
             let primary = ((now_secs * FREQS[i] + PHASES[i]).sin() * 0.5 + 0.5) as f32;
             let secondary = ((now_secs * SUB_FREQS[i] + PHASES[i] * 0.6).cos() * 0.5 + 0.5) as f32;
             let energy = (0.65 * primary + 0.35 * secondary).clamp(0.0, 1.0);
-            let live_h = 3.5 + energy * 10.0;
+            let live_h = 3.5 + energy * 9.5;
             let target_h = self.settled_playing_heights[i];
             let h = live_h + (target_h - live_h) * settle_blend;
             let _ = self.spectrum_bars[i].set(spectrum_bar_rect(i, h));
@@ -347,8 +353,8 @@ impl MusicLiveVisuals {
     }
 }
 
-/// Computes a deterministic, musical 4-bar equilibrium chord seeded by `track_id`.
-fn track_harmonic_heights(track_id: &str) -> [f32; 4] {
+/// Computes a deterministic, musical 3-bar equilibrium chord seeded by `track_id`.
+fn track_harmonic_heights(track_id: &str) -> [f32; SPECTRUM_BARS] {
     if track_id.is_empty() {
         return SPECTRUM_DEFAULT_PLAYING_HEIGHTS;
     }
@@ -357,8 +363,8 @@ fn track_harmonic_heights(track_id: &str) -> [f32; 4] {
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    // Musical envelope: subtle outer shoulders, poised center peaks (`5.5..=11.5 pt`).
-    let ranges: [(f32, f32); 4] = [(5.5, 8.5), (8.5, 11.5), (7.5, 10.5), (5.0, 8.0)];
+    // Musical envelope: subtle outer shoulders, poised center peak (`5.0..=11.5 pt`).
+    let ranges: [(f32, f32); SPECTRUM_BARS] = [(5.0, 8.0), (8.5, 11.5), (6.5, 9.5)];
     std::array::from_fn(|i| {
         let byte = ((hash >> (i * 8)) & 0xFF) as f32 / 255.0;
         let (lo, hi) = ranges[i];
@@ -374,47 +380,75 @@ fn spectrum_bar_rect(index: usize, height: f32) -> [f32; 4] {
 }
 
 /// Renders the compact live-activity pill interior flanking the closed hardware notch:
-/// mini rounded album art (`22×22 pt`) on the left wing and 4-bar GPU `Live` spectrum on the right.
+/// mini album art (`24×24 pt`), a two-line title/artist block and a 3-bar GPU `Live` spectrum.
 pub fn compact_pill_view(state: &NotchShellState) -> El {
     let media = state.machine().media();
     let visuals = state.music_visuals();
     let playing = media.is_playing();
+    let track = media.track();
 
     let left_wing = if media.has_artwork() {
         el().key(KEY_COMPACT_ART)
-            .size(22.0, 22.0)
-            .radius(8.0)
+            .size(24.0, 24.0)
+            .radius(4.0)
             .continuous_corners()
             .pixels_fit(&visuals.artwork, SurfaceFit::Fill)
-            .border(1.0, theme::notch::hairline())
     } else if let Some(fallback) = media.fallback_cover() {
         el().key(KEY_MUSIC_FALLBACK_ART)
-            .size(22.0, 22.0)
-            .radius(8.0)
+            .size(24.0, 24.0)
+            .radius(4.0)
             .continuous_corners()
             .fill(theme::harmonize_artwork_accent(fallback.accent, 0.32))
-            .border(1.0, theme::notch::hairline())
             .center()
             .child(
                 text(fallback.initial.as_str())
-                    .font(theme::heading(10.5, 650.0))
+                    .font(theme::heading(11.0, 600.0))
                     .color(theme::notch::ink_primary().alpha(0.92))
                     .single_line(),
             )
     } else {
         el().key(KEY_COMPACT_ART)
-            .size(22.0, 22.0)
-            .radius(8.0)
+            .size(24.0, 24.0)
+            .radius(4.0)
             .continuous_corners()
-            .fill(theme::notch::surface_well())
-            .border(1.0, theme::notch::hairline())
+            .fill(theme::notch::surface_raised())
             .center()
             .child(icons::icon(
                 &icons::MUSIC_NOTE_ICON,
-                11.5,
+                12.0,
                 theme::notch::ink_secondary(),
             ))
     };
+
+    let title = track
+        .map(|t| t.title.as_str())
+        .filter(|t| !t.is_empty())
+        .unwrap_or("Now Playing");
+    let artist = track
+        .map(|t| t.artist.as_str())
+        .filter(|a| !a.is_empty())
+        .unwrap_or_default();
+
+    let meta = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .justify_center()
+        .gap(0.5)
+        .child(
+            text(title)
+                .key(KEY_COMPACT_TITLE)
+                .font(theme::body(10.5, 600.0))
+                .color(theme::notch::ink_primary())
+                .truncate(),
+        )
+        .child(
+            text(artist)
+                .key(KEY_COMPACT_ARTIST)
+                .font(theme::body(9.0, 400.0))
+                .color(theme::notch::ink_tertiary())
+                .truncate(),
+        );
 
     let bar_color = if playing {
         theme::notch::accent()
@@ -424,7 +458,10 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
 
     let mut spectrum = el()
         .key(KEY_COMPACT_SPECTRUM)
-        .size(16.0, SPECTRUM_HEIGHT)
+        .size(
+            SPECTRUM_BAR_STRIDE * (SPECTRUM_BARS as f32 - 1.0) + SPECTRUM_BAR_WIDTH,
+            SPECTRUM_HEIGHT,
+        )
         .motion(state.motion_spec_for(state.reduced_motion()).media_spectrum);
     for (idx, live_bar) in visuals.spectrum_bars.iter().enumerate() {
         spectrum = spectrum.child(
@@ -446,9 +483,11 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
         )
         .w_full()
         .h_full()
-        .px(11.0)
+        .px(12.0)
         .items_center()
+        .gap(7.0)
         .child(left_wing)
+        .child(meta)
         .child(spacer())
         .child(spectrum)
 }
@@ -458,14 +497,14 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
 pub fn expanded_player_view(state: &NotchShellState) -> El {
     let media = state.machine().media();
     memo(KEY_MUSIC_CARD, media.revision(), || {
-        build_player_card(state)
+        build_player_pane(state)
     })
 }
 
-fn build_player_card(state: &NotchShellState) -> El {
+fn build_player_pane(state: &NotchShellState) -> El {
     let media = state.machine().media();
     let Some(track) = media.track() else {
-        return empty_player_card();
+        return empty_player_pane();
     };
 
     let visuals = state.music_visuals();
@@ -473,36 +512,33 @@ fn build_player_card(state: &NotchShellState) -> El {
 
     let artwork = if media.has_artwork() {
         el().key(KEY_EXPANDED_ART)
-            .size(48.0, 48.0)
-            .radius(10.0)
+            .size(56.0, 56.0)
+            .radius(4.0)
             .continuous_corners()
             .pixels_fit(&visuals.artwork, SurfaceFit::Fill)
-            .border(1.0, theme::notch::hairline())
     } else if let Some(fallback) = media.fallback_cover() {
         el().key(KEY_MUSIC_FALLBACK_ART)
-            .size(48.0, 48.0)
-            .radius(10.0)
+            .size(56.0, 56.0)
+            .radius(4.0)
             .continuous_corners()
             .fill(theme::harmonize_artwork_accent(fallback.accent, 0.34))
-            .border(1.0, theme::notch::hairline())
             .center()
             .child(
                 text(fallback.initial.as_str())
-                    .font(theme::heading(19.0, 650.0))
+                    .font(theme::heading(22.0, 600.0))
                     .color(theme::notch::ink_primary().alpha(0.92))
                     .single_line(),
             )
     } else {
         el().key(KEY_EXPANDED_ART)
-            .size(48.0, 48.0)
-            .radius(10.0)
+            .size(56.0, 56.0)
+            .radius(4.0)
             .continuous_corners()
-            .fill(theme::notch::surface_well())
-            .border(1.0, theme::notch::hairline())
+            .fill(theme::notch::surface_raised())
             .center()
             .child(icons::icon(
                 &icons::MUSIC_NOTE_ICON,
-                20.0,
+                22.0,
                 theme::notch::ink_secondary(),
             ))
     };
@@ -514,50 +550,56 @@ fn build_player_card(state: &NotchShellState) -> El {
         track.artist.clone()
     };
     let status_text = if playing { source_label } else { "Paused" };
-    let status_color = if playing {
-        theme::notch::accent()
-    } else {
-        theme::notch::ink_tertiary()
-    };
+
+    let source_row = row()
+        .items_center()
+        .gap(5.0)
+        .child(el().size(3.0, 3.0).radius(1.5).fill(if playing {
+            theme::notch::accent()
+        } else {
+            theme::notch::ink_tertiary()
+        }))
+        .child(
+            text(status_text)
+                .key(KEY_MUSIC_SOURCE_LABEL)
+                .font(theme::body(9.5, 500.0))
+                .color(theme::notch::ink_tertiary())
+                .single_line(),
+        );
 
     let meta_col = col()
         .grow(1.0)
         .shrink()
+        .min_w(0.0)
         .justify_center()
-        .gap(1.5)
+        .gap(2.0)
         .child(
             text(if track.title.is_empty() {
                 "Unknown Track"
             } else {
                 &track.title
             })
-            .font(theme::body(12.5, 600.0))
+            .font(theme::body(13.5, 600.0))
             .color(theme::notch::ink_primary())
             .truncate(),
         )
         .child(
             text(subtitle)
                 .key(KEY_MUSIC_META_SUBTITLE)
-                .font(theme::body(10.5, 450.0))
+                .font(theme::body(10.5, 500.0))
                 .color(theme::notch::ink_secondary())
                 .truncate(),
         )
-        .child(
-            text(status_text)
-                .key(KEY_MUSIC_SOURCE_LABEL)
-                .font(theme::body(9.0, 550.0))
-                .color(status_color)
-                .single_line(),
-        );
+        .child(source_row);
 
     let top_row = row()
         .w_full()
         .items_center()
-        .gap(10.0)
+        .gap(14.0)
         .child(artwork)
         .child(meta_col);
 
-    // Interactive Live seek scrubber (120 Hz drag, zero view rebuilds, calm warm-alabaster fill).
+    // Interactive Live seek scrubber (120 Hz drag, zero view rebuilds, glacier progress).
     let seek_track = el()
         .key(KEY_MUSIC_SEEK_BAR)
         .w(SEEK_TRACK_WIDTH)
@@ -570,13 +612,13 @@ fn build_player_card(state: &NotchShellState) -> El {
             el().absolute(0.0, SEEK_TRACK_TOP)
                 .w(SEEK_TRACK_WIDTH)
                 .h(SEEK_TRACK_HEIGHT)
-                .radius(1.5)
+                .radius(1.0)
                 .fill(theme::notch::surface_well()),
         )
         .child(
             el().key(KEY_MUSIC_SEEK_FILL)
                 .absolute(0.0, 0.0)
-                .radius(1.5)
+                .radius(1.0)
                 .fill(theme::notch::accent())
                 .live_rect(&visuals.seek_fill_rect)
                 .live_opacity(&visuals.seek_visual_opacity),
@@ -592,7 +634,7 @@ fn build_player_card(state: &NotchShellState) -> El {
 
     let elapsed_el = text("")
         .live_text(&visuals.elapsed_label)
-        .font(theme::body(9.5, 500.0))
+        .font(theme::number(9.5, 500.0))
         .color(theme::notch::ink_secondary())
         .w(SEEK_LABEL_WIDTH)
         .single_line()
@@ -600,7 +642,7 @@ fn build_player_card(state: &NotchShellState) -> El {
 
     let duration_el = text("")
         .live_text(&visuals.duration_label)
-        .font(theme::body(9.5, 500.0))
+        .font(theme::number(9.5, 500.0))
         .color(theme::notch::ink_tertiary())
         .w(SEEK_LABEL_WIDTH)
         .align(rune::Align::End)
@@ -617,12 +659,12 @@ fn build_player_card(state: &NotchShellState) -> El {
         .child(seek_track)
         .child(duration_el)
         // The native layer follows this row's laid-out rect; the handler only moves native
-        // values, so it never re-runs the memoized card.
+        // values, so it never re-runs the memoized pane.
         .on_layout_tx(|s: &mut NotchShellState, rect: [f32; 4], tx| {
             s.set_media_time_scrubber_layout(rect, tx);
         });
 
-    // Flat transport bar with one dusty-peach Play/Pause hero disc and dark accent ink.
+    // Left-aligned transport with one white play disc and plain secondary glyphs.
     let active_tint = theme::notch::accent();
     let muted_tint = theme::notch::ink_tertiary();
 
@@ -650,10 +692,10 @@ fn build_player_card(state: &NotchShellState) -> El {
 
     let play_pause_btn = el()
         .key(KEY_MUSIC_BTN_PLAY_PAUSE)
-        .size(28.0, 28.0)
-        .radius(14.0)
-        .fill(theme::notch::accent())
-        .hover(theme::notch::accent_hover())
+        .size(30.0, 30.0)
+        .radius(15.0)
+        .fill(theme::notch::ink_primary())
+        .hover(theme::notch::ink_primary().alpha(0.86))
         .press_scale(0.92)
         .cursor(Cursor::Pointer)
         .center()
@@ -673,8 +715,8 @@ fn build_player_card(state: &NotchShellState) -> El {
             } else {
                 &icons::PLAY_ICON
             },
-            12.0,
-            theme::notch::on_accent(),
+            13.0,
+            theme::notch::canvas_bg(),
         ));
 
     let next_btn = transport_icon_button(
@@ -702,9 +744,10 @@ fn build_player_card(state: &NotchShellState) -> El {
 
     let transport_row = row()
         .w_full()
-        .h(28.0)
+        .h(30.0)
         .items_center()
-        .justify_evenly()
+        .justify_start()
+        .gap(14.0)
         .child(shuffle_btn)
         .child(prev_btn)
         .child(play_pause_btn)
@@ -712,15 +755,9 @@ fn build_player_card(state: &NotchShellState) -> El {
         .child(repeat_btn);
 
     col()
-        .grow(1.0)
-        .shrink()
+        .w(MEDIA_PANE_WIDTH)
         .h_full()
-        .px(12.0)
-        .py(8.0)
-        .radius(14.0)
-        .continuous_corners()
-        .fill(theme::notch::surface_card())
-        .border(1.0, theme::notch::hairline())
+        .min_w(0.0)
         .justify_between()
         .gap(3.0)
         .child(top_row)
@@ -739,12 +776,12 @@ fn transport_icon_button(
     let mut btn = col()
         .key(key)
         .size(24.0, 24.0)
-        .radius(7.0)
-        .hover(theme::notch::surface_raised())
+        .radius(4.0)
+        .hover(theme::notch::ink_primary().alpha(0.06))
         .press_scale(0.92)
         .cursor(Cursor::Pointer)
         .center()
-        .gap(1.5)
+        .gap(1.0)
         .on_press_tx(move |s: &mut NotchShellState, tx| {
             let now = tx.clock();
             s.dispatch(
@@ -758,22 +795,16 @@ fn transport_icon_button(
         .child(icons::icon(glyph, icon_size, tint));
 
     if active_dot {
-        btn = btn.child(el().size(2.5, 2.5).radius(1.25).fill(tint));
+        btn = btn.child(el().size(2.0, 2.0).radius(1.0).fill(tint));
     }
     btn
 }
 
-fn empty_player_card() -> El {
+fn empty_player_pane() -> El {
     col()
-        .grow(1.0)
-        .shrink()
+        .w(MEDIA_PANE_WIDTH)
         .h_full()
-        .px(14.0)
-        .py(12.0)
-        .radius(14.0)
-        .continuous_corners()
-        .fill(theme::notch::surface_card())
-        .border(1.0, theme::notch::hairline())
+        .min_w(0.0)
         .justify_center()
         .items_start()
         .gap(4.0)
@@ -788,7 +819,7 @@ fn empty_player_card() -> El {
                 ))
                 .child(
                     text("Now Playing")
-                        .font(theme::heading(12.5, 650.0))
+                        .font(theme::heading(12.5, 600.0))
                         .color(theme::notch::ink_primary())
                         .single_line(),
                 ),

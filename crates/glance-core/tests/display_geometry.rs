@@ -131,12 +131,12 @@ fn computes_closed_and_expanded_concave_notch_dimensions_and_hit_rects() {
     );
 
     let compact = NotchDimensions::compact_pill(geom);
-    assert_eq!(compact.total_width(), 320.0);
+    assert_eq!(compact.total_width(), 408.0);
     assert_eq!(compact.height, 38.0);
     assert_eq!(compact.top_corner_radius, 6.0);
     assert_eq!(compact.bottom_corner_radius, 14.0);
     assert_eq!(NotchDimensions::warm_dormant_canvas_size(), (260.0, 44.0));
-    assert_eq!(NotchDimensions::compact_pill_canvas_size(), (360.0, 52.0));
+    assert_eq!(NotchDimensions::compact_pill_canvas_size(), (460.0, 52.0));
 }
 
 #[test]

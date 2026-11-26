@@ -123,7 +123,7 @@ fn assert_contained_in(child: [f32; 4], parent: [f32; 4], label: &str) {
 }
 
 #[test]
-fn compact_music_pill_renders_bounded_art_and_4bar_live_spectrum_inside_concave_bounds() {
+fn compact_music_pill_renders_bounded_art_and_3bar_live_spectrum_inside_concave_bounds() {
     let (mut rt, _commands) = make_runtime();
     let art = sample_large_artwork();
     assert_eq!(art.width, ARTWORK_MAX_DIM);
@@ -152,13 +152,13 @@ fn compact_music_pill_renders_bounded_art_and_4bar_live_spectrum_inside_concave_
     let (art_rect, _) = rt.presented(KEY_COMPACT_ART).expect("compact mini art");
     let (spec_rect, _) = rt
         .presented(KEY_COMPACT_SPECTRUM)
-        .expect("compact 4-bar spectrum");
+        .expect("compact 3-bar spectrum");
     assert_contained_in(art_rect, core_rect, KEY_COMPACT_ART);
     assert_contained_in(spec_rect, core_rect, KEY_COMPACT_SPECTRUM);
     assert!(rt.elements().iter().all(|e| e.blur == 0.0));
 
-    // Confirm 4-bar GPU Live spectrum actually moves without view rebuilds.
-    let before_bars: Vec<[f32; 4]> = (0..4)
+    // Confirm 3-bar GPU Live spectrum actually moves without view rebuilds.
+    let before_bars: Vec<[f32; 4]> = (0..3)
         .map(|i| {
             rt.presented(&format!("music-spectrum-bar-{i}"))
                 .expect("spectrum bar")
@@ -166,7 +166,7 @@ fn compact_music_pill_renders_bounded_art_and_4bar_live_spectrum_inside_concave_
         })
         .collect();
     step_seconds(&mut rt, 0.25);
-    let after_bars: Vec<[f32; 4]> = (0..4)
+    let after_bars: Vec<[f32; 4]> = (0..3)
         .map(|i| {
             rt.presented(&format!("music-spectrum-bar-{i}"))
                 .expect("spectrum bar")
@@ -175,7 +175,7 @@ fn compact_music_pill_renders_bounded_art_and_4bar_live_spectrum_inside_concave_
         .collect();
     assert_ne!(
         before_bars, after_bars,
-        "live 4-bar spectrum heights must animate while playing"
+        "live 3-bar spectrum heights must animate while playing"
     );
 }
 
@@ -367,7 +367,7 @@ fn compact_music_spectrum_burst_settles_to_zero_wakes_and_rearms_on_track_change
         None,
         "after 1.8s burst settles, compact music must schedule ZERO continuous GPU wakes"
     );
-    let settled_bars: Vec<[f32; 4]> = (0..4)
+    let settled_bars: Vec<[f32; 4]> = (0..3)
         .map(|i| {
             rt.presented(&format!("music-spectrum-bar-{i}"))
                 .expect("settled spectrum bar")

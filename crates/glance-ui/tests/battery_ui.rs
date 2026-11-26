@@ -200,7 +200,7 @@ fn compact_battery_alert_auto_dismisses_back_to_active_music_compact_pill() {
     let (sil, _) = rt
         .presented(KEY_NOTCH_SILHOUETTE)
         .expect("music compact pill preserved");
-    assert_rect_approx(sil, [180.0, 0.0, 320.0, 38.0], 0.5);
+    assert_rect_approx(sil, [136.0, 0.0, 408.0, 38.0], 0.5);
     assert_eq!(rt.wake_deadline(), None);
 }
 

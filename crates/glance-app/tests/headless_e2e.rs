@@ -268,22 +268,22 @@ fn headless_compact_pill_scene_renders_metal_png_and_exact_concave_bounds() {
 
     assert_rect_approx(
         find_element_rect(&tree, "notch-silhouette"),
-        [180.0, 0.0, 320.0, 38.0],
+        [136.0, 0.0, 408.0, 38.0],
         0.5,
     );
     assert_rect_approx(
         find_element_rect(&tree, "notch-shoulder-left"),
-        [180.0, 0.0, 6.0, 6.0],
+        [136.0, 0.0, 6.0, 6.0],
         0.5,
     );
     assert_rect_approx(
         find_element_rect(&tree, "notch-core"),
-        [186.0, 0.0, 308.0, 38.0],
+        [142.0, 0.0, 396.0, 38.0],
         0.5,
     );
     assert_rect_approx(
         find_element_rect(&tree, "notch-shoulder-right"),
-        [494.0, 0.0, 6.0, 6.0],
+        [538.0, 0.0, 6.0, 6.0],
         0.5,
     );
 }
@@ -309,8 +309,8 @@ fn headless_expanded_scenes_render_metal_png_and_exact_expanded_bounds() {
     assert!(has_element(&tree, "slot-media"));
     assert!(has_element(&tree, "slot-calendar"));
     assert!(
-        has_element(&tree, "tab-active-capsule"),
-        "the expanded snapshot must render the single matched active tab capsule"
+        has_element(&tree, "tab-active-underline"),
+        "the expanded snapshot must render the single matched active tab underline"
     );
     assert!(
         !has_element(&tree, "tab-active-pill-bg"),
@@ -318,8 +318,8 @@ fn headless_expanded_scenes_render_metal_png_and_exact_expanded_bounds() {
     );
     assert_eq!(
         find_element_text(&tree, "tab-home-label"),
-        "Home",
-        "the active capsule carries the Home label"
+        "Now",
+        "the active underline rides under the plain Now label"
     );
 
     assert_rect_approx(
@@ -385,7 +385,7 @@ fn headless_script_click_hover_and_escape_lifecycle_verified_end_to_end() {
     ]);
     assert_rect_approx(
         find_element_rect(&read_tree(&outside_tree), "notch-silhouette"),
-        [180.0, 0.0, 320.0, 38.0],
+        [136.0, 0.0, 408.0, 38.0],
         0.5,
     );
 
@@ -484,7 +484,7 @@ fn headless_first_grow_and_collapse_frames_keep_content_inside_the_shell() {
     let grow = read_tree(&grow_tree_path);
     assert_zero_blurs_and_warnings(&grow);
     let silhouette = find_element_rect(&grow, "notch-silhouette");
-    assert_rect_approx(silhouette, [180.0, 0.0, 320.0, 38.0], 0.6);
+    assert_rect_approx(silhouette, [136.0, 0.0, 408.0, 38.0], 0.6);
     assert!(
         has_element(&grow, "notch-expanded-body"),
         "the expanded body must already be mounted on the first visible grow frame"
@@ -536,7 +536,7 @@ fn headless_first_grow_and_collapse_frames_keep_content_inside_the_shell() {
     );
     assert_rect_approx(
         find_element_rect(&collapse, "notch-content"),
-        [57.0, 59.4, 566.0, 114.6],
+        [57.0, 49.0, 566.0, 125.0],
         1.0,
     );
     assert_pixels_only_inside(&collapse_png, shrinking, "mid-collapse");
@@ -778,7 +778,7 @@ fn headless_calendar_permission_and_empty_scenes_render_cleanly() {
 }
 
 #[test]
-fn headless_compact_music_scene_renders_metal_png_with_art_and_4bar_spectrum() {
+fn headless_compact_music_scene_renders_metal_png_with_art_and_3bar_spectrum() {
     let tmp = TempDir::new("compact-music");
     let snap = tmp.path().join("compact-music.png");
     let tree_path = tmp.path().join("compact-music.json");
@@ -798,7 +798,7 @@ fn headless_compact_music_scene_renders_metal_png_with_art_and_4bar_spectrum() {
 
     assert_rect_approx(
         find_element_rect(&tree, "notch-silhouette"),
-        [180.0, 0.0, 320.0, 38.0],
+        [136.0, 0.0, 408.0, 38.0],
         0.5,
     );
     assert_eq!(
@@ -817,7 +817,7 @@ fn headless_compact_music_scene_renders_metal_png_with_art_and_4bar_spectrum() {
         core,
         "music-compact-spectrum",
     );
-    for idx in 0..4 {
+    for idx in 0..3 {
         let key = format!("music-spectrum-bar-{idx}");
         assert_rect_contained_in(find_element_rect(&tree, &key), core, &key);
     }
@@ -1156,7 +1156,7 @@ fn headless_non_notched_display_and_fullscreen_auto_hidden_scenes_render_cleanly
     assert_zero_blurs_and_warnings(&ext_tree);
     assert_rect_approx(
         find_element_rect(&ext_tree, "notch-silhouette"),
-        [180.0, 0.0, 320.0, 32.0],
+        [136.0, 0.0, 408.0, 32.0],
         0.5,
     );
 
@@ -1201,22 +1201,20 @@ fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
     assert_zero_blurs_and_warnings(&empty_tree);
 
     let core = find_element_rect(&empty_tree, "notch-core");
+    let header = find_element_rect(&empty_tree, "shelf-header");
     let airdrop = find_element_rect(&empty_tree, "slot-airdrop");
     let shelf = find_element_rect(&empty_tree, "slot-shelf");
     // The rendered zones must match the shared core drop layout exactly.
-    assert_rect_approx(airdrop, [57.0, 59.4, 154.0, 114.6], 0.6);
-    assert_rect_approx(shelf, [223.0, 59.4, 400.0, 114.6], 0.6);
+    assert_rect_approx(header, [57.0, 49.0, 566.0, 22.0], 0.6);
+    assert_rect_approx(airdrop, [57.0, 49.0, 120.0, 22.0], 0.6);
+    assert_rect_approx(shelf, [57.0, 77.0, 566.0, 97.0], 0.6);
     assert_rect_contained_in(airdrop, core, "slot-airdrop");
     assert_rect_contained_in(shelf, core, "slot-shelf");
     assert!(
-        airdrop[0] + airdrop[2] <= shelf[0] + 0.5,
-        "slot-airdrop {airdrop:?} overlaps slot-shelf {shelf:?}"
+        airdrop[1] + airdrop[3] <= shelf[1] + 0.5,
+        "the AirDrop action {airdrop:?} must sit above the shelf list {shelf:?}"
     );
-    assert_rect_contained_in(
-        find_element_rect(&empty_tree, "shelf-header"),
-        shelf,
-        "shelf-header",
-    );
+    assert_rect_contained_in(airdrop, header, "slot-airdrop");
     assert_rect_contained_in(
         find_element_rect(&empty_tree, "shelf-empty"),
         shelf,
@@ -1259,10 +1257,11 @@ fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
     let hover_tree = read_tree(&hover_tree_path);
     assert_zero_blurs_and_warnings(&hover_tree);
     let hover_shelf = find_element_rect(&hover_tree, "slot-shelf");
-    assert_rect_approx(hover_shelf, [223.0, 59.4, 400.0, 114.6], 0.6);
+    let hover_header = find_element_rect(&hover_tree, "shelf-header");
+    assert_rect_approx(hover_shelf, [57.0, 77.0, 566.0, 97.0], 0.6);
     assert_rect_contained_in(
         find_element_rect(&hover_tree, "shelf-drop-badge"),
-        hover_shelf,
+        hover_header,
         "shelf-drop-badge",
     );
     assert_rect_contained_in(
@@ -1494,7 +1493,7 @@ fn headless_expanded_shelf_airdrop_hover_and_sharing_scenes_render_cleanly() {
     );
     assert_rect_contained_in(
         find_element_rect(&sharing_tree, "shelf-share-all"),
-        sharing_shelf,
+        find_element_rect(&sharing_tree, "shelf-header"),
         "shelf-share-all",
     );
     assert_rect_contained_in(
@@ -1521,10 +1520,10 @@ fn headless_drop_payload_rejections_render_in_the_matching_zone() {
     assert_valid_png(&shelf_snap);
     let shelf_tree = read_tree(&shelf_tree_path);
     assert_zero_blurs_and_warnings(&shelf_tree);
-    let shelf_slot = find_element_rect(&shelf_tree, "slot-shelf");
+    let shelf_header = find_element_rect(&shelf_tree, "shelf-header");
     assert_rect_contained_in(
         find_element_rect(&shelf_tree, "shelf-drop-error"),
-        shelf_slot,
+        shelf_header,
         "shelf-drop-error",
     );
     assert!(

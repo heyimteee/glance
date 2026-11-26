@@ -209,9 +209,12 @@ impl NotchDimensions {
     pub const CLOSED_BOTTOM_RADIUS: f32 = 14.0;
 
     /// Minimum total width of the Tier 1 compact live-activity pill (including shoulders).
-    pub const COMPACT_PILL_MIN_TOTAL_WIDTH: f32 = 320.0;
+    ///
+    /// Wide enough for 24 pt artwork plus a two-line title/artist block on the left wing and a
+    /// 3-bar spectrum on the right wing without ever overlapping the hardware camera housing.
+    pub const COMPACT_PILL_MIN_TOTAL_WIDTH: f32 = 408.0;
     /// Horizontal wing padding added to the hardware notch core for compact live activities.
-    pub const COMPACT_PILL_WING_EXTRA: f32 = 106.0;
+    pub const COMPACT_PILL_WING_EXTRA: f32 = 194.0;
 
     /// Minimum total width of the Tier 1 compact battery alert pill (including shoulders),
     /// giving ~97 pt per wing outside a 202 pt MacBook hardware notch so status text on the
@@ -229,8 +232,8 @@ impl NotchDimensions {
     pub const WARM_DORMANT_CANVAS_WIDTH: f32 = 260.0;
     pub const WARM_DORMANT_CANVAS_HEIGHT: f32 = 44.0;
 
-    /// Compact canvas for Tier 1 live-activity pills (`360 × 52` pt).
-    pub const COMPACT_PILL_CANVAS_WIDTH: f32 = 360.0;
+    /// Compact canvas for Tier 1 live-activity pills (`460 × 52` pt).
+    pub const COMPACT_PILL_CANVAS_WIDTH: f32 = 460.0;
     pub const COMPACT_PILL_CANVAS_HEIGHT: f32 = 52.0;
 
     /// Compact canvas for Tier 1 transient battery alert pills (`460 × 52` pt -> ~0.37 MB @ 2x).
@@ -278,7 +281,7 @@ impl NotchDimensions {
         }
     }
 
-    /// Compact live-activity pill dimensions flanking the closed notch (~320 pt total width).
+    /// Compact live-activity pill dimensions flanking the closed notch (~408 pt total width).
     pub const fn compact_pill(geometry: NotchGeometry) -> Self {
         let min_core = Self::COMPACT_PILL_MIN_TOTAL_WIDTH - 2.0 * Self::CLOSED_TOP_RADIUS;
         let grown = geometry.width + Self::COMPACT_PILL_WING_EXTRA;

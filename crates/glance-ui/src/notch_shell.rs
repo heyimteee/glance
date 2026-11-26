@@ -25,8 +25,8 @@ use glance_core::telemetry::set_shelf_thumbnail_bytes;
 use glance_core::wake::{WakeStage, WakeTrace};
 use rune::machine::{Attempt, Effects};
 use rune::{
-    Cursor, Cx, Drag, El, Icon, Key, KeyEvent, Pixels, Spring, Transition, Tx, col, el, hairline,
-    row, spacer, text,
+    Cursor, Cx, Drag, El, Key, KeyEvent, Pixels, Spring, Transition, Tx, col, el, hairline, row,
+    spacer, text,
 };
 
 use crate::music::{MusicLiveVisuals, SEEK_LABEL_WIDTH, SEEK_TRACK_WIDTH, SPECTRUM_TICK_SECS};
@@ -39,13 +39,15 @@ pub const KEY_NOTCH_CORE: &str = "notch-core";
 pub const KEY_NOTCH_SHOULDER_RIGHT: &str = "notch-shoulder-right";
 pub const KEY_NOTCH_HEADER: &str = "notch-header";
 pub const KEY_NOTCH_CONTENT: &str = "notch-content";
+/// The one 1 px vertical hairline between Media and Calendar.
+pub const KEY_NOTCH_PANE_DIVIDER: &str = "notch-pane-divider";
 /// The expanded body's fixed-size frame, centered in the growing/shrinking shell and clipped
 /// to it so the content never spills or slides sideways.
 pub const KEY_NOTCH_EXPANDED_BODY: &str = "notch-expanded-body";
 pub const KEY_NOTCH_DROP_READY_RIM: &str = "notch-drop-ready-rim";
 pub const KEY_NOTCH_SETTINGS_BTN: &str = "notch-settings-btn";
-/// The one matched Home/Shelf capsule that flies between the two tab slots.
-pub const KEY_TAB_ACTIVE_CAPSULE: &str = "tab-active-capsule";
+/// The one matched Home/Shelf underline that flies between the two tab slots.
+pub const KEY_TAB_ACTIVE_UNDERLINE: &str = "tab-active-underline";
 
 type CommandSink = Arc<dyn Fn(PlatformCommand) + Send + Sync>;
 
@@ -82,7 +84,7 @@ pub struct NotchShellState {
     shelf_pixel_pool: Vec<Pixels>,
     music_visuals: MusicLiveVisuals,
     next_spectrum_due: Option<f64>,
-    /// 1 Hz native elapsed/seek wake while the expanded media card is visible and playing.
+    /// 1 Hz native elapsed/seek wake while the expanded media pane is visible and playing.
     next_media_time_due: Option<f64>,
     native_media_time_sink: Option<MediaTimeSink>,
     native_media_time_style: MediaTimeStyle,
@@ -212,7 +214,7 @@ impl NotchShellState {
         self.native_media_time_sink = Some(sink);
     }
 
-    /// Whether the expanded Home media card is currently showing the native seek row.
+    /// Whether the expanded Home media pane is currently showing the native seek row.
     ///
     /// The native elapsed/seek view is an AppKit sibling above the Rune surface, outside the
     /// Rune scissor. It may only appear once the shell has actually settled at its expanded
@@ -254,7 +256,7 @@ impl NotchShellState {
         self.music_visuals.seek_visual_opacity()
     }
 
-    /// Layout seam from the expanded card: derives every native box from one laid-out row.
+    /// Layout seam from the expanded pane: derives every native box from one laid-out row.
     pub fn set_media_time_scrubber_layout(&mut self, rect: [f32; 4], tx: &mut Tx) {
         let row = Rect::new(rect[0], rect[1], rect[2], rect[3]);
         self.native_media_time_geometry = Some(MediaTimeGeometry::from_scrubber_row(
@@ -1049,7 +1051,7 @@ impl NotchShellState {
         }
 
         // Native elapsed/seek: one wake at the next whole second while the expanded media
-        // card is visible and playing. This updates only the small AppKit layer, so it never
+        // pane is visible and playing. This updates only the small AppKit layer, so it never
         // commits a Rune/Metal frame; paused or hidden playback leaves no deadline at all.
         if let Some(due) = self.next_media_time_due {
             if now + EPS >= due {
@@ -1198,7 +1200,7 @@ pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
         .motion(shell_spring);
 
     if expanded {
-        core = core.border_sides([0.0, 0.75, 0.75, 0.75], theme::notch::hairline());
+        core = core.border_sides([0.0, 1.0, 1.0, 1.0], theme::notch::hairline());
     }
     if show_expanded_body {
         let body = expanded_body_frame(state, motion, reduced_motion, body_during_collapse);
@@ -1218,7 +1220,10 @@ pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
             el().key(KEY_NOTCH_DROP_READY_RIM)
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .corners([0.0, 0.0, bottom_r, bottom_r])
-                .border_sides([0.0, 1.0, 1.0, 1.0], theme::notch::accent_wash(0.55))
+                .border_sides(
+                    [0.0, 1.0, 1.0, 1.0],
+                    theme::notch::ink_primary().alpha(0.22),
+                )
                 .transition(Transition::none()),
         );
     }
@@ -1258,105 +1263,64 @@ pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
         .child(silhouette)
 }
 
-/// One Home/Shelf tab slot. The active slot mounts one matched capsule whose own box carries
-/// the pill background and border and whose children are its icon, label and count, so the
-/// whole content flies as one object and no sibling pill can cover the destination icon. The
-/// inactive slot mounts a plain icon/label row.
+/// One plain Home/Shelf nav slot. The active slot mounts one matched 1 px glacier underline,
+/// so the only tab chrome is a quiet rule rather than a segmented capsule.
 struct TabSpec {
     slot_key: &'static str,
-    content_key: &'static str,
-    icon_key: &'static str,
     label_key: &'static str,
     count_key: &'static str,
-    glyph: &'static Icon,
     label: &'static str,
     tab: NotchTab,
 }
 
 fn tab_button(spec: &TabSpec, active: bool, count: usize, motion: MotionSpec) -> El {
     let tab = spec.tab;
-    let slot = row()
-        .key(spec.slot_key)
-        .radius(8.0)
-        .items_center()
-        // The active capsule paints its own opaque fill above this wash, as the old pill did.
-        .hover(if active {
-            theme::notch::surface_raised()
-        } else {
-            theme::notch::ink_primary().alpha(0.05)
-        })
-        .press_scale(0.96)
-        .cursor(Cursor::Pointer)
-        .on_press_tx(move |s: &mut NotchShellState, tx| {
-            s.dispatch(PlatformEvent::SelectTab(tab), tx);
-        });
-
-    // The active capsule is a distinct child of its slot, so it unmounts from the old slot and
-    // mounts in the new one, letting Rune match it. Inactive content is a separate plain row.
-    let mut content = row()
-        .key(if active {
-            KEY_TAB_ACTIVE_CAPSULE
-        } else {
-            spec.content_key
-        })
-        .px(9.5)
-        .py(3.5)
-        .radius(8.0)
-        .items_center()
-        .gap(5.0)
-        .transition(Transition::none());
-    if active {
-        content = content
-            .fill(theme::notch::surface_raised())
-            .border(1.0, theme::notch::hairline())
-            .matched(KEY_TAB_ACTIVE_CAPSULE)
-            .matched_crop()
-            .motion(motion.tab_capsule);
-    }
-    content = content
-        .child(
-            icons::icon(
-                spec.glyph,
-                11.0,
-                if active {
-                    theme::notch::ink_primary()
-                } else {
-                    theme::notch::ink_tertiary()
-                },
-            )
-            .key(spec.icon_key)
-            .transition(Transition::none()),
-        )
-        .child(
-            text(spec.label)
-                .key(spec.label_key)
-                .font(theme::body(11.5, if active { 600.0 } else { 500.0 }))
-                .color(if active {
-                    theme::notch::ink_primary()
-                } else {
-                    theme::notch::ink_secondary()
-                })
+    let mut label_row = row().items_center().gap(4.0).child(
+        text(spec.label)
+            .key(spec.label_key)
+            .font(theme::body(11.5, if active { 600.0 } else { 500.0 }))
+            .color(if active {
+                theme::notch::ink_primary()
+            } else {
+                theme::notch::ink_secondary()
+            })
+            .transition(Transition::none())
+            .single_line(),
+    );
+    if count > 0 {
+        label_row = label_row.child(
+            text(count.to_string())
+                .key(spec.count_key)
+                .font(theme::number(9.5, 500.0))
+                .color(theme::notch::ink_tertiary())
                 .transition(Transition::none())
                 .single_line(),
         );
-    if active && count > 0 {
-        content = content.child(
-            el().px(5.0)
-                .py(1.0)
-                .radius(5.0)
-                .fill(theme::notch::accent_wash(0.16))
-                .transition(Transition::none())
-                .child(
-                    text(count.to_string())
-                        .key(spec.count_key)
-                        .font(theme::number(9.5, 600.0))
-                        .color(theme::notch::accent())
-                        .transition(Transition::none())
-                        .single_line(),
-                ),
+    }
+
+    let mut slot = col()
+        .key(spec.slot_key)
+        .h_full()
+        .justify_center()
+        .gap(2.0)
+        .cursor(Cursor::Pointer)
+        .on_press_tx(move |s: &mut NotchShellState, tx| {
+            s.dispatch(PlatformEvent::SelectTab(tab), tx);
+        })
+        .child(label_row);
+
+    if active {
+        slot = slot.child(
+            el().key(KEY_TAB_ACTIVE_UNDERLINE)
+                .w_full()
+                .h(1.0)
+                .fill(theme::notch::accent())
+                .matched(KEY_TAB_ACTIVE_UNDERLINE)
+                .motion(motion.tab_capsule)
+                .transition(Transition::none()),
         );
     }
-    slot.child(content)
+    slot
 }
 
 /// The expanded body's fixed target-size frame.
@@ -1410,12 +1374,9 @@ fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
     let tab_home = tab_button(
         &TabSpec {
             slot_key: "tab-home",
-            content_key: "tab-home-content",
-            icon_key: "tab-home-icon",
             label_key: "tab-home-label",
             count_key: "tab-home-count",
-            glyph: &icons::HOME_ICON,
-            label: "Home",
+            label: "Now",
             tab: NotchTab::Home,
         },
         home_active,
@@ -1427,11 +1388,8 @@ fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
     let tab_shelf = tab_button(
         &TabSpec {
             slot_key: "tab-shelf",
-            content_key: "tab-shelf-content",
-            icon_key: "tab-shelf-icon",
             label_key: "tab-shelf-label",
             count_key: "tab-shelf-count",
-            glyph: &icons::SHELF_TRAY_ICON,
             label: "Shelf",
             tab: NotchTab::Shelf,
         },
@@ -1440,24 +1398,20 @@ fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
         motion,
     );
 
-    let segmented_tabs = row()
-        .key("notch-tab-track")
-        .padding(2.5)
-        .radius(10.0)
-        .fill(theme::notch::surface_well())
-        .border(1.0, theme::notch::hairline())
+    let nav = row()
+        .key("notch-tabs")
+        .h_full()
         .items_center()
-        .gap(2.0)
+        .gap(18.0)
         .child(tab_home)
         .child(tab_shelf);
 
     let settings_btn = el()
         .key(KEY_NOTCH_SETTINGS_BTN)
-        .size(22.0, 22.0)
-        .radius(8.0)
-        .fill(theme::notch::surface_well())
-        .hover(theme::notch::surface_raised())
-        .border(1.0, theme::notch::hairline())
+        .label("Open Settings")
+        .size(20.0, 20.0)
+        .radius(4.0)
+        .hover(theme::notch::ink_primary().alpha(0.06))
         .motion(motion.control)
         .press_scale(0.94)
         .cursor(Cursor::Pointer)
@@ -1467,18 +1421,16 @@ fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
         })
         .child(icons::icon(
             &icons::SETTINGS_GEAR_ICON,
-            11.5,
+            12.0,
             theme::notch::ink_secondary(),
         ));
 
-    let esc_badge = el()
+    let esc_hint = el()
         .key("notch-esc-hint")
-        .h(22.0)
-        .px(7.5)
-        .radius(8.0)
-        .fill(theme::notch::surface_well())
-        .hover(theme::notch::surface_raised())
-        .border(1.0, theme::notch::hairline())
+        .h(20.0)
+        .px(2.0)
+        .radius(3.0)
+        .hover(theme::notch::ink_primary().alpha(0.06))
         .motion(motion.control)
         .press_scale(0.94)
         .cursor(Cursor::Pointer)
@@ -1487,27 +1439,17 @@ fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
             s.dispatch(PlatformEvent::EscapePressed, tx);
         })
         .child(
-            text("ESC")
-                .font(theme::body(9.5, 600.0))
-                .color(theme::notch::ink_secondary())
+            text("esc")
+                .font(theme::body(9.5, 500.0))
+                .color(theme::notch::ink_tertiary())
                 .single_line(),
         );
 
     let header_status = battery::header_pill_view(state.machine.battery()).unwrap_or_else(|| {
-        row()
-            .items_center()
-            .gap(5.0)
-            .child(icons::icon(
-                &icons::GLANCE_MARK_ICON,
-                12.0,
-                theme::notch::ink_tertiary(),
-            ))
-            .child(
-                text("Glance")
-                    .font(theme::heading(10.5, 650.0))
-                    .color(theme::notch::ink_tertiary())
-                    .single_line(),
-            )
+        text("Glance")
+            .font(theme::body(9.5, 600.0))
+            .color(theme::notch::ink_tertiary())
+            .single_line()
     });
 
     let header = row()
@@ -1516,20 +1458,27 @@ fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
         .h(DropLayout::HEADER_HEIGHT)
         .items_center()
         .gap(6.0)
-        .child(segmented_tabs)
+        .child(nav)
         .child(spacer())
         .child(header_status)
         .child(settings_btn)
-        .child(esc_badge);
+        .child(esc_hint);
 
     let content = match active_tab {
         NotchTab::Home => row()
             .key(KEY_NOTCH_CONTENT)
             .w_full()
             .grow(1.0)
+            .min_w(0.0)
             .gap(12.0)
             .transition(Transition::none())
             .child(music::expanded_player_view(state))
+            .child(
+                el().key(KEY_NOTCH_PANE_DIVIDER)
+                    .w(1.0)
+                    .h_full()
+                    .fill(theme::notch::hairline()),
+            )
             .child(calendar_strip::view(state)),
         NotchTab::Shelf => shelf::view(state),
     };

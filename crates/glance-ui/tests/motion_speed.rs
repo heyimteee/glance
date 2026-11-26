@@ -12,7 +12,8 @@ use glance_core::platform::{PlatformCommand, PlatformEvent, SettingsTab};
 use glance_core::settings::SettingsAction;
 use glance_core::shelf::ShelfItem;
 use glance_ui::notch_shell::{
-    KEY_NOTCH_CONTENT, KEY_NOTCH_SILHOUETTE, NotchShellState, on_key, poll, view,
+    KEY_NOTCH_CONTENT, KEY_NOTCH_SILHOUETTE, KEY_TAB_ACTIVE_UNDERLINE, NotchShellState, on_key,
+    poll, view,
 };
 use glance_ui::settings::{
     KEY_SETTINGS_MOTION_BALANCED, KEY_SETTINGS_MOTION_CALM, KEY_SETTINGS_MOTION_PREVIEW,
@@ -24,7 +25,6 @@ use glance_ui::settings::{
 use rune::{Env, Runtime};
 
 const KEY_TAB_SHELF: &str = "tab-shelf";
-const KEY_ACTIVE_CAPSULE: &str = "tab-active-capsule";
 
 fn step_seconds(rt: &mut Runtime<NotchShellState>, seconds: f64) {
     let steps = (seconds * 120.0).ceil() as usize;
@@ -347,14 +347,18 @@ fn shell_growth_is_measurably_further_along_at_snappy_than_calm() {
 }
 
 #[test]
-fn tab_capsule_flies_faster_at_snappy_than_at_calm() {
+fn tab_underline_flies_faster_at_snappy_than_at_calm() {
     let mut calm = make_tab_runtime(0.5);
     let mut snappy = make_tab_runtime(2.0);
     step_seconds(&mut calm, 0.2);
     step_seconds(&mut snappy, 0.2);
 
-    let (calm_home, _) = calm.presented(KEY_ACTIVE_CAPSULE).expect("calm home");
-    let (snappy_home, _) = snappy.presented(KEY_ACTIVE_CAPSULE).expect("snappy home");
+    let (calm_home, _) = calm
+        .presented(KEY_TAB_ACTIVE_UNDERLINE)
+        .expect("calm home underline");
+    let (snappy_home, _) = snappy
+        .presented(KEY_TAB_ACTIVE_UNDERLINE)
+        .expect("snappy home underline");
 
     click_key(&mut calm, KEY_TAB_SHELF);
     click_key(&mut snappy, KEY_TAB_SHELF);
@@ -363,15 +367,17 @@ fn tab_capsule_flies_faster_at_snappy_than_at_calm() {
         snappy.frame(1.0 / 120.0);
     }
 
-    let (calm_rect, _) = calm.presented(KEY_ACTIVE_CAPSULE).expect("calm capsule");
+    let (calm_rect, _) = calm
+        .presented(KEY_TAB_ACTIVE_UNDERLINE)
+        .expect("calm underline");
     let (snappy_rect, _) = snappy
-        .presented(KEY_ACTIVE_CAPSULE)
-        .expect("snappy capsule");
+        .presented(KEY_TAB_ACTIVE_UNDERLINE)
+        .expect("snappy underline");
     let calm_progress = calm_rect[0] - calm_home[0];
     let snappy_progress = snappy_rect[0] - snappy_home[0];
     assert!(
         snappy_progress > calm_progress + 3.0,
-        "the capsule must fly faster at 2.0x: calm_dx={calm_progress}, \
+        "the underline must fly faster at 2.0x: calm_dx={calm_progress}, \
          snappy_dx={snappy_progress}"
     );
 }

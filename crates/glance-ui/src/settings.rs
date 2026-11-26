@@ -1,7 +1,7 @@
 //! Lazy secondary Settings & on-demand `procwatch` Memory Dashboard window (`720×500 pt`).
 //!
-//! Soft Studio: flat warm surfaces, one 1 px hairline, one dusty-peach accent and semantic
-//! sage/sand/clay status. Light and dark follow `Cx::system_dark()`.
+//! Monochrome Studio: neutral system-aware surfaces, one 1 px hairline, one glacier accent and
+//! semantic sage/sand/clay status. Light and dark follow `Cx::system_dark()`.
 //!
 //! GPU & memory invariants:
 //! - Instantiated lazily on first open via `rune::open_window` with `.keep_running()` and
@@ -560,7 +560,7 @@ fn sidebar(state: &SettingsWindowState, palette: &theme::Palette, motion: Motion
     // One flat emblem, one hairline: no double bezel and no specular rim.
     let brand_emblem = el()
         .size(34.0, 34.0)
-        .radius(11.0)
+        .radius(8.0)
         .continuous_corners()
         .fill(palette.surface_card)
         .border(1.0, palette.hairline)
@@ -583,7 +583,7 @@ fn sidebar(state: &SettingsWindowState, palette: &theme::Palette, motion: Motion
                 .gap(1.0)
                 .child(
                     text("Glance")
-                        .font(theme::heading(15.0, 650.0).lh(18.0))
+                        .font(theme::heading(15.0, 600.0).lh(18.0))
                         .color(palette.ink_primary)
                         .single_line(),
                 )
@@ -643,14 +643,14 @@ fn sidebar(state: &SettingsWindowState, palette: &theme::Palette, motion: Motion
                 )
                 .child(
                     text(phase_label(phase))
-                        .font(theme::body(10.5, 550.0))
+                        .font(theme::body(10.5, 500.0))
                         .color(palette.ink_primary)
                         .single_line(),
                 ),
         )
         .child(
             text("Native Metal")
-                .font(theme::body(9.5, 450.0))
+                .font(theme::body(9.5, 400.0))
                 .color(palette.ink_tertiary)
                 .single_line(),
         );
@@ -685,7 +685,7 @@ fn nav_item(
         .w_full()
         .h(34.0)
         .px(12.0)
-        .radius(14.0)
+        .radius(9.0)
         .continuous_corners()
         .items_center()
         .gap(10.0)
@@ -706,7 +706,7 @@ fn nav_item(
         btn = btn.fill(palette.accent).child(
             el().key("settings-nav-active-pill")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .radius(14.0)
+                .radius(9.0)
                 .continuous_corners()
                 .fill(palette.accent)
                 .matched("settings-nav-pill")
@@ -728,7 +728,7 @@ fn nav_item(
     )
     .child(
         text(label)
-            .font(theme::body(12.5, if selected { 650.0 } else { 500.0 }))
+            .font(theme::body(12.5, if selected { 600.0 } else { 500.0 }))
             .color(if selected {
                 palette.on_accent
             } else {
@@ -744,7 +744,7 @@ fn page_header(palette: &theme::Palette, title: &'static str, subtitle: &'static
         .key(KEY_SETTINGS_CLOSE_BTN)
         .label("Close Settings")
         .size(26.0, 26.0)
-        .radius(13.0)
+        .radius(8.0)
         .fill(Color::TRANSPARENT)
         .hover(palette.surface_raised)
         .border(1.0, palette.hairline)
@@ -776,13 +776,13 @@ fn page_header(palette: &theme::Palette, title: &'static str, subtitle: &'static
                 .gap(2.0)
                 .child(
                     text(title)
-                        .font(theme::heading(20.0, 650.0).lh(24.0))
+                        .font(theme::heading(20.0, 600.0).lh(24.0))
                         .color(palette.ink_primary)
                         .single_line(),
                 )
                 .child(
                     text(subtitle)
-                        .font(theme::body(11.0, 450.0).lh(13.0))
+                        .font(theme::body(11.0, 400.0).lh(13.0))
                         .color(palette.ink_secondary)
                         .single_line(),
                 ),
@@ -793,7 +793,7 @@ fn page_header(palette: &theme::Palette, title: &'static str, subtitle: &'static
 fn panel(palette: &theme::Palette) -> El {
     col()
         .w_full()
-        .radius(16.0)
+        .radius(10.0)
         .continuous_corners()
         .fill(palette.surface_card)
         .border(1.0, palette.hairline)
@@ -801,7 +801,7 @@ fn panel(palette: &theme::Palette) -> El {
 
 fn section_kicker(palette: &theme::Palette, label: &'static str) -> El {
     text(label)
-        .font(theme::body(9.5, 700.0).tracking(0.8))
+        .font(theme::body(9.5, 600.0).tracking(0.8))
         .color(palette.ink_tertiary)
         .single_line()
 }
@@ -824,13 +824,13 @@ fn setting_row(
                 .gap(1.0)
                 .child(
                     text(title)
-                        .font(theme::body(12.0, 550.0))
+                        .font(theme::body(12.0, 500.0))
                         .color(palette.ink_primary)
                         .single_line(),
                 )
                 .child(
                     text(detail)
-                        .font(theme::body(10.0, 450.0))
+                        .font(theme::body(10.0, 400.0))
                         .color(palette.ink_secondary)
                         .truncate(),
                 ),
@@ -841,7 +841,7 @@ fn setting_row(
 fn tag(palette: &theme::Palette, label: &'static str) -> El {
     el().px(7.0)
         .py(2.0)
-        .radius(100.0)
+        .radius(8.0)
         .fill(palette.surface_raised)
         .child(
             text(label)
@@ -861,7 +861,7 @@ fn status_chip(
     let mut chip = row()
         .px(8.0)
         .py(3.0)
-        .radius(100.0)
+        .radius(8.0)
         .fill(palette.surface_raised)
         .items_center()
         .gap(5.5);
@@ -871,7 +871,7 @@ fn status_chip(
     chip.child(el().size(5.5, 5.5).radius(2.75).fill(dot))
         .child(
             text(label)
-                .font(theme::body(9.5, 550.0))
+                .font(theme::body(9.5, 500.0))
                 .color(tone)
                 .single_line(),
         )
@@ -1178,7 +1178,7 @@ fn display_option_row(
         .w_full()
         .h(23.5)
         .px(8.0)
-        .radius(14.0)
+        .radius(9.0)
         .continuous_corners()
         .fill(if selected {
             selected_fill
@@ -1229,7 +1229,7 @@ fn display_option_row(
 
     r.child(
         text(meta)
-            .font(theme::body(9.5, 450.0))
+            .font(theme::body(9.5, 400.0))
             .color(palette.ink_tertiary)
             .single_line(),
     )
@@ -1262,7 +1262,7 @@ fn fullscreen_segmented_control(
             .key(key)
             .px(9.0)
             .py(4.0)
-            .radius(11.0)
+            .radius(8.0)
             .press_scale(0.96)
             .cursor(Cursor::Pointer)
             .focusable(true)
@@ -1276,7 +1276,7 @@ fn fullscreen_segmented_control(
             item = item.child(
                 el().key("settings-fs-active-pill")
                     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                    .radius(11.0)
+                    .radius(8.0)
                     .fill(palette.surface_card)
                     .border(1.0, palette.hairline)
                     .matched("settings-fs-pill")
@@ -1319,7 +1319,7 @@ fn dormant_presets_control(palette: &theme::Palette, current_secs: u64, motion: 
             .key(key)
             .px(8.0)
             .py(4.0)
-            .radius(11.0)
+            .radius(8.0)
             .press_scale(0.96)
             .cursor(Cursor::Pointer)
             .focusable(true)
@@ -1333,7 +1333,7 @@ fn dormant_presets_control(palette: &theme::Palette, current_secs: u64, motion: 
             item = item.child(
                 el().key("settings-dormant-active-pill")
                     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                    .radius(11.0)
+                    .radius(8.0)
                     .fill(palette.surface_card)
                     .border(1.0, palette.hairline)
                     .matched("settings-dormant-pill")
@@ -1375,7 +1375,7 @@ fn motion_speed_control(
             MotionSpeedTier::Snappy => KEY_SETTINGS_MOTION_SNAPPY,
         };
         let active = active_tier == tier;
-        let mut item = el().key(key).px(9.0).py(4.0).radius(11.0);
+        let mut item = el().key(key).px(9.0).py(4.0).radius(8.0);
         if reduced {
             item = item.cursor(Cursor::Default).disabled(true);
         } else {
@@ -1394,7 +1394,7 @@ fn motion_speed_control(
             item = item.child(
                 el().key("settings-motion-active-pill")
                     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                    .radius(11.0)
+                    .radius(8.0)
                     .fill(palette.surface_card)
                     .border(1.0, palette.hairline)
                     .matched("settings-motion-pill")
@@ -1436,7 +1436,7 @@ fn motion_speed_control(
         control = control.child(
             text("Locked")
                 .key(KEY_SETTINGS_MOTION_REDUCE_NOTE)
-                .font(theme::body(9.0, 550.0))
+                .font(theme::body(9.0, 500.0))
                 .color(palette.status_sand)
                 .single_line(),
         );
@@ -1456,7 +1456,7 @@ fn motion_preview_control(
         .label("Preview Animation Speed")
         .size(48.0, 22.0)
         .padding(3.0)
-        .radius(11.0)
+        .radius(8.0)
         .fill(palette.surface_well)
         .hover(palette.surface_raised)
         .border(1.0, palette.hairline)
@@ -1506,7 +1506,7 @@ fn step_nudge_button(
     el().key(key)
         .label(label)
         .size(24.0, 24.0)
-        .radius(10.0)
+        .radius(8.0)
         .fill(palette.surface_raised)
         .hover(palette.wash(palette.accent, 0.16))
         .border(1.0, palette.hairline)
@@ -1593,7 +1593,7 @@ fn media_and_calendar_tab(
                         .gap(10.0)
                         .child(
                             el().size(34.0, 34.0)
-                                .radius(11.0)
+                                .radius(8.0)
                                 .continuous_corners()
                                 .fill(palette.surface_raised)
                                 .center()
@@ -1614,7 +1614,7 @@ fn media_and_calendar_tab(
                                 )
                                 .child(
                                     text("Now Playing · 126 KB artwork cap")
-                                        .font(theme::body(10.0, 450.0))
+                                        .font(theme::body(10.0, 400.0))
                                         .color(palette.ink_secondary)
                                         .single_line(),
                                 ),
@@ -1656,7 +1656,7 @@ fn media_and_calendar_tab(
         )
         .child(
             text(helper_note)
-                .font(theme::body(9.5, 450.0))
+                .font(theme::body(9.5, 400.0))
                 .color(palette.ink_secondary)
                 .single_line(),
         );
@@ -1764,7 +1764,7 @@ fn media_and_calendar_tab(
         )
         .child(
             text(calendar_note)
-                .font(theme::body(9.5, 450.0))
+                .font(theme::body(9.5, 400.0))
                 .color(palette.ink_secondary)
                 .single_line(),
         );
@@ -1868,7 +1868,7 @@ fn memory_and_performance_tab(state: &SettingsWindowState, palette: &theme::Pale
                         )
                         .child(
                             text(settle_note)
-                                .font(theme::body(10.0, 450.0))
+                                .font(theme::body(10.0, 400.0))
                                 .color(palette.ink_secondary)
                                 .single_line(),
                         ),
@@ -1968,7 +1968,7 @@ fn memory_and_performance_tab(state: &SettingsWindowState, palette: &theme::Pale
                 .child(section_kicker(palette, "SUBSYSTEM BREAKDOWN"))
                 .child(
                     text("On-demand sample · Refresh")
-                        .font(theme::body(9.5, 450.0))
+                        .font(theme::body(9.5, 400.0))
                         .color(palette.ink_tertiary)
                         .single_line(),
                 ),
@@ -2040,7 +2040,7 @@ fn memory_and_performance_tab(state: &SettingsWindowState, palette: &theme::Pale
                 "Unaccounted Δ {:+} KB since open · growth is the leak signal",
                 state.unaccounted_delta_bytes() / 1024
             ))
-            .font(theme::body(9.0, 450.0))
+            .font(theme::body(9.0, 400.0))
             .color(palette.ink_tertiary)
             .single_line(),
         );
@@ -2132,7 +2132,7 @@ fn ledger_sep(palette: &theme::Palette) -> El {
 
 fn budget_ledger_item(palette: &theme::Palette, label: impl Into<String>, active: bool) -> El {
     text(label)
-        .font(theme::number(9.5, if active { 600.0 } else { 450.0 }))
+        .font(theme::number(9.5, if active { 600.0 } else { 400.0 }))
         .color(if active {
             palette.ink_primary
         } else {
@@ -2144,7 +2144,7 @@ fn budget_ledger_item(palette: &theme::Palette, label: impl Into<String>, active
 fn segmented_track(palette: &theme::Palette) -> El {
     row()
         .padding(3.0)
-        .radius(14.0)
+        .radius(9.0)
         .fill(palette.surface_well)
         .border(1.0, palette.hairline)
         .items_center()
@@ -2162,7 +2162,7 @@ fn primary_button(
         .key(key)
         .px(13.0)
         .py(6.0)
-        .radius(14.0)
+        .radius(9.0)
         .continuous_corners()
         .fill(palette.accent)
         .hover(palette.accent_hover)
@@ -2176,7 +2176,7 @@ fn primary_button(
     if let Some(icon) = icon {
         button = button.child(
             el().size(18.0, 18.0)
-                .radius(9.0)
+                .radius(6.0)
                 .fill(palette.wash(palette.on_accent, 0.12))
                 .center()
                 .child(icons::icon(icon, 10.5, palette.on_accent)),
@@ -2200,7 +2200,7 @@ fn secondary_button(
         .key(key)
         .px(11.0)
         .py(6.0)
-        .radius(14.0)
+        .radius(9.0)
         .continuous_corners()
         .fill(palette.surface_raised)
         .border(1.0, palette.hairline)
@@ -2213,7 +2213,7 @@ fn secondary_button(
         .on_press_tx(on_press)
         .child(
             text(label)
-                .font(theme::body(10.5, 550.0))
+                .font(theme::body(10.5, 500.0))
                 .color(palette.ink_primary)
                 .single_line(),
         )

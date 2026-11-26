@@ -96,8 +96,8 @@ fn empty_and_drop_hover_shelf_render_within_bounds_with_zero_blurs() {
     assert_contained_in(shelf, core, KEY_SHELF_SLOT);
     assert_contained_in(empty, shelf, KEY_SHELF_EMPTY);
     assert!(
-        airdrop[0] + airdrop[2] <= shelf[0] + 0.5,
-        "airdrop slot {airdrop:?} overlaps shelf slot {shelf:?}"
+        airdrop[1] + airdrop[3] <= shelf[1] + 0.5,
+        "the AirDrop action {airdrop:?} must sit above the shelf list {shelf:?}"
     );
     assert!(rt.elements().iter().all(|e| e.blur == 0.0));
 
@@ -129,11 +129,11 @@ fn rejected_payloads_show_a_bounded_message_in_the_destination_zone() {
     });
     rt.frame(1.0 / 120.0);
 
-    let (shelf, _) = rt.presented(KEY_SHELF_SLOT).expect("shelf slot");
+    let (header, _) = rt.presented("shelf-header").expect("shelf action row");
     let (badge, _) = rt
         .presented(KEY_SHELF_DROP_ERROR)
         .expect("shelf drop error");
-    assert_contained_in(badge, shelf, KEY_SHELF_DROP_ERROR);
+    assert_contained_in(badge, header, KEY_SHELF_DROP_ERROR);
     assert!(rt.presented(KEY_AIRDROP_DROP_ERROR).is_none());
     assert!(rt.elements().iter().all(|e| e.blur == 0.0));
 
