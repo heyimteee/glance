@@ -99,8 +99,9 @@ mod imp {
         resolve_window(mtm, window_number)?.contentView()
     }
 
-    /// Runtime subclass state for the first-mouse pin. Registered once per process.
-    static FIRST_MOUSE_CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+    /// Runtime subclass state for the first-mouse pin: `(subclass, superclass)`.
+    /// Registered once per process.
+    static FIRST_MOUSE_CLASS: OnceLock<(&'static AnyClass, &'static AnyClass)> = OnceLock::new();
 
     /// `-[NSView acceptsFirstMouse:]` override that always delivers the first click.
     ///
@@ -114,8 +115,9 @@ mod imp {
     }
 
     fn first_mouse_subclass(superclass: &'static AnyClass) -> Option<&'static AnyClass> {
-        if let Some(class) = FIRST_MOUSE_CLASS.get() {
-            return Some(class);
+        if let Some((class, pinned_superclass)) = FIRST_MOUSE_CLASS.get() {
+            // Never apply a subclass built for another superclass: `set_class` would be UB.
+            return std::ptr::eq(*pinned_superclass, superclass).then_some(*class);
         }
         let name = CString::new(format!(
             "GlanceFirstMouse{}",
@@ -132,8 +134,8 @@ mod imp {
             );
         }
         let class = builder.register();
-        let _ = FIRST_MOUSE_CLASS.set(class);
-        FIRST_MOUSE_CLASS.get().copied()
+        let _ = FIRST_MOUSE_CLASS.set((class, superclass));
+        FIRST_MOUSE_CLASS.get().map(|(class, _)| *class)
     }
 
     /// Pins `acceptsFirstMouse` to true on the overlay's content view.
@@ -146,13 +148,16 @@ mod imp {
         let Some(view) = overlay_content_view(window_number) else {
             return false;
         };
-        if FIRST_MOUSE_CLASS
-            .get()
-            .is_some_and(|class| std::ptr::eq(*class, view.class()))
-        {
-            return true;
+        let current = view.class();
+        if let Some((class, superclass)) = FIRST_MOUSE_CLASS.get() {
+            if std::ptr::eq(*class, current) {
+                return true;
+            }
+            if !std::ptr::eq(*superclass, current) {
+                return false;
+            }
         }
-        let Some(class) = first_mouse_subclass(view.class()) else {
+        let Some(class) = first_mouse_subclass(current) else {
             return false;
         };
         // SAFETY: `class` is a runtime subclass of the view's current class with no extra
@@ -170,7 +175,7 @@ mod imp {
         };
         FIRST_MOUSE_CLASS
             .get()
-            .is_some_and(|class| std::ptr::eq(*class, view.class()))
+            .is_some_and(|(class, _)| std::ptr::eq(*class, view.class()))
     }
 }
 

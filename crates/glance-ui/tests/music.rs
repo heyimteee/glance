@@ -268,6 +268,13 @@ fn expanded_music_player_renders_controls_and_dispatches_transport_without_colla
             "clicking {key} must emit {expected:?}"
         );
     }
+    assert!(
+        !commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::RequestOverlayKeys),
+        "media controls are mouse-only: a click must never take the keyboard"
+    );
 }
 
 #[test]

@@ -2,9 +2,9 @@
 //!
 //! Settings is a normal activating `NSWindow`: opening it makes Glance active, and closing it
 //! should hand activation back to the app the user came from. This module owns only the
-//! decision of *whether* that handoff may happen; [`glance-macos`](../glance_macos/focus)
-//! performs the AppKit activation. Keeping it pure makes every rule (capture before activation,
-//! invalidate on a user switch, restore at most once) testable without a window server.
+//! decision of *whether* that handoff may happen; the `glance-macos` adapter performs the
+//! AppKit activation. Keeping it pure makes every rule (capture before activation, invalidate
+//! on a user switch, restore at most once) testable without a window server.
 //!
 //! The contract:
 //! - [`SettingsFocusSession::begin`] captures the frontmost app *before* Settings activates.
