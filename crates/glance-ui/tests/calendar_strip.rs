@@ -202,6 +202,17 @@ fn assert_contained_in(child: [f32; 4], parent: [f32; 4], label: &str) {
     );
 }
 
+fn assert_horizontally_centered(child: [f32; 4], parent: [f32; 4], label: &str) {
+    let eps = 0.75;
+    let child_center = child[0] + child[2] * 0.5;
+    let parent_center = parent[0] + parent[2] * 0.5;
+    assert!(
+        (child_center - parent_center).abs() <= eps,
+        "{label} rect {child:?} must be centered in {parent:?}: child_center={child_center}, \
+         parent_center={parent_center}"
+    );
+}
+
 fn set_authorized_week(rt: &mut Runtime<NotchShellState>, snapshot: CalendarWeekSnapshot) {
     rt.update(|state, _tx| {
         state.set_calendar_scene(CalendarAuthStatus::Authorized, Some(snapshot), NOW_UTC);
@@ -219,6 +230,7 @@ fn disabled_state_renders_enable_cta_and_clicking_enables_without_collapsing_not
         .presented(KEY_CALENDAR_ENABLE_BTN)
         .expect("enable button");
     assert_contained_in(btn_rect, card_rect, "calendar-enable");
+    assert_horizontally_centered(btn_rect, card_rect, "calendar-enable");
     assert!(rt.elements().iter().all(|e| e.blur == 0.0));
 
     click_key(&mut rt, KEY_CALENDAR_ENABLE_BTN);
@@ -253,6 +265,7 @@ fn not_determined_state_renders_allow_access_cta_and_requests_access_without_col
         .presented(KEY_CALENDAR_REQUEST_BTN)
         .expect("allow access button");
     assert_contained_in(btn_rect, card_rect, "calendar-request-access");
+    assert_horizontally_centered(btn_rect, card_rect, "calendar-request-access");
     assert!(rt.elements().iter().all(|e| e.blur == 0.0));
 
     click_key(&mut rt, KEY_CALENDAR_REQUEST_BTN);
@@ -284,6 +297,7 @@ fn denied_and_empty_week_render_cleanly_inside_card_with_zero_blur() {
         .expect("privacy settings button");
     assert_contained_in(denied_rect, card_rect, "calendar-denied");
     assert_contained_in(settings_rect, card_rect, "calendar-open-settings");
+    assert_horizontally_centered(settings_rect, card_rect, "calendar-open-settings");
     assert!(rt.elements().iter().all(|e| e.blur == 0.0));
 
     let empty = week_snapshot(NOW_UTC, Vec::new());

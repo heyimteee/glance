@@ -213,6 +213,9 @@ fn a_parked_cursor_wake_prewarms_during_the_synthetic_debounce_even_at_zero_hove
         let _ = state.dispatch(PlatformEvent::ForceDeepDormant, tx);
     });
     assert_eq!(rt.state.machine().phase(), NotchPhase::DeepDormant);
+    // The direct park holds the hide for the closed-shell settle frames first.
+    rt.frame(1.0 / 120.0);
+    rt.frame(1.0 / 120.0);
     // A deliberate park suppresses synthetic entries until a real leave clears it.
     rt.update(|state, tx| {
         let _ = state.dispatch(PlatformEvent::PointerLeftNotch, tx);

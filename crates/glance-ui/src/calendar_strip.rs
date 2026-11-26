@@ -115,7 +115,7 @@ fn disabled_view() -> El {
         .w_full()
         .h_full()
         .justify_center()
-        .items_start()
+        .items_center()
         .gap(5.0)
         .child(
             row()
@@ -156,7 +156,7 @@ fn request_access_view() -> El {
         .w_full()
         .h_full()
         .justify_center()
-        .items_start()
+        .items_center()
         .gap(5.0)
         .child(
             row()
@@ -200,7 +200,7 @@ fn denied_view() -> El {
         .w_full()
         .h_full()
         .justify_center()
-        .items_start()
+        .items_center()
         .gap(5.0)
         .child(
             row()

@@ -568,6 +568,40 @@ fn deep_park_during_a_collapse_discards_the_deferred_warm_handoff() {
 }
 
 #[test]
+fn direct_park_commits_an_empty_shell_before_releasing_the_surface() {
+    let (mut rt, commands) = make_runtime();
+    expand_from_compact(&mut rt);
+    step_seconds(&mut rt, 0.4);
+    commands.lock().expect("commands lock").clear();
+
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::ForceDeepDormant, tx);
+    });
+    rt.frame(1.0 / 120.0);
+
+    // The body unmounts on the first committed frame, but the surface is held until the
+    // empty shell has committed, so the runtime at rest never keeps the expanded content tree.
+    assert_eq!(rt.state.machine().phase(), NotchPhase::DeepDormant);
+    assert!(rt.presented(KEY_NOTCH_EXPANDED_BODY).is_none());
+    assert!(
+        !commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::ParkGpuSurface),
+        "the surface must wait for the settled empty shell"
+    );
+
+    step_seconds(&mut rt, 0.1);
+    assert!(
+        commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::ParkGpuSurface),
+        "the park must run once the empty shell has settled"
+    );
+}
+
+#[test]
 fn force_deep_dormant_during_a_collapse_discards_the_deferred_handoff() {
     let (mut rt, commands) = make_runtime();
     expand_from_compact(&mut rt);
