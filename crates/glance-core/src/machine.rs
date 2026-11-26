@@ -535,7 +535,25 @@ impl NotchMachine {
             PlatformEvent::ShelfItemsLoaded(items) => {
                 let mut effects = self.shelf.on_items_loaded(items);
                 if self.is_expanded() && self.active_tab == NotchTab::Shelf {
+                    effects.extend(self.shelf.on_tab_activated());
                     effects.extend(self.shelf.request_visible_thumbnails());
+                }
+                effects
+            }
+            PlatformEvent::ShelfTextsPasted { texts } => self.on_shelf_texts_pasted(texts),
+            PlatformEvent::ShelfFilesPasted { paths } => self.on_shelf_files_pasted(paths),
+            PlatformEvent::ShelfPasteRequested => self.on_shelf_paste_requested(),
+            PlatformEvent::ShelfCopyRequested => self.on_shelf_copy_requested(),
+            PlatformEvent::ShelfQuickLookRequested => self.on_shelf_quicklook_requested(),
+            PlatformEvent::ShelfQuickLookClosed { resume_keys } => {
+                self.on_shelf_quicklook_closed(resume_keys)
+            }
+            PlatformEvent::SelectShelfItem { id } => {
+                let mut effects = self.shelf.on_select_item(&id);
+                // Clicking a Shelf row selects it and enters the same explicit keyboard mode as
+                // the Shelf tab; the panel takes the keys without activating Glance.
+                if self.is_expanded() && self.active_tab == NotchTab::Shelf {
+                    effects.push(PlatformCommand::RequestOverlayKeys);
                 }
                 effects
             }
@@ -612,15 +630,16 @@ impl NotchMachine {
     }
 
     fn on_select_tab(&mut self, tab: NotchTab) -> Effects<PlatformCommand> {
-        if self.active_tab == tab {
+        self.active_tab = tab;
+        if !self.is_expanded() || tab != NotchTab::Shelf {
             return Effects::none();
         }
-        self.active_tab = tab;
-        if self.is_expanded() && tab == NotchTab::Shelf {
-            self.shelf.request_visible_thumbnails()
-        } else {
-            Effects::none()
-        }
+        // The Shelf is the notch's only keyboard mode. Re-clicking its active tab requests the
+        // keys again, so a collapse/re-expand does not need a second click to type.
+        let mut effects = Effects::one(PlatformCommand::RequestOverlayKeys);
+        effects.extend(self.shelf.on_tab_activated());
+        effects.extend(self.shelf.request_visible_thumbnails());
+        effects
     }
 
     fn on_displays_changed(&mut self, displays: Vec<DisplayGeometry>) -> Effects<PlatformCommand> {
@@ -749,6 +768,7 @@ impl NotchMachine {
         let _ = self.shelf.clear_thumbnails();
         self.media.on_deep_dormant();
         effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
+        effects.push(PlatformCommand::ReleaseOverlayKeys);
         effects.push(PlatformCommand::ParkGpuSurface);
         effects.push(PlatformCommand::TrimEphemeralCaches);
         effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: false });
@@ -1044,18 +1064,142 @@ impl NotchMachine {
         }
     }
 
+    /// The Shelf is the notch's only keyboard mode, so a `Cmd+V` that reaches the core can
+    /// only mean "paste here" while that mode is open. The platform adapter performs one
+    /// bounded general-pasteboard read (file URLs first, plain text as the fallback) and
+    /// answers with [`PlatformEvent::ShelfFilesPasted`] or [`PlatformEvent::ShelfTextsPasted`].
+    fn on_shelf_paste_requested(&mut self) -> Effects<PlatformCommand> {
+        if self.is_expanded() && self.active_tab == NotchTab::Shelf {
+            Effects::one(PlatformCommand::ReadShelfPasteboard)
+        } else {
+            Effects::none()
+        }
+    }
+
+    /// `Cmd+C` in the open Shelf copies the selected payload: a file becomes a real file URL
+    /// (plus its security-scoped bookmark) and a text snippet becomes plain text. Selecting a
+    /// file never writes a bare path as text; the path fallback is added by the pasteboard
+    /// adapter alongside the file URL for text-only targets.
+    fn on_shelf_copy_requested(&mut self) -> Effects<PlatformCommand> {
+        if !self.is_expanded() || self.active_tab != NotchTab::Shelf {
+            return Effects::none();
+        }
+        let Some(entry) = self.shelf.selected_id().and_then(|id| self.shelf.get(id)) else {
+            return Effects::none();
+        };
+        match entry {
+            crate::shelf::ShelfEntry::Text(text) => {
+                Effects::one(PlatformCommand::WritePasteboardText {
+                    text: text.text.clone(),
+                })
+            }
+            crate::shelf::ShelfEntry::File(file) => {
+                Effects::one(PlatformCommand::WritePasteboardFiles {
+                    items: vec![ShareFileSpec {
+                        path: file.path.clone(),
+                        bookmark_b64: file.bookmark_b64.clone(),
+                    }],
+                })
+            }
+        }
+    }
+
+    /// Space in the open Shelf previews exactly the selected entry; Home, hidden notches, and
+    /// empty shelves are silent. The entry is cloned once (text stays within its 64 KiB cap).
+    fn on_shelf_quicklook_requested(&mut self) -> Effects<PlatformCommand> {
+        if !self.is_expanded() || self.active_tab != NotchTab::Shelf {
+            return Effects::none();
+        }
+        let Some(entry) = self
+            .shelf
+            .selected_id()
+            .and_then(|id| self.shelf.get(id))
+            .cloned()
+        else {
+            return Effects::none();
+        };
+        Effects::one(PlatformCommand::PreviewShelfItem {
+            entry: Box::new(entry),
+        })
+    }
+
+    /// The native panel closed. Only when Glance still owns the keyboard session and the Shelf
+    /// keyboard mode is still open does the panel take the keys again; closing because the user
+    /// switched away must never steal them back.
+    fn on_shelf_quicklook_closed(&mut self, resume_keys: bool) -> Effects<PlatformCommand> {
+        if resume_keys && self.is_expanded() && self.active_tab == NotchTab::Shelf {
+            Effects::one(PlatformCommand::RequestOverlayKeys)
+        } else {
+            Effects::none()
+        }
+    }
+
+    /// Stages pasted text, switches to the Shelf tab, reveals the notch, and keeps the new
+    /// items on page 0. Text never requests file preparation or QuickLook thumbnails.
+    fn on_shelf_texts_pasted(&mut self, texts: Vec<String>) -> Effects<PlatformCommand> {
+        if self.display_suspended {
+            return Effects::none();
+        }
+        let paste_effects = self.shelf.on_texts_pasted(texts);
+        if paste_effects.is_empty() {
+            return Effects::none();
+        }
+        self.drop.clear();
+        self.drop.clear_rejection();
+        self.active_tab = NotchTab::Shelf;
+        self.hovered = true;
+        let mut effects = if self.phase != NotchPhase::ExpandedNotch {
+            self.expand()
+        } else {
+            self.cancel_hover_leave()
+        };
+        effects.extend(paste_effects);
+        effects
+    }
+
+    /// Stages pasted file URLs, switches to the Shelf tab, reveals the notch, and keeps the new
+    /// files on page 0. The platform adapter creates the security-scoped bookmark and requests
+    /// the bounded thumbnail through [`PlatformCommand::PrepareShelfItem`].
+    fn on_shelf_files_pasted(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+    ) -> Effects<PlatformCommand> {
+        if self.display_suspended {
+            return Effects::none();
+        }
+        let paste_effects = self.shelf.on_files_pasted(paths);
+        if paste_effects.is_empty() {
+            return Effects::none();
+        }
+        self.drop.clear();
+        self.drop.clear_rejection();
+        self.active_tab = NotchTab::Shelf;
+        self.hovered = true;
+        let mut effects = if self.phase != NotchPhase::ExpandedNotch {
+            self.expand()
+        } else {
+            self.cancel_hover_leave()
+        };
+        effects.extend(paste_effects);
+        effects
+    }
+
     fn on_share_shelf_item(
         &mut self,
         id: &str,
         target: ShareTarget,
         anchor: Option<ShareAnchor>,
     ) -> Effects<PlatformCommand> {
-        let Some(item) = self.shelf.get(id) else {
+        let Some(file) = self
+            .shelf
+            .get(id)
+            .and_then(crate::shelf::ShelfEntry::as_file)
+        else {
             return Effects::none();
         };
         let spec = ShareFileSpec {
-            path: item.path.clone(),
-            bookmark_b64: item.bookmark_b64.clone(),
+            path: file.path.clone(),
+            bookmark_b64: file.bookmark_b64.clone(),
         };
         let share_effects = self.share.begin_share(target, vec![spec], anchor);
         if share_effects.is_empty() {
@@ -1075,9 +1219,10 @@ impl NotchMachine {
             .shelf
             .items()
             .iter()
-            .map(|item| ShareFileSpec {
-                path: item.path.clone(),
-                bookmark_b64: item.bookmark_b64.clone(),
+            .filter_map(crate::shelf::ShelfEntry::as_file)
+            .map(|file| ShareFileSpec {
+                path: file.path.clone(),
+                bookmark_b64: file.bookmark_b64.clone(),
             })
             .collect();
         let share_effects = self.share.begin_share(target, specs, anchor);
@@ -1452,7 +1597,8 @@ impl NotchMachine {
         effects.push(PlatformCommand::ResizeOverlay { width, height });
         effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::Regions));
         effects.push(PlatformCommand::ShowOverlay);
-        effects.push(PlatformCommand::RequestOverlayKeys);
+        // A hover/automatic reveal is mouse-only: never take the keyboard from the app the
+        // user is typing in. The Shelf tab (and Shelf item clicks) request keys explicitly.
         effects.push(PlatformCommand::ProbeMediaNowPlaying);
         effects.extend(self.calendar.on_notch_expanded());
         if self.active_tab == NotchTab::Shelf {
@@ -1486,6 +1632,7 @@ impl NotchMachine {
         self.hovered = false;
         self.phase = NotchPhase::CompactPill;
         let (width, height) = self.compact_pill_canvas_size();
+        effects.push(PlatformCommand::ReleaseOverlayKeys);
         effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: false });
         effects.push(PlatformCommand::ResizeOverlay { width, height });
         effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::Regions));
@@ -1508,6 +1655,7 @@ impl NotchMachine {
 
         self.phase = NotchPhase::WarmDormant;
         let (width, height) = NotchDimensions::warm_dormant_canvas_size();
+        effects.push(PlatformCommand::ReleaseOverlayKeys);
         effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
         effects.push(PlatformCommand::ResizeOverlay { width, height });
         effects.push(PlatformCommand::EnterWarmDormant);
@@ -1528,6 +1676,7 @@ impl NotchMachine {
         if reset_overlay_input {
             effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
         }
+        effects.push(PlatformCommand::ReleaseOverlayKeys);
         effects.push(PlatformCommand::ParkGpuSurface);
         effects.push(PlatformCommand::TrimEphemeralCaches);
         effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: true });

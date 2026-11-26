@@ -33,9 +33,11 @@ objc2-app-kit = { workspace = true, features = [
     "NSImageRep",
     "NSMenu",
     "NSMenuItem",
+    "NSPanel",
     "NSDragging",
     "NSFilePromiseReceiver",
     "NSPasteboard",
+    "NSPasteboardItem",
     "NSResponder",
     "NSRunningApplication",
     "NSScreen",
@@ -47,6 +49,7 @@ objc2-app-kit = { workspace = true, features = [
     "NSWindow",
     "NSWorkspace",
     "objc2-quartz-core",
+    "libc",
 ] }
 objc2-core-foundation = { workspace = true, features = [
     "std",
@@ -69,10 +72,15 @@ objc2-core-graphics = { workspace = true, features = [
     "CGColorSpace",
     "CGContext",
     "CGDirectDisplay",
+    "CGEvent",
+    "CGEventSource",
+    "CGEventTypes",
     "CGGeometry",
     "CGImage",
+    "CGRemoteOperation",
     "CGWindow",
     "CGWindowLevel",
+    "libc",
 ] }
 objc2-event-kit = { workspace = true, features = [
     "std",
@@ -109,6 +117,7 @@ objc2-foundation = { workspace = true, features = [
     "NSPredicate",
     "NSProcessInfo",
     "NSString",
+    "NSTimer",
     "NSTimeZone",
     "NSURL",
     "NSURLRequest",
@@ -176,6 +185,14 @@ harness = false
 
 [[test]]
 name = "shelf_live"
+harness = false
+
+[[test]]
+name = "pasteboard_live"
+harness = false
+
+[[test]]
+name = "quicklook_live"
 harness = false
 
 [[test]]

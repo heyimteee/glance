@@ -10,7 +10,7 @@ use glance_core::drop::{DropLayout, DropZone};
 use glance_core::machine::{NotchConfig, NotchPhase, NotchSession, NotchTab};
 use glance_core::platform::{FakePlatform, PlatformCommand, PlatformEvent, TimerKind};
 use glance_core::share::{ShareFileSpec, ShareOutcome, ShareTarget};
-use glance_core::shelf::ShelfItem;
+use glance_core::shelf::ShelfEntry;
 
 fn display() -> DisplayGeometry {
     DisplayGeometry {
@@ -63,7 +63,7 @@ fn airdrop_drop_starts_an_anchored_airdrop_share_without_staging() {
     session.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf));
 
     // A pre-staged Shelf item must survive an AirDrop drop untouched.
-    let staged = ShelfItem::from_path("/Users/tester/Desktop/Existing.pdf");
+    let staged = ShelfEntry::from_path("/Users/tester/Desktop/Existing.pdf");
     session.dispatch(PlatformEvent::ShelfItemsLoaded(vec![staged]));
     session.dispatch(PlatformEvent::DropSessionChanged {
         active: true,
@@ -85,7 +85,7 @@ fn airdrop_drop_starts_an_anchored_airdrop_share_without_staging() {
         "an AirDrop drop must never append Shelf items"
     );
     assert_eq!(
-        session.machine().shelf().items()[0].display_name,
+        session.machine().shelf().items()[0].display_name(),
         "Existing.pdf"
     );
     assert!(

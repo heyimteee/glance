@@ -191,12 +191,123 @@ fn hovering_from_warm_dormant_cancels_deep_dormant_fences_stale_attempts_and_rea
     );
     assert!(!session.platform().passive_edge_monitor_enabled());
     assert!(
+        !session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::RequestOverlayKeys),
+        "hovering the notch must never take the keyboard from the frontmost app"
+    );
+    assert!(session.platform().pending_timers().is_empty());
+}
+
+#[test]
+fn clicking_the_shelf_tab_is_the_only_notch_key_request() {
+    let config = NotchConfig {
+        hover_delay: Duration::ZERO,
+        leave_delay: Duration::from_millis(300),
+        deep_dormant_timeout: Duration::from_secs(60),
+    };
+    let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf));
+    assert_eq!(session.machine().active_tab(), NotchTab::Shelf);
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::RequestOverlayKeys),
+        "clicking the Shelf tab enters the notch's explicit keyboard mode"
+    );
+
+    // Re-clicking the active Shelf tab after a release asks for the keys again, so a collapsed
+    // and re-expanded Shelf can type on the first tab click.
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf));
+    assert!(
         session
             .platform()
             .commands()
             .contains(&PlatformCommand::RequestOverlayKeys)
     );
-    assert!(session.platform().pending_timers().is_empty());
+
+    // Home is mouse-only.
+    session.dispatch(PlatformEvent::SelectTab(NotchTab::Home));
+    assert_eq!(session.machine().active_tab(), NotchTab::Home);
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::SelectTab(NotchTab::Home));
+    assert!(
+        !session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::RequestOverlayKeys),
+        "the Home tab never takes the keys"
+    );
+}
+
+#[test]
+fn collapsing_the_notch_releases_the_keys() {
+    let config = NotchConfig {
+        hover_delay: Duration::ZERO,
+        leave_delay: Duration::ZERO,
+        deep_dormant_timeout: Duration::from_secs(60),
+    };
+    let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    session.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf));
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::PointerLeftNotch);
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::ReleaseOverlayKeys),
+        "leaving the Shelf resigns the panel key so the previous app's key window returns"
+    );
+
+    // Deep Dormant/Park is also a release point.
+    session.platform_mut().clear_commands();
+    let deep = session
+        .platform_mut()
+        .fire_timer(TimerKind::DeepDormant)
+        .expect("deep-dormant timer fires");
+    session.dispatch(deep);
+    assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::ReleaseOverlayKeys)
+    );
+}
+
+#[test]
+fn collapsing_to_the_compact_pill_releases_the_keys() {
+    let config = NotchConfig {
+        hover_delay: Duration::ZERO,
+        leave_delay: Duration::ZERO,
+        deep_dormant_timeout: Duration::from_secs(60),
+    };
+    let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    session.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf));
+    session.dispatch(PlatformEvent::MediaActivityChanged { active: true });
+
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::PointerLeftNotch);
+    assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::ReleaseOverlayKeys),
+        "the visible compact pill must resign the key instead of keeping it"
+    );
 }
 
 #[test]

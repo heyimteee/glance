@@ -11,11 +11,11 @@ use glance_core::media_time::{MediaTimeUpdate, NATIVE_MEDIA_TIME_TICK_SECS};
 use glance_core::motion::REDUCED_MOTION_FEEDBACK_SECS;
 use glance_core::platform::{PlatformCommand, PlatformEvent};
 use glance_ui::music::{
-    KEY_COMPACT_ART, KEY_COMPACT_SPECTRUM, KEY_EXPANDED_ART, KEY_MUSIC_BTN_NEXT,
-    KEY_MUSIC_BTN_PLAY_PAUSE, KEY_MUSIC_BTN_PREV, KEY_MUSIC_BTN_REPEAT, KEY_MUSIC_BTN_SHUFFLE,
-    KEY_MUSIC_CARD, KEY_MUSIC_FALLBACK_ART, KEY_MUSIC_META_SUBTITLE, KEY_MUSIC_SEEK_BAR,
-    KEY_MUSIC_SEEK_FILL, KEY_MUSIC_SOURCE_LABEL, PLAYER_CONTENT_WIDTH, SEEK_LABEL_WIDTH,
-    SEEK_TRACK_WIDTH,
+    KEY_COMPACT_ART, KEY_COMPACT_ARTIST, KEY_COMPACT_SPECTRUM, KEY_COMPACT_TIME, KEY_COMPACT_TITLE,
+    KEY_EXPANDED_ART, KEY_MUSIC_BTN_NEXT, KEY_MUSIC_BTN_PLAY_PAUSE, KEY_MUSIC_BTN_PREV,
+    KEY_MUSIC_BTN_REPEAT, KEY_MUSIC_BTN_SHUFFLE, KEY_MUSIC_CARD, KEY_MUSIC_FALLBACK_ART,
+    KEY_MUSIC_META_SUBTITLE, KEY_MUSIC_SEEK_BAR, KEY_MUSIC_SEEK_FILL, KEY_MUSIC_SOURCE_LABEL,
+    PLAYER_CONTENT_WIDTH, SEEK_LABEL_WIDTH, SEEK_TRACK_WIDTH,
 };
 use glance_ui::notch_shell::{KEY_NOTCH_CORE, NotchShellState, on_key, poll, view};
 use rune::{Env, Runtime};
@@ -154,8 +154,53 @@ fn compact_music_pill_renders_bounded_art_and_3bar_live_spectrum_inside_concave_
     let (spec_rect, _) = rt
         .presented(KEY_COMPACT_SPECTRUM)
         .expect("compact 3-bar spectrum");
+    let (time_rect, _) = rt
+        .presented(KEY_COMPACT_TIME)
+        .expect("compact elapsed/duration");
+    let (title_rect, _) = rt.presented(KEY_COMPACT_TITLE).expect("compact title");
+    let (artist_rect, _) = rt.presented(KEY_COMPACT_ARTIST).expect("compact artist");
     assert_contained_in(art_rect, core_rect, KEY_COMPACT_ART);
     assert_contained_in(spec_rect, core_rect, KEY_COMPACT_SPECTRUM);
+    assert_contained_in(time_rect, core_rect, KEY_COMPACT_TIME);
+
+    // Mirrored compact row: synth on the left wing, then the metadata group on the right wing
+    // with the cover on its left and the left-aligned title/artist to the right of the cover.
+    let housing_left = core_rect[0] + (core_rect[2] - 202.0) * 0.5;
+    let housing_right = housing_left + 202.0;
+    let meta_right = core_rect[0] + core_rect[2] - 12.0;
+    assert_eq!(spec_rect[0], core_rect[0] + 12.0);
+    assert!(
+        spec_rect[0] + spec_rect[2] <= housing_left,
+        "compact spectrum must clear the left housing edge: {spec_rect:?}"
+    );
+    assert!(
+        time_rect[0] > spec_rect[0] + spec_rect[2],
+        "compact time must sit right of the spectrum: spectrum {spec_rect:?}, time {time_rect:?}"
+    );
+    assert!(
+        (time_rect[0] + time_rect[2] - (housing_left - 12.0)).abs() <= 0.5,
+        "compact time must end 12 pt before the housing: {time_rect:?}"
+    );
+    assert_eq!(art_rect, [housing_right, 7.0, 24.0, 24.0]);
+    assert!(
+        art_rect[0] >= housing_right,
+        "compact art must clear the right housing edge: {art_rect:?}"
+    );
+    assert!(spec_rect[0] + spec_rect[2] < art_rect[0]);
+    let meta_left = art_rect[0] + art_rect[2] + 7.0;
+    for (label, meta_rect) in [
+        (KEY_COMPACT_TITLE, title_rect),
+        (KEY_COMPACT_ARTIST, artist_rect),
+    ] {
+        assert!(
+            (meta_rect[0] - meta_left).abs() <= 0.5,
+            "{label} must start 7 pt right of the cover: {meta_rect:?}, art {art_rect:?}"
+        );
+        assert!(
+            meta_rect[0] + meta_rect[2] <= meta_right + 0.5,
+            "{label} must not overflow the inner padding: {meta_rect:?}"
+        );
+    }
     assert!(rt.elements().iter().all(|e| e.blur == 0.0));
 
     // Confirm 3-bar GPU Live spectrum actually moves without view rebuilds.
@@ -177,6 +222,30 @@ fn compact_music_pill_renders_bounded_art_and_3bar_live_spectrum_inside_concave_
     assert_ne!(
         before_bars, after_bars,
         "live 3-bar spectrum heights must animate while playing"
+    );
+}
+
+#[test]
+fn compact_time_omits_duration_when_the_track_duration_is_unknown() {
+    let (mut rt, _commands) = make_runtime();
+    let mut track = sample_track(PlaybackState::Playing);
+    track.duration_secs = 0.0;
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
+    });
+    step_seconds(&mut rt, 0.5);
+
+    assert_eq!(rt.state.machine().phase(), NotchPhase::CompactPill);
+    let (time, _) = rt
+        .presented(KEY_COMPACT_TIME)
+        .expect("compact elapsed time");
+    assert!(
+        (time[2] - 30.0).abs() <= 0.5,
+        "unknown duration must omit the slash and duration: {time:?}"
+    );
+    assert!(
+        (time[0] + time[2] - 227.0).abs() <= 0.5,
+        "elapsed-only time must still end 12 pt before the housing: {time:?}"
     );
 }
 
@@ -239,6 +308,13 @@ fn expanded_music_player_renders_controls_and_dispatches_transport_without_colla
             "clicking {key} must emit {expected:?}"
         );
     }
+    assert!(
+        !commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::RequestOverlayKeys),
+        "media controls are mouse-only: a click must never take the keyboard"
+    );
 }
 
 #[test]
@@ -590,9 +666,13 @@ fn no_artwork_source_renders_a_generated_initial_cover_instead_of_a_blank_card()
 
     assert_eq!(rt.state.machine().phase(), NotchPhase::CompactPill);
     assert!(!rt.state.machine().media().has_artwork());
-    assert!(
-        rt.presented(KEY_MUSIC_FALLBACK_ART).is_some(),
-        "a track without artwork must show the generated fallback cover"
+    let (fallback, _) = rt
+        .presented(KEY_MUSIC_FALLBACK_ART)
+        .expect("a track without artwork must show the generated fallback cover");
+    assert_eq!(
+        fallback,
+        [441.0, 7.0, 24.0, 24.0],
+        "the generated compact fallback cover must sit on the left of the right-wing metadata"
     );
 
     rt.update(|state, tx| {

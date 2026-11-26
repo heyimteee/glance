@@ -12,7 +12,7 @@ use crate::machine::NotchTab;
 use crate::media::{DecodedArtwork, MediaCommand, MediaProvider, MediaTrack};
 use crate::media_adapter::MediaHelperInfo;
 use crate::share::{ShareAnchor, ShareFileSpec, ShareTarget};
-use crate::shelf::{ShelfItem, ThumbnailImage};
+use crate::shelf::{ShelfEntry, ThumbnailImage};
 
 /// Timer categories scheduled by the core notch state machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -155,8 +155,31 @@ pub enum PlatformEvent {
     },
     /// User selected a specific expanded notch tab (`Home` or `Shelf`).
     SelectTab(NotchTab),
-    /// Startup-validated shelf items loaded from `shelf.json` (zero eager thumbnails).
-    ShelfItemsLoaded(Vec<ShelfItem>),
+    /// Startup-validated shelf entries (files and text) loaded from `shelf.json`
+    /// (zero eager thumbnails).
+    ShelfItemsLoaded(Vec<ShelfEntry>),
+    /// One or more text snippets were pasted into the Shelf (`Cmd+V` completion seam).
+    ShelfTextsPasted { texts: Vec<String> },
+    /// One or more file URLs were pasted into the Shelf (`Cmd+V` completion seam). The core
+    /// creates Shelf entries and asks the macOS adapter for security-scoped bookmarks and
+    /// thumbnails; the original files are never moved or deleted.
+    ShelfFilesPasted { paths: Vec<PathBuf> },
+    /// The user pressed `Cmd+V` in Shelf keyboard mode; the platform adapter should read the
+    /// general pasteboard (file URLs first, plain text as the fallback) and answer with
+    /// [`Self::ShelfFilesPasted`] or [`Self::ShelfTextsPasted`].
+    ShelfPasteRequested,
+    /// The user pressed `Cmd+C` in Shelf keyboard mode; the platform adapter should write the
+    /// selected Shelf payload to the general pasteboard.
+    ShelfCopyRequested,
+    /// The user pressed Space in Shelf keyboard mode; the platform adapter should open the
+    /// native Quick Look panel for the selected entry.
+    ShelfQuickLookRequested,
+    /// The native Quick Look panel closed. `resume_keys` is `true` only while Glance still owns
+    /// the keyboard session (the previous app never lost focus); a close caused by the user
+    /// switching apps passes `false` so the Shelf does not steal the keys back.
+    ShelfQuickLookClosed { resume_keys: bool },
+    /// A Shelf row was clicked/selected (enters Shelf keyboard mode in #45).
+    SelectShelfItem { id: String },
     /// macOS worker finished resolving canonical path, file size, and security-scoped bookmark.
     ShelfItemPrepared {
         id: String,
@@ -238,8 +261,15 @@ pub enum PlatformCommand {
     TrimEphemeralCaches,
     /// Enable or disable the passive global top-edge hover & drag wake monitor.
     SetPassiveEdgeMonitor { enabled: bool },
-    /// Request non-activating keyboard delivery (`KeyPolicy::OnDemand`) so Escape collapses.
+    /// Enter the overlay's explicit keyboard mode without application activation: the
+    /// nonactivating panel takes the keys (`KeyPolicy::Explicit`) and Escape reaches it.
+    ///
+    /// Only an explicit keyboard gesture (the Shelf tab, and Shelf item clicks) emits this;
+    /// hovering, expanding, media controls and automatic reveals never do.
     RequestOverlayKeys,
+    /// Leave the overlay's explicit keyboard mode and resign the panel key. The previous app
+    /// was never activated, so its key window returns without a click.
+    ReleaseOverlayKeys,
     /// Schedule a one-shot attempt-fenced timer (zero polling when idle).
     ScheduleTimer {
         kind: TimerKind,
@@ -268,8 +298,24 @@ pub enum PlatformCommand {
     SetReminderCompleted { id: String, completed: bool },
     /// Tear down EventKit store & observer when Calendar is disabled.
     ShutdownCalendar,
-    /// Atomically persist staged shelf bookmarks to `~/Library/Application Support/Glance/shelf.json`.
-    SaveShelf(Vec<ShelfItem>),
+    /// Atomically persist staged shelf files and text to
+    /// `~/Library/Application Support/Glance/shelf.json`.
+    SaveShelf(Vec<ShelfEntry>),
+    /// Read the general pasteboard for a Shelf paste: file URLs first (bounded to
+    /// [`crate::shelf::SHELF_MAX_ITEMS`]), then plain UTF-8 text (bounded to
+    /// [`crate::shelf::SHELF_TEXT_MAX_BYTES`]). The adapter answers with
+    /// [`PlatformEvent::ShelfFilesPasted`] or [`PlatformEvent::ShelfTextsPasted`].
+    ReadShelfPasteboard,
+    /// Write exact plain UTF-8 text to the general pasteboard (`Cmd+C` on a selected snippet).
+    WritePasteboardText { text: String },
+    /// Write staged files to the general pasteboard as real `public.file-url` + `public.url`
+    /// representations, with the path as the `public.utf8-plain-text` fallback for text-only
+    /// targets (`Cmd+C` on a selected file).
+    WritePasteboardFiles { items: Vec<ShareFileSpec> },
+    /// Open the native `QLPreviewPanel` for one selected Shelf entry. File entries preview
+    /// through their security-scoped URL; text entries preview through a bounded temporary
+    /// `.txt` that is removed when the panel closes.
+    PreviewShelfItem { entry: Box<ShelfEntry> },
     /// Resolve canonical path, create a security-scoped `NSURL` bookmark, and kick off an
     /// epoch-fenced async QuickLook thumbnail (`<= 96×96` RGBA8) for a newly dropped file.
     PrepareShelfItem {
@@ -341,7 +387,7 @@ pub struct FakePlatform {
     exclude_from_capture: bool,
     menu_bar_icon_visible: bool,
     saved_configs: Vec<AppConfig>,
-    saved_shelf_snapshots: Vec<Vec<ShelfItem>>,
+    saved_shelf_snapshots: Vec<Vec<ShelfEntry>>,
     last_opened_settings_tab: Option<SettingsTab>,
     quit_requested: bool,
 }
@@ -450,7 +496,7 @@ impl FakePlatform {
         &self.saved_configs
     }
 
-    pub fn saved_shelf_snapshots(&self) -> &[Vec<ShelfItem>] {
+    pub fn saved_shelf_snapshots(&self) -> &[Vec<ShelfEntry>] {
         &self.saved_shelf_snapshots
     }
 
@@ -547,6 +593,11 @@ impl PlatformBridge for FakePlatform {
                 self.overlay_display_id = *display_id;
             }
             PlatformCommand::RequestOverlayKeys
+            | PlatformCommand::ReleaseOverlayKeys
+            | PlatformCommand::ReadShelfPasteboard
+            | PlatformCommand::WritePasteboardText { .. }
+            | PlatformCommand::WritePasteboardFiles { .. }
+            | PlatformCommand::PreviewShelfItem { .. }
             | PlatformCommand::InitCalendar
             | PlatformCommand::RequestCalendarAccess
             | PlatformCommand::RefreshCalendar { .. }

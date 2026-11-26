@@ -10,7 +10,7 @@ use glance_core::machine::{NotchConfig, NotchPhase, NotchTab};
 use glance_core::motion::{MotionSpeed, MotionSpeedTier};
 use glance_core::platform::{PlatformCommand, PlatformEvent, SettingsTab};
 use glance_core::settings::SettingsAction;
-use glance_core::shelf::ShelfItem;
+use glance_core::shelf::ShelfEntry;
 use glance_ui::notch_shell::{
     KEY_NOTCH_CONTENT, KEY_NOTCH_SILHOUETTE, KEY_TAB_ACTIVE_UNDERLINE, NotchShellState, on_key,
     poll, view,
@@ -64,8 +64,8 @@ fn make_notch_runtime() -> (Runtime<NotchShellState>, Arc<Mutex<Vec<PlatformComm
 fn make_tab_runtime(speed: f32) -> Runtime<NotchShellState> {
     let mut state =
         NotchShellState::new(NotchConfig::default(), NotchGeometry::macbook_pro_default());
-    let items: Vec<ShelfItem> = (0..2)
-        .map(|i| ShelfItem::from_path(format!("/Users/tester/Files/file-{i}.txt")))
+    let items: Vec<ShelfEntry> = (0..2)
+        .map(|i| ShelfEntry::from_path(format!("/Users/tester/Files/file-{i}.txt")))
         .collect();
     state.set_shelf_scene(items, Vec::new());
     state.set_scene_tab(NotchTab::Home);

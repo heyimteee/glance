@@ -208,13 +208,16 @@ impl NotchDimensions {
     pub const CLOSED_TOP_RADIUS: f32 = 6.0;
     pub const CLOSED_BOTTOM_RADIUS: f32 = 14.0;
 
-    /// Minimum total width of the Tier 1 compact live-activity pill (including shoulders).
+    /// Total width of the Tier 1 compact live-activity pill (including shoulders).
     ///
-    /// Wide enough for 24 pt artwork plus a two-line title/artist block on the left wing and a
-    /// 3-bar spectrum on the right wing without ever overlapping the hardware camera housing.
-    pub const COMPACT_PILL_MIN_TOTAL_WIDTH: f32 = 408.0;
+    /// Fills the `460 pt` compact canvas symmetrically for a 202 pt MacBook housing: a 448 pt
+    /// core plus two 6 pt concave shoulders leaves 123 pt per wing (vs 97 pt at 408 pt total)
+    /// for the 24 pt artwork and the two-line title/artist block.
+    pub const COMPACT_PILL_MIN_TOTAL_WIDTH: f32 = 460.0;
     /// Horizontal wing padding added to the hardware notch core for compact live activities.
-    pub const COMPACT_PILL_WING_EXTRA: f32 = 194.0;
+    ///
+    /// `202 + 246 = 448 pt` core (`460 pt` total with the two 6 pt shoulders).
+    pub const COMPACT_PILL_WING_EXTRA: f32 = 246.0;
 
     /// Minimum total width of the Tier 1 compact battery alert pill (including shoulders),
     /// giving ~97 pt per wing outside a 202 pt MacBook hardware notch so status text on the
@@ -281,11 +284,16 @@ impl NotchDimensions {
         }
     }
 
-    /// Compact live-activity pill dimensions flanking the closed notch (~408 pt total width).
+    /// Compact live-activity pill dimensions flanking the closed notch (460 pt total width).
+    ///
+    /// The total is capped to the retained [`Self::COMPACT_PILL_CANVAS_WIDTH`] so every wing
+    /// stays symmetric and visible; a wider hardware notch gets narrower (but equal) wings
+    /// rather than a pill clipped by the compact canvas.
     pub const fn compact_pill(geometry: NotchGeometry) -> Self {
         let min_core = Self::COMPACT_PILL_MIN_TOTAL_WIDTH - 2.0 * Self::CLOSED_TOP_RADIUS;
+        let max_core = Self::COMPACT_PILL_CANVAS_WIDTH - 2.0 * Self::CLOSED_TOP_RADIUS;
         let grown = geometry.width + Self::COMPACT_PILL_WING_EXTRA;
-        let core_width = if grown > min_core { grown } else { min_core };
+        let core_width = grown.max(min_core).min(max_core).max(geometry.width);
         Self {
             core_width,
             height: geometry.height,

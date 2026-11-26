@@ -315,6 +315,9 @@ pub struct ReleaseGateMetrics {
     pub settings_open_warm_settlement: StageSettlement,
     /// True when the settled Settings window has no pending telemetry wake.
     pub settings_idle_no_timer: bool,
+    /// True when the last Settings close ran the Rune `on_close` hook, released the
+    /// Host/Runtime, and emptied the slot (no hidden Settings runtime parked after close).
+    pub settings_host_released: bool,
     /// Idle CPU of the open Settings window after its one-shot settle sample has fired.
     pub settings_idle_cpu_pct: f64,
     pub deep_idle_cpu_pct: f64,
@@ -326,6 +329,43 @@ pub struct ReleaseGateMetrics {
     pub shelf_thumbnails_peak_bytes: u64,
 }
 
+/// Which release-gate contract is running.
+///
+/// The functional gate is safe on a busy host: it runs every stage and reports all memory
+/// evidence, but it must not certify any memory ceiling. `Final` is the quiet-host release
+/// acceptance and certifies every ceiling.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GateMode {
+    /// Every stage, memory evidence only; all memory checks are informational.
+    Functional,
+    /// The quiet-host release acceptance with all v1 ceilings.
+    #[default]
+    Final,
+}
+
+impl GateMode {
+    /// Parses `GLANCE_GATE_MODE`; an absent or unknown value stays the conservative `Final`.
+    pub fn from_env_value(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some(value) if value.eq_ignore_ascii_case("functional") => Self::Functional,
+            _ => Self::Final,
+        }
+    }
+
+    /// Whether this mode may certify memory ceilings.
+    pub const fn certifies_memory(self) -> bool {
+        matches!(self, Self::Final)
+    }
+
+    /// Stable machine-readable label for `GATE_MODE`/`GATE_SUMMARY`.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Functional => "functional",
+            Self::Final => "final",
+        }
+    }
+}
+
 /// Result of evaluating one individual v1 release-gate invariant.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GateCheck {
@@ -333,6 +373,26 @@ pub struct GateCheck {
     pub measured: String,
     pub ceiling: String,
     pub passed: bool,
+}
+
+impl GateCheck {
+    /// Functional invariants that a busy-host functional run must still pass.
+    ///
+    /// Everything else is memory/CPU evidence: reported by a functional run but certified only
+    /// by `--final` on a quiet host.
+    pub fn is_functional_invariant(&self) -> bool {
+        matches!(
+            self.name,
+            "Settings Idle Telemetry Timer"
+                | "Settings Host Released on Close"
+                | "Open File Descriptor Delta"
+        )
+    }
+
+    /// The inverse of [`Self::is_functional_invariant`].
+    pub fn is_memory_evidence(&self) -> bool {
+        !self.is_functional_invariant()
+    }
 }
 
 /// Full release-gate evaluation outcome.
@@ -443,6 +503,16 @@ impl ReleaseGateMetrics {
                 passed: self.settings_idle_no_timer,
             },
             GateCheck {
+                name: "Settings Host Released on Close",
+                measured: if self.settings_host_released {
+                    String::from("released")
+                } else {
+                    String::from("retained")
+                },
+                ceiling: String::from("released"),
+                passed: self.settings_host_released,
+            },
+            GateCheck {
                 name: "Settings Idle CPU",
                 measured: format!("{:.4}%", self.settings_idle_cpu_pct),
                 ceiling: format!("< {:.2}%", V1MemoryCeilings::IDLE_CPU_PCT),
@@ -508,13 +578,43 @@ impl ReleaseGateMetrics {
 }
 
 impl ReleaseGateResult {
+    /// Whether every check that `mode` may certify passed.
+    ///
+    /// Functional mode keeps all memory/CPU readings in the result as evidence but does not
+    /// fail the run on them; final mode requires every check. Functional invariants (timer,
+    /// host release, FD leak) must pass in both modes.
+    pub fn passed_for(&self, mode: GateMode) -> bool {
+        self.checks
+            .iter()
+            .all(|check| check.passed || (!mode.certifies_memory() && check.is_memory_evidence()))
+    }
+
+    /// Whether this result is a release certification under `mode`.
+    ///
+    /// A functional run can never certify, even when every informational ceiling happens to be
+    /// clean; the quiet-host distinction is part of the contract.
+    pub fn certified(&self, mode: GateMode) -> bool {
+        mode.certifies_memory() && self.passed
+    }
+
     /// Renders a clean GitHub-flavored Markdown summary table for CI/release logs.
     pub fn to_markdown_table(&self) -> String {
+        self.to_markdown_table_for(GateMode::Final)
+    }
+
+    /// Renders the table for `mode`; over-ceiling memory evidence reads `INFO` in a functional run.
+    pub fn to_markdown_table_for(&self, mode: GateMode) -> String {
         let mut out = String::from(
             "| Gate Metric | Measured | v1 Ceiling | Status |\n| --- | --- | --- | --- |\n",
         );
         for check in &self.checks {
-            let status = if check.passed { "PASS" } else { "FAIL" };
+            let status = if check.passed {
+                "PASS"
+            } else if !mode.certifies_memory() && check.is_memory_evidence() {
+                "INFO"
+            } else {
+                "FAIL"
+            };
             out.push_str(&format!(
                 "| {} | {} | {} | {} |\n",
                 check.name, check.measured, check.ceiling, status

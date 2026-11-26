@@ -1,6 +1,8 @@
-//! Ticket #39 layout contract: the notch is the canvas. Media, Calendar and Shelf are cardless,
-//! separated by negative space and one 1 px hairline; compact art/title/artist/3-bar spectrum
-//! fit the wider hardware-notch-safe pill.
+//! Ticket #39/#46 layout contract: the notch is the canvas. Media, Calendar and Shelf are
+//! cardless, separated by negative space and one 1 px hairline; the compact pill reads
+//! spectrum + elapsed/duration → spacer → right-wing metadata (cover on its left,
+//! left-aligned text beside it), with the synth on the left hardware-notch-safe wing and the
+//! cover outside the housing.
 
 use std::sync::{Arc, Mutex};
 
@@ -14,11 +16,12 @@ use glance_core::media::{
     MediaProvider, MediaTrack, PlaybackState, RepeatMode, bound_rgba_and_extract_accent,
 };
 use glance_core::platform::PlatformCommand;
-use glance_core::shelf::ShelfItem;
+use glance_core::shelf::ShelfEntry;
 use glance_ui::music::{
-    KEY_COMPACT_ART, KEY_COMPACT_ARTIST, KEY_COMPACT_SPECTRUM, KEY_COMPACT_TITLE, KEY_EXPANDED_ART,
-    KEY_MUSIC_EMPTY_ROW, KEY_MUSIC_EMPTY_SUBTITLE, KEY_MUSIC_SEEK_BAR, KEY_MUSIC_SEEK_DURATION,
-    KEY_MUSIC_SEEK_ELAPSED, MEDIA_PANE_WIDTH, PLAYER_CONTENT_WIDTH, SEEK_TRACK_WIDTH,
+    KEY_COMPACT_ART, KEY_COMPACT_ARTIST, KEY_COMPACT_META, KEY_COMPACT_SPECTRUM, KEY_COMPACT_TIME,
+    KEY_COMPACT_TITLE, KEY_EXPANDED_ART, KEY_MUSIC_EMPTY_ROW, KEY_MUSIC_EMPTY_SUBTITLE,
+    KEY_MUSIC_SEEK_BAR, KEY_MUSIC_SEEK_DURATION, KEY_MUSIC_SEEK_ELAPSED, MEDIA_PANE_WIDTH,
+    PLAYER_CONTENT_WIDTH, SEEK_TRACK_WIDTH,
 };
 use glance_ui::notch_shell::{
     KEY_NOTCH_CONTENT, KEY_NOTCH_HEADER, KEY_NOTCH_PANE_DIVIDER, KEY_TAB_ACTIVE_UNDERLINE,
@@ -276,10 +279,10 @@ fn empty_media_state_is_centered_on_the_player_axis() {
 #[test]
 fn shelf_action_row_sits_above_a_cardless_full_width_file_list() {
     let (mut rt, _) = make_runtime(NotchTab::Shelf);
-    let items: Vec<ShelfItem> = (0..4)
-        .map(|i| ShelfItem::from_path(format!("/Users/tester/Files/file-{i}.pdf")))
+    let items: Vec<ShelfEntry> = (0..4)
+        .map(|i| ShelfEntry::from_path(format!("/Users/tester/Files/file-{i}.pdf")))
         .collect();
-    let ids: Vec<String> = items.iter().map(|item| item.id.clone()).collect();
+    let ids: Vec<String> = items.iter().map(|item| item.id().to_string()).collect();
     rt.update(|state, _tx| {
         state.set_shelf_scene(items, Vec::new());
     });
@@ -311,7 +314,7 @@ fn shelf_action_row_sits_above_a_cardless_full_width_file_list() {
 }
 
 #[test]
-fn compact_pill_fits_art_title_artist_and_three_spectrum_bars_clear_of_the_housing() {
+fn compact_pill_places_cover_left_of_left_aligned_title_on_the_right_wing() {
     let (mut rt, _) = make_runtime(NotchTab::Home);
     rt.update(|state, _tx| {
         state.set_scene_phase(NotchPhase::CompactPill);
@@ -322,7 +325,7 @@ fn compact_pill_fits_art_title_artist_and_three_spectrum_bars_clear_of_the_housi
 
     assert_eq!(rt.state.machine().phase(), NotchPhase::CompactPill);
     let core = rect(&rt, "notch-core");
-    assert_eq!(core, [142.0, 0.0, 396.0, 38.0]);
+    assert_eq!(core, [116.0, 0.0, 448.0, 38.0]);
     for key in [
         KEY_COMPACT_ART,
         KEY_COMPACT_TITLE,
@@ -332,20 +335,69 @@ fn compact_pill_fits_art_title_artist_and_three_spectrum_bars_clear_of_the_housi
         let el = rect(&rt, key);
         assert_contained(el, core, key);
     }
-    let art = rect(&rt, KEY_COMPACT_ART);
-    assert_eq!(art[2], 24.0);
-    assert_eq!(art[3], 24.0);
-    // The 202 pt hardware camera housing spans x=239..441 in the 680 pt canvas. Art and
-    // spectrum stay fully on their wings; only the title column may continue behind it.
-    assert!(
-        art[0] + art[2] <= 239.0,
-        "compact art must clear the housing: {art:?}"
-    );
+
+    // The 202 pt hardware camera housing spans x=239..441 in the 680 pt canvas. The synth owns
+    // the left wing at its existing 12 pt inset; the metadata group owns the right wing with
+    // the cover on its left.
     let spectrum = rect(&rt, KEY_COMPACT_SPECTRUM);
+    assert_eq!(spectrum, [128.0, 12.5, 11.5, 13.0]);
     assert!(
-        spectrum[0] >= 441.0,
+        spectrum[0] + spectrum[2] <= 239.0,
         "compact spectrum must clear the housing: {spectrum:?}"
     );
+    let time = rect(&rt, KEY_COMPACT_TIME);
+    assert!(
+        time[0] > spectrum[0] + spectrum[2],
+        "the time cluster must sit right of the spectrum: spectrum {spectrum:?}, time {time:?}"
+    );
+    assert!(
+        (time[0] + time[2] - 227.0).abs() <= 0.5,
+        "the time cluster must end 12 pt before the housing at x=227: {time:?}"
+    );
+    assert!(time[3] > 0.0, "the time cluster must be visible: {time:?}");
+    let art = rect(&rt, KEY_COMPACT_ART);
+    assert_eq!(art, [441.0, 7.0, 24.0, 24.0]);
+    assert!(
+        art[0] >= 441.0,
+        "compact art must clear the housing: {art:?}"
+    );
+    assert!(
+        spectrum[0] + spectrum[2] < art[0],
+        "the spectrum must sit left of the art: spectrum {spectrum:?}, art {art:?}"
+    );
+
+    // Cover first, then left-aligned title/artist. The text begins 7 pt right of the cover at
+    // x=472; its 80 pt column ends at the 12 pt inner padding at x=552.
+    let meta = rect(&rt, KEY_COMPACT_META);
+    let title = rect(&rt, KEY_COMPACT_TITLE);
+    let artist = rect(&rt, KEY_COMPACT_ARTIST);
+    let meta_left = art[0] + art[2] + 7.0;
+    let meta_right = core[0] + core[2] - 12.0;
+    assert_eq!(meta[0], meta_left);
+    assert_eq!(meta[2], 80.0);
+    assert!(
+        meta[0] + meta[2] <= meta_right + 0.5,
+        "the metadata column must fit the inner padding: {meta:?}"
+    );
+    for (label, meta_rect) in [("title", title), ("artist", artist)] {
+        assert!(
+            (meta_rect[0] - meta_left).abs() <= 0.5,
+            "{label} must start 7 pt right of the cover: {meta_rect:?}, art {art:?}"
+        );
+        assert!(
+            meta_rect[0] + meta_rect[2] <= meta_right + 0.5,
+            "{label} must not overflow the inner padding: {meta_rect:?}"
+        );
+        assert!(
+            meta_rect[0] + meta_rect[2] > meta_rect[0],
+            "{label} must render visible text: {meta_rect:?}"
+        );
+    }
+    assert!(
+        title[0] >= 441.0,
+        "the text must stay right of the housing: {title:?}"
+    );
+
     for idx in 0..3 {
         let key = format!("music-spectrum-bar-{idx}");
         assert_contained(rect(&rt, &key), core, &key);

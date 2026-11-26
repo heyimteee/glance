@@ -20,7 +20,7 @@ use glance_core::motion::MotionSpec;
 use glance_core::platform::{PlatformCommand, PlatformEvent, TimerKind, TrayAction};
 use glance_core::presentation::ShellPresentation;
 use glance_core::share::{ActiveShareSession, ShareOutcome};
-use glance_core::shelf::{ShelfItem, ThumbnailImage};
+use glance_core::shelf::{ShelfEntry, ThumbnailImage};
 use glance_core::telemetry::set_shelf_thumbnail_bytes;
 use glance_core::wake::{WakeStage, WakeTrace};
 use rune::machine::{Attempt, Effects};
@@ -396,7 +396,7 @@ impl NotchShellState {
     /// headless `--scene` snapshots and UI tests. Drop state is configured separately.
     pub fn set_shelf_scene(
         &mut self,
-        items: Vec<ShelfItem>,
+        items: Vec<ShelfEntry>,
         thumbnails: Vec<(String, ThumbnailImage)>,
     ) {
         self.clear_shelf_pixels();
@@ -884,6 +884,15 @@ impl NotchShellState {
             PlatformCommand::CancelTimer { kind } => {
                 *self.timer_slot_mut(kind) = None;
             }
+            PlatformCommand::ReleaseOverlayKeys => {
+                // Drop element focus now and let the native sink resign the nonactivating
+                // panel's key window. The previous app was never activated, so its key window
+                // is waiting behind the notch.
+                tx.blur();
+                if let Some(sink) = &self.command_sink {
+                    sink(PlatformCommand::ReleaseOverlayKeys);
+                }
+            }
             other @ PlatformCommand::EnterWarmDormant => {
                 tx.settle();
                 tx.blur();
@@ -938,6 +947,10 @@ impl NotchShellState {
             | PlatformCommand::SetReminderCompleted { .. }
             | PlatformCommand::ShutdownCalendar
             | PlatformCommand::SaveShelf(_)
+            | PlatformCommand::ReadShelfPasteboard
+            | PlatformCommand::WritePasteboardText { .. }
+            | PlatformCommand::WritePasteboardFiles { .. }
+            | PlatformCommand::PreviewShelfItem { .. }
             | PlatformCommand::PrepareShelfItem { .. }
             | PlatformCommand::RequestShelfThumbnail { .. }
             | PlatformCommand::RevealShelfItem { .. }
@@ -1124,6 +1137,40 @@ impl NotchShellState {
             return self.dispatch(PlatformEvent::EscapePressed, tx);
         }
         let plain_cmd = !event.mods.shift && !event.mods.alt && !event.mods.ctrl;
+        let plain_space = !event.mods.cmd
+            && !event.mods.shift
+            && !event.mods.alt
+            && !event.mods.ctrl
+            && event.key == Key::Text(" ".into());
+        // The Shelf is the notch's only keyboard mode; Space there asks the platform for the
+        // native Quick Look preview of the selected entry. Home, hover and media never reach it.
+        if plain_space
+            && self.machine.is_expanded()
+            && self.machine.active_tab() == NotchTab::Shelf
+            && self.machine.shelf().selected_id().is_some()
+        {
+            let _ = self.dispatch(PlatformEvent::ShelfQuickLookRequested, tx);
+            return true;
+        }
+        // The Shelf is the notch's only keyboard mode; Cmd+V there asks the platform for one
+        // bounded pasteboard read (file URLs first, text fallback) and Cmd+C copies the
+        // selected payload. Home, hover and media never reach this branch.
+        if plain_cmd && self.machine.is_expanded() && self.machine.active_tab() == NotchTab::Shelf {
+            if event.is_command('v') {
+                let _ = self.dispatch(PlatformEvent::ShelfPasteRequested, tx);
+                return true;
+            }
+            let has_selection = self
+                .machine
+                .shelf()
+                .selected_id()
+                .and_then(|id| self.machine.shelf().get(id))
+                .is_some();
+            if event.is_command('c') && has_selection {
+                let _ = self.dispatch(PlatformEvent::ShelfCopyRequested, tx);
+                return true;
+            }
+        }
         if plain_cmd && event.is_command(',') {
             let _ = self.dispatch(PlatformEvent::TrayAction(TrayAction::OpenSettings), tx);
             return true;

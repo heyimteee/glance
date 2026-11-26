@@ -25,6 +25,8 @@ serde_json = { workspace = true }
 objc2-core-foundation = { workspace = true, features = ["std", "objc2", "CFCGTypes"] }
 objc2-core-graphics = { workspace = true, features = [
     "std",
+    "CGEvent",
+    "CGEventTypes",
     "CGDirectDisplay",
     "CGError",
     "CGGeometry",
