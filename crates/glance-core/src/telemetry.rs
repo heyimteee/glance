@@ -165,6 +165,184 @@ impl StageSettlement {
     }
 }
 
+/// Spacing between stage-local peak samples. The v1.3 memory spike measured stage peaks with a
+/// 25–50 ms sampler; 40 ms is fast enough to catch a first-paint driver pool and cheap enough
+/// to keep the gate's own CPU below a percent.
+pub const GATE_PEAK_SAMPLE_MS: u64 = 40;
+
+/// A stage's sampler asks the outer gate to capture `/usr/bin/footprint` categories the first
+/// time the footprint crosses the stage baseline plus this many MiB.
+pub const GATE_PEAK_CAPTURE_MB: f64 = 20.0;
+
+/// Transient time/area are measured above the settled plateau plus this many MiB.
+pub const GATE_PEAK_ABOVE_SETTLED_MB: f64 = 10.0;
+
+/// One timestamped footprint reading taken by a stage-local peak sampler.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PeakSample {
+    /// Milliseconds since the stage transition began.
+    pub elapsed_ms: u64,
+    /// `procwatch` physical footprint in MiB.
+    pub footprint_mb: f64,
+}
+
+/// Stage-local transient evidence: the highest footprint seen between a transition and its
+/// settled plateau, and how long/area it stayed above that plateau.
+///
+/// These numbers are reported as advisory evidence while the memory-spike fixes land. They are
+/// deliberately not part of [`V1MemoryCeilings`] yet: only the settled ceilings are enforced.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct StagePeak {
+    /// Highest footprint in the stage window.
+    pub peak_mb: f64,
+    /// Elapsed time of the first sample at [`Self::peak_mb`].
+    pub t_peak_ms: u64,
+    /// Footprint at the stage's settled plateau (the late gate reading).
+    pub settled_mb: f64,
+    /// `peak_mb - settled_mb`, clamped at zero.
+    pub transient_mb: f64,
+    /// Time the footprint spent above `settled_mb + GATE_PEAK_ABOVE_SETTLED_MB`.
+    pub above_settled_ms: u64,
+    /// Area above the settled plateau, in MiB·s.
+    pub area_mb_s: f64,
+    /// Footprint at the sampler's first sample (the pre-transition baseline).
+    pub baseline_mb: f64,
+    /// Number of samples in the window.
+    pub samples: usize,
+}
+
+impl StagePeak {
+    /// Computes the peak, its time, the transient, time-above and area above `settled_mb`.
+    ///
+    /// `samples` must be oldest first. The last sample's duration is inferred from the previous
+    /// spacing (or [`GATE_PEAK_SAMPLE_MS`] for a single sample).
+    pub fn from_samples(samples: &[PeakSample], settled_mb: f64) -> Self {
+        let Some(first) = samples.first() else {
+            return Self {
+                settled_mb,
+                ..Self::default()
+            };
+        };
+        let step_ms = if samples.len() > 1 {
+            samples[1].elapsed_ms.saturating_sub(samples[0].elapsed_ms)
+        } else {
+            GATE_PEAK_SAMPLE_MS
+        };
+        let mut peak = first.footprint_mb;
+        let mut t_peak_ms = first.elapsed_ms;
+        let mut above_settled_ms = 0u64;
+        let mut area_mb_s = 0.0;
+        for (index, sample) in samples.iter().enumerate() {
+            // Keep the earliest sample on a tie so `t_peak_ms` names the first crossing.
+            if sample.footprint_mb > peak {
+                peak = sample.footprint_mb;
+                t_peak_ms = sample.elapsed_ms;
+            }
+            let next_ms = samples
+                .get(index + 1)
+                .map_or(sample.elapsed_ms.saturating_add(step_ms), |next| {
+                    next.elapsed_ms
+                });
+            let duration_ms = next_ms.saturating_sub(sample.elapsed_ms);
+            if sample.footprint_mb > settled_mb + GATE_PEAK_ABOVE_SETTLED_MB {
+                above_settled_ms = above_settled_ms.saturating_add(duration_ms);
+            }
+            let excess_mb = (sample.footprint_mb - settled_mb).max(0.0);
+            area_mb_s += excess_mb * duration_ms as f64 / 1000.0;
+        }
+        Self {
+            peak_mb: peak,
+            t_peak_ms,
+            settled_mb,
+            transient_mb: (peak - settled_mb).max(0.0),
+            above_settled_ms,
+            area_mb_s,
+            baseline_mb: first.footprint_mb,
+            samples: samples.len(),
+        }
+    }
+
+    /// Machine-readable advisory line consumed by `scripts/verify-release-gate.sh`.
+    pub fn gate_line(&self, stage: &str) -> String {
+        format!(
+            "GATE_PEAK stage={stage} peak_mb={:.2} t_peak_ms={} settled_mb={:.2} transient_mb={:.2} above_settled_10_mb_ms={} area_mb_s={:.2} baseline_mb={:.2} samples={} advisory=true",
+            self.peak_mb,
+            self.t_peak_ms,
+            self.settled_mb,
+            self.transient_mb,
+            self.above_settled_ms,
+            self.area_mb_s,
+            self.baseline_mb,
+            self.samples,
+        )
+    }
+}
+
+/// Parsed `GATE_PEAK` line, for headless gate-log analysis and regression tests.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GatePeakLine {
+    pub stage: String,
+    pub peak_mb: f64,
+    pub t_peak_ms: u64,
+    pub settled_mb: f64,
+    pub transient_mb: f64,
+}
+
+fn gate_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let prefix = format!("{key}=");
+    line.split_whitespace()
+        .find_map(|token| token.strip_prefix(prefix.as_str()))
+}
+
+/// Parses `GATE_PEAK stage=... peak_mb=... t_peak_ms=... settled_mb=... transient_mb=...`.
+pub fn parse_gate_peak_line(line: &str) -> Option<GatePeakLine> {
+    if !line.starts_with("GATE_PEAK ") {
+        return None;
+    }
+    Some(GatePeakLine {
+        stage: gate_field(line, "stage")?.to_owned(),
+        peak_mb: gate_field(line, "peak_mb")?.parse().ok()?,
+        t_peak_ms: gate_field(line, "t_peak_ms")?.parse().ok()?,
+        settled_mb: gate_field(line, "settled_mb")?.parse().ok()?,
+        transient_mb: gate_field(line, "transient_mb")?.parse().ok()?,
+    })
+}
+
+/// Parses the separate startup peak line (`GATE_STARTUP_PEAK ...`); startup is reported apart
+/// from compact/expanded so a one-time first-device pool is never called retention.
+pub fn parse_gate_startup_peak_line(line: &str) -> Option<StagePeak> {
+    if !line.starts_with("GATE_STARTUP_PEAK ") {
+        return None;
+    }
+    Some(StagePeak {
+        peak_mb: gate_field(line, "peak_mb")?.parse().ok()?,
+        t_peak_ms: gate_field(line, "t_peak_ms")?.parse().ok()?,
+        settled_mb: gate_field(line, "settled_mb")?.parse().ok()?,
+        transient_mb: gate_field(line, "transient_mb")?.parse().ok()?,
+        ..StagePeak::default()
+    })
+}
+
+/// Parsed `GATE_CHURN_FAST_SUMMARY` line (10 reveal+Settings cycles, elapsed seconds).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GateFastChurnLine {
+    pub cycles: u32,
+    pub seconds: f64,
+    pub within_10s: bool,
+}
+
+/// Parses `GATE_CHURN_FAST_SUMMARY cycles=10 seconds=... within_10s=true`.
+pub fn parse_gate_fast_churn_line(line: &str) -> Option<GateFastChurnLine> {
+    if !line.starts_with("GATE_CHURN_FAST_SUMMARY ") {
+        return None;
+    }
+    Some(GateFastChurnLine {
+        cycles: gate_field(line, "cycles")?.parse().ok()?,
+        seconds: gate_field(line, "seconds")?.parse().ok()?,
+        within_10s: gate_field(line, "within_10s")? == "true",
+    })
+}
+
 /// Color-coded budget health derived from `footprint_mb / active_ceiling_mb`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BudgetHealth {

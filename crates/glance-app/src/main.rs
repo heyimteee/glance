@@ -57,8 +57,9 @@ use glance_core::share::{ActiveShareSession, ShareTarget};
 use glance_core::shelf::decode_base64;
 use glance_core::shelf::{ShelfEntry, ShelfStore, ThumbnailImage};
 use glance_core::telemetry::{
-    GATE_SETTLE_MIN_MS, GATE_SETTLE_STEP_MS, GateMode, MemoryTelemetry, ReleaseGateMetrics,
-    SettleSample, StageSettlement, artwork_rgba_bytes, shelf_thumbnail_bytes,
+    GATE_PEAK_CAPTURE_MB, GATE_PEAK_SAMPLE_MS, GATE_SETTLE_MIN_MS, GATE_SETTLE_STEP_MS, GateMode,
+    MemoryTelemetry, PeakSample, ReleaseGateMetrics, SettleSample, StagePeak, StageSettlement,
+    artwork_rgba_bytes, shelf_thumbnail_bytes,
 };
 use glance_ui::notch_shell::{self, NotchShellState};
 use glance_ui::settings::{self as settings_ui, SETTINGS_WINDOW_SIZE, SettingsWindowState};
@@ -1195,8 +1196,9 @@ fn native_root_app_spec() -> AppSpec<()> {
 }
 
 fn trim_ephemeral_caches() {
-    glance_macos::memory::trim_malloc_zones();
-    glance_macos::memory::schedule_deferred_malloc_trim(200);
+    // Off the main thread and coalesced: drops the freed artwork/decode pages, and any pages
+    // Rune releases on its next event-loop turn, without a main-queue timer or idle wake.
+    glance_macos::memory::request_malloc_trim(200);
 }
 
 fn on_settings_close(state: &mut SettingsWindowState, tx: &mut Tx) {
@@ -1221,7 +1223,7 @@ fn on_settings_close(state: &mut SettingsWindowState, tx: &mut Tx) {
     });
     SETTINGS_HOST_CLOSED.store(true, Ordering::Relaxed);
     SETTINGS_HOST_CLOSE_COUNT.fetch_add(1, Ordering::Relaxed);
-    glance_macos::memory::schedule_deferred_malloc_trim(200);
+    glance_macos::memory::request_malloc_trim(200);
 }
 
 fn close_open_settings(settings_slot: &SettingsWindowSlot) {
@@ -1586,7 +1588,7 @@ fn wire_overlay_command_sink(
             if cmd_overlay.window_number().is_none() {
                 cmd_overlay.show();
             }
-            glance_macos::memory::schedule_deferred_malloc_trim(200);
+            glance_macos::memory::request_malloc_trim(200);
         }
         PlatformCommand::ParkGpuSurface => {
             cmd_phase.store(encode_phase(NotchPhase::DeepDormant), Ordering::Relaxed);
@@ -1596,7 +1598,7 @@ fn wire_overlay_command_sink(
             // fresh one; it holds no window and no backing store while hidden.
             cmd_overlay.hide();
             // Return pages freed by the dropped surface/renderer to XNU promptly.
-            glance_macos::memory::schedule_deferred_malloc_trim(200);
+            glance_macos::memory::request_malloc_trim(200);
         }
         PlatformCommand::TrimEphemeralCaches => {
             #[cfg(target_os = "macos")]
@@ -2398,6 +2400,9 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                     media_overlay.update(move |state, tx| {
                         let _ = state.set_artwork(decoded, tx);
                     });
+                    // The decoded source and the old cover are unreachable once Rune has the new
+                    // pixels; give their pages back off the main thread.
+                    glance_macos::memory::request_malloc_trim(0);
                 }
                 glance_macos::media::MediaUpdate::HelperStatus(info) => {
                     let status_overlay = media_overlay.clone();
@@ -3185,6 +3190,119 @@ impl GateFocusProbe {
     }
 }
 
+/// Samples `procwatch` footprint every [`GATE_PEAK_SAMPLE_MS`] for one stage transition and
+/// prints the advisory `GATE_PEAK` line once the stage's settled plateau is known.
+///
+/// The sampler also prints `GATE_PEAK_ALERT` at the first sample above its pre-transition
+/// baseline + [`GATE_PEAK_CAPTURE_MB`]; the outer script runs `/usr/bin/footprint --pid` at that
+/// moment so the transient has a category breakdown, not just a number.
+struct StagePeakSampler {
+    stop: Arc<AtomicBool>,
+    samples: Arc<Mutex<Vec<PeakSample>>>,
+    stage: String,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StagePeakSampler {
+    fn start(stage: impl Into<String>) -> Self {
+        let stage = stage.into();
+        let stop = Arc::new(AtomicBool::new(false));
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let baseline_mb = procwatch::usage()
+            .footprint
+            .map_or(0.0, |bytes| bytes as f64 / (1024.0 * 1024.0));
+        let threshold_mb = baseline_mb + GATE_PEAK_CAPTURE_MB;
+        let thread_stage = stage.clone();
+        let thread_stop = Arc::clone(&stop);
+        let thread_samples = Arc::clone(&samples);
+        let handle = std::thread::Builder::new()
+            .name("glance-stage-peak".into())
+            .spawn(move || {
+                let started = Instant::now();
+                let mut alerted = false;
+                while !thread_stop.load(Ordering::Relaxed) {
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    let footprint_mb = procwatch::usage()
+                        .footprint
+                        .map_or(0.0, |bytes| bytes as f64 / (1024.0 * 1024.0));
+                    if !alerted && footprint_mb > threshold_mb {
+                        alerted = true;
+                        println!(
+                            "GATE_PEAK_ALERT stage={thread_stage} t_ms={elapsed_ms} footprint_mb={footprint_mb:.2} threshold_mb={threshold_mb:.2} baseline_mb={baseline_mb:.2}"
+                        );
+                    }
+                    if let Ok(mut samples) = thread_samples.lock() {
+                        samples.push(PeakSample {
+                            elapsed_ms,
+                            footprint_mb,
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(GATE_PEAK_SAMPLE_MS));
+                }
+            })
+            .ok();
+        Self {
+            stop,
+            samples,
+            stage,
+            handle,
+        }
+    }
+
+    /// Stops the sampler, computes the transient against `settled_mb`, and prints `GATE_PEAK`.
+    fn finish(self, settled_mb: f64) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle {
+            drop(handle.join());
+        }
+        let samples = self
+            .samples
+            .lock()
+            .map(|samples| samples.clone())
+            .unwrap_or_default();
+        let peak = StagePeak::from_samples(&samples, settled_mb);
+        println!("{}", peak.gate_line(&self.stage));
+    }
+}
+
+/// Reports the one-time startup transient separately from interaction stages: the first Metal
+/// device/pipeline/surface pool is paid once at launch and must never be read as compact or
+/// expanded retention.
+fn spawn_startup_peak_sampler() {
+    if let Err(err) = std::thread::Builder::new()
+        .name("glance-startup-peak".into())
+        .spawn(|| {
+            let window = Duration::from_millis(6200);
+            let started = Instant::now();
+            let mut samples = Vec::new();
+            while started.elapsed() < window {
+                if let Some(footprint) = procwatch::usage().footprint {
+                    samples.push(PeakSample {
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        footprint_mb: footprint as f64 / (1024.0 * 1024.0),
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(GATE_PEAK_SAMPLE_MS));
+            }
+            let settled_mb = samples
+                .last()
+                .map_or(0.0, |sample| sample.footprint_mb);
+            let peak = StagePeak::from_samples(&samples, settled_mb);
+            println!(
+                "GATE_STARTUP_PEAK peak_mb={:.2} t_peak_ms={} settled_mb={:.2} transient_mb={:.2} window_ms={} samples={} advisory=true",
+                peak.peak_mb,
+                peak.t_peak_ms,
+                peak.settled_mb,
+                peak.transient_mb,
+                window.as_millis(),
+                peak.samples,
+            );
+        })
+    {
+        eprintln!("failed to spawn startup peak sampler: {err}");
+    }
+}
+
 /// Automated Apple M4 v1.0.0 footprint, idle CPU, Settings GPU release, and 10-cycle churn
 /// release-gate driver (`GLANCE_RELEASE_GATE=1`).
 ///
@@ -3439,6 +3557,7 @@ fn spawn_release_gate(
             //    23.6–27.8 MB clean plateau), so the early 6 s reading is diagnostic only and
             //    the measured compact stage is the late settled plateau.
             let compact_start = Instant::now();
+            let compact_peak = StagePeakSampler::start("compact_music");
             let mut artwork_peak = 0u64;
             overlay.update(|state, tx| {
                 let _ = state.dispatch(PlatformEvent::FullscreenStateChanged(Vec::new()), tx);
@@ -3459,6 +3578,7 @@ fn spawn_release_gate(
             let (cm, compact_music_settlement) =
                 sample_settled("compact_music", compact_early_mb, compact_start);
             let compact_music_mb = mb(cm.footprint);
+            compact_peak.finish(compact_music_mb);
             checkpoint("compact_music", &cm);
             focus_probe.check("compact_music");
 
@@ -3511,6 +3631,7 @@ fn spawn_release_gate(
             //    track plays (the native 1 Hz media-time layer adds no Rune frames), so the
             //    scene stays valid through the late sample without pausing it.
             let expanded_start = Instant::now();
+            let expanded_peak = StagePeakSampler::start("expanded");
             let mut shelf_peak = 0u64;
             overlay.update(|state, tx| {
                 let _ = state.dispatch(PlatformEvent::ToggleNotch, tx);
@@ -3531,6 +3652,7 @@ fn spawn_release_gate(
             let (ex, expanded_settlement) =
                 sample_settled("expanded", expanded_early_mb, expanded_start);
             let expanded_mb = mb(ex.footprint);
+            expanded_peak.finish(expanded_mb);
             checkpoint("expanded", &ex);
             focus_probe.check("expanded");
 
@@ -3544,6 +3666,7 @@ fn spawn_release_gate(
             let hover_suppressed_before = SUPPRESSED_PASTE_SHORTCUTS.load(Ordering::Relaxed);
             let hover_forwarded_before = FORWARDED_PASTE_SHORTCUTS.load(Ordering::Relaxed);
             let hover_keys_before = FORWARDED_KEY_REQUESTS.load(Ordering::Relaxed);
+            let hover_peak = StagePeakSampler::start("hover");
             overlay.update(|state, tx| {
                 let _ = state.dispatch(PlatformEvent::PointerEnteredNotch, tx);
             });
@@ -3577,6 +3700,7 @@ fn spawn_release_gate(
             );
             checkpoint("hover_paste", &snap_now());
             focus_probe.check("hover_paste");
+            hover_peak.finish(procwatch::usage().footprint.map_or(0.0, mb));
             if !hover_paste_ok {
                 RELEASE_GATE_FAILED.store(true, Ordering::Relaxed);
             }
@@ -3602,6 +3726,7 @@ fn spawn_release_gate(
 
             let settings_open_start = Instant::now();
             focus_probe.check("settings_open_request");
+            let settings_open_peak = StagePeakSampler::start("settings_open");
             overlay.update(|state, tx| {
                 let _ = state.dispatch(PlatformEvent::TrayAction(TrayAction::OpenMemoryMonitor), tx);
             });
@@ -3636,6 +3761,7 @@ fn spawn_release_gate(
             let (during_settings, settings_open_settlement) =
                 sample_settled("settings_open", settings_early_mb, settings_open_start);
             let settings_open_mb = mb(during_settings.footprint);
+            settings_open_peak.finish(settings_open_mb);
             let settings_displayed_mb = settings_displayed_mb();
             let settings_idle_no_timer = !SETTINGS_PENDING_TIMER.load(Ordering::Relaxed);
             let settings_cpu_t0 = snap_now();
@@ -3656,6 +3782,7 @@ fn spawn_release_gate(
                 None => println!("GATE_SETTINGS_DISPLAY displayed_mb=measuring"),
             }
 
+            let settings_close_peak = StagePeakSampler::start("settings_close");
             close_open_settings(&settings_slot);
             wait_for_settings_closed(&settings_slot, "settings_closed");
             focus_probe.check("settings_closed_hook");
@@ -3663,6 +3790,7 @@ fn spawn_release_gate(
             glance_macos::memory::trim_malloc_zones();
             std::thread::sleep(Duration::from_millis(500));
             let after_settings = snap_now();
+            settings_close_peak.finish(mb(after_settings.footprint));
             let settings_first_delta_mb =
                 mb(after_settings.footprint) - mb(before_settings.footprint);
             checkpoint("settings_closed", &after_settings);
@@ -3674,6 +3802,7 @@ fn spawn_release_gate(
             // and the same late settled plateau as the first open.
             let settings_warm_start = Instant::now();
             focus_probe.check("settings_open_warm_request");
+            let settings_open_warm_peak = StagePeakSampler::start("settings_open_warm");
             overlay.update(|state, tx| {
                 let _ = state.dispatch(PlatformEvent::TrayAction(TrayAction::OpenMemoryMonitor), tx);
             });
@@ -3705,8 +3834,10 @@ fn spawn_release_gate(
             let (during_settings_warm, settings_open_warm_settlement) =
                 sample_settled("settings_open_warm", settings_warm_early_mb, settings_warm_start);
             let settings_open_warm_mb = mb(during_settings_warm.footprint);
+            settings_open_warm_peak.finish(settings_open_warm_mb);
             checkpoint("settings_open_warm", &during_settings_warm);
             focus_probe.check("settings_open_warm");
+            let settings_close_warm_peak = StagePeakSampler::start("settings_closed_warm");
             close_open_settings(&settings_slot);
             wait_for_settings_closed(&settings_slot, "settings_closed_warm");
             focus_probe.check("settings_closed_warm_hook");
@@ -3714,6 +3845,7 @@ fn spawn_release_gate(
             glance_macos::memory::trim_malloc_zones();
             std::thread::sleep(Duration::from_millis(400));
             let after_settings_warm = snap_now();
+            settings_close_warm_peak.finish(mb(after_settings_warm.footprint));
             let settings_closed_delta_mb =
                 mb(after_settings_warm.footprint) - mb(after_settings.footprint);
             checkpoint("settings_closed_warm", &after_settings_warm);
@@ -3726,6 +3858,7 @@ fn spawn_release_gate(
 
             // 6. 10-cycle churn: expand + artwork + shelf thumbnails + Settings open/close + DeepDormant!
             for cycle in 0..10u32 {
+                let churn_peak = StagePeakSampler::start(format!("churn_{cycle}"));
                 overlay.update(move |state, tx| {
                     let _ = state.dispatch(PlatformEvent::ToggleNotch, tx);
                     let _ = state.dispatch(
@@ -3793,6 +3926,7 @@ fn spawn_release_gate(
                     churn_baseline_fds = i64::from(baseline.fds);
                 }
                 let cyc_snap = snap_now();
+                churn_peak.finish(mb(cyc_snap.footprint));
                 let cyc_stats = overlay.surface_stats();
                 println!(
                     "GATE_CYCLE cycle={cycle} had_settings={} footprint_mb={:.2} heap_mb={:.2} fds={} ov_win={:?} set_win={:?} pres={} pace={}",
@@ -3843,6 +3977,77 @@ fn spawn_release_gate(
             let post_churn_delta_mb = deep_dormant_final_mb - churn_baseline_mb;
             let fd_delta = i64::from(final_snap.fds) - churn_baseline_fds;
             let settings_host_released_after_churn = SETTINGS_HOST_CLOSED.load(Ordering::Relaxed);
+
+            // 6b. Fast churn: ten reveal + Settings cycles inside ten seconds, with no 10 s rest
+            //     between them, so the driver pool's reclaim window cannot hide steady-state
+            //     growth. The outer gate captures `/usr/bin/footprint` at each cycle line and
+            //     reports Malloc Small deltas as advisory evidence (no new ceiling is enforced).
+            let fast_churn_start = Instant::now();
+            let fast_churn_baseline = snap_now();
+            println!(
+                "GATE_CHURN_FAST_BASELINE footprint_mb={:.2} fds={}",
+                mb(fast_churn_baseline.footprint),
+                fast_churn_baseline.fds,
+            );
+            for cycle in 0..10u32 {
+                let cycle_start = Instant::now();
+                overlay.update(|state, tx| {
+                    let _ = state.dispatch(PlatformEvent::ToggleNotch, tx);
+                });
+                std::thread::sleep(Duration::from_millis(120));
+                overlay.update(|state, tx| {
+                    let _ = state.dispatch(PlatformEvent::TrayAction(TrayAction::OpenSettings), tx);
+                });
+                let open_wait = Instant::now();
+                while open_wait.elapsed() < Duration::from_millis(900) {
+                    if settings_ready(&settings_slot) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                std::thread::sleep(Duration::from_millis(60));
+                close_open_settings(&settings_slot);
+                let close_wait = Instant::now();
+                while close_wait.elapsed() < Duration::from_millis(900) {
+                    if SETTINGS_HOST_CLOSED.load(Ordering::Relaxed)
+                        && !settings_slot_open(&settings_slot)
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                overlay.update(|state, tx| {
+                    let _ = state.dispatch(PlatformEvent::MediaPlaybackCleared, tx);
+                    let _ = state.dispatch(PlatformEvent::EscapePressed, tx);
+                    let _ = state.dispatch(PlatformEvent::ForceDeepDormant, tx);
+                });
+                wait_for_overlay_parked(&overlay);
+                let cycle_snap = snap_now();
+                println!(
+                    "GATE_CHURN_FAST cycle={cycle} elapsed_ms={} footprint_mb={:.2} heap_mb={:.2} fds={} set_win={} ov_win={:?}",
+                    cycle_start.elapsed().as_millis(),
+                    mb(cycle_snap.footprint),
+                    cycle_snap.heap.as_ref().map_or(0.0, |h| mb(h.live.max(0) as u64)),
+                    cycle_snap.fds,
+                    SETTINGS_VISIBLE.load(Ordering::Relaxed),
+                    overlay.window_number(),
+                );
+            }
+            let fast_churn_seconds = fast_churn_start.elapsed().as_secs_f64();
+            let fast_churn_end = snap_now();
+            println!(
+                "GATE_CHURN_FAST_SUMMARY cycles=10 seconds={fast_churn_seconds:.3} within_10s={} footprint_mb={:.2}",
+                fast_churn_seconds < 10.0,
+                mb(fast_churn_end.footprint),
+            );
+            std::thread::sleep(Duration::from_secs(10));
+            let fast_churn_rest = snap_now();
+            println!(
+                "GATE_CHURN_FAST_REST footprint_mb={:.2} fds={}",
+                mb(fast_churn_rest.footprint),
+                fast_churn_rest.fds,
+            );
+            last_settings_close_count.set(SETTINGS_HOST_CLOSE_COUNT.load(Ordering::Relaxed));
 
             // 7. Same-turn close→reopen proof. The close request is queued and the reopen is
             //    queued as soon as the Rune close hook releases the slot, without the multi-second
@@ -4031,6 +4236,9 @@ fn spawn_release_gate(
 }
 
 fn main() {
+    if std::env::var_os("GLANCE_RELEASE_GATE").is_some() {
+        spawn_startup_peak_sampler();
+    }
     let headless = rune::is_headless();
     rune::run_windows_with(RunOptions { accessory: true }, move |_displays| {
         if headless {
