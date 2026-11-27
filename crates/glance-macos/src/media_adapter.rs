@@ -23,7 +23,6 @@ use std::time::{Duration, Instant};
 
 use glance_core::media::{
     ArtworkDeliveryDedupe, DecodedArtwork, MediaIdentity, MediaProvider, PlaybackState,
-    decode_and_bound_artwork,
 };
 use glance_core::media_adapter::{
     ADAPTER_MAX_LINE_BYTES, AdapterEvent, AdapterNowPlaying, MediaHelperInfo, parse_adapter_line_at,
@@ -1434,7 +1433,7 @@ pub(crate) fn fetch_artwork_url_async(
                 }
                 // Copy only after both the declared and actual lengths are bounded.
                 let bytes = data.to_vec();
-                if let Ok(artwork) = decode_and_bound_artwork(&bytes) {
+                if let Ok(artwork) = crate::artwork::decode_and_bound_artwork(&bytes) {
                     deliver(artwork);
                 }
             },
