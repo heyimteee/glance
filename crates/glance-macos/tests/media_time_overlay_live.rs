@@ -46,7 +46,8 @@ mod flipped_parent {
 fn main() {
     use glance_core::display::Rect;
     use glance_core::media_time::{
-        MediaTimeFrame, MediaTimeGeometry, MediaTimeStyle, MediaTimeUpdate,
+        MediaTimeFrame, MediaTimeGeometry, MediaTimeStyle, MediaTimeUpdate, RgbaSrgb,
+        UNKNOWN_MEDIA_TIME_TEXT,
     };
     use glance_macos::media_time::{
         apply_media_time_update, capture_media_time_overlay_png, clear_media_time_overlay,
@@ -63,6 +64,15 @@ fn main() {
     const PARENT_H: f64 = 220.0;
     const ROW_Y: f32 = 120.0;
     const ROW_H: f32 = 14.0;
+
+    fn assert_rgba(actual: [f32; 4], expected: [f32; 4], label: &str) {
+        for (index, (got, want)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-3,
+                "{label}: rgba channel {index} mismatch: got {actual:?}, expected {expected:?}"
+            );
+        }
+    }
 
     let window: objc2::rc::Retained<NSWindow> = test_window(NSRect::new(
         NSPoint::new(80.0, 80.0),
@@ -100,6 +110,7 @@ fn main() {
         elapsed_secs: elapsed,
         duration_secs: 243.0,
         progress,
+        elapsed_known: true,
         elapsed_text: glance_core::media::format_media_time(elapsed),
         duration_text: "4:03".into(),
         playing: true,
@@ -179,6 +190,110 @@ fn main() {
     assert!(
         capture_media_time_overlay_png(thumb_png.to_str().expect("utf8 thumb png path")),
         "native thumb must be capturable at 40%"
+    );
+
+    // Unknown elapsed (#52 review): a metadata-only frame has no position anchor. It must show
+    // "–:––" with the real duration and an empty/hidden fill, never a fabricated 0:00.
+    let unknown = MediaTimeFrame {
+        elapsed_secs: 0.0,
+        duration_secs: 243.0,
+        progress: 0.0,
+        elapsed_known: false,
+        elapsed_text: UNKNOWN_MEDIA_TIME_TEXT.into(),
+        duration_text: "4:03".into(),
+        playing: true,
+    };
+    assert!(apply_media_time_update(MediaTimeUpdate::Show {
+        style: style.clone(),
+        geometry,
+        frame: unknown.clone(),
+    }));
+    let snapshot = media_time_overlay_snapshot().expect("snapshot after unknown elapsed");
+    assert_eq!(snapshot.elapsed, UNKNOWN_MEDIA_TIME_TEXT);
+    assert_eq!(snapshot.duration, "4:03");
+    assert_eq!(snapshot.progress, 0.0);
+    assert!(
+        snapshot.fill_hidden && snapshot.thumb_hidden,
+        "an unknown position must not paint a seek fill or thumb"
+    );
+    assert_eq!(
+        snapshot.elapsed_alignment, "left",
+        "the expanded elapsed label stays left-aligned"
+    );
+
+    // Expanded/compact mode switches must re-apply the other mode's style (#52 review items
+    // 5/6): the shared elapsed/duration layers keep the compact font/colour/alignment unless
+    // each switch invalidates the style cache.
+    let compact_swatch = CompactMediaTimeStyle {
+        font_size: 8.5,
+        elapsed_color: RgbaSrgb::new(0.2, 0.4, 0.6, 1.0),
+        ..CompactMediaTimeStyle::default()
+    };
+    let expanded_elapsed_color = style.elapsed_color;
+    assert!(apply_media_time_update(MediaTimeUpdate::ShowCompact {
+        style: compact_swatch.clone(),
+        geometry: CompactMediaGeometry::from_pill_parts(
+            Rect::new(128.0, 12.5, 11.5, 13.0),
+            Rect::new(158.7, 13.06, 30.0, 11.88),
+            Some(Rect::new(197.0, 13.06, 30.0, 11.88)),
+        ),
+        frame: frame(36.0, 36.0 / 243.0),
+        synth: CompactSynth::for_track("am-42", true, false),
+    }));
+    let snapshot = media_time_overlay_snapshot().expect("compact swatch snapshot");
+    assert_eq!(snapshot.font_size, 8.5);
+    assert_eq!(
+        snapshot.elapsed_alignment, "right",
+        "the compact elapsed label is right-aligned like Rune `.align(End)`"
+    );
+    assert_rgba(
+        snapshot.elapsed_color,
+        [0.2, 0.4, 0.6, 1.0],
+        "compact elapsed colour",
+    );
+
+    assert!(apply_media_time_update(MediaTimeUpdate::Show {
+        style: style.clone(),
+        geometry,
+        frame: frame(36.0, 36.0 / 243.0),
+    }));
+    let snapshot = media_time_overlay_snapshot().expect("expanded after compact");
+    assert_eq!(
+        snapshot.font_size, 9.5,
+        "switching back to expanded must restore its font"
+    );
+    assert_eq!(snapshot.elapsed_alignment, "left");
+    assert_rgba(
+        snapshot.elapsed_color,
+        [
+            expanded_elapsed_color.r,
+            expanded_elapsed_color.g,
+            expanded_elapsed_color.b,
+            expanded_elapsed_color.a,
+        ],
+        "expanded elapsed colour after compact",
+    );
+
+    assert!(apply_media_time_update(MediaTimeUpdate::ShowCompact {
+        style: compact_swatch,
+        geometry: CompactMediaGeometry::from_pill_parts(
+            Rect::new(128.0, 12.5, 11.5, 13.0),
+            Rect::new(158.7, 13.06, 30.0, 11.88),
+            Some(Rect::new(197.0, 13.06, 30.0, 11.88)),
+        ),
+        frame: frame(37.0, 37.0 / 243.0),
+        synth: CompactSynth::for_track("am-42", true, false),
+    }));
+    let snapshot = media_time_overlay_snapshot().expect("compact again");
+    assert_eq!(
+        snapshot.font_size, 8.5,
+        "switching back to compact must restore its font"
+    );
+    assert_eq!(snapshot.elapsed_alignment, "right");
+    assert_rgba(
+        snapshot.elapsed_color,
+        [0.2, 0.4, 0.6, 1.0],
+        "compact elapsed colour",
     );
 
     // Repeated 1 Hz updates stay tiny; no Metal drawable or offscreen layer is created.
@@ -281,6 +396,15 @@ fn main() {
     assert_eq!(snapshot.elapsed, "0:36");
     assert_eq!(snapshot.duration, "4:03");
     assert_eq!(
+        snapshot.elapsed_alignment, "right",
+        "the compact elapsed label is right-aligned like Rune `.align(End)`"
+    );
+    assert_rgba(
+        snapshot.bar_color,
+        [0.66, 0.78, 0.86, 1.0],
+        "playing bar colour",
+    );
+    assert_eq!(
         snapshot.sublayers, 7,
         "2 labels + fill/thumb + 3 bars, fixed"
     );
@@ -325,6 +449,22 @@ fn main() {
         "one loop per bar, never stacked"
     );
 
+    // Unknown elapsed in the compact left wing: "–:––" for elapsed, the real duration still
+    // visible, and no fill/thumb painted over the bars.
+    assert!(apply_media_time_update(MediaTimeUpdate::ShowCompact {
+        style: compact_style.clone(),
+        geometry: compact_geometry,
+        frame: unknown.clone(),
+        synth: playing_synth,
+    }));
+    let snapshot = media_time_overlay_snapshot().expect("compact unknown elapsed");
+    assert!(snapshot.compact);
+    assert_eq!(snapshot.elapsed, UNKNOWN_MEDIA_TIME_TEXT);
+    assert_eq!(snapshot.duration, "4:03");
+    assert_eq!(snapshot.progress, 0.0);
+    assert!(snapshot.fill_hidden && snapshot.thumb_hidden);
+    assert_eq!(snapshot.elapsed_alignment, "right");
+
     // Reduce Motion shows the same chord as static bars.
     let reduced = CompactSynth::for_track("am-42", true, true);
     assert!(apply_media_time_update(MediaTimeUpdate::ShowCompact {
@@ -336,6 +476,11 @@ fn main() {
     let snapshot = media_time_overlay_snapshot().expect("reduced compact snapshot");
     assert_eq!(snapshot.animating_bars, 0, "Reduce Motion stops the loop");
     assert_eq!(media_time_overlay_stats().synth_animating, 0);
+    assert_rgba(
+        snapshot.bar_color,
+        [0.66, 0.78, 0.86, 1.0],
+        "a playing track keeps the accent bars under Reduce Motion",
+    );
 
     // Pause removes the loop and keeps the frozen labels visible for one frame.
     let paused = CompactSynth::for_track("am-42", false, false);
@@ -346,6 +491,7 @@ fn main() {
             elapsed_secs: 136.0,
             duration_secs: 243.0,
             progress: 136.0 / 243.0,
+            elapsed_known: true,
             elapsed_text: "2:16".into(),
             duration_text: "4:03".into(),
             playing: false,
@@ -355,6 +501,11 @@ fn main() {
     let snapshot = media_time_overlay_snapshot().expect("paused compact snapshot");
     assert_eq!(snapshot.animating_bars, 0);
     assert_eq!(snapshot.elapsed, "2:16");
+    assert_rgba(
+        snapshot.bar_color,
+        [0.49, 0.49, 0.49, 0.70],
+        "paused bars use the dimmed Rune ink_tertiary alpha 0.70",
+    );
 
     // Hide detaches the loop and the layer; no animation survives a parked panel.
     assert!(apply_media_time_update(MediaTimeUpdate::Hide));

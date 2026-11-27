@@ -211,6 +211,14 @@ impl CompactMediaGeometry {
     }
 }
 
+/// Keyframe times for one compact synth loop, evenly spanning `0.0..=1.0`.
+///
+/// One entry per [`COMPACT_SYNTH_KEYFRAMES`] value, shared by the native `CAKeyframeAnimation`
+/// so the window-server rhythm cannot drift from the pure synth shape.
+pub fn compact_synth_key_times() -> [f64; COMPACT_SYNTH_KEYFRAMES] {
+    std::array::from_fn(|step| step as f64 / (COMPACT_SYNTH_KEYFRAMES - 1) as f64)
+}
+
 /// One bar's looping rhythm: keyframe scales for a `bar_height` column, and its wall duration.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CompactSynthBar {
@@ -346,12 +354,21 @@ impl MediaTimeGeometry {
     }
 }
 
+/// The label shown when a position is unknown; never a fabricated `0:00`.
+pub const UNKNOWN_MEDIA_TIME_TEXT: &str = "–:––";
+
 /// One displayed native frame: formatted labels plus the raw clock values and progress.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MediaTimeFrame {
     pub elapsed_secs: f64,
     pub duration_secs: f64,
     pub progress: f32,
+    /// Whether `elapsed_secs` came from a real position anchor.
+    ///
+    /// A metadata-only track with no clock anchor has no trustworthy origin, so the elapsed
+    /// label must read [`UNKNOWN_MEDIA_TIME_TEXT`] and the seek fill must stay empty instead
+    /// of rendering a fabricated `0:00`.
+    pub elapsed_known: bool,
     pub elapsed_text: String,
     pub duration_text: String,
     pub playing: bool,
@@ -360,13 +377,21 @@ pub struct MediaTimeFrame {
 impl MediaTimeFrame {
     /// Reads the single monotonic clock at `now_secs`.
     ///
-    /// A clock that has not seen this session (metadata-only startup) falls back to the track's
-    /// own estimate rather than showing a fabricated `0:00`; a live clock wins otherwise.
+    /// A live clock wins; otherwise a track that carries a real measured position is advanced
+    /// from it. When neither has a position anchor, the frame reports an unknown elapsed time
+    /// rather than showing a fabricated `0:00`. The duration is independent of that anchor and
+    /// stays visible whenever the provider reported one.
     pub fn at(track: &MediaTrack, clock: &PlaybackClock, now_secs: f64) -> Self {
-        let elapsed = if clock.is_active() {
-            clock.elapsed_at(now_secs)
+        let (elapsed, elapsed_known) = if clock.is_active() {
+            if clock.position_known() {
+                (clock.elapsed_at(now_secs), true)
+            } else {
+                (0.0, false)
+            }
+        } else if track.position_known {
+            (track.estimated_position_at(now_secs), true)
         } else {
-            track.estimated_position_at(now_secs)
+            (0.0, false)
         };
         let duration = if track.duration_secs.is_finite() && track.duration_secs > 0.0 {
             track.duration_secs
@@ -376,8 +401,17 @@ impl MediaTimeFrame {
         Self {
             elapsed_secs: elapsed,
             duration_secs: duration,
-            progress: progress_fraction(elapsed, duration),
-            elapsed_text: format_media_time(elapsed),
+            progress: if elapsed_known {
+                progress_fraction(elapsed, duration)
+            } else {
+                0.0
+            },
+            elapsed_known,
+            elapsed_text: if elapsed_known {
+                format_media_time(elapsed)
+            } else {
+                String::from(UNKNOWN_MEDIA_TIME_TEXT)
+            },
             duration_text: format_media_time(duration),
             playing: track.playback_state == PlaybackState::Playing,
         }

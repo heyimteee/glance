@@ -12,7 +12,9 @@
 
 use glance_core::calendar::CalendarColor;
 use glance_core::media::OklchAccent;
-use glance_core::media_time::{CompactMediaTimeStyle, MediaTimeStyle, RgbaSrgb};
+use glance_core::media_time::{
+    COMPACT_SPECTRUM_HEIGHT, CompactMediaTimeStyle, MediaTimeStyle, RgbaSrgb,
+};
 use rune::color::srgb_decode;
 use rune::{Color, Family, TextStyle};
 
@@ -356,7 +358,7 @@ pub fn compact_media_time_style() -> CompactMediaTimeStyle {
         paused_bar_color: to_srgb(notch::ink_tertiary().alpha(0.70)),
         bar_width: 2.5,
         bar_stride: 4.5,
-        bar_height: 13.0,
+        bar_height: COMPACT_SPECTRUM_HEIGHT,
         bar_corner_radius: 1.25,
     }
 }

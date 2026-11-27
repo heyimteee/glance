@@ -296,6 +296,65 @@ fn metadata_only_track_with_an_inactive_clock_uses_the_track_estimate_not_zero()
         "an inactive clock must not fabricate 0:00"
     );
     assert_eq!(frame.elapsed_text, "0:15");
+    assert!(frame.elapsed_known);
+}
+
+#[test]
+fn compact_synth_keyframe_times_span_the_loop_evenly() {
+    // Core Animation needs one key time per chord value, evenly spanning 0..=1 so the loop's
+    // rhythm is exactly the 5-keyframe shape the pure synth produced. A second hand-written
+    // list in the native view can drift from `COMPACT_SYNTH_KEYFRAMES`; this is the one source.
+    let times = glance_core::media_time::compact_synth_key_times();
+    assert_eq!(times, [0.0, 0.25, 0.5, 0.75, 1.0]);
+    assert!(
+        times.windows(2).all(|pair| pair[1] > pair[0]),
+        "key times must be strictly increasing"
+    );
+}
+
+#[test]
+fn an_unknown_position_without_a_clock_anchor_renders_an_unknown_elapsed_state() {
+    // A metadata-only snapshot has no trustworthy origin. Showing 0:00 would be a fabricated
+    // playback position, so every native seam must render "–:––" with an empty seek fill
+    // while the duration the provider did report stays visible.
+    let clock = PlaybackClock::new();
+    let mut media = track(PlaybackState::Playing, 0.0);
+    media.position_known = false;
+    let frame = MediaTimeFrame::at(&media, &clock, 100.0);
+    assert!(!frame.elapsed_known);
+    assert_eq!(frame.elapsed_text, "–:––");
+    assert_eq!(frame.elapsed_secs, 0.0);
+    assert_eq!(frame.progress, 0.0, "an unknown position has no fill");
+    assert_eq!(frame.duration_text, "4:03");
+    assert!((frame.duration_secs - 243.0).abs() < 1e-9);
+}
+
+#[test]
+fn an_active_clock_that_has_not_anchored_a_position_is_still_unknown() {
+    // The clock can know the new song and play state while its first measurement is still
+    // missing (a metadata-only MediaRemote update). That anchor is not a real 0:00 either.
+    let mut clock = PlaybackClock::new();
+    clock.observe(
+        PlaybackObservation {
+            content: PlaybackContent::new(
+                "Midnight City",
+                "M83",
+                "Hurry Up, We're Dreaming",
+                243.0,
+            ),
+            position_secs: None,
+            duration_secs: 243.0,
+            playback_state: PlaybackState::Playing,
+            rate: 1.0,
+        },
+        100.0,
+    );
+    let media = track(PlaybackState::Playing, 0.0);
+    let frame = MediaTimeFrame::at(&media, &clock, 105.0);
+    assert!(!frame.elapsed_known);
+    assert_eq!(frame.elapsed_text, "–:––");
+    assert_eq!(frame.progress, 0.0);
+    assert_eq!(frame.duration_text, "4:03");
 }
 
 #[test]
