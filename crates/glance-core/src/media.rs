@@ -19,7 +19,10 @@ pub use crate::media_artwork::{
     ARTWORK_RECENT_CACHE_CAP, ArtworkDeliveryDedupe, ArtworkKey, ArtworkStore, FallbackCover,
     MediaIdentity, StoredArtwork, generated_fallback_cover,
 };
-pub use crate::media_clock::{DEFAULT_CLOCK_DRIFT_TOLERANCE, PlaybackClock, PlaybackObservation};
+pub use crate::media_clock::{
+    CONTENT_DURATION_TOLERANCE, DEFAULT_CLOCK_DRIFT_TOLERANCE, PlaybackClock, PlaybackContent,
+    PlaybackObservation,
+};
 
 /// Default pause idle grace window before a paused music compact pill returns to Tier 0 Dormant.
 pub const DEFAULT_PAUSE_IDLE_GRACE: Duration = Duration::from_secs(5);
@@ -247,7 +250,13 @@ impl MediaTrack {
     }
 
     /// Estimates current playback position at `now_secs` without any polling timer.
+    ///
+    /// An unknown position has no trustworthy origin, so it never advances from a
+    /// fabricated `0:00`; the first real measurement produces the value.
     pub fn estimated_position_at(&self, now_secs: f64) -> f64 {
+        if !self.position_known {
+            return 0.0;
+        }
         estimate_elapsed_secs_at_rate(
             self.position_secs,
             self.position_timestamp_secs,
@@ -792,14 +801,11 @@ impl MediaState {
                 let key = ArtworkKey::from_fingerprint(artwork.fingerprint);
                 let _ = self.artwork.store(&identity, key, artwork);
             }
+            let content = PlaybackContent::from_track(&track);
             self.clock.observe(
                 PlaybackObservation {
-                    identity: identity.key(),
-                    position_secs: if track.position_known {
-                        track.position_secs
-                    } else {
-                        0.0
-                    },
+                    content,
+                    position_secs: track.position_known.then_some(track.position_secs),
                     duration_secs: track.duration_secs,
                     playback_state: track.playback_state,
                     rate: track.playback_rate,
@@ -930,24 +936,21 @@ impl MediaState {
 
         match self.track.as_ref() {
             Some(track) => {
-                let identity = MediaIdentity::from_track(track);
-                let observed_position = if track.position_known {
-                    track.position_secs
-                } else if !identity_changed {
-                    // A metadata-only snapshot must not look like a seek to 0:00.
-                    self.clock.elapsed_at(track.position_timestamp_secs)
+                // The clock is keyed by content, not by provider/source. A failed or
+                // metadata-only position stays unknown instead of looking like 0:00.
+                let content = PlaybackContent::from_track(track);
+                let same_content = self.clock.matches_content(&content);
+                let duration_secs = if track.duration_secs > 0.0 {
+                    track.duration_secs
+                } else if same_content {
+                    self.clock.duration_secs()
                 } else {
                     0.0
                 };
-                let duration_secs = if track.duration_secs > 0.0 {
-                    track.duration_secs
-                } else {
-                    self.clock.duration_secs()
-                };
                 self.clock.observe(
                     PlaybackObservation {
-                        identity: identity.key(),
-                        position_secs: observed_position,
+                        content,
+                        position_secs: track.position_known.then_some(track.position_secs),
                         duration_secs,
                         playback_state: track.playback_state,
                         rate: track.playback_rate,
