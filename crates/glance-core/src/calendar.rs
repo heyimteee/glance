@@ -674,13 +674,21 @@ impl CalendarState {
 
     /// Invoked whenever the notch enters the Expanded phase; lazily initializes EventKit
     /// strictly on first show if Calendar is enabled.
+    ///
+    /// Every later expand while access is still missing re-reads TCC through a lightweight
+    /// recheck, which is how a grant made in System Settings takes effect without a relaunch.
     pub(crate) fn on_notch_expanded(&mut self) -> Effects<PlatformCommand> {
-        if self.enabled && !self.initialized {
-            self.initialized = true;
-            Effects::one(PlatformCommand::InitCalendar)
-        } else {
-            Effects::none()
+        if !self.enabled {
+            return Effects::none();
         }
+        if !self.initialized {
+            self.initialized = true;
+            return Effects::one(PlatformCommand::InitCalendar);
+        }
+        if self.auth_status != CalendarAuthStatus::Authorized {
+            return Effects::one(PlatformCommand::RecheckCalendarAuth);
+        }
+        Effects::none()
     }
 
     pub(crate) fn set_enabled(
@@ -748,6 +756,14 @@ impl CalendarState {
         }
         if status == CalendarAuthStatus::Disabled {
             return self.set_enabled(false, false);
+        }
+
+        // A passive status read while a prompt is settling can lag the real TCC state.
+        // Once access is granted the strip must never fall back to "grant access".
+        if self.auth_status == CalendarAuthStatus::Authorized
+            && status == CalendarAuthStatus::NotDetermined
+        {
+            return Effects::none();
         }
 
         self.auth_status = status;
@@ -862,10 +878,15 @@ impl CalendarState {
     }
 
     pub(crate) fn on_store_changed(&self) -> Effects<PlatformCommand> {
-        if self.enabled && self.auth_status == CalendarAuthStatus::Authorized {
+        if !self.enabled {
+            return Effects::none();
+        }
+        if self.auth_status == CalendarAuthStatus::Authorized {
             Effects::one(self.refresh_command())
         } else {
-            Effects::none()
+            // EventKit can emit a change notification as the grant commits; re-read TCC so
+            // the first authorized week loads without waiting for another expand.
+            Effects::one(PlatformCommand::RecheckCalendarAuth)
         }
     }
 

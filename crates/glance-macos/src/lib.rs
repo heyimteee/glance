@@ -4,6 +4,7 @@ pub mod airdrop;
 pub mod audio_activity;
 pub mod battery;
 pub mod calendar;
+pub mod calendar_auth;
 pub mod display;
 pub mod drop;
 pub mod focus;
