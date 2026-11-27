@@ -29,13 +29,6 @@ pub const ADAPTER_MAX_TEXT_CHARS: usize = 512;
 /// Longest plausible media duration accepted from the adapter (24 hours).
 pub const ADAPTER_MAX_DURATION_SECS: f64 = 86_400.0;
 
-/// Maximum wall-clock age of an adapter measurement that may advance playback time.
-///
-/// The adapter's timestamp is intentionally the measurement instant (spec #52), but it is
-/// read across process and wall-clock boundaries. Only a timestamp at most this close to
-/// receipt is a plausible capture age; anything older or in the future is ignored.
-pub const ADAPTER_MEASUREMENT_WINDOW_SECS: f64 = 10.0;
-
 /// One parsed adapter output line.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AdapterEvent {
@@ -73,12 +66,14 @@ pub struct AdapterNowPlaying {
 impl AdapterNowPlaying {
     /// Age of the adapter's measurement at a local wall-clock receipt instant.
     ///
-    /// The timestamp is a measurement instant, not a metadata-change time (spec #52), so a
-    /// plausible capture age advances playback time to receipt. The measurement must fall
-    /// within `0..=`[`ADAPTER_MEASUREMENT_WINDOW_SECS`] of receipt; a future timestamp
-    /// (wall-clock step, helper clock skew) or one older than the window is accepted as age
-    /// `0`, so a bad clock can never seek the label forward or back. An absent or non-finite
-    /// timestamp returns `None`, and the caller uses its own receipt age.
+    /// The timestamp is a measurement instant, not a metadata-change time (spec #52), so its
+    /// age advances playback time to receipt. Chromium-based browsers (Helium, Chrome) only
+    /// publish `elapsedTime` on play/seek/pause, stamped with that instant: during normal
+    /// playback the age is minutes, and it is still the correct measurement age. Any age
+    /// `>= 0` is therefore usable; a future timestamp (wall-clock step, helper clock skew)
+    /// yields age `0`, so a bad clock can never seek the label forward or back. An absent or
+    /// non-finite timestamp returns `None`, and the caller falls back to its own capture
+    /// latency.
     pub fn measured_age_secs(&self, receipt_epoch_secs: f64) -> Option<f64> {
         let measured = self.measured_at_epoch_secs?;
         if !measured.is_finite() || !receipt_epoch_secs.is_finite() {
@@ -88,11 +83,7 @@ impl AdapterNowPlaying {
         if !age.is_finite() {
             return None;
         }
-        if (0.0..=ADAPTER_MEASUREMENT_WINDOW_SECS).contains(&age) {
-            Some(age)
-        } else {
-            Some(0.0)
-        }
+        Some(age.max(0.0))
     }
 }
 
@@ -265,9 +256,9 @@ pub fn parse_adapter_line(line: &str) -> AdapterEvent {
 
 /// Parses one adapter line, stamping the local monotonic receipt instant.
 ///
-/// The adapter's own `timestamp` field is intentionally ignored: it belongs to another
-/// clock and may describe the moment metadata changed, not the moment playback time was
-/// sampled. Only the local receipt instant feeds [`crate::media::PlaybackClock`].
+/// The adapter's own `timestamp` is retained as a **measurement instant** on another clock
+/// ([`AdapterNowPlaying::measured_at_epoch_secs`]), never as app time. Its age advances the
+/// position to the local receipt instant; the clock itself remains monotonic and local.
 pub fn parse_adapter_line_at(line: &str, captured_at: Instant) -> AdapterEvent {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.len() > ADAPTER_MAX_LINE_BYTES {

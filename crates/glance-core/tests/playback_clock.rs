@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use glance_core::media::{
     CONTENT_DURATION_TOLERANCE, DEFAULT_CLOCK_DRIFT_TOLERANCE, PlaybackClock, PlaybackContent,
-    PlaybackObservation, PlaybackState,
+    PlaybackObservation, PlaybackObservationAge, PlaybackState,
 };
 
 fn observation(
@@ -24,6 +24,28 @@ fn observation(
         duration_secs,
         playback_state: state,
         rate,
+        age: PlaybackObservationAge::Receipt,
+    }
+}
+
+fn measured(
+    title: &str,
+    position_secs: f64,
+    duration_secs: f64,
+    measured_age_secs: f64,
+    state: PlaybackState,
+) -> PlaybackObservation {
+    PlaybackObservation {
+        content: PlaybackContent::new(title, "M83", "Hurry Up", duration_secs),
+        position_secs: Some(position_secs),
+        duration_secs,
+        playback_state: state,
+        rate: if state == PlaybackState::Playing {
+            1.0
+        } else {
+            0.0
+        },
+        age: PlaybackObservationAge::Measured(measured_age_secs),
     }
 }
 
@@ -253,6 +275,159 @@ fn content_matching_treats_album_and_duration_as_compatibility_not_identity() {
     // A large duration difference is a different recording.
     let different_recording = PlaybackContent::new("Midnight City", "M83", "Hurry Up", 180.0);
     assert!(!native.is_same_content(&different_recording));
+}
+
+#[test]
+fn a_minutes_old_measurement_advances_by_its_full_measured_age() {
+    // Live Helium/YouTube evidence: elapsed 503.49 s, measurement stamp 427.37 s old.
+    // The label must read 15:30.86, not 8:23.49.
+    let mut clock = PlaybackClock::new();
+    clock.observe_captured(
+        measured("track-a", 503.49, 1_420.0, 427.37, PlaybackState::Playing),
+        0.05,
+        1_000.0,
+    );
+
+    assert!((clock.elapsed_at(1_000.0) - 930.86).abs() < 1e-6);
+    assert!((clock.elapsed_at(1_001.0) - 931.86).abs() < 1e-6);
+}
+
+#[test]
+fn a_stale_measurement_keeps_ticking_with_repeated_identical_samples() {
+    let mut clock = PlaybackClock::new();
+    clock.observe_captured(
+        measured("track-a", 503.49, 1_420.0, 427.37, PlaybackState::Playing),
+        0.05,
+        1_000.0,
+    );
+    assert!((clock.elapsed_at(1_000.0) - 930.86).abs() < 1e-6);
+
+    // Chromium republishes the same elapsedTime and timestamp while playing; only the
+    // measurement age at receipt grows. The label must keep advancing 1 s/s without a
+    // jump or a backward correction.
+    for second in 1..=420 {
+        let now = 1_000.0 + f64::from(second);
+        let age = 427.37 + f64::from(second);
+        clock.observe_captured(
+            measured("track-a", 503.49, 1_420.0, age, PlaybackState::Playing),
+            0.05,
+            now,
+        );
+        let expected = 930.86 + f64::from(second);
+        assert!(
+            (clock.elapsed_at(now) - expected).abs() < 1e-6,
+            "at +{second} s expected {expected}, got {}",
+            clock.elapsed_at(now)
+        );
+    }
+}
+
+#[test]
+fn a_resume_sample_carrying_the_pause_timestamp_does_not_add_the_pause() {
+    let mut clock = PlaybackClock::new();
+    clock.observe_captured(
+        measured("track-a", 30.0, 300.0, 0.0, PlaybackState::Playing),
+        0.0,
+        100.0,
+    );
+    clock.observe_captured(
+        measured("track-a", 40.0, 300.0, 0.0, PlaybackState::Paused),
+        0.0,
+        110.0,
+    );
+    assert!((clock.elapsed_at(200.0) - 40.0).abs() < 1e-9);
+
+    // The source republishes the paused position with the PAUSE instant's timestamp
+    // (age 2 s). Only local transport latency may advance a resume sample.
+    clock.observe_captured(
+        measured("track-a", 40.0, 300.0, 2.0, PlaybackState::Playing),
+        0.1,
+        112.0,
+    );
+    assert!((clock.elapsed_at(112.0) - 40.1).abs() < 1e-9);
+    assert!((clock.elapsed_at(113.0) - 41.1).abs() < 1e-9);
+}
+
+#[test]
+fn a_resume_after_a_long_pause_never_adds_the_pause_interval() {
+    let mut clock = PlaybackClock::new();
+    clock.observe_captured(
+        measured("track-a", 30.0, 300.0, 0.0, PlaybackState::Playing),
+        0.0,
+        100.0,
+    );
+    clock.observe_captured(
+        measured("track-a", 40.0, 300.0, 0.0, PlaybackState::Paused),
+        0.0,
+        110.0,
+    );
+
+    // 30 s later the resume sample's timestamp is still the pause instant.
+    clock.observe_captured(
+        measured("track-a", 40.0, 300.0, 30.0, PlaybackState::Playing),
+        0.1,
+        140.0,
+    );
+    assert!((clock.elapsed_at(140.0) - 40.1).abs() < 1e-9);
+    assert!((clock.elapsed_at(141.0) - 41.1).abs() < 1e-9);
+}
+
+#[test]
+fn an_authoritative_measured_sample_reanchors_a_clock_that_is_ahead() {
+    let mut clock = PlaybackClock::new();
+    clock.observe(playing("track-a", 30.0, 300.0), 100.0);
+    assert!((clock.elapsed_at(110.0) - 40.0).abs() < 1e-9);
+
+    // A fresh measurement says playback is at 38 s. The local clock is 2 s ahead, which
+    // is real drift, not adapter jitter: measured truth wins in both directions.
+    clock.observe_captured(
+        measured("track-a", 38.0, 300.0, 0.0, PlaybackState::Playing),
+        0.0,
+        110.0,
+    );
+    assert!((clock.elapsed_at(110.0) - 38.0).abs() < 1e-9);
+    assert!((clock.elapsed_at(111.0) - 39.0).abs() < 1e-9);
+}
+
+#[test]
+fn a_receipt_aged_sample_one_second_behind_is_still_ignored() {
+    let mut clock = PlaybackClock::new();
+    clock.observe(playing("track-a", 60.0, 300.0), 100.0);
+    assert!((clock.elapsed_at(110.0) - 70.0).abs() < 1e-9);
+
+    // No provider measurement timestamp: the stale-backward guard still applies.
+    clock.observe(playing("track-a", 69.0, 300.0), 110.0);
+    assert!((clock.elapsed_at(110.0) - 70.0).abs() < 1e-9);
+    assert!((clock.elapsed_at(111.0) - 71.0).abs() < 1e-9);
+}
+
+#[test]
+fn the_first_real_measurement_after_a_metadata_only_snapshot_uses_its_full_age() {
+    let mut clock = PlaybackClock::new();
+    // A browser/media update carries metadata but no elapsed time: the new song is adopted
+    // with an unknown position, so there is no local playing episode to cap against yet.
+    clock.observe(playing_unknown("track-a", 1_420.0), 100.0);
+    assert!(!clock.position_known());
+
+    clock.observe_captured(
+        measured("track-a", 503.49, 1_420.0, 427.37, PlaybackState::Playing),
+        0.05,
+        101.0,
+    );
+    assert!((clock.elapsed_at(101.0) - 930.86).abs() < 1e-6);
+    assert!((clock.elapsed_at(102.0) - 931.86).abs() < 1e-6);
+}
+
+#[test]
+fn a_measured_age_past_the_duration_clamps_at_the_track_end() {
+    let mut clock = PlaybackClock::new();
+    clock.observe_captured(
+        measured("track-a", 100.0, 180.0, 200.0, PlaybackState::Playing),
+        0.0,
+        100.0,
+    );
+    assert!((clock.elapsed_at(100.0) - 180.0).abs() < 1e-9);
+    assert!((clock.elapsed_at(101.0) - 180.0).abs() < 1e-9);
 }
 
 #[test]

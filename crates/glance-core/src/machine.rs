@@ -653,6 +653,11 @@ impl NotchMachine {
                 }
             }
             PlatformEvent::MediaPlaybackUpdated(track) => self.on_media_playback_updated(track),
+            PlatformEvent::MediaPlaybackObserved {
+                track,
+                measured_age_secs,
+                receipt_latency_secs,
+            } => self.on_media_playback_observed(track, measured_age_secs, receipt_latency_secs),
             PlatformEvent::MediaPlaybackCleared => self.on_media_playback_cleared(),
             PlatformEvent::MediaSourceCleared { provider } => {
                 self.on_media_source_cleared(provider)
@@ -1367,6 +1372,28 @@ impl NotchMachine {
         let prev_auto_hidden = self.is_fullscreen_auto_hidden();
         let (desired_active, mut effects) =
             self.media.on_playback_updated(track, self.media_active);
+        let active_changed = self.media_active != desired_active;
+        self.media_active = desired_active;
+        if active_changed || self.is_fullscreen_auto_hidden() != prev_auto_hidden {
+            effects.extend(self.reconcile_live_activity(prev_alert));
+        }
+        effects
+    }
+
+    fn on_media_playback_observed(
+        &mut self,
+        track: MediaTrack,
+        measured_age_secs: f64,
+        receipt_latency_secs: f64,
+    ) -> Effects<PlatformCommand> {
+        let prev_alert = self.battery.has_active_alert();
+        let prev_auto_hidden = self.is_fullscreen_auto_hidden();
+        let (desired_active, mut effects) = self.media.on_playback_observed(
+            track,
+            measured_age_secs,
+            receipt_latency_secs,
+            self.media_active,
+        );
         let active_changed = self.media_active != desired_active;
         self.media_active = desired_active;
         if active_changed || self.is_fullscreen_auto_hidden() != prev_auto_hidden {

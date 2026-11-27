@@ -2365,11 +2365,28 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
             Arc::new(move |update| match update {
                 glance_macos::media::MediaUpdate::Playback {
                     mut track,
-                    captured_age_secs,
+                    measured_age_secs,
+                    receipt_latency_secs,
                 } => {
                     media_overlay.update(move |state, tx| {
-                        track.receipt_at(tx.clock(), captured_age_secs);
-                        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
+                        if let Some(measured_age_secs) = measured_age_secs {
+                            // The adapter timestamp is authoritative; let the clock apply
+                            // the full measurement age with its playing-time rule.
+                            track.position_timestamp_secs = tx.clock();
+                            let _ = state.dispatch(
+                                PlatformEvent::MediaPlaybackObserved {
+                                    track,
+                                    measured_age_secs,
+                                    receipt_latency_secs,
+                                },
+                                tx,
+                            );
+                        } else {
+                            // Native AppleScript/notification captures keep receipt-age
+                            // semantics: advance now, then anchor at this receipt instant.
+                            track.receipt_at(tx.clock(), receipt_latency_secs);
+                            let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
+                        }
                     });
                 }
                 glance_macos::media::MediaUpdate::Cleared { provider } => {

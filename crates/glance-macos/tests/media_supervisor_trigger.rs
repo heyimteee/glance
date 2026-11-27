@@ -688,8 +688,13 @@ exit 0;
                 guard.iter().any(|update| match update {
                     MediaUpdate::Playback {
                         track,
-                        captured_age_secs,
-                    } => (track.position_secs - 42.0).abs() < 1e-6 && *captured_age_secs > 1.5,
+                        measured_age_secs,
+                        receipt_latency_secs,
+                    } => {
+                        (track.position_secs - 42.0).abs() < 1e-6
+                            && measured_age_secs.is_some_and(|age| age > 1.5)
+                            && *receipt_latency_secs >= 0.0
+                    }
                     _ => false,
                 })
             })
