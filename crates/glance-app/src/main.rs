@@ -3178,6 +3178,11 @@ fn spawn_release_gate(
             });
             wait_for_overlay_parked(&overlay);
             std::thread::sleep(Duration::from_millis(1800));
+            // Match the pre-settings/post-churn parked checkpoints: run the product's one-shot
+            // malloc-zone trim before sampling, so the deep reading is not racing allocator
+            // free pages left by the surface teardown.
+            glance_macos::memory::trim_malloc_zones();
+            std::thread::sleep(Duration::from_millis(400));
             let d0 = snap_now();
             let dt0 = Instant::now();
             std::thread::sleep(Duration::from_millis(2000));
