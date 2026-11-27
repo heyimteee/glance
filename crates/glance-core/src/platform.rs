@@ -173,6 +173,10 @@ pub enum PlatformEvent {
     /// answer with [`Self::ShelfFilesPasted`], [`Self::ShelfImagePasted`],
     /// [`Self::ShelfTextsPasted`], or a bounded rejection.
     ShelfPasteRequested,
+    /// The scoped system-wide `Cmd+V` shortcut fired. It is only live while the notch is
+    /// hover-expanded; the core switches to the Shelf tab and asks for the same bounded
+    /// pasteboard read, without taking keyboard focus.
+    ShelfPasteHotkeyPressed,
     /// The user pressed `Cmd+C` in Shelf keyboard mode; the platform adapter should write the
     /// selected Shelf payload to the general pasteboard.
     ShelfCopyRequested,
@@ -297,6 +301,10 @@ pub enum PlatformCommand {
     /// Leave the overlay's explicit keyboard mode and resign the panel key. The previous app
     /// was never activated, so its key window returns without a click.
     ReleaseOverlayKeys,
+    /// Claim (`true`) or release (`false`) the temporary system-wide `Cmd+V` shortcut that
+    /// belongs to a hover-expanded notch. Registration never takes keyboard focus; it only
+    /// routes the chord to the Shelf while the pointer is over the open notch.
+    SetShelfPasteShortcut { enabled: bool },
     /// Schedule a one-shot attempt-fenced timer (zero polling when idle).
     ScheduleTimer {
         kind: TimerKind,
@@ -419,6 +427,7 @@ pub struct FakePlatform {
     cache_trim_count: u32,
     exclude_from_capture: bool,
     menu_bar_icon_visible: bool,
+    shelf_paste_shortcut_registered: bool,
     saved_configs: Vec<AppConfig>,
     saved_shelf_snapshots: Vec<Vec<ShelfEntry>>,
     last_opened_settings_tab: Option<SettingsTab>,
@@ -448,6 +457,7 @@ impl FakePlatform {
             cache_trim_count: 0,
             exclude_from_capture: false,
             menu_bar_icon_visible: true,
+            shelf_paste_shortcut_registered: false,
             saved_configs: Vec::new(),
             saved_shelf_snapshots: Vec::new(),
             last_opened_settings_tab: None,
@@ -523,6 +533,11 @@ impl FakePlatform {
 
     pub const fn menu_bar_icon_visible(&self) -> bool {
         self.menu_bar_icon_visible
+    }
+
+    /// Whether the fake backend currently holds the scoped `Cmd+V` registration.
+    pub const fn shelf_paste_shortcut_registered(&self) -> bool {
+        self.shelf_paste_shortcut_registered
     }
 
     pub fn saved_configs(&self) -> &[AppConfig] {
@@ -609,6 +624,9 @@ impl PlatformBridge for FakePlatform {
             }
             PlatformCommand::SetMenuBarIconVisible { visible } => {
                 self.menu_bar_icon_visible = *visible;
+            }
+            PlatformCommand::SetShelfPasteShortcut { enabled } => {
+                self.shelf_paste_shortcut_registered = *enabled;
             }
             PlatformCommand::SaveConfig(cfg) => {
                 self.saved_configs.push((**cfg).clone());

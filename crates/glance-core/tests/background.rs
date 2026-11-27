@@ -55,6 +55,20 @@ fn foreground_mode_keeps_explicit_shelf_keys_and_focused_settings() {
 }
 
 #[test]
+fn background_mode_drops_the_scoped_shelf_paste_shortcut() {
+    let background = BackgroundMode::from_signals(false, true);
+
+    assert!(
+        !background.forwards_command(&PlatformCommand::SetShelfPasteShortcut { enabled: true }),
+        "no gate or live-harness run may grab the user's Cmd+V"
+    );
+    assert!(
+        background.forwards_command(&PlatformCommand::SetShelfPasteShortcut { enabled: false }),
+        "releasing the shortcut is safe and must never be suppressed"
+    );
+}
+
+#[test]
 fn background_mode_does_not_change_the_open_settings_tab() {
     // The gate drives Settings through the same command as a user; only the focus policy
     // differs. This guards against a background-only shortcut that skips the Memory stage.

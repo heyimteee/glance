@@ -185,6 +185,18 @@ fn step_frames(rt: &mut Runtime<NotchShellState>, frames: usize) {
     }
 }
 
+/// Calendar clicks move the pointer into the expanded notch, which legitimately claims the
+/// hover-scoped paste shortcut. These tests assert that no EventKit work is emitted.
+fn non_hotkey_commands(commands: &Arc<Mutex<Vec<PlatformCommand>>>) -> Vec<PlatformCommand> {
+    commands
+        .lock()
+        .expect("commands lock")
+        .iter()
+        .filter(|command| !matches!(command, PlatformCommand::SetShelfPasteShortcut { .. }))
+        .cloned()
+        .collect()
+}
+
 fn live_element(rt: &Runtime<NotchShellState>, key: &str) -> bool {
     rt.elements()
         .iter()
@@ -374,7 +386,7 @@ fn selecting_a_day_shows_its_whole_schedule_and_selected_chip_without_collapsing
         "calendar-item-ev-friday",
     );
     assert!(
-        commands.lock().expect("commands lock").is_empty(),
+        non_hotkey_commands(&commands).is_empty(),
         "day selection must not emit EventKit commands"
     );
 
@@ -417,7 +429,7 @@ fn previous_week_and_today_controls_update_selection_without_per_day_queries() {
     assert_eq!(rt.state.machine().calendar().week_offset_weeks(), 0);
     assert_eq!(rt.state.machine().calendar().selected_day(), 1);
     assert!(
-        commands.lock().expect("commands lock").is_empty(),
+        non_hotkey_commands(&commands).is_empty(),
         "Today on an already-loaded current week must not query EventKit again"
     );
 
