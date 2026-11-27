@@ -12,10 +12,10 @@ use glance_core::shelf::{ShelfEntry, ThumbnailImage};
 use glance_ui::notch_shell::{KEY_NOTCH_CORE, NotchShellState, on_key, poll, view};
 use glance_ui::shelf::{
     KEY_AIRDROP_DROP_ERROR, KEY_AIRDROP_SLOT, KEY_SHELF_DROP_ERROR, KEY_SHELF_EMPTY,
-    KEY_SHELF_GRID, KEY_SHELF_PAGE_NEXT, KEY_SHELF_PAGE_PREV, KEY_SHELF_SELECTION_COUNT,
-    KEY_SHELF_SHARE_ALL, KEY_SHELF_SLOT, shelf_drag_item, shelf_drag_item_for_tile,
-    shelf_item_detail_key, shelf_item_icon_key, shelf_item_key, shelf_item_name_key,
-    shelf_thumb_key,
+    KEY_SHELF_GRID, KEY_SHELF_HEADER, KEY_SHELF_PAGE_NEXT, KEY_SHELF_PAGE_PREV,
+    KEY_SHELF_SELECTION_COUNT, KEY_SHELF_SHARE_ALL, KEY_SHELF_SLOT, shelf_drag_item,
+    shelf_drag_item_for_tile, shelf_item_detail_key, shelf_item_icon_key, shelf_item_key,
+    shelf_item_name_key, shelf_thumb_key,
 };
 use glance_ui::theme;
 use rune::{Env, Key, KeyEvent, Mods, PhysicalInput, Runtime};
@@ -1268,10 +1268,48 @@ fn releasing_a_plain_press_on_a_selected_tile_collapses_the_selection_but_draggi
         "releasing the press keeps the single selection"
     );
 
+    // A press on the tray header or in the gap between tiles must not select an unrelated
+    // tile: only a press actually inside a tile starts the drag-on-down selection.
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.frame(1.0 / 120.0);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state.machine().shelf().selected_ids(), [ids[2].clone()]);
+    let (header, _) = rt.presented(KEY_SHELF_HEADER).expect("tray header");
+    let (hx, hy) = (header[0] + header[2] * 0.5, header[1] + header[3] * 0.5);
+    rt.pointer_move(hx, hy);
+    rt.pointer_down(hx, hy);
+    rt.frame(1.0 / 120.0);
+    rt.pointer_up(hx, hy);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(
+        rt.state.machine().shelf().selected_ids(),
+        [ids[2].clone()],
+        "a header press must not select a tile"
+    );
+    click_key(&mut rt, &shelf_item_key(&ids[0]));
+    let (rect_b, _) = rt.presented(&shelf_item_key(&ids[1])).expect("tile B");
+    let (rect_c, _) = rt.presented(&shelf_item_key(&ids[2])).expect("tile C");
+    let (gx, gy) = (
+        rect_b[0] + rect_b[2] + (rect_c[0] - rect_b[0] - rect_b[2]) * 0.5,
+        rect_b[1] + rect_b[3] * 0.5,
+    );
+    rt.pointer_move(gx, gy);
+    rt.pointer_down(gx, gy);
+    rt.frame(1.0 / 120.0);
+    rt.pointer_up(gx, gy);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(
+        rt.state.machine().shelf().selected_ids(),
+        [ids[0].clone()],
+        "a press in the inter-tile gap must not select a tile"
+    );
+
     // Cmd/Shift clicks still toggle and extend on release, not on mouse-down.
     click_key_with_mods(
         &mut rt,
-        &shelf_item_key(&ids[0]),
+        &shelf_item_key(&ids[2]),
         Mods {
             cmd: true,
             logo: true,
@@ -1294,7 +1332,7 @@ fn releasing_a_plain_press_on_a_selected_tile_collapses_the_selection_but_draggi
     step_seconds(&mut rt, 0.4);
     assert_eq!(
         rt.state.machine().shelf().selected_ids(),
-        [ids[0].clone(), ids[1].clone()],
+        [ids[1].clone(), ids[2].clone()],
         "Shift-click extends from the Cmd-click anchor"
     );
 }
