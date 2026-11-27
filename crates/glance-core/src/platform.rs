@@ -241,7 +241,11 @@ pub enum PlatformEvent {
     ShareCancelled { session_id: u64 },
     /// Active macOS sharing session failed (`didFailToShareItems:error:` or unavailable).
     ShareFailed { session_id: u64, reason: String },
-    /// Active media metadata or playback state arrived from a native provider.
+    /// Active media metadata or playback state arrived already anchored at local receipt.
+    ///
+    /// Used by native providers and by receipt-aged adapter snapshots without a provider
+    /// measurement instant; the position is advanced by local capture latency before
+    /// dispatch. Keeps the receipt-age stale-backward guard.
     MediaPlaybackUpdated(MediaTrack),
     /// Active media metadata/state arrived with an explicit provider measurement age.
     ///
