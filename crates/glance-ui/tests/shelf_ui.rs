@@ -98,10 +98,11 @@ fn empty_and_drop_hover_shelf_render_within_bounds_with_zero_blurs() {
     assert_contained_in(airdrop, core, KEY_AIRDROP_SLOT);
     assert_contained_in(shelf, core, KEY_SHELF_SLOT);
     assert_contained_in(empty, shelf, KEY_SHELF_EMPTY);
-    assert!(
-        airdrop[1] + airdrop[3] <= shelf[1] + 0.5,
-        "the AirDrop action {airdrop:?} must sit above the shelf list {shelf:?}"
-    );
+    assert_eq!(airdrop, [57.0, 49.0, 154.0, 125.0]);
+    assert_eq!(shelf, [223.0, 49.0, 400.0, 125.0]);
+    assert_eq!(airdrop[1], shelf[1], "columns share the content top");
+    assert_eq!(airdrop[3], shelf[3], "columns share the content height");
+    assert_eq!(shelf[0], airdrop[0] + airdrop[2] + 12.0);
     assert!(rt.elements().iter().all(|e| e.blur == 0.0));
 
     // Drag files over the shelf tray -> highlights drop target cleanly.
@@ -119,6 +120,21 @@ fn empty_and_drop_hover_shelf_render_within_bounds_with_zero_blurs() {
     rt.drag_files_leave();
     rt.frame(1.0 / 120.0);
     assert!(!rt.state.machine().drop().is_shelf_highlighted());
+
+    // The AirDrop column is the left drop zone, not the action row's right edge.
+    let cx = airdrop[0] + airdrop[2] * 0.5;
+    let cy = airdrop[1] + airdrop[3] * 0.5;
+    rt.drag_files(vec![PathBuf::from("/tmp/example.png")], Some((cx, cy)));
+    rt.frame(1.0 / 120.0);
+    rt.frame(1.0 / 120.0);
+    assert!(rt.state.machine().drop().is_airdrop_highlighted());
+    assert!(!rt.state.machine().drop().is_shelf_highlighted());
+    assert!(
+        rt.presented(glance_ui::shelf::KEY_AIRDROP_DROP_BADGE)
+            .is_some()
+    );
+    rt.drag_files_leave();
+    rt.frame(1.0 / 120.0);
 }
 
 #[test]
@@ -360,6 +376,55 @@ fn tab_switching_and_shelf_pagination_work_cleanly_within_bounds() {
 }
 
 #[test]
+fn four_tiles_per_page_keep_all_sixteen_items_reachable() {
+    let (mut rt, _) = make_runtime(NotchConfig::default());
+    let items: Vec<ShelfEntry> = (0..16)
+        .map(|i| ShelfEntry::from_path(format!("/Users/tester/Files/item-{i:02}.pdf")))
+        .collect();
+    let ids: Vec<String> = items.iter().map(|item| item.id().to_string()).collect();
+    rt.update(|state, _tx| {
+        state.set_shelf_scene(items, Vec::new());
+    });
+    rt.frame(1.0 / 120.0);
+
+    let (tray, _) = rt.presented(KEY_SHELF_SLOT).expect("shelf tray");
+    let (grid, _) = rt.presented(KEY_SHELF_GRID).expect("shelf grid");
+    assert_eq!(rt.state.machine().shelf().page_count(), 4);
+
+    for page in 0..4 {
+        assert_eq!(rt.state.machine().shelf().page(), page);
+        let visible = &ids[page * 4..page * 4 + 4];
+        for (index, id) in visible.iter().enumerate() {
+            let (tile, _) = rt.presented(&shelf_item_key(id)).expect("visible tile");
+            assert_eq!(tile[2], 88.0);
+            assert_eq!(tile[0], grid[0] + index as f32 * 96.0);
+            assert_contained_in(tile, grid, "tile");
+            assert_contained_in(tile, tray, "tile in tray");
+        }
+        for hidden in &ids[..] {
+            if !visible.contains(hidden) {
+                assert!(
+                    rt.presented(&shelf_item_key(hidden)).is_none(),
+                    "page {page} must not lay out item {hidden}"
+                );
+            }
+        }
+        if page < 3 {
+            click_key(&mut rt, KEY_SHELF_PAGE_NEXT);
+        }
+    }
+
+    // The last page is the end: an extra click cannot advance past page 4.
+    click_key(&mut rt, KEY_SHELF_PAGE_NEXT);
+    assert_eq!(rt.state.machine().shelf().page(), 3);
+
+    click_key(&mut rt, KEY_SHELF_PAGE_PREV);
+    assert_eq!(rt.state.machine().shelf().page(), 2);
+    assert!(rt.presented(&shelf_item_key(&ids[8])).is_some());
+    assert!(rt.presented(&shelf_item_key(&ids[12])).is_none());
+}
+
+#[test]
 fn staged_shelf_cards_enable_native_drag_out_and_stale_thumbnails_never_allocate_gpu_pixels() {
     let config = NotchConfig {
         hover_delay: Duration::from_millis(100),
@@ -418,7 +483,7 @@ fn staged_shelf_cards_enable_native_drag_out_and_stale_thumbnails_never_allocate
 }
 
 #[test]
-fn text_shelf_rows_show_first_line_character_detail_and_drag_as_plain_text() {
+fn text_shelf_tiles_show_the_first_line_only_and_drag_as_plain_text() {
     let (mut rt, commands) = make_runtime(NotchConfig::default());
 
     let entry = ShelfEntry::text("First line\nSecond line").expect("text entry");
@@ -433,31 +498,43 @@ fn text_shelf_rows_show_first_line_character_detail_and_drag_as_plain_text() {
         .elements()
         .into_iter()
         .find(|el| el.key.as_deref() == Some(shelf_item_name_key(&id).as_str()))
-        .expect("text row name");
+        .expect("text tile name");
     assert_eq!(name.text.as_deref(), Some("First line"));
     let detail = rt
         .elements()
         .into_iter()
         .find(|el| el.key.as_deref() == Some(shelf_item_detail_key(&id).as_str()))
-        .expect("text row detail");
+        .expect("text tile detail");
     assert_eq!(detail.text.as_deref(), Some("22 characters"));
+    assert!(
+        !rt.elements().iter().any(|el| el
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains("Second line"))),
+        "the full text must never be laid out in a tile"
+    );
 
     assert!(
         rt.presented(&shelf_item_icon_key(&id)).is_some(),
-        "text rows must show a dedicated text glyph"
+        "text tiles must show a dedicated text glyph"
     );
     assert!(
         rt.presented(&shelf_thumb_key(&id)).is_none(),
-        "text rows must never mount a thumbnail image"
+        "text tiles must never mount a thumbnail image"
     );
     assert_eq!(rt.state.shelf_pixels_len(), 0);
+
+    let (tile, _) = rt
+        .presented(&shelf_item_key(&id))
+        .expect("text tile element");
+    assert_eq!(tile[2], 88.0, "a text tile keeps the 88 pt tile width");
 
     let row = rt
         .elements()
         .into_iter()
         .find(|el| el.key.as_deref() == Some(shelf_item_key(&id).as_str()))
-        .expect("text row");
-    assert!(row.drag_out, "text rows must support native drag-out");
+        .expect("text tile");
+    assert!(row.drag_out, "text tiles must support native drag-out");
 
     let drag = shelf_drag_item(
         rt.state.machine().shelf().get(&id).expect("staged text"),

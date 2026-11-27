@@ -37,8 +37,13 @@ fn appkit_view_points_route_to_the_shared_zones_in_both_flip_directions() {
         Some(DropZone::Shelf)
     );
     assert_eq!(
-        target_at_view_point(&layout, 560.0, 60.0, 680.0, 220.0, true).zone,
+        target_at_view_point(&layout, 134.0, 115.0, 680.0, 220.0, true).zone,
         Some(DropZone::AirDrop)
+    );
+    assert_eq!(
+        target_at_view_point(&layout, 217.0, 115.0, 680.0, 220.0, true).zone,
+        None,
+        "the gap between the AirDrop column and the tray is neutral"
     );
     assert_eq!(
         target_at_view_point(&layout, 340.0, 30.0, 680.0, 220.0, true).zone,

@@ -21,24 +21,28 @@ fn assert_rect_approx(actual: Rect, expected: Rect) {
 }
 
 #[test]
-fn shared_drop_layout_matches_the_expanded_notch_and_shelf_list() {
+fn shared_drop_layout_matches_the_expanded_notch_and_shelf_columns() {
     let layout = DropLayout::default();
 
     assert_rect_approx(layout.canvas, Rect::new(0.0, 0.0, 680.0, 220.0));
     assert_rect_approx(layout.shell, Rect::new(20.0, 0.0, 640.0, 190.0));
     // Content is inset 18 pt from the 602 pt core, below the 24 pt header + 5 pt gaps.
     assert_rect_approx(layout.content, Rect::new(57.0, 49.0, 566.0, 125.0));
-    // AirDrop is the right-aligned action in the top row; the list spans the full width below.
-    assert_rect_approx(layout.airdrop, Rect::new(503.0, 49.0, 120.0, 22.0));
-    assert_rect_approx(layout.shelf, Rect::new(57.0, 77.0, 566.0, 97.0));
+    // AirDrop is the full-height left column; the 400 pt tray sits right of a 12 pt gap.
+    assert_rect_approx(layout.airdrop, Rect::new(57.0, 49.0, 154.0, 125.0));
+    assert_rect_approx(layout.shelf, Rect::new(223.0, 49.0, 400.0, 125.0));
+    assert_eq!(layout.airdrop.width, DropLayout::AIRDROP_WIDTH);
+    assert_eq!(layout.shelf.width, DropLayout::SHELF_WIDTH);
+    assert_eq!(layout.airdrop.y, layout.content.y);
+    assert_eq!(layout.airdrop.height, layout.content.height);
+    assert_eq!(layout.shelf.y, layout.content.y);
+    assert_eq!(layout.shelf.height, layout.content.height);
     assert!(
-        (layout.shelf.x - layout.content.x).abs() <= EPS
-            && (layout.shelf.width - layout.content.width).abs() <= EPS
+        (layout.airdrop.x + layout.airdrop.width + DropLayout::ZONE_GAP - layout.shelf.x).abs()
+            <= EPS
     );
     assert!(
-        (layout.shelf.y
-            - (layout.content.y + DropLayout::SHELF_ACTION_HEIGHT + DropLayout::SHELF_ACTION_GAP))
-            .abs()
+        (layout.shelf.x + layout.shelf.width - (layout.content.x + layout.content.width)).abs()
             <= EPS
     );
 }
@@ -55,7 +59,7 @@ fn drop_layout_hit_testing_is_zone_explicit_and_neutral_inside_the_shell() {
         }
     );
     assert_eq!(
-        layout.target_at(560.0, 60.0),
+        layout.target_at(134.0, 115.0),
         DropTarget {
             active: true,
             zone: Some(DropZone::AirDrop)
@@ -71,12 +75,12 @@ fn drop_layout_hit_testing_is_zone_explicit_and_neutral_inside_the_shell() {
         }
     );
     assert_eq!(
-        layout.target_at(177.0, 60.0),
+        layout.target_at(217.0, 115.0),
         DropTarget {
             active: true,
             zone: None
         },
-        "the rest of the action row is neutral, not AirDrop"
+        "the gap between columns is neutral, not Shelf"
     );
     assert_eq!(
         layout.target_at(340.0, 180.0),
@@ -87,15 +91,23 @@ fn drop_layout_hit_testing_is_zone_explicit_and_neutral_inside_the_shell() {
         "the shell area below the content row is neutral"
     );
 
-    // Exact action-row and list boundaries: the visible action starts at x=503.
-    assert_eq!(layout.target_at(502.99, 60.0).zone, None);
-    assert_eq!(layout.target_at(503.0, 60.0).zone, Some(DropZone::AirDrop));
-    assert_eq!(layout.target_at(622.99, 60.0).zone, Some(DropZone::AirDrop));
-    assert_eq!(layout.target_at(623.0, 60.0).zone, None);
-    assert_eq!(layout.target_at(134.0, 60.0).zone, None);
-    assert_eq!(layout.target_at(280.0, 76.99).zone, None);
-    assert_eq!(layout.target_at(280.0, 77.0).zone, Some(DropZone::Shelf));
+    // Exact column boundaries: AirDrop owns x=57..211, the gap 211..223, the tray 223..623.
+    assert_eq!(
+        layout.target_at(210.99, 115.0).zone,
+        Some(DropZone::AirDrop)
+    );
+    assert_eq!(layout.target_at(211.0, 115.0).zone, None);
+    assert_eq!(layout.target_at(222.99, 115.0).zone, None);
+    assert_eq!(layout.target_at(223.0, 115.0).zone, Some(DropZone::Shelf));
+    assert_eq!(layout.target_at(622.99, 115.0).zone, Some(DropZone::Shelf));
     assert_eq!(layout.target_at(623.0, 115.0).zone, None);
+    // Both columns start at the content top and end at the content bottom.
+    assert_eq!(layout.target_at(134.0, 48.99).zone, None);
+    assert_eq!(layout.target_at(134.0, 49.0).zone, Some(DropZone::AirDrop));
+    assert_eq!(layout.target_at(280.0, 48.99).zone, None);
+    assert_eq!(layout.target_at(280.0, 49.0).zone, Some(DropZone::Shelf));
+    assert_eq!(layout.target_at(280.0, 173.99).zone, Some(DropZone::Shelf));
+    assert_eq!(layout.target_at(280.0, 174.0).zone, None);
 
     // Outside the shell canvas margins nothing accepts a drop at all.
     assert_eq!(layout.target_at(5.0, 115.0), DropTarget::default());
