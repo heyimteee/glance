@@ -232,10 +232,12 @@ mod imp {
     ///
     /// Mirrors the drop path: the app-owned cache validates the header, enforces the byte,
     /// dimension and pixel bounds, and writes a content-addressed file so pasting the same
-    /// image twice stages one copy. `display_name` is the human title the Shelf shows instead
-    /// of the cache hash. `sink` receives [`PlatformEvent::ShelfImagePasted`] or
-    /// [`PlatformEvent::DropPayloadRejected`] on the worker thread, exactly like the drop
-    /// destination's sink. No thread is created until the user pastes an image.
+    /// image twice stages one copy. TIFF-only clipboards are converted to PNG on this worker
+    /// thread first, so every pasted image is stored, thumbnailed and dragged out as `.png`.
+    /// `display_name` is the human title the Shelf shows instead of the cache hash. `sink`
+    /// receives [`PlatformEvent::ShelfImagePasted`] or [`PlatformEvent::DropPayloadRejected`]
+    /// on the worker thread, exactly like the drop destination's sink. No thread is created
+    /// until the user pastes an image.
     pub fn materialize_pasted_image(
         data: Vec<u8>,
         display_name: String,
@@ -245,11 +247,13 @@ mod imp {
         let spawned = thread::Builder::new()
             .name("glance-paste-image".into())
             .spawn(move || {
-                let result = cache().materialize_image_content_addressed(
-                    "Pasted Image",
-                    &data,
-                    DropCacheRetention::Retained,
-                );
+                let result = crate::pasteboard::image_bytes_as_png(data).and_then(|png| {
+                    cache().materialize_image_content_addressed(
+                        "Pasted Image",
+                        &png,
+                        DropCacheRetention::Retained,
+                    )
+                });
                 match result {
                     Ok(path) => sink(PlatformEvent::ShelfImagePasted { path, display_name }),
                     Err(error) => sink(rejected(DropZone::Shelf, error)),

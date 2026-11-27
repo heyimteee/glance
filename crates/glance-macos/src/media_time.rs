@@ -116,6 +116,20 @@ pub struct MediaTimeOverlaySnapshot {
     pub duration_frame: [f32; 4],
     /// Resolved native label font size in points.
     pub font_size: f32,
+    /// Elapsed label alignment mode (`left`/`right`/`center`/…).
+    pub elapsed_alignment: String,
+    /// Duration label alignment mode (`left`/`right`/`center`/…).
+    pub duration_alignment: String,
+    /// Resolved elapsed label colour (`sRGB` components).
+    pub elapsed_color: [f32; 4],
+    /// Resolved duration label colour (`sRGB` components).
+    pub duration_color: [f32; 4],
+    /// Resolved fill colour of the first compact synth bar (all three share a colour).
+    pub bar_color: [f32; 4],
+    /// Whether the expanded seek fill is hidden (unknown elapsed position).
+    pub fill_hidden: bool,
+    /// Whether the expanded seek thumb is hidden (unknown elapsed position).
+    pub thumb_hidden: bool,
     /// Compact synth bar frames in the native view's bottom-up points (`x, y, w, h`).
     pub bar_frames: [[f32; 4]; 3],
     /// Compact bars with a live `CAAnimation` attached.
@@ -178,6 +192,7 @@ mod imp {
     use glance_core::media_time::{
         COMPACT_SYNTH_BARS, CompactMediaGeometry, CompactMediaTimeStyle, CompactSynth,
         MediaTimeFrame, MediaTimeGeometry, MediaTimeStyle, MediaTimeUpdate, RgbaSrgb,
+        compact_synth_key_times,
     };
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, NSObjectProtocol};
@@ -296,12 +311,12 @@ mod imp {
             CATransaction::begin();
             CATransaction::setDisableActions(true);
 
+            self.enter_mode(false);
             self.apply_style(style);
             self.stop_synth();
             let ivars = self.ivars();
-            ivars.compact.set(false);
-            ivars.fill.setHidden(false);
-            ivars.thumb.setHidden(false);
+            ivars.fill.setHidden(!frame.elapsed_known);
+            ivars.thumb.setHidden(!frame.elapsed_known);
             ivars.duration.setHidden(false);
             for bar in &ivars.bars {
                 bar.setHidden(true);
@@ -405,6 +420,22 @@ mod imp {
             COMPACT.store(false, Ordering::Relaxed);
         }
 
+        /// Switches the shared elapsed/duration layers between the expanded and compact modes.
+        ///
+        /// Both modes write the same two text layers, so a stale per-mode style cache would keep
+        /// the other mode's font, colour and alignment after a switch. The cache is keyed by the
+        /// active mode: entering a different mode invalidates both caches and the next style
+        /// apply writes every attribute again.
+        fn enter_mode(&self, compact: bool) {
+            let ivars = self.ivars();
+            if ivars.compact.get() == compact {
+                return;
+            }
+            *ivars.style.borrow_mut() = None;
+            *ivars.compact_style.borrow_mut() = None;
+            ivars.compact.set(compact);
+        }
+
         fn apply_style(&self, style: &MediaTimeStyle) {
             let ivars = self.ivars();
             if ivars.style.borrow().as_ref() == Some(style) {
@@ -413,6 +444,12 @@ mod imp {
             let font = resolved_font_parts(&style.font_family, style.font_size, style.font_weight);
             set_text_font(&ivars.elapsed, &font, style.font_size);
             set_text_font(&ivars.duration, &font, style.font_size);
+            // SAFETY: the alignment constants are immutable QuartzCore strings.
+            let left = unsafe { kCAAlignmentLeft };
+            // SAFETY: the alignment constants are immutable QuartzCore strings.
+            let right = unsafe { kCAAlignmentRight };
+            ivars.elapsed.setAlignmentMode(left);
+            ivars.duration.setAlignmentMode(right);
             set_text_color(&ivars.elapsed, style.elapsed_color);
             set_text_color(&ivars.duration, style.duration_color);
             set_layer_color(&ivars.fill, style.fill_color);
@@ -432,13 +469,21 @@ mod imp {
             let font = resolved_font_parts(&style.font_family, style.font_size, style.font_weight);
             set_text_font(&ivars.elapsed, &font, style.font_size);
             set_text_font(&ivars.duration, &font, style.font_size);
+            // Rune lays the compact elapsed label with `.align(End)`; the shared text layer is
+            // left-aligned in expanded mode, so each mode owns the alignment.
+            // SAFETY: the alignment constant is an immutable QuartzCore string.
+            let right = unsafe { kCAAlignmentRight };
+            ivars.elapsed.setAlignmentMode(right);
+            ivars.duration.setAlignmentMode(right);
             set_text_color(&ivars.elapsed, style.elapsed_color);
             set_text_color(&ivars.duration, style.duration_color);
             for bar in &ivars.bars {
-                set_layer_color(bar, style.bar_color);
                 bar.setCornerRadius(f64::from(style.bar_corner_radius));
                 bar.setMasksToBounds(true);
             }
+            // The playing/paused bar colour depends on the synth state, so force the next
+            // `apply_synth` to run after a style change even for an unchanged chord.
+            *ivars.synth.borrow_mut() = None;
             *self.ivars().compact_style.borrow_mut() = Some(style.clone());
         }
 
@@ -454,9 +499,9 @@ mod imp {
             CATransaction::begin();
             CATransaction::setDisableActions(true);
 
+            self.enter_mode(true);
             self.apply_compact_style(style);
             let ivars = self.ivars();
-            ivars.compact.set(true);
             ivars.fill.setHidden(true);
             ivars.thumb.setHidden(true);
             ivars.duration.setHidden(geometry.duration.is_none());
@@ -582,7 +627,15 @@ mod imp {
             if ivars.synth.borrow().as_ref() == Some(synth) {
                 return;
             }
+            // Bars are accent while the track plays and the dimmed Rune ink_tertiary while
+            // paused; Reduce Motion only stops the animation, it does not recolour the bars.
+            let bar_color = if synth.playing {
+                style.bar_color
+            } else {
+                style.paused_bar_color
+            };
             for bar in &ivars.bars {
+                set_layer_color(bar, bar_color);
                 bar.removeAllAnimations();
             }
             if synth.animate {
@@ -595,7 +648,7 @@ mod imp {
                         .map(|value| NSNumber::new_f32(*value))
                         .collect();
                     let values = NSArray::from_retained_slice(&values);
-                    let key_times: Vec<Retained<NSNumber>> = [0.0f64, 0.25, 0.5, 0.75, 1.0]
+                    let key_times: Vec<Retained<NSNumber>> = compact_synth_key_times()
                         .iter()
                         .map(|time| NSNumber::new_f64(*time))
                         .collect();
@@ -966,6 +1019,13 @@ mod imp {
                     elapsed_frame: layer_frame(&ivars.elapsed),
                     duration_frame: layer_frame(&ivars.duration),
                     font_size: ivars.elapsed.fontSize() as f32,
+                    elapsed_alignment: alignment_name(&ivars.elapsed),
+                    duration_alignment: alignment_name(&ivars.duration),
+                    elapsed_color: text_color(&ivars.elapsed),
+                    duration_color: text_color(&ivars.duration),
+                    bar_color: layer_color(&ivars.bars[0]),
+                    fill_hidden: ivars.fill.isHidden(),
+                    thumb_hidden: ivars.thumb.isHidden(),
                     compact: ivars.compact.get(),
                     bar_frames: std::array::from_fn(|index| layer_frame(&ivars.bars[index])),
                     animating_bars: ivars
@@ -1012,6 +1072,47 @@ mod imp {
             frame.size.width as f32,
             frame.size.height as f32,
         ]
+    }
+
+    fn alignment_name(layer: &CATextLayer) -> String {
+        layer.alignmentMode().to_string()
+    }
+
+    fn text_color(layer: &CATextLayer) -> [f32; 4] {
+        layer
+            .foregroundColor()
+            .as_deref()
+            .map(color_components)
+            .unwrap_or([0.0; 4])
+    }
+
+    fn layer_color(layer: &CALayer) -> [f32; 4] {
+        layer
+            .backgroundColor()
+            .as_deref()
+            .map(color_components)
+            .unwrap_or([0.0; 4])
+    }
+
+    fn color_components(color: &CGColor) -> [f32; 4] {
+        let count = CGColor::number_of_components(Some(color));
+        if count == 0 {
+            return [0.0; 4];
+        }
+        // SAFETY: `components` returns `count` live `CGFloat` components owned by `color`.
+        let components = CGColor::components(Some(color));
+        if components.is_null() {
+            return [0.0; 4];
+        }
+        let mut rgba = [0.0_f32; 4];
+        for (index, value) in rgba.iter_mut().enumerate().take(count.min(4)) {
+            // SAFETY: `index < count` is inside the component array.
+            *value = unsafe { *components.add(index) } as f32;
+        }
+        if count == 3 {
+            rgba[3] = 1.0;
+        }
+        rgba
     }
 
     /// A live window for the harness: creates a transparent borderless NSWindow and returns it.

@@ -516,3 +516,28 @@ fn media_time_style_matches_the_rune_fallback_font_and_accent() {
     assert_eq!(style.thumb_size, 6.0);
     assert_eq!(style.corner_radius, 1.0);
 }
+
+#[test]
+fn compact_media_time_style_uses_the_shared_spectrum_height_and_paused_ink() {
+    let style = theme::compact_media_time_style();
+    assert_eq!(
+        style.bar_height,
+        glance_core::media_time::COMPACT_SPECTRUM_HEIGHT,
+        "the compact native bars must share the Rune spectrum's 13 pt column"
+    );
+    let source = include_str!("../src/theme.rs");
+    assert!(
+        source.contains("bar_height: COMPACT_SPECTRUM_HEIGHT"),
+        "the compact style must derive its bar height from the shared spectrum constant, \
+         never a second literal that can drift"
+    );
+    assert_eq!(style.bar_color, theme::to_srgb(theme::notch::accent()));
+    assert_eq!(
+        style.paused_bar_color,
+        theme::to_srgb(theme::notch::ink_tertiary().alpha(0.70)),
+        "paused bars use ink_tertiary at alpha 0.70"
+    );
+    assert_eq!(style.bar_width, 2.5);
+    assert_eq!(style.bar_stride, 4.5);
+    assert_eq!(style.bar_corner_radius, 1.25);
+}

@@ -33,7 +33,7 @@ fn main() {
     eprintln!("media_adapter_live: health check OK");
 
     // 2. Real browser now-playing `get` (Helium on the reference Mac).
-    let live_state = match probe_now_playing(&paths) {
+    let (live_state, live_is_helium) = match probe_now_playing(&paths) {
         Ok(snapshot) => {
             let track = &snapshot.track;
             eprintln!(
@@ -47,14 +47,17 @@ fn main() {
                 track.playback_state,
                 snapshot.artwork.as_ref().map(|art| art.width),
             );
-            Some(track.playback_state)
+            (
+                Some(track.playback_state),
+                track.resolved_bundle_id() == Some("net.imput.helium"),
+            )
         }
         Err(reason) => {
             eprintln!("media_adapter_live: no live now-playing track ({reason})");
             if std::env::var_os("GLANCE_REQUIRE_LIVE_NOW_PLAYING").is_some() {
                 panic!("expected a live browser now-playing track: {reason}");
             }
-            None
+            (None, false)
         }
     };
 
@@ -199,6 +202,14 @@ fn main() {
             "media_adapter_live: notch probe recovered the live track in {:?}",
             probe_started.elapsed()
         );
+        // A live source is still playing, so the recovered helper is correctly retained (the
+        // idle grace only applies to a probe that found nothing). Shutdown is the terminal
+        // cleanup contract and must still leave zero adapter processes.
+        probe_supervisor.shutdown();
+        assert!(
+            wait_until(Duration::from_secs(4), || helper_process_count(&root) == 0),
+            "probe helper shutdown must terminate the live-source adapter"
+        );
     } else {
         assert!(
             wait_until(Duration::from_secs(3), || {
@@ -208,12 +219,12 @@ fn main() {
             probe_supervisor.status()
         );
         eprintln!("media_adapter_live: notch probe correctly missed (no live track)");
+        assert!(
+            wait_until(Duration::from_secs(4), || helper_process_count(&root) == 0),
+            "probe helper must stop after its bounded grace"
+        );
+        probe_supervisor.shutdown();
     }
-    assert!(
-        wait_until(Duration::from_secs(4), || helper_process_count(&root) == 0),
-        "probe helper must stop after its bounded grace"
-    );
-    probe_supervisor.shutdown();
 
     // 4. Fail closed when the adapter is incomplete; no endless retries.
     let bogus_root = std::env::temp_dir().join("glance-t21-missing-adapter");
@@ -366,14 +377,23 @@ fn main() {
     );
     if let Some(state) = live_state {
         use glance_core::media::PlaybackState;
-        let command = if state == PlaybackState::Playing {
-            MediaCommand::Play
+        if live_is_helium {
+            // Hard rule: never send play/pause/next to the user's Helium browser media. The
+            // command-path unit coverage lives in media_supervisor_trigger.
+            eprintln!(
+                "media_adapter_live: SKIP MediaRemote transport smoke: the now-playing source \
+                 is Helium (never send transport to the user's browser)"
+            );
         } else {
-            MediaCommand::Pause
-        };
-        media_monitor.send_command(glance_core::media::MediaProvider::MediaRemote, command);
-        std::thread::sleep(Duration::from_millis(400));
-        eprintln!("media_adapter_live: MediaRemote transport smoke OK ({command:?})");
+            let command = if state == PlaybackState::Playing {
+                MediaCommand::Play
+            } else {
+                MediaCommand::Pause
+            };
+            media_monitor.send_command(glance_core::media::MediaProvider::MediaRemote, command);
+            std::thread::sleep(Duration::from_millis(400));
+            eprintln!("media_adapter_live: MediaRemote transport smoke OK ({command:?})");
+        }
     }
     media_monitor.shutdown();
     assert!(

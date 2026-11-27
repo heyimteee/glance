@@ -156,6 +156,18 @@ mod imp {
         }
     }
 
+    /// Releases every item created for an open that never reached the panel.
+    ///
+    /// `PreviewItem::Drop` is the backstop; this explicit drain also documents that a later
+    /// entry's failure must remove already-written temp files and release security scopes
+    /// before returning.
+    fn cleanup_items(mut items: Vec<PreviewItem>) {
+        for item in &mut items {
+            item.remove_temp_file();
+            let _ = item.access.take();
+        }
+    }
+
     /// Everything one open preview owns: its pages, the panel settings to restore, who was
     /// frontmost before it opened, and the single close callback.
     struct PreviewSession {
@@ -440,6 +452,7 @@ mod imp {
         let mut items = Vec::with_capacity(entries.len());
         for entry in entries {
             let Some(item) = PreviewItem::from_entry(entry) else {
+                cleanup_items(items);
                 return false;
             };
             items.push(item);

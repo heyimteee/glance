@@ -403,6 +403,47 @@ fn main() {
         );
     }
 
+    /// Runs the production paste worker and waits for its Shelf event.
+    fn materialize_pasted_image_now(
+        data: &[u8],
+        display_name: &str,
+    ) -> Result<std::path::PathBuf, String> {
+        type PasteOutcome = (
+            std::sync::Mutex<Option<Result<std::path::PathBuf, String>>>,
+            std::sync::Condvar,
+        );
+        let slot: std::sync::Arc<PasteOutcome> =
+            std::sync::Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
+        let callback_slot = std::sync::Arc::clone(&slot);
+        glance_macos::drop::materialize_pasted_image(
+            data.to_vec(),
+            display_name.to_string(),
+            std::sync::Arc::new(move |event| {
+                let outcome = match event {
+                    PlatformEvent::ShelfImagePasted { path, .. } => Ok(path),
+                    PlatformEvent::DropPayloadRejected { message, .. } => Err(message),
+                    _ => return,
+                };
+                if let Ok(mut guard) = callback_slot.0.lock() {
+                    *guard = Some(outcome);
+                    callback_slot.1.notify_one();
+                }
+            }),
+        );
+        let mut guard = slot.0.lock().expect("paste materializer mutex");
+        while guard.is_none() {
+            let (next, timeout) = slot
+                .1
+                .wait_timeout(guard, Duration::from_secs(15))
+                .expect("wait for paste materializer");
+            guard = next;
+            if timeout.timed_out() {
+                return Err(String::from("paste materializer timed out"));
+            }
+        }
+        guard.take().expect("outcome was set")
+    }
+
     fn thumbnail_for(path: &Path) -> Option<ThumbnailImage> {
         let slot: std::sync::Arc<(
             std::sync::Mutex<Option<Option<ThumbnailImage>>>,
@@ -794,16 +835,49 @@ fn main() {
     assert_eq!(format, ImageFormat::Tiff);
     assert_eq!(data, tiff_bytes, "the TIFF bytes must round-trip exactly");
     assert_eq!(display_name, "Pasted Image");
-    let tiff_path = cache
-        .materialize_image_content_addressed("Pasted Image", &data, DropCacheRetention::Retained)
-        .expect("materialize the pasted TIFF");
-    assert_eq!(tiff_path.extension().and_then(|e| e.to_str()), Some("tiff"));
+    // The Shelf stores every pasted image as PNG: the TIFF conversion happens on the paste
+    // worker thread before the content-addressed materialization, so the cache, thumbnail and
+    // friendly drag-out export are all `.png`.
+    let tiff_path = materialize_pasted_image_now(&data, &display_name)
+        .expect("TIFF-only paste must materialize");
+    assert_eq!(
+        tiff_path.extension().and_then(|e| e.to_str()),
+        Some("png"),
+        "a TIFF-only clipboard must be stored as PNG, got {}",
+        tiff_path.display()
+    );
+    let stored_png = std::fs::read(&tiff_path).expect("read converted paste");
+    assert!(
+        stored_png.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+        "the stored bytes must be a real PNG"
+    );
+    assert_ne!(
+        stored_png, tiff_bytes,
+        "the TIFF must actually be converted"
+    );
+    let converted = glance_core::drop_payload::probe_image(&stored_png)
+        .expect("the converted PNG must pass the bounded probe");
+    assert_eq!(converted.format, ImageFormat::Png);
+    assert_eq!((converted.width, converted.height), (160, 100));
     let session = stage_pasted_image(&tiff_path, &display_name);
     assert_staged_once_with_thumbnail(&session, &tiff_path, &display_name);
-    thumbnail_for(&tiff_path).expect("QuickLook must thumbnail the pasted TIFF");
+    thumbnail_for(&tiff_path).expect("QuickLook must thumbnail the converted pasted PNG");
+    std::fs::remove_file(&tiff_path).ok();
 
-    // 14. PNG and TIFF together: PNG is preferred.
+    // 14. PNG and TIFF together: PNG is preferred. AppKit also adds its legacy `NSImage`
+    //     flavors to this board (as it does to any AppKit-written image), yet the title stays
+    //     "Pasted Image": those flavors are not a screenshot signal.
     write_image_board(&image_board, Some(&png_bytes), Some(&tiff_bytes), None);
+    let declared = pasteboard_types(&image_board);
+    assert!(
+        declared
+            .iter()
+            .any(|name| name == "NeXT TIFF v4.0 pasteboard type")
+            && declared
+                .iter()
+                .any(|name| name == "Apple PNG pasteboard type"),
+        "AppKit must be adding its legacy image flavors for this regression to be live: {declared:?}"
+    );
     let payload = read_clipboard_from(&image_board)
         .expect("PNG+TIFF clipboard must read")
         .expect("PNG+TIFF clipboard must have a payload");
@@ -818,42 +892,6 @@ fn main() {
     assert_eq!(format, ImageFormat::Png, "PNG must win over TIFF");
     assert_eq!(data, png_bytes);
     assert_eq!(display_name, "Pasted Image");
-
-    // 13b. A native AppKit image writer signature (the legacy NSImage TIFF flavor) marks a
-    //      screenshot: the Shelf shows "Screenshot" while the cache path stays content-addressed.
-    write_image_board_with_extra(
-        &image_board,
-        Some(&png_bytes),
-        Some(&tiff_bytes),
-        None,
-        &[("NeXT TIFF v4.0 pasteboard type", &tiff_bytes)],
-    );
-    let payload = read_clipboard_from(&image_board)
-        .expect("screenshot-signature clipboard must read")
-        .expect("screenshot-signature clipboard must have a payload");
-    let ClipboardPayload::Image {
-        format,
-        data,
-        display_name,
-    } = payload
-    else {
-        panic!("screenshot-signature clipboard must read as an image, got {payload:?}");
-    };
-    assert_eq!(format, ImageFormat::Png);
-    assert_eq!(data, png_bytes);
-    assert_eq!(
-        display_name, "Screenshot",
-        "a native AppKit image signature must title the entry Screenshot"
-    );
-    let screenshot_path = cache
-        .materialize_image_content_addressed("Screenshot", &data, DropCacheRetention::Retained)
-        .expect("materialize the screenshot");
-    assert_eq!(
-        screenshot_path, png_path,
-        "the human title must not change the content address"
-    );
-    let session = stage_pasted_image(&screenshot_path, &display_name);
-    assert_staged_once_with_thumbnail(&session, &screenshot_path, "Screenshot");
 
     // The screenshot tool's own pasteboard marker is decisive too.
     write_image_board_with_extra(
@@ -899,7 +937,11 @@ fn main() {
     );
 
     // 15. A repeat paste resolves to the same cache file and does not duplicate the entry.
-    assert_eq!(cache.len(), 2, "the two encodings are two cache entries");
+    assert_eq!(
+        cache.len(),
+        1,
+        "the PNG clipboard entry is the only one in this direct test cache"
+    );
     let repeat_path = cache
         .materialize_image_content_addressed(
             "Pasted Image",
@@ -911,7 +953,7 @@ fn main() {
         repeat_path, png_path,
         "identical image bytes must not be staged twice"
     );
-    assert_eq!(cache.len(), 2, "a repeat paste must not add a cache entry");
+    assert_eq!(cache.len(), 1, "a repeat paste must not add a cache entry");
     let mut session = stage_pasted_image(&png_path, "Pasted Image");
     session.dispatch(PlatformEvent::ShelfImagePasted {
         path: png_path.clone(),

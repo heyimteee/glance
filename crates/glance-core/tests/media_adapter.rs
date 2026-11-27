@@ -133,6 +133,59 @@ fn an_absent_or_invalid_adapter_timestamp_has_no_measurement_age() {
 }
 
 #[test]
+fn a_future_adapter_timestamp_is_ignored_instead_of_advancing_playback() {
+    // The adapter's wall clock must never anchor ahead of the app: a timestamp in the future
+    // (clock skew, a step while the helper ran) cannot be a measured age, and the payload is
+    // accepted with age 0 rather than dropped or displayed as negative progress.
+    let measured_epoch_secs = 1_795_596_900.0_f64;
+    let receipt_epoch_secs = 1_795_596_824.5;
+    let line = format!(
+        r#"{{"title":"Future","artist":"","durationMicros":180000000,"elapsedTimeMicros":30000000,"timestampEpochMicros":{},"bundleIdentifier":"{HELIUM_BUNDLE}","playing":true,"playbackRate":1}}"#,
+        (measured_epoch_secs * 1_000_000.0).round() as i64
+    );
+    let snapshot = parse_snapshot(&line);
+    assert_eq!(
+        snapshot.measured_age_secs(receipt_epoch_secs),
+        Some(0.0),
+        "a future measurement instant must not advance the position"
+    );
+}
+
+#[test]
+fn a_stale_adapter_timestamp_is_ignored_instead_of_seeking_forward() {
+    // A helper line older than the accepted measurement window is not a usable anchor: the
+    // app falls back to its own receipt age (0) instead of jumping the label forward.
+    let measured_epoch_secs = 1_795_596_800.0_f64;
+    let receipt_epoch_secs = measured_epoch_secs + 10.5;
+    let line = format!(
+        r#"{{"title":"Stale","artist":"","durationMicros":180000000,"elapsedTimeMicros":30000000,"timestampEpochMicros":{},"bundleIdentifier":"{HELIUM_BUNDLE}","playing":true,"playbackRate":1}}"#,
+        (measured_epoch_secs * 1_000_000.0).round() as i64
+    );
+    let snapshot = parse_snapshot(&line);
+    assert_eq!(
+        snapshot.measured_age_secs(receipt_epoch_secs),
+        Some(0.0),
+        "a timestamp older than 10 s must not seek the label forward"
+    );
+}
+
+#[test]
+fn a_normal_adapter_measurement_age_is_used_exactly() {
+    // 1.5 s is inside the accepted window: the position advances by the real measured age.
+    let measured_epoch_secs = 1_795_596_823.0_f64;
+    let receipt_epoch_secs = measured_epoch_secs + 1.5;
+    let line = format!(
+        r#"{{"title":"Normal","artist":"","durationMicros":180000000,"elapsedTimeMicros":30000000,"timestampEpochMicros":{},"bundleIdentifier":"{HELIUM_BUNDLE}","playing":true,"playbackRate":1}}"#,
+        (measured_epoch_secs * 1_000_000.0).round() as i64
+    );
+    let snapshot = parse_snapshot(&line);
+    let age = snapshot
+        .measured_age_secs(receipt_epoch_secs)
+        .expect("a normal measurement age is usable");
+    assert!((age - 1.5).abs() < 1e-9, "expected 1.5 s, got {age}");
+}
+
+#[test]
 fn captured_at_is_stamped_at_local_receipt_not_from_the_adapter_timestamp() {
     let line = payload("Receipt Truth", "", true);
     let captured = Instant::now() - Duration::from_millis(250);

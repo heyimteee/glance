@@ -496,6 +496,53 @@ fn main() {
         );
     }
 
+    // 3. Partial failure: the first entry creates a private temp `.txt`, then a later entry
+    //    cannot produce a preview URL. The open must fail without a panel and must clean up
+    //    every item already created (temp file removed, security scope released).
+    let preview_temp_prefix = format!("glance-shelf-preview-{}-", std::process::id());
+    let list_preview_temps = || -> std::collections::BTreeSet<PathBuf> {
+        fs::read_dir(std::env::temp_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(&preview_temp_prefix))
+            })
+            .collect()
+    };
+    let temps_before_partial = list_preview_temps();
+    let oversized = ShelfEntry::Text(glance_core::shelf::ShelfText {
+        id: String::from("oversized-preview-test"),
+        display_name: String::from("Oversized"),
+        text: "x".repeat(glance_core::shelf::SHELF_TEXT_MAX_BYTES + 1),
+        char_count: 0,
+        added_epoch_secs: 0,
+    });
+    let partial_selection = [
+        ShelfEntry::text("partial failure first item").expect("valid text entry"),
+        oversized,
+    ];
+    assert!(
+        !preview_shelf_entries(&partial_selection, Box::new(|_resume_keys| {})),
+        "a selection with an unusable later entry must not open a partial preview"
+    );
+    assert!(
+        !preview_state().open,
+        "a failed open must not leave a live controller"
+    );
+    assert_eq!(
+        list_preview_temps(),
+        temps_before_partial,
+        "every already-created PreviewItem temp file must be removed when a later entry fails"
+    );
+    assert!(
+        !close_preview(),
+        "a failed open leaves nothing for close_preview to release"
+    );
+
     let frontmost_unchanged = frontmost_pid() == previous_pid;
     drop(panel_guard);
     eprintln!(

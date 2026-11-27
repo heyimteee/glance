@@ -29,6 +29,13 @@ pub const ADAPTER_MAX_TEXT_CHARS: usize = 512;
 /// Longest plausible media duration accepted from the adapter (24 hours).
 pub const ADAPTER_MAX_DURATION_SECS: f64 = 86_400.0;
 
+/// Maximum wall-clock age of an adapter measurement that may advance playback time.
+///
+/// The adapter's timestamp is intentionally the measurement instant (spec #52), but it is
+/// read across process and wall-clock boundaries. Only a timestamp at most this close to
+/// receipt is a plausible capture age; anything older or in the future is ignored.
+pub const ADAPTER_MEASUREMENT_WINDOW_SECS: f64 = 10.0;
+
 /// One parsed adapter output line.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AdapterEvent {
@@ -66,19 +73,25 @@ pub struct AdapterNowPlaying {
 impl AdapterNowPlaying {
     /// Age of the adapter's measurement at a local wall-clock receipt instant.
     ///
-    /// Returns `None` when the payload carried no usable timestamp, or when the timestamp
-    /// is implausibly in the future. Ages are capped at 60 s: a payload older than that is
-    /// too stale to anchor playback time, so the caller falls back to its own receipt age.
+    /// The timestamp is a measurement instant, not a metadata-change time (spec #52), so a
+    /// plausible capture age advances playback time to receipt. The measurement must fall
+    /// within `0..=`[`ADAPTER_MEASUREMENT_WINDOW_SECS`] of receipt; a future timestamp
+    /// (wall-clock step, helper clock skew) or one older than the window is accepted as age
+    /// `0`, so a bad clock can never seek the label forward or back. An absent or non-finite
+    /// timestamp returns `None`, and the caller uses its own receipt age.
     pub fn measured_age_secs(&self, receipt_epoch_secs: f64) -> Option<f64> {
         let measured = self.measured_at_epoch_secs?;
         if !measured.is_finite() || !receipt_epoch_secs.is_finite() {
             return None;
         }
         let age = receipt_epoch_secs - measured;
-        if age.is_finite() && age >= 0.0 {
-            Some(age.min(60.0))
+        if !age.is_finite() {
+            return None;
+        }
+        if (0.0..=ADAPTER_MEASUREMENT_WINDOW_SECS).contains(&age) {
+            Some(age)
         } else {
-            None
+            Some(0.0)
         }
     }
 }

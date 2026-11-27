@@ -28,7 +28,7 @@ static SUPPRESSED_PASTE_SHORTCUTS: AtomicU64 = AtomicU64::new(0);
 /// Cross-thread mirror of the native scoped shortcut registration (false = free).
 static SHELF_PASTE_SHORTCUT_REGISTERED: AtomicBool = AtomicBool::new(false);
 
-use glance_core::background::BackgroundMode;
+use glance_core::background::{BackgroundMode, HoverPasteStageEvidence};
 use glance_core::battery::{BatteryAlertKind, BatterySnapshot};
 use glance_core::calendar::{
     CalendarAuthStatus, CalendarColor, CalendarDayBounds, CalendarItem, CalendarItemKind,
@@ -3516,6 +3516,53 @@ fn spawn_release_gate(
             let expanded_mb = mb(ex.footprint);
             checkpoint("expanded", &ex);
             focus_probe.check("expanded");
+
+            // 4b. Hover-scoped Cmd+V proof (#60). The expanded reveal above came from
+            //     ToggleNotch, whose pointer is elsewhere, so it never claimed the shortcut.
+            //     A synthetic pointer entry on the already-expanded notch must now run the
+            //     hover registration path: background mode drops the registration (never the
+            //     user's chord), no native grab survives, and no overlay keys are requested.
+            //     Leaving releases it exactly once; the hover evidence is asserted per stage
+            //     and again in GATE_HOTKEYS.
+            let hover_suppressed_before = SUPPRESSED_PASTE_SHORTCUTS.load(Ordering::Relaxed);
+            let hover_forwarded_before = FORWARDED_PASTE_SHORTCUTS.load(Ordering::Relaxed);
+            let hover_keys_before = FORWARDED_KEY_REQUESTS.load(Ordering::Relaxed);
+            overlay.update(|state, tx| {
+                let _ = state.dispatch(PlatformEvent::PointerEnteredNotch, tx);
+            });
+            let hover_enter_wait = Instant::now();
+            while hover_enter_wait.elapsed() < Duration::from_millis(600)
+                && SUPPRESSED_PASTE_SHORTCUTS.load(Ordering::Relaxed) == hover_suppressed_before
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            overlay.update(|state, tx| {
+                let _ = state.dispatch(PlatformEvent::PointerLeftNotch, tx);
+            });
+            // Give the UI thread a beat to apply the release before sampling the mirror.
+            std::thread::sleep(Duration::from_millis(160));
+            let hover_evidence = HoverPasteStageEvidence {
+                suppressed: SUPPRESSED_PASTE_SHORTCUTS
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(hover_suppressed_before),
+                forwarded: FORWARDED_PASTE_SHORTCUTS
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(hover_forwarded_before),
+                registered: SHELF_PASTE_SHORTCUT_REGISTERED.load(Ordering::Relaxed),
+            };
+            let hover_keys_forwarded = FORWARDED_KEY_REQUESTS
+                .load(Ordering::Relaxed)
+                .saturating_sub(hover_keys_before);
+            let hover_paste_ok = hover_evidence.passed() && hover_keys_forwarded == 0;
+            println!(
+                "GATE_HOVER_PASTE stage=hover_paste suppressed={} forwarded={} registered={} keys_forwarded={hover_keys_forwarded} passed={hover_paste_ok}",
+                hover_evidence.suppressed, hover_evidence.forwarded, hover_evidence.registered,
+            );
+            checkpoint("hover_paste", &snap_now());
+            focus_probe.check("hover_paste");
+            if !hover_paste_ok {
+                RELEASE_GATE_FAILED.store(true, Ordering::Relaxed);
+            }
 
             // 5. Collapse to WarmDormant briefly so the 680x220 surface drops cleanly, then park
             //    into DeepDormant, open lazy frameless Settings on Memory tab, close it, and

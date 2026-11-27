@@ -4,7 +4,7 @@
 //! Zero OS or AppKit dependencies; macOS bookmark creation/resolution and QuickLook
 //! thumbnail generation plug cleanly across the `PlatformBridge` seam.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -1391,25 +1391,47 @@ impl ShelfSelection {
 
     /// Drops entries that no longer exist. The anchor survives while its entry does, even when
     /// the anchor itself is not selected. Returns `true` when anything changed.
+    ///
+    /// The previous state is compared field-by-field; it is never cloned just to detect a
+    /// change, because this runs on every staged item, removal and tab activation.
     fn retain_live(&mut self, mut live: impl FnMut(&str) -> bool) -> bool {
-        let before = (self.ids.clone(), self.anchor.clone(), self.lead.clone());
+        let mut changed = false;
+        let ids_before = self.ids.len();
         self.ids.retain(|id| live(id));
+        if self.ids.len() != ids_before {
+            changed = true;
+        }
         if self.ids.is_empty() {
-            self.anchor = None;
-            self.lead = None;
-        } else {
-            if self
-                .lead
-                .as_deref()
-                .is_none_or(|lead| !self.ids.iter().any(|id| id == lead))
-            {
-                self.lead = self.ids.last().cloned();
+            if self.anchor.is_some() {
+                self.anchor = None;
+                changed = true;
             }
-            if self.anchor.as_deref().is_none_or(|anchor| !live(anchor)) {
-                self.anchor = self.lead.clone();
+            if self.lead.is_some() {
+                self.lead = None;
+                changed = true;
+            }
+            return changed;
+        }
+        let lead_is_live = self
+            .lead
+            .as_deref()
+            .is_some_and(|lead| self.ids.iter().any(|id| id == lead));
+        if !lead_is_live {
+            let next_lead = self.ids.last().cloned();
+            if self.lead != next_lead {
+                self.lead = next_lead;
+                changed = true;
             }
         }
-        before != (self.ids.clone(), self.anchor.clone(), self.lead.clone())
+        let anchor_is_live = self.anchor.as_deref().is_some_and(&mut live);
+        if !anchor_is_live {
+            let next_anchor = self.lead.clone();
+            if self.anchor != next_anchor {
+                self.anchor = next_anchor;
+                changed = true;
+            }
+        }
+        changed
     }
 }
 
@@ -1730,6 +1752,32 @@ impl ShelfState {
         display_name: String,
     ) -> Effects<PlatformCommand> {
         self.stage_pasted_files(vec![path], Some(display_name))
+    }
+
+    /// The id of an existing entry with the same content as `path`, if any.
+    ///
+    /// Used by the image paste path to present an already-staged content-addressed image
+    /// instead of returning early on a duplicate.
+    pub(crate) fn same_content_id(&self, path: &Path) -> Option<String> {
+        let candidate = ShelfEntry::from_path(path);
+        self.items
+            .iter()
+            .find(|item| item.same_content(&candidate))
+            .map(|item| item.id().to_owned())
+    }
+
+    /// Reveals an existing entry: pages to it, replaces the selection with it and highlights
+    /// it like a fresh paste. Returns `false` when the id is no longer staged.
+    pub(crate) fn present_existing_item(&mut self, id: &str) -> bool {
+        let Some(index) = self.items.iter().position(|item| item.id() == id) else {
+            return false;
+        };
+        self.page = (index / SHELF_PAGE_SIZE).min(self.page_count().saturating_sub(1));
+        self.highlighted_ids.clear();
+        self.highlighted_ids.insert(id.to_owned());
+        self.selection.replace(id);
+        self.bump_revision();
+        true
     }
 
     fn stage_pasted_files(
@@ -2167,13 +2215,7 @@ impl ShelfState {
 
     /// Keeps `ids` in visual shelf order after a Cmd-click insertion.
     fn sort_selection_by_item_order(&mut self) {
-        let items = &self.items;
-        self.selection.ids.sort_by_key(|id| {
-            items
-                .iter()
-                .position(|item| item.id() == id)
-                .unwrap_or(usize::MAX)
-        });
+        order_selection_ids(&mut self.selection.ids, &self.items);
     }
 
     fn clamp_page(&mut self) {
@@ -2186,6 +2228,20 @@ impl ShelfState {
     fn bump_revision(&mut self) {
         self.revision = self.revision.wrapping_add(1);
     }
+}
+
+/// Sorts selected ids into visual item order using one position index.
+///
+/// A missing item keeps its earlier relative position at the end (`usize::MAX`); the stable
+/// sort means repeated calls never reshuffle unknown ids. Building the map once avoids an
+/// `items.iter().position()` scan per comparison.
+fn order_selection_ids(ids: &mut [String], items: &[ShelfEntry]) {
+    let positions: HashMap<&str, usize> = items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| (item.id(), index))
+        .collect();
+    ids.sort_by_key(|id| positions.get(id.as_str()).copied().unwrap_or(usize::MAX));
 }
 
 /// Zero-dependency RFC 4648 standard Base64 encoder (used for `NSURL` security-scoped bookmarks).
@@ -2268,4 +2324,61 @@ pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod selection_order_tests {
+    use super::*;
+
+    fn entries(count: usize) -> Vec<ShelfEntry> {
+        (0..count)
+            .map(|index| ShelfEntry::from_path(format!("/Users/tester/Desktop/item-{index}.pdf")))
+            .collect()
+    }
+
+    #[test]
+    fn selection_ids_follow_visual_item_order_in_one_index_pass() {
+        let items = entries(16);
+        let mut ids = vec![
+            items[15].id().to_owned(),
+            String::from("missing-entry"),
+            items[2].id().to_owned(),
+            items[7].id().to_owned(),
+        ];
+        order_selection_ids(&mut ids, &items);
+        assert_eq!(
+            ids,
+            vec![
+                items[2].id().to_owned(),
+                items[7].id().to_owned(),
+                items[15].id().to_owned(),
+                String::from("missing-entry"),
+            ],
+            "visual order wins; ids with no live item stay last in their prior order"
+        );
+    }
+
+    #[test]
+    fn retain_live_reports_a_change_only_when_a_selection_or_highlight_actually_moves() {
+        let items = entries(3);
+        let ids: Vec<String> = items.iter().map(|item| item.id().to_owned()).collect();
+        let mut state = ShelfState {
+            items,
+            ..ShelfState::default()
+        };
+        state.selection.replace(&ids[1]);
+        state.highlighted_ids.insert(ids[2].clone());
+        assert!(
+            !state.retain_live_selection(),
+            "a live selection and highlight must not report a change"
+        );
+        assert_eq!(state.selection.lead(), Some(ids[1].as_str()));
+
+        state.selection.ids.push(String::from("gone"));
+        assert!(
+            state.retain_live_selection(),
+            "removing a stale selected id must report a change"
+        );
+        assert_eq!(state.selection.ids, vec![ids[1].clone()]);
+    }
 }

@@ -91,38 +91,15 @@ pub fn classify_payload_types(types: &[String]) -> DropPayloadKind {
     DropPayloadKind::Unsupported
 }
 
-/// Legacy `NSImage` pasteboard flavors. AppKit's native image writer publishes these
-/// alongside the UTI image data; browser/Chromium copies publish only UTI data.
-const LEGACY_APPKIT_IMAGE_TYPES: [&str; 2] = [
-    "NeXT TIFF v4.0 pasteboard type",
-    "Apple PNG pasteboard type",
-];
-
-/// Best-effort classification of an image clipboard as a macOS screenshot.
+/// Whether an image clipboard carries the screenshot tool's explicit marker.
 ///
-/// The pasteboard exposes no source application, so this looks for the native AppKit image
-/// writer signature (the legacy `NSImage` flavors) or the screenshot tool's own marker. Any
-/// text, HTML, URL, file URL, or `org.nspasteboard.source` companion disqualifies the
-/// clipboard, so a web/Chromium image copy stays "Pasted Image". A screenshot that publishes
-/// only UTI image data also falls back to "Pasted Image"; this never guesses beyond a signal.
+/// AppKit adds its legacy `NSImage` flavors (`NeXT TIFF v4.0 pasteboard type`,
+/// `Apple PNG pasteboard type`) to **any** image it writes, so those types say nothing about
+/// the source and every AppKit-written image must stay "Pasted Image". Only the screenshot
+/// tool's own `com.apple.screencapture` marker is decisive; no textual/source companion can
+/// turn a generic image copy into a screenshot.
 pub fn looks_like_screenshot(types: &[String]) -> bool {
-    let has = |wanted: &str| types.iter().any(|value| value == wanted);
-
-    if has("com.apple.screencapture") {
-        return true;
-    }
-    const TEXTUAL_OR_SOURCE: [&str; 6] = [
-        "public.utf8-plain-text",
-        "public.html",
-        "public.rtf",
-        "public.url",
-        "public.file-url",
-        "org.nspasteboard.source",
-    ];
-    if TEXTUAL_OR_SOURCE.iter().any(|value| has(value)) {
-        return false;
-    }
-    LEGACY_APPKIT_IMAGE_TYPES.iter().any(|value| has(value))
+    types.iter().any(|value| value == "com.apple.screencapture")
 }
 
 /// Limits applied to one drop payload before any materialization.

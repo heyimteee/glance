@@ -150,6 +150,140 @@ pub fn read_general_clipboard() -> Result<Option<ClipboardPayload>, DropPayloadE
     read_clipboard_from(&NSPasteboard::generalPasteboard())
 }
 
+#[cfg(target_os = "macos")]
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFDataGetLength(the_data: *const std::ffi::c_void) -> isize;
+    fn CFDataGetBytePtr(the_data: *const std::ffi::c_void) -> *const u8;
+    fn CFRelease(cf: *const std::ffi::c_void);
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "ImageIO", kind = "framework")]
+unsafe extern "C" {
+    fn CGImageSourceCreateWithData(
+        data: *const std::ffi::c_void,
+        options: *const std::ffi::c_void,
+    ) -> *mut std::ffi::c_void;
+    fn CGImageSourceCreateImageAtIndex(
+        source: *mut std::ffi::c_void,
+        index: usize,
+        options: *const std::ffi::c_void,
+    ) -> *mut std::ffi::c_void;
+    fn CGImageDestinationCreateWithData(
+        data: *mut std::ffi::c_void,
+        type_name: *const std::ffi::c_void,
+        count: usize,
+        options: *const std::ffi::c_void,
+    ) -> *mut std::ffi::c_void;
+    fn CGImageDestinationAddImage(
+        destination: *mut std::ffi::c_void,
+        image: *mut std::ffi::c_void,
+        properties: *const std::ffi::c_void,
+    );
+    fn CGImageDestinationFinalize(destination: *mut std::ffi::c_void) -> bool;
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGImageRelease(image: *mut std::ffi::c_void);
+}
+
+/// Normalizes pasted image bytes to PNG for storage, drag-out and export.
+///
+/// PNG data passes through untouched. TIFF-only clipboards are decoded and re-encoded with
+/// ImageIO, which is safe to run on the paste worker thread (never the main thread). The source
+/// bytes and the converted PNG both go through the bounded [`probe_image`] limits, so decoding
+/// can never exceed the existing image byte/dimension/pixel bounds.
+#[cfg(target_os = "macos")]
+pub fn image_bytes_as_png(data: Vec<u8>) -> Result<Vec<u8>, DropPayloadError> {
+    use std::ffi::c_void;
+
+    use objc2_core_foundation::{CFData, CFMutableData, CFString};
+
+    let probe = probe_image(&data)?;
+    if probe.format == ImageFormat::Png {
+        return Ok(data);
+    }
+
+    let source_data = CFData::from_bytes(&data);
+    let source_data_ptr = &*source_data as *const CFData as *const c_void;
+    // SAFETY: `source_data_ptr` is a live CFData for the whole call; ImageIO copies/retains it
+    // and a null options dictionary is the documented default.
+    let source = unsafe { CGImageSourceCreateWithData(source_data_ptr, std::ptr::null()) };
+    if source.is_null() {
+        return Err(DropPayloadError::MalformedImage("unreadable image"));
+    }
+    // SAFETY: `source` is a live CGImageSource for the whole call.
+    let image = unsafe { CGImageSourceCreateImageAtIndex(source, 0, std::ptr::null()) };
+    // SAFETY: `source` was returned +1 by `CGImageSourceCreateWithData` and is no longer used.
+    unsafe { CFRelease(source as *const c_void) };
+    if image.is_null() {
+        return Err(DropPayloadError::MalformedImage("unreadable image"));
+    }
+
+    let Some(output) = CFMutableData::new(None, data.len() as isize) else {
+        // SAFETY: `image` was returned +1 by ImageIO and is no longer used.
+        unsafe { CGImageRelease(image) };
+        return Err(DropPayloadError::MalformedImage("image conversion failed"));
+    };
+    let png_type = CFString::from_static_str("public.png");
+    let output_ptr = &*output as *const CFMutableData as *mut c_void;
+    // SAFETY: `output_ptr` is a live mutable CFData and `png_type` a live CFString; ImageIO
+    // type names are CFStringRefs and the destination retains the data.
+    let destination = unsafe {
+        CGImageDestinationCreateWithData(
+            output_ptr,
+            &*png_type as *const CFString as *const c_void,
+            1,
+            std::ptr::null(),
+        )
+    };
+    if destination.is_null() {
+        // SAFETY: `image` was returned +1 by ImageIO and is no longer used.
+        unsafe { CGImageRelease(image) };
+        return Err(DropPayloadError::MalformedImage("image conversion failed"));
+    }
+    // SAFETY: both handles are live for the whole call; a null properties dictionary uses the
+    // encoder's defaults.
+    unsafe { CGImageDestinationAddImage(destination, image, std::ptr::null()) };
+    // SAFETY: `destination` is a live CGImageDestination returned +1 by ImageIO.
+    let finalized = unsafe { CGImageDestinationFinalize(destination) };
+    // SAFETY: both handles were returned +1 by ImageIO and are no longer used.
+    unsafe {
+        CFRelease(destination as *const c_void);
+        CGImageRelease(image);
+    }
+    if !finalized {
+        return Err(DropPayloadError::MalformedImage("image conversion failed"));
+    }
+
+    // SAFETY: `output` is a live CFMutableData; the byte pointer stays valid while `output`
+    // is alive and the slice is copied before it drops.
+    let length = unsafe { CFDataGetLength(output_ptr as *const c_void) };
+    // SAFETY: same live CFData; a non-empty finalized destination has valid bytes.
+    let bytes = unsafe { CFDataGetBytePtr(output_ptr as *const c_void) };
+    if length <= 0 || bytes.is_null() {
+        return Err(DropPayloadError::MalformedImage("image conversion failed"));
+    }
+    // SAFETY: `bytes` points at `length` bytes owned by the live `output` CFData.
+    let png = unsafe { std::slice::from_raw_parts(bytes, length as usize) }.to_vec();
+
+    // Re-validate the encoder output with the same bounded probe; the conversion must preserve
+    // the source dimensions and stay inside the byte/dimension/pixel budgets.
+    let converted = probe_image(&png)?;
+    if converted.format != ImageFormat::Png
+        || converted.width != probe.width
+        || converted.height != probe.height
+    {
+        return Err(DropPayloadError::MalformedImage(
+            "image conversion changed the image",
+        ));
+    }
+    Ok(png)
+}
+
 /// Headless fallback; Glance's production pasteboard path is macOS-only.
 #[cfg(not(target_os = "macos"))]
 pub fn read_general_clipboard() -> Result<Option<ClipboardPayload>, DropPayloadError> {

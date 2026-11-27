@@ -1,6 +1,6 @@
 # ADR 0002 — Media session truth: one clock, one session, one artwork store
 
-- Status: Accepted for Glance v1.2
+- Status: Accepted for Glance v1.2; amended for Glance v1.3 (spec #52 measurement timestamps)
 - Date: 2026-11-26
 - Ticket: #28 (v1.2 review fixes: #37)
 - Related: [ADR 0001](0001-browser-media-adapter.md)
@@ -18,7 +18,13 @@ produce metadata-only snapshots, and Deep Dormant used to clear the current artw
 
 - `PlaybackClock` is the only elapsed/progress source.
 - Every provider observation is anchored at the **local monotonic receipt instant**. The
-  adapter's own `timestamp` field is never mixed into app time.
+  MediaRemote adapter's `timestamp`/`timestampEpochMicros` is a **measurement instant**, not a
+  metadata-change time: the position it accompanies is advanced to receipt by
+  `receipt_now − timestamp` (spec #52).
+- That measurement age is used only when the timestamp falls within `[0, 10 s]` of receipt. A
+  future timestamp (wall-clock step, helper clock skew) or one older than `10 s` is ignored
+  and treated as age `0`; there is no 60 s cap and no forward seek. An absent, malformed or
+  non-finite timestamp falls back to the app's own capture/receipt age.
 - A captured observation is advanced to receipt by its measured capture age (adapter line
   parse time, AppleScript query start).
 - The clock advances locally only while playing, using the reported playback rate, freezes
@@ -91,7 +97,8 @@ produce metadata-only snapshots, and Deep Dormant used to clear the current artw
 
 - `parse_adapter_line_at` stamps the local receipt instant and accepts elapsed time, rate,
   amplitude state, stable content identity, artwork bytes or a bounded public `https` URL,
-  and mime type.
+  and mime type. `AdapterNowPlaying::measured_age_secs` applies the `[0, 10 s]` measurement
+  window above; out-of-window timestamps yield age `0`, never a forward seek.
 - Missing artwork is metadata-only, not a clear. Missing elapsed time marks the position
   unknown. Malformed/oversized lines and artwork are dropped without retaining bytes.
 - The MediaRemote helper keeps the existing `stream --no-diff --debounce=250` source.

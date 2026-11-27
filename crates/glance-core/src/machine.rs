@@ -1164,6 +1164,10 @@ impl NotchMachine {
     /// `Cmd+C` in the open Shelf copies the whole selection in one clipboard write: every
     /// selected file as a real file URL (plus its security-scoped bookmark) and every selected
     /// text snippet as plain text, in visual order. A file is never written as a bare path.
+    ///
+    /// Each selected snippet is its own [`ShelfClipboardItem::Text`], so the pasteboard keeps
+    /// the sources separate. Dragging the same selection is one drag payload and therefore
+    /// joins texts with `\n` in `glance-ui`; the two paths deliberately differ.
     fn on_shelf_copy_requested(&mut self) -> Effects<PlatformCommand> {
         if !self.is_expanded() || self.active_tab != NotchTab::Shelf {
             return Effects::none();
@@ -1273,9 +1277,18 @@ impl NotchMachine {
         if self.display_suspended {
             return Effects::none();
         }
+        // A repeat paste resolves to the same content-addressed cache file. It must not become
+        // a duplicate, but it must still present the existing entry (reveal the tab, page to
+        // it, select and highlight it) exactly like a fresh paste.
+        let existing_id = self.shelf.same_content_id(&path);
         let paste_effects = self.shelf.on_image_pasted(path, display_name);
         if paste_effects.is_empty() {
-            return Effects::none();
+            let Some(id) = existing_id else {
+                return Effects::none();
+            };
+            if !self.shelf.present_existing_item(&id) {
+                return Effects::none();
+            }
         }
         self.drop.clear();
         self.drop.clear_rejection();

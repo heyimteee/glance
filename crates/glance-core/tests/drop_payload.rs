@@ -540,18 +540,19 @@ fn screenshot_clipboards_are_told_apart_from_ordinary_image_copies() {
             .collect::<Vec<_>>()
     };
 
-    // A native AppKit image writer (macOS screenshot, Preview) publishes the legacy TIFF
-    // flavor alongside the UTI image data and nothing textual.
-    assert!(looks_like_screenshot(&types(&[
+    // AppKit adds the legacy `NSImage` flavors to *any* image it writes (a browser copy, a
+    // Preview export, a screenshot). They are not a screenshot-specific signal, so they must
+    // keep the generic title.
+    assert!(!looks_like_screenshot(&types(&[
         "public.png",
         "public.tiff",
         "NeXT TIFF v4.0 pasteboard type",
     ])));
-    assert!(looks_like_screenshot(&types(&[
+    assert!(!looks_like_screenshot(&types(&[
         "public.png",
         "Apple PNG pasteboard type",
     ])));
-    // The screenshot UI's own pasteboard marker, when present, is decisive.
+    // The screenshot UI's own pasteboard marker, when present, is the only decisive signal.
     assert!(looks_like_screenshot(&types(&[
         "com.apple.screencapture",
         "public.png",
