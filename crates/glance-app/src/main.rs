@@ -1632,25 +1632,54 @@ fn wire_overlay_command_sink(
         }
         PlatformCommand::ReadShelfPasteboard => {
             // Cmd+V completed in the Shelf's explicit key mode: read the general pasteboard
-            // synchronously on the UI thread, bounded before it becomes a Rust allocation.
-            // File URLs win over the text fallback (our own file copy publishes both, and a
-            // Finder file copy is a file, not a snippet). The result feeds the existing
-            // ShelfFilesPasted / ShelfTextsPasted flow through the overlay on its next update.
-            // No thread, timer, FD, or pasteboard cache is created.
+            // synchronously on the UI thread in priority order (file URLs, then PNG/TIFF image
+            // data, then text). Image bytes are size-checked and header-probed by the reader,
+            // then materialized off the main thread through the same bounded, content-addressed
+            // drop cache a dropped image uses. Every result feeds the existing
+            // ShelfFilesPasted / ShelfTextsPasted / DropPayloadRejected flows through the
+            // overlay on its next update. File and text pastes create no thread, timer, FD, or
+            // pasteboard cache.
             #[cfg(target_os = "macos")]
             {
-                let files = glance_macos::pasteboard::read_general_file_paths();
                 let overlay = cmd_overlay.clone();
-                if !files.is_empty() {
-                    overlay.update(move |state, tx| {
-                        let _ =
-                            state.dispatch(PlatformEvent::ShelfFilesPasted { paths: files }, tx);
-                    });
-                } else if let Some(text) = glance_macos::pasteboard::read_general_text() {
-                    overlay.update(move |state, tx| {
-                        let _ = state
-                            .dispatch(PlatformEvent::ShelfTextsPasted { texts: vec![text] }, tx);
-                    });
+                match glance_macos::pasteboard::read_general_clipboard() {
+                    Ok(Some(glance_macos::pasteboard::ClipboardPayload::Files(files))) => {
+                        overlay.update(move |state, tx| {
+                            let _ = state
+                                .dispatch(PlatformEvent::ShelfFilesPasted { paths: files }, tx);
+                        });
+                    }
+                    Ok(Some(glance_macos::pasteboard::ClipboardPayload::Image {
+                        data, ..
+                    })) => {
+                        let sink: Arc<dyn Fn(PlatformEvent) + Send + Sync> =
+                            Arc::new(move |event| {
+                                overlay.update(move |state, tx| {
+                                    let _ = state.dispatch(event, tx);
+                                });
+                            });
+                        glance_macos::drop::materialize_pasted_image(data, sink);
+                    }
+                    Ok(Some(glance_macos::pasteboard::ClipboardPayload::Text(text))) => {
+                        overlay.update(move |state, tx| {
+                            let _ = state.dispatch(
+                                PlatformEvent::ShelfTextsPasted { texts: vec![text] },
+                                tx,
+                            );
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        overlay.update(move |state, tx| {
+                            let _ = state.dispatch(
+                                PlatformEvent::DropPayloadRejected {
+                                    zone: DropZone::Shelf,
+                                    message: error.message(),
+                                },
+                                tx,
+                            );
+                        });
+                    }
                 }
             }
         }

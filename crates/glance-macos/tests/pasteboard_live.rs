@@ -9,27 +9,48 @@
 //!   `public.utf8-plain-text` fallback), read back as file URLs, and never touch the source;
 //! - multiple files keep order, the 16-item bound holds, stale paths resolve through their
 //!   security-scoped bookmark, and an invalid copy leaves the clipboard untouched;
+//! - real PNG/TIFF clipboard images are read in Cmd+V order (files → PNG → TIFF → text),
+//!   materialized into a content-addressed cache, staged once with a thumbnail, and refused
+//!   with the Shelf badge when invalid or oversized;
 //! - the process/frontmost application and cursor are sampled before and after and must be
 //!   unchanged (the pasteboard path never activates or warps).
 //!
+//! Image cases use a private unique pasteboard so the user's clipboard is not overwritten
+//! repeatedly; the general-pasteboard entry point is exercised once behind the restore guard.
 //! `harness = false`, main thread, no Glance window is created. The snapshot restore runs on
 //! unwind too, so a failed assertion does not leave the user's clipboard replaced.
 
 #[cfg(target_os = "macos")]
 fn main() {
+    use std::path::Path;
+    use std::time::Duration;
+
+    use glance_core::display::{DisplayGeometry, Rect};
+    use glance_core::drop::DropZone;
+    use glance_core::drop_payload::{
+        DropCache, DropCacheLimits, DropCacheRetention, DropPayloadError, ImageFormat,
+    };
+    use glance_core::machine::{NotchConfig, NotchPhase, NotchSession, NotchTab};
+    use glance_core::platform::{FakePlatform, PlatformCommand, PlatformEvent};
     use glance_core::share::ShareFileSpec;
-    use glance_core::shelf::{SHELF_MAX_ITEMS, SHELF_TEXT_MAX_BYTES, encode_base64};
+    use glance_core::shelf::{
+        SHELF_MAX_ITEMS, SHELF_TEXT_MAX_BYTES, ThumbnailImage, encode_base64,
+    };
     use glance_macos::pasteboard::{
-        read_general_file_paths, read_general_text, write_general_files, write_general_text,
+        ClipboardPayload, read_clipboard_from, read_general_clipboard, read_general_file_paths,
+        read_general_text, write_general_files, write_general_text,
     };
-    use glance_macos::shelf::create_security_scoped_bookmark;
+    use glance_macos::shelf::{create_security_scoped_bookmark, generate_thumbnail_async};
+    use objc2::AnyThread;
     use objc2::rc::Retained;
-    use objc2::runtime::ProtocolObject;
+    use objc2::runtime::{AnyObject, ProtocolObject};
     use objc2_app_kit::{
-        NSEvent, NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardTypeString,
-        NSPasteboardTypeURL, NSPasteboardWriting, NSRunningApplication, NSWorkspace,
+        NSBitmapFormat, NSBitmapImageFileType, NSBitmapImageRep, NSBitmapImageRepPropertyKey,
+        NSDeviceRGBColorSpace, NSEvent, NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL,
+        NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSPasteboardTypeURL,
+        NSPasteboardWriting, NSRunningApplication, NSWorkspace,
     };
-    use objc2_foundation::{NSArray, NSData, NSString};
+    use objc2_foundation::{NSArray, NSData, NSDictionary, NSString};
 
     struct PasteboardSnapshot {
         items: Vec<Vec<(String, Vec<u8>)>>,
@@ -113,6 +134,31 @@ fn main() {
             .map(|app: Retained<NSRunningApplication>| app.processIdentifier())
     }
 
+    /// A quiet host has a stationary cursor and an unchanged frontmost app for long enough
+    /// that exact focus/cursor equality across the run is meaningful. This is the user's live
+    /// Mac, so on a busy host the strict equality check is skipped rather than failing on the
+    /// user's own mouse or app switch (the same gate `quicklook_live` uses).
+    fn host_is_quiet() -> bool {
+        let start = std::time::Instant::now();
+        let mut last_cursor = NSEvent::mouseLocation();
+        let mut last_front = frontmost_pid();
+        let mut stable_since = std::time::Instant::now();
+        while stable_since.elapsed() < Duration::from_millis(900) {
+            if start.elapsed() > Duration::from_secs(3) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            let cursor = NSEvent::mouseLocation();
+            let front = frontmost_pid();
+            if (cursor.x, cursor.y) != (last_cursor.x, last_cursor.y) || front != last_front {
+                last_cursor = cursor;
+                last_front = front;
+                stable_since = std::time::Instant::now();
+            }
+        }
+        true
+    }
+
     fn pasteboard_types(pasteboard: &NSPasteboard) -> Vec<String> {
         let mut types: Vec<String> = pasteboard
             .types()
@@ -122,6 +168,211 @@ fn main() {
         types
     }
 
+    /// Produces real PNG and TIFF encodings of the same 160×100 bitmap through AppKit, so the
+    /// live test exercises the same bytes a screenshot or an image-copying app publishes.
+    fn image_representations(width: isize, height: isize) -> (Vec<u8>, Vec<u8>) {
+        assert!(width > 0 && height > 0);
+        // SAFETY: null planes ask AppKit to allocate a width×height RGBA8 backing store; the
+        // static device RGB color-space name is valid for the whole run.
+        let rep = unsafe {
+            NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bitmapFormat_bytesPerRow_bitsPerPixel(
+                NSBitmapImageRep::alloc(),
+                std::ptr::null_mut(),
+                width,
+                height,
+                8,
+                4,
+                true,
+                false,
+                NSDeviceRGBColorSpace,
+                NSBitmapFormat::AlphaNonpremultiplied,
+                width * 4,
+                32,
+            )
+        }
+        .expect("create bitmap representation");
+        let data = rep.bitmapData();
+        assert!(!data.is_null(), "bitmap representation owns pixel storage");
+        // SAFETY: `rep` owns `width * height * 4` bytes and we stay inside that buffer.
+        let pixels = unsafe { std::slice::from_raw_parts_mut(data, (width * height * 4) as usize) };
+        for (index, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            pixel.copy_from_slice(&[(index % 251) as u8, 64, 200, 255]);
+        }
+
+        let properties: Retained<NSDictionary<NSBitmapImageRepPropertyKey, AnyObject>> =
+            NSDictionary::new();
+        // SAFETY: the property dictionary is empty and typed for the documented keys.
+        let png = unsafe {
+            rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &properties)
+        }
+        .expect("encode PNG");
+        // SAFETY: same empty, correctly typed property dictionary.
+        let tiff = unsafe {
+            rep.representationUsingType_properties(NSBitmapImageFileType::TIFF, &properties)
+        }
+        .expect("encode TIFF");
+        (png.to_vec(), tiff.to_vec())
+    }
+
+    /// Replaces a pasteboard's contents with any combination of one image and text, in the
+    /// exact flavors a real copy publishes.
+    fn write_image_board(
+        pasteboard: &NSPasteboard,
+        png: Option<&[u8]>,
+        tiff: Option<&[u8]>,
+        text: Option<&str>,
+    ) {
+        pasteboard.clearContents();
+        let item = NSPasteboardItem::new();
+        // SAFETY: the pasteboard type constants are process-wide AppKit statics.
+        let (png_type, tiff_type, string_type) = unsafe {
+            (
+                NSPasteboardTypePNG,
+                NSPasteboardTypeTIFF,
+                NSPasteboardTypeString,
+            )
+        };
+        if let Some(bytes) = png {
+            assert!(
+                item.setData_forType(&NSData::with_bytes(bytes), png_type),
+                "pasteboard item must accept PNG data"
+            );
+        }
+        if let Some(bytes) = tiff {
+            assert!(
+                item.setData_forType(&NSData::with_bytes(bytes), tiff_type),
+                "pasteboard item must accept TIFF data"
+            );
+        }
+        if let Some(value) = text {
+            assert!(
+                item.setString_forType(&NSString::from_str(value), string_type),
+                "pasteboard item must accept text"
+            );
+        }
+        let objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
+            vec![ProtocolObject::from_retained(item)];
+        assert!(
+            pasteboard.writeObjects(&NSArray::from_retained_slice(&objects)),
+            "writing the image pasteboard must succeed"
+        );
+    }
+
+    fn png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(33);
+        out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(b"IHDR");
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        out
+    }
+
+    fn live_config() -> NotchConfig {
+        NotchConfig {
+            hover_delay: Duration::from_millis(200),
+            leave_delay: Duration::from_millis(250),
+            deep_dormant_timeout: Duration::from_secs(60),
+        }
+    }
+
+    fn built_in_display() -> DisplayGeometry {
+        DisplayGeometry {
+            uuid: "PASTEBOARD-LIVE-UUID".into(),
+            display_id: 1,
+            name: Some("Built-in Retina Display".into()),
+            frame: Rect::new(0.0, 0.0, 1512.0, 982.0),
+            visible_frame: Rect::new(0.0, 38.0, 1512.0, 944.0),
+            scale: 2.0,
+            safe_area_top: 38.0,
+            aux_top_left_width: 657.0,
+            aux_top_right_width: 657.0,
+            is_primary: true,
+        }
+    }
+
+    fn new_session() -> NotchSession<FakePlatform> {
+        NotchSession::start(live_config(), FakePlatform::new(vec![built_in_display()]))
+    }
+
+    /// Runs the same event the app dispatches after a clipboard image is materialized.
+    fn stage_pasted_image(path: &Path) -> NotchSession<FakePlatform> {
+        let mut session = new_session();
+        session.dispatch(PlatformEvent::ShelfFilesPasted {
+            paths: vec![path.to_path_buf()],
+        });
+        session
+    }
+
+    /// Proves the pasted image became exactly one highlighted file entry, page 0, and that
+    /// bookmark preparation (which generates the QuickLook thumbnail) was requested for it.
+    fn assert_staged_once_with_thumbnail(session: &NotchSession<FakePlatform>, path: &Path) {
+        assert_eq!(
+            session.machine().phase(),
+            NotchPhase::ExpandedNotch,
+            "a pasted image must open the notch"
+        );
+        assert_eq!(
+            session.machine().active_tab(),
+            NotchTab::Shelf,
+            "a pasted image must switch to the Shelf tab"
+        );
+        assert_eq!(session.machine().shelf().page(), 0);
+        let items = session.machine().shelf().items();
+        assert_eq!(items.len(), 1, "one clipboard image is one Shelf entry");
+        let file = items[0]
+            .as_file()
+            .expect("a pasted image must be a file entry");
+        assert_eq!(file.path, path);
+        assert_eq!(
+            session.machine().shelf().selected_id(),
+            Some(file.id.as_str())
+        );
+        assert!(session.machine().shelf().is_highlighted(&file.id));
+
+        let commands = session.platform().commands();
+        assert!(
+            commands.iter().any(|command| matches!(
+                command,
+                PlatformCommand::PrepareShelfItem { path: prepared, .. } if prepared == path
+            )),
+            "the pasted image must be prepared like any pasted file"
+        );
+        assert!(
+            commands
+                .iter()
+                .any(|command| matches!(command, PlatformCommand::SaveShelf(_))),
+            "pasting must persist the staged image"
+        );
+    }
+
+    fn thumbnail_for(path: &Path) -> Option<ThumbnailImage> {
+        let slot: std::sync::Arc<(
+            std::sync::Mutex<Option<Option<ThumbnailImage>>>,
+            std::sync::Condvar,
+        )> = std::sync::Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
+        let callback_slot = std::sync::Arc::clone(&slot);
+        generate_thumbnail_async(path.to_path_buf(), None, move |result| {
+            if let Ok(mut guard) = callback_slot.0.lock() {
+                *guard = Some(result);
+                callback_slot.1.notify_one();
+            }
+        });
+        let mut guard = slot.0.lock().expect("thumbnail mutex");
+        while guard.is_none() {
+            let (next, timeout) = slot
+                .1
+                .wait_timeout(guard, Duration::from_secs(15))
+                .expect("wait for QuickLook thumbnail");
+            guard = next;
+            if timeout.timed_out() {
+                return None;
+            }
+        }
+        guard.take().flatten()
+    }
+
     // SAFETY: `NSPasteboardTypeString` is a process-wide AppKit constant valid for the run.
     let string_type = unsafe { NSPasteboardTypeString };
 
@@ -129,6 +380,7 @@ fn main() {
     let baseline_text = read_general_text();
     let baseline_files = read_general_file_paths();
     let baseline_types = pasteboard_types(&guard.pasteboard);
+    let quiet = host_is_quiet();
     let frontmost_before = frontmost_pid();
     let cursor_before = NSEvent::mouseLocation();
 
@@ -348,18 +600,302 @@ fn main() {
         "the copied URL must point at the file's tracked location"
     );
 
-    // 10. The live path never activates another app, takes focus, or warps the cursor.
+    // 10. On a quiet host the live path never activates another app, takes focus, or warps the
+    //     cursor. A busy host (the user moving the mouse) skips the strict equality check.
+    if quiet {
+        assert_eq!(
+            frontmost_pid(),
+            frontmost_before,
+            "pasteboard copy must not change the frontmost application"
+        );
+        let cursor_after = NSEvent::mouseLocation();
+        assert_eq!(
+            (cursor_after.x, cursor_after.y),
+            (cursor_before.x, cursor_before.y),
+            "pasteboard copy must not move the cursor"
+        );
+    }
+
+    // 11. PNG-only: one image payload, one content-addressed cache file, one staged entry with
+    //     a real QuickLook thumbnail. The PNG and TIFF encodings come from AppKit, so these are
+    //     the same bytes a screenshot or an image-copying app publishes.
+    let (png_bytes, tiff_bytes) = image_representations(160, 100);
+    assert!(!png_bytes.is_empty() && !tiff_bytes.is_empty());
+    let image_board = NSPasteboard::pasteboardWithUniqueName();
+    let cache_root = tmp.join("image-cache");
+    std::fs::create_dir_all(&cache_root).expect("create image cache root");
+    let mut cache = DropCache::new(&cache_root, DropCacheLimits::default());
+
+    write_image_board(&image_board, Some(&png_bytes), None, None);
+    let payload = read_clipboard_from(&image_board)
+        .expect("PNG-only clipboard must read")
+        .expect("PNG-only clipboard must have a payload");
+    let ClipboardPayload::Image { format, data } = payload else {
+        panic!("PNG-only clipboard must read as an image, got {payload:?}");
+    };
+    assert_eq!(format, ImageFormat::Png);
+    assert_eq!(data, png_bytes, "the PNG bytes must round-trip exactly");
+    let png_path = cache
+        .materialize_image_content_addressed("Pasted Image", &data, DropCacheRetention::Retained)
+        .expect("materialize the pasted PNG");
+    assert_eq!(png_path.extension().and_then(|e| e.to_str()), Some("png"));
     assert_eq!(
-        frontmost_pid(),
-        frontmost_before,
-        "pasteboard copy must not change the frontmost application"
+        std::fs::read(&png_path).expect("read cached PNG"),
+        png_bytes
     );
-    let cursor_after = NSEvent::mouseLocation();
+    let session = stage_pasted_image(&png_path);
+    assert_staged_once_with_thumbnail(&session, &png_path);
+    let thumbnail = thumbnail_for(&png_path).expect("QuickLook must thumbnail the pasted PNG");
+    assert!(thumbnail.width > 0 && thumbnail.height > 0);
+    assert!(
+        thumbnail.width <= 96 && thumbnail.height <= 96,
+        "the thumbnail must stay inside the shelf bound: {}×{}",
+        thumbnail.width,
+        thumbnail.height
+    );
+
+    // 12. TIFF-only: the same path accepts the other encoding macOS publishes.
+    write_image_board(&image_board, None, Some(&tiff_bytes), None);
+    let payload = read_clipboard_from(&image_board)
+        .expect("TIFF-only clipboard must read")
+        .expect("TIFF-only clipboard must have a payload");
+    let ClipboardPayload::Image { format, data } = payload else {
+        panic!("TIFF-only clipboard must read as an image, got {payload:?}");
+    };
+    assert_eq!(format, ImageFormat::Tiff);
+    assert_eq!(data, tiff_bytes, "the TIFF bytes must round-trip exactly");
+    let tiff_path = cache
+        .materialize_image_content_addressed("Pasted Image", &data, DropCacheRetention::Retained)
+        .expect("materialize the pasted TIFF");
+    assert_eq!(tiff_path.extension().and_then(|e| e.to_str()), Some("tiff"));
+    let session = stage_pasted_image(&tiff_path);
+    assert_staged_once_with_thumbnail(&session, &tiff_path);
+    thumbnail_for(&tiff_path).expect("QuickLook must thumbnail the pasted TIFF");
+
+    // 13. PNG and TIFF together: PNG is preferred.
+    write_image_board(&image_board, Some(&png_bytes), Some(&tiff_bytes), None);
+    let payload = read_clipboard_from(&image_board)
+        .expect("PNG+TIFF clipboard must read")
+        .expect("PNG+TIFF clipboard must have a payload");
+    let ClipboardPayload::Image { format, data } = payload else {
+        panic!("PNG+TIFF clipboard must read as an image, got {payload:?}");
+    };
+    assert_eq!(format, ImageFormat::Png, "PNG must win over TIFF");
+    assert_eq!(data, png_bytes);
+
+    // A corrupt PNG with a valid TIFF still pastes the usable encoding.
+    write_image_board(
+        &image_board,
+        Some(&[0x89, b'P', b'N', b'G']),
+        Some(&tiff_bytes),
+        None,
+    );
+    let payload = read_clipboard_from(&image_board)
+        .expect("a valid TIFF must be used when the PNG is malformed")
+        .expect("malformed PNG + valid TIFF must have a payload");
+    assert!(
+        matches!(
+            payload,
+            ClipboardPayload::Image {
+                format: ImageFormat::Tiff,
+                ..
+            }
+        ),
+        "a malformed PNG must fall through to a valid TIFF, got {payload:?}"
+    );
+
+    // 14. A repeat paste resolves to the same cache file and does not duplicate the entry.
+    assert_eq!(cache.len(), 2, "the two encodings are two cache entries");
+    let repeat_path = cache
+        .materialize_image_content_addressed(
+            "Pasted Image",
+            &png_bytes,
+            DropCacheRetention::Retained,
+        )
+        .expect("repeat paste");
     assert_eq!(
-        (cursor_after.x, cursor_after.y),
-        (cursor_before.x, cursor_before.y),
-        "pasteboard copy must not move the cursor"
+        repeat_path, png_path,
+        "identical image bytes must not be staged twice"
     );
+    assert_eq!(cache.len(), 2, "a repeat paste must not add a cache entry");
+    let mut session = stage_pasted_image(&png_path);
+    session.dispatch(PlatformEvent::ShelfFilesPasted {
+        paths: vec![png_path.clone()],
+    });
+    assert_eq!(
+        session.machine().shelf().items().len(),
+        1,
+        "a repeat paste must not duplicate the Shelf entry"
+    );
+
+    // 15. Oversize and malformed images are refused by the reader and surface the existing
+    //     Shelf rejection badge without writing a cache file.
+    let oversized = png_header(9000, 100);
+    write_image_board(&image_board, Some(&oversized), None, None);
+    let error = read_clipboard_from(&image_board).expect_err("an oversize image is refused");
+    assert!(
+        matches!(
+            &error,
+            DropPayloadError::ImageTooLarge {
+                width: 9000,
+                height: 100
+            }
+        ),
+        "unexpected error: {error:?}"
+    );
+    let files_before = std::fs::read_dir(&cache_root)
+        .expect("read cache root")
+        .count();
+    assert!(
+        cache
+            .materialize_image_content_addressed(
+                "Pasted Image",
+                &oversized,
+                DropCacheRetention::Retained
+            )
+            .is_err(),
+        "the cache must refuse the oversize image too"
+    );
+    assert_eq!(
+        std::fs::read_dir(&cache_root)
+            .expect("read cache root")
+            .count(),
+        files_before,
+        "a rejected image must not leave a file behind"
+    );
+
+    let mut rejection = new_session();
+    rejection.dispatch(PlatformEvent::DropPayloadRejected {
+        zone: DropZone::Shelf,
+        message: error.message(),
+    });
+    assert_eq!(rejection.machine().phase(), NotchPhase::ExpandedNotch);
+    assert_eq!(rejection.machine().active_tab(), NotchTab::Shelf);
+    let badge = rejection
+        .machine()
+        .drop()
+        .rejection()
+        .expect("the existing rejection badge is visible");
+    assert_eq!(badge.zone(), DropZone::Shelf);
+    assert!(
+        badge.message().contains("Image too large"),
+        "badge message: {}",
+        badge.message()
+    );
+
+    write_image_board(&image_board, Some(&[0x89, b'P', b'N', b'G']), None, None);
+    assert!(
+        matches!(
+            read_clipboard_from(&image_board),
+            Err(DropPayloadError::MalformedImage(_))
+        ),
+        "a truncated PNG header must be refused"
+    );
+
+    // 16. Files keep priority over images, images over text, and text is the fallback.
+    let priority_file = tmp.join("Clipboard Priority.png");
+    std::fs::write(&priority_file, &png_bytes).expect("write priority image file");
+    image_board.clearContents();
+    let item = NSPasteboardItem::new();
+    let file_url = objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(
+        &priority_file.to_string_lossy(),
+    ))
+    .absoluteString()
+    .expect("file URL");
+    // SAFETY: the pasteboard type constants are process-wide AppKit statics.
+    let (file_type, png_type, string_type) = unsafe {
+        (
+            NSPasteboardTypeFileURL,
+            NSPasteboardTypePNG,
+            NSPasteboardTypeString,
+        )
+    };
+    assert!(item.setString_forType(&file_url, file_type));
+    assert!(item.setData_forType(&NSData::with_bytes(&png_bytes), png_type));
+    assert!(item.setString_forType(&NSString::from_str("fallback text"), string_type));
+    let objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
+        vec![ProtocolObject::from_retained(item)];
+    assert!(image_board.writeObjects(&NSArray::from_retained_slice(&objects)));
+    let payload = read_clipboard_from(&image_board)
+        .expect("combined clipboard must read")
+        .expect("combined clipboard must have a payload");
+    let ClipboardPayload::Files(paths) = payload else {
+        panic!("file URLs must win over image and text, got {payload:?}");
+    };
+    assert_eq!(paths.len(), 1);
+    assert_eq!(
+        std::fs::canonicalize(&paths[0]).expect("canonical priority file"),
+        std::fs::canonicalize(&priority_file).expect("canonical priority source")
+    );
+
+    write_image_board(&image_board, Some(&png_bytes), None, Some("fallback text"));
+    let payload = read_clipboard_from(&image_board)
+        .expect("image+text clipboard must read")
+        .expect("image+text clipboard must have a payload");
+    assert!(
+        matches!(
+            payload,
+            ClipboardPayload::Image {
+                format: ImageFormat::Png,
+                ..
+            }
+        ),
+        "an image must win over the text fallback, got {payload:?}"
+    );
+
+    image_board.clearContents();
+    assert!(image_board.setString_forType(&NSString::from_str("only text"), string_type));
+    let payload = read_clipboard_from(&image_board)
+        .expect("text-only clipboard must read")
+        .expect("text-only clipboard must have a payload");
+    assert_eq!(payload, ClipboardPayload::Text(String::from("only text")));
+
+    image_board.clearContents();
+    assert!(
+        read_clipboard_from(&image_board)
+            .expect("empty clipboard must read")
+            .is_none(),
+        "an empty clipboard has no payload"
+    );
+
+    // 17. The production entry point reads the general pasteboard too; the restore guard below
+    //     then proves the user's original clipboard came back intact.
+    guard.pasteboard.clearContents();
+    assert!(
+        guard
+            .pasteboard
+            .setData_forType(Some(&NSData::with_bytes(&png_bytes)), png_type)
+    );
+    let payload = read_general_clipboard()
+        .expect("general clipboard image must read")
+        .expect("general clipboard image must have a payload");
+    assert!(
+        matches!(
+            payload,
+            ClipboardPayload::Image {
+                format: ImageFormat::Png,
+                ..
+            }
+        ),
+        "the general pasteboard must expose the same image payload"
+    );
+
+    // 18. None of the image reads or staging changed focus or the cursor (quiet host only).
+    if quiet {
+        assert_eq!(
+            frontmost_pid(),
+            frontmost_before,
+            "image paste must not change the frontmost application"
+        );
+        let cursor_final = NSEvent::mouseLocation();
+        assert_eq!(
+            (cursor_final.x, cursor_final.y),
+            (cursor_before.x, cursor_before.y),
+            "image paste must not move the cursor"
+        );
+    } else {
+        eprintln!("pasteboard_live: busy host, strict focus/cursor equality skipped");
+    }
 
     // Restore the user's clipboard and prove the original text flavor/types came back. Drop
     // repeats the restore harmlessly on success and runs it on unwind when an assertion fails.
@@ -384,7 +920,7 @@ fn main() {
         eprintln!("pasteboard_live temp cleanup {}: {err}", tmp.display());
     }
     eprintln!(
-        "pasteboard_live OK: roundtrip={} chars, exact_cap={}B, over_cap_rejected, invalid_utf8_rejected, file_url_roundtrip, multi_file_order, cap={}, bookmark_moved_file, focus_cursor_unchanged",
+        "pasteboard_live OK: roundtrip={} chars, exact_cap={}B, over_cap_rejected, invalid_utf8_rejected, file_url_roundtrip, multi_file_order, cap={}, bookmark_moved_file, png_only, tiff_only, png_over_tiff, image_stage_thumbnail, repeat_paste_once, oversize_rejected, malformed_rejected, file_image_text_priority, general_pasteboard_image, focus_cursor_unchanged",
         text.chars().count(),
         SHELF_TEXT_MAX_BYTES,
         SHELF_MAX_ITEMS

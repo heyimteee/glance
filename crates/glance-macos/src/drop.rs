@@ -163,6 +163,33 @@ mod imp {
         cache().retain_only(paths);
     }
 
+    /// Materializes clipboard image bytes for the Shelf off the main thread.
+    ///
+    /// Mirrors the drop path: the app-owned cache validates the header, enforces the byte,
+    /// dimension and pixel bounds, and writes a content-addressed file so pasting the same
+    /// image twice stages one copy. `sink` receives [`PlatformEvent::ShelfFilesPasted`] or
+    /// [`PlatformEvent::DropPayloadRejected`] on the worker thread, exactly like the drop
+    /// destination's sink. No thread is created until the user pastes an image.
+    pub fn materialize_pasted_image(data: Vec<u8>, sink: Arc<dyn Fn(PlatformEvent) + Send + Sync>) {
+        let fallback_sink = Arc::clone(&sink);
+        let spawned = thread::Builder::new()
+            .name("glance-paste-image".into())
+            .spawn(move || {
+                let result = cache().materialize_image_content_addressed(
+                    "Pasted Image",
+                    &data,
+                    DropCacheRetention::Retained,
+                );
+                match result {
+                    Ok(path) => sink(PlatformEvent::ShelfFilesPasted { paths: vec![path] }),
+                    Err(error) => sink(rejected(DropZone::Shelf, error)),
+                }
+            });
+        if spawned.is_err() {
+            fallback_sink(rejected(DropZone::Shelf, DropPayloadError::Unsupported));
+        }
+    }
+
     /// Terminal share events release the transient drop payloads for that share.
     pub fn on_share_event(event: &PlatformEvent) {
         if matches!(
@@ -619,7 +646,11 @@ mod imp {
         let spawned = thread::Builder::new()
             .name("glance-drop-image".into())
             .spawn(move || {
-                let result = cache().materialize_image("Pasted Image", &data, retention_for(zone));
+                let result = cache().materialize_image_content_addressed(
+                    "Pasted Image",
+                    &data,
+                    retention_for(zone),
+                );
                 match result {
                     Ok(path) => sink(PlatformEvent::DropFilesDropped {
                         zone,
@@ -691,9 +722,20 @@ mod imp {
 pub use imp::install_overlay_drop_view;
 #[cfg(target_os = "macos")]
 pub use imp::{
-    drop_cache_root, mark_share_pending, on_share_event, pending_payload_dir_count,
-    release_share_pending, retain_cached_paths, shutdown_drop_cache,
+    drop_cache_root, mark_share_pending, materialize_pasted_image, on_share_event,
+    pending_payload_dir_count, release_share_pending, retain_cached_paths, shutdown_drop_cache,
 };
+
+#[cfg(not(target_os = "macos"))]
+pub fn materialize_pasted_image(
+    _data: Vec<u8>,
+    sink: std::sync::Arc<dyn Fn(glance_core::platform::PlatformEvent) + Send + Sync>,
+) {
+    sink(glance_core::platform::PlatformEvent::DropPayloadRejected {
+        zone: glance_core::drop::DropZone::Shelf,
+        message: glance_core::drop_payload::DropPayloadError::Unsupported.message(),
+    });
+}
 
 #[cfg(not(target_os = "macos"))]
 pub fn install_overlay_drop_view(

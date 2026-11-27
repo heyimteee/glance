@@ -532,6 +532,110 @@ fn cache_file_names_are_sanitized_and_never_escape_the_cache_root() {
 }
 
 #[test]
+fn content_addressed_images_materialize_once_across_pastes_and_restarts() {
+    let tmp = TempDir::new("content-addressed");
+    let cache_root = tmp.path().join("cache");
+    let mut cache = DropCache::new(&cache_root, DropCacheLimits::default());
+    let image = png(48, 32);
+
+    let first = cache
+        .materialize_image_content_addressed("Pasted Image", &image, DropCacheRetention::Retained)
+        .expect("first paste");
+    let second = cache
+        .materialize_image_content_addressed("Pasted Image", &image, DropCacheRetention::Retained)
+        .expect("repeat paste");
+    assert_eq!(
+        first, second,
+        "identical bytes must resolve to the same cache file"
+    );
+    assert_eq!(
+        cache.len(),
+        1,
+        "a repeat paste must not stage a second copy"
+    );
+    assert_eq!(fs::read(&first).expect("read cached image"), image);
+    assert_eq!(
+        first.extension().and_then(|extension| extension.to_str()),
+        Some("png")
+    );
+
+    // A fresh cache over the same root (an app relaunch) finds the existing content-addressed
+    // file instead of writing a sequence-numbered duplicate.
+    let mut restarted = DropCache::new(&cache_root, DropCacheLimits::default());
+    let after_restart = restarted
+        .materialize_image_content_addressed("Pasted Image", &image, DropCacheRetention::Retained)
+        .expect("paste after restart");
+    assert_eq!(
+        after_restart, first,
+        "content addressing must survive a relaunch"
+    );
+    assert_eq!(restarted.len(), 1);
+    assert_eq!(
+        fs::read_dir(&cache_root)
+            .expect("read cache root")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().is_file())
+            .count(),
+        1,
+        "only one cache file exists for one image"
+    );
+
+    let distinct = cache
+        .materialize_image_content_addressed(
+            "Pasted Image",
+            &png(48, 33),
+            DropCacheRetention::Retained,
+        )
+        .expect("distinct image");
+    assert_ne!(distinct, first, "different bytes stay separate");
+    assert_eq!(cache.len(), 2);
+}
+
+#[test]
+fn a_pasted_image_promotes_an_airdrop_copy_and_cleanup_leaves_user_files_alone() {
+    let tmp = TempDir::new("paste-promote");
+    let cache_root = tmp.path().join("cache");
+    let user_file = tmp.path().join("User Original.png");
+    fs::write(&user_file, b"user-owned bytes").expect("write user file");
+    let image = png(24, 18);
+
+    let mut cache = DropCache::new(&cache_root, DropCacheLimits::default());
+    let shared = cache
+        .materialize_image_content_addressed("Pasted Image", &image, DropCacheRetention::Transient)
+        .expect("airdrop copy");
+    cache.mark_share_pending(std::slice::from_ref(&shared));
+
+    let pasted = cache
+        .materialize_image_content_addressed("Pasted Image", &image, DropCacheRetention::Retained)
+        .expect("paste of the same image");
+    assert_eq!(
+        shared, pasted,
+        "the Shelf reuses the already materialized bytes"
+    );
+    assert_eq!(
+        cache.release_share_pending(),
+        0,
+        "an image now owned by the Shelf must survive the share ending"
+    );
+    assert!(pasted.exists());
+
+    // Removing the Shelf entry cleans up Glance's cached copy only.
+    cache.retain_only(&[]);
+    assert!(
+        !pasted.exists(),
+        "the unreferenced cache copy must be removed"
+    );
+    assert!(
+        user_file.exists(),
+        "cleanup must never touch a user-owned file"
+    );
+    assert_eq!(
+        fs::read(&user_file).expect("read user file"),
+        b"user-owned bytes"
+    );
+}
+
+#[test]
 fn share_only_entries_are_evicted_before_a_new_payload_is_refused() {
     let tmp = TempDir::new("evict");
     let mut cache = DropCache::new(
