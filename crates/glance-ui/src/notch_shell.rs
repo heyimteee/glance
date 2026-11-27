@@ -944,6 +944,7 @@ impl NotchShellState {
             | PlatformCommand::InitCalendar
             | PlatformCommand::RequestCalendarAccess
             | PlatformCommand::RefreshCalendar { .. }
+            | PlatformCommand::RecheckCalendarAuth
             | PlatformCommand::SetReminderCompleted { .. }
             | PlatformCommand::ShutdownCalendar
             | PlatformCommand::SaveShelf(_)

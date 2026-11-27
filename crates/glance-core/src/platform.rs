@@ -294,6 +294,11 @@ pub enum PlatformCommand {
     RequestCalendarAccess,
     /// Query one week of events & due reminders off the main thread.
     RefreshCalendar { week_offset_weeks: i32 },
+    /// Re-read TCC authorization without instantiating or touching an `EKEventStore`.
+    ///
+    /// Emitted when the notch expands (or a store change is observed) while access is not
+    /// granted, so a grant made in System Settings is picked up without a relaunch.
+    RecheckCalendarAuth,
     /// Persist a reminder's toggled completion state in EventKit.
     SetReminderCompleted { id: String, completed: bool },
     /// Tear down EventKit store & observer when Calendar is disabled.
@@ -601,6 +606,7 @@ impl PlatformBridge for FakePlatform {
             | PlatformCommand::InitCalendar
             | PlatformCommand::RequestCalendarAccess
             | PlatformCommand::RefreshCalendar { .. }
+            | PlatformCommand::RecheckCalendarAuth
             | PlatformCommand::SetReminderCompleted { .. }
             | PlatformCommand::ShutdownCalendar
             | PlatformCommand::PrepareShelfItem { .. }
