@@ -402,6 +402,23 @@ fn a_receipt_aged_sample_one_second_behind_is_still_ignored() {
 }
 
 #[test]
+fn the_first_real_measurement_after_a_metadata_only_snapshot_uses_its_full_age() {
+    let mut clock = PlaybackClock::new();
+    // A browser/media update carries metadata but no elapsed time: the new song is adopted
+    // with an unknown position, so there is no local playing episode to cap against yet.
+    clock.observe(playing_unknown("track-a", 1_420.0), 100.0);
+    assert!(!clock.position_known());
+
+    clock.observe_captured(
+        measured("track-a", 503.49, 1_420.0, 427.37, PlaybackState::Playing),
+        0.05,
+        101.0,
+    );
+    assert!((clock.elapsed_at(101.0) - 930.86).abs() < 1e-6);
+    assert!((clock.elapsed_at(102.0) - 931.86).abs() < 1e-6);
+}
+
+#[test]
 fn a_measured_age_past_the_duration_clamps_at_the_track_end() {
     let mut clock = PlaybackClock::new();
     clock.observe_captured(

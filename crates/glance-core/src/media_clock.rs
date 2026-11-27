@@ -309,18 +309,24 @@ impl PlaybackClock {
         // An age may only count time the source was actually playing:
         // - paused samples never advance;
         // - a measured sample after a pause is a resume: only local transport latency counts;
-        // - while the same content was already playing, the measurement age cannot exceed
-        //   the local playing episode plus this capture's receipt latency;
-        // - a first sample (or new content) uses the full measurement age.
-        let was_playing_same_content = same_content && self.state == PlaybackState::Playing;
+        // - while the same content was already playing with a known anchor, the measurement
+        //   age cannot exceed the local playing episode plus this capture's receipt latency;
+        // - a first real position (new content, or after a metadata-only snapshot) uses the
+        //   full measurement age.
+        let resumed_from_pause = same_content && self.state == PlaybackState::Paused;
+        let had_playing_anchor =
+            same_content && self.state == PlaybackState::Playing && self.position_known;
         let age = match (observed.playback_state, measured_age_secs) {
             (PlaybackState::Playing, Some(measured)) => {
                 if !same_content {
                     measured
-                } else if self.state == PlaybackState::Paused {
+                } else if resumed_from_pause {
                     latency
-                } else if let Some(playing_since) = self.playing_since_secs {
-                    let playing_for = (now_secs - playing_since).max(0.0);
+                } else if had_playing_anchor {
+                    let playing_for = self
+                        .playing_since_secs
+                        .map(|playing_since| (now_secs - playing_since).max(0.0))
+                        .unwrap_or(0.0);
                     measured.min(playing_for + latency)
                 } else {
                     measured
@@ -376,14 +382,14 @@ impl PlaybackClock {
             self.rate = rate;
         }
         if observed.playback_state == PlaybackState::Playing {
-            if !was_playing_same_content {
+            if !had_playing_anchor {
                 // A new measured episode begins where the measurement says playback began;
-                // a resume begins at receipt. Receipt-aged observations have no measured
-                // origin, so their episode starts now.
-                self.playing_since_secs = Some(match (measured_age_secs, same_content) {
-                    (Some(_), true) => now_secs,
-                    (Some(_), false) => now_secs - age,
-                    (None, _) => now_secs,
+                // a resume begins at receipt; a first real position after a metadata-only
+                // snapshot is inferred from its measurement too.
+                self.playing_since_secs = Some(if resumed_from_pause {
+                    now_secs
+                } else {
+                    now_secs - age
                 });
             } else if self.playing_since_secs.is_none() {
                 self.playing_since_secs = Some(now_secs - age);
