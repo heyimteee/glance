@@ -24,7 +24,9 @@
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+use glance_core::focus::FocusSnapshot;
 use glance_core::hotkey::{ShelfPasteShortcut, ShelfPasteShortcutChange};
+use glance_macos::focus::capture_focus_snapshot;
 use glance_ui::hotkey::RuneShelfPasteShortcut;
 use objc2_core_graphics::{CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID};
 use rune::{App, AppSpec, el};
@@ -33,6 +35,25 @@ const DEFAULT_CHORD: &str = "ctrl+alt+shift+f19";
 const CMD_V: &str = "cmd+v";
 const F19_KEYCODE: u16 = 80;
 const V_KEYCODE: u16 = 9;
+
+/// Quits the Rune host on normal return and during an unwinding panic.
+struct QuitOnDrop(rune::AppHandle<()>);
+
+impl Drop for QuitOnDrop {
+    fn drop(&mut self) {
+        self.0.quit();
+    }
+}
+
+/// Captures focus evidence on the Rune/AppKit main thread from the test worker.
+fn capture_focus(handle: &rune::AppHandle<()>) -> Result<FocusSnapshot, String> {
+    let (tx, rx) = mpsc::channel();
+    handle.update(move |_state, _tx| {
+        let _sent = tx.send(capture_focus_snapshot());
+    });
+    rx.recv_timeout(Duration::from_secs(2))
+        .map_err(|_| "focus snapshot timed out".to_string())
+}
 
 fn chord_event(chord: &str) -> (u16, CGEventFlags) {
     match chord {
@@ -103,9 +124,8 @@ fn main() {
         let handle = handle.clone();
         let worker_chord = chord.clone();
         std::thread::spawn(move || {
-            let outcome = run_lifecycle(&handle, &worker_chord, &press_tx, &press_rx);
-            handle.quit();
-            outcome
+            let _quit = QuitOnDrop(handle.clone());
+            run_lifecycle(&handle, &worker_chord, &press_tx, &press_rx)
         })
     };
 
@@ -124,6 +144,20 @@ fn run_lifecycle(
     press_tx: &mpsc::Sender<()>,
     press_rx: &mpsc::Receiver<()>,
 ) -> Result<(), String> {
+    // Captured on the Rune/AppKit main thread before the first registration. The queued update
+    // also proves the host loop is up, so the retry loop below only starts after it.
+    let focus_before = capture_focus(handle)?;
+    if focus_before.glance_active {
+        return Err("the windowless test app became active before registration".into());
+    }
+    if focus_before
+        .frontmost_app
+        .as_ref()
+        .is_some_and(|app| app.pid() == std::process::id() as i32)
+    {
+        return Err("the test app is frontmost; run it from an idle session".into());
+    }
+
     // Registration is refused until the host attaches; retry briefly without a real conflict.
     let mut shortcut = None;
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -195,6 +229,40 @@ fn run_lifecycle(
         }
         Err(RecvTimeoutError::Disconnected) => return Err("press channel disconnected".into()),
     }
-    shortcut.set_enabled(false);
+
+    // Dropping an active controller must release the native token: this is the teardown and
+    // unwinding-panic path the app relies on. Post once more and prove delivery stopped.
+    drop(shortcut);
+    std::thread::sleep(Duration::from_millis(250));
+    while press_rx.try_recv().is_ok() {}
+    post_chord(chord);
+    match press_rx.recv_timeout(Duration::from_millis(400)) {
+        Err(RecvTimeoutError::Timeout) => {}
+        Ok(()) => return Err("dropping the controller left the chord registered".into()),
+        Err(RecvTimeoutError::Disconnected) => return Err("press channel disconnected".into()),
+    }
+
+    let focus_after = capture_focus(handle)?;
+    let changed = focus_after.changed_from(&focus_before);
+    if changed.frontmost_app || changed.key_window || changed.active {
+        return Err(format!(
+            "focus changed: frontmost {} -> {}, key_window {:?} -> {:?}, active {} -> {}",
+            focus_before.frontmost_label(),
+            focus_after.frontmost_label(),
+            focus_before.key_window,
+            focus_after.key_window,
+            focus_before.glance_active,
+            focus_after.glance_active
+        ));
+    }
+    if focus_after.glance_active {
+        return Err("the windowless test app became active during the hotkey lifecycle".into());
+    }
+    println!(
+        "LIVE_HOTKEY_FOCUS unchanged=true frontmost={} key_window={:?} active={}",
+        focus_after.frontmost_label(),
+        focus_after.key_window,
+        focus_after.glance_active
+    );
     Ok(())
 }

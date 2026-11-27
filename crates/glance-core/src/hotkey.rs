@@ -123,6 +123,16 @@ impl<B: ShelfPasteShortcutBackend> ShelfPasteShortcut<B> {
     }
 }
 
+impl<B: ShelfPasteShortcutBackend> Drop for ShelfPasteShortcut<B> {
+    /// A dropped controller can never leave the chord captured: normal teardown, an early
+    /// return, or an unwinding panic all release the native token.
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            self.backend.unregister(token);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,6 +197,39 @@ mod tests {
             ShelfPasteShortcutChange::Registered
         );
         assert_eq!(shortcut.backend().registered, vec![1, 2]);
+    }
+
+    #[derive(Default)]
+    struct SharedBackend(std::sync::Arc<std::sync::Mutex<Vec<u32>>>);
+
+    impl ShelfPasteShortcutBackend for SharedBackend {
+        type Token = u32;
+
+        fn register(&mut self) -> Result<Self::Token, ShelfPasteShortcutError> {
+            Ok(1)
+        }
+
+        fn unregister(&mut self, token: Self::Token) {
+            self.0.lock().expect("drop log").push(token);
+        }
+    }
+
+    #[test]
+    fn dropping_an_active_controller_releases_the_shortcut() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut shortcut = ShelfPasteShortcut::new(SharedBackend(std::sync::Arc::clone(&log)));
+        assert_eq!(
+            shortcut.set_enabled(true),
+            ShelfPasteShortcutChange::Registered
+        );
+
+        drop(shortcut);
+
+        assert_eq!(
+            *log.lock().expect("drop log"),
+            vec![1],
+            "teardown, early return and an unwinding panic must all release the token"
+        );
     }
 
     #[test]
