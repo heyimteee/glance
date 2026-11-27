@@ -72,6 +72,7 @@ pub struct NotchShellState {
     synthetic_hover: Option<PendingTimer>,
     hover_leave: Option<PendingTimer>,
     deep_dormant: Option<PendingTimer>,
+    gpu_release: Option<PendingTimer>,
     calendar_midnight: Option<PendingTimer>,
     media_pause_grace: Option<PendingTimer>,
     battery_alert_dismiss: Option<PendingTimer>,
@@ -121,6 +122,7 @@ impl NotchShellState {
             synthetic_hover: None,
             hover_leave: None,
             deep_dormant: None,
+            gpu_release: None,
             calendar_midnight: None,
             media_pause_grace: None,
             battery_alert_dismiss: None,
@@ -160,6 +162,7 @@ impl NotchShellState {
             synthetic_hover: None,
             hover_leave: None,
             deep_dormant: None,
+            gpu_release: None,
             calendar_midnight: None,
             media_pause_grace: None,
             battery_alert_dismiss: None,
@@ -1095,6 +1098,15 @@ impl NotchShellState {
                     sink(PlatformCommand::ParkGpuSurface);
                 }
             }
+            PlatformCommand::ReleaseGpuSurface => {
+                // Same surface teardown as Deep Dormant, but the phase stays WarmDormant: the
+                // runtime's caches remain warm and the next hover prewarms a fresh device.
+                tx.settle();
+                tx.blur();
+                if let Some(sink) = &self.command_sink {
+                    sink(PlatformCommand::ReleaseGpuSurface);
+                }
+            }
             PlatformCommand::TrimEphemeralCaches => {
                 // Release 100% of bounded GPU `Pixels` handles (Shelf thumbnails + Music artwork)
                 // so Deep Dormant memory returns cleanly to baseline.
@@ -1168,6 +1180,7 @@ impl NotchShellState {
             TimerKind::SyntheticHoverEnter => &mut self.synthetic_hover,
             TimerKind::HoverLeave => &mut self.hover_leave,
             TimerKind::DeepDormant => &mut self.deep_dormant,
+            TimerKind::GpuRelease => &mut self.gpu_release,
             TimerKind::CalendarMidnightRollover => &mut self.calendar_midnight,
             TimerKind::MediaPauseIdleGrace => &mut self.media_pause_grace,
             TimerKind::BatteryAlertDismiss => &mut self.battery_alert_dismiss,
@@ -1235,6 +1248,7 @@ impl NotchShellState {
             TimerKind::SyntheticHoverEnter,
             TimerKind::HoverLeave,
             TimerKind::DeepDormant,
+            TimerKind::GpuRelease,
             TimerKind::CalendarMidnightRollover,
             TimerKind::MediaPauseIdleGrace,
             TimerKind::BatteryAlertDismiss,

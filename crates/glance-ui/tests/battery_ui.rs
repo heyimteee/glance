@@ -155,7 +155,19 @@ fn compact_battery_alert_wakes_dormant_clears_hardware_notch_and_auto_dismisses_
     assert!(rt.presented(KEY_NOTCH_SILHOUETTE).is_none());
     let next_wake = rt
         .wake_deadline()
-        .expect("only 60s DeepDormant wake should remain");
+        .expect("the short GPU release and the 60s DeepDormant wake remain");
+    assert!(
+        next_wake < 10.0,
+        "the short GPU release must be the next wake, got {next_wake}"
+    );
+
+    // The short release drops the device without leaving WarmDormant; the long trim wake is
+    // still armed after it.
+    step_seconds(&mut rt, 3.1);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::WarmDormant);
+    let next_wake = rt
+        .wake_deadline()
+        .expect("60s DeepDormant wake should remain after the release");
     assert!(
         next_wake > 50.0,
         "expected 60s DeepDormant wake, got {next_wake}"

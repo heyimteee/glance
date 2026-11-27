@@ -82,7 +82,7 @@ fn entering_deep_dormant_warms_the_surface_during_the_hover_delay_without_conten
     assert!(rt.presented(KEY_NOTCH_CONTENT).is_none());
     assert!(rt.wake_deadline().is_some(), "only the hover-delay wake");
 
-    // Leaving before the delay parks the warm surface and leaves no wake behind.
+    // Leaving before the delay releases the warm surface and leaves no wake behind.
     commands.lock().expect("commands").clear();
     rt.update(|state, tx| {
         let _ = state.dispatch(PlatformEvent::PointerLeftNotch, tx);
@@ -92,7 +92,7 @@ fn entering_deep_dormant_warms_the_surface_during_the_hover_delay_without_conten
         commands
             .lock()
             .expect("commands")
-            .contains(&PlatformCommand::ParkGpuSurface),
+            .contains(&PlatformCommand::ReleaseGpuSurface),
         "a cancelled prewarm must release the surface"
     );
     assert_eq!(rt.state.machine().phase(), NotchPhase::DeepDormant);
@@ -243,7 +243,7 @@ fn a_parked_cursor_wake_prewarms_during_the_synthetic_debounce_even_at_zero_hove
         commands
             .lock()
             .expect("commands")
-            .contains(&PlatformCommand::ParkGpuSurface)
+            .contains(&PlatformCommand::ReleaseGpuSurface)
     );
 }
 

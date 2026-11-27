@@ -151,7 +151,10 @@ fn settings_displayed_mb() -> Option<f64> {
 }
 
 fn on_settings_visibility(state: &mut SettingsWindowState, visible: bool, tx: &mut Tx) {
-    SETTINGS_VISIBLE.store(visible, Ordering::Relaxed);
+    let was_visible = SETTINGS_VISIBLE.swap(visible, Ordering::Relaxed);
+    if was_visible != visible {
+        publish_settings_visibility(visible);
+    }
     settings_ui::on_visibility(state, visible, tx);
     SETTINGS_PENDING_TIMER.store(state.has_pending_telemetry_timer(), Ordering::Relaxed);
     publish_settings_displayed(state);
@@ -170,6 +173,20 @@ type SettingsWindowSlot = Arc<Mutex<Option<OpenSettingsWindow>>>;
 
 thread_local! {
     static ACTIVE_SETTINGS_SLOT: RefCell<Option<SettingsWindowSlot>> = const { RefCell::new(None) };
+    /// The notch overlay handle, so Settings visibility can pause/resume the short GPU release
+    /// without threading a handle through every Settings callback.
+    static ACTIVE_OVERLAY: RefCell<Option<OverlayHandle<NotchShellState>>> = const { RefCell::new(None) };
+}
+
+/// Tells the notch whether Settings is sharing its Rune device.
+fn publish_settings_visibility(open: bool) {
+    let overlay =
+        ACTIVE_OVERLAY.with(|slot| slot.try_borrow().ok().and_then(|guard| guard.clone()));
+    if let Some(overlay) = overlay {
+        overlay.update(move |state, tx| {
+            let _ = state.dispatch(PlatformEvent::SettingsVisibilityChanged { open }, tx);
+        });
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1207,6 +1224,7 @@ fn on_settings_close(state: &mut SettingsWindowState, tx: &mut Tx) {
     // still active so `yieldActivation` + the previous app's `activate` are allowed.
     glance_macos::focus::end_settings_focus();
     SETTINGS_VISIBLE.store(false, Ordering::Relaxed);
+    publish_settings_visibility(false);
     SETTINGS_PENDING_TIMER.store(false, Ordering::Relaxed);
     SETTINGS_DISPLAYED_MB_BITS.store(SETTINGS_DISPLAYED_MEASURING, Ordering::Relaxed);
     settings_ui::on_close(state, tx);
@@ -1234,6 +1252,7 @@ fn close_open_settings(settings_slot: &SettingsWindowSlot) {
     });
     if let Some((app, window)) = open {
         SETTINGS_VISIBLE.store(false, Ordering::Relaxed);
+        publish_settings_visibility(false);
         SETTINGS_PENDING_TIMER.store(false, Ordering::Relaxed);
         SETTINGS_DISPLAYED_MB_BITS.store(SETTINGS_DISPLAYED_MEASURING, Ordering::Relaxed);
         app.update(settings_ui::on_close);
@@ -1277,6 +1296,10 @@ fn sync_open_settings_from_overlay(
 /// `GLANCE_BACKGROUND` covers live harnesses. The release gate implies background mode too, so
 /// a gate launched with only `GLANCE_RELEASE_GATE` / `GLANCE_GATE_MODE` is still show-only and
 /// key-free. A foreground user run leaves both signals unset.
+fn pacing_probe_enabled() -> bool {
+    std::env::var_os("GLANCE_PACING_PROBE").is_some()
+}
+
 fn background_mode() -> BackgroundMode {
     BackgroundMode::from_signals(
         std::env::var_os("GLANCE_BACKGROUND").is_some(),
@@ -1452,6 +1475,10 @@ fn open_or_focus_settings_from_overlay(
             });
         }
     });
+    // `SETTINGS_VISIBLE` is set inside the open update, before AppKit reports visibility, so
+    // the notch must be told explicitly: an open Settings window shares its Rune device and
+    // must pause the short GPU release.
+    publish_settings_visibility(true);
 }
 
 fn load_runtime_shelf_store() -> Option<Arc<ShelfStore>> {
@@ -1569,10 +1596,11 @@ fn wire_overlay_command_sink(
             cmd_overlay.set_input(input);
         }
         PlatformCommand::PrewarmOverlay => {
-            // Create/warm the panel and GPU surface during the hover delay. The view is still
-            // the empty dormant root, so nothing visible changes; the live phase stays Deep
-            // Dormant until the expand's own ShowOverlay.
-            cmd_overlay.show();
+            // Create/warm the panel, GPU surface and renderer during the hover delay without
+            // marking the overlay shown. The later ShowOverlay is then a real reveal: AppKit
+            // primes its occlusion state and the first grow frames draw instead of backing off
+            // as an alpha-zero prewarmed panel (the released-open stall).
+            cmd_overlay.prewarm();
         }
         PlatformCommand::ShowOverlay => {
             cmd_phase.store(encode_phase(NotchPhase::CompactPill), Ordering::Relaxed);
@@ -1598,6 +1626,13 @@ fn wire_overlay_command_sink(
             // fresh one; it holds no window and no backing store while hidden.
             cmd_overlay.hide();
             // Return pages freed by the dropped surface/renderer to XNU promptly.
+            glance_macos::memory::request_malloc_trim(200);
+        }
+        PlatformCommand::ReleaseGpuSurface => {
+            // Same park path as Deep Dormant without changing the live phase: the machine is
+            // still WarmDormant and keeps its caches. The next reveal's prewarm recreates the
+            // panel, surface, renderer and device during the hover delay.
+            cmd_overlay.hide();
             glance_macos::memory::request_malloc_trim(200);
         }
         PlatformCommand::TrimEphemeralCaches => {
@@ -2265,6 +2300,9 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
             .set_config(effective_notch_config);
     }
     let overlay = app.overlay(configured, initial_state);
+    ACTIVE_OVERLAY.with(|slot| {
+        *slot.borrow_mut() = Some(overlay.clone());
+    });
     #[cfg(target_os = "macos")]
     {
         if let Ok(mut guard) = drop_overlay_slot.lock() {
@@ -2290,16 +2328,19 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
 
     #[cfg(target_os = "macos")]
     {
+        let quiet_probe = pacing_probe_enabled();
         let edge_overlay = overlay.clone();
-        if let Some(monitor) = glance_macos::hover::install_passive_edge_monitor(
-            initial_displays.clone(),
-            initial_target_id,
-            move |wake_event| {
-                edge_overlay.update(move |state, tx| {
-                    let _ = state.dispatch(wake_event.into_platform_event(), tx);
-                });
-            },
-        ) {
+        if !quiet_probe
+            && let Some(monitor) = glance_macos::hover::install_passive_edge_monitor(
+                initial_displays.clone(),
+                initial_target_id,
+                move |wake_event| {
+                    edge_overlay.update(move |state, tx| {
+                        let _ = state.dispatch(wake_event.into_platform_event(), tx);
+                    });
+                },
+            )
+        {
             EDGE_MONITOR.with(|slot| {
                 *slot.borrow_mut() = Some(monitor);
             });
@@ -2362,61 +2403,68 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
 
         let media_overlay = overlay.clone();
         let settings_slot_for_media = Arc::clone(&settings_slot);
-        let media_monitor = glance_macos::media::MediaMonitor::new(
-            universal_media_remote,
-            Arc::new(move |update| match update {
-                glance_macos::media::MediaUpdate::Playback {
-                    mut track,
-                    measured_age_secs,
-                    receipt_latency_secs,
-                } => {
-                    media_overlay.update(move |state, tx| {
-                        if let Some(measured_age_secs) = measured_age_secs {
-                            // The adapter timestamp is authoritative; let the clock apply
-                            // the full measurement age with its playing-time rule.
-                            track.position_timestamp_secs = tx.clock();
-                            let _ = state.dispatch(
-                                PlatformEvent::MediaPlaybackObserved {
-                                    track,
-                                    measured_age_secs,
-                                    receipt_latency_secs,
-                                },
-                                tx,
-                            );
-                        } else {
-                            // Native AppleScript/notification captures keep receipt-age
-                            // semantics: advance now, then anchor at this receipt instant.
-                            track.receipt_at(tx.clock(), receipt_latency_secs);
-                            let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
-                        }
-                    });
-                }
-                glance_macos::media::MediaUpdate::Cleared { provider } => {
-                    media_overlay.update(move |state, tx| {
-                        let _ = state.dispatch(PlatformEvent::MediaSourceCleared { provider }, tx);
-                    });
-                }
-                glance_macos::media::MediaUpdate::Artwork(decoded) => {
-                    media_overlay.update(move |state, tx| {
-                        let _ = state.set_artwork(decoded, tx);
-                    });
-                    // The decoded source and the old cover are unreachable once Rune has the new
-                    // pixels; give their pages back off the main thread.
-                    glance_macos::memory::request_malloc_trim(0);
-                }
-                glance_macos::media::MediaUpdate::HelperStatus(info) => {
-                    let status_overlay = media_overlay.clone();
-                    media_overlay.update(move |state, tx| {
-                        let _ = state.dispatch(PlatformEvent::MediaHelperStatusChanged(info), tx);
-                    });
-                    sync_open_settings_from_overlay(&status_overlay, &settings_slot_for_media);
-                }
-            }),
-        );
-        media_monitor.probe_running_players();
-        MEDIA_MONITOR.with(|slot| {
-            *slot.borrow_mut() = Some(media_monitor);
+        let media_monitor = (!quiet_probe).then(|| {
+            glance_macos::media::MediaMonitor::new(
+                universal_media_remote,
+                Arc::new(move |update| match update {
+                    glance_macos::media::MediaUpdate::Playback {
+                        mut track,
+                        measured_age_secs,
+                        receipt_latency_secs,
+                    } => {
+                        media_overlay.update(move |state, tx| {
+                            if let Some(measured_age_secs) = measured_age_secs {
+                                // The adapter timestamp is authoritative; let the clock apply
+                                // the full measurement age with its playing-time rule.
+                                track.position_timestamp_secs = tx.clock();
+                                let _ = state.dispatch(
+                                    PlatformEvent::MediaPlaybackObserved {
+                                        track,
+                                        measured_age_secs,
+                                        receipt_latency_secs,
+                                    },
+                                    tx,
+                                );
+                            } else {
+                                // Native AppleScript/notification captures keep receipt-age
+                                // semantics: advance now, then anchor at this receipt instant.
+                                track.receipt_at(tx.clock(), receipt_latency_secs);
+                                let _ =
+                                    state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
+                            }
+                        });
+                    }
+                    glance_macos::media::MediaUpdate::Cleared { provider } => {
+                        media_overlay.update(move |state, tx| {
+                            let _ =
+                                state.dispatch(PlatformEvent::MediaSourceCleared { provider }, tx);
+                        });
+                    }
+                    glance_macos::media::MediaUpdate::Artwork(decoded) => {
+                        media_overlay.update(move |state, tx| {
+                            let _ = state.set_artwork(decoded, tx);
+                        });
+                        // The decoded source and the old cover are unreachable once Rune has the new
+                        // pixels; give their pages back off the main thread.
+                        glance_macos::memory::request_malloc_trim(0);
+                    }
+                    glance_macos::media::MediaUpdate::HelperStatus(info) => {
+                        let status_overlay = media_overlay.clone();
+                        media_overlay.update(move |state, tx| {
+                            let _ =
+                                state.dispatch(PlatformEvent::MediaHelperStatusChanged(info), tx);
+                        });
+                        sync_open_settings_from_overlay(&status_overlay, &settings_slot_for_media);
+                    }
+                }),
+            )
         });
+        if let Some(media_monitor) = media_monitor {
+            media_monitor.probe_running_players();
+            MEDIA_MONITOR.with(|slot| {
+                *slot.borrow_mut() = Some(media_monitor);
+            });
+        }
 
         let battery_overlay = overlay.clone();
         if let Some(monitor) = glance_macos::battery::install_battery_monitor(move |event| {
@@ -2457,6 +2505,8 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
 
     if std::env::var_os("GLANCE_RELEASE_GATE").is_some() {
         spawn_release_gate(overlay, app_handle, settings_slot);
+    } else if std::env::var_os("GLANCE_PACING_PROBE").is_some() {
+        spawn_pacing_probe(overlay, app_handle);
     } else if std::env::var_os("GLANCE_COMPACT_LIVE_PROBE").is_some() {
         spawn_compact_live_probe(overlay);
     } else if std::env::var_os("GLANCE_MEDIA_TIME_PROBE").is_some() {
@@ -2465,6 +2515,182 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
         spawn_dormant_probe(overlay, app_handle);
     } else if let Some(trials) = wake_autopilot_trials() {
         spawn_wake_autopilot(overlay, app_handle, trials);
+    }
+}
+
+/// Reads the newest product wake-trace sample (dispatch → first grow frame) from the overlay.
+///
+/// The release gate uses this for its advisory `GATE_REVEAL_LATENCY` line; it is also the
+/// headless-friendly alternative to a real cursor warp for a synthetic hover.
+fn latest_wake_sample(
+    overlay: &OverlayHandle<NotchShellState>,
+) -> Option<glance_core::wake::WakeSample> {
+    let slot = Arc::new(Mutex::new(None));
+    let out = Arc::clone(&slot);
+    overlay.update(move |state, _tx| {
+        if let Some(latest) = state.wake_trace().latest()
+            && let Ok(mut guard) = out.lock()
+        {
+            *guard = Some(*latest);
+        }
+    });
+    std::thread::sleep(Duration::from_millis(6));
+    slot.lock().ok().and_then(|guard| *guard)
+}
+
+fn latency_percentile(mut samples: Vec<f64>, p: f64) -> f64 {
+    if samples.is_empty() {
+        return f64::NAN;
+    }
+    samples.sort_by(f64::total_cmp);
+    let rank = (p / 100.0 * (samples.len() - 1) as f64).round() as usize;
+    samples[rank.min(samples.len() - 1)]
+}
+
+/// `GLANCE_PACING_PROBE=1` measures the grow's present cadence with the retained surface and
+/// after the product's 3 s GPU release. Synthetic events only; no cursor, keys, media or
+/// passive-edge monitor. Diagnostic; no product path uses it.
+fn spawn_pacing_probe(overlay: OverlayHandle<NotchShellState>, app_handle: AppHandle<()>) {
+    use std::time::Instant;
+    let trials: usize = std::env::var("GLANCE_PACING_PROBE_TRIALS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(12);
+    let hover_delay_secs = std::env::var("GLANCE_HOVER_DELAY_MS")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(100.0)
+        / 1000.0;
+    if let Err(err) = std::thread::Builder::new()
+        .name("glance-pacing-probe".into())
+        .spawn(move || {
+            let dispatch = |event: PlatformEvent| {
+                overlay.update(move |state, tx| {
+                    let _ = state.dispatch(event, tx);
+                });
+            };
+            let collapse = || {
+                dispatch(PlatformEvent::EscapePressed);
+                dispatch(PlatformEvent::PointerLeftNotch);
+            };
+            let measure = || -> Option<(Vec<f64>, f64)> {
+                let baseline_window = overlay.window_number();
+                let baseline_presents = overlay.surface_stats().totals.presents;
+                let mut last_window = baseline_window;
+                let mut last_presents = baseline_presents;
+                let mut times = Vec::new();
+                eprintln!(
+                    "PACING_PROBE_DISPATCH window={baseline_window:?} presents={baseline_presents}"
+                );
+                let start = Instant::now();
+                dispatch(PlatformEvent::PointerEnteredNotch);
+                while start.elapsed() < Duration::from_millis(900) {
+                    let stats = overlay.surface_stats();
+                    let window = overlay.window_number();
+                    if window != last_window {
+                        last_window = window;
+                        last_presents = stats.totals.presents;
+                    }
+                    if stats.totals.presents != last_presents {
+                        times.push(start.elapsed().as_secs_f64());
+                        last_presents = stats.totals.presents;
+                    }
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                collapse();
+                std::thread::sleep(Duration::from_millis(300));
+                let cutoff = hover_delay_secs * 0.9;
+                let grow: Vec<f64> = times.into_iter().filter(|at| *at >= cutoff).collect();
+                let first = *grow.first()?;
+                let last = *grow.last()?;
+                Some((grow, last - first))
+            };
+
+            std::thread::sleep(Duration::from_millis(1500));
+            dispatch(PlatformEvent::MediaPlaybackCleared);
+            collapse();
+            std::thread::sleep(Duration::from_millis(350));
+
+            let mut warm_intervals = Vec::new();
+            let mut warm_presents = Vec::new();
+            for trial in 0..trials {
+                collapse();
+                std::thread::sleep(Duration::from_millis(1000));
+                let Some((grow, span)) = measure() else {
+                    eprintln!("PACING_PROBE phase=warm trial={trial} no_presents");
+                    continue;
+                };
+                let intervals: Vec<f64> =
+                    grow.windows(2).map(|pair| (pair[1] - pair[0]) * 1000.0).collect();
+                let max_gap = intervals.iter().copied().fold(0.0, f64::max);
+                let long_gaps = intervals.iter().filter(|gap| **gap > 12.0).count();
+                println!(
+                    "PACING_PROBE phase=warm trial={trial} presents={} span_ms={:.2} fps={:.1} p50_ms={:.2} p95_ms={:.2} long_gaps={long_gaps} max_gap_ms={max_gap:.2}",
+                    grow.len(),
+                    span * 1000.0,
+                    (grow.len().saturating_sub(1)) as f64 / span.max(1e-9),
+                    latency_percentile(intervals.clone(), 50.0),
+                    latency_percentile(intervals.clone(), 95.0),
+                );
+                warm_intervals.extend(intervals);
+                warm_presents.push(grow.len());
+            }
+
+            let mut release_intervals = Vec::new();
+            let mut release_presents = Vec::new();
+            let mut release_parked = 0;
+            for trial in 0..trials {
+                collapse();
+                let wait = Instant::now();
+                while wait.elapsed() < Duration::from_secs(5) && overlay.window_number().is_some() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if overlay.window_number().is_none() {
+                    release_parked += 1;
+                }
+                let Some((grow, span)) = measure() else {
+                    eprintln!("PACING_PROBE phase=release trial={trial} no_presents");
+                    continue;
+                };
+                let intervals: Vec<f64> =
+                    grow.windows(2).map(|pair| (pair[1] - pair[0]) * 1000.0).collect();
+                let max_gap = intervals.iter().copied().fold(0.0, f64::max);
+                let long_gaps = intervals.iter().filter(|gap| **gap > 12.0).count();
+                println!(
+                    "PACING_PROBE phase=release trial={trial} presents={} span_ms={:.2} fps={:.1} p50_ms={:.2} p95_ms={:.2} long_gaps={long_gaps} max_gap_ms={max_gap:.2}",
+                    grow.len(),
+                    span * 1000.0,
+                    (grow.len().saturating_sub(1)) as f64 / span.max(1e-9),
+                    latency_percentile(intervals.clone(), 50.0),
+                    latency_percentile(intervals.clone(), 95.0),
+                );
+                release_intervals.extend(intervals);
+                release_presents.push(grow.len());
+            }
+
+            let p50 = |values: &[usize]| {
+                if values.is_empty() {
+                    return f64::NAN;
+                }
+                let mut sorted = values.to_vec();
+                sorted.sort_unstable();
+                sorted[sorted.len() / 2] as f64
+            };
+            println!(
+                "PACING_PROBE_SUMMARY warm_trials={} warm_p50_interval_ms={:.2} warm_p95_interval_ms={:.2} warm_presents_p50={:.0} release_trials={} release_p50_interval_ms={:.2} release_p95_interval_ms={:.2} release_presents_p50={:.0} release_parked={release_parked}/{trials}",
+                warm_presents.len(),
+                latency_percentile(warm_intervals.clone(), 50.0),
+                latency_percentile(warm_intervals, 95.0),
+                p50(&warm_presents),
+                release_presents.len(),
+                latency_percentile(release_intervals.clone(), 50.0),
+                latency_percentile(release_intervals, 95.0),
+                p50(&release_presents),
+            );
+            app_handle.quit();
+        })
+    {
+        eprintln!("failed to spawn pacing probe: {err}");
     }
 }
 
@@ -4110,6 +4336,121 @@ fn spawn_release_gate(
             close_open_settings(&settings_slot);
             wait_for_settings_closed(&settings_slot, "rapid_reopen_closed");
             focus_probe.check("rapid_reopen_closed");
+
+            // 8. Advisory reveal latency (#63): synthetic hover → first grow frame with the
+            //    retained warm surface, then after the product's own short GPU release. The
+            //    wake trace timestamps are the product's, so no cursor is moved and no extra
+            //    thread or timer is involved. This is evidence only; it never fails the gate.
+            const REVEAL_TRIALS: usize = 5;
+            focus_probe.check("reveal_latency_start");
+            let mut warm_latency_ms = Vec::with_capacity(REVEAL_TRIALS);
+            let mut release_latency_ms = Vec::with_capacity(REVEAL_TRIALS);
+            let mut release_parked = 0usize;
+            overlay.update(|state, tx| {
+                let _ = state.dispatch(PlatformEvent::SettingsVisibilityChanged { open: false }, tx);
+                let _ = state.dispatch(PlatformEvent::MediaPlaybackCleared, tx);
+                let _ = state.dispatch(PlatformEvent::PointerLeftNotch, tx);
+                let _ = state.dispatch(PlatformEvent::EscapePressed, tx);
+            });
+            std::thread::sleep(Duration::from_millis(250));
+            // A DeepDormant gate may have parked the surface before this stage; wake once and
+            // collapse to the retained WarmDormant shell the warm trials measure.
+            if overlay.window_number().is_none() {
+                overlay.update(|state, tx| {
+                    let _ = state.dispatch(PlatformEvent::ToggleNotch, tx);
+                });
+                std::thread::sleep(Duration::from_millis(700));
+                overlay.update(|state, tx| {
+                    let _ = state.dispatch(PlatformEvent::EscapePressed, tx);
+                    let _ = state.dispatch(PlatformEvent::PointerLeftNotch, tx);
+                });
+                std::thread::sleep(Duration::from_millis(350));
+            }
+
+            for _ in 0..REVEAL_TRIALS {
+                // Warm path: the release deadline is three seconds, so a one-second quiet
+                // window keeps the retained device.
+                let before = latest_wake_sample(&overlay).map(|sample| sample.entered_at);
+                overlay.update(|state, tx| {
+                    let _ = state.dispatch(PlatformEvent::PointerEnteredNotch, tx);
+                });
+                let started = Instant::now();
+                let mut sample = None;
+                while started.elapsed() < Duration::from_millis(1200) {
+                    if let Some(candidate) = latest_wake_sample(&overlay)
+                        && before != Some(candidate.entered_at)
+                        && candidate.first_frame_at.is_some()
+                    {
+                        sample = Some(candidate);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if let Some(sample) = sample
+                    && let Some(first_frame) = sample.first_frame_at
+                {
+                    warm_latency_ms.push((first_frame - sample.entered_at) * 1000.0);
+                }
+                overlay.update(|state, tx| {
+                    let _ = state.dispatch(PlatformEvent::EscapePressed, tx);
+                    let _ = state.dispatch(PlatformEvent::PointerLeftNotch, tx);
+                });
+                std::thread::sleep(Duration::from_millis(1100));
+            }
+
+            for _ in 0..REVEAL_TRIALS {
+                // Release path: collapse, let the product's short timer hide and drop the
+                // device, then hover exactly as a user would after the idle window.
+                overlay.update(|state, tx| {
+                    let _ = state.dispatch(PlatformEvent::SettingsVisibilityChanged { open: false }, tx);
+                    let _ = state.dispatch(PlatformEvent::EscapePressed, tx);
+                    let _ = state.dispatch(PlatformEvent::PointerLeftNotch, tx);
+                });
+                let wait = Instant::now();
+                while wait.elapsed() < Duration::from_secs(5) && overlay.window_number().is_some() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if overlay.window_number().is_none() {
+                    release_parked += 1;
+                }
+                let before = latest_wake_sample(&overlay).map(|sample| sample.entered_at);
+                overlay.update(|state, tx| {
+                    let _ = state.dispatch(PlatformEvent::PointerEnteredNotch, tx);
+                });
+                let started = Instant::now();
+                let mut sample = None;
+                while started.elapsed() < Duration::from_millis(1500) {
+                    if let Some(candidate) = latest_wake_sample(&overlay)
+                        && before != Some(candidate.entered_at)
+                        && candidate.first_frame_at.is_some()
+                    {
+                        sample = Some(candidate);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if let Some(sample) = sample
+                    && let Some(first_frame) = sample.first_frame_at
+                {
+                    release_latency_ms.push((first_frame - sample.entered_at) * 1000.0);
+                }
+                overlay.update(|state, tx| {
+                    let _ = state.dispatch(PlatformEvent::EscapePressed, tx);
+                    let _ = state.dispatch(PlatformEvent::PointerLeftNotch, tx);
+                });
+                std::thread::sleep(Duration::from_millis(350));
+            }
+            let warm_p50 = latency_percentile(warm_latency_ms.clone(), 50.0);
+            let warm_p95 = latency_percentile(warm_latency_ms.clone(), 95.0);
+            let release_p50 = latency_percentile(release_latency_ms.clone(), 50.0);
+            let release_p95 = latency_percentile(release_latency_ms.clone(), 95.0);
+            let extra_p95 = release_p95 - warm_p95;
+            println!(
+                "GATE_REVEAL_LATENCY warm_p50_ms={warm_p50:.2} warm_p95_ms={warm_p95:.2} release_p50_ms={release_p50:.2} release_p95_ms={release_p95:.2} extra_p95_ms={extra_p95:.2} warm_trials={} release_trials={} release_parked={release_parked}/{REVEAL_TRIALS} advisory=true",
+                warm_latency_ms.len(),
+                release_latency_ms.len(),
+            );
+            focus_probe.check("reveal_latency_end");
             focus_probe.finish();
 
             let metrics = ReleaseGateMetrics {
