@@ -137,8 +137,23 @@ fn computes_closed_and_expanded_concave_notch_dimensions_and_hit_rects() {
     assert_eq!(compact.height, 38.0);
     assert_eq!(compact.top_corner_radius, 6.0);
     assert_eq!(compact.bottom_corner_radius, 14.0);
-    assert_eq!(NotchDimensions::warm_dormant_canvas_size(), (260.0, 44.0));
-    assert_eq!(NotchDimensions::compact_pill_canvas_size(), (460.0, 52.0));
+    // #53: every phase shares the expanded overlay width so the panel origin never moves;
+    // only the height changes. The compact pill itself stays 460 pt wide.
+    assert_eq!(NotchDimensions::warm_dormant_canvas_size(), (680.0, 44.0));
+    assert_eq!(NotchDimensions::compact_pill_canvas_size(), (680.0, 52.0));
+    assert_eq!(
+        NotchDimensions::compact_battery_pill_canvas_size(),
+        (680.0, 52.0)
+    );
+    assert_eq!(
+        NotchDimensions::warm_dormant_canvas_size().0,
+        NotchDimensions::OVERLAY_CANVAS_WIDTH
+    );
+    assert_eq!(
+        NotchDimensions::compact_pill_canvas_size().0,
+        NotchDimensions::OVERLAY_CANVAS_WIDTH
+    );
+    assert_eq!(NotchDimensions::compact_pill(geom).total_width(), 460.0);
 }
 
 #[test]

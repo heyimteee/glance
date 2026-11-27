@@ -44,7 +44,7 @@ Notch utilities stay resident for days at a time. Traditional SwiftUI notch apps
 | **Tier 0b — Deep Dormant (cold)** *(>60s quiet, Metal parked)* | **~16–18 MB** | ~15–30 ms | ~0.002% |
 | **Tier 0b — Deep Dormant (warm caches)** *(after text/media/Settings)* | **~22 MB**, **≤30 MB** settled after content | ~15–30 ms | ~0.002% |
 | **Tier 0a — Warm Dormant** *(0–60s quiet, hidden surface)* | **~19–22 MB** | ~0.4 ms | ~0.002% |
-| **Tier 1 — Compact Live Activity** *(460×38 pt pill; 460×52 canvas)* | **~22–25 MB** | Live (0 ms) | < 0.05% *(static)* |
+| **Tier 1 — Compact Live Activity** *(460×38 pt pill; 680×52 canvas)* | **~22–25 MB** | Live (0 ms) | < 0.05% *(static)* |
 | **Tier 2 — Expanded Notch** *(640×190 pt interactive)* | **~30–46 MB** | Live (0 ms) | < 0.05% *(static)* |
 | **Settings window open** *(Memory tab; `Measuring…` → one-shot settled value)* | **~39–45 MB settled** | n/a | 0% *(one-shot settle only)* |
 
@@ -65,7 +65,7 @@ Notch utilities stay resident for days at a time. Traditional SwiftUI notch apps
 ### v1.2 Scope
 - **Focus-Safe Notch & Shelf Keyboard Mode** — Rune `KeyPolicy::Explicit` plus explicit `acceptsFirstMouse` keep the user’s app focused through hover, media clicks, compact and automatic reveals. Only an explicit Shelf selection requests keys; collapsing releases them. Settings uses a one-shot focus session that yields and restores the previous app; background gate/live opens use `show()` only.
 - **Shelf Text, Clipboard & Quick Look** — Shelf entries are files or text (`16` items, `64 KiB`/text, `256 KiB` total, exact-content dedupe). `Cmd+C` writes real `public.file-url`/`public.url` (path only as a text fallback), `Cmd+V` stages files or text, and `Space` opens native Quick Look for the selected file or text snippet. Drag-out remains a real file promise.
-- **Symmetric Compact Mirror** — The compact pill grows to the full `460×38` silhouette with wings sized from the actual hardware housing (`123 pt` at the 202 pt synthetic notch, `114 pt` at the reference Mac's real 220 pt notch). The 3-bar spectrum and live elapsed/duration sit on the left; the album cover clears the real housing by 8 pt and the left-aligned title/artist ellipsize inside the remaining wing. The `460×52` canvas, expanded player and memory ceilings are unchanged.
+- **Symmetric Compact Mirror** — The compact pill grows to the full `460×38` silhouette with wings sized from the actual hardware housing (`123 pt` at the 202 pt synthetic notch, `114 pt` at the reference Mac's real 220 pt notch). The 3-bar spectrum and live elapsed/duration sit on the left; the album cover clears the real housing by 8 pt and the left-aligned title/artist ellipsize inside the remaining wing. The `680×52` canvas, expanded player and memory ceilings are unchanged.
 - **Concave Dynamic Notch Shell** — Native non-activating `NSPanel` floating flush above the macOS menu bar (`level = 27`), joining all Spaces including full-screen apps, with exact per-element click-through (`OverlayInput::Regions`), hardware notch geometry detection, and 120 Hz analytic spring physics.
 - **Reliable Hover & Grow Entrance** — A 48×8 pt passive wake band with hysteresis, a 100 ms configurable edge-hover default, synthetic re-arm for a cursor already at the notch, and deliberate-dismissal fencing. The shell opens as a two-frame grow from the exact previous notch geometry (height-led, fixed top/center) and collapses before the overlay resizes; Reduce Motion settles immediately.
 - **Music Live Activity & Controls** — Event-driven Apple Music and Spotify tracking, plus a lazy Browser & System Media source (bundled BSD-3 MediaRemote adapter that runs only while browser/system audio plays), compact 3-bar GPU `Live<f32>` spectrum + elapsed/duration on the left and cover/title/artist on the right, cardless expanded playback controls, neutral OKLCH fallback tint, and a full-width interactive seek scrubber.
@@ -111,7 +111,7 @@ stateDiagram-v2
     DeepDormant: Metal surface parked & caches trimmed (15-30 ms wake)
 
     CompactPill: Tier 1 — Compact Pill (~22-25 MB)
-    CompactPill: 460x38 pt live music / 408x38 battery activity (460x52 canvas)
+    CompactPill: 460x38 pt live music / 408x38 battery activity (680x52 canvas)
 
     ExpandedNotch: Tier 2 — Expanded Notch (~30-46 MB)
     ExpandedNotch: 640x190 pt Home (Music + Calendar) & Shelf (Drop + AirDrop)
