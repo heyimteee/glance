@@ -21,7 +21,7 @@ pub use crate::media_artwork::{
 };
 pub use crate::media_clock::{
     CONTENT_DURATION_TOLERANCE, DEFAULT_CLOCK_DRIFT_TOLERANCE, PlaybackClock, PlaybackContent,
-    PlaybackObservation,
+    PlaybackObservation, PlaybackObservationAge,
 };
 
 /// Default pause idle grace window before a paused music compact pill returns to Tier 0 Dormant.
@@ -223,7 +223,9 @@ impl MediaTrack {
     /// Provider captures (AppleScript query start, adapter line parse) happen before the
     /// snapshot reaches the UI thread. Advancing a playing position by that measured age
     /// and stamping the receipt instant is the only clock anchor Glance uses; the adapter's
-    /// own timestamp is never mixed into app time.
+    /// own timestamp is never mixed into app time. A measurement age may be arbitrarily
+    /// large (browser media republishes positions only on play/seek/pause); the result is
+    /// clamped to the track duration instead of to an age window.
     pub fn receipt_at(&mut self, receipt_secs: f64, captured_age_secs: f64) {
         if !receipt_secs.is_finite() {
             return;
@@ -235,7 +237,7 @@ impl MediaTrack {
                 1.0
             };
             let age = if captured_age_secs.is_finite() {
-                captured_age_secs.clamp(0.0, 60.0)
+                captured_age_secs.max(0.0)
             } else {
                 0.0
             };
@@ -642,6 +644,17 @@ fn source_slot(provider: MediaProvider) -> MediaSourceSlot {
     }
 }
 
+/// A provider measurement age waiting to be applied on the next clock reconcile.
+///
+/// It is consumed once, then the stored track holds the clock's receipt-anchored position so
+/// later re-arbitration cannot re-apply the same measurement age.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PendingMeasurement {
+    provider: MediaProvider,
+    measured_age_secs: f64,
+    receipt_latency_secs: f64,
+}
+
 /// Event-driven state machine managing active media metadata, OKLCH ambient tint,
 /// pause-idle-grace dormancy fencing, transport dispatch, source arbitration, and
 /// opt-in MediaRemote mode.
@@ -650,6 +663,7 @@ pub struct MediaState {
     track: Option<MediaTrack>,
     native_source: Option<MediaTrack>,
     system_source: Option<MediaTrack>,
+    pending_measurement: Option<PendingMeasurement>,
     accent: OklchAccent,
     artwork: ArtworkStore,
     fallback: Option<FallbackCover>,
@@ -679,6 +693,7 @@ impl MediaState {
             track: None,
             native_source: None,
             system_source: None,
+            pending_measurement: None,
             accent: OklchAccent::DEFAULT_NEUTRAL,
             artwork: ArtworkStore::new(),
             fallback: None,
@@ -785,6 +800,7 @@ impl MediaState {
     ) {
         self.native_source = None;
         self.system_source = None;
+        self.pending_measurement = None;
         self.track = None;
         self.artwork.clear_source();
         self.clock.clear();
@@ -809,6 +825,7 @@ impl MediaState {
                     duration_secs: track.duration_secs,
                     playback_state: track.playback_state,
                     rate: track.playback_rate,
+                    age: PlaybackObservationAge::Receipt,
                 },
                 now_secs,
             );
@@ -843,6 +860,55 @@ impl MediaState {
             return (currently_active, Effects::none());
         }
 
+        // A receipt-aged update supersedes any unconsumed measurement for the same provider.
+        if self
+            .pending_measurement
+            .is_some_and(|pending| pending.provider == next.provider)
+        {
+            self.pending_measurement = None;
+        }
+        match slot {
+            MediaSourceSlot::Native => self.native_source = Some(next),
+            MediaSourceSlot::System => self.system_source = Some(next),
+        }
+        self.reconcile_selection(currently_active)
+    }
+
+    /// Applies a system Now Playing snapshot that carries the adapter's measurement age.
+    ///
+    /// The position is stored un-advanced. The clock applies the measurement age with the
+    /// playing-time rule (see [`PlaybackClock::observe_captured`]) and the authority rule,
+    /// then the stored track is rewritten to the clock's receipt-anchored position.
+    pub(crate) fn on_playback_observed(
+        &mut self,
+        next: MediaTrack,
+        measured_age_secs: f64,
+        receipt_latency_secs: f64,
+        currently_active: bool,
+    ) -> (bool, Effects<PlatformCommand>) {
+        let slot = source_slot(next.provider);
+        if slot == MediaSourceSlot::System
+            && next.resolved_bundle_id().is_some_and(|bundle| {
+                self.native_source
+                    .as_ref()
+                    .and_then(|native| native.resolved_bundle_id())
+                    .is_some_and(|native| native.eq_ignore_ascii_case(bundle))
+            })
+        {
+            return (currently_active, Effects::none());
+        }
+
+        self.pending_measurement = Some(PendingMeasurement {
+            provider: next.provider,
+            // NaN/negative ages fall back to zero; an infinite age is rejected by the clock
+            // and replaced with this capture's receipt latency.
+            measured_age_secs: measured_age_secs.max(0.0),
+            receipt_latency_secs: if receipt_latency_secs.is_finite() {
+                receipt_latency_secs.max(0.0)
+            } else {
+                0.0
+            },
+        });
         match slot {
             MediaSourceSlot::Native => self.native_source = Some(next),
             MediaSourceSlot::System => self.system_source = Some(next),
@@ -856,6 +922,12 @@ impl MediaState {
         provider: MediaProvider,
         currently_active: bool,
     ) -> (bool, Effects<PlatformCommand>) {
+        if self
+            .pending_measurement
+            .is_some_and(|pending| pending.provider == provider)
+        {
+            self.pending_measurement = None;
+        }
         let removed = match source_slot(provider) {
             MediaSourceSlot::Native => self.native_source.take().is_some(),
             MediaSourceSlot::System => self.system_source.take().is_some(),
@@ -875,6 +947,7 @@ impl MediaState {
         self.track = None;
         self.native_source = None;
         self.system_source = None;
+        self.pending_measurement = None;
         self.clock.clear();
         self.artwork.clear_source();
         self.accent = OklchAccent::DEFAULT_NEUTRAL;
@@ -934,6 +1007,14 @@ impl MediaState {
         }
         self.track = selected;
 
+        // A provider measurement age is consumed exactly once, and only when the source that
+        // reported it owns the clock now.
+        let pending_measurement = self.pending_measurement.filter(|pending| {
+            self.track
+                .as_ref()
+                .is_some_and(|track| track.provider == pending.provider)
+        });
+
         match self.track.as_ref() {
             Some(track) => {
                 // The clock is keyed by content, not by provider/source. A failed or
@@ -947,18 +1028,40 @@ impl MediaState {
                 } else {
                     0.0
                 };
-                self.clock.observe(
+                let (age, captured_age_secs) = match pending_measurement {
+                    Some(pending) => (
+                        PlaybackObservationAge::Measured(pending.measured_age_secs),
+                        pending.receipt_latency_secs,
+                    ),
+                    None => (PlaybackObservationAge::Receipt, 0.0),
+                };
+                self.clock.observe_captured(
                     PlaybackObservation {
                         content,
                         position_secs: track.position_known.then_some(track.position_secs),
                         duration_secs,
                         playback_state: track.playback_state,
                         rate: track.playback_rate,
+                        age,
                     },
+                    captured_age_secs,
                     track.position_timestamp_secs,
                 );
             }
-            None => self.clock.clear(),
+            None => {
+                self.clock.clear();
+                self.pending_measurement = None;
+            }
+        }
+        if pending_measurement.is_some() {
+            self.pending_measurement = None;
+            // Store the clock's receipt-anchored position, not the raw measurement, so any
+            // later re-arbitration observes an idempotent receipt-aged sample.
+            if let Some(track) = self.track.as_mut() {
+                track.position_secs = self.clock.elapsed_at(track.position_timestamp_secs);
+                track.position_known = self.clock.position_known();
+            }
+            self.mirror_selected_track();
         }
         if accent_changed || self.track.is_none() {
             self.refresh_accent();
@@ -1039,6 +1142,7 @@ impl MediaState {
 
         // Disabling Browser & System Media is a real source removal: do not keep a
         // selected MediaRemote track/clock/cover that no helper will ever clear.
+        self.pending_measurement = None;
         let had_system = self.system_source.take().is_some()
             || self
                 .track

@@ -243,6 +243,16 @@ pub enum PlatformEvent {
     ShareFailed { session_id: u64, reason: String },
     /// Active media metadata or playback state arrived from a native provider.
     MediaPlaybackUpdated(MediaTrack),
+    /// Active media metadata/state arrived with an explicit provider measurement age.
+    ///
+    /// `measured_age_secs` is the wall-clock age of the provider's measurement instant at
+    /// receipt; `receipt_latency_secs` is the local capture-to-receipt latency. The position
+    /// is not pre-advanced: the clock applies playing-time and authority rules itself.
+    MediaPlaybackObserved {
+        track: MediaTrack,
+        measured_age_secs: f64,
+        receipt_latency_secs: f64,
+    },
     /// Active media session ended or player quit.
     MediaPlaybackCleared,
     /// One media provider's session ended while other sources may remain active.

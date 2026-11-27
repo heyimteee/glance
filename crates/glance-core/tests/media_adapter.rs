@@ -152,21 +152,22 @@ fn a_future_adapter_timestamp_is_ignored_instead_of_advancing_playback() {
 }
 
 #[test]
-fn a_stale_adapter_timestamp_is_ignored_instead_of_seeking_forward() {
-    // A helper line older than the accepted measurement window is not a usable anchor: the
-    // app falls back to its own receipt age (0) instead of jumping the label forward.
-    let measured_epoch_secs = 1_795_596_800.0_f64;
-    let receipt_epoch_secs = measured_epoch_secs + 10.5;
+fn a_minutes_old_adapter_timestamp_is_a_usable_measurement_age() {
+    // Helium/Chromium publishes elapsedTime only on play/seek/pause, stamped with that
+    // instant. During normal playback the stamp is minutes old; it is still the measurement
+    // instant and must advance the position by its full age.
+    let measured_epoch_secs = 1_795_596_397.13_f64;
+    let receipt_epoch_secs = measured_epoch_secs + 427.37;
     let line = format!(
-        r#"{{"title":"Stale","artist":"","durationMicros":180000000,"elapsedTimeMicros":30000000,"timestampEpochMicros":{},"bundleIdentifier":"{HELIUM_BUNDLE}","playing":true,"playbackRate":1}}"#,
+        r#"{{"title":"Helium","artist":"","durationMicros":1420000000,"elapsedTimeMicros":503490000,"timestampEpochMicros":{},"bundleIdentifier":"{HELIUM_BUNDLE}","playing":true,"playbackRate":1}}"#,
         (measured_epoch_secs * 1_000_000.0).round() as i64
     );
     let snapshot = parse_snapshot(&line);
-    assert_eq!(
-        snapshot.measured_age_secs(receipt_epoch_secs),
-        Some(0.0),
-        "a timestamp older than 10 s must not seek the label forward"
-    );
+    let age = snapshot
+        .measured_age_secs(receipt_epoch_secs)
+        .expect("a minutes-old measurement is still usable");
+    assert!((age - 427.37).abs() < 1e-6, "expected 427.37 s, got {age}");
+    assert!((snapshot.track.position_secs + age - 930.86).abs() < 1e-6);
 }
 
 #[test]
