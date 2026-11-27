@@ -304,6 +304,114 @@ fn the_same_song_switching_from_native_to_system_keeps_the_running_clock() {
 }
 
 #[test]
+fn a_source_that_omits_duration_keeps_the_same_song_clock() {
+    let mut session =
+        NotchSession::start(NotchConfig::default(), FakePlatform::new(vec![display()]));
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(native_track(
+        "Midnight City",
+        30.0,
+        100.0,
+    )));
+
+    // System media often has no duration. A missing duration must not split the same
+    // title/artist/album into a new song and reset the clock.
+    let mut system = track("Midnight City", 0.0, 110.0, PlaybackState::Playing, None);
+    system.position_known = false;
+    system.duration_secs = 0.0;
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(system));
+    session.dispatch(PlatformEvent::MediaSourceCleared {
+        provider: MediaProvider::AppleMusic,
+    });
+
+    assert!((session.machine().media().playback_position_at(110.0) - 40.0).abs() < 1e-9);
+    assert!((session.machine().media().playback_position_at(115.0) - 45.0).abs() < 1e-9);
+}
+
+#[test]
+fn durations_within_two_seconds_keep_the_same_song_clock() {
+    let mut session =
+        NotchSession::start(NotchConfig::default(), FakePlatform::new(vec![display()]));
+    let mut native = native_track("Midnight City", 30.0, 100.0);
+    native.duration_secs = 243.0;
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(native));
+
+    // Providers round durations differently for the same recording.
+    let mut system = track("Midnight City", 0.0, 110.0, PlaybackState::Playing, None);
+    system.position_known = false;
+    system.duration_secs = 242.6;
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(system));
+    session.dispatch(PlatformEvent::MediaSourceCleared {
+        provider: MediaProvider::AppleMusic,
+    });
+
+    assert!((session.machine().media().playback_position_at(110.0) - 40.0).abs() < 1e-9);
+    assert!((session.machine().media().playback_position_at(115.0) - 45.0).abs() < 1e-9);
+}
+
+#[test]
+fn the_same_title_and_artist_with_a_different_duration_is_a_new_song() {
+    let mut session =
+        NotchSession::start(NotchConfig::default(), FakePlatform::new(vec![display()]));
+    let mut native = native_track("Midnight City", 30.0, 100.0);
+    native.duration_secs = 180.0;
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(native));
+
+    // Same title/artist but a 63 s duration difference cannot be the same recording.
+    let mut system = track("Midnight City", 10.0, 110.0, PlaybackState::Playing, None);
+    system.duration_secs = 243.0;
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(system));
+    session.dispatch(PlatformEvent::MediaSourceCleared {
+        provider: MediaProvider::AppleMusic,
+    });
+
+    assert!((session.machine().media().playback_position_at(110.0) - 10.0).abs() < 1e-9);
+    assert!((session.machine().media().playback_position_at(111.0) - 11.0).abs() < 1e-9);
+}
+
+#[test]
+fn a_source_that_omits_album_keeps_the_same_song_clock() {
+    let mut session =
+        NotchSession::start(NotchConfig::default(), FakePlatform::new(vec![display()]));
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(native_track(
+        "Midnight City",
+        30.0,
+        100.0,
+    )));
+
+    let mut system = track("Midnight City", 0.0, 110.0, PlaybackState::Playing, None);
+    system.position_known = false;
+    system.album.clear();
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(system));
+    session.dispatch(PlatformEvent::MediaSourceCleared {
+        provider: MediaProvider::AppleMusic,
+    });
+
+    assert!((session.machine().media().playback_position_at(110.0) - 40.0).abs() < 1e-9);
+    assert!((session.machine().media().playback_position_at(115.0) - 45.0).abs() < 1e-9);
+}
+
+#[test]
+fn a_source_with_a_different_album_is_a_new_song() {
+    let mut session =
+        NotchSession::start(NotchConfig::default(), FakePlatform::new(vec![display()]));
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(native_track(
+        "Midnight City",
+        30.0,
+        100.0,
+    )));
+
+    let mut system = track("Midnight City", 10.0, 110.0, PlaybackState::Playing, None);
+    system.album = "A Different Album".into();
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(system));
+    session.dispatch(PlatformEvent::MediaSourceCleared {
+        provider: MediaProvider::AppleMusic,
+    });
+
+    assert!((session.machine().media().playback_position_at(110.0) - 10.0).abs() < 1e-9);
+    assert!((session.machine().media().playback_position_at(111.0) - 11.0).abs() < 1e-9);
+}
+
+#[test]
 fn a_new_song_without_a_position_waits_for_its_first_real_measurement() {
     let mut session =
         NotchSession::start(NotchConfig::default(), FakePlatform::new(vec![display()]));

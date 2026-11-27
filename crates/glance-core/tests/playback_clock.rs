@@ -7,18 +7,19 @@
 use std::time::Duration;
 
 use glance_core::media::{
-    DEFAULT_CLOCK_DRIFT_TOLERANCE, PlaybackClock, PlaybackObservation, PlaybackState,
+    CONTENT_DURATION_TOLERANCE, DEFAULT_CLOCK_DRIFT_TOLERANCE, PlaybackClock, PlaybackContent,
+    PlaybackObservation, PlaybackState,
 };
 
-fn observation<'a>(
-    identity: &'a str,
+fn observation(
+    title: &str,
     position_secs: Option<f64>,
     duration_secs: f64,
     state: PlaybackState,
     rate: f64,
-) -> PlaybackObservation<'a> {
+) -> PlaybackObservation {
     PlaybackObservation {
-        identity,
+        content: PlaybackContent::new(title, "M83", "Hurry Up", duration_secs),
         position_secs,
         duration_secs,
         playback_state: state,
@@ -26,13 +27,9 @@ fn observation<'a>(
     }
 }
 
-fn playing<'a>(
-    identity: &'a str,
-    position_secs: f64,
-    duration_secs: f64,
-) -> PlaybackObservation<'a> {
+fn playing(title: &str, position_secs: f64, duration_secs: f64) -> PlaybackObservation {
     observation(
-        identity,
+        title,
         Some(position_secs),
         duration_secs,
         PlaybackState::Playing,
@@ -40,8 +37,8 @@ fn playing<'a>(
     )
 }
 
-fn playing_unknown<'a>(identity: &'a str, duration_secs: f64) -> PlaybackObservation<'a> {
-    observation(identity, None, duration_secs, PlaybackState::Playing, 1.0)
+fn playing_unknown(title: &str, duration_secs: f64) -> PlaybackObservation {
+    observation(title, None, duration_secs, PlaybackState::Playing, 1.0)
 }
 
 #[test]
@@ -167,7 +164,7 @@ fn stopped_clears_the_session_and_reports_zero() {
     );
     assert_eq!(clock.state(), PlaybackState::Stopped);
     assert_eq!(clock.elapsed_at(200.0), 0.0);
-    assert!(clock.identity().is_none());
+    assert!(clock.content().is_none());
 }
 
 #[test]
@@ -200,7 +197,7 @@ fn a_new_song_with_an_unknown_position_starts_from_its_first_known_position() {
     // A new song arrives without a position. The previous song's elapsed time must not
     // carry over, and the missing position must not anchor the new song at 0:00.
     clock.observe(playing_unknown("track-b", 200.0), 110.0);
-    assert_eq!(clock.identity(), Some("track-b"));
+    assert_eq!(clock.content().map(PlaybackContent::title), Some("track-b"));
     assert!(!clock.position_known());
 
     // The first real measurement anchors the new song; time before it is not invented.
@@ -233,6 +230,29 @@ fn a_real_backward_seek_reanchors_the_clock() {
     clock.observe(playing("track-a", 5.0, 300.0), 110.0);
     assert!((clock.elapsed_at(110.0) - 5.0).abs() < 1e-9);
     assert!((clock.elapsed_at(111.0) - 6.0).abs() < 1e-9);
+}
+
+#[test]
+fn content_matching_treats_album_and_duration_as_compatibility_not_identity() {
+    assert_eq!(CONTENT_DURATION_TOLERANCE, Duration::from_secs(2));
+    let native = PlaybackContent::new("Midnight City", "M83", "Hurry Up", 243.0);
+
+    // A source that reports neither album nor duration is still the same song.
+    let bare = PlaybackContent::new("Midnight City", "M83", "", 0.0);
+    assert!(native.is_same_content(&bare));
+    assert!(bare.is_same_content(&native));
+
+    // Provider rounding within two seconds is the same recording.
+    let rounded = PlaybackContent::new("Midnight City", "M83", "Hurry Up", 242.6);
+    assert!(native.is_same_content(&rounded));
+
+    // Album only distinguishes when both sides report one.
+    let other_album = PlaybackContent::new("Midnight City", "M83", "Other", 243.0);
+    assert!(!native.is_same_content(&other_album));
+
+    // A large duration difference is a different recording.
+    let different_recording = PlaybackContent::new("Midnight City", "M83", "Hurry Up", 180.0);
+    assert!(!native.is_same_content(&different_recording));
 }
 
 #[test]

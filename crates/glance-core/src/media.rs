@@ -19,7 +19,10 @@ pub use crate::media_artwork::{
     ARTWORK_RECENT_CACHE_CAP, ArtworkDeliveryDedupe, ArtworkKey, ArtworkStore, FallbackCover,
     MediaIdentity, StoredArtwork, generated_fallback_cover,
 };
-pub use crate::media_clock::{DEFAULT_CLOCK_DRIFT_TOLERANCE, PlaybackClock, PlaybackObservation};
+pub use crate::media_clock::{
+    CONTENT_DURATION_TOLERANCE, DEFAULT_CLOCK_DRIFT_TOLERANCE, PlaybackClock, PlaybackContent,
+    PlaybackObservation,
+};
 
 /// Default pause idle grace window before a paused music compact pill returns to Tier 0 Dormant.
 pub const DEFAULT_PAUSE_IDLE_GRACE: Duration = Duration::from_secs(5);
@@ -798,10 +801,10 @@ impl MediaState {
                 let key = ArtworkKey::from_fingerprint(artwork.fingerprint);
                 let _ = self.artwork.store(&identity, key, artwork);
             }
-            let content_key = MediaIdentity::content_key(&track);
+            let content = PlaybackContent::from_track(&track);
             self.clock.observe(
                 PlaybackObservation {
-                    identity: &content_key,
+                    content,
                     position_secs: track.position_known.then_some(track.position_secs),
                     duration_secs: track.duration_secs,
                     playback_state: track.playback_state,
@@ -935,8 +938,8 @@ impl MediaState {
             Some(track) => {
                 // The clock is keyed by content, not by provider/source. A failed or
                 // metadata-only position stays unknown instead of looking like 0:00.
-                let content_key = MediaIdentity::content_key(track);
-                let same_content = self.clock.identity() == Some(content_key.as_str());
+                let content = PlaybackContent::from_track(track);
+                let same_content = self.clock.matches_content(&content);
                 let duration_secs = if track.duration_secs > 0.0 {
                     track.duration_secs
                 } else if same_content {
@@ -946,7 +949,7 @@ impl MediaState {
                 };
                 self.clock.observe(
                     PlaybackObservation {
-                        identity: &content_key,
+                        content,
                         position_secs: track.position_known.then_some(track.position_secs),
                         duration_secs,
                         playback_state: track.playback_state,
