@@ -33,10 +33,7 @@ unsafe extern "C" {
 
 #[link(name = "ImageIO", kind = "framework")]
 unsafe extern "C" {
-    fn CGImageSourceCreateWithData(
-        data: *const c_void,
-        options: *const c_void,
-    ) -> *mut c_void;
+    fn CGImageSourceCreateWithData(data: *const c_void, options: *const c_void) -> *mut c_void;
     fn CGImageSourceCreateThumbnailAtIndex(
         source: *mut c_void,
         index: usize,
@@ -175,7 +172,7 @@ fn draw_into(image: *mut c_void, rgba: &mut [u8], width: usize, height: usize) -
     }
     // The pure bounding path wants straight alpha; a bitmap context only makes premultiplied
     // RGBA. Dividing by alpha is exact for the opaque covers Glance receives.
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         let alpha = u32::from(pixel[3]);
         if alpha == 0 {
             pixel[..3].fill(0);

@@ -1196,8 +1196,9 @@ fn native_root_app_spec() -> AppSpec<()> {
 }
 
 fn trim_ephemeral_caches() {
-    glance_macos::memory::trim_malloc_zones();
-    glance_macos::memory::schedule_deferred_malloc_trim(200);
+    // Off the main thread and coalesced: drops the freed artwork/decode pages, and any pages
+    // Rune releases on its next event-loop turn, without a main-queue timer or idle wake.
+    glance_macos::memory::request_malloc_trim(200);
 }
 
 fn on_settings_close(state: &mut SettingsWindowState, tx: &mut Tx) {
@@ -1222,7 +1223,7 @@ fn on_settings_close(state: &mut SettingsWindowState, tx: &mut Tx) {
     });
     SETTINGS_HOST_CLOSED.store(true, Ordering::Relaxed);
     SETTINGS_HOST_CLOSE_COUNT.fetch_add(1, Ordering::Relaxed);
-    glance_macos::memory::schedule_deferred_malloc_trim(200);
+    glance_macos::memory::request_malloc_trim(200);
 }
 
 fn close_open_settings(settings_slot: &SettingsWindowSlot) {
@@ -1587,7 +1588,7 @@ fn wire_overlay_command_sink(
             if cmd_overlay.window_number().is_none() {
                 cmd_overlay.show();
             }
-            glance_macos::memory::schedule_deferred_malloc_trim(200);
+            glance_macos::memory::request_malloc_trim(200);
         }
         PlatformCommand::ParkGpuSurface => {
             cmd_phase.store(encode_phase(NotchPhase::DeepDormant), Ordering::Relaxed);
@@ -1597,7 +1598,7 @@ fn wire_overlay_command_sink(
             // fresh one; it holds no window and no backing store while hidden.
             cmd_overlay.hide();
             // Return pages freed by the dropped surface/renderer to XNU promptly.
-            glance_macos::memory::schedule_deferred_malloc_trim(200);
+            glance_macos::memory::request_malloc_trim(200);
         }
         PlatformCommand::TrimEphemeralCaches => {
             #[cfg(target_os = "macos")]
@@ -2399,6 +2400,9 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                     media_overlay.update(move |state, tx| {
                         let _ = state.set_artwork(decoded, tx);
                     });
+                    // The decoded source and the old cover are unreachable once Rune has the new
+                    // pixels; give their pages back off the main thread.
+                    glance_macos::memory::request_malloc_trim(0);
                 }
                 glance_macos::media::MediaUpdate::HelperStatus(info) => {
                     let status_overlay = media_overlay.clone();
