@@ -1,7 +1,7 @@
 //! Live macOS proof that the native elapsed/seek layer is a tiny pass-through layer.
 //!
 //! `harness = false`, main thread, a throwaway transparent window. No Glance app is launched and
-//! no real overlay panel is touched. Proves: install, four plain sublayers (no Metal), `hitTest:`
+//! no real overlay panel is touched. Proves: install, seven plain sublayers (no Metal), `hitTest:`
 //! transparent, text/progress updates, hide/show, bounded memory across repeated updates, and
 //! that a flipped content view (winit's `WinitView`) places the row at `row.y` while an
 //! unflipped parent keeps the bottom-up conversion.
@@ -80,8 +80,8 @@ fn main() {
     );
     assert_eq!(
         media_time_overlay_sublayer_count(),
-        4,
-        "native layer is exactly two text layers, a fill and a thumb"
+        7,
+        "native layer is exactly two text layers, a fill, a thumb and three synth bars"
     );
     assert!(
         media_time_overlay_hit_test_is_transparent(),
@@ -115,7 +115,7 @@ fn main() {
     assert!(snapshot.visible && !snapshot.hidden);
     assert_eq!(snapshot.elapsed, "0:09");
     assert_eq!(snapshot.duration, "4:03");
-    assert_eq!(snapshot.sublayers, 4);
+    assert_eq!(snapshot.sublayers, 7);
     let native_png = std::env::temp_dir().join("glance-native-media-time-qa.png");
     assert!(
         capture_media_time_overlay_png(native_png.to_str().expect("utf8 native png path")),
@@ -260,10 +260,119 @@ fn main() {
         "row top must be row.y below the content top: screen={screen:?} expected_top={row_screen_top}"
     );
 
+    // Compact left wing (#54): the same native view carries the two labels and the three
+    // window-server synth bars; no Metal layer is ever created.
+    use glance_core::media_time::{CompactMediaGeometry, CompactMediaTimeStyle, CompactSynth};
+    let compact_style = CompactMediaTimeStyle::default();
+    let compact_geometry = CompactMediaGeometry::from_pill_parts(
+        Rect::new(128.0, 12.5, 11.5, 13.0),
+        Rect::new(158.7, 13.06, 30.0, 11.88),
+        Some(Rect::new(197.0, 13.06, 30.0, 11.88)),
+    );
+    let playing_synth = CompactSynth::for_track("am-42", true, false);
+    assert!(apply_media_time_update(MediaTimeUpdate::ShowCompact {
+        style: compact_style.clone(),
+        geometry: compact_geometry,
+        frame: frame(36.0, 36.0 / 243.0),
+        synth: playing_synth,
+    }));
+    let snapshot = media_time_overlay_snapshot().expect("compact snapshot");
+    assert!(snapshot.visible && !snapshot.hidden && snapshot.compact);
+    assert_eq!(snapshot.elapsed, "0:36");
+    assert_eq!(snapshot.duration, "4:03");
+    assert_eq!(
+        snapshot.sublayers, 7,
+        "2 labels + fill/thumb + 3 bars, fixed"
+    );
+    assert_eq!(
+        snapshot.animating_bars, 3,
+        "all three compact bars run a window-server animation"
+    );
+    for bar in snapshot.bar_frames {
+        assert!((bar[2] - 2.5).abs() < 1e-4, "bar width: {bar:?}");
+        assert!(
+            bar[3] > 0.0 && bar[3] <= 13.0,
+            "the animated scale keeps the bar inside its 13 pt column: {bar:?}"
+        );
+        assert!(
+            bar[0] >= -0.01 && bar[0] + bar[2] <= 13.01,
+            "bar inside spectrum: {bar:?}"
+        );
+    }
+    let seeded_heights: Vec<f32> = snapshot.bar_frames.iter().map(|bar| bar[3]).collect();
+    assert!(
+        seeded_heights.iter().any(|height| *height > 4.0),
+        "the track-seeded chord must be visible in the initial scales: {seeded_heights:?}"
+    );
+    let stats = media_time_overlay_stats();
+    assert!(stats.compact);
+    assert_eq!(stats.synth_animating, 3);
+
+    // Repeated label ticks pass the same synth and must not restart or stack animations.
+    for second in 0..100u32 {
+        let elapsed = 36.0 + f64::from(second);
+        assert!(apply_media_time_update(MediaTimeUpdate::ShowCompact {
+            style: compact_style.clone(),
+            geometry: compact_geometry,
+            frame: frame(elapsed, (elapsed / 243.0) as f32),
+            synth: playing_synth,
+        }));
+    }
+    let snapshot = media_time_overlay_snapshot().expect("compact after ticks");
+    assert_eq!(snapshot.sublayers, 7, "no layer leak across label ticks");
+    assert_eq!(
+        snapshot.animating_bars, 3,
+        "one loop per bar, never stacked"
+    );
+
+    // Reduce Motion shows the same chord as static bars.
+    let reduced = CompactSynth::for_track("am-42", true, true);
+    assert!(apply_media_time_update(MediaTimeUpdate::ShowCompact {
+        style: compact_style.clone(),
+        geometry: compact_geometry,
+        frame: frame(136.0, 136.0 / 243.0),
+        synth: reduced,
+    }));
+    let snapshot = media_time_overlay_snapshot().expect("reduced compact snapshot");
+    assert_eq!(snapshot.animating_bars, 0, "Reduce Motion stops the loop");
+    assert_eq!(media_time_overlay_stats().synth_animating, 0);
+
+    // Pause removes the loop and keeps the frozen labels visible for one frame.
+    let paused = CompactSynth::for_track("am-42", false, false);
+    assert!(apply_media_time_update(MediaTimeUpdate::ShowCompact {
+        style: compact_style.clone(),
+        geometry: compact_geometry,
+        frame: MediaTimeFrame {
+            elapsed_secs: 136.0,
+            duration_secs: 243.0,
+            progress: 136.0 / 243.0,
+            elapsed_text: "2:16".into(),
+            duration_text: "4:03".into(),
+            playing: false,
+        },
+        synth: paused,
+    }));
+    let snapshot = media_time_overlay_snapshot().expect("paused compact snapshot");
+    assert_eq!(snapshot.animating_bars, 0);
+    assert_eq!(snapshot.elapsed, "2:16");
+
+    // Hide detaches the loop and the layer; no animation survives a parked panel.
+    assert!(apply_media_time_update(MediaTimeUpdate::Hide));
+    let snapshot = media_time_overlay_snapshot().expect("hidden compact snapshot");
+    assert!(snapshot.hidden && !snapshot.compact);
+    assert_eq!(
+        snapshot.animating_bars, 0,
+        "hide removes every bar animation"
+    );
+    assert_eq!(snapshot.sublayers, 7, "hide never removes the fixed layers");
+    let stats = media_time_overlay_stats();
+    assert!(!stats.compact);
+    assert_eq!(stats.synth_animating, 0);
+
     clear_media_time_overlay();
     window.close();
     eprintln!(
-        "media_time_overlay_live OK: sublayers=4 hit_test_transparent=true updates={} delta_mb={delta_mb:+.2} font_size={:.1} label_line=12pt flipped_frame_y={:.1} screen_top={actual_screen_top:.1} thumb_x={:.1} thumb_png={}",
+        "media_time_overlay_live OK: sublayers=7 hit_test_transparent=true updates={} delta_mb={delta_mb:+.2} font_size={:.1} label_line=12pt flipped_frame_y={:.1} screen_top={actual_screen_top:.1} thumb_x={:.1} thumb_png={}",
         stats.updates,
         snapshot.font_size,
         flipped_frame.origin.y,

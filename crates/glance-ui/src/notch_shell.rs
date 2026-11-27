@@ -13,8 +13,8 @@ use glance_core::drop::{DropLayout, DropTarget, DropZone};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
 use glance_core::media::{DecodedArtwork, MediaCommand, MediaTrack};
 use glance_core::media_time::{
-    MediaTimeFrame, MediaTimeGeometry, MediaTimeSink, MediaTimeStyle, MediaTimeUpdate,
-    next_update_due,
+    CompactMediaGeometry, CompactMediaTimeStyle, CompactSynth, MediaTimeFrame, MediaTimeGeometry,
+    MediaTimeSink, MediaTimeStyle, MediaTimeUpdate, next_update_due,
 };
 use glance_core::motion::MotionSpec;
 use glance_core::platform::{PlatformCommand, PlatformEvent, TimerKind, TrayAction};
@@ -91,6 +91,12 @@ pub struct NotchShellState {
     native_media_time_geometry: Option<MediaTimeGeometry>,
     native_media_time_active: bool,
     native_media_time_last: Option<MediaTimeUpdate>,
+    /// Compact left-wing native layer: theme style, laid-out parts and ownership.
+    native_compact_style: CompactMediaTimeStyle,
+    native_compact_spectrum: Option<Rect>,
+    native_compact_elapsed: Option<Rect>,
+    native_compact_duration: Option<Rect>,
+    native_compact_active: bool,
     /// Two-frame shell presentation: previous geometry first, then the unified grow spring.
     presentation: ShellPresentation,
     /// Last Reduce Motion value observed by `view`; read by dispatch/collapse/spectrum paths.
@@ -129,6 +135,11 @@ impl NotchShellState {
             native_media_time_geometry: None,
             native_media_time_active: false,
             native_media_time_last: None,
+            native_compact_style: theme::compact_media_time_style(),
+            native_compact_spectrum: None,
+            native_compact_elapsed: None,
+            native_compact_duration: None,
+            native_compact_active: false,
             presentation: ShellPresentation::default(),
             reduced_motion: Cell::new(false),
             deferred_collapse: Vec::new(),
@@ -163,6 +174,11 @@ impl NotchShellState {
             native_media_time_geometry: None,
             native_media_time_active: false,
             native_media_time_last: None,
+            native_compact_style: theme::compact_media_time_style(),
+            native_compact_spectrum: None,
+            native_compact_elapsed: None,
+            native_compact_duration: None,
+            native_compact_active: false,
             presentation: ShellPresentation::default(),
             reduced_motion: Cell::new(false),
             deferred_collapse: Vec::new(),
@@ -256,6 +272,72 @@ impl NotchShellState {
         self.music_visuals.seek_visual_opacity()
     }
 
+    /// Current opacity of the Rune compact left wing (`0` = native layer owns it).
+    pub fn music_visuals_compact_left_opacity(&self) -> f32 {
+        self.music_visuals.compact_left_opacity()
+    }
+
+    /// Whether this frame should hand the compact left wing to the native layer.
+    ///
+    /// True only for a settled compact pill with a track, a native sink and no battery alert or
+    /// full-screen auto-hide. The presentation must be idle: during an expand/collapse the Rune
+    /// fallback owns the wing until the shell lands.
+    pub fn native_compact_media_visible(&self) -> bool {
+        self.native_media_time_sink.is_some()
+            && self.machine.is_compact_pill()
+            && !self.machine.battery().has_active_alert()
+            && !self.machine.is_fullscreen_auto_hidden()
+            && !self.presentation.is_visible()
+            && self.machine.media().track().is_some()
+    }
+
+    /// Whether the native compact left wing accepted the last frame (Rune wing hidden).
+    pub const fn native_compact_media_active(&self) -> bool {
+        self.native_compact_active
+    }
+
+    /// The compact left-wing geometry last laid out by Rune.
+    pub fn compact_media_geometry(&self) -> Option<CompactMediaGeometry> {
+        let spectrum = self.native_compact_spectrum?;
+        let elapsed = self.native_compact_elapsed?;
+        let duration_known = self
+            .machine
+            .media()
+            .track()
+            .is_some_and(|track| track.duration_secs.is_finite() && track.duration_secs > 0.0);
+        let duration = if duration_known {
+            Some(self.native_compact_duration?)
+        } else {
+            None
+        };
+        Some(CompactMediaGeometry::from_pill_parts(
+            spectrum, elapsed, duration,
+        ))
+    }
+
+    pub fn set_compact_spectrum_layout(&mut self, rect: [f32; 4], tx: &mut Tx) {
+        self.native_compact_spectrum = Some(Rect::new(rect[0], rect[1], rect[2], rect[3]));
+        self.on_compact_layout_changed(tx);
+    }
+
+    pub fn set_compact_elapsed_layout(&mut self, rect: [f32; 4], tx: &mut Tx) {
+        self.native_compact_elapsed = Some(Rect::new(rect[0], rect[1], rect[2], rect[3]));
+        self.on_compact_layout_changed(tx);
+    }
+
+    pub fn set_compact_duration_layout(&mut self, rect: [f32; 4], tx: &mut Tx) {
+        self.native_compact_duration = Some(Rect::new(rect[0], rect[1], rect[2], rect[3]));
+        self.on_compact_layout_changed(tx);
+    }
+
+    fn on_compact_layout_changed(&mut self, tx: &mut Tx) {
+        self.refresh_native_media_time(tx.clock(), true);
+        if let Some(due) = self.next_media_time_due {
+            tx.wake_at(due);
+        }
+        tx.live_only();
+    }
+
     /// Layout seam from the expanded pane: derives every native box from one laid-out row.
     pub fn set_media_time_scrubber_layout(&mut self, rect: [f32; 4], tx: &mut Tx) {
         let row = Rect::new(rect[0], rect[1], rect[2], rect[3]);
@@ -275,6 +357,12 @@ impl NotchShellState {
     /// Recomputes the native frame from [`glance_core::media::PlaybackClock`] and hands it to
     /// the sink. Pure UI-thread work: no timer, thread or GPU submit is created here.
     fn refresh_native_media_time(&mut self, now: f64, force: bool) {
+        if self.native_compact_media_visible() {
+            self.refresh_native_compact_media_time(now, force);
+            return;
+        }
+        self.deactivate_native_compact();
+
         let Some(sink) = self.native_media_time_sink.clone() else {
             self.native_media_time_active = false;
             self.music_visuals.set_native_seek_visible(false);
@@ -329,6 +417,94 @@ impl NotchShellState {
         } else {
             None
         };
+    }
+
+    /// One coalesced wake per displayed second for the compact left wing.
+    ///
+    /// The first frame before Rune has laid the wing out is a `Hide`: the native view must never
+    /// show at stale expanded coordinates. Once the laid-out geometry exists, every wake reads
+    /// the same [`PlaybackClock`] the expanded card uses, so a late wake self-corrects instead of
+    /// replaying missed seconds. Paused playback shows one frozen frame and arms no timer.
+    fn refresh_native_compact_media_time(&mut self, now: f64, force: bool) {
+        let Some(sink) = self.native_media_time_sink.clone() else {
+            self.deactivate_native_compact();
+            self.next_media_time_due = None;
+            return;
+        };
+        self.native_media_time_active = false;
+        self.music_visuals.set_native_seek_visible(false);
+
+        let duration_known = self
+            .machine
+            .media()
+            .track()
+            .is_some_and(|track| track.duration_secs.is_finite() && track.duration_secs > 0.0);
+        if !duration_known {
+            self.native_compact_duration = None;
+        }
+
+        let Some(geometry) = self.compact_media_geometry() else {
+            self.await_compact_layout(&sink);
+            return;
+        };
+        let Some(track) = self.machine.media().track() else {
+            self.await_compact_layout(&sink);
+            return;
+        };
+        let frame = MediaTimeFrame::at(track, self.machine.media().clock(), now);
+        let track_id = track.track_id.clone();
+        let playback_rate = track.playback_rate;
+        let playing = frame.playing;
+        let elapsed = frame.elapsed_secs;
+        let synth = CompactSynth::for_track(&track_id, playing, self.reduced_motion.get());
+        let update = MediaTimeUpdate::ShowCompact {
+            style: self.native_compact_style.clone(),
+            geometry,
+            frame,
+            synth,
+        };
+        if force || self.native_media_time_last.as_ref() != Some(&update) {
+            let accepted = sink(update.clone());
+            self.native_compact_active = accepted;
+            self.music_visuals.set_native_compact_visible(accepted);
+            self.native_media_time_last = Some(update);
+            if !accepted {
+                // A failed native install keeps the Rune left wing visible and arms no timer.
+                self.next_media_time_due = None;
+                return;
+            }
+        }
+        self.next_media_time_due = if playing {
+            next_update_due(now, elapsed, true, false, playback_rate)
+        } else {
+            None
+        };
+    }
+
+    /// Waits for Rune to lay the compact wing out before the first native frame.
+    ///
+    /// Once the wing is already native-owned, a missing rectangle (for example a track moving
+    /// from unknown to known duration) keeps the last frame in place instead of flickering back
+    /// to the Rune labels: the layout pass running this frame supplies the new geometry.
+    fn await_compact_layout(&mut self, sink: &MediaTimeSink) {
+        self.next_media_time_due = None;
+        if self.native_compact_active {
+            return;
+        }
+        if !self
+            .native_media_time_last
+            .as_ref()
+            .is_some_and(|update| matches!(update, MediaTimeUpdate::Hide))
+        {
+            let _ = sink(MediaTimeUpdate::Hide);
+            self.native_media_time_last = Some(MediaTimeUpdate::Hide);
+        }
+        self.music_visuals.set_native_compact_visible(false);
+    }
+
+    fn deactivate_native_compact(&mut self) {
+        self.native_compact_active = false;
+        self.music_visuals.set_native_compact_visible(false);
     }
 
     pub const fn machine(&self) -> &NotchMachine {
@@ -485,7 +661,12 @@ impl NotchShellState {
         self.native_media_time_geometry = None;
         self.native_media_time_last = None;
         self.native_media_time_active = false;
+        self.native_compact_spectrum = None;
+        self.native_compact_elapsed = None;
+        self.native_compact_duration = None;
+        self.native_compact_active = false;
         self.music_visuals.set_native_seek_visible(false);
+        self.music_visuals.set_native_compact_visible(false);
         self.sync_artwork_pixels();
         self.music_visuals.sync_from_track(
             self.machine.media().track(),
@@ -493,6 +674,7 @@ impl NotchShellState {
             true,
             Some(self.machine.media().clock()),
             self.motion_spec_for(self.reduced_motion.get()),
+            self.native_compact_media_visible(),
         );
     }
 
@@ -565,7 +747,12 @@ impl NotchShellState {
         self.native_media_time_geometry = None;
         self.native_media_time_last = None;
         self.native_media_time_active = false;
+        self.native_compact_spectrum = None;
+        self.native_compact_elapsed = None;
+        self.native_compact_duration = None;
+        self.native_compact_active = false;
         self.music_visuals.set_native_seek_visible(false);
+        self.music_visuals.set_native_compact_visible(false);
         self.machine.set_phase_for_scene(phase);
     }
 
@@ -727,6 +914,7 @@ impl NotchShellState {
                 entered_compact_music,
                 Some(self.machine.media().clock()),
                 self.motion_spec_for(self.reduced_motion.get()),
+                self.native_compact_media_visible(),
             );
             self.schedule_music_live_tick_if_needed(now, tx);
         }
@@ -916,7 +1104,9 @@ impl NotchShellState {
                 self.next_spectrum_due = None;
                 self.next_media_time_due = None;
                 self.native_media_time_active = false;
+                self.native_compact_active = false;
                 self.music_visuals.set_native_seek_visible(false);
+                self.music_visuals.set_native_compact_visible(false);
                 if let Some(sink) = self.native_media_time_sink.clone() {
                     let _ = sink(MediaTimeUpdate::Hide);
                     self.native_media_time_last = Some(MediaTimeUpdate::Hide);
@@ -1031,6 +1221,12 @@ impl NotchShellState {
         }
         if tick.collapse_finished {
             self.flush_deferred_collapse(tx);
+            // The compact body is back on screen: hand the left wing to the native layer and
+            // arm its one displayed-second wake from the same clock.
+            self.refresh_native_media_time(now, true);
+            if let Some(due) = self.next_media_time_due {
+                tx.wake_at(due);
+            }
             changed = true;
         }
 

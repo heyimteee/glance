@@ -2435,6 +2435,8 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
 
     if std::env::var_os("GLANCE_RELEASE_GATE").is_some() {
         spawn_release_gate(overlay, app_handle, settings_slot);
+    } else if std::env::var_os("GLANCE_COMPACT_LIVE_PROBE").is_some() {
+        spawn_compact_live_probe(overlay);
     } else if std::env::var_os("GLANCE_MEDIA_TIME_PROBE").is_some() {
         spawn_media_time_probe(overlay, app_handle);
     } else if std::env::var_os("GLANCE_DORMANT_PROBE").is_some() {
@@ -2697,6 +2699,100 @@ fn spawn_dormant_probe(overlay: OverlayHandle<NotchShellState>, app_handle: AppH
         })
     {
         eprintln!("failed to spawn dormant probe thread: {err}");
+    }
+}
+
+/// Live proof for ticket #54 (`GLANCE_COMPACT_LIVE_PROBE=1`) on real playback.
+///
+/// Play any track (Apple Music, Spotify or a browser) and leave Glance in its compact pill.
+/// Once the native left wing is attached with all three bars animating, the probe measures a
+/// five-second idle window and prints every left-wing contract value: no Rune Metal presents,
+/// at most one app wake per displayed second, the synth running in the window server, and the
+/// settled footprint. It never sends play/pause/next and never touches another app.
+fn spawn_compact_live_probe(overlay: OverlayHandle<NotchShellState>) {
+    use std::time::Instant;
+
+    if let Err(err) = std::thread::Builder::new()
+        .name("glance-compact-live-probe".into())
+        .spawn(move || {
+            let mb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+            let stats = || glance_macos::media_time::media_time_overlay_stats();
+            let snap = || procwatch::snapshot().unwrap_or_default();
+
+            println!(
+                "COMPACT_LIVE_PROBE waiting=1 hint=\"play a track; the compact pill will attach the native left wing\""
+            );
+            let start = Instant::now();
+            let mut ready = stats();
+            while start.elapsed() < Duration::from_secs(120) {
+                ready = stats();
+                if ready.compact && ready.visible && ready.synth_animating == 3 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            if !(ready.compact && ready.visible && ready.synth_animating == 3) {
+                println!(
+                    "COMPACT_LIVE_PROBE result ok=false reason=no_compact_playback compact={} visible={} synth_bars={} waited_s={:.1}",
+                    ready.compact,
+                    ready.visible,
+                    ready.synth_animating,
+                    start.elapsed().as_secs_f64()
+                );
+                return;
+            }
+            println!(
+                "COMPACT_LIVE_PROBE ready=1 wait_ms={:.0} elapsed_ms={} synth_bars={}",
+                start.elapsed().as_secs_f64() * 1000.0,
+                ready.last_elapsed_ms,
+                ready.synth_animating
+            );
+
+            // Let the pill settle after attaching, then measure a clean idle window.
+            std::thread::sleep(Duration::from_millis(1500));
+            let s0 = overlay.surface_stats().totals;
+            let n0 = stats();
+            let p0 = snap();
+            let measured = Instant::now();
+            std::thread::sleep(Duration::from_secs(5));
+            let seconds = measured.elapsed().as_secs_f64();
+            let p1 = snap();
+            let n1 = stats();
+            let s1 = overlay.surface_stats().totals;
+
+            let presents = s1.presents.saturating_sub(s0.presents);
+            let redraws = s1.redraws.saturating_sub(s0.redraws);
+            let wakes = s1.wakes.saturating_sub(s0.wakes);
+            let updates = n1.updates.saturating_sub(n0.updates);
+            let idle_cpu_pct = if seconds > 0.0 {
+                ((p1.cpu_s - p0.cpu_s).max(0.0) / seconds) * 100.0
+            } else {
+                0.0
+            };
+            let elapsed_advanced = n1.last_elapsed_ms > n0.last_elapsed_ms;
+            let footprint_mb = mb(p1.footprint);
+            let peak_mb = mb(p1.footprint_peak);
+            let ok = n1.compact
+                && n1.visible
+                && n1.synth_animating == 3
+                && presents == 0
+                && wakes <= seconds.ceil() as u64 + 2
+                && updates >= (seconds.floor() as u64).saturating_sub(1)
+                && elapsed_advanced;
+            println!(
+                "COMPACT_LIVE_PROBE result ok={ok} compact={} visible={} synth_bars={} updates={updates} elapsed_advanced={elapsed_advanced} presents={presents} redraws={redraws} wakes={wakes} seconds={seconds:.2} idle_cpu_pct={idle_cpu_pct:.4} footprint_mb={footprint_mb:.2} peak_mb={peak_mb:.2}",
+                n1.compact, n1.visible, n1.synth_animating
+            );
+            println!(
+                "COMPACT_LIVE_PROBE checks left_wing_presents={} wakes_per_second={:.2} idle_cpu_under_0_05={} compact_under_30mb={}",
+                presents == 0,
+                wakes as f64 / seconds.max(1e-9),
+                idle_cpu_pct < 0.05,
+                footprint_mb < 30.0
+            );
+        })
+    {
+        eprintln!("failed to spawn compact live probe thread: {err}");
     }
 }
 
@@ -3348,6 +3444,48 @@ fn spawn_release_gate(
             let compact_music_mb = mb(cm.footprint);
             checkpoint("compact_music", &cm);
             focus_probe.check("compact_music");
+
+            // 3b. Compact-playing live-media stage (#54): the native left wing must do all the
+            //     work. A settled compact pill with a playing track may arm at most one app wake
+            //     per displayed second, must present zero Rune/Metal frames, and must keep its
+            //     three synth bars in the window server. CPU is measured over the same window;
+            //     the outer gate applies the <0.05% ceiling on a quiet host.
+            std::thread::sleep(Duration::from_millis(1200));
+            let compact_play_s0 = overlay.surface_stats().totals;
+            let compact_play_n0 = glance_macos::media_time::media_time_overlay_stats();
+            let compact_play_p0 = snap_now();
+            let compact_play_started = Instant::now();
+            std::thread::sleep(Duration::from_secs(3));
+            let compact_play_seconds = compact_play_started.elapsed().as_secs_f64();
+            let compact_play_p1 = snap_now();
+            let compact_play_n1 = glance_macos::media_time::media_time_overlay_stats();
+            let compact_play_s1 = overlay.surface_stats().totals;
+            let compact_playing = snap_now();
+            checkpoint("compact_playing", &compact_playing);
+            focus_probe.check("compact_playing");
+            let compact_play_presents = compact_play_s1.presents.saturating_sub(compact_play_s0.presents);
+            let compact_play_redraws = compact_play_s1.redraws.saturating_sub(compact_play_s0.redraws);
+            let compact_play_wakes = compact_play_s1.wakes.saturating_sub(compact_play_s0.wakes);
+            let compact_play_updates = compact_play_n1.updates.saturating_sub(compact_play_n0.updates);
+            let compact_play_cpu_pct = if compact_play_seconds > 0.0 {
+                ((compact_play_p1.cpu_s - compact_play_p0.cpu_s).max(0.0) / compact_play_seconds)
+                    * 100.0
+            } else {
+                0.0
+            };
+            let compact_play_ok = compact_play_n1.compact
+                && compact_play_n1.visible
+                && compact_play_n1.synth_animating == 3
+                && compact_play_presents == 0
+                && compact_play_wakes <= compact_play_seconds.ceil() as u64 + 2
+                && compact_play_updates + 1 >= compact_play_seconds.floor() as u64;
+            println!(
+                "GATE_COMPACT_PLAYING stage=compact_playing seconds={compact_play_seconds:.2} presents={compact_play_presents} redraws={compact_play_redraws} wakes={compact_play_wakes} updates={compact_play_updates} synth_bars={} compact={} visible={} idle_cpu_pct={compact_play_cpu_pct:.4} footprint_mb={:.2} ok={compact_play_ok}",
+                compact_play_n1.synth_animating,
+                compact_play_n1.compact,
+                compact_play_n1.visible,
+                mb(compact_playing.footprint),
+            );
 
             // 4. Expanded Notch with Home + Shelf populated thumbnails. The expanded reveal pays
             //    its own first-surface graphics pool; keep the legacy 9.4 s reading as evidence
