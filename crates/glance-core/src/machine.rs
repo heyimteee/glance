@@ -81,6 +81,14 @@ impl Default for NotchConfig {
 /// cursor is already within the wake band.
 pub const SYNTHETIC_HOVER_DEBOUNCE: Duration = Duration::from_millis(120);
 
+/// How long the closed shell stays warm before releasing its Rune GPU device.
+///
+/// The first three seconds absorb the common quick re-hover; after that the shell keeps its
+/// phase and caches but not its device, and the next hover prewarms a fresh one during the
+/// existing hover delay. The event loop owns the deadline (a Rune timer): no thread or polling
+/// timer is added.
+pub const GPU_RELEASE_DELAY: Duration = Duration::from_secs(3);
+
 /// How a Shelf row click changes the ephemeral multi-selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ShelfClick {
@@ -138,6 +146,12 @@ pub struct NotchMachine {
     pending_hover_leave: Option<Attempt>,
     deep_dormant_seq: Seq,
     pending_deep_dormant: Option<Attempt>,
+    gpu_release_seq: Seq,
+    pending_gpu_release: Option<Attempt>,
+    /// The WarmDormant surface/device was released and the next wake must prewarm it again.
+    gpu_released: bool,
+    /// The Settings window is visible and shares the overlay's `Gpu`.
+    settings_open: bool,
     calendar: CalendarState,
     media: MediaState,
     battery: BatteryState,
@@ -199,6 +213,10 @@ impl NotchMachine {
             pending_hover_leave: None,
             deep_dormant_seq: Seq::default(),
             pending_deep_dormant: None,
+            gpu_release_seq: Seq::default(),
+            pending_gpu_release: None,
+            gpu_released: false,
+            settings_open: false,
             calendar,
             media,
             battery: BatteryState::default(),
@@ -335,6 +353,7 @@ impl NotchMachine {
             || self.pending_synthetic_hover.is_some()
             || self.pending_hover_leave.is_some()
             || self.pending_deep_dormant.is_some()
+            || self.pending_gpu_release.is_some()
             || self.calendar.has_pending_timer()
             || self.media.has_pending_timer()
             || self.battery.has_pending_timer()
@@ -488,10 +507,14 @@ impl NotchMachine {
         self.pending_synthetic_hover = None;
         self.pending_hover_leave = None;
         self.pending_deep_dormant = None;
+        self.pending_gpu_release = None;
+        self.gpu_released = matches!(phase, NotchPhase::DeepDormant);
+        self.settings_open = false;
         let _ = self.hover_enter_seq.next();
         let _ = self.synthetic_hover_seq.next();
         let _ = self.hover_leave_seq.next();
         let _ = self.deep_dormant_seq.next();
+        let _ = self.gpu_release_seq.next();
     }
 
     /// Applies one [`PlatformEvent`] and returns the ordered inline [`Effects`] to execute.
@@ -528,6 +551,9 @@ impl NotchMachine {
             PlatformEvent::LowPowerModeChanged { enabled } => self.on_low_power_mode(enabled),
             PlatformEvent::SetCloseFence { fenced } => self.on_close_fence(fenced),
             PlatformEvent::ForceDeepDormant => self.on_force_deep_dormant(),
+            PlatformEvent::SettingsVisibilityChanged { open } => {
+                self.on_settings_visibility_changed(open)
+            }
             PlatformEvent::TimerFired { kind, attempt } => self.on_timer_fired(kind, attempt),
             PlatformEvent::TrayAction(action) => self.on_tray_action(action),
             PlatformEvent::ConfigUpdated(config) => self.on_config_updated(*config),
@@ -828,6 +854,7 @@ impl NotchMachine {
         self.pending_airdrop_drop = None;
         self.dismissed = false;
         self.prewarmed_surface = false;
+        self.gpu_released = true;
         self.close_fenced = false;
         let mut effects = self.share.cancel_active();
         effects.extend(self.cancel_all_timers());
@@ -864,6 +891,7 @@ impl NotchMachine {
         }
         // A parked cursor synthesizes an entry after a short debounce; warm the surface now so
         // that debounce overlaps surface creation rather than following it.
+        effects.extend(self.cancel_gpu_release());
         effects.extend(self.prewarm_for_wake(false));
         // Wake-band entry is the earliest moment a missed now-playing start can be
         // recovered; the supervisor throttles/dedups the probe while the helper runs.
@@ -883,6 +911,10 @@ impl NotchMachine {
         effects.extend(match self.phase {
             NotchPhase::WarmDormant => {
                 let mut e = self.cancel_deep_dormant();
+                e.extend(self.cancel_gpu_release());
+                // A released warm shell has no surface; make the device while the hover
+                // delay runs instead of paying it after the timer.
+                e.extend(self.prewarm_for_wake(true));
                 if self.config.hover_delay.is_zero() {
                     e.extend(self.expand());
                 } else {
@@ -1519,6 +1551,29 @@ impl NotchMachine {
         }
     }
 
+    /// Settings shares the overlay's Rune `Gpu` while it is open, so the overlay's driver pool
+    /// cannot be released anyway. Cancel the short release for the open window and re-arm it
+    /// from the same quiet state once Settings closes.
+    fn on_settings_visibility_changed(&mut self, open: bool) -> Effects<PlatformCommand> {
+        if self.settings_open == open {
+            return Effects::none();
+        }
+        self.settings_open = open;
+        if open {
+            return self.cancel_gpu_release();
+        }
+        if self.phase == NotchPhase::WarmDormant
+            && !self.gpu_released
+            && !self.hovered
+            && !self.drop.is_active()
+            && !self.display_suspended
+        {
+            self.arm_gpu_release()
+        } else {
+            Effects::none()
+        }
+    }
+
     fn on_force_deep_dormant(&mut self) -> Effects<PlatformCommand> {
         self.hovered = false;
         self.dismissed = true;
@@ -1698,6 +1753,27 @@ impl NotchMachine {
                     Effects::none()
                 }
             }
+            TimerKind::GpuRelease => {
+                if self.pending_gpu_release != Some(attempt) {
+                    return Effects::none();
+                }
+                // The deadline is one-shot even when the state moved on while it was queued
+                // (a prewarmed brush, a compact wake, or a Settings open). No stale pending
+                // attempt may survive a fired slot.
+                self.pending_gpu_release = None;
+                if self.phase == NotchPhase::WarmDormant
+                    && !self.should_show_compact_pill()
+                    && !self.hovered
+                    && !self.drop.is_active()
+                    && !self.display_suspended
+                {
+                    self.prewarmed_surface = false;
+                    self.gpu_released = true;
+                    Effects::one(PlatformCommand::ReleaseGpuSurface)
+                } else {
+                    Effects::none()
+                }
+            }
             TimerKind::CalendarMidnightRollover => self.calendar.on_midnight_fired(attempt),
             TimerKind::MediaPauseIdleGrace => {
                 if self.media.on_pause_grace_fired(attempt) {
@@ -1738,6 +1814,7 @@ impl NotchMachine {
         let mut effects = self.cancel_all_timers();
         self.dismissed = false;
         self.prewarmed_surface = false;
+        self.gpu_released = false;
         self.phase = NotchPhase::ExpandedNotch;
         let (width, height) = NotchDimensions::overlay_canvas_size();
         effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: false });
@@ -1804,7 +1881,9 @@ impl NotchMachine {
 
     fn enter_compact_pill(&mut self) -> Effects<PlatformCommand> {
         self.prewarmed_surface = false;
+        self.gpu_released = false;
         let mut effects = self.cancel_deep_dormant();
+        effects.extend(self.cancel_gpu_release());
         effects.extend(self.cancel_hover_leave());
         effects.extend(self.cancel_hover_enter());
         effects.extend(self.cancel_synthetic_hover());
@@ -1824,6 +1903,7 @@ impl NotchMachine {
         self.prewarmed_surface = false;
         let mut effects = self.cancel_hover_leave();
         effects.extend(self.cancel_deep_dormant());
+        effects.extend(self.cancel_gpu_release());
         effects.extend(self.cancel_synthetic_hover());
         self.hovered = false;
         effects.extend(self.cancel_hover_enter());
@@ -1834,6 +1914,9 @@ impl NotchMachine {
         }
 
         self.phase = NotchPhase::WarmDormant;
+        // `EnterWarmDormant` keeps or recreates the retained surface, so a release that fired
+        // while the collapse was animating is no longer true.
+        self.gpu_released = false;
         let (width, height) = NotchDimensions::warm_dormant_canvas_size();
         effects.extend(self.unregister_shelf_paste_shortcut());
         effects.push(PlatformCommand::ReleaseOverlayKeys);
@@ -1852,6 +1935,7 @@ impl NotchMachine {
         self.phase = NotchPhase::DeepDormant;
         self.hovered = false;
         self.prewarmed_surface = false;
+        self.gpu_released = true;
         let _ = self.shelf.clear_thumbnails();
         self.media.on_deep_dormant();
         if reset_overlay_input {
@@ -1871,7 +1955,8 @@ impl NotchMachine {
     /// visible. `require_hover_delay` is false for the synthetic wake-armed path, whose own
     /// debounce already provides lead time even when the hover delay is zero.
     fn prewarm_for_wake(&mut self, require_hover_delay: bool) -> Effects<PlatformCommand> {
-        if self.phase != NotchPhase::DeepDormant
+        let released_warm = self.phase == NotchPhase::WarmDormant && self.gpu_released;
+        if (self.phase != NotchPhase::DeepDormant && !released_warm)
             || self.prewarmed_surface
             || self.display_suspended
             || self.is_fullscreen_auto_hidden()
@@ -1880,7 +1965,17 @@ impl NotchMachine {
             return Effects::none();
         }
         self.prewarmed_surface = true;
-        Effects::one(PlatformCommand::PrewarmOverlay)
+        self.gpu_released = false;
+        let mut effects = self.cancel_gpu_release();
+        if released_warm {
+            // A released warm shell has no surface. Create it at the expanded canvas during
+            // the hover delay so the grow's first frame does not also have to reconfigure a
+            // surface at the warm size.
+            let (width, height) = NotchDimensions::overlay_canvas_size();
+            effects.push(PlatformCommand::ResizeOverlay { width, height });
+        }
+        effects.push(PlatformCommand::PrewarmOverlay);
+        effects
     }
 
     /// Parks a prewarmed-but-never-shown surface after the pointer leaves or a wake is cancelled.
@@ -1889,7 +1984,8 @@ impl NotchMachine {
             return Effects::none();
         }
         self.prewarmed_surface = false;
-        Effects::one(PlatformCommand::ParkGpuSurface)
+        self.gpu_released = true;
+        Effects::one(PlatformCommand::ReleaseGpuSurface)
     }
 
     fn arm_hover_enter(&mut self) -> Effects<PlatformCommand> {
@@ -1903,13 +1999,38 @@ impl NotchMachine {
     }
 
     fn arm_deep_dormant(&mut self) -> Effects<PlatformCommand> {
+        let mut effects = self.arm_gpu_release();
         let attempt = self.deep_dormant_seq.next();
         self.pending_deep_dormant = Some(attempt);
-        Effects::one(PlatformCommand::ScheduleTimer {
+        effects.push(PlatformCommand::ScheduleTimer {
             kind: TimerKind::DeepDormant,
             attempt,
             delay: self.config.deep_dormant_timeout,
-        })
+        });
+        effects
+    }
+
+    /// Arms the short idle release that drops the Rune device while keeping the warm phase
+    /// and its caches. Re-arming replaces a stale deadline; the attempt token fences a late
+    /// completion from an earlier quiet window.
+    fn arm_gpu_release(&mut self) -> Effects<PlatformCommand> {
+        let mut effects = self.cancel_gpu_release();
+        // A DeepDormant quiet window that ends at or before the short release would park the
+        // same surface anyway; scheduling both would only leave a redundant wake behind.
+        if self.settings_open
+            || self.gpu_released
+            || self.config.deep_dormant_timeout <= GPU_RELEASE_DELAY
+        {
+            return effects;
+        }
+        let attempt = self.gpu_release_seq.next();
+        self.pending_gpu_release = Some(attempt);
+        effects.push(PlatformCommand::ScheduleTimer {
+            kind: TimerKind::GpuRelease,
+            attempt,
+            delay: GPU_RELEASE_DELAY,
+        });
+        effects
     }
 
     fn cancel_all_timers(&mut self) -> Effects<PlatformCommand> {
@@ -1917,6 +2038,7 @@ impl NotchMachine {
         effects.extend(self.cancel_synthetic_hover());
         effects.extend(self.cancel_hover_leave());
         effects.extend(self.cancel_deep_dormant());
+        effects.extend(self.cancel_gpu_release());
         effects
     }
 
@@ -1968,6 +2090,17 @@ impl NotchMachine {
             let _ = self.deep_dormant_seq.next();
             Effects::one(PlatformCommand::CancelTimer {
                 kind: TimerKind::DeepDormant,
+            })
+        } else {
+            Effects::none()
+        }
+    }
+
+    fn cancel_gpu_release(&mut self) -> Effects<PlatformCommand> {
+        if self.pending_gpu_release.take().is_some() {
+            let _ = self.gpu_release_seq.next();
+            Effects::one(PlatformCommand::CancelTimer {
+                kind: TimerKind::GpuRelease,
             })
         } else {
             Effects::none()

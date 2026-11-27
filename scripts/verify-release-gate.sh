@@ -303,6 +303,9 @@ if grep -q "^GATE_PEAK " "${LOG_FILE}"; then
 else
   echo "  (no GATE_PEAK lines)"
 fi
+
+# #63 reveal latency is advisory: warm retained shell vs the product's short GPU release.
+grep "^GATE_REVEAL_LATENCY " "${LOG_FILE}" || echo "  (no GATE_REVEAL_LATENCY line)"
 for stage in ${PEAK_STAGES}; do
   emit_peak_categories "${stage}"
 done

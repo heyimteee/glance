@@ -118,6 +118,10 @@ mod tests {
             background
                 .forwards_command(&PlatformCommand::SetOverlayInput(OverlayInputMode::Regions))
         );
+        // The GPU lifetime policy is not a key policy: a background gate/live harness must
+        // still observe the same idle release the user gets.
+        assert!(background.forwards_command(&PlatformCommand::ReleaseGpuSurface));
+        assert!(background.forwards_command(&PlatformCommand::ParkGpuSurface));
     }
 
     #[test]

@@ -2,9 +2,31 @@ use std::time::Duration;
 
 use glance_core::display::{DisplayGeometry, NotchDimensions, Rect};
 use glance_core::machine::{NotchConfig, NotchPhase, NotchSession, NotchTab};
+use glance_core::media::{MediaProvider, MediaTrack, PlaybackState, RepeatMode};
 use glance_core::platform::{
     FakePlatform, OverlayInputMode, PlatformCommand, PlatformEvent, TimerKind,
 };
+
+fn sample_track() -> MediaTrack {
+    MediaTrack {
+        provider: MediaProvider::AppleMusic,
+        source_bundle_id: MediaProvider::AppleMusic.bundle_id().map(str::to_string),
+        source_label: String::new(),
+        track_id: "track-1".into(),
+        title: "Midnight City".into(),
+        artist: "M83".into(),
+        album: String::new(),
+        duration_secs: 243.0,
+        position_secs: 45.0,
+        position_timestamp_secs: 1_000.0,
+        position_known: true,
+        playback_state: PlaybackState::Playing,
+        playback_rate: 1.0,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        artwork_key: None,
+    }
+}
 
 fn macbook_display() -> DisplayGeometry {
     DisplayGeometry {
@@ -73,7 +95,352 @@ fn startup_enters_warm_dormant_with_passive_edge_monitor_and_deep_dormant_timer(
         .pending_timer(TimerKind::DeepDormant)
         .expect("deep-dormant one-shot timer must be scheduled on WarmDormant entry");
     assert_eq!(delay, Duration::from_secs(60));
-    assert_eq!(session.platform().pending_timers().len(), 1);
+    let (_, release_delay) = session
+        .platform()
+        .pending_timer(TimerKind::GpuRelease)
+        .expect("short GPU-release timer must accompany the warm surface");
+    assert_eq!(release_delay, glance_core::machine::GPU_RELEASE_DELAY);
+    assert_eq!(session.platform().pending_timers().len(), 2);
+}
+
+#[test]
+fn warm_dormant_arms_the_gpu_release_before_deep_dormant() {
+    let session = NotchSession::start(
+        NotchConfig::default(),
+        FakePlatform::new(vec![macbook_display()]),
+    );
+
+    let (_, release_delay) = session
+        .platform()
+        .pending_timer(TimerKind::GpuRelease)
+        .expect("WarmDormant must arm the short GPU release timer");
+    assert_eq!(release_delay, glance_core::machine::GPU_RELEASE_DELAY);
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::DeepDormant)
+            .is_some(),
+        "the long DeepDormant timer still owns cache trimming"
+    );
+}
+
+#[test]
+fn the_gpu_release_releases_the_device_but_stays_warm_dormant() {
+    let mut session = NotchSession::start(
+        NotchConfig::default(),
+        FakePlatform::new(vec![macbook_display()]),
+    );
+    let (deep_attempt, _) = session
+        .platform()
+        .pending_timer(TimerKind::DeepDormant)
+        .expect("deep-dormant timer");
+    let (stale_release_attempt, _) = session
+        .platform()
+        .pending_timer(TimerKind::GpuRelease)
+        .expect("gpu-release timer");
+    session.platform_mut().clear_commands();
+
+    let fired = session
+        .platform_mut()
+        .fire_timer(TimerKind::GpuRelease)
+        .expect("gpu-release timer fires");
+    session.dispatch(fired);
+
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(session.platform().gpu_parked());
+    assert!(!session.platform().surface_warm());
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::ReleaseGpuSurface)
+    );
+    assert!(
+        !session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::TrimEphemeralCaches),
+        "the short release drops the device but keeps the caches a re-reveal can reuse"
+    );
+    assert_eq!(session.platform().cache_trim_count(), 0);
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::DeepDormant)
+            .is_some_and(|(attempt, _)| attempt == deep_attempt),
+        "the long deep dormant trim remains armed"
+    );
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::GpuRelease)
+            .is_none()
+    );
+
+    // A stale completion cannot release a second time or move the phase.
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::TimerFired {
+        kind: TimerKind::GpuRelease,
+        attempt: stale_release_attempt,
+    });
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(session.platform().commands().is_empty());
+}
+
+#[test]
+fn a_pending_reveal_cancels_the_release_and_an_early_leave_rewarms_it() {
+    let mut session = NotchSession::start(
+        NotchConfig::default(),
+        FakePlatform::new(vec![macbook_display()]),
+    );
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::GpuRelease)
+            .is_none(),
+        "a hover that may expand must not race the release"
+    );
+
+    let fired = session
+        .platform_mut()
+        .fire_timer(TimerKind::HoverEnter)
+        .expect("hover-enter timer fires");
+    session.dispatch(fired);
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+    assert!(!session.platform().gpu_parked());
+
+    session.dispatch(PlatformEvent::EscapePressed);
+    // Escape's dismissal latch is cleared by a real pointer leave, exactly as a user's cursor
+    // moving away would.
+    session.dispatch(PlatformEvent::PointerLeftNotch);
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(session.platform().surface_warm());
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::GpuRelease)
+            .is_some(),
+        "collapsing back to WarmDormant re-arms the short release"
+    );
+
+    // A brief brush that never reaches the hover delay cancels the release while the pointer
+    // is inside, then re-arms it once the pointer leaves.
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::GpuRelease)
+            .is_none()
+    );
+    session.dispatch(PlatformEvent::PointerLeftNotch);
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::GpuRelease)
+            .is_some()
+    );
+    assert!(!session.platform().gpu_parked());
+}
+
+#[test]
+fn a_released_warm_reveal_primes_the_expanded_canvas_before_the_prewarm() {
+    let mut session = NotchSession::start(
+        NotchConfig::default(),
+        FakePlatform::new(vec![macbook_display()]),
+    );
+    let released = session
+        .platform_mut()
+        .fire_timer(TimerKind::GpuRelease)
+        .expect("release fires");
+    session.dispatch(released);
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(session.platform().gpu_parked());
+    session.platform_mut().clear_commands();
+
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    let log = session.platform().commands();
+    let resize = log
+        .iter()
+        .position(|command| {
+            matches!(
+                command,
+                PlatformCommand::ResizeOverlay { width, height }
+                    if (*width, *height) == NotchDimensions::overlay_canvas_size()
+            )
+        })
+        .expect("a released warm reveal resizes to the expanded canvas while prewarming");
+    let prewarm = log
+        .iter()
+        .position(|command| matches!(command, PlatformCommand::PrewarmOverlay))
+        .expect("prewarm");
+    assert!(
+        resize < prewarm,
+        "the expanded canvas must exist before the surface is created: {log:?}"
+    );
+}
+
+#[test]
+fn a_brief_brush_after_the_release_keeps_the_three_second_grace_then_releases_again() {
+    let mut session = NotchSession::start(
+        NotchConfig::default(),
+        FakePlatform::new(vec![macbook_display()]),
+    );
+    let release = session
+        .platform_mut()
+        .fire_timer(TimerKind::GpuRelease)
+        .expect("first release");
+    session.dispatch(release);
+    assert!(session.platform().gpu_parked());
+
+    // The brush prewarms a fresh surface, leaves before the hover delay, and re-arms the
+    // short grace. The panel stays warm for the grace, then the reused deadline parks it.
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(session.platform().surface_warm());
+    session.dispatch(PlatformEvent::PointerLeftNotch);
+    assert!(!session.platform().gpu_parked());
+    let fired = session
+        .platform_mut()
+        .fire_timer(TimerKind::GpuRelease)
+        .expect("grace re-armed");
+    session.dispatch(fired);
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(session.platform().gpu_parked());
+    assert!(!session.platform().surface_warm());
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::GpuRelease)
+            .is_none()
+    );
+}
+
+#[test]
+fn drag_in_and_compact_media_cancel_the_release() {
+    let mut session = NotchSession::start(
+        NotchConfig::default(),
+        FakePlatform::new(vec![macbook_display()]),
+    );
+    session.platform_mut().clear_commands();
+
+    session.dispatch(PlatformEvent::DragEnteredNotch);
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::GpuRelease)
+            .is_none(),
+        "a file drag opens the Shelf and must keep the surface"
+    );
+    assert!(!session.platform().gpu_parked());
+
+    session.dispatch(PlatformEvent::DragLeftNotch);
+    session.dispatch(PlatformEvent::EscapePressed);
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(session.platform().surface_warm());
+
+    // Playback wakes the compact pill from the warm dormant shell: the visible pill owns the
+    // surface, so the release is cancelled.
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(sample_track()));
+    assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::GpuRelease)
+            .is_none()
+    );
+
+    // Playback stops, the pill becomes dormant again, and the release is armed afresh.
+    session.dispatch(PlatformEvent::MediaPlaybackCleared);
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::GpuRelease)
+            .is_some()
+    );
+}
+
+#[test]
+fn settings_sharing_the_device_pauses_the_release_until_it_closes() {
+    let mut session = NotchSession::start(
+        NotchConfig::default(),
+        FakePlatform::new(vec![macbook_display()]),
+    );
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::GpuRelease)
+            .is_some()
+    );
+
+    session.dispatch(PlatformEvent::SettingsVisibilityChanged { open: true });
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::GpuRelease)
+            .is_none(),
+        "an open Settings window shares the overlay device; releasing it cannot free the pool"
+    );
+    assert!(!session.platform().gpu_parked());
+    assert!(session.platform().surface_warm());
+
+    session.dispatch(PlatformEvent::SettingsVisibilityChanged { open: false });
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::GpuRelease)
+            .is_some(),
+        "closing Settings resumes the quiet-window release"
+    );
+
+    // Repeated visibility events are idempotent and never reschedule a live deadline.
+    let (attempt, _) = session
+        .platform()
+        .pending_timer(TimerKind::GpuRelease)
+        .expect("release timer");
+    session.dispatch(PlatformEvent::SettingsVisibilityChanged { open: false });
+    assert_eq!(
+        session.platform().pending_timer(TimerKind::GpuRelease),
+        Some((attempt, glance_core::machine::GPU_RELEASE_DELAY))
+    );
+
+    let fired = session
+        .platform_mut()
+        .fire_timer(TimerKind::GpuRelease)
+        .expect("release fires");
+    session.dispatch(fired);
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(session.platform().gpu_parked());
+
+    // Opening Settings after the release does not produce a stale deadline.
+    session.dispatch(PlatformEvent::SettingsVisibilityChanged { open: true });
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::GpuRelease)
+            .is_none()
+    );
+}
+
+#[test]
+fn force_deep_dormant_cancels_the_short_release() {
+    let mut session = NotchSession::start(
+        NotchConfig::default(),
+        FakePlatform::new(vec![macbook_display()]),
+    );
+    session.dispatch(PlatformEvent::ForceDeepDormant);
+    assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::GpuRelease)
+            .is_none()
+    );
+    assert!(!session.machine().has_pending_timers());
 }
 
 #[test]
