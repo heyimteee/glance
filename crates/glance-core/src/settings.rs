@@ -85,6 +85,22 @@ pub const MEMORY_REFRESH_SECS: f64 = 1.0;
 /// Neutral placeholder shown as `CURRENT FOOTPRINT` until the settle sample lands.
 pub const MEASURING_FOOTPRINT_LABEL: &str = "Measuring…";
 
+/// Explicit cockpit annotation when the Settings-open budget is exceeded.
+pub const OVER_BUDGET_LABEL: &str = "Over 55 MB budget";
+
+/// LEAP signal line. At 720 pt the full sentence truncates, so the narrow copy reports the same
+/// delta in MB; the full sentence stays at 1100 pt.
+pub fn unaccounted_delta_text(kb: i64, narrow: bool) -> String {
+    if narrow {
+        format!("Unaccounted {:+} MB since open", kb / 1024)
+    } else {
+        format!(
+            "Unaccounted Δ {:+} KB since open · growth is the leak signal.",
+            kb
+        )
+    }
+}
+
 /// Displayed application version; the release bump and this label move together.
 pub const APP_VERSION_LABEL: &str = "1.3.0";
 
@@ -1064,7 +1080,7 @@ impl SettingsSession {
 
     /// Re-arms the 1 Hz refresh when the Memory pane becomes the key window.
     pub fn enable_auto_refresh(&mut self, now: f64) {
-        if self.model.should_poll_telemetry() && self.auto_sample_due.is_none() {
+        if self.model.should_poll_telemetry() {
             self.auto_sample_due = Some(now + MEMORY_REFRESH_SECS);
         }
     }

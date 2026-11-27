@@ -13,15 +13,15 @@ use objc2::{
     msg_send, sel,
 };
 use objc2_app_kit::{
-    NSAppearance, NSBezierPath, NSBitmapImageFileType, NSBox, NSBoxType, NSButton, NSButtonType,
-    NSColor, NSControlStateValueOff, NSControlStateValueOn, NSFocusRingType, NSFontAttributeName,
-    NSForegroundColorAttributeName, NSImage, NSImageScaling, NSImageView, NSKernAttributeName,
-    NSLayoutAttribute, NSLayoutConstraintOrientation, NSLayoutPriorityDefaultHigh,
-    NSLayoutPriorityDefaultLow, NSLayoutPriorityRequired, NSLineBreakMode, NSPopUpButton,
-    NSScrollView, NSSegmentStyle, NSSegmentSwitchTracking, NSSegmentedControl, NSSlider,
-    NSStackView, NSStackViewDistribution, NSTableRowView, NSTextField, NSTitlePosition,
-    NSTrackingArea, NSTrackingAreaOptions, NSUserInterfaceLayoutOrientation, NSView,
-    NSViewBoundsDidChangeNotification, NSWindowStyleMask,
+    NSAppearance, NSAppearanceCustomization, NSBezierPath, NSBitmapImageFileType, NSBox, NSBoxType,
+    NSButton, NSButtonType, NSColor, NSControlStateValueOff, NSControlStateValueOn,
+    NSFocusRingType, NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSImageScaling,
+    NSImageView, NSKernAttributeName, NSLayoutAttribute, NSLayoutConstraintOrientation,
+    NSLayoutPriorityDefaultHigh, NSLayoutPriorityDefaultLow, NSLayoutPriorityRequired,
+    NSLineBreakMode, NSPopUpButton, NSScrollView, NSSegmentStyle, NSSegmentSwitchTracking,
+    NSSegmentedControl, NSSlider, NSStackView, NSStackViewDistribution, NSTableRowView,
+    NSTextField, NSTitlePosition, NSTrackingArea, NSTrackingAreaOptions,
+    NSUserInterfaceLayoutOrientation, NSView, NSViewBoundsDidChangeNotification, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSDictionary, NSNotificationCenter, NSNumber, NSPoint, NSRect,
@@ -900,7 +900,7 @@ impl NavCell {
 
 pub struct BarIvars {
     fraction: Cell<f64>,
-    role: u8,
+    role: Cell<u8>,
 }
 
 define_class!(
@@ -941,12 +941,13 @@ define_class!(
                 fill_radius,
                 fill_radius,
             );
-            let color = match self.ivars().role {
+            let color = match self.ivars().role.get() {
                 1 => palette.accent.alpha(0.85),
                 2 => palette.accent.alpha(0.62),
                 3 => palette.accent.alpha(0.42),
                 4 => palette.ink3,
                 5 => palette.sage,
+                6 => palette.clay,
                 _ => palette.accent,
             };
             color.color().setFill();
@@ -964,7 +965,7 @@ impl Bar {
     pub fn new(mtm: MainThreadMarker, fraction: f64, role: u8) -> Retained<Self> {
         let this = mtm.alloc().set_ivars(BarIvars {
             fraction: Cell::new(fraction),
-            role,
+            role: Cell::new(role),
         });
         // SAFETY: Initializing the allocated subclass with its superclass initializer.
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
@@ -977,6 +978,12 @@ impl Bar {
     pub fn set_fraction(&self, fraction: f64) {
         self.ivars().fraction.set(fraction.clamp(0.0, 1.0));
         self.setNeedsDisplayInRect(self.bounds());
+    }
+
+    pub fn set_role(&self, role: u8) {
+        if self.ivars().role.replace(role) != role {
+            self.setNeedsDisplayInRect(self.bounds());
+        }
     }
 }
 
@@ -1712,6 +1719,37 @@ pub fn set_ledger_active(
     }
 }
 
+pub fn set_window_for_appearance(window: &objc2_app_kit::NSWindow, dark: bool) {
+    // SAFETY: These are AppKit-linked appearance name constants.
+    let name = unsafe {
+        if dark {
+            objc2_app_kit::NSAppearanceNameDarkAqua
+        } else {
+            objc2_app_kit::NSAppearanceNameAqua
+        }
+    };
+    if let Some(appearance) = NSAppearance::appearanceNamed(name) {
+        window.setAppearance(Some(&appearance));
+    }
+}
+
+pub fn set_window_appearance(mtm: MainThreadMarker, dark: bool) {
+    if let Some(window) = crate::settings_window::WINDOW.with(|slot| {
+        slot.borrow().as_ref().and_then(|open| {
+            open.controller
+                .ivars()
+                .ui
+                .borrow()
+                .as_ref()
+                .map(|ui| ui.window.clone())
+        })
+    }) {
+        set_window_for_appearance(&window, dark);
+    } else {
+        set_app_appearance(mtm, dark);
+    }
+}
+
 pub fn set_app_appearance(mtm: MainThreadMarker, dark: bool) {
     let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
     // SAFETY: These are AppKit-linked appearance name constants.
@@ -1752,28 +1790,31 @@ pub fn reduce_motion_enabled() -> bool {
 }
 
 pub fn capture_window_png(window: &objc2_app_kit::NSWindow, path: &str) -> bool {
-    window.displayIfNeeded();
-    let Some(content) = window.contentView() else {
-        return false;
-    };
-    // SAFETY: `content` is a live view; reading its superview is a normal AppKit query.
-    let view = unsafe { content.superview() }.unwrap_or(content);
-    view.layoutSubtreeIfNeeded();
-    view.setNeedsDisplayInRect(view.bounds());
-    view.display();
-    let bounds = view.bounds();
-    let Some(rep) = view.bitmapImageRepForCachingDisplayInRect(bounds) else {
-        return false;
-    };
-    view.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
-    let props = NSDictionary::new();
-    // SAFETY: `rep` is a live bitmap representation; PNG encoding is a normal AppKit call.
-    let Some(data) =
-        (unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props) })
-    else {
-        return false;
-    };
-    data.writeToFile_atomically(&NSString::from_str(path), true)
+    // A capture creates several MB of autoreleased bitmap/PNG objects. The QA loop runs on the
+    // AppKit main thread outside a normal event turn, so without an explicit pool those objects
+    // accumulate until the process exits and swamp the memory readout being audited.
+    objc2::rc::autoreleasepool(|_pool| {
+        window.displayIfNeeded();
+        let Some(content) = window.contentView() else {
+            return false;
+        };
+        // SAFETY: `content` is a live view; reading its superview is a normal AppKit query.
+        let view = unsafe { content.superview() }.unwrap_or(content);
+        view.layoutSubtreeIfNeeded();
+        let bounds = view.bounds();
+        let Some(rep) = view.bitmapImageRepForCachingDisplayInRect(bounds) else {
+            return false;
+        };
+        view.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
+        let props = NSDictionary::new();
+        // SAFETY: `rep` is a live bitmap representation; PNG encoding is a normal AppKit call.
+        let Some(data) =
+            (unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props) })
+        else {
+            return false;
+        };
+        data.writeToFile_atomically(&NSString::from_str(path), true)
+    })
 }
 
 pub fn timer_invalidate(timer: &NSTimer) {

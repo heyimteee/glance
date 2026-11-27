@@ -17,10 +17,10 @@ use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSBox, NSColor, NSControlTextEditingDelegate, NSLayoutConstraintOrientation,
-    NSLayoutYAxisAnchor, NSScrollView, NSTableView, NSTableViewDataSource, NSTableViewDelegate,
-    NSTableViewSelectionHighlightStyle, NSTableViewStyle, NSView, NSWindowDelegate,
-    NSWindowStyleMask, NSWorkspace,
+    NSApplication, NSApplicationActivationOptions, NSBox, NSColor, NSControlTextEditingDelegate,
+    NSLayoutConstraintOrientation, NSLayoutYAxisAnchor, NSRunningApplication, NSScrollView,
+    NSTableView, NSTableViewDataSource, NSTableViewDelegate, NSTableViewSelectionHighlightStyle,
+    NSTableViewStyle, NSView, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{NSIndexSet, NSNotification, NSString, NSTimer, NSURL};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
@@ -189,6 +189,7 @@ struct Ui {
 
 struct ControllerIvars {
     id: u64,
+    qa_force_active: Cell<bool>,
     status: SettingsWindowStatus,
     session: RefCell<SettingsSession>,
     ui: RefCell<Option<Ui>>,
@@ -472,12 +473,7 @@ define_class!(
         fn timer_fired(&self, _timer: &NSTimer) {
             *self.ivars().timer.borrow_mut() = None;
             let now = self.now();
-            let active = self
-                .ivars()
-                .ui
-                .borrow()
-                .as_ref()
-                .is_some_and(|ui| ui.window.isKeyWindow());
+            let active = self.window_is_active();
             self.ivars()
                 .session
                 .borrow_mut()
@@ -509,6 +505,12 @@ define_class!(
         fn clip_bounds_changed(&self, _notification: &NSNotification) {
             self.update_scroll_edge();
         }
+
+        #[unsafe(method(windowDidResize:))]
+        fn window_did_resize(&self, _notification: &NSNotification) {
+            self.apply_snapshot();
+            self.update_scroll_edge();
+        }
     }
 );
 
@@ -518,6 +520,7 @@ impl SettingsWindowController {
         let id = WINDOW_ID.fetch_add(1, Ordering::Relaxed) + 1;
         let this = mtm.alloc().set_ivars(ControllerIvars {
             id,
+            qa_force_active: Cell::new(false),
             status: status.clone(),
             session: RefCell::new(SettingsSession::new(request.config.clone())),
             ui: RefCell::new(None),
@@ -601,6 +604,9 @@ impl SettingsWindowController {
         window.setTitlebarAppearsTransparent(true);
         window.setTitlebarSeparatorStyle(objc2_app_kit::NSTitlebarSeparatorStyle::None);
         window.setBackgroundColor(Some(&palette.canvas.color()));
+        if let Some(dark) = theme::qa_dark_override() {
+            views::set_window_for_appearance(&window, dark);
+        }
         window.setOpaque(true);
         split.view().setWantsLayer(false);
         window.setMinSize(NSSize::new(WINDOW_MIN_W, WINDOW_MIN_H));
@@ -825,17 +831,39 @@ impl SettingsWindowController {
             .constraintEqualToAnchor_constant(&page_scroll.trailingAnchor(), 24.0)
             .setActive(true);
 
-        // Panes -----------------------------------------------------------------------------------
-        let (general_view, general) =
-            pages::build_general(mtm, self, &self.ivars().session.borrow());
-        let (media_view, media) = pages::build_media(mtm, self, &self.ivars().session.borrow());
-        let (memory_view, memory) = pages::build_memory(mtm, self, &self.ivars().session.borrow());
-        let focus_chains = [
-            general.focus_chain.clone(),
-            media.focus_chain.clone(),
-            memory.focus_chain.clone(),
-        ];
+        // Panes are built lazily. Settings opens on one tab; retaining the other two view trees
+        // costs several MB for content the user has not asked to see. Switching builds the pane
+        // on demand and keeps it for instant return.
         let initial_index = tab_index(request.tab);
+        let (initial_view, general, media, memory) = {
+            let session = self.ivars().session.borrow();
+            match initial_index {
+                0 => {
+                    let (view, handles) = pages::build_general(mtm, self, &session);
+                    (view, Some(handles), None, None)
+                }
+                1 => {
+                    let (view, handles) = pages::build_media(mtm, self, &session);
+                    (view, None, Some(handles), None)
+                }
+                _ => {
+                    let (view, handles) = pages::build_memory(mtm, self, &session);
+                    (view, None, None, Some(handles))
+                }
+            }
+        };
+        let mut pages: [Option<Retained<NSView>>; 3] = std::array::from_fn(|_| None);
+        pages[initial_index] = Some(initial_view);
+        let mut focus_chains: [Vec<Retained<NSView>>; 3] = std::array::from_fn(|_| Vec::new());
+        if let Some(general) = general.as_ref() {
+            focus_chains[0] = general.focus_chain.clone();
+        }
+        if let Some(media) = media.as_ref() {
+            focus_chains[1] = media.focus_chain.clone();
+        }
+        if let Some(memory) = memory.as_ref() {
+            focus_chains[2] = memory.focus_chain.clone();
+        }
         *self.ivars().ui.borrow_mut() = Some(Ui {
             window: window.clone(),
             table: table.clone(),
@@ -843,12 +871,12 @@ impl SettingsWindowController {
             sidebar_phase: footer_phase.clone(),
             sidebar_phase_dot: footer_dot,
             page_scroll,
-            pages: [Some(general_view), Some(media_view), Some(memory_view)],
+            pages,
             doc_widths: std::array::from_fn(|_| None),
             pane: usize::MAX,
-            general: Some(general),
-            media: Some(media),
-            memory: Some(memory),
+            general,
+            media,
+            memory,
             focus_chains,
         });
 
@@ -882,6 +910,9 @@ impl SettingsWindowController {
     }
 
     fn window_is_active(&self) -> bool {
+        if self.ivars().qa_force_active.get() {
+            return true;
+        }
         let Some(mtm) = MainThreadMarker::new() else {
             return false;
         };
@@ -1025,7 +1056,7 @@ impl SettingsWindowController {
                 pages::update_media(media, &session);
             }
             if let Some(memory) = ui.memory.as_ref() {
-                pages::update_memory(memory, &session);
+                pages::update_memory(memory, &session, ui.window.frame().size.width < 900.0);
             }
             ui.sidebar_phase.set_text(phase_label(phase));
             ui.sidebar_phase_dot
@@ -1082,7 +1113,61 @@ impl SettingsWindowController {
         *self.ivars().timer.borrow_mut() = Some(timer);
     }
 
+    fn ensure_page(&self, index: usize) -> bool {
+        {
+            let guard = self.ivars().ui.borrow();
+            if guard
+                .as_ref()
+                .is_some_and(|ui| ui.pages.get(index).is_some_and(Option::is_some))
+            {
+                return true;
+            }
+        }
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        let (view, general, media, memory) = {
+            let session = self.ivars().session.borrow();
+            match index {
+                0 => {
+                    let (view, handles) = pages::build_general(mtm, self, &session);
+                    (view, Some(handles), None, None)
+                }
+                1 => {
+                    let (view, handles) = pages::build_media(mtm, self, &session);
+                    (view, None, Some(handles), None)
+                }
+                2 => {
+                    let (view, handles) = pages::build_memory(mtm, self, &session);
+                    (view, None, None, Some(handles))
+                }
+                _ => return false,
+            }
+        };
+        let mut guard = self.ivars().ui.borrow_mut();
+        let Some(ui) = guard.as_mut() else {
+            return false;
+        };
+        ui.pages[index] = Some(view);
+        if let Some(general) = general {
+            ui.focus_chains[0] = general.focus_chain.clone();
+            ui.general = Some(general);
+        }
+        if let Some(media) = media {
+            ui.focus_chains[1] = media.focus_chain.clone();
+            ui.media = Some(media);
+        }
+        if let Some(memory) = memory {
+            ui.focus_chains[2] = memory.focus_chain.clone();
+            ui.memory = Some(memory);
+        }
+        true
+    }
+
     fn attach_page(&self, index: usize) {
+        if !self.ensure_page(index) {
+            return;
+        }
         let (doc, scroll) = {
             let guard = self.ivars().ui.borrow();
             let Some(ui) = guard.as_ref() else {
@@ -1217,7 +1302,12 @@ impl SettingsWindowController {
     fn window_became_key(&self) {
         self.flash_scroller();
         self.update_scroll_edge();
+        if !self.window_is_active() {
+            return;
+        }
         let tab = self.ivars().session.borrow().model().active_tab();
+        let now = self.now();
+        self.ivars().session.borrow_mut().enable_auto_refresh(now);
         if tab == SettingsTab::MemoryAndPerformance && !self.ivars().session.borrow().is_measuring()
         {
             self.ivars().session.borrow_mut().refresh_telemetry();
@@ -1237,14 +1327,22 @@ impl SettingsWindowController {
         else {
             return;
         };
+        let qa = std::env::var_os("GLANCE_SETTINGS_QA_DIR").is_some();
         if focused {
             let _ = focus::begin_settings_focus();
             let mtm = MainThreadMarker::new();
             if let Some(mtm) = mtm {
                 let app = NSApplication::sharedApplication(mtm);
                 app.activate();
+                if qa {
+                    self.ivars().qa_force_active.set(true);
+                }
             }
             window.makeKeyAndOrderFront(None);
+            if qa {
+                window.makeKeyWindow();
+                qa_activate_app();
+            }
         } else {
             window.orderFrontRegardless();
         }
@@ -1372,6 +1470,11 @@ impl SettingsWindowController {
     /// Forces the window's pane for the offscreen/debug QA harness.
     #[allow(dead_code)]
     fn qa_select_pane(&self, index: usize) {
+        if self.ivars().session.borrow().model().active_tab()
+            == tab_from_index(index).unwrap_or(SettingsTab::General)
+        {
+            return;
+        }
         self.show_pane(index);
     }
 
@@ -1460,6 +1563,10 @@ impl SettingsWindowController {
         };
         let max = (document.bounds().size.height - clip.bounds().size.height).max(0.0);
         let y = if bottom { max } else { 0.0 };
+        if (clip.bounds().origin.y - y).abs() < 0.5 {
+            self.update_scroll_edge();
+            return;
+        }
         clip.scrollToPoint(NSPoint::new(0.0, y));
         // SAFETY: The shared scroll view is live; `reflectScrolledClipView:` is its own method.
         let _: () = unsafe { msg_send![&*scroll, reflectScrolledClipView: &*clip] };
@@ -1616,6 +1723,41 @@ pub fn window_number() -> Option<u32> {
 
 // QA harness helpers ---------------------------------------------------------------------------
 
+/// QA-only: a QA screenshot child is launched as an accessory (`LSUIElement`), so AppKit will
+/// not draw key-window traffic lights or deliver focus events until it is activated. Activation
+/// keeps the accessory policy (no Dock tile) and never runs in normal Glance: Settings must not
+/// take activation by itself (#48).
+#[allow(dead_code)]
+pub fn qa_activate_app() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    app.activate();
+    let current = NSRunningApplication::currentApplication();
+    // `ignoringOtherApps` is deprecated on macOS 14 but is still the only way a harness-launched
+    // accessory process can take the foreground from a terminal; it is QA-only and never runs in
+    // normal Glance.
+    #[allow(deprecated)]
+    let options = NSApplicationActivationOptions::ActivateAllWindows
+        | NSApplicationActivationOptions::ActivateIgnoringOtherApps;
+    let _ = current.activateWithOptions(options);
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    if let Some(controller) = controller {
+        controller.ivars().qa_force_active.set(true);
+        if let Some(window) = controller
+            .ivars()
+            .ui
+            .borrow()
+            .as_ref()
+            .map(|ui| ui.window.clone())
+        {
+            window.makeKeyAndOrderFront(None);
+            window.makeKeyWindow();
+        }
+    }
+}
+
 #[allow(dead_code)]
 pub fn qa_select_pane(index: usize) {
     let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
@@ -1633,10 +1775,113 @@ pub fn qa_resize(width: f64, height: f64) {
 }
 
 #[allow(dead_code)]
-pub fn qa_set_appearance(dark: bool) {
-    if let Some(mtm) = MainThreadMarker::new() {
-        views::set_app_appearance(mtm, dark);
+pub fn qa_active_tab() -> Option<usize> {
+    WINDOW.with(|slot| {
+        let guard = slot.borrow();
+        let open = guard.as_ref()?;
+        Some(tab_index(
+            open.controller
+                .ivars()
+                .session
+                .borrow()
+                .model()
+                .active_tab(),
+        ))
+    })
+}
+
+#[allow(dead_code)]
+pub fn qa_display_titles() -> Vec<String> {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    let Some(controller) = controller else {
+        return Vec::new();
+    };
+    let guard = controller.ivars().ui.borrow();
+    let Some(ui) = guard.as_ref() else {
+        return Vec::new();
+    };
+    let Some(general) = ui.general.as_ref() else {
+        return Vec::new();
+    };
+    (0..general.display_popup.numberOfItems())
+        .map(|index| general.display_popup.itemTitleAtIndex(index).to_string())
+        .collect()
+}
+
+#[allow(dead_code)]
+pub fn qa_sample_memory_now() {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    if let Some(controller) = controller {
+        let should = controller
+            .ivars()
+            .session
+            .borrow()
+            .model()
+            .should_poll_telemetry();
+        let before = controller
+            .ivars()
+            .session
+            .borrow()
+            .model()
+            .telemetry()
+            .footprint_mb();
+        let sampled = controller.ivars().session.borrow_mut().refresh_telemetry();
+        let after = controller
+            .ivars()
+            .session
+            .borrow()
+            .model()
+            .telemetry()
+            .footprint_mb();
+        eprintln!(
+            "QA_SAMPLE should={should} before={before:.1} after={after:.1} sampled={sampled}"
+        );
+        if sampled {
+            controller.ivars().status.set_pending(false);
+            controller.apply_snapshot();
+            controller.publish_status();
+        }
     }
+}
+
+#[allow(dead_code)]
+pub fn qa_inject_memory_mb(mb: f64) {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    let Some(controller) = controller else {
+        return;
+    };
+    let mut session = controller.ivars().session.borrow_mut();
+    let mut sample = session.model().telemetry().clone();
+    sample.footprint_bytes = (mb * glance_core::telemetry::MIB) as u64;
+    sample.footprint_peak_bytes = sample.footprint_peak_bytes.max(sample.footprint_bytes);
+    sample.resident_bytes = sample.footprint_bytes;
+    sample.unaccounted_bytes = Some(sample.footprint_bytes as i64);
+    session.model_mut().update_telemetry(sample);
+    drop(session);
+    controller.apply_snapshot();
+    controller.publish_status();
+}
+
+#[allow(dead_code)]
+pub fn qa_set_appearance(dark: bool) {
+    theme::set_qa_dark(Some(dark));
+    if let Some(mtm) = MainThreadMarker::new() {
+        views::set_window_appearance(mtm, dark);
+    }
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    if let Some(controller) = controller {
+        controller.apply_snapshot();
+    }
+}
+
+/// QA-only: set the app appearance before the Settings window exists, so a light-theme capture
+/// does not pay a full runtime appearance transition.
+#[allow(dead_code)]
+pub fn qa_prepare_appearance(dark: bool) {
+    // Window-local: `configure` applies this to the Settings window only. Never repaint the
+    // whole accessory app for a light capture (that allocates a second appearance pass and
+    // makes the process look like it leaked ~20 MB).
+    theme::set_qa_dark(Some(dark));
 }
 
 #[allow(dead_code)]

@@ -9,9 +9,9 @@ use glance_core::media_adapter::{MediaHelperInfo, MediaHelperStatus};
 use glance_core::motion::MotionSpeedTier;
 use glance_core::platform::SettingsTab;
 use glance_core::settings::{
-    CalendarCallToAction, SettingsAction, SettingsLightUsage, SettingsSession, StatusTone,
-    calendar_presentation, display_selection, media_helper_presentation, memory_presentation,
-    motion_presentation, tab_header, tab_index,
+    CalendarCallToAction, OVER_BUDGET_LABEL, SettingsAction, SettingsLightUsage, SettingsSession,
+    StatusTone, calendar_presentation, display_selection, media_helper_presentation,
+    memory_presentation, motion_presentation, tab_header, tab_index, unaccounted_delta_text,
 };
 use glance_core::telemetry::MemoryTelemetry;
 
@@ -460,4 +460,27 @@ fn an_inactive_window_stops_the_visible_refresh_but_keeps_the_settle_sample() {
     assert_eq!(session.next_deadline(), Some(4.0));
     assert!(session.poll_with_auto(4.0, true));
     assert_eq!(samples.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn over_budget_memory_flags_health_and_the_narrow_delta_copy_stays_short() {
+    let mut session = SettingsSession::new(AppConfig::default())
+        .with_telemetry_sampler(Arc::new(move |phase, seq| telemetry(phase, seq, 173)));
+    session.open_on_tab(SettingsTab::MemoryAndPerformance, 0.0);
+    session.refresh_telemetry();
+    let memory = memory_presentation(&session);
+    assert_eq!(
+        memory.health,
+        glance_core::telemetry::BudgetHealth::OverBudget
+    );
+    assert!(memory.ratio >= 1.0);
+    assert_eq!(OVER_BUDGET_LABEL, "Over 55 MB budget");
+    assert_eq!(
+        unaccounted_delta_text(104_813, false),
+        "Unaccounted Δ +104813 KB since open · growth is the leak signal."
+    );
+    assert_eq!(
+        unaccounted_delta_text(104_813, true),
+        "Unaccounted +102 MB since open"
+    );
 }

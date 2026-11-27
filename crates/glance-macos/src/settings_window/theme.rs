@@ -130,9 +130,26 @@ impl Palette {
     }
 }
 
+thread_local! {
+    static QA_DARK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// QA-only appearance override so a light capture changes the Settings window, not the whole
+/// accessory process (and does not pay a full app-level appearance transition).
+pub fn set_qa_dark(dark: Option<bool>) {
+    QA_DARK.with(|slot| slot.set(dark));
+}
+
+pub fn qa_dark_override() -> Option<bool> {
+    QA_DARK.with(std::cell::Cell::get)
+}
+
 /// The app-level effective appearance drives both palettes (the prototype's contract).
 #[cfg(target_os = "macos")]
 pub fn is_dark() -> bool {
+    if let Some(dark) = qa_dark_override() {
+        return dark;
+    }
     use objc2::MainThreadMarker;
     use objc2_app_kit::NSApplication;
     let Some(mtm) = MainThreadMarker::new() else {

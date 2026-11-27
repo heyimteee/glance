@@ -1087,8 +1087,9 @@ fn pacing_probe_enabled() -> bool {
 }
 
 fn background_mode() -> BackgroundMode {
+    let qa_background = std::env::args().any(|arg| arg == "--settings-qa-background");
     BackgroundMode::from_signals(
-        std::env::var_os("GLANCE_BACKGROUND").is_some(),
+        std::env::var_os("GLANCE_BACKGROUND").is_some() || qa_background,
         std::env::var_os("GLANCE_RELEASE_GATE").is_some()
             || std::env::var_os("GLANCE_GATE_MODE").is_some(),
     )
@@ -1104,6 +1105,28 @@ fn open_or_focus_settings_from_overlay(
     live_phase: &Arc<AtomicU8>,
     tab: SettingsTab,
 ) {
+    // QA-only: open directly on the captured pane so a screenshot child never pays a runtime
+    // pane switch before its first sample.
+    let tab = std::env::args()
+        .position(|arg| arg == "--settings-qa-state")
+        .and_then(|index| std::env::args().nth(index + 1))
+        .map_or(tab, |state| {
+            if state.contains("-focus-") {
+                if state.contains("primary-memory") {
+                    SettingsTab::MemoryAndPerformance
+                } else {
+                    SettingsTab::General
+                }
+            } else if state.starts_with("evidence-memory") {
+                SettingsTab::MemoryAndPerformance
+            } else {
+                match state.split('-').nth(1).unwrap_or("general") {
+                    "media" => SettingsTab::MediaAndCalendar,
+                    "memory" => SettingsTab::MemoryAndPerformance,
+                    _ => SettingsTab::General,
+                }
+            }
+        });
     let slot = Arc::clone(settings_slot);
     let slot_for_close = Arc::clone(settings_slot);
     let phase_atomic = Arc::clone(live_phase);
@@ -1950,6 +1973,12 @@ fn install_overlay_drop_target(
 }
 
 fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
+    #[cfg(target_os = "macos")]
+    if let Some(index) = std::env::args().position(|arg| arg == "--settings-qa-appearance")
+        && let Some(value) = std::env::args().nth(index + 1)
+    {
+        glance_macos::settings_window::qa_prepare_appearance(value == "dark");
+    }
     let live_phase = Arc::new(AtomicU8::new(encode_phase(NotchPhase::WarmDormant)));
     let settings_slot: SettingsWindowSlot = Arc::new(Mutex::new(None));
     let (config_store, initial_config) = load_runtime_config();
@@ -2073,6 +2102,50 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
         });
     }
 
+    // Manual live check: `--open-settings memory|general` opens the real Settings window
+    // without any capture/QA instrumentation, so footprint and CPU can be measured externally.
+    #[cfg(target_os = "macos")]
+    if let Some(index) = std::env::args().position(|arg| arg == "--open-settings") {
+        let tab = std::env::args()
+            .nth(index + 1)
+            .unwrap_or_else(|| String::from("general"));
+        let capture_path = std::env::args()
+            .position(|arg| arg == "--open-settings-capture")
+            .and_then(|index| std::env::args().nth(index + 1));
+        let open_overlay = overlay.clone();
+        let open_slot = Arc::clone(&settings_slot);
+        if let Err(err) = std::thread::Builder::new()
+            .name("glance-open-settings".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_millis(2000));
+                open_overlay.update(move |state, tx| {
+                    let action = if tab == "memory" {
+                        TrayAction::OpenMemoryMonitor
+                    } else {
+                        TrayAction::OpenSettings
+                    };
+                    let _ = state.dispatch(PlatformEvent::TrayAction(action), tx);
+                });
+                if let Some(path) = capture_path {
+                    std::thread::sleep(Duration::from_secs(7));
+                    eprintln!(
+                        "OPEN_SETTINGS status={:?}",
+                        settings_status(&open_slot).map(|status| (
+                            status.is_open(),
+                            status.is_visible(),
+                            status.is_ready()
+                        ))
+                    );
+                    open_overlay.update(move |_state, _tx| {
+                        let _captured = glance_macos::settings_window::qa_capture(&path);
+                    });
+                }
+            })
+        {
+            eprintln!("glance: failed to spawn open-settings thread: {err}");
+        }
+    }
+
     // Test-only native Settings QA: `GLANCE_SETTINGS_QA_DIR` opens the real window, captures
     // the audited light/dark pane set at 720 and 1100 pt, closes it, and quits. Never enabled in
     // normal runs.
@@ -2086,6 +2159,13 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
     #[cfg(target_os = "macos")]
     let measure_settings = std::env::var_os("GLANCE_SETTINGS_MEASURE").is_some();
     #[cfg(target_os = "macos")]
+    let qa_state = std::env::var("GLANCE_SETTINGS_QA_STATE").ok().or_else(|| {
+        let args: Vec<String> = std::env::args().collect();
+        args.iter()
+            .position(|arg| arg == "--settings-qa-state")
+            .and_then(|index| args.get(index + 1).cloned())
+    });
+    #[cfg(target_os = "macos")]
     if let Some(dir) = qa_dir {
         let qa_overlay = overlay.clone();
         let qa_slot = Arc::clone(&settings_slot);
@@ -2094,6 +2174,57 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
             .name("glance-settings-qa".into())
             .spawn(move || {
                 std::thread::sleep(Duration::from_millis(1500));
+                if qa_state.is_none() && !measure_settings {
+                    // One fresh process per state: repeated in-process captures retain
+                    // WindowServer/bitmap caches and make the process look like a leak. The
+                    // parent only drives the audited, real-app child launches.
+                    let exe = std::env::current_exe().ok();
+                    let bundle = exe
+                        .as_ref()
+                        .and_then(|exe| exe.ancestors().nth(3))
+                        .map(std::path::Path::to_path_buf);
+                    if let Some(bundle) = bundle {
+                        let mut states = Vec::new();
+                        for (appearance, _dark) in [("light", false), ("dark", true)] {
+                            for pane in ["general", "media", "memory"] {
+                                for size in ["720x500", "1100x760"] {
+                                    for scroll in ["top", "bottom"] {
+                                        states.push(format!("{appearance}-{pane}-{size}-{scroll}"));
+                                    }
+                                }
+                            }
+                        }
+                        states.push(String::from("evidence-memory-overbudget-720"));
+                        for (appearance, _dark) in [("light", false), ("dark", true)] {
+                            for focus in ["switch", "preview", "primary-memory"] {
+                                states.push(format!("{appearance}-focus-{focus}-720"));
+                            }
+                        }
+                        for state in states {
+                            println!("GLANCE_SETTINGS_QA child={state}");
+                            let opened = std::process::Command::new("/usr/bin/open")
+                                .args(["-W", "-n"])
+                                .arg(&bundle)
+                                .arg("--args")
+                                .arg("--settings-qa-state")
+                                .arg(&state)
+                                .arg("--settings-qa-appearance")
+                                .arg(if state.starts_with("dark") {
+                                    "dark"
+                                } else {
+                                    "light"
+                                })
+                                .arg("--settings-qa-dir")
+                                .arg(&dir)
+                                .status();
+                            if let Err(err) = opened {
+                                eprintln!("glance: QA child launch failed: {err}");
+                            }
+                        }
+                        qa_app.quit();
+                        return;
+                    }
+                }
                 if measure_settings {
                     // Warm the notch's Metal path once, then park it, matching a live session
                     // that has used the overlay before opening Settings.
@@ -2104,7 +2235,18 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                     qa_overlay.update(|state, tx| {
                         let _ = state.dispatch(PlatformEvent::ForceDeepDormant, tx);
                     });
-                    std::thread::sleep(Duration::from_secs(2));
+                    let park_start = Instant::now();
+                    while park_start.elapsed() < Duration::from_secs(5) {
+                        if qa_overlay.window_number().is_none()
+                            && qa_overlay.surface_description().is_none()
+                        {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    std::thread::sleep(Duration::from_millis(3200));
+                    glance_macos::memory::trim_malloc_zones();
+                    std::thread::sleep(Duration::from_millis(400));
                 }
                 qa_overlay.update(|state, tx| {
                     let _ = state
@@ -2116,6 +2258,98 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(20));
+                }
+                if let Some(state) = qa_state {
+                    let mut appearance = String::from("light");
+                    let pane;
+                    let mut width = 720.0;
+                    let mut height = 500.0;
+                    let mut bottom = false;
+                    let mut focus: Option<String> = None;
+                    let mut over_budget = false;
+                    if state.contains("-focus-") {
+                        let (appearance_part, rest) =
+                            state.split_once("-focus-").unwrap_or(("light", "switch"));
+                        appearance = appearance_part.to_string();
+                        let kind = rest.split('-').next().unwrap_or("switch");
+                        focus = Some(kind.to_string());
+                        pane = if kind == "primary" { 2 } else { 0 };
+                    } else if state.starts_with("evidence-memory-overbudget") {
+                        over_budget = true;
+                        pane = 2;
+                    } else {
+                        let parts: Vec<&str> = state.split('-').collect();
+                        appearance = parts.first().copied().unwrap_or("light").to_string();
+                        pane = match parts.get(1).copied().unwrap_or("general") {
+                            "media" => 1,
+                            "memory" => 2,
+                            _ => 0,
+                        };
+                        if parts.get(2).copied() == Some("1100x760") {
+                            width = 1100.0;
+                            height = 760.0;
+                        }
+                        bottom = parts.get(3).copied() == Some("bottom");
+                    }
+                    let dark = appearance == "dark";
+                    eprintln!(
+                        "GLANCE_SETTINGS_QA_STATE active_before={:?} target={pane}",
+                        glance_macos::settings_window::qa_active_tab()
+                    );
+                    qa_overlay.update(move |_state, _tx| {
+                        glance_macos::settings_window::qa_activate_app();
+                        glance_macos::settings_window::qa_set_appearance(dark);
+                        glance_macos::settings_window::qa_select_pane(pane);
+                        glance_macos::settings_window::qa_resize(width, height);
+                        glance_macos::settings_window::qa_scroll(bottom);
+                    });
+                    std::thread::sleep(Duration::from_millis(1200));
+                    qa_overlay.update(|_state, _tx| {
+                        glance_macos::settings_window::qa_activate_app();
+                    });
+                    // The notch overlay's launch drawable is still mapped for ~9 s; sampling
+                    // before it unmaps reports its graphics footprint as Settings memory.
+                    std::thread::sleep(Duration::from_millis(10000));
+                    if let Some(kind) = focus {
+                        qa_overlay.update(move |_state, _tx| {
+                            glance_macos::settings_window::qa_focus(&kind);
+                        });
+                        std::thread::sleep(Duration::from_millis(2000));
+                    }
+                    if over_budget {
+                        qa_overlay.update(|_state, _tx| {
+                            glance_macos::settings_window::qa_inject_memory_mb(173.0);
+                        });
+                        std::thread::sleep(Duration::from_millis(250));
+                    } else {
+                        glance_macos::memory::trim_malloc_zones();
+                        std::thread::sleep(Duration::from_millis(250));
+                        qa_overlay.update(|_state, _tx| {
+                            glance_macos::settings_window::qa_sample_memory_now();
+                        });
+                        std::thread::sleep(Duration::from_millis(150));
+                    }
+                    let path = std::path::PathBuf::from(&dir).join(format!("{state}.png"));
+                    qa_overlay.update(move |_state, _tx| {
+                        let _captured =
+                            glance_macos::settings_window::qa_capture(&path.to_string_lossy());
+                    });
+                    std::thread::sleep(Duration::from_millis(250));
+                    qa_overlay.update(|_state, _tx| {
+                        glance_macos::settings_window::close_active();
+                    });
+                    std::thread::sleep(Duration::from_millis(500));
+                    println!("GLANCE_SETTINGS_QA_STATE done={state}");
+                    qa_app.quit();
+                    return;
+                }
+                if let Ok(once_path) = std::env::var("GLANCE_SETTINGS_CAPTURE_ONCE") {
+                    std::thread::sleep(Duration::from_secs(8));
+                    println!("GLANCE_CAPTURE_ONCE before");
+                    let _ = glance_macos::settings_window::qa_capture(&once_path);
+                    println!("GLANCE_CAPTURE_ONCE after");
+                    std::thread::sleep(Duration::from_secs(10));
+                    return;
                 }
                 if measure_settings {
                     println!("GLANCE_SETTINGS_MEASURE READY pid={}", std::process::id());
@@ -2148,63 +2382,127 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                 }
                 let root = std::path::PathBuf::from(dir);
                 drop(std::fs::create_dir_all(&root));
+                println!(
+                    "GLANCE_SETTINGS_QA displays={:?}",
+                    glance_macos::settings_window::qa_display_titles()
+                );
+                let wait_ready = || {
+                    let start = Instant::now();
+                    while start.elapsed() < Duration::from_secs(4) {
+                        if settings_status(&qa_slot).is_some_and(|status| status.is_ready()) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                };
+                let open_settings = || {
+                    qa_overlay.update(|state, tx| {
+                        let _ = state
+                            .dispatch(PlatformEvent::TrayAction(TrayAction::OpenMemoryMonitor), tx);
+                    });
+                    wait_ready();
+                };
+                let close_settings = || {
+                    qa_overlay.update(|_state, _tx| {
+                        glance_macos::settings_window::close_active();
+                    });
+                    std::thread::sleep(Duration::from_millis(1200));
+                };
+                let mut first_state = true;
                 let panes = ["general", "media", "memory"];
                 for (appearance, dark) in [("light", false), ("dark", true)] {
                     for (index, pane) in panes.iter().enumerate() {
                         for (size, width, height) in
                             [("720x500", 720.0, 500.0), ("1100x760", 1100.0, 760.0)]
                         {
-                            let root = root.clone();
+                            if !first_state {
+                                open_settings();
+                            }
+                            first_state = false;
                             let name = format!("{appearance}-{pane}-{size}");
+                            // Set up the state, then let the one-time AppKit compositor pool
+                            // reclaim before capturing. Without this settle, rapid QA captures
+                            // accumulate the pool/bitmaps and make the process look like a leak.
                             qa_overlay.update(move |_state, _tx| {
                                 glance_macos::settings_window::qa_set_appearance(dark);
                                 glance_macos::settings_window::qa_select_pane(index);
                                 glance_macos::settings_window::qa_resize(width, height);
                                 glance_macos::settings_window::qa_scroll(false);
-                                let top = root.join(format!("{name}-top.png"));
+                            });
+                            std::thread::sleep(Duration::from_millis(4600));
+                            let top = root.join(format!("{name}-top.png"));
+                            qa_overlay.update(move |_state, _tx| {
                                 let _captured = glance_macos::settings_window::qa_capture(
                                     &top.to_string_lossy(),
                                 );
                                 glance_macos::settings_window::qa_scroll(true);
-                                let bottom = root.join(format!("{name}-bottom.png"));
+                            });
+                            std::thread::sleep(Duration::from_millis(4600));
+                            let bottom = root.join(format!("{name}-bottom.png"));
+                            qa_overlay.update(move |_state, _tx| {
                                 let _captured = glance_macos::settings_window::qa_capture(
                                     &bottom.to_string_lossy(),
                                 );
                             });
-                            std::thread::sleep(Duration::from_millis(280));
+                            std::thread::sleep(Duration::from_millis(250));
+                            close_settings();
                         }
                     }
                 }
+                // Synthetic over-budget evidence: the normal process now settles at ~40 MB,
+                // so inject one 173 MB sample to prove the clay budget state renders.
+                open_settings();
+                std::thread::sleep(Duration::from_millis(4600));
                 qa_overlay.update(|_state, _tx| {
                     glance_macos::settings_window::qa_set_appearance(false);
-                    glance_macos::settings_window::qa_select_pane(0);
-                    glance_macos::settings_window::qa_resize(720.0, 500.0);
-                    glance_macos::settings_window::qa_focus("switch");
-                });
-                std::thread::sleep(Duration::from_millis(250));
-                let switch_path = root.join("light-focus-switch-720.png");
-                qa_overlay.update(move |_state, _tx| {
-                    let _captured =
-                        glance_macos::settings_window::qa_capture(&switch_path.to_string_lossy());
-                    glance_macos::settings_window::qa_focus("preview");
-                });
-                std::thread::sleep(Duration::from_millis(250));
-                let preview_path = root.join("light-focus-preview-720.png");
-                qa_overlay.update(move |_state, _tx| {
-                    let _captured =
-                        glance_macos::settings_window::qa_capture(&preview_path.to_string_lossy());
                     glance_macos::settings_window::qa_select_pane(2);
-                    glance_macos::settings_window::qa_focus("primary");
+                    glance_macos::settings_window::qa_resize(720.0, 500.0);
+                    glance_macos::settings_window::qa_inject_memory_mb(173.0);
                 });
-                std::thread::sleep(Duration::from_millis(250));
-                let primary_path = root.join("light-focus-primary-memory-720.png");
+                std::thread::sleep(Duration::from_millis(350));
+                let over_path = root.join("evidence-memory-overbudget-720.png");
                 qa_overlay.update(move |_state, _tx| {
                     let _captured =
-                        glance_macos::settings_window::qa_capture(&primary_path.to_string_lossy());
+                        glance_macos::settings_window::qa_capture(&over_path.to_string_lossy());
                 });
-                qa_overlay.update(|_state, _tx| {
-                    glance_macos::settings_window::close_active();
-                });
+                close_settings();
+
+                // Six focus states in both appearances.
+                for (appearance, dark) in [("light", false), ("dark", true)] {
+                    open_settings();
+                    qa_overlay.update(move |_state, _tx| {
+                        glance_macos::settings_window::qa_set_appearance(dark);
+                        glance_macos::settings_window::qa_select_pane(0);
+                        glance_macos::settings_window::qa_resize(720.0, 500.0);
+                        glance_macos::settings_window::qa_focus("switch");
+                    });
+                    std::thread::sleep(Duration::from_millis(500));
+                    let switch_path = root.join(format!("{appearance}-focus-switch-720.png"));
+                    qa_overlay.update(move |_state, _tx| {
+                        let _captured = glance_macos::settings_window::qa_capture(
+                            &switch_path.to_string_lossy(),
+                        );
+                        glance_macos::settings_window::qa_focus("preview");
+                    });
+                    std::thread::sleep(Duration::from_millis(400));
+                    let preview_path = root.join(format!("{appearance}-focus-preview-720.png"));
+                    qa_overlay.update(move |_state, _tx| {
+                        let _captured = glance_macos::settings_window::qa_capture(
+                            &preview_path.to_string_lossy(),
+                        );
+                        glance_macos::settings_window::qa_select_pane(2);
+                        glance_macos::settings_window::qa_focus("primary");
+                    });
+                    std::thread::sleep(Duration::from_millis(400));
+                    let primary_path =
+                        root.join(format!("{appearance}-focus-primary-memory-720.png"));
+                    qa_overlay.update(move |_state, _tx| {
+                        let _captured = glance_macos::settings_window::qa_capture(
+                            &primary_path.to_string_lossy(),
+                        );
+                    });
+                    close_settings();
+                }
                 std::thread::sleep(Duration::from_millis(700));
                 eprintln!("glance: Settings QA captures written to {}", root.display());
                 qa_app.quit();

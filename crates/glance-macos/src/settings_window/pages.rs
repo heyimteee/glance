@@ -17,6 +17,7 @@ use glance_core::settings::{
 use glance_core::telemetry::V1MemoryCeilings;
 
 use glance_core::settings::StatusTone;
+use glance_core::telemetry::BudgetHealth;
 
 use super::{SettingsSession, SettingsWindowController, theme, views};
 
@@ -939,8 +940,9 @@ pub fn update_media(pane: &MediaPane, session: &SettingsSession) {
 }
 
 /// Applies the live Memory snapshot.
-pub fn update_memory(pane: &MemoryPane, session: &SettingsSession) {
+pub fn update_memory(pane: &MemoryPane, session: &SettingsSession, narrow: bool) {
     let memory = memory_presentation(session);
+    let over_budget = memory.health == BudgetHealth::OverBudget;
     pane.footprint.set_text(&memory.footprint_label);
     pane.footprint.set_ink(if memory.measuring {
         theme::Ink::Secondary
@@ -948,8 +950,26 @@ pub fn update_memory(pane: &MemoryPane, session: &SettingsSession) {
         theme::Ink::Primary
     });
     pane.settled_note.set_text(memory.settled_note);
-    views::set_chip(&pane.phase_chip, &memory.phase_label, StatusTone::Accent);
-    pane.ceiling.set_text(&memory.ceiling_label);
+    views::set_chip(
+        &pane.phase_chip,
+        &memory.phase_label,
+        if over_budget {
+            StatusTone::Clay
+        } else {
+            StatusTone::Accent
+        },
+    );
+    pane.ceiling.set_text(if over_budget {
+        glance_core::settings::OVER_BUDGET_LABEL
+    } else {
+        &memory.ceiling_label
+    });
+    pane.ceiling.set_ink(if over_budget {
+        theme::Ink::Clay
+    } else {
+        theme::Ink::Tertiary
+    });
+    pane.bar.set_role(if over_budget { 6 } else { 0 });
     pane.bar.set_fraction(memory.ratio);
     pane.peak.set_text(&memory.peak);
     pane.resident.set_text(&memory.resident);
@@ -970,10 +990,11 @@ pub fn update_memory(pane: &MemoryPane, session: &SettingsSession) {
         .position(|item| item.active)
         .unwrap_or(1);
     views::set_ledger_active(&pane.ledger_dots, &pane.ledger_labels, active);
-    pane.delta.set_text(&format!(
-        "Unaccounted Δ {:+} KB since open · growth is the leak signal.",
-        memory.unaccounted_delta_kb
-    ));
+    pane.delta
+        .set_text(&glance_core::settings::unaccounted_delta_text(
+            memory.unaccounted_delta_kb,
+            narrow,
+        ));
     let _ = BUDGET_LEDGER_LABELS;
     let _ = V1MemoryCeilings::DEEP_DORMANT_MB;
     let _ = pane.refresh;
