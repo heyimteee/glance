@@ -76,7 +76,7 @@ pub fn shelf_item_detail_key(id: &str) -> String {
 pub fn shelf_drag_item(entry: &ShelfEntry, thumbnail: Option<&ThumbnailImage>) -> Option<DragItem> {
     match entry {
         ShelfEntry::File(file) => {
-            let mut drag = DragItem::new().file(&file.path);
+            let mut drag = DragItem::new().file(file.outgoing_path());
             if let Some(thumb) = thumbnail
                 && let Some(img) = DragImage::rgba(thumb.width, thumb.height, &thumb.rgba)
             {

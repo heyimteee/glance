@@ -149,7 +149,12 @@ fn main() {
     );
 
     let item_2 = ShelfFile::from_path(&live_file_2);
-    adapter.prepare_item(item_2.id.clone(), PathBuf::from(&live_file_2), 1);
+    adapter.prepare_item(
+        item_2.id.clone(),
+        PathBuf::from(&live_file_2),
+        1,
+        Some(String::from("Screenshot")),
+    );
     assert!(adapter.is_worker_started());
 
     let (saw_prepared, saw_thumb) = {
@@ -194,6 +199,50 @@ fn main() {
     assert!(saw_prepared, "ShelfAdapter must emit ShelfItemPrepared");
     assert!(saw_thumb, "ShelfAdapter must emit ShelfThumbnailReady");
 
+    // 4. Pasted images get a stable, symlink-free hard link with a human name. Dragging the
+    //    link out writes "Screenshot.png" while the content-addressed cache file stays the
+    //    dedupe identity; cleanup removes only unreferenced links.
+    let cache_root = tmp_dir.join("Drop Cache");
+    let export = glance_macos::drop::export_shelf_file_in(
+        &cache_root,
+        &item_2.id,
+        &live_file_2,
+        "Screenshot",
+    )
+    .expect("export hard link");
+    assert_eq!(
+        export.file_name().and_then(|name| name.to_str()),
+        Some("Screenshot.md"),
+        "the outbound link must carry the human name and the image extension"
+    );
+    assert_eq!(
+        fs::read(&export).expect("read export link"),
+        fs::read(&live_file_2).expect("read cache source"),
+        "the export link must expose the same bytes"
+    );
+    use std::os::unix::fs::MetadataExt;
+    assert_eq!(
+        fs::metadata(&export).expect("export metadata").ino(),
+        fs::metadata(&live_file_2).expect("source metadata").ino(),
+        "a hard link shares the inode; it must not copy the image"
+    );
+    let repeat = glance_macos::drop::export_shelf_file_in(
+        &cache_root,
+        &item_2.id,
+        &live_file_2,
+        "Screenshot",
+    )
+    .expect("repeat export link");
+    assert_eq!(repeat, export, "a repeat prepare reuses the same link");
+    glance_macos::drop::retain_exported_paths_in(&cache_root, std::slice::from_ref(&export));
+    assert!(export.exists(), "a referenced export link must survive");
+    glance_macos::drop::retain_exported_paths_in(&cache_root, &[]);
+    assert!(!export.exists(), "an orphan export link must be removed");
+    assert!(
+        live_file_2.exists(),
+        "export cleanup must never delete the cache source"
+    );
+
     adapter.shutdown();
     assert!(!adapter.is_worker_started());
     drop(adapter);
@@ -202,7 +251,7 @@ fn main() {
         eprintln!("shelf_live temp cleanup {}: {err}", tmp_dir.display());
     }
     eprintln!(
-        "shelf_live OK: bookmark={}B, ql_thumb={}x{} ({}B RGBA8)",
+        "shelf_live OK: bookmark={}B, ql_thumb={}x{} ({}B RGBA8), export_hard_link, export_cleanup",
         bm_bytes.len(),
         thumb.width,
         thumb.height,

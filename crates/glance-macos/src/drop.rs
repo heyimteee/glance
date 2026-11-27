@@ -77,8 +77,9 @@ pub fn shell_rect(layout: &DropLayout) -> Rect {
 #[cfg(target_os = "macos")]
 mod imp {
     use std::cell::Cell;
+    use std::collections::HashSet;
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
     use std::thread;
@@ -88,7 +89,7 @@ mod imp {
     use glance_core::drop_payload::{
         DropCache, DropCacheLimits, DropCacheRetention, DropPayloadError, DropPayloadKind,
         ImageFormat, MAX_DROP_PAYLOAD_BYTES, MAX_DROP_PAYLOAD_ITEMS, MAX_DROP_PAYLOAD_TOTAL_BYTES,
-        classify_payload_types, default_drop_cache_path,
+        classify_payload_types, default_drop_cache_path, sanitize_file_name,
     };
     use glance_core::platform::PlatformEvent;
     use objc2::rc::Retained;
@@ -163,14 +164,83 @@ mod imp {
         cache().retain_only(paths);
     }
 
+    /// Creates (or reuses) a stable, symlink-free hard link with a human file name for a
+    /// Shelf entry's outbound drag/copy.
+    ///
+    /// The link lives under `<Drop Cache>/Exports/<entry id>/` and shares the cached image's
+    /// inode, so it adds no bytes. Returns `None` when the source is not a file or the file
+    /// system cannot link it; the entry then keeps its content-addressed name.
+    pub fn export_shelf_file(id: &str, path: &Path, display_name: &str) -> Option<PathBuf> {
+        export_shelf_file_in(&cache_root(), id, path, display_name)
+    }
+
+    /// [`export_shelf_file`] with an explicit cache root (used by live QA).
+    pub fn export_shelf_file_in(
+        cache_root: &Path,
+        id: &str,
+        path: &Path,
+        display_name: &str,
+    ) -> Option<PathBuf> {
+        if !path.is_file() {
+            return None;
+        }
+        let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+        let file_name = sanitize_file_name(display_name, extension);
+        let dir = cache_root.join("Exports").join(id);
+        fs::create_dir_all(&dir).ok()?;
+        let export = dir.join(file_name);
+        if export.is_file() {
+            return Some(export);
+        }
+        fs::hard_link(path, &export).ok()?;
+        Some(export)
+    }
+
+    /// Removes app-owned export links that no longer back a persisted Shelf entry.
+    ///
+    /// Paths outside `<Drop Cache>/Exports/` are ignored. The links are hard links, so an
+    /// orphan costs a directory entry, never another copy of the image.
+    pub fn retain_exported_paths(paths: &[PathBuf]) {
+        retain_exported_paths_in(&cache_root(), paths);
+    }
+
+    /// [`retain_exported_paths`] with an explicit cache root (used by live QA).
+    pub fn retain_exported_paths_in(cache_root: &Path, paths: &[PathBuf]) {
+        let root = cache_root.join("Exports");
+        let Ok(entries) = fs::read_dir(&root) else {
+            return;
+        };
+        let keep: HashSet<PathBuf> = paths
+            .iter()
+            .filter(|path| path.starts_with(&root))
+            .filter_map(|path| path.parent())
+            .map(|parent| fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf()))
+            .collect();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if !keep.contains(&key) {
+                fs::remove_dir_all(&path).ok();
+            }
+        }
+    }
+
     /// Materializes clipboard image bytes for the Shelf off the main thread.
     ///
     /// Mirrors the drop path: the app-owned cache validates the header, enforces the byte,
     /// dimension and pixel bounds, and writes a content-addressed file so pasting the same
-    /// image twice stages one copy. `sink` receives [`PlatformEvent::ShelfFilesPasted`] or
+    /// image twice stages one copy. `display_name` is the human title the Shelf shows instead
+    /// of the cache hash. `sink` receives [`PlatformEvent::ShelfImagePasted`] or
     /// [`PlatformEvent::DropPayloadRejected`] on the worker thread, exactly like the drop
     /// destination's sink. No thread is created until the user pastes an image.
-    pub fn materialize_pasted_image(data: Vec<u8>, sink: Arc<dyn Fn(PlatformEvent) + Send + Sync>) {
+    pub fn materialize_pasted_image(
+        data: Vec<u8>,
+        display_name: String,
+        sink: Arc<dyn Fn(PlatformEvent) + Send + Sync>,
+    ) {
         let fallback_sink = Arc::clone(&sink);
         let spawned = thread::Builder::new()
             .name("glance-paste-image".into())
@@ -181,7 +251,7 @@ mod imp {
                     DropCacheRetention::Retained,
                 );
                 match result {
-                    Ok(path) => sink(PlatformEvent::ShelfFilesPasted { paths: vec![path] }),
+                    Ok(path) => sink(PlatformEvent::ShelfImagePasted { path, display_name }),
                     Err(error) => sink(rejected(DropZone::Shelf, error)),
                 }
             });
@@ -722,13 +792,15 @@ mod imp {
 pub use imp::install_overlay_drop_view;
 #[cfg(target_os = "macos")]
 pub use imp::{
-    drop_cache_root, mark_share_pending, materialize_pasted_image, on_share_event,
-    pending_payload_dir_count, release_share_pending, retain_cached_paths, shutdown_drop_cache,
+    drop_cache_root, export_shelf_file, export_shelf_file_in, mark_share_pending,
+    materialize_pasted_image, on_share_event, pending_payload_dir_count, release_share_pending,
+    retain_cached_paths, retain_exported_paths, retain_exported_paths_in, shutdown_drop_cache,
 };
 
 #[cfg(not(target_os = "macos"))]
 pub fn materialize_pasted_image(
     _data: Vec<u8>,
+    _display_name: String,
     sink: std::sync::Arc<dyn Fn(glance_core::platform::PlatformEvent) + Send + Sync>,
 ) {
     sink(glance_core::platform::PlatformEvent::DropPayloadRejected {

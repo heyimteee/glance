@@ -1656,7 +1656,9 @@ fn wire_overlay_command_sink(
                         });
                     }
                     Ok(Some(glance_macos::pasteboard::ClipboardPayload::Image {
-                        data, ..
+                        data,
+                        display_name,
+                        ..
                     })) => {
                         let sink: Arc<dyn Fn(PlatformEvent) + Send + Sync> =
                             Arc::new(move |event| {
@@ -1664,7 +1666,7 @@ fn wire_overlay_command_sink(
                                     let _ = state.dispatch(event, tx);
                                 });
                             });
-                        glance_macos::drop::materialize_pasted_image(data, sink);
+                        glance_macos::drop::materialize_pasted_image(data, display_name, sink);
                     }
                     Ok(Some(glance_macos::pasteboard::ClipboardPayload::Text(text))) => {
                         overlay.update(move |state, tx| {
@@ -1736,7 +1738,12 @@ fn wire_overlay_command_sink(
                     .iter()
                     .filter_map(|item| item.path().map(|p| p.to_path_buf()))
                     .collect();
+                let exported_paths: Vec<std::path::PathBuf> = items
+                    .iter()
+                    .filter_map(|item| item.export_path().map(|p| p.to_path_buf()))
+                    .collect();
                 glance_macos::drop::retain_cached_paths(&retained_paths);
+                glance_macos::drop::retain_exported_paths(&exported_paths);
                 with_lazy_shelf(&shelf_slot, &shelf_store, &cmd_overlay, |adapter| {
                     adapter.save_items(items);
                 });
@@ -1744,13 +1751,18 @@ fn wire_overlay_command_sink(
             #[cfg(not(target_os = "macos"))]
             let _ = items;
         }
-        PlatformCommand::PrepareShelfItem { id, path, epoch } => {
+        PlatformCommand::PrepareShelfItem {
+            id,
+            path,
+            epoch,
+            export_name,
+        } => {
             #[cfg(target_os = "macos")]
             with_lazy_shelf(&shelf_slot, &shelf_store, &cmd_overlay, |adapter| {
-                adapter.prepare_item(id, path, epoch);
+                adapter.prepare_item(id, path, epoch, export_name);
             });
             #[cfg(not(target_os = "macos"))]
-            let _ = (id, path, epoch);
+            let _ = (id, path, epoch, export_name);
         }
         PlatformCommand::RequestShelfThumbnail {
             id,

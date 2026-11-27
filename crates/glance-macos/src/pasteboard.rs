@@ -11,7 +11,9 @@ use std::path::PathBuf;
 
 use glance_core::drop_payload::ImageFormat;
 #[cfg(target_os = "macos")]
-use glance_core::drop_payload::{DropPayloadError, MAX_DROP_PAYLOAD_BYTES, probe_image};
+use glance_core::drop_payload::{
+    DropPayloadError, MAX_DROP_PAYLOAD_BYTES, looks_like_screenshot, probe_image,
+};
 use glance_core::share::ShareFileSpec;
 #[cfg(target_os = "macos")]
 use glance_core::shelf::{
@@ -36,7 +38,12 @@ use objc2_foundation::{NSArray, NSString, NSURL};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClipboardPayload {
     Files(Vec<PathBuf>),
-    Image { format: ImageFormat, data: Vec<u8> },
+    Image {
+        format: ImageFormat,
+        data: Vec<u8>,
+        /// Human title for the Shelf ("Screenshot" or "Pasted Image"), never the cache hash.
+        display_name: String,
+    },
     Text(String),
 }
 
@@ -54,13 +61,32 @@ pub fn read_clipboard_from(
     if !files.is_empty() {
         return Ok(Some(ClipboardPayload::Files(files)));
     }
-    if let Some((format, data)) = read_image_from(pasteboard)? {
-        return Ok(Some(ClipboardPayload::Image { format, data }));
+    let types = declared_types(pasteboard);
+    if let Some((format, data)) = read_image_from(pasteboard, &types)? {
+        let display_name = if looks_like_screenshot(&types) {
+            String::from("Screenshot")
+        } else {
+            String::from("Pasted Image")
+        };
+        return Ok(Some(ClipboardPayload::Image {
+            format,
+            data,
+            display_name,
+        }));
     }
     if let Some(text) = read_text_from(pasteboard) {
         return Ok(Some(ClipboardPayload::Text(text)));
     }
     Ok(None)
+}
+
+/// The pasteboard's declared type names, in pasteboard order.
+#[cfg(target_os = "macos")]
+fn declared_types(pasteboard: &NSPasteboard) -> Vec<String> {
+    pasteboard
+        .types()
+        .map(|types| types.to_vec().into_iter().map(|t| t.to_string()).collect())
+        .unwrap_or_default()
 }
 
 /// Reads raw PNG or TIFF image data from `pasteboard`, PNG first.
@@ -71,11 +97,8 @@ pub fn read_clipboard_from(
 #[cfg(target_os = "macos")]
 fn read_image_from(
     pasteboard: &NSPasteboard,
+    declared: &[String],
 ) -> Result<Option<(ImageFormat, Vec<u8>)>, DropPayloadError> {
-    let declared: Vec<String> = pasteboard
-        .types()
-        .map(|types| types.to_vec().into_iter().map(|t| t.to_string()).collect())
-        .unwrap_or_default();
     // SAFETY: the pasteboard type constants are process-wide immutable AppKit statics.
     let candidates = unsafe {
         [

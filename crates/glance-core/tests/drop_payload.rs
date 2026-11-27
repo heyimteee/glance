@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use glance_core::drop::{DropState, DropZone};
 use glance_core::drop_payload::{
     DropCache, DropCacheLimits, DropCacheRetention, DropPayloadError, DropPayloadKind, ImageFormat,
-    classify_payload_types, probe_image,
+    classify_payload_types, looks_like_screenshot, probe_image,
 };
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -529,6 +529,55 @@ fn cache_file_names_are_sanitized_and_never_escape_the_cache_root() {
     assert!(name.ends_with(".pngx"), "unexpected sanitized name: {name}");
     assert!(!name.contains('/') && !name.contains('?'));
     assert!(path.exists());
+}
+
+#[test]
+fn screenshot_clipboards_are_told_apart_from_ordinary_image_copies() {
+    let types = |values: &[&str]| {
+        values
+            .iter()
+            .map(|value| (*value).to_string())
+            .collect::<Vec<_>>()
+    };
+
+    // A native AppKit image writer (macOS screenshot, Preview) publishes the legacy TIFF
+    // flavor alongside the UTI image data and nothing textual.
+    assert!(looks_like_screenshot(&types(&[
+        "public.png",
+        "public.tiff",
+        "NeXT TIFF v4.0 pasteboard type",
+    ])));
+    assert!(looks_like_screenshot(&types(&[
+        "public.png",
+        "Apple PNG pasteboard type",
+    ])));
+    // The screenshot UI's own pasteboard marker, when present, is decisive.
+    assert!(looks_like_screenshot(&types(&[
+        "com.apple.screencapture",
+        "public.png",
+    ])));
+
+    // Chromium/web copies carry the same image data but also HTML/text (or a source marker),
+    // so they keep the generic title.
+    assert!(!looks_like_screenshot(&types(&[
+        "public.png",
+        "public.tiff",
+        "public.html",
+        "public.utf8-plain-text",
+    ])));
+    assert!(!looks_like_screenshot(&types(&[
+        "public.png",
+        "public.tiff",
+        "org.nspasteboard.source",
+    ])));
+    // UTI image data alone has no reliable screenshot signal; the reader falls back to
+    // "Pasted Image" rather than guessing.
+    assert!(!looks_like_screenshot(&types(&[
+        "public.png",
+        "public.tiff",
+    ])));
+    assert!(!looks_like_screenshot(&types(&["public.png"])));
+    assert!(!looks_like_screenshot(&[]));
 }
 
 #[test]

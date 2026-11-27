@@ -222,6 +222,18 @@ fn main() {
         tiff: Option<&[u8]>,
         text: Option<&str>,
     ) {
+        write_image_board_with_extra(pasteboard, png, tiff, text, &[]);
+    }
+
+    /// [`write_image_board`] plus arbitrary extra pasteboard flavors, used to reproduce the
+    /// legacy `NSImage` signature a native screenshot/copy publishes.
+    fn write_image_board_with_extra(
+        pasteboard: &NSPasteboard,
+        png: Option<&[u8]>,
+        tiff: Option<&[u8]>,
+        text: Option<&str>,
+        extra: &[(&str, &[u8])],
+    ) {
         pasteboard.clearContents();
         let item = NSPasteboardItem::new();
         // SAFETY: the pasteboard type constants are process-wide AppKit statics.
@@ -242,6 +254,13 @@ fn main() {
             assert!(
                 item.setData_forType(&NSData::with_bytes(bytes), tiff_type),
                 "pasteboard item must accept TIFF data"
+            );
+        }
+        for (name, bytes) in extra {
+            let data_type = NSString::from_str(name);
+            assert!(
+                item.setData_forType(&NSData::with_bytes(bytes), &data_type),
+                "pasteboard item must accept the extra flavor {name}"
             );
         }
         if let Some(value) = text {
@@ -297,17 +316,23 @@ fn main() {
     }
 
     /// Runs the same event the app dispatches after a clipboard image is materialized.
-    fn stage_pasted_image(path: &Path) -> NotchSession<FakePlatform> {
+    fn stage_pasted_image(path: &Path, display_name: &str) -> NotchSession<FakePlatform> {
         let mut session = new_session();
-        session.dispatch(PlatformEvent::ShelfFilesPasted {
-            paths: vec![path.to_path_buf()],
+        session.dispatch(PlatformEvent::ShelfImagePasted {
+            path: path.to_path_buf(),
+            display_name: display_name.to_string(),
         });
         session
     }
 
-    /// Proves the pasted image became exactly one highlighted file entry, page 0, and that
-    /// bookmark preparation (which generates the QuickLook thumbnail) was requested for it.
-    fn assert_staged_once_with_thumbnail(session: &NotchSession<FakePlatform>, path: &Path) {
+    /// Proves the pasted image became exactly one highlighted file entry, page 0, with the
+    /// human title (never the cache hash), and that bookmark preparation (which generates the
+    /// QuickLook thumbnail) was requested for it.
+    fn assert_staged_once_with_thumbnail(
+        session: &NotchSession<FakePlatform>,
+        path: &Path,
+        title: &str,
+    ) {
         assert_eq!(
             session.machine().phase(),
             NotchPhase::ExpandedNotch,
@@ -321,10 +346,30 @@ fn main() {
         assert_eq!(session.machine().shelf().page(), 0);
         let items = session.machine().shelf().items();
         assert_eq!(items.len(), 1, "one clipboard image is one Shelf entry");
+        assert_eq!(
+            items[0].display_name(),
+            title,
+            "the Shelf title must be the human name"
+        );
+        assert!(
+            matches!(items[0].display_name(), "Screenshot" | "Pasted Image"),
+            "the tile title must never be the cache hash: {}",
+            items[0].display_name()
+        );
         let file = items[0]
             .as_file()
             .expect("a pasted image must be a file entry");
         assert_eq!(file.path, path);
+        assert_eq!(
+            file.display_name_override.as_deref(),
+            Some(title),
+            "the title is persisted as the display-name override"
+        );
+        assert!(
+            file.display_name.contains("Pasted Image "),
+            "the real content-addressed name stays on disk: {}",
+            file.display_name
+        );
         assert_eq!(
             session.machine().shelf().selected_id(),
             Some(file.id.as_str())
@@ -338,6 +383,17 @@ fn main() {
                 PlatformCommand::PrepareShelfItem { path: prepared, .. } if prepared == path
             )),
             "the pasted image must be prepared like any pasted file"
+        );
+        assert!(
+            commands.iter().any(|command| matches!(
+                command,
+                PlatformCommand::PrepareShelfItem {
+                    path: prepared,
+                    export_name: Some(export_name),
+                    ..
+                } if prepared == path && export_name == title
+            )),
+            "the prepared image must ask for a friendly outbound file name"
         );
         assert!(
             commands
@@ -630,11 +686,20 @@ fn main() {
     let payload = read_clipboard_from(&image_board)
         .expect("PNG-only clipboard must read")
         .expect("PNG-only clipboard must have a payload");
-    let ClipboardPayload::Image { format, data } = payload else {
+    let ClipboardPayload::Image {
+        format,
+        data,
+        display_name,
+    } = payload
+    else {
         panic!("PNG-only clipboard must read as an image, got {payload:?}");
     };
     assert_eq!(format, ImageFormat::Png);
     assert_eq!(data, png_bytes, "the PNG bytes must round-trip exactly");
+    assert_eq!(
+        display_name, "Pasted Image",
+        "UTI image data alone is not a screenshot signature"
+    );
     let png_path = cache
         .materialize_image_content_addressed("Pasted Image", &data, DropCacheRetention::Retained)
         .expect("materialize the pasted PNG");
@@ -643,8 +708,8 @@ fn main() {
         std::fs::read(&png_path).expect("read cached PNG"),
         png_bytes
     );
-    let session = stage_pasted_image(&png_path);
-    assert_staged_once_with_thumbnail(&session, &png_path);
+    let session = stage_pasted_image(&png_path, &display_name);
+    assert_staged_once_with_thumbnail(&session, &png_path, &display_name);
     let thumbnail = thumbnail_for(&png_path).expect("QuickLook must thumbnail the pasted PNG");
     assert!(thumbnail.width > 0 && thumbnail.height > 0);
     assert!(
@@ -659,17 +724,23 @@ fn main() {
     let payload = read_clipboard_from(&image_board)
         .expect("TIFF-only clipboard must read")
         .expect("TIFF-only clipboard must have a payload");
-    let ClipboardPayload::Image { format, data } = payload else {
+    let ClipboardPayload::Image {
+        format,
+        data,
+        display_name,
+    } = payload
+    else {
         panic!("TIFF-only clipboard must read as an image, got {payload:?}");
     };
     assert_eq!(format, ImageFormat::Tiff);
     assert_eq!(data, tiff_bytes, "the TIFF bytes must round-trip exactly");
+    assert_eq!(display_name, "Pasted Image");
     let tiff_path = cache
         .materialize_image_content_addressed("Pasted Image", &data, DropCacheRetention::Retained)
         .expect("materialize the pasted TIFF");
     assert_eq!(tiff_path.extension().and_then(|e| e.to_str()), Some("tiff"));
-    let session = stage_pasted_image(&tiff_path);
-    assert_staged_once_with_thumbnail(&session, &tiff_path);
+    let session = stage_pasted_image(&tiff_path, &display_name);
+    assert_staged_once_with_thumbnail(&session, &tiff_path, &display_name);
     thumbnail_for(&tiff_path).expect("QuickLook must thumbnail the pasted TIFF");
 
     // 13. PNG and TIFF together: PNG is preferred.
@@ -677,11 +748,75 @@ fn main() {
     let payload = read_clipboard_from(&image_board)
         .expect("PNG+TIFF clipboard must read")
         .expect("PNG+TIFF clipboard must have a payload");
-    let ClipboardPayload::Image { format, data } = payload else {
+    let ClipboardPayload::Image {
+        format,
+        data,
+        display_name,
+    } = payload
+    else {
         panic!("PNG+TIFF clipboard must read as an image, got {payload:?}");
     };
     assert_eq!(format, ImageFormat::Png, "PNG must win over TIFF");
     assert_eq!(data, png_bytes);
+    assert_eq!(display_name, "Pasted Image");
+
+    // 13b. A native AppKit image writer signature (the legacy NSImage TIFF flavor) marks a
+    //      screenshot: the Shelf shows "Screenshot" while the cache path stays content-addressed.
+    write_image_board_with_extra(
+        &image_board,
+        Some(&png_bytes),
+        Some(&tiff_bytes),
+        None,
+        &[("NeXT TIFF v4.0 pasteboard type", &tiff_bytes)],
+    );
+    let payload = read_clipboard_from(&image_board)
+        .expect("screenshot-signature clipboard must read")
+        .expect("screenshot-signature clipboard must have a payload");
+    let ClipboardPayload::Image {
+        format,
+        data,
+        display_name,
+    } = payload
+    else {
+        panic!("screenshot-signature clipboard must read as an image, got {payload:?}");
+    };
+    assert_eq!(format, ImageFormat::Png);
+    assert_eq!(data, png_bytes);
+    assert_eq!(
+        display_name, "Screenshot",
+        "a native AppKit image signature must title the entry Screenshot"
+    );
+    let screenshot_path = cache
+        .materialize_image_content_addressed("Screenshot", &data, DropCacheRetention::Retained)
+        .expect("materialize the screenshot");
+    assert_eq!(
+        screenshot_path, png_path,
+        "the human title must not change the content address"
+    );
+    let session = stage_pasted_image(&screenshot_path, &display_name);
+    assert_staged_once_with_thumbnail(&session, &screenshot_path, "Screenshot");
+
+    // The screenshot tool's own pasteboard marker is decisive too.
+    write_image_board_with_extra(
+        &image_board,
+        Some(&png_bytes),
+        None,
+        None,
+        &[("com.apple.screencapture", b"1")],
+    );
+    let payload = read_clipboard_from(&image_board)
+        .expect("screenshot-marker clipboard must read")
+        .expect("screenshot-marker clipboard must have a payload");
+    assert!(
+        matches!(
+            payload,
+            ClipboardPayload::Image {
+                ref display_name,
+                ..
+            } if display_name == "Screenshot"
+        ),
+        "the screenshot marker must title the entry Screenshot, got {payload:?}"
+    );
 
     // A corrupt PNG with a valid TIFF still pastes the usable encoding.
     write_image_board(
@@ -718,14 +853,20 @@ fn main() {
         "identical image bytes must not be staged twice"
     );
     assert_eq!(cache.len(), 2, "a repeat paste must not add a cache entry");
-    let mut session = stage_pasted_image(&png_path);
-    session.dispatch(PlatformEvent::ShelfFilesPasted {
-        paths: vec![png_path.clone()],
+    let mut session = stage_pasted_image(&png_path, "Pasted Image");
+    session.dispatch(PlatformEvent::ShelfImagePasted {
+        path: png_path.clone(),
+        display_name: String::from("Pasted Image"),
     });
     assert_eq!(
         session.machine().shelf().items().len(),
         1,
         "a repeat paste must not duplicate the Shelf entry"
+    );
+    assert_eq!(
+        session.machine().shelf().items()[0].display_name(),
+        "Pasted Image",
+        "the repeated entry keeps its human title"
     );
 
     // 15. Oversize and malformed images are refused by the reader and surface the existing
@@ -837,10 +978,11 @@ fn main() {
             payload,
             ClipboardPayload::Image {
                 format: ImageFormat::Png,
+                ref display_name,
                 ..
-            }
+            } if display_name == "Pasted Image"
         ),
-        "an image must win over the text fallback, got {payload:?}"
+        "an image with a text companion must stay Pasted Image, got {payload:?}"
     );
 
     image_board.clearContents();
@@ -874,8 +1016,9 @@ fn main() {
             payload,
             ClipboardPayload::Image {
                 format: ImageFormat::Png,
+                ref display_name,
                 ..
-            }
+            } if display_name == "Pasted Image"
         ),
         "the general pasteboard must expose the same image payload"
     );
@@ -920,7 +1063,7 @@ fn main() {
         eprintln!("pasteboard_live temp cleanup {}: {err}", tmp.display());
     }
     eprintln!(
-        "pasteboard_live OK: roundtrip={} chars, exact_cap={}B, over_cap_rejected, invalid_utf8_rejected, file_url_roundtrip, multi_file_order, cap={}, bookmark_moved_file, png_only, tiff_only, png_over_tiff, image_stage_thumbnail, repeat_paste_once, oversize_rejected, malformed_rejected, file_image_text_priority, general_pasteboard_image, focus_cursor_unchanged",
+        "pasteboard_live OK: roundtrip={} chars, exact_cap={}B, over_cap_rejected, invalid_utf8_rejected, file_url_roundtrip, multi_file_order, cap={}, bookmark_moved_file, png_only, tiff_only, png_over_tiff, screenshot_title, pasted_image_title, image_stage_thumbnail, repeat_paste_once, oversize_rejected, malformed_rejected, file_image_text_priority, general_pasteboard_image, focus_cursor_unchanged",
         text.chars().count(),
         SHELF_TEXT_MAX_BYTES,
         SHELF_MAX_ITEMS
