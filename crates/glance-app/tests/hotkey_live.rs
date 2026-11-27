@@ -101,8 +101,9 @@ fn main() {
 
     let run = {
         let handle = handle.clone();
+        let worker_chord = chord.clone();
         std::thread::spawn(move || {
-            let outcome = run_lifecycle(&handle, &chord, &press_tx);
+            let outcome = run_lifecycle(&handle, &worker_chord, &press_tx, &press_rx);
             handle.quit();
             outcome
         })
@@ -121,6 +122,7 @@ fn run_lifecycle(
     handle: &rune::AppHandle<()>,
     chord: &str,
     press_tx: &mpsc::Sender<()>,
+    press_rx: &mpsc::Receiver<()>,
 ) -> Result<(), String> {
     // Registration is refused until the host attaches; retry briefly without a real conflict.
     let mut shortcut = None;
