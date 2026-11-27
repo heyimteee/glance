@@ -941,6 +941,7 @@ impl NotchShellState {
             | PlatformCommand::ShowOverlay
             | PlatformCommand::SetPassiveEdgeMonitor { .. }
             | PlatformCommand::RequestOverlayKeys
+            | PlatformCommand::SetShelfPasteShortcut { .. }
             | PlatformCommand::InitCalendar
             | PlatformCommand::RequestCalendarAccess
             | PlatformCommand::RefreshCalendar { .. }

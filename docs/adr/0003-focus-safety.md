@@ -1,8 +1,8 @@
 # ADR 0003 — Focus safety: explicit keys, explicit Shelf, restorable Settings
 
-- Status: Accepted for Glance v1.2
+- Status: Accepted for Glance v1.2; amended for Glance v1.3 (#60)
 - Date: 2026-11-27
-- Tickets: #45, #48 (completion #47)
+- Tickets: #45, #48 (completion #47); #60 hover-scoped paste
 - Related: [ADR 0002](0002-media-session-truth.md)
 
 ## Context
@@ -24,8 +24,30 @@ keyboard input (Space, Cmd+C/V), but only when the user has deliberately selecte
 - The pure state machine owns the decision; the macOS adapter only forwards the resulting
   `PlatformCommand`.
 
-### Settings yields and restores focus
+### `Cmd+V` is borrowed only while the notch is hover-expanded
 
+- Hovering still never requests keys. Instead, when the notch is expanded and the real pointer
+  is inside it, Glance claims one temporary system-wide `Cmd+V` through Rune's runtime shortcut
+  API (Carbon `RegisterEventHotKey`, no Accessibility permission). The pure machine emits
+  `SetShelfPasteShortcut { enabled: true }`; a synthetic keep-open hover from an asynchronous
+  paste result never counts as pointer presence.
+- The registration is released on the first pointer-left event, before the collapse delay, and
+  again on collapse, compact/warm/deep dormant, display suspend, force Deep Dormant and quit.
+  Register and release requests are idempotent, so re-entering the notch cannot churn the
+  native grab.
+- A press is accepted only in that exact state. It switches the notch to the Shelf tab and hands
+  the same bounded pasteboard read to the platform adapter as the explicit Shelf path. It never
+  calls `RequestOverlayKeys`, never activates Glance, and never becomes a keyboard mode of its
+  own.
+- If Carbon reports a conflict, the app logs the owner once and falls back to clicking the Shelf
+  tab; it does not retry the chord in that session and there is no focus-taking fallback.
+- `BackgroundMode` drops the register command together with every `RequestOverlayKeys`. The gate
+  asserts the hover stage emitted the registration, that it was suppressed, and that no native
+  registration survived (`forwarded=0`, `suppressed>=1`, `registered=false`).
+- macOS secure input keeps `Cmd+V` with the focused password field. Because the grab lives only
+  while the pointer is over the notch, normal pasting returns the moment the pointer leaves.
+
+### Settings yields and restores focus
 - A foreground Settings open starts a one-shot `SettingsFocusSession` that records the
   previous frontmost app, yields activation to Settings, and restores the previous app on
   close. A user app switch invalidates the restore target so closing Settings never steals
@@ -37,8 +59,9 @@ keyboard input (Space, Cmd+C/V), but only when the user has deliberately selecte
 ### The release gate is background-safe and split by mode
 
 - `BackgroundMode` is enabled by `GLANCE_BACKGROUND` or the gate env and drops every
-  `RequestOverlayKeys` before the native overlay. The Shelf stage proves the suppression path
-  (`forwarded=0`, `suppressed>=1`).
+  `RequestOverlayKeys` and the hover-scoped paste registration before the native overlay. The
+  Shelf/hover stage proves both suppression paths (`forwarded=0`, `suppressed>=1`,
+  `registered=false`).
 - Every gate stage records frontmost app, key window, cursor position and Glance activation
   before/after; any change fails the run.
 - `--functional` runs every stage on a busy host and reports memory evidence without
@@ -51,6 +74,8 @@ keyboard input (Space, Cmd+C/V), but only when the user has deliberately selecte
 - A background gate or live test can exercise the notch, Settings and Shelf while the user
   keeps working in another app; it cannot take keys or move the cursor.
 - The Shelf's keyboard affordances are deliberately narrower: Space/Cmd+C/Cmd+V work only
-  after an explicit Shelf selection, not merely because the notch is open.
+  after an explicit Shelf selection, not merely because the notch is open. The one addition is
+  the hover-scoped `Cmd+V` above, which routes a paste into the Shelf without taking focus and
+  disappears with the pointer.
 - The final memory certification still requires a quiet host; the functional mode is
   evidence, not a release certification.

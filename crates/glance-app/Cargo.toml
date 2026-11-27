@@ -35,3 +35,7 @@ objc2-core-graphics = { workspace = true, features = [
 
 [lints]
 workspace = true
+
+[[test]]
+name = "hotkey_live"
+harness = false

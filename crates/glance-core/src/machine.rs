@@ -95,6 +95,9 @@ pub struct NotchMachine {
     phase: NotchPhase,
     active_tab: NotchTab,
     hovered: bool,
+    /// Actual pointer presence in the notch/wake band, unlike `hovered`, which a pasted
+    /// result also raises to keep the notch open. Only real hover owns `Cmd+V`.
+    pointer_inside: bool,
     drop: DropState,
     /// An AirDrop-zone drop that arrived before the expanded overlay existed; shared as soon
     /// as `expand` has queued the resize/show commands.
@@ -126,6 +129,8 @@ pub struct NotchMachine {
     battery: BatteryState,
     shelf: ShelfState,
     share: ShareState,
+    /// Whether the scoped `Cmd+V` shortcut is currently registered for a hover-expanded notch.
+    shelf_paste_shortcut_registered: bool,
 }
 
 impl NotchMachine {
@@ -159,6 +164,7 @@ impl NotchMachine {
             phase: NotchPhase::WarmDormant,
             active_tab: NotchTab::Home,
             hovered: false,
+            pointer_inside: false,
             drop: DropState::new(),
             pending_airdrop_drop: None,
             dismissed: false,
@@ -184,6 +190,7 @@ impl NotchMachine {
             battery: BatteryState::default(),
             shelf: ShelfState::new(),
             share: ShareState::new(),
+            shelf_paste_shortcut_registered: false,
         }
     }
 
@@ -302,6 +309,11 @@ impl NotchMachine {
     /// Whether a hidden surface was prewarmed and is waiting for the hover delay to expire.
     pub const fn has_prewarmed_surface(&self) -> bool {
         self.prewarmed_surface
+    }
+
+    /// Whether the scoped `Cmd+V` shortcut is claimed for the hover-expanded notch.
+    pub const fn is_shelf_paste_shortcut_registered(&self) -> bool {
+        self.shelf_paste_shortcut_registered
     }
 
     pub const fn has_pending_timers(&self) -> bool {
@@ -446,6 +458,8 @@ impl NotchMachine {
     pub fn set_phase_for_scene(&mut self, phase: NotchPhase) {
         self.phase = phase;
         self.hovered = false;
+        self.pointer_inside = false;
+        self.shelf_paste_shortcut_registered = false;
         self.drop.clear();
         self.pending_airdrop_drop = None;
         self.dismissed = false;
@@ -546,6 +560,7 @@ impl NotchMachine {
                 self.on_shelf_image_pasted(path, display_name)
             }
             PlatformEvent::ShelfPasteRequested => self.on_shelf_paste_requested(),
+            PlatformEvent::ShelfPasteHotkeyPressed => self.on_shelf_paste_hotkey_pressed(),
             PlatformEvent::ShelfCopyRequested => self.on_shelf_copy_requested(),
             PlatformEvent::ShelfQuickLookRequested => self.on_shelf_quicklook_requested(),
             PlatformEvent::ShelfQuickLookClosed { resume_keys } => {
@@ -766,6 +781,7 @@ impl NotchMachine {
 
     fn enter_suspended(&mut self) -> Effects<PlatformCommand> {
         self.hovered = false;
+        self.pointer_inside = false;
         self.drop.clear();
         self.pending_airdrop_drop = None;
         self.dismissed = false;
@@ -777,6 +793,7 @@ impl NotchMachine {
         let _ = self.shelf.clear_thumbnails();
         self.media.on_deep_dormant();
         effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
+        effects.extend(self.unregister_shelf_paste_shortcut());
         effects.push(PlatformCommand::ReleaseOverlayKeys);
         effects.push(PlatformCommand::ParkGpuSurface);
         effects.push(PlatformCommand::TrimEphemeralCaches);
@@ -785,6 +802,7 @@ impl NotchMachine {
     }
 
     fn on_pointer_wake_armed(&mut self, pointer_inside: bool) -> Effects<PlatformCommand> {
+        self.pointer_inside = pointer_inside;
         let mut effects = self.cancel_synthetic_hover();
         if !pointer_inside {
             // The cursor was outside when tracking resumed, so there is nothing to leave; a
@@ -813,8 +831,10 @@ impl NotchMachine {
     }
 
     fn on_pointer_entered(&mut self) -> Effects<PlatformCommand> {
+        self.pointer_inside = true;
         let mut effects = self.cancel_synthetic_hover();
         if self.display_suspended || self.dismissed || self.hovered {
+            effects.extend(self.sync_shelf_paste_shortcut());
             return effects;
         }
         self.hovered = true;
@@ -846,12 +866,17 @@ impl NotchMachine {
             }
             NotchPhase::ExpandedNotch => self.cancel_hover_leave(),
         });
+        effects.extend(self.sync_shelf_paste_shortcut());
         effects
     }
 
     fn on_pointer_left(&mut self) -> Effects<PlatformCommand> {
+        self.pointer_inside = false;
         self.dismissed = false;
         let mut effects = self.cancel_synthetic_hover();
+        // Cmd+V belongs to the app underneath from the first pointer-left event: the collapse
+        // grace only keeps the notch visible, it never keeps the chord captured.
+        effects.extend(self.unregister_shelf_paste_shortcut());
         if !self.hovered {
             // A wake-armed prewarm exists before the synthetic entry marks the notch hovered;
             // leaving the band in that window must still release the surface.
@@ -1083,6 +1108,20 @@ impl NotchMachine {
         } else {
             Effects::none()
         }
+    }
+
+    /// The hover-scoped `Cmd+V` fired. Only the exact state that owns the registration accepts
+    /// it: an expanded notch with the pointer still inside. The Home tab switches to the Shelf
+    /// and asks for one bounded pasteboard read; it never asks for overlay keys.
+    fn on_shelf_paste_hotkey_pressed(&mut self) -> Effects<PlatformCommand> {
+        if !self.is_expanded() || !self.pointer_inside || !self.shelf_paste_shortcut_registered {
+            return Effects::none();
+        }
+        self.active_tab = NotchTab::Shelf;
+        let mut effects = self.shelf.on_tab_activated();
+        effects.extend(self.shelf.request_visible_thumbnails());
+        effects.push(PlatformCommand::ReadShelfPasteboard);
+        effects
     }
 
     /// `Cmd+C` in the open Shelf copies the selected payload: a file becomes a real file URL
@@ -1455,6 +1494,7 @@ impl NotchMachine {
                 effects.extend(self.media.cancel_pause_grace());
                 effects.extend(self.battery.cancel_dismiss_timer());
                 effects.extend(self.share.cancel_active());
+                effects.extend(self.unregister_shelf_paste_shortcut());
                 effects.push(PlatformCommand::QuitApp);
                 effects
             }
@@ -1634,6 +1674,9 @@ impl NotchMachine {
         effects.push(PlatformCommand::ResizeOverlay { width, height });
         effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::Regions));
         effects.push(PlatformCommand::ShowOverlay);
+        if self.pointer_inside {
+            effects.extend(self.register_shelf_paste_shortcut());
+        }
         // A hover/automatic reveal is mouse-only: never take the keyboard from the app the
         // user is typing in. The Shelf tab (and Shelf item clicks) request keys explicitly.
         effects.push(PlatformCommand::ProbeMediaNowPlaying);
@@ -1647,6 +1690,35 @@ impl NotchMachine {
             effects.extend(self.begin_airdrop_drop_share(paths));
         }
         effects
+    }
+
+    /// Claims the scoped `Cmd+V` shortcut once. Duplicate requests are silent so a re-entered
+    /// hover or a second expand command cannot churn the native registration.
+    fn register_shelf_paste_shortcut(&mut self) -> Effects<PlatformCommand> {
+        if self.shelf_paste_shortcut_registered {
+            return Effects::none();
+        }
+        self.shelf_paste_shortcut_registered = true;
+        Effects::one(PlatformCommand::SetShelfPasteShortcut { enabled: true })
+    }
+
+    /// Releases the scoped shortcut once; safe to call from every terminal transition.
+    fn unregister_shelf_paste_shortcut(&mut self) -> Effects<PlatformCommand> {
+        if !self.shelf_paste_shortcut_registered {
+            return Effects::none();
+        }
+        self.shelf_paste_shortcut_registered = false;
+        Effects::one(PlatformCommand::SetShelfPasteShortcut { enabled: false })
+    }
+
+    /// The single hover-scoped invariant: only an expanded notch with the real pointer inside
+    /// owns `Cmd+V`. Every transition that can change either half calls this.
+    fn sync_shelf_paste_shortcut(&mut self) -> Effects<PlatformCommand> {
+        if self.phase == NotchPhase::ExpandedNotch && self.pointer_inside {
+            self.register_shelf_paste_shortcut()
+        } else {
+            self.unregister_shelf_paste_shortcut()
+        }
     }
 
     fn collapse_from_expanded(&mut self) -> Effects<PlatformCommand> {
@@ -1669,6 +1741,7 @@ impl NotchMachine {
         self.hovered = false;
         self.phase = NotchPhase::CompactPill;
         let (width, height) = self.compact_pill_canvas_size();
+        effects.extend(self.unregister_shelf_paste_shortcut());
         effects.push(PlatformCommand::ReleaseOverlayKeys);
         effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: false });
         effects.push(PlatformCommand::ResizeOverlay { width, height });
@@ -1692,6 +1765,7 @@ impl NotchMachine {
 
         self.phase = NotchPhase::WarmDormant;
         let (width, height) = NotchDimensions::warm_dormant_canvas_size();
+        effects.extend(self.unregister_shelf_paste_shortcut());
         effects.push(PlatformCommand::ReleaseOverlayKeys);
         effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
         effects.push(PlatformCommand::ResizeOverlay { width, height });
@@ -1713,6 +1787,7 @@ impl NotchMachine {
         if reset_overlay_input {
             effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
         }
+        effects.extend(self.unregister_shelf_paste_shortcut());
         effects.push(PlatformCommand::ReleaseOverlayKeys);
         effects.push(PlatformCommand::ParkGpuSurface);
         effects.push(PlatformCommand::TrimEphemeralCaches);

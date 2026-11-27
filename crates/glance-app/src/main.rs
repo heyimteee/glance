@@ -17,6 +17,17 @@ static FORWARDED_KEY_REQUESTS: AtomicU64 = AtomicU64::new(0);
 /// the suppression path was actually exercised by the Shelf stage.
 static SUPPRESSED_KEY_REQUESTS: AtomicU64 = AtomicU64::new(0);
 
+/// Hover-scoped `Cmd+V` registrations that reached the platform. The background gate requires
+/// zero: automated runs must never grab the user's paste chord.
+static FORWARDED_PASTE_SHORTCUTS: AtomicU64 = AtomicU64::new(0);
+
+/// Hover-scoped `Cmd+V` registrations dropped by `BackgroundMode`; the gate requires at least
+/// one, proving the hover register path was exercised and suppressed.
+static SUPPRESSED_PASTE_SHORTCUTS: AtomicU64 = AtomicU64::new(0);
+
+/// Cross-thread mirror of the native scoped shortcut registration (false = free).
+static SHELF_PASTE_SHORTCUT_REGISTERED: AtomicBool = AtomicBool::new(false);
+
 use glance_core::background::BackgroundMode;
 use glance_core::battery::{BatteryAlertKind, BatterySnapshot};
 use glance_core::calendar::{
@@ -30,6 +41,8 @@ use glance_core::display::{
 };
 use glance_core::drop::{DropTarget, DropZone};
 use glance_core::focus::FocusSnapshot;
+#[cfg(target_os = "macos")]
+use glance_core::hotkey::{ShelfPasteShortcut, ShelfPasteShortcutChange};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
 use glance_core::media::{
     DecodedArtwork, MediaCommand, MediaProvider, MediaTrack, PlaybackState, RepeatMode,
@@ -1512,6 +1525,21 @@ fn wire_overlay_command_sink(
         });
     }
 
+    // #60: the only Cmd+V the app ever claims, and only while the pointer holds the notch
+    // open. The command sink below owns the lifecycle; background mode drops the register
+    // command before it can reach this controller.
+    #[cfg(target_os = "macos")]
+    let shelf_paste_shortcut = {
+        let press_overlay = overlay.clone();
+        let backend =
+            glance_ui::hotkey::RuneShelfPasteShortcut::new(app_handle.clone(), move || {
+                press_overlay.update(|state, tx| {
+                    let _ = state.dispatch(PlatformEvent::ShelfPasteHotkeyPressed, tx);
+                });
+            });
+        Arc::new(Mutex::new(ShelfPasteShortcut::new(backend)))
+    };
+
     let raw_sink = Arc::new(move |cmd: PlatformCommand| match cmd {
         PlatformCommand::SetOverlayDisplay { display_id } => {
             let target = display_id.map_or(DisplayTarget::Primary, |id| {
@@ -1610,6 +1638,34 @@ fn wire_overlay_command_sink(
             #[cfg(target_os = "macos")]
             glance_macos::quicklook::close_preview();
             cmd_overlay.release_keys();
+        }
+        PlatformCommand::SetShelfPasteShortcut { enabled } => {
+            #[cfg(target_os = "macos")]
+            {
+                let change = shelf_paste_shortcut
+                    .lock()
+                    .map(|mut shortcut| shortcut.set_enabled(enabled));
+                match change {
+                    Ok(ShelfPasteShortcutChange::Registered) => {
+                        SHELF_PASTE_SHORTCUT_REGISTERED.store(true, Ordering::Relaxed);
+                    }
+                    Ok(ShelfPasteShortcutChange::Unregistered) => {
+                        SHELF_PASTE_SHORTCUT_REGISTERED.store(false, Ordering::Relaxed);
+                    }
+                    Ok(ShelfPasteShortcutChange::Failed(error)) => {
+                        // There is no focus fallback: clicking the Shelf tab still pastes.
+                        eprintln!(
+                            "glance: hover paste unavailable ({error}); click the Shelf tab to paste"
+                        );
+                    }
+                    Ok(ShelfPasteShortcutChange::Unchanged) => {}
+                    Err(_) => {
+                        SHELF_PASTE_SHORTCUT_REGISTERED.store(false, Ordering::Relaxed);
+                    }
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = enabled;
         }
         PlatformCommand::InitCalendar => {
             #[cfg(target_os = "macos")]
@@ -1916,14 +1972,29 @@ fn wire_overlay_command_sink(
 
     // #48 background mode: drop every explicit key request before it reaches the native
     // overlay. The gate asserts forwarded=0 and suppressed>=1 (the Shelf stage requests keys).
+    // #60 also drops the hover-scoped Cmd+V registration: a gate or live harness must never
+    // grab the user's paste chord.
     let background = background_mode();
     let sink = Arc::new(move |cmd: PlatformCommand| {
         if !background.forwards_command(&cmd) {
-            SUPPRESSED_KEY_REQUESTS.fetch_add(1, Ordering::Relaxed);
+            if matches!(
+                cmd,
+                PlatformCommand::SetShelfPasteShortcut { enabled: true }
+            ) {
+                SUPPRESSED_PASTE_SHORTCUTS.fetch_add(1, Ordering::Relaxed);
+            } else {
+                SUPPRESSED_KEY_REQUESTS.fetch_add(1, Ordering::Relaxed);
+            }
             return;
         }
         if matches!(cmd, PlatformCommand::RequestOverlayKeys) {
             FORWARDED_KEY_REQUESTS.fetch_add(1, Ordering::Relaxed);
+        }
+        if matches!(
+            cmd,
+            PlatformCommand::SetShelfPasteShortcut { enabled: true }
+        ) {
+            FORWARDED_PASTE_SHORTCUTS.fetch_add(1, Ordering::Relaxed);
         }
         raw_sink(cmd);
     });
@@ -3674,9 +3745,18 @@ fn spawn_release_gate(
             println!(
                 "GATE_KEYS forwarded={forwarded_key_requests} suppressed={suppressed_key_requests} unchanged={key_requests_ok}"
             );
+            let forwarded_paste_shortcuts = FORWARDED_PASTE_SHORTCUTS.load(Ordering::Relaxed);
+            let suppressed_paste_shortcuts = SUPPRESSED_PASTE_SHORTCUTS.load(Ordering::Relaxed);
+            let paste_shortcut_registered = SHELF_PASTE_SHORTCUT_REGISTERED.load(Ordering::Relaxed);
+            let paste_shortcuts_ok = forwarded_paste_shortcuts == 0
+                && suppressed_paste_shortcuts > 0
+                && !paste_shortcut_registered;
+            println!(
+                "GATE_HOTKEYS forwarded={forwarded_paste_shortcuts} suppressed={suppressed_paste_shortcuts} registered={paste_shortcut_registered} unchanged={paste_shortcuts_ok}"
+            );
             let memory_passed = result.passed_for(gate_mode);
             let focus_ok = focus_probe.unchanged();
-            let passed = memory_passed && focus_ok && key_requests_ok;
+            let passed = memory_passed && focus_ok && key_requests_ok && paste_shortcuts_ok;
             let certified = gate_mode.certifies_memory() && passed;
             let settings_displayed_label = metrics
                 .settings_displayed_mb

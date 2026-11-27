@@ -14,8 +14,8 @@ set -euo pipefail
 #   --functional (default)  runs every stage in Background mode and reports all memory
 #                           evidence; no memory ceiling or settle plateau is certified.
 #   --final                 the quiet-host release acceptance; every ceiling must pass.
-# Both modes assert GATE_FOCUS/GATE_CURSOR unchanged, zero forwarded overlay key requests, and
-# background show-only Settings.
+# Both modes assert GATE_FOCUS/GATE_CURSOR unchanged, zero forwarded overlay key requests,
+# zero forwarded hover-paste shortcut registrations, and background show-only Settings.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_BIN="${ROOT_DIR}/dist/Glance.app/Contents/MacOS/Glance"
@@ -301,6 +301,13 @@ fi
 if ! grep -q "^GATE_KEYS forwarded=0 suppressed=[1-9][0-9]* unchanged=true" "${LOG_FILE}"; then
   echo ""
   echo "RELEASE GATE FAILED: background key suppression was not exercised or a key request was forwarded" >&2
+  exit 1
+fi
+# #60 hover paste: the hover-expanded stage emits the scoped Cmd+V registration; background
+# mode must drop it (suppressed>=1), never forward one, and leave no native registration.
+if ! grep -q "^GATE_HOTKEYS forwarded=0 suppressed=[1-9][0-9]* registered=false unchanged=true" "${LOG_FILE}"; then
+  echo ""
+  echo "RELEASE GATE FAILED: the scoped Shelf paste shortcut was registered or not suppressed in background mode" >&2
   exit 1
 fi
 

@@ -51,13 +51,22 @@ impl BackgroundMode {
     /// The notch already uses Rune's `KeyPolicy::Explicit`, so hover/media/reveals never ask
     /// for keys. This gate covers the remaining explicit Shelf gesture: while background mode
     /// is on, even `RequestOverlayKeys` is dropped, so no programmatic stage can take the keys.
+    /// The hover-scoped `Cmd+V` registration is dropped for the same reason: automated runs
+    /// must never grab the user's paste chord.
     pub const fn key_requests_allowed(self) -> bool {
         !self.enabled
     }
 
     /// Whether a command produced by the pure state machine may reach the platform sink.
     pub fn forwards_command(self, command: &PlatformCommand) -> bool {
-        self.key_requests_allowed() || !matches!(command, PlatformCommand::RequestOverlayKeys)
+        if self.key_requests_allowed() {
+            return true;
+        }
+        !matches!(
+            command,
+            PlatformCommand::RequestOverlayKeys
+                | PlatformCommand::SetShelfPasteShortcut { enabled: true }
+        )
     }
 }
 
@@ -78,7 +87,13 @@ mod tests {
     fn only_explicit_key_requests_are_suppressed() {
         let background = BackgroundMode::from_signals(false, true);
         assert!(!background.forwards_command(&PlatformCommand::RequestOverlayKeys));
+        assert!(
+            !background.forwards_command(&PlatformCommand::SetShelfPasteShortcut { enabled: true })
+        );
         assert!(background.forwards_command(&PlatformCommand::ReleaseOverlayKeys));
+        assert!(
+            background.forwards_command(&PlatformCommand::SetShelfPasteShortcut { enabled: false })
+        );
         assert!(
             background
                 .forwards_command(&PlatformCommand::SetOverlayInput(OverlayInputMode::Regions))
