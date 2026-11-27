@@ -133,6 +133,7 @@ fn disabled_calendar_never_initializes_eventkit_even_when_notch_expands() {
             PlatformCommand::InitCalendar
                 | PlatformCommand::RequestCalendarAccess
                 | PlatformCommand::RefreshCalendar { .. }
+                | PlatformCommand::RecheckCalendarAuth
         )),
         "disabled calendar must emit zero EventKit commands: {:?}",
         session.platform().commands()
@@ -434,6 +435,149 @@ fn midnight_rollover_refreshes_the_loaded_week_and_fences_stale_attempts() {
 }
 
 #[test]
+fn expanding_while_not_authorized_emits_a_lightweight_recheck_only_then() {
+    let mut session = NotchSession::start(
+        NotchConfig::default(),
+        FakePlatform::new(vec![macbook_display()]),
+    );
+    session.dispatch(PlatformEvent::SetCalendarEnabled(true));
+    session.dispatch(PlatformEvent::NotchClicked);
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::InitCalendar),
+        "the first expand still initializes EventKit"
+    );
+    session.platform_mut().clear_commands();
+
+    // A later expand while still awaiting the grant re-checks TCC cheaply.
+    session.dispatch(PlatformEvent::EscapePressed);
+    session.dispatch(PlatformEvent::NotchClicked);
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::RecheckCalendarAuth),
+        "every expand while not authorized must re-check the grant: {:?}",
+        session.platform().commands()
+    );
+    assert_eq!(
+        session
+            .platform()
+            .commands()
+            .iter()
+            .filter(|cmd| **cmd == PlatformCommand::RecheckCalendarAuth)
+            .count(),
+        1,
+        "exactly one lightweight recheck per expand"
+    );
+    assert!(
+        !session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::InitCalendar),
+        "re-checking must not re-initialize EventKit"
+    );
+
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::CalendarAuthChanged(
+        CalendarAuthStatus::Authorized,
+    ));
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::EscapePressed);
+    session.dispatch(PlatformEvent::NotchClicked);
+    assert!(
+        !session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::RecheckCalendarAuth),
+        "an authorized calendar must not re-check on expand: {:?}",
+        session.platform().commands()
+    );
+
+    // Denied also re-checks so a change made in System Settings is picked up.
+    session.dispatch(PlatformEvent::CalendarAuthChanged(
+        CalendarAuthStatus::Denied,
+    ));
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::EscapePressed);
+    session.dispatch(PlatformEvent::NotchClicked);
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::RecheckCalendarAuth)
+    );
+}
+
+#[test]
+fn store_change_while_not_determined_rechecks_and_then_loads_the_granted_week() {
+    let mut session = NotchSession::start(
+        NotchConfig::default(),
+        FakePlatform::new(vec![macbook_display()]),
+    );
+    session.dispatch(PlatformEvent::SetCalendarEnabled(true));
+    session.dispatch(PlatformEvent::NotchClicked);
+    session.dispatch(PlatformEvent::CalendarAuthChanged(
+        CalendarAuthStatus::NotDetermined,
+    ));
+    session.platform_mut().clear_commands();
+
+    session.dispatch(PlatformEvent::CalendarStoreChanged);
+    assert_eq!(
+        session.platform().commands(),
+        &[PlatformCommand::RecheckCalendarAuth],
+        "a store change while unauthorized must ask the host to re-check TCC"
+    );
+    session.platform_mut().clear_commands();
+
+    session.dispatch(PlatformEvent::CalendarAuthChanged(
+        CalendarAuthStatus::Authorized,
+    ));
+    assert_eq!(
+        session.platform().commands(),
+        &[PlatformCommand::RefreshCalendar {
+            week_offset_weeks: 0
+        }],
+        "the grant discovered by the store change must load the week immediately"
+    );
+}
+
+#[test]
+fn a_stale_not_determined_read_never_downgrades_a_granted_calendar() {
+    let mut session = authorized_session();
+    let now = DAY_START_UTC + 10 * HOUR;
+    session.dispatch(PlatformEvent::CalendarUpdated {
+        snapshot: sample_snapshot(now),
+        now_epoch_secs: now,
+    });
+    let rev = session.machine().calendar().revision();
+    session.platform_mut().clear_commands();
+
+    session.dispatch(PlatformEvent::CalendarAuthChanged(
+        CalendarAuthStatus::NotDetermined,
+    ));
+
+    assert_eq!(
+        session.machine().calendar().auth_status(),
+        CalendarAuthStatus::Authorized,
+        "a passive status read must never regress an existing grant"
+    );
+    assert!(
+        session.machine().calendar().snapshot().is_some(),
+        "the loaded week must survive a stale re-check"
+    );
+    assert_eq!(session.machine().calendar().revision(), rev);
+    assert!(session.platform().commands().is_empty());
+    assert_eq!(
+        session.platform().pending_timers().len(),
+        1,
+        "the midnight rollover stays scheduled"
+    );
+}
+
+#[test]
 fn store_change_notification_triggers_one_refresh_only_when_enabled_and_authorized() {
     let mut session = NotchSession::start(
         NotchConfig::default(),
@@ -451,7 +595,11 @@ fn store_change_notification_triggers_one_refresh_only_when_enabled_and_authoriz
     ));
     session.platform_mut().clear_commands();
     session.dispatch(PlatformEvent::CalendarStoreChanged);
-    assert!(session.platform().commands().is_empty());
+    assert_eq!(
+        session.platform().commands(),
+        &[PlatformCommand::RecheckCalendarAuth],
+        "an unauthorized store change re-checks TCC instead of refreshing"
+    );
 
     session.dispatch(PlatformEvent::CalendarAuthChanged(
         CalendarAuthStatus::Authorized,
