@@ -1705,25 +1705,26 @@ fn wire_overlay_command_sink(
                 }
             }
         }
-        PlatformCommand::WritePasteboardText { text } => {
-            // Cmd+C on a selected text snippet: the exact, already-bounded snippet becomes the
-            // general pasteboard's plain-text flavor.
+        PlatformCommand::WritePasteboardSelection { items } => {
+            // Cmd+C copies the whole Shelf selection in one pasteboard write: real file URLs
+            // (with bookmarks) plus exact text snippets. Originals are only referenced.
             #[cfg(target_os = "macos")]
             {
-                let _ = glance_macos::pasteboard::write_general_text(&text);
+                let _ = glance_macos::pasteboard::write_general_selection(&items);
             }
             #[cfg(not(target_os = "macos"))]
-            let _ = text;
+            let _ = items;
         }
-        PlatformCommand::PreviewShelfItem { entry } => {
-            // Space in the Shelf's explicit keyboard mode. The controller is alive only while
-            // the native panel is open; on close it releases its resources and asks the core
-            // whether the Shelf may take its keys back.
+        PlatformCommand::PreviewShelfItems { entries } => {
+            // Space in the Shelf's explicit keyboard mode previews the whole selection in one
+            // native panel. The controller is alive only while it is open; on close it releases
+            // every temp file and scope, then asks the core whether the Shelf may take its keys
+            // back.
             #[cfg(target_os = "macos")]
             {
                 let overlay = cmd_overlay.clone();
-                let _ = glance_macos::quicklook::preview_shelf_entry(
-                    &entry,
+                let _ = glance_macos::quicklook::preview_shelf_entries(
+                    &entries,
                     Box::new(move |resume_keys| {
                         overlay.update(move |state, tx| {
                             let _ = state
@@ -1733,17 +1734,7 @@ fn wire_overlay_command_sink(
                 );
             }
             #[cfg(not(target_os = "macos"))]
-            let _ = entry;
-        }
-        PlatformCommand::WritePasteboardFiles { items } => {
-            // Cmd+C on a selected file: real file URLs plus the path fallback, never a bare
-            // path-only clipboard. The original file is only referenced.
-            #[cfg(target_os = "macos")]
-            {
-                let _ = glance_macos::pasteboard::write_general_files(&items);
-            }
-            #[cfg(not(target_os = "macos"))]
-            let _ = items;
+            let _ = entries;
         }
         PlatformCommand::SaveShelf(items) => {
             #[cfg(target_os = "macos")]
