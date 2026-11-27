@@ -1615,6 +1615,12 @@ fn wire_overlay_command_sink(
             #[cfg(not(target_os = "macos"))]
             let _ = week_offset_weeks;
         }
+        PlatformCommand::RecheckCalendarAuth => {
+            #[cfg(target_os = "macos")]
+            with_lazy_calendar(&calendar_slot, &cmd_overlay, |adapter| {
+                adapter.recheck_auth();
+            });
+        }
         PlatformCommand::SetReminderCompleted { id, completed } => {
             #[cfg(target_os = "macos")]
             with_lazy_calendar(&calendar_slot, &cmd_overlay, |adapter| {

@@ -527,6 +527,68 @@ fn reminder_rows_toggle_inline_on_the_selected_day_without_collapsing() {
 }
 
 #[test]
+fn authorization_grant_replaces_the_access_prompt_with_the_week() {
+    let (mut rt, commands) = make_runtime();
+    rt.update(|state, _tx| {
+        state.set_calendar_scene(CalendarAuthStatus::NotDetermined, None, NOW_UTC);
+    });
+    rt.frame(1.0 / 120.0);
+    step_frames(&mut rt, 40);
+
+    assert!(live_element(&rt, KEY_CALENDAR_REQUEST_BTN));
+    assert!(
+        !live_element(&rt, KEY_CALENDAR_WEEK_BAR),
+        "an unauthorized calendar cannot present a week bar"
+    );
+
+    commands.lock().expect("commands lock").clear();
+    let tuesday = WEEK_START_UTC + 24 * HOUR;
+    let snapshot = week_snapshot(
+        NOW_UTC,
+        vec![event(
+            "ev-lunch",
+            "Lunch",
+            tuesday + 12 * HOUR,
+            tuesday + 13 * HOUR,
+        )],
+    );
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::CalendarAuthChanged(CalendarAuthStatus::Authorized),
+            tx,
+        );
+        let _ = state.dispatch(
+            PlatformEvent::CalendarUpdated {
+                snapshot,
+                now_epoch_secs: NOW_UTC,
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 120.0);
+    step_frames(&mut rt, 40);
+
+    assert!(
+        !live_element(&rt, KEY_CALENDAR_REQUEST_BTN),
+        "the grant prompt must disappear as soon as access is granted"
+    );
+    assert!(
+        live_element(&rt, KEY_CALENDAR_WEEK_BAR),
+        "the week must appear without a relaunch"
+    );
+    assert!(live_element(&rt, "calendar-item-ev-lunch"));
+    assert!(
+        commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::RefreshCalendar {
+                week_offset_weeks: 0
+            }),
+        "the grant must ask the adapter for the current week"
+    );
+}
+
+#[test]
 fn midnight_rollover_schedules_single_wake_and_refreshes_the_loaded_week() {
     let (mut rt, commands) = make_runtime();
 
