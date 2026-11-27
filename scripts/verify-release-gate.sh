@@ -80,6 +80,9 @@ GLANCE_BACKGROUND=1 GLANCE_RELEASE_GATE=1 GLANCE_GATE_MODE="${MODE}" GLANCE_GATE
 APP_PID=$!
 
 SAMPLED_STAGES=""
+PEAK_STAGES=""
+CHURN_FAST_SEEN=""
+CHURN_FAST_PIDS=""
 while kill -0 "${APP_PID}" 2>/dev/null; do
   if [[ -f "${LOG_FILE}" ]]; then
     while IFS= read -r line; do
@@ -92,9 +95,46 @@ while kill -0 "${APP_PID}" 2>/dev/null; do
           fi
         fi
       fi
+      # Stage-local peak crossing: capture the category breakdown while the transient is live.
+      if [[ "${line}" == GATE_PEAK_ALERT\ * ]]; then
+        stage="$(echo "${line}" | sed -n 's/.*stage=\([^ ]*\).*/\1/p')"
+        if [[ -n "${stage}" ]] && [[ "${PEAK_STAGES}" != *" ${stage} "* ]]; then
+          PEAK_STAGES="${PEAK_STAGES} ${stage} "
+          if kill -0 "${APP_PID}" 2>/dev/null; then
+            /usr/bin/footprint --pid "${APP_PID}" >"${FP_DIR}/peak-${stage}.txt" 2>&1 || true
+          fi
+        fi
+      fi
+      # Fast churn: capture Malloc Small after every cycle, in parallel with the app, so the
+      # 10-cycle loop itself stays under 10 s.
+      if [[ "${line}" == GATE_CHURN_FAST_BASELINE\ * ]]; then
+        if [[ "${CHURN_FAST_SEEN}" != *"|baseline|"* ]] && kill -0 "${APP_PID}" 2>/dev/null; then
+          CHURN_FAST_SEEN="${CHURN_FAST_SEEN}|baseline|"
+          /usr/bin/footprint --pid "${APP_PID}" >"${FP_DIR}/churn-fast-baseline.txt" 2>&1 &
+          CHURN_FAST_PIDS="${CHURN_FAST_PIDS} $!"
+        fi
+      fi
+      if [[ "${line}" == GATE_CHURN_FAST\ * ]]; then
+        cycle="$(echo "${line}" | sed -n 's/^GATE_CHURN_FAST cycle=\([0-9]*\).*/\1/p')"
+        if [[ -n "${cycle}" ]] && [[ "${CHURN_FAST_SEEN}" != *"|${cycle}|"* ]] && kill -0 "${APP_PID}" 2>/dev/null; then
+          CHURN_FAST_SEEN="${CHURN_FAST_SEEN}|${cycle}|"
+          /usr/bin/footprint --pid "${APP_PID}" >"${FP_DIR}/churn-fast-${cycle}.txt" 2>&1 &
+          CHURN_FAST_PIDS="${CHURN_FAST_PIDS} $!"
+        fi
+      fi
+      if [[ "${line}" == GATE_CHURN_FAST_REST\ * ]]; then
+        if [[ "${CHURN_FAST_SEEN}" != *"|rest|"* ]] && kill -0 "${APP_PID}" 2>/dev/null; then
+          CHURN_FAST_SEEN="${CHURN_FAST_SEEN}|rest|"
+          /usr/bin/footprint --pid "${APP_PID}" >"${FP_DIR}/churn-fast-rest.txt" 2>&1 &
+          CHURN_FAST_PIDS="${CHURN_FAST_PIDS} $!"
+        fi
+      fi
     done < "${LOG_FILE}"
   fi
-  sleep 0.25
+  sleep 0.05
+done
+for churn_pid in ${CHURN_FAST_PIDS}; do
+  wait "${churn_pid}" 2>/dev/null || true
 done
 
 set +e
@@ -118,6 +158,7 @@ sed -n 's/^GATE_STAGE stage=\([a-z_]*\) .*footprint_mb=\([0-9.]*\).*/\1 \2/p' "$
 # and the graphics variants never alias each other.
 fp_column_mb() {
   local file="$1" category="$2" col="${3:-1}"
+  [[ -f "${file}" ]] || { echo "n/a"; return 0; }
   awk -v cat="${category}" -v col="${col}" '
     {
       name = $8
@@ -148,6 +189,34 @@ emit_settle_categories() {
   gfx_recl="$(fp_column_mb "${file}" 'Owned physical footprint (unmapped) (graphics)' 5)"
   malloc_small="$(fp_column_mb "${file}" 'Malloc Small')"
   echo "GATE_SETTLE_CATEGORY stage=${stage} phys_footprint_mb=${fp:-n/a} iosurface_mb=${ios} ioaccelerator_mb=${acc} ioaccelerator_reclaimable_mb=${acc_recl} owned_graphics_dirty_mb=${gfx} owned_graphics_reclaimable_mb=${gfx_recl} malloc_small_mb=${malloc_small}"
+}
+
+# DefaultMallocZone fragmentation percentage from the malloc-zone table (`50%` -> `50`).
+fp_malloc_zone_frag_pct() {
+  local file="$1"
+  [[ -f "${file}" ]] || { echo "n/a"; return 0; }
+  awk '/DefaultMallocZone_/ { gsub("%", "", $9); print $9; found = 1; exit } END { if (!found) print "n/a" }' "${file}"
+}
+
+# First-crossing category evidence for a stage peak. This is advisory: no peak ceiling is
+# enforced yet (the leader sets them with the user after the memory fixes land).
+emit_peak_categories() {
+  local stage="$1"
+  local file="${FP_DIR}/peak-${stage}.txt"
+  if [[ ! -f "${file}" ]]; then
+    echo "GATE_PEAK_CATEGORY stage=${stage} capture=missing"
+    return 0
+  fi
+  local fp ios acc acc_recl gfx gfx_recl malloc_small frag
+  fp="$(sed -n 's/.*Physical footprint: *\([0-9][0-9.]*\)M.*/\1/p' "${file}" | head -n 1)"
+  ios="$(fp_column_mb "${file}" 'IOSurface')"
+  acc="$(fp_column_mb "${file}" 'IOAccelerator (graphics)' 1)"
+  acc_recl="$(fp_column_mb "${file}" 'IOAccelerator (graphics)' 5)"
+  gfx="$(fp_column_mb "${file}" 'Owned physical footprint (unmapped) (graphics)' 1)"
+  gfx_recl="$(fp_column_mb "${file}" 'Owned physical footprint (unmapped) (graphics)' 5)"
+  malloc_small="$(fp_column_mb "${file}" 'Malloc Small')"
+  frag="$(fp_malloc_zone_frag_pct "${file}")"
+  echo "GATE_PEAK_CATEGORY stage=${stage} phys_footprint_mb=${fp:-n/a} iosurface_mb=${ios} ioaccelerator_mb=${acc} ioaccelerator_reclaimable_mb=${acc_recl} owned_graphics_dirty_mb=${gfx} owned_graphics_reclaimable_mb=${gfx_recl} malloc_small_mb=${malloc_small} default_malloc_zone_frag_pct=${frag}"
 }
 
 CROSSCHECK_FAILED=0
@@ -219,6 +288,50 @@ if grep -q "^GATE_HOST_BASELINE " "${LOG_FILE}"; then
 else
   echo "  (missing GATE_HOST_BASELINE: host deep/warm baseline not recorded)" >&2
 fi
+
+# v1.3 memory spike: stage-local peaks and the fast churn are reported as advisory evidence.
+# They are deliberately NOT ceilings yet; the leader sets those with the user after the fixes.
+echo ""
+echo "=== Stage Peak (advisory, no ceiling enforced) ==="
+if grep -q "^GATE_STARTUP_PEAK " "${LOG_FILE}"; then
+  grep "^GATE_STARTUP_PEAK " "${LOG_FILE}"
+else
+  echo "  (missing GATE_STARTUP_PEAK: startup transient not captured)"
+fi
+if grep -q "^GATE_PEAK " "${LOG_FILE}"; then
+  grep "^GATE_PEAK " "${LOG_FILE}"
+else
+  echo "  (no GATE_PEAK lines)"
+fi
+for stage in ${PEAK_STAGES}; do
+  emit_peak_categories "${stage}"
+done
+
+echo ""
+echo "=== Fast Churn Malloc Small (advisory, no ceiling enforced) ==="
+grep "^GATE_CHURN_FAST_SUMMARY " "${LOG_FILE}" || echo "  (no GATE_CHURN_FAST_SUMMARY line)"
+FAST_SUMMARY="$(grep '^GATE_CHURN_FAST_SUMMARY ' "${LOG_FILE}" | tail -n 1 || true)"
+FAST_WITHIN_10S="$(echo "${FAST_SUMMARY}" | sed -n 's/.*within_10s=\([^ ]*\).*/\1/p')"
+FAST_BASE_MALLOC="$(fp_column_mb "${FP_DIR}/churn-fast-baseline.txt" 'Malloc Small')"
+FAST_REST_MALLOC="$(fp_column_mb "${FP_DIR}/churn-fast-rest.txt" 'Malloc Small')"
+FAST_PREV=""
+FAST_MAX_DELTA="0"
+for cycle in 0 1 2 3 4 5 6 7 8 9; do
+  file="${FP_DIR}/churn-fast-${cycle}.txt"
+  malloc_mb="$(fp_column_mb "${file}" 'Malloc Small')"
+  delta_mb="n/a"
+  if [[ "${malloc_mb}" =~ ^[0-9]+([.][0-9]+)?$ ]] && [[ "${FAST_PREV}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    delta_mb="$(awk -v a="${malloc_mb}" -v b="${FAST_PREV}" 'BEGIN { printf "%.2f", a - b }')"
+    FAST_MAX_DELTA="$(awk -v a="${FAST_MAX_DELTA}" -v b="${delta_mb}" 'BEGIN { printf "%.2f", (b > a ? b : a) }')"
+  fi
+  echo "GATE_CHURN_FAST_MALLOC cycle=${cycle} malloc_small_mb=${malloc_mb} delta_mb=${delta_mb}"
+  FAST_PREV="${malloc_mb}"
+done
+FAST_TOTAL_DELTA="n/a"
+if [[ "${FAST_BASE_MALLOC}" =~ ^[0-9]+([.][0-9]+)?$ ]] && [[ "${FAST_REST_MALLOC}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+  FAST_TOTAL_DELTA="$(awk -v a="${FAST_REST_MALLOC}" -v b="${FAST_BASE_MALLOC}" 'BEGIN { printf "%.2f", a - b }')"
+fi
+echo "GATE_CHURN_FAST_ADVISORY baseline_malloc_small_mb=${FAST_BASE_MALLOC} rest_malloc_small_mb=${FAST_REST_MALLOC} total_delta_mb=${FAST_TOTAL_DELTA} max_cycle_delta_mb=${FAST_MAX_DELTA} within_10s=${FAST_WITHIN_10S:-n/a}"
 
 # The settled-sample contract is part of the gate: a late plateau at >= 14 s with two readings
 # within 1 MB. Checking it before the exit status keeps a transient measurement race visibly
