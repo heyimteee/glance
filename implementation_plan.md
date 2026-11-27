@@ -23,11 +23,11 @@ v1.2 keeps the v1 memory architecture, replaces the warm Soft Studio direction w
 | **Focus safety** | Rune `KeyPolicy::Explicit` plus `acceptsFirstMouse`; hover, media, compact and automatic reveals never request keys. Shelf keys only after an explicit Shelf selection; collapse releases them. Settings uses `SettingsFocusSession` to yield/restore the previous app; background gate/live opens use `show()` only. | Focus core/live tests, background gate focus/cursor/key evidence. |
 | **Shelf text & clipboard** | File/Text shelf entries (16 items, 64 KiB/text, 256 KiB total, exact-content dedupe), real file-URL `Cmd+C` with path text fallback, bounded `Cmd+V` staging, paste-into-Shelf, tab switch/highlight. | `shelf_files`, `shelf_ui`, `pasteboard_live`. |
 | **Quick Look** | Native `QLPreviewPanel` for the selected file or a private temp text snippet; Space opens, Space/Escape close, Shelf keys restored, no timer/thread/FD leak. | `shelf_quicklook`, `quicklook_live`. |
-| **Compact mirror** | Symmetric 460 total silhouette (448 core, 123 pt wings) around the centered camera housing; spectrum + live elapsed/duration on the left, cover at 441 and left-aligned title/artist at 472 with 80 pt; 460×52 canvas and expanded player unchanged. | `monochrome_layout`, `music`, headless compact snapshot. |
+| **Compact mirror** | Symmetric 460 total silhouette (448 core, wings derived from the real housing: 123 pt at 202, 114 pt at 220); 8 pt cover clearance from the real notch; spectrum + live elapsed/duration left; left-aligned title/artist ellipsize in the remaining wing; 460×52 canvas and expanded player unchanged. | `monochrome_layout` (202 + 220 geometry), `music`, headless compact snapshot. |
 | **Background-safe gate** | `BackgroundMode` drops every `RequestOverlayKeys`; Settings opens show-only. `--functional` runs all stages with memory evidence only; `--final` is the quiet-host certification. Per-stage frontmost/key-window/cursor/activation evidence. | `background`, `focus_evidence`, `gate_mode`, `verify-release-gate.sh --functional`. |
 | **Memory contract** | Settled samples for Settings first/warm, compact and expanded (≥14 s, two readings ≤1 MB apart), category evidence; Rune lazy 256 KiB atlas + at-rest release; unchanged 18/22/30/46/55 MB ceilings. | `verify-release-gate.sh`, `vmmap`/`heap`, 10-cycle churn. |
 
-The final v1.2.0 quiet-host gate and DMG numbers are recorded in #34 / PR #35. Ceilings and thresholds are unchanged.
+The final v1.2.0 quiet-host gate (2026-11-27, real 220 pt notch) certified deep **17.74 MB**, warm **19.42 MB**, compact **23.77 MB**, expanded **37.36 MB**, Settings open **40.91 MB** / warm **44.95 MB**, and post-churn **28.45 MB** (churn delta **+1.59 MB**, FD **0**), with 43-stage focus/cursor/key evidence unchanged. `Glance-v1.2.0-arm64.dmg` is **11 MB**, SHA-256 `ec3662505b41437e7620a53265a6388acc54418c6e75279b7ca20e4b33010c07`. Ceilings and thresholds are unchanged.
 
 ## v1.1.0 Release Delta (2026-11-25)
 
@@ -297,7 +297,7 @@ All native integrations run in-process via `objc2` / direct C FFI — **zero XPC
 
 #### [UPDATED] `crates/glance-ui/src/music.rs`
 - Compact live pills (`460×52` canvas; the visible silhouette is capped to the canvas):
-  - **Music Mini-Pill**: symmetric `460×38 pt` silhouette (`448` core, `123 pt` wings) around the `202 pt` camera housing. Left wing: 3-bar `Live<f32>` spectrum at the 12 pt inset plus live elapsed/duration (`theme::number`, tabular) right-aligned before the housing. Right wing: `24×24` rounded album art at the housing edge (`x=441`) and a left-aligned title/artist column at `x=472` (`80 pt` wide).
+  - **Music Mini-Pill**: symmetric `460×38 pt` silhouette (`448` core) with wings derived from the display-reported housing (`123 pt` at 202, `114 pt` at the reference Mac's 220). Left wing: 3-bar `Live<f32>` spectrum at the 12 pt inset plus live elapsed/duration (`theme::number`, tabular) right-aligned before the housing. Right wing: `24×24` rounded album art with an 8 pt clearance from the real housing edge, then a left-aligned title/artist column whose width is the remaining wing; text ellipsizes instead of clipping under the notch.
   - **Battery Alert Pill**: `408×38 pt` alert silhouette; charging/plugged status text on the left wing, animated battery fill gauge + bolt icon on the right wing.
 
 #### [NEW] `crates/glance-ui/src/home.rs`
