@@ -118,7 +118,7 @@ const SUBSYSTEM_BAR_WIDTH: f32 = 180.0;
 
 /// Displayed application version. The workspace release bump lands with the release ticket;
 /// Settings must never show a stale major version.
-pub const APP_VERSION_LABEL: &str = "1.2.0";
+pub const APP_VERSION_LABEL: &str = "1.3.0";
 
 type ActionSink = Arc<dyn Fn(SettingsAction) + Send + Sync>;
 type TelemetrySampler = Arc<dyn Fn(NotchPhase, u64) -> MemoryTelemetry + Send + Sync>;

@@ -934,13 +934,13 @@ fn media_tab_discloses_browser_system_helper_status_and_measured_memory() {
 
 #[test]
 fn settings_version_is_current_in_both_appearances() {
-    assert_eq!(APP_VERSION_LABEL, "1.2.0");
+    assert_eq!(APP_VERSION_LABEL, "1.3.0");
     for dark in [false, true] {
         let (mut rt, _actions, _samples) = make_settings_runtime_for_appearance(dark);
         rt.update(|state, tx| state.open_on_tab(SettingsTab::General, tx));
         rt.frame(1.0 / 60.0);
         assert!(
-            has_text(&rt, "1.2.0"),
+            has_text(&rt, "1.3.0"),
             "Settings must show the current version label"
         );
         assert!(

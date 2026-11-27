@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Automated Apple M4 v1.2.0 memory footprint, idle CPU, Settings GPU release, and 10-cycle
+# Automated Apple M4 v1.3.0 memory footprint, idle CPU, Settings GPU release, and 10-cycle
 # churn release gate against the real bundled `dist/Glance.app/Contents/MacOS/Glance`.
 # Cross-checks `procwatch::snapshot()` against macOS `/usr/bin/footprint --pid <pid>`.
 # Settings, compact and expanded are measured on the settled late plateau (>= 14 s, two readings
@@ -62,7 +62,7 @@ LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/glance-release-gate.XXXXXX.log")"
 FP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/glance-footprint.XXXXXX")"
 trap 'rm -f "${LOG_FILE}"; rm -rf "${FP_DIR}"; prune_rust_artifacts' EXIT
 
-echo "==> Running Apple M4 v1.2.0 memory release gate (${MODE}) against ${APP_BIN}..."
+echo "==> Running Apple M4 v1.3.0 memory release gate (${MODE}) against ${APP_BIN}..."
 
 # Keep display/idle sleep awake during automated gate sampling so macOS battery App Nap /
 # display dim does not stall Apple Silicon AGXMetalG16G background pool reclamation.
@@ -423,7 +423,7 @@ fi
 
 if [[ "${MODE}" == "final" ]]; then
   echo ""
-  echo "RELEASE GATE PASSED: All Glance v1.2.0 Apple M4 ceilings verified; focus/cursor/key contract unchanged."
+  echo "RELEASE GATE PASSED: All Glance v1.3.0 Apple M4 ceilings verified; focus/cursor/key contract unchanged."
 else
   echo ""
   echo "FUNCTIONAL GATE PASSED: all stages and memory evidence reported; focus/cursor/key contract unchanged."

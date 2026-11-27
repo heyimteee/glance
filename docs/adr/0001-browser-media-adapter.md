@@ -48,7 +48,7 @@ providers.
   ceilings (cold 18 / warm 22 MB, post-churn delta < 2 MB); on the long-running loaded
   reference Mac the post-#17 tree measured compact **25.24 MB** / expanded **44.91 MB**
   (under the 30/46 ceilings), and Settings open **42.92 MB** / warm **43.47 MB** under the
-  55 MB Settings-open ceiling with dirty graphics below 15 MB. The v1.1.0 release was subsequently completed; the v1.2.0 final gate uses a quiet host
+  55 MB Settings-open ceiling with dirty graphics below 15 MB. The v1.1.0 release was subsequently completed; the v1.3.0 final gate uses a quiet host
   (apps closed), not a reboot. In v1.2 the Settings Memory tab withholds its first-paint compositor peak
   behind a `Measuring…` placeholder until the single one-shot ~2.5 s settle sample publishes
   the settled footprint, and the release gate samples Settings first/warm, compact and expanded at **≥14 s** with a

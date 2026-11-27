@@ -10,7 +10,7 @@
     <img src="https://img.shields.io/badge/Rust-1.100%20%7C%20Edition%202024-0A0B0F?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.100" />
     <img src="https://img.shields.io/badge/UI%20Engine-Rune%20%28Native%20Metal%29-0A0B0F?style=flat-square" alt="Rune Native Metal" />
     <img src="https://img.shields.io/badge/Measured%20Idle%20RAM-16%E2%80%9322%20MB-0EA5E9?style=flat-square" alt="Measured Idle RAM 16-22 MB" />
-    <img src="https://img.shields.io/badge/Status-Active%20Development%20%28v1.2.0%29-4F46E5?style=flat-square" alt="Status Active Development" />
+    <img src="https://img.shields.io/badge/Status-Active%20Development%20%28v1.3.0%29-4F46E5?style=flat-square" alt="Status Active Development" />
   </p>
 
   <p>
@@ -44,15 +44,19 @@ Notch utilities stay resident for days at a time. Traditional SwiftUI notch apps
 | **Tier 0b — Deep Dormant (cold)** *(>60s quiet, Metal parked)* | **~16–18 MB** | ~15–30 ms | ~0.002% |
 | **Tier 0b — Deep Dormant (warm caches)** *(after text/media/Settings)* | **~22 MB**, **≤30 MB** settled after content | ~15–30 ms | ~0.002% |
 | **Tier 0a — Warm Dormant** *(0–60s quiet, hidden surface)* | **~19–22 MB** | ~0.4 ms | ~0.002% |
-| **Tier 1 — Compact Live Activity** *(460×38 pt pill; 680×52 canvas)* | **~22–25 MB** | Live (0 ms) | < 0.05% *(static)* |
+| **Tier 1 — Compact Live Activity** *(460×38 pt pill; 680×52 fixed canvas)* | **~22–25 MB** | Live (0 ms) | < 0.05% *(static; native synth)* |
 | **Tier 2 — Expanded Notch** *(640×190 pt interactive)* | **~30–46 MB** | Live (0 ms) | < 0.05% *(static)* |
 | **Settings window open** *(Memory tab; `Measuring…` → one-shot settled value)* | **~39–45 MB settled** | n/a | 0% *(one-shot settle only)* |
 
 > For comparison, our baseline audit of `TheBoringNotch` measured **365.5 MB** physical footprint (excluding its external `XPC` and `perl` helper processes). See [implementation_plan.md](./implementation_plan.md) for the full forensic breakdown.
 >
-> **v1.1.0 measured on the Apple M4 reference Mac (macOS 27.2.1, built-in Liquid Retina XDR):** the post-#17 v1.1 tree measured deep dormant **16.6 MB**, warm dormant **20.5 MB**, compact **25.24 MB**, expanded **44.91 MB**, and Settings open **42.92 MB** / warm **43.47 MB**, with dirty graphics under 15 MB. The 10-cycle post-churn warmed-deep sample drifted to **34.30 MB** (ceiling 30) on the long-running, loaded host, so the v1.1.0 release was subsequently completed. The v1.2.0 final gate is the current acceptance; see the v1.2 section in [implementation_plan.md](./implementation_plan.md).
+> **v1.1.0 measured on the Apple M4 reference Mac (macOS 27.2.1, built-in Liquid Retina XDR):** the post-#17 v1.1 tree measured deep dormant **16.6 MB**, warm dormant **20.5 MB**, compact **25.24 MB**, expanded **44.91 MB**, and Settings open **42.92 MB** / warm **43.47 MB**, with dirty graphics under 15 MB. The 10-cycle post-churn warmed-deep sample drifted to **34.30 MB** (ceiling 30) on the long-running, loaded host, so the v1.1.0 release was subsequently completed. See the v1.2 and v1.3 sections in [implementation_plan.md](./implementation_plan.md).
 >
 > **v1.2.0 measured on the Apple M4 reference Mac (macOS 27.2.1, built-in Liquid Retina XDR, real 220 pt notch):** the quiet-host final gate certified deep dormant **17.74 MB**, warm dormant **19.42 MB**, compact **23.77 MB**, expanded **37.36 MB**, Settings open **40.91 MB** / warm **44.95 MB**, and post-churn warmed deep **28.45 MB** (churn delta **+1.59 MB**, FD **0**). All unchanged 18/22/30/46/55 MB ceilings and settled-sample checks pass, with 43-stage focus/cursor/key evidence unchanged. `Glance-v1.2.0-arm64.dmg` is **11 MB**, SHA-256 `ec3662505b41437e7620a53265a6388acc54418c6e75279b7ca20e4b33010c07`.
+>
+> **v1.3.0 final gate — TBD (final gate).** The quiet-host certification runs on the reference Apple M4 (macOS 27.2.1, real 220 pt notch). Recorded at release: deep dormant **TBD (final gate)**, warm dormant **TBD (final gate)**, compact **TBD (final gate)**, expanded **TBD (final gate)**, Settings open/warm **TBD (final gate)**, post-churn **TBD (final gate)** (churn delta **TBD (final gate)**, FD **TBD (final gate)**), compact-playing left-wing presents/wakes/idle CPU **TBD (final gate)**, `Glance-v1.3.0-arm64.dmg` size and SHA-256 **TBD (final gate)**. Ceilings are unchanged: deep **18**, warm **22**, compact **30**, expanded **46**, Settings **55**, post-churn **≤30 MB**, churn **<2 MB**, FD **0**, idle CPU **<0.05%**. The gate adds a compact-playing stage that asserts zero left-wing Metal presents, at most one wake per displayed second, three attached synth bars, and unchanged 43-stage focus/cursor/key evidence.
+>
+> **v1.3 fixed canvas:** the overlay canvas is now **680 pt wide in every phase** (warm `680×44`, compact `680×52`, expanded `680×220`), so the panel origin never moves and the shell always grows from the hardware notch instead of sliding. The compact pill keeps its `460×38 pt` silhouette. The two extra 2× BGRA drawables cost about **+0.9 MiB warm** and **+0.4 MiB compact**; Deep Dormant is unchanged because its surface is released.
 >
 > **v1.2 Settings settle:** the Memory tab no longer publishes its first-paint compositor peak (measured 139–142 MB on the loaded reference host) as `CURRENT FOOTPRINT`. It shows `Measuring…` until the one-shot 2.5 s settle sample, then the settled ~42 MB value; the immediate sample still feeds the lifetime peak and subsystem gauges. The release gate now samples `settings_open`, `settings_open_warm`, compact and expanded at **≥14 s** with a second reading 2 s later (≤1 MB spread), after the first-paint graphics/IOAccelerator pool releases (10–16 s on the reference host). It asserts the process footprint and the **displayed** Settings value are ≤55 MB with ≤15 MB dirty graphics, and keeps the compact ≤30 / expanded ≤46 ceilings. Ceilings are unchanged.
 >
@@ -62,13 +66,24 @@ Notch utilities stay resident for days at a time. Traditional SwiftUI notch apps
 
 ## Features
 
-### v1.2 Scope
+### v1.3 Scope
+- **Grow, Never Slide** — A fixed-width `680 pt` overlay canvas in every phase means the panel's horizontal origin never moves, so the shell always springs down and outward from the hardware notch instead of sliding in from the left. The compact pill keeps its `460×38 pt` silhouette; the canvas alone is wider. Collapse shrinks back into the notch symmetrically.
+- **Native Compact Live Media** — The compact left wing is drawn natively: elapsed/duration text advances with one coalesced wake per displayed second from the rate-aware playback clock, and three seeded Core Animation synth bars are rendered by the window server. Zero left-wing Metal presents, no per-frame app work and no new thread while playing; the layers detach on pause, expand, dormant, battery alert or auto-hide, and Reduce Motion keeps the bars static.
+- **Playback Clock Truth** — A provider position read that failed is *unknown*, never a known `0:00`. The clock keeps running when the same normalised content moves between Apple Music, Spotify and browser media, applies the MediaRemote measurement timestamp within a bounded `[0, 10 s]` window, refuses to rewind on a stale sample, and refreshes Now Playing on notch open even while the helper is streaming (ADR 0002).
+- **Calendar Access Without Relaunch** — Events and Reminders access are requested independently and non-blocking. Each grant and store-change notification re-reads status, recreates the `EKEventStore` and its observer, and fetches the week; expanding the notch re-checks status, so a grant made in System Settings shows up immediately and a stale refresh never downgrades it.
+- **Shelf AirDrop Column & Tiles** — The two-column Shelf returns: a full-height `154 pt` AirDrop drop column on the left and a `400 pt` tray of `88 pt` tiles on the right, four per page, up to 16 items. Tiles carry a native thumbnail (or category icon), title and subtitle; text entries render a text tile from their bounded first line, never the full text.
+- **Image & Screenshot Paste** — Shelf paste reads file URLs, then image data (PNG preferred, then TIFF), then text. Images are size-checked before copying, materialised off the main thread through the bounded drop cache, stored content-addressed so a repeat paste does not duplicate, and staged as highlighted Shelf files; oversized or invalid images surface the existing rejection badge.
+- **Multi-Selection & Delete** — Shelf selection is an ordered set with an anchor and lead item: plain click replaces, `Cmd`-click toggles, `Shift`-click extends. Dragging a selected tile carries the whole selection, `Cmd+C` copies every selected file and text in one pasteboard write, and `Space` Quick Looks the selected set. `⌫`/`⌦` removes the selection in one pass with a single save, ignores key repeat, selects a neighbour, and never touches the original files on disk.
+- **Hover-Scoped `Cmd+V`** — While the notch is hover-expanded, one temporary Carbon `Cmd+V` hotkey (no Accessibility permission) pastes the clipboard into the Shelf and switches to the Shelf tab. It is released on pointer leave before the collapse delay and again on collapse/dormant/suspend/quit, is never registered in background or gate runs, never requests overlay keys, and yields to secure input (ADR 0003).
+- **Unchanged Focus, Permission & Memory Contract** — Hover still never takes keyboard focus, v1.3 adds no permissions and no idle thread, and the deep/warm/compact/expanded/Settings ceilings and post-churn budget are unchanged. The gate gains a compact-playing stage that proves zero left-wing presents and at most one wake per displayed second.
+
+### v1.2 Foundation
 - **Focus-Safe Notch & Shelf Keyboard Mode** — Rune `KeyPolicy::Explicit` plus explicit `acceptsFirstMouse` keep the user’s app focused through hover, media clicks, compact and automatic reveals. Only an explicit Shelf selection requests keys; collapsing releases them. Settings uses a one-shot focus session that yields and restores the previous app; background gate/live opens use `show()` only.
 - **Shelf Text, Clipboard & Quick Look** — Shelf entries are files or text (`16` items, `64 KiB`/text, `256 KiB` total, exact-content dedupe). `Cmd+C` writes real `public.file-url`/`public.url` (path only as a text fallback), `Cmd+V` stages files or text, and `Space` opens native Quick Look for the selected file or text snippet. Drag-out remains a real file promise.
-- **Symmetric Compact Mirror** — The compact pill grows to the full `460×38` silhouette with wings sized from the actual hardware housing (`123 pt` at the 202 pt synthetic notch, `114 pt` at the reference Mac's real 220 pt notch). The 3-bar spectrum and live elapsed/duration sit on the left; the album cover clears the real housing by 8 pt and the left-aligned title/artist ellipsize inside the remaining wing. The `680×52` canvas, expanded player and memory ceilings are unchanged.
+- **Symmetric Compact Mirror** — The compact pill grows to the full `460×38` silhouette with wings sized from the actual hardware housing (`123 pt` at the 202 pt synthetic notch, `114 pt` at the reference Mac's real 220 pt notch). The album cover clears the real housing by 8 pt and the left-aligned title/artist ellipsize inside the remaining wing. *(v1.3 supersedes the left-wing GPU spectrum/time with the native compact layer and fixes the canvas at `680×52`.)*
 - **Concave Dynamic Notch Shell** — Native non-activating `NSPanel` floating flush above the macOS menu bar (`level = 27`), joining all Spaces including full-screen apps, with exact per-element click-through (`OverlayInput::Regions`), hardware notch geometry detection, and 120 Hz analytic spring physics.
-- **Reliable Hover & Grow Entrance** — A 48×8 pt passive wake band with hysteresis, a 100 ms configurable edge-hover default, synthetic re-arm for a cursor already at the notch, and deliberate-dismissal fencing. The shell opens as a two-frame grow from the exact previous notch geometry (height-led, fixed top/center) and collapses before the overlay resizes; Reduce Motion settles immediately.
-- **Music Live Activity & Controls** — Event-driven Apple Music and Spotify tracking, plus a lazy Browser & System Media source (bundled BSD-3 MediaRemote adapter that runs only while browser/system audio plays), compact 3-bar GPU `Live<f32>` spectrum + elapsed/duration on the left and cover/title/artist on the right, cardless expanded playback controls, neutral OKLCH fallback tint, and a full-width interactive seek scrubber.
+- **Reliable Hover & Grow Entrance** — A 48×8 pt passive wake band with hysteresis, a 100 ms configurable edge-hover default, synthetic re-arm for a cursor already at the notch, and deliberate-dismissal fencing. The shell opens as a two-frame grow from the exact previous notch geometry (height-led, fixed top/center) and collapses before the overlay resizes; Reduce Motion settles immediately. *(v1.3's fixed canvas removes the residual slide when the overlay widened.)*
+- **Music Live Activity & Controls** — Event-driven Apple Music and Spotify tracking, plus a lazy Browser & System Media source (bundled BSD-3 MediaRemote adapter that runs only while browser/system audio plays), cardless expanded playback controls, neutral OKLCH fallback tint, and a full-width interactive seek scrubber. *(v1.3 moves the compact time and synth to the native layer.)*
 - **Battery Live Activity** — Event-driven IOKit power-source notifications for plug/unplug, charging state, percentage, and Low Power Mode without polling.
 - **Native Drop Zones & File Shelf** — A Glance-owned AppKit drag destination installs on the notch overlay, routes Finder files, file promises, and bounded image payloads by pointer zone, highlights only the zone under the pointer, and shows a neutral drop-ready rim elsewhere. Shelf items keep persisted security-scoped bookmarks and 96 px LRU QuickLook thumbnails with native drag-out. The Shelf also accepts text, supports `Cmd+C`/`Cmd+V`, and previews files or text with native Quick Look on `Space`.
 - **AirDrop & Quick Share** — Drop onto the AirDrop zone to start macOS's native `NSSharingService` immediately (never staged onto the Shelf), or share staged shelf items lazily; direct AirDrop is centered on the active display through a lazy transparent host while the Share picker stays notch-anchored, and completions/cancels/failures stay in the zone.
@@ -159,7 +174,7 @@ cargo build --release -p glance-app
 # Quiet-host release acceptance with every v1 ceiling
 ./scripts/verify-release-gate.sh --final
 
-# Build the signed app and Glance-v1.2.0-arm64.dmg installer
+# Build the signed app and Glance-v1.3.0-arm64.dmg installer
 ./scripts/package-dmg.sh
 ```
 
@@ -167,7 +182,19 @@ cargo build --release -p glance-app
 
 ## Roadmap
 
-### v1.2.0 (Current Release)
+### v1.3.0 (Current Release)
+- [x] Grow-not-slide: fixed `680 pt` canvas in every phase (warm `680×44`, compact `680×52`, expanded `680×220`); compact pill stays `460×38`
+- [x] Native compact live media: 1 Hz coalesced elapsed/duration wakes, three seeded Core Animation synth bars, zero left-wing Metal presents, Reduce Motion static
+- [x] Clock truth: unknown positions never render `0:00`, provider switch keeps time, stale samples never rewind, bounded MediaRemote measurement age, notch-open probe while streaming
+- [x] Calendar access without relaunch: independent Events/Reminders prompts, store recreation on grant/change, expand-time re-check, no downgrade on refresh
+- [x] Shelf AirDrop column (`154 pt`) + `88 pt` thumbnail tiles, four per page, text tiles from the bounded first line
+- [x] Image/screenshot paste: PNG→TIFF image data materialised off-main, content-addressed dedupe, clear rejection badge
+- [x] Multi-select (`Cmd`-click toggle, `Shift`-click extend) with whole-selection drag/copy/Quick Look, `⌫`/`⌦` removal in one save, originals untouched
+- [x] Hover-scoped `Cmd+V` through a temporary Carbon hotkey; no focus request, released on pointer leave, blocked in background/gate runs
+- [ ] Quiet-host final gate — **TBD (final gate)**; ceilings unchanged (deep 18 / warm 22 / compact 30 / expanded 46 / Settings 55 MB, post-churn ≤30, churn <2, FD 0, idle CPU <0.05%) plus the compact-playing zero-present/wake stage
+- [ ] `Glance-v1.3.0-arm64.dmg` — **TBD (final gate)**; size and SHA-256 recorded after certification
+
+### v1.2.0 (Shipped)
 - [x] Monochrome Studio notch: black-dominant, cardless 54/46 media-calendar split, centered player/empty state, plain underline tabs, system SF Pro Text/tabular figures, one glacier accent
 - [x] Media truth: monotonic playback clock, lifecycle probe/grace/watchdog, artwork retained across pause/play/helper restart/Deep Dormant
 - [x] Native 1 Hz media time (4 Hz scrubbing), first-frame wake content, MotionSpec speed 0.5×–2×, neutral system Settings with `Measuring…` → settled footprint

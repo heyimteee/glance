@@ -34,7 +34,7 @@ keyboard input (Space, Cmd+C/V), but only when the user has deliberately selecte
 - The registration is released on the first pointer-left event, before the collapse delay, and
   again on collapse, compact/warm/deep dormant, display suspend, force Deep Dormant and quit.
   Register and release requests are idempotent, so re-entering the notch cannot churn the
-  native grab.
+  native grab. This scoped paste hotkey is the only keyboard capture Glance performs on hover.
 - A press is accepted only in that exact state. It switches the notch to the Shelf tab and hands
   the same bounded pasteboard read to the platform adapter as the explicit Shelf path. It never
   calls `RequestOverlayKeys`, never activates Glance, and never becomes a keyboard mode of its

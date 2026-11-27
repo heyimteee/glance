@@ -1,4 +1,4 @@
-# Glance v1.2.0 — Ultra-Low-Memory macOS Notch & Live Activity App on Rune
+# Glance v1.3.0 — Ultra-Low-Memory macOS Notch & Live Activity App on Rune
 
 ## Goal Description
 
@@ -7,6 +7,24 @@ Build **Glance v1**, a **macOS-only**, memory- and speed-first dynamic notch & l
 Observed macOS Activity Monitor baseline for `TheBoringNotch`: **365.5 MB** physical memory footprint (5 threads, 556 ports, PID 1426 — excluding its separate `BoringNotchXPCHelper` process and `/usr/bin/perl` `mediaremote-adapter.pl` subprocess).
 
 Glance v1 targets **~16–18 MB cold dormant idle (~22 MB once Rune's fixed 5 MB text/image atlases are warm, ≤30 MB after Settings)**, **~22–25 MB compact live pill**, and **~30–46 MB expanded** (**88%–95% RAM reduction**) with sub-millisecond warm wake and zero-tick idle CPU.
+
+## v1.3.0 Release Delta (2026-11-27)
+
+v1.3 keeps the v1.2 memory, focus and Monochrome contracts and fixes the remaining live-state, entrance, calendar and Shelf gaps:
+
+| Area | v1.3 decision | Verification |
+| :--- | :--- | :--- |
+| **Grow, not slide** | The overlay canvas is a constant **680 pt** wide in every phase (warm `680×44`, compact `680×52`, expanded `680×220`); only height changes, so the window origin never moves and the proven 680 pt canvas-local grow is what the user sees. The compact pill keeps its `460 pt` silhouette; only the canvas widens. Two extra 2× BGRA drawables cost ~**+0.9 MiB warm / +0.4 MiB compact**; Deep Dormant is unchanged (surface released). | `overlay_grow` (fails on v1.2), `display_geometry`, `monochrome_layout`, headless grow trace. |
+| **Native compact live media** | The compact left wing (time + synth) is rendered by the native AppKit media-time overlay. Time: one coalesced wake per displayed second from the rate-aware clock, in-place text layers, no Metal presents, no new thread. Synth: three seeded Core Animation keyframe bars rendered by the window server; Reduce Motion static. Active only while compact + playing; detached on pause/expand/dormant/battery/auto-hide. | `music` native-sink tests, `media_time`, `media_time_overlay_live`, gate `compact_playing` (zero left-wing presents, ≤1 wake/s). |
+| **Playback clock truth** | A failed provider position read is unknown, never a known `0:00`. A provider-agnostic content key keeps the running clock across Apple Music/Spotify/browser switches; a stale backward sample never rewinds; MediaRemote measurement timestamps apply only within `[0, 10 s]`; the notch-open probe is honoured while the helper streams. | `media_truth`, `playback_clock`, `media_adapter`, live media tests; ADR 0002 amendment. |
+| **Calendar access** | Events and Reminders prompts are independent and non-blocking. Each completion/store change re-reads status, recreates the `EKEventStore` and observer, publishes only real status changes, and fetches the week; expanding the notch re-checks status; a refresh never downgrades a grant. | `calendar_bridge`, `calendar_auth`, `calendar_live`. |
+| **Shelf AirDrop column & tiles** | Full-height `154 pt` AirDrop drop column left; `400 pt` tray of `88 pt` tiles right, four per page, 16 items. Tiles show a 38 pt thumbnail/category icon, title and subtitle; text entries render a bounded-first-line text tile. Drop geometry returns to left-AirDrop/right-Shelf. | `shelf_ui`, `drop`, `drop_geometry`, headless Shelf scenes. |
+| **Image & screenshot paste** | Paste order: file URLs → image data (PNG preferred, TIFF fallback) → text. Image data is size-checked, materialised off-main through the bounded drop cache, content-addressed for dedupe, and staged highlighted; oversized/invalid/cache-full surfaces the rejection badge. | `shelf_image_paste`, `pasteboard_live`. |
+| **Multi-selection & Delete** | Ordered selection set with anchor and lead: plain click replaces, `Cmd`-click toggles, `Shift`-click extends. Dragging a selected tile carries every selected file; `Cmd+C` writes all files/text in one write; `Space` Quick Looks the set. `⌫`/`⌦` removes the selection once with a single save, ignores key repeat, selects a neighbour, never touches originals. | `shelf_selection`, `shelf_ui`, `quicklook_live`, `shelf_files`. |
+| **Hover-scoped `Cmd+V`** | While hover-expanded, one temporary Carbon `Cmd+V` hotkey (no Accessibility permission) routes the bounded clipboard read into the Shelf and switches tab. It is released on pointer leave before the collapse delay and on collapse/dormant/suspend/quit, never registered in background/gate mode, never requests overlay keys, and yields to secure input. | `shelf_paste_hotkey`, `hotkey_live`, gate hover-paste suppression; ADR 0003. |
+| **Unchanged focus & budgets** | Hover still never requests keys; no new permissions, idle thread or idle CPU. Ceilings stay deep 18 / warm 22 / compact 30 / expanded 46 / Settings 55 MB, post-churn ≤30, churn <2, FD 0, idle CPU <0.05%. The gate adds a compact-playing stage with zero left-wing Metal presents and ≤1 wake per displayed second. | `background`, `focus_evidence`, `gate_mode`, `verify-release-gate.sh --functional`. |
+
+**v1.3.0 final gate — TBD (final gate).** The quiet-host certification on the reference Apple M4 (macOS 27.2.1, real 220 pt notch) records deep **TBD (final gate)**, warm **TBD (final gate)**, compact **TBD (final gate)**, expanded **TBD (final gate)**, Settings open/warm **TBD (final gate)**, post-churn **TBD (final gate)** (churn delta **TBD (final gate)**, FD **TBD (final gate)**), compact-playing presents/wakes/idle CPU **TBD (final gate)**, and `Glance-v1.3.0-arm64.dmg` size/SHA-256 **TBD (final gate)**. The 43-stage focus/cursor/key evidence must remain unchanged.
 
 ## v1.2.0 Release Delta (2026-11-27)
 
@@ -88,13 +106,14 @@ Grounded directly in Rune's `dev` internals (`metal-backend`, `ATLAS_START_ROWS 
 | Allocator / Metal driver / IOSurface alignment headroom | 5.0–7.0 MB | 3.0–5.0 MB | 4.0–7.0 MB | 6.0–10.0 MB |
 | **Measured Apple M4 v1.0.0 (`ri_phys_footprint`)** | **16.5 MB** | **19.5 MB** | **23.3 MB** | **43.3 MB** |
 | **Measured Apple M4 v1.1.0 (helper off, loaded long-running Mac, 2026-11-25)** | **16.6 MB** | **20.5 MB** | **25.2 MB** | **44.9 MB** |
+| **Measured Apple M4 v1.3.0 (quiet-host final gate, 680 pt fixed canvas)** | **TBD (final gate)** | **TBD (final gate)** | **TBD (final gate)** | **TBD (final gate)** |
 | **Wake-to-Visible Latency** | **~15–30 ms** | **~0.4 ms** | **0 ms (live)** | **0 ms (live)** |
 | **Savings vs. TheBoringNotch (365.5 MB)** | **-95% to -97%** | **-94%** | **-92% to -94%** | **-89% to -92%** |
 
 > [!NOTE]
 > Because v1 omits Webcam Mirror and System HUD `CGEventTap`, **zero AVFoundation/CoreMediaIO camera buffers** and **zero XPC helpers** ever load into memory, keeping even worst-case expanded memory firmly under **46 MB** (measured 43.3–45.4 MB across runs) and cold dormant under **18 MB**. The one bounded exception is the opt-in Browser & System Media helper, which exists only while non-system audio is actually playing and is accounted for separately.
 >
-> **v1.1.0 gate note (\*):** measured on the long-running loaded reference Mac (macOS 27.2.1, built-in Liquid Retina XDR) after the #17 memory rebuild: deep **16.6 MB**, warm **20.5 MB**, compact **25.24 MB**, expanded **44.91 MB**, Settings open **42.92 MB** / warm **43.47 MB**, with the Settings dirty-graphics check under **15 MB**. Deep, warm, compact and expanded pass their v1 ceilings. The 10-cycle post-churn warmed-deep sample drifted to **34.30 MB** (ceiling 30) under host load in that pre-release run; v1.1.0 subsequently shipped. The v1.2.0 final gate is the current acceptance and uses the settled quiet-host contract. Ceilings and thresholds are unchanged.
+> **v1.1.0 gate note (\*):** measured on the long-running loaded reference Mac (macOS 27.2.1, built-in Liquid Retina XDR) after the #17 memory rebuild: deep **16.6 MB**, warm **20.5 MB**, compact **25.24 MB**, expanded **44.91 MB**, Settings open **42.92 MB** / warm **43.47 MB**, with the Settings dirty-graphics check under **15 MB**. Deep, warm, compact and expanded pass their v1 ceilings. The 10-cycle post-churn warmed-deep sample drifted to **34.30 MB** (ceiling 30) under host load in that pre-release run; v1.1.0 subsequently shipped. The v1.3.0 final gate is the current acceptance and uses the settled quiet-host contract. Ceilings and thresholds are unchanged.
 
 ### Settings window open (v1.1 / v1.2 settle)
 
