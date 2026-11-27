@@ -556,6 +556,9 @@ impl NotchMachine {
             }
             PlatformEvent::ShelfTextsPasted { texts } => self.on_shelf_texts_pasted(texts),
             PlatformEvent::ShelfFilesPasted { paths } => self.on_shelf_files_pasted(paths),
+            PlatformEvent::ShelfImagePasted { path, display_name } => {
+                self.on_shelf_image_pasted(path, display_name)
+            }
             PlatformEvent::ShelfPasteRequested => self.on_shelf_paste_requested(),
             PlatformEvent::ShelfCopyRequested => self.on_shelf_copy_requested(),
             PlatformEvent::ShelfQuickLookRequested => self.on_shelf_quicklook_requested(),
@@ -581,9 +584,15 @@ impl NotchMachine {
                 bookmark_b64,
                 file_size,
                 is_dir,
-            } => self
-                .shelf
-                .on_item_prepared(id, canonical_path, bookmark_b64, file_size, is_dir),
+                export_path,
+            } => self.shelf.on_item_prepared(
+                id,
+                canonical_path,
+                bookmark_b64,
+                file_size,
+                is_dir,
+                export_path,
+            ),
             PlatformEvent::ShelfItemInvalidated { id } => self.shelf.on_item_invalidated(&id),
             PlatformEvent::ShelfThumbnailReady {
                 id,
@@ -1127,7 +1136,7 @@ impl NotchMachine {
             .map(|entry| match entry {
                 crate::shelf::ShelfEntry::Text(text) => ShelfClipboardItem::Text(text.text.clone()),
                 crate::shelf::ShelfEntry::File(file) => ShelfClipboardItem::File(ShareFileSpec {
-                    path: file.path.clone(),
+                    path: file.outgoing_path().to_path_buf(),
                     bookmark_b64: file.bookmark_b64.clone(),
                 }),
             })
@@ -1198,6 +1207,34 @@ impl NotchMachine {
             return Effects::none();
         }
         let paste_effects = self.shelf.on_files_pasted(paths);
+        if paste_effects.is_empty() {
+            return Effects::none();
+        }
+        self.drop.clear();
+        self.drop.clear_rejection();
+        self.active_tab = NotchTab::Shelf;
+        self.hovered = true;
+        let mut effects = if self.phase != NotchPhase::ExpandedNotch {
+            self.expand()
+        } else {
+            self.cancel_hover_leave()
+        };
+        effects.extend(paste_effects);
+        effects
+    }
+
+    /// Stages one materialized clipboard image with a human title, switches to the Shelf tab,
+    /// and reveals the notch. The cache file stays content-addressed; only the visible title
+    /// is replaced.
+    fn on_shelf_image_pasted(
+        &mut self,
+        path: std::path::PathBuf,
+        display_name: String,
+    ) -> Effects<PlatformCommand> {
+        if self.display_suspended {
+            return Effects::none();
+        }
+        let paste_effects = self.shelf.on_image_pasted(path, display_name);
         if paste_effects.is_empty() {
             return Effects::none();
         }

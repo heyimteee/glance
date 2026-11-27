@@ -164,9 +164,14 @@ pub enum PlatformEvent {
     /// creates Shelf entries and asks the macOS adapter for security-scoped bookmarks and
     /// thumbnails; the original files are never moved or deleted.
     ShelfFilesPasted { paths: Vec<PathBuf> },
+    /// One clipboard image was materialized into the content-addressed drop cache. `path` is
+    /// the cache file; `display_name` is the human title ("Screenshot" or "Pasted Image") that
+    /// must replace the cache hash in the Shelf.
+    ShelfImagePasted { path: PathBuf, display_name: String },
     /// The user pressed `Cmd+V` in Shelf keyboard mode; the platform adapter should read the
-    /// general pasteboard (file URLs first, plain text as the fallback) and answer with
-    /// [`Self::ShelfFilesPasted`] or [`Self::ShelfTextsPasted`].
+    /// general pasteboard (file URLs first, image data second, plain text as the fallback) and
+    /// answer with [`Self::ShelfFilesPasted`], [`Self::ShelfImagePasted`],
+    /// [`Self::ShelfTextsPasted`], or a bounded rejection.
     ShelfPasteRequested,
     /// The user pressed `Cmd+C` in Shelf keyboard mode; the platform adapter should write the
     /// selected Shelf payload to the general pasteboard.
@@ -197,6 +202,8 @@ pub enum PlatformEvent {
         bookmark_b64: Option<String>,
         file_size: u64,
         is_dir: bool,
+        /// Friendly, symlink-free hard link created for a pasted image's drag-out/copy.
+        export_path: Option<PathBuf>,
     },
     /// A staged file was missing or invalid during background preparation and should be removed.
     ShelfItemInvalidated { id: String },
@@ -345,6 +352,9 @@ pub enum PlatformCommand {
         id: String,
         path: PathBuf,
         epoch: u64,
+        /// Human file name to expose on drag-out/copy when the entry has a friendly title
+        /// (pasted images). `None` keeps the real path and file name.
+        export_name: Option<String>,
     },
     /// Lazily generate an epoch-fenced `<= 96×96` QuickLook thumbnail for an existing staged item.
     RequestShelfThumbnail {

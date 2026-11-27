@@ -108,12 +108,12 @@ fn plain_cmd_and_shift_clicks_replace_toggle_and_extend_from_the_anchor() {
     let mut session = open_shelf(items);
 
     // Activating the Shelf selects the first entry for keyboard mode.
-    assert_eq!(selected(&session), [a.clone()]);
+    assert_eq!(selected(&session), std::slice::from_ref(&a));
     assert_eq!(anchor(&session), Some(a.clone()));
 
     // A plain click replaces the selection and moves the anchor.
     session.dispatch(PlatformEvent::SelectShelfItem { id: c.clone() });
-    assert_eq!(selected(&session), [c.clone()]);
+    assert_eq!(selected(&session), std::slice::from_ref(&c));
     assert_eq!(anchor(&session), Some(c.clone()));
     assert_eq!(
         session.machine().shelf().selected_id(),
@@ -146,7 +146,7 @@ fn plain_cmd_and_shift_clicks_replace_toggle_and_extend_from_the_anchor() {
 
     // Cmd-click toggles a selected entry off; the lead falls back to a live selected entry.
     session.dispatch(PlatformEvent::ToggleShelfSelection { id: d.clone() });
-    assert_eq!(selected(&session), [e.clone()]);
+    assert_eq!(selected(&session), std::slice::from_ref(&e));
     assert_eq!(
         anchor(&session),
         Some(d.clone()),
@@ -191,7 +191,7 @@ fn pressing_a_selected_tile_keeps_the_selection_and_pressing_an_unselected_one_r
 
     // Mouse-down on an unselected tile selects just that tile before its drag starts.
     session.dispatch(PlatformEvent::PressShelfItem { id: b.clone() });
-    assert_eq!(selected(&session), [b.clone()]);
+    assert_eq!(selected(&session), std::slice::from_ref(&b));
     assert_eq!(
         session.machine().shelf().selection_anchor(),
         Some(b.as_str())
@@ -271,7 +271,7 @@ fn selection_is_pruned_after_paste_and_removal_and_highlights_stay_separate() {
         texts: vec!["fresh snippet".into()],
     });
     let pasted = session.machine().shelf().items()[0].id().to_string();
-    assert_eq!(selected(&session), [pasted.clone()]);
+    assert_eq!(selected(&session), std::slice::from_ref(&pasted));
     assert!(session.machine().shelf().is_highlighted(&pasted));
     assert_eq!(session.machine().shelf().highlighted_count(), 1);
 
@@ -285,7 +285,7 @@ fn selection_is_pruned_after_paste_and_removal_and_highlights_stay_separate() {
 
     // Removing one selected entry prunes it and keeps the rest selected.
     session.dispatch(PlatformEvent::RemoveShelfItem { id: pasted });
-    assert_eq!(selected(&session), [b.clone()]);
+    assert_eq!(selected(&session), std::slice::from_ref(&b));
     assert!(
         session
             .machine()
@@ -330,6 +330,51 @@ fn selection_is_pruned_after_paste_and_removal_and_highlights_stay_separate() {
 }
 
 #[test]
+fn copy_uses_the_friendly_outgoing_path_for_a_pasted_image() {
+    let tmp = TempDir::new("outgoing");
+    let stored = tmp.file("content-hash.png", b"png");
+    let friendly = tmp.file("Pasted Image.png", b"png");
+    let mut image = ShelfEntry::from_path(&stored);
+    image.as_file_mut().expect("file entry").export_path = Some(friendly.clone());
+    let image_id = image.id().to_string();
+    let other = ShelfEntry::from_path(tmp.file("Report.pdf", b"pdf"));
+    let other_id = other.id().to_string();
+    let mut session = open_shelf(vec![image, other]);
+    session.dispatch(PlatformEvent::ToggleShelfSelection { id: other_id });
+    session.platform_mut().clear_commands();
+
+    session.dispatch(PlatformEvent::ShelfCopyRequested);
+
+    let items = session
+        .platform()
+        .commands()
+        .iter()
+        .find_map(|command| match command {
+            PlatformCommand::WritePasteboardSelection { items } => Some(items.clone()),
+            _ => None,
+        })
+        .expect("selection copy");
+    assert_eq!(
+        items,
+        [
+            ShelfClipboardItem::File(ShareFileSpec {
+                path: friendly,
+                bookmark_b64: None,
+            }),
+            ShelfClipboardItem::File(ShareFileSpec {
+                path: tmp.0.join("Report.pdf"),
+                bookmark_b64: None,
+            }),
+        ],
+        "copy exposes the friendly hard link, not the content-addressed cache path"
+    );
+    assert!(
+        session.machine().shelf().selected_ids().contains(&image_id),
+        "copying keeps the image selected"
+    );
+}
+
+#[test]
 fn deleting_the_selection_removes_every_selected_entry_in_one_save_and_keeps_source_files() {
     let tmp = TempDir::new("delete");
     let path_a = tmp.file("A.pdf", b"alpha");
@@ -338,7 +383,7 @@ fn deleting_the_selection_removes_every_selected_entry_in_one_save_and_keeps_sou
     let a = ShelfEntry::from_path(&path_a);
     let b = ShelfEntry::from_path(&path_b);
     let c = ShelfEntry::from_path(&path_c);
-    let [a_id, b_id, c_id] = [&a, &b, &c].map(|entry| entry.id().to_string());
+    let [_a_id, b_id, c_id] = [&a, &b, &c].map(|entry| entry.id().to_string());
 
     let mut session = open_shelf(vec![a, b, c]);
     session.dispatch(PlatformEvent::ToggleShelfSelection { id: c_id.clone() });
@@ -369,7 +414,7 @@ fn deleting_the_selection_removes_every_selected_entry_in_one_save_and_keeps_sou
     assert_eq!(saves[0], session.machine().shelf().items());
     assert_eq!(
         session.machine().shelf().selected_ids(),
-        [b_id.clone()],
+        std::slice::from_ref(&b_id),
         "the neighbouring entry becomes selected"
     );
     assert!(
@@ -418,14 +463,14 @@ fn deleting_the_middle_entry_selects_the_next_one_and_the_last_entry_selects_the
     );
     assert_eq!(
         session.machine().shelf().selected_ids(),
-        [c_id.clone()],
+        std::slice::from_ref(&c_id),
         "the item after the removed slot takes the selection"
     );
 
     session.dispatch(PlatformEvent::RemoveShelfSelection);
     assert_eq!(
         session.machine().shelf().selected_ids(),
-        [a_id.clone()],
+        std::slice::from_ref(&a_id),
         "deleting the last entry selects the previous one"
     );
 }
@@ -455,5 +500,5 @@ fn selection_is_ephemeral_and_never_persisted_with_the_shelf() {
     assert!(restarted.machine().shelf().selected_id().is_none());
     restarted.dispatch(PlatformEvent::ToggleNotch);
     restarted.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf));
-    assert_eq!(selected(&restarted), [ids[0].clone()]);
+    assert_eq!(selected(&restarted), std::slice::from_ref(&ids[0]));
 }

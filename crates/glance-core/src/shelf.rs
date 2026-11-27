@@ -142,6 +142,21 @@ pub struct ShelfFile {
     /// Whether this entry represents a directory/package.
     #[serde(default)]
     pub is_dir: bool,
+    /// Optional human title shown in the Shelf instead of the real file name.
+    ///
+    /// Only pasted clipboard images set it: their cache file is content-addressed, so the
+    /// real name carries a hash that means nothing to the user. Regular files display their
+    /// real name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name_override: Option<String>,
+    /// Optional app-owned hard-link path with a human file name for drag-out and copy.
+    ///
+    /// Pasted images keep their content-addressed cache path as the dedupe identity and get
+    /// a stable, symlink-free hard link ("Screenshot.png" / "Pasted Image.png") so an
+    /// outbound drag or `Cmd+C` writes a sensible name. Regular files leave this `None` and
+    /// use `path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_path: Option<PathBuf>,
     /// Unix epoch timestamp (seconds) when the item was staged.
     #[serde(default)]
     pub added_epoch_secs: u64,
@@ -184,8 +199,27 @@ impl ShelfFile {
             category,
             extension,
             is_dir,
+            display_name_override: None,
+            export_path: None,
             added_epoch_secs: 0,
         }
+    }
+
+    /// The title the Shelf shows for this file: the friendly override when present, otherwise
+    /// the real file name.
+    pub fn visible_name(&self) -> &str {
+        self.display_name_override
+            .as_deref()
+            .unwrap_or(&self.display_name)
+    }
+
+    /// The path an outbound drag or copy should expose: the friendly hard link when it still
+    /// exists, otherwise the real (content-addressed) cache path.
+    pub fn outgoing_path(&self) -> &Path {
+        self.export_path
+            .as_deref()
+            .filter(|path| path.exists())
+            .unwrap_or(&self.path)
     }
 
     /// Returns the normalized path identity string used to deduplicate staged files.
@@ -355,7 +389,7 @@ impl ShelfEntry {
 
     pub fn display_name(&self) -> &str {
         match self {
-            Self::File(file) => &file.display_name,
+            Self::File(file) => file.visible_name(),
             Self::Text(text) => &text.display_name,
         }
     }
@@ -398,6 +432,16 @@ impl ShelfEntry {
 
     pub fn path(&self) -> Option<&Path> {
         self.as_file().map(|file| file.path.as_path())
+    }
+
+    /// The path an outbound drag/copy should expose (friendly hard link when present).
+    pub fn outgoing_path(&self) -> Option<&Path> {
+        self.as_file().map(ShelfFile::outgoing_path)
+    }
+
+    /// Optional friendly hard-link path for outbound drag/copy.
+    pub fn export_path(&self) -> Option<&Path> {
+        self.as_file().and_then(|file| file.export_path.as_deref())
     }
 
     pub fn bookmark_b64(&self) -> Option<&str> {
@@ -1598,6 +1642,7 @@ impl ShelfState {
                     id: file.id.clone(),
                     path: file.path.clone(),
                     epoch,
+                    export_name: file.display_name_override.clone(),
                 });
             }
         }
@@ -1673,12 +1718,36 @@ impl ShelfState {
     /// nothing is copied, moved, or deleted. Empty, duplicate, and already-staged URLs are
     /// ignored; the 16-item cap is enforced like every other staging path.
     pub(crate) fn on_files_pasted(&mut self, paths: Vec<PathBuf>) -> Effects<PlatformCommand> {
+        self.stage_pasted_files(paths, None)
+    }
+
+    /// Stages one materialized clipboard image with a human title override.
+    ///
+    /// The cache file stays content-addressed; only the visible title changes.
+    pub(crate) fn on_image_pasted(
+        &mut self,
+        path: PathBuf,
+        display_name: String,
+    ) -> Effects<PlatformCommand> {
+        self.stage_pasted_files(vec![path], Some(display_name))
+    }
+
+    fn stage_pasted_files(
+        &mut self,
+        paths: Vec<PathBuf>,
+        display_name_override: Option<String>,
+    ) -> Effects<PlatformCommand> {
         let mut added: Vec<ShelfEntry> = Vec::new();
         for raw_path in paths {
             if raw_path.as_os_str().is_empty() || added.len() >= SHELF_MAX_ITEMS {
                 continue;
             }
-            let entry = ShelfEntry::from_path(&raw_path);
+            let mut entry = ShelfEntry::from_path(&raw_path);
+            if let Some(display_name) = &display_name_override
+                && let Some(file) = entry.as_file_mut()
+            {
+                file.display_name_override = Some(display_name.clone());
+            }
             if self
                 .items
                 .iter()
@@ -1703,6 +1772,7 @@ impl ShelfState {
                     id: file.id.clone(),
                     path: file.path.clone(),
                     epoch,
+                    export_name: file.display_name_override.clone(),
                 });
             }
         }
@@ -1840,6 +1910,7 @@ impl ShelfState {
         bookmark_b64: Option<String>,
         file_size: u64,
         is_dir: bool,
+        export_path: Option<PathBuf>,
     ) -> Effects<PlatformCommand> {
         let Some(idx) = self.items.iter().position(|item| item.id() == id) else {
             return Effects::none();
@@ -1851,6 +1922,7 @@ impl ShelfState {
         let normalized = normalize_path(&canonical_path);
         let target_key = normalized.to_string_lossy().into_owned();
         let decoded_bm = bookmark_b64.as_deref().and_then(decode_base64);
+        let export_path = export_path.filter(|path| !path.as_os_str().is_empty());
 
         // If canonicalization reveals this file duplicates another already-staged entry,
         // merge the fresh bookmark into the surviving entry and drop the duplicate.
@@ -1871,6 +1943,11 @@ impl ShelfState {
             {
                 file.set_bookmark_bytes(Some(&bm));
             }
+            if let Some(export_path) = export_path
+                && let Some(file) = self.items[dup_idx].as_file_mut()
+            {
+                file.export_path = Some(export_path);
+            }
             self.items.remove(idx);
             self.thumbnails.remove(&id);
             self.requested_thumbnails.remove(&id);
@@ -1882,6 +1959,9 @@ impl ShelfState {
 
         if let Some(file) = self.items[idx].as_file_mut() {
             file.apply_resolved_metadata(normalized, decoded_bm, file_size, is_dir);
+            if export_path.is_some() {
+                file.export_path = export_path;
+            }
         }
         self.bump_revision();
         Effects::one(PlatformCommand::SaveShelf(self.items.clone()))

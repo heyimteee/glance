@@ -101,7 +101,7 @@ impl MediaIdentity {
     }
 }
 
-fn normalize_identity_text(text: &str) -> String {
+pub(crate) fn normalize_identity_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last_space = false;
     for ch in text.trim().chars() {

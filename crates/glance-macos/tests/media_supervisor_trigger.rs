@@ -628,6 +628,87 @@ fn notch_probe_recovers_a_track_in_under_the_recognition_budget() {
 }
 
 #[test]
+fn a_notch_probe_while_the_helper_is_streaming_refreshes_now_playing() {
+    // The stream is event-driven and may sit on an old position. Opening the notch must
+    // issue a fresh `get` even while the streaming helper already owns the session.
+    const PROBE_WHILE_ACTIVE: &str = r#"#!/usr/bin/perl
+use strict;
+use warnings;
+$| = 1;
+my $framework = shift @ARGV;
+my $command = shift @ARGV;
+my $stream_track = '{"title":"Stub Browser Track","artist":"Deterministic Channel","duration":120,"elapsedTime":3,"playbackRate":1,"playing":true,"bundleIdentifier":"test.browser"}';
+if ($command eq 'get') {
+    my $measured_micros = (time() - 2) * 1_000_000;
+    print '{"title":"Stub Browser Track","artist":"Deterministic Channel","durationMicros":120000000,"elapsedTimeMicros":42000000,"timestampEpochMicros":', $measured_micros, ',"playbackRate":1,"playing":true,"bundleIdentifier":"test.browser"}', "\n";
+    exit 0;
+}
+if ($command eq 'stream') {
+    print '{"type":"data","diff":false,"payload":', $stream_track, '}', "\n";
+    while (1) { select undef, undef, undef, 0.5; }
+}
+exit 0;
+"#;
+    let adapter = StubAdapter::new_with_script("probe-while-active", PROBE_WHILE_ACTIVE);
+    let updates: Arc<Mutex<Vec<MediaUpdate>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink_updates = Arc::clone(&updates);
+    let supervisor = SystemMediaSupervisor::new_injected(
+        true,
+        Some(adapter.paths()),
+        HelperTimings {
+            sustained_output: Duration::from_millis(40),
+            idle_grace: Duration::from_millis(400),
+            pause_grace: Duration::from_millis(800),
+            memory_refresh: Duration::from_millis(500),
+            backoff_base: Duration::from_millis(50),
+            max_health_attempts: 2,
+            probe_timeout: Duration::from_millis(800),
+            confirm_timeout: Duration::from_millis(2500),
+        },
+        Arc::new(move |update| {
+            if let Ok(mut guard) = sink_updates.lock() {
+                guard.push(update);
+            }
+        }),
+    );
+
+    supervisor.on_audio_output(true);
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            playback_count(&updates) > 0 && supervisor.status().status == MediaHelperStatus::Active
+        }),
+        "the streaming helper must deliver its first snapshot; status={:?}",
+        supervisor.status()
+    );
+
+    supervisor.probe_now_playing();
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            updates.lock().is_ok_and(|guard| {
+                guard.iter().any(|update| match update {
+                    MediaUpdate::Playback {
+                        track,
+                        captured_age_secs,
+                    } => (track.position_secs - 42.0).abs() < 1e-6 && *captured_age_secs > 1.5,
+                    _ => false,
+                })
+            })
+        }),
+        "a notch probe while streaming must deliver a fresh position, advanced from the \
+         adapter's measurement timestamp; updates={:?}",
+        updates.lock().map(|guard| guard.len()).unwrap_or(0)
+    );
+    assert_eq!(
+        supervisor.status().status,
+        MediaHelperStatus::Active,
+        "a refresh probe must not disturb the streaming helper"
+    );
+
+    supervisor.on_audio_output(false);
+    supervisor.shutdown();
+}
+
+#[test]
 fn paused_track_keeps_the_helper_for_the_pause_grace_then_stops_without_clearing() {
     let adapter = StubAdapter::new("pause-grace");
     let updates: Arc<Mutex<Vec<MediaUpdate>>> = Arc::new(Mutex::new(Vec::new()));
