@@ -13,8 +13,8 @@ use glance_core::platform::PlatformEvent;
 use glance_core::share::{ShareAnchor, ShareOutcome, ShareTarget};
 use glance_core::shelf::{SHELF_TEXT_MAX_BYTES, ShelfEntry, ShelfFileCategory, ThumbnailImage};
 use rune::{
-    Align, Color, Cursor, DragImage, DragItem, El, Icon, PopupItem, PopupMenu, SurfaceFit,
-    Transition, col, el, memo, row, spacer, text,
+    Align, Color, Cursor, DragImage, DragItem, El, Icon, PointerButton, PopupItem, PopupMenu,
+    SurfaceFit, Transition, col, el, memo, row, spacer, text,
 };
 
 use crate::notch_shell::{KEY_NOTCH_CONTENT, NotchShellState};
@@ -44,6 +44,14 @@ const TILE_WIDTH: f32 = 88.0;
 const TILE_GAP: f32 = 8.0;
 /// Bounded preview side inside a tile.
 const TILE_PREVIEW: f32 = 38.0;
+/// Horizontal padding inside the Shelf tray.
+const TRAY_PAD_X: f32 = 12.0;
+/// Vertical padding inside the Shelf tray.
+const TRAY_PAD_Y: f32 = 8.0;
+/// Height of the tray's count/paging header row.
+const TRAY_HEADER_HEIGHT: f32 = 14.0;
+/// Gap between the tray header and the tile grid.
+const TRAY_SECTION_GAP: f32 = 6.0;
 
 /// Hairline accent for the currently selected Shelf tile.
 const SELECTED_TILE_ACCENT_ALPHA: f32 = 0.45;
@@ -168,6 +176,35 @@ pub fn shelf_drag_item_for_tile(state: &NotchShellState, id: &str) -> Option<Dra
     } else {
         shelf_drag_item(entry, thumbnail)
     }
+}
+
+/// Which visible tile contains a tray-local press point, if any.
+///
+/// The tray is laid out exactly as [`DropLayout::standard`]'s `shelf` rect: horizontal padding,
+/// the count/paging header, a section gap, then a full-height grid of `88 pt` tiles with `8 pt`
+/// gaps. Using the same constants for the hit test keeps a mouse-down selecting the tile the
+/// pointer is actually over even though the tray observes presses window-wide.
+fn shelf_tile_at_tray_point(state: &NotchShellState, x: f32, y: f32) -> Option<String> {
+    let grid_x = x - TRAY_PAD_X;
+    let grid_y = y - (TRAY_PAD_Y + TRAY_HEADER_HEIGHT + TRAY_SECTION_GAP);
+    let grid_height = DropLayout::standard().shelf.height
+        - 2.0 * TRAY_PAD_Y
+        - TRAY_HEADER_HEIGHT
+        - TRAY_SECTION_GAP;
+    if grid_x < 0.0 || grid_y < 0.0 || grid_y > grid_height {
+        return None;
+    }
+    let pitch = TILE_WIDTH + TILE_GAP;
+    let column = (grid_x / pitch).floor() as usize;
+    if grid_x - column as f32 * pitch > TILE_WIDTH {
+        return None;
+    }
+    state
+        .machine()
+        .shelf()
+        .visible_items()
+        .get(column)
+        .map(|entry| entry.id().to_owned())
 }
 
 /// One quiet glyph tint per category; text stays monochrome.
@@ -493,9 +530,9 @@ fn build_file_tray(state: &NotchShellState) -> El {
         .key(KEY_SHELF_SLOT)
         .w(DropLayout::SHELF_WIDTH)
         .h_full()
-        .px(12.0)
-        .py(8.0)
-        .gap(6.0)
+        .px(TRAY_PAD_X)
+        .py(TRAY_PAD_Y)
+        .gap(TRAY_SECTION_GAP)
         .fill(if highlighted {
             theme::notch::accent_wash(0.04)
         } else {
@@ -511,6 +548,23 @@ fn build_file_tray(state: &NotchShellState) -> El {
         )
         .motion(motion.drop_zone)
         .transition(Transition::none())
+        .on_any_press(|s: &mut NotchShellState, button, press, tx| {
+            // A plain mouse-down selects the tile under the pointer before Rune can start a
+            // drag-out, so a drag from an unselected tile carries only that tile while a drag
+            // from a selected one keeps the whole selection. Cmd/Shift clicks are resolved on
+            // release by the tile's own `on_press`, which Rune runs only when the press never
+            // became a drag.
+            if button != PointerButton::Primary {
+                return;
+            }
+            let mods = tx.mods();
+            if mods.cmd || mods.shift || mods.alt || mods.ctrl || mods.logo {
+                return;
+            }
+            if let Some(id) = shelf_tile_at_tray_point(s, press.x, press.y) {
+                s.dispatch(PlatformEvent::PressShelfItem { id }, tx);
+            }
+        })
         .on_drop_hover(|s: &mut NotchShellState, hovering, tx| {
             s.dispatch(
                 PlatformEvent::DropSessionChanged {
@@ -561,7 +615,7 @@ fn tray_header(
     let mut header = row()
         .key(KEY_SHELF_HEADER)
         .w_full()
-        .h(14.0)
+        .h(TRAY_HEADER_HEIGHT)
         .items_center()
         .gap(6.0)
         .child(
@@ -894,15 +948,16 @@ fn shelf_item_tile(state: &NotchShellState, entry: &ShelfEntry) -> El {
                     id: select_id.clone(),
                 }
             } else {
-                PlatformEvent::PressShelfItem {
+                PlatformEvent::SelectShelfItem {
                     id: select_id.clone(),
                 }
             };
             s.dispatch(event, tx);
         })
-        // Select on mouse-down, as AppKit tables do, so a drag that starts past Rune's
-        // threshold already sees the pressed tile as selected.
-        .press_on_down()
+        // No `press_on_down`: Rune runs this `on_press` on release, and only when the press
+        // never crossed the drag-out threshold, which is exactly the Finder click-to-collapse
+        // case. The tray's window-wide press observer selects an unselected tile on mouse-down
+        // so a drag still carries the right payload.
         .drag_out(move |s: &NotchShellState| shelf_drag_item_for_tile(s, &drag_id))
         .on_drag_start(|s: &mut NotchShellState, tx| {
             s.dispatch(PlatformEvent::SetCloseFence { fenced: true }, tx);

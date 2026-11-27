@@ -1186,6 +1186,120 @@ fn backspace_and_forward_delete_remove_the_selection_once_and_ignore_key_repeat(
 static OUTGOING_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[test]
+fn releasing_a_plain_press_on_a_selected_tile_collapses_the_selection_but_dragging_keeps_it() {
+    let (mut rt, _) = make_runtime(NotchConfig::default());
+    let entries: Vec<ShelfEntry> = ["A", "B", "C"]
+        .into_iter()
+        .map(|name| ShelfEntry::from_path(format!("/Users/tester/Desktop/{name}.pdf")))
+        .collect();
+    let ids: Vec<String> = entries.iter().map(|entry| entry.id().to_string()).collect();
+    let paths: Vec<PathBuf> = entries
+        .iter()
+        .map(|entry| entry.path().expect("file path").to_path_buf())
+        .collect();
+    rt.update(|state, _tx| {
+        state.set_shelf_scene(entries, Vec::new());
+    });
+    rt.frame(1.0 / 120.0);
+
+    click_key(&mut rt, &shelf_item_key(&ids[0]));
+    click_key_with_mods(
+        &mut rt,
+        &shelf_item_key(&ids[1]),
+        Mods {
+            cmd: true,
+            logo: true,
+            ..Mods::default()
+        },
+    );
+    step_seconds(&mut rt, 0.4);
+    assert_eq!(
+        rt.state.machine().shelf().selected_ids(),
+        [ids[0].clone(), ids[1].clone()]
+    );
+
+    // Mouse-down on a tile that is already selected keeps the whole selection, so a drag that
+    // starts from it can carry every selected file.
+    let (rect, _) = rt.presented(&shelf_item_key(&ids[0])).expect("tile A");
+    let (x, y) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(
+        rt.state.machine().shelf().selected_ids(),
+        [ids[0].clone(), ids[1].clone()],
+        "pressing a selected tile must not collapse the selection before a drag"
+    );
+    let drag = shelf_drag_item_for_tile(&rt.state, &ids[0]).expect("drag payload");
+    assert_eq!(
+        drag.paths(),
+        &[paths[0].clone(), paths[1].clone()],
+        "a held press on a selected tile still drags the whole selection"
+    );
+
+    // Releasing the same press without dragging is a plain click: collapse to that tile.
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(
+        rt.state.machine().shelf().selected_ids(),
+        [ids[0].clone()],
+        "a plain click released without dragging collapses to the clicked tile"
+    );
+
+    // Pressing an unselected tile still selects just it on mouse-down, before any release, so
+    // the following drag can only carry that tile.
+    let (rect, _) = rt.presented(&shelf_item_key(&ids[2])).expect("tile C");
+    let (x, y) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(
+        rt.state.machine().shelf().selected_ids(),
+        [ids[2].clone()],
+        "mouse-down on an unselected tile selects it immediately"
+    );
+    let drag = shelf_drag_item_for_tile(&rt.state, &ids[2]).expect("single drag payload");
+    assert_eq!(drag.paths(), &[paths[2].clone()]);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(
+        rt.state.machine().shelf().selected_ids(),
+        [ids[2].clone()],
+        "releasing the press keeps the single selection"
+    );
+
+    // Cmd/Shift clicks still toggle and extend on release, not on mouse-down.
+    click_key_with_mods(
+        &mut rt,
+        &shelf_item_key(&ids[0]),
+        Mods {
+            cmd: true,
+            logo: true,
+            ..Mods::default()
+        },
+    );
+    step_seconds(&mut rt, 0.4);
+    assert_eq!(
+        rt.state.machine().shelf().selected_ids(),
+        [ids[0].clone(), ids[2].clone()]
+    );
+    click_key_with_mods(
+        &mut rt,
+        &shelf_item_key(&ids[1]),
+        Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    step_seconds(&mut rt, 0.4);
+    assert_eq!(
+        rt.state.machine().shelf().selected_ids(),
+        [ids[0].clone(), ids[1].clone()],
+        "Shift-click extends from the Cmd-click anchor"
+    );
+}
+
+#[test]
 fn multi_drag_uses_the_friendly_outgoing_path_for_a_pasted_image() {
     let dir = std::env::temp_dir().join(format!(
         "glance-ui-outgoing-{}-{}",
