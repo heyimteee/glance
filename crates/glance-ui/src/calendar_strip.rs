@@ -5,8 +5,9 @@
 //! allocations), while day selection rebuilds exactly once. The selected day's complete schedule
 //! lives in a bounded `El::scroll` viewport (zero offscreen layers, nonzero only for its axis).
 //!
-//! The pane is cardless: no fill, border or padding. A plain header, a thin week strip with a
-//! 1 px glacier underline / today dot, and agenda rows separated by 1 px rules carry the layout.
+//! The pane is cardless: no fill, border or padding. A plain header, a thin week strip with
+//! full-height page chevrons at its edges and a 1 px glacier underline / today dot, and agenda
+//! rows separated by 1 px rules carry the layout.
 
 use glance_core::calendar::{
     CalendarAuthStatus, CalendarDayBucket, CalendarItem, CalendarItemKind, CalendarWeekSnapshot,
@@ -14,7 +15,7 @@ use glance_core::calendar::{
 };
 use glance_core::motion::MotionSpec;
 use glance_core::platform::PlatformEvent;
-use rune::{Cursor, El, ScrollSpec, col, el, memo, row, spacer, text};
+use rune::{Color, Cursor, El, ScrollSpec, col, el, memo, row, spacer, text};
 
 use crate::notch_shell::NotchShellState;
 use crate::{icons, theme};
@@ -297,16 +298,6 @@ fn week_view(
                 .color(theme::notch::ink_tertiary())
                 .single_line(),
         )
-        .child(week_arrow(
-            KEY_CALENDAR_PREV_WEEK,
-            true,
-            week_offset_weeks.saturating_sub(1),
-        ))
-        .child(week_arrow(
-            KEY_CALENDAR_NEXT_WEEK,
-            false,
-            week_offset_weeks.saturating_add(1),
-        ))
         .child(today_button(selected_is_today && week_offset_weeks == 0));
 
     let body = match selected_bucket {
@@ -320,7 +311,13 @@ fn week_view(
         .min_h(0.0)
         .gap(3.0)
         .child(header)
-        .child(week_bar(snapshot, selected_day, today_index, motion))
+        .child(week_bar(
+            snapshot,
+            selected_day,
+            today_index,
+            week_offset_weeks,
+            motion,
+        ))
         .child(el().w_full().h(1.0).fill(theme::notch::hairline()))
         .child(body)
 }
@@ -350,6 +347,7 @@ fn week_bar(
     snapshot: &CalendarWeekSnapshot,
     selected_day: usize,
     today_index: Option<usize>,
+    week_offset_weeks: i32,
     motion: MotionSpec,
 ) -> El {
     let mut days = row()
@@ -357,7 +355,12 @@ fn week_bar(
         .w_full()
         .h(WEEK_STRIP_HEIGHT)
         .items_center()
-        .gap(0.0);
+        .gap(0.0)
+        .child(week_arrow(
+            KEY_CALENDAR_PREV_WEEK,
+            true,
+            week_offset_weeks.saturating_sub(1),
+        ));
 
     for index in 0..DAYS_PER_WEEK {
         let Some(day) = snapshot.day(index) else {
@@ -372,7 +375,11 @@ fn week_bar(
         ));
     }
 
-    days
+    days.child(week_arrow(
+        KEY_CALENDAR_NEXT_WEEK,
+        false,
+        week_offset_weeks.saturating_add(1),
+    ))
 }
 
 fn week_arrow(key: &'static str, previous: bool, week_offset: i32) -> El {
@@ -383,9 +390,10 @@ fn week_arrow(key: &'static str, previous: bool, week_offset: i32) -> El {
     };
 
     el().key(key)
-        .size(13.0, 18.0)
-        .radius(3.0)
-        .hover(theme::notch::ink_primary().alpha(0.06))
+        .size(24.0, WEEK_STRIP_HEIGHT)
+        .radius(7.0)
+        .fill(theme::notch::ink_primary().alpha(0.05))
+        .hover_fill(theme::notch::ink_primary().alpha(0.10))
         .press_scale(0.92)
         .cursor(Cursor::Pointer)
         .center()
@@ -393,7 +401,7 @@ fn week_arrow(key: &'static str, previous: bool, week_offset: i32) -> El {
             s.dispatch(PlatformEvent::SelectCalendarWeek { week_offset }, tx);
             tx.scroll_to_y(KEY_CALENDAR_LIST, 0.0);
         })
-        .child(icons::icon(icon, 9.0, theme::notch::ink_tertiary()))
+        .child(icons::icon(icon, 13.0, theme::notch::ink_secondary()))
 }
 
 fn day_cell(
@@ -475,11 +483,26 @@ fn day_cell(
 }
 
 fn today_button(already_today: bool) -> El {
+    let (fill, hover_fill, ink) = if already_today {
+        (
+            Color::TRANSPARENT,
+            Color::TRANSPARENT,
+            theme::notch::ink_tertiary(),
+        )
+    } else {
+        (
+            theme::notch::ink_primary().alpha(0.05),
+            theme::notch::ink_primary().alpha(0.10),
+            theme::notch::ink_secondary(),
+        )
+    };
+
     el().key(KEY_CALENDAR_TODAY)
-        .px(4.0)
-        .py(2.0)
-        .radius(3.0)
-        .hover(theme::notch::ink_primary().alpha(0.06))
+        .px(7.0)
+        .py(3.0)
+        .radius(7.0)
+        .fill(fill)
+        .hover_fill(hover_fill)
         .press_scale(0.95)
         .cursor(Cursor::Pointer)
         .on_press_tx(|s: &mut NotchShellState, tx| {
@@ -488,12 +511,8 @@ fn today_button(already_today: bool) -> El {
         })
         .child(
             text("Today")
-                .font(theme::body(9.0, 500.0))
-                .color(if already_today {
-                    theme::notch::ink_tertiary()
-                } else {
-                    theme::notch::ink_secondary()
-                })
+                .font(theme::body(10.0, 500.0))
+                .color(ink)
                 .single_line(),
         )
 }
