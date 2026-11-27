@@ -1289,7 +1289,6 @@ pub fn page_document(mtm: MainThreadMarker, stack: &NSStackView) -> Retained<NSV
         1.0,
         NSLayoutConstraintOrientation::Horizontal,
     );
-
     let column = NSView::new(mtm);
     column.setTranslatesAutoresizingMaskIntoConstraints(false);
     doc.addSubview(&column);
