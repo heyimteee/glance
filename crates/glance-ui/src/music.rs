@@ -70,8 +70,14 @@ const SPECTRUM_BAR_STRIDE: f32 = 4.5;
 const SPECTRUM_PAUSED_HEIGHTS: [f32; SPECTRUM_BARS] = [3.8, 5.2, 3.4];
 const SPECTRUM_DEFAULT_PLAYING_HEIGHTS: [f32; SPECTRUM_BARS] = [6.5, 11.0, 5.5];
 
-/// Width of the compact title/artist column inside the widened right wing (`552 - 472`).
-const COMPACT_META_WIDTH: f32 = 80.0;
+const COMPACT_ART_SIZE: f32 = 24.0;
+const COMPACT_INNER_PAD: f32 = 12.0;
+const COMPACT_GAP: f32 = 7.0;
+/// Clearance between the real hardware notch edge and the compact cover. The notch width is
+/// display-reported (the reference 14" reports 220 pt, not the 202 pt synthetic fallback), so
+/// a cover placed exactly at the computed housing edge still catches the rounded black lip.
+const COMPACT_NOTCH_GAP: f32 = 8.0;
+const COMPACT_META_MIN_WIDTH: f32 = 40.0;
 
 /// Fixed width of each compact elapsed/duration label so `LiveText` GPU updates never reflow.
 const COMPACT_TIME_LABEL_WIDTH: f32 = 30.0;
@@ -412,6 +418,16 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
     let playing = media.is_playing();
     let track = media.track();
 
+    let geometry = state.machine().geometry();
+    let compact = NotchDimensions::compact_pill(geometry);
+    let wing_width = ((compact.core_width - geometry.width) * 0.5).max(0.0);
+    // Keep the whole metadata group outside the actual hardware housing, then let the
+    // title/artist ellipsize inside the remaining outer padding. A fixed 80 pt column only
+    // fits the synthetic 202 pt notch; real 14"/16" hardware is wider.
+    let meta_width =
+        (wing_width - COMPACT_INNER_PAD - COMPACT_ART_SIZE - COMPACT_GAP - COMPACT_NOTCH_GAP)
+            .max(COMPACT_META_MIN_WIDTH);
+
     let artwork = if media.has_artwork() {
         el().key(KEY_COMPACT_ART)
             .size(24.0, 24.0)
@@ -456,7 +472,7 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
 
     let meta = col()
         .key(KEY_COMPACT_META)
-        .w(COMPACT_META_WIDTH)
+        .w(meta_width)
         .items_start()
         .justify_center()
         .gap(0.5)
@@ -532,9 +548,7 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
 
     // The left wing reads outward-to-inward: 12 pt inset, 3 bars, flexible spacer, then the
     // time cluster right-aligned 12 pt before the centered camera housing.
-    let geometry = state.machine().geometry();
-    let compact = NotchDimensions::compact_pill(geometry);
-    let left_wing_content_width = ((compact.core_width - geometry.width) * 0.5 - 24.0).max(0.0);
+    let left_wing_content_width = (wing_width - COMPACT_INNER_PAD - COMPACT_INNER_PAD).max(0.0);
     let left_wing = row()
         .w(left_wing_content_width)
         .items_center()

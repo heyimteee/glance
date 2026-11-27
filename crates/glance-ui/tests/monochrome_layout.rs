@@ -356,10 +356,10 @@ fn compact_pill_places_cover_left_of_left_aligned_title_on_the_right_wing() {
     );
     assert!(time[3] > 0.0, "the time cluster must be visible: {time:?}");
     let art = rect(&rt, KEY_COMPACT_ART);
-    assert_eq!(art, [441.0, 7.0, 24.0, 24.0]);
+    assert_eq!(art, [449.0, 7.0, 24.0, 24.0]);
     assert!(
-        art[0] >= 441.0,
-        "compact art must clear the housing: {art:?}"
+        art[0] >= 449.0,
+        "compact art must clear the 202 pt housing with the 8 pt notch gap: {art:?}"
     );
     assert!(
         spectrum[0] + spectrum[2] < art[0],
@@ -367,14 +367,14 @@ fn compact_pill_places_cover_left_of_left_aligned_title_on_the_right_wing() {
     );
 
     // Cover first, then left-aligned title/artist. The text begins 7 pt right of the cover at
-    // x=472; its 80 pt column ends at the 12 pt inner padding at x=552.
+    // x=480; its 72 pt column ends at the 12 pt inner padding at x=552.
     let meta = rect(&rt, KEY_COMPACT_META);
     let title = rect(&rt, KEY_COMPACT_TITLE);
     let artist = rect(&rt, KEY_COMPACT_ARTIST);
     let meta_left = art[0] + art[2] + 7.0;
     let meta_right = core[0] + core[2] - 12.0;
     assert_eq!(meta[0], meta_left);
-    assert_eq!(meta[2], 80.0);
+    assert_eq!(meta[2], 72.0);
     assert!(
         meta[0] + meta[2] <= meta_right + 0.5,
         "the metadata column must fit the inner padding: {meta:?}"
@@ -394,8 +394,8 @@ fn compact_pill_places_cover_left_of_left_aligned_title_on_the_right_wing() {
         );
     }
     assert!(
-        title[0] >= 441.0,
-        "the text must stay right of the housing: {title:?}"
+        title[0] >= 480.0,
+        "the text must stay right of the housing and notch gap: {title:?}"
     );
 
     for idx in 0..3 {
@@ -408,4 +408,67 @@ fn compact_pill_places_cover_left_of_left_aligned_title_on_the_right_wing() {
             .all(|el| el.key.as_deref() != Some("music-spectrum-bar-3")),
         "the compact spectrum is three thin bars"
     );
+}
+
+#[test]
+fn compact_uses_the_real_220_pt_notch_width_and_ellipsizes_long_metadata() {
+    // The reference 14" Mac reports a 220 pt hardware housing, not the 202 pt synthetic
+    // fallback. Keep an 8 pt cover clearance and give the remaining wing to the text.
+    let mut track = sample_track();
+    track.title = "A Very Long Song Title That Cannot Fit".into();
+    track.artist = "A Very Long Artist Name".into();
+
+    let mut state = NotchShellState::new(
+        NotchConfig::default(),
+        NotchGeometry {
+            width: 220.0,
+            height: 38.0,
+            has_hardware_notch: true,
+            menu_bar_height: 38.0,
+        },
+    );
+    state.set_music_scene(Some(track), Some(sample_artwork()), 0.42);
+    state.set_scene_phase(NotchPhase::CompactPill);
+
+    let mut rt = Runtime::new(
+        state,
+        view,
+        NotchDimensions::overlay_canvas_size(),
+        Env::new(true, 2.0),
+    );
+    rt.poll = Some(poll);
+    rt.on_key = Some(on_key);
+    for _ in 0..80 {
+        rt.frame(1.0 / 120.0);
+    }
+
+    let core = rect(&rt, "notch-core");
+    assert_eq!(core, [116.0, 0.0, 448.0, 38.0]);
+
+    // The real 220 pt housing spans x=230..450 in the 680 pt canvas. The cover starts at
+    // 458 (8 pt gap), and the metadata column gets 63 pt: 114 pt wing - 12 outer padding -
+    // 24 cover - 7 gap - 8 notch gap.
+    let art = rect(&rt, KEY_COMPACT_ART);
+    assert_eq!(art, [458.0, 7.0, 24.0, 24.0]);
+    assert!(
+        art[0] - 450.0 >= 7.5,
+        "the cover must clear the real 220 pt housing with the notch gap: {art:?}"
+    );
+
+    let meta = rect(&rt, KEY_COMPACT_META);
+    assert_eq!(meta[0], 489.0);
+    assert_eq!(meta[2], 63.0);
+    for key in [KEY_COMPACT_TITLE, KEY_COMPACT_ARTIST] {
+        let text = rect(&rt, key);
+        assert!(
+            (text[0] - 489.0).abs() <= 0.5,
+            "{key} must start at the metadata left edge: {text:?}"
+        );
+        assert!(
+            text[2] <= 63.5,
+            "{key} must ellipsize inside the 63 pt column: {text:?}"
+        );
+        assert!(text[2] > 0.0, "{key} must render visible text: {text:?}");
+    }
+    assert_contained(art, core, "compact art");
 }

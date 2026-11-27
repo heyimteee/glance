@@ -305,10 +305,10 @@ fn headless_compact_pill_scene_renders_metal_png_and_exact_concave_bounds() {
         "compact time must end 12 pt before the housing: {time:?}"
     );
     let art = find_element_rect(&tree, "music-compact-art");
-    assert_rect_approx(art, [441.0, 7.0, 24.0, 24.0], 0.5);
+    assert_rect_approx(art, [449.0, 7.0, 24.0, 24.0], 0.5);
     assert!(
-        art[0] >= 441.0,
-        "compact art must clear the right housing edge: {art:?}"
+        art[0] >= 449.0,
+        "compact art must clear the right housing edge with the 8 pt notch gap: {art:?}"
     );
 }
 
@@ -893,15 +893,15 @@ fn headless_compact_music_scene_renders_widened_pill_with_time_and_left_aligned_
         "compact time must end 12 pt before the housing: {time:?}"
     );
     let art = find_element_rect(&tree, "music-compact-art");
-    assert_rect_approx(art, [441.0, 7.0, 24.0, 24.0], 0.5);
+    assert_rect_approx(art, [449.0, 7.0, 24.0, 24.0], 0.5);
     assert!(
-        art[0] >= 441.0,
-        "compact art must clear the right housing edge: {art:?}"
+        art[0] >= 449.0,
+        "compact art must clear the right housing edge with the 8 pt notch gap: {art:?}"
     );
     let meta = find_element_rect(&tree, "music-compact-meta");
     assert!(
-        (meta[0] - 472.0).abs() <= 0.5 && (meta[2] - 80.0).abs() <= 0.5,
-        "compact metadata column must start at 472 with an 80 pt width: {meta:?}"
+        (meta[0] - 480.0).abs() <= 0.5 && (meta[2] - 72.0).abs() <= 0.5,
+        "compact metadata column must start at 480 with a 72 pt width: {meta:?}"
     );
     let meta_left = art[0] + art[2] + 7.0;
     let meta_right = core[0] + core[2] - 12.0;

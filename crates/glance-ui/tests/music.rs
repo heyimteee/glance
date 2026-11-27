@@ -181,10 +181,10 @@ fn compact_music_pill_renders_bounded_art_and_3bar_live_spectrum_inside_concave_
         (time_rect[0] + time_rect[2] - (housing_left - 12.0)).abs() <= 0.5,
         "compact time must end 12 pt before the housing: {time_rect:?}"
     );
-    assert_eq!(art_rect, [housing_right, 7.0, 24.0, 24.0]);
+    assert_eq!(art_rect, [housing_right + 8.0, 7.0, 24.0, 24.0]);
     assert!(
-        art_rect[0] >= housing_right,
-        "compact art must clear the right housing edge: {art_rect:?}"
+        art_rect[0] >= housing_right + 8.0 - 0.5,
+        "compact art must clear the right housing edge with the 8 pt notch gap: {art_rect:?}"
     );
     assert!(spec_rect[0] + spec_rect[2] < art_rect[0]);
     let meta_left = art_rect[0] + art_rect[2] + 7.0;
@@ -671,8 +671,8 @@ fn no_artwork_source_renders_a_generated_initial_cover_instead_of_a_blank_card()
         .expect("a track without artwork must show the generated fallback cover");
     assert_eq!(
         fallback,
-        [441.0, 7.0, 24.0, 24.0],
-        "the generated compact fallback cover must sit on the left of the right-wing metadata"
+        [449.0, 7.0, 24.0, 24.0],
+        "the generated compact fallback cover must sit outside the 202 pt notch with an 8 pt gap"
     );
 
     rt.update(|state, tx| {
