@@ -12,7 +12,7 @@ use glance_core::media::{
 
 fn observation<'a>(
     identity: &'a str,
-    position_secs: f64,
+    position_secs: Option<f64>,
     duration_secs: f64,
     state: PlaybackState,
     rate: f64,
@@ -33,11 +33,15 @@ fn playing<'a>(
 ) -> PlaybackObservation<'a> {
     observation(
         identity,
-        position_secs,
+        Some(position_secs),
         duration_secs,
         PlaybackState::Playing,
         1.0,
     )
+}
+
+fn playing_unknown<'a>(identity: &'a str, duration_secs: f64) -> PlaybackObservation<'a> {
+    observation(identity, None, duration_secs, PlaybackState::Playing, 1.0)
 }
 
 #[test]
@@ -97,14 +101,14 @@ fn seek_resyncs_immediately_in_both_playing_and_paused_states() {
 fn sparse_playback_rate_is_applied_to_local_advance() {
     let mut clock = PlaybackClock::new();
     clock.observe(
-        observation("podcast", 10.0, 3_600.0, PlaybackState::Playing, 1.5),
+        observation("podcast", Some(10.0), 3_600.0, PlaybackState::Playing, 1.5),
         100.0,
     );
     assert!((clock.elapsed_at(110.0) - 25.0).abs() < 1e-9);
 
     // A missing/zero rate on a playing snapshot is treated as normal speed.
     clock.observe(
-        observation("podcast", 40.0, 3_600.0, PlaybackState::Playing, 0.0),
+        observation("podcast", Some(40.0), 3_600.0, PlaybackState::Playing, 0.0),
         120.0,
     );
     assert!((clock.elapsed_at(121.0) - 41.0).abs() < 1e-9);
@@ -158,7 +162,7 @@ fn stopped_clears_the_session_and_reports_zero() {
     let mut clock = PlaybackClock::new();
     clock.observe(playing("track-a", 42.0, 180.0), 100.0);
     clock.observe(
-        observation("track-a", 42.0, 180.0, PlaybackState::Stopped, 0.0),
+        observation("track-a", Some(42.0), 180.0, PlaybackState::Stopped, 0.0),
         101.0,
     );
     assert_eq!(clock.state(), PlaybackState::Stopped);
@@ -172,4 +176,77 @@ fn progress_fraction_uses_the_same_clock_as_elapsed_time() {
     clock.observe(playing("track-a", 45.0, 180.0), 100.0);
     assert!((clock.progress_at(100.0) - 0.25).abs() < 1e-6);
     assert!((clock.progress_at(190.0) - 0.75).abs() < 1e-6);
+}
+
+#[test]
+fn an_unknown_position_keeps_the_running_clock_for_the_same_content() {
+    let mut clock = PlaybackClock::new();
+    clock.observe(playing("track-a", 30.0, 180.0), 100.0);
+
+    // AppleScript's `player position` failed, so the refresh is metadata-only for the
+    // song that is already playing. It must not look like a seek to 0:00.
+    clock.observe(playing_unknown("track-a", 180.0), 101.0);
+    assert!(clock.position_known());
+    assert!((clock.elapsed_at(101.0) - 31.0).abs() < 1e-9);
+    assert!((clock.elapsed_at(111.0) - 41.0).abs() < 1e-9);
+}
+
+#[test]
+fn a_new_song_with_an_unknown_position_starts_from_its_first_known_position() {
+    let mut clock = PlaybackClock::new();
+    clock.observe(playing("track-a", 60.0, 180.0), 100.0);
+    assert!((clock.elapsed_at(110.0) - 70.0).abs() < 1e-9);
+
+    // A new song arrives without a position. The previous song's elapsed time must not
+    // carry over, and the missing position must not anchor the new song at 0:00.
+    clock.observe(playing_unknown("track-b", 200.0), 110.0);
+    assert_eq!(clock.identity(), Some("track-b"));
+    assert!(!clock.position_known());
+
+    // The first real measurement anchors the new song; time before it is not invented.
+    clock.observe(playing("track-b", 12.0, 200.0), 114.0);
+    assert!(clock.position_known());
+    assert!((clock.elapsed_at(114.0) - 12.0).abs() < 1e-9);
+    assert!((clock.elapsed_at(116.0) - 14.0).abs() < 1e-9);
+}
+
+#[test]
+fn a_stale_backward_sample_never_rewinds_the_clock() {
+    let mut clock = PlaybackClock::new();
+    clock.observe(playing("track-a", 60.0, 300.0), 100.0);
+    assert!((clock.elapsed_at(110.0) - 70.0).abs() < 1e-9);
+
+    // A delayed adapter snapshot still reports where playback was ten seconds ago. The
+    // provider did not seek (its own consecutive reports moved forward), so the running
+    // clock must not jump backwards.
+    clock.observe(playing("track-a", 60.4, 300.0), 110.0);
+    assert!((clock.elapsed_at(110.0) - 70.0).abs() < 1e-9);
+    assert!((clock.elapsed_at(111.0) - 71.0).abs() < 1e-9);
+}
+
+#[test]
+fn a_real_backward_seek_reanchors_the_clock() {
+    let mut clock = PlaybackClock::new();
+    clock.observe(playing("track-a", 60.0, 300.0), 100.0);
+
+    // The provider itself jumped backwards by an amount no stale sample would show.
+    clock.observe(playing("track-a", 5.0, 300.0), 110.0);
+    assert!((clock.elapsed_at(110.0) - 5.0).abs() < 1e-9);
+    assert!((clock.elapsed_at(111.0) - 6.0).abs() < 1e-9);
+}
+
+#[test]
+fn a_state_change_reanchors_even_when_the_reported_position_is_behind() {
+    let mut clock = PlaybackClock::new();
+    clock.observe(playing("track-a", 60.0, 180.0), 100.0);
+
+    // Paused at 60.5 from the provider's point of view, while the local clock had
+    // advanced to 70: the state change is real playback truth and must win.
+    clock.observe(
+        observation("track-a", Some(60.5), 180.0, PlaybackState::Paused, 0.0),
+        110.0,
+    );
+    assert!(!clock.is_playing());
+    assert!((clock.elapsed_at(110.0) - 60.5).abs() < 1e-9);
+    assert!((clock.elapsed_at(200.0) - 60.5).abs() < 1e-9);
 }

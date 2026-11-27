@@ -42,7 +42,7 @@ fn play_at_rate(clock: &mut PlaybackClock, position_secs: f64, now: f64, rate: f
     clock.observe(
         PlaybackObservation {
             identity: "spotify:track:midnight-city",
-            position_secs,
+            position_secs: Some(position_secs),
             duration_secs: 243.0,
             playback_state: PlaybackState::Playing,
             rate,

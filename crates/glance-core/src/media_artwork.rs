@@ -99,6 +99,28 @@ impl MediaIdentity {
     pub fn key(&self) -> &str {
         &self.key
     }
+
+    /// Provider-agnostic playback content key used by the single [`crate::media::PlaybackClock`].
+    ///
+    /// Normalises title, artist, album and whole-second duration. Provider and reporting
+    /// source are deliberately excluded, so the same song moving between Apple Music,
+    /// Spotify and browser/system media keeps one running clock. Duration is floored to
+    /// whole seconds so provider rounding (e.g. `1420.04` vs `1420`) does not split a song.
+    pub fn content_key(track: &MediaTrack) -> String {
+        let title = normalize_identity_text(&track.title);
+        let artist = normalize_identity_text(&track.artist);
+        let album = normalize_identity_text(&track.album);
+        let duration = if track.duration_secs.is_finite() && track.duration_secs > 0.0 {
+            format!("{:.0}", track.duration_secs.floor())
+        } else {
+            String::from("-")
+        };
+        if title.is_empty() && artist.is_empty() && album.is_empty() {
+            let track_id = normalize_identity_text(&track.track_id);
+            return format!("id:{track_id}|{duration}");
+        }
+        format!("{title}|{artist}|{album}|{duration}")
+    }
 }
 
 fn normalize_identity_text(text: &str) -> String {
