@@ -8,8 +8,9 @@ use glance_core::platform::{PlatformCommand, PlatformEvent};
 use glance_core::shelf::{ShelfItem, ThumbnailImage};
 use glance_ui::notch_shell::{KEY_NOTCH_CORE, NotchShellState, on_key, poll, view};
 use glance_ui::shelf::{
-    KEY_AIRDROP_SLOT, KEY_SHELF_EMPTY, KEY_SHELF_GRID, KEY_SHELF_PAGE_NEXT, KEY_SHELF_PAGE_PREV,
-    KEY_SHELF_SLOT, shelf_item_key, shelf_thumb_key,
+    KEY_AIRDROP_DROP_ERROR, KEY_AIRDROP_SLOT, KEY_SHELF_DROP_ERROR, KEY_SHELF_EMPTY,
+    KEY_SHELF_GRID, KEY_SHELF_PAGE_NEXT, KEY_SHELF_PAGE_PREV, KEY_SHELF_SLOT, shelf_item_key,
+    shelf_thumb_key,
 };
 use rune::{Env, Runtime};
 
@@ -107,14 +108,51 @@ fn empty_and_drop_hover_shelf_render_within_bounds_with_zero_blurs() {
     rt.frame(1.0 / 120.0);
     rt.frame(1.0 / 120.0);
 
-    assert!(rt.state.machine().shelf().is_drop_highlighted());
+    assert!(rt.state.machine().drop().is_shelf_highlighted());
     assert!(rt.state.machine().is_expanded());
     assert!(rt.elements().iter().all(|e| e.blur == 0.0));
 
     // Leave drag -> clears highlight.
     rt.drag_files_leave();
     rt.frame(1.0 / 120.0);
-    assert!(!rt.state.machine().shelf().is_drop_highlighted());
+    assert!(!rt.state.machine().drop().is_shelf_highlighted());
+}
+
+#[test]
+fn rejected_payloads_show_a_bounded_message_in_the_destination_zone() {
+    let (mut rt, _) = make_runtime(NotchConfig::default());
+    rt.update(|state, _tx| {
+        state.set_drop_rejection_scene(
+            glance_core::drop::DropZone::Shelf,
+            "Payload too large (max 64.0 MB)",
+        );
+    });
+    rt.frame(1.0 / 120.0);
+
+    let (shelf, _) = rt.presented(KEY_SHELF_SLOT).expect("shelf slot");
+    let (badge, _) = rt
+        .presented(KEY_SHELF_DROP_ERROR)
+        .expect("shelf drop error");
+    assert_contained_in(badge, shelf, KEY_SHELF_DROP_ERROR);
+    assert!(rt.presented(KEY_AIRDROP_DROP_ERROR).is_none());
+    assert!(rt.elements().iter().all(|e| e.blur == 0.0));
+
+    let (mut rt, _) = make_runtime(NotchConfig::default());
+    rt.update(|state, _tx| {
+        state.set_drop_rejection_scene(
+            glance_core::drop::DropZone::AirDrop,
+            "That image can’t be dropped (unknown image format)",
+        );
+    });
+    rt.frame(1.0 / 120.0);
+
+    let (airdrop, _) = rt.presented(KEY_AIRDROP_SLOT).expect("airdrop slot");
+    let (badge, _) = rt
+        .presented(KEY_AIRDROP_DROP_ERROR)
+        .expect("airdrop drop error");
+    assert_contained_in(badge, airdrop, KEY_AIRDROP_DROP_ERROR);
+    assert!(rt.presented(KEY_SHELF_DROP_ERROR).is_none());
+    assert!(rt.elements().iter().all(|e| e.blur == 0.0));
 }
 
 #[test]
@@ -204,7 +242,7 @@ fn right_click_context_menu_fences_collapse_and_handles_reveal_cancel_and_remove
     let thumb = ThumbnailImage::try_new(48, 48, vec![0xCC; 48 * 48 * 4]).expect("48x48");
     let item_id = item.id.clone();
     rt.update(|state, _tx| {
-        state.set_shelf_scene(vec![item], false, vec![(item_id.clone(), thumb)]);
+        state.set_shelf_scene(vec![item], vec![(item_id.clone(), thumb)]);
     });
     rt.frame(1.0 / 120.0);
     assert_eq!(rt.state.shelf_pixels_len(), 1);
@@ -283,7 +321,7 @@ fn tab_switching_and_shelf_pagination_work_cleanly_within_bounds() {
     let id_4 = items[4].id.clone();
 
     rt.update(|state, _tx| {
-        state.set_shelf_scene(items, false, Vec::new());
+        state.set_shelf_scene(items, Vec::new());
     });
     rt.frame(1.0 / 120.0);
 
@@ -332,7 +370,7 @@ fn staged_shelf_cards_enable_native_drag_out_and_stale_thumbnails_never_allocate
     let item_key = shelf_item_key(&item_id);
 
     rt.update(|state, _tx| {
-        state.set_shelf_scene(vec![item], false, Vec::new());
+        state.set_shelf_scene(vec![item], Vec::new());
     });
     rt.frame(1.0 / 120.0);
 

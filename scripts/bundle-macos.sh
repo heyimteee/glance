@@ -6,7 +6,7 @@ set -euo pipefail
 # required macOS 14+ TCC usage descriptions.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="1.0.0"
+VERSION="1.1.0"
 APP_NAME="Glance"
 BUNDLE_ID="com.heyimteee.glance"
 DIST_DIR="${ROOT_DIR}/dist"
@@ -14,6 +14,8 @@ APP_DIR="${DIST_DIR}/${APP_NAME}.app"
 TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
 BIN_PATH="${TARGET_DIR}/release/glance-app"
 ICON_SRC="${ROOT_DIR}/assets/app-icon.png"
+ADAPTER_SRC="${ROOT_DIR}/vendor/mediaremote-adapter"
+ADAPTER_DEST="${APP_DIR}/Contents/Resources/MediaRemoteAdapter"
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "error: scripts/bundle-macos.sh must run on macOS" >&2
@@ -22,6 +24,11 @@ fi
 
 if [[ ! -f "${ICON_SRC}" ]]; then
   echo "error: missing app icon source at ${ICON_SRC}" >&2
+  exit 1
+fi
+
+if [[ ! -f "${ADAPTER_SRC}/mediaremote-adapter.pl" || ! -d "${ADAPTER_SRC}/MediaRemoteAdapter.framework" || ! -f "${ADAPTER_SRC}/MediaRemoteAdapterTestClient" ]]; then
+  echo "error: missing vendored MediaRemoteAdapter at ${ADAPTER_SRC}" >&2
   exit 1
 fi
 
@@ -67,6 +74,17 @@ mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
 cp "${BIN_PATH}" "${APP_DIR}/Contents/MacOS/${APP_NAME}"
 chmod +x "${APP_DIR}/Contents/MacOS/${APP_NAME}"
 cp "${ICNS_OUT}" "${APP_DIR}/Contents/Resources/${APP_NAME}.icns"
+
+echo "==> Bundling BSD-3 MediaRemoteAdapter..."
+mkdir -p "${ADAPTER_DEST}"
+ditto "${ADAPTER_SRC}/MediaRemoteAdapter.framework" "${ADAPTER_DEST}/MediaRemoteAdapter.framework"
+cp "${ADAPTER_SRC}/mediaremote-adapter.pl" "${ADAPTER_DEST}/mediaremote-adapter.pl"
+chmod +x "${ADAPTER_DEST}/mediaremote-adapter.pl"
+cp "${ADAPTER_SRC}/MediaRemoteAdapterTestClient" "${ADAPTER_DEST}/MediaRemoteAdapterTestClient"
+chmod +x "${ADAPTER_DEST}/MediaRemoteAdapterTestClient"
+cp "${ADAPTER_SRC}/LICENSE" "${ADAPTER_DEST}/LICENSE"
+cp "${ADAPTER_SRC}/README.md" "${ADAPTER_DEST}/README.md"
+cp "${ROOT_DIR}/THIRD_PARTY_LICENSES.md" "${APP_DIR}/Contents/Resources/THIRD_PARTY_LICENSES.md"
 
 cat > "${APP_DIR}/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -120,6 +138,7 @@ EOF
 plutil -lint "${APP_DIR}/Contents/Info.plist"
 
 echo "==> Ad-hoc code signing ${APP_DIR}..."
+codesign --force --sign - "${ADAPTER_DEST}/MediaRemoteAdapter.framework"
 codesign --force --deep --sign - "${APP_DIR}"
 codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
 

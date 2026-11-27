@@ -54,6 +54,8 @@ fn release_gate_metrics_evaluate_passes_within_all_v1_ceilings_and_fails_any_bre
         warm_dormant_mb: 18.2,
         compact_music_mb: 24.5,
         expanded_mb: 33.4,
+        settings_open_mb: 42.0,
+        settings_open_warm_mb: 42.0,
         deep_idle_cpu_pct: 0.01,
         warm_idle_cpu_pct: 0.02,
         post_churn_delta_mb: 0.45,

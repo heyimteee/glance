@@ -28,6 +28,8 @@ pub const KEY_COMPACT_ART: &str = "music-compact-art";
 pub const KEY_COMPACT_SPECTRUM: &str = "music-compact-spectrum";
 pub const KEY_MUSIC_CARD: &str = "slot-media";
 pub const KEY_EXPANDED_ART: &str = "music-expanded-art";
+pub const KEY_MUSIC_META_SUBTITLE: &str = "music-meta-subtitle";
+pub const KEY_MUSIC_SOURCE_LABEL: &str = "music-source-label";
 pub const KEY_MUSIC_SEEK_BAR: &str = "music-seek-bar";
 pub const KEY_MUSIC_SEEK_FILL: &str = "music-seek-fill";
 pub const KEY_MUSIC_SEEK_THUMB: &str = "music-seek-thumb";
@@ -394,6 +396,12 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
 
     row()
         .key("notch-compact-inner")
+        .label(
+            media
+                .track()
+                .map(|track| track.resolved_source_label().to_string())
+                .unwrap_or_else(|| "Music".to_string()),
+        )
         .w_full()
         .h_full()
         .px(11.0)
@@ -468,16 +476,13 @@ fn build_player_card(state: &NotchShellState) -> El {
             ))
     };
 
+    let source_label = track.resolved_source_label();
     let subtitle = if track.artist.is_empty() {
-        track.provider.display_name().to_string()
+        source_label.to_string()
     } else {
         track.artist.clone()
     };
-    let status_text = if playing {
-        track.provider.display_name()
-    } else {
-        "Paused"
-    };
+    let status_text = if playing { source_label } else { "Paused" };
     let status_color = if playing {
         theme::harmonize_artwork_accent(accent, 0.86)
     } else {
@@ -501,12 +506,14 @@ fn build_player_card(state: &NotchShellState) -> El {
         )
         .child(
             text(subtitle)
+                .key(KEY_MUSIC_META_SUBTITLE)
                 .font(TextStyle::new(10.5, 450.0))
                 .color(theme::ink_secondary())
                 .truncate(),
         )
         .child(
             text(status_text)
+                .key(KEY_MUSIC_SOURCE_LABEL)
                 .font(TextStyle::new(9.0, 550.0))
                 .color(status_color)
                 .single_line(),

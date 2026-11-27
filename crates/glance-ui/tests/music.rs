@@ -11,7 +11,8 @@ use glance_core::platform::{PlatformCommand, PlatformEvent};
 use glance_ui::music::{
     KEY_COMPACT_ART, KEY_COMPACT_SPECTRUM, KEY_EXPANDED_ART, KEY_MUSIC_BTN_NEXT,
     KEY_MUSIC_BTN_PLAY_PAUSE, KEY_MUSIC_BTN_PREV, KEY_MUSIC_BTN_REPEAT, KEY_MUSIC_BTN_SHUFFLE,
-    KEY_MUSIC_CARD, KEY_MUSIC_SEEK_BAR, KEY_MUSIC_SEEK_FILL, SCRUBBER_TICK_SECS,
+    KEY_MUSIC_CARD, KEY_MUSIC_META_SUBTITLE, KEY_MUSIC_SEEK_BAR, KEY_MUSIC_SEEK_FILL,
+    KEY_MUSIC_SOURCE_LABEL, SCRUBBER_TICK_SECS,
 };
 use glance_ui::notch_shell::{KEY_NOTCH_CORE, NotchShellState, on_key, poll, view};
 use rune::{Env, Runtime};
@@ -41,6 +42,8 @@ fn make_runtime() -> (Runtime<NotchShellState>, Arc<Mutex<Vec<PlatformCommand>>>
 fn sample_track(state: PlaybackState) -> MediaTrack {
     MediaTrack {
         provider: MediaProvider::AppleMusic,
+        source_bundle_id: Some("com.apple.Music".into()),
+        source_label: "Apple Music".into(),
         track_id: "am-42".into(),
         title: "Starboy".into(),
         artist: "The Weeknd".into(),
@@ -296,6 +299,8 @@ fn paused_player_has_zero_timers_and_deep_dormant_trims_reused_artwork_slot() {
         let _ = state.dispatch(PlatformEvent::ForceDeepDormant, tx);
     });
     rt.frame(1.0 / 60.0);
+    // The one-shot park-settle frame lands the closed shell before hiding the surface.
+    step_seconds(&mut rt, 0.05);
     assert_eq!(rt.state.machine().phase(), NotchPhase::DeepDormant);
     assert_eq!(rt.wake_deadline(), None);
     assert_eq!(
@@ -355,4 +360,103 @@ fn compact_music_spectrum_burst_settles_to_zero_wakes_and_rearms_on_track_change
         rt.wake_deadline().is_some(),
         "changing track must re-arm the 1.8s kinetic equalizer burst"
     );
+}
+
+fn system_media_track(bundle: Option<&str>, label: &str, state: PlaybackState) -> MediaTrack {
+    MediaTrack {
+        provider: MediaProvider::MediaRemote,
+        source_bundle_id: bundle.map(str::to_string),
+        source_label: label.into(),
+        track_id: format!("system:{}", label.to_ascii_lowercase()),
+        title: "Lofi Beats".into(),
+        artist: "Chill Channel".into(),
+        album: "YouTube".into(),
+        duration_secs: 3_600.0,
+        position_secs: 120.0,
+        position_timestamp_secs: 0.0,
+        playback_state: state,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        artwork_key: None,
+    }
+}
+
+fn element_text(rt: &Runtime<NotchShellState>, key: &str) -> String {
+    rt.elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some(key))
+        .and_then(|el| el.text)
+        .unwrap_or_else(|| panic!("expected text for {key:?}"))
+}
+
+fn element_label(rt: &Runtime<NotchShellState>, key: &str) -> String {
+    rt.elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some(key))
+        .and_then(|el| el.label)
+        .unwrap_or_else(|| panic!("expected label for {key:?}"))
+}
+
+#[test]
+fn compact_and_expanded_music_use_real_source_labels() {
+    let (mut rt, _commands) = make_runtime();
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::MediaPlaybackUpdated(system_media_track(
+                Some("net.imput.helium"),
+                "Helium",
+                PlaybackState::Playing,
+            )),
+            tx,
+        );
+    });
+    step_seconds(&mut rt, 0.4);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::CompactPill);
+    assert_eq!(element_label(&rt, "notch-compact-inner"), "Helium");
+
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::NotchClicked, tx);
+    });
+    step_seconds(&mut rt, 0.8);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::ExpandedNotch);
+    assert_eq!(element_text(&rt, KEY_MUSIC_SOURCE_LABEL), "Helium");
+}
+
+#[test]
+fn unknown_system_source_falls_back_to_now_playing_in_both_views() {
+    let (mut rt, _commands) = make_runtime();
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::MediaPlaybackUpdated(system_media_track(
+                None,
+                "",
+                PlaybackState::Playing,
+            )),
+            tx,
+        );
+    });
+    step_seconds(&mut rt, 0.4);
+    assert_eq!(element_label(&rt, "notch-compact-inner"), "Now Playing");
+
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::NotchClicked, tx);
+    });
+    step_seconds(&mut rt, 0.8);
+    assert_eq!(element_text(&rt, KEY_MUSIC_SOURCE_LABEL), "Now Playing");
+}
+
+#[test]
+fn paused_native_source_keeps_source_label_visible_with_paused_status() {
+    let (mut rt, _commands) = make_runtime();
+    let mut track = sample_track(PlaybackState::Paused);
+    track.artist.clear();
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
+        let _ = state.dispatch(PlatformEvent::NotchClicked, tx);
+    });
+    step_seconds(&mut rt, 0.8);
+
+    assert_eq!(rt.state.machine().phase(), NotchPhase::ExpandedNotch);
+    assert_eq!(element_text(&rt, KEY_MUSIC_META_SUBTITLE), "Apple Music");
+    assert_eq!(element_text(&rt, KEY_MUSIC_SOURCE_LABEL), "Paused");
 }

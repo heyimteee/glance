@@ -1,5 +1,5 @@
 //! Zero-subprocess native macOS media provider for Apple Music and Spotify,
-//! plus strictly opt-in lean `MediaRemote.framework` support.
+//! plus the lazy Browser & System Media adapter for browser/system Now Playing.
 //!
 //! Safety & memory invariants:
 //! - Subscribes natively to `NSDistributedNotificationCenter` (`com.apple.Music.playerInfo`
@@ -12,10 +12,12 @@
 //!   `NSAppleScript` IPC, Spotify cover HTTP fetches, and bounded `<= 180×180` artwork
 //!   decoding execute off the UI thread inside `autoreleasepool` scopes, dropping raw
 //!   encoded bytes immediately before delivering compact `<= 126 KB` `DecodedArtwork`.
-//! - Leaves `MediaRemote.framework` completely unloaded (`dlopen` never called) unless
-//!   the user explicitly enables `AppConfig.universal_media_remote`.
+//! - `MediaRemote.framework` transport is loaded when Browser & System Media is enabled
+//!   (`AppConfig.universal_media_remote`, on by default), while the adapter helper process
+//!   only starts after CoreAudio detects sustained non-system audio output.
 
 use glance_core::media::{DecodedArtwork, MediaProvider, MediaTrack, PlaybackState, RepeatMode};
+use glance_core::media_adapter::MediaHelperInfo;
 
 /// macOS bundle identifier for Apple Music.
 pub const APPLE_MUSIC_BUNDLE_ID: &str = "com.apple.Music";
@@ -36,9 +38,11 @@ pub enum MediaUpdate {
         captured_age_secs: f64,
     },
     /// Active player stopped completely or quit.
-    Cleared,
+    Cleared { provider: MediaProvider },
     /// Off-thread bounded (`<= 180×180`, `<= 126 KB`) RGBA artwork + `16×16` OKLCH accent.
     Artwork(DecodedArtwork),
+    /// Lazy Browser & System Media helper lifecycle/status update for Settings.
+    HelperStatus(MediaHelperInfo),
 }
 
 /// Extracted raw fields from an `NSDistributedNotificationCenter` `userInfo` dictionary.
@@ -107,6 +111,8 @@ pub fn parse_notification_fields(
 
     Some(MediaTrack {
         provider,
+        source_bundle_id: provider.bundle_id().map(str::to_string),
+        source_label: provider.display_name().to_string(),
         track_id: track_id.clone(),
         title,
         artist,
@@ -148,6 +154,7 @@ mod imp {
         APPLE_MUSIC_BUNDLE_ID, APPLE_MUSIC_NOTIFICATION, MediaUpdate, RawNotificationFields,
         SPOTIFY_BUNDLE_ID, SPOTIFY_NOTIFICATION, parse_notification_fields,
     };
+    use crate::media_adapter::{AdapterPaths, HelperTimings, SystemMediaSupervisor};
 
     type UpdateSink = Arc<dyn Fn(MediaUpdate) + Send + Sync>;
 
@@ -316,6 +323,7 @@ mod imp {
         observers: Vec<DistributedObserver>,
         worker: Arc<Mutex<Option<WorkerHandle>>>,
         media_remote: Arc<Mutex<Option<MediaRemoteHandle>>>,
+        system: SystemMediaSupervisor,
     }
 
     impl MediaMonitor {
@@ -328,6 +336,12 @@ mod imp {
             } else {
                 None
             }));
+            let system = SystemMediaSupervisor::new(
+                universal_media_remote,
+                AdapterPaths::bundled(),
+                HelperTimings::default(),
+                Arc::clone(&sink),
+            );
 
             let am_obs = register_provider_observer(
                 APPLE_MUSIC_NOTIFICATION,
@@ -349,6 +363,7 @@ mod imp {
                 observers: vec![am_obs, sp_obs],
                 worker,
                 media_remote,
+                system,
             }
         }
 
@@ -374,6 +389,7 @@ mod imp {
                     *guard = None;
                 }
             }
+            self.system.set_enabled(enabled);
         }
 
         /// Probes ONLY already-running players (Apple Music / Spotify) off the UI thread.
@@ -415,6 +431,7 @@ mod imp {
 
         /// Cleanly shuts down the lazy background worker thread (if started).
         pub fn shutdown(&mut self) {
+            self.system.shutdown();
             let handle = self.worker.lock().ok().and_then(|mut g| g.take());
             if let Some(mut handle) = handle {
                 if handle.tx.send(WorkerMsg::Shutdown).is_err() {
@@ -508,7 +525,7 @@ mod imp {
                     .as_deref()
                     .is_some_and(|s| s.eq_ignore_ascii_case("stopped"))
                 {
-                    sink(MediaUpdate::Cleared);
+                    sink(MediaUpdate::Cleared { provider });
                 }
             }))
             .is_err()
@@ -796,7 +813,9 @@ mod imp {
 
         if title.is_empty() && artist.is_empty() {
             if !is_playing {
-                sink(MediaUpdate::Cleared);
+                sink(MediaUpdate::Cleared {
+                    provider: MediaProvider::AppleMusic,
+                });
             }
             return;
         }
@@ -804,6 +823,8 @@ mod imp {
         let track_key = format!("am:{title}|{artist}|{album}");
         let track = MediaTrack {
             provider: MediaProvider::AppleMusic,
+            source_bundle_id: Some(APPLE_MUSIC_BUNDLE_ID.to_string()),
+            source_label: MediaProvider::AppleMusic.display_name().to_string(),
             track_id: track_key.clone(),
             title,
             artist,
@@ -902,7 +923,9 @@ mod imp {
 
         if title.is_empty() && artist.is_empty() {
             if !is_playing {
-                sink(MediaUpdate::Cleared);
+                sink(MediaUpdate::Cleared {
+                    provider: MediaProvider::Spotify,
+                });
             }
             return;
         }
@@ -915,6 +938,8 @@ mod imp {
         };
         let track = MediaTrack {
             provider: MediaProvider::Spotify,
+            source_bundle_id: Some(SPOTIFY_BUNDLE_ID.to_string()),
+            source_label: MediaProvider::Spotify.display_name().to_string(),
             track_id: track_key,
             title,
             artist,

@@ -84,6 +84,30 @@ fn find_element_rect(tree: &Value, key: &str) -> [f64; 4] {
     ]
 }
 
+fn find_element_text(tree: &Value, key: &str) -> String {
+    let elements = tree["elements"].as_array().expect("elements array");
+    let el = elements
+        .iter()
+        .find(|e| e["key"].as_str() == Some(key))
+        .unwrap_or_else(|| panic!("missing element with key {key:?} in tree"));
+    el["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing text for element {key:?}"))
+        .to_string()
+}
+
+fn find_element_label(tree: &Value, key: &str) -> String {
+    let elements = tree["elements"].as_array().expect("elements array");
+    let el = elements
+        .iter()
+        .find(|e| e["key"].as_str() == Some(key))
+        .unwrap_or_else(|| panic!("missing element with key {key:?} in tree"));
+    el["label"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing label for element {key:?}"))
+        .to_string()
+}
+
 fn assert_rect_approx(actual: [f64; 4], expected: [f64; 4], eps: f64) {
     for i in 0..4 {
         assert!(
@@ -204,6 +228,19 @@ fn headless_expanded_scenes_render_metal_png_and_exact_expanded_bounds() {
     assert_zero_blurs_and_warnings(&tree);
     assert!(has_element(&tree, "slot-media"));
     assert!(has_element(&tree, "slot-calendar"));
+    assert!(
+        has_element(&tree, "tab-active-capsule"),
+        "the expanded snapshot must render the single matched active tab capsule"
+    );
+    assert!(
+        !has_element(&tree, "tab-active-pill-bg"),
+        "the old sibling pill background must not render"
+    );
+    assert_eq!(
+        find_element_text(&tree, "tab-home-label"),
+        "Home",
+        "the active capsule carries the Home label"
+    );
 
     assert_rect_approx(
         find_element_rect(&tree, "notch-silhouette"),
@@ -357,7 +394,7 @@ fn assert_rect_contained_in(child: [f64; 4], parent: [f64; 4], label: &str) {
 }
 
 #[test]
-fn headless_expanded_calendar_scene_renders_metal_png_and_toggles_reminder_inline() {
+fn headless_expanded_calendar_scene_renders_week_bar_and_selected_day_schedule() {
     let tmp = TempDir::new("expanded-calendar");
     let snap = tmp.path().join("expanded-calendar.png");
     let tree_path = tmp.path().join("expanded-calendar.json");
@@ -376,51 +413,122 @@ fn headless_expanded_calendar_scene_renders_metal_png_and_toggles_reminder_inlin
     assert_zero_blurs_and_warnings(&tree);
 
     let card = find_element_rect(&tree, "slot-calendar");
+    let bar = find_element_rect(&tree, "calendar-week-bar");
     let list = find_element_rect(&tree, "calendar-list");
+    assert_rect_contained_in(bar, card, "calendar-week-bar");
     assert_rect_contained_in(list, card, "calendar-list");
 
+    for index in 0..7 {
+        let key = format!("calendar-day-{index}");
+        assert_rect_contained_in(find_element_rect(&tree, &key), bar, &key);
+    }
+    let today = find_element_rect(&tree, "calendar-today-marker");
+    let tuesday = find_element_rect(&tree, "calendar-day-1");
+    assert_rect_contained_in(today, tuesday, "calendar-today-marker");
+    let selected = find_element_rect(&tree, "calendar-day-selected");
+    assert_rect_contained_in(selected, tuesday, "calendar-day-selected");
+
+    // Every event on the selected day is built, even when the bounded viewport clips it.
     for key in [
         "calendar-item-ev-standup",
         "calendar-item-ev-design",
         "calendar-item-rem-pr",
+        "calendar-item-ev-late",
     ] {
-        assert_rect_contained_in(find_element_rect(&tree, key), card, key);
+        assert!(has_element(&tree, key), "missing selected-day item {key}");
     }
+    assert!(
+        !has_element(&tree, "calendar-item-ev-planning"),
+        "items from other days must not render in the selected day's list"
+    );
 
-    // Scripted click on reminder toggles completion inline without collapsing the notch.
-    let toggle_script = tmp.path().join("toggle-reminder.json");
-    let toggle_snap = tmp.path().join("expanded-calendar-toggled.png");
-    let toggle_tree = tmp.path().join("expanded-calendar-toggled.json");
+    // The week bar selects Friday with one click and swaps the schedule, no EventKit command.
+    let select_script = tmp.path().join("select-friday.json");
+    let select_tree_path = tmp.path().join("expanded-calendar-friday.json");
     fs::write(
-        &toggle_script,
-        r#"[{"t": 0.05, "type": "click", "key": "calendar-item-rem-pr"}]"#,
+        &select_script,
+        r#"[{"t": 0.05, "type": "click", "key": "calendar-day-4"}]"#,
     )
-    .expect("write toggle reminder script");
+    .expect("write select friday script");
     run_glance(&[
         "--scene",
         "expanded-calendar",
         "--script",
-        toggle_script.to_str().expect("utf8"),
+        select_script.to_str().expect("utf8"),
         "--at",
-        "0.3",
-        "--snap",
-        toggle_snap.to_str().expect("utf8"),
+        "0.9",
         "--tree",
-        toggle_tree.to_str().expect("utf8"),
+        select_tree_path.to_str().expect("utf8"),
+    ]);
+    let selected_tree = read_tree(&select_tree_path);
+    assert_zero_blurs_and_warnings(&selected_tree);
+    assert!(has_element(&selected_tree, "calendar-item-ev-planning"));
+    assert!(!has_element(&selected_tree, "calendar-item-ev-standup"));
+    assert_rect_contained_in(
+        find_element_rect(&selected_tree, "calendar-day-selected"),
+        find_element_rect(&selected_tree, "calendar-day-4"),
+        "calendar-day-selected",
+    );
+}
+
+#[test]
+fn headless_calendar_busy_day_scrolls_to_reveal_every_item() {
+    let tmp = TempDir::new("expanded-calendar-busy");
+    let snap = tmp.path().join("expanded-calendar-busy.png");
+    let tree_path = tmp.path().join("expanded-calendar-busy.json");
+
+    run_glance(&[
+        "--scene",
+        "expanded-calendar-busy",
+        "--snap",
+        snap.to_str().expect("utf8"),
+        "--tree",
+        tree_path.to_str().expect("utf8"),
+    ]);
+    assert_valid_png(&snap);
+    let tree = read_tree(&tree_path);
+    assert_zero_blurs_and_warnings(&tree);
+    let list = find_element_rect(&tree, "calendar-list");
+    let last = find_element_rect(&tree, "calendar-item-ev-busy-13");
+    assert!(
+        last[1] >= list[1] + list[3] - 1.0,
+        "the last busy-day item should start below the bounded viewport"
+    );
+
+    let scroll_script = tmp.path().join("scroll-day.json");
+    let scrolled_tree_path = tmp.path().join("expanded-calendar-busy-scrolled.json");
+    let wheels: Vec<String> = (0..12)
+        .map(|index| {
+            format!(
+                r#"{{"t": {}, "type": "wheel", "key": "calendar-list", "dy": -120}}"#,
+                0.05 + index as f64 * 0.03
+            )
+        })
+        .collect();
+    fs::write(&scroll_script, format!("[{}]", wheels.join(","))).expect("write scroll script");
+    run_glance(&[
+        "--scene",
+        "expanded-calendar-busy",
+        "--script",
+        scroll_script.to_str().expect("utf8"),
+        "--at",
+        "0.9",
+        "--snap",
+        tmp.path()
+            .join("expanded-calendar-busy-scrolled.png")
+            .to_str()
+            .expect("utf8"),
+        "--tree",
+        scrolled_tree_path.to_str().expect("utf8"),
     ]);
 
-    assert_valid_png(&toggle_snap);
-    let toggled = read_tree(&toggle_tree);
-    assert_zero_blurs_and_warnings(&toggled);
-    assert_rect_approx(
-        find_element_rect(&toggled, "notch-silhouette"),
-        [20.0, 0.0, 640.0, 190.0],
-        0.5,
-    );
-    assert_rect_contained_in(
-        find_element_rect(&toggled, "calendar-reminder-toggle-rem-pr"),
-        find_element_rect(&toggled, "slot-calendar"),
-        "calendar-reminder-toggle-rem-pr",
+    let scrolled = read_tree(&scrolled_tree_path);
+    assert_zero_blurs_and_warnings(&scrolled);
+    let scrolled_list = find_element_rect(&scrolled, "calendar-list");
+    let last = find_element_rect(&scrolled, "calendar-item-ev-busy-13");
+    assert!(
+        last[1] < scrolled_list[1] + scrolled_list[3] && last[1] + last[3] > scrolled_list[1],
+        "scrolling must reveal the final busy-day item inside the viewport: {last:?} vs {scrolled_list:?}"
     );
 }
 
@@ -452,6 +560,20 @@ fn headless_calendar_permission_and_empty_scenes_render_cleanly() {
             find_element_rect(&tree, "slot-calendar"),
             expected_key,
         );
+        if scene == "expanded-calendar-empty" {
+            let bar = find_element_rect(&tree, "calendar-week-bar");
+            assert_rect_contained_in(
+                bar,
+                find_element_rect(&tree, "slot-calendar"),
+                "calendar-week-bar",
+            );
+            let today = find_element_rect(&tree, "calendar-today-marker");
+            assert_rect_contained_in(
+                today,
+                find_element_rect(&tree, "calendar-day-1"),
+                "calendar-today-marker",
+            );
+        }
     }
 }
 
@@ -478,6 +600,11 @@ fn headless_compact_music_scene_renders_metal_png_with_art_and_4bar_spectrum() {
         find_element_rect(&tree, "notch-silhouette"),
         [180.0, 0.0, 320.0, 38.0],
         0.5,
+    );
+    assert_eq!(
+        find_element_label(&tree, "notch-compact-inner"),
+        "Spotify",
+        "compact pill must expose the real source label to accessibility"
     );
     let core = find_element_rect(&tree, "notch-core");
     assert_rect_contained_in(
@@ -519,6 +646,11 @@ fn headless_expanded_music_scenes_render_player_and_handle_scripted_controls() {
         find_element_rect(&tree, "notch-silhouette"),
         [20.0, 0.0, 640.0, 190.0],
         0.5,
+    );
+    assert_eq!(
+        find_element_text(&tree, "music-source-label"),
+        "Spotify",
+        "playing provider label must use the real source label"
     );
     let card = find_element_rect(&tree, "slot-media");
     for key in [
@@ -584,10 +716,72 @@ fn headless_expanded_music_scenes_render_player_and_handle_scripted_controls() {
     assert_valid_png(&paused_snap);
     let paused_tree = read_tree(&paused_tree_path);
     assert_zero_blurs_and_warnings(&paused_tree);
+    assert_eq!(
+        find_element_text(&paused_tree, "music-source-label"),
+        "Paused"
+    );
     assert_rect_contained_in(
         find_element_rect(&paused_tree, "music-expanded-art"),
         find_element_rect(&paused_tree, "slot-media"),
         "music-expanded-art",
+    );
+}
+
+#[test]
+fn headless_system_now_playing_scenes_show_real_source_labels() {
+    let tmp = TempDir::new("system-media");
+    let compact_snap = tmp.path().join("compact-music-system.png");
+    let compact_tree_path = tmp.path().join("compact-music-system.json");
+    run_glance(&[
+        "--scene",
+        "compact-music-system",
+        "--snap",
+        compact_snap.to_str().expect("utf8 snap path"),
+        "--tree",
+        compact_tree_path.to_str().expect("utf8 tree path"),
+    ]);
+    assert_valid_png(&compact_snap);
+    let compact_tree = read_tree(&compact_tree_path);
+    assert_zero_blurs_and_warnings(&compact_tree);
+    assert_eq!(
+        find_element_label(&compact_tree, "notch-compact-inner"),
+        "Helium"
+    );
+
+    let system_snap = tmp.path().join("expanded-music-system.png");
+    let system_tree_path = tmp.path().join("expanded-music-system.json");
+    run_glance(&[
+        "--scene",
+        "expanded-music-system",
+        "--snap",
+        system_snap.to_str().expect("utf8 snap path"),
+        "--tree",
+        system_tree_path.to_str().expect("utf8 tree path"),
+    ]);
+    assert_valid_png(&system_snap);
+    let system_tree = read_tree(&system_tree_path);
+    assert_zero_blurs_and_warnings(&system_tree);
+    assert_eq!(
+        find_element_text(&system_tree, "music-source-label"),
+        "Helium"
+    );
+
+    let unknown_snap = tmp.path().join("expanded-music-unknown.png");
+    let unknown_tree_path = tmp.path().join("expanded-music-unknown.json");
+    run_glance(&[
+        "--scene",
+        "expanded-music-unknown",
+        "--snap",
+        unknown_snap.to_str().expect("utf8 snap path"),
+        "--tree",
+        unknown_tree_path.to_str().expect("utf8 tree path"),
+    ]);
+    assert_valid_png(&unknown_snap);
+    let unknown_tree = read_tree(&unknown_tree_path);
+    assert_zero_blurs_and_warnings(&unknown_tree);
+    assert_eq!(
+        find_element_text(&unknown_tree, "music-source-label"),
+        "Now Playing"
     );
 }
 
@@ -809,6 +1003,9 @@ fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
     let core = find_element_rect(&empty_tree, "notch-core");
     let airdrop = find_element_rect(&empty_tree, "slot-airdrop");
     let shelf = find_element_rect(&empty_tree, "slot-shelf");
+    // The rendered zones must match the shared core drop layout exactly.
+    assert_rect_approx(airdrop, [57.0, 59.4, 154.0, 114.6], 0.6);
+    assert_rect_approx(shelf, [223.0, 59.4, 400.0, 114.6], 0.6);
     assert_rect_contained_in(airdrop, core, "slot-airdrop");
     assert_rect_contained_in(shelf, core, "slot-shelf");
     assert!(
@@ -828,7 +1025,26 @@ fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
     assert!(!has_element(&empty_tree, "shelf-drop-badge"));
     assert!(!has_element(&empty_tree, "shelf-grid"));
 
-    // 2. Drop-hover shelf scene: active highlight badge & clear drop feedback.
+    // 2. Neutral drop-ready scene: a drag over the notch shows only the neutral rim.
+    let ready_snap = tmp.path().join("expanded-shelf-drop-ready.png");
+    let ready_tree_path = tmp.path().join("expanded-shelf-drop-ready.json");
+    run_glance(&[
+        "--scene",
+        "expanded-shelf-drop-ready",
+        "--snap",
+        ready_snap.to_str().expect("utf8"),
+        "--tree",
+        ready_tree_path.to_str().expect("utf8"),
+    ]);
+    assert_valid_png(&ready_snap);
+    let ready_tree = read_tree(&ready_tree_path);
+    assert_zero_blurs_and_warnings(&ready_tree);
+    assert!(has_element(&ready_tree, "notch-drop-ready-rim"));
+    assert!(!has_element(&ready_tree, "shelf-drop-badge"));
+    assert!(!has_element(&ready_tree, "airdrop-drop-badge"));
+    assert!(!has_element(&ready_tree, "shelf-grid"));
+
+    // 3. Drop-hover shelf scene: active highlight badge & clear drop feedback.
     let hover_snap = tmp.path().join("expanded-shelf-hover.png");
     let hover_tree_path = tmp.path().join("expanded-shelf-hover.json");
     run_glance(&[
@@ -843,6 +1059,7 @@ fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
     let hover_tree = read_tree(&hover_tree_path);
     assert_zero_blurs_and_warnings(&hover_tree);
     let hover_shelf = find_element_rect(&hover_tree, "slot-shelf");
+    assert_rect_approx(hover_shelf, [223.0, 59.4, 400.0, 114.6], 0.6);
     assert_rect_contained_in(
         find_element_rect(&hover_tree, "shelf-drop-badge"),
         hover_shelf,
@@ -853,8 +1070,38 @@ fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
         hover_shelf,
         "shelf-empty",
     );
+    assert!(has_element(&hover_tree, "notch-drop-ready-rim"));
+    assert!(
+        !has_element(&hover_tree, "airdrop-drop-badge"),
+        "Shelf hover must not highlight AirDrop"
+    );
 
-    // 3. Populated shelf scene: 4 staged cards (2 QuickLook RGBA thumbnails + 2 vector icons).
+    // 4. AirDrop hover scene: only AirDrop highlights.
+    let airdrop_snap = tmp.path().join("expanded-shelf-airdrop-hover.png");
+    let airdrop_tree_path = tmp.path().join("expanded-shelf-airdrop-hover.json");
+    run_glance(&[
+        "--scene",
+        "expanded-shelf-airdrop-hover",
+        "--snap",
+        airdrop_snap.to_str().expect("utf8"),
+        "--tree",
+        airdrop_tree_path.to_str().expect("utf8"),
+    ]);
+    assert_valid_png(&airdrop_snap);
+    let airdrop_tree = read_tree(&airdrop_tree_path);
+    assert_zero_blurs_and_warnings(&airdrop_tree);
+    let airdrop_slot = find_element_rect(&airdrop_tree, "slot-airdrop");
+    assert_rect_contained_in(
+        find_element_rect(&airdrop_tree, "airdrop-drop-badge"),
+        airdrop_slot,
+        "airdrop-drop-badge",
+    );
+    assert!(
+        !has_element(&airdrop_tree, "shelf-drop-badge"),
+        "AirDrop hover must not highlight the Shelf"
+    );
+
+    // 5. Populated shelf scene: 4 staged cards (2 QuickLook RGBA thumbnails + 2 vector icons).
     let pop_snap = tmp.path().join("expanded-shelf-populated.png");
     let pop_tree_path = tmp.path().join("expanded-shelf-populated.json");
     run_glance(&[
@@ -1058,14 +1305,143 @@ fn headless_expanded_shelf_airdrop_hover_and_sharing_scenes_render_cleanly() {
 }
 
 #[test]
-fn headless_script_airdrop_drop_and_context_menu_hold_close_fence_until_dismissed() {
+fn headless_drop_payload_rejections_render_in_the_matching_zone() {
+    let tmp = TempDir::new("drop-payload-errors");
+
+    let shelf_snap = tmp.path().join("shelf-drop-error.png");
+    let shelf_tree_path = tmp.path().join("shelf-drop-error.json");
+    run_glance(&[
+        "--scene",
+        "expanded-shelf-drop-error",
+        "--snap",
+        shelf_snap.to_str().expect("utf8"),
+        "--tree",
+        shelf_tree_path.to_str().expect("utf8"),
+    ]);
+    assert_valid_png(&shelf_snap);
+    let shelf_tree = read_tree(&shelf_tree_path);
+    assert_zero_blurs_and_warnings(&shelf_tree);
+    let shelf_slot = find_element_rect(&shelf_tree, "slot-shelf");
+    assert_rect_contained_in(
+        find_element_rect(&shelf_tree, "shelf-drop-error"),
+        shelf_slot,
+        "shelf-drop-error",
+    );
+    assert!(
+        !has_element(&shelf_tree, "airdrop-drop-error"),
+        "a Shelf rejection must not paint an AirDrop badge"
+    );
+
+    let airdrop_snap = tmp.path().join("airdrop-drop-error.png");
+    let airdrop_tree_path = tmp.path().join("airdrop-drop-error.json");
+    run_glance(&[
+        "--scene",
+        "expanded-shelf-airdrop-drop-error",
+        "--snap",
+        airdrop_snap.to_str().expect("utf8"),
+        "--tree",
+        airdrop_tree_path.to_str().expect("utf8"),
+    ]);
+    assert_valid_png(&airdrop_snap);
+    let airdrop_tree = read_tree(&airdrop_tree_path);
+    assert_zero_blurs_and_warnings(&airdrop_tree);
+    let airdrop_slot = find_element_rect(&airdrop_tree, "slot-airdrop");
+    assert_rect_contained_in(
+        find_element_rect(&airdrop_tree, "airdrop-drop-error"),
+        airdrop_slot,
+        "airdrop-drop-error",
+    );
+    assert!(
+        !has_element(&airdrop_tree, "shelf-drop-error"),
+        "an AirDrop rejection must not paint a Shelf badge"
+    );
+}
+
+#[test]
+fn headless_materialized_image_path_is_accepted_by_both_zones() {
+    let tmp = TempDir::new("materialized-image");
+    let image_path = tmp.path().join("Pasted Image.png");
+    // Header-only PNG: enough for the bounded probe and for real QuickLook staging.
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    png.extend_from_slice(&13u32.to_be_bytes());
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&32u32.to_be_bytes());
+    png.extend_from_slice(&32u32.to_be_bytes());
+    png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    fs::write(&image_path, png).expect("write materialized image");
+
+    let image_id = glance_core::shelf::stable_path_id(&image_path);
+    let image_key = format!("shelf-item-{image_id}");
+
+    // Shelf zone: the materialized path stages exactly like a Finder file.
+    let shelf_script = tmp.path().join("materialized-shelf.json");
+    let shelf_tree_path = tmp.path().join("materialized-shelf-tree.json");
+    fs::write(
+        &shelf_script,
+        format!(
+            r#"[{{"t": 0.05, "drop_files": {{"paths": ["{}"], "key": "slot-shelf", "hover": 0.08}}}}]"#,
+            image_path.display()
+        ),
+    )
+    .expect("write shelf script");
+    run_glance(&[
+        "--scene",
+        "expanded-shelf-empty",
+        "--script",
+        shelf_script.to_str().expect("utf8"),
+        "--at",
+        "0.45",
+        "--tree",
+        shelf_tree_path.to_str().expect("utf8"),
+    ]);
+    let shelf_tree = read_tree(&shelf_tree_path);
+    assert_zero_blurs_and_warnings(&shelf_tree);
+    assert!(
+        has_element(&shelf_tree, &image_key),
+        "a materialized image path must stage on the Shelf"
+    );
+
+    // AirDrop zone: the same materialized path shares directly and never stages.
+    let airdrop_script = tmp.path().join("materialized-airdrop.json");
+    let airdrop_tree_path = tmp.path().join("materialized-airdrop-tree.json");
+    fs::write(
+        &airdrop_script,
+        format!(
+            r#"[{{"t": 0.05, "drop_files": {{"paths": ["{}"], "key": "slot-airdrop", "hover": 0.08}}}}]"#,
+            image_path.display()
+        ),
+    )
+    .expect("write airdrop script");
+    run_glance(&[
+        "--scene",
+        "expanded-shelf-empty",
+        "--script",
+        airdrop_script.to_str().expect("utf8"),
+        "--at",
+        "0.45",
+        "--tree",
+        airdrop_tree_path.to_str().expect("utf8"),
+    ]);
+    let airdrop_tree = read_tree(&airdrop_tree_path);
+    assert_zero_blurs_and_warnings(&airdrop_tree);
+    assert!(
+        has_element(&airdrop_tree, "airdrop-status-badge"),
+        "a materialized image path must start the AirDrop share"
+    );
+    assert!(
+        has_element(&airdrop_tree, "shelf-empty"),
+        "an AirDrop drop must not stage the materialized image"
+    );
+}
+
+#[test]
+fn headless_script_airdrop_zone_drop_starts_share_without_staging_and_fences_collapse() {
     let tmp = TempDir::new("airdrop-script");
     let deck_path = "/Users/tester/Desktop/Deck.pdf";
 
-    // 1. Drop onto slot-airdrop, move pointer completely outside notch, wait past 300ms leave_delay:
-    //    notch MUST stay expanded with active sharing badge and empty shelf (no staging!).
+    // 1. AirDrop-zone drop starts the native share, stages nothing, and holds the close
+    //    fence even after the pointer leaves the notch. Escape cancels and collapses.
     let drop_script = tmp.path().join("airdrop-drop.json");
-    let drop_snap = tmp.path().join("airdrop-after-drop.png");
     let drop_tree_path = tmp.path().join("airdrop-after-drop.json");
     fs::write(
         &drop_script,
@@ -1085,44 +1461,104 @@ fn headless_script_airdrop_drop_and_context_menu_hold_close_fence_until_dismisse
         drop_script.to_str().expect("utf8"),
         "--at",
         "0.90",
-        "--snap",
-        drop_snap.to_str().expect("utf8"),
         "--tree",
         drop_tree_path.to_str().expect("utf8"),
     ]);
-    assert_valid_png(&drop_snap);
     let drop_tree = read_tree(&drop_tree_path);
     assert_zero_blurs_and_warnings(&drop_tree);
-    assert_rect_approx(
-        find_element_rect(&drop_tree, "notch-silhouette"),
-        [20.0, 0.0, 640.0, 190.0],
-        0.5,
+    assert!(
+        has_element(&drop_tree, "notch-silhouette"),
+        "an active AirDrop share must fence auto-collapse"
     );
     assert!(
         has_element(&drop_tree, "airdrop-status-badge"),
-        "dropping onto AirDrop must show active sharing status and fence auto-collapse"
+        "a dropped AirDrop share must show its active state in the zone"
     );
     assert!(
         has_element(&drop_tree, "shelf-empty"),
-        "dropping onto AirDrop must NOT stage files onto the File Shelf"
+        "an AirDrop drop must never stage files onto the Shelf"
     );
 
-    // 2. Pressing Escape after AirDrop drop cancels active share and collapses to WarmDormant.
-    let esc_script = tmp.path().join("airdrop-escape.json");
-    let esc_tree_path = tmp.path().join("airdrop-escape.json.tree");
+    let esc_script = tmp.path().join("airdrop-drop-escape.json");
+    let esc_tree_path = tmp.path().join("airdrop-drop-escape.json.tree");
     fs::write(
         &esc_script,
         format!(
             r#"[
-                {{"t": 0.05, "drop_files": {{"paths": ["{deck_path}"], "key": "slot-airdrop", "hover": 0.05}}}},
+                {{"t": 0.05, "type": "move", "key": "slot-airdrop"}},
+                {{"t": 0.10, "drop_files": {{"paths": ["{deck_path}"], "key": "slot-airdrop", "hover": 0.08}}}},
                 {{"t": 0.20, "type": "key", "name": "Escape"}}
             ]"#
         ),
     )
-    .expect("write escape script");
+    .expect("write airdrop drop escape script");
     run_glance(&[
         "--scene",
         "expanded-shelf-empty",
+        "--script",
+        esc_script.to_str().expect("utf8"),
+        "--at",
+        "0.50",
+        "--tree",
+        esc_tree_path.to_str().expect("utf8"),
+    ]);
+    let esc_tree = read_tree(&esc_tree_path);
+    assert!(
+        !has_element(&esc_tree, "notch-silhouette"),
+        "Escape during a dropped AirDrop share must cancel and collapse"
+    );
+
+    // 2. Quick AirDrop of staged items holds the close fence until Escape dismisses it.
+    let share_script = tmp.path().join("airdrop-quick-share.json");
+    let share_tree_path = tmp.path().join("airdrop-quick-share-tree.json");
+    fs::write(
+        &share_script,
+        r#"[
+            {"t": 0.05, "type": "click", "key": "airdrop-send-staged"},
+            {"t": 0.25, "type": "move", "x": 8, "y": 205}
+        ]"#,
+    )
+    .expect("write quick share script");
+    run_glance(&[
+        "--scene",
+        "expanded-shelf-populated",
+        "--script",
+        share_script.to_str().expect("utf8"),
+        "--at",
+        "0.90",
+        "--snap",
+        tmp.path()
+            .join("airdrop-quick-share.png")
+            .to_str()
+            .expect("utf8"),
+        "--tree",
+        share_tree_path.to_str().expect("utf8"),
+    ]);
+    let share_tree = read_tree(&share_tree_path);
+    assert_zero_blurs_and_warnings(&share_tree);
+    assert_rect_approx(
+        find_element_rect(&share_tree, "notch-silhouette"),
+        [20.0, 0.0, 640.0, 190.0],
+        0.5,
+    );
+    assert!(
+        has_element(&share_tree, "airdrop-status-badge"),
+        "active quick AirDrop must hold the close fence"
+    );
+
+    let esc_script = tmp.path().join("airdrop-escape.json");
+    let esc_tree_path = tmp.path().join("airdrop-escape.json.tree");
+    fs::write(
+        &esc_script,
+        r#"[
+            {"t": 0.05, "type": "click", "key": "airdrop-send-staged"},
+            {"t": 0.20, "type": "key", "name": "Escape"}
+        ]"#,
+    )
+    .expect("write escape script");
+    run_glance(&[
+        "--scene",
+        "expanded-shelf-populated",
         "--script",
         esc_script.to_str().expect("utf8"),
         "--at",
@@ -1202,6 +1638,7 @@ fn headless_settings_window_scenes_and_scripted_interactions_render_with_zero_bl
                 "settings-sidebar",
                 "settings-content",
                 "settings-toggle-mediaremote",
+                "settings-media-helper-status",
                 "settings-toggle-calendar",
                 "settings-calendar-auth-badge",
                 "settings-calendar-request-btn",

@@ -12,13 +12,15 @@ static RELEASE_GATE_FAILED: AtomicBool = AtomicBool::new(false);
 
 use glance_core::battery::{BatteryAlertKind, BatterySnapshot};
 use glance_core::calendar::{
-    CalendarAuthStatus, CalendarColor, CalendarDaySnapshot, CalendarItem, CalendarItemKind,
+    CalendarAuthStatus, CalendarColor, CalendarDayBounds, CalendarItem, CalendarItemKind,
+    CalendarWeekSnapshot, DAYS_PER_WEEK,
 };
 use glance_core::config::{AppConfig, ConfigLoadStatus, ConfigStore};
 use glance_core::display::{
     DisplayFullscreenState, DisplayGeometry, NotchDimensions, NotchGeometry, Rect,
     resolve_target_display,
 };
+use glance_core::drop::{DropTarget, DropZone};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
 use glance_core::media::{
     DecodedArtwork, MediaProvider, MediaTrack, PlaybackState, RepeatMode,
@@ -108,14 +110,40 @@ fn notch_config_with_env_overrides(app_config: &AppConfig) -> NotchConfig {
     cfg
 }
 
-// Deterministic scene timestamp: 2026-11-24 10:15:00 UTC.
+// Deterministic scene timestamp: 2026-11-24 10:15:00 UTC (Tuesday of the week starting
+// Monday 2026-11-23 00:00 UTC).
 const SCENE_DAY_START_UTC: i64 = 1_795_478_400;
+const SCENE_WEEK_START_UTC: i64 = SCENE_DAY_START_UTC - 24 * 3_600;
 const SCENE_NOW_UTC: i64 = SCENE_DAY_START_UTC + 10 * 3_600 + 15 * 60;
 
-fn sample_calendar_scene_snapshot() -> CalendarDaySnapshot {
-    CalendarDaySnapshot::from_epoch_and_offset(
-        SCENE_NOW_UTC,
+fn scene_week_bounds() -> Vec<CalendarDayBounds> {
+    const LABELS: [(&str, &str); DAYS_PER_WEEK] = [
+        ("MON", "23"),
+        ("TUE", "24"),
+        ("WED", "25"),
+        ("THU", "26"),
+        ("FRI", "27"),
+        ("SAT", "28"),
+        ("SUN", "29"),
+    ];
+    LABELS
+        .into_iter()
+        .enumerate()
+        .map(|(index, (weekday, date))| CalendarDayBounds {
+            start_epoch_secs: SCENE_WEEK_START_UTC + index as i64 * 24 * 3_600,
+            end_epoch_secs: SCENE_WEEK_START_UTC + (index as i64 + 1) * 24 * 3_600,
+            utc_offset_secs: 0,
+            weekday_label: weekday.into(),
+            date_label: date.into(),
+        })
+        .collect()
+}
+
+fn sample_calendar_scene_snapshot() -> CalendarWeekSnapshot {
+    CalendarWeekSnapshot::new(
         0,
+        SCENE_DAY_START_UTC + 24 * 3_600,
+        scene_week_bounds(),
         vec![
             CalendarItem {
                 id: "ev-standup".into(),
@@ -125,6 +153,7 @@ fn sample_calendar_scene_snapshot() -> CalendarDaySnapshot {
                 start_epoch_secs: SCENE_DAY_START_UTC + 10 * 3_600,
                 end_epoch_secs: SCENE_DAY_START_UTC + 10 * 3_600 + 30 * 60,
                 is_all_day: false,
+                utc_offset_secs: None,
                 kind: CalendarItemKind::Event,
             },
             CalendarItem {
@@ -135,6 +164,7 @@ fn sample_calendar_scene_snapshot() -> CalendarDaySnapshot {
                 start_epoch_secs: SCENE_DAY_START_UTC + 11 * 3_600,
                 end_epoch_secs: SCENE_DAY_START_UTC + 12 * 3_600,
                 is_all_day: false,
+                utc_offset_secs: None,
                 kind: CalendarItemKind::Event,
             },
             CalendarItem {
@@ -145,6 +175,7 @@ fn sample_calendar_scene_snapshot() -> CalendarDaySnapshot {
                 start_epoch_secs: SCENE_DAY_START_UTC + 14 * 3_600,
                 end_epoch_secs: SCENE_DAY_START_UTC + 14 * 3_600,
                 is_all_day: false,
+                utc_offset_secs: None,
                 kind: CalendarItemKind::Reminder { completed: false },
             },
             CalendarItem {
@@ -155,9 +186,56 @@ fn sample_calendar_scene_snapshot() -> CalendarDaySnapshot {
                 start_epoch_secs: SCENE_DAY_START_UTC + 16 * 3_600,
                 end_epoch_secs: SCENE_DAY_START_UTC + 17 * 3_600,
                 is_all_day: false,
+                utc_offset_secs: None,
+                kind: CalendarItemKind::Event,
+            },
+            CalendarItem {
+                id: "ev-planning".into(),
+                calendar_id: "cal-work".into(),
+                title: "Friday Planning".into(),
+                color: CalendarColor::DEFAULT_PURPLE,
+                start_epoch_secs: SCENE_WEEK_START_UTC + 4 * 24 * 3_600 + 15 * 3_600,
+                end_epoch_secs: SCENE_WEEK_START_UTC + 4 * 24 * 3_600 + 16 * 3_600,
+                is_all_day: false,
+                utc_offset_secs: None,
                 kind: CalendarItemKind::Event,
             },
         ],
+        SCENE_NOW_UTC,
+    )
+}
+
+fn sample_busy_calendar_scene_snapshot() -> CalendarWeekSnapshot {
+    let tuesday = SCENE_DAY_START_UTC;
+    let items = (0..14)
+        .map(|index| CalendarItem {
+            id: format!("ev-busy-{index}"),
+            calendar_id: "cal-work".into(),
+            title: format!("Deep Work Block {index}"),
+            color: CalendarColor::DEFAULT_BLUE,
+            start_epoch_secs: tuesday + (8 + index / 2) * 3_600 + (index % 2) * 30 * 60,
+            end_epoch_secs: tuesday + (8 + index / 2) * 3_600 + (index % 2) * 30 * 60 + 20 * 60,
+            is_all_day: false,
+            utc_offset_secs: None,
+            kind: CalendarItemKind::Event,
+        })
+        .collect();
+    CalendarWeekSnapshot::new(
+        0,
+        SCENE_DAY_START_UTC + 24 * 3_600,
+        scene_week_bounds(),
+        items,
+        SCENE_NOW_UTC,
+    )
+}
+
+fn sample_empty_calendar_scene_snapshot() -> CalendarWeekSnapshot {
+    CalendarWeekSnapshot::new(
+        0,
+        SCENE_DAY_START_UTC + 24 * 3_600,
+        scene_week_bounds(),
+        Vec::new(),
+        SCENE_NOW_UTC,
     )
 }
 
@@ -371,6 +449,8 @@ fn sample_amber_artwork() -> Option<DecodedArtwork> {
 fn sample_playing_track() -> MediaTrack {
     MediaTrack {
         provider: MediaProvider::Spotify,
+        source_bundle_id: Some("com.spotify.client".into()),
+        source_label: "Spotify".into(),
         track_id: "spotify:track:midnight-city".into(),
         title: "Midnight City".into(),
         artist: "M83".into(),
@@ -388,6 +468,8 @@ fn sample_playing_track() -> MediaTrack {
 fn sample_paused_track() -> MediaTrack {
     MediaTrack {
         provider: MediaProvider::AppleMusic,
+        source_bundle_id: Some("com.apple.Music".into()),
+        source_label: "Apple Music".into(),
         track_id: "am:instant-crush".into(),
         title: "Instant Crush (feat. Julian Casablancas)".into(),
         artist: "Daft Punk".into(),
@@ -399,6 +481,44 @@ fn sample_paused_track() -> MediaTrack {
         shuffle: true,
         repeat: RepeatMode::One,
         artwork_key: Some("scene:instant-crush".into()),
+    }
+}
+
+fn sample_system_track() -> MediaTrack {
+    MediaTrack {
+        provider: MediaProvider::MediaRemote,
+        source_bundle_id: Some("net.imput.helium".into()),
+        source_label: "Helium".into(),
+        track_id: "system:helium:lofi".into(),
+        title: "Lofi Beats to Relax To".into(),
+        artist: "Chill Channel".into(),
+        album: "YouTube".into(),
+        duration_secs: 3_600.0,
+        position_secs: 1_200.0,
+        position_timestamp_secs: 0.0,
+        playback_state: PlaybackState::Playing,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        artwork_key: Some("scene:horizon".into()),
+    }
+}
+
+fn sample_unknown_system_track() -> MediaTrack {
+    MediaTrack {
+        provider: MediaProvider::MediaRemote,
+        source_bundle_id: None,
+        source_label: String::new(),
+        track_id: "system:unknown:browser".into(),
+        title: "Now Playing Video".into(),
+        artist: "Some Channel".into(),
+        album: String::new(),
+        duration_secs: 0.0,
+        position_secs: 0.0,
+        position_timestamp_secs: 0.0,
+        playback_state: PlaybackState::Playing,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        artwork_key: None,
     }
 }
 
@@ -422,6 +542,10 @@ fn notch_app_spec() -> AppSpec<NotchShellState> {
             ("compact-music", |s| {
                 s.set_scene_phase(NotchPhase::CompactPill);
                 s.set_music_scene(Some(sample_playing_track()), sample_horizon_artwork(), 0.42);
+            }),
+            ("compact-music-system", |s| {
+                s.set_scene_phase(NotchPhase::CompactPill);
+                s.set_music_scene(Some(sample_system_track()), sample_horizon_artwork(), 0.42);
             }),
             ("expanded", |s| {
                 s.set_scene_tab(NotchTab::Home);
@@ -447,6 +571,26 @@ fn notch_app_spec() -> AppSpec<NotchShellState> {
                     SCENE_NOW_UTC,
                 );
             }),
+            ("expanded-music-system", |s| {
+                s.set_scene_tab(NotchTab::Home);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                s.set_music_scene(Some(sample_system_track()), sample_horizon_artwork(), 0.42);
+                s.set_calendar_scene(
+                    CalendarAuthStatus::Authorized,
+                    Some(sample_calendar_scene_snapshot()),
+                    SCENE_NOW_UTC,
+                );
+            }),
+            ("expanded-music-unknown", |s| {
+                s.set_scene_tab(NotchTab::Home);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                s.set_music_scene(Some(sample_unknown_system_track()), None, 0.0);
+                s.set_calendar_scene(
+                    CalendarAuthStatus::Authorized,
+                    Some(sample_calendar_scene_snapshot()),
+                    SCENE_NOW_UTC,
+                );
+            }),
             ("expanded-shelf", |s| {
                 s.set_scene_tab(NotchTab::Shelf);
                 s.set_scene_phase(NotchPhase::ExpandedNotch);
@@ -454,32 +598,62 @@ fn notch_app_spec() -> AppSpec<NotchShellState> {
             ("expanded-shelf-empty", |s| {
                 s.set_scene_tab(NotchTab::Shelf);
                 s.set_scene_phase(NotchPhase::ExpandedNotch);
-                s.set_shelf_scene(Vec::new(), false, Vec::new());
+                s.set_shelf_scene(Vec::new(), Vec::new());
+            }),
+            ("expanded-shelf-drop-ready", |s| {
+                s.set_scene_tab(NotchTab::Shelf);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                s.set_shelf_scene(Vec::new(), Vec::new());
+                s.set_drop_scene(DropTarget {
+                    active: true,
+                    zone: None,
+                });
             }),
             ("expanded-shelf-hover", |s| {
                 s.set_scene_tab(NotchTab::Shelf);
                 s.set_scene_phase(NotchPhase::ExpandedNotch);
-                s.set_shelf_scene(Vec::new(), true, Vec::new());
+                s.set_shelf_scene(Vec::new(), Vec::new());
+                s.set_drop_scene(DropTarget {
+                    active: true,
+                    zone: Some(DropZone::Shelf),
+                });
             }),
             ("expanded-shelf-populated", |s| {
                 s.set_scene_tab(NotchTab::Shelf);
                 s.set_scene_phase(NotchPhase::ExpandedNotch);
                 let (items, thumbs) = sample_populated_shelf_scene();
-                s.set_shelf_scene(items, false, thumbs);
+                s.set_shelf_scene(items, thumbs);
             }),
             ("expanded-shelf-airdrop-hover", |s| {
                 s.set_scene_tab(NotchTab::Shelf);
                 s.set_scene_phase(NotchPhase::ExpandedNotch);
-                s.set_shelf_scene(Vec::new(), false, Vec::new());
-                s.set_share_scene(true, None, None);
+                s.set_shelf_scene(Vec::new(), Vec::new());
+                s.set_drop_scene(DropTarget {
+                    active: true,
+                    zone: Some(DropZone::AirDrop),
+                });
+            }),
+            ("expanded-shelf-drop-error", |s| {
+                s.set_scene_tab(NotchTab::Shelf);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                s.set_shelf_scene(Vec::new(), Vec::new());
+                s.set_drop_rejection_scene(DropZone::Shelf, "Payload too large (max 64.0 MB)");
+            }),
+            ("expanded-shelf-airdrop-drop-error", |s| {
+                s.set_scene_tab(NotchTab::Shelf);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                s.set_shelf_scene(Vec::new(), Vec::new());
+                s.set_drop_rejection_scene(
+                    DropZone::AirDrop,
+                    "That image can’t be dropped (unknown image format)",
+                );
             }),
             ("expanded-shelf-sharing", |s| {
                 s.set_scene_tab(NotchTab::Shelf);
                 s.set_scene_phase(NotchPhase::ExpandedNotch);
                 let (items, thumbs) = sample_populated_shelf_scene();
-                s.set_shelf_scene(items, false, thumbs);
+                s.set_shelf_scene(items, thumbs);
                 s.set_share_scene(
-                    false,
                     Some(ActiveShareSession {
                         session_id: 1,
                         target: ShareTarget::AirDrop,
@@ -512,11 +686,16 @@ fn notch_app_spec() -> AppSpec<NotchShellState> {
                 s.set_scene_phase(NotchPhase::ExpandedNotch);
                 s.set_calendar_scene(
                     CalendarAuthStatus::Authorized,
-                    Some(CalendarDaySnapshot::from_epoch_and_offset(
-                        SCENE_NOW_UTC,
-                        0,
-                        Vec::new(),
-                    )),
+                    Some(sample_empty_calendar_scene_snapshot()),
+                    SCENE_NOW_UTC,
+                );
+            }),
+            ("expanded-calendar-busy", |s| {
+                s.set_scene_tab(NotchTab::Home);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                s.set_calendar_scene(
+                    CalendarAuthStatus::Authorized,
+                    Some(sample_busy_calendar_scene_snapshot()),
                     SCENE_NOW_UTC,
                 );
             }),
@@ -864,10 +1043,12 @@ fn sync_open_settings_from_overlay(
         let displays = machine.connected_displays().to_vec();
         let cal_auth = machine.calendar().auth_status();
         let phase = machine.phase();
+        let media_helper = machine.media().helper_info().clone();
         target_settings.update(move |settings, _tx| {
             settings
                 .model_mut()
                 .sync_from_notch(cfg, displays, cal_auth, phase);
+            settings.model_mut().sync_media_helper(media_helper);
         });
     });
 }
@@ -887,6 +1068,7 @@ fn open_or_focus_settings_from_overlay(
         let displays = machine.connected_displays().to_vec();
         let cal_auth = machine.calendar().auth_status();
         let phase = machine.phase();
+        let media_helper = machine.media().helper_info().clone();
 
         if let Ok(mut guard) = slot.lock() {
             if let Some(existing) = guard.as_ref() {
@@ -895,6 +1077,7 @@ fn open_or_focus_settings_from_overlay(
                     settings
                         .model_mut()
                         .sync_from_notch(cfg, displays, cal_auth, phase);
+                    settings.model_mut().sync_media_helper(media_helper);
                     settings.open_on_tab(tab, tx);
                 });
                 existing.window.show();
@@ -961,6 +1144,7 @@ fn open_or_focus_settings_from_overlay(
                 settings
                     .model_mut()
                     .sync_from_notch(cfg, displays, cal_auth, phase);
+                settings.model_mut().sync_media_helper(media_helper);
                 settings.open_on_tab(tab, tx);
             });
 
@@ -1105,6 +1289,8 @@ fn wire_overlay_command_sink(
             // Configured with `release_gpu_when_hidden()`: hiding immediately drops the Metal
             // surface, CAMetalLayer drawables, NSPanel, Gpu, and Renderer on macOS.
             cmd_overlay.hide();
+            // Return pages freed by the dropped surface/renderer to XNU promptly.
+            glance_macos::memory::schedule_deferred_malloc_trim(200);
         }
         PlatformCommand::TrimEphemeralCaches => {
             #[cfg(target_os = "macos")]
@@ -1150,9 +1336,13 @@ fn wire_overlay_command_sink(
                 adapter.request_access();
             });
         }
-        PlatformCommand::RefreshCalendar => {
+        PlatformCommand::RefreshCalendar { week_offset_weeks } => {
             #[cfg(target_os = "macos")]
-            with_lazy_calendar(&calendar_slot, &cmd_overlay, |adapter| adapter.refresh());
+            with_lazy_calendar(&calendar_slot, &cmd_overlay, |adapter| {
+                adapter.refresh(week_offset_weeks);
+            });
+            #[cfg(not(target_os = "macos"))]
+            let _ = week_offset_weeks;
         }
         PlatformCommand::SetReminderCompleted { id, completed } => {
             #[cfg(target_os = "macos")]
@@ -1171,9 +1361,14 @@ fn wire_overlay_command_sink(
         }
         PlatformCommand::SaveShelf(items) => {
             #[cfg(target_os = "macos")]
-            with_lazy_shelf(&shelf_slot, &shelf_store, &cmd_overlay, |adapter| {
-                adapter.save_items(items);
-            });
+            {
+                let retained_paths: Vec<std::path::PathBuf> =
+                    items.iter().map(|item| item.path.clone()).collect();
+                glance_macos::drop::retain_cached_paths(&retained_paths);
+                with_lazy_shelf(&shelf_slot, &shelf_store, &cmd_overlay, |adapter| {
+                    adapter.save_items(items);
+                });
+            }
             #[cfg(not(target_os = "macos"))]
             let _ = items;
         }
@@ -1214,15 +1409,20 @@ fn wire_overlay_command_sink(
             anchor,
         } => {
             #[cfg(target_os = "macos")]
-            with_lazy_airdrop(&cmd_overlay, |controller| {
-                controller.share_items(
-                    session_id,
-                    target,
-                    &items,
-                    anchor,
-                    cmd_overlay.window_number(),
-                );
-            });
+            {
+                let shared_paths: Vec<std::path::PathBuf> =
+                    items.iter().map(|item| item.path.clone()).collect();
+                glance_macos::drop::mark_share_pending(&shared_paths);
+                with_lazy_airdrop(&cmd_overlay, |controller| {
+                    controller.share_items(
+                        session_id,
+                        target,
+                        &items,
+                        anchor,
+                        cmd_overlay.window_number(),
+                    );
+                });
+            }
             #[cfg(not(target_os = "macos"))]
             let _ = (session_id, target, items, anchor);
         }
@@ -1235,6 +1435,8 @@ fn wire_overlay_command_sink(
                     controller.cancel_session(Some(session_id));
                 }
             });
+            #[cfg(target_os = "macos")]
+            glance_macos::drop::release_share_pending();
             #[cfg(not(target_os = "macos"))]
             let _ = session_id;
         }
@@ -1376,6 +1578,7 @@ fn with_lazy_airdrop(
                 let cb_overlay = overlay.clone();
                 *guard = glance_macos::airdrop::create_lazy_share_controller(Arc::new(
                     move |ev: PlatformEvent| {
+                        glance_macos::drop::on_share_event(&ev);
                         cb_overlay.update(move |state, tx| {
                             let _ = state.dispatch(ev, tx);
                         });
@@ -1400,6 +1603,7 @@ fn on_quit(_state: &mut (), _tx: &mut Tx) {
     });
     #[cfg(target_os = "macos")]
     {
+        glance_macos::drop::shutdown_drop_cache();
         EDGE_MONITOR.with(|slot| {
             if let Ok(mut guard) = slot.try_borrow_mut() {
                 let _ = guard.take();
@@ -1454,6 +1658,22 @@ fn on_quit(_state: &mut (), _tx: &mut Tx) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn install_overlay_drop_target(
+    overlay: &OverlayHandle<NotchShellState>,
+    window_number: Option<u32>,
+) {
+    let overlay = overlay.clone();
+    let sink: Arc<dyn Fn(PlatformEvent) + Send + Sync> = Arc::new(move |event| {
+        overlay.update(move |state, tx| {
+            let _ = state.dispatch(event, tx);
+        });
+    });
+    if !glance_macos::drop::install_overlay_drop_view(window_number, sink) {
+        eprintln!("glance: failed to install overlay drop destination");
+    }
+}
+
 fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
     let live_phase = Arc::new(AtomicU8::new(encode_phase(NotchPhase::WarmDormant)));
     let settings_slot: SettingsWindowSlot = Arc::new(Mutex::new(None));
@@ -1492,6 +1712,10 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
     overlay_spec.inset = 0.0;
     overlay_spec.interactive = true;
 
+    #[cfg(target_os = "macos")]
+    let drop_overlay_slot: Arc<Mutex<Option<OverlayHandle<NotchShellState>>>> =
+        Arc::new(Mutex::new(None));
+
     let configured = overlay_spec
         .options(OverlayOptions {
             placement: Some(OverlayPlacement::Edge {
@@ -1510,9 +1734,21 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
             xwayland_input: false,
         })
         .release_gpu_when_hidden()
-        .animate_reveal()
         .poll(notch_shell::poll)
         .on_key(notch_shell::on_key);
+
+    // Glance owns the overlay's macOS drag destination: every panel (including each recreated
+    // one) gets a transparent drop view that routes file drags by the shared core layout.
+    #[cfg(target_os = "macos")]
+    let configured = configured.on_created({
+        let slot = Arc::clone(&drop_overlay_slot);
+        move |created| {
+            let overlay = slot.lock().ok().and_then(|guard| guard.clone());
+            if let Some(overlay) = overlay {
+                install_overlay_drop_target(&overlay, created.window_number);
+            }
+        }
+    });
 
     #[cfg(target_os = "macos")]
     let universal_media_remote = initial_config.universal_media_remote;
@@ -1529,6 +1765,16 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
             .set_config(effective_notch_config);
     }
     let overlay = app.overlay(configured, initial_state);
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(mut guard) = drop_overlay_slot.lock() {
+            *guard = Some(overlay.clone());
+        }
+        // A prewarmed panel may already exist before the event loop's first `on_created`.
+        if let Some(window_number) = overlay.window_number() {
+            install_overlay_drop_target(&overlay, Some(window_number));
+        }
+    }
 
     let mut initial_fullscreen_states = Vec::new();
 
@@ -1605,6 +1851,7 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
         }
 
         let media_overlay = overlay.clone();
+        let settings_slot_for_media = Arc::clone(&settings_slot);
         let media_monitor = glance_macos::media::MediaMonitor::new(
             universal_media_remote,
             Arc::new(move |update| match update {
@@ -1617,15 +1864,22 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                         let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
                     });
                 }
-                glance_macos::media::MediaUpdate::Cleared => {
-                    media_overlay.update(|state, tx| {
-                        let _ = state.dispatch(PlatformEvent::MediaPlaybackCleared, tx);
+                glance_macos::media::MediaUpdate::Cleared { provider } => {
+                    media_overlay.update(move |state, tx| {
+                        let _ = state.dispatch(PlatformEvent::MediaSourceCleared { provider }, tx);
                     });
                 }
                 glance_macos::media::MediaUpdate::Artwork(decoded) => {
                     media_overlay.update(move |state, tx| {
                         let _ = state.set_artwork(decoded, tx);
                     });
+                }
+                glance_macos::media::MediaUpdate::HelperStatus(info) => {
+                    let status_overlay = media_overlay.clone();
+                    media_overlay.update(move |state, tx| {
+                        let _ = state.dispatch(PlatformEvent::MediaHelperStatusChanged(info), tx);
+                    });
+                    sync_open_settings_from_overlay(&status_overlay, &settings_slot_for_media);
                 }
             }),
         );
@@ -1990,7 +2244,7 @@ fn spawn_release_gate(
                 let _ = state.dispatch(PlatformEvent::ToggleNotch, tx);
                 let _ = state.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf), tx);
                 let (items, thumbs) = sample_populated_shelf_scene();
-                state.set_shelf_scene(items, false, thumbs);
+                state.set_shelf_scene(items, thumbs);
             });
             std::thread::sleep(Duration::from_millis(900));
             shelf_peak = shelf_peak.max(shelf_thumbnail_bytes());
@@ -2025,6 +2279,7 @@ fn spawn_release_gate(
             });
             std::thread::sleep(Duration::from_millis(2600));
             let during_settings = snap_now();
+            let settings_open_mb = mb(during_settings.footprint);
             checkpoint("settings_open", &during_settings);
 
             close_open_settings(&settings_slot);
@@ -2043,6 +2298,9 @@ fn spawn_release_gate(
                 let _ = state.dispatch(PlatformEvent::TrayAction(TrayAction::OpenMemoryMonitor), tx);
             });
             std::thread::sleep(Duration::from_millis(1800));
+            let during_settings_warm = snap_now();
+            let settings_open_warm_mb = mb(during_settings_warm.footprint);
+            checkpoint("settings_open_warm", &during_settings_warm);
             close_open_settings(&settings_slot);
             wait_for_settings_closed(&settings_slot);
             std::thread::sleep(Duration::from_millis(2200));
@@ -2079,7 +2337,7 @@ fn spawn_release_gate(
                         let _ = state.set_artwork(a, tx);
                     }
                     let (items, thumbs) = sample_populated_shelf_scene();
-                    state.set_shelf_scene(items, false, thumbs);
+                    state.set_shelf_scene(items, thumbs);
                 });
                 std::thread::sleep(Duration::from_millis(520));
                 artwork_peak = artwork_peak.max(artwork_rgba_bytes());
@@ -2158,6 +2416,8 @@ fn spawn_release_gate(
                 warm_dormant_mb,
                 compact_music_mb,
                 expanded_mb,
+                settings_open_mb,
+                settings_open_warm_mb,
                 deep_idle_cpu_pct,
                 warm_idle_cpu_pct,
                 post_churn_delta_mb,
@@ -2169,7 +2429,7 @@ fn spawn_release_gate(
             let result = metrics.evaluate();
             println!("\n{}", result.to_markdown_table());
             println!(
-                "GATE_SUMMARY passed={} deep_mb={:.2} deep_init_mb={:.2} deep_final_mb={:.2} warm_mb={:.2} compact_mb={:.2} expanded_mb={:.2} deep_cpu={:.4} warm_cpu={:.4} churn_delta_mb={:+.2} settings_first_delta_mb={:+.2} settings_delta_mb={:+.2} fd_delta={:+} art_peak_b={} shelf_peak_b={}",
+                "GATE_SUMMARY passed={} deep_mb={:.2} deep_init_mb={:.2} deep_final_mb={:.2} warm_mb={:.2} compact_mb={:.2} expanded_mb={:.2} settings_open_mb={:.2} settings_open_warm_mb={:.2} deep_cpu={:.4} warm_cpu={:.4} churn_delta_mb={:+.2} settings_first_delta_mb={:+.2} settings_delta_mb={:+.2} fd_delta={:+} art_peak_b={} shelf_peak_b={}",
                 result.passed,
                 metrics.deep_dormant_mb,
                 deep_dormant_initial_mb,
@@ -2177,6 +2437,8 @@ fn spawn_release_gate(
                 metrics.warm_dormant_mb,
                 metrics.compact_music_mb,
                 metrics.expanded_mb,
+                metrics.settings_open_mb,
+                metrics.settings_open_warm_mb,
                 metrics.deep_idle_cpu_pct,
                 metrics.warm_idle_cpu_pct,
                 metrics.post_churn_delta_mb,

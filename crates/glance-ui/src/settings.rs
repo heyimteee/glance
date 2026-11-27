@@ -1,4 +1,4 @@
-//! Lazy secondary Settings & live `procwatch` Memory Dashboard window (`720×500 pt`).
+//! Lazy secondary Settings & on-demand `procwatch` Memory Dashboard window (`720×500 pt`).
 //!
 //! GPU & memory invariants:
 //! - Instantiated lazily on first open via `rune::open_window` with `.keep_running()` and
@@ -7,8 +7,8 @@
 //! - Zero offscreen `Rgba16Float` layers: strictly avoids `.blur()`, `.clip_rounded()`,
 //!   `.clip_corners()`, and `Transition::opacity()`, rendering every surface, specular hairline,
 //!   toggle thumb, and proportional bar inside Rune's single instanced Metal uber pass.
-//! - Zero background timers when closed or on `General` / `MediaAndCalendar` tabs; 1.0 s
-//!   `Tx::wake_at` sampling runs ONLY while `visible && active_tab == MemoryAndPerformance`.
+//! - Zero background timers: the Memory & Performance sample runs on open, on Refresh, and on
+//!   the Trim & Park follow-up only. No periodic `Tx::wake_at` keeps the window repainting.
 
 use std::sync::Arc;
 
@@ -33,9 +33,6 @@ use crate::{icons, theme};
 
 /// Fixed Preferences window dimensions in logical points.
 pub const SETTINGS_WINDOW_SIZE: (f32, f32) = (720.0, 500.0);
-
-/// Periodic `procwatch::snapshot()` cadence strictly while Memory & Performance tab is visible.
-pub const TELEMETRY_POLL_INTERVAL_SECS: f64 = 1.0;
 
 /// Rapid follow-up sample delay after clicking "Trim & Park Now".
 pub const FORCE_DORMANT_FOLLOWUP_SECS: f64 = 0.30;
@@ -68,6 +65,7 @@ pub const KEY_SETTINGS_TOGGLE_CAPTURE: &str = "settings-toggle-capture";
 pub const KEY_SETTINGS_TOGGLE_MENUBAR: &str = "settings-toggle-menubar";
 
 pub const KEY_SETTINGS_TOGGLE_MEDIAREMOTE: &str = "settings-toggle-mediaremote";
+pub const KEY_SETTINGS_MEDIA_HELPER_STATUS: &str = "settings-media-helper-status";
 pub const KEY_SETTINGS_TOGGLE_CALENDAR: &str = "settings-toggle-calendar";
 pub const KEY_SETTINGS_CALENDAR_AUTH_BADGE: &str = "settings-calendar-auth-badge";
 pub const KEY_SETTINGS_CALENDAR_REQUEST_BTN: &str = "settings-calendar-request-btn";
@@ -79,6 +77,7 @@ pub const KEY_SETTINGS_STAT_PEAK: &str = "settings-stat-peak";
 pub const KEY_SETTINGS_STAT_RESIDENT: &str = "settings-stat-resident";
 pub const KEY_SETTINGS_STAT_CPU: &str = "settings-stat-cpu";
 pub const KEY_SETTINGS_STAT_FDS: &str = "settings-stat-fds";
+pub const KEY_SETTINGS_BTN_REFRESH: &str = "settings-btn-refresh";
 pub const KEY_SETTINGS_BTN_FORCE_DEEP_DORMANT: &str = "settings-btn-force-deep-dormant";
 pub const KEY_SETTINGS_CLOSE_BTN: &str = "settings-btn-close";
 
@@ -192,16 +191,16 @@ impl SettingsWindowState {
     }
 
     /// Opens Settings visibly onto `tab`, immediately sampling once if `MemoryAndPerformance`.
-    pub fn open_on_tab(&mut self, tab: SettingsTab, tx: &mut Tx) {
+    pub fn open_on_tab(&mut self, tab: SettingsTab, _tx: &mut Tx) {
         self.model.set_visible(true);
         self.model.select_tab(tab);
-        self.reconcile_telemetry_timer(tx, true);
+        self.sample_if_visible();
     }
 
     /// Switches tabs interactively from the sidebar.
-    pub fn select_tab(&mut self, tab: SettingsTab, tx: &mut Tx) {
+    pub fn select_tab(&mut self, tab: SettingsTab, _tx: &mut Tx) {
         self.model.select_tab(tab);
-        self.reconcile_telemetry_timer(tx, true);
+        self.sample_if_visible();
     }
 
     /// Handles window visibility transitions (`App::on_visibility`).
@@ -210,8 +209,10 @@ impl SettingsWindowState {
             self.unaccounted_baseline = None;
         }
         self.model.set_visible(visible);
-        self.reconcile_telemetry_timer(tx, visible);
-        if !visible {
+        if visible {
+            self.sample_if_visible();
+        } else {
+            self.next_telemetry_due = None;
             tx.settle();
         }
     }
@@ -250,16 +251,18 @@ impl SettingsWindowState {
         current - self.unaccounted_baseline.unwrap_or(current)
     }
 
-    fn reconcile_telemetry_timer(&mut self, tx: &mut Tx, sample_immediately: bool) {
+    /// Samples once when the Memory tab becomes visible; deliberately schedules no timer.
+    fn sample_if_visible(&mut self) {
+        self.next_telemetry_due = None;
         if self.model.should_poll_telemetry() {
-            if sample_immediately {
-                let _ = self.sample_now();
-            }
-            let due = tx.clock() + TELEMETRY_POLL_INTERVAL_SECS;
-            self.next_telemetry_due = Some(due);
-            tx.wake_at(due);
-        } else {
-            self.next_telemetry_due = None;
+            let _ = self.sample_now();
+        }
+    }
+
+    /// Samples the live telemetry on demand (Refresh); no background timer follows.
+    pub fn refresh_telemetry(&mut self, _tx: &mut Tx) {
+        if self.model.should_poll_telemetry() {
+            let _ = self.sample_now();
         }
     }
 
@@ -275,7 +278,7 @@ impl SettingsWindowState {
         }
     }
 
-    /// Rune `poll` hook: fires strictly when `visible && active_tab == MemoryAndPerformance`.
+    /// Rune `poll` hook for the single Trim & Park follow-up sample; no periodic reschedule.
     pub fn poll_telemetry(&mut self, now: f64, tx: &mut Tx) -> bool {
         const EPS: f64 = 1e-6;
         if !self.model.should_poll_telemetry() {
@@ -283,17 +286,11 @@ impl SettingsWindowState {
             return false;
         }
         let Some(due) = self.next_telemetry_due else {
-            let next_due = now + TELEMETRY_POLL_INTERVAL_SECS;
-            self.next_telemetry_due = Some(next_due);
-            tx.wake_at(next_due);
             return false;
         };
         if now + EPS >= due {
-            let changed = self.sample_now();
-            let next_due = now + TELEMETRY_POLL_INTERVAL_SECS;
-            self.next_telemetry_due = Some(next_due);
-            tx.wake_at(next_due);
-            changed
+            self.next_telemetry_due = None;
+            self.sample_now()
         } else {
             tx.wake_at(due);
             false
@@ -1162,6 +1159,34 @@ fn step_nudge_button(
 fn media_and_calendar_tab(state: &SettingsWindowState) -> El {
     let cfg = state.model.config();
     let auth = state.model.calendar_auth();
+    let helper = state.model.media_helper();
+    let (helper_text, helper_dot) = match helper.status {
+        glance_core::media_adapter::MediaHelperStatus::Disabled => (
+            "Disabled · zero helper cost".to_string(),
+            theme::ink_tertiary(),
+        ),
+        glance_core::media_adapter::MediaHelperStatus::Idle => (
+            "Idle · helper stopped, zero processes".to_string(),
+            theme::status_sage(),
+        ),
+        glance_core::media_adapter::MediaHelperStatus::Starting => {
+            ("Starting helper…".to_string(), theme::status_sand())
+        }
+        glance_core::media_adapter::MediaHelperStatus::Active => (
+            helper
+                .memory_bytes
+                .map(|bytes| format!("Active · {} helper", format_compact_bytes(bytes)))
+                .unwrap_or_else(|| "Active · measuring memory…".to_string()),
+            theme::status_sage(),
+        ),
+        glance_core::media_adapter::MediaHelperStatus::Unavailable => (
+            format!(
+                "Unavailable · {}",
+                helper.detail.as_deref().unwrap_or("adapter failed")
+            ),
+            theme::status_clay(),
+        ),
+    };
 
     let media_panel = section_card()
         .py(11.0)
@@ -1222,8 +1247,8 @@ fn media_and_calendar_tab(state: &SettingsWindowState) -> El {
         )
         .child(hairline(theme::hairline_subtle()))
         .child(setting_row(
-            "Universal MediaRemote",
-            "Opt-in playback transport for browsers and third-party players",
+            "Browser & System Media",
+            "Lazy browser/player Now Playing through the bundled BSD-3 adapter",
             toggle_switch(
                 KEY_SETTINGS_TOGGLE_MEDIAREMOTE,
                 cfg.universal_media_remote,
@@ -1235,10 +1260,26 @@ fn media_and_calendar_tab(state: &SettingsWindowState) -> El {
             ),
         ))
         .child(
-            text("Loaded lazily on opt-in; system Now Playing metadata remains Apple-entitled.")
-                .font(TextStyle::new(9.5, 450.0))
-                .color(theme::ink_tertiary())
-                .truncate(),
+            row()
+                .key(KEY_SETTINGS_MEDIA_HELPER_STATUS)
+                .w_full()
+                .items_center()
+                .gap(5.5)
+                .child(el().size(5.5, 5.5).radius(2.75).fill(helper_dot))
+                .child(
+                    text(helper_text)
+                        .font(TextStyle::new(9.5, 500.0))
+                        .color(theme::ink_secondary())
+                        .truncate(),
+                ),
+        )
+        .child(
+            text(
+                "Runs only while browser/system audio plays; stops after an idle grace. Measured helper memory is shown above.",
+            )
+            .font(TextStyle::new(9.5, 450.0))
+            .color(theme::ink_tertiary())
+            .truncate(),
         );
 
     let (auth_label, auth_dot) = match auth {
@@ -1443,7 +1484,7 @@ fn memory_and_performance_tab(state: &SettingsWindowState) -> El {
                                 .gap(5.5)
                                 .child(el().size(6.0, 6.0).radius(3.0).fill(health_tint))
                                 .child(
-                                    text(phase_label(t.phase))
+                                    text(format!("Notch: {}", phase_label(t.phase)))
                                         .font(TextStyle::new(10.0, 550.0))
                                         .color(theme::ink_primary())
                                         .single_line(),
@@ -1535,7 +1576,7 @@ fn memory_and_performance_tab(state: &SettingsWindowState) -> El {
                 .pb(2.0)
                 .child(section_kicker("SUBSYSTEM BREAKDOWN"))
                 .child(
-                    text("Live 1 s sample while open")
+                    text("On-demand sample \u{00b7} Refresh")
                         .font(TextStyle::new(9.5, 450.0))
                         .color(theme::ink_tertiary())
                         .single_line(),
@@ -1642,6 +1683,28 @@ fn memory_and_performance_tab(state: &SettingsWindowState) -> El {
                 .single_line(),
         );
 
+    let refresh_btn = row()
+        .key(KEY_SETTINGS_BTN_REFRESH)
+        .px(10.0)
+        .py(6.0)
+        .radius(8.5)
+        .continuous_corners()
+        .fill(theme::surface_raised())
+        .border(1.0, theme::border_subtle())
+        .hover(theme::surface_card())
+        .press_scale(0.96)
+        .cursor(Cursor::Pointer)
+        .items_center()
+        .on_press_tx(|s: &mut SettingsWindowState, tx| {
+            s.refresh_telemetry(tx);
+        })
+        .child(
+            text("Refresh")
+                .font(TextStyle::new(10.5, 550.0))
+                .color(theme::ink_primary())
+                .single_line(),
+        );
+
     let footer_row = row()
         .w_full()
         .items_center()
@@ -1660,7 +1723,13 @@ fn memory_and_performance_tab(state: &SettingsWindowState) -> El {
                         .truncate(),
                 ),
         )
-        .child(trim_btn);
+        .child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(refresh_btn)
+                .child(trim_btn),
+        );
 
     col()
         .key("settings-tab-memory")
@@ -1669,7 +1738,7 @@ fn memory_and_performance_tab(state: &SettingsWindowState) -> El {
         .gap(11.0)
         .child(page_header(
             "Memory & Performance",
-            "Live Apple Silicon footprint and subsystem telemetry",
+            "Apple Silicon footprint \u{00b7} includes this Settings window",
         ))
         .child(cockpit_panel)
         .child(breakdown_panel)

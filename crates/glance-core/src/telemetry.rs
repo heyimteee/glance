@@ -51,6 +51,9 @@ impl V1MemoryCeilings {
     /// the extra 4 MB is Rune's immutable `2048x2048` CPU glyph-atlas page, which the framework
     /// allocates on the first text mask and never returns while the overlay stays warm.
     pub const EXPANDED_MB: f64 = 46.0;
+    /// Settings-window transient footprint ceiling, sampled on open before any repaint. This is
+    /// deliberately separate from the notch-state budgets above.
+    pub const SETTINGS_OPEN_MB: f64 = 55.0;
     /// Warmed Deep Dormant ceiling (after media/shelf/Settings have populated Rune's fixed
     /// 4 MB glyph and 1 MB image atlases). The cold Deep Dormant ceiling stays 18 MB.
     pub const WARMED_DEEP_DORMANT_MB: f64 = 30.0;
@@ -194,6 +197,10 @@ pub struct ReleaseGateMetrics {
     pub warm_dormant_mb: f64,
     pub compact_music_mb: f64,
     pub expanded_mb: f64,
+    /// Settings window visible with the on-demand Memory tab sample; no periodic repaint.
+    pub settings_open_mb: f64,
+    /// Second Settings open, proving the on-demand path does not grow.
+    pub settings_open_warm_mb: f64,
     pub deep_idle_cpu_pct: f64,
     pub warm_idle_cpu_pct: f64,
     pub post_churn_delta_mb: f64,
@@ -252,6 +259,18 @@ impl ReleaseGateMetrics {
                 measured: format!("{:.2} MB", self.expanded_mb),
                 ceiling: format!("<= {:.1} MB", V1MemoryCeilings::EXPANDED_MB),
                 passed: self.expanded_mb <= V1MemoryCeilings::EXPANDED_MB,
+            },
+            GateCheck {
+                name: "Settings Open Footprint",
+                measured: format!("{:.2} MB", self.settings_open_mb),
+                ceiling: format!("<= {:.1} MB", V1MemoryCeilings::SETTINGS_OPEN_MB),
+                passed: self.settings_open_mb <= V1MemoryCeilings::SETTINGS_OPEN_MB,
+            },
+            GateCheck {
+                name: "Settings Open (warm) Footprint",
+                measured: format!("{:.2} MB", self.settings_open_warm_mb),
+                ceiling: format!("<= {:.1} MB", V1MemoryCeilings::SETTINGS_OPEN_MB),
+                passed: self.settings_open_warm_mb <= V1MemoryCeilings::SETTINGS_OPEN_MB,
             },
             GateCheck {
                 name: "Deep Dormant Idle CPU",

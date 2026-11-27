@@ -7,6 +7,7 @@
 //! Strictly avoids `.clip_rounded()`, `.clip_corners()`, `.blur()`, and `Transition::opacity()`
 //! so Rune never allocates per-frame `Rgba16Float` offscreen layers during spring motion.
 
+use glance_core::drop::{DropLayout, DropZone};
 use glance_core::platform::PlatformEvent;
 use glance_core::share::{ShareAnchor, ShareOutcome, ShareTarget};
 use glance_core::shelf::{ShelfFileCategory, ShelfItem};
@@ -21,6 +22,7 @@ use crate::{icons, theme};
 /// Left-column interactive AirDrop drop-target & quick-send key.
 pub const KEY_AIRDROP_SLOT: &str = "slot-airdrop";
 pub const KEY_AIRDROP_DROP_BADGE: &str = "airdrop-drop-badge";
+pub const KEY_AIRDROP_DROP_ERROR: &str = "airdrop-drop-error";
 pub const KEY_AIRDROP_STATUS_BADGE: &str = "airdrop-status-badge";
 pub const KEY_AIRDROP_SEND_STAGED: &str = "airdrop-send-staged";
 /// Right-column interactive File Tray drop-target key.
@@ -29,6 +31,7 @@ pub const KEY_SHELF_HEADER: &str = "shelf-header";
 pub const KEY_SHELF_EMPTY: &str = "shelf-empty";
 pub const KEY_SHELF_GRID: &str = "shelf-grid";
 pub const KEY_SHELF_DROP_BADGE: &str = "shelf-drop-badge";
+pub const KEY_SHELF_DROP_ERROR: &str = "shelf-drop-error";
 pub const KEY_SHELF_SHARE_ALL: &str = "shelf-share-all";
 pub const KEY_SHELF_PAGE_PREV: &str = "shelf-page-prev";
 pub const KEY_SHELF_PAGE_NEXT: &str = "shelf-page-next";
@@ -59,22 +62,21 @@ pub fn view(state: &NotchShellState) -> El {
     let shelf = state.machine().shelf();
     let share = state.machine().share();
 
+    let drop_revision = state.machine().drop().revision();
     let airdrop_slot = memo(
         KEY_AIRDROP_SLOT,
-        (share.revision(), shelf.items().len()),
+        (share.revision(), shelf.items().len(), drop_revision),
         || build_airdrop_slot(state),
     );
-    let tray_slot = memo(
-        KEY_SHELF_SLOT,
-        (shelf.revision(), share.is_drop_hovered()),
-        || build_file_tray(state),
-    );
+    let tray_slot = memo(KEY_SHELF_SLOT, (shelf.revision(), drop_revision), || {
+        build_file_tray(state)
+    });
 
     row()
         .key(KEY_NOTCH_CONTENT)
         .w_full()
         .grow(1.0)
-        .gap(12.0)
+        .gap(DropLayout::ZONE_GAP)
         .transition(Transition::none())
         .child(airdrop_slot)
         .child(tray_slot)
@@ -83,9 +85,14 @@ pub fn view(state: &NotchShellState) -> El {
 fn build_airdrop_slot(state: &NotchShellState) -> El {
     let share = state.machine().share();
     let staged_count = state.machine().shelf().items().len();
-    let drop_hovered = share.is_drop_hovered();
+    let drop_hovered = state.machine().drop().is_airdrop_highlighted();
     let active = share.active();
     let last_outcome = share.last_outcome();
+    let rejection = state
+        .machine()
+        .drop()
+        .rejection()
+        .filter(|rejection| rejection.zone() == DropZone::AirDrop);
     let slate = theme::accent_slate();
 
     let (fill_color, border_width, border_color, dashed) = if drop_hovered {
@@ -138,6 +145,22 @@ fn build_airdrop_slot(state: &NotchShellState) -> El {
                     .font(TextStyle::new(8.5, 600.0))
                     .color(theme::ink_primary())
                     .single_line(),
+            )
+    } else if let Some(rejection) = rejection {
+        let sand = theme::status_sand();
+        el().key(KEY_AIRDROP_DROP_ERROR)
+            .max_w(134.0)
+            .px(7.5)
+            .py(2.0)
+            .radius(5.5)
+            .fill(sand.alpha(0.16))
+            .border(1.0, sand.alpha(0.34))
+            .transition(Transition::none())
+            .child(
+                text(rejection.message())
+                    .font(TextStyle::new(8.5, 600.0))
+                    .color(sand)
+                    .truncate(),
             )
     } else if let Some(outcome) = last_outcome {
         match outcome {
@@ -206,7 +229,7 @@ fn build_airdrop_slot(state: &NotchShellState) -> El {
     };
 
     let mut slot = col()
-        .w(154.0)
+        .w(DropLayout::AIRDROP_WIDTH)
         .h_full()
         .px(10.0)
         .py(10.0)
@@ -218,11 +241,18 @@ fn build_airdrop_slot(state: &NotchShellState) -> El {
         .center()
         .gap(5.5)
         .on_drop_hover(|s: &mut NotchShellState, hovering, tx| {
-            s.dispatch(PlatformEvent::AirDropDropHoverChanged { hovering }, tx);
+            s.dispatch(
+                PlatformEvent::DropSessionChanged {
+                    active: hovering,
+                    zone: hovering.then_some(DropZone::AirDrop),
+                },
+                tx,
+            );
         })
         .on_drop_files(|s: &mut NotchShellState, paths, tx| {
             s.dispatch(
-                PlatformEvent::AirDropFilesDropped {
+                PlatformEvent::DropFilesDropped {
+                    zone: DropZone::AirDrop,
                     paths: paths.to_vec(),
                 },
                 tx,
@@ -271,8 +301,7 @@ fn build_airdrop_slot(state: &NotchShellState) -> El {
 
 fn build_file_tray(state: &NotchShellState) -> El {
     let shelf = state.machine().shelf();
-    let airdrop_hovered = state.machine().share().is_drop_hovered();
-    let highlighted = shelf.is_drop_highlighted() && !airdrop_hovered;
+    let highlighted = state.machine().drop().is_shelf_highlighted();
     let slate = theme::accent_slate();
 
     let fill_color = if highlighted {
@@ -287,11 +316,17 @@ fn build_file_tray(state: &NotchShellState) -> El {
     };
     let border_width = if highlighted { 1.35 } else { 1.0 };
 
+    let rejection = state
+        .machine()
+        .drop()
+        .rejection()
+        .filter(|rejection| rejection.zone() == DropZone::Shelf);
     let header = tray_header(
         shelf.items().len(),
         shelf.page(),
         shelf.page_count(),
         highlighted,
+        rejection,
     );
     let body = if shelf.is_empty() {
         empty_tray_body(highlighted)
@@ -311,11 +346,18 @@ fn build_file_tray(state: &NotchShellState) -> El {
         .fill(fill_color)
         .transition(Transition::none())
         .on_drop_hover(|s: &mut NotchShellState, hovering, tx| {
-            s.dispatch(PlatformEvent::ShelfDropHoverChanged { hovering }, tx);
+            s.dispatch(
+                PlatformEvent::DropSessionChanged {
+                    active: hovering,
+                    zone: hovering.then_some(DropZone::Shelf),
+                },
+                tx,
+            );
         })
         .on_drop_files(|s: &mut NotchShellState, paths, tx| {
             s.dispatch(
-                PlatformEvent::ShelfFilesDropped {
+                PlatformEvent::DropFilesDropped {
+                    zone: DropZone::Shelf,
                     paths: paths.to_vec(),
                 },
                 tx,
@@ -339,7 +381,13 @@ fn build_file_tray(state: &NotchShellState) -> El {
     tray
 }
 
-fn tray_header(total_items: usize, page: usize, page_count: usize, highlighted: bool) -> El {
+fn tray_header(
+    total_items: usize,
+    page: usize,
+    page_count: usize,
+    highlighted: bool,
+    rejection: Option<&glance_core::drop::DropRejection>,
+) -> El {
     let slate = theme::accent_slate();
 
     let mut header = row()
@@ -373,6 +421,26 @@ fn tray_header(total_items: usize, page: usize, page_count: usize, highlighted: 
                         .font(TextStyle::new(9.0, 600.0))
                         .color(theme::ink_primary())
                         .single_line(),
+                ),
+        );
+    }
+
+    if let Some(rejection) = rejection {
+        let sand = theme::status_sand();
+        header = header.child(
+            el().key(KEY_SHELF_DROP_ERROR)
+                .max_w(230.0)
+                .px(6.0)
+                .py(1.0)
+                .radius(4.0)
+                .fill(sand.alpha(0.16))
+                .border(1.0, sand.alpha(0.34))
+                .transition(Transition::none())
+                .child(
+                    text(rejection.message())
+                        .font(TextStyle::new(8.5, 600.0))
+                        .color(sand)
+                        .truncate(),
                 ),
         );
     }

@@ -5,36 +5,35 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use glance_core::battery::{BatteryAlertKind, BatterySnapshot};
-use glance_core::calendar::{CalendarAuthStatus, CalendarDaySnapshot};
+use glance_core::calendar::{CalendarAuthStatus, CalendarWeekSnapshot};
 use glance_core::config::AppConfig;
 use glance_core::display::{DisplayGeometry, NotchGeometry};
+use glance_core::drop::{DropLayout, DropTarget, DropZone};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
 use glance_core::media::{DecodedArtwork, MediaCommand, MediaTrack, OklchAccent};
 use glance_core::platform::{PlatformCommand, PlatformEvent, TimerKind, TrayAction};
+use glance_core::presentation::ShellPresentation;
 use glance_core::share::{ActiveShareSession, ShareOutcome};
 use glance_core::shelf::{ShelfItem, ThumbnailImage};
 use glance_core::telemetry::set_shelf_thumbnail_bytes;
 use rune::machine::{Attempt, Effects};
 use rune::{
-    Cursor, Cx, Drag, El, Key, KeyEvent, Pixels, Spring, TextStyle, Transition, Tx, col, el,
+    Cursor, Cx, Drag, El, Icon, Key, KeyEvent, Pixels, Spring, TextStyle, Transition, Tx, col, el,
     hairline, row, spacer, text,
 };
 
 use crate::music::{MusicLiveVisuals, SCRUBBER_TICK_SECS, SPECTRUM_TICK_SECS};
 use crate::{battery, calendar_strip, icons, music, shelf, theme};
 
-/// Precision 120 Hz analytic spring governing organic Dynamic Island expansion bloom.
+/// Precision 120 Hz unified expansion spring: width and height grow together, height-led,
+/// so the notch reads as one shape opening downward rather than a sideways slide.
 pub const NOTCH_SPRING_EXPAND: Spring = theme::NOTCH_SPRING_EXPAND;
-/// Width-leading spring on notch expansion so the bezel opens wide before dropping down.
-pub const NOTCH_SPRING_EXPAND_WIDTH: Spring = theme::NOTCH_SPRING_EXPAND_WIDTH;
-/// Trailing vertical settle spring paired with [`NOTCH_SPRING_EXPAND_WIDTH`].
-pub const NOTCH_SPRING_EXPAND_HEIGHT: Spring = theme::NOTCH_SPRING_EXPAND_HEIGHT;
 /// Poised spring for compact live-activity pill appearances.
 pub const NOTCH_SPRING_COMPACT: Spring = theme::NOTCH_SPRING_COMPACT;
 /// Brisk, critically damped collapse spring (faster exit than enter, zero bounce off bezel).
 pub const NOTCH_SPRING_COLLAPSE: Spring = theme::NOTCH_SPRING_COLLAPSE;
-/// Critically damped sliding segmented tab pill spring.
-pub const TAB_PILL_SPRING: Spring = theme::PILL_SPRING;
+/// Critically damped spring for the single content-carrying active tab capsule.
+pub const TAB_CAPSULE_SPRING: Spring = theme::PILL_SPRING;
 /// Default public notch spring alias.
 pub const NOTCH_SPRING: Spring = NOTCH_SPRING_EXPAND;
 
@@ -45,7 +44,10 @@ pub const KEY_NOTCH_CORE: &str = "notch-core";
 pub const KEY_NOTCH_SHOULDER_RIGHT: &str = "notch-shoulder-right";
 pub const KEY_NOTCH_HEADER: &str = "notch-header";
 pub const KEY_NOTCH_CONTENT: &str = "notch-content";
+pub const KEY_NOTCH_DROP_READY_RIM: &str = "notch-drop-ready-rim";
 pub const KEY_NOTCH_SETTINGS_BTN: &str = "notch-settings-btn";
+/// The one matched Home/Shelf capsule that flies between the two tab slots.
+pub const KEY_TAB_ACTIVE_CAPSULE: &str = "tab-active-capsule";
 
 type CommandSink = Arc<dyn Fn(PlatformCommand) + Send + Sync>;
 
@@ -67,6 +69,7 @@ fn current_unix_epoch_secs() -> i64 {
 pub struct NotchShellState {
     machine: NotchMachine,
     hover_enter: Option<PendingTimer>,
+    synthetic_hover: Option<PendingTimer>,
     hover_leave: Option<PendingTimer>,
     deep_dormant: Option<PendingTimer>,
     calendar_midnight: Option<PendingTimer>,
@@ -82,9 +85,13 @@ pub struct NotchShellState {
     music_visuals: MusicLiveVisuals,
     next_spectrum_due: Option<f64>,
     next_scrubber_due: Option<f64>,
-    /// Tracks whether the previous visible state was `ExpandedNotch` so collapse uses the
-    /// brisk critically-damped exit spring while wake uses the organic entrance spring.
-    last_transition_was_collapse: bool,
+    /// Two-frame shell presentation: previous geometry first, then the unified grow spring.
+    presentation: ShellPresentation,
+    /// Collapse commands held until the shell has shrunk into its target shape.
+    deferred_collapse: Vec<PlatformCommand>,
+    /// Closed shell held for one settled frame before an explicit park hides the overlay.
+    park_settle_frames: u8,
+    park_settle_dims: Option<glance_core::display::NotchDimensions>,
     command_sink: Option<CommandSink>,
 }
 
@@ -93,6 +100,7 @@ impl NotchShellState {
         Self {
             machine: NotchMachine::with_geometry(config, geometry),
             hover_enter: None,
+            synthetic_hover: None,
             hover_leave: None,
             deep_dormant: None,
             calendar_midnight: None,
@@ -104,7 +112,10 @@ impl NotchShellState {
             music_visuals: MusicLiveVisuals::new(),
             next_spectrum_due: None,
             next_scrubber_due: None,
-            last_transition_was_collapse: false,
+            presentation: ShellPresentation::default(),
+            deferred_collapse: Vec::new(),
+            park_settle_frames: 0,
+            park_settle_dims: None,
             command_sink: None,
         }
     }
@@ -113,6 +124,7 @@ impl NotchShellState {
         Self {
             machine: NotchMachine::from_app_config(config, geometry),
             hover_enter: None,
+            synthetic_hover: None,
             hover_leave: None,
             deep_dormant: None,
             calendar_midnight: None,
@@ -124,7 +136,10 @@ impl NotchShellState {
             music_visuals: MusicLiveVisuals::new(),
             next_spectrum_due: None,
             next_scrubber_due: None,
-            last_transition_was_collapse: false,
+            presentation: ShellPresentation::default(),
+            deferred_collapse: Vec::new(),
+            park_settle_frames: 0,
+            park_settle_dims: None,
             command_sink: None,
         }
     }
@@ -178,35 +193,40 @@ impl NotchShellState {
         self.shelf_pixels.insert(id, px);
     }
 
-    /// Directly configures File Shelf items, drop-hover state, and optional thumbnails for
-    /// deterministic headless `--scene` snapshots and UI tests.
+    /// Directly configures File Shelf items and optional thumbnails for deterministic
+    /// headless `--scene` snapshots and UI tests. Drop state is configured separately.
     pub fn set_shelf_scene(
         &mut self,
         items: Vec<ShelfItem>,
-        drop_hovered: bool,
         thumbnails: Vec<(String, ThumbnailImage)>,
     ) {
         self.clear_shelf_pixels();
         for (id, thumb) in &thumbnails {
             self.upload_shelf_pixel(id.clone(), thumb.width, thumb.height, thumb.rgba.clone());
         }
-        self.machine
-            .shelf_mut()
-            .set_for_scene(items, drop_hovered, thumbnails);
+        self.machine.shelf_mut().set_for_scene(items, thumbnails);
         self.sync_shelf_pixels();
     }
 
-    /// Directly configures AirDrop hover / active sharing state for deterministic headless `--scene`
+    /// Directly configures the shared drop target for deterministic headless `--scene`
     /// snapshots and UI tests.
+    pub fn set_drop_scene(&mut self, target: DropTarget) {
+        self.machine.set_drop_for_scene(target);
+    }
+
+    /// Directly shows a refused promised/image payload in deterministic scenes and tests.
+    pub fn set_drop_rejection_scene(&mut self, zone: DropZone, message: &str) {
+        self.machine.set_drop_rejection_for_scene(zone, message);
+    }
+
+    /// Directly configures AirDrop sharing state for deterministic headless `--scene` snapshots
+    /// and UI tests. Drop-zone highlight state lives on the machine's single drop state.
     pub fn set_share_scene(
         &mut self,
-        drop_hovered: bool,
         active: Option<ActiveShareSession>,
         last_outcome: Option<ShareOutcome>,
     ) {
-        self.machine
-            .share_mut()
-            .set_for_scene(drop_hovered, active, last_outcome);
+        self.machine.share_mut().set_for_scene(active, last_outcome);
     }
 
     fn sync_shelf_pixels(&mut self) {
@@ -310,10 +330,15 @@ impl NotchShellState {
     /// Forces phase cleanly for deterministic headless `--scene` snapshots.
     pub fn set_scene_phase(&mut self, phase: NotchPhase) {
         self.hover_enter = None;
+        self.synthetic_hover = None;
         self.hover_leave = None;
         self.deep_dormant = None;
         self.media_pause_grace = None;
         self.battery_alert_dismiss = None;
+        self.presentation.reset();
+        self.deferred_collapse.clear();
+        self.park_settle_frames = 0;
+        self.park_settle_dims = None;
         self.machine.set_phase_for_scene(phase);
     }
 
@@ -336,8 +361,10 @@ impl NotchShellState {
     /// scheduling the one-shot `DeepDormant` countdown via `Tx::wake_at`.
     pub fn start_dormant(&mut self, tx: &mut Tx) -> bool {
         let prev_phase = self.machine.phase();
+        let prev_dims = self.machine.dimensions();
         let effects = self.machine.start_dormant();
-        self.apply_effects(effects, tx);
+        let defer_collapse = self.sync_shell_presentation(prev_phase, prev_dims, tx);
+        self.apply_effects(effects, tx, defer_collapse);
         self.machine.phase() != prev_phase
     }
 
@@ -345,14 +372,14 @@ impl NotchShellState {
     pub fn set_calendar_scene(
         &mut self,
         auth_status: CalendarAuthStatus,
-        snapshot: Option<CalendarDaySnapshot>,
+        snapshot: Option<CalendarWeekSnapshot>,
         now_epoch_secs: i64,
     ) {
         self.calendar_midnight = None;
         self.calendar_now_epoch_secs = now_epoch_secs;
         self.machine
             .calendar_mut()
-            .set_for_scene(auth_status, snapshot);
+            .set_for_scene(auth_status, snapshot, now_epoch_secs);
     }
 
     /// Updates connected displays through the core state machine.
@@ -363,8 +390,10 @@ impl NotchShellState {
     /// Updates timings and reschedules an active `DeepDormant` countdown if needed.
     pub fn update_config(&mut self, config: NotchConfig, tx: &mut Tx) -> bool {
         let prev_phase = self.machine.phase();
+        let prev_dims = self.machine.dimensions();
         let effects = self.machine.update_config(config);
-        self.apply_effects(effects, tx);
+        let defer_collapse = self.sync_shell_presentation(prev_phase, prev_dims, tx);
+        self.apply_effects(effects, tx, defer_collapse);
         self.machine.phase() != prev_phase
     }
 
@@ -372,6 +401,7 @@ impl NotchShellState {
     /// Rune clock wakes for timers and forwarding platform commands to the installed sink.
     pub fn dispatch(&mut self, event: PlatformEvent, tx: &mut Tx) -> bool {
         let prev_phase = self.machine.phase();
+        let prev_dims = self.machine.dimensions();
         let prev_geom = self.machine.geometry();
         let prev_tab = self.machine.active_tab();
         let prev_cal_rev = self.machine.calendar().revision();
@@ -392,6 +422,7 @@ impl NotchShellState {
         };
 
         let effects = self.machine.handle(event);
+        let defer_collapse = self.sync_shell_presentation(prev_phase, prev_dims, tx);
 
         if self.machine.shelf().revision() != prev_shelf_rev {
             if let Some(id) = thumb_upload_id
@@ -403,13 +434,7 @@ impl NotchShellState {
             self.sync_shelf_pixels();
         }
 
-        self.apply_effects(effects, tx);
-
-        let next_phase = self.machine.phase();
-        if next_phase != prev_phase {
-            self.last_transition_was_collapse =
-                prev_phase == NotchPhase::ExpandedNotch && next_phase == NotchPhase::CompactPill;
-        }
+        self.apply_effects(effects, tx, defer_collapse);
 
         let now = tx.clock();
         let is_compact_music =
@@ -477,67 +502,158 @@ impl NotchShellState {
         }
     }
 
-    fn apply_effects(&mut self, effects: Effects<PlatformCommand>, tx: &mut Tx) {
+    /// Keeps the shell presentation in step with a machine phase change.
+    ///
+    /// Returns whether the effect list belongs to a collapse and must be held until the
+    /// shell has shrunk into its target shape.
+    fn sync_shell_presentation(
+        &mut self,
+        prev_phase: NotchPhase,
+        prev_dims: glance_core::display::NotchDimensions,
+        tx: &mut Tx,
+    ) -> bool {
+        let next_phase = self.machine.phase();
+        if next_phase == prev_phase {
+            return self.presentation.is_collapsing();
+        }
+        if next_phase == NotchPhase::ExpandedNotch && !prev_phase.is_expanded() {
+            self.deferred_collapse.clear();
+            self.presentation
+                .begin_expand(prev_dims, self.machine.dimensions(), tx.clock());
+            if let Some(due) = self.presentation.next_deadline() {
+                tx.wake_at(due);
+            }
+            return false;
+        }
+
+        if prev_phase == NotchPhase::ExpandedNotch
+            && matches!(
+                next_phase,
+                NotchPhase::WarmDormant | NotchPhase::CompactPill
+            )
+        {
+            let collapsing =
+                self.presentation
+                    .begin_collapse(prev_dims, self.machine.dimensions(), tx.clock());
+            if collapsing && let Some(due) = self.presentation.next_deadline() {
+                tx.wake_at(due);
+            }
+            return collapsing;
+        }
+
+        // A direct park or an override while collapsing: the new phase's own resize/show/
+        // park commands are authoritative, so drop anything the previous collapse held.
+        let was_visible = self.presentation.is_visible();
+        self.deferred_collapse.clear();
+        if next_phase == NotchPhase::DeepDormant && was_visible {
+            // Hold the closed shell for one settled frame; the app hides shortly after, so
+            // the surface releases cleanly and its pacing lands on idle.
+            self.park_settle_frames = 1;
+            self.park_settle_dims = Some(self.machine.dimensions());
+        }
+        self.presentation.reset();
+        false
+    }
+
+    fn apply_effects(
+        &mut self,
+        effects: Effects<PlatformCommand>,
+        tx: &mut Tx,
+        defer_collapse: bool,
+    ) {
         for cmd in effects {
-            match cmd {
-                PlatformCommand::ScheduleTimer {
-                    kind,
-                    attempt,
-                    delay,
-                } => {
-                    let due = tx.clock() + delay.as_secs_f64();
-                    *self.timer_slot_mut(kind) = Some(PendingTimer { attempt, due });
-                    tx.wake_at(due);
-                }
-                PlatformCommand::CancelTimer { kind } => {
-                    *self.timer_slot_mut(kind) = None;
-                }
-                other @ (PlatformCommand::EnterWarmDormant | PlatformCommand::ParkGpuSurface) => {
-                    tx.settle();
-                    tx.blur();
-                    if let Some(sink) = &self.command_sink {
-                        sink(other);
-                    }
-                }
-                PlatformCommand::TrimEphemeralCaches => {
-                    // Release 100% of bounded GPU `Pixels` handles (Shelf thumbnails + Music artwork)
-                    // so Deep Dormant memory returns cleanly to baseline.
-                    self.clear_shelf_pixels();
-                    self.music_visuals.clear_artwork();
-                    self.music_visuals.disarm_spectrum_burst();
-                    self.next_spectrum_due = None;
-                    self.next_scrubber_due = None;
-                    if let Some(sink) = &self.command_sink {
-                        sink(PlatformCommand::TrimEphemeralCaches);
-                    }
-                }
-                other @ (PlatformCommand::SetOverlayDisplay { .. }
-                | PlatformCommand::ResizeOverlay { .. }
-                | PlatformCommand::SetOverlayInput(_)
+            if defer_collapse && Self::defer_during_collapse(&cmd) {
+                self.deferred_collapse.push(cmd);
+            } else {
+                self.apply_command(cmd, tx);
+            }
+        }
+    }
+
+    /// Commands that must not run until the shell has shrunk into its target shape.
+    fn defer_during_collapse(cmd: &PlatformCommand) -> bool {
+        matches!(
+            cmd,
+            PlatformCommand::ResizeOverlay { .. }
                 | PlatformCommand::ShowOverlay
-                | PlatformCommand::SetPassiveEdgeMonitor { .. }
-                | PlatformCommand::RequestOverlayKeys
-                | PlatformCommand::InitCalendar
-                | PlatformCommand::RequestCalendarAccess
-                | PlatformCommand::RefreshCalendar
-                | PlatformCommand::SetReminderCompleted { .. }
-                | PlatformCommand::ShutdownCalendar
-                | PlatformCommand::SaveShelf(_)
-                | PlatformCommand::PrepareShelfItem { .. }
-                | PlatformCommand::RequestShelfThumbnail { .. }
-                | PlatformCommand::RevealShelfItem { .. }
-                | PlatformCommand::ShareItems { .. }
-                | PlatformCommand::CancelShare { .. }
-                | PlatformCommand::SetExcludeFromCapture { .. }
-                | PlatformCommand::SetMenuBarIconVisible { .. }
-                | PlatformCommand::SaveConfig(_)
-                | PlatformCommand::OpenSettings { .. }
-                | PlatformCommand::QuitApp
-                | PlatformCommand::SendMediaCommand { .. }
-                | PlatformCommand::SetUniversalMediaRemote { .. }) => {
-                    if let Some(sink) = &self.command_sink {
-                        sink(other);
-                    }
+                | PlatformCommand::EnterWarmDormant
+                | PlatformCommand::SetPassiveEdgeMonitor { enabled: true }
+        )
+    }
+
+    fn flush_deferred_collapse(&mut self, tx: &mut Tx) {
+        let deferred = std::mem::take(&mut self.deferred_collapse);
+        for cmd in deferred {
+            self.apply_command(cmd, tx);
+        }
+    }
+
+    fn apply_command(&mut self, cmd: PlatformCommand, tx: &mut Tx) {
+        match cmd {
+            PlatformCommand::ScheduleTimer {
+                kind,
+                attempt,
+                delay,
+            } => {
+                let due = tx.clock() + delay.as_secs_f64();
+                *self.timer_slot_mut(kind) = Some(PendingTimer { attempt, due });
+                tx.wake_at(due);
+            }
+            PlatformCommand::CancelTimer { kind } => {
+                *self.timer_slot_mut(kind) = None;
+            }
+            other @ PlatformCommand::EnterWarmDormant => {
+                tx.settle();
+                tx.blur();
+                if let Some(sink) = &self.command_sink {
+                    sink(other);
+                }
+            }
+            PlatformCommand::ParkGpuSurface => {
+                tx.settle();
+                tx.blur();
+                if let Some(sink) = &self.command_sink {
+                    sink(PlatformCommand::ParkGpuSurface);
+                }
+            }
+            PlatformCommand::TrimEphemeralCaches => {
+                // Release 100% of bounded GPU `Pixels` handles (Shelf thumbnails + Music artwork)
+                // so Deep Dormant memory returns cleanly to baseline.
+                self.clear_shelf_pixels();
+                self.music_visuals.clear_artwork();
+                self.music_visuals.disarm_spectrum_burst();
+                self.next_spectrum_due = None;
+                self.next_scrubber_due = None;
+                if let Some(sink) = &self.command_sink {
+                    sink(PlatformCommand::TrimEphemeralCaches);
+                }
+            }
+            other @ (PlatformCommand::SetOverlayDisplay { .. }
+            | PlatformCommand::ResizeOverlay { .. }
+            | PlatformCommand::SetOverlayInput(_)
+            | PlatformCommand::ShowOverlay
+            | PlatformCommand::SetPassiveEdgeMonitor { .. }
+            | PlatformCommand::RequestOverlayKeys
+            | PlatformCommand::InitCalendar
+            | PlatformCommand::RequestCalendarAccess
+            | PlatformCommand::RefreshCalendar { .. }
+            | PlatformCommand::SetReminderCompleted { .. }
+            | PlatformCommand::ShutdownCalendar
+            | PlatformCommand::SaveShelf(_)
+            | PlatformCommand::PrepareShelfItem { .. }
+            | PlatformCommand::RequestShelfThumbnail { .. }
+            | PlatformCommand::RevealShelfItem { .. }
+            | PlatformCommand::ShareItems { .. }
+            | PlatformCommand::CancelShare { .. }
+            | PlatformCommand::SetExcludeFromCapture { .. }
+            | PlatformCommand::SetMenuBarIconVisible { .. }
+            | PlatformCommand::SaveConfig(_)
+            | PlatformCommand::OpenSettings { .. }
+            | PlatformCommand::QuitApp
+            | PlatformCommand::SendMediaCommand { .. }
+            | PlatformCommand::SetUniversalMediaRemote { .. }) => {
+                if let Some(sink) = &self.command_sink {
+                    sink(other);
                 }
             }
         }
@@ -546,6 +662,7 @@ impl NotchShellState {
     fn timer_slot_mut(&mut self, kind: TimerKind) -> &mut Option<PendingTimer> {
         match kind {
             TimerKind::HoverEnter => &mut self.hover_enter,
+            TimerKind::SyntheticHoverEnter => &mut self.synthetic_hover,
             TimerKind::HoverLeave => &mut self.hover_leave,
             TimerKind::DeepDormant => &mut self.deep_dormant,
             TimerKind::CalendarMidnightRollover => &mut self.calendar_midnight,
@@ -560,8 +677,33 @@ impl NotchShellState {
         const EPS: f64 = 1e-6;
         let mut changed = false;
 
+        if self.park_settle_frames == 1 {
+            // This commit renders the settled closed shell; the next commit may go empty.
+            self.park_settle_frames = 2;
+        } else if self.park_settle_frames == 2 {
+            self.park_settle_frames = 0;
+            self.park_settle_dims = None;
+            changed = true;
+        }
+
+        let tick = self.presentation.advance(now);
+        if tick.priming_committed {
+            // The first visible frame is committed at the old geometry. Ask for exactly one
+            // more frame so the retarget starts the spring instead of waiting for content.
+            tx.wake_at(now + glance_core::presentation::PRIME_RETARGET_SECS);
+            changed = true;
+        }
+        if tick.shape_advanced || tick.content_mounted {
+            changed = true;
+        }
+        if tick.collapse_finished {
+            self.flush_deferred_collapse(tx);
+            changed = true;
+        }
+
         for kind in [
             TimerKind::HoverEnter,
+            TimerKind::SyntheticHoverEnter,
             TimerKind::HoverLeave,
             TimerKind::DeepDormant,
             TimerKind::CalendarMidnightRollover,
@@ -673,19 +815,35 @@ pub fn on_key(state: &mut NotchShellState, event: &KeyEvent, tx: &mut Tx) -> boo
 /// regions so Rune disables 120 Hz pointer polling and stops CVDisplayLink immediately.
 /// When visible (`CompactPill` or `ExpandedNotch`), only `"notch-silhouette"` carries `.hit()`,
 /// leaving all surrounding transparent space 100% click-through under `OverlayInput::Regions`.
-pub fn view(state: &NotchShellState, _cx: &mut Cx<NotchShellState>) -> El {
-    if state.machine.is_dormant() {
+pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
+    let reduced_motion = cx.is_reduced_motion();
+    let park_settle = state.park_settle_dims;
+    let presentation_dims = state.presentation.dimensions_for_motion(reduced_motion);
+    let Some(dims) = presentation_dims
+        .or(park_settle)
+        .or_else(|| (!state.machine.is_dormant()).then(|| state.machine.dimensions()))
+    else {
         return col().key(KEY_NOTCH_ROOT).w_full().h_full();
-    }
+    };
 
-    let dims = state.machine.dimensions();
-    let expanded = state.machine.is_expanded();
+    let collapsing = state.presentation.is_collapsing() || park_settle.is_some();
+    let expanded = state.machine.is_expanded() && !collapsing;
+    let show_expanded_body = expanded
+        && if state.presentation.is_visible() {
+            state.presentation.shows_content(reduced_motion)
+        } else {
+            true
+        };
+    let show_compact_body = !expanded && !state.presentation.is_visible() && park_settle.is_none();
+
     let top_r = dims.top_corner_radius;
     let bottom_r = dims.bottom_corner_radius;
-    let shell_spring = if expanded {
-        NOTCH_SPRING_EXPAND
-    } else if state.last_transition_was_collapse {
+    let shell_spring = if reduced_motion || park_settle.is_some() {
+        Spring::NONE
+    } else if collapsing {
         NOTCH_SPRING_COLLAPSE
+    } else if expanded {
+        NOTCH_SPRING_EXPAND
     } else {
         NOTCH_SPRING_COMPACT
     };
@@ -708,53 +866,52 @@ pub fn view(state: &NotchShellState, _cx: &mut Cx<NotchShellState>) -> El {
         .motion(shell_spring);
 
     if expanded {
-        core = core
-            .lead(NOTCH_SPRING_EXPAND_WIDTH, NOTCH_SPRING_EXPAND_HEIGHT)
-            .border_sides([0.0, 0.75, 0.75, 0.75], theme::hairline_subtle());
+        core = core.border_sides([0.0, 0.75, 0.75, 0.75], theme::hairline_subtle());
+        if show_expanded_body {
+            core = core.child(expanded_body(state));
+        }
+    } else if show_compact_body {
+        if state.machine.battery().has_active_alert() {
+            core = core.child(battery::compact_alert_view(state.machine.battery()));
+        } else {
+            core = core.child(music::compact_pill_view(state));
+        }
     }
 
-    if expanded {
-        core = core.child(expanded_body(state));
-    } else if state.machine.battery().has_active_alert() {
-        core = core.child(battery::compact_alert_view(state.machine.battery()));
-    } else {
-        core = core.child(music::compact_pill_view(state));
+    // A neutral drop-ready rim appears for any drag over the notch; only the explicit zone
+    // under the pointer receives the strong accent (inside the Shelf/AirDrop slots).
+    if expanded && state.machine.drop().is_active() {
+        core = core.child(
+            el().key(KEY_NOTCH_DROP_READY_RIM)
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .corners([0.0, 0.0, bottom_r, bottom_r])
+                .border_sides([0.0, 1.0, 1.0, 1.0], theme::ink_primary().alpha(0.30))
+                .transition(Transition::none()),
+        );
     }
 
-    let silhouette = row()
+    let mut silhouette = row()
         .key(KEY_NOTCH_SILHOUETTE)
         .items_start()
-        .hit()
-        .motion(shell_spring)
-        .on_hover_change(|s: &mut NotchShellState, entered, tx| {
-            let event = if entered {
-                PlatformEvent::PointerEnteredNotch
-            } else {
-                PlatformEvent::PointerLeftNotch
-            };
-            s.dispatch(event, tx);
-        })
-        .on_drop_hover(|s: &mut NotchShellState, entered, tx| {
-            let event = if entered {
-                PlatformEvent::DragEnteredNotch
-            } else {
-                PlatformEvent::DragLeftNotch
-            };
-            s.dispatch(event, tx);
-        })
-        .on_drop_files(|s: &mut NotchShellState, paths, tx| {
-            s.dispatch(
-                PlatformEvent::ShelfFilesDropped {
-                    paths: paths.to_vec(),
-                },
-                tx,
-            );
-        })
-        .on_press_tx(|s: &mut NotchShellState, tx| {
-            if !s.machine().is_expanded() {
-                s.dispatch(PlatformEvent::NotchClicked, tx);
-            }
-        })
+        .motion(shell_spring);
+    if !collapsing {
+        silhouette = silhouette
+            .hit()
+            .on_hover_change(|s: &mut NotchShellState, entered, tx| {
+                let event = if entered {
+                    PlatformEvent::PointerEnteredNotch
+                } else {
+                    PlatformEvent::PointerLeftNotch
+                };
+                s.dispatch(event, tx);
+            })
+            .on_press_tx(|s: &mut NotchShellState, tx| {
+                if !s.machine().is_expanded() {
+                    s.dispatch(PlatformEvent::NotchClicked, tx);
+                }
+            });
+    }
+    let silhouette = silhouette
         .child(left_shoulder)
         .child(core)
         .child(right_shoulder);
@@ -768,142 +925,142 @@ pub fn view(state: &NotchShellState, _cx: &mut Cx<NotchShellState>) -> El {
         .child(silhouette)
 }
 
+/// One Home/Shelf tab slot. The active slot mounts one matched capsule whose own box carries
+/// the pill background and border and whose children are its icon, label and count, so the
+/// whole content flies as one object and no sibling pill can cover the destination icon. The
+/// inactive slot mounts a plain icon/label row.
+struct TabSpec {
+    slot_key: &'static str,
+    content_key: &'static str,
+    icon_key: &'static str,
+    label_key: &'static str,
+    count_key: &'static str,
+    glyph: &'static Icon,
+    label: &'static str,
+    tab: NotchTab,
+}
+
+fn tab_button(spec: &TabSpec, active: bool, count: usize) -> El {
+    let tab = spec.tab;
+    let slot = row()
+        .key(spec.slot_key)
+        .radius(7.0)
+        .items_center()
+        // The active capsule paints its own opaque fill above this wash, as the old pill did.
+        .hover(theme::ink_primary().alpha(if active { 0.14 } else { 0.06 }))
+        .press_scale(0.96)
+        .cursor(Cursor::Pointer)
+        .on_press_tx(move |s: &mut NotchShellState, tx| {
+            s.dispatch(PlatformEvent::SelectTab(tab), tx);
+        });
+
+    // The active capsule is a distinct child of its slot, so it unmounts from the old slot and
+    // mounts in the new one, letting Rune match it. Inactive content is a separate plain row.
+    let mut content = row()
+        .key(if active {
+            KEY_TAB_ACTIVE_CAPSULE
+        } else {
+            spec.content_key
+        })
+        .px(9.5)
+        .py(3.5)
+        .radius(7.0)
+        .items_center()
+        .gap(5.0)
+        .transition(Transition::none());
+    if active {
+        content = content
+            .fill(theme::surface_raised())
+            .border_gradient(
+                1.0,
+                theme::border_specular_top(),
+                theme::border_specular_bottom(),
+            )
+            .matched(KEY_TAB_ACTIVE_CAPSULE)
+            .matched_crop()
+            .motion(TAB_CAPSULE_SPRING);
+    }
+    content = content
+        .child(
+            icons::icon(
+                spec.glyph,
+                11.0,
+                if active {
+                    theme::ink_primary()
+                } else {
+                    theme::ink_tertiary()
+                },
+            )
+            .key(spec.icon_key)
+            .transition(Transition::none()),
+        )
+        .child(
+            text(spec.label)
+                .key(spec.label_key)
+                .font(TextStyle::new(11.5, if active { 600.0 } else { 500.0 }))
+                .color(if active {
+                    theme::ink_primary()
+                } else {
+                    theme::ink_secondary()
+                })
+                .transition(Transition::none())
+                .single_line(),
+        );
+    if active && count > 0 {
+        content = content.child(
+            el().px(5.0)
+                .py(1.0)
+                .radius(5.0)
+                .fill(theme::ink_primary().alpha(0.14))
+                .transition(Transition::none())
+                .child(
+                    text(count.to_string())
+                        .key(spec.count_key)
+                        .font(TextStyle::new(9.5, 600.0))
+                        .color(theme::ink_primary())
+                        .transition(Transition::none())
+                        .single_line(),
+                ),
+        );
+    }
+    slot.child(content)
+}
+
 fn expanded_body(state: &NotchShellState) -> El {
     let active_tab = state.machine.active_tab();
     let home_active = active_tab == NotchTab::Home;
     let shelf_active = active_tab == NotchTab::Shelf;
 
-    let mut tab_home = row()
-        .key("tab-home")
-        .px(9.5)
-        .py(3.5)
-        .radius(7.0)
-        .items_center()
-        .gap(5.0)
-        .hover(theme::ink_primary().alpha(if home_active { 0.14 } else { 0.06 }))
-        .press_scale(0.96)
-        .cursor(Cursor::Pointer)
-        .on_press_tx(|s: &mut NotchShellState, tx| {
-            s.dispatch(PlatformEvent::SelectTab(NotchTab::Home), tx);
-        });
-    if home_active {
-        tab_home = tab_home.child(
-            el().key("tab-active-pill-bg")
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .radius(7.0)
-                .fill(theme::surface_raised())
-                .border_gradient(
-                    1.0,
-                    theme::border_specular_top(),
-                    theme::border_specular_bottom(),
-                )
-                .matched("tab-active-pill")
-                .motion(TAB_PILL_SPRING),
-        );
-    }
-    tab_home = tab_home
-        .child(
-            icons::icon(
-                &icons::HOME_ICON,
-                11.0,
-                if home_active {
-                    theme::ink_primary()
-                } else {
-                    theme::ink_tertiary()
-                },
-            )
-            .paint_order(1),
-        )
-        .child(
-            text("Home")
-                .font(TextStyle::new(
-                    11.5,
-                    if home_active { 600.0 } else { 500.0 },
-                ))
-                .color(if home_active {
-                    theme::ink_primary()
-                } else {
-                    theme::ink_secondary()
-                })
-                .paint_order(1)
-                .single_line(),
-        );
+    let tab_home = tab_button(
+        &TabSpec {
+            slot_key: "tab-home",
+            content_key: "tab-home-content",
+            icon_key: "tab-home-icon",
+            label_key: "tab-home-label",
+            count_key: "tab-home-count",
+            glyph: &icons::HOME_ICON,
+            label: "Home",
+            tab: NotchTab::Home,
+        },
+        home_active,
+        0,
+    );
 
     let shelf_count = state.machine.shelf().items().len();
-    let mut tab_shelf = row()
-        .key("tab-shelf")
-        .px(9.5)
-        .py(3.5)
-        .radius(7.0)
-        .items_center()
-        .gap(5.0)
-        .hover(theme::ink_primary().alpha(if shelf_active { 0.14 } else { 0.06 }))
-        .press_scale(0.96)
-        .cursor(Cursor::Pointer)
-        .on_press_tx(|s: &mut NotchShellState, tx| {
-            s.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf), tx);
-        });
-    if shelf_active {
-        tab_shelf = tab_shelf.child(
-            el().key("tab-active-pill-bg")
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .radius(7.0)
-                .fill(theme::surface_raised())
-                .border_gradient(
-                    1.0,
-                    theme::border_specular_top(),
-                    theme::border_specular_bottom(),
-                )
-                .matched("tab-active-pill")
-                .motion(TAB_PILL_SPRING),
-        );
-    }
-    tab_shelf = tab_shelf
-        .child(
-            icons::icon(
-                &icons::SHELF_TRAY_ICON,
-                11.0,
-                if shelf_active {
-                    theme::ink_primary()
-                } else {
-                    theme::ink_tertiary()
-                },
-            )
-            .paint_order(1),
-        )
-        .child(
-            text("Shelf")
-                .font(TextStyle::new(
-                    11.5,
-                    if shelf_active { 600.0 } else { 500.0 },
-                ))
-                .color(if shelf_active {
-                    theme::ink_primary()
-                } else {
-                    theme::ink_secondary()
-                })
-                .paint_order(1)
-                .single_line(),
-        );
-    if shelf_count > 0 {
-        tab_shelf = tab_shelf.child(
-            el().px(5.0)
-                .py(1.0)
-                .radius(5.0)
-                .fill(theme::ink_primary().alpha(if shelf_active { 0.14 } else { 0.08 }))
-                .paint_order(1)
-                .child(
-                    text(shelf_count.to_string())
-                        .font(TextStyle::new(9.5, 600.0))
-                        .color(if shelf_active {
-                            theme::ink_primary()
-                        } else {
-                            theme::ink_secondary()
-                        })
-                        .single_line(),
-                ),
-        );
-    }
+    let tab_shelf = tab_button(
+        &TabSpec {
+            slot_key: "tab-shelf",
+            content_key: "tab-shelf-content",
+            icon_key: "tab-shelf-icon",
+            label_key: "tab-shelf-label",
+            count_key: "tab-shelf-count",
+            glyph: &icons::SHELF_TRAY_ICON,
+            label: "Shelf",
+            tab: NotchTab::Shelf,
+        },
+        shelf_active,
+        shelf_count,
+    );
 
     let segmented_tabs = row()
         .key("notch-tab-track")
@@ -976,6 +1133,7 @@ fn expanded_body(state: &NotchShellState) -> El {
     let header = row()
         .key(KEY_NOTCH_HEADER)
         .w_full()
+        .h(DropLayout::HEADER_HEIGHT)
         .items_center()
         .gap(6.0)
         .child(segmented_tabs)
@@ -1000,10 +1158,11 @@ fn expanded_body(state: &NotchShellState) -> El {
         .key("notch-expanded-inner")
         .w_full()
         .h_full()
-        .px(18.0)
-        .pt(12.0)
-        .pb(16.0)
-        .gap(10.0)
+        .px(DropLayout::CONTENT_PADDING)
+        .pt(DropLayout::INNER_TOP_PADDING)
+        .pb(DropLayout::INNER_BOTTOM_PADDING)
+        .gap(DropLayout::INNER_GAP)
+        .transition(Transition::none())
         .child(header)
         .child(hairline(theme::hairline_subtle()))
         .child(content)
