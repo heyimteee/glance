@@ -777,6 +777,20 @@ fn notch_app_spec() -> AppSpec<NotchShellState> {
                 let (items, thumbs) = sample_populated_shelf_scene();
                 s.set_shelf_scene(items, thumbs);
             }),
+            ("expanded-shelf-text", |s| {
+                s.set_scene_tab(NotchTab::Shelf);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                let items: Vec<ShelfEntry> = [
+                    "Ship the v1.3 Shelf\nwith four text tiles per page",
+                    "First line only\nSecond line never renders",
+                    "Cmd+V works while hovering\nthe notch stays unfocused",
+                    "Four pages hold all sixteen items",
+                ]
+                .into_iter()
+                .map(|text| ShelfEntry::text(text).expect("sample text shelf entry"))
+                .collect();
+                s.set_shelf_scene(items, Vec::new());
+            }),
             ("expanded-shelf-airdrop-hover", |s| {
                 s.set_scene_tab(NotchTab::Shelf);
                 s.set_scene_phase(NotchPhase::ExpandedNotch);
@@ -1537,9 +1551,9 @@ fn wire_overlay_command_sink(
         PlatformCommand::EnterWarmDormant => {
             cmd_phase.store(encode_phase(NotchPhase::WarmDormant), Ordering::Relaxed);
             // In WarmDormant, `view()` renders an empty transparent root with `OverlayInput::None`
-            // at compact 260x44 size: resign key status immediately, stop CVDisplayLink & pointer
-            // polling after 1 clear frame, and purge free malloc magazines while keeping the Metal
-            // surface warm for sub-5 ms reveal without burning CPU.
+            // at the fixed 680x44 canvas: resign key status immediately, stop CVDisplayLink &
+            // pointer polling after 1 clear frame, and purge free malloc magazines while keeping
+            // the Metal surface warm for sub-5 ms reveal without burning CPU.
             glance_macos::hover::resign_key_window();
             if cmd_overlay.window_number().is_none() {
                 cmd_overlay.show();

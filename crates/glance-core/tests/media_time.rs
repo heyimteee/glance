@@ -5,7 +5,8 @@
 
 use glance_core::display::Rect;
 use glance_core::media::{
-    MediaProvider, MediaTrack, PlaybackClock, PlaybackObservation, PlaybackState, RepeatMode,
+    MediaProvider, MediaTrack, PlaybackClock, PlaybackContent, PlaybackObservation, PlaybackState,
+    RepeatMode,
 };
 use glance_core::media_time::{
     MediaTimeFrame, MediaTimeGeometry, MediaTimeStyle, NATIVE_MEDIA_TIME_MIN_DELAY_SECS,
@@ -41,8 +42,13 @@ fn play(clock: &mut PlaybackClock, position_secs: f64, now: f64) {
 fn play_at_rate(clock: &mut PlaybackClock, position_secs: f64, now: f64, rate: f64) {
     clock.observe(
         PlaybackObservation {
-            identity: "spotify:track:midnight-city",
-            position_secs,
+            content: PlaybackContent::new(
+                "Midnight City",
+                "M83",
+                "Hurry Up, We're Dreaming",
+                243.0,
+            ),
+            position_secs: Some(position_secs),
             duration_secs: 243.0,
             playback_state: PlaybackState::Playing,
             rate,
