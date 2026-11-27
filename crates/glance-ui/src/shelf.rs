@@ -38,20 +38,78 @@ pub const KEY_SHELF_SELECTION_COUNT: &str = "shelf-selection-count";
 pub const KEY_SHELF_PAGE_PREV: &str = "shelf-page-prev";
 pub const KEY_SHELF_PAGE_NEXT: &str = "shelf-page-next";
 
-/// Width of one tile inside the 400 pt tray.
-const TILE_WIDTH: f32 = 88.0;
-/// Horizontal gap between tray tiles.
-const TILE_GAP: f32 = 8.0;
+/// Shared geometry of the expanded Shelf tray's four-tile grid.
+///
+/// The Rune layout and the window-wide press hit test both read these values, so a tile's
+/// visual bounds and its press target cannot drift. There is deliberately no second copy of
+/// the tile width or tray padding.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShelfTrayMetrics {
+    /// Width of one tile inside the 400 pt tray.
+    pub tile_width: f32,
+    /// Horizontal gap between tray tiles.
+    pub tile_gap: f32,
+    /// Horizontal padding inside the Shelf tray.
+    pub pad_x: f32,
+    /// Vertical padding inside the Shelf tray.
+    pub pad_y: f32,
+    /// Height of the tray's count/paging header row.
+    pub header_height: f32,
+    /// Gap between the tray header and the tile grid.
+    pub section_gap: f32,
+}
+
+impl ShelfTrayMetrics {
+    /// The shipping tray's metrics.
+    pub const STANDARD: Self = Self {
+        tile_width: 88.0,
+        tile_gap: 8.0,
+        pad_x: 12.0,
+        pad_y: 8.0,
+        header_height: 14.0,
+        section_gap: 6.0,
+    };
+
+    /// Distance from one tile's leading edge to the next.
+    pub const fn pitch(self) -> f32 {
+        self.tile_width + self.tile_gap
+    }
+
+    /// Tray-local origin of the tile grid (below the header and its section gap).
+    pub const fn grid_origin(self) -> (f32, f32) {
+        (
+            self.pad_x,
+            self.pad_y + self.header_height + self.section_gap,
+        )
+    }
+
+    /// Height of the tile grid for a tray of `tray_height`.
+    pub fn grid_height(self, tray_height: f32) -> f32 {
+        (tray_height - 2.0 * self.pad_y - self.header_height - self.section_gap).max(0.0)
+    }
+
+    /// Which tile column contains a tray-local point, if any.
+    ///
+    /// This is the single hit-test used by the tray's window-wide press observer; the render
+    /// path lays tiles out from the same fields.
+    pub fn tile_index_at(self, x: f32, y: f32, tray_height: f32) -> Option<usize> {
+        let (origin_x, origin_y) = self.grid_origin();
+        let grid_x = x - origin_x;
+        let grid_y = y - origin_y;
+        if grid_x < 0.0 || grid_y < 0.0 || grid_y > self.grid_height(tray_height) {
+            return None;
+        }
+        let pitch = self.pitch();
+        let column = (grid_x / pitch).floor() as usize;
+        if grid_x - column as f32 * pitch > self.tile_width {
+            return None;
+        }
+        Some(column)
+    }
+}
+
 /// Bounded preview side inside a tile.
 const TILE_PREVIEW: f32 = 38.0;
-/// Horizontal padding inside the Shelf tray.
-const TRAY_PAD_X: f32 = 12.0;
-/// Vertical padding inside the Shelf tray.
-const TRAY_PAD_Y: f32 = 8.0;
-/// Height of the tray's count/paging header row.
-const TRAY_HEADER_HEIGHT: f32 = 14.0;
-/// Gap between the tray header and the tile grid.
-const TRAY_SECTION_GAP: f32 = 6.0;
 
 /// Hairline accent for the currently selected Shelf tile.
 const SELECTED_TILE_ACCENT_ALPHA: f32 = 0.45;
@@ -146,6 +204,11 @@ pub fn shelf_selection_drag_item<'a>(
 }
 
 /// Joins selected snippets with newlines while the result stays within the Shelf text cap.
+///
+/// A drag carries exactly one text payload, so a multi-text drag joins the selected snippets
+/// with `"\n"` in visual order (and stops before exceeding `SHELF_TEXT_MAX_BYTES`). This is
+/// intentionally different from Cmd+C, which writes every selected snippet as its own
+/// pasteboard item so a target can keep them separate.
 fn join_selection_texts<'a>(texts: impl IntoIterator<Item = &'a str>) -> Option<String> {
     let mut joined = String::new();
     for text in texts {
@@ -180,25 +243,13 @@ pub fn shelf_drag_item_for_tile(state: &NotchShellState, id: &str) -> Option<Dra
 
 /// Which visible tile contains a tray-local press point, if any.
 ///
-/// The tray is laid out exactly as [`DropLayout::standard`]'s `shelf` rect: horizontal padding,
-/// the count/paging header, a section gap, then a full-height grid of `88 pt` tiles with `8 pt`
-/// gaps. Using the same constants for the hit test keeps a mouse-down selecting the tile the
-/// pointer is actually over even though the tray observes presses window-wide.
+/// The tray is laid out from [`ShelfTrayMetrics::STANDARD`]: horizontal padding, the
+/// count/paging header, a section gap, then a full-height grid of tiles with the shared gaps.
+/// The hit test calls the same metric function as the renderer, so a mouse-down always selects
+/// the tile the pointer is actually over even though the tray observes presses window-wide.
 fn shelf_tile_at_tray_point(state: &NotchShellState, x: f32, y: f32) -> Option<String> {
-    let grid_x = x - TRAY_PAD_X;
-    let grid_y = y - (TRAY_PAD_Y + TRAY_HEADER_HEIGHT + TRAY_SECTION_GAP);
-    let grid_height = DropLayout::standard().shelf.height
-        - 2.0 * TRAY_PAD_Y
-        - TRAY_HEADER_HEIGHT
-        - TRAY_SECTION_GAP;
-    if grid_x < 0.0 || grid_y < 0.0 || grid_y > grid_height {
-        return None;
-    }
-    let pitch = TILE_WIDTH + TILE_GAP;
-    let column = (grid_x / pitch).floor() as usize;
-    if grid_x - column as f32 * pitch > TILE_WIDTH {
-        return None;
-    }
+    let column =
+        ShelfTrayMetrics::STANDARD.tile_index_at(x, y, DropLayout::standard().shelf.height)?;
     state
         .machine()
         .shelf()
@@ -526,13 +577,14 @@ fn build_file_tray(state: &NotchShellState) -> El {
         populated_tray_grid(state, shelf.visible_items())
     };
 
+    let metrics = ShelfTrayMetrics::STANDARD;
     let mut tray = col()
         .key(KEY_SHELF_SLOT)
         .w(DropLayout::SHELF_WIDTH)
         .h_full()
-        .px(TRAY_PAD_X)
-        .py(TRAY_PAD_Y)
-        .gap(TRAY_SECTION_GAP)
+        .px(metrics.pad_x)
+        .py(metrics.pad_y)
+        .gap(metrics.section_gap)
         .fill(if highlighted {
             theme::notch::accent_wash(0.04)
         } else {
@@ -615,7 +667,7 @@ fn tray_header(
     let mut header = row()
         .key(KEY_SHELF_HEADER)
         .w_full()
-        .h(TRAY_HEADER_HEIGHT)
+        .h(ShelfTrayMetrics::STANDARD.header_height)
         .items_center()
         .gap(6.0)
         .child(
@@ -845,7 +897,7 @@ fn populated_tray_grid(state: &NotchShellState, items: &[ShelfEntry]) -> El {
         .grow(1.0)
         .min_h(0.0)
         .items_stretch()
-        .gap(TILE_GAP)
+        .gap(ShelfTrayMetrics::STANDARD.tile_gap)
         .transition(Transition::none());
 
     for item in items {
@@ -921,7 +973,7 @@ fn shelf_item_tile(state: &NotchShellState, entry: &ShelfEntry) -> El {
 
     col()
         .key(shelf_item_key(id))
-        .w(TILE_WIDTH)
+        .w(ShelfTrayMetrics::STANDARD.tile_width)
         .h_full()
         .px(6.0)
         .py(5.0)

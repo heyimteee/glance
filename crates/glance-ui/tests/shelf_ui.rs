@@ -13,9 +13,9 @@ use glance_ui::notch_shell::{KEY_NOTCH_CORE, NotchShellState, on_key, poll, view
 use glance_ui::shelf::{
     KEY_AIRDROP_DROP_ERROR, KEY_AIRDROP_SLOT, KEY_SHELF_DROP_ERROR, KEY_SHELF_EMPTY,
     KEY_SHELF_GRID, KEY_SHELF_HEADER, KEY_SHELF_PAGE_NEXT, KEY_SHELF_PAGE_PREV,
-    KEY_SHELF_SELECTION_COUNT, KEY_SHELF_SHARE_ALL, KEY_SHELF_SLOT, shelf_drag_item,
-    shelf_drag_item_for_tile, shelf_item_detail_key, shelf_item_icon_key, shelf_item_key,
-    shelf_item_name_key, shelf_thumb_key,
+    KEY_SHELF_SELECTION_COUNT, KEY_SHELF_SHARE_ALL, KEY_SHELF_SLOT, ShelfTrayMetrics,
+    shelf_drag_item, shelf_drag_item_for_tile, shelf_item_detail_key, shelf_item_icon_key,
+    shelf_item_key, shelf_item_name_key, shelf_thumb_key,
 };
 use glance_ui::theme;
 use rune::{Env, Key, KeyEvent, Mods, PhysicalInput, Runtime};
@@ -1184,6 +1184,59 @@ fn backspace_and_forward_delete_remove_the_selection_once_and_ignore_key_repeat(
 }
 
 static OUTGOING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[test]
+fn tray_tiles_render_from_the_same_metrics_the_press_hit_test_uses() {
+    let (mut rt, _) = make_runtime(NotchConfig::default());
+    let entries: Vec<ShelfEntry> = ["A", "B", "C", "D"]
+        .into_iter()
+        .map(|name| ShelfEntry::from_path(format!("/Users/tester/Desktop/{name}.pdf")))
+        .collect();
+    let ids: Vec<String> = entries.iter().map(|entry| entry.id().to_string()).collect();
+    rt.update(|state, _tx| {
+        state.set_shelf_scene(entries, Vec::new());
+    });
+    rt.frame(1.0 / 120.0);
+
+    let (tray, _) = rt.presented(KEY_SHELF_SLOT).expect("shelf tray");
+    let metrics = ShelfTrayMetrics::STANDARD;
+    let pitch = metrics.tile_width + metrics.tile_gap;
+    for (column, id) in ids.iter().enumerate() {
+        let (tile, _) = rt
+            .presented(&shelf_item_key(id))
+            .unwrap_or_else(|| panic!("tile {column} must be presented"));
+        let expected_x = tray[0] + metrics.pad_x + column as f32 * pitch;
+        let expected_y = tray[1] + metrics.pad_y + metrics.header_height + metrics.section_gap;
+        assert!(
+            (tile[0] - expected_x).abs() < 0.5,
+            "tile {column} x must come from the tray metrics: tile={tile:?} expected_x={expected_x}"
+        );
+        assert!((tile[1] - expected_y).abs() < 0.5);
+        assert!((tile[2] - metrics.tile_width).abs() < 0.5);
+        assert!(
+            (tile[3] - metrics.grid_height(tray[3])).abs() < 0.5,
+            "tile height uses the shared grid height: tile={tile:?} tray={tray:?}"
+        );
+
+        // The same metric call the window-wide press observer uses maps the tile centre back
+        // to this column, so a mouse-down selects exactly the tile under the pointer.
+        let local_x = metrics.pad_x + column as f32 * pitch + metrics.tile_width * 0.5;
+        let local_y = metrics.pad_y + metrics.header_height + metrics.section_gap + 1.0;
+        assert_eq!(
+            metrics.tile_index_at(local_x, local_y, tray[3]),
+            Some(column)
+        );
+    }
+    // The inter-tile gap and the header are not tiles.
+    let gap_x = metrics.pad_x + metrics.tile_width + metrics.tile_gap * 0.5;
+    let body_y = metrics.pad_y + metrics.header_height + metrics.section_gap + 1.0;
+    assert_eq!(metrics.tile_index_at(gap_x, body_y, tray[3]), None);
+    assert_eq!(
+        metrics.tile_index_at(metrics.pad_x + 1.0, metrics.pad_y + 1.0, tray[3]),
+        None,
+        "the count/paging header is not part of the tile grid"
+    );
+}
 
 #[test]
 fn releasing_a_plain_press_on_a_selected_tile_collapses_the_selection_but_dragging_keeps_it() {
