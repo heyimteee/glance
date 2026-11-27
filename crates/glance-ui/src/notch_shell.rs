@@ -950,9 +950,8 @@ impl NotchShellState {
             | PlatformCommand::ShutdownCalendar
             | PlatformCommand::SaveShelf(_)
             | PlatformCommand::ReadShelfPasteboard
-            | PlatformCommand::WritePasteboardText { .. }
-            | PlatformCommand::WritePasteboardFiles { .. }
-            | PlatformCommand::PreviewShelfItem { .. }
+            | PlatformCommand::WritePasteboardSelection { .. }
+            | PlatformCommand::PreviewShelfItems { .. }
             | PlatformCommand::PrepareShelfItem { .. }
             | PlatformCommand::RequestShelfThumbnail { .. }
             | PlatformCommand::RevealShelfItem { .. }
@@ -1172,6 +1171,23 @@ impl NotchShellState {
                 let _ = self.dispatch(PlatformEvent::ShelfCopyRequested, tx);
                 return true;
             }
+        }
+        // ⌫/⌦ with no modifiers removes the whole selection from the Shelf in one pass. A
+        // held key must not cascade: the OS auto-repeat is consumed but never dispatched.
+        let plain_delete = !event.mods.cmd
+            && !event.mods.shift
+            && !event.mods.alt
+            && !event.mods.ctrl
+            && matches!(event.key, Key::Backspace | Key::Delete);
+        if plain_delete
+            && self.machine.is_expanded()
+            && self.machine.active_tab() == NotchTab::Shelf
+            && !self.machine.shelf().selected_ids().is_empty()
+        {
+            if !tx.key_repeat() {
+                let _ = self.dispatch(PlatformEvent::RemoveShelfSelection, tx);
+            }
+            return true;
         }
         if plain_cmd && event.is_command(',') {
             let _ = self.dispatch(PlatformEvent::TrayAction(TrayAction::OpenSettings), tx);

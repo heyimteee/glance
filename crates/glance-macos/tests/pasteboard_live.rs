@@ -31,14 +31,14 @@ fn main() {
         DropCache, DropCacheLimits, DropCacheRetention, DropPayloadError, ImageFormat,
     };
     use glance_core::machine::{NotchConfig, NotchPhase, NotchSession, NotchTab};
-    use glance_core::platform::{FakePlatform, PlatformCommand, PlatformEvent};
+    use glance_core::platform::{FakePlatform, PlatformCommand, PlatformEvent, ShelfClipboardItem};
     use glance_core::share::ShareFileSpec;
     use glance_core::shelf::{
         SHELF_MAX_ITEMS, SHELF_TEXT_MAX_BYTES, ThumbnailImage, encode_base64,
     };
     use glance_macos::pasteboard::{
         ClipboardPayload, read_clipboard_from, read_general_clipboard, read_general_file_paths,
-        read_general_text, write_general_files, write_general_text,
+        read_general_text, write_general_files, write_general_selection, write_general_text,
     };
     use glance_macos::shelf::{create_security_scoped_bookmark, generate_thumbnail_async};
     use objc2::AnyThread;
@@ -593,7 +593,66 @@ fn main() {
         "a multi-file copy leaves every source in place"
     );
 
-    // 7. An invalid copy is refused whole and leaves the previous clipboard untouched.
+    // 7. A mixed selection writes files and texts together in one call: because a second
+    //    clear+write would drop the first kind, both surviving proves the single write.
+    let mixed_text = "Glance mixed selection — notes ✓";
+    assert!(
+        write_general_selection(&[
+            ShelfClipboardItem::File(spec_a.clone()),
+            ShelfClipboardItem::Text(mixed_text.to_string()),
+            ShelfClipboardItem::File(spec_b.clone()),
+        ]),
+        "a mixed file + text selection must write in one call"
+    );
+    let mixed_items = guard
+        .pasteboard
+        .pasteboardItems()
+        .map(|items| items.to_vec())
+        .unwrap_or_default();
+    assert_eq!(
+        mixed_items.len(),
+        3,
+        "one pasteboard item per selected file or text snippet"
+    );
+    let mixed_url_0 = mixed_items[0]
+        .stringForType(file_type)
+        .map(|value| value.to_string())
+        .expect("first file item publishes a file URL");
+    let mixed_url_2 = mixed_items[2]
+        .stringForType(file_type)
+        .map(|value| value.to_string())
+        .expect("second file item publishes a file URL");
+    assert!(
+        mixed_url_0.starts_with("file://") && mixed_url_0.contains("Glance%20Clipboard%20A.txt"),
+        "the first selected file keeps its URL: {mixed_url_0}"
+    );
+    assert!(
+        mixed_url_2.starts_with("file://") && mixed_url_2.contains("Glance%20Clipboard%20B.md"),
+        "the second selected file keeps its URL: {mixed_url_2}"
+    );
+    assert_eq!(
+        mixed_items[1]
+            .stringForType(text_type)
+            .map(|value| value.to_string()),
+        Some(mixed_text.to_string()),
+        "the selected text snippet is its own pasteboard item"
+    );
+    assert!(
+        mixed_items[1].stringForType(file_type).is_none(),
+        "a text snippet never carries a file URL"
+    );
+    let mixed_files = read_general_file_paths();
+    assert_eq!(mixed_files.len(), 2, "both files coexist with the text");
+    assert_eq!(
+        std::fs::canonicalize(&mixed_files[0]).expect("canonical mixed A"),
+        std::fs::canonicalize(&file_a).expect("canonical A")
+    );
+    assert_eq!(
+        std::fs::canonicalize(&mixed_files[1]).expect("canonical mixed B"),
+        std::fs::canonicalize(&file_b).expect("canonical B")
+    );
+
+    // 8. An invalid copy is refused whole and leaves the previous clipboard untouched.
     assert!(write_general_text("keep this clipboard"));
     assert!(
         !write_general_files(&[ShareFileSpec {
@@ -608,7 +667,7 @@ fn main() {
         "a refused copy must not clear or overwrite the clipboard"
     );
 
-    // 8. The write and read sides are bounded by the 16-entry Shelf cap.
+    // 9. The write and read sides are bounded by the 16-entry Shelf cap.
     let many_specs: Vec<ShareFileSpec> = (0..SHELF_MAX_ITEMS + 1)
         .map(|i| {
             let path = tmp.join(format!("Bound-{i:02}.txt"));
@@ -635,7 +694,7 @@ fn main() {
         "the pasteboard reader must stop at the Shelf item cap"
     );
 
-    // 9. A stale path resolves through its security-scoped bookmark when the file moved.
+    // 10. A stale path resolves through its security-scoped bookmark when the file moved.
     let original = tmp.join("Moved Original.txt");
     std::fs::write(&original, b"moved contents\n").expect("write moved original");
     let bookmark = create_security_scoped_bookmark(&original).expect("create scoped bookmark");
@@ -656,7 +715,7 @@ fn main() {
         "the copied URL must point at the file's tracked location"
     );
 
-    // 10. On a quiet host the live path never activates another app, takes focus, or warps the
+    // 11. On a quiet host the live path never activates another app, takes focus, or warps the
     //     cursor. A busy host (the user moving the mouse) skips the strict equality check.
     if quiet {
         assert_eq!(
@@ -672,7 +731,7 @@ fn main() {
         );
     }
 
-    // 11. PNG-only: one image payload, one content-addressed cache file, one staged entry with
+    // 12. PNG-only: one image payload, one content-addressed cache file, one staged entry with
     //     a real QuickLook thumbnail. The PNG and TIFF encodings come from AppKit, so these are
     //     the same bytes a screenshot or an image-copying app publishes.
     let (png_bytes, tiff_bytes) = image_representations(160, 100);
@@ -719,7 +778,7 @@ fn main() {
         thumbnail.height
     );
 
-    // 12. TIFF-only: the same path accepts the other encoding macOS publishes.
+    // 13. TIFF-only: the same path accepts the other encoding macOS publishes.
     write_image_board(&image_board, None, Some(&tiff_bytes), None);
     let payload = read_clipboard_from(&image_board)
         .expect("TIFF-only clipboard must read")
@@ -743,7 +802,7 @@ fn main() {
     assert_staged_once_with_thumbnail(&session, &tiff_path, &display_name);
     thumbnail_for(&tiff_path).expect("QuickLook must thumbnail the pasted TIFF");
 
-    // 13. PNG and TIFF together: PNG is preferred.
+    // 14. PNG and TIFF together: PNG is preferred.
     write_image_board(&image_board, Some(&png_bytes), Some(&tiff_bytes), None);
     let payload = read_clipboard_from(&image_board)
         .expect("PNG+TIFF clipboard must read")
@@ -839,7 +898,7 @@ fn main() {
         "a malformed PNG must fall through to a valid TIFF, got {payload:?}"
     );
 
-    // 14. A repeat paste resolves to the same cache file and does not duplicate the entry.
+    // 15. A repeat paste resolves to the same cache file and does not duplicate the entry.
     assert_eq!(cache.len(), 2, "the two encodings are two cache entries");
     let repeat_path = cache
         .materialize_image_content_addressed(
@@ -869,7 +928,7 @@ fn main() {
         "the repeated entry keeps its human title"
     );
 
-    // 15. Oversize and malformed images are refused by the reader and surface the existing
+    // 16. Oversize and malformed images are refused by the reader and surface the existing
     //     Shelf rejection badge without writing a cache file.
     let oversized = png_header(9000, 100);
     write_image_board(&image_board, Some(&oversized), None, None);
@@ -933,7 +992,7 @@ fn main() {
         "a truncated PNG header must be refused"
     );
 
-    // 16. Files keep priority over images, images over text, and text is the fallback.
+    // 17. Files keep priority over images, images over text, and text is the fallback.
     let priority_file = tmp.join("Clipboard Priority.png");
     std::fs::write(&priority_file, &png_bytes).expect("write priority image file");
     image_board.clearContents();
@@ -1000,7 +1059,7 @@ fn main() {
         "an empty clipboard has no payload"
     );
 
-    // 17. The production entry point reads the general pasteboard too; the restore guard below
+    // 18. The production entry point reads the general pasteboard too; the restore guard below
     //     then proves the user's original clipboard came back intact.
     guard.pasteboard.clearContents();
     assert!(
@@ -1023,7 +1082,7 @@ fn main() {
         "the general pasteboard must expose the same image payload"
     );
 
-    // 18. None of the image reads or staging changed focus or the cursor (quiet host only).
+    // 19. None of the image reads or staging changed focus or the cursor (quiet host only).
     if quiet {
         assert_eq!(
             frontmost_pid(),
@@ -1063,7 +1122,7 @@ fn main() {
         eprintln!("pasteboard_live temp cleanup {}: {err}", tmp.display());
     }
     eprintln!(
-        "pasteboard_live OK: roundtrip={} chars, exact_cap={}B, over_cap_rejected, invalid_utf8_rejected, file_url_roundtrip, multi_file_order, cap={}, bookmark_moved_file, png_only, tiff_only, png_over_tiff, screenshot_title, pasted_image_title, image_stage_thumbnail, repeat_paste_once, oversize_rejected, malformed_rejected, file_image_text_priority, general_pasteboard_image, focus_cursor_unchanged",
+        "pasteboard_live OK: roundtrip={} chars, exact_cap={}B, over_cap_rejected, invalid_utf8_rejected, file_url_roundtrip, multi_file_order, mixed_file_text_one_write, cap={}, bookmark_moved_file, png_only, tiff_only, png_over_tiff, screenshot_title, pasted_image_title, image_stage_thumbnail, repeat_paste_once, oversize_rejected, malformed_rejected, file_image_text_priority, general_pasteboard_image, focus_cursor_unchanged",
         text.chars().count(),
         SHELF_TEXT_MAX_BYTES,
         SHELF_MAX_ITEMS

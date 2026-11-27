@@ -27,7 +27,7 @@ fn main() {
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use glance_core::shelf::ShelfEntry;
-    use glance_macos::quicklook::{close_preview, preview_shelf_entry, preview_state};
+    use glance_macos::quicklook::{close_preview, preview_shelf_entries, preview_state};
     use glance_macos::shelf::create_security_scoped_bookmark;
     use objc2::runtime::AnyObject;
     use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
@@ -247,8 +247,8 @@ fn main() {
     let file_closes = Arc::new(Mutex::new(Vec::new()));
     let file_closes_sink = Arc::clone(&file_closes);
     assert!(
-        preview_shelf_entry(
-            &file_entry,
+        preview_shelf_entries(
+            std::slice::from_ref(&file_entry),
             Box::new(move |resume_keys| {
                 if let Ok(mut guard) = file_closes_sink.lock() {
                     guard.push(resume_keys);
@@ -264,13 +264,18 @@ fn main() {
         preview_state().current_item_url.is_some()
     });
     let file_state = preview_state();
+    assert_eq!(
+        file_state.item_urls.len(),
+        1,
+        "a one-entry selection previews exactly one item"
+    );
     assert!(
         file_state
-            .item_url
-            .as_deref()
+            .item_urls
+            .first()
             .is_some_and(|url| url.ends_with("/GlanceQuickLook.pdf")),
         "Quick Look must preview the selected file URL, got {:?}",
-        file_state.item_url
+        file_state.item_urls
     );
     assert!(
         file_state
@@ -284,8 +289,8 @@ fn main() {
         file_state.security_scoped,
         "a bookmarked Shelf file must hold security-scoped access while the panel is open"
     );
-    assert_eq!(
-        file_state.temp_path, None,
+    assert!(
+        file_state.temp_paths.is_empty(),
         "a file preview needs no temp file"
     );
     if quiet {
@@ -345,21 +350,28 @@ fn main() {
         );
     }
 
-    // 2. Text snippet through a bounded private temp `.txt`.
-    let text = "Glance Shelf Quick Look\nsecond line with unicode: ✓";
-    let text_entry = ShelfEntry::text(text).expect("valid text entry");
+    // 2. A mixed multi-selection previews every item in one panel: the file keeps its
+    //    security-scoped access while each text gets its own private, bounded temp `.txt`,
+    //    and every temp file is removed when the panel closes.
+    let text_a = "Glance Shelf Quick Look A\nsecond line with unicode: ✓";
+    let text_b = "Glance Shelf Quick Look B\nsecond line with unicode: ✳";
+    let selection = [
+        file_entry.clone(),
+        ShelfEntry::text(text_a).expect("valid text entry A"),
+        ShelfEntry::text(text_b).expect("valid text entry B"),
+    ];
     let text_closes = Arc::new(Mutex::new(Vec::new()));
     let text_closes_sink = Arc::clone(&text_closes);
     assert!(
-        preview_shelf_entry(
-            &text_entry,
+        preview_shelf_entries(
+            &selection,
             Box::new(move |resume_keys| {
                 if let Ok(mut guard) = text_closes_sink.lock() {
                     guard.push(resume_keys);
                 }
             })
         ),
-        "the native Quick Look text preview must open"
+        "the native Quick Look multi-selection preview must open"
     );
     wait_until(&app, "text preview key", Duration::from_secs(5), || {
         preview_state().open && preview_state().focused
@@ -368,52 +380,75 @@ fn main() {
         preview_state().current_item_url.is_some()
     });
     let text_state = preview_state();
-    let temp_path = text_state
-        .temp_path
-        .clone()
-        .expect("a text preview must use a temporary file");
+    assert_eq!(
+        text_state.item_urls.len(),
+        3,
+        "Quick Look must preview every selected entry"
+    );
+    assert!(
+        text_state
+            .item_urls
+            .first()
+            .is_some_and(|url| url.ends_with("/GlanceQuickLook.pdf")),
+        "the preview keeps selection order, got {:?}",
+        text_state.item_urls
+    );
     assert!(
         text_state
             .current_item_url
             .as_deref()
-            .is_some_and(|url| url.ends_with(".txt")),
-        "Quick Look must actually load the temporary text item, got {:?}",
+            .is_some_and(|url| url.ends_with("/GlanceQuickLook.pdf")),
+        "Quick Look must load the first selected item, got {:?}",
         text_state.current_item_url
     );
     assert!(
-        temp_path.extension().is_some_and(|ext| ext == "txt"),
-        "the text preview file must be a .txt"
+        text_state.security_scoped,
+        "the selected bookmarked file must hold security-scoped access while open"
     );
-    assert!(
-        temp_path.exists(),
-        "the temp text file must exist while open"
-    );
+    let temp_paths = text_state.temp_paths.clone();
     assert_eq!(
-        fs::read_to_string(&temp_path).expect("read temp text"),
-        text,
-        "the temp file must contain the exact snippet"
+        temp_paths.len(),
+        2,
+        "each selected text snippet needs its own temp file"
     );
-    assert_eq!(
-        fs::metadata(&temp_path)
-            .expect("temp metadata")
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600,
-        "the temporary snippet must be private"
-    );
-    assert!(
-        fs::metadata(&temp_path).expect("temp metadata").len() <= 64 * 1024,
-        "the temporary snippet must stay bounded"
-    );
+    for (temp_path, expected) in temp_paths.iter().zip([text_a, text_b]) {
+        assert!(
+            temp_path.extension().is_some_and(|ext| ext == "txt"),
+            "the text preview file must be a .txt"
+        );
+        assert!(
+            temp_path.exists(),
+            "the temp text file must exist while open"
+        );
+        assert_eq!(
+            fs::read_to_string(temp_path).expect("read temp text"),
+            expected,
+            "each temp file must contain its exact snippet"
+        );
+        assert_eq!(
+            fs::metadata(temp_path)
+                .expect("temp metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600,
+            "each temporary snippet must be private"
+        );
+        assert!(
+            fs::metadata(temp_path).expect("temp metadata").len() <= 64 * 1024,
+            "each temporary snippet must stay bounded"
+        );
+    }
     post_key(ESCAPE_KEY);
     wait_until(&app, "text preview close", Duration::from_secs(5), || {
         !preview_state().open
     });
-    assert!(
-        !temp_path.exists(),
-        "the temporary .txt must be removed after close"
-    );
+    for temp_path in &temp_paths {
+        assert!(
+            !temp_path.exists(),
+            "every temporary .txt must be removed after close"
+        );
+    }
     assert_eq!(
         *text_closes.lock().expect("text close log"),
         vec![true],
@@ -464,9 +499,10 @@ fn main() {
     let frontmost_unchanged = frontmost_pid() == previous_pid;
     drop(panel_guard);
     eprintln!(
-        "quicklook_live OK: file_scope_held=true text_temp_private=true text_temp_removed=true \
-         space_close=true escape_close=true shelf_key_restored=true quiet={quiet} \
-         cursor_unchanged={} pasteboard_unchanged={} frontmost_unchanged={frontmost_unchanged}",
+        "quicklook_live OK: file_scope_held=true selection_items=3 text_temps=2 \
+         text_temp_private=true text_temps_removed=true space_close=true escape_close=true \
+         shelf_key_restored=true quiet={quiet} cursor_unchanged={} \
+         pasteboard_unchanged={} frontmost_unchanged={frontmost_unchanged}",
         cursor_unchanged && final_cursor_unchanged,
         pasteboard_unchanged && final_pasteboard_unchanged,
     );

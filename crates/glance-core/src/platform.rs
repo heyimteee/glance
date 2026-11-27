@@ -189,6 +189,16 @@ pub enum PlatformEvent {
     ShelfQuickLookClosed { resume_keys: bool },
     /// A Shelf row was clicked/selected (enters Shelf keyboard mode in #45).
     SelectShelfItem { id: String },
+    /// Mouse-down on a Shelf tile. Selects an unselected tile before its drag-out starts, but
+    /// keeps an existing multi-selection when the pressed tile is already in it, as AppKit
+    /// tables do, so dragging a selected tile can carry the whole selection.
+    PressShelfItem { id: String },
+    /// The user Cmd-clicked a Shelf row: toggle it in the ordered selection.
+    ToggleShelfSelection { id: String },
+    /// The user Shift-clicked a Shelf row: select the range from the anchor to this row.
+    ExtendShelfSelection { id: String },
+    /// The user pressed ⌫/⌦ in Shelf keyboard mode: remove every selected entry in one pass.
+    RemoveShelfSelection,
     /// macOS worker finished resolving canonical path, file size, and security-scoped bookmark.
     ShelfItemPrepared {
         id: String,
@@ -246,6 +256,16 @@ pub enum PlatformEvent {
         command: MediaCommand,
         now_secs: f64,
     },
+}
+
+/// One selected Shelf payload in a single general-pasteboard write (`Cmd+C`).
+///
+/// Files carry their real path plus any persisted security-scoped bookmark so the adapter can
+/// resolve a moved original; text snippets stay exact UTF-8.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShelfClipboardItem {
+    File(ShareFileSpec),
+    Text(String),
 }
 
 /// Commands emitted by Glance's core state machine across the `PlatformBridge` seam.
@@ -326,16 +346,14 @@ pub enum PlatformCommand {
     /// [`crate::shelf::SHELF_TEXT_MAX_BYTES`]). The adapter answers with
     /// [`PlatformEvent::ShelfFilesPasted`] or [`PlatformEvent::ShelfTextsPasted`].
     ReadShelfPasteboard,
-    /// Write exact plain UTF-8 text to the general pasteboard (`Cmd+C` on a selected snippet).
-    WritePasteboardText { text: String },
-    /// Write staged files to the general pasteboard as real `public.file-url` + `public.url`
-    /// representations, with the path as the `public.utf8-plain-text` fallback for text-only
-    /// targets (`Cmd+C` on a selected file).
-    WritePasteboardFiles { items: Vec<ShareFileSpec> },
-    /// Open the native `QLPreviewPanel` for one selected Shelf entry. File entries preview
-    /// through their security-scoped URL; text entries preview through a bounded temporary
-    /// `.txt` that is removed when the panel closes.
-    PreviewShelfItem { entry: Box<ShelfEntry> },
+    /// Write every selected Shelf payload to the general pasteboard in one clear + write:
+    /// files as real `public.file-url` + `public.url` representations (path fallback for
+    /// text-only targets), text snippets as `public.utf8-plain-text` items, in selection order.
+    WritePasteboardSelection { items: Vec<ShelfClipboardItem> },
+    /// Open the native `QLPreviewPanel` for every selected Shelf entry, in selection order. File
+    /// entries preview through their security-scoped URL; each text entry previews through its
+    /// own bounded temporary `.txt`, all removed when the panel closes.
+    PreviewShelfItems { entries: Vec<ShelfEntry> },
     /// Resolve canonical path, create a security-scoped `NSURL` bookmark, and kick off an
     /// epoch-fenced async QuickLook thumbnail (`<= 96×96` RGBA8) for a newly dropped file.
     PrepareShelfItem {
@@ -628,9 +646,8 @@ impl PlatformBridge for FakePlatform {
             PlatformCommand::RequestOverlayKeys
             | PlatformCommand::ReleaseOverlayKeys
             | PlatformCommand::ReadShelfPasteboard
-            | PlatformCommand::WritePasteboardText { .. }
-            | PlatformCommand::WritePasteboardFiles { .. }
-            | PlatformCommand::PreviewShelfItem { .. }
+            | PlatformCommand::WritePasteboardSelection { .. }
+            | PlatformCommand::PreviewShelfItems { .. }
             | PlatformCommand::InitCalendar
             | PlatformCommand::RequestCalendarAccess
             | PlatformCommand::RefreshCalendar { .. }

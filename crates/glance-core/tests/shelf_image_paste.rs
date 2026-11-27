@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use glance_core::display::{DisplayGeometry, Rect};
 use glance_core::machine::{NotchConfig, NotchPhase, NotchSession, NotchTab};
-use glance_core::platform::{FakePlatform, PlatformCommand, PlatformEvent};
+use glance_core::platform::{FakePlatform, PlatformCommand, PlatformEvent, ShelfClipboardItem};
 use glance_core::shelf::{ShelfEntry, ShelfLoadStatus, ShelfStore};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -244,9 +244,12 @@ fn a_pasted_image_copies_from_its_friendly_export_path() {
         .commands()
         .iter()
         .flat_map(|command| match command {
-            PlatformCommand::WritePasteboardFiles { items } => items
+            PlatformCommand::WritePasteboardSelection { items } => items
                 .iter()
-                .map(|item| item.path.clone())
+                .filter_map(|item| match item {
+                    ShelfClipboardItem::File(spec) => Some(spec.path.clone()),
+                    ShelfClipboardItem::Text(_) => None,
+                })
                 .collect::<Vec<_>>(),
             _ => Vec::new(),
         })
