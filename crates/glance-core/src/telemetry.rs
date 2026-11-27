@@ -366,6 +366,10 @@ pub struct MemoryTelemetry {
     pub heap_live_bytes: u64,
     pub artwork_bytes: u64,
     pub shelf_thumbnail_bytes: u64,
+    /// Driver-owned graphics pool (AGX/IOGPU) attributable to this process. AppKit renders
+    /// through the window server, so the native Settings window normally reports `0`; a warm
+    /// Rune overlay can raise it. Never folded into [`Self::unaccounted_bytes`].
+    pub gpu_driver_bytes: u64,
     pub unaccounted_bytes: Option<i64>,
     pub phase: NotchPhase,
     pub sample_seq: u64,
@@ -397,6 +401,12 @@ impl MemoryTelemetry {
                     .saturating_sub(self.artwork_bytes)
                     .saturating_sub(self.shelf_thumbnail_bytes)
             })
+    }
+
+    /// OS/Metal runtime bytes with the separately displayed driver pool removed.
+    pub fn os_runtime_non_neg_bytes(&self) -> u64 {
+        self.unaccounted_non_neg_bytes()
+            .saturating_sub(self.gpu_driver_bytes)
     }
 
     pub const fn active_ceiling_mb(&self) -> f64 {

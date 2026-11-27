@@ -1,0 +1,983 @@
+//! The three Settings panes, built once at open and updated in place from the session.
+
+use objc2::MainThreadMarker;
+use objc2::rc::Retained;
+use objc2_app_kit::{
+    NSButton, NSLayoutAttribute, NSPopUpButton, NSSegmentedControl, NSSlider, NSView,
+};
+use objc2_foundation::{NSEdgeInsets, NSString};
+
+use glance_core::config::FullscreenAutoHide;
+use glance_core::motion::MotionSpeedTier;
+use glance_core::settings::{
+    BUDGET_LEDGER_LABELS, DEEP_DORMANT_PRESETS_SECS, HOVER_DELAY_MS_MAX, MotionPresentation,
+    calendar_presentation, display_selection, media_helper_presentation, memory_presentation,
+    motion_presentation, tab_header,
+};
+use glance_core::telemetry::V1MemoryCeilings;
+
+use glance_core::settings::StatusTone;
+
+use super::{SettingsSession, SettingsWindowController, theme, views};
+
+pub struct GeneralPane {
+    pub display_popup: Retained<NSPopUpButton>,
+    pub auto_switch: Retained<views::ToggleView>,
+    pub fullscreen: Retained<NSSegmentedControl>,
+    pub hover_slider: Retained<NSSlider>,
+    pub hover_value: Retained<views::ThemedLabel>,
+    pub dormant_popup: Retained<NSPopUpButton>,
+    pub motion_control: Retained<NSSegmentedControl>,
+    pub motion_value: Retained<views::ThemedLabel>,
+    pub preview: Retained<NSButton>,
+    pub motion_caption: Retained<views::ThemedLabel>,
+    pub capture: Retained<views::ToggleView>,
+    pub menubar: Retained<views::ToggleView>,
+    pub focus_chain: Vec<Retained<NSView>>,
+}
+
+pub struct MediaPane {
+    pub helper_chip: views::Chip,
+    pub media_switch: Retained<views::ToggleView>,
+    pub calendar_switch: Retained<views::ToggleView>,
+    pub auth_chip: views::Chip,
+    pub calendar_cta: Retained<NSButton>,
+    pub calendar_note: Retained<views::ThemedLabel>,
+    pub focus_chain: Vec<Retained<NSView>>,
+}
+
+pub struct MemoryPane {
+    pub footprint: Retained<views::ThemedLabel>,
+    pub settled_note: Retained<views::ThemedLabel>,
+    pub phase_chip: views::Chip,
+    pub ceiling: Retained<views::ThemedLabel>,
+    pub bar: Retained<views::Bar>,
+    pub peak: Retained<views::ThemedLabel>,
+    pub resident: Retained<views::ThemedLabel>,
+    pub cpu: Retained<views::ThemedLabel>,
+    pub open_files: Retained<views::ThemedLabel>,
+    pub sub_values: Vec<Retained<views::ThemedLabel>>,
+    pub sub_bars: Vec<Retained<views::Bar>>,
+    pub updated: Retained<views::ThemedLabel>,
+    pub refresh: Retained<NSButton>,
+    pub park_caption: Retained<views::ThemedLabel>,
+    pub park_caption_detail: Retained<views::ThemedLabel>,
+    pub delta: Retained<views::ThemedLabel>,
+    pub park_button: Retained<NSButton>,
+    pub ledger_dots: Vec<Retained<objc2_app_kit::NSBox>>,
+    pub ledger_labels: Vec<Retained<views::ThemedLabel>>,
+    pub focus_chain: Vec<Retained<NSView>>,
+}
+
+fn page_document(
+    mtm: MainThreadMarker,
+    stack: &Retained<objc2_app_kit::NSStackView>,
+) -> Retained<NSView> {
+    views::page_document(mtm, stack)
+}
+
+pub fn build_general(
+    mtm: MainThreadMarker,
+    controller: &SettingsWindowController,
+    session: &SettingsSession,
+) -> (Retained<NSView>, GeneralPane) {
+    let cfg = session.model().config();
+    let display = display_selection(session.model());
+    let motion = motion_presentation(session.model(), controller.reduced_motion());
+    let page = views::vstack(mtm, 0.0);
+    let mut focus_chain: Vec<Retained<NSView>> = Vec::new();
+
+    let (title, subtitle) = tab_header(glance_core::platform::SettingsTab::General);
+    let header = views::page_header(mtm, title, subtitle);
+    page.addArrangedSubview(&header);
+    page.setCustomSpacing_afterView(8.0, &header);
+
+    // Display & visibility ----------------------------------------------------------------------
+    let section = views::section_header(mtm, "Display & Visibility");
+    page.addArrangedSubview(&section);
+    page.setCustomSpacing_afterView(6.0, &section);
+
+    let (display_card, display_stack) = views::card(mtm);
+    let display_labels: Vec<String> = display
+        .options
+        .iter()
+        .map(|option| option.label.clone())
+        .collect();
+    let display_refs: Vec<&str> = display_labels.iter().map(String::as_str).collect();
+    let display_popup = views::popup(
+        mtm,
+        &display_refs,
+        display.selected_index as isize,
+        controller,
+        objc2::sel!(displayChanged:),
+    );
+    display_popup
+        .widthAnchor()
+        .constraintGreaterThanOrEqualToConstant(210.0)
+        .setActive(true);
+    display_stack.addArrangedSubview(&views::setting_row(
+        mtm,
+        "Preferred Display",
+        "Where Glance appears",
+        &display_popup,
+    ));
+    focus_chain.push(Retained::into_super(Retained::into_super(
+        Retained::into_super(display_popup.clone()),
+    )));
+    display_stack.addArrangedSubview(&views::rule(mtm, 16.0));
+
+    let auto_switch = views::switch_control(
+        mtm,
+        cfg.auto_switch_display,
+        "Auto-Switch Display",
+        "Follow the active display on disconnect",
+        controller,
+        objc2::sel!(autoSwitchChanged:),
+    );
+    display_stack.addArrangedSubview(&views::setting_row(
+        mtm,
+        "Auto-Switch Display",
+        "Follow the active display on disconnect",
+        &auto_switch,
+    ));
+    focus_chain.push(Retained::into_super(Retained::into_super(
+        Retained::into_super(auto_switch.clone()),
+    )));
+    display_stack.addArrangedSubview(&views::rule(mtm, 16.0));
+
+    let fullscreen_index = match cfg.fullscreen_auto_hide {
+        FullscreenAutoHide::Never => 0,
+        FullscreenAutoHide::NowPlayingOnly => 1,
+        FullscreenAutoHide::AnyApp => 2,
+    };
+    let fullscreen = views::segmented(
+        mtm,
+        &["Never", "Now Playing", "Any App"],
+        fullscreen_index,
+        controller,
+        objc2::sel!(fullscreenChanged:),
+    );
+    display_stack.addArrangedSubview(&views::setting_row(
+        mtm,
+        "Full-Screen Auto-Hide",
+        "Hide in full-screen apps",
+        &fullscreen,
+    ));
+    focus_chain.push(Retained::into_super(Retained::into_super(
+        fullscreen.clone(),
+    )));
+    views::add_full(&page, &display_card);
+    page.setCustomSpacing_afterView(5.0, &display_card);
+
+    // Timing & dormancy -------------------------------------------------------------------------
+    let section = views::section_header(mtm, "Timing & Dormancy");
+    page.addArrangedSubview(&section);
+    page.setCustomSpacing_afterView(6.0, &section);
+
+    let (timing_card, timing_stack) = views::card(mtm);
+    let hover_control = views::hstack(mtm, 6.0);
+    let hover_dec = views::step_button(
+        mtm,
+        "−",
+        "Decrease hover delay",
+        controller,
+        objc2::sel!(hoverDec:),
+    );
+    hover_control.addArrangedSubview(&hover_dec);
+    let slider = NSSlider::new(mtm);
+    slider.setMinValue(0.0);
+    slider.setMaxValue(HOVER_DELAY_MS_MAX as f64);
+    slider.setDoubleValue(cfg.hover_delay_ms as f64);
+    slider.setContinuous(true);
+    slider.setControlSize(objc2_app_kit::NSControlSize::Small);
+    slider.setTrackFillColor(Some(&theme::palette().accent.color()));
+    slider
+        .heightAnchor()
+        .constraintEqualToConstant(20.0)
+        .setActive(true);
+    views::register_control(views::ControlRef::Slider(slider.clone()));
+    focus_chain.push(Retained::into_super(Retained::into_super(slider.clone())));
+    // SAFETY: The target is the live controller and the selector is an `@objc` method.
+    unsafe {
+        slider.setTarget(Some(controller));
+        slider.setAction(Some(objc2::sel!(hoverChanged:)));
+    }
+    slider
+        .widthAnchor()
+        .constraintGreaterThanOrEqualToConstant(130.0)
+        .setActive(true);
+    let hover_value = views::monospaced(
+        mtm,
+        &format!("{} ms", cfg.hover_delay_ms),
+        11.0,
+        theme::medium(),
+        theme::Ink::Primary,
+    );
+    hover_value.setAlignment(objc2_app_kit::NSTextAlignment::Right);
+    let hover_value_host = NSView::new(mtm);
+    hover_value_host
+        .widthAnchor()
+        .constraintEqualToConstant(48.0)
+        .setActive(true);
+    hover_value_host.addSubview(&hover_value);
+    hover_value.setTranslatesAutoresizingMaskIntoConstraints(false);
+    hover_value
+        .widthAnchor()
+        .constraintEqualToConstant(48.0)
+        .setActive(true);
+    hover_value
+        .centerYAnchor()
+        .constraintEqualToAnchor(&hover_value_host.centerYAnchor())
+        .setActive(true);
+    hover_value_host
+        .trailingAnchor()
+        .constraintEqualToAnchor(&hover_value.trailingAnchor())
+        .setActive(true);
+    hover_value_host
+        .heightAnchor()
+        .constraintGreaterThanOrEqualToConstant(14.0)
+        .setActive(true);
+    hover_control.addArrangedSubview(&slider);
+    let hover_inc = views::step_button(
+        mtm,
+        "+",
+        "Increase hover delay",
+        controller,
+        objc2::sel!(hoverInc:),
+    );
+    hover_control.addArrangedSubview(&hover_inc);
+    hover_control.addArrangedSubview(&hover_value_host);
+    timing_stack.addArrangedSubview(&views::setting_row(
+        mtm,
+        "Hover Reveal Delay",
+        "Delay before reveal",
+        &hover_control,
+    ));
+    timing_stack.addArrangedSubview(&views::rule(mtm, 16.0));
+
+    let dormant_index = DEEP_DORMANT_PRESETS_SECS
+        .iter()
+        .position(|secs| *secs == cfg.deep_dormant_secs)
+        .unwrap_or(2);
+    let dormant_labels = [
+        "15 Seconds",
+        "30 Seconds",
+        "1 Minute",
+        "2 Minutes",
+        "5 Minutes",
+    ];
+    let dormant = views::popup(
+        mtm,
+        &dormant_labels,
+        dormant_index as isize,
+        controller,
+        objc2::sel!(dormantChanged:),
+    );
+    timing_stack.addArrangedSubview(&views::setting_row(
+        mtm,
+        "Deep Dormant Timeout",
+        "Free graphics memory when idle",
+        &dormant,
+    ));
+    focus_chain.push(Retained::into_super(Retained::into_super(
+        Retained::into_super(dormant.clone()),
+    )));
+    timing_stack.addArrangedSubview(&views::rule(mtm, 16.0));
+
+    let motion_index = match motion.tier {
+        MotionSpeedTier::Calm => 0,
+        MotionSpeedTier::Balanced => 1,
+        MotionSpeedTier::Snappy => 2,
+    };
+    let motion_control = views::segmented(
+        mtm,
+        &["Calm", "Balanced", "Snappy"],
+        motion_index,
+        controller,
+        objc2::sel!(motionChanged:),
+    );
+    let preview = views::preview_button(mtm, controller, objc2::sel!(previewChanged:));
+    focus_chain.push(Retained::into_super(Retained::into_super(
+        motion_control.clone(),
+    )));
+    focus_chain.push(Retained::into_super(Retained::into_super(preview.clone())));
+    let motion_value = views::text(
+        mtm,
+        &motion.speed_label,
+        10.5,
+        theme::semibold(),
+        theme::Ink::Primary,
+    );
+    motion_value.setAlignment(objc2_app_kit::NSTextAlignment::Right);
+    let motion_value_host = NSView::new(mtm);
+    motion_value_host
+        .widthAnchor()
+        .constraintEqualToConstant(34.0)
+        .setActive(true);
+    motion_value_host.addSubview(&motion_value);
+    motion_value.setTranslatesAutoresizingMaskIntoConstraints(false);
+    motion_value
+        .widthAnchor()
+        .constraintEqualToConstant(34.0)
+        .setActive(true);
+    motion_value
+        .centerYAnchor()
+        .constraintEqualToAnchor(&motion_value_host.centerYAnchor())
+        .setActive(true);
+    motion_value_host
+        .trailingAnchor()
+        .constraintEqualToAnchor(&motion_value.trailingAnchor())
+        .setActive(true);
+    motion_value_host
+        .heightAnchor()
+        .constraintGreaterThanOrEqualToConstant(14.0)
+        .setActive(true);
+    let motion_row = views::hstack(mtm, 6.0);
+    motion_row.addArrangedSubview(&motion_control);
+    motion_row.addArrangedSubview(&motion_value_host);
+    let motion_cluster = views::vstack(mtm, 4.0);
+    motion_cluster.setAlignment(NSLayoutAttribute::Trailing);
+    motion_cluster.addArrangedSubview(&motion_row);
+    motion_cluster.addArrangedSubview(&preview);
+    let motion_caption = views::text(
+        mtm,
+        motion.caption,
+        11.5,
+        theme::regular(),
+        theme::Ink::Secondary,
+    );
+    timing_stack.addArrangedSubview(&views::setting_row_custom(
+        mtm,
+        "Animation Speed",
+        &motion_caption,
+        &motion_cluster,
+    ));
+    views::add_full(&page, &timing_card);
+    page.setCustomSpacing_afterView(5.0, &timing_card);
+
+    // Privacy -----------------------------------------------------------------------------------
+    let section = views::section_header(mtm, "Privacy & System");
+    page.addArrangedSubview(&section);
+    page.setCustomSpacing_afterView(6.0, &section);
+
+    let (privacy_card, privacy_stack) = views::card(mtm);
+    let capture = views::switch_control(
+        mtm,
+        cfg.exclude_from_capture,
+        "Exclude from Screen Capture",
+        "Omit Glance from screenshots and recordings",
+        controller,
+        objc2::sel!(captureChanged:),
+    );
+    privacy_stack.addArrangedSubview(&views::setting_row(
+        mtm,
+        "Exclude from Screen Capture",
+        "Omit Glance from screenshots and recordings",
+        &capture,
+    ));
+    focus_chain.push(Retained::into_super(Retained::into_super(
+        Retained::into_super(capture.clone()),
+    )));
+    privacy_stack.addArrangedSubview(&views::rule(mtm, 16.0));
+    let menubar = views::switch_control(
+        mtm,
+        cfg.show_menu_bar_icon,
+        "Show Menu Bar Icon",
+        "Keep the template icon in the menu bar",
+        controller,
+        objc2::sel!(menubarChanged:),
+    );
+    privacy_stack.addArrangedSubview(&views::setting_row(
+        mtm,
+        "Show Menu Bar Icon",
+        "Keep the template icon in the menu bar",
+        &menubar,
+    ));
+    focus_chain.push(Retained::into_super(Retained::into_super(
+        Retained::into_super(menubar.clone()),
+    )));
+    views::add_full(&page, &privacy_card);
+
+    let view = page_document(mtm, &page);
+    (
+        view,
+        GeneralPane {
+            display_popup,
+            auto_switch,
+            fullscreen,
+            hover_slider: slider,
+            hover_value,
+            dormant_popup: dormant,
+            motion_control,
+            motion_value,
+            preview,
+            motion_caption,
+            capture,
+            menubar,
+            focus_chain,
+        },
+    )
+}
+
+pub fn build_media(
+    mtm: MainThreadMarker,
+    controller: &SettingsWindowController,
+    session: &SettingsSession,
+) -> (Retained<NSView>, MediaPane) {
+    let cfg = session.model().config();
+    let helper = media_helper_presentation(session.model().media_helper());
+    let calendar = calendar_presentation(session.model().calendar_auth());
+    let page = views::vstack(mtm, 0.0);
+
+    let (title, subtitle) = tab_header(glance_core::platform::SettingsTab::MediaAndCalendar);
+    let header = views::page_header(mtm, title, subtitle);
+    page.addArrangedSubview(&header);
+    page.setCustomSpacing_afterView(8.0, &header);
+
+    let section = views::section_header(mtm, "Media Sources");
+    page.addArrangedSubview(&section);
+    page.setCustomSpacing_afterView(6.0, &section);
+
+    let (media_card, media_stack) = views::card(mtm);
+    let hero = views::hstack(mtm, 11.0);
+    let media_tile = views::icon_tile(mtm, "music.note", 32.0, 17.0);
+    let media_text = views::vstack(mtm, 2.0);
+    let media_title = views::text(
+        mtm,
+        "Apple Music & Spotify",
+        13.0,
+        theme::semibold(),
+        theme::Ink::Primary,
+    );
+    let media_caption = views::text(
+        mtm,
+        "Now Playing · 126 KB artwork cap",
+        11.0,
+        theme::regular(),
+        theme::Ink::Secondary,
+    );
+    media_text.addArrangedSubview(&media_title);
+    media_text.addArrangedSubview(&media_caption);
+    let ink = tone_ink(helper.tone);
+    let helper_chip = views::chip(mtm, &helper.status_label, ink);
+    hero.addArrangedSubview(&media_tile);
+    hero.addArrangedSubview(&media_text);
+    hero.addArrangedSubview(&views::spacer(mtm));
+    hero.addArrangedSubview(&helper_chip.panel);
+
+    let hero_host = NSView::new(mtm);
+    hero_host.addSubview(&hero);
+    views::pin(&hero, &hero_host, 14.0, 16.0, 14.0, 16.0);
+    media_stack.addArrangedSubview(&hero_host);
+    media_stack.addArrangedSubview(&views::rule(mtm, 16.0));
+
+    let media_switch = views::switch_control(
+        mtm,
+        cfg.universal_media_remote,
+        "Browser & System Media",
+        "Show Now Playing from browsers and other players",
+        controller,
+        objc2::sel!(mediaRemoteChanged:),
+    );
+    media_stack.addArrangedSubview(&views::setting_row(
+        mtm,
+        "Browser & System Media",
+        "Show Now Playing from browsers and other players",
+        &media_switch,
+    ));
+    views::add_full(&page, &media_card);
+    page.setCustomSpacing_afterView(8.0, &media_card);
+
+    let helper_note = views::text(
+        mtm,
+        "Uses the system Now Playing API; starts only while audio plays.",
+        10.5,
+        theme::regular(),
+        theme::Ink::Tertiary,
+    );
+    page.addArrangedSubview(&helper_note);
+    page.setCustomSpacing_afterView(8.0, &helper_note);
+
+    let section = views::section_header(mtm, "Calendar & Reminders");
+    page.addArrangedSubview(&section);
+    page.setCustomSpacing_afterView(6.0, &section);
+
+    let (calendar_card, calendar_stack) = views::card(mtm);
+    let calendar_switch = views::switch_control(
+        mtm,
+        cfg.calendar_enabled,
+        "Today’s Schedule & Reminders",
+        "Show events and reminders in the notch",
+        controller,
+        objc2::sel!(calendarChanged:),
+    );
+    calendar_stack.addArrangedSubview(&views::setting_row(
+        mtm,
+        "Today’s Schedule & Reminders",
+        "Show events in the notch",
+        &calendar_switch,
+    ));
+    calendar_stack.addArrangedSubview(&views::rule(mtm, 16.0));
+    let auth_row = views::hstack(mtm, 8.0);
+    let auth_label = views::text(
+        mtm,
+        "Calendar Access",
+        13.0,
+        theme::regular(),
+        theme::Ink::Primary,
+    );
+    let auth_chip = views::chip(mtm, calendar.status_label, tone_ink(calendar.tone));
+    let manage = views::push_button(
+        mtm,
+        calendar.call_to_action_label,
+        controller,
+        objc2::sel!(calendarCta:),
+    );
+    if matches!(
+        calendar.call_to_action,
+        glance_core::settings::CalendarCallToAction::Hidden
+    ) {
+        manage.setHidden(true);
+    }
+    auth_row.addArrangedSubview(&auth_label);
+    auth_row.addArrangedSubview(&views::spacer(mtm));
+    auth_row.addArrangedSubview(&auth_chip.panel);
+    auth_row.addArrangedSubview(&manage);
+    let auth_host = NSView::new(mtm);
+    auth_host.addSubview(&auth_row);
+    views::pin(&auth_row, &auth_host, 12.0, 16.0, 12.0, 16.0);
+    auth_host
+        .heightAnchor()
+        .constraintGreaterThanOrEqualToConstant(52.0)
+        .setActive(true);
+    calendar_stack.addArrangedSubview(&auth_host);
+    views::add_full(&page, &calendar_card);
+    page.setCustomSpacing_afterView(8.0, &calendar_card);
+
+    let calendar_note = views::text(
+        mtm,
+        calendar.note,
+        11.5,
+        theme::regular(),
+        theme::Ink::Secondary,
+    );
+    page.addArrangedSubview(&calendar_note);
+
+    let view = page_document(mtm, &page);
+    (
+        view,
+        MediaPane {
+            helper_chip,
+            media_switch: media_switch.clone(),
+            calendar_switch: calendar_switch.clone(),
+            auth_chip,
+            calendar_cta: manage,
+            calendar_note,
+            focus_chain: vec![
+                Retained::into_super(Retained::into_super(Retained::into_super(media_switch))),
+                Retained::into_super(Retained::into_super(Retained::into_super(calendar_switch))),
+            ],
+        },
+    )
+}
+
+fn tone_ink(tone: StatusTone) -> theme::Ink {
+    match tone {
+        StatusTone::Neutral => theme::Ink::Secondary,
+        StatusTone::Sage => theme::Ink::Sage,
+        StatusTone::Sand => theme::Ink::Sand,
+        StatusTone::Clay => theme::Ink::Clay,
+        StatusTone::Accent => theme::Ink::Primary,
+    }
+}
+
+pub fn build_memory(
+    mtm: MainThreadMarker,
+    controller: &SettingsWindowController,
+    session: &SettingsSession,
+) -> (Retained<NSView>, MemoryPane) {
+    let memory = memory_presentation(session);
+    let motion = motion_presentation(session.model(), controller.reduced_motion());
+    let _ = motion;
+    let page = views::vstack(mtm, 0.0);
+
+    let (title, subtitle) = tab_header(glance_core::platform::SettingsTab::MemoryAndPerformance);
+    let header = views::page_header(mtm, title, subtitle);
+    page.addArrangedSubview(&header);
+    page.setCustomSpacing_afterView(8.0, &header);
+
+    // Cockpit -----------------------------------------------------------------------------------
+    let (cockpit, cockpit_stack) = views::card(mtm);
+    let upper = views::hstack(mtm, 16.0);
+    let left = views::vstack(mtm, 3.0);
+    let kicker = views::section_header(mtm, "Physical Footprint");
+    let footprint = views::monospaced(
+        mtm,
+        &memory.footprint_label,
+        32.0,
+        theme::semibold(),
+        theme::Ink::Primary,
+    );
+    left.addArrangedSubview(&kicker);
+    left.addArrangedSubview(&footprint);
+    let settled_note = views::text(
+        mtm,
+        memory.settled_note,
+        9.5,
+        theme::regular(),
+        theme::Ink::Secondary,
+    );
+    left.addArrangedSubview(&settled_note);
+
+    let right = views::vstack(mtm, 5.0);
+    let phase_row = views::hstack(mtm, 6.0);
+    let phase_chip = views::chip(mtm, &memory.phase_label, theme::Ink::Accent);
+    phase_row.addArrangedSubview(&phase_chip.panel);
+    let ceiling = views::text(
+        mtm,
+        &memory.ceiling_label,
+        10.0,
+        theme::regular(),
+        theme::Ink::Tertiary,
+    );
+    right.setAlignment(NSLayoutAttribute::Trailing);
+    right.addArrangedSubview(&phase_row);
+    right.addArrangedSubview(&ceiling);
+
+    upper.addArrangedSubview(&left);
+    upper.addArrangedSubview(&views::spacer(mtm));
+    upper.addArrangedSubview(&right);
+    let upper_host = NSView::new(mtm);
+    upper_host.addSubview(&upper);
+    views::pin(&upper, &upper_host, 10.0, 16.0, 8.0, 16.0);
+    cockpit_stack.addArrangedSubview(&upper_host);
+
+    let bar_host = NSView::new(mtm);
+    let bar = views::Bar::new(mtm, memory.ratio, 0);
+    bar_host.addSubview(&bar);
+    views::pin(&bar, &bar_host, 0.0, 16.0, 8.0, 16.0);
+    cockpit_stack.addArrangedSubview(&bar_host);
+    cockpit_stack.addArrangedSubview(&views::rule(mtm, 0.0));
+
+    let stats = views::hstack(mtm, 0.0);
+    stats.setDistribution(objc2_app_kit::NSStackViewDistribution::FillEqually);
+    let stat_defs: [(&str, &str); 4] = [
+        ("Lifetime peak", &memory.peak),
+        ("Resident", &memory.resident),
+        ("CPU", &memory.cpu),
+        ("Open files", &memory.open_files),
+    ];
+    let mut stat_values = Vec::new();
+    for (index, (label, value)) in stat_defs.iter().enumerate() {
+        let column = views::vstack(mtm, 2.0);
+        column.setEdgeInsets(NSEdgeInsets {
+            top: 0.0,
+            left: if index > 0 { 15.0 } else { 0.0 },
+            bottom: 0.0,
+            right: 0.0,
+        });
+        if index > 0 {
+            let divider = views::Panel::new(mtm, views::PanelStyle::Hairline);
+            column.addSubview(&divider);
+            divider.setTranslatesAutoresizingMaskIntoConstraints(false);
+            divider
+                .leadingAnchor()
+                .constraintEqualToAnchor(&column.leadingAnchor())
+                .setActive(true);
+            divider
+                .centerYAnchor()
+                .constraintEqualToAnchor(&column.centerYAnchor())
+                .setActive(true);
+            divider
+                .widthAnchor()
+                .constraintEqualToConstant(1.0)
+                .setActive(true);
+            divider
+                .heightAnchor()
+                .constraintEqualToConstant(30.0)
+                .setActive(true);
+        }
+        let label = views::text(mtm, label, 9.5, theme::medium(), theme::Ink::Tertiary);
+        let value = views::monospaced(mtm, value, 13.0, theme::semibold(), theme::Ink::Primary);
+        column.addArrangedSubview(&label);
+        column.addArrangedSubview(&value);
+        stats.addArrangedSubview(&column);
+        stat_values.push(value);
+    }
+    let stats_host = NSView::new(mtm);
+    stats_host.addSubview(&stats);
+    views::pin(&stats, &stats_host, 6.0, 18.0, 6.0, 18.0);
+    views::add_full(&cockpit_stack, &stats_host);
+    views::add_full(&page, &cockpit);
+    page.setCustomSpacing_afterView(16.0, &cockpit);
+
+    // Subsystem breakdown -----------------------------------------------------------------------
+    let header_row = views::hstack(mtm, 10.0);
+    let breakdown_header = views::section_header(mtm, "Subsystem Breakdown");
+    let updated = views::text(
+        mtm,
+        memory.refresh_note,
+        10.0,
+        theme::regular(),
+        theme::Ink::Tertiary,
+    );
+    let refresh = views::push_button(mtm, "Refresh", controller, objc2::sel!(refreshMemory:));
+    header_row.addArrangedSubview(&breakdown_header);
+    header_row.addArrangedSubview(&views::spacer(mtm));
+    header_row.addArrangedSubview(&updated);
+    header_row.addArrangedSubview(&refresh);
+    page.addArrangedSubview(&header_row);
+    page.setCustomSpacing_afterView(6.0, &header_row);
+
+    let (breakdown, breakdown_stack) = views::card(mtm);
+    let mut sub_bars = Vec::new();
+    let mut sub_values = Vec::new();
+    for (index, row) in memory.subsystems.iter().enumerate() {
+        if index > 0 {
+            breakdown_stack.addArrangedSubview(&views::rule(mtm, 16.0));
+        }
+        let row_host = views::hstack(mtm, 12.0);
+        let name_label = views::text(mtm, row.label, 12.0, theme::regular(), theme::Ink::Primary);
+        name_label
+            .widthAnchor()
+            .constraintEqualToConstant(128.0)
+            .setActive(true);
+        let role = match row.tone {
+            glance_core::settings::SubsystemTone::Heap => 1,
+            glance_core::settings::SubsystemTone::Artwork => 2,
+            glance_core::settings::SubsystemTone::Shelf => 3,
+            glance_core::settings::SubsystemTone::Runtime => 4,
+            glance_core::settings::SubsystemTone::Gpu => 5,
+        };
+        let bar = views::Bar::new(mtm, f64::from(row.fraction_milli) / 1000.0, role);
+        let value_ink = if row.primary_value {
+            theme::Ink::Primary
+        } else {
+            theme::Ink::Secondary
+        };
+        let value_label = views::monospaced(mtm, &row.value, 11.0, theme::medium(), value_ink);
+        value_label
+            .widthAnchor()
+            .constraintEqualToConstant(64.0)
+            .setActive(true);
+        value_label.setAlignment(objc2_app_kit::NSTextAlignment::Right);
+        row_host.addArrangedSubview(&name_label);
+        row_host.addArrangedSubview(&bar);
+        row_host.addArrangedSubview(&value_label);
+        let host = NSView::new(mtm);
+        host.addSubview(&row_host);
+        views::pin(&row_host, &host, 4.0, 14.0, 4.0, 14.0);
+        host.heightAnchor()
+            .constraintGreaterThanOrEqualToConstant(24.0)
+            .setActive(true);
+        breakdown_stack.addArrangedSubview(&host);
+        sub_bars.push(bar);
+        sub_values.push(value_label);
+    }
+    views::add_full(&page, &breakdown);
+    page.setCustomSpacing_afterView(12.0, &breakdown);
+
+    // Footer ------------------------------------------------------------------------------------
+    let ledger = views::budget_ledger(mtm);
+    views::add_full(&page, &ledger.view);
+    page.setCustomSpacing_afterView(8.0, &ledger.view);
+
+    let footer = views::hstack(mtm, 14.0);
+    let footer_left = views::vstack(mtm, 2.0);
+    let park_caption = views::text(
+        mtm,
+        "Frees cached memory and parks the driver.",
+        9.5,
+        theme::regular(),
+        theme::Ink::Secondary,
+    );
+    let park_caption_detail = views::text(
+        mtm,
+        "Glance reopens instantly.",
+        9.5,
+        theme::regular(),
+        theme::Ink::Secondary,
+    );
+    let delta = views::text(
+        mtm,
+        &format!(
+            "Unaccounted Δ {:+} KB since open · growth is the leak signal.",
+            memory.unaccounted_delta_kb
+        ),
+        9.0,
+        theme::regular(),
+        theme::Ink::Tertiary,
+    );
+    footer_left.addArrangedSubview(&park_caption);
+    footer_left.addArrangedSubview(&park_caption_detail);
+    footer_left.addArrangedSubview(&delta);
+    let (park, park_button) = views::primary_button(
+        mtm,
+        "Trim & Park Now",
+        Some("parkingsign"),
+        controller,
+        objc2::sel!(trimAndPark:),
+        "Frees cached memory and parks the driver. Glance reopens instantly.",
+    );
+    footer.addArrangedSubview(&footer_left);
+    footer.addArrangedSubview(&views::spacer(mtm));
+    footer.addArrangedSubview(&park);
+    views::add_full(&page, &footer);
+
+    let active_ledger = memory
+        .ledger
+        .iter()
+        .position(|item| item.active)
+        .unwrap_or(1);
+    views::set_ledger_active(&ledger.dots, &ledger.labels, active_ledger);
+
+    let view = page_document(mtm, &page);
+    (
+        view,
+        MemoryPane {
+            footprint,
+            settled_note,
+            phase_chip,
+            ceiling,
+            bar,
+            peak: stat_values[0].clone(),
+            resident: stat_values[1].clone(),
+            cpu: stat_values[2].clone(),
+            open_files: stat_values[3].clone(),
+            sub_values,
+            sub_bars,
+            updated,
+            refresh,
+            park_caption,
+            park_caption_detail,
+            delta,
+            park_button,
+            ledger_dots: ledger.dots,
+            ledger_labels: ledger.labels,
+            focus_chain: Vec::new(),
+        },
+    )
+}
+
+/// Rebuilds a popup's titles only when the display list actually changed.
+pub fn sync_popup_items(popup: &NSPopUpButton, labels: &[String], selected: usize) {
+    let current: Vec<String> = (0..popup.numberOfItems())
+        .map(|index| popup.itemTitleAtIndex(index).to_string())
+        .collect();
+    if current != labels {
+        popup.removeAllItems();
+        for label in labels {
+            popup.addItemWithTitle(&NSString::from_str(label));
+        }
+    }
+    let selected = selected.min(labels.len().saturating_sub(1));
+    popup.selectItemAtIndex(selected as isize);
+}
+
+/// Applies the full live snapshot to the General pane.
+pub fn update_general(
+    pane: &GeneralPane,
+    session: &SettingsSession,
+    reduced: bool,
+    motion: MotionPresentation,
+    display_labels: &[String],
+    selected_display: usize,
+) {
+    let cfg = session.model().config();
+    sync_popup_items(&pane.display_popup, display_labels, selected_display);
+    pane.auto_switch.set_state_value(cfg.auto_switch_display);
+    let fullscreen_index = match cfg.fullscreen_auto_hide {
+        FullscreenAutoHide::Never => 0,
+        FullscreenAutoHide::NowPlayingOnly => 1,
+        FullscreenAutoHide::AnyApp => 2,
+    };
+    pane.fullscreen.setSelectedSegment(fullscreen_index);
+    pane.hover_slider.setDoubleValue(cfg.hover_delay_ms as f64);
+    pane.hover_value
+        .set_text(&format!("{} ms", cfg.hover_delay_ms));
+    let dormant_index = DEEP_DORMANT_PRESETS_SECS
+        .iter()
+        .position(|secs| *secs == cfg.deep_dormant_secs)
+        .unwrap_or(2);
+    pane.dormant_popup.selectItemAtIndex(dormant_index as isize);
+    let motion_index = match motion.tier {
+        MotionSpeedTier::Calm => 0,
+        MotionSpeedTier::Balanced => 1,
+        MotionSpeedTier::Snappy => 2,
+    };
+    pane.motion_control.setSelectedSegment(motion_index);
+    pane.motion_control.setEnabled(!reduced);
+    pane.motion_value.set_text(&motion.speed_label);
+    pane.motion_value.set_ink(if reduced {
+        theme::Ink::Tertiary
+    } else {
+        theme::Ink::Primary
+    });
+    pane.preview.setEnabled(!reduced);
+    pane.motion_caption.set_text(motion.caption);
+    pane.capture.set_state_value(cfg.exclude_from_capture);
+    pane.menubar.set_state_value(cfg.show_menu_bar_icon);
+}
+
+/// Applies the live Media & Calendar snapshot.
+pub fn update_media(pane: &MediaPane, session: &SettingsSession) {
+    let cfg = session.model().config();
+    let helper = media_helper_presentation(session.model().media_helper());
+    let calendar = calendar_presentation(session.model().calendar_auth());
+    pane.media_switch
+        .set_state_value(cfg.universal_media_remote);
+    views::set_chip(&pane.helper_chip, &helper.status_label, helper.tone);
+    pane.calendar_switch.set_state_value(cfg.calendar_enabled);
+    views::set_chip(&pane.auth_chip, calendar.status_label, calendar.tone);
+    pane.calendar_cta
+        .setTitle(&NSString::from_str(calendar.call_to_action_label));
+    pane.calendar_cta.setHidden(matches!(
+        calendar.call_to_action,
+        glance_core::settings::CalendarCallToAction::Hidden
+    ));
+    pane.calendar_note.set_text(calendar.note);
+}
+
+/// Applies the live Memory snapshot.
+pub fn update_memory(pane: &MemoryPane, session: &SettingsSession) {
+    let memory = memory_presentation(session);
+    pane.footprint.set_text(&memory.footprint_label);
+    pane.footprint.set_ink(if memory.measuring {
+        theme::Ink::Secondary
+    } else {
+        theme::Ink::Primary
+    });
+    pane.settled_note.set_text(memory.settled_note);
+    views::set_chip(&pane.phase_chip, &memory.phase_label, StatusTone::Accent);
+    pane.ceiling.set_text(&memory.ceiling_label);
+    pane.bar.set_fraction(memory.ratio);
+    pane.peak.set_text(&memory.peak);
+    pane.resident.set_text(&memory.resident);
+    pane.cpu.set_text(&memory.cpu);
+    pane.open_files.set_text(&memory.open_files);
+    for (index, row) in memory.subsystems.iter().enumerate() {
+        if let Some(value) = pane.sub_values.get(index) {
+            value.set_text(&row.value);
+        }
+        if let Some(bar) = pane.sub_bars.get(index) {
+            bar.set_fraction(f64::from(row.fraction_milli) / 1000.0);
+        }
+    }
+    pane.updated.set_text(memory.refresh_note);
+    let active = memory
+        .ledger
+        .iter()
+        .position(|item| item.active)
+        .unwrap_or(1);
+    views::set_ledger_active(&pane.ledger_dots, &pane.ledger_labels, active);
+    pane.delta.set_text(&format!(
+        "Unaccounted Δ {:+} KB since open · growth is the leak signal.",
+        memory.unaccounted_delta_kb
+    ));
+    let _ = BUDGET_LEDGER_LABELS;
+    let _ = V1MemoryCeilings::DEEP_DORMANT_MB;
+    let _ = pane.refresh;
+    let _ = pane.park_button;
+    let _ = pane.park_caption;
+    let _ = pane.park_caption_detail;
+}

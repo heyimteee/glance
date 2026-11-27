@@ -58,127 +58,65 @@ use glance_core::shelf::decode_base64;
 use glance_core::shelf::{ShelfEntry, ShelfStore, ThumbnailImage};
 use glance_core::telemetry::{
     GATE_PEAK_CAPTURE_MB, GATE_PEAK_SAMPLE_MS, GATE_SETTLE_MIN_MS, GATE_SETTLE_STEP_MS, GateMode,
-    MemoryTelemetry, PeakSample, ReleaseGateMetrics, SettleSample, StagePeak, StageSettlement,
-    artwork_rgba_bytes, shelf_thumbnail_bytes,
+    PeakSample, ReleaseGateMetrics, SettleSample, StagePeak, StageSettlement, artwork_rgba_bytes,
+    shelf_thumbnail_bytes,
 };
 use glance_ui::notch_shell::{self, NotchShellState};
-use glance_ui::settings::{self as settings_ui, SETTINGS_WINDOW_SIZE, SettingsWindowState};
 use rune::{
     Align, AnyWindowSpec, App, AppHandle, AppSpec, DisplayTarget, GpuBackend, KeyPolicy,
     NativeDisplayId, OverlayHandle, OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement,
-    OverlaySpec, RunOptions, ScreenEdge, Tx, WindowHandle, WindowOptions, WindowSpec,
+    OverlaySpec, RunOptions, ScreenEdge, Tx, WindowOptions, WindowSpec,
 };
 
+#[derive(Clone)]
 struct OpenSettingsWindow {
-    app: AppHandle<SettingsWindowState>,
-    window: WindowHandle,
-}
-
-/// Cross-thread mirror of the Settings window's visibility (its `SettingsModel` lives on the
-/// Rune thread). Each open creates a fresh Rune Host/Runtime and each close finishes and drops
-/// it, so the parked process holds no hidden Settings state.
-static SETTINGS_VISIBLE: AtomicBool = AtomicBool::new(false);
-
-/// Cross-thread mirror of whether the Settings window has an outstanding one-shot telemetry
-/// wake. The release gate asserts this is false after the settle sample, proving no periodic
-/// timer was reintroduced.
-static SETTINGS_PENDING_TIMER: AtomicBool = AtomicBool::new(false);
-
-/// Sentinel for "no settled current footprint yet" in [`SETTINGS_DISPLAYED_MB_BITS`].
-const SETTINGS_DISPLAYED_MEASURING: u64 = u64::MAX;
-
-/// Cross-thread mirror of the value the Memory tab renders as `CURRENT FOOTPRINT`
-/// (`f64::to_bits`, or [`SETTINGS_DISPLAYED_MEASURING`] while measuring). The release gate
-/// asserts the displayed value is settled and within the 55 MB ceiling, not just the process
-/// footprint at the sample instant.
-static SETTINGS_DISPLAYED_MB_BITS: AtomicU64 = AtomicU64::new(SETTINGS_DISPLAYED_MEASURING);
-
-/// Cross-thread mirror of whether the Settings Host/Runtime has been released. `true` until a
-/// host is opened, set `true` by the Rune `on_close` hook, and set `false` when the lazy open
-/// path creates the next host. The release gate waits for this (not just [`SETTINGS_VISIBLE`],
-/// which the close request clears at once) before it samples or reopens.
-static SETTINGS_HOST_CLOSED: AtomicBool = AtomicBool::new(true);
-
-/// Monotonic count of completed Settings `on_close` hooks. The gate uses the delta to prove the
-/// Rune hook ran for a close rather than merely observing an already-closed slot.
-static SETTINGS_HOST_CLOSE_COUNT: AtomicU64 = AtomicU64::new(0);
-
-/// Monotonic identity of each lazily created Settings window. Rune refuses a new window whose
-/// key is still registered (the closed host is dropped at the end of the turn, after a same-turn
-/// reopen is queued), so every recreate gets a generation-qualified key.
-static SETTINGS_WINDOW_GENERATION: AtomicU64 = AtomicU64::new(0);
-
-/// Last on-screen position of the Settings window, in the physical desktop coordinates
-/// [`WindowOptions::position`] takes. The close hook captures it before the host is dropped so a
-/// lazy recreate keeps the place the user dragged it to.
-static SETTINGS_LAST_POSITION: Mutex<Option<(i32, i32)>> = Mutex::new(None);
-
-fn next_settings_window_key(counter: &AtomicU64) -> String {
-    let generation = counter.fetch_add(1, Ordering::Relaxed) + 1;
-    format!("settings-{generation}")
-}
-
-fn settings_last_position() -> Option<(i32, i32)> {
-    SETTINGS_LAST_POSITION
-        .lock()
-        .ok()
-        .and_then(|position| *position)
-}
-
-fn remember_settings_position(window: &WindowHandle) {
-    if let Some(placement) = window.placement()
-        && let Ok(mut position) = SETTINGS_LAST_POSITION.lock()
-    {
-        *position = Some(placement.position);
-    }
-}
-
-fn publish_settings_displayed(state: &SettingsWindowState) {
-    let bits = if SETTINGS_VISIBLE.load(Ordering::Relaxed) {
-        state
-            .displayed_current_mb()
-            .map(f64::to_bits)
-            .unwrap_or(SETTINGS_DISPLAYED_MEASURING)
-    } else {
-        SETTINGS_DISPLAYED_MEASURING
-    };
-    SETTINGS_DISPLAYED_MB_BITS.store(bits, Ordering::Relaxed);
-}
-
-fn settings_displayed_mb() -> Option<f64> {
-    let bits = SETTINGS_DISPLAYED_MB_BITS.load(Ordering::Relaxed);
-    (bits != SETTINGS_DISPLAYED_MEASURING).then(|| f64::from_bits(bits))
-}
-
-fn on_settings_visibility(state: &mut SettingsWindowState, visible: bool, tx: &mut Tx) {
-    let was_visible = SETTINGS_VISIBLE.swap(visible, Ordering::Relaxed);
-    if was_visible != visible {
-        publish_settings_visibility(visible);
-    }
-    settings_ui::on_visibility(state, visible, tx);
-    SETTINGS_PENDING_TIMER.store(state.has_pending_telemetry_timer(), Ordering::Relaxed);
-    publish_settings_displayed(state);
-}
-
-/// Settings `poll` entrypoint that also publishes the one-shot timer state and the displayed
-/// current footprint to the release gate.
-fn poll_settings(state: &mut SettingsWindowState, now: f64, tx: &mut Tx) -> bool {
-    let changed = settings_ui::poll(state, now, tx);
-    SETTINGS_PENDING_TIMER.store(state.has_pending_telemetry_timer(), Ordering::Relaxed);
-    publish_settings_displayed(state);
-    changed
+    status: glance_macos::settings_window::SettingsWindowStatus,
 }
 
 type SettingsWindowSlot = Arc<Mutex<Option<OpenSettingsWindow>>>;
 
+fn settings_visible(settings_slot: &SettingsWindowSlot) -> bool {
+    settings_slot
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|open| open.status.is_visible()))
+        .unwrap_or(false)
+}
+
+fn settings_status(
+    settings_slot: &SettingsWindowSlot,
+) -> Option<glance_macos::settings_window::SettingsWindowStatus> {
+    settings_slot
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|open| open.status.clone()))
+}
+
+fn settings_displayed_mb(settings_slot: &SettingsWindowSlot) -> Option<f64> {
+    settings_status(settings_slot).and_then(|status| status.displayed_mb())
+}
+
+/// Cross-thread mirror of whether the native Settings window is open. The controller owns the
+/// real state; this flag only tells the notch whether to pause its short GPU release.
+static SETTINGS_VISIBLE: AtomicBool = AtomicBool::new(false);
+
+/// Cross-thread mirror of whether the native Settings window exists. `true` until a window is
+/// created, set `true` by the close callback, and set `false` on the next lazy open.
+static SETTINGS_HOST_CLOSED: AtomicBool = AtomicBool::new(true);
+
+/// Monotonic count of completed Settings close callbacks.
+static SETTINGS_HOST_CLOSE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic identity of each lazily created Settings window.
+static SETTINGS_WINDOW_GENERATION: AtomicU64 = AtomicU64::new(0);
+
 thread_local! {
-    static ACTIVE_SETTINGS_SLOT: RefCell<Option<SettingsWindowSlot>> = const { RefCell::new(None) };
     /// The notch overlay handle, so Settings visibility can pause/resume the short GPU release
     /// without threading a handle through every Settings callback.
     static ACTIVE_OVERLAY: RefCell<Option<OverlayHandle<NotchShellState>>> = const { RefCell::new(None) };
 }
 
-/// Tells the notch whether Settings is sharing its Rune device.
+/// Tells the notch whether Settings is open.
 fn publish_settings_visibility(open: bool) {
     let overlay =
         ACTIVE_OVERLAY.with(|slot| slot.try_borrow().ok().and_then(|guard| guard.clone()));
@@ -1028,110 +966,6 @@ fn notch_app_spec() -> AppSpec<NotchShellState> {
     }
 }
 
-fn sample_settings_displays() -> Vec<DisplayGeometry> {
-    vec![
-        DisplayGeometry {
-            uuid: "SCENE-MBP-14".into(),
-            display_id: 1,
-            name: Some("Built-in Liquid Retina XDR".into()),
-            frame: Rect::new(0.0, 0.0, 1512.0, 982.0),
-            visible_frame: Rect::new(0.0, 38.0, 1512.0, 944.0),
-            scale: 2.0,
-            safe_area_top: 38.0,
-            aux_top_left_width: 646.0,
-            aux_top_right_width: 646.0,
-            is_primary: true,
-        },
-        DisplayGeometry {
-            uuid: "SCENE-STUDIO-27".into(),
-            display_id: 2,
-            name: Some("Studio Display".into()),
-            frame: Rect::new(1512.0, 0.0, 2560.0, 1440.0),
-            visible_frame: Rect::new(1512.0, 25.0, 2560.0, 1415.0),
-            scale: 2.0,
-            safe_area_top: 0.0,
-            aux_top_left_width: 0.0,
-            aux_top_right_width: 0.0,
-            is_primary: false,
-        },
-    ]
-}
-
-fn sample_settings_telemetry(phase: NotchPhase) -> MemoryTelemetry {
-    const MIB: u64 = 1024 * 1024;
-    let footprint = (15.2 * MIB as f64) as u64;
-    let heap_live = (2.1 * MIB as f64) as u64;
-    let artwork = 123_904;
-    let shelf = 147_456;
-    MemoryTelemetry {
-        footprint_bytes: footprint,
-        footprint_peak_bytes: (32.4 * MIB as f64) as u64,
-        resident_bytes: (24.1 * MIB as f64) as u64,
-        cpu_pct: 0.01,
-        open_fds: 16,
-        heap_live_bytes: heap_live,
-        artwork_bytes: artwork,
-        shelf_thumbnail_bytes: shelf,
-        unaccounted_bytes: Some((footprint - heap_live - artwork - shelf) as i64),
-        phase,
-        sample_seq: 1,
-    }
-}
-
-fn settings_app_spec() -> AppSpec<SettingsWindowState> {
-    AppSpec {
-        title: "Glance Settings",
-        size: SETTINGS_WINDOW_SIZE,
-        min_size: Some(SETTINGS_WINDOW_SIZE),
-        init: SettingsWindowState::default,
-        view: settings_ui::view,
-        scenes: &[
-            ("settings-general", |s| {
-                s.set_for_scene(
-                    SettingsTab::General,
-                    AppConfig::default(),
-                    sample_settings_displays(),
-                    CalendarAuthStatus::Disabled,
-                    NotchPhase::WarmDormant,
-                    sample_settings_telemetry(NotchPhase::WarmDormant),
-                );
-            }),
-            ("settings-media-calendar", |s| {
-                let cfg = AppConfig {
-                    calendar_enabled: true,
-                    ..AppConfig::default()
-                };
-                s.set_for_scene(
-                    SettingsTab::MediaAndCalendar,
-                    cfg,
-                    sample_settings_displays(),
-                    CalendarAuthStatus::NotDetermined,
-                    NotchPhase::CompactPill,
-                    sample_settings_telemetry(NotchPhase::CompactPill),
-                );
-            }),
-            ("settings-memory", |s| {
-                s.set_for_scene(
-                    SettingsTab::MemoryAndPerformance,
-                    AppConfig::default(),
-                    sample_settings_displays(),
-                    CalendarAuthStatus::Authorized,
-                    NotchPhase::DeepDormant,
-                    sample_settings_telemetry(NotchPhase::DeepDormant),
-                );
-            }),
-        ],
-        fonts: &[],
-        families: (
-            "-apple-system, BlinkMacSystemFont, sans-serif",
-            "SF Mono, Menlo, monospace",
-        ),
-        setup: None,
-        poll: Some(poll_settings),
-        on_key: Some(settings_ui::on_key),
-    }
-}
-
 const fn encode_phase(phase: NotchPhase) -> u8 {
     match phase {
         NotchPhase::WarmDormant => 0,
@@ -1218,49 +1052,9 @@ fn trim_ephemeral_caches() {
     glance_macos::memory::request_malloc_trim(200);
 }
 
-fn on_settings_close(state: &mut SettingsWindowState, tx: &mut Tx) {
-    // Cooperatively hand activation back to the app Settings was opened from. A user switch
-    // already invalidated the session, so this is a no-op in that case. Runs while Glance is
-    // still active so `yieldActivation` + the previous app's `activate` are allowed.
-    glance_macos::focus::end_settings_focus();
-    SETTINGS_VISIBLE.store(false, Ordering::Relaxed);
-    publish_settings_visibility(false);
-    SETTINGS_PENDING_TIMER.store(false, Ordering::Relaxed);
-    SETTINGS_DISPLAYED_MB_BITS.store(SETTINGS_DISPLAYED_MEASURING, Ordering::Relaxed);
-    settings_ui::on_close(state, tx);
-    ACTIVE_SETTINGS_SLOT.with(|slot| {
-        if let Ok(guard) = slot.try_borrow()
-            && let Some(shared) = guard.as_ref()
-            && let Ok(mut open) = shared.lock()
-        {
-            if let Some(window) = open.as_ref() {
-                remember_settings_position(&window.window);
-            }
-            *open = None;
-        }
-    });
-    SETTINGS_HOST_CLOSED.store(true, Ordering::Relaxed);
-    SETTINGS_HOST_CLOSE_COUNT.fetch_add(1, Ordering::Relaxed);
-    glance_macos::memory::request_malloc_trim(200);
-}
-
 fn close_open_settings(settings_slot: &SettingsWindowSlot) {
-    let open = settings_slot.lock().ok().and_then(|guard| {
-        guard
-            .as_ref()
-            .map(|open| (open.app.clone(), open.window.clone()))
-    });
-    if let Some((app, window)) = open {
-        SETTINGS_VISIBLE.store(false, Ordering::Relaxed);
-        publish_settings_visibility(false);
-        SETTINGS_PENDING_TIMER.store(false, Ordering::Relaxed);
-        SETTINGS_DISPLAYED_MB_BITS.store(SETTINGS_DISPLAYED_MEASURING, Ordering::Relaxed);
-        app.update(settings_ui::on_close);
-        // Close, not hide: the Settings App is created without `keep_running`, so Rune runs
-        // `on_settings_close` and finishes the host. The event loop then drops the Host and its
-        // Runtime (SettingsWindowState, retained tree, scene, text state). The next open takes
-        // the lazy `App::new` + `open_window` path again; `SETTINGS_HOST_CLOSED` proves it.
-        window.close();
+    if settings_status(settings_slot).is_some() {
+        glance_macos::settings_window::close_active();
     }
 }
 
@@ -1268,25 +1062,17 @@ fn sync_open_settings_from_overlay(
     overlay: &OverlayHandle<NotchShellState>,
     settings_slot: &SettingsWindowSlot,
 ) {
-    let open_app = settings_slot
-        .lock()
-        .ok()
-        .and_then(|guard| guard.as_ref().map(|open| open.app.clone()));
-    let Some(target_settings) = open_app else {
+    if settings_status(settings_slot).is_none() {
         return;
-    };
+    }
     overlay.update(move |state, _tx| {
         let machine = state.machine();
-        let cfg = machine.app_config().clone();
-        let displays = machine.connected_displays().to_vec();
-        let cal_auth = machine.calendar().auth_status();
-        let phase = machine.phase();
-        let media_helper = machine.media().helper_info().clone();
-        target_settings.update(move |settings, _tx| {
-            settings
-                .model_mut()
-                .sync_from_notch(cfg, displays, cal_auth, phase);
-            settings.model_mut().sync_media_helper(media_helper);
+        glance_macos::settings_window::sync(glance_macos::settings_window::SettingsSync {
+            config: machine.app_config().clone(),
+            displays: machine.connected_displays().to_vec(),
+            calendar_auth: machine.calendar().auth_status(),
+            phase: machine.phase(),
+            media_helper: machine.media().helper_info().clone(),
         });
     });
 }
@@ -1319,6 +1105,7 @@ fn open_or_focus_settings_from_overlay(
     tab: SettingsTab,
 ) {
     let slot = Arc::clone(settings_slot);
+    let slot_for_close = Arc::clone(settings_slot);
     let phase_atomic = Arc::clone(live_phase);
     let action_overlay = overlay.clone();
     let open_mode = settings_open_mode();
@@ -1330,67 +1117,9 @@ fn open_or_focus_settings_from_overlay(
         let phase = machine.phase();
         let media_helper = machine.media().helper_info().clone();
 
-        if let Ok(mut guard) = slot.lock() {
-            if let Some(existing) = guard.as_ref() {
-                SETTINGS_VISIBLE.store(true, Ordering::Relaxed);
-                SETTINGS_HOST_CLOSED.store(false, Ordering::Relaxed);
-                existing.app.update(move |settings, tx| {
-                    settings
-                        .model_mut()
-                        .sync_from_notch(cfg, displays, cal_auth, phase);
-                    settings.model_mut().sync_media_helper(media_helper);
-                    settings.open_on_tab(tab, tx);
-                    // Publish the fresh open state now: the show notification that follows is
-                    // the same open, and the release gate must never read a stale timer/readout.
-                    SETTINGS_PENDING_TIMER
-                        .store(settings.has_pending_telemetry_timer(), Ordering::Relaxed);
-                    publish_settings_displayed(settings);
-                });
-                if open_mode.should_focus() {
-                    // Capture the user's app before Settings activates Glance; closing hands
-                    // activation back cooperatively unless the user switched meanwhile.
-                    glance_macos::focus::begin_settings_focus();
-                    existing.window.show();
-                    existing.window.focus();
-                } else {
-                    // Background/gate open: show only, never activate or capture.
-                    existing.window.show();
-                }
-                return;
-            }
-
-            // Instantiate Settings 100% lazily on first open and on every reopen (0 MB at
-            // startup). The App is created without `keep_running`, so `window.close()` finishes
-            // the Host and drops its Runtime; `.release_gpu_when_closed()` still gives back the
-            // NSWindow, CAMetalLayer, IOSurface and Gpu at once. The next open rebuilds from
-            // `settings_app_spec()`; `SETTINGS_HOST_CLOSED` proves the old Host is gone first.
-            let settings_key = next_settings_window_key(&SETTINGS_WINDOW_GENERATION);
-            let settings_app = App::new(settings_app_spec())
-                .release_gpu_when_closed()
-                .gpu_backend(GpuBackend::Metal)
-                // The borderless window needs explicit drag-region scoping for Rune's
-                // `.window_drag()` header, and AppKit needs `setMovable` on every native
-                // creation (borderless windows default to non-movable).
-                .chrome(rune::Chrome {
-                    drag_regions: true,
-                    ..rune::Chrome::DEFAULT
-                })
-                .on_window(|window| {
-                    #[cfg(target_os = "macos")]
-                    {
-                        let _ = glance_macos::window::enable_settings_window_movement(
-                            window.window_number(),
-                        );
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    let _ = window;
-                })
-                .on_close(on_settings_close)
-                .on_visibility(on_settings_visibility);
-            let app_handle = settings_app.handle();
-
-            let sink_overlay = action_overlay.clone();
-            let action_sink = Arc::new(move |action: SettingsAction| match action {
+        let sink_overlay = action_overlay.clone();
+        let action_sink: glance_core::settings::SettingsActionSink =
+            Arc::new(move |action: SettingsAction| match action {
                 SettingsAction::ConfigChanged(cfg) => {
                     sink_overlay.update(move |state, tx| {
                         let _ = state.dispatch(PlatformEvent::ConfigUpdated(cfg), tx);
@@ -1408,76 +1137,106 @@ fn open_or_focus_settings_from_overlay(
                 }
             });
 
-            let sampler_start = Instant::now();
-            let prev_cpu: Arc<Mutex<Option<(f64, f64)>>> = Arc::new(Mutex::new(None));
-            let sampler_phase = Arc::clone(&phase_atomic);
-            let telemetry_sampler = Arc::new(move |_fallback_phase: NotchPhase, seq: u64| {
+        let sampler_start = Instant::now();
+        let prev_cpu: Arc<Mutex<Option<(f64, f64)>>> = Arc::new(Mutex::new(None));
+        let sampler_phase = Arc::clone(&phase_atomic);
+        let telemetry_sampler: glance_core::settings::SettingsTelemetrySampler = {
+            let prev_cpu = Arc::clone(&prev_cpu);
+            Arc::new(move |_fallback_phase: NotchPhase, seq: u64| {
                 let live = decode_phase(sampler_phase.load(Ordering::Relaxed));
                 let now_secs = sampler_start.elapsed().as_secs_f64();
-                let prev = prev_cpu.lock().ok().and_then(|g| *g);
+                let prev = prev_cpu.lock().ok().and_then(|guard| *guard);
                 let (sample, next_prev) =
                     glance_macos::memory::sample_procwatch_telemetry(prev, now_secs, live, seq);
                 if let Ok(mut cpu_guard) = prev_cpu.lock() {
                     *cpu_guard = Some(next_prev);
                 }
                 sample
-            });
+            })
+        };
+        let light_sampler: glance_core::settings::SettingsLightSampler = {
+            let prev_cpu = Arc::clone(&prev_cpu);
+            Arc::new(move || {
+                let now_secs = sampler_start.elapsed().as_secs_f64();
+                let usage = procwatch::usage();
+                let metrics = glance_macos::memory::current_process_metrics();
+                let cpu_pct = match (
+                    prev_cpu.lock().ok().and_then(|guard| *guard),
+                    metrics.map(|metrics| metrics.cpu_seconds),
+                ) {
+                    (Some((prev_cpu_s, prev_time_s)), Some(cpu_s)) if now_secs > prev_time_s => {
+                        ((cpu_s - prev_cpu_s).max(0.0) / (now_secs - prev_time_s)) * 100.0
+                    }
+                    _ => 0.0,
+                };
+                if let Some(metrics) = metrics
+                    && let Ok(mut guard) = prev_cpu.lock()
+                {
+                    *guard = Some((metrics.cpu_seconds, now_secs));
+                }
+                glance_core::settings::SettingsLightUsage {
+                    footprint_bytes: usage.footprint.unwrap_or(0),
+                    footprint_peak_bytes: usage.footprint_peak.unwrap_or(0),
+                    resident_bytes: usage.resident.unwrap_or(0),
+                    cpu_pct,
+                    open_fds: usage.fds.unwrap_or(0),
+                }
+            })
+        };
 
-            let close_slot = Arc::clone(&slot);
-            let close_handler = Arc::new(move || {
-                close_open_settings(&close_slot);
-            });
+        let close_slot = Arc::clone(&slot_for_close);
+        let close_handler: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            // Cooperatively hand activation back to the app Settings was opened from. A user
+            // switch already invalidated the session, so this is a no-op in that case.
+            glance_macos::focus::end_settings_focus();
+            SETTINGS_VISIBLE.store(false, Ordering::Relaxed);
+            SETTINGS_HOST_CLOSED.store(true, Ordering::Relaxed);
+            SETTINGS_HOST_CLOSE_COUNT.fetch_add(1, Ordering::Relaxed);
+            publish_settings_visibility(false);
+            if let Ok(mut guard) = close_slot.lock() {
+                *guard = None;
+            }
+            glance_macos::memory::request_malloc_trim(200);
+        });
 
-            SETTINGS_VISIBLE.store(true, Ordering::Relaxed);
+        let is_new_window = settings_status(&slot).is_none();
+        if is_new_window {
+            SETTINGS_WINDOW_GENERATION.fetch_add(1, Ordering::Relaxed);
             SETTINGS_HOST_CLOSED.store(false, Ordering::Relaxed);
-            app_handle.update(move |settings, tx| {
-                settings.set_action_sink(action_sink);
-                settings.set_telemetry_sampler(telemetry_sampler);
-                settings.set_close_handler(close_handler);
-                settings
-                    .model_mut()
-                    .sync_from_notch(cfg, displays, cal_auth, phase);
-                settings.model_mut().sync_media_helper(media_helper);
-                settings.open_on_tab(tab, tx);
-                SETTINGS_PENDING_TIMER
-                    .store(settings.has_pending_telemetry_timer(), Ordering::Relaxed);
-                publish_settings_displayed(settings);
-            });
-
-            // Frameless Soft Studio window (`borderless: true`): follows the system light/dark
-            // appearance with an integrated drag header + close control while avoiding macOS 27's
-            // one-time Liquid Glass NSTitlebarView / SwiftUI chrome overhead (~6 MB).
-            let focused = open_mode.should_focus();
-            let spec = WindowSpec::from_app(settings_key, settings_app).options(WindowOptions {
-                visible: focused,
-                borderless: true,
-                position: settings_last_position(),
-                min_size: Some(SETTINGS_WINDOW_SIZE),
-                max_size: Some(SETTINGS_WINDOW_SIZE),
-                resizable: false,
-                ..Default::default()
-            });
-            // Capture before the first window is created: `visible: true` may make AppKit
-            // order it in, and a background open must not activate at all.
-            if focused {
-                glance_macos::focus::begin_settings_focus();
+        }
+        let request = glance_macos::settings_window::SettingsRequest {
+            config: cfg,
+            displays,
+            calendar_auth: cal_auth,
+            phase,
+            media_helper,
+            tab,
+            action_sink,
+            telemetry_sampler,
+            light_sampler,
+            on_close: close_handler,
+        };
+        match glance_macos::settings_window::open_or_focus(
+            request,
+            open_mode.should_focus(),
+            glance_macos::settings_window::last_position(),
+        ) {
+            Ok(status) => {
+                SETTINGS_VISIBLE.store(true, Ordering::Relaxed);
+                SETTINGS_HOST_CLOSED.store(false, Ordering::Relaxed);
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(OpenSettingsWindow { status });
+                }
             }
-            let window = rune::open_window(spec);
-            if focused {
-                window.focus();
-            } else {
-                // Background/gate: create hidden, then order in without activation or keys.
-                window.show();
+            Err(err) => {
+                eprintln!("glance: failed to open native Settings window: {err}");
+                SETTINGS_HOST_CLOSED.store(true, Ordering::Relaxed);
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = None;
+                }
             }
-            *guard = Some(OpenSettingsWindow {
-                app: app_handle,
-                window,
-            });
         }
     });
-    // `SETTINGS_VISIBLE` is set inside the open update, before AppKit reports visibility, so
-    // the notch must be told explicitly: an open Settings window shares its Rune device and
-    // must pause the short GPU release.
     publish_settings_visibility(true);
 }
 
@@ -2116,14 +1875,7 @@ fn with_lazy_airdrop(
 }
 
 fn on_quit(_state: &mut (), _tx: &mut Tx) {
-    ACTIVE_SETTINGS_SLOT.with(|slot| {
-        if let Ok(mut guard) = slot.try_borrow_mut()
-            && let Some(shared) = guard.take()
-            && let Ok(mut open) = shared.lock()
-        {
-            *open = None;
-        }
-    });
+    glance_macos::settings_window::close_active();
     #[cfg(target_os = "macos")]
     {
         glance_macos::drop::shutdown_drop_cache();
@@ -2200,9 +1952,6 @@ fn install_overlay_drop_target(
 fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
     let live_phase = Arc::new(AtomicU8::new(encode_phase(NotchPhase::WarmDormant)));
     let settings_slot: SettingsWindowSlot = Arc::new(Mutex::new(None));
-    ACTIVE_SETTINGS_SLOT.with(|slot| {
-        *slot.borrow_mut() = Some(Arc::clone(&settings_slot));
-    });
     let (config_store, initial_config) = load_runtime_config();
     let shelf_store = load_runtime_shelf_store();
 
@@ -2322,6 +2071,147 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                 glance_macos::media_time::apply_media_time_update,
             ));
         });
+    }
+
+    // Test-only native Settings QA: `GLANCE_SETTINGS_QA_DIR` opens the real window, captures
+    // the audited light/dark pane set at 720 and 1100 pt, closes it, and quits. Never enabled in
+    // normal runs.
+    #[cfg(target_os = "macos")]
+    let qa_dir = std::env::var("GLANCE_SETTINGS_QA_DIR").ok().or_else(|| {
+        let args: Vec<String> = std::env::args().collect();
+        args.iter()
+            .position(|arg| arg == "--settings-qa-dir")
+            .and_then(|index| args.get(index + 1).cloned())
+    });
+    #[cfg(target_os = "macos")]
+    let measure_settings = std::env::var_os("GLANCE_SETTINGS_MEASURE").is_some();
+    #[cfg(target_os = "macos")]
+    if let Some(dir) = qa_dir {
+        let qa_overlay = overlay.clone();
+        let qa_slot = Arc::clone(&settings_slot);
+        let qa_app = app_handle.clone();
+        if let Err(err) = std::thread::Builder::new()
+            .name("glance-settings-qa".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_millis(1500));
+                if measure_settings {
+                    // Warm the notch's Metal path once, then park it, matching a live session
+                    // that has used the overlay before opening Settings.
+                    qa_overlay.update(|state, tx| {
+                        let _ = state.dispatch(PlatformEvent::ToggleNotch, tx);
+                    });
+                    std::thread::sleep(Duration::from_secs(2));
+                    qa_overlay.update(|state, tx| {
+                        let _ = state.dispatch(PlatformEvent::ForceDeepDormant, tx);
+                    });
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+                qa_overlay.update(|state, tx| {
+                    let _ = state
+                        .dispatch(PlatformEvent::TrayAction(TrayAction::OpenMemoryMonitor), tx);
+                });
+                let ready_start = Instant::now();
+                while ready_start.elapsed() < Duration::from_secs(4) {
+                    if settings_status(&qa_slot).is_some_and(|status| status.is_ready()) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if measure_settings {
+                    println!("GLANCE_SETTINGS_MEASURE READY pid={}", std::process::id());
+                    std::thread::sleep(Duration::from_secs(10));
+                    println!("GLANCE_SETTINGS_MEASURE redraw");
+                    qa_overlay.update(|_state, _tx| {
+                        glance_macos::settings_window::qa_redraw();
+                    });
+                    std::thread::sleep(Duration::from_secs(1));
+                    println!("GLANCE_SETTINGS_MEASURE pane=general");
+                    qa_overlay.update(|_state, _tx| {
+                        glance_macos::settings_window::qa_select_pane(0);
+                    });
+                    std::thread::sleep(Duration::from_secs(1));
+                    println!("GLANCE_SETTINGS_MEASURE pane=media");
+                    qa_overlay.update(|_state, _tx| {
+                        glance_macos::settings_window::qa_select_pane(1);
+                    });
+                    std::thread::sleep(Duration::from_secs(1));
+                    println!("GLANCE_SETTINGS_MEASURE pane=memory");
+                    qa_overlay.update(|_state, _tx| {
+                        glance_macos::settings_window::qa_select_pane(2);
+                    });
+                    std::thread::sleep(Duration::from_secs(10));
+                    println!(
+                        "GLANCE_SETTINGS_MEASURE SETTLED status={:?}",
+                        settings_status(&qa_slot).map(|status| status.displayed_mb())
+                    );
+                    return;
+                }
+                let root = std::path::PathBuf::from(dir);
+                drop(std::fs::create_dir_all(&root));
+                let panes = ["general", "media", "memory"];
+                for (appearance, dark) in [("light", false), ("dark", true)] {
+                    for (index, pane) in panes.iter().enumerate() {
+                        for (size, width, height) in
+                            [("720x500", 720.0, 500.0), ("1100x760", 1100.0, 760.0)]
+                        {
+                            let root = root.clone();
+                            let name = format!("{appearance}-{pane}-{size}");
+                            qa_overlay.update(move |_state, _tx| {
+                                glance_macos::settings_window::qa_set_appearance(dark);
+                                glance_macos::settings_window::qa_select_pane(index);
+                                glance_macos::settings_window::qa_resize(width, height);
+                                glance_macos::settings_window::qa_scroll(false);
+                                let top = root.join(format!("{name}-top.png"));
+                                let _captured = glance_macos::settings_window::qa_capture(
+                                    &top.to_string_lossy(),
+                                );
+                                glance_macos::settings_window::qa_scroll(true);
+                                let bottom = root.join(format!("{name}-bottom.png"));
+                                let _captured = glance_macos::settings_window::qa_capture(
+                                    &bottom.to_string_lossy(),
+                                );
+                            });
+                            std::thread::sleep(Duration::from_millis(280));
+                        }
+                    }
+                }
+                qa_overlay.update(|_state, _tx| {
+                    glance_macos::settings_window::qa_set_appearance(false);
+                    glance_macos::settings_window::qa_select_pane(0);
+                    glance_macos::settings_window::qa_resize(720.0, 500.0);
+                    glance_macos::settings_window::qa_focus("switch");
+                });
+                std::thread::sleep(Duration::from_millis(250));
+                let switch_path = root.join("light-focus-switch-720.png");
+                qa_overlay.update(move |_state, _tx| {
+                    let _captured =
+                        glance_macos::settings_window::qa_capture(&switch_path.to_string_lossy());
+                    glance_macos::settings_window::qa_focus("preview");
+                });
+                std::thread::sleep(Duration::from_millis(250));
+                let preview_path = root.join("light-focus-preview-720.png");
+                qa_overlay.update(move |_state, _tx| {
+                    let _captured =
+                        glance_macos::settings_window::qa_capture(&preview_path.to_string_lossy());
+                    glance_macos::settings_window::qa_select_pane(2);
+                    glance_macos::settings_window::qa_focus("primary");
+                });
+                std::thread::sleep(Duration::from_millis(250));
+                let primary_path = root.join("light-focus-primary-memory-720.png");
+                qa_overlay.update(move |_state, _tx| {
+                    let _captured =
+                        glance_macos::settings_window::qa_capture(&primary_path.to_string_lossy());
+                });
+                qa_overlay.update(|_state, _tx| {
+                    glance_macos::settings_window::close_active();
+                });
+                std::thread::sleep(Duration::from_millis(700));
+                eprintln!("glance: Settings QA captures written to {}", root.display());
+                qa_app.quit();
+            })
+        {
+            eprintln!("glance: failed to spawn Settings QA thread: {err}");
+        }
     }
 
     let mut initial_fullscreen_states = Vec::new();
@@ -3649,10 +3539,7 @@ fn spawn_release_gate(
             }
 
             let settings_ready = |slot: &SettingsWindowSlot| {
-                slot.lock()
-                    .ok()
-                    .and_then(|guard| guard.as_ref().map(|open| open.window.clone()))
-                    .is_some_and(|window| window.is_ready())
+                settings_status(slot).is_some_and(|status| status.is_ready())
             };
 
             let wait_for_settings_ready =
@@ -3693,7 +3580,7 @@ fn spawn_release_gate(
                             timing.first_frame_ms = Some(start.elapsed().as_millis() as u64);
                             timing.generation = SETTINGS_WINDOW_GENERATION.load(Ordering::Relaxed);
                         }
-                        if timing.displayed_ms.is_none() && settings_displayed_mb().is_some() {
+                        if timing.displayed_ms.is_none() && settings_displayed_mb(slot).is_some() {
                             timing.displayed_ms = Some(start.elapsed().as_millis() as u64);
                         }
                         if timing.first_frame_ms.is_some() && timing.displayed_ms.is_some() {
@@ -3705,7 +3592,7 @@ fn spawn_release_gate(
                 };
 
             let settings_slot_open = |slot: &SettingsWindowSlot| {
-                slot.lock().map(|guard| guard.is_some()).unwrap_or(false)
+                settings_status(slot).is_some_and(|status| status.is_open())
             };
 
             let last_settings_close_count =
@@ -3988,8 +3875,9 @@ fn spawn_release_gate(
                 sample_settled("settings_open", settings_early_mb, settings_open_start);
             let settings_open_mb = mb(during_settings.footprint);
             settings_open_peak.finish(settings_open_mb);
-            let settings_displayed_mb = settings_displayed_mb();
-            let settings_idle_no_timer = !SETTINGS_PENDING_TIMER.load(Ordering::Relaxed);
+            let settings_displayed_mb = settings_displayed_mb(&settings_slot);
+            let settings_idle_no_timer = settings_status(&settings_slot)
+                .is_some_and(|status| !status.has_pending_timer());
             let settings_cpu_t0 = snap_now();
             let settings_cpu_clock = Instant::now();
             std::thread::sleep(Duration::from_millis(1000));
@@ -4022,10 +3910,9 @@ fn spawn_release_gate(
             checkpoint("settings_closed", &after_settings);
             focus_probe.check("settings_closed");
 
-            // Second open of the lazily recreated Settings window. Every open pays Rune's
-            // App/Runtime + glyph atlas + AppKit scaffolding now, so this is the warm refill
-            // path (#29/#36) rather than a retained-runtime hover; measure its reopen latency
-            // and the same late settled plateau as the first open.
+            // Second open of the native Settings window. The window, its AppKit views and its
+            // observers are recreated lazily, so this is the warm refill path; measure its
+            // reopen latency and the same late settled plateau as the first open.
             let settings_warm_start = Instant::now();
             focus_probe.check("settings_open_warm_request");
             let settings_open_warm_peak = StagePeakSampler::start("settings_open_warm");
@@ -4078,7 +3965,7 @@ fn spawn_release_gate(
             focus_probe.check("settings_closed_warm");
 
             // Post-warmup baseline for the 10-cycle leak measurement: one full cycle has already
-            // paid every one-time allocation (Metal pools, Settings runtime, Rune atlases).
+            // paid every one-time allocation (Metal pools, AppKit/WindowServer caches).
             let mut churn_baseline_mb = mb(after_settings_warm.footprint);
             let mut churn_baseline_fds = i64::from(after_settings_warm.fds);
 
@@ -4161,7 +4048,7 @@ fn spawn_release_gate(
                     cyc_snap.heap.as_ref().map_or(0.0, |h| mb(h.live.max(0) as u64)),
                     cyc_snap.fds,
                     overlay.window_number(),
-                    SETTINGS_VISIBLE.load(Ordering::Relaxed),
+                    settings_visible(&settings_slot),
                     cyc_stats.totals.presents,
                     cyc_stats.pacing,
                 );
@@ -4255,7 +4142,7 @@ fn spawn_release_gate(
                     mb(cycle_snap.footprint),
                     cycle_snap.heap.as_ref().map_or(0.0, |h| mb(h.live.max(0) as u64)),
                     cycle_snap.fds,
-                    SETTINGS_VISIBLE.load(Ordering::Relaxed),
+                    settings_visible(&settings_slot),
                     overlay.window_number(),
                 );
             }
@@ -4275,11 +4162,10 @@ fn spawn_release_gate(
             );
             last_settings_close_count.set(SETTINGS_HOST_CLOSE_COUNT.load(Ordering::Relaxed));
 
-            // 7. Same-turn close→reopen proof. The close request is queued and the reopen is
-            //    queued as soon as the Rune close hook releases the slot, without the multi-second
-            //    gate wait. Rune has not necessarily dropped the finished host yet; the
-            //    generation-qualified key must let the new host start anyway, and the new host
-            //    must reach its first frame.
+            // 7. Same-turn close→reopen proof. The close request is dispatched to the main
+            //    thread and the reopen is queued as soon as the close callback releases the slot,
+            //    without the multi-second gate wait. The generation-qualified status must let
+            //    the new native window start immediately and reach its first frame.
             let rapid_first_start = Instant::now();
             focus_probe.check("rapid_open_request");
             overlay.update(|state, tx| {
@@ -4587,13 +4473,6 @@ fn main() {
                 .accessory()
                 .gpu_backend(GpuBackend::Metal)
                 .windowless();
-            let settings_app = App::new(settings_app_spec())
-                .keep_running()
-                .release_gpu_when_closed()
-                .gpu_backend(GpuBackend::Metal)
-                .on_close(settings_ui::on_close)
-                .on_visibility(settings_ui::on_visibility);
-
             let notch_spec: AnyWindowSpec = WindowSpec::from_app("notch", app)
                 .options(WindowOptions {
                     transparent: true,
@@ -4601,26 +4480,12 @@ fn main() {
                     ..Default::default()
                 })
                 .boxed();
-
-            let settings_spec: AnyWindowSpec = WindowSpec::from_app("settings", settings_app)
-                .options(WindowOptions {
-                    visible: false,
-                    min_size: Some(SETTINGS_WINDOW_SIZE),
-                    max_size: Some(SETTINGS_WINDOW_SIZE),
-                    resizable: false,
-                    ..Default::default()
-                })
-                .boxed();
-
-            return vec![notch_spec, settings_spec];
+            return vec![notch_spec];
         }
 
-        // Native macOS runtime: ultra-lean windowless root host + notch overlay.
-        // Settings is NOT instantiated at startup (0 MB RAM, 0 MB GPU). The live window opens
-        // lazily with `.release_gpu_when_closed()` and without `.keep_running()`: closing it
-        // finishes the Rune Host/Runtime and immediately releases its NSWindow, CAMetalLayer,
-        // 5.76 MB IOSurface, and Metal device. The headless factory below is separate and keeps
-        // its window for scene/snapshot tooling.
+        // Native macOS runtime: ultra-lean windowless root host + notch overlay. Settings is a
+        // native AppKit window created lazily by `glance_macos::settings_window`; it never
+        // creates a Rune host, Metal device or surface.
         let mut root_app = App::new(native_root_app_spec())
             .accessory()
             .gpu_backend(GpuBackend::Metal)
@@ -4643,57 +4508,5 @@ fn main() {
 
     if RELEASE_GATE_FAILED.load(Ordering::Relaxed) {
         std::process::exit(1);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rune::{Env, Runtime};
-
-    #[test]
-    fn settings_window_keys_are_unique_for_every_lazy_recreate() {
-        let counter = AtomicU64::new(0);
-        let first = next_settings_window_key(&counter);
-        let second = next_settings_window_key(&counter);
-        assert_eq!(first, "settings-1");
-        assert_eq!(second, "settings-2");
-        assert_ne!(
-            first, second,
-            "a same-turn reopen must not reuse the key of the host Rune has not dropped yet"
-        );
-    }
-
-    #[test]
-    fn settings_close_hook_releases_the_slot_and_marks_the_host_closed() {
-        let slot: SettingsWindowSlot = Arc::new(Mutex::new(None));
-        ACTIVE_SETTINGS_SLOT.with(|active| *active.borrow_mut() = Some(Arc::clone(&slot)));
-        let app = App::new(settings_app_spec()).handle();
-        let window = rune::open_window(WindowSpec::from_app(
-            "settings-test",
-            App::new(settings_app_spec()),
-        ));
-        SETTINGS_VISIBLE.store(true, Ordering::Relaxed);
-        SETTINGS_HOST_CLOSED.store(false, Ordering::Relaxed);
-        *slot.lock().expect("settings slot") = Some(OpenSettingsWindow { app, window });
-
-        let mut rt = Runtime::new(
-            SettingsWindowState::default(),
-            settings_ui::view,
-            SETTINGS_WINDOW_SIZE,
-            Env::new(true, 2.0),
-        );
-        rt.update(on_settings_close);
-
-        assert!(
-            slot.lock().expect("settings slot").is_none(),
-            "the close hook must release the AppHandle/WindowHandle slot"
-        );
-        assert!(
-            SETTINGS_HOST_CLOSED.load(Ordering::Relaxed),
-            "the close hook must mark the Host/Runtime released for the gate"
-        );
-        assert!(!SETTINGS_VISIBLE.load(Ordering::Relaxed));
-        ACTIVE_SETTINGS_SLOT.with(|active| *active.borrow_mut() = None);
     }
 }

@@ -17,6 +17,7 @@ pub mod media_time;
 pub mod memory;
 pub mod pasteboard;
 pub mod quicklook;
+pub mod settings_window;
 pub mod shelf;
 pub mod tray;
 mod tray_icon_mask;
