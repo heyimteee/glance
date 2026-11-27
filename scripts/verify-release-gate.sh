@@ -151,7 +151,7 @@ emit_settle_categories() {
 }
 
 CROSSCHECK_FAILED=0
-for stage in warm_dormant deep_dormant compact_music compact_music_warm expanded deep_dormant_pre_settings settings_open settings_open_warm settings_closed settings_closed_warm post_churn_deep_dormant; do
+for stage in warm_dormant deep_dormant compact_music compact_playing compact_music_warm expanded deep_dormant_pre_settings settings_open settings_open_warm settings_closed settings_closed_warm post_churn_deep_dormant; do
   if [[ -f "${FP_DIR}/${stage}.txt" ]]; then
     summary="$(grep -E 'phys_footprint:' "${FP_DIR}/${stage}.txt" | head -n 1 || true)"
     fp_mb="$(sed -n 's/.*phys_footprint: \([0-9][0-9]*\) MB.*/\1/p' "${FP_DIR}/${stage}.txt" | head -n 1)"
@@ -168,7 +168,7 @@ for stage in warm_dormant deep_dormant compact_music compact_music_warm expanded
     case "${stage}" in
       warm_dormant) ceiling=22 ;;
       deep_dormant) ceiling=18 ;;
-      compact_music|compact_music_warm) ceiling=30 ;;
+      compact_music|compact_music_warm|compact_playing) ceiling=30 ;;
       expanded) ceiling=46 ;;
       settings_open|settings_open_warm) ceiling=55 ;;
       settings_closed|settings_closed_warm|post_churn_deep_dormant) ceiling=30 ;;
@@ -211,7 +211,7 @@ done
 
 echo ""
 echo "=== Settled Category Diagnostic ==="
-for stage in warm_dormant deep_dormant compact_music_early compact_music expanded_early expanded settings_open_early settings_open settings_open_warm_early settings_open_warm post_churn_deep_dormant; do
+for stage in warm_dormant deep_dormant compact_music_early compact_music compact_playing expanded_early expanded settings_open_early settings_open settings_open_warm_early settings_open_warm post_churn_deep_dormant; do
   emit_settle_categories "${stage}"
 done
 if grep -q "^GATE_HOST_BASELINE " "${LOG_FILE}"; then
@@ -240,6 +240,57 @@ if ! grep -q "^GATE_HOST_BASELINE host=" "${LOG_FILE}"; then
   SETTLE_CONTRACT_FAILED=1
 fi
 
+# Compact playing (#54): the left wing is native. Zero Rune/Metal presents, at most one app
+# wake per displayed second, three window-server synth bars, and (final only) idle CPU <0.05%.
+COMPACT_PLAYING_FAILED=0
+COMPACT_PLAYING_LINE="$(grep '^GATE_COMPACT_PLAYING ' "${LOG_FILE}" | tail -n 1 || true)"
+if [[ -z "${COMPACT_PLAYING_LINE}" ]]; then
+  if [[ "${MODE}" == "final" ]]; then
+    echo "  CROSS-CHECK FAILED: compact_playing stage evidence is missing" >&2
+    COMPACT_PLAYING_FAILED=1
+  else
+    echo "  FUNCTIONAL: compact_playing stage evidence is missing"
+  fi
+else
+  cp_value() { echo "${COMPACT_PLAYING_LINE}" | sed -n "s/.* $1=\([^ ]*\).*/\1/p" | head -n 1; }
+  cp_presents="$(cp_value presents)"
+  cp_wakes="$(cp_value wakes)"
+  cp_seconds="$(cp_value seconds)"
+  cp_synth="$(cp_value synth_bars)"
+  cp_compact="$(cp_value compact)"
+  cp_visible="$(cp_value visible)"
+  cp_cpu="$(cp_value idle_cpu_pct)"
+  cp_mb="$(cp_value footprint_mb)"
+  cp_ok="$(cp_value ok)"
+  echo "GATE_COMPACT_PLAYING_EVIDENCE presents=${cp_presents:-?} wakes=${cp_wakes:-?} seconds=${cp_seconds:-?} idle_cpu_pct=${cp_cpu:-?} synth_bars=${cp_synth:-?} footprint_mb=${cp_mb:-?}"
+  # Functional mode reports the compact-playing evidence; only the quiet-host --final run
+  # enforces the left-wing contract (a busy host can inject unrelated Rune presents/wakes).
+  if [[ "${MODE}" == "final" ]]; then
+    if [[ "${cp_presents:-x}" != "0" ]]; then
+      echo "  CROSS-CHECK FAILED: compact_playing presented ${cp_presents:-?} Rune/Metal frames; the left wing must cost zero presents" >&2
+      COMPACT_PLAYING_FAILED=1
+    fi
+    if [[ "${cp_compact:-x}" != "true" || "${cp_visible:-x}" != "true" || "${cp_synth:-x}" != "3" ]]; then
+      echo "  CROSS-CHECK FAILED: compact native left wing not attached (compact=${cp_compact:-?} visible=${cp_visible:-?} synth_bars=${cp_synth:-?})" >&2
+      COMPACT_PLAYING_FAILED=1
+    fi
+    if [[ "${cp_ok:-x}" != "true" ]]; then
+      echo "  CROSS-CHECK FAILED: compact_playing contract failed (${COMPACT_PLAYING_LINE})" >&2
+      COMPACT_PLAYING_FAILED=1
+    fi
+    if [[ -n "${cp_wakes}" && -n "${cp_seconds}" ]] && ! awk -v w="${cp_wakes}" -v s="${cp_seconds}" 'BEGIN { exit !(w <= int(s) + 3) }'; then
+      echo "  CROSS-CHECK FAILED: compact_playing armed ${cp_wakes} wakes over ${cp_seconds}s (more than one per displayed second)" >&2
+      COMPACT_PLAYING_FAILED=1
+    fi
+    if [[ -n "${cp_cpu}" ]] && ! awk -v c="${cp_cpu}" 'BEGIN { exit !(c < 0.05) }'; then
+      echo "  CROSS-CHECK FAILED: compact_playing idle CPU ${cp_cpu}% is not under 0.05%" >&2
+      COMPACT_PLAYING_FAILED=1
+    fi
+  else
+    echo "  FUNCTIONAL: compact_playing evidence reported; left-wing presents/wakes/CPU are not certified on a busy host"
+  fi
+fi
+
 if [[ "${CROSSCHECK_FAILED}" -ne 0 ]]; then
   echo ""
   echo "RELEASE GATE FAILED: /usr/bin/footprint cross-check disagreed with procwatch or a ceiling" >&2
@@ -249,6 +300,12 @@ fi
 if [[ "${SETTLE_CONTRACT_FAILED}" -ne 0 ]]; then
   echo ""
   echo "RELEASE GATE FAILED: settled-sample contract unmet (measurement race, not a ceiling breach)" >&2
+  exit 1
+fi
+
+if [[ "${COMPACT_PLAYING_FAILED}" -ne 0 ]]; then
+  echo ""
+  echo "RELEASE GATE FAILED: compact playing left-wing contract unmet (presents/wakes/synth/CPU)" >&2
   exit 1
 fi
 

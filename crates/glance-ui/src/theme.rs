@@ -12,7 +12,7 @@
 
 use glance_core::calendar::CalendarColor;
 use glance_core::media::OklchAccent;
-use glance_core::media_time::{MediaTimeStyle, RgbaSrgb};
+use glance_core::media_time::{CompactMediaTimeStyle, MediaTimeStyle, RgbaSrgb};
 use rune::color::srgb_decode;
 use rune::{Color, Family, TextStyle};
 
@@ -341,6 +341,23 @@ pub fn media_time_style() -> MediaTimeStyle {
         track_height: 2.0,
         thumb_size: 6.0,
         corner_radius: 1.0,
+    }
+}
+
+/// The compact left-wing native layer's style, filled from the current notch theme.
+pub fn compact_media_time_style() -> CompactMediaTimeStyle {
+    CompactMediaTimeStyle {
+        font_family: String::from("System Font"),
+        font_size: 9.0,
+        font_weight: 500.0,
+        elapsed_color: to_srgb(notch::ink_secondary()),
+        duration_color: to_srgb(notch::ink_tertiary()),
+        bar_color: to_srgb(notch::accent()),
+        paused_bar_color: to_srgb(notch::ink_tertiary().alpha(0.70)),
+        bar_width: 2.5,
+        bar_stride: 4.5,
+        bar_height: 13.0,
+        bar_corner_radius: 1.25,
     }
 }
 
