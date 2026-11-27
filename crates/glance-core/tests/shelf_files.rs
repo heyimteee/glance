@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use glance_core::display::{DisplayGeometry, Rect};
 use glance_core::machine::{NotchConfig, NotchPhase, NotchSession, NotchTab};
-use glance_core::platform::{FakePlatform, PlatformCommand, PlatformEvent};
+use glance_core::platform::{FakePlatform, PlatformCommand, PlatformEvent, ShelfClipboardItem};
 use glance_core::share::ShareFileSpec;
 use glance_core::shelf::{SHELF_MAX_ITEMS, ShelfEntry, ShelfFile, encode_base64};
 
@@ -150,7 +150,7 @@ fn pasting_file_urls_prepends_selects_highlights_and_requests_bookmarks_and_thum
     assert!(
         !commands
             .iter()
-            .any(|command| matches!(command, PlatformCommand::WritePasteboardText { .. })),
+            .any(|command| matches!(command, PlatformCommand::WritePasteboardSelection { .. })),
         "a file paste never writes the pasteboard"
     );
 
@@ -276,11 +276,11 @@ fn cmd_c_on_a_selected_file_writes_real_file_urls_and_its_bookmark() {
     session.dispatch(PlatformEvent::ShelfCopyRequested);
     assert_eq!(
         session.platform().commands(),
-        &[PlatformCommand::WritePasteboardFiles {
-            items: vec![ShareFileSpec {
+        &[PlatformCommand::WritePasteboardSelection {
+            items: vec![ShelfClipboardItem::File(ShareFileSpec {
                 path: path.clone(),
                 bookmark_b64: bookmark_b64.clone(),
-            }],
+            })],
         }],
         "Cmd+C must hand the real file URL and its bookmark to the platform adapter"
     );
@@ -308,7 +308,7 @@ fn cmd_c_on_a_selected_file_writes_real_file_urls_and_its_bookmark() {
             .platform()
             .commands()
             .iter()
-            .any(|command| matches!(command, PlatformCommand::WritePasteboardFiles { .. })),
+            .any(|command| matches!(command, PlatformCommand::WritePasteboardSelection { .. })),
         "only the open Shelf keyboard mode may copy a file"
     );
     session.dispatch(PlatformEvent::ForceDeepDormant);

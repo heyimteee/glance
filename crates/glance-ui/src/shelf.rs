@@ -11,7 +11,7 @@
 use glance_core::drop::{DropLayout, DropZone};
 use glance_core::platform::PlatformEvent;
 use glance_core::share::{ShareAnchor, ShareOutcome, ShareTarget};
-use glance_core::shelf::{ShelfEntry, ShelfFileCategory, ThumbnailImage};
+use glance_core::shelf::{SHELF_TEXT_MAX_BYTES, ShelfEntry, ShelfFileCategory, ThumbnailImage};
 use rune::{
     Align, Color, Cursor, DragImage, DragItem, El, Icon, PopupItem, PopupMenu, SurfaceFit,
     Transition, col, el, memo, row, spacer, text,
@@ -34,6 +34,7 @@ pub const KEY_SHELF_GRID: &str = "shelf-grid";
 pub const KEY_SHELF_DROP_BADGE: &str = "shelf-drop-badge";
 pub const KEY_SHELF_DROP_ERROR: &str = "shelf-drop-error";
 pub const KEY_SHELF_SHARE_ALL: &str = "shelf-share-all";
+pub const KEY_SHELF_SELECTION_COUNT: &str = "shelf-selection-count";
 pub const KEY_SHELF_PAGE_PREV: &str = "shelf-page-prev";
 pub const KEY_SHELF_PAGE_NEXT: &str = "shelf-page-next";
 
@@ -90,6 +91,82 @@ pub fn shelf_drag_item(entry: &ShelfEntry, thumbnail: Option<&ThumbnailImage>) -
             Some(drag)
         }
         ShelfEntry::Text(text) => Some(DragItem::new().text(&text.text)),
+    }
+}
+
+/// Builds the native drag payload for a multi-selection.
+///
+/// Every selected file rides as a real file URL (`DragItem::file` is repeatable; macOS writes
+/// one pasteboard item per file). Selected text snippets are joined with newlines into Rune's
+/// single plain-text field, bounded to the Shelf text cap so one enormous selection cannot build
+/// an unbounded pasteboard payload. The originals are only referenced, never moved or deleted.
+pub fn shelf_selection_drag_item<'a>(
+    entries: impl IntoIterator<Item = &'a ShelfEntry>,
+    thumbnail: Option<&ThumbnailImage>,
+) -> Option<DragItem> {
+    let entries: Vec<&ShelfEntry> = entries.into_iter().collect();
+    match entries.as_slice() {
+        [] => None,
+        [entry] => shelf_drag_item(entry, thumbnail),
+        _ => {
+            let mut drag = DragItem::new();
+            let mut has_file = false;
+            let mut texts: Vec<&str> = Vec::new();
+            for entry in entries {
+                match entry {
+                    ShelfEntry::File(file) => {
+                        drag = drag.file(&file.path);
+                        has_file = true;
+                    }
+                    ShelfEntry::Text(text) => texts.push(text.text.as_str()),
+                }
+            }
+            if let Some(text) = join_selection_texts(texts) {
+                drag = drag.text(text);
+            }
+            if !has_file && drag.plain_text().is_none() {
+                return None;
+            }
+            if let Some(thumb) = thumbnail
+                && let Some(img) = DragImage::rgba(thumb.width, thumb.height, &thumb.rgba)
+            {
+                drag = drag.image(img.size(48.0, 48.0));
+            }
+            Some(drag)
+        }
+    }
+}
+
+/// Joins selected snippets with newlines while the result stays within the Shelf text cap.
+fn join_selection_texts<'a>(texts: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut joined = String::new();
+    for text in texts {
+        if text.is_empty() {
+            continue;
+        }
+        let separator = usize::from(!joined.is_empty());
+        if joined.len() + separator + text.len() > SHELF_TEXT_MAX_BYTES {
+            break;
+        }
+        if separator == 1 {
+            joined.push('\n');
+        }
+        joined.push_str(text);
+    }
+    (!joined.is_empty()).then_some(joined)
+}
+
+/// Payload for a drag that started on the tile `id`: the whole selection when that tile is part
+/// of a multi-selection, otherwise just that tile. A press on an unselected tile replaces the
+/// selection before the drag threshold is crossed, so this stays a single-tile drag.
+pub fn shelf_drag_item_for_tile(state: &NotchShellState, id: &str) -> Option<DragItem> {
+    let shelf = state.machine().shelf();
+    let entry = shelf.get(id)?;
+    let thumbnail = shelf.thumbnail(id);
+    if shelf.selection_count() > 1 && shelf.is_selected(id) {
+        shelf_selection_drag_item(shelf.selected_entries(), thumbnail)
+    } else {
+        shelf_drag_item(entry, thumbnail)
     }
 }
 
@@ -400,6 +477,7 @@ fn build_file_tray(state: &NotchShellState) -> El {
     let header = tray_header(
         shelf.file_count(),
         shelf.text_count(),
+        shelf.selection_count(),
         shelf.page(),
         shelf.page_count(),
         highlighted,
@@ -464,6 +542,7 @@ fn build_file_tray(state: &NotchShellState) -> El {
 fn tray_header(
     files: usize,
     texts: usize,
+    selected: usize,
     page: usize,
     page_count: usize,
     highlighted: bool,
@@ -503,6 +582,17 @@ fn tray_header(
                 .single_line()
                 .transition(Transition::none()),
         );
+
+    if selected > 1 {
+        header = header.child(
+            text(format!("{selected} selected"))
+                .key(KEY_SHELF_SELECTION_COUNT)
+                .font(theme::number(9.0, 550.0))
+                .color(accent)
+                .single_line()
+                .transition(Transition::none()),
+        );
+    }
 
     if highlighted {
         header = header.child(
@@ -794,18 +884,26 @@ fn shelf_item_tile(state: &NotchShellState, entry: &ShelfEntry) -> El {
         .cursor(Cursor::Grab)
         .transition(Transition::none())
         .on_press_tx(move |s: &mut NotchShellState, tx| {
-            s.dispatch(
-                PlatformEvent::SelectShelfItem {
+            let mods = tx.mods();
+            let event = if mods.shift {
+                PlatformEvent::ExtendShelfSelection {
                     id: select_id.clone(),
-                },
-                tx,
-            );
+                }
+            } else if mods.cmd {
+                PlatformEvent::ToggleShelfSelection {
+                    id: select_id.clone(),
+                }
+            } else {
+                PlatformEvent::PressShelfItem {
+                    id: select_id.clone(),
+                }
+            };
+            s.dispatch(event, tx);
         })
-        .drag_out(move |s: &NotchShellState| {
-            let entry = s.machine().shelf().get(&drag_id)?;
-            let thumbnail = s.machine().shelf().thumbnail(&drag_id);
-            shelf_drag_item(entry, thumbnail)
-        })
+        // Select on mouse-down, as AppKit tables do, so a drag that starts past Rune's
+        // threshold already sees the pressed tile as selected.
+        .press_on_down()
+        .drag_out(move |s: &NotchShellState| shelf_drag_item_for_tile(s, &drag_id))
         .on_drag_start(|s: &mut NotchShellState, tx| {
             s.dispatch(PlatformEvent::SetCloseFence { fenced: true }, tx);
         })

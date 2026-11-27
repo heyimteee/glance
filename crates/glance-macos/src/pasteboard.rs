@@ -10,6 +10,8 @@
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
 
+#[cfg(target_os = "macos")]
+use glance_core::platform::ShelfClipboardItem;
 use glance_core::share::ShareFileSpec;
 #[cfg(target_os = "macos")]
 use glance_core::shelf::{
@@ -186,6 +188,72 @@ pub fn write_general_files(items: &[ShareFileSpec]) -> bool {
     let pasteboard = NSPasteboard::generalPasteboard();
     pasteboard.clearContents();
     pasteboard.writeObjects(&NSArray::from_retained_slice(&objects))
+}
+
+/// Writes a whole Shelf selection to the general pasteboard in one clear + write: each selected
+/// file as a real `public.file-url` + `public.url` item (with its path as the plain-text
+/// fallback), and each text snippet as its own `public.utf8-plain-text` item, in selection order.
+///
+/// Files that no longer resolve are skipped; invalid text is rejected rather than truncated. If
+/// nothing is writable the pasteboard is left untouched and `false` is returned. The originals
+/// are only referenced, never moved, copied, or deleted.
+#[cfg(target_os = "macos")]
+pub fn write_general_selection(items: &[ShelfClipboardItem]) -> bool {
+    let mut pasteboard_items: Vec<Retained<NSPasteboardItem>> = Vec::new();
+    for item in items.iter().take(SHELF_MAX_ITEMS) {
+        match item {
+            ShelfClipboardItem::File(spec) => {
+                let Some(path) = resolve_copy_path(spec) else {
+                    continue;
+                };
+                let ns_path = NSString::from_str(&path.to_string_lossy());
+                let Some(url) = NSURL::fileURLWithPath(&ns_path).absoluteString() else {
+                    continue;
+                };
+                let pasteboard_item = NSPasteboardItem::new();
+                // SAFETY: all three constants are process-wide immutable AppKit statics, and the
+                // item and strings are live for the duration of each call.
+                unsafe {
+                    pasteboard_item.setString_forType(&url, NSPasteboardTypeFileURL);
+                    pasteboard_item.setString_forType(&url, NSPasteboardTypeURL);
+                    pasteboard_item.setString_forType(&ns_path, NSPasteboardTypeString);
+                }
+                pasteboard_items.push(pasteboard_item);
+            }
+            ShelfClipboardItem::Text(text) => {
+                if !shelf_text_fits(text) {
+                    continue;
+                }
+                let pasteboard_item = NSPasteboardItem::new();
+                // SAFETY: `NSPasteboardTypeString` is a process-wide immutable AppKit static.
+                let wrote = unsafe {
+                    pasteboard_item
+                        .setString_forType(&NSString::from_str(text), NSPasteboardTypeString)
+                };
+                if wrote {
+                    pasteboard_items.push(pasteboard_item);
+                }
+            }
+        }
+    }
+
+    if pasteboard_items.is_empty() {
+        return false;
+    }
+
+    let objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = pasteboard_items
+        .into_iter()
+        .map(ProtocolObject::from_retained)
+        .collect();
+    let pasteboard = NSPasteboard::generalPasteboard();
+    pasteboard.clearContents();
+    pasteboard.writeObjects(&NSArray::from_retained_slice(&objects))
+}
+
+/// Headless fallback; Glance's production pasteboard path is macOS-only.
+#[cfg(not(target_os = "macos"))]
+pub fn write_general_selection(_items: &[glance_core::platform::ShelfClipboardItem]) -> bool {
+    false
 }
 
 /// Resolves a copied file's current path: the live path when it still exists, otherwise the

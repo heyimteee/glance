@@ -13,8 +13,8 @@ use crate::display::{
 use crate::drop::{DropLayout, DropState, DropTarget, DropZone};
 use crate::media::{DecodedArtwork, MediaCommand, MediaProvider, MediaState, MediaTrack};
 use crate::platform::{
-    OverlayInputMode, PlatformBridge, PlatformCommand, PlatformEvent, SettingsTab, TimerKind,
-    TrayAction,
+    OverlayInputMode, PlatformBridge, PlatformCommand, PlatformEvent, SettingsTab,
+    ShelfClipboardItem, TimerKind, TrayAction,
 };
 use crate::share::{ShareAnchor, ShareFileSpec, ShareState, ShareTarget};
 use crate::shelf::ShelfState;
@@ -80,6 +80,20 @@ impl Default for NotchConfig {
 /// Debounce before a re-armed passive edge monitor synthesizes a pointer entry when the
 /// cursor is already within the wake band.
 pub const SYNTHETIC_HOVER_DEBOUNCE: Duration = Duration::from_millis(120);
+
+/// How a Shelf row click changes the ephemeral multi-selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShelfClick {
+    /// Plain click: replace the selection with the clicked entry.
+    Replace,
+    /// Mouse-down on a tile: select it unless it is already part of the selection, so a drag
+    /// that begins on a selected tile keeps the whole selection.
+    Press,
+    /// Cmd-click: toggle the clicked entry and move the anchor there.
+    Toggle,
+    /// Shift-click: select the range from the anchor to the clicked entry.
+    Extend,
+}
 
 /// Pure, allocation-minimal state machine driving the two-stage Tier 0 Dormant and
 /// expanded notch lifecycle.
@@ -549,14 +563,18 @@ impl NotchMachine {
                 self.on_shelf_quicklook_closed(resume_keys)
             }
             PlatformEvent::SelectShelfItem { id } => {
-                let mut effects = self.shelf.on_select_item(&id);
-                // Clicking a Shelf row selects it and enters the same explicit keyboard mode as
-                // the Shelf tab; the panel takes the keys without activating Glance.
-                if self.is_expanded() && self.active_tab == NotchTab::Shelf {
-                    effects.push(PlatformCommand::RequestOverlayKeys);
-                }
-                effects
+                self.on_shelf_selection_click(id, ShelfClick::Replace)
             }
+            PlatformEvent::PressShelfItem { id } => {
+                self.on_shelf_selection_click(id, ShelfClick::Press)
+            }
+            PlatformEvent::ToggleShelfSelection { id } => {
+                self.on_shelf_selection_click(id, ShelfClick::Toggle)
+            }
+            PlatformEvent::ExtendShelfSelection { id } => {
+                self.on_shelf_selection_click(id, ShelfClick::Extend)
+            }
+            PlatformEvent::RemoveShelfSelection => self.shelf.on_remove_selection(),
             PlatformEvent::ShelfItemPrepared {
                 id,
                 canonical_path,
@@ -627,6 +645,25 @@ impl NotchMachine {
                 self.on_media_transport(command, now_secs)
             }
         }
+    }
+
+    /// Clicking a Shelf row selects it (plain, Cmd, or Shift) and enters the same explicit
+    /// keyboard mode as the Shelf tab; the panel takes the keys without activating Glance.
+    fn on_shelf_selection_click(
+        &mut self,
+        id: String,
+        click: ShelfClick,
+    ) -> Effects<PlatformCommand> {
+        let mut effects = match click {
+            ShelfClick::Replace => self.shelf.on_select_item(&id),
+            ShelfClick::Press => self.shelf.on_press_item(&id),
+            ShelfClick::Toggle => self.shelf.on_toggle_selection_item(&id),
+            ShelfClick::Extend => self.shelf.on_extend_selection(&id),
+        };
+        if self.is_expanded() && self.active_tab == NotchTab::Shelf {
+            effects.push(PlatformCommand::RequestOverlayKeys);
+        }
+        effects
     }
 
     fn on_select_tab(&mut self, tab: NotchTab) -> Effects<PlatformCommand> {
@@ -1076,51 +1113,44 @@ impl NotchMachine {
         }
     }
 
-    /// `Cmd+C` in the open Shelf copies the selected payload: a file becomes a real file URL
-    /// (plus its security-scoped bookmark) and a text snippet becomes plain text. Selecting a
-    /// file never writes a bare path as text; the path fallback is added by the pasteboard
-    /// adapter alongside the file URL for text-only targets.
+    /// `Cmd+C` in the open Shelf copies the whole selection in one clipboard write: every
+    /// selected file as a real file URL (plus its security-scoped bookmark) and every selected
+    /// text snippet as plain text, in visual order. A file is never written as a bare path.
     fn on_shelf_copy_requested(&mut self) -> Effects<PlatformCommand> {
         if !self.is_expanded() || self.active_tab != NotchTab::Shelf {
             return Effects::none();
         }
-        let Some(entry) = self.shelf.selected_id().and_then(|id| self.shelf.get(id)) else {
+        let items: Vec<ShelfClipboardItem> = self
+            .shelf
+            .selected_entries()
+            .into_iter()
+            .map(|entry| match entry {
+                crate::shelf::ShelfEntry::Text(text) => ShelfClipboardItem::Text(text.text.clone()),
+                crate::shelf::ShelfEntry::File(file) => ShelfClipboardItem::File(ShareFileSpec {
+                    path: file.path.clone(),
+                    bookmark_b64: file.bookmark_b64.clone(),
+                }),
+            })
+            .collect();
+        if items.is_empty() {
             return Effects::none();
-        };
-        match entry {
-            crate::shelf::ShelfEntry::Text(text) => {
-                Effects::one(PlatformCommand::WritePasteboardText {
-                    text: text.text.clone(),
-                })
-            }
-            crate::shelf::ShelfEntry::File(file) => {
-                Effects::one(PlatformCommand::WritePasteboardFiles {
-                    items: vec![ShareFileSpec {
-                        path: file.path.clone(),
-                        bookmark_b64: file.bookmark_b64.clone(),
-                    }],
-                })
-            }
         }
+        Effects::one(PlatformCommand::WritePasteboardSelection { items })
     }
 
-    /// Space in the open Shelf previews exactly the selected entry; Home, hidden notches, and
-    /// empty shelves are silent. The entry is cloned once (text stays within its 64 KiB cap).
+    /// Space in the open Shelf previews the whole selection in one Quick Look panel; Home,
+    /// hidden notches, and empty shelves are silent. Entries are cloned once (text stays within
+    /// its 64 KiB cap) and keep visual selection order.
     fn on_shelf_quicklook_requested(&mut self) -> Effects<PlatformCommand> {
         if !self.is_expanded() || self.active_tab != NotchTab::Shelf {
             return Effects::none();
         }
-        let Some(entry) = self
-            .shelf
-            .selected_id()
-            .and_then(|id| self.shelf.get(id))
-            .cloned()
-        else {
+        let entries: Vec<crate::shelf::ShelfEntry> =
+            self.shelf.selected_entries().into_iter().cloned().collect();
+        if entries.is_empty() {
             return Effects::none();
-        };
-        Effects::one(PlatformCommand::PreviewShelfItem {
-            entry: Box::new(entry),
-        })
+        }
+        Effects::one(PlatformCommand::PreviewShelfItems { entries })
     }
 
     /// The native panel closed. Only when Glance still owns the keyboard session and the Shelf

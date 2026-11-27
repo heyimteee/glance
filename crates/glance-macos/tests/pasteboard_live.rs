@@ -17,10 +17,12 @@
 
 #[cfg(target_os = "macos")]
 fn main() {
+    use glance_core::platform::ShelfClipboardItem;
     use glance_core::share::ShareFileSpec;
     use glance_core::shelf::{SHELF_MAX_ITEMS, SHELF_TEXT_MAX_BYTES, encode_base64};
     use glance_macos::pasteboard::{
-        read_general_file_paths, read_general_text, write_general_files, write_general_text,
+        read_general_file_paths, read_general_text, write_general_files, write_general_selection,
+        write_general_text,
     };
     use glance_macos::shelf::create_security_scoped_bookmark;
     use objc2::rc::Retained;
@@ -285,7 +287,66 @@ fn main() {
         "a multi-file copy leaves every source in place"
     );
 
-    // 7. An invalid copy is refused whole and leaves the previous clipboard untouched.
+    // 7. A mixed selection writes files and texts together in one call: because a second
+    //    clear+write would drop the first kind, both surviving proves the single write.
+    let mixed_text = "Glance mixed selection — notes ✓";
+    assert!(
+        write_general_selection(&[
+            ShelfClipboardItem::File(spec_a.clone()),
+            ShelfClipboardItem::Text(mixed_text.to_string()),
+            ShelfClipboardItem::File(spec_b.clone()),
+        ]),
+        "a mixed file + text selection must write in one call"
+    );
+    let mixed_items = guard
+        .pasteboard
+        .pasteboardItems()
+        .map(|items| items.to_vec())
+        .unwrap_or_default();
+    assert_eq!(
+        mixed_items.len(),
+        3,
+        "one pasteboard item per selected file or text snippet"
+    );
+    let mixed_url_0 = mixed_items[0]
+        .stringForType(file_type)
+        .map(|value| value.to_string())
+        .expect("first file item publishes a file URL");
+    let mixed_url_2 = mixed_items[2]
+        .stringForType(file_type)
+        .map(|value| value.to_string())
+        .expect("second file item publishes a file URL");
+    assert!(
+        mixed_url_0.starts_with("file://") && mixed_url_0.contains("Glance%20Clipboard%20A.txt"),
+        "the first selected file keeps its URL: {mixed_url_0}"
+    );
+    assert!(
+        mixed_url_2.starts_with("file://") && mixed_url_2.contains("Glance%20Clipboard%20B.md"),
+        "the second selected file keeps its URL: {mixed_url_2}"
+    );
+    assert_eq!(
+        mixed_items[1]
+            .stringForType(text_type)
+            .map(|value| value.to_string()),
+        Some(mixed_text.to_string()),
+        "the selected text snippet is its own pasteboard item"
+    );
+    assert!(
+        mixed_items[1].stringForType(file_type).is_none(),
+        "a text snippet never carries a file URL"
+    );
+    let mixed_files = read_general_file_paths();
+    assert_eq!(mixed_files.len(), 2, "both files coexist with the text");
+    assert_eq!(
+        std::fs::canonicalize(&mixed_files[0]).expect("canonical mixed A"),
+        std::fs::canonicalize(&file_a).expect("canonical A")
+    );
+    assert_eq!(
+        std::fs::canonicalize(&mixed_files[1]).expect("canonical mixed B"),
+        std::fs::canonicalize(&file_b).expect("canonical B")
+    );
+
+    // 8. An invalid copy is refused whole and leaves the previous clipboard untouched.
     assert!(write_general_text("keep this clipboard"));
     assert!(
         !write_general_files(&[ShareFileSpec {
@@ -300,7 +361,7 @@ fn main() {
         "a refused copy must not clear or overwrite the clipboard"
     );
 
-    // 8. The write and read sides are bounded by the 16-entry Shelf cap.
+    // 9. The write and read sides are bounded by the 16-entry Shelf cap.
     let many_specs: Vec<ShareFileSpec> = (0..SHELF_MAX_ITEMS + 1)
         .map(|i| {
             let path = tmp.join(format!("Bound-{i:02}.txt"));
@@ -327,7 +388,7 @@ fn main() {
         "the pasteboard reader must stop at the Shelf item cap"
     );
 
-    // 9. A stale path resolves through its security-scoped bookmark when the file moved.
+    // 10. A stale path resolves through its security-scoped bookmark when the file moved.
     let original = tmp.join("Moved Original.txt");
     std::fs::write(&original, b"moved contents\n").expect("write moved original");
     let bookmark = create_security_scoped_bookmark(&original).expect("create scoped bookmark");
@@ -348,7 +409,7 @@ fn main() {
         "the copied URL must point at the file's tracked location"
     );
 
-    // 10. The live path never activates another app, takes focus, or warps the cursor.
+    // 11. The live path never activates another app, takes focus, or warps the cursor.
     assert_eq!(
         frontmost_pid(),
         frontmost_before,
@@ -384,7 +445,7 @@ fn main() {
         eprintln!("pasteboard_live temp cleanup {}: {err}", tmp.display());
     }
     eprintln!(
-        "pasteboard_live OK: roundtrip={} chars, exact_cap={}B, over_cap_rejected, invalid_utf8_rejected, file_url_roundtrip, multi_file_order, cap={}, bookmark_moved_file, focus_cursor_unchanged",
+        "pasteboard_live OK: roundtrip={} chars, exact_cap={}B, over_cap_rejected, invalid_utf8_rejected, file_url_roundtrip, multi_file_order, mixed_file_text_one_write, cap={}, bookmark_moved_file, focus_cursor_unchanged",
         text.chars().count(),
         SHELF_TEXT_MAX_BYTES,
         SHELF_MAX_ITEMS
