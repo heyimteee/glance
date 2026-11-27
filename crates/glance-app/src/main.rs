@@ -777,6 +777,20 @@ fn notch_app_spec() -> AppSpec<NotchShellState> {
                 let (items, thumbs) = sample_populated_shelf_scene();
                 s.set_shelf_scene(items, thumbs);
             }),
+            ("expanded-shelf-text", |s| {
+                s.set_scene_tab(NotchTab::Shelf);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                let items: Vec<ShelfEntry> = [
+                    "Ship the v1.3 Shelf\nwith four text tiles per page",
+                    "First line only\nSecond line never renders",
+                    "Cmd+V works while hovering\nthe notch stays unfocused",
+                    "Four pages hold all sixteen items",
+                ]
+                .into_iter()
+                .map(|text| ShelfEntry::text(text).expect("sample text shelf entry"))
+                .collect();
+                s.set_shelf_scene(items, Vec::new());
+            }),
             ("expanded-shelf-airdrop-hover", |s| {
                 s.set_scene_tab(NotchTab::Shelf);
                 s.set_scene_phase(NotchPhase::ExpandedNotch);
