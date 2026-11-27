@@ -9,12 +9,14 @@ use glance_core::machine::{NotchConfig, NotchPhase};
 use glance_core::platform::{PlatformCommand, PlatformEvent};
 use glance_ui::calendar_strip::{
     KEY_CALENDAR_CARD, KEY_CALENDAR_COUNT, KEY_CALENDAR_DAY_SELECTED, KEY_CALENDAR_DENIED,
-    KEY_CALENDAR_EMPTY, KEY_CALENDAR_ENABLE_BTN, KEY_CALENDAR_LIST, KEY_CALENDAR_NEXT_WEEK,
-    KEY_CALENDAR_PREV_WEEK, KEY_CALENDAR_REQUEST_BTN, KEY_CALENDAR_SETTINGS_BTN,
-    KEY_CALENDAR_TODAY, KEY_CALENDAR_TODAY_MARKER, KEY_CALENDAR_WEEK_BAR,
+    KEY_CALENDAR_EMPTY, KEY_CALENDAR_ENABLE_BTN, KEY_CALENDAR_HEADER, KEY_CALENDAR_LIST,
+    KEY_CALENDAR_NEXT_WEEK, KEY_CALENDAR_PREV_WEEK, KEY_CALENDAR_REQUEST_BTN,
+    KEY_CALENDAR_SETTINGS_BTN, KEY_CALENDAR_TODAY, KEY_CALENDAR_TODAY_MARKER,
+    KEY_CALENDAR_WEEK_BAR,
 };
 use glance_ui::notch_shell::{NotchShellState, on_key, poll, view};
-use rune::{Env, Runtime};
+use glance_ui::theme;
+use rune::{ElementInfo, Env, Runtime};
 
 // 2026-11-23 00:00:00 UTC (Monday)
 const WEEK_START_UTC: i64 = 1_795_392_000;
@@ -233,6 +235,57 @@ fn set_authorized_week(rt: &mut Runtime<NotchShellState>, snapshot: CalendarWeek
     step_frames(rt, 40);
 }
 
+fn element_index(els: &[ElementInfo], key: &str) -> usize {
+    els.iter()
+        .position(|element| !element.exiting && element.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("expected a live element keyed {key:?}"))
+}
+
+fn is_descendant_of(els: &[ElementInfo], child: usize, ancestor: usize) -> bool {
+    let mut parent = els[child].parent;
+    while let Some(index) = parent {
+        if index == ancestor {
+            return true;
+        }
+        parent = els[index].parent;
+    }
+    false
+}
+
+fn child_indices(els: &[ElementInfo], parent: usize) -> Vec<usize> {
+    els.iter()
+        .enumerate()
+        .filter(|(_, element)| !element.exiting && element.parent == Some(parent))
+        .map(|(index, _)| index)
+        .collect()
+}
+
+fn assert_approx(actual: f32, expected: f32, label: &str) {
+    assert!(
+        (actual - expected).abs() <= 0.5,
+        "{label}: expected {expected}, got {actual}"
+    );
+}
+
+fn assert_size_approx(actual: [f32; 2], expected: [f32; 2], label: &str) {
+    assert_approx(actual[0], expected[0], &format!("{label} width"));
+    assert_approx(actual[1], expected[1], &format!("{label} height"));
+}
+
+fn assert_color_approx(actual: rune::Color, expected: rune::Color, label: &str) {
+    for (channel, actual, expected) in [
+        ("r", actual.r, expected.r),
+        ("g", actual.g, expected.g),
+        ("b", actual.b, expected.b),
+        ("a", actual.a, expected.a),
+    ] {
+        assert!(
+            (actual - expected).abs() <= 0.01,
+            "{label} {channel} channel: expected {expected}, got {actual}"
+        );
+    }
+}
+
 #[test]
 fn disabled_state_renders_enable_cta_and_clicking_enables_without_collapsing_notch() {
     let (mut rt, commands) = make_runtime();
@@ -445,6 +498,207 @@ fn previous_week_and_today_controls_update_selection_without_per_day_queries() {
             })
     );
     assert!(rt.state.machine().is_expanded());
+}
+
+#[test]
+fn week_nav_arrows_flank_the_week_strip_at_full_height_and_page_the_week() {
+    let (mut rt, commands) = make_runtime();
+    set_authorized_week(&mut rt, busy_week(NOW_UTC));
+    commands.lock().expect("commands lock").clear();
+
+    let (card_rect, _) = rt.presented(KEY_CALENDAR_CARD).expect("calendar card");
+    let (bar_rect, _) = rt.presented(KEY_CALENDAR_WEEK_BAR).expect("week bar");
+    let (prev_rect, _) = rt
+        .presented(KEY_CALENDAR_PREV_WEEK)
+        .expect("previous week arrow");
+    let (next_rect, _) = rt
+        .presented(KEY_CALENDAR_NEXT_WEEK)
+        .expect("next week arrow");
+
+    assert_contained_in(prev_rect, bar_rect, "previous week arrow");
+    assert_contained_in(next_rect, bar_rect, "next week arrow");
+    assert_contained_in(bar_rect, card_rect, "calendar-week-bar");
+    assert_size_approx(
+        [prev_rect[2], prev_rect[3]],
+        [24.0, bar_rect[3]],
+        "previous week arrow",
+    );
+    assert_size_approx(
+        [next_rect[2], next_rect[3]],
+        [24.0, bar_rect[3]],
+        "next week arrow",
+    );
+    assert_approx(prev_rect[1], bar_rect[1], "previous arrow top");
+    assert_approx(next_rect[1], bar_rect[1], "next arrow top");
+    assert_approx(prev_rect[0], bar_rect[0], "previous arrow left edge");
+    assert_approx(
+        next_rect[0] + next_rect[2],
+        bar_rect[0] + bar_rect[2],
+        "next arrow right edge",
+    );
+
+    {
+        let els = rt.elements();
+        let bar_index = element_index(&els, KEY_CALENDAR_WEEK_BAR);
+        let prev_index = element_index(&els, KEY_CALENDAR_PREV_WEEK);
+        let next_index = element_index(&els, KEY_CALENDAR_NEXT_WEEK);
+        let header_index = element_index(&els, KEY_CALENDAR_HEADER);
+
+        assert_eq!(
+            els[prev_index].parent,
+            Some(bar_index),
+            "the previous-week arrow must be a child of the week strip"
+        );
+        assert_eq!(
+            els[next_index].parent,
+            Some(bar_index),
+            "the next-week arrow must be a child of the week strip"
+        );
+        assert!(
+            !is_descendant_of(&els, prev_index, header_index),
+            "the previous-week arrow must no longer live in the header"
+        );
+        assert!(
+            !is_descendant_of(&els, next_index, header_index),
+            "the next-week arrow must no longer live in the header"
+        );
+
+        for (label, arrow_index) in [("previous", prev_index), ("next", next_index)] {
+            let arrow = &els[arrow_index];
+            assert_approx(arrow.radius, 7.0, &format!("{label} arrow radius"));
+            assert_color_approx(
+                arrow.fill,
+                theme::notch::ink_primary().alpha(0.05),
+                &format!("{label} arrow resting fill"),
+            );
+            let icon_children = child_indices(&els, arrow_index);
+            assert_eq!(
+                icon_children.len(),
+                1,
+                "the {label}-week arrow must contain exactly its chevron"
+            );
+            let icon = &els[icon_children[0]];
+            assert_size_approx([icon.rect[2], icon.rect[3]], [13.0, 13.0], label);
+            assert_horizontally_centered(icon.rect, els[arrow_index].rect, label);
+            let icon_center_y = icon.rect[1] + icon.rect[3] * 0.5;
+            let arrow_center_y = els[arrow_index].rect[1] + els[arrow_index].rect[3] * 0.5;
+            assert!(
+                (icon_center_y - arrow_center_y).abs() <= 0.75,
+                "the {label} chevron must be vertically centered in its button"
+            );
+        }
+    }
+
+    let mut day_widths = Vec::new();
+    for index in 0..DAYS_PER_WEEK {
+        let key = format!("calendar-day-{index}");
+        let (day_rect, _) = rt
+            .presented(&key)
+            .unwrap_or_else(|| panic!("expected {key}"));
+        assert_contained_in(day_rect, bar_rect, &key);
+        day_widths.push(day_rect[2]);
+    }
+    let narrowest = day_widths.iter().copied().fold(f32::INFINITY, f32::min);
+    let widest = day_widths.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    assert!(
+        widest - narrowest <= 0.75,
+        "all seven day cells must share the remaining width equally: {day_widths:?}"
+    );
+
+    click_key(&mut rt, KEY_CALENDAR_PREV_WEEK);
+    assert_eq!(rt.state.machine().calendar().week_offset_weeks(), -1);
+    assert!(
+        commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::RefreshCalendar {
+                week_offset_weeks: -1
+            }),
+        "the previous-week arrow must request exactly the previous week"
+    );
+
+    commands.lock().expect("commands lock").clear();
+    click_key(&mut rt, KEY_CALENDAR_NEXT_WEEK);
+    assert_eq!(rt.state.machine().calendar().week_offset_weeks(), 0);
+    assert!(
+        commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::RefreshCalendar {
+                week_offset_weeks: 0
+            }),
+        "the next-week arrow must page forward from the shown week"
+    );
+    assert!(rt.state.machine().is_expanded());
+}
+
+#[test]
+fn today_pill_is_dim_on_todays_week_and_a_visible_pill_on_another_week() {
+    let (mut rt, _commands) = make_runtime();
+    set_authorized_week(&mut rt, busy_week(NOW_UTC));
+
+    {
+        let (header_rect, _) = rt.presented(KEY_CALENDAR_HEADER).expect("calendar header");
+        let (count_rect, _) = rt.presented(KEY_CALENDAR_COUNT).expect("calendar count");
+        let (today_rect, _) = rt.presented(KEY_CALENDAR_TODAY).expect("Today button");
+        assert_contained_in(count_rect, header_rect, "calendar-count");
+        assert_contained_in(today_rect, header_rect, "Today pill");
+        assert!(
+            count_rect[0] + count_rect[2] <= today_rect[0],
+            "the Today pill must not overlap the item count: {count_rect:?} vs {today_rect:?}"
+        );
+
+        let els = rt.elements();
+        let today_index = element_index(&els, KEY_CALENDAR_TODAY);
+        let today = &els[today_index];
+        assert_approx(today.radius, 7.0, "Today pill radius");
+        assert_eq!(today.inset, [7.0, 3.0, 7.0, 3.0]);
+        assert!(
+            today.fill.a <= 0.01,
+            "Today must have no pill fill while the current week and today are shown: {:?}",
+            today.fill
+        );
+
+        let text_children = child_indices(&els, today_index);
+        assert_eq!(text_children.len(), 1, "Today must contain its label");
+        let label = &els[text_children[0]];
+        assert_eq!(label.text.as_deref(), Some("Today"));
+        assert_eq!(label.text_style.as_ref().expect("text style").size, 10.0);
+        assert_color_approx(
+            label.text_color.expect("Today label color"),
+            theme::notch::ink_tertiary(),
+            "dimmed Today label",
+        );
+    }
+
+    click_key(&mut rt, KEY_CALENDAR_NEXT_WEEK);
+    assert_eq!(rt.state.machine().calendar().week_offset_weeks(), 1);
+
+    {
+        let els = rt.elements();
+        let today_index = element_index(&els, KEY_CALENDAR_TODAY);
+        let today = &els[today_index];
+        assert_approx(
+            today.fill.a,
+            theme::notch::ink_primary().alpha(0.05).a,
+            "visible Today pill fill",
+        );
+        let label = &els[child_indices(&els, today_index)[0]];
+        assert_color_approx(
+            label.text_color.expect("Today label color"),
+            theme::notch::ink_secondary(),
+            "visible Today label",
+        );
+    }
+
+    click_key(&mut rt, KEY_CALENDAR_TODAY);
+    assert_eq!(rt.state.machine().calendar().week_offset_weeks(), 0);
+    let els = rt.elements();
+    let today_index = element_index(&els, KEY_CALENDAR_TODAY);
+    assert!(
+        els[today_index].fill.a <= 0.01,
+        "returning to today must restore the dimmed, fill-less label"
+    );
 }
 
 #[test]

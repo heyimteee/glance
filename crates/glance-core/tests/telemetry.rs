@@ -1,9 +1,11 @@
 use glance_core::machine::NotchPhase;
 use glance_core::telemetry::{
     BudgetHealth, CURRENT_FOOTPRINT_LABEL, GATE_SETTLE_TOLERANCE_MB, GAUGE_ARTWORK_RGBA,
-    GAUGE_SHELF_THUMBNAILS, LIFETIME_PEAK_LABEL, MemoryTelemetry, ReleaseGateMetrics, SettleSample,
-    StageSettlement, V1MemoryCeilings, artwork_rgba_bytes, format_compact_bytes, format_mb,
-    set_artwork_rgba_bytes, set_shelf_thumbnail_bytes, shelf_thumbnail_bytes,
+    GAUGE_SHELF_THUMBNAILS, LIFETIME_PEAK_LABEL, MemoryTelemetry, PeakSample, ReleaseGateMetrics,
+    SettleSample, StagePeak, StageSettlement, V1MemoryCeilings, artwork_rgba_bytes,
+    format_compact_bytes, format_mb, parse_gate_fast_churn_line, parse_gate_peak_line,
+    parse_gate_startup_peak_line, set_artwork_rgba_bytes, set_shelf_thumbnail_bytes,
+    shelf_thumbnail_bytes,
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -593,5 +595,135 @@ fn expanded_stage_uses_the_late_plateau_and_keeps_the_46_mb_ceiling() {
             .checks
             .iter()
             .any(|c| c.passed && c.name == "Expanded Settled Sample")
+    );
+}
+
+#[test]
+fn stage_peak_tracks_peak_time_transient_area_and_time_above_settled() {
+    let samples = [
+        PeakSample {
+            elapsed_ms: 0,
+            footprint_mb: 18.0,
+        },
+        PeakSample {
+            elapsed_ms: 100,
+            footprint_mb: 40.0,
+        },
+        PeakSample {
+            elapsed_ms: 200,
+            footprint_mb: 80.0,
+        },
+        PeakSample {
+            elapsed_ms: 300,
+            footprint_mb: 50.0,
+        },
+        PeakSample {
+            elapsed_ms: 400,
+            footprint_mb: 20.0,
+        },
+    ];
+    let peak = StagePeak::from_samples(&samples, 20.0);
+    assert_eq!(peak.peak_mb, 80.0);
+    assert_eq!(peak.t_peak_ms, 200);
+    assert_eq!(peak.settled_mb, 20.0);
+    assert_eq!(peak.transient_mb, 60.0);
+    assert_eq!(peak.baseline_mb, 18.0);
+    assert_eq!(peak.samples, 5);
+    // 40, 80 and 50 MB are all above settled + 10 MB: 3 × 100 ms.
+    assert_eq!(peak.above_settled_ms, 300);
+    // 20 + 60 + 30 MB for 100 ms each.
+    assert!((peak.area_mb_s - 11.0).abs() < 1e-9, "{peak:?}");
+
+    let line = peak.gate_line("compact_music");
+    assert!(line.starts_with("GATE_PEAK stage=compact_music "));
+    assert!(line.contains("peak_mb=80.00"));
+    assert!(line.contains("t_peak_ms=200"));
+    assert!(line.contains("settled_mb=20.00"));
+    assert!(line.contains("transient_mb=60.00"));
+    assert!(line.contains("advisory=true"));
+    let parsed = parse_gate_peak_line(&line).expect("round-trip GATE_PEAK");
+    assert_eq!(parsed.stage, "compact_music");
+    assert_eq!(parsed.peak_mb, 80.0);
+    assert_eq!(parsed.t_peak_ms, 200);
+    assert_eq!(parsed.settled_mb, 20.0);
+    assert_eq!(parsed.transient_mb, 60.0);
+}
+
+#[test]
+fn stage_peak_handles_no_samples_ties_and_a_settled_above_the_peak() {
+    let empty = StagePeak::from_samples(&[], 19.5);
+    assert_eq!(empty.settled_mb, 19.5);
+    assert_eq!(empty.peak_mb, 0.0);
+    assert_eq!(empty.samples, 0);
+
+    // Equal peaks keep the earliest crossing.
+    let tie = StagePeak::from_samples(
+        &[
+            PeakSample {
+                elapsed_ms: 40,
+                footprint_mb: 60.0,
+            },
+            PeakSample {
+                elapsed_ms: 80,
+                footprint_mb: 60.0,
+            },
+        ],
+        30.0,
+    );
+    assert_eq!(tie.t_peak_ms, 40);
+    assert_eq!(tie.transient_mb, 30.0);
+
+    // A settled plateau above the sampled peak is no transient, never a negative one.
+    let quiet = StagePeak::from_samples(
+        &[PeakSample {
+            elapsed_ms: 10,
+            footprint_mb: 21.0,
+        }],
+        25.0,
+    );
+    assert_eq!(quiet.transient_mb, 0.0);
+    assert_eq!(quiet.above_settled_ms, 0);
+    assert_eq!(quiet.area_mb_s, 0.0);
+}
+
+#[test]
+fn gate_marker_parsers_accept_the_script_lines_and_reject_other_output() {
+    let peak = parse_gate_peak_line(
+        "GATE_PEAK stage=settings_open peak_mb=112.40 t_peak_ms=225 settled_mb=48.10 transient_mb=64.30 above_settled_10_mb_ms=1820 area_mb_s=41.20 baseline_mb=17.30 samples=410 advisory=true",
+    )
+    .expect("peak marker");
+    assert_eq!(peak.stage, "settings_open");
+    assert_eq!(peak.peak_mb, 112.4);
+    assert_eq!(peak.t_peak_ms, 225);
+    assert_eq!(peak.settled_mb, 48.1);
+    assert_eq!(peak.transient_mb, 64.3);
+
+    assert!(parse_gate_peak_line("GATE_STAGE stage=settings_open footprint_mb=48.10").is_none());
+    assert!(parse_gate_peak_line("GATE_PEAK stage=bad peak_mb=n/a").is_none());
+
+    let startup = parse_gate_startup_peak_line(
+        "GATE_STARTUP_PEAK peak_mb=80.60 t_peak_ms=640 settled_mb=21.00 transient_mb=59.60 window_ms=6200 samples=155 advisory=true",
+    )
+    .expect("startup peak");
+    assert_eq!(startup.peak_mb, 80.6);
+    assert_eq!(startup.t_peak_ms, 640);
+    assert_eq!(startup.settled_mb, 21.0);
+    assert!(
+        parse_gate_startup_peak_line(
+            "GATE_PEAK stage=compact peak_mb=80 t_peak_ms=1 settled_mb=20 transient_mb=60"
+        )
+        .is_none()
+    );
+
+    let churn = parse_gate_fast_churn_line(
+        "GATE_CHURN_FAST_SUMMARY cycles=10 seconds=8.412 within_10s=true footprint_mb=31.20",
+    )
+    .expect("fast churn summary");
+    assert_eq!(churn.cycles, 10);
+    assert!((churn.seconds - 8.412).abs() < 1e-9);
+    assert!(churn.within_10s);
+    assert!(
+        parse_gate_fast_churn_line("GATE_CHURN_FAST_SUMMARY seconds=10.5 within_10s=false")
+            .is_none()
     );
 }

@@ -5,8 +5,8 @@
 
 use glance_core::display::Rect;
 use glance_core::media::{
-    MediaProvider, MediaTrack, PlaybackClock, PlaybackContent, PlaybackObservation, PlaybackState,
-    RepeatMode,
+    MediaProvider, MediaTrack, PlaybackClock, PlaybackContent, PlaybackObservation,
+    PlaybackObservationAge, PlaybackState, RepeatMode,
 };
 use glance_core::media_time::{
     COMPACT_SYNTH_BARS, COMPACT_SYNTH_KEYFRAMES, CompactMediaGeometry, CompactMediaTimeStyle,
@@ -53,6 +53,7 @@ fn play_at_rate(clock: &mut PlaybackClock, position_secs: f64, now: f64, rate: f
             duration_secs: 243.0,
             playback_state: PlaybackState::Playing,
             rate,
+            age: PlaybackObservationAge::Receipt,
         },
         now,
     );
@@ -346,6 +347,7 @@ fn an_active_clock_that_has_not_anchored_a_position_is_still_unknown() {
             duration_secs: 243.0,
             playback_state: PlaybackState::Playing,
             rate: 1.0,
+            age: PlaybackObservationAge::Receipt,
         },
         100.0,
     );

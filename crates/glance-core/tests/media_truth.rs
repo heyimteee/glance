@@ -611,3 +611,45 @@ fn captured_snapshots_are_advanced_to_the_receipt_instant_never_anchored_on_adap
     unknown.receipt_at(100.0, 0.4);
     assert_eq!(unknown.position_secs, 0.0);
 }
+
+#[test]
+fn receipt_at_advances_by_a_measurement_age_over_a_minute() {
+    let mut track = track("Long Video", 500.0, 0.0, PlaybackState::Playing, None);
+    track.duration_secs = 1_420.0;
+    // Helium can publish a measurement that is minutes old. There is no 60 s cap; the
+    // age is real playing time up to the receipt instant.
+    track.receipt_at(1_000.0, 427.37);
+    assert!((track.position_secs - 927.37).abs() < 1e-6);
+}
+
+#[test]
+fn a_measured_adapter_observation_reaches_the_clock_with_its_full_age() {
+    let mut session =
+        NotchSession::start(NotchConfig::default(), FakePlatform::new(vec![display()]));
+    let mut raw = track(
+        "Helium Video",
+        503.49,
+        1_000.0,
+        PlaybackState::Playing,
+        None,
+    );
+    raw.duration_secs = 1_420.0;
+    session.dispatch(PlatformEvent::MediaPlaybackObserved {
+        track: raw,
+        measured_age_secs: 427.37,
+        receipt_latency_secs: 0.05,
+    });
+    assert!(
+        (session.machine().media().playback_position_at(1_000.0) - 930.86).abs() < 1e-6,
+        "503.49 s plus a 427.37 s measurement age is 930.86 s"
+    );
+    assert!((session.machine().media().playback_position_at(1_001.0) - 931.86).abs() < 1e-6);
+
+    // Re-arbitrating after the measurement was consumed must not re-apply the old age.
+    session.dispatch(PlatformEvent::MediaTransport {
+        command: MediaCommand::PlayPause,
+        now_secs: 1_001.0,
+    });
+    assert!((session.machine().media().playback_position_at(1_001.0) - 931.86).abs() < 1e-6);
+    assert!((session.machine().media().playback_position_at(1_100.0) - 931.86).abs() < 1e-6);
+}

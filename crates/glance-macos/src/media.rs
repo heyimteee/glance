@@ -31,11 +31,17 @@ pub const SPOTIFY_NOTIFICATION: &str = "com.spotify.client.PlaybackStateChanged"
 /// Updates delivered from the native macOS media adapter across the bridge boundary.
 #[derive(Clone, Debug)]
 pub enum MediaUpdate {
-    /// Fresh track metadata and playback state; `captured_age_secs` indicates how long
-    /// ago the snapshot was captured so the UI thread can anchor accurately to `tx.clock()`.
+    /// Fresh track metadata and playback state.
+    ///
+    /// `measured_age_secs` is the provider measurement age at receipt (MediaRemote's
+    /// measurement instant), when one is available. `receipt_latency_secs` is the local
+    /// capture-to-receipt latency. The UI thread passes them to the clock separately so the
+    /// playing-time and authority rules can be applied; the position is not pre-advanced by
+    /// the measured age.
     Playback {
         track: MediaTrack,
-        captured_age_secs: f64,
+        measured_age_secs: Option<f64>,
+        receipt_latency_secs: f64,
     },
     /// Active player stopped completely or quit.
     Cleared { provider: MediaProvider },
@@ -527,7 +533,8 @@ mod imp {
                 if let Some(track) = parse_notification_fields(provider, &fields) {
                     sink(MediaUpdate::Playback {
                         track,
-                        captured_age_secs: 0.0,
+                        measured_age_secs: None,
+                        receipt_latency_secs: 0.0,
                     });
                     enqueue_worker(
                         &worker,
@@ -960,7 +967,8 @@ mod imp {
         store_current_identity(current_identity, Some(identity.clone()));
         sink(MediaUpdate::Playback {
             track,
-            captured_age_secs: started.elapsed().as_secs_f64(),
+            measured_age_secs: None,
+            receipt_latency_secs: started.elapsed().as_secs_f64(),
         });
 
         if fetch_artwork
@@ -1089,7 +1097,8 @@ mod imp {
         store_current_identity(current_identity, Some(identity.clone()));
         sink(MediaUpdate::Playback {
             track,
-            captured_age_secs: started.elapsed().as_secs_f64(),
+            measured_age_secs: None,
+            receipt_latency_secs: started.elapsed().as_secs_f64(),
         });
 
         if fetch_artwork

@@ -26,6 +26,9 @@ pub enum TimerKind {
     HoverLeave,
     /// Quiet window in `WarmDormant` before parking the Metal surface in `DeepDormant`.
     DeepDormant,
+    /// Short idle window in `WarmDormant` before releasing the overlay GPU device while the
+    /// shell stays warm and cache-warm for the next reveal.
+    GpuRelease,
     /// One-shot midnight day-rollover wake to refresh the loaded Calendar week.
     CalendarMidnightRollover,
     /// Short idle grace window after playback pauses before returning CompactPill to Dormant.
@@ -121,6 +124,10 @@ pub enum PlatformEvent {
     SetCloseFence { fenced: bool },
     /// Explicit request to park the Metal surface and trim ephemeral caches immediately.
     ForceDeepDormant,
+    /// The Settings window became visible (`true`) or closed (`false`). While it is open it
+    /// shares the overlay's Rune `Gpu`, so releasing the overlay device cannot free the
+    /// driver pool; the short release waits until Settings closes.
+    SettingsVisibilityChanged { open: bool },
     /// A previously scheduled one-shot timer fired with its fencing [`Attempt`].
     TimerFired { kind: TimerKind, attempt: Attempt },
     /// An action dispatched from the native macOS menu bar status item (or shortcut).
@@ -241,8 +248,22 @@ pub enum PlatformEvent {
     ShareCancelled { session_id: u64 },
     /// Active macOS sharing session failed (`didFailToShareItems:error:` or unavailable).
     ShareFailed { session_id: u64, reason: String },
-    /// Active media metadata or playback state arrived from a native provider.
+    /// Active media metadata or playback state arrived already anchored at local receipt.
+    ///
+    /// Used by native providers and by receipt-aged adapter snapshots without a provider
+    /// measurement instant; the position is advanced by local capture latency before
+    /// dispatch. Keeps the receipt-age stale-backward guard.
     MediaPlaybackUpdated(MediaTrack),
+    /// Active media metadata/state arrived with an explicit provider measurement age.
+    ///
+    /// `measured_age_secs` is the wall-clock age of the provider's measurement instant at
+    /// receipt; `receipt_latency_secs` is the local capture-to-receipt latency. The position
+    /// is not pre-advanced: the clock applies playing-time and authority rules itself.
+    MediaPlaybackObserved {
+        track: MediaTrack,
+        measured_age_secs: f64,
+        receipt_latency_secs: f64,
+    },
     /// Active media session ended or player quit.
     MediaPlaybackCleared,
     /// One media provider's session ended while other sources may remain active.
@@ -288,6 +309,11 @@ pub enum PlatformCommand {
     EnterWarmDormant,
     /// Enter Tier 0b Deep Dormant: hide overlay & park/release Metal surface, panel, and GPU.
     ParkGpuSurface,
+    /// Release the overlay GPU device after a short idle while staying in `WarmDormant`: hide
+    /// the zero-alpha panel, drop its Rune surface/renderer/device, and keep the runtime's
+    /// caches warm for the next reveal. The next hover prewarms a fresh device during the
+    /// hover delay.
+    ReleaseGpuSurface,
     /// Flush ephemeral artwork/thumbnail/staging caches on Deep Dormant entry or manual trim.
     TrimEphemeralCaches,
     /// Enable or disable the passive global top-edge hover & drag wake monitor.
@@ -609,6 +635,11 @@ impl PlatformBridge for FakePlatform {
                 self.surface_warm = true;
             }
             PlatformCommand::ParkGpuSurface => {
+                self.overlay_visible = false;
+                self.gpu_parked = true;
+                self.surface_warm = false;
+            }
+            PlatformCommand::ReleaseGpuSurface => {
                 self.overlay_visible = false;
                 self.gpu_parked = true;
                 self.surface_warm = false;

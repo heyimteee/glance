@@ -415,7 +415,23 @@ fn collapsing_mid_spring_shrinks_the_shell_then_settles_into_warm_dormant() {
     );
     let due = rt
         .wake_deadline()
-        .expect("only the 60s DeepDormant one-shot wake should remain");
+        .expect("the short release and the 60s DeepDormant wake remain");
+    assert!(
+        due < 10.0,
+        "the short GPU release must be the next warm wake, got {due:.3}s"
+    );
+    step_seconds(&mut rt, 3.0);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::WarmDormant);
+    assert!(
+        commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::ReleaseGpuSurface),
+        "the short deadline must drop the device without entering DeepDormant"
+    );
+    let due = rt
+        .wake_deadline()
+        .expect("the 60s DeepDormant one-shot wake remains after the release");
     assert!(
         due >= 59.5,
         "expected only the 60s DeepDormant deadline, got wake at {due:.3}s"
