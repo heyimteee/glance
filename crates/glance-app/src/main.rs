@@ -1551,9 +1551,9 @@ fn wire_overlay_command_sink(
         PlatformCommand::EnterWarmDormant => {
             cmd_phase.store(encode_phase(NotchPhase::WarmDormant), Ordering::Relaxed);
             // In WarmDormant, `view()` renders an empty transparent root with `OverlayInput::None`
-            // at compact 260x44 size: resign key status immediately, stop CVDisplayLink & pointer
-            // polling after 1 clear frame, and purge free malloc magazines while keeping the Metal
-            // surface warm for sub-5 ms reveal without burning CPU.
+            // at the fixed 680x44 canvas: resign key status immediately, stop CVDisplayLink &
+            // pointer polling after 1 clear frame, and purge free malloc magazines while keeping
+            // the Metal surface warm for sub-5 ms reveal without burning CPU.
             glance_macos::hover::resign_key_window();
             if cmd_overlay.window_number().is_none() {
                 cmd_overlay.show();
@@ -1628,6 +1628,12 @@ fn wire_overlay_command_sink(
             });
             #[cfg(not(target_os = "macos"))]
             let _ = week_offset_weeks;
+        }
+        PlatformCommand::RecheckCalendarAuth => {
+            #[cfg(target_os = "macos")]
+            with_lazy_calendar(&calendar_slot, &cmd_overlay, |adapter| {
+                adapter.recheck_auth();
+            });
         }
         PlatformCommand::SetReminderCompleted { id, completed } => {
             #[cfg(target_os = "macos")]
