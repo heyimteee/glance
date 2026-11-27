@@ -196,10 +196,14 @@ fn main() {
             "init() must not instantiate EKEventStore when status is {status:?}"
         );
         let recorded = events.lock().expect("events lock");
-        assert_eq!(
-            recorded.as_slice(),
-            &[PlatformEvent::CalendarAuthChanged(status)]
-        );
+        // Authorization is published only on a real change: the missing-plist request above
+        // already reported Denied, so a Denied status here is intentionally silent.
+        let expected = if status == CalendarAuthStatus::Denied {
+            Vec::new()
+        } else {
+            vec![PlatformEvent::CalendarAuthChanged(status)]
+        };
+        assert_eq!(recorded.as_slice(), expected.as_slice());
     }
 
     // 6. Calling set_reminder_completed while dormant safely emits rollback event without starting store.
