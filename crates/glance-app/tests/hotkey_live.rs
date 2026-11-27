@@ -131,7 +131,7 @@ fn run_lifecycle(
         let backend = RuneShelfPasteShortcut::with_accelerator(handle.clone(), chord, {
             let press_tx = press_tx.clone();
             move || {
-                drop(press_tx.send(()));
+                let _sent = press_tx.send(());
             }
         });
         let mut candidate = ShelfPasteShortcut::new(backend);
@@ -180,7 +180,7 @@ fn run_lifecycle(
     let backend = RuneShelfPasteShortcut::with_accelerator(handle.clone(), chord, {
         let press_tx = press_tx.clone();
         move || {
-            drop(press_tx.send(()));
+            let _sent = press_tx.send(());
         }
     });
     let mut shortcut = ShelfPasteShortcut::new(backend);
