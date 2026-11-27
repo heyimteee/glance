@@ -381,8 +381,56 @@ fn headless_expanded_scenes_render_metal_png_and_exact_expanded_bounds() {
     assert_valid_png(&shelf_snap);
     let shelf_tree = read_tree(&shelf_tree_path);
     assert_zero_blurs_and_warnings(&shelf_tree);
-    assert!(has_element(&shelf_tree, "slot-airdrop"));
-    assert!(has_element(&shelf_tree, "slot-shelf"));
+    assert_rect_approx(
+        find_element_rect(&shelf_tree, "slot-airdrop"),
+        [57.0, 49.0, 154.0, 125.0],
+        0.5,
+    );
+    assert_rect_approx(
+        find_element_rect(&shelf_tree, "slot-shelf"),
+        [223.0, 49.0, 400.0, 125.0],
+        0.5,
+    );
+
+    // Text entries render as bounded tiles: the first line is laid out, never the full text.
+    let text_snap = tmp.path().join("expanded-shelf-text.png");
+    let text_tree_path = tmp.path().join("expanded-shelf-text.json");
+    run_glance(&[
+        "--scene",
+        "expanded-shelf-text",
+        "--snap",
+        text_snap.to_str().expect("utf8"),
+        "--tree",
+        text_tree_path.to_str().expect("utf8"),
+    ]);
+    assert_valid_png(&text_snap);
+    let text_tree = read_tree(&text_tree_path);
+    assert_zero_blurs_and_warnings(&text_tree);
+    let elements = text_tree["elements"].as_array().expect("elements array");
+    let tile_count = elements
+        .iter()
+        .filter(|e| {
+            e["key"].as_str().is_some_and(|key| {
+                key.starts_with("shelf-item-")
+                    && !key.starts_with("shelf-item-icon-")
+                    && !key.starts_with("shelf-item-name-")
+                    && !key.starts_with("shelf-item-detail-")
+            })
+        })
+        .count();
+    assert_eq!(tile_count, 4, "one page holds four text tiles");
+    assert!(
+        elements
+            .iter()
+            .any(|e| e["text"].as_str() == Some("Ship the v1.3 Shelf")),
+        "the text tile title is the bounded first line"
+    );
+    assert!(
+        !elements.iter().any(|e| e["text"]
+            .as_str()
+            .is_some_and(|text| text.contains('\n') || text.contains("with four text tiles"))),
+        "the tile must never lay out the full multi-line snippet"
+    );
 }
 
 #[test]
@@ -1345,16 +1393,20 @@ fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
     let airdrop = find_element_rect(&empty_tree, "slot-airdrop");
     let shelf = find_element_rect(&empty_tree, "slot-shelf");
     // The rendered zones must match the shared core drop layout exactly.
-    assert_rect_approx(header, [57.0, 49.0, 566.0, 22.0], 0.6);
-    assert_rect_approx(airdrop, [503.0, 49.0, 120.0, 22.0], 0.6);
-    assert_rect_approx(shelf, [57.0, 77.0, 566.0, 97.0], 0.6);
+    assert_rect_approx(header, [235.0, 57.0, 376.0, 14.0], 0.6);
+    assert_rect_approx(airdrop, [57.0, 49.0, 154.0, 125.0], 0.6);
+    assert_rect_approx(shelf, [223.0, 49.0, 400.0, 125.0], 0.6);
     assert_rect_contained_in(airdrop, core, "slot-airdrop");
     assert_rect_contained_in(shelf, core, "slot-shelf");
     assert!(
-        airdrop[1] + airdrop[3] <= shelf[1] + 0.5,
-        "the AirDrop action {airdrop:?} must sit above the shelf list {shelf:?}"
+        (airdrop[0] + airdrop[2] + 12.0 - shelf[0]).abs() <= 0.5,
+        "the tray {shelf:?} must sit 12 pt right of the AirDrop column {airdrop:?}"
     );
-    assert_rect_contained_in(airdrop, header, "slot-airdrop");
+    assert!(
+        (airdrop[1] - shelf[1]).abs() <= 0.5 && (airdrop[3] - shelf[3]).abs() <= 0.5,
+        "the AirDrop column and tray share the content row"
+    );
+    assert_rect_contained_in(header, shelf, "shelf-header");
     assert_rect_contained_in(
         find_element_rect(&empty_tree, "shelf-empty"),
         shelf,
@@ -1398,7 +1450,7 @@ fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
     assert_zero_blurs_and_warnings(&hover_tree);
     let hover_shelf = find_element_rect(&hover_tree, "slot-shelf");
     let hover_header = find_element_rect(&hover_tree, "shelf-header");
-    assert_rect_approx(hover_shelf, [57.0, 77.0, 566.0, 97.0], 0.6);
+    assert_rect_approx(hover_shelf, [223.0, 49.0, 400.0, 125.0], 0.6);
     assert_rect_contained_in(
         find_element_rect(&hover_tree, "shelf-drop-badge"),
         hover_header,
@@ -1440,8 +1492,8 @@ fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
         "AirDrop hover must not highlight the Shelf"
     );
 
-    // 5. Populated shelf scene: 5 staged cards — one text snippet plus four files
-    //    (2 QuickLook RGBA thumbnails + 2 vector icons).
+    // 5. Populated shelf scene: 5 staged entries — one text snippet plus four files
+    //    (2 QuickLook RGBA thumbnails + 2 vector icons), four tiles per page.
     let pop_snap = tmp.path().join("expanded-shelf-populated.png");
     let pop_tree_path = tmp.path().join("expanded-shelf-populated.json");
     run_glance(&[
@@ -1462,7 +1514,7 @@ fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
     assert!(!has_element(&pop_tree, "shelf-empty"));
 
     let elements = pop_tree["elements"].as_array().expect("elements array");
-    // Only the row itself is a card; its icon/name/detail/thumbnail children share the
+    // Only the tile itself is an entry; its icon/name/detail/thumbnail children share the
     // `shelf-item-*`/`shelf-thumb-*` prefixes but are not separate entries.
     let card_keys: Vec<&str> = elements
         .iter()
@@ -1485,7 +1537,7 @@ fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
     assert_eq!(
         card_keys.len(),
         4,
-        "expected 4 visible cards on page 0, got {card_keys:?}"
+        "expected 4 visible tiles on page 0, got {card_keys:?}"
     );
     assert_eq!(
         find_element_text(&pop_tree, "shelf-count"),
@@ -1500,7 +1552,7 @@ fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
     assert!(has_element(&pop_tree, "shelf-page-prev"));
     assert!(has_element(&pop_tree, "shelf-page-next"));
 
-    // The text card is a first-class row: first-line name, character detail, and no thumbnail.
+    // The text tile is a first-class entry: first-line name, character detail, and no thumbnail.
     let note = glance_core::shelf::ShelfEntry::text(
         "Remember to ship the v1.2 Shelf\nText snippets stay bounded",
     )
@@ -1508,7 +1560,7 @@ fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
     let note_key = format!("shelf-item-{}", note.id());
     assert!(
         card_keys.contains(&note_key.as_str()),
-        "the text snippet must render as a Shelf card: {card_keys:?}"
+        "the text snippet must render as a Shelf tile: {card_keys:?}"
     );
     assert_eq!(
         find_element_text(&pop_tree, &format!("shelf-item-name-{}", note.id())),

@@ -230,7 +230,9 @@ pub fn probe_now_playing_with_timeout(
         return Err("adapter files are missing from the app bundle".to_string());
     }
     let mut command = perl_command(paths);
-    command.arg("get");
+    // Microsecond timestamps make the measurement-to-receipt advance precise; the parser
+    // also accepts the plain seconds keys from older adapter output.
+    command.arg("get").arg("--micros");
     let output = run_with_timeout(command, timeout)?;
     if !output.status.success() {
         return Err(command_error("get", &output.stderr));
@@ -967,6 +969,32 @@ fn probe_session(shared: &Arc<Shared>, session: &mut MediaSession) -> bool {
     }
 }
 
+/// One bounded now-playing refresh while the stream helper is already active.
+///
+/// The same supervisor message that recovers a missed track while idle must also refresh
+/// an already-streaming session; otherwise opening the notch on browser media shows the
+/// last streamed position. Failures are silent: the stream is still authoritative.
+fn refresh_active_now_playing(
+    shared: &Arc<Shared>,
+    session: &mut MediaSession,
+    grace_deadline: &mut Option<Instant>,
+    stop_for_grace: &mut bool,
+) {
+    if !shared.can_probe_now() {
+        return;
+    }
+    let Some(paths) = shared.paths.clone() else {
+        return;
+    };
+    let Ok(snapshot) = probe_now_playing_with_timeout(&paths, shared.timings.probe_timeout) else {
+        return;
+    };
+    let playing = snapshot.track.playback_state == PlaybackState::Playing;
+    deliver_snapshot(shared, snapshot);
+    let effects = session.handle(MediaSessionEvent::Snapshot { playing });
+    apply_session_effects(&effects, &shared.timings, grace_deadline, stop_for_grace);
+}
+
 fn begin_helper_session(
     shared: &Arc<Shared>,
     rx: &Receiver<Msg>,
@@ -1000,6 +1028,7 @@ fn begin_helper_session(
         .arg("stream")
         .arg("--no-diff")
         .arg("--debounce=250")
+        .arg("--micros")
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let mut child = match command.spawn() {
@@ -1107,7 +1136,18 @@ fn run_helper_session_loop(
                     &mut stop_for_grace,
                 );
             }
-            Ok(Msg::ProbeNowPlaying) | Ok(Msg::Enable) => {}
+            Ok(Msg::ProbeNowPlaying) => {
+                // The notch opened/woke while the stream helper is already running. The
+                // stream can lag, so honour the probe with one bounded `get`; the session
+                // stays active and no second helper is started.
+                refresh_active_now_playing(
+                    shared,
+                    session,
+                    &mut grace_deadline,
+                    &mut stop_for_grace,
+                );
+            }
+            Ok(Msg::Enable) => {}
             Ok(Msg::Reader(ReaderEvent::Snapshot(event))) => match event {
                 AdapterEvent::Snapshot(snapshot) => {
                     let snapshot = *snapshot;
@@ -1296,7 +1336,16 @@ fn idle_status(shared: &Shared) -> MediaHelperInfo {
 }
 
 fn deliver_snapshot(shared: &Arc<Shared>, snapshot: AdapterNowPlaying) {
-    let age = snapshot.captured_at.elapsed().as_secs_f64();
+    // The adapter's `timestamp` is a measurement instant: advance the position from it to
+    // local receipt. Without it, the local time spent since the snapshot was parsed is the
+    // best lower bound. Either way the app anchors at its own receipt clock.
+    let receipt_epoch_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs_f64())
+        .unwrap_or(0.0);
+    let age = snapshot
+        .measured_age_secs(receipt_epoch_secs)
+        .unwrap_or_else(|| snapshot.captured_at.elapsed().as_secs_f64());
     let artwork = snapshot.artwork;
     let artwork_url = snapshot.artwork_url;
     let mut track = snapshot.track;

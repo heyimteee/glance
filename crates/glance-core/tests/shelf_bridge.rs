@@ -146,6 +146,7 @@ fn dropping_files_deduplicates_persists_prepares_bookmarks_and_supports_reveal_a
         bookmark_b64: Some("Ym9va21hcms=".into()),
         file_size: 42_500,
         is_dir: false,
+        export_path: None,
     });
     assert_eq!(
         session.machine().shelf().items()[0].bookmark_b64(),

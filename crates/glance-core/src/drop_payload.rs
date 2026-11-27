@@ -91,6 +91,40 @@ pub fn classify_payload_types(types: &[String]) -> DropPayloadKind {
     DropPayloadKind::Unsupported
 }
 
+/// Legacy `NSImage` pasteboard flavors. AppKit's native image writer publishes these
+/// alongside the UTI image data; browser/Chromium copies publish only UTI data.
+const LEGACY_APPKIT_IMAGE_TYPES: [&str; 2] = [
+    "NeXT TIFF v4.0 pasteboard type",
+    "Apple PNG pasteboard type",
+];
+
+/// Best-effort classification of an image clipboard as a macOS screenshot.
+///
+/// The pasteboard exposes no source application, so this looks for the native AppKit image
+/// writer signature (the legacy `NSImage` flavors) or the screenshot tool's own marker. Any
+/// text, HTML, URL, file URL, or `org.nspasteboard.source` companion disqualifies the
+/// clipboard, so a web/Chromium image copy stays "Pasted Image". A screenshot that publishes
+/// only UTI image data also falls back to "Pasted Image"; this never guesses beyond a signal.
+pub fn looks_like_screenshot(types: &[String]) -> bool {
+    let has = |wanted: &str| types.iter().any(|value| value == wanted);
+
+    if has("com.apple.screencapture") {
+        return true;
+    }
+    const TEXTUAL_OR_SOURCE: [&str; 6] = [
+        "public.utf8-plain-text",
+        "public.html",
+        "public.rtf",
+        "public.url",
+        "public.file-url",
+        "org.nspasteboard.source",
+    ];
+    if TEXTUAL_OR_SOURCE.iter().any(|value| has(value)) {
+        return false;
+    }
+    LEGACY_APPKIT_IMAGE_TYPES.iter().any(|value| has(value))
+}
+
 /// Limits applied to one drop payload before any materialization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DropPayloadLimits {
@@ -439,6 +473,53 @@ impl DropCache {
         self.materialize_bytes(name_hint, probe.format.extension(), data, retention)
     }
 
+    /// Validates a raw PNG/TIFF payload and materializes it under a content-addressed name.
+    ///
+    /// The same bytes always resolve to the same cache path, within a run and after a
+    /// relaunch, so pasting one image twice stages one file. A copy that was only backing an
+    /// AirDrop share is promoted to Shelf ownership when the Shelf pastes the same bytes, so
+    /// the share ending cannot delete a file the Shelf still references.
+    pub fn materialize_image_content_addressed(
+        &mut self,
+        name_hint: &str,
+        data: &[u8],
+        retention: DropCacheRetention,
+    ) -> Result<PathBuf, DropPayloadError> {
+        let probe = probe_image(data)?;
+        self.prepare()?;
+
+        let digest = content_digest(data);
+        let name = sanitize_file_name(
+            &format!("{name_hint} {digest:016x}"),
+            probe.format.extension(),
+        );
+        let path = self.root.join(name);
+
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.path == path) {
+            entry.bytes = data.len();
+            if retention == DropCacheRetention::Retained {
+                entry.retention = DropCacheRetention::Retained;
+                entry.share_pending = false;
+            }
+            return Ok(path);
+        }
+
+        self.validate_item_size(data.len())?;
+        self.ensure_capacity(data.len())?;
+        // `prepare` tracks every file it keeps; a same-named file that is not tracked can only
+        // be a stale artifact, so replace it with the validated bytes.
+        remove_file_if_present(&path);
+        self.write_atomic(&path, data)
+            .map_err(|err| DropPayloadError::Io(format!("write {}: {err}", path.display())))?;
+        self.entries.push(DropCacheEntry {
+            path: path.clone(),
+            bytes: data.len(),
+            retention,
+            share_pending: false,
+        });
+        Ok(path)
+    }
+
     /// Moves a promised file into the cache. Directories are rejected so the byte bound is
     /// meaningful; oversized files are refused before the source is touched.
     pub fn materialize_file(
@@ -741,6 +822,18 @@ pub fn sanitize_file_name(name_hint: &str, extension: &str) -> String {
 
 fn path_key(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| normalize_path(path))
+}
+
+/// Stable content key for a materialized image (FNV-1a 64). This only has to avoid accidental
+/// collisions in Glance's own cache, not resist an attacker, so a dependency-free hash is
+/// enough. Unlike `DefaultHasher`, it is stable across toolchains and launches.
+fn content_digest(data: &[u8]) -> u64 {
+    let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in data {
+        digest ^= u64::from(*byte);
+        digest = digest.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    digest
 }
 
 fn remove_file_if_present(path: &Path) {

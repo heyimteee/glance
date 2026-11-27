@@ -119,7 +119,9 @@ fn pasting_file_urls_prepends_selects_highlights_and_requests_bookmarks_and_thum
     let prepared: Vec<(&str, &Path)> = commands
         .iter()
         .filter_map(|command| match command {
-            PlatformCommand::PrepareShelfItem { id, path, epoch: e } => {
+            PlatformCommand::PrepareShelfItem {
+                id, path, epoch: e, ..
+            } => {
                 assert_eq!(
                     *e, epoch,
                     "preparation is fenced by the live thumbnail epoch"
@@ -162,6 +164,7 @@ fn pasting_file_urls_prepends_selects_highlights_and_requests_bookmarks_and_thum
         bookmark_b64: Some(encode_base64(b"bookmark-a")),
         file_size: 5,
         is_dir: false,
+        export_path: None,
     });
     assert_eq!(
         session

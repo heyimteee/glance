@@ -1,11 +1,12 @@
-//! Expanded Shelf tab: one quiet top action row (AirDrop, count, paging, Send) above a
-//! clean full-width list of files and text snippets. Rows are separated by 1 px rules; a dashed
-//! 1 px outline marks the list as a drop target instead of a rounded card.
+//! Expanded Shelf tab: a full-height AirDrop drop column on the left and a 400 pt tray on the
+//! right with four 88 pt tiles per page. The tray keeps the count/paging/share header from #39;
+//! tiles show a bounded 38 pt thumbnail (or category glyph), title and subtitle. Text entries
+//! render a text tile from their bounded first line, never the full snippet.
 //!
 //! Native drag-out (files as file URLs, text as plain text), System Share, AirDrop, right-click
 //! context menus, selection/transient paste highlight and auto-close fencing are preserved. The
-//! view strictly avoids rounded/corner clips, blur passes and opacity transitions so Rune never
-//! allocates per-frame `Rgba16Float` offscreen layers during spring motion.
+//! view strictly avoids blur passes and opacity transitions so Rune never allocates per-frame
+//! `Rgba16Float` offscreen layers during spring motion.
 
 use glance_core::drop::{DropLayout, DropZone};
 use glance_core::platform::PlatformEvent;
@@ -19,13 +20,13 @@ use rune::{
 use crate::notch_shell::{KEY_NOTCH_CONTENT, NotchShellState};
 use crate::{icons, theme};
 
-/// Top action row AirDrop drop-target & quick-send key.
+/// Left-column interactive AirDrop drop-target & quick-send key.
 pub const KEY_AIRDROP_SLOT: &str = "slot-airdrop";
 pub const KEY_AIRDROP_DROP_BADGE: &str = "airdrop-drop-badge";
 pub const KEY_AIRDROP_DROP_ERROR: &str = "airdrop-drop-error";
 pub const KEY_AIRDROP_STATUS_BADGE: &str = "airdrop-status-badge";
 pub const KEY_AIRDROP_SEND_STAGED: &str = "airdrop-send-staged";
-/// Full-width File Shelf list drop-target key.
+/// Right-column File Shelf tray drop-target key.
 pub const KEY_SHELF_SLOT: &str = "slot-shelf";
 pub const KEY_SHELF_HEADER: &str = "shelf-header";
 pub const KEY_SHELF_EMPTY: &str = "shelf-empty";
@@ -36,13 +37,17 @@ pub const KEY_SHELF_SHARE_ALL: &str = "shelf-share-all";
 pub const KEY_SHELF_PAGE_PREV: &str = "shelf-page-prev";
 pub const KEY_SHELF_PAGE_NEXT: &str = "shelf-page-next";
 
-const ACTION_ROW_HEIGHT: f32 = DropLayout::SHELF_ACTION_HEIGHT;
-const ITEM_ROW_HEIGHT: f32 = 22.0;
+/// Width of one tile inside the 400 pt tray.
+const TILE_WIDTH: f32 = 88.0;
+/// Horizontal gap between tray tiles.
+const TILE_GAP: f32 = 8.0;
+/// Bounded preview side inside a tile.
+const TILE_PREVIEW: f32 = 38.0;
 
-/// Hairline accent for the currently selected Shelf row.
-const SELECTED_ROW_ACCENT_ALPHA: f32 = 0.45;
-/// Stronger hairline accent for rows staged by the latest paste (cleared on selection).
-const HIGHLIGHTED_ROW_ACCENT_ALPHA: f32 = 0.72;
+/// Hairline accent for the currently selected Shelf tile.
+const SELECTED_TILE_ACCENT_ALPHA: f32 = 0.45;
+/// Stronger hairline accent for tiles staged by the latest paste (cleared on selection).
+const HIGHLIGHTED_TILE_ACCENT_ALPHA: f32 = 0.72;
 
 pub fn shelf_item_key(id: &str) -> String {
     format!("shelf-item-{id}")
@@ -76,7 +81,7 @@ pub fn shelf_item_detail_key(id: &str) -> String {
 pub fn shelf_drag_item(entry: &ShelfEntry, thumbnail: Option<&ThumbnailImage>) -> Option<DragItem> {
     match entry {
         ShelfEntry::File(file) => {
-            let mut drag = DragItem::new().file(&file.path);
+            let mut drag = DragItem::new().file(file.outgoing_path());
             if let Some(thumb) = thumbnail
                 && let Some(img) = DragImage::rgba(thumb.width, thumb.height, &thumb.rgba)
             {
@@ -113,54 +118,358 @@ fn category_icon(category: ShelfFileCategory) -> &'static Icon {
     }
 }
 
-/// Renders the expanded Shelf tab: top action row plus a full-width cardless file list.
+/// Renders the expanded Shelf tab: full-height AirDrop column left, tile tray right.
 pub fn view(state: &NotchShellState) -> El {
     let shelf = state.machine().shelf();
     let share = state.machine().share();
     let drop_revision = state.machine().drop().revision();
     let motion = state.motion_spec();
 
-    let action_row = memo(
-        KEY_SHELF_HEADER,
+    let airdrop_slot = memo(
+        KEY_AIRDROP_SLOT,
         (
             share.revision(),
             shelf.file_count(),
-            shelf.text_count(),
-            shelf.page(),
             drop_revision,
             motion.speed(),
         ),
-        || build_action_row(state),
+        || build_airdrop_slot(state),
     );
-    let list = memo(
+    let tray_slot = memo(
         KEY_SHELF_SLOT,
         (shelf.revision(), drop_revision, motion.speed()),
-        || build_file_list(state),
+        || build_file_tray(state),
     );
 
-    col()
+    row()
         .key(KEY_NOTCH_CONTENT)
         .w_full()
         .grow(1.0)
-        .min_h(0.0)
-        .gap(DropLayout::SHELF_ACTION_GAP)
+        .min_w(0.0)
+        .gap(DropLayout::ZONE_GAP)
         .transition(Transition::none())
-        .child(action_row)
-        .child(list)
+        .child(airdrop_slot)
+        .child(tray_slot)
 }
 
-fn build_action_row(state: &NotchShellState) -> El {
-    let shelf = state.machine().shelf();
+fn build_airdrop_slot(state: &NotchShellState) -> El {
+    let motion = state.motion_spec();
     let share = state.machine().share();
+    // Text snippets have no file representation to AirDrop/share; only files count here.
+    let staged_count = state.machine().shelf().file_count();
+    let drop_hovered = state.machine().drop().is_airdrop_highlighted();
+    let active = share.active();
+    let last_outcome = share.last_outcome();
+    let rejection = state
+        .machine()
+        .drop()
+        .rejection()
+        .filter(|rejection| rejection.zone() == DropZone::AirDrop);
+    let accent = theme::notch::accent();
+
+    let (fill_color, border_width, border_color, dashed) = if drop_hovered {
+        (
+            theme::notch::accent_wash(0.06),
+            1.35,
+            accent.alpha(0.62),
+            true,
+        )
+    } else if active.is_some() {
+        (
+            theme::notch::accent_wash(0.04),
+            1.25,
+            accent.alpha(0.46),
+            false,
+        )
+    } else {
+        (Color::TRANSPARENT, 1.0, theme::notch::hairline(), true)
+    };
+
+    let (badge_fill, badge_border, glyph_color) = if drop_hovered || active.is_some() {
+        (
+            theme::notch::accent_wash(0.18),
+            accent.alpha(0.40),
+            theme::notch::ink_primary(),
+        )
+    } else {
+        (theme::notch::accent_wash(0.10), accent.alpha(0.24), accent)
+    };
+
+    let headline = match active {
+        Some(sess) if sess.target == ShareTarget::SystemShare => "Share",
+        _ => "AirDrop",
+    };
+
+    let status_el = if drop_hovered {
+        el().key(KEY_AIRDROP_DROP_BADGE)
+            .px(6.0)
+            .py(2.0)
+            .radius(5.0)
+            .fill(theme::notch::accent_wash(0.18))
+            .border(1.0, accent.alpha(0.40))
+            .transition(Transition::none())
+            .child(
+                text("Release to AirDrop")
+                    .font(theme::body(8.5, 600.0))
+                    .color(theme::notch::ink_primary())
+                    .single_line(),
+            )
+    } else if let Some(sess) = active {
+        let label = match sess.target {
+            ShareTarget::AirDrop => "Sharing via AirDrop…",
+            ShareTarget::SystemShare => "Share sheet open",
+        };
+        el().key(KEY_AIRDROP_STATUS_BADGE)
+            .px(6.0)
+            .py(2.0)
+            .radius(5.0)
+            .fill(theme::notch::accent_wash(0.14))
+            .border(1.0, accent.alpha(0.38))
+            .transition(Transition::none())
+            .child(
+                text(label)
+                    .font(theme::body(8.5, 600.0))
+                    .color(theme::notch::ink_primary())
+                    .single_line(),
+            )
+    } else if let Some(rejection) = rejection {
+        let sand = theme::notch::status_sand();
+        el().key(KEY_AIRDROP_DROP_ERROR)
+            .max_w(134.0)
+            .px(6.0)
+            .py(2.0)
+            .radius(5.0)
+            .fill(sand.alpha(0.12))
+            .border(1.0, sand.alpha(0.34))
+            .transition(Transition::none())
+            .child(
+                text(rejection.message())
+                    .font(theme::body(8.5, 600.0))
+                    .color(sand)
+                    .truncate(),
+            )
+    } else if let Some(outcome) = last_outcome {
+        match outcome {
+            ShareOutcome::Completed { target, .. } => {
+                let sage = theme::notch::status_sage();
+                let label = match target {
+                    ShareTarget::AirDrop => "Sent via AirDrop",
+                    ShareTarget::SystemShare => "Shared",
+                };
+                el().key(KEY_AIRDROP_STATUS_BADGE)
+                    .px(6.0)
+                    .py(2.0)
+                    .radius(5.0)
+                    .fill(sage.alpha(0.12))
+                    .border(1.0, sage.alpha(0.32))
+                    .transition(Transition::none())
+                    .child(
+                        text(label)
+                            .font(theme::body(8.5, 600.0))
+                            .color(sage)
+                            .single_line(),
+                    )
+            }
+            ShareOutcome::Failed { reason, .. } => {
+                let sand = theme::notch::status_sand();
+                el().key(KEY_AIRDROP_STATUS_BADGE)
+                    .max_w(134.0)
+                    .px(6.0)
+                    .py(2.0)
+                    .radius(5.0)
+                    .fill(sand.alpha(0.12))
+                    .border(1.0, sand.alpha(0.34))
+                    .transition(Transition::none())
+                    .child(
+                        text(reason)
+                            .font(theme::body(8.5, 600.0))
+                            .color(sand)
+                            .truncate(),
+                    )
+            }
+        }
+    } else if staged_count > 0 {
+        let label = if staged_count == 1 {
+            String::from("Send 1 staged")
+        } else {
+            format!("Send {staged_count} staged")
+        };
+        el().key(KEY_AIRDROP_SEND_STAGED)
+            .px(8.0)
+            .py(2.5)
+            .radius(5.0)
+            .fill(theme::notch::accent())
+            .transition(Transition::none())
+            .child(
+                text(label)
+                    .font(theme::body(8.5, 650.0))
+                    .color(theme::notch::on_accent())
+                    .single_line(),
+            )
+    } else {
+        text("Drop to share nearby")
+            .font(theme::body(9.0, 450.0))
+            .color(theme::notch::ink_tertiary())
+            .align(Align::Center)
+            .truncate()
+    };
+
+    let mut slot = col()
+        .key(KEY_AIRDROP_SLOT)
+        .label("AirDrop")
+        .w(DropLayout::AIRDROP_WIDTH)
+        .h_full()
+        .px(10.0)
+        .py(10.0)
+        .fill(fill_color)
+        .border(border_width, border_color)
+        .motion(motion.drop_zone)
+        .transition(Transition::none())
+        .center()
+        .gap(5.5)
+        .on_drop_hover(|s: &mut NotchShellState, hovering, tx| {
+            s.dispatch(
+                PlatformEvent::DropSessionChanged {
+                    active: hovering,
+                    zone: hovering.then_some(DropZone::AirDrop),
+                },
+                tx,
+            );
+        })
+        .on_drop_files(|s: &mut NotchShellState, paths, tx| {
+            s.dispatch(
+                PlatformEvent::DropFilesDropped {
+                    zone: DropZone::AirDrop,
+                    paths: paths.to_vec(),
+                },
+                tx,
+            );
+        })
+        .child(
+            el().size(32.0, 32.0)
+                .radius(8.0)
+                .continuous_corners()
+                .fill(badge_fill)
+                .border(1.0, badge_border)
+                .center()
+                .child(icons::icon(&icons::AIRDROP_ICON, 17.0, glyph_color)),
+        )
+        .child(
+            text(headline)
+                .font(theme::heading(12.0, 650.0))
+                .color(theme::notch::ink_primary())
+                .single_line(),
+        )
+        .child(status_el);
+
+    if dashed {
+        let (dash, gap) = if drop_hovered { (5.0, 3.0) } else { (4.0, 3.0) };
+        slot = slot.border_dash(dash, gap);
+    }
+
+    if staged_count > 0 && active.is_none() {
+        slot = slot
+            .hover(theme::notch::ink_primary().alpha(0.04))
+            .press_scale(0.98)
+            .cursor(Cursor::Pointer)
+            .on_press_tx(|s: &mut NotchShellState, tx| {
+                s.dispatch(
+                    PlatformEvent::ShareStagedShelfItems {
+                        target: ShareTarget::AirDrop,
+                        anchor: None,
+                    },
+                    tx,
+                );
+            });
+    }
+
+    slot
+}
+
+fn build_file_tray(state: &NotchShellState) -> El {
+    let shelf = state.machine().shelf();
     let highlighted = state.machine().drop().is_shelf_highlighted();
+    let motion = state.motion_spec();
+    let accent = theme::notch::accent();
+
     let rejection = state
         .machine()
         .drop()
         .rejection()
         .filter(|rejection| rejection.zone() == DropZone::Shelf);
+    let header = tray_header(
+        shelf.file_count(),
+        shelf.text_count(),
+        shelf.page(),
+        shelf.page_count(),
+        highlighted,
+        rejection,
+    );
+    let body = if shelf.is_empty() {
+        empty_tray_body(highlighted)
+    } else {
+        populated_tray_grid(state, shelf.visible_items())
+    };
 
-    let files = shelf.file_count();
-    let texts = shelf.text_count();
+    let mut tray = col()
+        .key(KEY_SHELF_SLOT)
+        .w(DropLayout::SHELF_WIDTH)
+        .h_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(6.0)
+        .fill(if highlighted {
+            theme::notch::accent_wash(0.04)
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if highlighted {
+                accent.alpha(0.55)
+            } else {
+                theme::notch::hairline()
+            },
+        )
+        .motion(motion.drop_zone)
+        .transition(Transition::none())
+        .on_drop_hover(|s: &mut NotchShellState, hovering, tx| {
+            s.dispatch(
+                PlatformEvent::DropSessionChanged {
+                    active: hovering,
+                    zone: hovering.then_some(DropZone::Shelf),
+                },
+                tx,
+            );
+        })
+        .on_drop_files(|s: &mut NotchShellState, paths, tx| {
+            s.dispatch(
+                PlatformEvent::DropFilesDropped {
+                    zone: DropZone::Shelf,
+                    paths: paths.to_vec(),
+                },
+                tx,
+            );
+        })
+        .child(header)
+        .child(body);
+
+    if highlighted {
+        tray = tray.border_dash(4.0, 3.0);
+    }
+
+    tray
+}
+
+fn tray_header(
+    files: usize,
+    texts: usize,
+    page: usize,
+    page_count: usize,
+    highlighted: bool,
+    rejection: Option<&glance_core::drop::DropRejection>,
+) -> El {
+    let accent = theme::notch::accent();
     let count_label = match (files, texts) {
         (0, 0) => String::from("Empty"),
         (1, 0) => String::from("1 file"),
@@ -171,15 +480,16 @@ fn build_action_row(state: &NotchShellState) -> El {
     };
 
     let mut header = row()
+        .key(KEY_SHELF_HEADER)
         .w_full()
-        .h(ACTION_ROW_HEIGHT)
+        .h(14.0)
         .items_center()
-        .gap(8.0)
+        .gap(6.0)
         .child(
             text("SHELF")
                 .font(theme::body(8.0, 600.0).tracking(0.7))
                 .color(if highlighted {
-                    theme::notch::accent()
+                    accent
                 } else {
                     theme::notch::ink_tertiary()
                 })
@@ -188,7 +498,7 @@ fn build_action_row(state: &NotchShellState) -> El {
         .child(
             text(count_label)
                 .key("shelf-count")
-                .font(theme::number(9.5, 500.0))
+                .font(theme::number(9.0, 500.0))
                 .color(theme::notch::ink_tertiary())
                 .single_line()
                 .transition(Transition::none()),
@@ -204,26 +514,27 @@ fn build_action_row(state: &NotchShellState) -> El {
                 .transition(Transition::none())
                 .child(
                     text("Release to stage")
-                        .font(theme::body(8.5, 600.0))
-                        .color(theme::notch::accent())
+                        .font(theme::body(8.0, 600.0))
+                        .color(accent)
                         .single_line(),
                 ),
         );
     }
 
     if let Some(rejection) = rejection {
+        let sand = theme::notch::status_sand();
         header = header.child(
             el().key(KEY_SHELF_DROP_ERROR)
-                .max_w(230.0)
+                .max_w(180.0)
                 .px(5.0)
                 .py(1.0)
                 .radius(3.0)
-                .fill(theme::notch::status_sand().alpha(0.10))
+                .fill(sand.alpha(0.10))
                 .transition(Transition::none())
                 .child(
                     text(rejection.message())
-                        .font(theme::body(8.5, 500.0))
-                        .color(theme::notch::status_sand())
+                        .font(theme::body(8.0, 500.0))
+                        .color(sand)
                         .truncate(),
                 ),
         );
@@ -231,9 +542,7 @@ fn build_action_row(state: &NotchShellState) -> El {
 
     header = header.child(spacer().key("shelf-header-spacer"));
 
-    if shelf.page_count() > 1 {
-        let page = shelf.page();
-        let page_count = shelf.page_count();
+    if page_count > 1 {
         let can_prev = page > 0;
         let can_next = page + 1 < page_count;
         let prev_page = page.saturating_sub(1);
@@ -241,7 +550,7 @@ fn build_action_row(state: &NotchShellState) -> El {
 
         let mut prev_btn = el()
             .key(KEY_SHELF_PAGE_PREV)
-            .size(15.0, 18.0)
+            .size(14.0, 14.0)
             .radius(3.0)
             .center()
             .child(icons::icon(
@@ -254,17 +563,17 @@ fn build_action_row(state: &NotchShellState) -> El {
                 },
             ));
         if can_prev {
-            prev_btn =
-                prev_btn
-                    .cursor(Cursor::Pointer)
-                    .on_press_tx(move |s: &mut NotchShellState, tx| {
-                        s.dispatch(PlatformEvent::SetShelfPage { page: prev_page }, tx);
-                    });
+            prev_btn = prev_btn
+                .hover(theme::notch::ink_primary().alpha(0.06))
+                .cursor(Cursor::Pointer)
+                .on_press_tx(move |s: &mut NotchShellState, tx| {
+                    s.dispatch(PlatformEvent::SetShelfPage { page: prev_page }, tx);
+                });
         }
 
         let mut next_btn = el()
             .key(KEY_SHELF_PAGE_NEXT)
-            .size(15.0, 18.0)
+            .size(14.0, 14.0)
             .radius(3.0)
             .center()
             .child(icons::icon(
@@ -277,18 +586,18 @@ fn build_action_row(state: &NotchShellState) -> El {
                 },
             ));
         if can_next {
-            next_btn =
-                next_btn
-                    .cursor(Cursor::Pointer)
-                    .on_press_tx(move |s: &mut NotchShellState, tx| {
-                        s.dispatch(PlatformEvent::SetShelfPage { page: next_page }, tx);
-                    });
+            next_btn = next_btn
+                .hover(theme::notch::ink_primary().alpha(0.06))
+                .cursor(Cursor::Pointer)
+                .on_press_tx(move |s: &mut NotchShellState, tx| {
+                    s.dispatch(PlatformEvent::SetShelfPage { page: next_page }, tx);
+                });
         }
 
         header = header
             .child(
                 text(format!("{}/{}", page + 1, page_count))
-                    .font(theme::number(9.0, 500.0))
+                    .font(theme::number(8.5, 500.0))
                     .color(theme::notch::ink_tertiary())
                     .single_line(),
             )
@@ -296,12 +605,10 @@ fn build_action_row(state: &NotchShellState) -> El {
             .child(next_btn);
     }
 
-    header = header.child(airdrop_action(state, share));
-
-    if shelf.file_count() > 0 {
+    if files > 0 {
         header = header.child(
             el().key(KEY_SHELF_SHARE_ALL)
-                .size(18.0, 18.0)
+                .size(16.0, 14.0)
                 .radius(3.0)
                 .hover(theme::notch::ink_primary().alpha(0.06))
                 .press_scale(0.93)
@@ -328,201 +635,10 @@ fn build_action_row(state: &NotchShellState) -> El {
     header
 }
 
-fn airdrop_action(state: &NotchShellState, share: &glance_core::share::ShareState) -> El {
-    // Text snippets have no file representation to AirDrop/share; only files count here.
-    let staged_count = state.machine().shelf().file_count();
-    let drop_hovered = state.machine().drop().is_airdrop_highlighted();
-    let active = share.active();
-    let last_outcome = share.last_outcome();
-    let rejection = state
-        .machine()
-        .drop()
-        .rejection()
-        .filter(|rejection| rejection.zone() == DropZone::AirDrop);
+fn empty_tray_body(highlighted: bool) -> El {
     let accent = theme::notch::accent();
-
-    let (key, label, color) = if drop_hovered {
-        (
-            Some(KEY_AIRDROP_DROP_BADGE),
-            String::from("Release to AirDrop"),
-            accent,
-        )
-    } else if let Some(sess) = active {
-        let label = match sess.target {
-            ShareTarget::AirDrop => String::from("Sharing…"),
-            ShareTarget::SystemShare => String::from("Share sheet"),
-        };
-        (Some(KEY_AIRDROP_STATUS_BADGE), label, accent)
-    } else if let Some(rejection) = rejection {
-        (
-            Some(KEY_AIRDROP_DROP_ERROR),
-            rejection.message().to_string(),
-            theme::notch::status_sand(),
-        )
-    } else if let Some(outcome) = last_outcome {
-        match outcome {
-            ShareOutcome::Completed { target, .. } => {
-                let label = match target {
-                    ShareTarget::AirDrop => String::from("Sent"),
-                    ShareTarget::SystemShare => String::from("Shared"),
-                };
-                (
-                    Some(KEY_AIRDROP_STATUS_BADGE),
-                    label,
-                    theme::notch::status_sage(),
-                )
-            }
-            ShareOutcome::Failed { reason, .. } => (
-                Some(KEY_AIRDROP_STATUS_BADGE),
-                reason.to_string(),
-                theme::notch::status_sand(),
-            ),
-        }
-    } else if staged_count > 0 {
-        (
-            Some(KEY_AIRDROP_SEND_STAGED),
-            format!("Send {staged_count}"),
-            accent,
-        )
-    } else {
-        (None, String::from("AirDrop"), theme::notch::ink_secondary())
-    };
-
-    let mut button = el()
-        .key(KEY_AIRDROP_SLOT)
-        .label("AirDrop")
-        .w(DropLayout::AIRDROP_WIDTH)
-        .h(ACTION_ROW_HEIGHT)
-        .px(7.0)
-        .radius(4.0)
-        .fill(if drop_hovered {
-            theme::notch::accent_wash(0.10)
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover(theme::notch::ink_primary().alpha(0.05))
-        .transition(Transition::none())
-        .items_center()
-        .on_drop_hover(|s: &mut NotchShellState, hovering, tx| {
-            s.dispatch(
-                PlatformEvent::DropSessionChanged {
-                    active: hovering,
-                    zone: hovering.then_some(DropZone::AirDrop),
-                },
-                tx,
-            );
-        })
-        .on_drop_files(|s: &mut NotchShellState, paths, tx| {
-            s.dispatch(
-                PlatformEvent::DropFilesDropped {
-                    zone: DropZone::AirDrop,
-                    paths: paths.to_vec(),
-                },
-                tx,
-            );
-        });
-    if staged_count > 0 && active.is_none() {
-        button = button
-            .cursor(Cursor::Pointer)
-            .press_scale(0.97)
-            .on_press_tx(|s: &mut NotchShellState, tx| {
-                s.dispatch(
-                    PlatformEvent::ShareStagedShelfItems {
-                        target: ShareTarget::AirDrop,
-                        anchor: None,
-                    },
-                    tx,
-                );
-            });
-    }
-
-    let mut content = row()
-        .w_full()
-        .min_w(0.0)
-        .items_center()
-        .gap(5.0)
-        .child(icons::icon(
-            &icons::AIRDROP_ICON,
-            12.0,
-            if drop_hovered || active.is_some() {
-                theme::notch::ink_primary()
-            } else {
-                color
-            },
-        ));
-    let label_el = text(label)
-        .font(theme::body(
-            9.0,
-            if staged_count > 0 { 600.0 } else { 500.0 },
-        ))
-        .color(color)
-        .w(DropLayout::AIRDROP_WIDTH - 31.0)
-        .truncate();
-    content = content.child(if let Some(key) = key {
-        label_el.key(key).transition(Transition::none())
-    } else {
-        label_el
-    });
-
-    button.child(content)
-}
-
-fn build_file_list(state: &NotchShellState) -> El {
-    let shelf = state.machine().shelf();
-    let highlighted = state.machine().drop().is_shelf_highlighted();
-    let motion = state.motion_spec();
-    let border = if highlighted {
-        theme::notch::accent().alpha(0.55)
-    } else {
-        theme::notch::ink_primary().alpha(0.12)
-    };
-
-    let body = if shelf.is_empty() {
-        empty_list_body(highlighted)
-    } else {
-        populated_list(state, shelf.visible_items())
-    };
-
-    col()
-        .w_full()
-        .grow(1.0)
-        .shrink()
-        .min_h(0.0)
-        .px(8.0)
-        .py(3.5)
-        .border(1.0, border)
-        .border_dash(4.0, 3.0)
-        .fill(if highlighted {
-            theme::notch::accent_wash(0.04)
-        } else {
-            Color::TRANSPARENT
-        })
-        .motion(motion.drop_zone)
-        .transition(Transition::none())
-        .on_drop_hover(|s: &mut NotchShellState, hovering, tx| {
-            s.dispatch(
-                PlatformEvent::DropSessionChanged {
-                    active: hovering,
-                    zone: hovering.then_some(DropZone::Shelf),
-                },
-                tx,
-            );
-        })
-        .on_drop_files(|s: &mut NotchShellState, paths, tx| {
-            s.dispatch(
-                PlatformEvent::DropFilesDropped {
-                    zone: DropZone::Shelf,
-                    paths: paths.to_vec(),
-                },
-                tx,
-            );
-        })
-        .child(body)
-}
-
-fn empty_list_body(highlighted: bool) -> El {
     let icon_color = if highlighted {
-        theme::notch::accent()
+        accent
     } else {
         theme::notch::ink_secondary()
     };
@@ -537,67 +653,73 @@ fn empty_list_body(highlighted: bool) -> El {
         "Drag out to any app · Right-click to share or reveal"
     };
 
-    row()
+    col()
         .key(KEY_SHELF_EMPTY)
         .w_full()
         .grow(1.0)
-        .items_center()
-        .justify_start()
-        .gap(10.0)
+        .center()
+        .gap(3.0)
         .transition(Transition::none())
-        .child(icons::icon(&icons::SHELF_DROP_ICON, 20.0, icon_color))
         .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .gap(1.0)
-                .child(
-                    text(headline)
-                        .font(theme::body(11.0, 600.0))
-                        .color(if highlighted {
-                            theme::notch::ink_primary()
-                        } else {
-                            theme::notch::ink_primary().alpha(0.86)
-                        })
-                        .single_line(),
-                )
-                .child(
-                    text(subline)
-                        .font(theme::body(9.0, 400.0))
-                        .color(if highlighted {
-                            theme::notch::ink_secondary()
-                        } else {
-                            theme::notch::ink_tertiary()
-                        })
-                        .truncate(),
-                ),
+            el().size(26.0, 26.0)
+                .radius(7.0)
+                .continuous_corners()
+                .fill(if highlighted {
+                    theme::notch::accent_wash(0.16)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .center()
+                .child(icons::icon(&icons::SHELF_DROP_ICON, 18.0, icon_color)),
+        )
+        .child(
+            text(headline)
+                .font(theme::body(10.5, 600.0))
+                .color(if highlighted {
+                    theme::notch::ink_primary()
+                } else {
+                    theme::notch::ink_primary().alpha(0.86)
+                })
+                .single_line(),
+        )
+        .child(
+            text(subline)
+                .font(theme::body(8.5, 400.0))
+                .color(if highlighted {
+                    theme::notch::ink_secondary()
+                } else {
+                    theme::notch::ink_tertiary()
+                })
+                .truncate(),
         )
 }
 
-fn populated_list(state: &NotchShellState, items: &[ShelfEntry]) -> El {
-    let mut list = col()
+fn populated_tray_grid(state: &NotchShellState, items: &[ShelfEntry]) -> El {
+    let mut grid = row()
         .key(KEY_SHELF_GRID)
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(0.0)
+        .items_stretch()
+        .gap(TILE_GAP)
         .transition(Transition::none());
 
     for item in items {
-        list = list.child(shelf_item_row(state, item));
+        grid = grid.child(shelf_item_tile(state, item));
     }
-    list
+    grid
 }
 
-fn shelf_item_row(state: &NotchShellState, entry: &ShelfEntry) -> El {
+fn shelf_item_tile(state: &NotchShellState, entry: &ShelfEntry) -> El {
+    let motion = state.motion_spec();
     let id = entry.id();
     let category = entry.category();
     let selected = state.machine().shelf().is_selected(id);
     let highlighted = state.machine().shelf().is_highlighted(id);
     let border_color = if highlighted {
-        theme::notch::accent().alpha(HIGHLIGHTED_ROW_ACCENT_ALPHA)
+        theme::notch::accent().alpha(HIGHLIGHTED_TILE_ACCENT_ALPHA)
     } else if selected {
-        theme::notch::accent().alpha(SELECTED_ROW_ACCENT_ALPHA)
+        theme::notch::accent().alpha(SELECTED_TILE_ACCENT_ALPHA)
     } else {
         theme::notch::hairline()
     };
@@ -613,29 +735,39 @@ fn shelf_item_row(state: &NotchShellState, entry: &ShelfEntry) -> El {
         ShelfEntry::File(_) => {
             if let Some(pixels) = state.shelf_pixels(id) {
                 el().key(shelf_thumb_key(id))
-                    .size(18.0, 18.0)
-                    .radius(3.0)
+                    .size(TILE_PREVIEW, TILE_PREVIEW)
+                    .radius(6.0)
                     .continuous_corners()
                     .pixels_fit(pixels, SurfaceFit::Fit)
+                    .border(1.0, theme::notch::hairline())
             } else {
                 el().key(shelf_item_icon_key(id))
-                    .size(16.0, 16.0)
+                    .size(TILE_PREVIEW, TILE_PREVIEW)
+                    .radius(6.0)
+                    .continuous_corners()
+                    .fill(category_tint(category).alpha(0.10))
+                    .border(1.0, theme::notch::hairline())
+                    .center()
                     .child(icons::icon(
                         category_icon(category),
-                        16.0,
+                        TILE_PREVIEW * 0.5,
                         category_tint(category),
                     ))
             }
         }
-        ShelfEntry::Text(_) => {
-            el().key(shelf_item_icon_key(id))
-                .size(16.0, 16.0)
-                .child(icons::icon(
-                    &icons::TEXT_QUOTE_ICON,
-                    16.0,
-                    category_tint(category),
-                ))
-        }
+        ShelfEntry::Text(_) => el()
+            .key(shelf_item_icon_key(id))
+            .size(TILE_PREVIEW, TILE_PREVIEW)
+            .radius(6.0)
+            .continuous_corners()
+            .fill(theme::notch::ink_primary().alpha(0.04))
+            .border(1.0, theme::notch::hairline())
+            .center()
+            .child(icons::icon(
+                &icons::TEXT_QUOTE_ICON,
+                TILE_PREVIEW * 0.5,
+                category_tint(category),
+            )),
     };
 
     let drag_id = id.to_owned();
@@ -643,16 +775,22 @@ fn shelf_item_row(state: &NotchShellState, entry: &ShelfEntry) -> El {
     let select_id = id.to_owned();
     let is_text = entry.is_text();
 
-    row()
+    col()
         .key(shelf_item_key(id))
-        .w_full()
-        .h(ITEM_ROW_HEIGHT)
-        .items_center()
-        .gap(8.0)
+        .w(TILE_WIDTH)
+        .h_full()
+        .px(6.0)
+        .py(5.0)
+        .radius(8.0)
+        .continuous_corners()
         .fill(fill)
-        .border_sides([0.0, 0.0, 1.0, 0.0], border_color)
         .hover(theme::notch::ink_primary().alpha(0.04))
-        .press_scale(0.99)
+        .border(1.0, border_color)
+        .press_scale(0.96)
+        .motion(motion.shelf_card)
+        .items_center()
+        .justify_center()
+        .gap(3.0)
         .cursor(Cursor::Grab)
         .transition(Transition::none())
         .on_press_tx(move |s: &mut NotchShellState, tx| {
@@ -737,18 +875,18 @@ fn shelf_item_row(state: &NotchShellState, entry: &ShelfEntry) -> El {
         .child(
             text(entry.display_name())
                 .key(shelf_item_name_key(id))
-                .font(theme::body(10.5, 500.0))
+                .font(theme::body(10.0, 550.0))
                 .color(theme::notch::ink_primary())
-                .grow(1.0)
-                .shrink()
+                .w_full()
+                .align(Align::Center)
                 .truncate(),
         )
         .child(
             text(entry.subtitle_label())
                 .key(shelf_item_detail_key(id))
-                .font(theme::body(9.0, 400.0))
+                .font(theme::number(8.5, 500.0))
                 .color(theme::notch::ink_tertiary())
-                .align(Align::End)
+                .align(Align::Center)
                 .single_line(),
         )
 }

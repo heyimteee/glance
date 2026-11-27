@@ -277,7 +277,7 @@ fn empty_media_state_is_centered_on_the_player_axis() {
 }
 
 #[test]
-fn shelf_action_row_sits_above_a_cardless_full_width_file_list() {
+fn shelf_airdrop_left_column_and_four_tile_tray_fit_the_expanded_core() {
     let (mut rt, _) = make_runtime(NotchTab::Shelf);
     let items: Vec<ShelfEntry> = (0..4)
         .map(|i| ShelfEntry::from_path(format!("/Users/tester/Files/file-{i}.pdf")))
@@ -288,29 +288,49 @@ fn shelf_action_row_sits_above_a_cardless_full_width_file_list() {
     });
     rt.frame(1.0 / 120.0);
 
+    let core = rect(&rt, glance_ui::notch_shell::KEY_NOTCH_CORE);
+    let airdrop = rect(&rt, glance_ui::shelf::KEY_AIRDROP_SLOT);
+    let tray = rect(&rt, KEY_SHELF_SLOT);
     let header = rect(&rt, KEY_SHELF_HEADER);
-    let list = rect(&rt, KEY_SHELF_SLOT);
     let grid = rect(&rt, KEY_SHELF_GRID);
-    assert_eq!(header, [57.0, 49.0, 566.0, 22.0]);
-    assert_eq!(list, [57.0, 77.0, 566.0, 97.0]);
-    assert!(header[1] + header[3] <= list[1] + 0.5);
-    assert_contained(grid, list, "shelf-grid");
 
-    for id in ids {
-        let row = rect(&rt, &shelf_item_key(&id));
-        assert_contained(row, list, "shelf row");
+    assert_eq!(airdrop, [57.0, 49.0, 154.0, 125.0]);
+    assert_eq!(tray, [223.0, 49.0, 400.0, 125.0]);
+    assert_eq!(airdrop[1], tray[1], "both columns share the content top");
+    assert_eq!(airdrop[3], tray[3], "both columns span the content height");
+    assert_eq!(tray[0], airdrop[0] + airdrop[2] + 12.0);
+    assert_eq!(header, [235.0, 57.0, 376.0, 14.0]);
+    assert_eq!(grid, [235.0, 77.0, 376.0, 89.0]);
+    assert!(header[1] + header[3] <= grid[1] + 0.5);
+
+    assert_contained(airdrop, core, "airdrop column");
+    assert_contained(tray, core, "shelf tray");
+    assert_contained(header, tray, "shelf header");
+    assert_contained(grid, tray, "shelf grid");
+
+    for (index, id) in ids.iter().enumerate() {
+        let tile = rect(&rt, &shelf_item_key(id));
+        assert_eq!(tile[2], 88.0, "each tile is 88 pt wide: {tile:?}");
+        assert_eq!(
+            tile[0],
+            235.0 + index as f32 * 96.0,
+            "tiles sit on an 88 pt + 8 pt pitch"
+        );
+        assert_contained(tile, grid, "shelf tile");
     }
 
-    // Rows and the list are not cards; the list carries the quiet dashed drop outline.
+    // The tray and its tiles are cardless; one hairline carries the structure.
     let els = rt.elements();
-    let list_el = els
-        .iter()
-        .find(|el| el.key.as_deref() == Some(KEY_SHELF_SLOT) && !el.exiting)
-        .expect("shelf list");
-    assert!(
-        list_el.fill.a < 0.01,
-        "the shelf list must not paint a card fill"
-    );
+    for key in [KEY_SHELF_SLOT, &shelf_item_key(&ids[0])] {
+        let el = els
+            .iter()
+            .find(|el| el.key.as_deref() == Some(key) && !el.exiting)
+            .expect("shelf element");
+        assert!(
+            el.fill.a < 0.01,
+            "{key} must not paint a card fill in Monochrome"
+        );
+    }
 }
 
 #[test]
