@@ -169,6 +169,58 @@ fn a_generic_pasted_image_uses_pasted_image_and_repeats_do_not_duplicate() {
 }
 
 #[test]
+fn a_repeat_image_paste_presents_the_existing_entry_on_its_page() {
+    let path = cached_image_path();
+    let mut session = start_session();
+    session.dispatch(PlatformEvent::ShelfImagePasted {
+        path: path.clone(),
+        display_name: String::from("Pasted Image"),
+    });
+    let image_id = session.machine().shelf().items()[0].id().to_string();
+
+    // Push the image to page 1, then leave the Shelf tab. A second paste of the same image is
+    // not a duplicate; it must present the existing entry where it lives.
+    for name in ["A", "B", "C", "D"] {
+        session.dispatch(PlatformEvent::ShelfFilesPasted {
+            paths: vec![PathBuf::from(format!(
+                "/Users/tester/Desktop/repeat-{name}.pdf"
+            ))],
+        });
+    }
+    session.dispatch(PlatformEvent::SelectTab(NotchTab::Home));
+    assert_eq!(session.machine().shelf().items().len(), 5);
+    assert_eq!(session.machine().shelf().page(), 0);
+
+    session.dispatch(PlatformEvent::ShelfImagePasted {
+        path: path.clone(),
+        display_name: String::from("Pasted Image"),
+    });
+
+    let shelf = session.machine().shelf();
+    assert_eq!(shelf.items().len(), 5, "a repeat paste must not duplicate");
+    assert_eq!(
+        session.machine().active_tab(),
+        NotchTab::Shelf,
+        "the repeat paste must reveal the Shelf"
+    );
+    assert_eq!(
+        shelf.page(),
+        1,
+        "the Shelf must page to the existing image (index 4)"
+    );
+    assert_eq!(
+        shelf.selected_id(),
+        Some(image_id.as_str()),
+        "the existing image is selected for the repeat paste"
+    );
+    assert!(
+        shelf.is_highlighted(&image_id),
+        "the existing image is highlighted like a fresh paste"
+    );
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+}
+
+#[test]
 fn ordinary_pasted_files_never_get_a_display_name_override() {
     let tmp = TempDir::new("ordinary-file");
     let path = tmp.path().join("Budget.pdf");
