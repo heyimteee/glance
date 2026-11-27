@@ -32,6 +32,8 @@ pub const KEY_COMPACT_ARTIST: &str = "music-compact-artist";
 pub const KEY_COMPACT_SPECTRUM: &str = "music-compact-spectrum";
 pub const KEY_COMPACT_META: &str = "music-compact-meta";
 pub const KEY_COMPACT_TIME: &str = "music-compact-time";
+pub const KEY_COMPACT_ELAPSED: &str = "music-compact-elapsed";
+pub const KEY_COMPACT_DURATION: &str = "music-compact-duration";
 pub const KEY_MUSIC_CARD: &str = "slot-media";
 pub const KEY_EXPANDED_ART: &str = "music-expanded-art";
 pub const KEY_MUSIC_FALLBACK_ART: &str = "music-fallback-art";
@@ -105,6 +107,9 @@ pub const SEEK_LABEL_WIDTH: f32 = 30.0;
 pub struct MusicLiveVisuals {
     artwork: Pixels,
     spectrum_bars: [Live<[f32; 4]>; SPECTRUM_BARS],
+    /// `0` while the native AppKit layer owns the compact left wing (bars + time), `1` while
+    /// the Rune fallback draws it. A `Live` value so taking/returning ownership never rebuilds.
+    compact_left_opacity: Live<f32>,
     seek_fill_rect: Live<[f32; 4]>,
     seek_thumb_rect: Live<[f32; 4]>,
     seek_visual_opacity: Live<f32>,
@@ -133,6 +138,7 @@ impl MusicLiveVisuals {
         Self {
             artwork,
             spectrum_bars: std::array::from_fn(|i| Live::new(spectrum_bar_rect(i, 4.5))),
+            compact_left_opacity: Live::new(1.0),
             seek_fill_rect: Live::new([0.0, SEEK_TRACK_TOP, 0.0, SEEK_TRACK_HEIGHT]),
             seek_thumb_rect: Live::new([0.0, SEEK_THUMB_TOP, SEEK_THUMB_SIZE, SEEK_THUMB_SIZE]),
             seek_visual_opacity: Live::new(1.0),
@@ -167,6 +173,18 @@ impl MusicLiveVisuals {
     pub fn set_native_seek_visible(&self, native_visible: bool) {
         let _ = self
             .seek_visual_opacity
+            .set(if native_visible { 0.0 } else { 1.0 });
+    }
+
+    /// Opacity of the Rune compact left wing (`0` while the native layer owns it).
+    pub fn compact_left_opacity(&self) -> f32 {
+        self.compact_left_opacity.get()
+    }
+
+    /// Hides or restores the Rune compact left wing as one GPU-only `Live` update.
+    pub fn set_native_compact_visible(&self, native_visible: bool) {
+        let _ = self
+            .compact_left_opacity
             .set(if native_visible { 0.0 } else { 1.0 });
     }
 
@@ -225,6 +243,10 @@ impl MusicLiveVisuals {
 
     /// Synchronizes all `Live` spectrum bars, scrubber fill, thumb, and time labels from `track`
     /// at clock timestamp `now_secs` without allocating view trees.
+    ///
+    /// `native_compact` suppresses the Rune 30 Hz intro burst: the native AppKit layer owns the
+    /// compact left wing and animates the bars in the window server, so the app must not arm a
+    /// single spectrum tick.
     pub fn sync_from_track(
         &mut self,
         track: Option<&MediaTrack>,
@@ -232,6 +254,7 @@ impl MusicLiveVisuals {
         entered_compact_music: bool,
         clock: Option<&PlaybackClock>,
         motion: MotionSpec,
+        native_compact: bool,
     ) {
         self.spectrum_settle_blend_secs = motion.spectrum_settle_blend_secs.max(1e-6);
         match track {
@@ -243,8 +266,12 @@ impl MusicLiveVisuals {
                     self.was_playing = true;
                     if track_changed {
                         self.last_playing_track_id = Some(t.track_id.clone());
+                        self.settled_playing_heights = track_harmonic_heights(&t.track_id);
                     }
-                    if should_burst {
+                    if native_compact {
+                        self.spectrum_burst_until = None;
+                        self.set_settled_playing_spectrum();
+                    } else if should_burst {
                         self.arm_spectrum_burst(now_secs, &t.track_id, motion.spectrum_burst_secs);
                     } else if self.spectrum_burst_until.is_some() {
                         let _ = self.tick_spectrum(now_secs);
@@ -384,21 +411,7 @@ impl MusicLiveVisuals {
 
 /// Computes a deterministic, musical 3-bar equilibrium chord seeded by `track_id`.
 fn track_harmonic_heights(track_id: &str) -> [f32; SPECTRUM_BARS] {
-    if track_id.is_empty() {
-        return SPECTRUM_DEFAULT_PLAYING_HEIGHTS;
-    }
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in track_id.bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    // Musical envelope: subtle outer shoulders, poised center peak (`5.0..=11.5 pt`).
-    let ranges: [(f32, f32); SPECTRUM_BARS] = [(5.0, 8.0), (8.5, 11.5), (6.5, 9.5)];
-    std::array::from_fn(|i| {
-        let byte = ((hash >> (i * 8)) & 0xFF) as f32 / 255.0;
-        let (lo, hi) = ranges[i];
-        lo + (hi - lo) * byte
-    })
+    glance_core::media_time::compact_track_harmonic_heights(track_id)
 }
 
 fn spectrum_bar_rect(index: usize, height: f32) -> [f32; 4] {
@@ -505,7 +518,11 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
             SPECTRUM_BAR_STRIDE * (SPECTRUM_BARS as f32 - 1.0) + SPECTRUM_BAR_WIDTH,
             SPECTRUM_HEIGHT,
         )
-        .motion(state.motion_spec_for(state.reduced_motion()).media_spectrum);
+        .live_opacity(&visuals.compact_left_opacity)
+        .motion(state.motion_spec_for(state.reduced_motion()).media_spectrum)
+        .on_layout_tx(|s: &mut NotchShellState, rect: [f32; 4], tx| {
+            s.set_compact_spectrum_layout(rect, tx);
+        });
     for (idx, live_bar) in visuals.spectrum_bars.iter().enumerate() {
         spectrum = spectrum.child(
             el().key(format!("music-spectrum-bar-{idx}"))
@@ -520,12 +537,17 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
         track.is_some_and(|t| t.duration_secs.is_finite() && t.duration_secs > 0.0);
     let mut time_cluster = row().key(KEY_COMPACT_TIME).items_center().gap(3.0).child(
         text("")
+            .key(KEY_COMPACT_ELAPSED)
             .live_text(&visuals.elapsed_label)
             .font(theme::number(9.0, 500.0))
             .color(theme::notch::ink_secondary())
             .w(COMPACT_TIME_LABEL_WIDTH)
             .align(rune::Align::End)
-            .single_line(),
+            .single_line()
+            .live_opacity(&visuals.compact_left_opacity)
+            .on_layout_tx(|s: &mut NotchShellState, rect: [f32; 4], tx| {
+                s.set_compact_elapsed_layout(rect, tx);
+            }),
     );
     if duration_known {
         time_cluster = time_cluster
@@ -537,12 +559,17 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
             )
             .child(
                 text("")
+                    .key(KEY_COMPACT_DURATION)
                     .live_text(&visuals.duration_label)
                     .font(theme::number(9.0, 500.0))
                     .color(theme::notch::ink_tertiary())
                     .w(COMPACT_TIME_LABEL_WIDTH)
                     .align(rune::Align::End)
-                    .single_line(),
+                    .single_line()
+                    .live_opacity(&visuals.compact_left_opacity)
+                    .on_layout_tx(|s: &mut NotchShellState, rect: [f32; 4], tx| {
+                        s.set_compact_duration_layout(rect, tx);
+                    }),
             );
     }
 
