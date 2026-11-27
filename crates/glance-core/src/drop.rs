@@ -41,15 +41,19 @@ pub struct DropLayout {
     pub shell: Rect,
     /// Padding-inset content row below the notch header.
     pub content: Rect,
-    /// AirDrop action in the Shelf's top action row.
+    /// Full-height AirDrop drop column on the left.
     pub airdrop: Rect,
-    /// The full-width File Shelf list below the action row.
+    /// File Shelf tray on the right with four 88 pt tiles per page.
     pub shelf: Rect,
 }
 
 impl DropLayout {
-    /// Width of the compact AirDrop action in the top action row.
-    pub const AIRDROP_WIDTH: f32 = 120.0;
+    /// Width of the full-height AirDrop drop column.
+    pub const AIRDROP_WIDTH: f32 = 154.0;
+    /// Width of the right-hand File Shelf tray.
+    pub const SHELF_WIDTH: f32 = 400.0;
+    /// Horizontal gap between the AirDrop and File Shelf columns.
+    pub const ZONE_GAP: f32 = 12.0;
     /// Horizontal padding inside the shell core.
     pub const CONTENT_PADDING: f32 = 18.0;
     /// Top padding of the expanded shell body.
@@ -62,10 +66,6 @@ impl DropLayout {
     pub const INNER_GAP: f32 = 5.0;
     /// Height of the header/content rule.
     pub const HAIRLINE_HEIGHT: f32 = 1.0;
-    /// Height of the Shelf's top action row.
-    pub const SHELF_ACTION_HEIGHT: f32 = 22.0;
-    /// Vertical gap between the Shelf action row and its list.
-    pub const SHELF_ACTION_GAP: f32 = 6.0;
 
     /// Top of the content row relative to the shell top.
     pub const CONTENT_TOP: f32 = Self::INNER_TOP_PADDING
@@ -90,20 +90,18 @@ impl DropLayout {
         let content_width = dims.core_width - 2.0 * Self::CONTENT_PADDING;
         let content_height = dims.height - Self::CONTENT_TOP - Self::INNER_BOTTOM_PADDING;
         let content = Rect::new(content_x, Self::CONTENT_TOP, content_width, content_height);
-        // The action is laid out at the right edge of the Shelf header, so the hit target must
-        // follow the rendered slot rather than the old left-aligned action rect.
         let airdrop = Rect::new(
-            content_x + content_width - Self::AIRDROP_WIDTH,
+            content_x,
             Self::CONTENT_TOP,
             Self::AIRDROP_WIDTH,
-            Self::SHELF_ACTION_HEIGHT,
+            content_height,
         );
-        let shelf_y = Self::CONTENT_TOP + Self::SHELF_ACTION_HEIGHT + Self::SHELF_ACTION_GAP;
+        let shelf_x = content_x + Self::AIRDROP_WIDTH + Self::ZONE_GAP;
         let shelf = Rect::new(
-            content_x,
-            shelf_y,
-            content_width,
-            (content_height - Self::SHELF_ACTION_HEIGHT - Self::SHELF_ACTION_GAP).max(0.0),
+            shelf_x,
+            Self::CONTENT_TOP,
+            content_width - Self::AIRDROP_WIDTH - Self::ZONE_GAP,
+            content_height,
         );
         Self {
             canvas,
