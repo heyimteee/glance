@@ -1,8 +1,8 @@
 # ADR 0003 — Focus safety: explicit keys, explicit Shelf, restorable Settings
 
-- Status: Accepted for Glance v1.2; amended for Glance v1.3 (#60)
+- Status: Accepted for Glance v1.2; amended for Glance v1.3 (#60, clipboard shape)
 - Date: 2026-11-27
-- Tickets: #45, #48 (completion #47); #60 hover-scoped paste
+- Tickets: #45, #48 (completion #47); #60 hover-scoped paste; v1.3 review clipboard note
 - Related: [ADR 0002](0002-media-session-truth.md)
 
 ## Context
@@ -46,6 +46,15 @@ keyboard input (Space, Cmd+C/V), but only when the user has deliberately selecte
   registration survived (`forwarded=0`, `suppressed>=1`, `registered=false`).
 - macOS secure input keeps `Cmd+V` with the focused password field. Because the grab lives only
   while the pointer is over the notch, normal pasting returns the moment the pointer leaves.
+
+### Shelf clipboard shape
+
+- `Cmd+C` writes the whole visual-order selection in one pasteboard write: each file is a file
+  URL (with its bookmark) and each selected text snippet is a **separate** plain-text pasteboard
+  item, so a target can keep the sources apart.
+- A drag carries one payload. A multi-text drag therefore joins the selected snippets with
+  `"\n"` in visual order, stopping at the bounded text cap; it never concatenates files into the
+  text payload.
 
 ### Settings yields and restores focus
 - A foreground Settings open starts a one-shot `SettingsFocusSession` that records the
