@@ -7,9 +7,13 @@
 //! Text remains plain UTF-8. File counts and text bytes are bounded by the Shelf caps, and an
 //! over-cap or invalid payload is rejected whole rather than truncated.
 
-#[cfg(target_os = "macos")]
 use std::path::PathBuf;
 
+use glance_core::drop_payload::ImageFormat;
+#[cfg(target_os = "macos")]
+use glance_core::drop_payload::{
+    DropPayloadError, MAX_DROP_PAYLOAD_BYTES, looks_like_screenshot, probe_image,
+};
 use glance_core::share::ShareFileSpec;
 #[cfg(target_os = "macos")]
 use glance_core::shelf::{
@@ -23,16 +27,142 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 #[cfg(target_os = "macos")]
 use objc2_app_kit::{
-    NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardTypeString,
-    NSPasteboardTypeURL, NSPasteboardWriting,
+    NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardTypePNG,
+    NSPasteboardTypeString, NSPasteboardTypeTIFF, NSPasteboardTypeURL, NSPasteboardWriting,
 };
 #[cfg(target_os = "macos")]
 use objc2_foundation::{NSArray, NSString, NSURL};
 
+/// The one payload `Cmd+V` takes from a pasteboard, in priority order: real file URLs, then
+/// raw image data (PNG preferred, then TIFF), then plain text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardPayload {
+    Files(Vec<PathBuf>),
+    Image {
+        format: ImageFormat,
+        data: Vec<u8>,
+        /// Human title for the Shelf ("Screenshot" or "Pasted Image"), never the cache hash.
+        display_name: String,
+    },
+    Text(String),
+}
+
+/// Reads a pasteboard in `Cmd+V` priority order and returns the first usable payload.
+///
+/// File URLs win because a Finder copy is a file, not a snippet. Image data wins over text
+/// because a screenshot also publishes a text representation on some systems. A declared image
+/// that cannot be read, is malformed, or exceeds the drop limits is a rejection rather than a
+/// fallback to text, so an image paste never silently does nothing.
+#[cfg(target_os = "macos")]
+pub fn read_clipboard_from(
+    pasteboard: &NSPasteboard,
+) -> Result<Option<ClipboardPayload>, DropPayloadError> {
+    let files = read_file_paths_from(pasteboard);
+    if !files.is_empty() {
+        return Ok(Some(ClipboardPayload::Files(files)));
+    }
+    let types = declared_types(pasteboard);
+    if let Some((format, data)) = read_image_from(pasteboard, &types)? {
+        let display_name = if looks_like_screenshot(&types) {
+            String::from("Screenshot")
+        } else {
+            String::from("Pasted Image")
+        };
+        return Ok(Some(ClipboardPayload::Image {
+            format,
+            data,
+            display_name,
+        }));
+    }
+    if let Some(text) = read_text_from(pasteboard) {
+        return Ok(Some(ClipboardPayload::Text(text)));
+    }
+    Ok(None)
+}
+
+/// The pasteboard's declared type names, in pasteboard order.
+#[cfg(target_os = "macos")]
+fn declared_types(pasteboard: &NSPasteboard) -> Vec<String> {
+    pasteboard
+        .types()
+        .map(|types| types.to_vec().into_iter().map(|t| t.to_string()).collect())
+        .unwrap_or_default()
+}
+
+/// Reads raw PNG or TIFF image data from `pasteboard`, PNG first.
+///
+/// The byte length is checked before the AppKit buffer is copied, and the header is probed
+/// before the bytes leave the reader, so an oversized or malformed image never reaches the
+/// materializer. A declared-but-unreadable image is an error, not a text fallback.
+#[cfg(target_os = "macos")]
+fn read_image_from(
+    pasteboard: &NSPasteboard,
+    declared: &[String],
+) -> Result<Option<(ImageFormat, Vec<u8>)>, DropPayloadError> {
+    // SAFETY: the pasteboard type constants are process-wide immutable AppKit statics.
+    let candidates = unsafe {
+        [
+            (ImageFormat::Png, "public.png", NSPasteboardTypePNG),
+            (ImageFormat::Tiff, "public.tiff", NSPasteboardTypeTIFF),
+        ]
+    };
+
+    let mut first_error: Option<DropPayloadError> = None;
+    for (format, declared_name, data_type) in candidates {
+        if !declared.iter().any(|name| name == declared_name) {
+            continue;
+        }
+        let Some(data) = pasteboard.dataForType(data_type) else {
+            first_error.get_or_insert(DropPayloadError::Inaccessible);
+            continue;
+        };
+        if data.len() > MAX_DROP_PAYLOAD_BYTES {
+            first_error.get_or_insert(DropPayloadError::TooLarge {
+                limit_bytes: MAX_DROP_PAYLOAD_BYTES,
+            });
+            continue;
+        }
+        let bytes = data.to_vec();
+        match probe_image(&bytes) {
+            Ok(probe) if probe.format == format => return Ok(Some((format, bytes))),
+            Ok(_) => {
+                first_error.get_or_insert(DropPayloadError::MalformedImage(
+                    "unexpected image encoding",
+                ));
+            }
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(None),
+    }
+}
+
+/// Reads the general pasteboard in `Cmd+V` priority order.
+#[cfg(target_os = "macos")]
+pub fn read_general_clipboard() -> Result<Option<ClipboardPayload>, DropPayloadError> {
+    read_clipboard_from(&NSPasteboard::generalPasteboard())
+}
+
+/// Headless fallback; Glance's production pasteboard path is macOS-only.
+#[cfg(not(target_os = "macos"))]
+pub fn read_general_clipboard() -> Result<Option<ClipboardPayload>, DropPayloadError> {
+    Ok(None)
+}
+
 /// Reads the general pasteboard's plain UTF-8 text, bounded to `SHELF_TEXT_MAX_BYTES`.
 #[cfg(target_os = "macos")]
 pub fn read_general_text() -> Option<String> {
-    let pasteboard = NSPasteboard::generalPasteboard();
+    read_text_from(&NSPasteboard::generalPasteboard())
+}
+
+/// Reads `pasteboard`'s plain UTF-8 text, bounded to `SHELF_TEXT_MAX_BYTES`.
+#[cfg(target_os = "macos")]
+fn read_text_from(pasteboard: &NSPasteboard) -> Option<String> {
     // SAFETY: `NSPasteboardTypeString` is a static AppKit string constant valid for the
     // lifetime of the process.
     let data = pasteboard.dataForType(unsafe { NSPasteboardTypeString })?;
@@ -78,7 +208,12 @@ pub fn write_general_text(_text: &str) -> bool {
 /// [`read_general_text`] only after this returns no files.
 #[cfg(target_os = "macos")]
 pub fn read_general_file_paths() -> Vec<PathBuf> {
-    let pasteboard = NSPasteboard::generalPasteboard();
+    read_file_paths_from(&NSPasteboard::generalPasteboard())
+}
+
+/// Reads real file URLs from `pasteboard`.
+#[cfg(target_os = "macos")]
+fn read_file_paths_from(pasteboard: &NSPasteboard) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = Vec::new();
 
     // SAFETY: this runs on the main thread against the live general pasteboard; `NSURL` is an

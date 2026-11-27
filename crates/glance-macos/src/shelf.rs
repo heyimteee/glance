@@ -398,6 +398,7 @@ mod imp {
             id: String,
             path: PathBuf,
             epoch: u64,
+            export_name: Option<String>,
         },
         RequestThumbnail {
             id: String,
@@ -438,9 +439,20 @@ mod imp {
             self.worker.is_some()
         }
 
-        pub fn prepare_item(&mut self, id: String, path: PathBuf, epoch: u64) {
+        pub fn prepare_item(
+            &mut self,
+            id: String,
+            path: PathBuf,
+            epoch: u64,
+            export_name: Option<String>,
+        ) {
             self.ensure_worker_started();
-            self.send(WorkerMsg::PrepareItem { id, path, epoch });
+            self.send(WorkerMsg::PrepareItem {
+                id,
+                path,
+                epoch,
+                export_name,
+            });
         }
 
         pub fn request_thumbnail(
@@ -520,7 +532,12 @@ mod imp {
     ) {
         while let Ok(msg) = rx.recv() {
             match msg {
-                WorkerMsg::PrepareItem { id, path, epoch } => {
+                WorkerMsg::PrepareItem {
+                    id,
+                    path,
+                    epoch,
+                    export_name,
+                } => {
                     let Ok(meta) = fs::metadata(&path) else {
                         sink(PlatformEvent::ShelfItemInvalidated { id });
                         continue;
@@ -534,6 +551,9 @@ mod imp {
                         .as_deref()
                         .filter(|b| !b.is_empty())
                         .map(encode_base64);
+                    let export_path = export_name.as_deref().and_then(|display_name| {
+                        crate::drop::export_shelf_file(&id, &canonical_path, display_name)
+                    });
 
                     sink(PlatformEvent::ShelfItemPrepared {
                         id: id.clone(),
@@ -541,6 +561,7 @@ mod imp {
                         bookmark_b64,
                         file_size,
                         is_dir,
+                        export_path,
                     });
 
                     let thumb_sink = Arc::clone(&sink);

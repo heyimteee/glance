@@ -919,3 +919,65 @@ fn space_opens_the_native_preview_only_in_the_shelf_keyboard_mode() {
         "a hidden notch must not open Quick Look"
     );
 }
+
+#[test]
+fn a_pasted_image_drags_from_its_friendly_export_link() {
+    let dir =
+        std::env::temp_dir().join(format!("glance-shelf-image-export-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create export dir");
+    let export = dir.join("Screenshot.png");
+    std::fs::write(&export, b"image bytes").expect("write export link stand-in");
+
+    let mut entry = ShelfEntry::from_path(
+        "/Users/tester/Library/Application Support/Glance/Drop Cache/\
+         Pasted Image 0123456789abcdef.png",
+    );
+    if let Some(file) = entry.as_file_mut() {
+        file.display_name_override = Some(String::from("Screenshot"));
+        file.export_path = Some(export.clone());
+    }
+
+    let drag = shelf_drag_item(&entry, None).expect("image drag item");
+    assert_eq!(drag.paths(), std::slice::from_ref(&export));
+    assert!(
+        !drag.paths()[0]
+            .to_string_lossy()
+            .contains("0123456789abcdef"),
+        "the outbound drag must not expose the content hash"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_pasted_image_tile_shows_the_human_title_not_the_cache_hash() {
+    let (mut rt, _) = make_runtime(NotchConfig::default());
+    let mut entry = ShelfEntry::from_path(
+        "/Users/tester/Library/Application Support/Glance/Drop Cache/\
+         Pasted Image 0123456789abcdef.png",
+    );
+    if let Some(file) = entry.as_file_mut() {
+        file.display_name_override = Some(String::from("Screenshot"));
+    }
+    let id = entry.id().to_string();
+
+    rt.update(|state, _tx| {
+        state.set_shelf_scene(vec![entry], Vec::new());
+    });
+    rt.frame(1.0 / 120.0);
+
+    let title = rt
+        .elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some(shelf_item_name_key(&id).as_str()))
+        .expect("image card title");
+    assert_eq!(title.text.as_deref(), Some("Screenshot"));
+    assert!(
+        !title
+            .text
+            .as_deref()
+            .unwrap_or_default()
+            .contains("0123456789abcdef"),
+        "the tile title must never show the content hash"
+    );
+}

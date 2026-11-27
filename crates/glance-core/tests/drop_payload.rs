@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use glance_core::drop::{DropState, DropZone};
 use glance_core::drop_payload::{
     DropCache, DropCacheLimits, DropCacheRetention, DropPayloadError, DropPayloadKind, ImageFormat,
-    classify_payload_types, probe_image,
+    classify_payload_types, looks_like_screenshot, probe_image,
 };
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -529,6 +529,159 @@ fn cache_file_names_are_sanitized_and_never_escape_the_cache_root() {
     assert!(name.ends_with(".pngx"), "unexpected sanitized name: {name}");
     assert!(!name.contains('/') && !name.contains('?'));
     assert!(path.exists());
+}
+
+#[test]
+fn screenshot_clipboards_are_told_apart_from_ordinary_image_copies() {
+    let types = |values: &[&str]| {
+        values
+            .iter()
+            .map(|value| (*value).to_string())
+            .collect::<Vec<_>>()
+    };
+
+    // A native AppKit image writer (macOS screenshot, Preview) publishes the legacy TIFF
+    // flavor alongside the UTI image data and nothing textual.
+    assert!(looks_like_screenshot(&types(&[
+        "public.png",
+        "public.tiff",
+        "NeXT TIFF v4.0 pasteboard type",
+    ])));
+    assert!(looks_like_screenshot(&types(&[
+        "public.png",
+        "Apple PNG pasteboard type",
+    ])));
+    // The screenshot UI's own pasteboard marker, when present, is decisive.
+    assert!(looks_like_screenshot(&types(&[
+        "com.apple.screencapture",
+        "public.png",
+    ])));
+
+    // Chromium/web copies carry the same image data but also HTML/text (or a source marker),
+    // so they keep the generic title.
+    assert!(!looks_like_screenshot(&types(&[
+        "public.png",
+        "public.tiff",
+        "public.html",
+        "public.utf8-plain-text",
+    ])));
+    assert!(!looks_like_screenshot(&types(&[
+        "public.png",
+        "public.tiff",
+        "org.nspasteboard.source",
+    ])));
+    // UTI image data alone has no reliable screenshot signal; the reader falls back to
+    // "Pasted Image" rather than guessing.
+    assert!(!looks_like_screenshot(&types(&[
+        "public.png",
+        "public.tiff",
+    ])));
+    assert!(!looks_like_screenshot(&types(&["public.png"])));
+    assert!(!looks_like_screenshot(&[]));
+}
+
+#[test]
+fn content_addressed_images_materialize_once_across_pastes_and_restarts() {
+    let tmp = TempDir::new("content-addressed");
+    let cache_root = tmp.path().join("cache");
+    let mut cache = DropCache::new(&cache_root, DropCacheLimits::default());
+    let image = png(48, 32);
+
+    let first = cache
+        .materialize_image_content_addressed("Pasted Image", &image, DropCacheRetention::Retained)
+        .expect("first paste");
+    let second = cache
+        .materialize_image_content_addressed("Pasted Image", &image, DropCacheRetention::Retained)
+        .expect("repeat paste");
+    assert_eq!(
+        first, second,
+        "identical bytes must resolve to the same cache file"
+    );
+    assert_eq!(
+        cache.len(),
+        1,
+        "a repeat paste must not stage a second copy"
+    );
+    assert_eq!(fs::read(&first).expect("read cached image"), image);
+    assert_eq!(
+        first.extension().and_then(|extension| extension.to_str()),
+        Some("png")
+    );
+
+    // A fresh cache over the same root (an app relaunch) finds the existing content-addressed
+    // file instead of writing a sequence-numbered duplicate.
+    let mut restarted = DropCache::new(&cache_root, DropCacheLimits::default());
+    let after_restart = restarted
+        .materialize_image_content_addressed("Pasted Image", &image, DropCacheRetention::Retained)
+        .expect("paste after restart");
+    assert_eq!(
+        after_restart, first,
+        "content addressing must survive a relaunch"
+    );
+    assert_eq!(restarted.len(), 1);
+    assert_eq!(
+        fs::read_dir(&cache_root)
+            .expect("read cache root")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().is_file())
+            .count(),
+        1,
+        "only one cache file exists for one image"
+    );
+
+    let distinct = cache
+        .materialize_image_content_addressed(
+            "Pasted Image",
+            &png(48, 33),
+            DropCacheRetention::Retained,
+        )
+        .expect("distinct image");
+    assert_ne!(distinct, first, "different bytes stay separate");
+    assert_eq!(cache.len(), 2);
+}
+
+#[test]
+fn a_pasted_image_promotes_an_airdrop_copy_and_cleanup_leaves_user_files_alone() {
+    let tmp = TempDir::new("paste-promote");
+    let cache_root = tmp.path().join("cache");
+    let user_file = tmp.path().join("User Original.png");
+    fs::write(&user_file, b"user-owned bytes").expect("write user file");
+    let image = png(24, 18);
+
+    let mut cache = DropCache::new(&cache_root, DropCacheLimits::default());
+    let shared = cache
+        .materialize_image_content_addressed("Pasted Image", &image, DropCacheRetention::Transient)
+        .expect("airdrop copy");
+    cache.mark_share_pending(std::slice::from_ref(&shared));
+
+    let pasted = cache
+        .materialize_image_content_addressed("Pasted Image", &image, DropCacheRetention::Retained)
+        .expect("paste of the same image");
+    assert_eq!(
+        shared, pasted,
+        "the Shelf reuses the already materialized bytes"
+    );
+    assert_eq!(
+        cache.release_share_pending(),
+        0,
+        "an image now owned by the Shelf must survive the share ending"
+    );
+    assert!(pasted.exists());
+
+    // Removing the Shelf entry cleans up Glance's cached copy only.
+    cache.retain_only(&[]);
+    assert!(
+        !pasted.exists(),
+        "the unreferenced cache copy must be removed"
+    );
+    assert!(
+        user_file.exists(),
+        "cleanup must never touch a user-owned file"
+    );
+    assert_eq!(
+        fs::read(&user_file).expect("read user file"),
+        b"user-owned bytes"
+    );
 }
 
 #[test]
