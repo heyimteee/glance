@@ -195,3 +195,29 @@ fn reduce_motion_removes_large_travel_and_keeps_short_controls() {
         "the speed control is only disabled under Reduce Motion"
     );
 }
+
+#[test]
+fn motion_speed_labels_conversions_and_spec_identity_are_covered() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    assert_eq!(MotionSpeedTier::Calm.label(), "Calm");
+    assert_eq!(MotionSpeedTier::Balanced.label(), "Balanced");
+    assert_eq!(MotionSpeedTier::Snappy.label(), "Snappy");
+    let speed = MotionSpeed::from(0.5f32);
+    assert_eq!(speed, MotionSpeed::from(MotionSpeedTier::Calm));
+    assert_eq!(f32::from(speed), 0.5);
+    let mut a = DefaultHasher::new();
+    let mut b = DefaultHasher::new();
+    speed.hash(&mut a);
+    MotionSpeed::new(0.5).hash(&mut b);
+    assert_eq!(a.finish(), b.finish());
+
+    let standard = MotionSpec::standard();
+    assert_eq!(standard.speed(), MotionSpeed::DEFAULT);
+    assert!(!standard.is_reduced());
+    assert!(standard.speed_control_enabled());
+    let reduced = MotionSpec::resolved(MotionSpeed::DEFAULT, true);
+    assert!(reduced.is_reduced());
+    assert!(!reduced.speed_control_enabled());
+}
