@@ -9,7 +9,10 @@ use glance_core::contrast::{Appearance, Element, contrast_failures, settings_pai
 #[test]
 fn every_settings_pairing_meets_wcag_in_both_appearances() {
     let pairings = settings_pairings();
-    assert!(pairings.len() >= 80, "the audit must cover the full state matrix");
+    assert!(
+        pairings.len() >= 80,
+        "the audit must cover the full state matrix"
+    );
     for appearance in Appearance::ALL {
         assert!(
             pairings.iter().any(|p| p.appearance == appearance),
@@ -46,15 +49,16 @@ fn every_settings_pairing_meets_wcag_in_both_appearances() {
     let mut report = String::new();
     for pairing in &failures {
         use std::fmt::Write as _;
-        let _ = writeln!(
-            report,
-            "{:<52} fg={:.3?} bg={:.3?} ratio={:.2} minimum={:.1}",
-            pairing.label(),
-            pairing.effective_foreground(),
-            pairing.background,
-            pairing.ratio(),
-            pairing.element.minimum()
-        );
+        report
+            .write_fmt(format_args!(
+                "{:<52} fg={:.3?} bg={:.3?} ratio={:.2} minimum={:.1}\n",
+                pairing.label(),
+                pairing.effective_foreground(),
+                pairing.background,
+                pairing.ratio(),
+                pairing.element.minimum()
+            ))
+            .expect("format into String");
     }
     assert!(
         failures.is_empty(),

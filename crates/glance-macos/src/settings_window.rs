@@ -604,8 +604,8 @@ define_class!(
                     unsafe {
                         let _: () = msg_send![
                             self,
-                            performSelector: sel!(deferredScrollEdge:)
-                            withObject: std::ptr::null_mut::<objc2::runtime::AnyObject>()
+                            performSelector: sel!(deferredScrollEdge:),
+                            withObject: std::ptr::null_mut::<objc2::runtime::AnyObject>(),
                             afterDelay: 0.0
                         ];
                     }
@@ -1339,7 +1339,9 @@ impl SettingsWindowController {
         // any of these AppKit calls.
         scroll.setDocumentView(Some(&doc));
         let clip = scroll.contentView();
-        let width = doc.widthAnchor().constraintEqualToAnchor(&clip.widthAnchor());
+        let width = doc
+            .widthAnchor()
+            .constraintEqualToAnchor(&clip.widthAnchor());
         width.setActive(true);
         clip.scrollToPoint(NSPoint::new(0.0, 0.0));
         // SAFETY: The shared scroll view is live; `reflectScrolledClipView:` is its own method.
@@ -2232,6 +2234,7 @@ pub fn qa_hover_row(row: usize) {
         )
     };
     if let Some(event) = event {
+        // SAFETY: The row view is live and `mouseEntered:` is its own NSResponder method.
         let _: () = unsafe { msg_send![&*row_view, mouseEntered: &*event] };
     }
 }
@@ -2250,7 +2253,8 @@ pub fn qa_selected_row_count() -> usize {
 
 /// QA-only: a sidebar row rectangle in window coordinates.
 pub fn qa_sidebar_row_rect(row: usize) -> Option<NSRect> {
-    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()))?;
+    let controller =
+        WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()))?;
     let table = {
         let guard = controller.ivars().ui.borrow();
         let ui = guard.as_ref()?;
@@ -2261,7 +2265,43 @@ pub fn qa_sidebar_row_rect(row: usize) -> Option<NSRect> {
     Some(unsafe { msg_send![&*table, convertRect: rect, toView: std::ptr::null::<NSView>()] })
 }
 
-/// QA-only: `(running, swatch progress, completed runs)` for the Preview animation.
+/// QA-only: re-apply the live snapshot (used by memory-feedback coverage).
+pub fn qa_apply_snapshot() {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    if let Some(controller) = controller {
+        controller.apply_snapshot();
+        controller.publish_status();
+    }
+}
+
+/// QA-only status tuple: open, ready, visible, pending timer, displayed MB, window number.
+pub type QaStatus = (bool, bool, bool, bool, Option<f64>, Option<u32>);
+
+/// QA-only: every live status flag, so lifecycle tests read the same atomics the host reads.
+pub fn qa_status() -> Option<QaStatus> {
+    WINDOW.with(|slot| {
+        slot.borrow().as_ref().map(|open| {
+            (
+                open.status.is_open(),
+                open.status.is_ready(),
+                open.status.is_visible(),
+                open.status.has_pending_timer(),
+                open.status.displayed_mb(),
+                open.status.window_number(),
+            )
+        })
+    })
+}
+
+/// QA-only: exercise the key-window path without activating the application.
+pub fn qa_simulate_key_window() {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    if let Some(controller) = controller {
+        controller.ivars().qa_force_active.set(true);
+        controller.window_became_key();
+    }
+}
+
 /// QA-only: live registrations owned by the current Settings window.
 pub fn qa_observer_count() -> usize {
     WINDOW.with(|slot| {
@@ -2281,8 +2321,10 @@ pub fn qa_timer_count() -> usize {
     })
 }
 
+/// QA-only: `(running, swatch progress, completed runs)` for the Preview animation.
 pub fn qa_preview_state() -> Option<(bool, f64, u64)> {
-    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()))?;
+    let controller =
+        WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()))?;
     let running = controller.ivars().preview_started.get().is_some();
     let progress = controller
         .ivars()

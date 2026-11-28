@@ -4,7 +4,9 @@
 //! prototype is the design source of truth.
 
 use objc2::rc::Retained;
-use objc2_app_kit::{NSColor, NSFont, NSFontWeight, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold};
+use objc2_app_kit::{
+    NSColor, NSFont, NSFontWeight, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold,
+};
 
 pub use glance_core::contrast::{Ink, Palette, Rgb};
 

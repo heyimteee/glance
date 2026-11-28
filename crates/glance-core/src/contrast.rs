@@ -350,13 +350,7 @@ pub fn settings_pairings() -> Vec<Pairing> {
             p.accent_ink,
             p.hover,
         );
-        row(
-            "preview button",
-            "disabled",
-            Element::Text,
-            p.ink3,
-            p.card,
-        );
+        row("preview button", "disabled", Element::Text, p.ink3, p.card);
         row(
             "preview button",
             "focused",
@@ -406,13 +400,7 @@ pub fn settings_pairings() -> Vec<Pairing> {
             p.on_accent,
             p.accent,
         );
-        row(
-            "segmented text",
-            "normal",
-            Element::Text,
-            p.ink,
-            p.raised,
-        );
+        row("segmented text", "normal", Element::Text, p.ink, p.raised);
         row(
             "segmented text",
             "disabled",
@@ -432,7 +420,13 @@ pub fn settings_pairings() -> Vec<Pairing> {
         row("popup text", "normal", Element::Text, p.ink, p.raised);
         row("popup text", "hover", Element::Text, p.ink, p.hover);
         row("popup text", "pressed", Element::Text, p.ink, p.well);
-        row("popup focus ring", "focused", Element::NonText, p.focus, p.raised);
+        row(
+            "popup focus ring",
+            "focused",
+            Element::NonText,
+            p.focus,
+            p.raised,
+        );
 
         // Switch tracks and thumbs.
         row("switch track", "on", Element::NonText, p.accent, p.card);
@@ -440,22 +434,58 @@ pub fn settings_pairings() -> Vec<Pairing> {
         row("switch track", "off", Element::Decorative, p.well, p.card);
         row("switch thumb", "off", Element::Decorative, p.knob, p.well);
         row("switch border", "off", Element::NonText, p.ink3, p.card);
-        row("switch focus ring", "focused", Element::NonText, p.focus, p.card);
+        row(
+            "switch focus ring",
+            "focused",
+            Element::NonText,
+            p.focus,
+            p.card,
+        );
 
         // Slider, steppers.
         row("slider fill", "normal", Element::NonText, p.accent, p.well);
-        row("slider thumb", "normal", Element::NonText, p.knob_on, p.accent);
+        row(
+            "slider thumb",
+            "normal",
+            Element::NonText,
+            p.knob_on,
+            p.accent,
+        );
         row("stepper text", "normal", Element::Text, p.ink, p.raised);
-        row("stepper border", "normal", Element::NonText, p.ink3, p.raised);
-        row("stepper focus ring", "focused", Element::NonText, p.focus, p.raised);
+        row(
+            "stepper border",
+            "normal",
+            Element::NonText,
+            p.ink3,
+            p.raised,
+        );
+        row(
+            "stepper focus ring",
+            "focused",
+            Element::NonText,
+            p.focus,
+            p.raised,
+        );
 
         // Memory bars and separators.
         row("bar fill", "accent", Element::NonText, p.accent, p.well);
         row("bar fill", "sage", Element::NonText, p.sage, p.well);
         row("bar fill", "clay", Element::NonText, p.clay, p.well);
         row("bar fill", "ink3", Element::NonText, p.ink3, p.well);
-        row("hairline separator", "decorative", Element::Decorative, p.hairline, p.card);
-        row("hairline separator", "on canvas", Element::Decorative, p.hairline, p.canvas);
+        row(
+            "hairline separator",
+            "decorative",
+            Element::Decorative,
+            p.hairline,
+            p.card,
+        );
+        row(
+            "hairline separator",
+            "on canvas",
+            Element::Decorative,
+            p.hairline,
+            p.canvas,
+        );
 
         // Tinted chips: the tint is alpha-composited over the card first.
         for (tone_name, tone) in [

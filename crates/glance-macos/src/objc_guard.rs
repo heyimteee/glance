@@ -21,7 +21,7 @@ pub fn guarded<R>(label: &'static str, fallback: R, body: impl FnOnce() -> R) ->
 
 /// Runs a void callback, containing a panic and logging it.
 pub fn guarded_void(label: &'static str, body: impl FnOnce()) {
-    let _ = guarded(label, (), body);
+    guarded(label, (), body);
 }
 
 fn log_panic(label: &str, payload: &Box<dyn std::any::Any + Send>) {

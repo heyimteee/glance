@@ -30,9 +30,7 @@ use objc2_foundation::{
 
 use glance_core::settings::StatusTone;
 
-use super::theme::{
-    Ink, Palette, RgbColor, font, medium, mono_font, palette, regular, semibold,
-};
+use super::theme::{Ink, Palette, RgbColor, font, medium, mono_font, palette, regular, semibold};
 
 // -------------------------------------------------------------------------------------------------
 // Theme registry
@@ -1275,9 +1273,9 @@ fn background_key_down(window: &SettingsWindow, event: &objc2_app_kit::NSEvent) 
     let Some(responder) = window.firstResponder() else {
         return false;
     };
-    let is_popup: bool = unsafe {
-        msg_send![&*responder, isKindOfClass: objc2_app_kit::NSPopUpButton::class()]
-    };
+    // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
+    let is_popup: bool =
+        unsafe { msg_send![&*responder, isKindOfClass: objc2_app_kit::NSPopUpButton::class()] };
     if is_popup {
         let key = event.keyCode();
         let delta = match key {
@@ -1287,6 +1285,7 @@ fn background_key_down(window: &SettingsWindow, event: &objc2_app_kit::NSEvent) 
         };
         if delta != 0 {
             let popup: &objc2_app_kit::NSPopUpButton =
+                // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
                 unsafe { &*(Retained::as_ptr(&responder) as *const objc2_app_kit::NSPopUpButton) };
             let count = popup.numberOfItems();
             if count > 0 {
@@ -1297,6 +1296,7 @@ fn background_key_down(window: &SettingsWindow, event: &objc2_app_kit::NSEvent) 
                     (current + delta).rem_euclid(count)
                 };
                 popup.selectItemAtIndex(next);
+                // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
                 let _: bool = unsafe {
                     msg_send![popup, sendAction: popup.action(), to: popup.target().as_deref()]
                 };
@@ -1321,42 +1321,49 @@ fn background_mouse_down(window: &SettingsWindow, event: &objc2_app_kit::NSEvent
     };
     let mut current: Retained<NSView> = hit;
     for _ in 0..8 {
-        let local = unsafe { current.convertPoint_fromView(point, None) };
-        let is_popup: bool = unsafe {
-            msg_send![&*current, isKindOfClass: objc2_app_kit::NSPopUpButton::class()]
-        };
+        let local = current.convertPoint_fromView(point, None);
+        // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
+        let is_popup: bool =
+            unsafe { msg_send![&*current, isKindOfClass: objc2_app_kit::NSPopUpButton::class()] };
         if is_popup {
-            let popup: &objc2_app_kit::NSPopUpButton = unsafe {
-                &*(Retained::as_ptr(&current) as *const objc2_app_kit::NSPopUpButton)
-            };
+            // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
+            let popup: &objc2_app_kit::NSPopUpButton =
+                unsafe { &*(Retained::as_ptr(&current) as *const objc2_app_kit::NSPopUpButton) };
             let count = popup.numberOfItems();
             if popup.isEnabled() && count > 0 {
                 let current_index = popup.indexOfSelectedItem();
-                let next = if current_index < 0 { 0 } else { (current_index + 1) % count };
+                let next = if current_index < 0 {
+                    0
+                } else {
+                    (current_index + 1) % count
+                };
                 popup.selectItemAtIndex(next);
+                // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
                 let _: bool = unsafe {
                     msg_send![popup, sendAction: popup.action(), to: popup.target().as_deref()]
                 };
             }
             return true;
         }
-        let is_button: bool = unsafe {
-            msg_send![&*current, isKindOfClass: objc2_app_kit::NSButton::class()]
-        };
+        // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
+        let is_button: bool =
+            unsafe { msg_send![&*current, isKindOfClass: objc2_app_kit::NSButton::class()] };
         if is_button {
-            let button: &objc2_app_kit::NSButton = unsafe {
-                &*(Retained::as_ptr(&current) as *const objc2_app_kit::NSButton)
-            };
+            // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
+            let button: &objc2_app_kit::NSButton =
+                unsafe { &*(Retained::as_ptr(&current) as *const objc2_app_kit::NSButton) };
             if button.isEnabled() {
                 // SAFETY: The button is live and this is NSControl's own click simulation.
                 unsafe { button.performClick(None) };
             }
             return true;
         }
+        // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
         let is_segmented: bool = unsafe {
             msg_send![&*current, isKindOfClass: objc2_app_kit::NSSegmentedControl::class()]
         };
         if is_segmented {
+            // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
             let control: &objc2_app_kit::NSSegmentedControl = unsafe {
                 &*(Retained::as_ptr(&current) as *const objc2_app_kit::NSSegmentedControl)
             };
@@ -1366,6 +1373,7 @@ fn background_mouse_down(window: &SettingsWindow, event: &objc2_app_kit::NSEvent
                 .clamp(0, count - 1);
             if control.isEnabledForSegment(index) {
                 control.setSelectedSegment(index);
+                // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
                 let _: bool = unsafe {
                     msg_send![
                         control,
@@ -1376,29 +1384,30 @@ fn background_mouse_down(window: &SettingsWindow, event: &objc2_app_kit::NSEvent
             }
             return true;
         }
-        let is_slider: bool = unsafe {
-            msg_send![&*current, isKindOfClass: objc2_app_kit::NSSlider::class()]
-        };
+        // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
+        let is_slider: bool =
+            unsafe { msg_send![&*current, isKindOfClass: objc2_app_kit::NSSlider::class()] };
         if is_slider {
-            let slider: &objc2_app_kit::NSSlider = unsafe {
-                &*(Retained::as_ptr(&current) as *const objc2_app_kit::NSSlider)
-            };
+            // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
+            let slider: &objc2_app_kit::NSSlider =
+                unsafe { &*(Retained::as_ptr(&current) as *const objc2_app_kit::NSSlider) };
             let frame = current.bounds();
             let fraction = ((local.x - frame.origin.x) / frame.size.width).clamp(0.0, 1.0);
             let value = slider.minValue() + fraction * (slider.maxValue() - slider.minValue());
             slider.setDoubleValue(value);
+            // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
             let _: bool = unsafe {
                 msg_send![slider, sendAction: slider.action(), to: slider.target().as_deref()]
             };
             return true;
         }
-        let is_table: bool = unsafe {
-            msg_send![&*current, isKindOfClass: objc2_app_kit::NSTableView::class()]
-        };
+        // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
+        let is_table: bool =
+            unsafe { msg_send![&*current, isKindOfClass: objc2_app_kit::NSTableView::class()] };
         if is_table {
-            let table: &objc2_app_kit::NSTableView = unsafe {
-                &*(Retained::as_ptr(&current) as *const objc2_app_kit::NSTableView)
-            };
+            // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
+            let table: &objc2_app_kit::NSTableView =
+                unsafe { &*(Retained::as_ptr(&current) as *const objc2_app_kit::NSTableView) };
             let row = table.rowAtPoint(local);
             if row >= 0 {
                 table.selectRowIndexes_byExtendingSelection(
@@ -1408,6 +1417,7 @@ fn background_mouse_down(window: &SettingsWindow, event: &objc2_app_kit::NSEvent
             }
             return true;
         }
+        // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
         let superview = unsafe { current.superview() };
         let Some(superview) = superview else {
             break;
