@@ -2,6 +2,7 @@
 
 pub mod battery;
 pub mod calendar_strip;
+pub mod contrast;
 pub mod hotkey;
 pub mod icons;
 pub mod music;

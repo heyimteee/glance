@@ -18,9 +18,10 @@ use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions, NSBox, NSColor, NSControlTextEditingDelegate,
-    NSLayoutConstraintOrientation, NSLayoutYAxisAnchor, NSMenu, NSRunningApplication, NSScrollView,
-    NSTableView, NSTableViewDataSource, NSTableViewDelegate, NSTableViewSelectionHighlightStyle,
-    NSTableViewStyle, NSView, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
+    NSLayoutConstraintOrientation, NSLayoutYAxisAnchor, NSMenu, NSRunningApplication, NSScreen,
+    NSScrollView, NSTableView, NSTableViewDataSource, NSTableViewDelegate,
+    NSTableViewSelectionHighlightStyle, NSTableViewStyle, NSView, NSWindowDelegate,
+    NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
     NSIndexSet, NSNotification, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer, NSURL,
@@ -1330,6 +1331,21 @@ impl SettingsWindowController {
             return;
         };
         let qa = std::env::var_os("GLANCE_SETTINGS_QA_DIR").is_some();
+        // Harness/gate/live paths place Settings at the screen's bottom-left (inside the
+        // visible frame, so the Dock and menu bar are respected) before ordering it front.
+        let harness_bottom_left = std::env::var_os("GLANCE_BACKGROUND").is_some()
+            || std::env::var_os("GLANCE_LIVE_E2E").is_some()
+            || std::env::var_os("GLANCE_SETTINGS_QA_DIR").is_some()
+            || std::env::var_os("GLANCE_RELEASE_GATE").is_some()
+            || std::env::var_os("GLANCE_GATE_MODE").is_some();
+        if harness_bottom_left
+            && let Some(screen) = window
+                .screen()
+                .or_else(|| MainThreadMarker::new().and_then(NSScreen::mainScreen))
+        {
+            let visible = screen.visibleFrame();
+            window.setFrameOrigin(NSPoint::new(visible.origin.x, visible.origin.y));
+        }
         if focused {
             let _ = focus::begin_settings_focus();
             let mtm = MainThreadMarker::new();

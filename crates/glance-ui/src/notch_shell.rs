@@ -107,6 +107,8 @@ pub struct NotchShellState {
     /// Closed shell held for one settled frame before an explicit park hides the overlay.
     park_settle_frames: u8,
     park_settle_dims: Option<glance_core::display::NotchDimensions>,
+    /// Number of one-shot deadlines that have fired (live parity/stress evidence).
+    timer_fires: u64,
     /// Bounded enter → prewarm → surface → first frame → content → settled evidence.
     wake_trace: WakeTrace,
     /// `GLANCE_WAKE_TRACE` opts into one diagnostics line per settled wake.
@@ -147,6 +149,7 @@ impl NotchShellState {
             deferred_collapse: Vec::new(),
             park_settle_frames: 0,
             park_settle_dims: None,
+            timer_fires: 0,
             wake_trace: WakeTrace::default(),
             wake_trace_logging: std::env::var_os("GLANCE_WAKE_TRACE").is_some(),
             command_sink: None,
@@ -187,6 +190,7 @@ impl NotchShellState {
             deferred_collapse: Vec::new(),
             park_settle_frames: 0,
             park_settle_dims: None,
+            timer_fires: 0,
             wake_trace: WakeTrace::default(),
             wake_trace_logging: std::env::var_os("GLANCE_WAKE_TRACE").is_some(),
             command_sink: None,
@@ -1259,6 +1263,7 @@ impl NotchShellState {
             if let Some(timer) = slot {
                 if now + EPS >= timer.due {
                     *self.timer_slot_mut(kind) = None;
+                    self.timer_fires = self.timer_fires.saturating_add(1);
                     changed |= self.dispatch(
                         PlatformEvent::TimerFired {
                             kind,
@@ -1343,6 +1348,45 @@ impl NotchShellState {
         }
 
         changed
+    }
+
+    /// Number of one-shot deadlines that have fired since launch (live evidence).
+    pub const fn timer_fires(&self) -> u64 {
+        self.timer_fires
+    }
+
+    /// Armed one-shot timers as `(kind, remaining_ms)` at the Rune app clock `now`.
+    pub fn pending_timers(&self, now: f64) -> Vec<(TimerKind, u64)> {
+        let mut out = Vec::new();
+        for kind in [
+            TimerKind::HoverEnter,
+            TimerKind::SyntheticHoverEnter,
+            TimerKind::HoverLeave,
+            TimerKind::DeepDormant,
+            TimerKind::GpuRelease,
+            TimerKind::CalendarMidnightRollover,
+            TimerKind::MediaPauseIdleGrace,
+            TimerKind::BatteryAlertDismiss,
+        ] {
+            if let Some(timer) = *self.timer_slot(kind) {
+                let remaining_ms = ((timer.due - now).max(0.0) * 1000.0).round() as u64;
+                out.push((kind, remaining_ms));
+            }
+        }
+        out
+    }
+
+    const fn timer_slot(&self, kind: TimerKind) -> &Option<PendingTimer> {
+        match kind {
+            TimerKind::HoverEnter => &self.hover_enter,
+            TimerKind::SyntheticHoverEnter => &self.synthetic_hover,
+            TimerKind::HoverLeave => &self.hover_leave,
+            TimerKind::DeepDormant => &self.deep_dormant,
+            TimerKind::GpuRelease => &self.gpu_release,
+            TimerKind::CalendarMidnightRollover => &self.calendar_midnight,
+            TimerKind::MediaPauseIdleGrace => &self.media_pause_grace,
+            TimerKind::BatteryAlertDismiss => &self.battery_alert_dismiss,
+        }
     }
 
     pub fn handle_key(&mut self, event: &KeyEvent, tx: &mut Tx) -> bool {
@@ -1514,7 +1558,7 @@ pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
                 .corners([0.0, 0.0, bottom_r, bottom_r])
                 .border_sides(
                     [0.0, 1.0, 1.0, 1.0],
-                    theme::notch::ink_primary().alpha(0.22),
+                    theme::notch::ink_primary().alpha(theme::notch::DROP_READY_RIM_ALPHA),
                 )
                 .transition(Transition::none()),
         );
