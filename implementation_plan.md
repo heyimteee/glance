@@ -1,12 +1,24 @@
-# Glance v1.3.0 — Ultra-Low-Memory macOS Notch & Live Activity App on Rune
+# Glance v1.3.1 — Ultra-Low-Memory macOS Notch & Live Activity App on Rune
 
 ## Goal Description
 
-Build **Glance v1**, a **macOS-only**, memory- and speed-first dynamic notch & live activity app inspired by [`boring.notch`](file:///home/tristan/dev/boring.notch), engineered on Anomaly's native GPU-rendered Rust UI framework **[Rune](https://github.com/anomalyco/rune)** (pinned rev `81a476506c1b367ae6b24a5d32f8b6a06e51971f` for v1.3.0).
+Build **Glance v1**, a **macOS-only**, memory- and speed-first dynamic notch & live activity app inspired by [`boring.notch`](file:///home/tristan/dev/boring.notch), engineered on Anomaly's native GPU-rendered Rust UI framework **[Rune](https://github.com/anomalyco/rune)** (pinned rev `81a476506c1b367ae6b24a5d32f8b6a06e51971f` for v1.3.x).
 
 Observed macOS Activity Monitor baseline for `TheBoringNotch`: **365.5 MB** physical memory footprint (5 threads, 556 ports, PID 1426 — excluding its separate `BoringNotchXPCHelper` process and `/usr/bin/perl` `mediaremote-adapter.pl` subprocess).
 
 Glance v1 targets **~16–18 MB cold dormant idle (~22 MB once Rune's fixed 5 MB text/image atlases are warm, ≤30 MB after Settings)**, **~22–25 MB compact live pill**, and **~30–46 MB expanded** (**88%–95% RAM reduction**) with sub-millisecond warm wake and zero-tick idle CPU.
+
+## v1.3.1 Release Delta (2026-11-29)
+
+v1.3.1 is a reliability and verification release on top of the certified v1.3.0 memory baseline. It adds no product surface and keeps every ceiling, permission and focus contract unchanged.
+
+| Area | v1.3.1 decision | Verification |
+| :--- | :--- | :--- |
+| **Settings reliability (#79)** | The crash was `RefCell` re-entrancy: `setDocumentView:` posts `NSViewBoundsDidChangeNotification` synchronously while AppKit is mutating the scroll view, and the observer re-entered Settings state on that stack. Bounds work is now coalesced and deferred to the next run-loop turn, every Settings AppKit callback is guarded by `objc_guard`/`catch_unwind`, and state access uses `try_borrow`. Sidebar selection has one source of truth: selecting a row invalidates the old and new row views in the same display pass, so exactly one accent pill remains. First-open clicks and keys route through the real controls while the window is not key; Preview runs from the shared MotionSpec; `setAutorecalculatesKeyViewLoop(false)` plus an explicit chain returns the keyboard loop to the sidebar table; Settings light/dark tokens keep labels ≥4.5:1. | `settings_session`/edge tests, `settings_interaction_live` reentrancy/first-open/popup/keyboard/lifecycle/stress scenarios, `sidebar-live` dark+light real-screen matrix, `settings_window_qa_live`. |
+| **Notch parity & coverage (#80)** | `glance-e2e` is renderer-independent: the same **36 scenarios** (lifecycle/pointer, media/battery, scoped `Cmd+V`/keys, Shelf/drag/drop, Calendar, displays/fullscreen, teardown) run through `NotchDriver` on the virtual `CoreNotchDriver` and the real `LiveAppDriver` (real Rune renderer + `glance-macos`, synthesized in-process `NSEvent`s, private pasteboard, live window/focus/timers/footprint). A 600 s randomized live stress and 90.91% line coverage back the seam; notch-only contrast tokens fix seek trough, battery gauge tracks, paused synth, disabled chevrons, drop-ready rim, AirDrop/tile borders and highlighted Shelf subtitle. | `cargo test -p glance-e2e` (**36/36 virtual and 36/36 live**), `notch_stress` 600 s (746 scenarios, zero invariant failures), coverage report (7765/8541 lines), headless + real-pixel contrast suites. |
+| **Testing protocol** | Settings and notch evidence comes from real-screen `CGWindowListCreateImage` captures of our own windows, placed at the screen visibleFrame's bottom-left and ordered front before sampling. Tests never call `displayIfNeeded`/`cacheDisplay` or force a redraw before a capture, so a stale row or a missing invalidation fails the run. Harness windows are env-gated, non-activating, and never move the cursor, touch the general pasteboard, script Helium or use the installed app. | `sidebar-live` and contrast captures review; gate free of forced-redraw helpers. |
+
+**v1.3.1 final gate — TBD (final gate).** The quiet-host certification on the reference Apple M4 (macOS 27.2.1, real 220 pt notch) records deep **TBD (final gate)**, warm **TBD (final gate)**, compact **TBD (final gate)**, expanded **TBD (final gate)**, Settings open/warm **TBD (final gate)**, post-churn **TBD (final gate)** (churn delta **TBD (final gate)**, FD **TBD (final gate)**), compact-playing presents/wakes/idle CPU **TBD (final gate)**, and `Glance-v1.3.1-arm64.dmg` size/SHA-256 **TBD (final gate)**. Ceilings are unchanged from v1.3.0 (deep 18 / warm 22 / compact 30 / expanded 46 / Settings 55 MB, post-churn ≤30, churn <2, FD 0, idle CPU <0.05%), and the 43-stage focus/cursor/key evidence must remain unchanged.
 
 ## v1.3.0 Release Delta (2026-11-27)
 
@@ -32,13 +44,13 @@ v1.3 keeps the v1.2 memory, focus and Monochrome contracts and fixes the remaini
 
 **v1.3.0 final gate — certified at `00cb027` (ticket/61-release).** The quiet-host certification on the reference Apple M4 (macOS 27.2.1, real 220 pt notch) records deep **12.05 MB**, warm **12.05 MB**, compact **18.99 MB**, expanded **30.63 MB**, Settings open **26.24 MB** / warm **24.78 MB**, post-churn **21.25 MB** (churn delta **-0.38 MB**, FD **0**), compact-playing presents/wakes/idle CPU **0 / 0 / 0.0314%**, and `Glance-v1.3.0-arm64.dmg` **11 MB** / SHA-256 `7273c8ef2530684aaa063b8fdd0610142abd56d575b50ca6ba61617685c84bc4`. Advisory evidence: startup high-water **66.94 MB** (settles to 12.58 MB), per-stage peaks warm **67.50 MB**, compact **75.30 MB**, expanded **88.36 MB**, post-churn **113.61 MB**, reveal latency p50 **254.40 ms** / p95 **256.36 ms**. The 43-stage focus/cursor/key evidence remained unchanged.
 
-### Known Issues (v1.3.0)
+### Known Issues (v1.3.1)
 
 - **Startup GPU high-water 71–95 MB.** The one-time Metal/AGX shader, binary-archive and drawable pools are paid at launch; the process settles to the dormant footprint. `GATE_STARTUP_PEAK` records it separately and it is not a ceiling.
 - **~0.7 s Settings pane-switch transient ~100 MB.** The native pane document swap plus WindowServer/AppKit caches spike briefly while switching panes; the reading settles immediately and does not accumulate across panes.
 - **Hover GPU-driver pool ~55 MB while the Rune notch draws.** The AGX `Owned physical footprint (unmapped) (graphics)` pool is live only while the Metal overlay draws; it is reclaimable after idle and freed when #63 drops the device.
 - **Malloc fragmentation floor ~50 MB with Metal.** DefaultMallocZone reserves ~60 MB while only ~17 MB is live (77.7% fragmented in the #64 soak); the Metal binary-archive re-parse after a GPU release seeds the small-allocation churn, and `malloc_zone_pressure_relief` cannot return whole pages.
-- **Addressed by the planned v1.4.0 native Core Animation notch**, which removes the Metal device, drawable and AGX pool; the prototype measured **16.44 MB** settled / **16.61 MB** lifetime peak at 120 fps. The v1.3.0 final-gate values are certified above.
+- **Addressed by the planned v1.4.0 native Core Animation notch**, which removes the Metal device, drawable and AGX pool; the prototype measured **16.44 MB** settled / **16.61 MB** lifetime peak at 120 fps. The v1.3.0 final-gate values are certified above; v1.3.1 final-gate values are **TBD (final gate)**.
 
 ## v1.2.0 Release Delta (2026-11-27)
 
@@ -87,7 +99,7 @@ The browser-extension + loopback bridge remains the v1.2 successor; v1.1's adapt
 | **Deferred to v2 / Out of Scope** | **v2:** Webcam Mirror (`NativeSurface`), Lock Screen SkyLight, trackpad swipe gestures.<br>**Omitted (Not Planned):** System HUD replacement (Volume/Brightness/Backlight `CGEventTap`). *(v1 needs **zero Accessibility** and **zero Camera** permissions.)* |
 | **Idle Strategy** | **Tier 0 Dormant Mode + Instant Wake** (Two-stage: Warm Dormant `alpha=0` with 0.4 ms wake → Deep Dormant GPU park after 60 s quiet at ~16–18 MB cold (~22 MB once Rune atlases are warm)). |
 | **Build & Profile Host** | **Verified via `ssh macbook`**: Apple M4 (`arm64`), macOS `27.2.1`, full Xcode + `metal` compiler, `rsync`, active `console` GUI session. The reference Mac runs `rustc 1.100.0`; code is edited locally, synced via `rsync` to `macbook:~/dev/glance-v13/<worktree>` for builds, headless Metal snapshots, and live `procwatch` profiling. |
-| **Rust Toolchain** | **Rust `1.100.0` (latest stable, Edition 2024)** pinned in workspace `rust-toolchain.toml` (`rust-version = "1.100"`). The v1.3.0 tree builds, tests and clippy-checks cleanly on the reference Mac with `1.100.0`; Rune git dependencies compile with `--cap-lints=allow`. |
+| **Rust Toolchain** | **Rust `1.100.0` (latest stable, Edition 2024)** pinned in workspace `rust-toolchain.toml` (`rust-version = "1.100"`). The v1.3.x tree builds, tests and clippy-checks cleanly on the reference Mac with `1.100.0`; Rune git dependencies compile with `--cap-lints=allow`. |
 
 ---
 
