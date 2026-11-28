@@ -547,3 +547,22 @@ fn over_budget_memory_flags_health_and_the_narrow_delta_copy_stays_short() {
         "Unaccounted +102 MB since open"
     );
 }
+
+#[test]
+fn preview_motion_uses_the_shared_motion_spec_at_the_selected_speed() {
+    // Expected values are the shipped MotionSpec durations (notch enter 0.36 s + exit 0.24 s),
+    // divided by the persisted speed multiplier; Reduce Motion uses the short feedback token.
+    let mut session = SettingsSession::new(AppConfig::default());
+    assert!((session.preview_motion_duration(false) - 0.60).abs() < 1e-6);
+    assert!(
+        (session.preview_motion_duration(true)
+            - f64::from(glance_core::motion::REDUCED_MOTION_FEEDBACK_SECS))
+        .abs()
+            < 1e-6
+    );
+
+    assert!(session.set_motion_speed_tier(MotionSpeedTier::Calm));
+    assert!((session.preview_motion_duration(false) - 1.20).abs() < 1e-6);
+    assert!(session.set_motion_speed_tier(MotionSpeedTier::Snappy));
+    assert!((session.preview_motion_duration(false) - 0.30).abs() < 1e-6);
+}

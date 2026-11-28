@@ -40,6 +40,7 @@ use glance_core::settings::{
 use glance_core::telemetry::phase_label;
 
 use crate::focus;
+use theme::RgbColor;
 
 const SIDEBAR_WIDTH: f64 = 222.0;
 const WINDOW_MIN_W: f64 = 720.0;
@@ -164,6 +165,16 @@ thread_local! {
 }
 
 static WINDOW_ID: AtomicU64 = AtomicU64::new(0);
+static CONTAINED_PANICS: AtomicU64 = AtomicU64::new(0);
+
+/// Records one panic contained at an AppKit callback boundary, for the interaction harness.
+pub fn note_contained_panic() {
+    CONTAINED_PANICS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn qa_contained_panic_count() -> u64 {
+    CONTAINED_PANICS.load(Ordering::Relaxed)
+}
 
 struct OpenWindow {
     id: u64,
@@ -206,6 +217,11 @@ struct ControllerIvars {
     first_show: Cell<bool>,
     park_before: Cell<Option<u64>>,
     park_feedback_until: Cell<Option<f64>>,
+    scroll_edge_pending: Cell<bool>,
+    preview_runs: Cell<u64>,
+    preview_started: Cell<Option<Instant>>,
+    preview_duration: Cell<f64>,
+    observer_count: Cell<usize>,
 }
 
 define_class!(
@@ -222,19 +238,30 @@ define_class!(
     unsafe impl NSWindowDelegate for SettingsWindowController {
         #[unsafe(method(windowDidBecomeKey:))]
         fn window_did_become_key(&self, _notification: &NSNotification) {
+            crate::objc_guard::guarded_void("window_did_become_key", || {
             self.window_became_key();
+            });
+        }
+
+        #[unsafe(method(windowDidResignKey:))]
+        fn window_did_resign_key(&self, _notification: &NSNotification) {
+            crate::objc_guard::guarded_void("window_did_resign_key", || {
+                self.clear_sidebar_hover();
+            });
         }
 
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
+            crate::objc_guard::guarded_void("window_will_close", || {
             self.teardown_and_close();
+            });
         }
     }
 
     unsafe impl NSTableViewDataSource for SettingsWindowController {
         #[unsafe(method(numberOfRowsInTableView:))]
         fn number_of_rows(&self, _table_view: &NSTableView) -> isize {
-            3
+            crate::objc_guard::guarded("number_of_rows", 0, || 3)
         }
     }
 
@@ -246,19 +273,21 @@ define_class!(
             _table_column: Option<&objc2_app_kit::NSTableColumn>,
             row: isize,
         ) -> Option<Retained<NSView>> {
-            let build = || -> Option<Retained<NSView>> {
-                let mtm = MainThreadMarker::new()?;
-                let items = [
-                    ("General", "slider.horizontal.3"),
-                    ("Media & Calendar", "music.note.list"),
-                    ("Memory & Performance", "memorychip"),
-                ];
-                let (title, symbol) = *items.get(row as usize)?;
-                let selected = table_view.selectedRow() == row;
-                let cell = views::NavCell::new(mtm, title, symbol, selected);
-                Some(Retained::into_super(cell))
-            };
-            build()
+            crate::objc_guard::guarded("view_for_row", None, || {
+                let build = || -> Option<Retained<NSView>> {
+                    let mtm = MainThreadMarker::new()?;
+                    let items = [
+                        ("General", "slider.horizontal.3"),
+                        ("Media & Calendar", "music.note.list"),
+                        ("Memory & Performance", "memorychip"),
+                    ];
+                    let (title, symbol) = *items.get(row as usize)?;
+                    let selected = table_view.selectedRow() == row;
+                    let cell = views::NavCell::new(mtm, title, symbol, selected);
+                    Some(Retained::into_super(cell))
+                };
+                build()
+            })
         }
 
         #[unsafe(method_id(tableView:rowViewForRow:))]
@@ -267,15 +296,18 @@ define_class!(
             _table_view: &NSTableView,
             _row: isize,
         ) -> Option<Retained<objc2_app_kit::NSTableRowView>> {
-            let build = || -> Option<Retained<objc2_app_kit::NSTableRowView>> {
-                let mtm = MainThreadMarker::new()?;
-                Some(Retained::into_super(views::SidebarRow::new(mtm)))
-            };
-            build()
+            crate::objc_guard::guarded("row_view_for_row", None, || {
+                let build = || -> Option<Retained<objc2_app_kit::NSTableRowView>> {
+                    let mtm = MainThreadMarker::new()?;
+                    Some(Retained::into_super(views::SidebarRow::new(mtm)))
+                };
+                build()
+            })
         }
 
         #[unsafe(method(tableViewSelectionDidChange:))]
         fn selection_did_change(&self, _notification: &NSNotification) {
+            crate::objc_guard::guarded_void("selection_did_change", || {
             if self.ivars().suppress_selection.get() {
                 return;
             }
@@ -289,12 +321,14 @@ define_class!(
             if row >= 0 {
                 self.show_pane(row as usize);
             }
+            });
         }
     }
 
     impl SettingsWindowController {
         #[unsafe(method(displayChanged:))]
         fn display_changed(&self, sender: &objc2_app_kit::NSPopUpButton) {
+            crate::objc_guard::guarded_void("display_changed", || {
             let index = sender.indexOfSelectedItem();
             let selection = {
                 let session = self.ivars().session.borrow();
@@ -306,17 +340,21 @@ define_class!(
                 .and_then(|option| option.uuid.clone());
             self.ivars().session.borrow_mut().select_display(uuid);
             self.refresh_after_change();
+            });
         }
 
         #[unsafe(method(autoSwitchChanged:))]
         fn auto_switch_changed(&self, sender: &objc2_app_kit::NSButton) {
+            crate::objc_guard::guarded_void("auto_switch_changed", || {
             let on = sender.state() == objc2_app_kit::NSControlStateValueOn;
             self.ivars().session.borrow_mut().set_auto_switch_display(on);
             self.refresh_after_change();
+            });
         }
 
         #[unsafe(method(fullscreenChanged:))]
         fn fullscreen_changed(&self, sender: &objc2_app_kit::NSSegmentedControl) {
+            crate::objc_guard::guarded_void("fullscreen_changed", || {
             let policy = match sender.selectedSegment() {
                 0 => FullscreenAutoHide::Never,
                 1 => FullscreenAutoHide::NowPlayingOnly,
@@ -327,10 +365,12 @@ define_class!(
                 .borrow_mut()
                 .set_fullscreen_auto_hide(policy);
             self.refresh_after_change();
+            });
         }
 
         #[unsafe(method(hoverChanged:))]
         fn hover_changed(&self, sender: &objc2_app_kit::NSSlider) {
+            crate::objc_guard::guarded_void("hover_changed", || {
             let raw = sender.doubleValue().clamp(0.0, 600.0);
             let snapped = ((raw / 50.0).round() * 50.0).clamp(0.0, 600.0) as u64;
             sender.setDoubleValue(snapped as f64);
@@ -339,20 +379,26 @@ define_class!(
                 .borrow_mut()
                 .set_hover_delay_ms(snapped);
             self.refresh_after_change();
+            });
         }
 
         #[unsafe(method(hoverDec:))]
         fn hover_dec(&self, _sender: &objc2_app_kit::NSButton) {
+            crate::objc_guard::guarded_void("hover_dec", || {
             self.nudge_hover(-50.0);
+            });
         }
 
         #[unsafe(method(hoverInc:))]
         fn hover_inc(&self, _sender: &objc2_app_kit::NSButton) {
+            crate::objc_guard::guarded_void("hover_inc", || {
             self.nudge_hover(50.0);
+            });
         }
 
         #[unsafe(method(dormantChanged:))]
         fn dormant_changed(&self, sender: &objc2_app_kit::NSPopUpButton) {
+            crate::objc_guard::guarded_void("dormant_changed", || {
             let index = usize::try_from(sender.indexOfSelectedItem()).unwrap_or(2);
             let secs = glance_core::settings::DEEP_DORMANT_PRESETS_SECS
                 .get(index)
@@ -363,10 +409,12 @@ define_class!(
                 .borrow_mut()
                 .set_deep_dormant_secs(secs);
             self.refresh_after_change();
+            });
         }
 
         #[unsafe(method(motionChanged:))]
         fn motion_changed(&self, sender: &objc2_app_kit::NSSegmentedControl) {
+            crate::objc_guard::guarded_void("motion_changed", || {
             let tier = match sender.selectedSegment() {
                 0 => glance_core::motion::MotionSpeedTier::Calm,
                 2 => glance_core::motion::MotionSpeedTier::Snappy,
@@ -377,55 +425,67 @@ define_class!(
                 .borrow_mut()
                 .set_motion_speed_tier(tier);
             self.refresh_after_change();
+            });
         }
 
         #[unsafe(method(previewChanged:))]
         fn preview_changed(&self, _sender: &objc2_app_kit::NSButton) {
+            crate::objc_guard::guarded_void("preview_changed", || {
             self.preview_motion();
+            });
         }
 
         #[unsafe(method(captureChanged:))]
         fn capture_changed(&self, sender: &objc2_app_kit::NSButton) {
+            crate::objc_guard::guarded_void("capture_changed", || {
             let on = sender.state() == objc2_app_kit::NSControlStateValueOn;
             self.ivars()
                 .session
                 .borrow_mut()
                 .set_exclude_from_capture(on);
             self.refresh_after_change();
+            });
         }
 
         #[unsafe(method(menubarChanged:))]
         fn menubar_changed(&self, sender: &objc2_app_kit::NSButton) {
+            crate::objc_guard::guarded_void("menubar_changed", || {
             let on = sender.state() == objc2_app_kit::NSControlStateValueOn;
             self.ivars()
                 .session
                 .borrow_mut()
                 .set_show_menu_bar_icon(on);
             self.refresh_after_change();
+            });
         }
 
         #[unsafe(method(mediaRemoteChanged:))]
         fn media_remote_changed(&self, sender: &objc2_app_kit::NSButton) {
+            crate::objc_guard::guarded_void("media_remote_changed", || {
             let on = sender.state() == objc2_app_kit::NSControlStateValueOn;
             self.ivars()
                 .session
                 .borrow_mut()
                 .set_universal_media_remote(on);
             self.refresh_after_change();
+            });
         }
 
         #[unsafe(method(calendarChanged:))]
         fn calendar_changed(&self, sender: &objc2_app_kit::NSButton) {
+            crate::objc_guard::guarded_void("calendar_changed", || {
             let on = sender.state() == objc2_app_kit::NSControlStateValueOn;
             self.ivars()
                 .session
                 .borrow_mut()
                 .set_calendar_enabled(on);
             self.refresh_after_change();
+            });
         }
 
         #[unsafe(method(calendarCta:))]
         fn calendar_cta(&self, _sender: &objc2_app_kit::NSButton) {
+            crate::objc_guard::guarded_void("calendar_cta", || {
             let auth = self.ivars().session.borrow().model().calendar_auth();
             match auth {
                 CalendarAuthStatus::NotDetermined => {
@@ -437,15 +497,19 @@ define_class!(
                 CalendarAuthStatus::Disabled => {}
             }
             self.refresh_after_change();
+            });
         }
 
         #[unsafe(method(refreshMemory:))]
         fn refresh_memory(&self, _sender: &objc2_app_kit::NSButton) {
+            crate::objc_guard::guarded_void("refresh_memory", || {
             self.refresh_session();
+            });
         }
 
         #[unsafe(method(trimAndPark:))]
         fn trim_and_park(&self, _sender: &objc2_app_kit::NSButton) {
+            crate::objc_guard::guarded_void("trim_and_park", || {
             let before = {
                 let session = self.ivars().session.borrow();
                 let footprint = session.model().telemetry().footprint_bytes;
@@ -462,10 +526,12 @@ define_class!(
             self.apply_snapshot();
             self.schedule_timer();
             self.maybe_show_park_feedback();
+            });
         }
 
         #[unsafe(method(timerFired:))]
         fn timer_fired(&self, _timer: &NSTimer) {
+            crate::objc_guard::guarded_void("timer_fired", || {
             *self.ivars().timer.borrow_mut() = None;
             let now = self.now();
             let active = self.window_is_active();
@@ -477,39 +543,90 @@ define_class!(
             self.publish_status();
             self.apply_snapshot();
             self.schedule_timer();
+            });
         }
 
         #[unsafe(method(qaMenuCaptureTimer:))]
         fn qa_menu_capture_timer(&self, _timer: &NSTimer) {
+            crate::objc_guard::guarded_void("qa_menu_capture_timer", || {
             self.finish_menu_capture();
+            });
         }
 
-        #[unsafe(method(previewPulseOn:))]
-        fn preview_pulse_on(&self, _timer: &NSTimer) {
-            *self.ivars().preview_timer.borrow_mut() = None;
-            if let Some(ui) = self.ivars().ui.borrow().as_ref()
-                && let Some(general) = ui.general.as_ref()
-            {
-                general.preview.setAlphaValue(1.0);
-            }
+        #[unsafe(method(previewTick:))]
+        fn preview_tick(&self, timer: &NSTimer) {
+            crate::objc_guard::guarded_void("preview_tick", || {
+                let Some(started) = self.ivars().preview_started.get() else {
+                    views::timer_invalidate(timer);
+                    *self.ivars().preview_timer.borrow_mut() = None;
+                    return;
+                };
+                let duration = self.ivars().preview_duration.get().max(0.001);
+                let elapsed = started.elapsed().as_secs_f64();
+                let t = (elapsed / duration).clamp(0.0, 1.0);
+                let progress = if t < 0.5 { t * 2.0 } else { (1.0 - t) * 2.0 };
+                if let Some(ui) = self.ivars().ui.borrow().as_ref()
+                    && let Some(general) = ui.general.as_ref()
+                {
+                    general.motion_preview.set_progress(progress);
+                }
+                if t >= 1.0 {
+                    self.ivars().preview_started.set(None);
+                    views::timer_invalidate(timer);
+                    *self.ivars().preview_timer.borrow_mut() = None;
+                    if let Some(ui) = self.ivars().ui.borrow().as_ref()
+                        && let Some(general) = ui.general.as_ref()
+                    {
+                        general.motion_preview.set_progress(0.0);
+                    }
+                }
+            });
         }
 
         #[unsafe(method(reduceMotionChanged:))]
         fn reduce_motion_changed(&self, _notification: &NSNotification) {
+            crate::objc_guard::guarded_void("reduce_motion_changed", || {
             let reduced = views::reduce_motion_enabled();
             self.ivars().reduced_motion.set(reduced);
             self.apply_snapshot();
+            });
         }
 
         #[unsafe(method(clipBoundsChanged:))]
         fn clip_bounds_changed(&self, _notification: &NSNotification) {
-            self.update_scroll_edge();
+            crate::objc_guard::guarded_void("clip_bounds_changed", || {
+                // This notification is posted synchronously from inside `setDocumentView:` and
+                // from scroll/layout. Never read or mutate Settings state on this stack: coalesce
+                // and let the next run-loop turn apply the scroll edge.
+                if !self.ivars().scroll_edge_pending.replace(true) {
+                    // SAFETY: `self` is a live main-thread object and the selector is declared
+                    // below; AppKit runs it on the next run-loop turn.
+                    unsafe {
+                        let _: () = msg_send![
+                            self,
+                            performSelector: sel!(deferredScrollEdge:)
+                            withObject: std::ptr::null_mut::<objc2::runtime::AnyObject>()
+                            afterDelay: 0.0
+                        ];
+                    }
+                }
+            });
+        }
+
+        #[unsafe(method(deferredScrollEdge:))]
+        fn deferred_scroll_edge(&self, _sender: Option<&objc2::runtime::AnyObject>) {
+            crate::objc_guard::guarded_void("deferred_scroll_edge", || {
+                self.ivars().scroll_edge_pending.set(false);
+                self.update_scroll_edge();
+            });
         }
 
         #[unsafe(method(windowDidResize:))]
         fn window_did_resize(&self, _notification: &NSNotification) {
+            crate::objc_guard::guarded_void("window_did_resize", || {
             self.apply_snapshot();
             self.update_scroll_edge();
+            });
         }
     }
 );
@@ -535,6 +652,11 @@ impl SettingsWindowController {
             first_show: Cell::new(false),
             park_before: Cell::new(None),
             park_feedback_until: Cell::new(None),
+            scroll_edge_pending: Cell::new(false),
+            preview_runs: Cell::new(0),
+            preview_started: Cell::new(None),
+            preview_duration: Cell::new(0.0),
+            observer_count: Cell::new(0),
         });
         // SAFETY: Initializing the allocated NSObject subclass.
         let controller: Retained<Self> = unsafe { msg_send![super(this), init] };
@@ -711,6 +833,7 @@ impl SettingsWindowController {
 
         let nav_rule = views::rule(mtm, 0.0);
         let table = NSTableView::new(mtm);
+        views::set_identifier(&table, "sidebar");
         table.setStyle(NSTableViewStyle::Plain);
         table.setSelectionHighlightStyle(NSTableViewSelectionHighlightStyle::None);
         table.setHeaderView(None);
@@ -888,6 +1011,7 @@ impl SettingsWindowController {
             .ok_or_else(|| String::from("controller retain failed"))?;
         views::install_restyle_hook(Box::new(move || controller.appearance_restyle()));
         views::install_reduce_motion_observer(self, sel!(reduceMotionChanged:));
+        self.ivars().observer_count.set(2);
 
         self.attach_page(initial_index);
         self.select_row(initial_index);
@@ -951,31 +1075,33 @@ impl SettingsWindowController {
         if self.ivars().reduced_motion.get() {
             return;
         }
-        let speed = f64::from(
-            self.ivars()
-                .session
-                .borrow()
-                .model()
-                .config()
-                .motion_speed
-                .get(),
-        );
-        let duration = (0.35 / speed).clamp(0.12, 0.8);
+        let duration = self
+            .ivars()
+            .session
+            .borrow()
+            .preview_motion_duration(false)
+            .clamp(0.12, 2.4);
         if let Some(ui) = self.ivars().ui.borrow().as_ref()
             && let Some(general) = ui.general.as_ref()
         {
-            general.preview.setAlphaValue(0.45);
+            general.motion_preview.set_progress(0.0);
         }
-        self.ivars().session.borrow_mut().toggle_motion_preview();
-        *self.ivars().preview_timer.borrow_mut() = None;
+        self.ivars()
+            .preview_runs
+            .set(self.ivars().preview_runs.get() + 1);
+        self.ivars().preview_started.set(Some(Instant::now()));
+        self.ivars().preview_duration.set(duration);
+        if let Some(timer) = self.ivars().preview_timer.borrow_mut().take() {
+            views::timer_invalidate(&timer);
+        }
         // SAFETY: The target is this live controller and the selector is an `@objc` method.
         let timer = unsafe {
             NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                duration,
+                1.0 / 60.0,
                 self,
-                sel!(previewPulseOn:),
+                sel!(previewTick:),
                 None,
-                false,
+                true,
             )
         };
         *self.ivars().preview_timer.borrow_mut() = Some(timer);
@@ -1170,7 +1296,7 @@ impl SettingsWindowController {
         if !self.ensure_page(index) {
             return;
         }
-        let (doc, scroll) = {
+        let (doc, scroll, old_widths) = {
             let guard = self.ivars().ui.borrow();
             let Some(ui) = guard.as_ref() else {
                 return;
@@ -1181,34 +1307,51 @@ impl SettingsWindowController {
             let Some(doc) = ui.pages.get(index).and_then(Option::clone) else {
                 return;
             };
-            (doc, ui.page_scroll.clone())
+            // Take every other document's clip-width constraint out of the window before the
+            // old document leaves the hierarchy. They are deactivated below, outside this
+            // borrow: AppKit must never call back into Settings state while it is held.
+            let widths = ui
+                .doc_widths
+                .iter()
+                .enumerate()
+                .filter(|(old_index, _)| *old_index != index)
+                .filter_map(|(_, slot)| slot.clone())
+                .collect::<Vec<_>>();
+            (doc, ui.page_scroll.clone(), widths)
         };
+        for old in old_widths {
+            old.setActive(false);
+        }
         {
             let mut guard = self.ivars().ui.borrow_mut();
             let Some(ui) = guard.as_mut() else {
                 return;
             };
-            // Deactivate every other document's clip-width constraint before it leaves the
-            // hierarchy; a constraint between views without a common ancestor is illegal.
             for (old_index, slot) in ui.doc_widths.iter_mut().enumerate() {
-                if old_index != index
-                    && let Some(old) = slot.take()
-                {
-                    old.setActive(false);
+                if old_index != index {
+                    *slot = None;
                 }
             }
-            scroll.setDocumentView(Some(&doc));
-            let clip = scroll.contentView();
-            let width = doc
-                .widthAnchor()
-                .constraintEqualToAnchor(&clip.widthAnchor());
-            width.setActive(true);
+        }
+        // `setDocumentView:` synchronously posts NSViewBoundsDidChangeNotification to our
+        // observer. Delivering that observer work here would re-enter state that AppKit is in
+        // the middle of mutating, so the observer defers; no Settings borrow may be held across
+        // any of these AppKit calls.
+        scroll.setDocumentView(Some(&doc));
+        let clip = scroll.contentView();
+        let width = doc.widthAnchor().constraintEqualToAnchor(&clip.widthAnchor());
+        width.setActive(true);
+        clip.scrollToPoint(NSPoint::new(0.0, 0.0));
+        // SAFETY: The shared scroll view is live; `reflectScrolledClipView:` is its own method.
+        let _: () = unsafe { msg_send![&*scroll, reflectScrolledClipView: &*clip] };
+        clip.layoutSubtreeIfNeeded();
+        {
+            let mut guard = self.ivars().ui.borrow_mut();
+            let Some(ui) = guard.as_mut() else {
+                return;
+            };
             ui.doc_widths[index] = Some(width);
             ui.pane = index;
-            clip.scrollToPoint(NSPoint::new(0.0, 0.0));
-            // SAFETY: The shared scroll view is live; `reflectScrolledClipView:` is its own method.
-            let _: () = unsafe { msg_send![&*scroll, reflectScrolledClipView: &*clip] };
-            ui.page_scroll.contentView().layoutSubtreeIfNeeded();
         }
         self.update_nav_cells();
         self.update_scroll_edge();
@@ -1239,6 +1382,7 @@ impl SettingsWindowController {
         self.ivars().suppress_selection.set(true);
         table.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(index), false);
         self.ivars().suppress_selection.set(false);
+        self.clear_sidebar_hover();
         self.update_nav_cells();
     }
 
@@ -1251,6 +1395,27 @@ impl SettingsWindowController {
             if let Some(cell) = table.viewAtColumn_row_makeIfNecessary(0, row, false) {
                 // SAFETY: `setSelected:` is GlanceSettingsNavCell's own `@objc` method.
                 let _: () = unsafe { msg_send![&*cell, setSelected: row == selected] };
+            }
+        }
+    }
+
+    /// Clears every hover pill. Selection is the only state that may paint after a pane
+    /// switch: a tracking-area exit can be missed when the window changes key or a row is
+    /// rebuilt, which used to leave the previous row looking selected next to the real one.
+    fn clear_sidebar_hover(&self) {
+        let Some(table) = self
+            .ivars()
+            .ui
+            .try_borrow()
+            .ok()
+            .and_then(|ui| ui.as_ref().map(|ui| ui.table.clone()))
+        else {
+            return;
+        };
+        for row in 0..table.numberOfRows() {
+            if let Some(row_view) = table.rowViewAtRow_makeIfNecessary(row, false) {
+                // SAFETY: Row views are GlanceSettingsSidebarRow, whose `setHovered:` is defined.
+                let _: () = unsafe { msg_send![&*row_view, setHovered: false] };
             }
         }
     }
@@ -1278,7 +1443,11 @@ impl SettingsWindowController {
     }
 
     fn update_scroll_edge(&self) {
-        let guard = self.ivars().ui.borrow();
+        // A bounds notification can arrive while another Settings operation owns the UI borrow.
+        // Missing one edge update is harmless; panicking across AppKit is not.
+        let Ok(guard) = self.ivars().ui.try_borrow() else {
+            return;
+        };
         let Some(ui) = guard.as_ref() else {
             return;
         };
@@ -1288,13 +1457,10 @@ impl SettingsWindowController {
     }
 
     fn flash_scroller(&self) {
-        let Some(scroll) = self
-            .ivars()
-            .ui
-            .borrow()
-            .as_ref()
-            .map(|ui| ui.page_scroll.clone())
-        else {
+        let Ok(guard) = self.ivars().ui.try_borrow() else {
+            return;
+        };
+        let Some(scroll) = guard.as_ref().map(|ui| ui.page_scroll.clone()) else {
             return;
         };
         // SAFETY: The shared page scroll view is live; `flashScrollers` is its own method.
@@ -1429,6 +1595,7 @@ impl SettingsWindowController {
             views::timer_invalidate(&timer);
         }
         views::remove_observers(self);
+        self.ivars().observer_count.set(0);
         self.ivars().session.borrow_mut().handle_close();
         self.ivars().status.set_open(false);
         self.ivars().status.set_ready(false);
@@ -2004,6 +2171,131 @@ pub fn qa_focus(kind: &str) {
     if let Some(controller) = controller {
         controller.qa_focus(kind);
     }
+}
+
+/// QA-only: the realized sidebar rows as `(selected, hovered)` in row order.
+pub fn qa_sidebar_rows() -> Vec<(bool, bool)> {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    let Some(controller) = controller else {
+        return Vec::new();
+    };
+    let table = {
+        let guard = controller.ivars().ui.borrow();
+        let Some(ui) = guard.as_ref() else {
+            return Vec::new();
+        };
+        ui.table.clone()
+    };
+    let mut rows = Vec::new();
+    for row in 0..table.numberOfRows() {
+        let Some(row_view) = table.rowViewAtRow_makeIfNecessary(row, false) else {
+            continue;
+        };
+        let selected = row_view.isSelected();
+        // SAFETY: The row view is GlanceSettingsSidebarRow, whose `isHovered` is defined above.
+        let hovered: bool = unsafe { msg_send![&*row_view, isHovered] };
+        rows.push((selected, hovered));
+    }
+    rows
+}
+
+/// QA-only: deliver the tracking-area enter callback the WindowServer would send for `row`.
+/// Synthetic mouse-moved events do not update tracking areas in an inactive window, so the
+/// harness calls the same NSEvent callback the tracking area calls.
+pub fn qa_hover_row(row: usize) {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    let Some(controller) = controller else {
+        return;
+    };
+    let table = {
+        let guard = controller.ivars().ui.borrow();
+        let Some(ui) = guard.as_ref() else {
+            return;
+        };
+        ui.table.clone()
+    };
+    let Some(row_view) = table.rowViewAtRow_makeIfNecessary(row as isize, false) else {
+        return;
+    };
+    // SAFETY: `NSEvent` is only used as the callback's argument; the row ignores it.
+    let event = unsafe {
+        objc2_app_kit::NSEvent::enterExitEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_trackingNumber_userData(
+            objc2_app_kit::NSEventType::MouseEntered,
+            NSPoint::ZERO,
+            objc2_app_kit::NSEventModifierFlags::empty(),
+            0.0,
+            table.window().map_or(0, |window| window.windowNumber()),
+            None,
+            0,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if let Some(event) = event {
+        let _: () = unsafe { msg_send![&*row_view, mouseEntered: &*event] };
+    }
+}
+
+pub fn qa_selected_row_count() -> usize {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    let Some(controller) = controller else {
+        return 0;
+    };
+    let guard = controller.ivars().ui.borrow();
+    let Some(ui) = guard.as_ref() else {
+        return 0;
+    };
+    ui.table.selectedRowIndexes().count()
+}
+
+/// QA-only: a sidebar row rectangle in window coordinates.
+pub fn qa_sidebar_row_rect(row: usize) -> Option<NSRect> {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()))?;
+    let table = {
+        let guard = controller.ivars().ui.borrow();
+        let ui = guard.as_ref()?;
+        ui.table.clone()
+    };
+    let rect = table.rectOfRow(row as isize);
+    // SAFETY: The table is live; converting its own row rect to window coordinates.
+    Some(unsafe { msg_send![&*table, convertRect: rect, toView: std::ptr::null::<NSView>()] })
+}
+
+/// QA-only: `(running, swatch progress, completed runs)` for the Preview animation.
+/// QA-only: live registrations owned by the current Settings window.
+pub fn qa_observer_count() -> usize {
+    WINDOW.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map_or(0, |open| open.controller.ivars().observer_count.get())
+    })
+}
+
+/// QA-only: the controller's one-shot telemetry timer plus the Preview timer.
+pub fn qa_timer_count() -> usize {
+    WINDOW.with(|slot| {
+        slot.borrow().as_ref().map_or(0, |open| {
+            usize::from(open.controller.ivars().timer.borrow().is_some())
+                + usize::from(open.controller.ivars().preview_timer.borrow().is_some())
+        })
+    })
+}
+
+pub fn qa_preview_state() -> Option<(bool, f64, u64)> {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()))?;
+    let running = controller.ivars().preview_started.get().is_some();
+    let progress = controller
+        .ivars()
+        .ui
+        .try_borrow()
+        .ok()
+        .and_then(|ui| {
+            ui.as_ref()
+                .and_then(|ui| ui.general.as_ref())
+                .map(|general| general.motion_preview.progress())
+        })
+        .unwrap_or(0.0);
+    Some((running, progress, controller.ivars().preview_runs.get()))
 }
 
 pub fn qa_frame() -> Option<(f64, f64, f64, f64, f64, f64)> {

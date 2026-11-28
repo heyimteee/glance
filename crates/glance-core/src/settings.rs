@@ -836,7 +836,6 @@ pub struct SettingsSession {
     unaccounted_baseline: Option<i64>,
     session_peak_bytes: u64,
     settled_footprint_bytes: Option<u64>,
-    motion_preview_on: bool,
 }
 
 impl Default for SettingsSession {
@@ -860,7 +859,6 @@ impl SettingsSession {
             unaccounted_baseline: None,
             session_peak_bytes: 0,
             settled_footprint_bytes: None,
-            motion_preview_on: false,
         }
     }
 
@@ -903,12 +901,14 @@ impl SettingsSession {
         self.model.motion_spec(reduced_motion)
     }
 
-    pub fn toggle_motion_preview(&mut self) {
-        self.motion_preview_on = !self.motion_preview_on;
-    }
-
-    pub const fn motion_preview_on(&self) -> bool {
-        self.motion_preview_on
+    /// Duration of the one-shot Preview animation: the shared notch enter + exit springs at
+    /// the currently selected speed, or the short Reduce Motion feedback token.
+    pub fn preview_motion_duration(&self, reduced: bool) -> f64 {
+        if reduced {
+            return f64::from(crate::motion::REDUCED_MOTION_FEEDBACK_SECS);
+        }
+        let spec = self.motion_spec(false);
+        f64::from(spec.notch_enter.duration + spec.notch_exit.duration)
     }
 
     pub const fn has_pending_telemetry_timer(&self) -> bool {

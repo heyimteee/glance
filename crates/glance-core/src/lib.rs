@@ -4,6 +4,7 @@ pub mod background;
 pub mod battery;
 pub mod calendar;
 pub mod config;
+pub mod contrast;
 pub mod display;
 pub mod drop;
 pub mod drop_payload;

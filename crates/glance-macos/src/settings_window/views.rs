@@ -30,7 +30,9 @@ use objc2_foundation::{
 
 use glance_core::settings::StatusTone;
 
-use super::theme::{Ink, Palette, font, medium, mono_font, palette, regular, semibold};
+use super::theme::{
+    Ink, Palette, RgbColor, font, medium, mono_font, palette, regular, semibold,
+};
 
 // -------------------------------------------------------------------------------------------------
 // Theme registry
@@ -124,7 +126,7 @@ pub fn apply_control_theme(control: &ControlRef) {
             control.setBezelColor(Some(&palette.raised.color()));
         }
         ControlRef::PreviewButton(button) => {
-            button.setContentTintColor(Some(&palette.accent.color()));
+            button.setContentTintColor(Some(&palette.accent_ink.color()));
         }
         ControlRef::PrimaryButton { button, title } => {
             set_primary_button_title(button, title, &palette);
@@ -197,6 +199,7 @@ define_class!(
     impl Panel {
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: objc2_foundation::NSRect) {
+            crate::objc_guard::guarded_void("draw_rect", || {
             let bounds = self.bounds();
             let palette = palette();
             let style = self.ivars().style.get();
@@ -231,18 +234,22 @@ define_class!(
                 palette.hairline.color().setFill();
                 NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(line_rect, 0.0, 0.0).fill();
             }
+            });
         }
 
         #[unsafe(method(isOpaque))]
         fn is_opaque(&self) -> bool {
-            matches!(
-                self.ivars().style.get(),
-                PanelStyle::Canvas | PanelStyle::Sidebar
-            )
+            crate::objc_guard::guarded("is_opaque", false, || {
+                matches!(
+                    self.ivars().style.get(),
+                    PanelStyle::Canvas | PanelStyle::Sidebar
+                )
+            })
         }
 
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn appearance_changed(&self) {
+            crate::objc_guard::guarded_void("appearance_changed", || {
             self.setNeedsDisplayInRect(self.bounds());
             if matches!(
                 self.ivars().style.get(),
@@ -250,6 +257,7 @@ define_class!(
             ) {
                 trigger_restyle();
             }
+            });
         }
     }
 );
@@ -289,7 +297,9 @@ define_class!(
     impl ThemedLabel {
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn appearance_changed(&self) {
+            crate::objc_guard::guarded_void("appearance_changed", || {
             self.apply();
+            });
         }
     }
 );
@@ -383,9 +393,11 @@ define_class!(
     impl LogoView {
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn appearance_changed(&self) {
+            crate::objc_guard::guarded_void("appearance_changed", || {
             let icon = logo_icon(super::theme::is_dark());
             self.setImage(icon.as_deref());
             self.setNeedsDisplayInRect(self.bounds());
+            });
         }
     }
 );
@@ -427,7 +439,9 @@ define_class!(
     impl ThemedImageView {
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn appearance_changed(&self) {
+            crate::objc_guard::guarded_void("appearance_changed", || {
             self.apply();
+            });
         }
     }
 );
@@ -492,6 +506,7 @@ define_class!(
     impl ToggleView {
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
+            crate::objc_guard::guarded_void("draw_rect", || {
             let palette = palette();
             let bounds = self.bounds();
             let on = self.state() == NSControlStateValueOn;
@@ -510,7 +525,7 @@ define_class!(
             } else {
                 palette.well.color().setFill();
                 track.fill();
-                palette.ink3.alpha(0.75).color().setStroke();
+                palette.ink3.color().setStroke();
                 track.setLineWidth(1.0);
                 track.stroke();
             }
@@ -529,10 +544,14 @@ define_class!(
                 knob_size / 2.0,
                 knob_size / 2.0,
             );
-            palette.knob.color().setFill();
+            if on {
+                palette.knob_on.color().setFill();
+            } else {
+                palette.knob.color().setFill();
+            }
             knob.fill();
             if !on {
-                palette.ink3.alpha(0.35).color().setStroke();
+                palette.ink3.color().setStroke();
                 knob.setLineWidth(1.0);
                 knob.stroke();
             }
@@ -559,16 +578,19 @@ define_class!(
                 ring.setLineWidth(1.5);
                 ring.stroke();
             }
+            });
         }
 
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
-            true
+            crate::objc_guard::guarded("accepts_first_responder", false, || true)
         }
 
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn appearance_changed(&self) {
+            crate::objc_guard::guarded_void("appearance_changed", || {
             self.setNeedsDisplayInRect(self.bounds());
+            });
         }
     }
 );
@@ -628,11 +650,15 @@ impl ToggleView {
 // -------------------------------------------------------------------------------------------------
 // Focus button (primary / preview / steppers)
 
+pub struct FocusButtonIvars {
+    on_accent: Cell<bool>,
+}
+
 define_class!(
     #[unsafe(super(NSButton))]
     #[thread_kind = MainThreadOnly]
     #[name = "GlanceSettingsFocusButton"]
-    #[ivars = ()]
+    #[ivars = FocusButtonIvars]
     pub struct FocusButtonView;
 
     unsafe impl NSObjectProtocol for FocusButtonView {}
@@ -640,11 +666,12 @@ define_class!(
     impl FocusButtonView {
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
-            true
+            crate::objc_guard::guarded("accepts_first_responder", false, || true)
         }
 
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, dirty_rect: NSRect) {
+            crate::objc_guard::guarded_void("draw_rect", || {
             // SAFETY: Forwarding the same drawRect to NSButton's implementation.
             let _: () = unsafe { msg_send![super(self), drawRect: dirty_rect] };
             let palette = palette();
@@ -664,10 +691,16 @@ define_class!(
                 );
                 let ring =
                     NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(ring_rect, 10.0, 10.0);
-                palette.focus.color().setStroke();
+                let ring_ink = if self.ivars().on_accent.get() {
+                    palette.focus_on_accent
+                } else {
+                    palette.focus
+                };
+                ring_ink.color().setStroke();
                 ring.setLineWidth(2.0);
                 ring.stroke();
             }
+            });
         }
     }
 );
@@ -678,7 +711,27 @@ impl FocusButtonView {
         target: &AnyObject,
         action: objc2::runtime::Sel,
     ) -> Retained<Self> {
-        let this = mtm.alloc().set_ivars(());
+        Self::with_accent(mtm, target, action, false)
+    }
+
+    /// A button whose fill is the accent colour: its focus ring needs accent-aware ink.
+    pub fn new_on_accent(
+        mtm: MainThreadMarker,
+        target: &AnyObject,
+        action: objc2::runtime::Sel,
+    ) -> Retained<Self> {
+        Self::with_accent(mtm, target, action, true)
+    }
+
+    fn with_accent(
+        mtm: MainThreadMarker,
+        target: &AnyObject,
+        action: objc2::runtime::Sel,
+        on_accent: bool,
+    ) -> Retained<Self> {
+        let this = mtm.alloc().set_ivars(FocusButtonIvars {
+            on_accent: Cell::new(on_accent),
+        });
         // SAFETY: Initializing the allocated subclass with its superclass initializer.
         let button: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
         button.setButtonType(NSButtonType::MomentaryPushIn);
@@ -711,7 +764,7 @@ define_class!(
     impl FlippedView {
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
-            true
+            crate::objc_guard::guarded("is_flipped", true, || true)
         }
     }
 );
@@ -743,6 +796,7 @@ define_class!(
     impl SidebarRow {
         #[unsafe(method(drawBackgroundInRect:))]
         fn draw_background(&self, _dirty_rect: NSRect) {
+            crate::objc_guard::guarded_void("draw_background", || {
             let selected = self.isSelected();
             let hovered = self.ivars().hovered.get();
             if !selected && !hovered {
@@ -758,14 +812,32 @@ define_class!(
             let fill = if selected {
                 palette.accent
             } else {
-                palette.accent_hover
+                // Neutral hover: the selection accent is reserved for the selected row, so a
+                // stale/real hover can never paint a second blue pill next to it.
+                palette.hover
             };
             fill.color().setFill();
             path.fill();
+            });
+        }
+
+        #[unsafe(method(setHovered:))]
+        fn set_hovered(&self, hovered: bool) {
+            crate::objc_guard::guarded_void("set_hovered", || {
+                if self.ivars().hovered.replace(hovered) != hovered {
+                    self.setNeedsDisplayInRect(self.bounds());
+                }
+            });
+        }
+
+        #[unsafe(method(isHovered))]
+        fn is_hovered(&self) -> bool {
+            crate::objc_guard::guarded("is_hovered", false, || self.ivars().hovered.get())
         }
 
         #[unsafe(method(updateTrackingAreas))]
         fn update_tracking(&self) {
+            crate::objc_guard::guarded_void("update_tracking", || {
             for area in self.trackingAreas().iter() {
                 self.removeTrackingArea(&area);
             }
@@ -784,23 +856,30 @@ define_class!(
                 )
             };
             self.addTrackingArea(&area);
+            });
         }
 
         #[unsafe(method(mouseEntered:))]
         fn mouse_entered(&self, _event: &objc2_app_kit::NSEvent) {
+            crate::objc_guard::guarded_void("mouse_entered", || {
             self.ivars().hovered.set(true);
             self.setNeedsDisplayInRect(self.bounds());
+            });
         }
 
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _event: &objc2_app_kit::NSEvent) {
+            crate::objc_guard::guarded_void("mouse_exited", || {
             self.ivars().hovered.set(false);
             self.setNeedsDisplayInRect(self.bounds());
+            });
         }
 
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn appearance_changed(&self) {
+            crate::objc_guard::guarded_void("appearance_changed", || {
             self.setNeedsDisplayInRect(self.bounds());
+            });
         }
     }
 );
@@ -832,6 +911,7 @@ define_class!(
     impl NavCell {
         #[unsafe(method(setSelected:))]
         fn set_selected(&self, selected: bool) {
+            crate::objc_guard::guarded_void("set_selected", || {
             let palette = palette();
             if selected {
                 self.ivars().label.set_ink(Ink::OnAccent);
@@ -843,6 +923,7 @@ define_class!(
                 self.ivars().label.set_font_value(12.0, medium(), false);
             }
             let _ = palette;
+            });
         }
     }
 );
@@ -915,6 +996,7 @@ define_class!(
     impl Bar {
         #[unsafe(method(drawRect:))]
         fn draw(&self, _dirty: NSRect) {
+            crate::objc_guard::guarded_void("draw", || {
             let bounds = self.bounds();
             if bounds.size.width <= 0.0 || bounds.size.height <= 0.0 {
                 return;
@@ -952,11 +1034,14 @@ define_class!(
             };
             color.color().setFill();
             fill.fill();
+            });
         }
 
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn appearance_changed(&self) {
+            crate::objc_guard::guarded_void("appearance_changed", || {
             self.setNeedsDisplayInRect(self.bounds());
+            });
         }
     }
 );
@@ -988,6 +1073,100 @@ impl Bar {
 }
 
 // -------------------------------------------------------------------------------------------------
+// Animation-speed preview swatch
+
+pub struct NotchPreviewIvars {
+    progress: Cell<f64>,
+}
+
+define_class!(
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "GlanceSettingsNotchPreview"]
+    #[ivars = NotchPreviewIvars]
+    pub struct NotchPreview;
+
+    unsafe impl NSObjectProtocol for NotchPreview {}
+
+    impl NotchPreview {
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            crate::objc_guard::guarded_void("draw_rect", || {
+                let palette = palette();
+                let bounds = self.bounds();
+                let progress = self.ivars().progress.get().clamp(0.0, 1.0);
+                // Expand from the compact pill to the expanded notch and back.
+                let travel = (progress * 2.0).min(2.0 - progress * 2.0).clamp(0.0, 1.0);
+                let width = 44.0 + (bounds.size.width - 44.0) * travel;
+                let height = 12.0 + 4.0 * travel;
+                let rect = NSRect::new(
+                    NSPoint::new(
+                        bounds.origin.x + (bounds.size.width - width) / 2.0,
+                        bounds.origin.y + (bounds.size.height - height) / 2.0,
+                    ),
+                    NSSize::new(width, height),
+                );
+                let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                    rect,
+                    height / 2.0,
+                    height / 2.0,
+                );
+                palette.accent.color().setFill();
+                path.fill();
+                let notch_width = 18.0 + 10.0 * travel;
+                let notch = NSRect::new(
+                    NSPoint::new(
+                        bounds.origin.x + (bounds.size.width - notch_width) / 2.0,
+                        rect.origin.y + rect.size.height - 4.0,
+                    ),
+                    NSSize::new(notch_width, 4.0),
+                );
+                let notch_path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                    notch, 2.0, 2.0,
+                );
+                palette.on_accent.color().setFill();
+                notch_path.fill();
+            });
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn appearance_changed(&self) {
+            crate::objc_guard::guarded_void("appearance_changed", || {
+                self.setNeedsDisplayInRect(self.bounds());
+            });
+        }
+    }
+);
+
+impl NotchPreview {
+    pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = mtm.alloc().set_ivars(NotchPreviewIvars {
+            progress: Cell::new(0.0),
+        });
+        // SAFETY: Initializing the allocated subclass with its superclass initializer.
+        let view: Retained<Self> = unsafe {
+            msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(128.0, 20.0))]
+        };
+        view.widthAnchor()
+            .constraintEqualToConstant(128.0)
+            .setActive(true);
+        view.heightAnchor()
+            .constraintEqualToConstant(20.0)
+            .setActive(true);
+        view
+    }
+
+    pub fn progress(&self) -> f64 {
+        self.ivars().progress.get()
+    }
+
+    pub fn set_progress(&self, progress: f64) {
+        self.ivars().progress.set(progress.clamp(0.0, 1.0));
+        self.setNeedsDisplayInRect(self.bounds());
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
 // Settings window (Cmd-W / Escape close)
 
 define_class!(
@@ -1000,43 +1179,243 @@ define_class!(
     unsafe impl NSObjectProtocol for SettingsWindow {}
 
     impl SettingsWindow {
+        #[unsafe(method(sendEvent:))]
+        fn send_event(&self, event: &objc2_app_kit::NSEvent) {
+            crate::objc_guard::guarded_void("send_event", || {
+                let app_active = objc2::MainThreadMarker::new().is_some_and(|mtm| {
+                    objc2_app_kit::NSApplication::sharedApplication(mtm).isActive()
+                });
+                if matches!(event.r#type(), objc2_app_kit::NSEventType::LeftMouseDown)
+                    && !app_active
+                    && !self.isKeyWindow()
+                    && background_mouse_down(self, event)
+                {
+                    // A real user click is the activation event macOS is waiting for (synthetic
+                    // events carry event number 0). Ask cooperatively — never
+                    // `ignoringOtherApps` — so a harness or background gate never steals focus;
+                    // if the system denies activation, the action above already took effect and
+                    // only keyboard focus stays pending.
+                    if event.eventNumber() != 0 {
+                        if let Some(mtm) = objc2::MainThreadMarker::new() {
+                            objc2_app_kit::NSApplication::sharedApplication(mtm).activate();
+                        }
+                        self.makeKeyWindow();
+                    }
+                    return;
+                }
+                if matches!(event.r#type(), objc2_app_kit::NSEventType::KeyDown)
+                    && !self.isKeyWindow()
+                    && background_key_down(self, event)
+                {
+                    return;
+                }
+                if matches!(
+                    event.r#type(),
+                    objc2_app_kit::NSEventType::LeftMouseDown
+                        | objc2_app_kit::NSEventType::RightMouseDown
+                        | objc2_app_kit::NSEventType::OtherMouseDown
+                ) && !self.isKeyWindow()
+                {
+                    self.makeKeyWindow();
+                }
+                // SAFETY: Forwarding the same event to NSWindow's implementation.
+                let _: () = unsafe { msg_send![super(self), sendEvent: event] };
+            });
+        }
+
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(
             &self,
             event: &objc2_app_kit::NSEvent,
         ) -> objc2::runtime::Bool {
-            let command = event
-                .modifierFlags()
-                .contains(objc2_app_kit::NSEventModifierFlags::Command);
-            let characters = event.charactersIgnoringModifiers();
-            if command
-                && characters
-                    .as_deref()
-                    .is_some_and(|characters| characters.to_string().eq_ignore_ascii_case("w"))
-            {
-                self.performClose(None);
-                return true.into();
-            }
-            // SAFETY: Forwarding the same key equivalent to NSWindow's implementation.
-            unsafe { msg_send![super(self), performKeyEquivalent: event] }
+            crate::objc_guard::guarded("perform_key_equivalent", false.into(), || {
+                let command = event
+                    .modifierFlags()
+                    .contains(objc2_app_kit::NSEventModifierFlags::Command);
+                let characters = event.charactersIgnoringModifiers();
+                if command
+                    && characters.as_deref().is_some_and(|characters| {
+                        characters.to_string().eq_ignore_ascii_case("w")
+                    })
+                {
+                    self.performClose(None);
+                    return true.into();
+                }
+                // SAFETY: Forwarding the same key equivalent to NSWindow's implementation.
+                unsafe { msg_send![super(self), performKeyEquivalent: event] }
+            })
         }
 
         #[unsafe(method(cancelOperation:))]
         fn cancel_operation(&self, _sender: Option<&AnyObject>) {
+            crate::objc_guard::guarded_void("cancel_operation", || {
             self.performClose(None);
+            });
         }
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &objc2_app_kit::NSEvent) {
+            crate::objc_guard::guarded_void("key_down", || {
             if event.keyCode() == 53 {
                 self.performClose(None);
                 return;
             }
             // SAFETY: Forwarding the same key event to NSWindow's implementation.
             let _: () = unsafe { msg_send![super(self), keyDown: event] };
+            });
         }
     }
 );
+
+/// Routes a key event to the first responder when the window cannot be key. Popups change their
+/// selection with the arrow keys without opening a menu, which is the background-safe path the
+/// harness and gate use.
+fn background_key_down(window: &SettingsWindow, event: &objc2_app_kit::NSEvent) -> bool {
+    use objc2::ClassType;
+    let Some(responder) = window.firstResponder() else {
+        return false;
+    };
+    let is_popup: bool = unsafe {
+        msg_send![&*responder, isKindOfClass: objc2_app_kit::NSPopUpButton::class()]
+    };
+    if is_popup {
+        let key = event.keyCode();
+        let delta = match key {
+            125 => 1isize,
+            126 => -1,
+            _ => 0,
+        };
+        if delta != 0 {
+            let popup: &objc2_app_kit::NSPopUpButton =
+                unsafe { &*(Retained::as_ptr(&responder) as *const objc2_app_kit::NSPopUpButton) };
+            let count = popup.numberOfItems();
+            if count > 0 {
+                let current = popup.indexOfSelectedItem();
+                let next = if current < 0 {
+                    0
+                } else {
+                    (current + delta).rem_euclid(count)
+                };
+                popup.selectItemAtIndex(next);
+                let _: bool = unsafe {
+                    msg_send![popup, sendAction: popup.action(), to: popup.target().as_deref()]
+                };
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// Dispatches a synthesized click when the window cannot become key because the process is not
+/// the active application (background gate, or the instant before macOS completes a foreground
+/// activation). Returns true when the event was consumed.
+fn background_mouse_down(window: &SettingsWindow, event: &objc2_app_kit::NSEvent) -> bool {
+    use objc2::ClassType;
+    let Some(content) = window.contentView() else {
+        return false;
+    };
+    let point = event.locationInWindow();
+    let Some(hit) = content.hitTest(point) else {
+        return false;
+    };
+    let mut current: Retained<NSView> = hit;
+    for _ in 0..8 {
+        let local = unsafe { current.convertPoint_fromView(point, None) };
+        let is_popup: bool = unsafe {
+            msg_send![&*current, isKindOfClass: objc2_app_kit::NSPopUpButton::class()]
+        };
+        if is_popup {
+            let popup: &objc2_app_kit::NSPopUpButton = unsafe {
+                &*(Retained::as_ptr(&current) as *const objc2_app_kit::NSPopUpButton)
+            };
+            let count = popup.numberOfItems();
+            if popup.isEnabled() && count > 0 {
+                let current_index = popup.indexOfSelectedItem();
+                let next = if current_index < 0 { 0 } else { (current_index + 1) % count };
+                popup.selectItemAtIndex(next);
+                let _: bool = unsafe {
+                    msg_send![popup, sendAction: popup.action(), to: popup.target().as_deref()]
+                };
+            }
+            return true;
+        }
+        let is_button: bool = unsafe {
+            msg_send![&*current, isKindOfClass: objc2_app_kit::NSButton::class()]
+        };
+        if is_button {
+            let button: &objc2_app_kit::NSButton = unsafe {
+                &*(Retained::as_ptr(&current) as *const objc2_app_kit::NSButton)
+            };
+            if button.isEnabled() {
+                // SAFETY: The button is live and this is NSControl's own click simulation.
+                unsafe { button.performClick(None) };
+            }
+            return true;
+        }
+        let is_segmented: bool = unsafe {
+            msg_send![&*current, isKindOfClass: objc2_app_kit::NSSegmentedControl::class()]
+        };
+        if is_segmented {
+            let control: &objc2_app_kit::NSSegmentedControl = unsafe {
+                &*(Retained::as_ptr(&current) as *const objc2_app_kit::NSSegmentedControl)
+            };
+            let count = control.segmentCount().max(1);
+            let frame = current.bounds();
+            let index = ((local.x / (frame.size.width / count as f64)).floor() as isize)
+                .clamp(0, count - 1);
+            if control.isEnabledForSegment(index) {
+                control.setSelectedSegment(index);
+                let _: bool = unsafe {
+                    msg_send![
+                        control,
+                        sendAction: control.action(),
+                        to: control.target().as_deref()
+                    ]
+                };
+            }
+            return true;
+        }
+        let is_slider: bool = unsafe {
+            msg_send![&*current, isKindOfClass: objc2_app_kit::NSSlider::class()]
+        };
+        if is_slider {
+            let slider: &objc2_app_kit::NSSlider = unsafe {
+                &*(Retained::as_ptr(&current) as *const objc2_app_kit::NSSlider)
+            };
+            let frame = current.bounds();
+            let fraction = ((local.x - frame.origin.x) / frame.size.width).clamp(0.0, 1.0);
+            let value = slider.minValue() + fraction * (slider.maxValue() - slider.minValue());
+            slider.setDoubleValue(value);
+            let _: bool = unsafe {
+                msg_send![slider, sendAction: slider.action(), to: slider.target().as_deref()]
+            };
+            return true;
+        }
+        let is_table: bool = unsafe {
+            msg_send![&*current, isKindOfClass: objc2_app_kit::NSTableView::class()]
+        };
+        if is_table {
+            let table: &objc2_app_kit::NSTableView = unsafe {
+                &*(Retained::as_ptr(&current) as *const objc2_app_kit::NSTableView)
+            };
+            let row = table.rowAtPoint(local);
+            if row >= 0 {
+                table.selectRowIndexes_byExtendingSelection(
+                    &objc2_foundation::NSIndexSet::indexSetWithIndex(row as usize),
+                    false,
+                );
+            }
+            return true;
+        }
+        let superview = unsafe { current.superview() };
+        let Some(superview) = superview else {
+            break;
+        };
+        current = superview;
+    }
+    false
+}
 
 impl SettingsWindow {
     pub fn new(mtm: MainThreadMarker, rect: NSRect, style: NSWindowStyleMask) -> Retained<Self> {
@@ -1510,6 +1889,14 @@ pub fn popup(
     control
 }
 
+pub fn set_identifier(view: &NSView, identifier: &str) {
+    let identifier = NSString::from_str(identifier);
+    // SAFETY: NSUserInterfaceItemIdentification is adopted by NSView; the string is copied.
+    unsafe {
+        let _: () = msg_send![view, setIdentifier: &*identifier];
+    }
+}
+
 pub fn push_button(
     mtm: MainThreadMarker,
     title: &str,
@@ -1550,7 +1937,7 @@ pub fn primary_button(
         .widthAnchor()
         .constraintGreaterThanOrEqualToConstant(138.0)
         .setActive(true);
-    let button = FocusButtonView::new(mtm, target, action);
+    let button = FocusButtonView::new_on_accent(mtm, target, action);
     button.setControlSize(objc2_app_kit::NSControlSize::Regular);
     button.setFont(Some(&font(12.0, semibold())));
     button.setKeyEquivalent(&NSString::from_str("\r"));
@@ -1600,7 +1987,7 @@ pub fn preview_button(
         Some(&NSString::from_str("Preview animation speed")),
     ) {
         button.setImage(Some(&image));
-        button.setContentTintColor(Some(&palette().accent.color()));
+        button.setContentTintColor(Some(&palette().accent_ink.color()));
     }
     let ns_label = NSString::from_str("Preview animation speed");
     let ns_help = NSString::from_str("Preview the selected animation speed");
