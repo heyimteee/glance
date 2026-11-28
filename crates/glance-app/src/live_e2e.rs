@@ -701,7 +701,15 @@ fn execute(
                 _ => None,
             };
             if let Some(kind) = kind {
-                let _ = glance_macos::window::send_overlay_mouse(window, kind, x, y, clicks);
+                if matches!(
+                    kind,
+                    glance_macos::window::OverlayMouseKind::Entered
+                        | glance_macos::window::OverlayMouseKind::Exited
+                ) {
+                    glance_macos::window::schedule_overlay_mouse(window, kind, x, y, clicks);
+                } else {
+                    let _ = glance_macos::window::send_overlay_mouse(window, kind, x, y, clicks);
+                }
             }
         }
         LiveCommand::Key {

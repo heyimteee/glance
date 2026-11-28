@@ -122,6 +122,8 @@ pub struct LiveAppDriver {
     last_content: NotchContent,
     now: Duration,
     temp_home: PathBuf,
+    /// The app sent its final quit observation and exited; no command may follow.
+    session_ended: bool,
 }
 
 impl LiveAppDriver {
@@ -160,6 +162,7 @@ impl LiveAppDriver {
             last_content: NotchContent::default(),
             now: Duration::ZERO,
             temp_home,
+            session_ended: false,
         };
         driver.wait_ready();
         std::thread::sleep(Duration::from_millis(350));
@@ -179,6 +182,10 @@ impl LiveAppDriver {
     }
 
     fn send(&mut self, value: serde_json::Value) {
+        assert!(
+            !self.session_ended,
+            "live session already ended with the final quit observation"
+        );
         let line = serde_json::to_string(&value).expect("serialize command");
         writeln!(self.stdin, "{line}").expect("write live command");
         self.stdin.flush().expect("flush live command");
@@ -188,9 +195,14 @@ impl LiveAppDriver {
             .expect("read live observation");
         let observation: LiveObservation = serde_json::from_str(response.trim())
             .unwrap_or_else(|err| panic!("parse live observation {err}: {response}"));
+        let ended = observation
+            .actions
+            .iter()
+            .any(|action| action.kind == "quit-app");
         self.actions.extend(construct_actions(&observation.actions));
         self.last_content = convert_content(&observation);
         self.last = observation;
+        self.session_ended = ended;
         if std::env::var_os("GLANCE_E2E_DEBUG").is_some() {
             eprintln!(
                 "LIVE {:?} constructed={:?}",
@@ -698,9 +710,11 @@ impl NotchDriver for LiveAppDriver {
 
     fn take_actions(&mut self) -> Vec<PlatformCommand> {
         let actions = std::mem::take(&mut self.actions);
-        // Clear any action recorded by the app between commands (e.g. an async permission
-        // request) so the next assertion only sees actions caused by its own command.
-        self.run(serde_json::json!({ "cmd": "clear-actions" }));
+        if !self.session_ended {
+            // Clear any action recorded by the app between commands (e.g. an async permission
+            // request) so the next assertion only sees actions caused by its own command.
+            self.run(serde_json::json!({ "cmd": "clear-actions" }));
+        }
         actions
     }
 
@@ -764,6 +778,17 @@ impl LiveAppDriver {
 
     pub fn window_number(&self) -> Option<u32> {
         self.last.window_number
+    }
+
+    /// Delivers one synthetic overlay mouse event through the live harness.
+    pub fn send_mouse(&mut self, kind: &str, x: f64, y: f64) {
+        self.run(serde_json::json!({
+            "cmd": "mouse",
+            "kind": kind,
+            "x": x,
+            "y": y,
+            "clicks": 1,
+        }));
     }
 
     /// Re-reads the live app state (e.g. after an asynchronous Settings open).
