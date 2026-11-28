@@ -545,6 +545,89 @@ fn sample_amber_artwork() -> Option<DecodedArtwork> {
     bound_rgba_and_extract_accent(&rgba, DIM, DIM).ok()
 }
 
+/// Per-cycle cover art for the soak. When the gate passes `GLANCE_SOAK_ARTWORK`, the real
+/// ImageIO decode path runs on a PNG; otherwise this synthetic 176 px cover matches the
+/// product's `ARTWORK_MAX_DIM` bound.
+fn sample_soak_artwork(dim: u32, phase: u32) -> Option<DecodedArtwork> {
+    let mut rgba = vec![0u8; (dim * dim * 4) as usize];
+    for y in 0..dim {
+        let ny = y as f32 / (dim - 1) as f32;
+        for x in 0..dim {
+            let nx = x as f32 / (dim - 1) as f32;
+            let dx = nx - 0.5;
+            let dy = ny - 0.46;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let ring = (dist * 90.0) as u32;
+            let (r, g, b) = if dist < 0.24 {
+                let t = (ny * 1.6).clamp(0.0, 1.0);
+                (236.0 - 46.0 * t, 206.0 - 72.0 * t, 168.0 - 58.0 * t)
+            } else if (ring + phase).is_multiple_of(11) {
+                (198.0, 176.0, 146.0)
+            } else {
+                let glow = (1.0 - dist).clamp(0.0, 1.0).powi(2);
+                (
+                    26.0 + 92.0 * (1.0 - ny) + 34.0 * glow,
+                    27.0 + 70.0 * (1.0 - ny) + 24.0 * glow,
+                    31.0 + 48.0 * (1.0 - ny) + 18.0 * glow,
+                )
+            };
+            let idx = ((y * dim + x) * 4) as usize;
+            rgba[idx] = r.clamp(0.0, 255.0) as u8;
+            rgba[idx + 1] = g.clamp(0.0, 255.0) as u8;
+            rgba[idx + 2] = b.clamp(0.0, 255.0) as u8;
+            rgba[idx + 3] = 255;
+        }
+    }
+    bound_rgba_and_extract_accent(&rgba, dim, dim).ok()
+}
+
+/// Three 96 px Shelf thumbnails, matching `THUMBNAIL_MAX_DIMENSION`.
+fn sample_soak_shelf_scene() -> (Vec<ShelfEntry>, Vec<(String, ThumbnailImage)>) {
+    const DIM: u32 = 96;
+    let entries = [
+        (
+            "/Users/tester/Pictures/Soak-Coast.png",
+            "photo",
+            (52.0, 84.0, 120.0),
+        ),
+        (
+            "/Users/tester/Documents/Soak-Plan.pdf",
+            "pdf",
+            (176.0, 64.0, 58.0),
+        ),
+        ("/Users/tester/Code/soak.rs", "code", (74.0, 132.0, 96.0)),
+    ];
+    let mut items = Vec::new();
+    let mut thumbs = Vec::new();
+    for (path, tone, base) in entries {
+        let entry = ShelfEntry::from_path_with_meta(path, 2_450_000, false, None);
+        let id = entry.id().to_owned();
+        let mut rgba = vec![0u8; (DIM * DIM * 4) as usize];
+        for y in 0..DIM {
+            let ny = y as f32 / (DIM - 1) as f32;
+            for x in 0..DIM {
+                let nx = x as f32 / (DIM - 1) as f32;
+                let band = ((nx * 7.0 + ny * 3.0) as u32).is_multiple_of(3);
+                let weight = if band { 1.18 } else { 0.82 };
+                let idx = ((y * DIM + x) * 4) as usize;
+                rgba[idx] = (base.0 * weight + 24.0 * nx).clamp(0.0, 255.0) as u8;
+                rgba[idx + 1] = (base.1 * weight + 18.0 * ny).clamp(0.0, 255.0) as u8;
+                rgba[idx + 2] = (base.2 * weight + 30.0 * (1.0 - ny)).clamp(0.0, 255.0) as u8;
+                rgba[idx + 3] = 255;
+            }
+        }
+        if let Some(thumb) = ThumbnailImage::try_new(DIM, DIM, rgba) {
+            thumbs.push((id, thumb));
+        }
+        let _ = tone;
+        items.push(entry);
+    }
+    if let Some(note) = ShelfEntry::text("Soak note: buffers and layouts stay bounded") {
+        items.push(note);
+    }
+    (items, thumbs)
+}
+
 fn sample_playing_track() -> MediaTrack {
     MediaTrack {
         provider: MediaProvider::Spotify,
@@ -1091,7 +1174,8 @@ fn background_mode() -> BackgroundMode {
     BackgroundMode::from_signals(
         std::env::var_os("GLANCE_BACKGROUND").is_some() || qa_background,
         std::env::var_os("GLANCE_RELEASE_GATE").is_some()
-            || std::env::var_os("GLANCE_GATE_MODE").is_some(),
+            || std::env::var_os("GLANCE_GATE_MODE").is_some()
+            || std::env::var_os("GLANCE_SOAK").is_some(),
     )
 }
 
@@ -2800,6 +2884,8 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
 
     if std::env::var_os("GLANCE_RELEASE_GATE").is_some() {
         spawn_release_gate(overlay, app_handle, settings_slot);
+    } else if std::env::var_os("GLANCE_SOAK").is_some() {
+        spawn_soak(overlay, app_handle, settings_slot);
     } else if std::env::var_os("GLANCE_PACING_PROBE").is_some() {
         spawn_pacing_probe(overlay, app_handle);
     } else if std::env::var_os("GLANCE_COMPACT_LIVE_PROBE").is_some() {
@@ -3822,6 +3908,339 @@ fn spawn_startup_peak_sampler() {
     {
         eprintln!("failed to spawn startup peak sampler: {err}");
     }
+}
+
+/// Long-session allocator soak (#64): env-gated `GLANCE_SOAK=1` run that replays the user's
+/// hover/tab/calendar/media/Settings pattern for a bounded duration and prints one
+/// `SOAK_CYCLE` line per cycle with the process footprint and live `malloc_zone_statistics`.
+///
+/// Advisory evidence only: it never asserts a ceiling and never runs together with the release
+/// gate. Background mode is implied, so no stage takes the keyboard or moves the cursor, and
+/// the overlay is collapsed for the last few seconds of every cycle so #63's GPU release runs.
+fn spawn_soak(
+    overlay: OverlayHandle<NotchShellState>,
+    app_handle: AppHandle<()>,
+    settings_slot: SettingsWindowSlot,
+) {
+    let thread_app = app_handle.clone();
+    if let Err(err) = std::thread::Builder::new()
+        .name("glance-soak".into())
+        .spawn(move || {
+            let minutes = std::env::var("GLANCE_SOAK_MINUTES")
+                .ok()
+                .and_then(|value| value.parse::<f64>().ok())
+                .unwrap_or(20.0)
+                .clamp(1.0, 180.0);
+            let cycle_ms = std::env::var("GLANCE_SOAK_CYCLE_MS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(24_000)
+                .clamp(5_000, 300_000);
+            let parked_ms = std::env::var("GLANCE_SOAK_PARKED_MS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(10_000)
+                .clamp(3_000, 120_000);
+            let cycles = ((minutes * 60_000.0) / cycle_ms as f64).ceil().max(1.0) as u64;
+            let pid = std::process::id();
+            let mb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+            let zone_mb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+
+            // Let the one-time startup pools (Metal, AppKit, shader cache) settle before cycle 0,
+            // so the sweep measures interaction churn rather than launch transients.
+            std::thread::sleep(Duration::from_secs(8));
+            let started = Instant::now();
+            println!(
+                "SOAK_START pid={pid} minutes={minutes} cycle_ms={cycle_ms} cycles={cycles} allocator=system background=true"
+            );
+
+            let mut footprints = Vec::new();
+            let mut prev_cpu = procwatch::snapshot().map_or(0.0, |snap| snap.cpu_s);
+            let mut prev_t = Instant::now();
+
+            for cycle in 0..cycles {
+                let cycle_start = Instant::now();
+                let use_hover = cycle % 2 == 0;
+
+                // Hover-expand (even) / menu-bar toggle (odd), matching the user's reveal paths.
+                overlay.update(move |state, tx| {
+                    let event = if use_hover {
+                        PlatformEvent::PointerEnteredNotch
+                    } else {
+                        PlatformEvent::ToggleNotch
+                    };
+                    let _ = state.dispatch(event, tx);
+                });
+                std::thread::sleep(Duration::from_millis(900));
+
+                // Calendar: a new week snapshot on a week change (every third cycle, as a user
+                // browsing weeks would), otherwise just a day selection that reuses the loaded
+                // snapshot exactly like `SelectCalendarDay` does in the product.
+                if std::env::var_os("GLANCE_SOAK_NO_CALENDAR").is_none() {
+                    let selected_day = (cycle as usize) % DAYS_PER_WEEK;
+                    let refresh = cycle == 0 || cycle % 3 == 0;
+                    overlay.update(move |state, tx| {
+                        if refresh {
+                            let week_offset = ((cycle / 3) % 2) as i32;
+                            state.set_calendar_scene(
+                                CalendarAuthStatus::Authorized,
+                                Some(sample_calendar_scene_for_week(week_offset)),
+                                SCENE_NOW_UTC,
+                            );
+                            state.set_calendar_selected_day_scene(selected_day);
+                        } else {
+                            let _ = state.dispatch(
+                                PlatformEvent::SelectCalendarDay {
+                                    index: selected_day,
+                                },
+                                tx,
+                            );
+                        }
+                        let _ = state.dispatch(PlatformEvent::SelectTab(NotchTab::Home), tx);
+                    });
+                    std::thread::sleep(Duration::from_millis(450));
+                }
+
+                // Now/Shelf tab switches. The Shelf scene is populated once and re-populated
+                // every fifth cycle, not on every tab switch.
+                if std::env::var_os("GLANCE_SOAK_NO_SHELF").is_none() {
+                    let refresh = cycle % 5 == 0;
+                    let (shelf_items, shelf_thumbs) = sample_soak_shelf_scene();
+                    overlay.update(move |state, tx| {
+                        if refresh {
+                            state.set_shelf_scene(shelf_items, shelf_thumbs);
+                        }
+                        let _ = state.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf), tx);
+                    });
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+                overlay.update(|state, tx| {
+                    let _ = state.dispatch(PlatformEvent::SelectTab(NotchTab::Home), tx);
+                });
+                std::thread::sleep(Duration::from_millis(300));
+
+                // Media snapshot + a fresh 512x512 cover (alternating playing/paused).
+                let playing = cycle % 2 == 0;
+                overlay.update(move |state, tx| {
+                    let track = if playing {
+                        sample_playing_track()
+                    } else {
+                        sample_paused_track()
+                    };
+                    let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
+                });
+                std::thread::sleep(Duration::from_millis(250));
+                if std::env::var_os("GLANCE_SOAK_NO_ARTWORK").is_none() && (cycle % 2 == 0 || cycle < 2)
+                {
+                    let artwork = std::env::var("GLANCE_SOAK_ARTWORK")
+                        .ok()
+                        .and_then(|spec| {
+                            let paths = spec.split(':').collect::<Vec<_>>();
+                            let path = paths[(cycle as usize) % paths.len()];
+                            let encoded = std::fs::read(path).ok()?;
+                            glance_macos::artwork::decode_and_bound_artwork(&encoded).ok()
+                        })
+                        .or_else(|| sample_soak_artwork(176, cycle as u32 * 7));
+                    if let Some(artwork) = artwork {
+                        overlay.update(move |state, tx| {
+                            let _ = state.set_artwork(artwork, tx);
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(450));
+                }
+                if cycle % 5 == 4 {
+                    overlay.update(|state, tx| {
+                        let _ = state.dispatch(PlatformEvent::MediaPlaybackCleared, tx);
+                    });
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+
+                // Settings open -> every pane -> close, every fifth cycle (a few times a session).
+                let settings_every = std::env::var("GLANCE_SOAK_SETTINGS_EVERY")
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(5)
+                    .clamp(1, 1000);
+                if cycle % settings_every == 0 {
+                    overlay.update(|state, tx| {
+                        let _ = state
+                            .dispatch(PlatformEvent::TrayAction(TrayAction::OpenSettings), tx);
+                    });
+                    let open_start = Instant::now();
+                    while open_start.elapsed() < Duration::from_secs(2) {
+                        if settings_status(&settings_slot).is_some_and(|status| status.is_ready()) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    std::thread::sleep(Duration::from_millis(350));
+                    for pane in 0..3usize {
+                        overlay.update(move |_state, _tx| {
+                            glance_macos::settings_window::qa_select_pane(pane);
+                        });
+                        std::thread::sleep(Duration::from_millis(450));
+                    }
+                    close_open_settings(&settings_slot);
+                    let close_start = Instant::now();
+                    while close_start.elapsed() < Duration::from_secs(4) {
+                        if SETTINGS_HOST_CLOSED.load(Ordering::Relaxed)
+                            && !settings_status(&settings_slot)
+                                .is_some_and(|status| status.is_open())
+                        {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+
+                // Collapse and hold parked long enough for #63's 3 s overlay-device release.
+                overlay.update(move |state, tx| {
+                    let event = if use_hover {
+                        PlatformEvent::PointerLeftNotch
+                    } else {
+                        PlatformEvent::ToggleNotch
+                    };
+                    let _ = state.dispatch(event, tx);
+                });
+                let parked_ms = if cycle % 4 == 0 { parked_ms + 4_000 } else { parked_ms };
+                std::thread::sleep(Duration::from_millis(parked_ms));
+
+                let now = Instant::now();
+                let snap = procwatch::snapshot().unwrap_or_default();
+                let dt = now.duration_since(prev_t).as_secs_f64();
+                let cpu_pct = if dt > 0.0 {
+                    ((snap.cpu_s - prev_cpu).max(0.0) / dt) * 100.0
+                } else {
+                    0.0
+                };
+                prev_cpu = snap.cpu_s;
+                prev_t = now;
+                let zones = glance_macos::memory::malloc_zone_samples();
+                let stats = overlay.surface_stats();
+                let footprint_mb = mb(snap.footprint);
+                footprints.push(footprint_mb);
+                println!(
+                    "SOAK_CYCLE cycle={cycle} t_s={:.1} cycle_ms={} footprint_mb={footprint_mb:.2} peak_mb={:.2} cpu_pct={cpu_pct:.3} threads={} fds={} heap_mb={:.2} default_inuse_mb={:.2} default_alloc_mb={:.2} default_frag_pct={:.1} all_inuse_mb={:.2} all_alloc_mb={:.2} all_frag_pct={:.1} blocks={} presents={} wakes={} ov_win={:?}",
+                    started.elapsed().as_secs_f64(),
+                    cycle_start.elapsed().as_millis(),
+                    mb(snap.footprint_peak),
+                    snap.threads.len(),
+                    snap.fds,
+                    snap.heap.as_ref().map_or(0.0, |heap| mb(heap.live.max(0) as u64)),
+                    zone_mb(zones.default_zone.size_in_use),
+                    zone_mb(zones.default_zone.size_allocated),
+                    zones.default_zone.frag_pct(),
+                    zone_mb(zones.all_zones.size_in_use),
+                    zone_mb(zones.all_zones.size_allocated),
+                    zones.all_zones.frag_pct(),
+                    zones.all_zones.blocks_in_use,
+                    stats.totals.presents,
+                    stats.totals.wakes,
+                    overlay.window_number(),
+                );
+
+                // Pad the cycle to its nominal length so the sweep covers a fixed wall-clock span.
+                let elapsed_ms = cycle_start.elapsed().as_millis() as u64;
+                if elapsed_ms < cycle_ms {
+                    std::thread::sleep(Duration::from_millis(cycle_ms - elapsed_ms));
+                }
+            }
+
+            // Final quiet settle: stop interacting and let #63's GPU release and the collapsed
+            // overlay's malloc pressure relief finish, then take the acceptance reading.
+            let final_ms = std::env::var("GLANCE_SOAK_FINAL_MS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(20_000)
+                .clamp(5_000, 120_000);
+            std::thread::sleep(Duration::from_millis(final_ms));
+            let settled_snap = procwatch::snapshot().unwrap_or_default();
+            let settled_zones = glance_macos::memory::malloc_zone_samples();
+            let settled_mb = mb(settled_snap.footprint);
+            println!(
+                "SOAK_SETTLED settle_ms={final_ms} footprint_mb={settled_mb:.2} peak_mb={:.2} heap_mb={:.2} default_inuse_mb={:.2} default_alloc_mb={:.2} default_frag_pct={:.1} all_inuse_mb={:.2} all_alloc_mb={:.2} all_frag_pct={:.1} blocks={} ov_win={:?}",
+                mb(settled_snap.footprint_peak),
+                settled_snap.heap.as_ref().map_or(0.0, |heap| mb(heap.live.max(0) as u64)),
+                zone_mb(settled_zones.default_zone.size_in_use),
+                zone_mb(settled_zones.default_zone.size_allocated),
+                settled_zones.default_zone.frag_pct(),
+                zone_mb(settled_zones.all_zones.size_in_use),
+                zone_mb(settled_zones.all_zones.size_allocated),
+                settled_zones.all_zones.frag_pct(),
+                settled_zones.all_zones.blocks_in_use,
+                overlay.window_number(),
+            );
+
+            let median = |values: &mut [f64]| -> f64 {
+                if values.is_empty() {
+                    return 0.0;
+                }
+                values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                values[values.len() / 2]
+            };
+            let mut first = footprints.iter().take(5).copied().collect::<Vec<_>>();
+            let first_mb = median(&mut first);
+            let max_mb = footprints.iter().copied().fold(0.0, f64::max);
+            let zones = glance_macos::memory::malloc_zone_samples();
+            println!(
+                "SOAK_DONE cycles={} seconds={:.1} first_mb={first_mb:.2} settled_mb={settled_mb:.2} drift_mb={:.2} max_mb={max_mb:.2} default_inuse_mb={:.2} default_alloc_mb={:.2} default_frag_pct={:.1} all_inuse_mb={:.2} all_alloc_mb={:.2} all_frag_pct={:.1}",
+                footprints.len(),
+                started.elapsed().as_secs_f64(),
+                settled_mb - first_mb,
+                zone_mb(zones.default_zone.size_in_use),
+                zone_mb(zones.default_zone.size_allocated),
+                zones.default_zone.frag_pct(),
+                zone_mb(zones.all_zones.size_in_use),
+                zone_mb(zones.all_zones.size_allocated),
+                zones.all_zones.frag_pct(),
+            );
+            std::thread::sleep(Duration::from_millis(150));
+            thread_app.quit();
+        })
+    {
+        eprintln!("failed to spawn malloc soak: {err}");
+        app_handle.quit();
+    }
+}
+
+/// The scene calendar shifted by `week_offset` weeks (0 current, 1 next), for soak renders.
+fn sample_calendar_scene_for_week(week_offset: i32) -> CalendarWeekSnapshot {
+    let base = sample_calendar_scene_snapshot();
+    if week_offset == 0 {
+        return base;
+    }
+    let shift = i64::from(week_offset) * 7 * 24 * 3_600;
+    let bounds = base
+        .days()
+        .iter()
+        .map(|day| CalendarDayBounds {
+            start_epoch_secs: day.start_epoch_secs() + shift,
+            end_epoch_secs: day.end_epoch_secs() + shift,
+            utc_offset_secs: day.utc_offset_secs(),
+            weekday_label: day.weekday_label().to_owned(),
+            date_label: day.date_label().to_owned(),
+        })
+        .collect::<Vec<_>>();
+    let mut items: Vec<CalendarItem> = Vec::new();
+    for day in base.days() {
+        for item in day.items() {
+            if items.iter().any(|seen| seen.id == item.id) {
+                continue;
+            }
+            items.push(CalendarItem {
+                start_epoch_secs: item.start_epoch_secs + shift,
+                end_epoch_secs: item.end_epoch_secs + shift,
+                ..item.clone()
+            });
+        }
+    }
+    let next_midnight = bounds
+        .last()
+        .map_or(SCENE_DAY_START_UTC + 24 * 3_600 + shift, |day| {
+            day.end_epoch_secs
+        });
+    CalendarWeekSnapshot::new(week_offset, next_midnight, bounds, items, SCENE_NOW_UTC)
 }
 
 /// Automated Apple M4 v1.0.0 footprint, idle CPU, Settings GPU release, and 10-cycle churn
