@@ -1,0 +1,2052 @@
+//! Native AppKit Settings window for Glance.
+//!
+//! The window is created lazily on the main thread, rendered through AppKit/WindowServer (no
+//! Metal device and no Rune view), and torn down on close so every view, observer and timer is
+//! released. [`glance_core::settings::SettingsSession`] remains the only state/action bridge.
+
+mod pages;
+mod theme;
+mod views;
+
+use std::cell::{Cell, RefCell};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::time::Instant;
+
+use objc2::rc::Retained;
+use objc2::runtime::{NSObjectProtocol, ProtocolObject};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationOptions, NSBox, NSColor, NSControlTextEditingDelegate,
+    NSLayoutConstraintOrientation, NSLayoutYAxisAnchor, NSMenu, NSRunningApplication, NSScrollView,
+    NSTableView, NSTableViewDataSource, NSTableViewDelegate, NSTableViewSelectionHighlightStyle,
+    NSTableViewStyle, NSView, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
+};
+use objc2_foundation::{
+    NSIndexSet, NSNotification, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer, NSURL,
+};
+use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+use glance_core::calendar::CalendarAuthStatus;
+use glance_core::config::{AppConfig, FullscreenAutoHide};
+use glance_core::display::DisplayGeometry;
+use glance_core::machine::NotchPhase;
+use glance_core::media_adapter::MediaHelperInfo;
+use glance_core::platform::SettingsTab;
+use glance_core::settings::{
+    APP_VERSION_LABEL, SettingsActionSink, SettingsSession, SettingsTelemetrySampler,
+    display_selection, motion_presentation, tab_from_index, tab_index,
+};
+use glance_core::telemetry::phase_label;
+
+use crate::focus;
+
+const SIDEBAR_WIDTH: f64 = 222.0;
+const WINDOW_MIN_W: f64 = 720.0;
+const WINDOW_MIN_H: f64 = 500.0;
+const WINDOW_MAX: f64 = 2000.0;
+
+/// Sentinel for "no settled current footprint" in [`StatusInner::displayed_bits`].
+const DISPLAYED_MEASURING: u64 = u64::MAX;
+
+/// Cross-thread readable status for the release gate and the host slot.
+#[derive(Clone)]
+pub struct SettingsWindowStatus {
+    inner: Arc<StatusInner>,
+}
+
+struct StatusInner {
+    open: AtomicBool,
+    ready: AtomicBool,
+    visible: AtomicBool,
+    pending_timer: AtomicBool,
+    displayed_bits: AtomicU64,
+    window_number: AtomicI64,
+}
+
+impl Default for SettingsWindowStatus {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(StatusInner {
+                open: AtomicBool::new(false),
+                ready: AtomicBool::new(false),
+                visible: AtomicBool::new(false),
+                pending_timer: AtomicBool::new(false),
+                displayed_bits: AtomicU64::new(DISPLAYED_MEASURING),
+                window_number: AtomicI64::new(0),
+            }),
+        }
+    }
+}
+
+impl SettingsWindowStatus {
+    pub fn is_open(&self) -> bool {
+        self.inner.open.load(Ordering::Relaxed)
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.inner.ready.load(Ordering::Relaxed)
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.inner.visible.load(Ordering::Relaxed)
+    }
+
+    pub fn has_pending_timer(&self) -> bool {
+        self.inner.pending_timer.load(Ordering::Relaxed)
+    }
+
+    pub fn displayed_mb(&self) -> Option<f64> {
+        let bits = self.inner.displayed_bits.load(Ordering::Relaxed);
+        (bits != DISPLAYED_MEASURING).then(|| f64::from_bits(bits))
+    }
+
+    pub fn window_number(&self) -> Option<u32> {
+        u32::try_from(self.inner.window_number.load(Ordering::Relaxed))
+            .ok()
+            .filter(|number| *number != 0)
+    }
+
+    fn set_open(&self, open: bool) {
+        self.inner.open.store(open, Ordering::Relaxed);
+    }
+
+    fn set_ready(&self, ready: bool) {
+        self.inner.ready.store(ready, Ordering::Relaxed);
+    }
+
+    fn set_visible(&self, visible: bool) {
+        self.inner.visible.store(visible, Ordering::Relaxed);
+    }
+
+    fn set_pending(&self, pending: bool) {
+        self.inner.pending_timer.store(pending, Ordering::Relaxed);
+    }
+
+    fn set_displayed(&self, mb: Option<f64>) {
+        let bits = mb.map_or(DISPLAYED_MEASURING, f64::to_bits);
+        self.inner.displayed_bits.store(bits, Ordering::Relaxed);
+    }
+
+    fn set_window_number(&self, number: Option<i64>) {
+        self.inner
+            .window_number
+            .store(number.unwrap_or(0), Ordering::Relaxed);
+    }
+}
+
+/// Live state pushed into an already-open window (no hooks, no resample).
+pub struct SettingsSync {
+    pub config: AppConfig,
+    pub displays: Vec<DisplayGeometry>,
+    pub calendar_auth: CalendarAuthStatus,
+    pub phase: NotchPhase,
+    pub media_helper: MediaHelperInfo,
+}
+
+/// Everything the native window needs from the running app for one open.
+pub struct SettingsRequest {
+    pub config: AppConfig,
+    pub displays: Vec<DisplayGeometry>,
+    pub calendar_auth: CalendarAuthStatus,
+    pub phase: NotchPhase,
+    pub media_helper: MediaHelperInfo,
+    pub tab: SettingsTab,
+    pub action_sink: SettingsActionSink,
+    pub telemetry_sampler: SettingsTelemetrySampler,
+    pub light_sampler: glance_core::settings::SettingsLightSampler,
+    pub on_close: Arc<dyn Fn() + Send + Sync>,
+}
+
+thread_local! {
+    static WINDOW: RefCell<Option<OpenWindow>> = const { RefCell::new(None) };
+    static LAST_POSITION: RefCell<Option<(f64, f64)>> = const { RefCell::new(None) };
+}
+
+static WINDOW_ID: AtomicU64 = AtomicU64::new(0);
+
+struct OpenWindow {
+    id: u64,
+    controller: Retained<SettingsWindowController>,
+    status: SettingsWindowStatus,
+}
+
+type CloseHandler = Arc<dyn Fn() + Send + Sync>;
+
+struct Ui {
+    window: Retained<views::SettingsWindow>,
+    table: Retained<NSTableView>,
+    bar_separator: Retained<views::Panel>,
+    sidebar_phase: Retained<views::ThemedLabel>,
+    sidebar_phase_dot: Retained<NSBox>,
+    page_scroll: Retained<NSScrollView>,
+    pages: [Option<Retained<NSView>>; 3],
+    doc_widths: [Option<Retained<objc2_app_kit::NSLayoutConstraint>>; 3],
+    pane: usize,
+    general: Option<pages::GeneralPane>,
+    media: Option<pages::MediaPane>,
+    memory: Option<pages::MemoryPane>,
+    focus_chains: [Vec<Retained<NSView>>; 3],
+}
+
+struct ControllerIvars {
+    id: u64,
+    qa_force_active: Cell<bool>,
+    qa_menu: RefCell<Option<Retained<NSMenu>>>,
+    qa_menu_path: RefCell<Option<String>>,
+    status: SettingsWindowStatus,
+    session: RefCell<SettingsSession>,
+    ui: RefCell<Option<Ui>>,
+    on_close: RefCell<Option<CloseHandler>>,
+    timer: RefCell<Option<Retained<NSTimer>>>,
+    preview_timer: RefCell<Option<Retained<NSTimer>>>,
+    clock: Instant,
+    reduced_motion: Cell<bool>,
+    suppress_selection: Cell<bool>,
+    first_show: Cell<bool>,
+    park_before: Cell<Option<u64>>,
+    park_feedback_until: Cell<Option<f64>>,
+}
+
+define_class!(
+    #[unsafe(super(objc2_foundation::NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "GlanceSettingsController"]
+    #[ivars = ControllerIvars]
+    struct SettingsWindowController;
+
+    unsafe impl NSObjectProtocol for SettingsWindowController {}
+
+    unsafe impl NSControlTextEditingDelegate for SettingsWindowController {}
+
+    unsafe impl NSWindowDelegate for SettingsWindowController {
+        #[unsafe(method(windowDidBecomeKey:))]
+        fn window_did_become_key(&self, _notification: &NSNotification) {
+            self.window_became_key();
+        }
+
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self, _notification: &NSNotification) {
+            self.teardown_and_close();
+        }
+    }
+
+    unsafe impl NSTableViewDataSource for SettingsWindowController {
+        #[unsafe(method(numberOfRowsInTableView:))]
+        fn number_of_rows(&self, _table_view: &NSTableView) -> isize {
+            3
+        }
+    }
+
+    unsafe impl NSTableViewDelegate for SettingsWindowController {
+        #[unsafe(method_id(tableView:viewForTableColumn:row:))]
+        fn view_for_row(
+            &self,
+            table_view: &NSTableView,
+            _table_column: Option<&objc2_app_kit::NSTableColumn>,
+            row: isize,
+        ) -> Option<Retained<NSView>> {
+            let build = || -> Option<Retained<NSView>> {
+                let mtm = MainThreadMarker::new()?;
+                let items = [
+                    ("General", "slider.horizontal.3"),
+                    ("Media & Calendar", "music.note.list"),
+                    ("Memory & Performance", "memorychip"),
+                ];
+                let (title, symbol) = *items.get(row as usize)?;
+                let selected = table_view.selectedRow() == row;
+                let cell = views::NavCell::new(mtm, title, symbol, selected);
+                Some(Retained::into_super(cell))
+            };
+            build()
+        }
+
+        #[unsafe(method_id(tableView:rowViewForRow:))]
+        fn row_view_for_row(
+            &self,
+            _table_view: &NSTableView,
+            _row: isize,
+        ) -> Option<Retained<objc2_app_kit::NSTableRowView>> {
+            let build = || -> Option<Retained<objc2_app_kit::NSTableRowView>> {
+                let mtm = MainThreadMarker::new()?;
+                Some(Retained::into_super(views::SidebarRow::new(mtm)))
+            };
+            build()
+        }
+
+        #[unsafe(method(tableViewSelectionDidChange:))]
+        fn selection_did_change(&self, _notification: &NSNotification) {
+            if self.ivars().suppress_selection.get() {
+                return;
+            }
+            let row = self
+                .ivars()
+                .ui
+                .borrow()
+                .as_ref()
+                .map(|ui| ui.table.selectedRow())
+                .unwrap_or(-1);
+            if row >= 0 {
+                self.show_pane(row as usize);
+            }
+        }
+    }
+
+    impl SettingsWindowController {
+        #[unsafe(method(displayChanged:))]
+        fn display_changed(&self, sender: &objc2_app_kit::NSPopUpButton) {
+            let index = sender.indexOfSelectedItem();
+            let selection = {
+                let session = self.ivars().session.borrow();
+                display_selection(session.model())
+            };
+            let uuid = usize::try_from(index)
+                .ok()
+                .and_then(|index| selection.options.get(index))
+                .and_then(|option| option.uuid.clone());
+            self.ivars().session.borrow_mut().select_display(uuid);
+            self.refresh_after_change();
+        }
+
+        #[unsafe(method(autoSwitchChanged:))]
+        fn auto_switch_changed(&self, sender: &objc2_app_kit::NSButton) {
+            let on = sender.state() == objc2_app_kit::NSControlStateValueOn;
+            self.ivars().session.borrow_mut().set_auto_switch_display(on);
+            self.refresh_after_change();
+        }
+
+        #[unsafe(method(fullscreenChanged:))]
+        fn fullscreen_changed(&self, sender: &objc2_app_kit::NSSegmentedControl) {
+            let policy = match sender.selectedSegment() {
+                0 => FullscreenAutoHide::Never,
+                1 => FullscreenAutoHide::NowPlayingOnly,
+                _ => FullscreenAutoHide::AnyApp,
+            };
+            self.ivars()
+                .session
+                .borrow_mut()
+                .set_fullscreen_auto_hide(policy);
+            self.refresh_after_change();
+        }
+
+        #[unsafe(method(hoverChanged:))]
+        fn hover_changed(&self, sender: &objc2_app_kit::NSSlider) {
+            let raw = sender.doubleValue().clamp(0.0, 600.0);
+            let snapped = ((raw / 50.0).round() * 50.0).clamp(0.0, 600.0) as u64;
+            sender.setDoubleValue(snapped as f64);
+            self.ivars()
+                .session
+                .borrow_mut()
+                .set_hover_delay_ms(snapped);
+            self.refresh_after_change();
+        }
+
+        #[unsafe(method(hoverDec:))]
+        fn hover_dec(&self, _sender: &objc2_app_kit::NSButton) {
+            self.nudge_hover(-50.0);
+        }
+
+        #[unsafe(method(hoverInc:))]
+        fn hover_inc(&self, _sender: &objc2_app_kit::NSButton) {
+            self.nudge_hover(50.0);
+        }
+
+        #[unsafe(method(dormantChanged:))]
+        fn dormant_changed(&self, sender: &objc2_app_kit::NSPopUpButton) {
+            let index = usize::try_from(sender.indexOfSelectedItem()).unwrap_or(2);
+            let secs = glance_core::settings::DEEP_DORMANT_PRESETS_SECS
+                .get(index)
+                .copied()
+                .unwrap_or(60);
+            self.ivars()
+                .session
+                .borrow_mut()
+                .set_deep_dormant_secs(secs);
+            self.refresh_after_change();
+        }
+
+        #[unsafe(method(motionChanged:))]
+        fn motion_changed(&self, sender: &objc2_app_kit::NSSegmentedControl) {
+            let tier = match sender.selectedSegment() {
+                0 => glance_core::motion::MotionSpeedTier::Calm,
+                2 => glance_core::motion::MotionSpeedTier::Snappy,
+                _ => glance_core::motion::MotionSpeedTier::Balanced,
+            };
+            self.ivars()
+                .session
+                .borrow_mut()
+                .set_motion_speed_tier(tier);
+            self.refresh_after_change();
+        }
+
+        #[unsafe(method(previewChanged:))]
+        fn preview_changed(&self, _sender: &objc2_app_kit::NSButton) {
+            self.preview_motion();
+        }
+
+        #[unsafe(method(captureChanged:))]
+        fn capture_changed(&self, sender: &objc2_app_kit::NSButton) {
+            let on = sender.state() == objc2_app_kit::NSControlStateValueOn;
+            self.ivars()
+                .session
+                .borrow_mut()
+                .set_exclude_from_capture(on);
+            self.refresh_after_change();
+        }
+
+        #[unsafe(method(menubarChanged:))]
+        fn menubar_changed(&self, sender: &objc2_app_kit::NSButton) {
+            let on = sender.state() == objc2_app_kit::NSControlStateValueOn;
+            self.ivars()
+                .session
+                .borrow_mut()
+                .set_show_menu_bar_icon(on);
+            self.refresh_after_change();
+        }
+
+        #[unsafe(method(mediaRemoteChanged:))]
+        fn media_remote_changed(&self, sender: &objc2_app_kit::NSButton) {
+            let on = sender.state() == objc2_app_kit::NSControlStateValueOn;
+            self.ivars()
+                .session
+                .borrow_mut()
+                .set_universal_media_remote(on);
+            self.refresh_after_change();
+        }
+
+        #[unsafe(method(calendarChanged:))]
+        fn calendar_changed(&self, sender: &objc2_app_kit::NSButton) {
+            let on = sender.state() == objc2_app_kit::NSControlStateValueOn;
+            self.ivars()
+                .session
+                .borrow_mut()
+                .set_calendar_enabled(on);
+            self.refresh_after_change();
+        }
+
+        #[unsafe(method(calendarCta:))]
+        fn calendar_cta(&self, _sender: &objc2_app_kit::NSButton) {
+            let auth = self.ivars().session.borrow().model().calendar_auth();
+            match auth {
+                CalendarAuthStatus::NotDetermined => {
+                    self.ivars().session.borrow_mut().request_calendar_access();
+                }
+                CalendarAuthStatus::Authorized | CalendarAuthStatus::Denied => {
+                    open_calendar_privacy_settings();
+                }
+                CalendarAuthStatus::Disabled => {}
+            }
+            self.refresh_after_change();
+        }
+
+        #[unsafe(method(refreshMemory:))]
+        fn refresh_memory(&self, _sender: &objc2_app_kit::NSButton) {
+            self.refresh_session();
+        }
+
+        #[unsafe(method(trimAndPark:))]
+        fn trim_and_park(&self, _sender: &objc2_app_kit::NSButton) {
+            let before = {
+                let session = self.ivars().session.borrow();
+                let footprint = session.model().telemetry().footprint_bytes;
+                (footprint > 0).then_some(footprint)
+            };
+            self.ivars().park_before.set(before);
+            self.ivars().park_feedback_until.set(None);
+            let now = self.now();
+            self.ivars()
+                .session
+                .borrow_mut()
+                .trigger_force_deep_dormant(now);
+            self.publish_status();
+            self.apply_snapshot();
+            self.schedule_timer();
+            self.maybe_show_park_feedback();
+        }
+
+        #[unsafe(method(timerFired:))]
+        fn timer_fired(&self, _timer: &NSTimer) {
+            *self.ivars().timer.borrow_mut() = None;
+            let now = self.now();
+            let active = self.window_is_active();
+            self.ivars()
+                .session
+                .borrow_mut()
+                .poll_with_auto(now, active);
+            self.restore_park_feedback_if_due(now);
+            self.publish_status();
+            self.apply_snapshot();
+            self.schedule_timer();
+        }
+
+        #[unsafe(method(qaMenuCaptureTimer:))]
+        fn qa_menu_capture_timer(&self, _timer: &NSTimer) {
+            self.finish_menu_capture();
+        }
+
+        #[unsafe(method(previewPulseOn:))]
+        fn preview_pulse_on(&self, _timer: &NSTimer) {
+            *self.ivars().preview_timer.borrow_mut() = None;
+            if let Some(ui) = self.ivars().ui.borrow().as_ref()
+                && let Some(general) = ui.general.as_ref()
+            {
+                general.preview.setAlphaValue(1.0);
+            }
+        }
+
+        #[unsafe(method(reduceMotionChanged:))]
+        fn reduce_motion_changed(&self, _notification: &NSNotification) {
+            let reduced = views::reduce_motion_enabled();
+            self.ivars().reduced_motion.set(reduced);
+            self.apply_snapshot();
+        }
+
+        #[unsafe(method(clipBoundsChanged:))]
+        fn clip_bounds_changed(&self, _notification: &NSNotification) {
+            self.update_scroll_edge();
+        }
+
+        #[unsafe(method(windowDidResize:))]
+        fn window_did_resize(&self, _notification: &NSNotification) {
+            self.apply_snapshot();
+            self.update_scroll_edge();
+        }
+    }
+);
+
+impl SettingsWindowController {
+    fn new(mtm: MainThreadMarker, request: SettingsRequest) -> Result<Retained<Self>, String> {
+        let status = SettingsWindowStatus::default();
+        let id = WINDOW_ID.fetch_add(1, Ordering::Relaxed) + 1;
+        let this = mtm.alloc().set_ivars(ControllerIvars {
+            id,
+            qa_force_active: Cell::new(false),
+            qa_menu: RefCell::new(None),
+            qa_menu_path: RefCell::new(None),
+            status: status.clone(),
+            session: RefCell::new(SettingsSession::new(request.config.clone())),
+            ui: RefCell::new(None),
+            on_close: RefCell::new(Some(request.on_close.clone())),
+            timer: RefCell::new(None),
+            preview_timer: RefCell::new(None),
+            clock: Instant::now(),
+            reduced_motion: Cell::new(views::reduce_motion_enabled()),
+            suppress_selection: Cell::new(false),
+            first_show: Cell::new(false),
+            park_before: Cell::new(None),
+            park_feedback_until: Cell::new(None),
+        });
+        // SAFETY: Initializing the allocated NSObject subclass.
+        let controller: Retained<Self> = unsafe { msg_send![super(this), init] };
+        controller.configure(request, status)?;
+        Ok(controller)
+    }
+
+    fn configure(
+        &self,
+        request: SettingsRequest,
+        status: SettingsWindowStatus,
+    ) -> Result<(), String> {
+        let mtm = MainThreadMarker::new().ok_or_else(|| String::from("not main thread"))?;
+
+        {
+            let mut session = self.ivars().session.borrow_mut();
+            session.set_action_sink(request.action_sink);
+            session.set_telemetry_sampler(request.telemetry_sampler);
+            session.set_light_sampler(request.light_sampler);
+            session.model_mut().sync_from_notch(
+                request.config,
+                request.displays,
+                request.calendar_auth,
+                request.phase,
+            );
+            session.model_mut().sync_media_helper(request.media_helper);
+            let now = self.now();
+            session.open_on_tab(request.tab, now);
+        }
+
+        let palette = theme::palette();
+        let sidebar = views::Panel::new(mtm, views::PanelStyle::Sidebar);
+        let detail = views::Panel::new(mtm, views::PanelStyle::Canvas);
+        let sidebar_vc = objc2_app_kit::NSViewController::new(mtm);
+        sidebar_vc.setView(&sidebar);
+        let detail_vc = objc2_app_kit::NSViewController::new(mtm);
+        detail_vc.setView(&detail);
+        let split = objc2_app_kit::NSSplitViewController::new(mtm);
+        let sidebar_item = objc2_app_kit::NSSplitViewItem::sidebarWithViewController(&sidebar_vc);
+        sidebar_item.setMinimumThickness(SIDEBAR_WIDTH);
+        sidebar_item.setMaximumThickness(SIDEBAR_WIDTH);
+        sidebar_item.setCanCollapse(false);
+        split.addSplitViewItem(&sidebar_item);
+        let detail_item =
+            objc2_app_kit::NSSplitViewItem::splitViewItemWithViewController(&detail_vc);
+        detail_item.setMinimumThickness(0.0);
+        detail_item.setMaximumThickness(WINDOW_MAX);
+        split.addSplitViewItem(&detail_item);
+        split
+            .splitView()
+            .setDividerStyle(objc2_app_kit::NSSplitViewDividerStyle::Thin);
+        split.view().setAutoresizingMask(
+            objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable
+                | objc2_app_kit::NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+
+        let style = NSWindowStyleMask::Titled
+            | NSWindowStyleMask::Closable
+            | NSWindowStyleMask::Miniaturizable
+            | NSWindowStyleMask::Resizable
+            | NSWindowStyleMask::FullSizeContentView;
+        let window = views::SettingsWindow::new(
+            mtm,
+            NSRect::new(NSPoint::ZERO, NSSize::new(WINDOW_MIN_W, WINDOW_MIN_H)),
+            style,
+        );
+        window.setTitle(&NSString::from_str("Glance Settings"));
+        window.setTitleVisibility(objc2_app_kit::NSWindowTitleVisibility::Hidden);
+        window.setTitlebarAppearsTransparent(true);
+        window.setTitlebarSeparatorStyle(objc2_app_kit::NSTitlebarSeparatorStyle::None);
+        window.setBackgroundColor(Some(&palette.canvas.color()));
+        if let Some(dark) = theme::qa_dark_override() {
+            views::set_window_for_appearance(&window, dark);
+        }
+        window.setOpaque(true);
+        split.view().setWantsLayer(false);
+        window.setMinSize(NSSize::new(WINDOW_MIN_W, WINDOW_MIN_H));
+        window.setMaxSize(NSSize::new(WINDOW_MAX, WINDOW_MAX));
+        // SAFETY: The window is live and this only toggles its close policy.
+        unsafe {
+            window.setReleasedWhenClosed(false);
+        }
+        window.setContentViewController(Some(&split));
+        window.setContentSize(NSSize::new(WINDOW_MIN_W, WINDOW_MIN_H));
+        if let Some(content) = window.contentView() {
+            split.view().setFrameSize(content.bounds().size);
+        }
+        if let Some((x, y)) = LAST_POSITION.with(|position| *position.borrow()) {
+            window.setFrameOrigin(NSPoint::new(x, y));
+        } else {
+            window.center();
+        }
+        window.setDelegate(Some(ProtocolObject::from_ref(self)));
+        window.setAutorecalculatesKeyViewLoop(true);
+        split
+            .splitView()
+            .setPosition_ofDividerAtIndex(SIDEBAR_WIDTH, 0);
+
+        let guide = window
+            .contentLayoutGuide()
+            .ok_or_else(|| String::from("contentLayoutGuide missing"))?;
+        // SAFETY: `contentLayoutGuide` is an NSLayoutGuide; these are its anchor properties.
+        let content_top: Retained<NSLayoutYAxisAnchor> = unsafe { msg_send![&*guide, topAnchor] };
+        // SAFETY: `contentLayoutGuide` is an NSLayoutGuide; this is its bottom anchor.
+        let content_bottom: Retained<NSLayoutYAxisAnchor> =
+            unsafe { msg_send![&*guide, bottomAnchor] };
+
+        let bar_separator = views::Panel::new(mtm, views::PanelStyle::Hairline);
+        detail.addSubview(&bar_separator);
+        bar_separator.setTranslatesAutoresizingMaskIntoConstraints(false);
+        bar_separator
+            .topAnchor()
+            .constraintEqualToAnchor(&content_top)
+            .setActive(true);
+        bar_separator
+            .leadingAnchor()
+            .constraintEqualToAnchor(&detail.leadingAnchor())
+            .setActive(true);
+        detail
+            .trailingAnchor()
+            .constraintEqualToAnchor(&bar_separator.trailingAnchor())
+            .setActive(true);
+        bar_separator
+            .heightAnchor()
+            .constraintEqualToConstant(1.0)
+            .setActive(true);
+        bar_separator.setHidden(true);
+
+        // Sidebar ---------------------------------------------------------------------------------
+        let sidebar_stack = views::vstack(mtm, 0.0);
+        sidebar.addSubview(&sidebar_stack);
+        sidebar_stack.setTranslatesAutoresizingMaskIntoConstraints(false);
+        sidebar_stack
+            .topAnchor()
+            .constraintEqualToAnchor_constant(&content_top, 8.0)
+            .setActive(true);
+        sidebar_stack
+            .leadingAnchor()
+            .constraintEqualToAnchor_constant(&sidebar.leadingAnchor(), 16.0)
+            .setActive(true);
+        sidebar
+            .bottomAnchor()
+            .constraintEqualToAnchor_constant(&sidebar_stack.bottomAnchor(), 16.0)
+            .setActive(true);
+        sidebar
+            .trailingAnchor()
+            .constraintEqualToAnchor_constant(&sidebar_stack.trailingAnchor(), 16.0)
+            .setActive(true);
+
+        let brand_row = views::hstack(mtm, 4.5);
+        let mark = views::LogoView::new(mtm);
+        let mark_super: Retained<NSView> =
+            Retained::into_super(Retained::into_super(Retained::into_super(mark.clone())));
+        let brand_text = views::vstack(mtm, 1.0);
+        let brand = views::text(mtm, "Glance", 14.0, theme::semibold(), theme::Ink::Primary);
+        let version = views::text(
+            mtm,
+            &format!("Version {APP_VERSION_LABEL}"),
+            10.0,
+            theme::regular(),
+            theme::Ink::Tertiary,
+        );
+        brand_text.addArrangedSubview(&brand);
+        brand_text.addArrangedSubview(&version);
+        brand_row.addArrangedSubview(&mark_super);
+        brand_row.addArrangedSubview(&brand_text);
+        let brand_host = NSView::new(mtm);
+        brand_host.addSubview(&brand_row);
+        views::pin(&brand_row, &brand_host, 0.0, 0.0, 0.0, 0.0);
+        brand_host
+            .heightAnchor()
+            .constraintEqualToConstant(36.0)
+            .setActive(true);
+
+        let nav_rule = views::rule(mtm, 0.0);
+        let table = NSTableView::new(mtm);
+        table.setStyle(NSTableViewStyle::Plain);
+        table.setSelectionHighlightStyle(NSTableViewSelectionHighlightStyle::None);
+        table.setHeaderView(None);
+        table.setRowHeight(30.0);
+        table.setIntercellSpacing(NSSize::new(0.0, 2.0));
+        table.setBackgroundColor(&NSColor::clearColor());
+        table.setAllowsEmptySelection(false);
+        table.setAllowsMultipleSelection(false);
+        table.setUsesAlternatingRowBackgroundColors(false);
+        let column = objc2_app_kit::NSTableColumn::initWithIdentifier(
+            objc2_app_kit::NSTableColumn::alloc(mtm),
+            &NSString::from_str("pane"),
+        );
+        column.setWidth(190.0);
+        table.addTableColumn(&column);
+        table.setColumnAutoresizingStyle(
+            objc2_app_kit::NSTableViewColumnAutoresizingStyle::LastColumnOnlyAutoresizingStyle,
+        );
+        // SAFETY: The controller implements both protocols and outlives the table.
+        unsafe {
+            table.setDataSource(Some(ProtocolObject::from_ref(self)));
+            table.setDelegate(Some(ProtocolObject::from_ref(self)));
+        }
+        let table_scroll = NSScrollView::new(mtm);
+        table_scroll.setHasVerticalScroller(false);
+        table_scroll.setHasHorizontalScroller(false);
+        table_scroll.setBorderType(objc2_app_kit::NSBorderType::NoBorder);
+        table_scroll.setDrawsBackground(false);
+        table_scroll.setDocumentView(Some(&table));
+
+        let footer_rule = views::rule(mtm, 0.0);
+        let footer = views::vstack(mtm, 5.0);
+        let footer_status = views::hstack(mtm, 7.0);
+        let footer_dot = NSBox::new(mtm);
+        footer_dot.setBoxType(objc2_app_kit::NSBoxType::Custom);
+        footer_dot.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
+        footer_dot.setBorderWidth(0.0);
+        footer_dot.setCornerRadius(3.0);
+        footer_dot.setFillColor(
+            &phase_dot_color(palette, self.ivars().session.borrow().model().notch_phase()).color(),
+        );
+        footer_dot.setTransparent(false);
+        footer_dot
+            .widthAnchor()
+            .constraintEqualToConstant(6.0)
+            .setActive(true);
+        footer_dot
+            .heightAnchor()
+            .constraintEqualToConstant(6.0)
+            .setActive(true);
+        let footer_phase = views::text(
+            mtm,
+            phase_label(self.ivars().session.borrow().model().notch_phase()),
+            11.0,
+            theme::medium(),
+            theme::Ink::Secondary,
+        );
+        let footer_native = views::text(
+            mtm,
+            "Native Metal",
+            10.0,
+            theme::regular(),
+            theme::Ink::Tertiary,
+        );
+        footer_status.addArrangedSubview(&footer_dot);
+        footer_status.addArrangedSubview(&footer_phase);
+        footer.addArrangedSubview(&footer_status);
+        footer.addArrangedSubview(&footer_native);
+
+        brand_host.setContentHuggingPriority_forOrientation(
+            objc2_app_kit::NSLayoutPriorityDefaultHigh,
+            NSLayoutConstraintOrientation::Vertical,
+        );
+        footer.setContentHuggingPriority_forOrientation(
+            objc2_app_kit::NSLayoutPriorityDefaultHigh,
+            NSLayoutConstraintOrientation::Vertical,
+        );
+        table_scroll.setContentHuggingPriority_forOrientation(
+            objc2_app_kit::NSLayoutPriorityDefaultLow,
+            NSLayoutConstraintOrientation::Vertical,
+        );
+        sidebar_stack.addArrangedSubview(&brand_host);
+        views::add_full(&sidebar_stack, &brand_host);
+        sidebar_stack.setCustomSpacing_afterView(22.0, &brand_host);
+        sidebar_stack.addArrangedSubview(&nav_rule);
+        views::add_full(&sidebar_stack, &nav_rule);
+        sidebar_stack.setCustomSpacing_afterView(12.0, &nav_rule);
+        sidebar_stack.addArrangedSubview(&table_scroll);
+        views::add_full(&sidebar_stack, &table_scroll);
+        table_scroll
+            .heightAnchor()
+            .constraintGreaterThanOrEqualToConstant(120.0)
+            .setActive(true);
+        sidebar_stack.addArrangedSubview(&footer_rule);
+        views::add_full(&sidebar_stack, &footer_rule);
+        sidebar_stack.setCustomSpacing_afterView(12.0, &footer_rule);
+        sidebar_stack.addArrangedSubview(&footer);
+        views::add_full(&sidebar_stack, &footer);
+
+        // One shared scroll view: switching panes swaps only its document view, so AppKit does
+        // not create a new compositing surface for every pane.
+        let page_scroll = views::page_scroll_shell(mtm);
+        views::observe_scroll_edge(self, &page_scroll);
+        detail.addSubview(&page_scroll);
+        page_scroll.setTranslatesAutoresizingMaskIntoConstraints(false);
+        page_scroll
+            .topAnchor()
+            .constraintEqualToAnchor_constant(&content_top, 8.0)
+            .setActive(true);
+        page_scroll
+            .bottomAnchor()
+            .constraintEqualToAnchor_constant(&content_bottom, -16.0)
+            .setActive(true);
+        page_scroll
+            .leadingAnchor()
+            .constraintEqualToAnchor_constant(&detail.leadingAnchor(), 24.0)
+            .setActive(true);
+        detail
+            .trailingAnchor()
+            .constraintEqualToAnchor_constant(&page_scroll.trailingAnchor(), 24.0)
+            .setActive(true);
+
+        // Panes are built lazily. Settings opens on one tab; retaining the other two view trees
+        // costs several MB for content the user has not asked to see. Switching builds the pane
+        // on demand and keeps it for instant return.
+        let initial_index = tab_index(request.tab);
+        let (initial_view, general, media, memory) = {
+            let session = self.ivars().session.borrow();
+            match initial_index {
+                0 => {
+                    let (view, handles) = pages::build_general(mtm, self, &session);
+                    (view, Some(handles), None, None)
+                }
+                1 => {
+                    let (view, handles) = pages::build_media(mtm, self, &session);
+                    (view, None, Some(handles), None)
+                }
+                _ => {
+                    let (view, handles) = pages::build_memory(mtm, self, &session);
+                    (view, None, None, Some(handles))
+                }
+            }
+        };
+        let mut pages: [Option<Retained<NSView>>; 3] = std::array::from_fn(|_| None);
+        pages[initial_index] = Some(initial_view);
+        let mut focus_chains: [Vec<Retained<NSView>>; 3] = std::array::from_fn(|_| Vec::new());
+        if let Some(general) = general.as_ref() {
+            focus_chains[0] = general.focus_chain.clone();
+        }
+        if let Some(media) = media.as_ref() {
+            focus_chains[1] = media.focus_chain.clone();
+        }
+        if let Some(memory) = memory.as_ref() {
+            focus_chains[2] = memory.focus_chain.clone();
+        }
+        *self.ivars().ui.borrow_mut() = Some(Ui {
+            window: window.clone(),
+            table: table.clone(),
+            bar_separator,
+            sidebar_phase: footer_phase.clone(),
+            sidebar_phase_dot: footer_dot,
+            page_scroll,
+            pages,
+            doc_widths: std::array::from_fn(|_| None),
+            pane: usize::MAX,
+            general,
+            media,
+            memory,
+            focus_chains,
+        });
+
+        // SAFETY: Retaining the controller for the restyle hook; `clear_theme_registry` drops it
+        // on close, so it cannot outlive the window.
+        let controller = unsafe { Retained::retain(self as *const Self as *mut Self) }
+            .ok_or_else(|| String::from("controller retain failed"))?;
+        views::install_restyle_hook(Box::new(move || controller.appearance_restyle()));
+        views::install_reduce_motion_observer(self, sel!(reduceMotionChanged:));
+
+        self.attach_page(initial_index);
+        self.select_row(initial_index);
+        self.install_focus_chain(initial_index);
+        if let Some(first) = self.ivars().ui.borrow().as_ref().map(|ui| ui.table.clone()) {
+            window.setInitialFirstResponder(Some(&first));
+            let _ = window.makeFirstResponder(Some(&first));
+        }
+        self.apply_snapshot();
+        self.publish_status();
+        self.schedule_timer();
+        status.set_window_number(Some(window.windowNumber() as i64));
+        Ok(())
+    }
+
+    fn now(&self) -> f64 {
+        self.ivars().clock.elapsed().as_secs_f64()
+    }
+
+    pub(crate) fn reduced_motion(&self) -> bool {
+        self.ivars().reduced_motion.get()
+    }
+
+    fn window_is_active(&self) -> bool {
+        if self.ivars().qa_force_active.get() {
+            return true;
+        }
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        NSApplication::sharedApplication(mtm).isActive()
+            && self
+                .ivars()
+                .ui
+                .borrow()
+                .as_ref()
+                .is_some_and(|ui| ui.window.isKeyWindow())
+    }
+
+    fn nudge_hover(&self, delta: f64) {
+        let current = self
+            .ivars()
+            .session
+            .borrow()
+            .model()
+            .config()
+            .hover_delay_ms;
+        let next = (current as f64 + delta).clamp(0.0, 600.0) as u64;
+        self.ivars().session.borrow_mut().set_hover_delay_ms(next);
+        self.refresh_after_change();
+    }
+
+    fn refresh_after_change(&self) {
+        self.ivars().session.borrow_mut().model_mut();
+        self.apply_snapshot();
+        self.publish_status();
+        self.schedule_timer();
+    }
+
+    fn preview_motion(&self) {
+        if self.ivars().reduced_motion.get() {
+            return;
+        }
+        let speed = f64::from(
+            self.ivars()
+                .session
+                .borrow()
+                .model()
+                .config()
+                .motion_speed
+                .get(),
+        );
+        let duration = (0.35 / speed).clamp(0.12, 0.8);
+        if let Some(ui) = self.ivars().ui.borrow().as_ref()
+            && let Some(general) = ui.general.as_ref()
+        {
+            general.preview.setAlphaValue(0.45);
+        }
+        self.ivars().session.borrow_mut().toggle_motion_preview();
+        *self.ivars().preview_timer.borrow_mut() = None;
+        // SAFETY: The target is this live controller and the selector is an `@objc` method.
+        let timer = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                duration,
+                self,
+                sel!(previewPulseOn:),
+                None,
+                false,
+            )
+        };
+        *self.ivars().preview_timer.borrow_mut() = Some(timer);
+    }
+
+    fn maybe_show_park_feedback(&self) {
+        let Some(before) = self.ivars().park_before.get() else {
+            return;
+        };
+        let current = self
+            .ivars()
+            .session
+            .borrow()
+            .model()
+            .telemetry()
+            .footprint_bytes
+            .min(before);
+        if current >= before {
+            return;
+        }
+        let freed_mb = (before - current) as f64 / glance_core::telemetry::MIB;
+        if let Some(ui) = self.ivars().ui.borrow().as_ref()
+            && let Some(memory) = ui.memory.as_ref()
+        {
+            memory
+                .park_caption
+                .set_text(&format!("Freed {freed_mb:.1} MB · driver parked"));
+            memory
+                .park_caption_detail
+                .set_text("Glance reopens instantly.");
+        }
+        self.ivars().park_feedback_until.set(Some(self.now() + 2.0));
+        self.ivars().park_before.set(None);
+    }
+
+    fn restore_park_feedback_if_due(&self, now: f64) {
+        let Some(until) = self.ivars().park_feedback_until.get() else {
+            return;
+        };
+        if now < until {
+            return;
+        }
+        self.ivars().park_feedback_until.set(None);
+        if let Some(ui) = self.ivars().ui.borrow().as_ref()
+            && let Some(memory) = ui.memory.as_ref()
+        {
+            memory
+                .park_caption
+                .set_text("Frees cached memory and parks the driver.");
+            memory
+                .park_caption_detail
+                .set_text("Glance reopens instantly.");
+        }
+    }
+
+    fn apply_snapshot(&self) {
+        let session = self.ivars().session.borrow();
+        let reduced = self.ivars().reduced_motion.get();
+        let motion = motion_presentation(session.model(), reduced);
+        let display = display_selection(session.model());
+        let labels: Vec<String> = display
+            .options
+            .iter()
+            .map(|option| option.label.clone())
+            .collect();
+        let phase = session.model().notch_phase();
+        let palette = theme::palette();
+        if let Some(ui) = self.ivars().ui.borrow().as_ref() {
+            if let Some(general) = ui.general.as_ref() {
+                pages::update_general(
+                    general,
+                    &session,
+                    reduced,
+                    motion,
+                    &labels,
+                    display.selected_index,
+                );
+            }
+            if let Some(media) = ui.media.as_ref() {
+                pages::update_media(media, &session);
+            }
+            if let Some(memory) = ui.memory.as_ref() {
+                pages::update_memory(memory, &session, ui.window.frame().size.width < 900.0);
+            }
+            ui.sidebar_phase.set_text(phase_label(phase));
+            ui.sidebar_phase_dot
+                .setFillColor(&phase_dot_color(palette, phase).color());
+        }
+        drop(session);
+        self.maybe_show_park_feedback();
+    }
+
+    fn appearance_restyle(&self) {
+        let palette = theme::palette();
+        if let Some(ui) = self.ivars().ui.borrow().as_ref() {
+            ui.window.setBackgroundColor(Some(&palette.canvas.color()));
+        }
+        views::restyle_registered();
+        self.apply_snapshot();
+    }
+
+    fn publish_status(&self) {
+        let session = self.ivars().session.borrow();
+        let status = &self.ivars().status;
+        status.set_pending(session.has_pending_telemetry_timer());
+        status.set_displayed(session.displayed_current_mb());
+        drop(session);
+        let visible = self
+            .ivars()
+            .ui
+            .borrow()
+            .as_ref()
+            .is_some_and(|ui| ui.window.isVisible());
+        status.set_visible(visible);
+        status.set_ready(visible && self.ivars().first_show.get());
+    }
+
+    fn schedule_timer(&self) {
+        if let Some(timer) = self.ivars().timer.borrow_mut().take() {
+            views::timer_invalidate(&timer);
+        }
+        let next = self.ivars().session.borrow().next_deadline();
+        let Some(due) = next else {
+            return;
+        };
+        let interval = (due - self.now()).max(0.001);
+        // SAFETY: The target is this live controller and the selector is an `@objc` method.
+        let timer = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                interval,
+                self,
+                sel!(timerFired:),
+                None,
+                false,
+            )
+        };
+        *self.ivars().timer.borrow_mut() = Some(timer);
+    }
+
+    fn ensure_page(&self, index: usize) -> bool {
+        {
+            let guard = self.ivars().ui.borrow();
+            if guard
+                .as_ref()
+                .is_some_and(|ui| ui.pages.get(index).is_some_and(Option::is_some))
+            {
+                return true;
+            }
+        }
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        let (view, general, media, memory) = {
+            let session = self.ivars().session.borrow();
+            match index {
+                0 => {
+                    let (view, handles) = pages::build_general(mtm, self, &session);
+                    (view, Some(handles), None, None)
+                }
+                1 => {
+                    let (view, handles) = pages::build_media(mtm, self, &session);
+                    (view, None, Some(handles), None)
+                }
+                2 => {
+                    let (view, handles) = pages::build_memory(mtm, self, &session);
+                    (view, None, None, Some(handles))
+                }
+                _ => return false,
+            }
+        };
+        let mut guard = self.ivars().ui.borrow_mut();
+        let Some(ui) = guard.as_mut() else {
+            return false;
+        };
+        ui.pages[index] = Some(view);
+        if let Some(general) = general {
+            ui.focus_chains[0] = general.focus_chain.clone();
+            ui.general = Some(general);
+        }
+        if let Some(media) = media {
+            ui.focus_chains[1] = media.focus_chain.clone();
+            ui.media = Some(media);
+        }
+        if let Some(memory) = memory {
+            ui.focus_chains[2] = memory.focus_chain.clone();
+            ui.memory = Some(memory);
+        }
+        true
+    }
+
+    fn attach_page(&self, index: usize) {
+        if !self.ensure_page(index) {
+            return;
+        }
+        let (doc, scroll) = {
+            let guard = self.ivars().ui.borrow();
+            let Some(ui) = guard.as_ref() else {
+                return;
+            };
+            if ui.pane == index && ui.page_scroll.documentView().is_some() {
+                return;
+            }
+            let Some(doc) = ui.pages.get(index).and_then(Option::clone) else {
+                return;
+            };
+            (doc, ui.page_scroll.clone())
+        };
+        {
+            let mut guard = self.ivars().ui.borrow_mut();
+            let Some(ui) = guard.as_mut() else {
+                return;
+            };
+            // Deactivate every other document's clip-width constraint before it leaves the
+            // hierarchy; a constraint between views without a common ancestor is illegal.
+            for (old_index, slot) in ui.doc_widths.iter_mut().enumerate() {
+                if old_index != index
+                    && let Some(old) = slot.take()
+                {
+                    old.setActive(false);
+                }
+            }
+            scroll.setDocumentView(Some(&doc));
+            let clip = scroll.contentView();
+            let width = doc
+                .widthAnchor()
+                .constraintEqualToAnchor(&clip.widthAnchor());
+            width.setActive(true);
+            ui.doc_widths[index] = Some(width);
+            ui.pane = index;
+            clip.scrollToPoint(NSPoint::new(0.0, 0.0));
+            // SAFETY: The shared scroll view is live; `reflectScrolledClipView:` is its own method.
+            let _: () = unsafe { msg_send![&*scroll, reflectScrolledClipView: &*clip] };
+            ui.page_scroll.contentView().layoutSubtreeIfNeeded();
+        }
+        self.update_nav_cells();
+        self.update_scroll_edge();
+        self.flash_scroller();
+    }
+
+    fn show_pane(&self, index: usize) {
+        let Some(tab) = tab_from_index(index) else {
+            return;
+        };
+        let now = self.now();
+        self.ivars().session.borrow_mut().select_tab(tab, now);
+        if self.window_is_active() {
+            self.ivars().session.borrow_mut().enable_auto_refresh(now);
+        }
+        self.attach_page(index);
+        self.select_row(index);
+        self.install_focus_chain(index);
+        self.apply_snapshot();
+        self.publish_status();
+        self.schedule_timer();
+    }
+
+    fn select_row(&self, index: usize) {
+        let Some(table) = self.ivars().ui.borrow().as_ref().map(|ui| ui.table.clone()) else {
+            return;
+        };
+        self.ivars().suppress_selection.set(true);
+        table.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(index), false);
+        self.ivars().suppress_selection.set(false);
+        self.update_nav_cells();
+    }
+
+    fn update_nav_cells(&self) {
+        let Some(table) = self.ivars().ui.borrow().as_ref().map(|ui| ui.table.clone()) else {
+            return;
+        };
+        let selected = table.selectedRow();
+        for row in 0..table.numberOfRows() {
+            if let Some(cell) = table.viewAtColumn_row_makeIfNecessary(0, row, false) {
+                // SAFETY: `setSelected:` is GlanceSettingsNavCell's own `@objc` method.
+                let _: () = unsafe { msg_send![&*cell, setSelected: row == selected] };
+            }
+        }
+    }
+
+    fn install_focus_chain(&self, index: usize) {
+        let guard = self.ivars().ui.borrow();
+        let Some(ui) = guard.as_ref() else {
+            return;
+        };
+        let table = ui.table.clone();
+        let chain = ui.focus_chains.get(index).cloned().unwrap_or_default();
+        if let Some(first) = chain.first() {
+            // SAFETY: All views are live subviews of this window.
+            unsafe { table.setNextKeyView(Some(first)) };
+        }
+        for pair in chain.windows(2) {
+            // SAFETY: All views are live subviews of this window.
+            unsafe { pair[0].setNextKeyView(Some(&pair[1])) };
+        }
+        if let Some(last) = chain.last() {
+            // SAFETY: All views are live subviews of this window.
+            unsafe { last.setNextKeyView(Some(&table)) };
+        }
+        let _ = &ui;
+    }
+
+    fn update_scroll_edge(&self) {
+        let guard = self.ivars().ui.borrow();
+        let Some(ui) = guard.as_ref() else {
+            return;
+        };
+        let clip = ui.page_scroll.contentView();
+        let scrolled = clip.bounds().origin.y > 0.5;
+        ui.bar_separator.setHidden(!scrolled);
+    }
+
+    fn flash_scroller(&self) {
+        let Some(scroll) = self
+            .ivars()
+            .ui
+            .borrow()
+            .as_ref()
+            .map(|ui| ui.page_scroll.clone())
+        else {
+            return;
+        };
+        // SAFETY: The shared page scroll view is live; `flashScrollers` is its own method.
+        let _: () = unsafe { msg_send![&*scroll, flashScrollers] };
+    }
+
+    fn window_became_key(&self) {
+        self.flash_scroller();
+        self.update_scroll_edge();
+        if !self.window_is_active() {
+            return;
+        }
+        let tab = self.ivars().session.borrow().model().active_tab();
+        let now = self.now();
+        self.ivars().session.borrow_mut().enable_auto_refresh(now);
+        if tab == SettingsTab::MemoryAndPerformance && !self.ivars().session.borrow().is_measuring()
+        {
+            self.ivars().session.borrow_mut().refresh_telemetry();
+            self.apply_snapshot();
+            self.publish_status();
+            self.schedule_timer();
+        }
+    }
+
+    fn show(&self, focused: bool) {
+        let Some(window) = self
+            .ivars()
+            .ui
+            .borrow()
+            .as_ref()
+            .map(|ui| ui.window.clone())
+        else {
+            return;
+        };
+        let qa = std::env::var_os("GLANCE_SETTINGS_QA_DIR").is_some();
+        if focused {
+            let _ = focus::begin_settings_focus();
+            let mtm = MainThreadMarker::new();
+            if let Some(mtm) = mtm {
+                let app = NSApplication::sharedApplication(mtm);
+                app.activate();
+                if qa {
+                    self.ivars().qa_force_active.set(true);
+                }
+            }
+            window.makeKeyAndOrderFront(None);
+            if qa {
+                window.makeKeyWindow();
+                qa_activate_app();
+            }
+        } else {
+            window.orderFrontRegardless();
+        }
+        window.displayIfNeeded();
+        self.ivars().first_show.set(true);
+        if focused {
+            let now = self.now();
+            self.ivars().session.borrow_mut().enable_auto_refresh(now);
+        }
+        self.ivars().status.set_open(true);
+        self.ivars().status.set_ready(true);
+        self.ivars().status.set_visible(true);
+        self.ivars()
+            .status
+            .set_window_number(Some(window.windowNumber() as i64));
+        self.flash_scroller();
+        self.update_scroll_edge();
+        self.publish_status();
+        self.schedule_timer();
+    }
+
+    fn reopen(&self, request: SettingsRequest, focused: bool) {
+        {
+            let mut session = self.ivars().session.borrow_mut();
+            session.model_mut().sync_from_notch(
+                request.config,
+                request.displays,
+                request.calendar_auth,
+                request.phase,
+            );
+            session.model_mut().sync_media_helper(request.media_helper);
+            let now = self.now();
+            session.open_on_tab(request.tab, now);
+        }
+        self.attach_page(tab_index(request.tab));
+        self.select_row(tab_index(request.tab));
+        self.install_focus_chain(tab_index(request.tab));
+        self.apply_snapshot();
+        self.show(focused);
+    }
+
+    fn sync(&self, state: SettingsSync) {
+        let mut session = self.ivars().session.borrow_mut();
+        session.model_mut().sync_from_notch(
+            state.config,
+            state.displays,
+            state.calendar_auth,
+            state.phase,
+        );
+        session.model_mut().sync_media_helper(state.media_helper);
+        drop(session);
+        self.apply_snapshot();
+        self.publish_status();
+    }
+
+    fn close(&self) {
+        let Some(window) = self
+            .ivars()
+            .ui
+            .borrow()
+            .as_ref()
+            .map(|ui| ui.window.clone())
+        else {
+            return;
+        };
+        if window.isVisible() {
+            window.performClose(None);
+        }
+    }
+
+    fn teardown_and_close(&self) {
+        // Keep the controller alive through AppKit's close notification and the callback.
+        // SAFETY: `self` is a live Objective-C object for the duration of this method.
+        let keep_alive = unsafe { Retained::retain(self as *const Self as *mut Self) };
+        let Some(keep_alive) = keep_alive else {
+            return;
+        };
+        if let Some(timer) = self.ivars().timer.borrow_mut().take() {
+            views::timer_invalidate(&timer);
+        }
+        if let Some(timer) = self.ivars().preview_timer.borrow_mut().take() {
+            views::timer_invalidate(&timer);
+        }
+        views::remove_observers(self);
+        self.ivars().session.borrow_mut().handle_close();
+        self.ivars().status.set_open(false);
+        self.ivars().status.set_ready(false);
+        self.ivars().status.set_visible(false);
+        self.ivars().status.set_pending(false);
+        self.ivars().status.set_displayed(None);
+
+        let window = self
+            .ivars()
+            .ui
+            .borrow()
+            .as_ref()
+            .map(|ui| ui.window.clone());
+        if let Some(window) = window {
+            let frame = window.frame();
+            LAST_POSITION.with(|position| {
+                *position.borrow_mut() = Some((frame.origin.x, frame.origin.y));
+            });
+            window.orderOut(None);
+            window.setContentViewController(None);
+            window.setDelegate(None);
+        }
+        *self.ivars().ui.borrow_mut() = None;
+        views::clear_theme_registry();
+        if let Some(on_close) = self.ivars().on_close.borrow_mut().take() {
+            on_close();
+        }
+
+        let id = self.ivars().id;
+        schedule_main(move || {
+            WINDOW.with(|slot| {
+                let matches = slot.borrow().as_ref().is_some_and(|open| open.id == id);
+                if matches {
+                    slot.borrow_mut().take();
+                }
+            });
+        });
+        drop(keep_alive);
+    }
+
+    fn refresh_session(&self) {
+        let sampled = self.ivars().session.borrow_mut().refresh_telemetry();
+        if sampled {
+            self.apply_snapshot();
+            self.publish_status();
+            if let Some(ui) = self.ivars().ui.borrow().as_ref()
+                && let Some(memory) = ui.memory.as_ref()
+            {
+                memory.updated.set_text("Sampled just now");
+            }
+        }
+    }
+
+    /// Forces the window's pane for the offscreen/debug QA harness.
+    #[allow(dead_code)]
+    fn qa_select_pane(&self, index: usize) {
+        if self.ivars().session.borrow().model().active_tab()
+            == tab_from_index(index).unwrap_or(SettingsTab::General)
+        {
+            return;
+        }
+        self.show_pane(index);
+    }
+
+    #[allow(dead_code)]
+    fn qa_resize(&self, width: f64, height: f64) {
+        let Some(window) = self
+            .ivars()
+            .ui
+            .borrow()
+            .as_ref()
+            .map(|ui| ui.window.clone())
+        else {
+            return;
+        };
+        let frame = window.frame();
+        window.setFrame_display(NSRect::new(frame.origin, NSSize::new(width, height)), true);
+    }
+
+    #[allow(dead_code)]
+    fn qa_frame(&self) -> Option<(f64, f64, f64, f64, f64, f64)> {
+        let window = self
+            .ivars()
+            .ui
+            .borrow()
+            .as_ref()
+            .map(|ui| ui.window.clone())?;
+        let frame = window.frame();
+        let min = window.minSize();
+        let max = window.maxSize();
+        let content_min = window.contentMinSize();
+        let content_max = window.contentMaxSize();
+        Some((
+            frame.size.width,
+            frame.size.height,
+            min.width,
+            max.width,
+            content_min.width,
+            content_max.width,
+        ))
+    }
+
+    fn qa_capture(&self, path: &str) -> bool {
+        let Some(window) = self
+            .ivars()
+            .ui
+            .borrow()
+            .as_ref()
+            .map(|ui| ui.window.clone())
+        else {
+            return false;
+        };
+        views::capture_window_png(&window, path)
+    }
+
+    fn finish_menu_capture(&self) {
+        let menu = self.ivars().qa_menu.borrow_mut().take();
+        let path = self.ivars().qa_menu_path.borrow_mut().take();
+        let (Some(menu), Some(path)) = (menu, path) else {
+            return;
+        };
+        let menu_window =
+            views::top_owned_window_id(i32::try_from(std::process::id()).unwrap_or(0));
+        let settings_window = self
+            .ivars()
+            .ui
+            .borrow()
+            .as_ref()
+            .and_then(|ui| u32::try_from(ui.window.windowNumber()).ok());
+        let context = {
+            use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+            let guard = self.ivars().ui.borrow();
+            guard.as_ref().map(|ui| {
+                let frame = ui.window.frame();
+                let screen_height = ui
+                    .window
+                    .screen()
+                    .map(|screen| screen.frame().size.height)
+                    .unwrap_or(0.0);
+                let margin = 16.0;
+                let rect = CGRect::new(
+                    CGPoint::new(
+                        frame.origin.x - margin,
+                        screen_height - (frame.origin.y + frame.size.height) - margin,
+                    ),
+                    CGSize::new(
+                        frame.size.width + margin * 2.0,
+                        frame.size.height + margin * 2.0,
+                    ),
+                );
+                views::capture_screen_rect_png(rect, &path)
+            })
+        };
+        let captured = context.unwrap_or(false)
+            || match (settings_window, menu_window) {
+                (Some(settings), Some(menu)) => {
+                    views::capture_windows_png(&[settings, menu], &path)
+                        || views::capture_window_id_png(menu, &path)
+                }
+                (_, Some(menu)) => views::capture_window_id_png(menu, &path),
+                _ => false,
+            };
+        eprintln!("QA_MENU settings={settings_window:?} menu={menu_window:?} captured={captured}");
+        menu.cancelTracking();
+    }
+
+    fn qa_open_display_menu_and_capture(&self, path: &str) -> bool {
+        if !self.ensure_page(0) {
+            return false;
+        }
+        let popup = {
+            let guard = self.ivars().ui.borrow();
+            let Some(general) = guard.as_ref().and_then(|ui| ui.general.as_ref()) else {
+                return false;
+            };
+            general.display_popup.clone()
+        };
+        let Some(menu) = popup.menu() else {
+            return false;
+        };
+        *self.ivars().qa_menu.borrow_mut() = Some(menu.clone());
+        *self.ivars().qa_menu_path.borrow_mut() = Some(path.to_string());
+        // SAFETY: The target is this live controller and the selector is an `@objc` method.
+        let timer = unsafe {
+            NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
+                0.8,
+                self,
+                sel!(qaMenuCaptureTimer:),
+                None,
+                false,
+            )
+        };
+        // SAFETY: `timer` is live and the common run-loop mode is a valid AppKit mode.
+        unsafe {
+            NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+        }
+        let _ = menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::ZERO, Some(&popup));
+        true
+    }
+
+    #[allow(dead_code)]
+    fn qa_redraw(&self) {
+        let Some(window) = self
+            .ivars()
+            .ui
+            .borrow()
+            .as_ref()
+            .map(|ui| ui.window.clone())
+        else {
+            return;
+        };
+        if let Some(view) = window.contentView() {
+            view.setNeedsDisplayInRect(view.bounds());
+        }
+        window.displayIfNeeded();
+    }
+
+    #[allow(dead_code)]
+    fn qa_scroll(&self, bottom: bool) {
+        let Some(scroll) = self
+            .ivars()
+            .ui
+            .borrow()
+            .as_ref()
+            .map(|ui| ui.page_scroll.clone())
+        else {
+            return;
+        };
+        let clip = scroll.contentView();
+        let Some(document) = scroll.documentView() else {
+            return;
+        };
+        let max = (document.bounds().size.height - clip.bounds().size.height).max(0.0);
+        let y = if bottom { max } else { 0.0 };
+        if (clip.bounds().origin.y - y).abs() < 0.5 {
+            self.update_scroll_edge();
+            return;
+        }
+        clip.scrollToPoint(NSPoint::new(0.0, y));
+        // SAFETY: The shared scroll view is live; `reflectScrolledClipView:` is its own method.
+        let _: () = unsafe { msg_send![&*scroll, reflectScrolledClipView: &*clip] };
+        self.update_scroll_edge();
+    }
+
+    #[allow(dead_code)]
+    fn qa_focus(&self, kind: &str) {
+        let guard = self.ivars().ui.borrow();
+        let Some(ui) = guard.as_ref() else {
+            return;
+        };
+        let target = match kind {
+            "switch" => ui.general.as_ref().map(|general| {
+                Retained::into_super(Retained::into_super(Retained::into_super(
+                    general.auto_switch.clone(),
+                )))
+            }),
+            "preview" => ui
+                .general
+                .as_ref()
+                .map(|general| Retained::into_super(Retained::into_super(general.preview.clone()))),
+            "primary" => ui.memory.as_ref().map(|memory| {
+                Retained::into_super(Retained::into_super(memory.park_button.clone()))
+            }),
+            _ => None,
+        };
+        let Some(target) = target else {
+            return;
+        };
+        let window = ui.window.clone();
+        drop(guard);
+        let _ = window.makeFirstResponder(Some(&target));
+        target.setNeedsDisplayInRect(target.bounds());
+        window.displayIfNeeded();
+    }
+}
+
+fn phase_dot_color(palette: theme::Palette, phase: NotchPhase) -> theme::Rgb {
+    match phase {
+        NotchPhase::DeepDormant => palette.sage,
+        NotchPhase::WarmDormant => palette.ink3,
+        NotchPhase::CompactPill | NotchPhase::ExpandedNotch => palette.accent,
+    }
+}
+
+fn open_calendar_privacy_settings() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let _ = mtm;
+    let Some(url) = NSURL::URLWithString(&NSString::from_str(
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Calendars",
+    )) else {
+        return;
+    };
+    let workspace = NSWorkspace::sharedWorkspace();
+    let _ = workspace.openURL(&url);
+}
+
+/// Opens (or refocuses) the native Settings window on the main thread.
+pub fn open_or_focus(
+    request: SettingsRequest,
+    focused: bool,
+    position: Option<(f64, f64)>,
+) -> Result<SettingsWindowStatus, String> {
+    let mtm = MainThreadMarker::new()
+        .ok_or_else(|| String::from("native Settings must open on the main thread"))?;
+    if let Some((x, y)) = position {
+        LAST_POSITION.with(|saved| *saved.borrow_mut() = Some((x, y)));
+    }
+    let existing = WINDOW.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|open| (open.status.clone(), open.controller.clone()))
+    });
+    if let Some((status, controller)) = existing {
+        if status.is_open() {
+            controller.reopen(request, focused);
+            return Ok(status);
+        }
+        WINDOW.with(|slot| *slot.borrow_mut() = None);
+    }
+    let controller = SettingsWindowController::new(mtm, request)?;
+    let status = controller.ivars().status.clone();
+    controller.show(focused);
+    WINDOW.with(|slot| {
+        *slot.borrow_mut() = Some(OpenWindow {
+            id: controller.ivars().id,
+            controller: controller.clone(),
+            status: status.clone(),
+        });
+    });
+    Ok(status)
+}
+
+/// Pushes a live snapshot into an already-open window. A closed/missing window is a no-op.
+pub fn sync(state: SettingsSync) {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    if let Some(controller) = controller {
+        controller.sync(state);
+    }
+}
+
+/// Requests close on the main thread from any caller.
+pub fn close_active() {
+    if MainThreadMarker::new().is_some() {
+        let controller =
+            WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+        if let Some(controller) = controller {
+            controller.close();
+        }
+    } else {
+        schedule_main(close_active);
+    }
+}
+
+fn schedule_main(work: impl FnOnce() + Send + 'static) {
+    let work = RefCell::new(Some(work));
+    let block = block2::RcBlock::new(move || {
+        if let Some(work) = work.borrow_mut().take() {
+            work();
+        }
+    });
+    // SAFETY: `mainQueue` is thread-safe and copies the block; the block only touches
+    // main-thread state when the main queue runs it.
+    unsafe {
+        objc2_foundation::NSOperationQueue::mainQueue().addOperationWithBlock(&block);
+    }
+}
+
+/// Last on-screen AppKit origin, reused by the next lazy open.
+pub fn last_position() -> Option<(f64, f64)> {
+    LAST_POSITION.with(|position| *position.borrow())
+}
+
+/// Whether a native Settings window currently exists.
+pub fn is_open() -> bool {
+    WINDOW.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|open| open.status.is_open())
+    })
+}
+
+/// The active window's number, for live harnesses.
+pub fn window_number() -> Option<u32> {
+    WINDOW.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|open| open.status.window_number())
+    })
+}
+
+// QA harness helpers ---------------------------------------------------------------------------
+
+/// QA-only: a QA screenshot child is launched as an accessory (`LSUIElement`), so AppKit will
+/// not draw key-window traffic lights or deliver focus events until it is activated. Activation
+/// keeps the accessory policy (no Dock tile) and never runs in normal Glance: Settings must not
+/// take activation by itself (#48).
+#[allow(dead_code)]
+pub fn qa_activate_app() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    app.activate();
+    let current = NSRunningApplication::currentApplication();
+    // `ignoringOtherApps` is deprecated on macOS 14 but is still the only way a harness-launched
+    // accessory process can take the foreground from a terminal; it is QA-only and never runs in
+    // normal Glance.
+    #[allow(deprecated)]
+    let options = NSApplicationActivationOptions::ActivateAllWindows
+        | NSApplicationActivationOptions::ActivateIgnoringOtherApps;
+    let _ = current.activateWithOptions(options);
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    if let Some(controller) = controller {
+        controller.ivars().qa_force_active.set(true);
+        if let Some(window) = controller
+            .ivars()
+            .ui
+            .borrow()
+            .as_ref()
+            .map(|ui| ui.window.clone())
+        {
+            window.makeKeyAndOrderFront(None);
+            window.makeKeyWindow();
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub fn qa_select_pane(index: usize) {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    if let Some(controller) = controller {
+        controller.qa_select_pane(index);
+    }
+}
+
+#[allow(dead_code)]
+pub fn qa_resize(width: f64, height: f64) {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    if let Some(controller) = controller {
+        controller.qa_resize(width, height);
+    }
+}
+
+#[allow(dead_code)]
+pub fn qa_active_tab() -> Option<usize> {
+    WINDOW.with(|slot| {
+        let guard = slot.borrow();
+        let open = guard.as_ref()?;
+        Some(tab_index(
+            open.controller
+                .ivars()
+                .session
+                .borrow()
+                .model()
+                .active_tab(),
+        ))
+    })
+}
+
+#[allow(dead_code)]
+pub fn qa_display_titles() -> Vec<String> {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    let Some(controller) = controller else {
+        return Vec::new();
+    };
+    let guard = controller.ivars().ui.borrow();
+    let Some(ui) = guard.as_ref() else {
+        return Vec::new();
+    };
+    let Some(general) = ui.general.as_ref() else {
+        return Vec::new();
+    };
+    (0..general.display_popup.numberOfItems())
+        .map(|index| general.display_popup.itemTitleAtIndex(index).to_string())
+        .collect()
+}
+
+#[allow(dead_code)]
+pub fn qa_sample_memory_now() {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    if let Some(controller) = controller {
+        let should = controller
+            .ivars()
+            .session
+            .borrow()
+            .model()
+            .should_poll_telemetry();
+        let before = controller
+            .ivars()
+            .session
+            .borrow()
+            .model()
+            .telemetry()
+            .footprint_mb();
+        let sampled = controller.ivars().session.borrow_mut().refresh_telemetry();
+        let after = controller
+            .ivars()
+            .session
+            .borrow()
+            .model()
+            .telemetry()
+            .footprint_mb();
+        eprintln!(
+            "QA_SAMPLE should={should} before={before:.1} after={after:.1} sampled={sampled}"
+        );
+        if sampled {
+            controller.ivars().status.set_pending(false);
+            controller.apply_snapshot();
+            controller.publish_status();
+            let tooltip = controller
+                .ivars()
+                .ui
+                .borrow()
+                .as_ref()
+                .and_then(|ui| ui.memory.as_ref())
+                .and_then(|memory| memory.peak_label.toolTip())
+                .map(|text| text.to_string());
+            eprintln!("QA_TOOLTIP {tooltip:?}");
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub fn qa_click_refresh() {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    if let Some(controller) = controller {
+        controller.refresh_session();
+    }
+}
+
+#[allow(dead_code)]
+pub fn qa_inject_memory_mb(mb: f64) {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    let Some(controller) = controller else {
+        return;
+    };
+    let mut session = controller.ivars().session.borrow_mut();
+    let mut sample = session.model().telemetry().clone();
+    sample.footprint_bytes = (mb * glance_core::telemetry::MIB) as u64;
+    sample.footprint_peak_bytes = sample.footprint_peak_bytes.max(sample.footprint_bytes);
+    sample.resident_bytes = sample.footprint_bytes;
+    sample.unaccounted_bytes = Some(sample.footprint_bytes as i64);
+    session.model_mut().update_telemetry(sample);
+    drop(session);
+    controller.apply_snapshot();
+    controller.publish_status();
+}
+
+#[allow(dead_code)]
+pub fn qa_set_appearance(dark: bool) {
+    theme::set_qa_dark(Some(dark));
+    if let Some(mtm) = MainThreadMarker::new() {
+        views::set_window_appearance(mtm, dark);
+    }
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    if let Some(controller) = controller {
+        controller.apply_snapshot();
+    }
+}
+
+/// QA-only: set the app appearance before the Settings window exists, so a light-theme capture
+/// does not pay a full runtime appearance transition.
+#[allow(dead_code)]
+pub fn qa_prepare_appearance(dark: bool) {
+    // Window-local: `configure` applies this to the Settings window only. Never repaint the
+    // whole accessory app for a light capture (that allocates a second appearance pass and
+    // makes the process look like it leaked ~20 MB).
+    theme::set_qa_dark(Some(dark));
+}
+
+#[allow(dead_code)]
+pub fn qa_redraw() {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    if let Some(controller) = controller {
+        controller.qa_redraw();
+    }
+}
+
+#[allow(dead_code)]
+pub fn qa_scroll(bottom: bool) {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    if let Some(controller) = controller {
+        controller.qa_scroll(bottom);
+    }
+}
+
+#[allow(dead_code)]
+pub fn qa_focus(kind: &str) {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    if let Some(controller) = controller {
+        controller.qa_focus(kind);
+    }
+}
+
+#[allow(dead_code)]
+pub fn qa_frame() -> Option<(f64, f64, f64, f64, f64, f64)> {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    controller.and_then(|controller| controller.qa_frame())
+}
+
+#[allow(dead_code)]
+pub fn qa_capture(path: &str) -> bool {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    controller.is_some_and(|controller| controller.qa_capture(path))
+}
+
+/// QA-only: open the real display popup menu, capture the menu window, then dismiss it.
+#[allow(dead_code)]
+pub fn qa_open_display_menu_and_capture(path: &str) -> bool {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    controller.is_some_and(|controller| controller.qa_open_display_menu_and_capture(path))
+}
+
+#[allow(dead_code)]
+pub fn qa_spin(seconds: f64) {
+    use objc2_foundation::{NSDate, NSRunLoop};
+    let date = NSDate::dateWithTimeIntervalSinceNow(seconds);
+    NSRunLoop::currentRunLoop().runUntilDate(&date);
+}

@@ -248,6 +248,7 @@ pub fn sample_procwatch_telemetry(
         heap_live_bytes,
         artwork_bytes,
         shelf_thumbnail_bytes,
+        gpu_driver_bytes: 0,
         unaccounted_bytes,
         phase,
         sample_seq,
