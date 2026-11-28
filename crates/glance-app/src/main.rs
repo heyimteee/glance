@@ -1822,7 +1822,10 @@ fn wire_overlay_command_sink(
         PlatformCommand::QuitApp => {
             #[cfg(target_os = "macos")]
             glance_macos::quicklook::close_preview();
-            app_handle.quit();
+            // Live E2E defers the product quit until the final teardown observation is flushed.
+            if !crate::live_e2e::defer_quit() {
+                app_handle.quit();
+            }
         }
         PlatformCommand::SendMediaCommand { provider, command } => {
             #[cfg(target_os = "macos")]
@@ -3025,7 +3028,7 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
     );
 
     #[cfg(target_os = "macos")]
-    live_e2e::maybe_spawn(&overlay);
+    live_e2e::maybe_spawn(&overlay, app_handle.clone());
 
     #[cfg(target_os = "macos")]
     if std::env::var_os("GLANCE_LIVE_E2E").is_none()

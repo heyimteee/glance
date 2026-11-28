@@ -28,6 +28,7 @@ use rune::{OverlayHandle, Tx};
 use serde::{Deserialize, Serialize};
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static DEFERRED_QUIT: AtomicBool = AtomicBool::new(false);
 static WINDOW: AtomicU32 = AtomicU32::new(0);
 static SURFACE_WARM: AtomicBool = AtomicBool::new(false);
 static LAST_W: AtomicU32 = AtomicU32::new(0);
@@ -1109,7 +1110,7 @@ fn write_observation(stdout: &mut impl Write, value: &str) {
     }
 }
 
-fn spawn_thread(overlay: OverlayHandle<NotchShellState>) {
+fn spawn_thread(overlay: OverlayHandle<NotchShellState>, app_handle: rune::AppHandle<()>) {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     println!("LIVE_READY");
@@ -1151,6 +1152,10 @@ fn spawn_thread(overlay: OverlayHandle<NotchShellState>) {
                     &serde_json::to_string(&observation).unwrap_or_default(),
                 );
             }
+            if take_deferred_quit() {
+                app_handle.quit();
+                return;
+            }
             continue;
         }
         WINDOW.store(overlay.window_number().unwrap_or(0), Ordering::Relaxed);
@@ -1176,12 +1181,32 @@ fn spawn_thread(overlay: OverlayHandle<NotchShellState>) {
                 );
             }
         }
+        if take_deferred_quit() {
+            // Final teardown observation is flushed; now run the real product quit.
+            app_handle.quit();
+            return;
+        }
     }
 }
 
 /// Starts the live harness when `--glance-harness=live-e2e GLANCE_LIVE_E2E=1` is set.
 #[cfg(target_os = "macos")]
-pub fn maybe_spawn(overlay: &OverlayHandle<NotchShellState>) {
+/// Defers the product Quit command until the harness observation has been written and
+/// flushed. Returns whether the command was deferred (live harness only).
+pub fn defer_quit() -> bool {
+    if ACTIVE.load(Ordering::Relaxed) {
+        DEFERRED_QUIT.store(true, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+fn take_deferred_quit() -> bool {
+    DEFERRED_QUIT.swap(false, Ordering::Relaxed)
+}
+
+pub fn maybe_spawn(overlay: &OverlayHandle<NotchShellState>, app_handle: rune::AppHandle<()>) {
     if !std::env::args().any(|arg| arg == "--glance-harness=live-e2e")
         || std::env::var_os("GLANCE_LIVE_E2E").is_none()
     {
@@ -1215,9 +1240,9 @@ pub fn maybe_spawn(overlay: &OverlayHandle<NotchShellState>) {
     let overlay = overlay.clone();
     std::thread::Builder::new()
         .name("glance-live-e2e".into())
-        .spawn(move || spawn_thread(overlay))
+        .spawn(move || spawn_thread(overlay, app_handle))
         .expect("spawn live E2E harness thread");
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn maybe_spawn(_overlay: &OverlayHandle<NotchShellState>) {}
+pub fn maybe_spawn(_overlay: &OverlayHandle<NotchShellState>, _app_handle: rune::AppHandle<()>) {}
