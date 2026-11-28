@@ -96,6 +96,8 @@ mod tests {
         let half_white = Srgba::new(1.0, 1.0, 1.0, 0.5);
         let over_black = half_white.over(Srgba::BLACK);
         assert!((over_black.r - 0.5).abs() < 1e-6);
-        assert!(contrast_ratio(half_white, Srgba::BLACK) < contrast_ratio(Srgba::WHITE, Srgba::BLACK));
+        assert!(
+            contrast_ratio(half_white, Srgba::BLACK) < contrast_ratio(Srgba::WHITE, Srgba::BLACK)
+        );
     }
 }

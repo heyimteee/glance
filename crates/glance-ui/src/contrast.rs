@@ -6,9 +6,7 @@
 
 use rune::Color;
 
-pub use glance_core::contrast::{
-    LARGE_TEXT_MIN, NON_TEXT_MIN, Srgba, TEXT_MIN, contrast_ratio,
-};
+pub use glance_core::contrast::{LARGE_TEXT_MIN, NON_TEXT_MIN, Srgba, TEXT_MIN, contrast_ratio};
 
 /// Converts a Rune linear-light color to straight sRGB + alpha (`0.0..=1.0`).
 pub fn srgb(color: Color) -> Srgba {

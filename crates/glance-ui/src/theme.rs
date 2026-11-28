@@ -317,6 +317,25 @@ pub mod notch {
         ink_primary().alpha(0.10)
     }
 
+    /// Disabled glyph/icon opacity. Still clears 3:1 against the notch canvas so the
+    /// unavailable state is readable, not invisible.
+    pub const DISABLED_INK_ALPHA: f32 = 0.75;
+    /// Battery gauge track opacity for the normal (primary ink) state.
+    pub const GAUGE_TRACK_NORMAL_ALPHA: f32 = 0.40;
+    /// Battery gauge track opacity for semantic (charging/low-power/low) states.
+    pub const GAUGE_TRACK_SEMANTIC_ALPHA: f32 = 0.55;
+    /// Paused compact spectrum bar opacity.
+    pub const PAUSED_BAR_ALPHA: f32 = 0.72;
+    /// Neutral drop-ready rim opacity (must clear 3:1 on the canvas).
+    pub const DROP_READY_RIM_ALPHA: f32 = 0.42;
+    /// AirDrop zone border opacities: idle, active share, drop hover.
+    pub const AIRDROP_IDLE_BORDER_ALPHA: f32 = 0.62;
+    pub const AIRDROP_ACTIVE_BORDER_ALPHA: f32 = 0.55;
+    pub const AIRDROP_HOVER_BORDER_ALPHA: f32 = 0.70;
+    /// Shelf tile selection/highlight border opacities.
+    pub const TILE_SELECTED_BORDER_ALPHA: f32 = 0.50;
+    pub const TILE_HIGHLIGHTED_BORDER_ALPHA: f32 = 0.72;
+
     /// A quiet glacier wash for selected fills and drop highlights.
     #[inline]
     pub fn accent_wash(alpha: f32) -> Color {
@@ -358,7 +377,7 @@ pub fn compact_media_time_style() -> CompactMediaTimeStyle {
         elapsed_color: to_srgb(notch::ink_secondary()),
         duration_color: to_srgb(notch::ink_tertiary()),
         bar_color: to_srgb(notch::accent()),
-        paused_bar_color: to_srgb(notch::ink_tertiary().alpha(0.72)),
+        paused_bar_color: to_srgb(notch::ink_tertiary().alpha(notch::PAUSED_BAR_ALPHA)),
         bar_width: 2.5,
         bar_stride: 4.5,
         bar_height: COMPACT_SPECTRUM_HEIGHT,

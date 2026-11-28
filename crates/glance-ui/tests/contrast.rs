@@ -9,7 +9,7 @@
 
 use glance_core::contrast::{Srgba, contrast_ratio};
 use glance_core::media::OklchAccent;
-use glance_ui::contrast::{srgb, over};
+use glance_ui::contrast::{over, srgb};
 use glance_ui::theme::{self, notch};
 use rune::Color;
 
@@ -78,7 +78,13 @@ fn every_notch_foreground_background_pairing_is_readable() {
             if alpha >= 0.10 && name == "tertiary" {
                 continue;
             }
-            check_on(&format!("{name} on primary wash {alpha}"), ink, bg, TEXT, &mut failures);
+            check_on(
+                &format!("{name} on primary wash {alpha}"),
+                ink,
+                bg,
+                TEXT,
+                &mut failures,
+            );
         }
     }
 
@@ -96,7 +102,13 @@ fn every_notch_foreground_background_pairing_is_readable() {
                 // actual case (a freshly pasted Shelf tile) uses secondary below.
                 continue;
             }
-            check_on(&format!("{name} on accent wash {alpha}"), ink, bg, TEXT, &mut failures);
+            check_on(
+                &format!("{name} on accent wash {alpha}"),
+                ink,
+                bg,
+                TEXT,
+                &mut failures,
+            );
         }
     }
 
@@ -107,11 +119,23 @@ fn every_notch_foreground_background_pairing_is_readable() {
         ("clay", notch::status_clay()),
     ] {
         let bg = wash(color, 0.12);
-        check_on(&format!("{name} on {name} 0.12 badge"), color, bg, TEXT, &mut failures);
+        check_on(
+            &format!("{name} on {name} 0.12 badge"),
+            color,
+            bg,
+            TEXT,
+            &mut failures,
+        );
     }
 
     // Compact pill: title/artist/time/synth/battery.
-    check_on("compact title", notch::ink_primary(), black, TEXT, &mut failures);
+    check_on(
+        "compact title",
+        notch::ink_primary(),
+        black,
+        TEXT,
+        &mut failures,
+    );
     check_on(
         "compact artist",
         notch::ink_tertiary(),
@@ -142,7 +166,7 @@ fn every_notch_foreground_background_pairing_is_readable() {
     );
     check_on(
         "compact synth paused",
-        notch::ink_tertiary().alpha(0.70),
+        notch::ink_tertiary().alpha(notch::PAUSED_BAR_ALPHA),
         black,
         NON_TEXT,
         &mut failures,
@@ -164,17 +188,32 @@ fn every_notch_foreground_background_pairing_is_readable() {
     );
     check_on(
         "battery gauge normal track",
-        notch::ink_primary().alpha(0.18),
+        notch::ink_primary().alpha(notch::GAUGE_TRACK_NORMAL_ALPHA),
         black,
         NON_TEXT,
         &mut failures,
     );
     for (name, ink) in [
-        ("charging track", notch::status_sage().alpha(0.24)),
-        ("low power track", notch::status_sand().alpha(0.24)),
-        ("low track", notch::status_clay().alpha(0.24)),
+        (
+            "charging track",
+            notch::status_sage().alpha(notch::GAUGE_TRACK_SEMANTIC_ALPHA),
+        ),
+        (
+            "low power track",
+            notch::status_sand().alpha(notch::GAUGE_TRACK_SEMANTIC_ALPHA),
+        ),
+        (
+            "low track",
+            notch::status_clay().alpha(notch::GAUGE_TRACK_SEMANTIC_ALPHA),
+        ),
     ] {
-        check_on(&format!("battery {name}"), ink, black, NON_TEXT, &mut failures);
+        check_on(
+            &format!("battery {name}"),
+            ink,
+            black,
+            NON_TEXT,
+            &mut failures,
+        );
     }
 
     // Expanded header/tabs/settings/esc.
@@ -190,7 +229,13 @@ fn every_notch_foreground_background_pairing_is_readable() {
     }
 
     // Music card: title/artist/source/times/transport/seek.
-    check_on("music title", notch::ink_primary(), black, TEXT, &mut failures);
+    check_on(
+        "music title",
+        notch::ink_primary(),
+        black,
+        TEXT,
+        &mut failures,
+    );
     check_on(
         "music subtitle",
         notch::ink_secondary(),
@@ -291,7 +336,13 @@ fn every_notch_foreground_background_pairing_is_readable() {
         TEXT,
         &mut failures,
     );
-    check_on("calendar date", notch::ink_primary(), black, TEXT, &mut failures);
+    check_on(
+        "calendar date",
+        notch::ink_primary(),
+        black,
+        TEXT,
+        &mut failures,
+    );
     check_on(
         "calendar count",
         notch::ink_tertiary(),
@@ -327,13 +378,7 @@ fn every_notch_foreground_background_pairing_is_readable() {
         TEXT,
         &mut failures,
     );
-    check_on(
-        "weekday today",
-        notch::accent(),
-        black,
-        TEXT,
-        &mut failures,
-    );
+    check_on("weekday today", notch::accent(), black, TEXT, &mut failures);
     check_on(
         "weekday normal",
         notch::ink_tertiary(),
@@ -395,7 +440,11 @@ fn every_notch_foreground_background_pairing_is_readable() {
     for alpha in [0.06, 0.12] {
         check_on(
             &format!("shelf tile subtitle selection {alpha}"),
-            notch::ink_tertiary(),
+            if alpha > 0.06 {
+                notch::ink_secondary()
+            } else {
+                notch::ink_tertiary()
+            },
             wash(notch::accent(), alpha),
             TEXT,
             &mut failures,
@@ -417,14 +466,14 @@ fn every_notch_foreground_background_pairing_is_readable() {
     );
     check_on(
         "shelf highlighted border",
-        notch::accent().alpha(0.72),
+        notch::accent().alpha(notch::TILE_HIGHLIGHTED_BORDER_ALPHA),
         black,
         NON_TEXT,
         &mut failures,
     );
     check_on(
         "shelf selected border",
-        notch::accent().alpha(0.45),
+        notch::accent().alpha(notch::TILE_SELECTED_BORDER_ALPHA),
         black,
         NON_TEXT,
         &mut failures,
@@ -438,35 +487,35 @@ fn every_notch_foreground_background_pairing_is_readable() {
     );
     check_on(
         "shelf page chevron disabled",
-        notch::ink_tertiary().alpha(0.35),
+        notch::ink_tertiary().alpha(notch::DISABLED_INK_ALPHA),
         black,
         NON_TEXT,
         &mut failures,
     );
     check_on(
         "airdrop idle border",
-        notch::accent().alpha(0.24),
+        notch::accent().alpha(notch::AIRDROP_IDLE_BORDER_ALPHA),
         black,
         NON_TEXT,
         &mut failures,
     );
     check_on(
         "airdrop active border",
-        notch::accent().alpha(0.46),
+        notch::accent().alpha(notch::AIRDROP_ACTIVE_BORDER_ALPHA),
         black,
         NON_TEXT,
         &mut failures,
     );
     check_on(
         "airdrop hover border",
-        notch::accent().alpha(0.62),
+        notch::accent().alpha(notch::AIRDROP_HOVER_BORDER_ALPHA),
         black,
         NON_TEXT,
         &mut failures,
     );
     check_on(
         "drop ready rim",
-        notch::ink_primary().alpha(0.22),
+        notch::ink_primary().alpha(notch::DROP_READY_RIM_ALPHA),
         black,
         NON_TEXT,
         &mut failures,
@@ -489,7 +538,10 @@ fn every_notch_foreground_background_pairing_is_readable() {
     for (name, accent) in samples {
         for (surface_name, surface) in [("black", black), ("raised", raised)] {
             for alpha in [0.32, 0.34] {
-                let fill = over(theme::harmonize_artwork_accent(accent, alpha), notch::surface_raised());
+                let fill = over(
+                    theme::harmonize_artwork_accent(accent, alpha),
+                    notch::surface_raised(),
+                );
                 // The fill is a decorative artwork stand-in; the initial is text on it.
                 check_on(
                     &format!("artwork {name} {surface_name} initial {alpha}"),
@@ -505,17 +557,28 @@ fn every_notch_foreground_background_pairing_is_readable() {
         let harmonized = theme::harmonize_artwork_accent(accent, 1.0);
         let mark_ratio = contrast_ratio(srgb(harmonized), black);
         if mark_ratio + 1e-4 < NON_TEXT {
-            failures.push(format!("artwork {name} UI mark: {mark_ratio:.2}:1 < 3.00:1"));
+            failures.push(format!(
+                "artwork {name} UI mark: {mark_ratio:.2}:1 < 3.00:1"
+            ));
         }
     }
 
     // Calendar colour dots are softened EventKit colours on black.
     for (name, color) in [
         ("blue", glance_core::calendar::CalendarColor::DEFAULT_BLUE),
-        ("orange", glance_core::calendar::CalendarColor::DEFAULT_ORANGE),
+        (
+            "orange",
+            glance_core::calendar::CalendarColor::DEFAULT_ORANGE,
+        ),
         ("green", glance_core::calendar::CalendarColor::DEFAULT_GREEN),
-        ("purple", glance_core::calendar::CalendarColor::DEFAULT_PURPLE),
-        ("white", glance_core::calendar::CalendarColor::new(255, 255, 255)),
+        (
+            "purple",
+            glance_core::calendar::CalendarColor::DEFAULT_PURPLE,
+        ),
+        (
+            "white",
+            glance_core::calendar::CalendarColor::new(255, 255, 255),
+        ),
     ] {
         check_on(
             &format!("calendar dot {name}"),
@@ -549,7 +612,10 @@ fn harmonized_artwork_text_meets_aa_for_every_sample() {
     ];
     for accent in samples {
         for alpha in [0.32, 0.34] {
-            let fill = over(theme::harmonize_artwork_accent(accent, alpha), notch::surface_raised());
+            let fill = over(
+                theme::harmonize_artwork_accent(accent, alpha),
+                notch::surface_raised(),
+            );
             let ratio = contrast_ratio(srgb(notch::ink_primary()), fill);
             assert!(
                 ratio >= 4.5,

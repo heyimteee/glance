@@ -3,7 +3,7 @@
 
 #![cfg(target_os = "macos")]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use glance_macos::drop::{
     accepts_drop_payload, drop_cache_root, expanded_layout, export_shelf_file_in,
@@ -55,12 +55,11 @@ fn shelf_exports_are_stable_hard_links_and_orphans_are_pruned() {
         Some(export.clone())
     );
     assert!(
-        export_shelf_file_in(&root, "entry-a", &root.join("missing.png"), "Missing.png")
-            .is_none()
+        export_shelf_file_in(&root, "entry-a", &root.join("missing.png"), "Missing.png").is_none()
     );
 
-    let orphan = export_shelf_file_in(&root, "entry-b", &source, "Pasted Image.png")
-        .expect("second export");
+    let orphan =
+        export_shelf_file_in(&root, "entry-b", &source, "Pasted Image.png").expect("second export");
     retain_exported_paths_in(&root, std::slice::from_ref(&export));
     assert!(export.is_file());
     assert!(!orphan.exists(), "an unkept export directory is removed");

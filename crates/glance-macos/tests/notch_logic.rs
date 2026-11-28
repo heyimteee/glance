@@ -7,9 +7,7 @@
 use glance_core::display::{DisplayGeometry, Rect};
 use glance_core::platform::PlatformEvent;
 use glance_macos::airdrop::{anchor_rect_in_view, is_user_cancelled_error};
-use glance_macos::fullscreen::{
-    RawDisplaySpaces, RawSpaceEntry, parse_managed_display_spaces,
-};
+use glance_macos::fullscreen::{RawDisplaySpaces, RawSpaceEntry, parse_managed_display_spaces};
 use glance_macos::hover::{EdgeWakeEvent, PassiveEdgeTracker};
 
 fn display(uuid: &str, id: u32, primary: bool, frame: Rect) -> DisplayGeometry {
@@ -28,12 +26,7 @@ fn display(uuid: &str, id: u32, primary: bool, frame: Rect) -> DisplayGeometry {
 }
 
 fn macbook() -> DisplayGeometry {
-    display(
-        "MACBOOK",
-        42,
-        true,
-        Rect::new(0.0, 0.0, 1_512.0, 982.0),
-    )
+    display("MACBOOK", 42, true, Rect::new(0.0, 0.0, 1_512.0, 982.0))
 }
 
 #[test]
@@ -91,13 +84,8 @@ fn tracker_initial_sync_and_focus_recheck_cover_parked_and_outside_pointers() {
     assert!(tracker.focus_rect().is_none());
 
     // A display snapshot without a primary falls back to the first display.
-    let external = display(
-        "EXTERNAL",
-        7,
-        false,
-        Rect::new(0.0, 0.0, 1_000.0, 800.0),
-    );
-    let mut fallback = PassiveEdgeTracker::new(&[external], None);
+    let external = display("EXTERNAL", 7, false, Rect::new(0.0, 0.0, 1_000.0, 800.0));
+    let fallback = PassiveEdgeTracker::new(&[external], None);
     assert_eq!(fallback.primary_height(), 800.0);
     assert!(fallback.wake_rect().is_some());
 
@@ -143,7 +131,10 @@ fn appkit_drag_variants_and_mouse_up_emit_balanced_enter_leave() {
 
     // A drag that starts without a baseline is ignored.
     let mut idle = PassiveEdgeTracker::new(&displays, None);
-    assert_eq!(idle.on_left_mouse_dragged_top_down(756.0, 10.0, 1, || true), None);
+    assert_eq!(
+        idle.on_left_mouse_dragged_top_down(756.0, 10.0, 1, || true),
+        None
+    );
 }
 
 #[test]
