@@ -2,7 +2,7 @@
 
 ## Goal Description
 
-Build **Glance v1**, a **macOS-only**, memory- and speed-first dynamic notch & live activity app inspired by [`boring.notch`](file:///home/tristan/dev/boring.notch), engineered on Anomaly's native GPU-rendered Rust UI framework **[Rune](https://github.com/anomalyco/rune)** (`dev` branch, pinned rev `1e56b55d8aadaacdb828268081a56daaea326ef1`).
+Build **Glance v1**, a **macOS-only**, memory- and speed-first dynamic notch & live activity app inspired by [`boring.notch`](file:///home/tristan/dev/boring.notch), engineered on Anomaly's native GPU-rendered Rust UI framework **[Rune](https://github.com/anomalyco/rune)** (pinned rev `81a476506c1b367ae6b24a5d32f8b6a06e51971f` for v1.3.0).
 
 Observed macOS Activity Monitor baseline for `TheBoringNotch`: **365.5 MB** physical memory footprint (5 threads, 556 ports, PID 1426 — excluding its separate `BoringNotchXPCHelper` process and `/usr/bin/perl` `mediaremote-adapter.pl` subprocess).
 
@@ -10,21 +10,35 @@ Glance v1 targets **~16–18 MB cold dormant idle (~22 MB once Rune's fixed 5 MB
 
 ## v1.3.0 Release Delta (2026-11-27)
 
-v1.3 keeps the v1.2 memory, focus and Monochrome contracts and fixes the remaining live-state, entrance, calendar and Shelf gaps:
+v1.3 keeps the v1.2 memory, focus and Monochrome contracts and fixes the remaining live-state, entrance, calendar and Shelf gaps, then closes the memory-attribution work that the v1.2 gate could only report:
 
 | Area | v1.3 decision | Verification |
 | :--- | :--- | :--- |
 | **Grow, not slide** | The overlay canvas is a constant **680 pt** wide in every phase (warm `680×44`, compact `680×52`, expanded `680×220`); only height changes, so the window origin never moves and the proven 680 pt canvas-local grow is what the user sees. The compact pill keeps its `460 pt` silhouette; only the canvas widens. Two extra 2× BGRA drawables cost ~**+0.9 MiB warm / +0.4 MiB compact**; Deep Dormant is unchanged (surface released). | `overlay_grow` (fails on v1.2), `display_geometry`, `monochrome_layout`, headless grow trace. |
 | **Native compact live media** | The compact left wing (time + synth) is rendered by the native AppKit media-time overlay. Time: one coalesced wake per displayed second from the rate-aware clock, in-place text layers, no Metal presents, no new thread. Synth: three seeded Core Animation keyframe bars rendered by the window server; Reduce Motion static. Active only while compact + playing; detached on pause/expand/dormant/battery/auto-hide. | `music` native-sink tests, `media_time`, `media_time_overlay_live`, gate `compact_playing` (zero left-wing presents, ≤1 wake/s). |
-| **Playback clock truth** | A failed provider position read is unknown, never a known `0:00`. A provider-agnostic content key keeps the running clock across Apple Music/Spotify/browser switches; a stale backward sample never rewinds; MediaRemote measurement timestamps apply only within `[0, 10 s]`; the notch-open probe is honoured while the helper streams. | `media_truth`, `playback_clock`, `media_adapter`, live media tests; ADR 0002 amendment. |
+| **Playback clock truth** | A failed provider position read is unknown, never a known `0:00`. A provider-agnostic content key keeps the running clock across Apple Music/Spotify/browser switches, and a stale backward sample never rewinds. The MediaRemote timestamp is the **measurement instant**: because Chromium browsers republish position only on play/seek/pause, its full non-negative age (minutes during normal playback) is applied with playing-time rules — first measured sample uses the full age, a playing sample is capped by the local playing episode plus receipt latency, and a resume after pause counts only transport latency. Measured observations are authoritative in both drift directions; receipt-aged AppleScript samples keep the stale-backward guard; a metadata-only update followed by the first real measured position is a first sample. The notch-open probe is honoured while the helper streams. | `media_truth`, `playback_clock`, `media_adapter`, live media tests; ADR 0002 amendment. |
 | **Calendar access** | Events and Reminders prompts are independent and non-blocking. Each completion/store change re-reads status, recreates the `EKEventStore` and observer, publishes only real status changes, and fetches the week; expanding the notch re-checks status; a refresh never downgrades a grant. | `calendar_bridge`, `calendar_auth`, `calendar_live`. |
+| **Calendar week arrows** | Previous/next-week controls move out of the header and flank the week strip as full-height 24 pt pill buttons (13 pt secondary chevrons, 5% resting / 10% hover fill, radius 7). Day cells share the remaining width; the header keeps kicker/date, count and a 10 pt Today pill that dims to tertiary ink while the current week and today are shown. | `calendar_strip` arrow parentage/edges/height, equal day widths, week dispatch, Today pill states. |
 | **Shelf AirDrop column & tiles** | Full-height `154 pt` AirDrop drop column left; `400 pt` tray of `88 pt` tiles right, four per page, 16 items. Tiles show a 38 pt thumbnail/category icon, title and subtitle; text entries render a bounded-first-line text tile. Drop geometry returns to left-AirDrop/right-Shelf. | `shelf_ui`, `drop`, `drop_geometry`, headless Shelf scenes. |
 | **Image & screenshot paste** | Paste order: file URLs → image data (PNG preferred, TIFF fallback) → text. Image data is size-checked, materialised off-main through the bounded drop cache, content-addressed for dedupe, and staged highlighted; oversized/invalid/cache-full surfaces the rejection badge. | `shelf_image_paste`, `pasteboard_live`. |
 | **Multi-selection & Delete** | Ordered selection set with anchor and lead: plain click replaces, `Cmd`-click toggles, `Shift`-click extends. Dragging a selected tile carries every selected file; `Cmd+C` writes all files/text in one write; `Space` Quick Looks the set. `⌫`/`⌦` removes the selection once with a single save, ignores key repeat, selects a neighbour, never touches originals. | `shelf_selection`, `shelf_ui`, `quicklook_live`, `shelf_files`. |
 | **Hover-scoped `Cmd+V`** | While hover-expanded, one temporary Carbon `Cmd+V` hotkey (no Accessibility permission) routes the bounded clipboard read into the Shelf and switches tab. It is released on pointer leave before the collapse delay and on collapse/dormant/suspend/quit, never registered in background/gate mode, never requests overlay keys, and yields to secure input. | `shelf_paste_hotkey`, `hotkey_live`, gate hover-paste suppression; ADR 0003. |
+| **Native AppKit Settings (#62)** | The Rune/Metal Settings host is replaced by a lazily created, drawn-rect AppKit window: sidebar, three panes, `NSScrollView` document swap, focus chain, Cmd-W/Esc close, appearance restyle and observer/timer teardown. Panes are built on demand and released on close. The Memory pane keeps the settled `Measuring…` sample, per-session peak, resident/CPU/FD telemetry and a separate GPU-driver-pool row, with no periodic repaint. Measured **~38–39 MB** peak/settled and **~38 MB** warm versus **~114 MB** with the Rune host; focus handoff/restore and the 55 MB ceiling are unchanged. | `settings_session`, native Settings live/QA harness, gate `settings_open`/warm/close/reopen, FD delta and focus evidence. |
+| **GPU release & prewarm (#63)** | A one-shot Rune timer fires 3 s after the shell settles into Warm Dormant with no pending reveal, emits `ReleaseGpuSurface`, hides the panel and drops its surface, renderer and Metal device while phase/caches stay WarmDormant. The next hover prewarms during the hover delay through `OverlayHandle::prewarm()` (not a fake show), so the first content frame is a real reveal. Cancelled by hover, compact media, drag-in, Settings, display suspend and force-Deep-Dormant. Measured: idle footprint **18.7 → 14.8 MB**, ~**26 MB** AGX pool returned, released grow **~118 fps** (p50 8.34 / p95 9.42 ms), release parked 12/12, extra reveal p95 inside one frame. | `notch_machine` GPU-release policy, `notch_shell` wake, `GLANCE_PACING_PROBE`, gate `GATE_REVEAL_LATENCY`. |
+| **Memory evidence (#52, #64)** | The gate samples stage-local peaks every 40 ms with `/usr/bin/footprint` category evidence (peak, time-to-peak, settled, transient, time above settled, area), records the one-time startup high-water separately, and runs a 10-cycle fast churn. ImageIO decodes artwork directly to its 176 px display size instead of a full-resolution RGBA frame; malloc-zone relief runs on a short-lived worker off the main thread. Rune's layer budget scales isolated-group targets to two window layers (32 MiB cap) and grows glyph atlas pages on demand. A separate opt-in 20-minute `GLANCE_SOAK` / `--soak` run replays hover/tab/calendar/media/Settings for allocator evidence only and asserts no ceiling. | `StagePeak`/gate-line parsers, artwork fixture + fallback tests, `verify-release-gate.sh --functional`, #64 soak notes. |
 | **Unchanged focus & budgets** | Hover still never requests keys; no new permissions, idle thread or idle CPU. Ceilings stay deep 18 / warm 22 / compact 30 / expanded 46 / Settings 55 MB, post-churn ≤30, churn <2, FD 0, idle CPU <0.05%. The gate adds a compact-playing stage with zero left-wing Metal presents and ≤1 wake per displayed second. | `background`, `focus_evidence`, `gate_mode`, `verify-release-gate.sh --functional`. |
 
+**v1.3 development memory measurements (not final certification).** The native Settings window measured **~38–39 MB** peak/settled (~38 MB warm) against **~114 MB** with the Rune host. #63 returned the **~26 MB** AGX pool and paced released grows at **~118 fps**. The 20-minute #64 soak recorded Malloc Small growing **33 → 39 MB**, a settled footprint of **50.05 MB** and **77.7%** DefaultMallocZone fragmentation; no allocator, trim or GPU-retention experiment beat that floor, so none shipped. These are evidence for v1.4, not release ceilings.
+
 **v1.3.0 final gate — TBD (final gate).** The quiet-host certification on the reference Apple M4 (macOS 27.2.1, real 220 pt notch) records deep **TBD (final gate)**, warm **TBD (final gate)**, compact **TBD (final gate)**, expanded **TBD (final gate)**, Settings open/warm **TBD (final gate)**, post-churn **TBD (final gate)** (churn delta **TBD (final gate)**, FD **TBD (final gate)**), compact-playing presents/wakes/idle CPU **TBD (final gate)**, and `Glance-v1.3.0-arm64.dmg` size/SHA-256 **TBD (final gate)**. The 43-stage focus/cursor/key evidence must remain unchanged.
+
+### Known Issues (v1.3.0)
+
+- **Startup GPU high-water 71–95 MB.** The one-time Metal/AGX shader, binary-archive and drawable pools are paid at launch; the process settles to the dormant footprint. `GATE_STARTUP_PEAK` records it separately and it is not a ceiling.
+- **~0.7 s Settings pane-switch transient ~100 MB.** The native pane document swap plus WindowServer/AppKit caches spike briefly while switching panes; the reading settles immediately and does not accumulate across panes.
+- **Hover GPU-driver pool ~55 MB while the Rune notch draws.** The AGX `Owned physical footprint (unmapped) (graphics)` pool is live only while the Metal overlay draws; it is reclaimable after idle and freed when #63 drops the device.
+- **Malloc fragmentation floor ~50 MB with Metal.** DefaultMallocZone reserves ~60 MB while only ~17 MB is live (77.7% fragmented in the #64 soak); the Metal binary-archive re-parse after a GPU release seeds the small-allocation churn, and `malloc_zone_pressure_relief` cannot return whole pages.
+- **Addressed by the planned v1.4.0 native Core Animation notch**, which removes the Metal device, drawable and AGX pool; the prototype measured **16.44 MB** settled / **16.61 MB** lifetime peak at 120 fps. The v1.3.0 final-gate values remain **TBD (final gate)**.
 
 ## v1.2.0 Release Delta (2026-11-27)
 
@@ -37,7 +51,7 @@ v1.2 keeps the v1 memory architecture, replaces the warm Soft Studio direction w
 | **Native media time** | Native 1 Hz elapsed/seek layer (4 Hz scrubbing), no 15 s Rune scrubber cadence and no full-window repaint. | Native geometry/seek live tests; 0 Rune presents for the row. |
 | **First-frame wake** | Surface prewarm, expanded content on the first grow frame with a rectangular scissor clip, no blank shell, no right-slide collapse. | Wake p50/p95 trace, headless grow/collapse. |
 | **MotionSpec** | One persisted motion spec; animation speed 0.5×–2.0×, separate hover delay, Reduce Motion override. | Motion/speed tests, persisted config. |
-| **Settings truth** | Neutral system light/dark, one `Measuring…` → settled current footprint, movable borderless window, centered AirDrop; Host/Runtime released on close and lazily recreated. | Settings UI/live tests, settled release gate. |
+| **Settings truth** | Neutral system light/dark, one `Measuring…` → settled current footprint, movable borderless window, centered AirDrop; Host/Runtime released on close and lazily recreated. *(v1.3 supersedes the Rune host with the native AppKit window, #62.)* | Settings UI/live tests, settled release gate. |
 | **Focus safety** | Rune `KeyPolicy::Explicit` plus `acceptsFirstMouse`; hover, media, compact and automatic reveals never request keys. Shelf keys only after an explicit Shelf selection; collapse releases them. Settings uses `SettingsFocusSession` to yield/restore the previous app; background gate/live opens use `show()` only. | Focus core/live tests, background gate focus/cursor/key evidence. |
 | **Shelf text & clipboard** | File/Text shelf entries (16 items, 64 KiB/text, 256 KiB total, exact-content dedupe), real file-URL `Cmd+C` with path text fallback, bounded `Cmd+V` staging, paste-into-Shelf, tab switch/highlight. | `shelf_files`, `shelf_ui`, `pasteboard_live`. |
 | **Quick Look** | Native `QLPreviewPanel` for the selected file or a private temp text snippet; Space opens, Space/Escape close, Shelf keys restored, no timer/thread/FD leak. | `shelf_quicklook`, `quicklook_live`. |
@@ -69,11 +83,11 @@ The browser-extension + loopback bridge remains the v1.2 successor; v1.1's adapt
 | Decision | Finalized Choice |
 | :--- | :--- |
 | **Target Platform** | **macOS-only** for v1 (Apple Silicon & Intel, macOS 14+ Sonoma / 15+ Sequoia) — enables tightest binary size, native `metal-backend`, zero cross-platform bloat. |
-| **v1 Feature Scope** | 1. **Notch Shell** (concave `NotchShape`, hover/click expansion, level-27 overlay, click-through outside silhouette, `NSStatusItem` tray)<br>2. **Multi-Monitor Display Switching & Full-Screen Media Auto-Hide** (display UUID targeting, automatic display-switch on connect/disconnect, auto-hide during full-screen media)<br>3. **Music Live Activity + Controls** (native zero-subprocess Apple Music & Spotify, optional lean universal MediaRemote adapter, 180px downscaled art, 16×16 OKLCH tint, `Live<f32>` spectrum & scrubber)<br>4. **Battery Live Activity** (event-driven IOKit charging, percentage, low-power alerts)<br>5. **Lazy Settings + On-Demand `procwatch` Memory View** (`release_gpu_when_closed()`, `ri_phys_footprint`, peak, resident, CPU %, FDs, gauges, unaccounted leak check; sampled on open/Refresh with no periodic repaint)<br>6. **File Shelf** (`on_drop_files`, `drag_out`, JSON bookmark persistence, 16-item bounded LRU QuickLook thumbnail cache)<br>7. **AirDrop & Quick Share** (lazy `NSSharingService` / AirDrop on drop or click, zero startup TIFF caching)<br>8. **Calendar & Reminders** (lazy `EventKit` `EKEventStore` reader for today's events & reminders) |
+| **v1 Feature Scope** | 1. **Notch Shell** (concave `NotchShape`, hover/click expansion, level-27 overlay, click-through outside silhouette, `NSStatusItem` tray)<br>2. **Multi-Monitor Display Switching & Full-Screen Media Auto-Hide** (display UUID targeting, automatic display-switch on connect/disconnect, auto-hide during full-screen media)<br>3. **Music Live Activity + Controls** (native zero-subprocess Apple Music & Spotify, optional lean universal MediaRemote adapter, 176px downscaled art, 16×16 OKLCH tint, `Live<f32>` spectrum & scrubber)<br>4. **Battery Live Activity** (event-driven IOKit charging, percentage, low-power alerts)<br>5. **Lazy Settings + On-Demand `procwatch` Memory View** (native AppKit since v1.3, no Metal host; `ri_phys_footprint`, peak, resident, CPU %, FDs, gauges, unaccounted leak check; sampled on open/Refresh with no periodic repaint)<br>6. **File Shelf** (`on_drop_files`, `drag_out`, JSON bookmark persistence, 16-item bounded LRU QuickLook thumbnail cache)<br>7. **AirDrop & Quick Share** (lazy `NSSharingService` / AirDrop on drop or click, zero startup TIFF caching)<br>8. **Calendar & Reminders** (lazy `EventKit` `EKEventStore` reader for today's events & reminders) |
 | **Deferred to v2 / Out of Scope** | **v2:** Webcam Mirror (`NativeSurface`), Lock Screen SkyLight, trackpad swipe gestures.<br>**Omitted (Not Planned):** System HUD replacement (Volume/Brightness/Backlight `CGEventTap`). *(v1 needs **zero Accessibility** and **zero Camera** permissions.)* |
 | **Idle Strategy** | **Tier 0 Dormant Mode + Instant Wake** (Two-stage: Warm Dormant `alpha=0` with 0.4 ms wake → Deep Dormant GPU park after 60 s quiet at ~16–18 MB cold (~22 MB once Rune atlases are warm)). |
-| **Build & Profile Host** | **Verified via `ssh macbook`**: Apple M4 (`arm64`), macOS `27.2.1`, full Xcode + `metal` compiler, `rsync`, active `console` GUI session. Currently has `rustc 1.99.1` with `1.100.0` (latest stable, 2026-11-09) available via `rustup update stable`. Code edited locally in `/home/tristan/dev/glance`, synced via `rsync` to `macbook:~/dev/glance` for builds, headless Metal snapshots, and live `procwatch` profiling. |
-| **Rust Toolchain** | **Rust `1.100.0` (latest stable, Edition 2024)** pinned in workspace `rust-toolchain.toml` (`rust-version = "1.100"`). Note: `anomalyco/rune` currently pins `1.99.1` (set Nov 6, 3 days before `1.100.0` shipped) with zero reported `1.100.0` issues and Cargo compiles git deps with `--cap-lints=allow`. Execution Step 0 updates `macbook` to `1.100.0` and smoke-checks `rune` (`metal-backend`) compilation before proceeding (falling back to `1.99.1` only if an upstream compiler breakage surfaces). |
+| **Build & Profile Host** | **Verified via `ssh macbook`**: Apple M4 (`arm64`), macOS `27.2.1`, full Xcode + `metal` compiler, `rsync`, active `console` GUI session. The reference Mac runs `rustc 1.100.0`; code is edited locally, synced via `rsync` to `macbook:~/dev/glance-v13/<worktree>` for builds, headless Metal snapshots, and live `procwatch` profiling. |
+| **Rust Toolchain** | **Rust `1.100.0` (latest stable, Edition 2024)** pinned in workspace `rust-toolchain.toml` (`rust-version = "1.100"`). The v1.3.0 tree builds, tests and clippy-checks cleanly on the reference Mac with `1.100.0`; Rune git dependencies compile with `--cap-lints=allow`. |
 
 ---
 
@@ -101,7 +115,7 @@ Grounded directly in Rune's `dev` internals (`metal-backend`, `ATLAS_START_ROWS 
 | Rune native Metal device + precompiled `uber_native.metallib` | 0–4.0 MB | 8.0 MB | 8.5 MB | 9.0 MB |
 | `CAMetalLayer` drawables (2× Retina, BGRA8, double-buffered) | 0.0 MB | 0.5 MB | 0.5 MB | 4.3 MB |
 | Glyph atlas (`2048×256` R8, lazy growth; no `embedded-fonts`) | 0.0 MB | 0.5 MB | 0.5 MB | 0.5–1.0 MB |
-| Image atlas (`1024×128` RGBA; 180px art + max 16×96px thumbs) | 0.0 MB | 0.5 MB | 0.5 MB | 1.0–1.5 MB |
+| Image atlas (`1024×128` RGBA; 176px art + max 16×96px thumbs) | 0.0 MB | 0.5 MB | 0.5 MB | 1.0–1.5 MB |
 | State, Taffy layout tree, springs, shelf bookmarks, EventKit cache | 2.0 MB | 2.5 MB | 2.5 MB | 4.0–5.5 MB |
 | Allocator / Metal driver / IOSurface alignment headroom | 5.0–7.0 MB | 3.0–5.0 MB | 4.0–7.0 MB | 6.0–10.0 MB |
 | **Measured Apple M4 v1.0.0 (`ri_phys_footprint`)** | **16.5 MB** | **19.5 MB** | **23.3 MB** | **43.3 MB** |
@@ -115,11 +129,13 @@ Grounded directly in Rune's `dev` internals (`metal-backend`, `ATLAS_START_ROWS 
 >
 > **v1.1.0 gate note (\*):** measured on the long-running loaded reference Mac (macOS 27.2.1, built-in Liquid Retina XDR) after the #17 memory rebuild: deep **16.6 MB**, warm **20.5 MB**, compact **25.24 MB**, expanded **44.91 MB**, Settings open **42.92 MB** / warm **43.47 MB**, with the Settings dirty-graphics check under **15 MB**. Deep, warm, compact and expanded pass their v1 ceilings. The 10-cycle post-churn warmed-deep sample drifted to **34.30 MB** (ceiling 30) under host load in that pre-release run; v1.1.0 subsequently shipped. The v1.3.0 final gate is the current acceptance and uses the settled quiet-host contract. Ceilings and thresholds are unchanged.
 
-### Settings window open (v1.1 / v1.2 settle)
+### Settings window open (v1.1 / v1.2 settle, v1.3 native)
 
 Measured **42.92 MB** on open and **43.47 MB** on warm reopen with the on-demand Memory tab sample — both under the 55 MB Settings-open ceiling, with dirty graphics below 15 MB — down from **143–173 MB** with the old 1 s telemetry repaint loop. The immediate sample on open still feeds the lifetime peak and subsystem gauges, but it is **not** shown as `CURRENT FOOTPRINT`: the tab renders a neutral `Measuring…` until exactly one one-shot settle sample at ~2.5 s publishes the settled value. Refresh, Trim & Park and tab changes sample on demand and show their immediate value; no periodic frame keeps the visible window's compositor pages dirty. The closed residual stays **≤30 MB**; General/Media tabs were already **~41 MB**.
 
 That settle frame is a full Rune/Metal frame and leaves a transient AGX/compositor pool (~97 MB on the reference M4), which reclaims by ~5.8 s. On v1.2 integration the gate's old 2.8 s read still recorded **139/140 MB** (`settings_open`/warm) even though the UI showed the settled ~42 MB; removing the settle sample measured **41.70/44.02 MB**, confirming the pool — not resident or heap — was the delta. The gate now samples Settings first/warm, compact and expanded at **≥14 s** with a second reading 2 s later (≤1 MB spread), after the first-paint graphics/IOAccelerator pool releases, and asserts the **displayed** value (cross-thread from the UI) is settled and ≤55 MB. The 55 MB ceiling, 46 MB expanded ceiling and ≤15 MB dirty check are unchanged.
+
+**v1.3 native AppKit Settings (#62).** The Rune settle frame disappeared with the Rune host: the native window measured **~38–39 MB** peak/settled and **~38 MB** warm versus **~114 MB** with Rune. The `Measuring…` → one-shot 2.5 s settle contract is unchanged, the 1 Hz light refresh is opt-in and scoped to the key window, and closing the window releases its panes with no Metal device to tear down. A pane switch can show a **~0.7 s transient around 100 MB** while AppKit swaps the pane document and WindowServer caches; it settles immediately (see Known Issues).
 
 The Memory tab rates its footprint against the **55 MB Settings-open budget** for the cockpit badge, bar and health, because this window is part of what it measures. The notch phase stays visible as a separate `Notch: Deep Dormant` badge; comparing ~43 MB against Deep Dormant's 18 MB no longer shows a false clay over-budget bar.
 
@@ -132,7 +148,7 @@ The Memory tab rates its footprint against the **55 MB Settings-open budget** fo
 ```mermaid
 flowchart TD
     APP["glance-app (macOS Binary Entrypoint + procwatch + Bundle Scripts)"]
-    UI["glance-ui (Rune Views: NotchShell, Compact, Home, Shelf, Calendar, Settings+Procwatch)"]
+    UI["glance-ui (Rune Views: NotchShell, Compact, Home, Shelf, Calendar)"]
     CORE["glance-core (Pure State Machines, Media/Battery/Shelf/Calendar Models, Image Downscaler)"]
     MAC["glance-macos (objc2-app-kit/FFI: Tray, Hover, Display, Media, Battery, QuickLook, AirDrop, EventKit)"]
     RUNE["anomalyco/rune (metal-backend, default-features=false)"]
@@ -157,7 +173,7 @@ sequenceDiagram
     participant GPU as Native Metal (1 Draw Call)
 
     OS->>BG: DistributedNotification / IOKit Battery / EKEventStoreChanged / Global Edge Hover / Drag
-    BG->>BG: Deduplicate + Downscale Art (180x180) + 16x16 OKLCH Color / Bounded 96x96 Thumbs
+    BG->>BG: Deduplicate + Downscale Art (176x176) + 16x16 OKLCH Color / Bounded 96x96 Thumbs
     BG->>Loop: Push compact Event + wake()
     Loop->>Loop: State Machine transition (rune::machine)
     alt High-frequency value (Spectrum bars, playback scrubber)
@@ -252,7 +268,7 @@ stateDiagram-v2
 
 #### [NEW] `crates/glance-core/src/media.rs`
 - `TrackState`, `PlaybackStatus`, pure-math elapsed position estimator (`elapsed + (now - ts) * rate`, zero timers when paused or closed).
-- `downscale_cover_art(bytes: &[u8]) -> Option<DownscaledArt>`: decodes JPEG/PNG, resizes to max `180×180` RGBA (`126 KB` hard cap), computes OKLCH dominant/average tint on a `16×16` downsample (`1 KB`), drops source bytes immediately.
+- `downscale_cover_art(bytes: &[u8]) -> Option<DownscaledArt>`: decodes JPEG/PNG, resizes to max `176×176` RGBA (`126 KB` hard cap), computes OKLCH dominant/average tint on a `16×16` downsample (`1 KB`), drops source bytes immediately.
 
 #### [NEW] `crates/glance-core/src/shelf.rs`
 - `ShelfStore` holding `ShelfItem` entries (file path, security-scoped bookmark bytes, display name, file size, MIME/UTI category).
@@ -330,9 +346,9 @@ All native integrations run in-process via `objc2` / direct C FFI — **zero XPC
   - Left: **AirDrop drop zone** (`on_drop_files` + `on_drop_hover` highlight → invokes `glance-macos::airdrop` immediately on drop).
   - Right: **File Tray** with `.drag_out(...)` support (drag files straight out of Glance into Finder/Slack/Mail), 96px LRU thumbnails, right-click native `PopupMenu` (AirDrop, Share, Reveal in Finder, Remove).
 
-#### [NEW] `crates/glance-ui/src/settings.rs`
-- Secondary `App::window` created with `visible: false` and **`release_gpu_when_closed()`** (0 MB GPU cost when closed).
-- Tabs: **General** (display target, hover delay, deep-dormant timer, screen-capture exclusion), **Media & Calendar** (music backend, calendar selection), and **Memory & Performance** (on-demand `procwatch::snapshot()` telemetry sampled on open, once at ~2.5 s settle, and on Refresh: Current Footprint MB, Lifetime Peak MB, Resident MB, CPU %, Open FDs, per-subsystem `Gauge` breakdown, Unaccounted bytes, and one-click "Force Deep Dormant / Trim Caches" button). The window is explicitly movable (`setMovable` + background movement) with a full-width drag header.
+#### [MOVED] Settings window (`crates/glance-macos/src/settings_window.rs`, v1.3)
+- v1.2 built this as `crates/glance-ui/src/settings.rs` on a hidden Rune `App::window` with `release_gpu_when_closed()`. v1.3 (#62) removed that host entirely: Settings is now a lazily created native AppKit window (objc2) with no Rune/Metal device, `NSScrollView` pane documents built on demand and released on close. Measured ~38–39 MB open/settled versus ~114 MB with the Rune host.
+- Tabs: **General** (display target, hover delay, deep-dormant timer, screen-capture exclusion), **Media & Calendar** (music backend, calendar selection), and **Memory & Performance** (on-demand `procwatch::snapshot()` telemetry sampled on open, once at ~2.5 s settle, and on Refresh: Current Footprint MB, per-session Peak MB, Resident MB, CPU %, Open FDs, per-subsystem `Gauge` breakdown, separate GPU driver pool, Unaccounted bytes, and one-click "Force Deep Dormant / Trim Caches" button). The window is movable (`setMovable` + background movement) with a full-width drag header.
 
 ---
 
@@ -371,7 +387,7 @@ ssh macbook 'export PATH="$HOME/.cargo/bin:$PATH"; cd ~/dev/glance && \
   cargo run -p glance-app --features dev-tooling -- --scene settings-memory --snap target/snaps/settings-memory.png'
 rsync -az macbook:~/dev/glance/target/snaps/ /home/tristan/dev/glance/.snaps/
 ```
-- Assert all `NotchPhase` transitions (Warm/Deep Dormant, Compact, Expanded), `downscale_cover_art` `<= 180×180` cap, `ThumbnailCache` 16-item LRU eviction, exact `.hit()` bounding boxes in `--tree` JSON, and visually inspect the pulled Metal PNGs.
+- Assert all `NotchPhase` transitions (Warm/Deep Dormant, Compact, Expanded), `downscale_cover_art` `<= 176×176` cap, `ThumbnailCache` 16-item LRU eviction, exact `.hit()` bounding boxes in `--tree` JSON, and visually inspect the pulled Metal PNGs.
 
 ### 2. Live macOS `procwatch` + `footprint` Gate (Apple M4 `macbook`)
 ```bash
