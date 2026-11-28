@@ -30,7 +30,7 @@ v1.3 keeps the v1.2 memory, focus and Monochrome contracts and fixes the remaini
 
 **v1.3 development memory measurements (not final certification).** The native Settings window measured **~38–39 MB** peak/settled (~38 MB warm) against **~114 MB** with the Rune host. #63 returned the **~26 MB** AGX pool and paced released grows at **~118 fps**. The 20-minute #64 soak recorded Malloc Small growing **33 → 39 MB**, a settled footprint of **50.05 MB** and **77.7%** DefaultMallocZone fragmentation; no allocator, trim or GPU-retention experiment beat that floor, so none shipped. These are evidence for v1.4, not release ceilings.
 
-**v1.3.0 final gate — TBD (final gate).** The quiet-host certification on the reference Apple M4 (macOS 27.2.1, real 220 pt notch) records deep **TBD (final gate)**, warm **TBD (final gate)**, compact **TBD (final gate)**, expanded **TBD (final gate)**, Settings open/warm **TBD (final gate)**, post-churn **TBD (final gate)** (churn delta **TBD (final gate)**, FD **TBD (final gate)**), compact-playing presents/wakes/idle CPU **TBD (final gate)**, and `Glance-v1.3.0-arm64.dmg` size/SHA-256 **TBD (final gate)**. The 43-stage focus/cursor/key evidence must remain unchanged.
+**v1.3.0 final gate — certified at `00cb027` (ticket/61-release).** The quiet-host certification on the reference Apple M4 (macOS 27.2.1, real 220 pt notch) records deep **12.05 MB**, warm **12.05 MB**, compact **18.99 MB**, expanded **30.63 MB**, Settings open **26.24 MB** / warm **24.78 MB**, post-churn **21.25 MB** (churn delta **-0.38 MB**, FD **0**), compact-playing presents/wakes/idle CPU **0 / 0 / 0.0314%**, and `Glance-v1.3.0-arm64.dmg` **11 MB** / SHA-256 `7273c8ef2530684aaa063b8fdd0610142abd56d575b50ca6ba61617685c84bc4`. Advisory evidence: startup high-water **66.94 MB** (settles to 12.58 MB), per-stage peaks warm **67.50 MB**, compact **75.30 MB**, expanded **88.36 MB**, post-churn **113.61 MB**, reveal latency p50 **254.40 ms** / p95 **256.36 ms**. The 43-stage focus/cursor/key evidence remained unchanged.
 
 ### Known Issues (v1.3.0)
 
@@ -38,7 +38,7 @@ v1.3 keeps the v1.2 memory, focus and Monochrome contracts and fixes the remaini
 - **~0.7 s Settings pane-switch transient ~100 MB.** The native pane document swap plus WindowServer/AppKit caches spike briefly while switching panes; the reading settles immediately and does not accumulate across panes.
 - **Hover GPU-driver pool ~55 MB while the Rune notch draws.** The AGX `Owned physical footprint (unmapped) (graphics)` pool is live only while the Metal overlay draws; it is reclaimable after idle and freed when #63 drops the device.
 - **Malloc fragmentation floor ~50 MB with Metal.** DefaultMallocZone reserves ~60 MB while only ~17 MB is live (77.7% fragmented in the #64 soak); the Metal binary-archive re-parse after a GPU release seeds the small-allocation churn, and `malloc_zone_pressure_relief` cannot return whole pages.
-- **Addressed by the planned v1.4.0 native Core Animation notch**, which removes the Metal device, drawable and AGX pool; the prototype measured **16.44 MB** settled / **16.61 MB** lifetime peak at 120 fps. The v1.3.0 final-gate values remain **TBD (final gate)**.
+- **Addressed by the planned v1.4.0 native Core Animation notch**, which removes the Metal device, drawable and AGX pool; the prototype measured **16.44 MB** settled / **16.61 MB** lifetime peak at 120 fps. The v1.3.0 final-gate values are certified above.
 
 ## v1.2.0 Release Delta (2026-11-27)
 
@@ -120,7 +120,7 @@ Grounded directly in Rune's `dev` internals (`metal-backend`, `ATLAS_START_ROWS 
 | Allocator / Metal driver / IOSurface alignment headroom | 5.0–7.0 MB | 3.0–5.0 MB | 4.0–7.0 MB | 6.0–10.0 MB |
 | **Measured Apple M4 v1.0.0 (`ri_phys_footprint`)** | **16.5 MB** | **19.5 MB** | **23.3 MB** | **43.3 MB** |
 | **Measured Apple M4 v1.1.0 (helper off, loaded long-running Mac, 2026-11-25)** | **16.6 MB** | **20.5 MB** | **25.2 MB** | **44.9 MB** |
-| **Measured Apple M4 v1.3.0 (quiet-host final gate, 680 pt fixed canvas)** | **TBD (final gate)** | **TBD (final gate)** | **TBD (final gate)** | **TBD (final gate)** |
+| **Measured Apple M4 v1.3.0 (quiet-host final gate at `00cb027`, 680 pt fixed canvas)** | **12.05 MB** | **12.05 MB** | **18.99 MB** | **30.63 MB** |
 | **Wake-to-Visible Latency** | **~15–30 ms** | **~0.4 ms** | **0 ms (live)** | **0 ms (live)** |
 | **Savings vs. TheBoringNotch (365.5 MB)** | **-95% to -97%** | **-94%** | **-92% to -94%** | **-89% to -92%** |
 
