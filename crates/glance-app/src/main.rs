@@ -96,10 +96,6 @@ fn settings_displayed_mb(settings_slot: &SettingsWindowSlot) -> Option<f64> {
     settings_status(settings_slot).and_then(|status| status.displayed_mb())
 }
 
-/// Cross-thread mirror of whether the native Settings window is open. The controller owns the
-/// real state; this flag only tells the notch whether to pause its short GPU release.
-static SETTINGS_VISIBLE: AtomicBool = AtomicBool::new(false);
-
 /// Cross-thread mirror of whether the native Settings window exists. `true` until a window is
 /// created, set `true` by the close callback, and set `false` on the next lazy open.
 static SETTINGS_HOST_CLOSED: AtomicBool = AtomicBool::new(true);
@@ -109,23 +105,6 @@ static SETTINGS_HOST_CLOSE_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// Monotonic identity of each lazily created Settings window.
 static SETTINGS_WINDOW_GENERATION: AtomicU64 = AtomicU64::new(0);
-
-thread_local! {
-    /// The notch overlay handle, so Settings visibility can pause/resume the short GPU release
-    /// without threading a handle through every Settings callback.
-    static ACTIVE_OVERLAY: RefCell<Option<OverlayHandle<NotchShellState>>> = const { RefCell::new(None) };
-}
-
-/// Tells the notch whether Settings is open.
-fn publish_settings_visibility(open: bool) {
-    let overlay =
-        ACTIVE_OVERLAY.with(|slot| slot.try_borrow().ok().and_then(|guard| guard.clone()));
-    if let Some(overlay) = overlay {
-        overlay.update(move |state, tx| {
-            let _ = state.dispatch(PlatformEvent::SettingsVisibilityChanged { open }, tx);
-        });
-    }
-}
 
 #[cfg(target_os = "macos")]
 type CalendarSlot = Arc<Mutex<Option<glance_macos::calendar::LazyEventKitAdapter>>>;
@@ -1160,22 +1139,30 @@ fn sync_open_settings_from_overlay(
     });
 }
 
+/// Harness entry is explicit: `--glance-harness=<name>` must be on the command line before
+/// its env trigger can start anything. A stray environment variable can never turn the
+/// shipped app into a gate, soak or QA harness.
+fn harness_active(name: &str) -> bool {
+    std::env::args().any(|arg| arg == format!("--glance-harness={name}"))
+}
+
 /// The process-wide background/gate policy (#48).
 ///
 /// `GLANCE_BACKGROUND` covers live harnesses. The release gate implies background mode too, so
 /// a gate launched with only `GLANCE_RELEASE_GATE` / `GLANCE_GATE_MODE` is still show-only and
 /// key-free. A foreground user run leaves both signals unset.
 fn pacing_probe_enabled() -> bool {
-    std::env::var_os("GLANCE_PACING_PROBE").is_some()
+    harness_active("pacing") && std::env::var_os("GLANCE_PACING_PROBE").is_some()
 }
 
 fn background_mode() -> BackgroundMode {
     let qa_background = std::env::args().any(|arg| arg == "--settings-qa-background");
     BackgroundMode::from_signals(
         std::env::var_os("GLANCE_BACKGROUND").is_some() || qa_background,
-        std::env::var_os("GLANCE_RELEASE_GATE").is_some()
-            || std::env::var_os("GLANCE_GATE_MODE").is_some()
-            || std::env::var_os("GLANCE_SOAK").is_some(),
+        (harness_active("release-gate")
+            && (std::env::var_os("GLANCE_RELEASE_GATE").is_some()
+                || std::env::var_os("GLANCE_GATE_MODE").is_some()))
+            || (harness_active("soak") && std::env::var_os("GLANCE_SOAK").is_some()),
     )
 }
 
@@ -1296,10 +1283,8 @@ fn open_or_focus_settings_from_overlay(
             // Cooperatively hand activation back to the app Settings was opened from. A user
             // switch already invalidated the session, so this is a no-op in that case.
             glance_macos::focus::end_settings_focus();
-            SETTINGS_VISIBLE.store(false, Ordering::Relaxed);
             SETTINGS_HOST_CLOSED.store(true, Ordering::Relaxed);
             SETTINGS_HOST_CLOSE_COUNT.fetch_add(1, Ordering::Relaxed);
-            publish_settings_visibility(false);
             if let Ok(mut guard) = close_slot.lock() {
                 *guard = None;
             }
@@ -1329,7 +1314,6 @@ fn open_or_focus_settings_from_overlay(
             glance_macos::settings_window::last_position(),
         ) {
             Ok(status) => {
-                SETTINGS_VISIBLE.store(true, Ordering::Relaxed);
                 SETTINGS_HOST_CLOSED.store(false, Ordering::Relaxed);
                 if let Ok(mut guard) = slot.lock() {
                     *guard = Some(OpenSettingsWindow { status });
@@ -1344,7 +1328,6 @@ fn open_or_focus_settings_from_overlay(
             }
         }
     });
-    publish_settings_visibility(true);
 }
 
 fn load_runtime_shelf_store() -> Option<Arc<ShelfStore>> {
@@ -1530,6 +1513,18 @@ fn wire_overlay_command_sink(
             });
             #[cfg(not(target_os = "macos"))]
             let _ = enabled;
+        }
+        PlatformCommand::SetPassiveEdgeFocus(focus) => {
+            #[cfg(target_os = "macos")]
+            EDGE_MONITOR.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut()
+                    && let Some(monitor) = guard.as_mut()
+                {
+                    monitor.set_focus_rect(focus);
+                }
+            });
+            #[cfg(not(target_os = "macos"))]
+            let _ = focus;
         }
         PlatformCommand::RequestOverlayKeys => {
             cmd_phase.store(encode_phase(NotchPhase::ExpandedNotch), Ordering::Relaxed);
@@ -2162,9 +2157,6 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
             .set_config(effective_notch_config);
     }
     let overlay = app.overlay(configured, initial_state);
-    ACTIVE_OVERLAY.with(|slot| {
-        *slot.borrow_mut() = Some(overlay.clone());
-    });
     #[cfg(target_os = "macos")]
     {
         if let Ok(mut guard) = drop_overlay_slot.lock() {
@@ -2234,21 +2226,31 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
     // the audited light/dark pane set at 720 and 1100 pt, closes it, and quits. Never enabled in
     // normal runs.
     #[cfg(target_os = "macos")]
-    let qa_dir = std::env::var("GLANCE_SETTINGS_QA_DIR").ok().or_else(|| {
-        let args: Vec<String> = std::env::args().collect();
-        args.iter()
-            .position(|arg| arg == "--settings-qa-dir")
-            .and_then(|index| args.get(index + 1).cloned())
-    });
+    let settings_qa = harness_active("settings-qa");
     #[cfg(target_os = "macos")]
-    let measure_settings = std::env::var_os("GLANCE_SETTINGS_MEASURE").is_some();
+    let qa_dir = settings_qa
+        .then(|| {
+            std::env::var("GLANCE_SETTINGS_QA_DIR").ok().or_else(|| {
+                let args: Vec<String> = std::env::args().collect();
+                args.iter()
+                    .position(|arg| arg == "--settings-qa-dir")
+                    .and_then(|index| args.get(index + 1).cloned())
+            })
+        })
+        .flatten();
     #[cfg(target_os = "macos")]
-    let qa_state = std::env::var("GLANCE_SETTINGS_QA_STATE").ok().or_else(|| {
-        let args: Vec<String> = std::env::args().collect();
-        args.iter()
-            .position(|arg| arg == "--settings-qa-state")
-            .and_then(|index| args.get(index + 1).cloned())
-    });
+    let measure_settings = settings_qa && std::env::var_os("GLANCE_SETTINGS_MEASURE").is_some();
+    #[cfg(target_os = "macos")]
+    let qa_state = settings_qa
+        .then(|| {
+            std::env::var("GLANCE_SETTINGS_QA_STATE").ok().or_else(|| {
+                let args: Vec<String> = std::env::args().collect();
+                args.iter()
+                    .position(|arg| arg == "--settings-qa-state")
+                    .and_then(|index| args.get(index + 1).cloned())
+            })
+        })
+        .flatten();
     #[cfg(target_os = "macos")]
     if let Some(dir) = qa_dir {
         let qa_overlay = overlay.clone();
@@ -2882,19 +2884,24 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
         spawn_startup_shelf_loader(store, overlay.clone());
     }
 
-    if std::env::var_os("GLANCE_RELEASE_GATE").is_some() {
+    if harness_active("release-gate") && std::env::var_os("GLANCE_RELEASE_GATE").is_some() {
         spawn_release_gate(overlay, app_handle, settings_slot);
-    } else if std::env::var_os("GLANCE_SOAK").is_some() {
+    } else if harness_active("soak") && std::env::var_os("GLANCE_SOAK").is_some() {
         spawn_soak(overlay, app_handle, settings_slot);
-    } else if std::env::var_os("GLANCE_PACING_PROBE").is_some() {
+    } else if pacing_probe_enabled() {
         spawn_pacing_probe(overlay, app_handle);
-    } else if std::env::var_os("GLANCE_COMPACT_LIVE_PROBE").is_some() {
+    } else if harness_active("compact-live")
+        && std::env::var_os("GLANCE_COMPACT_LIVE_PROBE").is_some()
+    {
         spawn_compact_live_probe(overlay);
-    } else if std::env::var_os("GLANCE_MEDIA_TIME_PROBE").is_some() {
+    } else if harness_active("media-time") && std::env::var_os("GLANCE_MEDIA_TIME_PROBE").is_some()
+    {
         spawn_media_time_probe(overlay, app_handle);
-    } else if std::env::var_os("GLANCE_DORMANT_PROBE").is_some() {
+    } else if harness_active("dormant") && std::env::var_os("GLANCE_DORMANT_PROBE").is_some() {
         spawn_dormant_probe(overlay, app_handle);
-    } else if let Some(trials) = wake_autopilot_trials() {
+    } else if harness_active("wake-autopilot")
+        && let Some(trials) = wake_autopilot_trials()
+    {
         spawn_wake_autopilot(overlay, app_handle, trials);
     }
 }
@@ -4281,7 +4288,7 @@ fn spawn_release_gate(
                 let ov_win = overlay.window_number();
                 let ov_surf = overlay.surface_description().is_some();
                 let stats = overlay.surface_stats();
-                let set_win = SETTINGS_VISIBLE.load(Ordering::Relaxed);
+                let set_win = settings_visible(&settings_slot);
                 println!(
                     "GATE_STAGE stage={stage} pid={pid} footprint_mb={:.2} peak_mb={:.2} resident_mb={:.2} fds={} heap_mb={:.2} art_b={} shelf_b={} ov_win={ov_win:?} ov_surf={ov_surf} set_win={set_win:?} pres={} redr={} wakes={} pace={}",
                     mb(snap.footprint),
@@ -4439,7 +4446,7 @@ fn spawn_release_gate(
                     "GATE_SETTINGS_HOST stage={stage} closed={} close_count={close_count} close_delta={close_delta} slot_open={} visible={} generation={} closed_ms={}",
                     SETTINGS_HOST_CLOSED.load(Ordering::Relaxed),
                     settings_slot_open(slot),
-                    SETTINGS_VISIBLE.load(Ordering::Relaxed),
+                    settings_visible(slot),
                     SETTINGS_WINDOW_GENERATION.load(Ordering::Relaxed),
                     closed_ms.map_or_else(|| String::from("timeout"), |ms| ms.to_string()),
                 );
@@ -4547,14 +4554,16 @@ fn spawn_release_gate(
             } else {
                 0.0
             };
+            let compact_play_timer = glance_macos::media_time::compact_timer_armed();
             let compact_play_ok = compact_play_n1.compact
                 && compact_play_n1.visible
                 && compact_play_n1.synth_animating == 3
                 && compact_play_presents == 0
                 && compact_play_wakes <= compact_play_seconds.ceil() as u64 + 2
-                && compact_play_updates + 1 >= compact_play_seconds.floor() as u64;
+                && compact_play_updates + 1 >= compact_play_seconds.floor() as u64
+                && compact_play_timer;
             println!(
-                "GATE_COMPACT_PLAYING stage=compact_playing seconds={compact_play_seconds:.2} presents={compact_play_presents} redraws={compact_play_redraws} wakes={compact_play_wakes} updates={compact_play_updates} synth_bars={} compact={} visible={} idle_cpu_pct={compact_play_cpu_pct:.4} footprint_mb={:.2} ok={compact_play_ok}",
+                "GATE_COMPACT_PLAYING stage=compact_playing seconds={compact_play_seconds:.2} presents={compact_play_presents} redraws={compact_play_redraws} wakes={compact_play_wakes} updates={compact_play_updates} timer={compact_play_timer} synth_bars={} compact={} visible={} idle_cpu_pct={compact_play_cpu_pct:.4} footprint_mb={:.2} ok={compact_play_ok}",
                 compact_play_n1.synth_animating,
                 compact_play_n1.compact,
                 compact_play_n1.visible,
@@ -4650,6 +4659,10 @@ fn spawn_release_gate(
                 let _ = state.dispatch(PlatformEvent::EscapePressed, tx);
             });
             std::thread::sleep(Duration::from_millis(120));
+            println!(
+                "GATE_COMPACT_TIMER stage=compact_cleared armed={}",
+                glance_macos::media_time::compact_timer_armed()
+            );
             overlay.update(|state, tx| {
                 let _ = state.dispatch(PlatformEvent::ForceDeepDormant, tx);
             });
@@ -4659,6 +4672,10 @@ fn spawn_release_gate(
             std::thread::sleep(Duration::from_millis(400));
             let before_settings = snap_now();
             checkpoint("deep_dormant_pre_settings", &before_settings);
+            println!(
+                "GATE_COMPACT_TIMER stage=deep_dormant_pre_settings armed={}",
+                glance_macos::media_time::compact_timer_armed()
+            );
             focus_probe.check("deep_dormant_pre_settings");
 
             let settings_open_start = Instant::now();
@@ -4732,6 +4749,10 @@ fn spawn_release_gate(
             let settings_first_delta_mb =
                 mb(after_settings.footprint) - mb(before_settings.footprint);
             checkpoint("settings_closed", &after_settings);
+            println!(
+                "GATE_COMPACT_TIMER stage=settings_closed armed={}",
+                glance_macos::media_time::compact_timer_armed()
+            );
             focus_probe.check("settings_closed");
 
             // Second open of the native Settings window. The window, its AppKit views and its
@@ -4828,7 +4849,7 @@ fn spawn_release_gate(
                     });
                     let open_wait = Instant::now();
                     while open_wait.elapsed() < Duration::from_secs(2) {
-                        let ready = SETTINGS_VISIBLE.load(Ordering::Relaxed);
+                        let ready = settings_visible(&settings_slot);
                         if ready {
                             break;
                         }
@@ -4907,6 +4928,10 @@ fn spawn_release_gate(
             std::thread::sleep(Duration::from_millis(800));
             let final_snap = snap_now();
             checkpoint("post_churn_deep_dormant", &final_snap);
+            println!(
+                "GATE_COMPACT_TIMER stage=post_churn_deep_dormant armed={}",
+                glance_macos::media_time::compact_timer_armed()
+            );
             focus_probe.check("post_churn_deep_dormant");
 
             let deep_dormant_final_mb = mb(final_snap.footprint);
@@ -5057,7 +5082,6 @@ fn spawn_release_gate(
             let mut release_latency_ms = Vec::with_capacity(REVEAL_TRIALS);
             let mut release_parked = 0usize;
             overlay.update(|state, tx| {
-                let _ = state.dispatch(PlatformEvent::SettingsVisibilityChanged { open: false }, tx);
                 let _ = state.dispatch(PlatformEvent::MediaPlaybackCleared, tx);
                 let _ = state.dispatch(PlatformEvent::PointerLeftNotch, tx);
                 let _ = state.dispatch(PlatformEvent::EscapePressed, tx);
@@ -5112,7 +5136,6 @@ fn spawn_release_gate(
                 // Release path: collapse, let the product's short timer hide and drop the
                 // device, then hover exactly as a user would after the idle window.
                 overlay.update(|state, tx| {
-                    let _ = state.dispatch(PlatformEvent::SettingsVisibilityChanged { open: false }, tx);
                     let _ = state.dispatch(PlatformEvent::EscapePressed, tx);
                     let _ = state.dispatch(PlatformEvent::PointerLeftNotch, tx);
                 });
@@ -5286,37 +5309,8 @@ fn spawn_release_gate(
     }
 }
 
-/// Re-execs the app once with the system allocator's space-efficient mode.
-///
-/// libmalloc reads `MallocSpaceEfficient` during process start, before `main`, so an ordinary
-/// `setenv` is too late: the flag keeps per-thread magazines small and returns the freed
-/// Settings/overlay pages that otherwise stay resident as zone fragmentation. The exec keeps
-/// the same PID and bundle identity (TCC and LaunchServices), and the guard stops a loop.
-#[cfg(target_os = "macos")]
-fn ensure_space_efficient_allocator() {
-    use std::os::unix::process::CommandExt;
-
-    const REEXEC: &str = "GLANCE_SPACE_EFFICIENT_ALLOCATOR";
-    if std::env::var_os(REEXEC).is_some() {
-        return;
-    }
-    let Ok(executable) = std::env::current_exe() else {
-        return;
-    };
-    let mut command = std::process::Command::new(executable);
-    command
-        .args(std::env::args_os().skip(1))
-        .env("MallocSpaceEfficient", "1")
-        .env(REEXEC, "1");
-    // Only returns on failure; the app then runs with the default allocator.
-    let error = command.exec();
-    eprintln!("glance: space-efficient allocator re-exec failed: {error}");
-}
-
 fn main() {
-    #[cfg(target_os = "macos")]
-    ensure_space_efficient_allocator();
-    if std::env::var_os("GLANCE_RELEASE_GATE").is_some() {
+    if harness_active("release-gate") && std::env::var_os("GLANCE_RELEASE_GATE").is_some() {
         spawn_startup_peak_sampler();
     }
     let headless = rune::is_headless();

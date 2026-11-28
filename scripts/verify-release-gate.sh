@@ -97,9 +97,10 @@ run_malloc_soak() {
     caffeinate -di &
     caffeinate_pid=$!
   fi
-  GLANCE_SOAK=1 GLANCE_BACKGROUND=1 GLANCE_SOAK_MINUTES="${minutes}" \
+  MallocSpaceEfficient="${MallocSpaceEfficient:-1}" \
+    GLANCE_SOAK=1 GLANCE_BACKGROUND=1 GLANCE_SOAK_MINUTES="${minutes}" \
     GLANCE_SOAK_ARTWORK="${ROOT_DIR}/assets/app-icon.png:${ROOT_DIR}/assets/logo.png" \
-    "${APP_BIN}" >"${log}" 2>&1 &
+    "${APP_BIN}" --glance-harness=soak >"${log}" 2>&1 &
   app_pid=$!
   echo "==> Malloc soak pid=${app_pid} minutes=${minutes} (per-cycle /usr/bin/footprint sampling)"
   local rows="${fp_dir}/rows.txt"
@@ -186,7 +187,11 @@ trap '[[ -n "${CAFFEINATE_PID}" ]] && kill "${CAFFEINATE_PID}" 2>/dev/null || tr
 # Run Glance.app in automated gate mode, reading checkpoints live to run `/usr/bin/footprint`.
 # Background mode is explicit and also implied by GLANCE_RELEASE_GATE; `GLANCE_GATE_MODE`
 # selects functional evidence vs the final quiet-host certification.
-GLANCE_BACKGROUND=1 GLANCE_RELEASE_GATE=1 GLANCE_GATE_MODE="${MODE}" GLANCE_GATE_HOLD_MS=1200 "${APP_BIN}" >"${LOG_FILE}" 2>&1 &
+# Direct exec must measure the same allocator Finder/Login Item get from LSEnvironment.
+# An explicit MallocSpaceEfficient in the caller's environment wins.
+MallocSpaceEfficient="${MallocSpaceEfficient:-1}" \
+  GLANCE_BACKGROUND=1 GLANCE_RELEASE_GATE=1 GLANCE_GATE_MODE="${MODE}" GLANCE_GATE_HOLD_MS=1200 \
+  "${APP_BIN}" --glance-harness=release-gate >"${LOG_FILE}" 2>&1 &
 APP_PID=$!
 
 SAMPLED_STAGES=""
@@ -488,6 +493,7 @@ else
   cp_cpu="$(cp_value idle_cpu_pct)"
   cp_mb="$(cp_value footprint_mb)"
   cp_ok="$(cp_value ok)"
+  cp_timer="$(cp_value timer)"
   echo "GATE_COMPACT_PLAYING_EVIDENCE presents=${cp_presents:-?} wakes=${cp_wakes:-?} seconds=${cp_seconds:-?} idle_cpu_pct=${cp_cpu:-?} synth_bars=${cp_synth:-?} footprint_mb=${cp_mb:-?}"
   # Functional mode reports the compact-playing evidence; only the quiet-host --final run
   # enforces the left-wing contract (a busy host can inject unrelated Rune presents/wakes).
@@ -510,6 +516,10 @@ else
     fi
     if [[ -n "${cp_cpu}" ]] && ! awk -v c="${cp_cpu}" 'BEGIN { exit !(c < 0.05) }'; then
       echo "  CROSS-CHECK FAILED: compact_playing idle CPU ${cp_cpu}% is not under 0.05%" >&2
+      COMPACT_PLAYING_FAILED=1
+    fi
+    if [[ "${cp_timer:-x}" != "true" ]]; then
+      echo "  CROSS-CHECK FAILED: compact_playing label timer was not armed" >&2
       COMPACT_PLAYING_FAILED=1
     fi
   else
@@ -591,6 +601,21 @@ fi
 if ! grep -q "^GATE_HOTKEYS forwarded=0 suppressed=[1-9][0-9]* registered=false unchanged=true" "${LOG_FILE}"; then
   echo ""
   echo "RELEASE GATE FAILED: the scoped Shelf paste shortcut was registered or not suppressed in background mode" >&2
+  exit 1
+fi
+
+COMPACT_TIMER_FAILED=0
+if [[ "${MODE}" == "final" ]]; then
+  for stage in compact_cleared deep_dormant_pre_settings settings_closed post_churn_deep_dormant; do
+    if ! grep -q "^GATE_COMPACT_TIMER stage=${stage} armed=false" "${LOG_FILE}"; then
+      echo "  CROSS-CHECK FAILED: compact label timer was still armed at ${stage}" >&2
+      COMPACT_TIMER_FAILED=1
+    fi
+  done
+fi
+if [[ "${COMPACT_TIMER_FAILED}" -ne 0 ]]; then
+  echo ""
+  echo "RELEASE GATE FAILED: the compact label timer survived hide/pause" >&2
   exit 1
 fi
 
