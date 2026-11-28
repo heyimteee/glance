@@ -242,10 +242,13 @@ pub mod notch {
         srgb(18, 18, 18)
     }
 
-    /// `#000000` — Seek trough / recessed control.
+    /// `#606060` — Seek trough / recessed control.
+    ///
+    /// The unfilled track is a state-conveying boundary (progress against the remaining track),
+    /// so it must clear 3:1 against the near-black canvas; a black trough disappeared into it.
     #[inline]
     pub fn surface_well() -> Color {
-        srgb(0, 0, 0)
+        srgb(96, 96, 96)
     }
 
     /// `#F5F5F5` — Off-white primary ink.
@@ -355,7 +358,7 @@ pub fn compact_media_time_style() -> CompactMediaTimeStyle {
         elapsed_color: to_srgb(notch::ink_secondary()),
         duration_color: to_srgb(notch::ink_tertiary()),
         bar_color: to_srgb(notch::accent()),
-        paused_bar_color: to_srgb(notch::ink_tertiary().alpha(0.70)),
+        paused_bar_color: to_srgb(notch::ink_tertiary().alpha(0.72)),
         bar_width: 2.5,
         bar_stride: 4.5,
         bar_height: COMPACT_SPECTRUM_HEIGHT,

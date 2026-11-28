@@ -1514,7 +1514,7 @@ pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
                 .corners([0.0, 0.0, bottom_r, bottom_r])
                 .border_sides(
                     [0.0, 1.0, 1.0, 1.0],
-                    theme::notch::ink_primary().alpha(0.22),
+                    theme::notch::ink_primary().alpha(0.42),
                 )
                 .transition(Transition::none()),
         );

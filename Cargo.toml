@@ -4,6 +4,7 @@ members = [
     "crates/glance-macos",
     "crates/glance-ui",
     "crates/glance-app",
+    "crates/glance-e2e",
 ]
 resolver = "3"
 

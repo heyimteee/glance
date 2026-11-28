@@ -712,6 +712,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "glance-e2e"
+version = "1.3.0"
+dependencies = [
+ "glance-core",
+ "procwatch",
+]
+
+[[package]]
 name = "glance-macos"
 version = "1.3.0"
 dependencies = [

@@ -112,7 +112,7 @@ impl ShelfTrayMetrics {
 const TILE_PREVIEW: f32 = 38.0;
 
 /// Hairline accent for the currently selected Shelf tile.
-const SELECTED_TILE_ACCENT_ALPHA: f32 = 0.45;
+const SELECTED_TILE_ACCENT_ALPHA: f32 = 0.50;
 /// Stronger hairline accent for tiles staged by the latest paste (cleared on selection).
 const HIGHLIGHTED_TILE_ACCENT_ALPHA: f32 = 0.72;
 
@@ -336,28 +336,28 @@ fn build_airdrop_slot(state: &NotchShellState) -> El {
         (
             theme::notch::accent_wash(0.06),
             1.35,
-            accent.alpha(0.62),
+            accent.alpha(0.70),
             true,
         )
     } else if active.is_some() {
         (
             theme::notch::accent_wash(0.04),
             1.25,
-            accent.alpha(0.46),
+            accent.alpha(0.55),
             false,
         )
     } else {
-        (Color::TRANSPARENT, 1.0, theme::notch::hairline(), true)
+        (Color::TRANSPARENT, 1.0, accent.alpha(0.62), true)
     };
 
     let (badge_fill, badge_border, glyph_color) = if drop_hovered || active.is_some() {
         (
             theme::notch::accent_wash(0.18),
-            accent.alpha(0.40),
+            accent.alpha(0.62),
             theme::notch::ink_primary(),
         )
     } else {
-        (theme::notch::accent_wash(0.10), accent.alpha(0.24), accent)
+        (theme::notch::accent_wash(0.10), accent.alpha(0.62), accent)
     };
 
     let headline = match active {
@@ -755,7 +755,7 @@ fn tray_header(
                 if can_prev {
                     theme::notch::ink_secondary()
                 } else {
-                    theme::notch::ink_tertiary().alpha(0.35)
+                    theme::notch::ink_tertiary().alpha(0.75)
                 },
             ));
         if can_prev {
@@ -778,7 +778,7 @@ fn tray_header(
                 if can_next {
                     theme::notch::ink_secondary()
                 } else {
-                    theme::notch::ink_tertiary().alpha(0.35)
+                    theme::notch::ink_tertiary().alpha(0.75)
                 },
             ));
         if can_next {
@@ -1090,7 +1090,11 @@ fn shelf_item_tile(state: &NotchShellState, entry: &ShelfEntry) -> El {
             text(entry.subtitle_label())
                 .key(shelf_item_detail_key(id))
                 .font(theme::number(8.5, 500.0))
-                .color(theme::notch::ink_tertiary())
+                .color(if highlighted {
+                theme::notch::ink_secondary()
+            } else {
+                theme::notch::ink_tertiary()
+            })
                 .align(Align::Center)
                 .single_line(),
         )

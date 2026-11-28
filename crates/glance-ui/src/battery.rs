@@ -49,9 +49,9 @@ fn battery_gauge(
     let accent = snapshot.accent();
     let fill_col = accent_color(accent);
     let track_col = match accent {
-        BatteryAccent::Normal => theme::notch::ink_primary().alpha(0.18),
+        BatteryAccent::Normal => theme::notch::ink_primary().alpha(0.40),
         BatteryAccent::Charging | BatteryAccent::LowPower | BatteryAccent::LowBattery => {
-            fill_col.alpha(0.24)
+            fill_col.alpha(0.55)
         }
     };
 
