@@ -2222,6 +2222,145 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
         }
     }
 
+    // Harness-only placement rule: any Settings window opened by a test/gate/soak harness sits at
+    // the screen's bottom-left visible corner. Product runs never enable this.
+    #[cfg(target_os = "macos")]
+    if harness_active("release-gate")
+        || harness_active("settings-soak")
+        || std::env::var_os("GLANCE_SETTINGS_QA_DIR").is_some()
+        || std::env::var_os("GLANCE_RELEASE_GATE").is_some()
+        || std::env::var_os("GLANCE_GATE_MODE").is_some()
+    {
+        glance_macos::settings_window::qa_set_bottom_left(true);
+    }
+
+    // Real-app Settings soak: `--glance-harness=settings-soak` opens Settings through the normal
+    // tray command, drives the real window with synthesized events, closes and reopens it, and
+    // logs the app footprint each cycle. Background mode keeps it focus-free.
+    #[cfg(target_os = "macos")]
+    let settings_soak_secs = if harness_active("settings-soak") {
+        Some(
+            std::env::var("GLANCE_SETTINGS_SOAK_SECS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(600),
+        )
+    } else {
+        None
+    };
+    #[cfg(target_os = "macos")]
+    if let Some(total_secs) = settings_soak_secs {
+        let soak_overlay = overlay.clone();
+        let soak_slot = Arc::clone(&settings_slot);
+        let soak_app = app_handle.clone();
+        if let Err(err) = std::thread::Builder::new()
+            .name("glance-settings-soak".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_secs(8));
+                if let Some(metrics) = glance_macos::memory::current_process_metrics() {
+                    println!(
+                        "APP_SOAK_BASE footprint_mb={:.1}",
+                        metrics.phys_footprint_bytes as f64 / (1024.0 * 1024.0)
+                    );
+                }
+                // Match the release gate's warm path: park the overlay GPU/caches before opening
+                // Settings, as a user's idle Glance has done by the time they open Settings.
+                soak_overlay.update(|state, tx| {
+                    let _ = state.dispatch(PlatformEvent::ForceDeepDormant, tx);
+                });
+                std::thread::sleep(Duration::from_secs(4));
+                if let Some(metrics) = glance_macos::memory::current_process_metrics() {
+                    println!(
+                        "APP_SOAK_PARKED footprint_mb={:.1}",
+                        metrics.phys_footprint_bytes as f64 / (1024.0 * 1024.0)
+                    );
+                }
+                let cycles = std::env::var("GLANCE_SETTINGS_SOAK_CYCLES")
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(6)
+                    .max(1);
+                let gap_secs = std::env::var("GLANCE_SETTINGS_SOAK_GAP_SECS")
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(5);
+                let segment_secs = std::env::var("GLANCE_SETTINGS_SOAK_SEGMENT_SECS")
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or_else(|| {
+                        total_secs
+                            .saturating_sub(cycles * gap_secs)
+                            .max(cycles * 30)
+                            / cycles
+                    });
+                for cycle in 0..cycles {
+                    soak_overlay.update(|state, tx| {
+                        let _ = state.dispatch(
+                            PlatformEvent::TrayAction(TrayAction::OpenSettings),
+                            tx,
+                        );
+                    });
+                    let ready_start = Instant::now();
+                    while ready_start.elapsed() < Duration::from_secs(10) {
+                        if settings_status(&soak_slot).is_some_and(|status| status.is_ready()) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    let opened = settings_status(&soak_slot).is_some_and(|status| status.is_ready());
+                    std::thread::sleep(Duration::from_secs(2));
+                    let open_mb = glance_macos::memory::current_process_metrics()
+                        .map_or(0.0, |metrics| {
+                            metrics.phys_footprint_bytes as f64 / (1024.0 * 1024.0)
+                        });
+                    println!("APP_SOAK_OPEN cycle={cycle} ready={opened} footprint_mb={open_mb:.1}");
+                    let skip_stress =
+                        std::env::var_os("GLANCE_SETTINGS_SOAK_SKIP_STRESS").is_some();
+                    if opened && !skip_stress {
+                        soak_overlay.update(move |_state, _tx| {
+                            let started = glance_macos::settings_window::qa_stress_start(
+                                segment_secs as f64,
+                            );
+                            println!("APP_SOAK_SEGMENT_START cycle={cycle} started={started}");
+                        });
+                        // Let the queued start closure install its timer before waiting.
+                        std::thread::sleep(Duration::from_millis(500));
+                        match glance_macos::settings_window::qa_stress_wait(
+                            segment_secs as f64 + 60.0,
+                        ) {
+                            Some((actions, panes, panics, peak_mb, final_mb)) => println!(
+                                "APP_SOAK_SEGMENT cycle={cycle} seconds={segment_secs} actions={actions} panes={panes} panics={panics} peak_mb={peak_mb:.1} final_mb={final_mb:.1}"
+                            ),
+                            None => println!(
+                                "APP_SOAK_SEGMENT cycle={cycle} timed out after {segment_secs}s"
+                            ),
+                        }
+                    }
+                    soak_overlay.update(|_state, _tx| {
+                        glance_macos::settings_window::close_active();
+                    });
+                    std::thread::sleep(Duration::from_secs(gap_secs));
+                    // Match the release gate's settled measurement: release free malloc pages
+                    // before reading the closed footprint.
+                    glance_macos::memory::trim_malloc_zones();
+                    std::thread::sleep(Duration::from_secs(1));
+                    if let Some(metrics) = glance_macos::memory::current_process_metrics() {
+                        println!(
+                            "APP_SOAK_CLOSED cycle={cycle} footprint_mb={:.1} open={} window={:?}",
+                            metrics.phys_footprint_bytes as f64 / (1024.0 * 1024.0),
+                            glance_macos::settings_window::is_open(),
+                            glance_macos::settings_window::window_number()
+                        );
+                    }
+                }
+                println!("APP_SOAK_DONE cycles={cycles}");
+                soak_app.quit();
+            })
+        {
+            eprintln!("glance: settings soak thread failed: {err}");
+        }
+    }
+
     // Test-only native Settings QA: `GLANCE_SETTINGS_QA_DIR` opens the real window, captures
     // the audited light/dark pane set at 720 and 1100 pt, closes it, and quits. Never enabled in
     // normal runs.

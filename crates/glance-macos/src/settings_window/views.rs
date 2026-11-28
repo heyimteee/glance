@@ -13,15 +13,16 @@ use objc2::{
     msg_send, sel,
 };
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSBezierPath, NSBitmapImageFileType, NSBitmapImageRep,
-    NSBox, NSBoxType, NSButton, NSButtonType, NSColor, NSControlStateValueOff,
-    NSControlStateValueOn, NSFocusRingType, NSFontAttributeName, NSForegroundColorAttributeName,
-    NSImage, NSImageScaling, NSImageView, NSKernAttributeName, NSLayoutAttribute,
-    NSLayoutConstraintOrientation, NSLayoutPriorityDefaultHigh, NSLayoutPriorityDefaultLow,
-    NSLayoutPriorityRequired, NSLineBreakMode, NSPopUpButton, NSScrollView, NSSegmentStyle,
-    NSSegmentSwitchTracking, NSSegmentedControl, NSSlider, NSStackView, NSStackViewDistribution,
-    NSTableRowView, NSTextField, NSTitlePosition, NSTrackingArea, NSTrackingAreaOptions,
-    NSUserInterfaceLayoutOrientation, NSView, NSViewBoundsDidChangeNotification, NSWindowStyleMask,
+    NSAppearance, NSAppearanceCustomization, NSApplication, NSBezierPath, NSBitmapImageFileType,
+    NSBitmapImageRep, NSBox, NSBoxType, NSButton, NSButtonType, NSColor, NSControlStateValueOff,
+    NSControlStateValueOn, NSEventMask, NSFocusRingType, NSFontAttributeName,
+    NSForegroundColorAttributeName, NSImage, NSImageScaling, NSImageView, NSKernAttributeName,
+    NSLayoutAttribute, NSLayoutConstraintOrientation, NSLayoutPriorityDefaultHigh,
+    NSLayoutPriorityDefaultLow, NSLayoutPriorityRequired, NSLineBreakMode, NSPopUpButton,
+    NSScrollView, NSSegmentStyle, NSSegmentSwitchTracking, NSSegmentedControl, NSSlider,
+    NSStackView, NSStackViewDistribution, NSTableRowView, NSTextField, NSTitlePosition,
+    NSTrackingArea, NSTrackingAreaOptions, NSUserInterfaceLayoutOrientation, NSView,
+    NSViewBoundsDidChangeNotification, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSArray, NSAttributedString, NSDictionary, NSNotificationCenter, NSNumber, NSPoint, NSRect,
@@ -1188,6 +1189,10 @@ define_class!(
                     && !self.isKeyWindow()
                     && background_mouse_down(self, event)
                 {
+                    // The fallback consumed the down without a tracking loop, so the matching
+                    // synthetic up is still queued. Discard it instead of letting hundreds of
+                    // dead events accumulate across a long soak.
+                    drain_queued_mouse_up();
                     // A real user click is the activation event macOS is waiting for (synthetic
                     // events carry event number 0). Ask cooperatively — never
                     // `ignoringOtherApps` — so a harness or background gate never steals focus;
@@ -1425,6 +1430,25 @@ fn background_mouse_down(window: &SettingsWindow, event: &objc2_app_kit::NSEvent
         current = superview;
     }
     false
+}
+
+fn drain_queued_mouse_up() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let past = objc2_foundation::NSDate::distantPast();
+    for _ in 0..4 {
+        let Some(_) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+            NSEventMask::LeftMouseUp,
+            Some(&past),
+            // SAFETY: AppKit-linked run-loop mode constant.
+            unsafe { objc2_foundation::NSDefaultRunLoopMode },
+            true,
+        ) else {
+            break;
+        };
+    }
 }
 
 impl SettingsWindow {

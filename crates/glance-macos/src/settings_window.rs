@@ -11,16 +11,17 @@ mod views;
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions, NSBox, NSColor, NSControlTextEditingDelegate,
-    NSLayoutConstraintOrientation, NSLayoutYAxisAnchor, NSMenu, NSRunningApplication, NSScrollView,
-    NSTableView, NSTableViewDataSource, NSTableViewDelegate, NSTableViewSelectionHighlightStyle,
-    NSTableViewStyle, NSView, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
+    NSEvent, NSEventModifierFlags, NSEventType, NSLayoutConstraintOrientation, NSLayoutYAxisAnchor,
+    NSMenu, NSRunningApplication, NSScreen, NSScrollView, NSTableView, NSTableViewDataSource,
+    NSTableViewDelegate, NSTableViewSelectionHighlightStyle, NSTableViewStyle,
+    NSUserInterfaceItemIdentification, NSView, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
     NSIndexSet, NSNotification, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer, NSURL,
@@ -164,6 +165,15 @@ thread_local! {
     static LAST_POSITION: RefCell<Option<(f64, f64)>> = const { RefCell::new(None) };
 }
 
+/// Process-wide harness placement switch: all harness threads share it, not a thread-local.
+static BOTTOM_LEFT: AtomicBool = AtomicBool::new(false);
+
+/// QA-only: place harness-opened Settings windows at the screen's bottom-left visible corner.
+/// This is never enabled by product code; tests and soak harnesses call it explicitly.
+pub fn qa_set_bottom_left(enabled: bool) {
+    BOTTOM_LEFT.store(enabled, Ordering::Relaxed);
+}
+
 static WINDOW_ID: AtomicU64 = AtomicU64::new(0);
 static CONTAINED_PANICS: AtomicU64 = AtomicU64::new(0);
 
@@ -200,6 +210,63 @@ struct Ui {
     focus_chains: [Vec<Retained<NSView>>; 3],
 }
 
+/// Result of one timer-driven real-window stress segment, readable from the soak thread.
+pub struct QaStressReport {
+    actions: AtomicU64,
+    panes: AtomicU64,
+    panics: AtomicU64,
+    peak_bits: AtomicU64,
+    final_bits: AtomicU64,
+    done: AtomicBool,
+}
+
+impl QaStressReport {
+    fn new() -> Self {
+        Self {
+            actions: AtomicU64::new(0),
+            panes: AtomicU64::new(0),
+            panics: AtomicU64::new(0),
+            peak_bits: AtomicU64::new(0.0f64.to_bits()),
+            final_bits: AtomicU64::new(0.0f64.to_bits()),
+            done: AtomicBool::new(false),
+        }
+    }
+
+    fn note_memory(&self, mb: f64) {
+        let bits = mb.to_bits();
+        let mut peak = self.peak_bits.load(Ordering::Relaxed);
+        while mb > f64::from_bits(peak)
+            && self
+                .peak_bits
+                .compare_exchange(peak, bits, Ordering::Relaxed, Ordering::Relaxed)
+                .is_err()
+        {
+            peak = self.peak_bits.load(Ordering::Relaxed);
+        }
+        self.final_bits.store(bits, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> (u64, u64, u64, f64, f64) {
+        (
+            self.actions.load(Ordering::Relaxed),
+            self.panes.load(Ordering::Relaxed),
+            self.panics.load(Ordering::Relaxed),
+            f64::from_bits(self.peak_bits.load(Ordering::Relaxed)),
+            f64::from_bits(self.final_bits.load(Ordering::Relaxed)),
+        )
+    }
+}
+
+static QA_STRESS_REPORT: std::sync::Mutex<Option<Arc<QaStressReport>>> =
+    std::sync::Mutex::new(None);
+
+struct QaStressState {
+    deadline: Instant,
+    seed: u64,
+    last_sample: Instant,
+    report: Arc<QaStressReport>,
+}
+
 struct ControllerIvars {
     id: u64,
     qa_force_active: Cell<bool>,
@@ -222,6 +289,8 @@ struct ControllerIvars {
     preview_started: Cell<Option<Instant>>,
     preview_duration: Cell<f64>,
     observer_count: Cell<usize>,
+    stress: RefCell<Option<QaStressState>>,
+    stress_timer: RefCell<Option<Retained<NSTimer>>>,
 }
 
 define_class!(
@@ -583,6 +652,58 @@ define_class!(
             });
         }
 
+        #[unsafe(method(qaStressTick:))]
+        fn qa_stress_tick(&self, timer: &NSTimer) {
+            crate::objc_guard::guarded_void("qa_stress_tick", || {
+                let Some(mut state) = self.ivars().stress.borrow_mut().take() else {
+                    views::timer_invalidate(timer);
+                    return;
+                };
+                let now = Instant::now();
+                if now >= state.deadline {
+                    state.report.note_memory(current_mb());
+                    state.report.done.store(true, Ordering::Relaxed);
+                    views::timer_invalidate(timer);
+                    *self.ivars().stress_timer.borrow_mut() = None;
+                    return;
+                }
+                if let Some(window) = self
+                    .ivars()
+                    .ui
+                    .try_borrow()
+                    .ok()
+                    .and_then(|ui| ui.as_ref().map(|ui| ui.window.clone()))
+                {
+                    let (controls, panes) = qa_stress_action(&window, &mut state.seed);
+                    state
+                        .report
+                        .actions
+                        .fetch_add(controls, Ordering::Relaxed);
+                    state.report.panes.fetch_add(panes, Ordering::Relaxed);
+                    let one_selection = qa_selected_row_count() == 1;
+                    let one_pill = qa_sidebar_rows()
+                        .iter()
+                        .filter(|(selected, hovered)| *selected || *hovered)
+                        .count()
+                        == 1;
+                    if !one_selection || !one_pill || qa_contained_panic_count() > 0 {
+                        state.report.panics.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if state.last_sample.elapsed().as_secs() >= 10 {
+                    state.last_sample = Instant::now();
+                    let mb = current_mb();
+                    state.report.note_memory(mb);
+                    eprintln!(
+                        "APP_SOAK_SAMPLE actions={} panes={} now={mb:.1}MB",
+                        state.report.actions.load(Ordering::Relaxed),
+                        state.report.panes.load(Ordering::Relaxed)
+                    );
+                }
+                *self.ivars().stress.borrow_mut() = Some(state);
+            });
+        }
+
         #[unsafe(method(reduceMotionChanged:))]
         fn reduce_motion_changed(&self, _notification: &NSNotification) {
             crate::objc_guard::guarded_void("reduce_motion_changed", || {
@@ -657,6 +778,8 @@ impl SettingsWindowController {
             preview_started: Cell::new(None),
             preview_duration: Cell::new(0.0),
             observer_count: Cell::new(0),
+            stress: RefCell::new(None),
+            stress_timer: RefCell::new(None),
         });
         // SAFETY: Initializing the allocated NSObject subclass.
         let controller: Retained<Self> = unsafe { msg_send![super(this), init] };
@@ -744,7 +867,14 @@ impl SettingsWindowController {
         if let Some(content) = window.contentView() {
             split.view().setFrameSize(content.bounds().size);
         }
-        if let Some((x, y)) = LAST_POSITION.with(|position| *position.borrow()) {
+        if BOTTOM_LEFT.load(Ordering::Relaxed) {
+            if let Some(screen) = NSScreen::mainScreen(mtm) {
+                let visible = screen.visibleFrame();
+                window.setFrameOrigin(NSPoint::new(visible.origin.x, visible.origin.y));
+            } else {
+                window.center();
+            }
+        } else if let Some((x, y)) = LAST_POSITION.with(|position| *position.borrow()) {
             window.setFrameOrigin(NSPoint::new(x, y));
         } else {
             window.center();
@@ -1596,6 +1726,9 @@ impl SettingsWindowController {
         if let Some(timer) = self.ivars().preview_timer.borrow_mut().take() {
             views::timer_invalidate(&timer);
         }
+        if let Some(timer) = self.ivars().stress_timer.borrow_mut().take() {
+            views::timer_invalidate(&timer);
+        }
         views::remove_observers(self);
         self.ivars().observer_count.set(0);
         self.ivars().session.borrow_mut().handle_close();
@@ -2354,6 +2487,212 @@ pub fn qa_capture(path: &str) -> bool {
 pub fn qa_open_display_menu_and_capture(path: &str) -> bool {
     let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
     controller.is_some_and(|controller| controller.qa_open_display_menu_and_capture(path))
+}
+
+fn qa_find_view(view: &NSView, id: &str) -> Option<Retained<NSView>> {
+    if let Some(identifier) = view.identifier()
+        && identifier.to_string() == id
+    {
+        // SAFETY: The view is live in this window's hierarchy.
+        return unsafe { Retained::retain(view as *const NSView as *mut NSView) };
+    }
+    for subview in view.subviews().iter() {
+        if let Some(found) = qa_find_view(&subview, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn qa_click_point(window: &objc2_app_kit::NSWindow, point: NSPoint) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let event = |kind| {
+        NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind,
+            point,
+            NSEventModifierFlags::empty(),
+            0.0,
+            window.windowNumber(),
+            None,
+            0,
+            1,
+            1.0,
+        )
+    };
+    let Some(up) = event(NSEventType::LeftMouseUp) else {
+        return false;
+    };
+    app.postEvent_atStart(&up, false);
+    let Some(down) = event(NSEventType::LeftMouseDown) else {
+        return false;
+    };
+    app.sendEvent(&down);
+    true
+}
+
+/// Performs one randomized real-window action; returns `(controls, pane_switches)`.
+fn qa_stress_action(window: &objc2_app_kit::NSWindow, seed: &mut u64) -> (u64, u64) {
+    let mut next = || {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    };
+    let ids = [
+        "display",
+        "auto-switch",
+        "fullscreen",
+        "hover-dec",
+        "hover-inc",
+        "hover-slider",
+        "dormant-timeout",
+        "motion-speed",
+        "motion-preview",
+        "exclude-capture",
+        "menu-bar-icon",
+        "trim-park",
+        "refresh-memory",
+    ];
+    let only = std::env::var("GLANCE_SETTINGS_SOAK_ONLY").ok();
+    if only.as_deref() == Some("panes") {
+        let row = usize::try_from(next() % 3).unwrap_or(0);
+        if let Some(rect) = qa_sidebar_row_rect(row) {
+            let _ = qa_click_point(
+                window,
+                NSPoint::new(
+                    rect.origin.x + rect.size.width / 2.0,
+                    rect.origin.y + rect.size.height / 2.0,
+                ),
+            );
+            return (0, 1);
+        }
+        return (0, 0);
+    }
+    if let Some(id) = only.as_deref().and_then(|value| value.strip_prefix("id:")) {
+        if let Some(content) = window.contentView()
+            && let Some(view) = qa_find_view(&content, id)
+        {
+            // SAFETY: The view is live in this window's view hierarchy.
+            let rect: NSRect = unsafe {
+                msg_send![&*view, convertRect: view.bounds(), toView: std::ptr::null::<NSView>()]
+            };
+            let _ = qa_click_point(
+                window,
+                NSPoint::new(
+                    rect.origin.x + rect.size.width / 2.0,
+                    rect.origin.y + rect.size.height / 2.0,
+                ),
+            );
+            return (1, 0);
+        }
+        return (0, 0);
+    }
+    match next() % 10 {
+        0 | 1 => {
+            let row = usize::try_from(next() % 3).unwrap_or(0);
+            if let Some(rect) = qa_sidebar_row_rect(row) {
+                let _ = qa_click_point(
+                    window,
+                    NSPoint::new(
+                        rect.origin.x + rect.size.width / 2.0,
+                        rect.origin.y + rect.size.height / 2.0,
+                    ),
+                );
+                return (0, 1);
+            }
+        }
+        2 => {
+            qa_scroll(next() % 2 == 0);
+        }
+        _ => {
+            let id = ids[usize::try_from(next()).unwrap_or(0) % ids.len()];
+            if let Some(content) = window.contentView()
+                && let Some(view) = qa_find_view(&content, id)
+            {
+                // SAFETY: The view is live in this window's view hierarchy.
+                let rect: NSRect = unsafe {
+                    msg_send![&*view, convertRect: view.bounds(), toView: std::ptr::null::<NSView>()]
+                };
+                if rect.origin.y >= 0.0 && rect.origin.y + rect.size.height <= 500.0 {
+                    let _ = qa_click_point(
+                        window,
+                        NSPoint::new(
+                            rect.origin.x + rect.size.width / 2.0,
+                            rect.origin.y + rect.size.height / 2.0,
+                        ),
+                    );
+                    return (1, 0);
+                }
+            }
+        }
+    }
+    (0, 0)
+}
+
+/// QA-only: start the timer-driven stress driver on the live Settings window. Returns false
+/// when no window is open. Completion is reported through [`qa_stress_wait`].
+pub fn qa_stress_start(seconds: f64) -> bool {
+    let Some(controller) =
+        WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()))
+    else {
+        return false;
+    };
+    let report = Arc::new(QaStressReport::new());
+    let now = Instant::now();
+    *controller.ivars().stress.borrow_mut() = Some(QaStressState {
+        deadline: now + Duration::from_secs_f64(seconds.max(1.0)),
+        seed: 0x2545_f491_4f6c_dd1d,
+        last_sample: now,
+        report: Arc::clone(&report),
+    });
+    if let Ok(mut slot) = QA_STRESS_REPORT.lock() {
+        *slot = Some(report);
+    }
+    if let Some(timer) = controller.ivars().stress_timer.borrow_mut().take() {
+        views::timer_invalidate(&timer);
+    }
+    // SAFETY: The target is this live controller and the selector is an `@objc` method.
+    let timer = unsafe {
+        NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
+            0.02,
+            &controller,
+            sel!(qaStressTick:),
+            None,
+            true,
+        )
+    };
+    // SAFETY: `timer` is live and the common run-loop mode is a valid AppKit mode.
+    unsafe {
+        NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+    }
+    *controller.ivars().stress_timer.borrow_mut() = Some(timer);
+    true
+}
+
+/// QA-only: wait (without touching AppKit) until the timer-driven segment completes.
+pub fn qa_stress_wait(timeout_secs: f64) -> Option<(u64, u64, u64, f64, f64)> {
+    let deadline = Instant::now() + Duration::from_secs_f64(timeout_secs.max(1.0));
+    loop {
+        let report = QA_STRESS_REPORT.lock().ok().and_then(|slot| slot.clone());
+        if let Some(report) = report
+            && report.done.load(Ordering::Relaxed)
+        {
+            return Some(report.snapshot());
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn current_mb() -> f64 {
+    crate::memory::current_process_metrics().map_or(0.0, |metrics| {
+        metrics.phys_footprint_bytes as f64 / (1024.0 * 1024.0)
+    })
 }
 
 pub fn qa_spin(seconds: f64) {

@@ -324,8 +324,13 @@ fn main() {
     }
 
     fn move_on_screen() {
+        use objc2_app_kit::NSScreen;
         let window = settings_window_handle();
-        window.setFrameOrigin(NSPoint::new(80.0, 80.0));
+        let mtm = MainThreadMarker::new().expect("main thread");
+        if let Some(screen) = NSScreen::mainScreen(mtm) {
+            let visible = screen.visibleFrame();
+            window.setFrameOrigin(NSPoint::new(visible.origin.x, visible.origin.y));
+        }
         window.orderFrontRegardless();
         window.displayIfNeeded();
         spin(0.15);
@@ -444,6 +449,7 @@ fn main() {
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
         let sink = Sink::new();
         let config = AppConfig::default();
+        settings_window::qa_set_bottom_left(true);
         let request = request(&sink, tab, config.clone(), auth);
         settings_window::open_or_focus(request, false, Some((-10_000.0, -10_000.0)))
             .expect("open native Settings off-screen without focus");
@@ -1045,8 +1051,12 @@ fn main() {
                     }
                     if last_report.elapsed().as_secs() >= 30 {
                         last_report = std::time::Instant::now();
+                        let now_mb = glance_macos::memory::current_process_metrics()
+                            .map_or(0.0, |metrics| {
+                                metrics.phys_footprint_bytes as f64 / 1_048_576.0
+                            });
                         eprintln!(
-                            "stress: t={}s actions={actions} panes={pane_switches} cycles={open_cycles} peak={peak_mb:.1}MB",
+                            "stress: t={}s actions={actions} panes={pane_switches} cycles={open_cycles} now={now_mb:.1}MB peak={peak_mb:.1}MB",
                             started.elapsed().as_secs()
                         );
                     }
@@ -1055,6 +1065,10 @@ fn main() {
             if !closed {
                 settings_window::qa_scroll(false);
                 spin(3.0);
+                // Match the release gate's settled read: release free malloc pages before
+                // measuring. Live allocations and WindowServer surfaces remain visible.
+                glance_macos::memory::trim_malloc_zones();
+                spin(0.5);
                 if let Some(metrics) = glance_macos::memory::current_process_metrics() {
                     let settled_mb = metrics.phys_footprint_bytes as f64 / 1_048_576.0;
                     eprintln!(
@@ -1064,6 +1078,11 @@ fn main() {
                         settled_mb <= baseline_mb + 30.0,
                         "settled Settings footprint grew from {baseline_mb:.1} MB to {settled_mb:.1} MB"
                     );
+                }
+                if let Ok(hold) = std::env::var("GLANCE_SETTINGS_STRESS_HOLD_SECS")
+                    && let Ok(hold) = hold.parse::<f64>()
+                {
+                    spin(hold);
                 }
                 close();
             }
