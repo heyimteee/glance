@@ -18,19 +18,22 @@ set -euo pipefail
 # zero forwarded hover-paste shortcut registrations, and background show-only Settings.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_BIN="${ROOT_DIR}/dist/Glance.app/Contents/MacOS/Glance"
+APP_BIN="${GLANCE_APP_BIN:-${ROOT_DIR}/dist/Glance.app/Contents/MacOS/Glance}"
 VERBOSE=0
 REBUILD=0
 MODE=functional
+SOAK_MINUTES="${GLANCE_SOAK_MINUTES:-20}"
 
 for arg in "$@"; do
   case "${arg}" in
     --functional) MODE=functional ;;
     --final) MODE=final ;;
+    --soak) MODE=soak ;;
+    --soak-minutes=*) SOAK_MINUTES="${arg#--soak-minutes=}" ;;
     --verbose) VERBOSE=1 ;;
     --build) REBUILD=1 ;;
     *)
-      echo "usage: $0 [--functional|--final] [--build] [--verbose]" >&2
+      echo "usage: $0 [--functional|--final|--soak [--soak-minutes=N]] [--build] [--verbose]" >&2
       exit 2
       ;;
   esac
@@ -41,14 +44,121 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 
-if [[ "${MODE}" == "final" ]]; then
-  echo "==> FINAL mode: quiet-host release acceptance with every v1 ceiling."
+if [[ "${MODE}" == "soak" ]]; then
+  echo "==> SOAK mode: ${SOAK_MINUTES} min long-session malloc soak (advisory evidence only)."
 else
-  echo "==> FUNCTIONAL mode: all stages, memory evidence only (not release certification)."
+  if [[ "${MODE}" == "final" ]]; then
+    echo "==> FINAL mode: quiet-host release acceptance with every v1 ceiling."
+  else
+    echo "==> FUNCTIONAL mode: all stages, memory evidence only (not release certification)."
+  fi
 fi
 
 if [[ "${REBUILD}" -eq 1 ]] || [[ ! -x "${APP_BIN}" ]]; then
   "${ROOT_DIR}/scripts/bundle-macos.sh"
+fi
+
+# One numeric footprint column (MB) by exact category name; the soak's advisory cross-check.
+soak_fp_column_mb() {
+  local file="$1" category="$2"
+  [[ -f "${file}" ]] || { echo "n/a"; return 0; }
+  awk -v cat="${category}" '
+    {
+      name = $8
+      for (i = 9; i <= NF; i++) name = name " " $i
+      if (name == cat) {
+        v = $1; u = $2;
+        if (u == "GB") v *= 1024; else if (u == "KB") v /= 1024;
+        printf "%.2f", v; found = 1; exit
+      }
+    }
+    END { if (!found) printf "n/a" }
+  ' "${file}"
+}
+
+# Advisory long-session malloc soak (#64): replays the user's hover/tab/calendar/media/Settings
+# pattern for N minutes and prints the app's per-cycle `SOAK_CYCLE` zone statistics plus an
+# exact `/usr/bin/footprint` Malloc Small / owned-graphics reading per cycle. No ceiling is
+# enforced; the soak is evidence for future allocator work.
+run_malloc_soak() {
+  local minutes="$1"
+  local log fp_dir app_pid caffeinate_pid="" seen=0 total line cycle
+  if [[ -n "${GLANCE_SOAK_KEEP_DIR:-}" ]]; then
+    mkdir -p "${GLANCE_SOAK_KEEP_DIR}"
+    log="${GLANCE_SOAK_KEEP_DIR}/soak.log"
+    fp_dir="${GLANCE_SOAK_KEEP_DIR}/footprint"
+    mkdir -p "${fp_dir}"
+    : >"${log}"
+  else
+    log="$(mktemp "${TMPDIR:-/tmp}/glance-soak.XXXXXX.log")"
+    fp_dir="$(mktemp -d "${TMPDIR:-/tmp}/glance-soak-fp.XXXXXX")"
+  fi
+  if command -v caffeinate >/dev/null 2>&1; then
+    caffeinate -di &
+    caffeinate_pid=$!
+  fi
+  GLANCE_SOAK=1 GLANCE_BACKGROUND=1 GLANCE_SOAK_MINUTES="${minutes}" \
+    GLANCE_SOAK_ARTWORK="${ROOT_DIR}/assets/app-icon.png:${ROOT_DIR}/assets/logo.png" \
+    "${APP_BIN}" >"${log}" 2>&1 &
+  app_pid=$!
+  echo "==> Malloc soak pid=${app_pid} minutes=${minutes} (per-cycle /usr/bin/footprint sampling)"
+  local rows="${fp_dir}/rows.txt"
+  : > "${rows}"
+  while kill -0 "${app_pid}" 2>/dev/null; do
+    if [[ -f "${log}" ]]; then
+      total="$(wc -l < "${log}" | tr -d ' ')"
+      if (( total > seen )); then
+        tail -n +$((seen + 1)) "${log}" | head -n $((total - seen)) > "${fp_dir}/new.txt"
+        while IFS= read -r line; do
+          case "${line}" in
+            SOAK_START*) echo "${line}" ;;
+            SOAK_DONE*) echo "${line}" ;;
+            SOAK_SETTLED*)
+              echo "${line}"
+              /usr/bin/footprint --pid "${app_pid}" >"${fp_dir}/settled.txt" 2>&1 || true
+              echo "SOAK_SETTLED_FOOTPRINT malloc_small_mb=$(soak_fp_column_mb "${fp_dir}/settled.txt" 'Malloc Small') owned_graphics_mb=$(soak_fp_column_mb "${fp_dir}/settled.txt" 'Owned physical footprint (unmapped) (graphics)')"
+              ;;
+            SOAK_CYCLE*)
+              echo "${line}"
+              cycle="$(printf '%s\n' "${line}" | sed -n 's/.*cycle=\([0-9]*\).*/\1/p')"
+              /usr/bin/footprint --pid "${app_pid}" >"${fp_dir}/cycle-${cycle}.txt" 2>&1 || true
+              local malloc_small gfx zone_line
+              malloc_small="$(soak_fp_column_mb "${fp_dir}/cycle-${cycle}.txt" 'Malloc Small')"
+              gfx="$(soak_fp_column_mb "${fp_dir}/cycle-${cycle}.txt" 'Owned physical footprint (unmapped) (graphics)')"
+              zone_line="$(grep -m1 'DefaultMallocZone_' "${fp_dir}/cycle-${cycle}.txt" || true)"
+              echo "SOAK_FOOTPRINT cycle=${cycle} malloc_small_mb=${malloc_small} owned_graphics_mb=${gfx} ${zone_line}"
+              printf '%s %s %s\n' "${cycle}" "${malloc_small}" "${gfx}" >>"${rows}"
+              ;;
+          esac
+        done <"${fp_dir}/new.txt"
+        seen="${total}"
+      fi
+    fi
+    sleep 0.1
+  done
+  set +e
+  wait "${app_pid}"
+  local soak_exit=$?
+  set -e
+  [[ -n "${caffeinate_pid}" ]] && kill "${caffeinate_pid}" 2>/dev/null || true
+  echo ""
+  echo "=== Soak Malloc Small / owned graphics per cycle (advisory) ==="
+  awk '{ if ($2 != "n/a") { if (first == "") first = $2; last = $2; if (max == "" || $2 > max) max = $2 } } END { printf "SOAK_FOOTPRINT_SUMMARY malloc_small_first_mb=%s malloc_small_last_mb=%s malloc_small_max_mb=%s\n", (first == "" ? "n/a" : first), (last == "" ? "n/a" : last), (max == "" ? "n/a" : max) }' "${rows}"
+  grep '^SOAK_DONE ' "${log}" || echo "  (missing SOAK_DONE: soak ended early)"
+  if [[ "${soak_exit}" -ne 0 ]]; then
+    echo "  SOAK FAILED (exit=${soak_exit}); log tail:" >&2
+    tail -n 20 "${log}" >&2
+  fi
+  if [[ -z "${GLANCE_SOAK_KEEP_DIR:-}" ]]; then
+    rm -f "${log}"
+    rm -rf "${fp_dir}"
+  fi
+  return "${soak_exit}"
+}
+
+if [[ "${MODE}" == "soak" ]]; then
+  run_malloc_soak "${SOAK_MINUTES}"
+  exit $?
 fi
 
 prune_rust_artifacts() {
