@@ -161,8 +161,12 @@ fn leaving_memory_cancels_every_timer_and_returning_samples_immediately() {
     assert_eq!(samples.load(Ordering::Relaxed), 1, "no hidden sampling");
 
     session.select_tab(SettingsTab::MemoryAndPerformance, 6.0);
+    assert_eq!(samples.load(Ordering::Relaxed), 1, "no first-paint sample");
+    assert!(session.is_measuring());
+    assert_eq!(session.displayed_current_mb(), None);
+    assert!(session.poll(8.5));
     assert_eq!(samples.load(Ordering::Relaxed), 2);
-    assert!(!session.is_measuring(), "a tab change shows the sample");
+    assert!(!session.is_measuring(), "the settle sample is shown");
     assert_eq!(session.displayed_current_mb(), Some(17.0));
 }
 
@@ -210,6 +214,8 @@ fn unaccounted_delta_is_measured_from_the_first_sample_after_open() {
         },
     ));
     session.open_on_tab(SettingsTab::MemoryAndPerformance, 0.0);
+    assert_eq!(session.unaccounted_delta_bytes(), 0);
+    assert!(session.poll(2.5), "the settle sample sets the baseline");
     assert_eq!(session.unaccounted_delta_bytes(), 0);
     session.refresh_telemetry();
     assert_eq!(session.unaccounted_delta_bytes(), 1024);
@@ -342,6 +348,30 @@ fn display_selection_lists_primary_then_connected_displays_and_tracks_the_choice
 }
 
 #[test]
+fn peak_since_open_tracks_every_sample_and_settled_is_the_settle_sample() {
+    let sequence = Arc::new(Mutex::new(vec![40_u64, 44, 41]));
+    let mut session = SettingsSession::new(AppConfig::default()).with_telemetry_sampler(Arc::new(
+        move |phase, seq| {
+            let mb = sequence.lock().expect("sequence lock").remove(0);
+            telemetry(phase, seq, mb)
+        },
+    ));
+    session.open_on_tab(SettingsTab::MemoryAndPerformance, 0.0);
+    let open = memory_presentation(&session);
+    assert_eq!(open.peak, "40.0 MB", "the open-time sample is included");
+    assert_eq!(open.settled, "—", "no settle sample yet");
+
+    session.enable_auto_refresh(0.0);
+    session.poll(1.0);
+    assert_eq!(memory_presentation(&session).peak, "44.0 MB");
+
+    session.poll(2.5);
+    let settled = memory_presentation(&session);
+    assert_eq!(settled.peak, "44.0 MB", "the high-water is retained");
+    assert_eq!(settled.settled, "41.0 MB", "settled is the 2.5 s sample");
+}
+
+#[test]
 fn memory_presentation_withholds_the_peak_until_settled_and_separates_the_gpu_pool() {
     let (mut session, _samples, _) = sampled_session();
     session.open_on_tab(SettingsTab::MemoryAndPerformance, 0.0);
@@ -360,8 +390,12 @@ fn memory_presentation_withholds_the_peak_until_settled_and_separates_the_gpu_po
     assert!(!settled.measuring);
     assert_eq!(settled.phase_label, "Notch: Compact Pill");
     assert_eq!(settled.ceiling_label, "Ceiling ≤ 55 MB");
-    assert_eq!(settled.peak, "42.0 MB");
-    assert_eq!(settled.resident, "52.0 MB");
+    assert_eq!(settled.peak, "17.0 MB");
+    assert_eq!(settled.settled, "17.0 MB");
+    assert_eq!(
+        settled.peak_tooltip,
+        "Lifetime high-water since launch: 42.0 MB — includes one-time launch graphics"
+    );
     assert_eq!(settled.open_files, "17");
     assert_eq!(settled.subsystems.len(), 5);
     assert_eq!(settled.subsystems[3].label, "OS & Metal Runtime");

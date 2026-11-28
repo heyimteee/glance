@@ -13,14 +13,14 @@ use objc2::{
     msg_send, sel,
 };
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSBezierPath, NSBitmapImageFileType, NSBox, NSBoxType,
-    NSButton, NSButtonType, NSColor, NSControlStateValueOff, NSControlStateValueOn,
-    NSFocusRingType, NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSImageScaling,
-    NSImageView, NSKernAttributeName, NSLayoutAttribute, NSLayoutConstraintOrientation,
-    NSLayoutPriorityDefaultHigh, NSLayoutPriorityDefaultLow, NSLayoutPriorityRequired,
-    NSLineBreakMode, NSPopUpButton, NSScrollView, NSSegmentStyle, NSSegmentSwitchTracking,
-    NSSegmentedControl, NSSlider, NSStackView, NSStackViewDistribution, NSTableRowView,
-    NSTextField, NSTitlePosition, NSTrackingArea, NSTrackingAreaOptions,
+    NSAppearance, NSAppearanceCustomization, NSBezierPath, NSBitmapImageFileType, NSBitmapImageRep,
+    NSBox, NSBoxType, NSButton, NSButtonType, NSColor, NSControlStateValueOff,
+    NSControlStateValueOn, NSFocusRingType, NSFontAttributeName, NSForegroundColorAttributeName,
+    NSImage, NSImageScaling, NSImageView, NSKernAttributeName, NSLayoutAttribute,
+    NSLayoutConstraintOrientation, NSLayoutPriorityDefaultHigh, NSLayoutPriorityDefaultLow,
+    NSLayoutPriorityRequired, NSLineBreakMode, NSPopUpButton, NSScrollView, NSSegmentStyle,
+    NSSegmentSwitchTracking, NSSegmentedControl, NSSlider, NSStackView, NSStackViewDistribution,
+    NSTableRowView, NSTextField, NSTitlePosition, NSTrackingArea, NSTrackingAreaOptions,
     NSUserInterfaceLayoutOrientation, NSView, NSViewBoundsDidChangeNotification, NSWindowStyleMask,
 };
 use objc2_foundation::{
@@ -1700,6 +1700,10 @@ pub fn budget_ledger(mtm: MainThreadMarker) -> BudgetLedger {
 }
 
 /// Recolors the budget ledger from the live notch phase.
+pub fn set_label_tooltip(label: &ThemedLabel, text: &str) {
+    label.setToolTip(Some(&NSString::from_str(text)));
+}
+
 pub fn set_ledger_active(
     dots: &[Retained<NSBox>],
     labels: &[Retained<ThemedLabel>],
@@ -1815,6 +1819,135 @@ pub fn capture_window_png(window: &objc2_app_kit::NSWindow, path: &str) -> bool 
         };
         data.writeToFile_atomically(&NSString::from_str(path), true)
     })
+}
+
+/// QA-only: highest on-screen window layer owned by `pid` (an open AppKit menu is > 50).
+#[allow(deprecated)]
+pub fn top_owned_window_id(pid: i32) -> Option<u32> {
+    use objc2_core_foundation::{CFArray, CFDictionary, CFIndex, CFNumber, CFString, CFType};
+    use objc2_core_graphics::{
+        CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID, kCGWindowLayer,
+        kCGWindowNumber, kCGWindowOwnerPID,
+    };
+    use std::ptr::NonNull;
+
+    fn value<'a>(dict: &'a CFDictionary, key: &CFString) -> Option<&'a CFType> {
+        // SAFETY: `key` is a valid CFString and `dict` is a valid borrowed dictionary.
+        let raw = unsafe { dict.value(std::ptr::from_ref(key).cast()) };
+        // SAFETY: Non-null dictionary values are valid CFType objects for `dict`'s lifetime.
+        unsafe {
+            NonNull::new(raw.cast_mut())?
+                .cast::<CFType>()
+                .as_ref()
+                .into()
+        }
+    }
+    fn number(dict: &CFDictionary, key: &CFString) -> Option<i64> {
+        value(dict, key)?.downcast_ref::<CFNumber>()?.as_i64()
+    }
+
+    let options =
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+    let list: objc2_core_foundation::CFRetained<CFArray> =
+        CGWindowListCopyWindowInfo(options, kCGNullWindowID)?;
+    let mut best: Option<(i32, u32)> = None;
+    for index in 0..list.count() {
+        // SAFETY: `0 <= index < count` keeps the array access in bounds.
+        let raw = unsafe { list.value_at_index(index as CFIndex) };
+        let Some(item) = NonNull::new(raw.cast_mut()) else {
+            continue;
+        };
+        // SAFETY: Array elements are valid CFDictionary objects retained by `list`.
+        let Some(dict) = (unsafe { item.cast::<CFType>().as_ref() }).downcast_ref::<CFDictionary>()
+        else {
+            continue;
+        };
+        // SAFETY: CoreGraphics exports these as immutable CFString keys.
+        let (owner_key, layer_key, number_key) =
+            unsafe { (kCGWindowOwnerPID, kCGWindowLayer, kCGWindowNumber) };
+        if number(dict, owner_key) != Some(i64::from(pid)) {
+            continue;
+        }
+        let Some(layer) = number(dict, layer_key).and_then(|n| i32::try_from(n).ok()) else {
+            continue;
+        };
+        let Some(id) = number(dict, number_key).and_then(|n| u32::try_from(n).ok()) else {
+            continue;
+        };
+        if layer > 50 && best.is_none_or(|(best_layer, _)| layer > best_layer) {
+            best = Some((layer, id));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+/// QA-only: capture an on-screen rectangle (the Settings window plus its open menu).
+#[allow(deprecated)]
+pub fn capture_screen_rect_png(rect: objc2_core_foundation::CGRect, path: &str) -> bool {
+    use objc2_core_graphics::{CGWindowImageOption, CGWindowListCreateImage, CGWindowListOption};
+    let Some(image) = CGWindowListCreateImage(
+        rect,
+        CGWindowListOption::OptionOnScreenOnly,
+        objc2_core_graphics::kCGNullWindowID,
+        CGWindowImageOption::BoundsIgnoreFraming | CGWindowImageOption::BestResolution,
+    ) else {
+        return false;
+    };
+    write_image_png(&image, path)
+}
+
+/// QA-only: capture the union of several on-screen windows (Settings + its open menu).
+#[allow(deprecated)]
+pub fn capture_windows_png(window_ids: &[u32], path: &str) -> bool {
+    use objc2_core_foundation::{CFArray, CFNumber, CGPoint, CGRect, CGSize};
+    use objc2_core_graphics::{CGWindowImageOption, CGWindowListCreateImageFromArray};
+    let numbers: Vec<_> = window_ids
+        .iter()
+        .map(|&id| CFNumber::new_i32(i32::try_from(id).unwrap_or(0)))
+        .collect();
+    let refs: Vec<&CFNumber> = numbers.iter().map(AsRef::as_ref).collect();
+    let array: objc2_core_foundation::CFRetained<CFArray<CFNumber>> = CFArray::from_objects(&refs);
+    let opaque: &CFArray = array.as_ref();
+    // SAFETY: The array contains live CFNumber window IDs and the image option is valid.
+    let image = unsafe {
+        CGWindowListCreateImageFromArray(
+            CGRect::new(CGPoint::ZERO, CGSize::ZERO),
+            opaque,
+            CGWindowImageOption::BoundsIgnoreFraming | CGWindowImageOption::BestResolution,
+        )
+    };
+    let Some(image) = image else {
+        return false;
+    };
+    write_image_png(&image, path)
+}
+
+/// QA-only: capture one on-screen window (such as an open `NSMenu`) by window number.
+#[allow(deprecated)]
+pub fn capture_window_id_png(window_id: u32, path: &str) -> bool {
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+    use objc2_core_graphics::{CGWindowImageOption, CGWindowListCreateImage, CGWindowListOption};
+    let Some(image) = CGWindowListCreateImage(
+        CGRect::new(CGPoint::ZERO, CGSize::ZERO),
+        CGWindowListOption::OptionIncludingWindow,
+        window_id,
+        CGWindowImageOption::BoundsIgnoreFraming | CGWindowImageOption::BestResolution,
+    ) else {
+        return false;
+    };
+    write_image_png(&image, path)
+}
+
+fn write_image_png(image: &objc2_core_graphics::CGImage, path: &str) -> bool {
+    let rep = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), image);
+    let props = NSDictionary::new();
+    // SAFETY: `rep` is a live bitmap representation; PNG encoding is a normal AppKit call.
+    let Some(data) =
+        (unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props) })
+    else {
+        return false;
+    };
+    data.writeToFile_atomically(&NSString::from_str(path), true)
 }
 
 pub fn timer_invalidate(timer: &NSTimer) {

@@ -53,8 +53,9 @@ pub struct MemoryPane {
     pub phase_chip: views::Chip,
     pub ceiling: Retained<views::ThemedLabel>,
     pub bar: Retained<views::Bar>,
+    pub peak_label: Retained<views::ThemedLabel>,
     pub peak: Retained<views::ThemedLabel>,
-    pub resident: Retained<views::ThemedLabel>,
+    pub settled: Retained<views::ThemedLabel>,
     pub cpu: Retained<views::ThemedLabel>,
     pub open_files: Retained<views::ThemedLabel>,
     pub sub_values: Vec<Retained<views::ThemedLabel>>,
@@ -663,12 +664,13 @@ pub fn build_memory(
     let stats = views::hstack(mtm, 0.0);
     stats.setDistribution(objc2_app_kit::NSStackViewDistribution::FillEqually);
     let stat_defs: [(&str, &str); 4] = [
-        ("Lifetime peak", &memory.peak),
-        ("Resident", &memory.resident),
+        ("Peak since open", &memory.peak),
+        ("Settled", &memory.settled),
         ("CPU", &memory.cpu),
         ("Open files", &memory.open_files),
     ];
     let mut stat_values = Vec::new();
+    let mut stat_labels = Vec::new();
     for (index, (label, value)) in stat_defs.iter().enumerate() {
         let column = views::vstack(mtm, 2.0);
         column.setEdgeInsets(NSEdgeInsets {
@@ -703,6 +705,7 @@ pub fn build_memory(
         column.addArrangedSubview(&label);
         column.addArrangedSubview(&value);
         stats.addArrangedSubview(&column);
+        stat_labels.push(label);
         stat_values.push(value);
     }
     let stats_host = NSView::new(mtm);
@@ -841,8 +844,9 @@ pub fn build_memory(
             phase_chip,
             ceiling,
             bar,
+            peak_label: stat_labels[0].clone(),
             peak: stat_values[0].clone(),
-            resident: stat_values[1].clone(),
+            settled: stat_values[1].clone(),
             cpu: stat_values[2].clone(),
             open_files: stat_values[3].clone(),
             sub_values,
@@ -972,7 +976,9 @@ pub fn update_memory(pane: &MemoryPane, session: &SettingsSession, narrow: bool)
     pane.bar.set_role(if over_budget { 6 } else { 0 });
     pane.bar.set_fraction(memory.ratio);
     pane.peak.set_text(&memory.peak);
-    pane.resident.set_text(&memory.resident);
+    pane.settled.set_text(&memory.settled);
+    views::set_label_tooltip(&pane.peak_label, &memory.peak_tooltip);
+    views::set_label_tooltip(&pane.peak, &memory.peak_tooltip);
     pane.cpu.set_text(&memory.cpu);
     pane.open_files.set_text(&memory.open_files);
     for (index, row) in memory.subsystems.iter().enumerate() {

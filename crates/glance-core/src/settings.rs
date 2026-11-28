@@ -206,7 +206,8 @@ pub struct MemoryPresentation {
     pub health: BudgetHealth,
     pub ratio: f64,
     pub peak: String,
-    pub resident: String,
+    pub peak_tooltip: String,
+    pub settled: String,
     pub cpu: String,
     pub open_files: String,
     pub subsystems: [SubsystemRow; 5],
@@ -755,8 +756,14 @@ pub fn memory_presentation(session: &SettingsSession) -> MemoryPresentation {
                 .ceiling_ratio_for(V1MemoryCeilings::SETTINGS_OPEN_MB)
                 .clamp(0.0, 1.0)
         },
-        peak: format_mb(telemetry.footprint_peak_bytes),
-        resident: format_mb(telemetry.resident_bytes),
+        peak: format_mb(session.session_peak_bytes().max(telemetry.footprint_bytes)),
+        peak_tooltip: format!(
+            "Lifetime high-water since launch: {} — includes one-time launch graphics",
+            format_mb(telemetry.footprint_peak_bytes)
+        ),
+        settled: session
+            .settled_footprint_bytes()
+            .map_or_else(|| String::from("—"), format_mb),
         cpu: format!("{:.2}%", telemetry.cpu_pct),
         open_files: telemetry.open_fds.to_string(),
         subsystems: [
@@ -826,6 +833,8 @@ pub struct SettingsSession {
     auto_sample_due: Option<f64>,
     measuring_footprint: bool,
     unaccounted_baseline: Option<i64>,
+    session_peak_bytes: u64,
+    settled_footprint_bytes: Option<u64>,
     motion_preview_on: bool,
 }
 
@@ -848,6 +857,8 @@ impl SettingsSession {
             auto_sample_due: None,
             measuring_footprint: false,
             unaccounted_baseline: None,
+            session_peak_bytes: 0,
+            settled_footprint_bytes: None,
             motion_preview_on: false,
         }
     }
@@ -954,6 +965,16 @@ impl SettingsSession {
         current - self.unaccounted_baseline.unwrap_or(current)
     }
 
+    /// Highest `phys_footprint` sampled by this Settings session (open sample + ticks/refresh).
+    pub const fn session_peak_bytes(&self) -> u64 {
+        self.session_peak_bytes
+    }
+
+    /// `phys_footprint` at the 2.5 s settle sample for the current Memory visit.
+    pub const fn settled_footprint_bytes(&self) -> Option<u64> {
+        self.settled_footprint_bytes
+    }
+
     fn emit(&self, action: Option<SettingsAction>) {
         if let Some(action) = action
             && let Some(sink) = &self.action_sink
@@ -968,10 +989,19 @@ impl SettingsSession {
         };
         self.sample_seq = self.sample_seq.wrapping_add(1);
         let sample = sampler(self.model.notch_phase(), self.sample_seq);
-        if self.unaccounted_baseline.is_none() {
+        if self.unaccounted_baseline.is_none()
+            && !self.measuring_footprint
+            && sample.unaccounted_bytes.is_some()
+        {
+            // Baseline at the first settled sample. The first-paint allocations are not a leak
+            // and would otherwise show as a ~20 MB "growth" on a fresh window.
             self.unaccounted_baseline = sample.unaccounted_bytes;
         }
-        self.model.update_telemetry(sample)
+        let changed = self.model.update_telemetry(sample);
+        self.session_peak_bytes = self
+            .session_peak_bytes
+            .max(self.model.telemetry().footprint_bytes);
+        changed
     }
 
     /// Cheap 1 Hz refresh: keeps the last full sample's heap/gauges/unaccounted breakdown and
@@ -990,7 +1020,11 @@ impl SettingsSession {
         sample.open_fds = usage.open_fds;
         sample.phase = self.model.notch_phase();
         sample.sample_seq = self.sample_seq;
-        self.model.update_telemetry(sample)
+        let changed = self.model.update_telemetry(sample);
+        self.session_peak_bytes = self
+            .session_peak_bytes
+            .max(self.model.telemetry().footprint_bytes);
+        changed
     }
 
     fn cancel_telemetry_timers(&mut self) {
@@ -1016,6 +1050,8 @@ impl SettingsSession {
         self.model.set_visible(true);
         self.model.select_tab(tab);
         self.unaccounted_baseline = None;
+        self.session_peak_bytes = 0;
+        self.settled_footprint_bytes = None;
         self.sample_if_visible(now, true);
     }
 
@@ -1024,8 +1060,18 @@ impl SettingsSession {
         if !self.model.select_tab(tab) {
             return false;
         }
-        self.sample_if_visible(now, false);
-        true
+        if matches!(tab, SettingsTab::MemoryAndPerformance) {
+            // Swapping the page document allocates a one-time drawable; sampling it would
+            // report that transient as Settings memory. Measure the settle sample instead.
+            self.settled_footprint_bytes = None;
+            self.cancel_telemetry_timers();
+            self.measuring_footprint = true;
+            self.settle_sample_due = Some(now + SETTLE_SAMPLE_SECS);
+            true
+        } else {
+            self.sample_if_visible(now, false);
+            true
+        }
     }
 
     /// Handles a hide/show transition.
@@ -1035,6 +1081,8 @@ impl SettingsSession {
         }
         if visible {
             self.unaccounted_baseline = None;
+            self.session_peak_bytes = 0;
+            self.settled_footprint_bytes = None;
         }
         self.model.set_visible(visible);
         if visible {
@@ -1120,7 +1168,11 @@ impl SettingsSession {
             self.auto_sample_due = Some(now + MEMORY_REFRESH_SECS);
         }
         if settle_ready || rapid_ready {
-            self.sample_now()
+            let sampled = self.sample_now();
+            if settle_ready {
+                self.settled_footprint_bytes = Some(self.model.telemetry().footprint_bytes);
+            }
+            sampled
         } else {
             self.sample_light()
         }

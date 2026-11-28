@@ -18,11 +18,13 @@ use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions, NSBox, NSColor, NSControlTextEditingDelegate,
-    NSLayoutConstraintOrientation, NSLayoutYAxisAnchor, NSRunningApplication, NSScrollView,
+    NSLayoutConstraintOrientation, NSLayoutYAxisAnchor, NSMenu, NSRunningApplication, NSScrollView,
     NSTableView, NSTableViewDataSource, NSTableViewDelegate, NSTableViewSelectionHighlightStyle,
     NSTableViewStyle, NSView, NSWindowDelegate, NSWindowStyleMask, NSWorkspace,
 };
-use objc2_foundation::{NSIndexSet, NSNotification, NSString, NSTimer, NSURL};
+use objc2_foundation::{
+    NSIndexSet, NSNotification, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer, NSURL,
+};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
 use glance_core::calendar::CalendarAuthStatus;
@@ -190,6 +192,8 @@ struct Ui {
 struct ControllerIvars {
     id: u64,
     qa_force_active: Cell<bool>,
+    qa_menu: RefCell<Option<Retained<NSMenu>>>,
+    qa_menu_path: RefCell<Option<String>>,
     status: SettingsWindowStatus,
     session: RefCell<SettingsSession>,
     ui: RefCell<Option<Ui>>,
@@ -437,16 +441,7 @@ define_class!(
 
         #[unsafe(method(refreshMemory:))]
         fn refresh_memory(&self, _sender: &objc2_app_kit::NSButton) {
-            let sampled = self.ivars().session.borrow_mut().refresh_telemetry();
-            if sampled {
-                self.apply_snapshot();
-                self.publish_status();
-                if let Some(ui) = self.ivars().ui.borrow().as_ref()
-                    && let Some(memory) = ui.memory.as_ref()
-                {
-                    memory.updated.set_text("Sampled just now");
-                }
-            }
+            self.refresh_session();
         }
 
         #[unsafe(method(trimAndPark:))]
@@ -482,6 +477,11 @@ define_class!(
             self.publish_status();
             self.apply_snapshot();
             self.schedule_timer();
+        }
+
+        #[unsafe(method(qaMenuCaptureTimer:))]
+        fn qa_menu_capture_timer(&self, _timer: &NSTimer) {
+            self.finish_menu_capture();
         }
 
         #[unsafe(method(previewPulseOn:))]
@@ -521,6 +521,8 @@ impl SettingsWindowController {
         let this = mtm.alloc().set_ivars(ControllerIvars {
             id,
             qa_force_active: Cell::new(false),
+            qa_menu: RefCell::new(None),
+            qa_menu_path: RefCell::new(None),
             status: status.clone(),
             session: RefCell::new(SettingsSession::new(request.config.clone())),
             ui: RefCell::new(None),
@@ -1467,6 +1469,19 @@ impl SettingsWindowController {
         drop(keep_alive);
     }
 
+    fn refresh_session(&self) {
+        let sampled = self.ivars().session.borrow_mut().refresh_telemetry();
+        if sampled {
+            self.apply_snapshot();
+            self.publish_status();
+            if let Some(ui) = self.ivars().ui.borrow().as_ref()
+                && let Some(memory) = ui.memory.as_ref()
+            {
+                memory.updated.set_text("Sampled just now");
+            }
+        }
+    }
+
     /// Forces the window's pane for the offscreen/debug QA harness.
     #[allow(dead_code)]
     fn qa_select_pane(&self, index: usize) {
@@ -1527,6 +1542,91 @@ impl SettingsWindowController {
             return false;
         };
         views::capture_window_png(&window, path)
+    }
+
+    fn finish_menu_capture(&self) {
+        let menu = self.ivars().qa_menu.borrow_mut().take();
+        let path = self.ivars().qa_menu_path.borrow_mut().take();
+        let (Some(menu), Some(path)) = (menu, path) else {
+            return;
+        };
+        let menu_window =
+            views::top_owned_window_id(i32::try_from(std::process::id()).unwrap_or(0));
+        let settings_window = self
+            .ivars()
+            .ui
+            .borrow()
+            .as_ref()
+            .and_then(|ui| u32::try_from(ui.window.windowNumber()).ok());
+        let context = {
+            use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+            let guard = self.ivars().ui.borrow();
+            guard.as_ref().map(|ui| {
+                let frame = ui.window.frame();
+                let screen_height = ui
+                    .window
+                    .screen()
+                    .map(|screen| screen.frame().size.height)
+                    .unwrap_or(0.0);
+                let margin = 16.0;
+                let rect = CGRect::new(
+                    CGPoint::new(
+                        frame.origin.x - margin,
+                        screen_height - (frame.origin.y + frame.size.height) - margin,
+                    ),
+                    CGSize::new(
+                        frame.size.width + margin * 2.0,
+                        frame.size.height + margin * 2.0,
+                    ),
+                );
+                views::capture_screen_rect_png(rect, &path)
+            })
+        };
+        let captured = context.unwrap_or(false)
+            || match (settings_window, menu_window) {
+                (Some(settings), Some(menu)) => {
+                    views::capture_windows_png(&[settings, menu], &path)
+                        || views::capture_window_id_png(menu, &path)
+                }
+                (_, Some(menu)) => views::capture_window_id_png(menu, &path),
+                _ => false,
+            };
+        eprintln!("QA_MENU settings={settings_window:?} menu={menu_window:?} captured={captured}");
+        menu.cancelTracking();
+    }
+
+    fn qa_open_display_menu_and_capture(&self, path: &str) -> bool {
+        if !self.ensure_page(0) {
+            return false;
+        }
+        let popup = {
+            let guard = self.ivars().ui.borrow();
+            let Some(general) = guard.as_ref().and_then(|ui| ui.general.as_ref()) else {
+                return false;
+            };
+            general.display_popup.clone()
+        };
+        let Some(menu) = popup.menu() else {
+            return false;
+        };
+        *self.ivars().qa_menu.borrow_mut() = Some(menu.clone());
+        *self.ivars().qa_menu_path.borrow_mut() = Some(path.to_string());
+        // SAFETY: The target is this live controller and the selector is an `@objc` method.
+        let timer = unsafe {
+            NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
+                0.8,
+                self,
+                sel!(qaMenuCaptureTimer:),
+                None,
+                false,
+            )
+        };
+        // SAFETY: `timer` is live and the common run-loop mode is a valid AppKit mode.
+        unsafe {
+            NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+        }
+        let _ = menu.popUpMenuPositioningItem_atLocation_inView(None, NSPoint::ZERO, Some(&popup));
+        true
     }
 
     #[allow(dead_code)]
@@ -1840,7 +1940,24 @@ pub fn qa_sample_memory_now() {
             controller.ivars().status.set_pending(false);
             controller.apply_snapshot();
             controller.publish_status();
+            let tooltip = controller
+                .ivars()
+                .ui
+                .borrow()
+                .as_ref()
+                .and_then(|ui| ui.memory.as_ref())
+                .and_then(|memory| memory.peak_label.toolTip())
+                .map(|text| text.to_string());
+            eprintln!("QA_TOOLTIP {tooltip:?}");
         }
+    }
+}
+
+#[allow(dead_code)]
+pub fn qa_click_refresh() {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    if let Some(controller) = controller {
+        controller.refresh_session();
     }
 }
 
@@ -1918,6 +2035,13 @@ pub fn qa_frame() -> Option<(f64, f64, f64, f64, f64, f64)> {
 pub fn qa_capture(path: &str) -> bool {
     let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
     controller.is_some_and(|controller| controller.qa_capture(path))
+}
+
+/// QA-only: open the real display popup menu, capture the menu window, then dismiss it.
+#[allow(dead_code)]
+pub fn qa_open_display_menu_and_capture(path: &str) -> bool {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    controller.is_some_and(|controller| controller.qa_open_display_menu_and_capture(path))
 }
 
 #[allow(dead_code)]

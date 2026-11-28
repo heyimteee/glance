@@ -2173,7 +2173,97 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
         if let Err(err) = std::thread::Builder::new()
             .name("glance-settings-qa".into())
             .spawn(move || {
-                std::thread::sleep(Duration::from_millis(1500));
+                if std::env::var_os("GLANCE_SETTINGS_QA_SEQUENCE").is_some() {
+                    // One process, one window: 10 s launch settle, then a 60 s idle/pane walk.
+                    std::thread::sleep(Duration::from_secs(10));
+                    qa_overlay.update(|state, tx| {
+                        let _ = state.dispatch(
+                            PlatformEvent::TrayAction(TrayAction::OpenSettings),
+                            tx,
+                        );
+                    });
+                    let ready_start = Instant::now();
+                    while ready_start.elapsed() < Duration::from_secs(5) {
+                        if settings_status(&qa_slot).is_some_and(|status| status.is_ready()) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    qa_overlay.update(|_state, _tx| {
+                        glance_macos::settings_window::qa_activate_app();
+                    });
+                    std::thread::sleep(Duration::from_secs(1));
+                    let steps = [
+                        ("general-open", 0usize, 15u64),
+                        ("media", 1, 15),
+                        ("memory", 2, 20),
+                        ("general-return", 0, 10),
+                    ];
+                    let mut previous_cpu: Option<(f64, Instant)> = None;
+                    for (name, pane, seconds) in steps {
+                        qa_overlay.update(move |_state, _tx| {
+                            glance_macos::settings_window::qa_select_pane(pane);
+                        });
+                        std::thread::sleep(Duration::from_millis(500));
+                        qa_overlay.update(|_state, _tx| {
+                            glance_macos::settings_window::qa_activate_app();
+                        });
+                        let mut peak = 0u64;
+                        let mut settled = 0u64;
+                        let mut cpu_pct = 0.0f64;
+                        for tick in 0..(seconds * 10) {
+                            if let Some(metrics) =
+                                glance_macos::memory::current_process_metrics()
+                            {
+                                peak = peak.max(metrics.phys_footprint_bytes);
+                                settled = metrics.phys_footprint_bytes;
+                                println!(
+                                    "SEQ_SAMPLE step={name} t_ms={} footprint_mb={:.1}",
+                                    tick * 100,
+                                    metrics.phys_footprint_bytes as f64 / (1024.0 * 1024.0)
+                                );
+                                if tick % 10 == 0 {
+                                    let now = Instant::now();
+                                    if let Some((previous, at)) = previous_cpu {
+                                        let elapsed = now.duration_since(at).as_secs_f64();
+                                        if elapsed > 0.0 {
+                                            cpu_pct = ((metrics.cpu_seconds - previous).max(0.0)
+                                                / elapsed)
+                                                * 100.0;
+                                        }
+                                    }
+                                    previous_cpu = Some((metrics.cpu_seconds, now));
+                                    println!(
+                                        "SEQ_CPU step={name} t_ms={} cpu_pct={cpu_pct:.4}",
+                                        tick * 100
+                                    );
+                                }
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                        println!(
+                            "SEQ_STEP step={name} seconds={seconds} peak_mb={:.1} settled_mb={:.1} cpu_pct={cpu_pct:.4}",
+                            peak as f64 / (1024.0 * 1024.0),
+                            settled as f64 / (1024.0 * 1024.0)
+                        );
+                    }
+                    qa_overlay.update(|_state, _tx| {
+                        glance_macos::settings_window::close_active();
+                    });
+                    std::thread::sleep(Duration::from_millis(600));
+                    println!("SEQ_DONE");
+                    qa_app.quit();
+                    return;
+                }
+                // QA children open after the notch overlay's one-time launch drawable has
+                // unmapped, so the session's open-time sample is Settings memory, not launch
+                // graphics. The parent/measure paths keep their short startup delay.
+                let opening_delay = if qa_state.is_some() {
+                    Duration::from_secs(10)
+                } else {
+                    Duration::from_millis(1500)
+                };
+                std::thread::sleep(opening_delay);
                 if qa_state.is_none() && !measure_settings {
                     // One fresh process per state: repeated in-process captures retain
                     // WindowServer/bitmap caches and make the process look like a leak. The
@@ -2195,6 +2285,7 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                             }
                         }
                         states.push(String::from("evidence-memory-overbudget-720"));
+                        states.push(String::from("display-menu-720"));
                         for (appearance, _dark) in [("light", false), ("dark", true)] {
                             for focus in ["switch", "preview", "primary-memory"] {
                                 states.push(format!("{appearance}-focus-{focus}-720"));
@@ -2267,6 +2358,7 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                     let mut bottom = false;
                     let mut focus: Option<String> = None;
                     let mut over_budget = false;
+                    let mut display_menu = false;
                     if state.contains("-focus-") {
                         let (appearance_part, rest) =
                             state.split_once("-focus-").unwrap_or(("light", "switch"));
@@ -2277,6 +2369,9 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                     } else if state.starts_with("evidence-memory-overbudget") {
                         over_budget = true;
                         pane = 2;
+                    } else if state.starts_with("display-menu") {
+                        display_menu = true;
+                        pane = 0;
                     } else {
                         let parts: Vec<&str> = state.split('-').collect();
                         appearance = parts.first().copied().unwrap_or("light").to_string();
@@ -2307,34 +2402,46 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                     qa_overlay.update(|_state, _tx| {
                         glance_macos::settings_window::qa_activate_app();
                     });
-                    // The notch overlay's launch drawable is still mapped for ~9 s; sampling
-                    // before it unmaps reports its graphics footprint as Settings memory.
-                    std::thread::sleep(Duration::from_millis(10000));
+                    std::thread::sleep(Duration::from_millis(3000));
                     if let Some(kind) = focus {
                         qa_overlay.update(move |_state, _tx| {
                             glance_macos::settings_window::qa_focus(&kind);
                         });
                         std::thread::sleep(Duration::from_millis(2000));
                     }
-                    if over_budget {
-                        qa_overlay.update(|_state, _tx| {
-                            glance_macos::settings_window::qa_inject_memory_mb(173.0);
-                        });
-                        std::thread::sleep(Duration::from_millis(250));
-                    } else {
-                        glance_macos::memory::trim_malloc_zones();
-                        std::thread::sleep(Duration::from_millis(250));
-                        qa_overlay.update(|_state, _tx| {
-                            glance_macos::settings_window::qa_sample_memory_now();
-                        });
-                        std::thread::sleep(Duration::from_millis(150));
-                    }
                     let path = std::path::PathBuf::from(&dir).join(format!("{state}.png"));
-                    qa_overlay.update(move |_state, _tx| {
-                        let _captured =
-                            glance_macos::settings_window::qa_capture(&path.to_string_lossy());
-                    });
-                    std::thread::sleep(Duration::from_millis(250));
+                    if display_menu {
+                        qa_overlay.update(move |_state, _tx| {
+                            let _ = glance_macos::settings_window::qa_open_display_menu_and_capture(
+                                &path.to_string_lossy(),
+                            );
+                        });
+                        std::thread::sleep(Duration::from_millis(2500));
+                        println!("GLANCE_SETTINGS_QA_STATE done={state}");
+                        // Dismissing an NSMenu and immediately tearing down its window can
+                        // dealloc AppKit's menu window inside the tracking callout; this QA
+                        // child has already written its artifact, so exit cleanly instead.
+                        std::process::exit(0);
+                    } else {
+                        if over_budget {
+                            qa_overlay.update(|_state, _tx| {
+                                glance_macos::settings_window::qa_inject_memory_mb(173.0);
+                            });
+                            std::thread::sleep(Duration::from_millis(250));
+                        } else {
+                            glance_macos::memory::trim_malloc_zones();
+                            std::thread::sleep(Duration::from_millis(250));
+                            qa_overlay.update(|_state, _tx| {
+                                glance_macos::settings_window::qa_sample_memory_now();
+                            });
+                            std::thread::sleep(Duration::from_millis(150));
+                        }
+                        qa_overlay.update(move |_state, _tx| {
+                            let _captured =
+                                glance_macos::settings_window::qa_capture(&path.to_string_lossy());
+                        });
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
                     qa_overlay.update(|_state, _tx| {
                         glance_macos::settings_window::close_active();
                     });
