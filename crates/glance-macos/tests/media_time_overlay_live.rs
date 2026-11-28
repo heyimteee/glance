@@ -90,8 +90,8 @@ fn main() {
     );
     assert_eq!(
         media_time_overlay_sublayer_count(),
-        7,
-        "native layer is exactly two text layers, a fill, a thumb and three synth bars"
+        12,
+        "native layer is two text layers, five elapsed glyph slots, a fill, a thumb and three synth bars"
     );
     assert!(
         media_time_overlay_hit_test_is_transparent(),
@@ -395,6 +395,11 @@ fn main() {
     }));
     let snapshot = media_time_overlay_snapshot().expect("compact snapshot");
     assert!(snapshot.visible && !snapshot.hidden && snapshot.compact);
+    let compact_png = std::env::temp_dir().join("glance-compact-label-qa.png");
+    assert!(
+        capture_media_time_overlay_png(compact_png.to_str().expect("utf8 compact png path")),
+        "compact native label must be capturable for visual QA"
+    );
     assert_eq!(snapshot.elapsed, "0:36");
     assert_eq!(snapshot.duration, "4:03");
     assert_eq!(

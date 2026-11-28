@@ -154,6 +154,8 @@ static EXPECTED_VIEW_Y_BITS: AtomicU32 = AtomicU32::new(0);
 static PARENT_FLIPPED: AtomicBool = AtomicBool::new(false);
 static COMPACT: AtomicBool = AtomicBool::new(false);
 static SYNTH_ANIMATING: AtomicU64 = AtomicU64::new(0);
+/// Whether the compact native one-shot label timer is armed (gate evidence).
+static COMPACT_TIMER_ARMED: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 fn store_f32(slot: &AtomicU32, value: f32) {
@@ -163,6 +165,12 @@ fn store_f32(slot: &AtomicU32, value: f32) {
 #[inline]
 fn load_f32(slot: &AtomicU32) -> f32 {
     f32::from_bits(slot.load(Ordering::Relaxed))
+}
+
+/// Whether the compact native label timer is armed right now. The gate asserts it is off while
+/// hidden or paused and on while playing.
+pub fn compact_timer_armed() -> bool {
+    COMPACT_TIMER_ARMED.load(Ordering::Relaxed)
 }
 
 pub fn media_time_overlay_stats() -> MediaTimeOverlayStats {
@@ -191,13 +199,13 @@ mod imp {
     use std::cell::RefCell;
 
     use glance_core::display::Rect;
-    use glance_core::media::format_media_time;
+    use glance_core::media::format_media_time_into;
     use glance_core::media_time::{
         COMPACT_SYNTH_BARS, CompactMediaGeometry, CompactMediaTimeStyle, CompactSynth,
         MediaTimeFrame, MediaTimeGeometry, MediaTimeStyle, MediaTimeUpdate, RgbaSrgb,
-        compact_synth_key_times,
+        compact_synth_key_times, next_compact_tick,
     };
-    use objc2::rc::Retained;
+    use objc2::rc::{Retained, Weak};
     use objc2::runtime::{AnyObject, NSObjectProtocol};
     use objc2::{
         AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
@@ -211,21 +219,20 @@ mod imp {
     use objc2_core_foundation::CGFloat;
     use objc2_core_graphics::{CGColor, CGImage};
     use objc2_foundation::{
-        NSArray, NSDictionary, NSNumber, NSPoint, NSRect, NSSize, NSString, NSTimer,
+        NSArray, NSDictionary, NSNumber, NSObject, NSPoint, NSRect, NSSize, NSString, NSTimer,
     };
     use objc2_quartz_core::{
-        CACurrentMediaTime, CAKeyframeAnimation, CALayer, CAMediaTiming, CATextLayer,
-        CATransaction, CATransform3D, kCAAlignmentCenter, kCAAlignmentLeft, kCAAlignmentRight,
-        kCAAnimationDiscrete, kCATruncationNone,
+        CAKeyframeAnimation, CALayer, CAMediaTiming, CATextLayer, CATransaction, CATransform3D,
+        kCAAlignmentCenter, kCAAlignmentLeft, kCAAlignmentRight, kCATruncationNone,
     };
     use std::cell::Cell;
     use std::sync::atomic::Ordering;
 
     use super::MediaTimeOverlaySnapshot;
     use super::{
-        COMPACT, EXPECTED_VIEW_Y_BITS, HIDES, INSTALLED, INSTALLS, LAST_DURATION_MS,
-        LAST_ELAPSED_MS, LAST_PROGRESS_BP, PARENT_FLIPPED, PARENT_HEIGHT_BITS, ROW_TOP_BITS, SHOWS,
-        SYNTH_ANIMATING, UPDATES, VIEW_FRAME_Y_BITS, VISIBLE, local_layer_y,
+        COMPACT, COMPACT_TIMER_ARMED, EXPECTED_VIEW_Y_BITS, HIDES, INSTALLED, INSTALLS,
+        LAST_DURATION_MS, LAST_ELAPSED_MS, LAST_PROGRESS_BP, PARENT_FLIPPED, PARENT_HEIGHT_BITS,
+        ROW_TOP_BITS, SHOWS, SYNTH_ANIMATING, UPDATES, VIEW_FRAME_Y_BITS, VISIBLE, local_layer_y,
         overlay_frame_origin_y, store_f32, thumb_origin_x,
     };
 
@@ -239,19 +246,10 @@ mod imp {
     const GLYPH_COLON: usize = 10;
     const GLYPH_DASH: usize = 11;
 
-    /// Playback state a compact digit animation starts from.
-    #[derive(Clone, Copy)]
-    struct GlyphClock {
-        playing: bool,
-        rate: f64,
-        elapsed: f64,
-    }
-
     struct MediaTimeIvars {
         elapsed: Retained<CATextLayer>,
-        /// Compact elapsed digits as pre-rendered images. The seconds roll in a window-server
-        /// `contents` animation; a minute-boundary tick only rewrites the prefix cells, so no
-        /// `CATextLayer` re-lays-out the string every second.
+        /// Compact elapsed digits as pre-rendered images. The clock tick swaps only the
+        /// changed slots, so no `CATextLayer` re-lays-out the string every second.
         compact_glyphs: [Retained<CALayer>; COMPACT_GLYPH_CELLS],
         /// Glyph images for `0`-`9`, colon and dash (see [`COMPACT_GLYPH_IMAGES`]).
         compact_glyph_images: RefCell<Vec<Option<Retained<CGImage>>>>,
@@ -261,8 +259,6 @@ mod imp {
         compact_glyph_box: Cell<[f64; 4]>,
         /// Last compact text laid out as glyph images, for change-only updates.
         compact_glyph_text: RefCell<String>,
-        /// Playback state of the running seconds animations.
-        compact_glyph_playing: Cell<bool>,
         duration: Retained<CATextLayer>,
         fill: Retained<CALayer>,
         thumb: Retained<CALayer>,
@@ -279,6 +275,8 @@ mod imp {
         frame: RefCell<Option<MediaTimeFrame>>,
         /// One-shot native tick for the compact elapsed label (`None` while paused/hidden).
         compact_timer: RefCell<Option<Retained<NSTimer>>>,
+        /// Reused weak timer target; the timer never retains the view.
+        compact_target: RefCell<Option<Retained<CompactTickTarget>>>,
         /// Elapsed position and wall instant the next compact tick advances from.
         compact_base: Cell<Option<(f64, std::time::Instant)>>,
     }
@@ -304,47 +302,43 @@ mod imp {
                     false
                 }
 
+        }
+    );
+
+    struct CompactTickTargetIvars {
+        view: Weak<GlanceMediaTimeOverlayView>,
+    }
+
+    define_class!(
+        /// Weak NSTimer target: the timer never retains its view, so hide/teardown cannot
+        /// leave a ticking cycle behind.
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "GlanceCompactTickTarget"]
+        #[ivars = CompactTickTargetIvars]
+        struct CompactTickTarget;
+
+        impl CompactTickTarget {
             #[unsafe(method(compactTick:))]
-            fn compact_tick(&self, _timer: &NSTimer) {
-                if !self.ivars().compact.get() {
-                    self.stop_compact_timer();
-                    return;
-                }
-                let ivars = self.ivars();
-                let mut frame_ref = ivars.frame.borrow_mut();
-                let Some(frame) = frame_ref.as_mut() else {
+            fn compact_tick(&self, timer: &NSTimer) {
+                let Some(view) = self.ivars().view.load() else {
+                    timer.invalidate();
                     return;
                 };
-                if !frame.playing
-                    || !frame.elapsed_known
-                    || !frame.duration_secs.is_finite()
-                    || frame.duration_secs <= 0.0
-                {
-                    drop(frame_ref);
-                    self.stop_compact_timer();
-                    return;
-                }
-                let now = std::time::Instant::now();
-                let dt = ivars.compact_base.take().map_or(0.0, |(_, at)| {
-                    now.saturating_duration_since(at).as_secs_f64()
-                });
-                let rate = frame.playback_rate.clamp(0.1, 4.0);
-                let elapsed = (frame.elapsed_secs + dt * rate).min(frame.duration_secs);
-                ivars.compact_base.set(Some((elapsed, now)));
-                frame.elapsed_secs = elapsed;
-                let text = format_media_time(elapsed);
-                let old = std::mem::replace(&mut frame.elapsed_text, text);
-                let old_prefix = elapsed_prefix(&old);
-                let new_prefix = elapsed_prefix(&frame.elapsed_text);
-                let long = frame.elapsed_text.chars().count() > COMPACT_GLYPH_CELLS;
-                if old_prefix != new_prefix || long {
-                    self.update_compact_glyphs(&frame.elapsed_text, frame.playing, rate, elapsed);
-                }
-                LAST_ELAPSED_MS.store((elapsed.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
-                UPDATES.fetch_add(1, Ordering::Relaxed);
+                view.compact_tick();
             }
         }
     );
+
+    impl CompactTickTarget {
+        fn new(mtm: MainThreadMarker, view: &GlanceMediaTimeOverlayView) -> Retained<Self> {
+            let this = mtm.alloc().set_ivars(CompactTickTargetIvars {
+                view: Weak::new(view),
+            });
+            // SAFETY: `NSObject`'s designated initializer runs on a freshly allocated proxy.
+            unsafe { msg_send![super(this), init] }
+        }
+    }
 
     impl GlanceMediaTimeOverlayView {
         fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
@@ -369,7 +363,6 @@ mod imp {
                 compact_glyph_narrow_width: Cell::new(0.0),
                 compact_glyph_box: Cell::new([0.0; 4]),
                 compact_glyph_text: RefCell::new(String::new()),
-                compact_glyph_playing: Cell::new(false),
                 duration,
                 fill,
                 thumb,
@@ -381,6 +374,7 @@ mod imp {
                 synth: RefCell::new(None),
                 frame: RefCell::new(None),
                 compact_timer: RefCell::new(None),
+                compact_target: RefCell::new(None),
                 compact_base: Cell::new(None),
             });
             // SAFETY: `NSView`'s designated initializer runs on a freshly allocated subclass
@@ -610,6 +604,9 @@ mod imp {
                 images.push(render_glyph_image(&text, style, width, glyph_height, 2.0));
             }
             *ivars.compact_glyph_images.borrow_mut() = images;
+            // Appearance/font changed: force the next layout to write every slot from the new
+            // images instead of trusting the cached text.
+            ivars.compact_glyph_text.borrow_mut().clear();
             for bar in &ivars.bars {
                 bar.setCornerRadius(f64::from(style.bar_corner_radius));
                 bar.setMasksToBounds(true);
@@ -741,22 +738,12 @@ mod imp {
             }
 
             if text_changed {
-                self.update_compact_glyphs(
-                    &frame.elapsed_text,
-                    frame.playing,
-                    frame.playback_rate.clamp(0.1, 4.0),
-                    frame.elapsed_secs,
-                );
+                self.update_compact_glyphs(&frame.elapsed_text);
                 if geometry.duration.is_some() {
                     set_text(&ivars.duration, &frame.duration_text);
                 }
             } else if geometry_changed {
-                self.update_compact_glyphs(
-                    &frame.elapsed_text,
-                    frame.playing,
-                    frame.playback_rate.clamp(0.1, 4.0),
-                    frame.elapsed_secs,
-                );
+                self.update_compact_glyphs(&frame.elapsed_text);
             }
 
             if synth_changed {
@@ -892,108 +879,102 @@ mod imp {
                 timer.invalidate();
             }
             self.ivars().compact_base.set(None);
+            COMPACT_TIMER_ARMED.store(false, Ordering::Relaxed);
         }
 
-        /// Arms the native compact tick (one appointment per displayed second). The compact left
-        /// wing is pure AppKit, so its label must not wake Rune: a Rune timer wake invalidates
-        /// the runtime and builds a frame even though no Rune pixel changes.
-        fn schedule_compact_timer(&self) {
+        /// Arms exactly one one-shot tick at the next displayed-second boundary.
+        fn start_compact_timer(&self, delay: f64, elapsed: f64) {
             self.stop_compact_timer();
-            let Some(frame) = self.ivars().frame.borrow().clone() else {
+            let Some(mtm) = MainThreadMarker::new() else {
                 return;
             };
-            if !frame.playing
-                || !frame.elapsed_known
-                || !frame.duration_secs.is_finite()
-                || frame.duration_secs <= 0.0
-            {
-                return;
-            }
-            self.ivars()
-                .compact_base
-                .set(Some((frame.elapsed_secs, std::time::Instant::now())));
-            let rate = frame.playback_rate.clamp(0.1, 4.0);
-            let interval = (1.0 / rate).clamp(0.1, 10.0);
-            // SAFETY: the target is this live view and the selector is an `@objc` method.
+            let target = {
+                let mut slot = self.ivars().compact_target.borrow_mut();
+                slot.get_or_insert_with(|| CompactTickTarget::new(mtm, self))
+                    .clone()
+            };
+            // SAFETY: the target is the weak proxy for this live view and the selector is an
+            // `@objc` method. `repeats=false`: the tick re-arms itself at the next boundary.
             let timer = unsafe {
                 NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                    interval,
-                    self,
+                    delay.max(0.001),
+                    &target,
                     sel!(compactTick:),
                     None,
-                    true,
+                    false,
                 )
             };
+            self.ivars()
+                .compact_base
+                .set(Some((elapsed, std::time::Instant::now())));
             *self.ivars().compact_timer.borrow_mut() = Some(timer);
+            COMPACT_TIMER_ARMED.store(true, Ordering::Relaxed);
         }
 
-        /// Rolls a seconds digit in the window server: a discrete 10- or 6-frame contents
-        /// animation, phase-offset to the current playback position, costs no app wake per second.
-        fn animate_glyph(
-            &self,
-            glyph: &CALayer,
-            index: usize,
-            cell: usize,
-            cell_count: usize,
-            clock: GlyphClock,
-        ) {
-            if !clock.playing || cell_count < 2 || index >= 10 {
-                glyph.removeAllAnimations();
-                return;
-            }
-            let (value_count, period, phase) = if cell + 1 == cell_count {
-                (10, 10.0, clock.elapsed.max(0.0) % 10.0)
-            } else if cell + 2 == cell_count {
-                (6, 60.0, clock.elapsed.max(0.0) % 60.0)
-            } else {
-                glyph.removeAllAnimations();
-                return;
-            };
-            let images = self.ivars().compact_glyph_images.borrow();
-            let mut values: Vec<Retained<AnyObject>> = Vec::with_capacity(value_count);
-            for index in 0..value_count {
-                let Some(image) = images.get(index).and_then(Option::as_ref) else {
+        /// Re-arms from the authoritative frame at the next displayed-second boundary. Live
+        /// streams with an unknown duration still tick; only a paused or unknown position stops.
+        fn schedule_compact_timer(&self) {
+            let (elapsed, known, playing, rate) = {
+                let frame = self.ivars().frame.borrow();
+                let Some(frame) = frame.as_ref() else {
                     return;
                 };
-                // SAFETY: `CGImage` is toll-free bridged to an Objective-C object.
-                // SAFETY: `CGImage` is toll-free bridged to `AnyObject`.
-                values.push(unsafe { Retained::cast_unchecked(image.clone()) });
-            }
-            let values = NSArray::from_retained_slice(&values);
-            let key_times: Vec<Retained<NSNumber>> = (0..value_count)
-                .map(|index| NSNumber::new_f64(index as f64 / value_count as f64))
-                .collect();
-            let key_times = NSArray::from_retained_slice(&key_times);
-            let key_path = NSString::from_str("contents");
-            let animation = CAKeyframeAnimation::animationWithKeyPath(Some(&key_path));
-            // SAFETY: every element is a `CGImage`, the type the contents key path expects.
-            unsafe {
-                animation.setValues(Some(&*Retained::as_ptr(&values)));
-            }
-            animation.setKeyTimes(Some(&key_times));
-            // SAFETY: the calculation mode is an immutable QuartzCore string constant.
-            animation.setCalculationMode(unsafe { kCAAnimationDiscrete });
-            animation.setDuration(period / clock.rate.clamp(0.1, 4.0));
-            animation.setBeginTime(CACurrentMediaTime());
-            animation.setTimeOffset(phase / clock.rate.clamp(0.1, 4.0));
-            animation.setRepeatCount(f32::INFINITY);
-            animation.setRemovedOnCompletion(false);
-            glyph.addAnimation_forKey(&animation, Some(&NSString::from_str("glance-compact-tick")));
-        }
-
-        /// Writes the compact elapsed label as pre-rendered glyph images.
-        ///
-        /// A 1 Hz `CATextLayer.string` change re-runs CoreText layout and display (measured at
-        /// ~0.9 ms); swapping one small image layer's `contents` is an order of magnitude
-        /// cheaper. Longer strings fall back to the text layer, which is rare (hours).
-        fn update_compact_glyphs(&self, text: &str, playing: bool, rate: f64, elapsed: f64) {
-            let ivars = self.ivars();
-            if ivars.compact_glyph_text.borrow().as_str() == text
-                && ivars.compact_glyph_playing.get() == playing
-            {
+                (
+                    frame.elapsed_secs,
+                    frame.elapsed_known,
+                    frame.playing,
+                    frame.playback_rate,
+                )
+            };
+            if !playing || !known {
                 return;
             }
-            ivars.compact_glyph_playing.set(playing);
+            let Some(delay) = next_compact_tick(elapsed, known, playing, rate) else {
+                return;
+            };
+            self.start_compact_timer(delay, elapsed);
+        }
+
+        /// One clock-driven tick: advance from the frame's authoritative position and rate,
+        /// write the current glyphs, then request the next whole displayed second.
+        fn compact_tick(&self) {
+            if !self.ivars().compact.get() {
+                self.stop_compact_timer();
+                return;
+            }
+            let ivars = self.ivars();
+            let mut frame_ref = ivars.frame.borrow_mut();
+            let Some(frame) = frame_ref.as_mut() else {
+                return;
+            };
+            if !frame.playing || !frame.elapsed_known {
+                drop(frame_ref);
+                self.stop_compact_timer();
+                return;
+            }
+            let now = std::time::Instant::now();
+            let (base, at) = ivars
+                .compact_base
+                .take()
+                .unwrap_or((frame.elapsed_secs, now));
+            let rate = frame.playback_rate.clamp(0.1, 4.0);
+            let elapsed = (base + now.saturating_duration_since(at).as_secs_f64() * rate).max(0.0);
+            frame.elapsed_secs = elapsed;
+            format_media_time_into(&mut frame.elapsed_text, elapsed);
+            self.update_compact_glyphs(&frame.elapsed_text);
+            LAST_ELAPSED_MS.store((elapsed.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
+            UPDATES.fetch_add(1, Ordering::Relaxed);
+            drop(frame_ref);
+            self.schedule_compact_timer();
+        }
+
+        /// Writes the compact elapsed label as pre-rendered glyph images. Every text change
+        /// re-lays the slots; only changed cells get a new image. No CoreText runs here.
+        fn update_compact_glyphs(&self, text: &str) {
+            let ivars = self.ivars();
+            if ivars.compact_glyph_text.borrow().as_str() == text {
+                return;
+            }
             let images = ivars.compact_glyph_images.borrow();
             let digit_width = ivars.compact_glyph_digit_width.get();
             let narrow_width = ivars.compact_glyph_narrow_width.get();
@@ -1046,8 +1027,6 @@ mod imp {
                 }
                 previous[cell] = character;
             }
-            let layout_changed =
-                ivars.compact_glyph_text.borrow().chars().count() != text.chars().count();
             let mut current = ['\0'; COMPACT_GLYPH_CELLS];
             for (cell, character) in text.chars().enumerate() {
                 if cell >= COMPACT_GLYPH_CELLS {
@@ -1055,6 +1034,15 @@ mod imp {
                 }
                 current[cell] = character;
             }
+            let width_of = |character: char| match character {
+                '0'..='9' => digit_width,
+                ':' | '\u{2013}' => narrow_width,
+                _ => 0.0,
+            };
+            // The layout is recomputed on every text change; frames are written only when the
+            // computed geometry differs (a digit/colon swap moves every later slot).
+            let layout_changed = (0..COMPACT_GLYPH_CELLS)
+                .any(|cell| width_of(current[cell]) != width_of(previous[cell]));
             for (cell, glyph) in ivars.compact_glyphs.iter().enumerate() {
                 let Some((index, cell_width)) = cells[cell] else {
                     if previous[cell] != '\0' || !glyph.isHidden() {
@@ -1062,19 +1050,13 @@ mod imp {
                     }
                     continue;
                 };
-                if layout_changed
-                    || cell
-                        >= previous
-                            .iter()
-                            .position(|c| *c == '\0')
-                            .unwrap_or(COMPACT_GLYPH_CELLS)
-                {
+                if layout_changed || previous[cell] == '\0' {
                     glyph.setFrame(NSRect::new(
                         NSPoint::new(cursor, y),
                         NSSize::new(cell_width, height),
                     ));
                 }
-                if current[cell] != previous[cell] || cell + 2 >= cell_count {
+                if current[cell] != previous[cell] {
                     if let Some(image) = images.get(index).and_then(Option::as_ref) {
                         let contents: *const AnyObject = Retained::as_ptr(image).cast();
                         // SAFETY: `image` is a live `CGImage` and `contents` takes an object.
@@ -1083,21 +1065,6 @@ mod imp {
                         }
                     }
                     glyph.setHidden(false);
-                }
-                if cell + 2 >= cell_count {
-                    self.animate_glyph(
-                        glyph,
-                        index,
-                        cell,
-                        cell_count,
-                        GlyphClock {
-                            playing,
-                            rate,
-                            elapsed,
-                        },
-                    );
-                } else {
-                    glyph.removeAllAnimations();
                 }
                 cursor += cell_width;
             }
@@ -1108,16 +1075,10 @@ mod imp {
         }
     }
 
-    /// `M:` prefix of `M:SS`; the last two glyphs are the animated seconds.
-    fn elapsed_prefix(text: &str) -> &str {
-        let mut end = text.len();
-        for _ in 0..2 {
-            let Some((index, _)) = text[..end].char_indices().next_back() else {
-                return "";
-            };
-            end = index;
+    impl Drop for GlanceMediaTimeOverlayView {
+        fn drop(&mut self) {
+            self.stop_compact_timer();
         }
-        &text[..end]
     }
 
     fn make_text_layer(

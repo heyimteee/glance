@@ -485,6 +485,20 @@ pub fn next_update_due(
     Some(now_secs + delay.max(NATIVE_MEDIA_TIME_MIN_DELAY_SECS))
 }
 
+/// Wall delay to the next compact label boundary, or `None` when the clock is paused or has
+/// no trustworthy position. The compact native view arms exactly one one-shot timer with it.
+pub fn next_compact_tick(
+    elapsed_secs: f64,
+    elapsed_known: bool,
+    playing: bool,
+    playback_rate: f64,
+) -> Option<f64> {
+    if !elapsed_known || !elapsed_secs.is_finite() {
+        return None;
+    }
+    next_update_due(0.0, elapsed_secs, playing, false, playback_rate)
+}
+
 /// The whole-second boundary this frame's elapsed time is heading for, for tests and probes.
 pub fn next_label_second(elapsed_secs: f64) -> u64 {
     if !elapsed_secs.is_finite() || elapsed_secs < 0.0 {
