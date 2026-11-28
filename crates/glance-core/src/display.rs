@@ -106,6 +106,19 @@ impl DisplayGeometry {
             silhouette.height + extra_height,
         )
     }
+
+    /// Exact visible compact-pill shape in top-down global screen points.
+    ///
+    /// The 680 pt overlay canvas is mostly transparent; only the centered 460 x 52 pt pill
+    /// (both wings plus the notch core) takes pointer input. The passive hover band and the
+    /// click-through boundary both use this rect, never the canvas.
+    pub fn compact_pill_rect(&self, geometry: NotchGeometry) -> Rect {
+        let dimensions = NotchDimensions::compact_pill(geometry);
+        let width = dimensions.total_width().min(self.frame.width);
+        let height = NotchDimensions::COMPACT_PILL_CANVAS_HEIGHT.min(self.frame.height);
+        let x = self.frame.x + (self.frame.width - width) * 0.5;
+        Rect::new(x, self.frame.y, width, height)
+    }
 }
 
 /// Resolved hardware notch (or non-notched fallback) dimensions for a display.

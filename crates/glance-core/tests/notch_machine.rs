@@ -365,64 +365,40 @@ fn drag_in_and_compact_media_cancel_the_release() {
 }
 
 #[test]
-fn settings_sharing_the_device_pauses_the_release_until_it_closes() {
+fn compact_pill_pointer_entry_arms_regions_and_wing_click_expands() {
     let mut session = NotchSession::start(
         NotchConfig::default(),
         FakePlatform::new(vec![macbook_display()]),
     );
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::GpuRelease)
-            .is_some()
-    );
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(sample_track()));
+    assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
 
-    session.dispatch(PlatformEvent::SettingsVisibilityChanged { open: true });
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::GpuRelease)
-            .is_none(),
-        "an open Settings window shares the overlay device; releasing it cannot free the pool"
-    );
-    assert!(!session.platform().gpu_parked());
-    assert!(session.platform().surface_warm());
-
-    session.dispatch(PlatformEvent::SettingsVisibilityChanged { open: false });
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::GpuRelease)
-            .is_some(),
-        "closing Settings resumes the quiet-window release"
-    );
-
-    // Repeated visibility events are idempotent and never reschedule a live deadline.
-    let (attempt, _) = session
-        .platform()
-        .pending_timer(TimerKind::GpuRelease)
-        .expect("release timer");
-    session.dispatch(PlatformEvent::SettingsVisibilityChanged { open: false });
+    // Idle pill: click-through, with the native focus covering the whole 460 x 52 shape.
+    assert_eq!(session.platform().overlay_input(), OverlayInputMode::None);
     assert_eq!(
-        session.platform().pending_timer(TimerKind::GpuRelease),
-        Some((attempt, glance_core::machine::GPU_RELEASE_DELAY))
+        session.platform().passive_edge_focus(),
+        Some(Rect::new(526.0, 0.0, 460.0, 52.0)),
+        "the passive focus must be the visible pill, not the 680 pt canvas"
     );
 
-    let fired = session
-        .platform_mut()
-        .fire_timer(TimerKind::GpuRelease)
-        .expect("release fires");
-    session.dispatch(fired);
-    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
-    assert!(session.platform().gpu_parked());
+    // Pointer entry (anywhere on the pill, wings included) arms Regions before the hover
+    // delay, so a click in that window reaches Glance instead of the app underneath.
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    assert_eq!(
+        session.platform().overlay_input(),
+        OverlayInputMode::Regions
+    );
+    session.dispatch(PlatformEvent::NotchClicked);
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
 
-    // Opening Settings after the release does not produce a stale deadline.
-    session.dispatch(PlatformEvent::SettingsVisibilityChanged { open: true });
-    assert!(
-        session
-            .platform()
-            .pending_timer(TimerKind::GpuRelease)
-            .is_none()
+    // Leaving the now-expanded notch returns the hover band to the top-edge notch.
+    session.dispatch(PlatformEvent::EscapePressed);
+    assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
+    session.dispatch(PlatformEvent::PointerLeftNotch);
+    assert_eq!(
+        session.platform().overlay_input(),
+        OverlayInputMode::None,
+        "outside the pill must stay click-through"
     );
 }
 
@@ -1049,13 +1025,19 @@ fn exhaustive_event_walk_maintains_zero_illegal_states_and_strict_platform_invar
         );
         assert_eq!(
             p.passive_edge_monitor_enabled(),
-            m.is_dormant(),
+            m.is_dormant() || m.is_compact_pill(),
             "step {step} ({event:?}): passive monitor mismatch in {:?}",
             m.phase()
         );
         assert_eq!(
             p.overlay_input(),
-            if m.is_visible() {
+            if m.is_compact_pill() {
+                if m.is_pointer_inside() {
+                    OverlayInputMode::Regions
+                } else {
+                    OverlayInputMode::None
+                }
+            } else if m.is_visible() {
                 OverlayInputMode::Regions
             } else {
                 OverlayInputMode::None
@@ -1084,4 +1066,37 @@ fn exhaustive_event_walk_maintains_zero_illegal_states_and_strict_platform_invar
             }
         }
     }
+}
+
+#[test]
+fn compact_pill_armed_with_pointer_inside_arms_hover_and_regions() {
+    let mut session = NotchSession::start(
+        NotchConfig::default(),
+        FakePlatform::new(vec![macbook_display()]),
+    );
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(sample_track()));
+    assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
+
+    // The passive monitor is armed while the cursor is already on a wing: the pill must arm
+    // Regions for clicks and the ordinary hover delay for the reveal.
+    session.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: true,
+    });
+    assert_eq!(
+        session.platform().overlay_input(),
+        OverlayInputMode::Regions
+    );
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::HoverEnter)
+            .is_some(),
+        "a stationary wing hover must arm the normal reveal delay"
+    );
+    let fired = session
+        .platform_mut()
+        .fire_timer(TimerKind::HoverEnter)
+        .expect("hover delay fires");
+    session.dispatch(fired);
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
 }

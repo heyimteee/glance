@@ -870,7 +870,16 @@ fn randomized_multimonitor_and_fullscreen_walk_preserves_dormancy_and_hover_inva
                 NotchPhase::CompactPill => {
                     assert!(m.should_show_compact_pill(), "step {step}");
                     assert!(p.overlay_visible(), "step {step}");
-                    assert!(!p.passive_edge_monitor_enabled(), "step {step}");
+                    assert_eq!(
+                        p.overlay_input(),
+                        if m.is_pointer_inside() {
+                            OverlayInputMode::Regions
+                        } else {
+                            OverlayInputMode::None
+                        },
+                        "step {step}"
+                    );
+                    assert!(p.passive_edge_monitor_enabled(), "step {step}");
                 }
                 NotchPhase::ExpandedNotch => {
                     assert!(p.overlay_visible(), "step {step}");

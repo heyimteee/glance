@@ -423,7 +423,7 @@ fn memory_presentation_withholds_the_peak_until_settled_and_separates_the_gpu_po
     assert_eq!(settled.settled, "17.0 MB");
     assert_eq!(
         settled.peak_tooltip,
-        "Lifetime high-water since launch: 42.0 MB — includes one-time launch graphics"
+        "Session peak since this Settings window opened: 17.0 MB · lifetime high-water since launch: 42.0 MB — includes one-time launch graphics"
     );
     assert_eq!(settled.open_files, "17");
     assert_eq!(settled.subsystems.len(), 5);

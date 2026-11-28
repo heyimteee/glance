@@ -358,7 +358,8 @@ impl NotchShellState {
     }
 
     /// Recomputes the native frame from [`glance_core::media::PlaybackClock`] and hands it to
-    /// the sink. Pure UI-thread work: no timer, thread or GPU submit is created here.
+    /// the sink. Pure UI-thread work: no thread or GPU submit is created here; the compact
+    /// native sink arms its own one-shot label tick.
     fn refresh_native_media_time(&mut self, now: f64, force: bool) {
         if self.native_compact_media_visible() {
             self.refresh_native_compact_media_time(now, force);
@@ -422,12 +423,13 @@ impl NotchShellState {
         };
     }
 
-    /// One coalesced wake per displayed second for the compact left wing.
+    /// Hands the compact left wing its authoritative frame; the native view ticks the label.
     ///
     /// The first frame before Rune has laid the wing out is a `Hide`: the native view must never
-    /// show at stale expanded coordinates. Once the laid-out geometry exists, every wake reads
-    /// the same [`PlaybackClock`] the expanded card uses, so a late wake self-corrects instead of
-    /// replaying missed seconds. Paused playback shows one frozen frame and arms no timer.
+    /// show at stale expanded coordinates. Once the laid-out geometry exists, every dispatched
+    /// frame reads the same [`PlaybackClock`] the expanded card uses, so a late native tick
+    /// self-corrects on the next media update. Paused playback shows one frozen frame and the
+    /// sink stops its timer.
     fn refresh_native_compact_media_time(&mut self, now: f64, force: bool) {
         let Some(sink) = self.native_media_time_sink.clone() else {
             self.deactivate_native_compact();
@@ -456,9 +458,7 @@ impl NotchShellState {
         };
         let frame = MediaTimeFrame::at(track, self.machine.media().clock(), now);
         let track_id = track.track_id.clone();
-        let playback_rate = track.playback_rate;
         let playing = frame.playing;
-        let elapsed = frame.elapsed_secs;
         let synth = CompactSynth::for_track(&track_id, playing, self.reduced_motion.get());
         let update = MediaTimeUpdate::ShowCompact {
             style: self.native_compact_style.clone(),
@@ -477,11 +477,9 @@ impl NotchShellState {
                 return;
             }
         }
-        self.next_media_time_due = if playing {
-            next_update_due(now, elapsed, true, false, playback_rate)
-        } else {
-            None
-        };
+        // The native view owns its label tick and digit roll. A Rune timer wake here
+        // invalidates the runtime and builds a frame for a label Rune never draws.
+        self.next_media_time_due = None;
     }
 
     /// Waits for Rune to lay the compact wing out before the first native frame.
@@ -1142,6 +1140,7 @@ impl NotchShellState {
             | PlatformCommand::SetOverlayInput(_)
             | PlatformCommand::ShowOverlay
             | PlatformCommand::SetPassiveEdgeMonitor { .. }
+            | PlatformCommand::SetPassiveEdgeFocus(_)
             | PlatformCommand::RequestOverlayKeys
             | PlatformCommand::SetShelfPasteShortcut { .. }
             | PlatformCommand::InitCalendar
@@ -1200,6 +1199,9 @@ impl NotchShellState {
         if self.presentation.motion().is_reduced() != reduced_motion {
             self.presentation
                 .set_motion(self.motion_spec_for(reduced_motion));
+            // The native compact synth is part of the frame, not a Rune view: re-send it so
+            // Reduce Motion starts/stops the window-server loop without waiting for media.
+            self.refresh_native_media_time(now, true);
         }
 
         if self.park_settle_frames == 1 {

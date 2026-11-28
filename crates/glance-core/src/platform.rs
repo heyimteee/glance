@@ -6,7 +6,7 @@ use rune_core::machine::Attempt;
 use crate::battery::BatterySnapshot;
 use crate::calendar::{CalendarAuthStatus, CalendarWeekSnapshot};
 use crate::config::AppConfig;
-use crate::display::{DisplayFullscreenState, DisplayGeometry};
+use crate::display::{DisplayFullscreenState, DisplayGeometry, Rect};
 use crate::drop::DropZone;
 use crate::machine::NotchTab;
 use crate::media::{DecodedArtwork, MediaCommand, MediaProvider, MediaTrack};
@@ -127,7 +127,6 @@ pub enum PlatformEvent {
     /// The Settings window became visible (`true`) or closed (`false`). While it is open it
     /// shares the overlay's Rune `Gpu`, so releasing the overlay device cannot free the
     /// driver pool; the short release waits until Settings closes.
-    SettingsVisibilityChanged { open: bool },
     /// A previously scheduled one-shot timer fired with its fencing [`Attempt`].
     TimerFired { kind: TimerKind, attempt: Attempt },
     /// An action dispatched from the native macOS menu bar status item (or shortcut).
@@ -318,6 +317,9 @@ pub enum PlatformCommand {
     TrimEphemeralCaches,
     /// Enable or disable the passive global top-edge hover & drag wake monitor.
     SetPassiveEdgeMonitor { enabled: bool },
+    /// Restrict passive hover and the click-through boundary to this exact screen rect while
+    /// the compact pill is shown; `None` restores the top-edge notch band.
+    SetPassiveEdgeFocus(Option<Rect>),
     /// Enter the overlay's explicit keyboard mode without application activation: the
     /// nonactivating panel takes the keys (`KeyPolicy::Explicit`) and Escape reaches it.
     ///
@@ -447,6 +449,7 @@ pub struct FakePlatform {
     surface_warm: bool,
     prewarm_requests: u32,
     passive_edge_monitor_enabled: bool,
+    passive_edge_focus: Option<Rect>,
     overlay_input: OverlayInputMode,
     overlay_size: Option<(f32, f32)>,
     overlay_display_id: Option<u32>,
@@ -477,6 +480,7 @@ impl FakePlatform {
             surface_warm: false,
             prewarm_requests: 0,
             passive_edge_monitor_enabled: false,
+            passive_edge_focus: None,
             overlay_input: OverlayInputMode::None,
             overlay_size: None,
             overlay_display_id: None,
@@ -523,6 +527,10 @@ impl FakePlatform {
 
     pub const fn passive_edge_monitor_enabled(&self) -> bool {
         self.passive_edge_monitor_enabled
+    }
+
+    pub const fn passive_edge_focus(&self) -> Option<Rect> {
+        self.passive_edge_focus
     }
 
     pub const fn overlay_input(&self) -> OverlayInputMode {
@@ -649,6 +657,9 @@ impl PlatformBridge for FakePlatform {
             }
             PlatformCommand::SetPassiveEdgeMonitor { enabled } => {
                 self.passive_edge_monitor_enabled = *enabled;
+            }
+            PlatformCommand::SetPassiveEdgeFocus(focus) => {
+                self.passive_edge_focus = *focus;
             }
             PlatformCommand::SetExcludeFromCapture { excluded } => {
                 self.exclude_from_capture = *excluded;

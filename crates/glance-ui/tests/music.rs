@@ -490,34 +490,14 @@ fn compact_native_labels_tick_once_per_displayed_second_without_a_rune_burst() {
     let updates = compact_updates(&log);
     let new_updates = &updates[at_entry..];
     assert!(
-        (3..=4).contains(&new_updates.len()),
-        "2.6 s of playback must produce one native label per displayed second, got {}",
+        new_updates.is_empty(),
+        "a settled compact pill must not tick Rune; the native view rolls the label, got {}",
         new_updates.len()
     );
-    let seconds: Vec<u64> = new_updates
-        .iter()
-        .map(|(text, ..)| displayed_seconds(text))
-        .collect();
-    for pair in seconds.windows(2) {
-        assert_eq!(
-            pair[1],
-            pair[0] + 1,
-            "the compact label must advance one second at a time: {seconds:?}"
-        );
-    }
-    assert!(
-        new_updates
-            .iter()
-            .all(|(_, playing, animate)| *playing && *animate),
-        "every compact playing frame carries the running synth"
-    );
-    let deadline = rt
-        .state
-        .next_media_time_deadline()
-        .expect("compact playing arms the next whole second");
-    assert!(
-        (deadline - rt.clock) <= 1.05,
-        "the next compact wake must land inside the displayed second"
+    assert_eq!(
+        rt.state.next_media_time_deadline(),
+        None,
+        "the native view owns the compact label tick"
     );
 }
 
@@ -577,7 +557,7 @@ fn compact_native_paused_freezes_time_and_stops_the_synth() {
     rt.frame(1.0 / 60.0);
     let (_, playing, animate) = last_compact_update(&log).expect("resumed frame");
     assert!(playing && animate);
-    assert!(rt.state.next_media_time_deadline().is_some());
+    assert_eq!(rt.state.next_media_time_deadline(), None);
 }
 
 #[test]
@@ -593,24 +573,26 @@ fn compact_native_late_wake_shows_the_current_clock() {
     assert!(rt.state.native_compact_media_active());
     let count = compact_updates(&log).len();
 
-    // Simulate the app being busy/sleeping through four scheduled wakes.
+    // Simulate the app being busy/sleeping through four seconds, then a media update landing:
+    // the shell must hand the native layer the current clock, not the stale one.
     rt.clock += 4.0;
+    let mut late = sample_track(PlaybackState::Playing);
+    late.position_secs = 51.0;
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(late), tx);
+    });
     rt.frame(1.0 / 60.0);
     let updates = compact_updates(&log);
     let (text, playing, animate) = updates
         .get(count)
         .cloned()
-        .expect("the overdue wake must still deliver a frame");
+        .expect("the media update must deliver a fresh frame");
     assert!(playing && animate);
     assert!(
         displayed_seconds(&text) >= 50,
-        "a late wake must show the current clock (0:50+), not the missed 0:47: {text}"
+        "a late update must show the current clock (0:50+), not the missed 0:47: {text}"
     );
-    let deadline = rt
-        .state
-        .next_media_time_deadline()
-        .expect("late wake replans the next displayed second");
-    assert!(deadline > rt.clock && deadline - rt.clock <= 1.05);
+    assert_eq!(rt.state.next_media_time_deadline(), None);
 }
 
 #[test]
@@ -626,31 +608,23 @@ fn compact_native_double_speed_ticks_twice_per_second() {
     let at_entry = compact_updates(&log).len();
 
     step_seconds(&mut rt, 2.0);
-    let updates = compact_updates(&log);
-    let new_updates = &updates[at_entry..];
-    assert!(
-        (3..=5).contains(&new_updates.len()),
-        "2x playback must update about twice per second, got {} updates",
-        new_updates.len()
+    assert_eq!(
+        compact_updates(&log).len(),
+        at_entry,
+        "2x playback is rolled by the native contents animation, not by Rune"
     );
-    let seconds: Vec<u64> = new_updates
+    assert_eq!(rt.state.next_media_time_deadline(), None);
+    let rate = native_updates(&log)
         .iter()
-        .map(|(text, ..)| displayed_seconds(text))
-        .collect();
-    for pair in seconds.windows(2) {
-        assert_eq!(
-            pair[1],
-            pair[0] + 1,
-            "2x must not skip a media second: {seconds:?}"
-        );
-    }
-    let deadline = rt
-        .state
-        .next_media_time_deadline()
-        .expect("2x compact playback keeps arming");
-    assert!(
-        deadline - rt.clock <= 0.51,
-        "2x must arm the next media second about half a wall second away"
+        .rev()
+        .find_map(|update| match update {
+            MediaTimeUpdate::ShowCompact { frame, .. } => Some(frame.playback_rate),
+            _ => None,
+        });
+    assert_eq!(
+        rate,
+        Some(2.0),
+        "the native layer must receive the playback rate for its digit cadence"
     );
 }
 
@@ -674,9 +648,10 @@ fn compact_native_synth_stays_static_under_reduce_motion() {
         "Reduce Motion must hand the layer static bars, never a loop"
     );
     assert_eq!(rt.state.music_visuals_compact_left_opacity(), 0.0);
-    assert!(
-        rt.state.next_media_time_deadline().is_some(),
-        "the labels still tick under Reduce Motion; only the synth stops"
+    assert_eq!(
+        rt.state.next_media_time_deadline(),
+        None,
+        "the labels tick natively under Reduce Motion; only the synth stops"
     );
 
     // Turning Reduce Motion off lets the next displayed second start the loop.
@@ -740,7 +715,7 @@ fn compact_native_layers_detach_on_expand_and_dormant_and_reattach_on_collapse()
         native_updates(&log).last(),
         Some(MediaTimeUpdate::ShowCompact { .. })
     ));
-    assert!(rt.state.next_media_time_deadline().is_some());
+    assert_eq!(rt.state.next_media_time_deadline(), None);
 
     // Dormant detaches everything and arms no timer.
     rt.update(|state, tx| {
@@ -1424,7 +1399,7 @@ fn native_layer_hides_on_compact_tab_collapse_and_during_drag_then_resyncs() {
     step_seconds(&mut rt, 0.5);
     assert!(!rt.state.native_media_time_active());
     assert!(rt.state.native_compact_media_active());
-    assert!(rt.state.next_media_time_deadline().is_some());
+    assert_eq!(rt.state.next_media_time_deadline(), None);
     assert!(matches!(
         native_updates(&log).last(),
         Some(MediaTimeUpdate::ShowCompact { .. })

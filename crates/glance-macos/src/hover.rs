@@ -42,6 +42,8 @@ impl EdgeWakeEvent {
 pub struct PassiveEdgeTracker {
     wake_rect: Option<Rect>,
     leave_rect: Option<Rect>,
+    /// Exact compact-pill shape while it is the visible surface. Overrides the notch band.
+    focus_rect: Option<Rect>,
     primary_height: f32,
     pointer_inside: bool,
     drag_baseline: Option<isize>,
@@ -58,6 +60,7 @@ impl PassiveEdgeTracker {
         let mut tracker = Self {
             wake_rect: None,
             leave_rect: None,
+            focus_rect: None,
             primary_height: 0.0,
             pointer_inside: false,
             drag_baseline: None,
@@ -83,6 +86,9 @@ impl PassiveEdgeTracker {
                 .or_else(|| displays.first()),
         };
 
+        // A retargeted display invalidates a pill rect computed for the old one; the machine
+        // re-arms the focus on the new geometry.
+        self.focus_rect = None;
         let next_rect = active.map(DisplayGeometry::top_edge_wake_rect);
         let next_leave = active.map(DisplayGeometry::top_edge_hysteresis_rect);
         if next_rect != self.wake_rect || next_leave != self.leave_rect {
@@ -95,6 +101,17 @@ impl PassiveEdgeTracker {
 
     pub const fn wake_rect(&self) -> Option<Rect> {
         self.wake_rect
+    }
+
+    /// The compact pill's exact input shape, or `None` when the notch band owns the pointer.
+    pub const fn focus_rect(&self) -> Option<Rect> {
+        self.focus_rect
+    }
+
+    /// Replaces the passive hover shape. `Some` covers the whole visible compact pill (both
+    /// wings), so hovering a wing expands exactly like hovering the notch core.
+    pub fn set_focus_rect(&mut self, focus: Option<Rect>) {
+        self.focus_rect = focus;
     }
 
     /// Inset band the pointer must leave once it is already inside the wake zone.
@@ -146,6 +163,14 @@ impl PassiveEdgeTracker {
     pub fn on_mouse_moved_appkit(&mut self, x: f32, y: f32) -> Option<EdgeWakeEvent> {
         let (tx, ty) = appkit_point_to_top_down(self.primary_height, x, y);
         self.on_mouse_moved_top_down(tx, ty)
+    }
+
+    /// Re-evaluates the current pointer against a newly set focus shape. Returning
+    /// `PointerEntered` while the cursor is already parked on the pill is what makes a
+    /// click without prior movement reach Glance.
+    pub fn recheck_focus_appkit(&mut self, x: f32, y: f32) -> Option<EdgeWakeEvent> {
+        self.pointer_inside = false;
+        self.on_mouse_moved_appkit(x, y)
     }
 
     /// Snapshots `NSPasteboardNameDrag.changeCount()` at `LeftMouseDown`.
@@ -218,7 +243,15 @@ impl PassiveEdgeTracker {
     }
 
     fn contains_point(&self, x: f32, y: f32, already_inside: bool) -> bool {
-        let rect = if already_inside {
+        let rect = if let Some(focus) = self.focus_rect {
+            let extra = if already_inside { 4.0 } else { 2.0 };
+            Some(Rect::new(
+                focus.x - extra,
+                focus.y,
+                focus.width + 2.0 * extra,
+                focus.height + extra,
+            ))
+        } else if already_inside {
             self.leave_rect
         } else {
             self.wake_rect
@@ -240,7 +273,7 @@ mod imp {
     use std::rc::Rc;
 
     use block2::RcBlock;
-    use glance_core::display::DisplayGeometry;
+    use glance_core::display::{DisplayGeometry, Rect};
     use objc2::MainThreadMarker;
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
@@ -325,6 +358,26 @@ mod imp {
             drop(state);
             if let Some(pointer_inside) = armed_inside {
                 self.announce_armed(pointer_inside);
+            }
+        }
+
+        /// Restricts passive hover (and the click-through boundary) to the compact pill's
+        /// exact visible shape while it is shown. `None` restores the top-edge notch band.
+        pub fn set_focus_rect(&mut self, focus: Option<Rect>) {
+            let mut state = self.state.borrow_mut();
+            state.tracker.set_focus_rect(focus);
+            let event = if self.token.is_some() {
+                let loc = NSEvent::mouseLocation();
+                state
+                    .tracker
+                    .recheck_focus_appkit(loc.x as f32, loc.y as f32)
+            } else {
+                None
+            };
+            let callback = Rc::clone(&state.on_event);
+            drop(state);
+            if let Some(event) = event {
+                callback(event);
             }
         }
 
