@@ -1892,9 +1892,13 @@ impl NotchMachine {
         let (width, height) = self.compact_pill_canvas_size();
         effects.extend(self.unregister_shelf_paste_shortcut());
         effects.push(PlatformCommand::ReleaseOverlayKeys);
-        effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: false });
+        // The compact pill is a passive top-edge surface: the native hover band wakes it and
+        // the expanded notch takes pointer regions. `Regions` on the persistent pill would arm
+        // Rune's 120 Hz pointer poll for as long as media plays, so an idle pill stays
+        // click-through like WarmDormant and the passive monitor owns the reveal.
+        effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
+        effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: true });
         effects.push(PlatformCommand::ResizeOverlay { width, height });
-        effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::Regions));
         effects.push(PlatformCommand::ShowOverlay);
         effects
     }

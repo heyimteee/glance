@@ -1049,13 +1049,13 @@ fn exhaustive_event_walk_maintains_zero_illegal_states_and_strict_platform_invar
         );
         assert_eq!(
             p.passive_edge_monitor_enabled(),
-            m.is_dormant(),
+            m.is_dormant() || m.is_compact_pill(),
             "step {step} ({event:?}): passive monitor mismatch in {:?}",
             m.phase()
         );
         assert_eq!(
             p.overlay_input(),
-            if m.is_visible() {
+            if m.is_visible() && !m.is_compact_pill() {
                 OverlayInputMode::Regions
             } else {
                 OverlayInputMode::None

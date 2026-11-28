@@ -105,11 +105,8 @@ fn plugging_in_wakes_deep_dormant_into_compact_battery_pill_and_auto_dismisses_t
     assert_eq!(plugged.accent(), BatteryAccent::Charging);
     assert!(session.platform().overlay_visible());
     assert!(!session.platform().gpu_parked());
-    assert!(!session.platform().passive_edge_monitor_enabled());
-    assert_eq!(
-        session.platform().overlay_input(),
-        OverlayInputMode::Regions
-    );
+    assert!(session.platform().passive_edge_monitor_enabled());
+    assert_eq!(session.platform().overlay_input(), OverlayInputMode::None);
     assert_eq!(
         session.platform().overlay_size(),
         Some(NotchDimensions::compact_battery_pill_canvas_size())
