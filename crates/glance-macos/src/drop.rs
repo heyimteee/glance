@@ -107,6 +107,7 @@ mod imp {
     };
 
     use super::{accepts_drop_payload, expanded_layout, target_at_view_point};
+    use crate::objc_guard::{guarded, guarded_void};
 
     type EventSink = Arc<dyn Fn(PlatformEvent) + Send + Sync>;
 
@@ -305,7 +306,9 @@ mod imp {
                 &self,
                 sender: &ProtocolObject<dyn NSDraggingInfo>,
             ) -> NSDragOperation {
-                self.update_drag(sender)
+                guarded("drop.draggingEntered", NSDragOperation::None, || {
+                    self.update_drag(sender)
+                })
             }
 
             #[unsafe(method(draggingUpdated:))]
@@ -313,7 +316,9 @@ mod imp {
                 &self,
                 sender: &ProtocolObject<dyn NSDraggingInfo>,
             ) -> NSDragOperation {
-                self.update_drag(sender)
+                guarded("drop.draggingEntered", NSDragOperation::None, || {
+                    self.update_drag(sender)
+                })
             }
 
             #[unsafe(method(draggingExited:))]
@@ -321,7 +326,7 @@ mod imp {
                 &self,
                 _sender: Option<&ProtocolObject<dyn NSDraggingInfo>>,
             ) {
-                self.end_drag();
+                guarded_void("drop.draggingExited", || self.end_drag());
             }
 
             #[unsafe(method(prepareForDragOperation:))]
@@ -331,7 +336,9 @@ mod imp {
             ) -> Bool {
                 // Only explicit zones accept a drop; the neutral shell rim is a hint, not a
                 // catch-all target.
-                Bool::new(self.zone_at(sender).is_some())
+                guarded("drop.prepareForDragOperation", Bool::NO, || {
+                    Bool::new(self.zone_at(sender).is_some())
+                })
             }
 
             #[unsafe(method(performDragOperation:))]
@@ -339,6 +346,7 @@ mod imp {
                 &self,
                 sender: &ProtocolObject<dyn NSDraggingInfo>,
             ) -> Bool {
+                guarded("drop.performDragOperation", Bool::NO, || {
                 let Some(zone) = self.zone_at(sender) else {
                     self.end_drag();
                     return Bool::NO;
@@ -397,6 +405,7 @@ mod imp {
                         Bool::NO
                     }
                 }
+                })
             }
 
             #[unsafe(method(draggingEnded:))]
@@ -404,7 +413,7 @@ mod imp {
                 &self,
                 _sender: &ProtocolObject<dyn NSDraggingInfo>,
             ) {
-                self.end_drag();
+                guarded_void("drop.draggingExited", || self.end_drag());
             }
 
             #[unsafe(method(wantsPeriodicDraggingUpdates))]
@@ -422,12 +431,14 @@ mod imp {
 
             #[unsafe(method(hitTest:))]
             fn hit_test(&self, point: NSPoint) -> *mut NSView {
-                if !self.ivars().drag_active.get() {
-                    return std::ptr::null_mut();
-                }
-                // SAFETY: `super` is this live `NSView` subclass on the main thread; AppKit
-                // treats the returned view as autoreleased, and the hierarchy owns `self`.
-                unsafe { msg_send![super(self), hitTest: point] }
+                guarded("drop.hitTest", std::ptr::null_mut(), || {
+                    if !self.ivars().drag_active.get() {
+                        return std::ptr::null_mut();
+                    }
+                    // SAFETY: `super` is this live `NSView` subclass on the main thread; AppKit
+                    // treats the returned view as autoreleased, and the hierarchy owns `self`.
+                    unsafe { msg_send![super(self), hitTest: point] }
+                })
             }
         }
     );

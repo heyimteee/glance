@@ -23,4 +23,7 @@ name = "notch_e2e"
 name = "live_window"
 
 [[test]]
+name = "notch_mouse_events"
+
+[[test]]
 name = "notch_stress"
