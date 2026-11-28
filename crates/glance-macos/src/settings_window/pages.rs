@@ -587,6 +587,20 @@ pub fn build_media(
     );
     page.addArrangedSubview(&calendar_note);
 
+    let mut focus_chain = vec![
+        Retained::into_super(Retained::into_super(Retained::into_super(
+            media_switch.clone(),
+        ))),
+        Retained::into_super(Retained::into_super(Retained::into_super(
+            calendar_switch.clone(),
+        ))),
+    ];
+    if !matches!(
+        calendar.call_to_action,
+        glance_core::settings::CalendarCallToAction::Hidden
+    ) {
+        focus_chain.push(Retained::into_super(Retained::into_super(manage.clone())));
+    }
     let view = page_document(mtm, &page);
     (
         view,
@@ -597,10 +611,7 @@ pub fn build_media(
             auth_chip,
             calendar_cta: manage,
             calendar_note,
-            focus_chain: vec![
-                Retained::into_super(Retained::into_super(Retained::into_super(media_switch))),
-                Retained::into_super(Retained::into_super(Retained::into_super(calendar_switch))),
-            ],
+            focus_chain,
         },
     )
 }
@@ -859,6 +870,10 @@ pub fn build_memory(
         .unwrap_or(1);
     views::set_ledger_active(&ledger.dots, &ledger.labels, active_ledger);
 
+    let focus_chain: Vec<Retained<NSView>> = vec![
+        Retained::into_super(Retained::into_super(refresh.clone())),
+        Retained::into_super(Retained::into_super(park_button.clone())),
+    ];
     let view = page_document(mtm, &page);
     (
         view,
@@ -883,7 +898,7 @@ pub fn build_memory(
             park_button,
             ledger_dots: ledger.dots,
             ledger_labels: ledger.labels,
-            focus_chain: Vec::new(),
+            focus_chain,
         },
     )
 }

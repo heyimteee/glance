@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{
+    ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions, NSBox, NSColor, NSControlTextEditingDelegate,
     NSEvent, NSEventModifierFlags, NSEventType, NSLayoutConstraintOrientation, NSLayoutYAxisAnchor,
@@ -345,6 +347,7 @@ define_class!(
         fn window_did_resign_key(&self, _notification: &NSNotification) {
             crate::objc_guard::guarded_void("window_did_resign_key", || {
                 self.clear_sidebar_hover();
+                self.invalidate_sidebar_rows();
             });
         }
 
@@ -906,7 +909,9 @@ impl SettingsWindowController {
             window.center();
         }
         window.setDelegate(Some(ProtocolObject::from_ref(self)));
-        window.setAutorecalculatesKeyViewLoop(true);
+        // The controller builds the explicit key-view loop below; AppKit must not recalculate
+        // it on display (that used to leave the sidebar table pointing at itself).
+        window.setAutorecalculatesKeyViewLoop(false);
         split
             .splitView()
             .setPosition_ofDividerAtIndex(SIDEBAR_WIDTH, 0);
@@ -1541,7 +1546,28 @@ impl SettingsWindowController {
         table.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(index), false);
         self.ivars().suppress_selection.set(false);
         self.clear_sidebar_hover();
+        self.invalidate_sidebar_rows();
         self.update_nav_cells();
+    }
+
+    /// The row view owns the selection pill; with `selectionHighlightStyle = None` AppKit does
+    /// not repaint the deselected row for us. Invalidate every realized row so the old row's
+    /// accent din  disappears in the same display pass as the new row's accent pill.
+    fn invalidate_sidebar_rows(&self) {
+        let Some(table) = self
+            .ivars()
+            .ui
+            .try_borrow()
+            .ok()
+            .and_then(|ui| ui.as_ref().map(|ui| ui.table.clone()))
+        else {
+            return;
+        };
+        for row in 0..table.numberOfRows() {
+            if let Some(row_view) = table.rowViewAtRow_makeIfNecessary(row, false) {
+                row_view.setNeedsDisplayInRect(row_view.bounds());
+            }
+        }
     }
 
     fn update_nav_cells(&self) {
@@ -1859,6 +1885,32 @@ impl SettingsWindowController {
             content_min.width,
             content_max.width,
         ))
+    }
+
+    fn qa_capture_screen(&self, path: &str) -> bool {
+        use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+        let Some(window) = self
+            .ivars()
+            .ui
+            .borrow()
+            .as_ref()
+            .map(|ui| ui.window.clone())
+        else {
+            return false;
+        };
+        let frame = window.frame();
+        let Some(screen) = window.screen() else {
+            return false;
+        };
+        let screen_height = screen.frame().size.height;
+        let rect = CGRect::new(
+            CGPoint::new(
+                frame.origin.x,
+                screen_height - frame.origin.y - frame.size.height,
+            ),
+            CGSize::new(frame.size.width, frame.size.height),
+        );
+        views::capture_screen_rect_png(rect, path)
     }
 
     fn qa_capture(&self, path: &str) -> bool {
@@ -2502,6 +2554,139 @@ pub fn qa_preview_state() -> Option<(bool, f64, u64)> {
         })
         .unwrap_or(0.0);
     Some((running, progress, controller.ivars().preview_runs.get()))
+}
+
+pub fn qa_is_dark() -> bool {
+    theme::is_dark()
+}
+
+/// QA-only: put the sidebar table back in the keyboard loop.
+pub fn qa_focus_sidebar_table() {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    if let Some(controller) = controller {
+        let table = controller
+            .ivars()
+            .ui
+            .borrow()
+            .as_ref()
+            .map(|ui| ui.table.clone());
+        if let Some(table) = table
+            && let Some(window) = table.window()
+        {
+            let _ = window.makeFirstResponder(Some(&table));
+        }
+    }
+}
+
+/// QA-only: walk the explicit nextKeyView graph from the sidebar table (key status independent).
+pub fn qa_walk_key_loop() -> Vec<String> {
+    let Some(controller) =
+        WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()))
+    else {
+        return Vec::new();
+    };
+    let table = {
+        let guard = controller.ivars().ui.borrow();
+        let Some(ui) = guard.as_ref() else {
+            return Vec::new();
+        };
+        ui.table.clone()
+    };
+    let mut seen = Vec::new();
+    // SAFETY: The table is live; nextKeyView is a normal AppKit query.
+    let mut current = unsafe { table.nextKeyView() };
+    for _ in 0..24 {
+        let Some(view) = current else {
+            break;
+        };
+        if std::ptr::eq(
+            Retained::as_ptr(&view) as *const NSView,
+            Retained::as_ptr(&table) as *const NSView,
+        ) {
+            seen.push(String::from("sidebar"));
+            // SAFETY: The table is live; nextKeyView is a normal AppKit query.
+            current = unsafe { table.nextKeyView() };
+            if seen.len() > 1 {
+                break;
+            }
+            continue;
+        }
+        let id = view
+            .identifier()
+            .map(|id| id.to_string())
+            .filter(|id| !id.is_empty());
+        if let Some(id) = id {
+            seen.push(id);
+        }
+        // SAFETY: The view is live; nextKeyView is a normal AppKit query.
+        current = unsafe { view.nextKeyView() };
+    }
+    seen
+}
+
+/// QA-only: advance the key-view loop once and return the focused identifier/class.
+/// QA-only: the identifier of the table's explicit next key view.
+pub fn qa_table_next_key_view() -> Option<String> {
+    let controller =
+        WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()))?;
+    let guard = controller.ivars().ui.borrow();
+    let table = guard.as_ref()?.table.clone();
+    // SAFETY: The table is live; nextKeyView is a normal AppKit query.
+    let next = unsafe { table.nextKeyView() }?;
+    if let Some(id) = next.identifier() {
+        let id = id.to_string();
+        if !id.is_empty() {
+            return Some(id);
+        }
+    }
+    let class = objc2::runtime::AnyObject::class(&next);
+    Some(class.name().to_string_lossy().into_owned())
+}
+
+pub fn qa_select_next_key_view() -> Option<String> {
+    let controller =
+        WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()))?;
+    let window = controller
+        .ivars()
+        .ui
+        .borrow()
+        .as_ref()
+        .map(|ui| ui.window.clone())?;
+    window.selectNextKeyView(None);
+    let responder = window.firstResponder()?;
+    // SAFETY: The responder is live and the class query is read-only.
+    let is_view: bool =
+        unsafe { msg_send![&*responder, isKindOfClass: objc2_app_kit::NSView::class()] };
+    if is_view {
+        // SAFETY: `is_view` proved the responder's dynamic type is NSView.
+        let view: &NSView = unsafe { &*(Retained::as_ptr(&responder) as *const NSView) };
+        if let Some(id) = view.identifier() {
+            let id = id.to_string();
+            if !id.is_empty() {
+                return Some(id);
+            }
+        }
+        let class = objc2::runtime::AnyObject::class(view as &objc2::runtime::AnyObject);
+        return Some(class.name().to_string_lossy().into_owned());
+    }
+    Some(String::from("non-view responder"))
+}
+
+pub fn qa_selected_row() -> Option<usize> {
+    let controller =
+        WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()))?;
+    let guard = controller.ivars().ui.borrow();
+    let ui = guard.as_ref()?;
+    let row = ui.table.selectedRow();
+    (row >= 0).then_some(row as usize)
+}
+
+/// QA-only: capture the window from the real screen (CGWindowListCreateImage), with no
+/// displayIfNeeded/cacheDisplay. Used by the live sidebar test so missing invalidation cannot
+/// hide behind a forced redraw.
+pub fn qa_capture_screen(path: &str) -> bool {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    controller.is_some_and(|controller| controller.qa_capture_screen(path))
 }
 
 pub fn qa_frame() -> Option<(f64, f64, f64, f64, f64, f64)> {

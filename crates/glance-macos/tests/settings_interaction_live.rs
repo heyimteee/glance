@@ -332,7 +332,6 @@ fn main() {
             window.setFrameOrigin(NSPoint::new(visible.origin.x, visible.origin.y));
         }
         window.orderFrontRegardless();
-        window.displayIfNeeded();
         spin(0.15);
     }
 
@@ -405,10 +404,105 @@ fn main() {
         let _ = fg;
     }
 
+    /// Captures the live screen (no displayIfNeeded/cacheDisplay), then measures the three
+    /// sidebar rows. Returns `(selected_row, accent_rows, min_label_ratio)`.
+    fn assert_live_sidebar(tag: &str, dark: bool) -> (usize, Vec<usize>, f64) {
+        let path = std::path::PathBuf::from(format!("sidebar-live-{tag}.png"));
+        assert!(
+            settings_window::qa_capture_screen(&path.to_string_lossy()),
+            "screen capture {path:?}"
+        );
+        let window = settings_window_handle();
+        let frame = window.frame();
+        let image = image::open(&path)
+            .expect("decode live screen capture")
+            .to_rgba8();
+        let scale = f64::from(image.width()) / frame.size.width;
+        let _ = dark;
+        let palette = if settings_window::qa_is_dark() {
+            glance_core::contrast::Palette::dark()
+        } else {
+            glance_core::contrast::Palette::light()
+        };
+        let selected = settings_window::qa_selected_row().expect("a selected row");
+        let mut accent_rows = Vec::new();
+        let mut min_ratio = f64::MAX;
+        for row in 0..3 {
+            let rect = settings_window::qa_sidebar_row_rect(row).expect("row rect");
+            let left = (rect.origin.x * scale).floor() as u32;
+            let right = ((rect.origin.x + rect.size.width) * scale).ceil() as u32;
+            let top =
+                ((frame.size.height - rect.origin.y - rect.size.height) * scale).floor() as u32;
+            let bottom = ((frame.size.height - rect.origin.y) * scale).ceil() as u32;
+            let mut counts: std::collections::HashMap<(u8, u8, u8), u32> =
+                std::collections::HashMap::new();
+            let mut pixels = Vec::new();
+            for y in top..bottom.min(image.height()) {
+                for x in left..right.min(image.width()) {
+                    let [r, g, b, a] = image.get_pixel(x, y).0;
+                    if a > 200 {
+                        *counts.entry((r, g, b)).or_default() += 1;
+                        pixels.push((r, g, b));
+                    }
+                }
+            }
+            let (&(br, bgc, bb), &bg_count) = counts
+                .iter()
+                .max_by_key(|(_, count)| **count)
+                .expect("pixels");
+            let background = glance_core::contrast::Rgb::new(br, bgc, bb);
+            let accent = palette.accent;
+            let sidebar = palette.sidebar;
+            let distance = |c: glance_core::contrast::Rgb| {
+                let (dr, dg, db) = (c.r - background.r, c.g - background.g, c.b - background.b);
+                (dr * dr + dg * dg + db * db).sqrt()
+            };
+            if distance(accent) < distance(sidebar)
+                && f64::from(bg_count) / pixels.len() as f64 > 0.4
+            {
+                accent_rows.push(row);
+            }
+            let mut ranked: Vec<(f64, (u8, u8, u8))> = pixels
+                .iter()
+                .map(|&(r, g, b)| {
+                    let fg = glance_core::contrast::Rgb::new(r, g, b);
+                    (
+                        glance_core::contrast::rgb_contrast_ratio(fg, background),
+                        (r, g, b),
+                    )
+                })
+                .collect();
+            ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let min_share = (pixels.len() as f64 * 0.005).max(1.0);
+            let best = ranked
+                .iter()
+                .find(|(_, color)| {
+                    let key = (color.0, color.1, color.2);
+                    f64::from(pixels.iter().filter(|&&(r, g, b)| (r, g, b) == key).count() as u32)
+                        >= min_share
+                })
+                .map_or(ranked[0], |entry| *entry);
+            min_ratio = min_ratio.min(best.0);
+        }
+        eprintln!(
+            "LIVE_SIDEBAR tag={tag} selected={selected} accent_rows={accent_rows:?} min_ratio={min_ratio:.2}"
+        );
+        assert_eq!(
+            accent_rows,
+            vec![selected],
+            "exactly the selected row is an accent pill: {tag}"
+        );
+        assert!(
+            min_ratio >= 4.5,
+            "every sidebar label must be ≥4.5:1, got {min_ratio:.2} on {tag}"
+        );
+        (selected, accent_rows, min_ratio)
+    }
+
     fn capture(path: &std::path::Path, control: &str, state: &str, appearance: &str, rect: NSRect) {
         assert!(
-            settings_window::qa_capture(&path.to_string_lossy()),
-            "capture {path:?}"
+            settings_window::qa_capture_screen(&path.to_string_lossy()),
+            "live screen capture {path:?}"
         );
         sample_pixels(path, rect, appearance, control, state);
     }
@@ -607,6 +701,7 @@ fn main() {
                 1,
                 "the entered row must be hovered: {rows:?}"
             );
+            assert_live_sidebar("hover-entered", false);
             // Select another row without delivering the tracking-area exit the WindowServer
             // would send. This is the stale-hover state the user hit after a pane switch.
             let memory_rect = settings_window::qa_sidebar_row_rect(2).expect("memory row");
@@ -630,6 +725,7 @@ fn main() {
                 1,
                 "one highlighted pill (selected or hovered) after a selection change: {rows:?}"
             );
+            assert_live_sidebar("hover-after-select", false);
             close();
         }
         "sidebar" => {
@@ -647,6 +743,7 @@ fn main() {
                     selected, 1,
                     "{label}: exactly one row view may draw as selected"
                 );
+                assert_live_sidebar(&format!("sidebar-{label}"), false);
             };
             assert_one("initial");
             let general = settings_window::qa_sidebar_row_rect(0).expect("general row");
@@ -1290,6 +1387,96 @@ fn main() {
                 let park_rect = frame_in_window(&park);
                 let path = std::path::PathBuf::from(format!("contrast/{appearance}-primary.png"));
                 capture(&path, "primary button", "normal", appearance, park_rect);
+            }
+            close();
+        }
+        "sidebar-live" => {
+            settings_window::qa_set_bottom_left(true);
+            let (_sink, _config) = open(SettingsTab::General);
+            settings_window::qa_spin(0.5);
+            let pairs = [(0, 1), (0, 2), (1, 0), (1, 2), (2, 0), (2, 1)];
+            let mut passes = 0;
+            for round in 0..20 {
+                for (from, to) in pairs {
+                    click_sidebar(from);
+                    assert_live_sidebar(&format!("r{round}-{from}-{to}-a"), false);
+                    click_sidebar(to);
+                    assert_live_sidebar(&format!("r{round}-{from}-{to}-b"), false);
+                    passes += 2;
+                }
+                // Hover a non-selected row, then select another; the hover must never paint a
+                // second accent pill, and the deselected row must repaint.
+                settings_window::qa_hover_row(0);
+                click_sidebar(2);
+                assert_live_sidebar(&format!("r{round}-hover-select"), false);
+                passes += 1;
+                // Key-window resign/become through the real notifications.
+                let window = settings_window_handle();
+                let center = objc2_foundation::NSNotificationCenter::defaultCenter();
+                // SAFETY: The notification name is an AppKit constant and the window is live.
+                let resign = unsafe {
+                    objc2_foundation::NSNotification::notificationWithName_object(
+                        objc2_app_kit::NSWindowDidResignKeyNotification,
+                        Some(&window),
+                    )
+                };
+                center.postNotification(&resign);
+                settings_window::qa_spin(0.15);
+                assert_live_sidebar(&format!("r{round}-resign"), false);
+                // SAFETY: The notification name is an AppKit constant and the window is live.
+                let become_note = unsafe {
+                    objc2_foundation::NSNotification::notificationWithName_object(
+                        objc2_app_kit::NSWindowDidBecomeKeyNotification,
+                        Some(&window),
+                    )
+                };
+                center.postNotification(&become_note);
+                settings_window::qa_spin(0.15);
+                assert_live_sidebar(&format!("r{round}-become"), false);
+                passes += 2;
+            }
+            eprintln!("LIVE_SIDEBAR_OK passes={passes}");
+            close();
+        }
+        "keyboard" => {
+            let (_sink, _config) = open(SettingsTab::General);
+            for (pane, expected) in [
+                (
+                    0usize,
+                    vec![
+                        "display",
+                        "auto-switch",
+                        "fullscreen",
+                        "hover-slider",
+                        "dormant-timeout",
+                        "motion-speed",
+                        "motion-preview",
+                        "exclude-capture",
+                        "menu-bar-icon",
+                    ],
+                ),
+                (1, vec!["media-remote", "calendar-enabled", "calendar-cta"]),
+                (2, vec!["refresh-memory", "trim-park"]),
+            ] {
+                click_sidebar(pane);
+                settings_window::qa_focus_sidebar_table();
+                let seen = settings_window::qa_walk_key_loop();
+                eprintln!("KEYBOARD pane={pane} seen={seen:?}");
+                for id in expected {
+                    assert!(
+                        seen.iter().any(|seen| seen == id),
+                        "pane {pane} focus loop missing {id}: {seen:?}"
+                    );
+                }
+                assert_eq!(
+                    seen.last().map(String::as_str),
+                    Some("sidebar"),
+                    "the loop must return to the sidebar table: {seen:?}"
+                );
+                assert!(
+                    seen.iter().filter(|id| id.as_str() == "sidebar").count() >= 1,
+                    "focus must cycle back through the sidebar table: {seen:?}"
+                );
             }
             close();
         }
