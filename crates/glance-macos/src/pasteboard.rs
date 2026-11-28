@@ -310,6 +310,60 @@ fn read_text_from(pasteboard: &NSPasteboard) -> Option<String> {
     decode_shelf_text_utf8(&data.to_vec())
 }
 
+/// Reads a private (unique-name) pasteboard written with `text`.
+///
+/// The live E2E harness uses this so it exercises the real pasteboard reader without ever
+/// touching, replacing or restoring the user's general pasteboard.
+#[cfg(target_os = "macos")]
+pub fn read_private_pasteboard_text(
+    text: &str,
+) -> Result<Option<ClipboardPayload>, DropPayloadError> {
+    if !shelf_text_fits(text) {
+        return Ok(None);
+    }
+    let pasteboard = NSPasteboard::pasteboardWithUniqueName();
+    pasteboard.clearContents();
+    let _ = pasteboard.setString_forType(
+        &NSString::from_str(text),
+        // SAFETY: static AppKit string constant.
+        unsafe { NSPasteboardTypeString },
+    );
+    read_clipboard_from(&pasteboard)
+}
+
+/// Reads a private (unique-name) pasteboard written with file URLs.
+#[cfg(target_os = "macos")]
+pub fn read_private_pasteboard_files(
+    paths: &[std::path::PathBuf],
+) -> Result<Option<ClipboardPayload>, DropPayloadError> {
+    let mut pasteboard_items: Vec<Retained<NSPasteboardItem>> = Vec::new();
+    for path in paths.iter().take(SHELF_MAX_ITEMS) {
+        let ns_path = NSString::from_str(&path.to_string_lossy());
+        let Some(url) = NSURL::fileURLWithPath(&ns_path).absoluteString() else {
+            continue;
+        };
+        let item = NSPasteboardItem::new();
+        // SAFETY: static AppKit string constants and live strings for each call.
+        unsafe {
+            item.setString_forType(&url, NSPasteboardTypeFileURL);
+            item.setString_forType(&url, NSPasteboardTypeURL);
+            item.setString_forType(&ns_path, NSPasteboardTypeString);
+        }
+        pasteboard_items.push(item);
+    }
+    if pasteboard_items.is_empty() {
+        return Ok(None);
+    }
+    let objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = pasteboard_items
+        .into_iter()
+        .map(ProtocolObject::from_retained)
+        .collect();
+    let pasteboard = NSPasteboard::pasteboardWithUniqueName();
+    pasteboard.clearContents();
+    pasteboard.writeObjects(&NSArray::from_retained_slice(&objects));
+    read_clipboard_from(&pasteboard)
+}
+
 /// Headless fallback; Glance's production pasteboard path is macOS-only.
 #[cfg(not(target_os = "macos"))]
 pub fn read_general_text() -> Option<String> {

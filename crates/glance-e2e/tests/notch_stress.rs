@@ -254,7 +254,12 @@ fn randomised_ten_minute_stress_holds_every_invariant() {
         .and_then(|value| value.parse().ok())
         .unwrap_or(0x5EED_1234_ABCD_0001);
 
-    let mut driver = core_driver_with_default_display();
+    let live = std::env::var("GLANCE_E2E_DRIVER").as_deref() == Ok("live");
+    let mut driver: Box<dyn NotchDriver> = if live {
+        glance_e2e::live::live_driver_if_enabled().expect("live driver requested")
+    } else {
+        core_driver_with_default_display()
+    };
     // Deterministic, app-level setup: Calendar on and authorized, then the run explores.
     driver.dispatch(PlatformEvent::SetCalendarEnabled(true));
     driver.dispatch(PlatformEvent::CalendarAuthChanged(
@@ -271,6 +276,8 @@ fn randomised_ten_minute_stress_holds_every_invariant() {
     let mut iterations: u64 = 0;
     let mut warm_rss = 0.0_f64;
     let mut peak_rss = 0.0_f64;
+    let warm_app_mb = driver.footprint_mb().unwrap_or(0.0);
+    let mut peak_app_mb = warm_app_mb;
     let mut min_rss = f64::MAX;
     let mut next_progress = start + Duration::from_secs(30);
     let mut last_week = 0i32;
@@ -375,7 +382,7 @@ fn randomised_ten_minute_stress_holds_every_invariant() {
                     id: format!("text-{}", rng.below(4)),
                 }
             }
-            97..=98 => PlatformEvent::TrayAction(if rng.below(2) == 0 {
+            97..=98 => PlatformEvent::TrayAction(if live || rng.below(2) == 0 {
                 TrayAction::ToggleGlance
             } else {
                 TrayAction::OpenSettings
@@ -413,6 +420,9 @@ fn randomised_ten_minute_stress_holds_every_invariant() {
 
         driver.advance(Duration::from_millis(rng.below(1_500)));
         assert_invariants(driver.as_mut(), &context);
+        if let Some(stolen) = driver.focus_stolen() {
+            assert!(!stolen, "{context}: Glance activated itself");
+        }
 
         // Bound Shelf churn: a periodic user-like "remove everything selected" keeps the
         // 16-tile cap and the selection pruning honest without special-casing the driver.
@@ -427,6 +437,9 @@ fn randomised_ten_minute_stress_holds_every_invariant() {
             let _ = driver.take_actions();
         }
 
+        if let Some(footprint) = driver.footprint_mb() {
+            peak_app_mb = peak_app_mb.max(footprint);
+        }
         if iterations.is_multiple_of(500) {
             let rss = rss_mb();
             if rss > 0.0 {
@@ -467,8 +480,14 @@ fn randomised_ten_minute_stress_holds_every_invariant() {
     } else {
         0.0
     };
+    let final_app_mb = driver.footprint_mb().unwrap_or(0.0);
+    let app_growth = if warm_app_mb > 0.0 {
+        final_app_mb - warm_app_mb
+    } else {
+        0.0
+    };
     println!(
-        "STRESS_OK seconds={:.1} iterations={iterations} phase={:?} rss_warm_mb={warm_rss:.1} rss_peak_mb={peak_rss:.1} rss_min_mb={min_rss:.1} growth_mb={growth:.1} timer_fires={}",
+        "STRESS_OK seconds={:.1} iterations={iterations} live={live} phase={:?} rss_warm_mb={warm_rss:.1} rss_peak_mb={peak_rss:.1} rss_min_mb={min_rss:.1} growth_mb={growth:.1} app_warm_mb={warm_app_mb:.2} app_peak_mb={peak_app_mb:.2} app_final_mb={final_app_mb:.2} app_growth_mb={app_growth:.2} timer_fires={}",
         start.elapsed().as_secs_f64(),
         driver.phase(),
         driver.timer_fires()
@@ -478,6 +497,12 @@ fn randomised_ten_minute_stress_holds_every_invariant() {
             peak_rss - warm_rss < 32.0,
             "footprint grew {:.1} MB over the warm baseline",
             peak_rss - warm_rss
+        );
+    }
+    if warm_app_mb > 0.0 {
+        assert!(
+            app_growth < 24.0,
+            "live app footprint grew {app_growth:.1} MB over the warm baseline (tolerance 24 MB)"
         );
     }
     assert!(iterations > 100, "stress must actually run");

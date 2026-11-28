@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod live_e2e;
+
 static RELEASE_GATE_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// Explicit key requests that reached the native overlay. The background gate requires zero.
@@ -1865,6 +1867,8 @@ fn wire_overlay_command_sink(
     // grab the user's paste chord.
     let background = background_mode();
     let sink = Arc::new(move |cmd: PlatformCommand| {
+        // Live E2E evidence: record the logical action before BackgroundMode suppression.
+        crate::live_e2e::record_action(&cmd);
         if !background.forwards_command(&cmd) {
             if matches!(
                 cmd,
@@ -2709,7 +2713,7 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
 
     #[cfg(target_os = "macos")]
     {
-        let quiet_probe = pacing_probe_enabled();
+        let quiet_probe = pacing_probe_enabled() || std::env::var_os("GLANCE_LIVE_E2E").is_some();
         let edge_overlay = overlay.clone();
         if !quiet_probe
             && let Some(monitor) = glance_macos::hover::install_passive_edge_monitor(
@@ -2848,11 +2852,13 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
         }
 
         let battery_overlay = overlay.clone();
-        if let Some(monitor) = glance_macos::battery::install_battery_monitor(move |event| {
-            battery_overlay.update(move |state, tx| {
-                let _ = state.dispatch(event, tx);
-            });
-        }) {
+        if std::env::var_os("GLANCE_LIVE_E2E").is_none()
+            && let Some(monitor) = glance_macos::battery::install_battery_monitor(move |event| {
+                battery_overlay.update(move |state, tx| {
+                    let _ = state.dispatch(event, tx);
+                });
+            })
+        {
             let initial_battery = monitor.initial_snapshot();
             BATTERY_MONITOR.with(|slot| {
                 *slot.borrow_mut() = Some(monitor);
@@ -2880,7 +2886,12 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
     );
 
     #[cfg(target_os = "macos")]
-    if let Some(store) = shelf_store {
+    live_e2e::maybe_spawn(&overlay);
+
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("GLANCE_LIVE_E2E").is_none()
+        && let Some(store) = shelf_store
+    {
         spawn_startup_shelf_loader(store, overlay.clone());
     }
 

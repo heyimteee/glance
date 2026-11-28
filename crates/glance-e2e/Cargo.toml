@@ -10,12 +10,17 @@ publish = false
 [dependencies]
 glance-core = { path = "../glance-core" }
 procwatch = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [lints]
 workspace = true
 
 [[test]]
 name = "notch_e2e"
+
+[[test]]
+name = "live_window"
 
 [[test]]
 name = "notch_stress"

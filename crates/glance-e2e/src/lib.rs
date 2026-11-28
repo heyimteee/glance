@@ -32,6 +32,8 @@ pub use glance_core::platform::{PlatformEvent, PlatformEvent as Event};
 pub use glance_core::platform::{SettingsTab, TrayAction};
 pub use glance_core::platform::{TimerKind, TimerKind as Timer};
 pub use glance_core::share::ShareTarget;
+
+pub mod live;
 pub use glance_core::shelf::ShelfEntry;
 
 /// One pending one-shot timer as observed across the seam.
@@ -142,6 +144,29 @@ pub trait NotchDriver {
 
     /// Number of one-shot timer deadlines that have fired (wake evidence).
     fn timer_fires(&self) -> u64;
+
+    /// Scheduling tolerance for real-time drivers. Virtual-time drivers return zero; a live
+    /// driver uses this so a scenario can assert "just before" and "just after" a deadline
+    /// without depending on OS sleep precision.
+    fn timing_slack(&self) -> Duration {
+        Duration::ZERO
+    }
+
+    /// Whether the host's frontmost app/key window/activation stayed unchanged, when the
+    /// driver can observe it. Virtual drivers return `None`.
+    fn focus_unchanged(&self) -> Option<bool> {
+        None
+    }
+
+    /// Process footprint in MiB when the driver runs the real app.
+    fn footprint_mb(&self) -> Option<f64> {
+        None
+    }
+
+    /// Whether Glance activated itself (the focus contract violation), when observable.
+    fn focus_stolen(&self) -> Option<bool> {
+        None
+    }
 }
 
 /// The reference driver used by the parity suite until the native notch lands.

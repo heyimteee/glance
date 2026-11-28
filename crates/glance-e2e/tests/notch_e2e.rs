@@ -22,7 +22,7 @@ const DEEP_DORMANT: Duration = Duration::from_secs(60);
 
 /// The one line a v1.4.0 native test run changes.
 fn open_driver() -> Box<dyn NotchDriver> {
-    core_driver_with_default_display()
+    glance_e2e::live::live_driver_if_enabled().unwrap_or_else(core_driver_with_default_display)
 }
 
 fn advance(driver: &mut dyn NotchDriver, duration: Duration) {
@@ -31,6 +31,15 @@ fn advance(driver: &mut dyn NotchDriver, duration: Duration) {
 
 fn content(driver: &dyn NotchDriver) -> NotchContent {
     driver.content()
+}
+
+/// A real app needs a little scheduling tolerance around a deadline; the virtual driver is exact.
+fn just_before(driver: &dyn NotchDriver, deadline: Duration) -> Duration {
+    deadline.saturating_sub(driver.timing_slack() + Duration::from_millis(1))
+}
+
+fn just_after(driver: &dyn NotchDriver, _deadline: Duration) -> Duration {
+    driver.timing_slack() + Duration::from_millis(1)
 }
 
 #[test]
@@ -50,10 +59,12 @@ fn hovering_reveals_the_expanded_notch_only_after_the_hover_delay() {
     let mut driver = open_driver();
     driver.dispatch(PlatformEvent::PointerEnteredNotch);
 
-    advance(driver.as_mut(), HOVER_DELAY - Duration::from_millis(1));
+    let before = just_before(driver.as_ref(), HOVER_DELAY);
+    advance(driver.as_mut(), before);
     assert_eq!(driver.phase(), glance_e2e::NotchPhase::WarmDormant);
 
-    advance(driver.as_mut(), Duration::from_millis(1));
+    let after = just_after(driver.as_ref(), HOVER_DELAY);
+    advance(driver.as_mut(), after);
     assert_eq!(driver.phase(), glance_e2e::NotchPhase::ExpandedNotch);
     let content = content(driver.as_ref());
     assert!(content.overlay_visible);
@@ -85,10 +96,12 @@ fn leaving_the_expanded_notch_collapses_after_the_grace_period() {
     advance(driver.as_mut(), HOVER_DELAY);
 
     driver.dispatch(PlatformEvent::PointerLeftNotch);
-    advance(driver.as_mut(), LEAVE_GRACE - Duration::from_millis(1));
+    let before = just_before(driver.as_ref(), LEAVE_GRACE);
+    advance(driver.as_mut(), before);
     assert_eq!(driver.phase(), glance_e2e::NotchPhase::ExpandedNotch);
 
-    advance(driver.as_mut(), Duration::from_millis(1));
+    let after = just_after(driver.as_ref(), LEAVE_GRACE);
+    advance(driver.as_mut(), after);
     assert_eq!(driver.phase(), glance_e2e::NotchPhase::WarmDormant);
     assert!(!content(driver.as_ref()).paste_shortcut_registered);
 
@@ -172,9 +185,11 @@ fn playback_appears_as_a_compact_pill_and_pause_returns_to_dormant() {
         PlaybackState::Paused,
         "Midnight City",
     )));
-    advance(driver.as_mut(), Duration::from_secs(4));
+    let before = just_before(driver.as_ref(), Duration::from_secs(5));
+    advance(driver.as_mut(), before);
     assert_eq!(driver.phase(), glance_e2e::NotchPhase::CompactPill);
-    advance(driver.as_mut(), Duration::from_secs(1));
+    let after = just_after(driver.as_ref(), Duration::from_secs(5));
+    advance(driver.as_mut(), after);
     assert_eq!(driver.phase(), glance_e2e::NotchPhase::WarmDormant);
     assert!(!content(driver.as_ref()).media_active);
 }
@@ -532,9 +547,11 @@ fn a_wake_armed_inside_the_band_synthesizes_a_hover_after_the_debounce() {
         pointer_inside: true,
     });
     assert!(content(driver.as_ref()).surface_warm);
-    advance(driver.as_mut(), Duration::from_millis(219));
+    let before = just_before(driver.as_ref(), Duration::from_millis(220));
+    advance(driver.as_mut(), before);
     assert_eq!(driver.phase(), glance_e2e::NotchPhase::DeepDormant);
-    advance(driver.as_mut(), Duration::from_millis(1));
+    let after = just_after(driver.as_ref(), Duration::from_millis(220));
+    advance(driver.as_mut(), after);
     assert_eq!(driver.phase(), glance_e2e::NotchPhase::ExpandedNotch);
 }
 
