@@ -372,6 +372,8 @@ pub struct MediaTimeFrame {
     pub elapsed_text: String,
     pub duration_text: String,
     pub playing: bool,
+    /// Media seconds per wall second, clamped by the clock for label scheduling.
+    pub playback_rate: f64,
 }
 
 impl MediaTimeFrame {
@@ -414,6 +416,7 @@ impl MediaTimeFrame {
             },
             duration_text: format_media_time(duration),
             playing: track.playback_state == PlaybackState::Playing,
+            playback_rate: track.playback_rate,
         }
     }
 }

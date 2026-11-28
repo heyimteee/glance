@@ -1,7 +1,7 @@
 //! Live macOS proof that the native elapsed/seek layer is a tiny pass-through layer.
 //!
 //! `harness = false`, main thread, a throwaway transparent window. No Glance app is launched and
-//! no real overlay panel is touched. Proves: install, seven plain sublayers (no Metal), `hitTest:`
+//! no real overlay panel is touched. Proves: install, twelve plain sublayers (no Metal), `hitTest:`
 //! transparent, text/progress updates, hide/show, bounded memory across repeated updates, and
 //! that a flipped content view (winit's `WinitView`) places the row at `row.y` while an
 //! unflipped parent keeps the bottom-up conversion.
@@ -114,6 +114,7 @@ fn main() {
         elapsed_text: glance_core::media::format_media_time(elapsed),
         duration_text: "4:03".into(),
         playing: true,
+        playback_rate: 1.0,
     };
 
     let shown = apply_media_time_update(MediaTimeUpdate::Show {
@@ -126,7 +127,7 @@ fn main() {
     assert!(snapshot.visible && !snapshot.hidden);
     assert_eq!(snapshot.elapsed, "0:09");
     assert_eq!(snapshot.duration, "4:03");
-    assert_eq!(snapshot.sublayers, 7);
+    assert_eq!(snapshot.sublayers, 12);
     let native_png = std::env::temp_dir().join("glance-native-media-time-qa.png");
     assert!(
         capture_media_time_overlay_png(native_png.to_str().expect("utf8 native png path")),
@@ -202,6 +203,7 @@ fn main() {
         elapsed_text: UNKNOWN_MEDIA_TIME_TEXT.into(),
         duration_text: "4:03".into(),
         playing: true,
+        playback_rate: 1.0,
     };
     assert!(apply_media_time_update(MediaTimeUpdate::Show {
         style: style.clone(),
@@ -405,7 +407,7 @@ fn main() {
         "playing bar colour",
     );
     assert_eq!(
-        snapshot.sublayers, 7,
+        snapshot.sublayers, 12,
         "2 labels + fill/thumb + 3 bars, fixed"
     );
     assert_eq!(
@@ -443,7 +445,7 @@ fn main() {
         }));
     }
     let snapshot = media_time_overlay_snapshot().expect("compact after ticks");
-    assert_eq!(snapshot.sublayers, 7, "no layer leak across label ticks");
+    assert_eq!(snapshot.sublayers, 12, "no layer leak across label ticks");
     assert_eq!(
         snapshot.animating_bars, 3,
         "one loop per bar, never stacked"
@@ -495,6 +497,7 @@ fn main() {
             elapsed_text: "2:16".into(),
             duration_text: "4:03".into(),
             playing: false,
+            playback_rate: 1.0,
         },
         synth: paused,
     }));
@@ -515,7 +518,10 @@ fn main() {
         snapshot.animating_bars, 0,
         "hide removes every bar animation"
     );
-    assert_eq!(snapshot.sublayers, 7, "hide never removes the fixed layers");
+    assert_eq!(
+        snapshot.sublayers, 12,
+        "hide never removes the fixed layers"
+    );
     let stats = media_time_overlay_stats();
     assert!(!stats.compact);
     assert_eq!(stats.synth_animating, 0);
