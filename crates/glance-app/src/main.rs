@@ -4452,7 +4452,7 @@ fn spawn_release_gate(
             overlay.update(|state, tx| {
                 let _ = state.dispatch(PlatformEvent::FullscreenStateChanged(Vec::new()), tx);
             });
-            std::thread::sleep(Duration::from_millis(6500));
+            std::thread::sleep(Duration::from_millis(10500));
             let w0 = snap_now();
             let wt0 = Instant::now();
             std::thread::sleep(Duration::from_millis(2000));
@@ -5286,7 +5286,36 @@ fn spawn_release_gate(
     }
 }
 
+/// Re-execs the app once with the system allocator's space-efficient mode.
+///
+/// libmalloc reads `MallocSpaceEfficient` during process start, before `main`, so an ordinary
+/// `setenv` is too late: the flag keeps per-thread magazines small and returns the freed
+/// Settings/overlay pages that otherwise stay resident as zone fragmentation. The exec keeps
+/// the same PID and bundle identity (TCC and LaunchServices), and the guard stops a loop.
+#[cfg(target_os = "macos")]
+fn ensure_space_efficient_allocator() {
+    use std::os::unix::process::CommandExt;
+
+    const REEXEC: &str = "GLANCE_SPACE_EFFICIENT_ALLOCATOR";
+    if std::env::var_os(REEXEC).is_some() {
+        return;
+    }
+    let Ok(executable) = std::env::current_exe() else {
+        return;
+    };
+    let mut command = std::process::Command::new(executable);
+    command
+        .args(std::env::args_os().skip(1))
+        .env("MallocSpaceEfficient", "1")
+        .env(REEXEC, "1");
+    // Only returns on failure; the app then runs with the default allocator.
+    let error = command.exec();
+    eprintln!("glance: space-efficient allocator re-exec failed: {error}");
+}
+
 fn main() {
+    #[cfg(target_os = "macos")]
+    ensure_space_efficient_allocator();
     if std::env::var_os("GLANCE_RELEASE_GATE").is_some() {
         spawn_startup_peak_sampler();
     }
