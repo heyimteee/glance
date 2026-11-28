@@ -372,6 +372,35 @@ fn peak_since_open_tracks_every_sample_and_settled_is_the_settle_sample() {
 }
 
 #[test]
+fn pane_switch_counts_the_one_hz_tick_in_peak_since_open() {
+    let sequence = Arc::new(Mutex::new(vec![44_u64, 41]));
+    let mut session = SettingsSession::new(AppConfig::default()).with_telemetry_sampler(Arc::new(
+        move |phase, seq| {
+            let mb = sequence.lock().expect("sequence lock").remove(0);
+            telemetry(phase, seq, mb)
+        },
+    ));
+    session.open_on_tab(SettingsTab::General, 0.0);
+    session.select_tab(SettingsTab::MemoryAndPerformance, 1.0);
+    session.enable_auto_refresh(1.0);
+    assert!(
+        session.is_measuring(),
+        "no first-paint sample on a pane switch"
+    );
+    assert_eq!(memory_presentation(&session).peak, "0.0 MB");
+
+    assert!(session.poll(2.0), "the 1 Hz tick samples");
+    let after_tick = memory_presentation(&session);
+    assert_eq!(after_tick.peak, "44.0 MB", "the 1 Hz tick is counted");
+    assert_eq!(after_tick.settled, "—");
+
+    assert!(session.poll(3.5), "the settle sample fires");
+    let settled = memory_presentation(&session);
+    assert_eq!(settled.peak, "44.0 MB", "the high-water is retained");
+    assert_eq!(settled.settled, "41.0 MB");
+}
+
+#[test]
 fn memory_presentation_withholds_the_peak_until_settled_and_separates_the_gpu_pool() {
     let (mut session, _samples, _) = sampled_session();
     session.open_on_tab(SettingsTab::MemoryAndPerformance, 0.0);
