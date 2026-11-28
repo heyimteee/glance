@@ -49,12 +49,42 @@ pub struct AdapterNowPlaying {
     pub artwork_url: Option<String>,
     /// Bounded source mime type (`image/*`) when supplied.
     pub artwork_mime_type: Option<String>,
-    /// Whether the payload actually carried `elapsedTime`.
+    /// Whether the payload actually carried a usable elapsed time.
     ///
     /// Metadata-only events must not look like a seek to `0:00`.
     pub position_known: bool,
-    /// Local monotonic receipt instant; never the adapter's own `timestamp`.
+    /// Local monotonic receipt instant.
     pub captured_at: Instant,
+    /// Adapter-reported wall-clock instant at which `track.position_secs` was measured.
+    ///
+    /// The adapter's `timestamp`/`timestampEpochMicros` is a measurement instant, not a
+    /// metadata-change time. Elapsed time is advanced from it to local receipt with
+    /// [`Self::measured_age_secs`].
+    pub measured_at_epoch_secs: Option<f64>,
+}
+
+impl AdapterNowPlaying {
+    /// Age of the adapter's measurement at a local wall-clock receipt instant.
+    ///
+    /// The timestamp is a measurement instant, not a metadata-change time (spec #52), so its
+    /// age advances playback time to receipt. Chromium-based browsers (Helium, Chrome) only
+    /// publish `elapsedTime` on play/seek/pause, stamped with that instant: during normal
+    /// playback the age is minutes, and it is still the correct measurement age. Any age
+    /// `>= 0` is therefore usable; a future timestamp (wall-clock step, helper clock skew)
+    /// yields age `0`, so a bad clock can never seek the label forward or back. An absent or
+    /// non-finite timestamp returns `None`, and the caller falls back to its own capture
+    /// latency.
+    pub fn measured_age_secs(&self, receipt_epoch_secs: f64) -> Option<f64> {
+        let measured = self.measured_at_epoch_secs?;
+        if !measured.is_finite() || !receipt_epoch_secs.is_finite() {
+            return None;
+        }
+        let age = receipt_epoch_secs - measured;
+        if !age.is_finite() {
+            return None;
+        }
+        Some(age.max(0.0))
+    }
 }
 
 /// Health/lifecycle status of the lazy Browser & System Media helper.
@@ -188,8 +218,17 @@ struct RawPayload {
     album: Option<String>,
     #[serde(default)]
     duration: Option<f64>,
+    #[serde(default, rename = "durationMicros")]
+    duration_micros: Option<f64>,
     #[serde(default, rename = "elapsedTime")]
     elapsed_time: Option<f64>,
+    #[serde(default, rename = "elapsedTimeMicros")]
+    elapsed_time_micros: Option<f64>,
+    /// ISO-8601 measurement instant (`--micros` replaces it with `timestampEpochMicros`).
+    #[serde(default)]
+    timestamp: Option<String>,
+    #[serde(default, rename = "timestampEpochMicros")]
+    timestamp_epoch_micros: Option<f64>,
     #[serde(default, rename = "bundleIdentifier")]
     bundle_identifier: Option<String>,
     #[serde(default, rename = "contentItemIdentifier")]
@@ -217,9 +256,9 @@ pub fn parse_adapter_line(line: &str) -> AdapterEvent {
 
 /// Parses one adapter line, stamping the local monotonic receipt instant.
 ///
-/// The adapter's own `timestamp` field is intentionally ignored: it belongs to another
-/// clock and may describe the moment metadata changed, not the moment playback time was
-/// sampled. Only the local receipt instant feeds [`crate::media::PlaybackClock`].
+/// The adapter's own `timestamp` is retained as a **measurement instant** on another clock
+/// ([`AdapterNowPlaying::measured_at_epoch_secs`]), never as app time. Its age advances the
+/// position to the local receipt instant; the clock itself remains monotonic and local.
 pub fn parse_adapter_line_at(line: &str, captured_at: Instant) -> AdapterEvent {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.len() > ADAPTER_MAX_LINE_BYTES {
@@ -282,16 +321,26 @@ fn parse_payload(raw: RawPayload, captured_at: Instant) -> AdapterEvent {
         .map(|bundle| bound_text(bundle, ADAPTER_MAX_TEXT_CHARS));
     let source_label = system_source_label(bundle_identifier.as_deref());
 
-    let duration_secs = bounded_secs(raw.duration.unwrap_or(0.0));
-    let position_known = raw
-        .elapsed_time
-        .is_some_and(|position| position.is_finite());
-    let position_secs = bounded_position(
-        raw.elapsed_time
-            .filter(|position| position.is_finite())
+    let duration_secs = bounded_secs(
+        raw.duration_micros
+            .filter(|micros| micros.is_finite())
+            .map(|micros| micros / 1_000_000.0)
+            .or(raw.duration)
             .unwrap_or(0.0),
-        duration_secs,
     );
+    let elapsed_secs = raw
+        .elapsed_time_micros
+        .filter(|micros| micros.is_finite())
+        .map(|micros| micros / 1_000_000.0)
+        .or(raw.elapsed_time.filter(|position| position.is_finite()));
+    let position_known = elapsed_secs.is_some();
+    let position_secs = bounded_position(elapsed_secs.unwrap_or(0.0), duration_secs);
+    let measured_at_epoch_secs = raw
+        .timestamp_epoch_micros
+        .filter(|micros| micros.is_finite() && *micros > 0.0)
+        .map(|micros| micros / 1_000_000.0)
+        .or_else(|| raw.timestamp.as_deref().and_then(parse_iso8601_utc_secs))
+        .filter(|epoch| epoch.is_finite() && *epoch > 0.0);
     let playing = raw.playing.unwrap_or(false) || raw.playback_rate.unwrap_or(0.0) > 0.0;
     let playback_state = if playing {
         PlaybackState::Playing
@@ -364,6 +413,7 @@ fn parse_payload(raw: RawPayload, captured_at: Instant) -> AdapterEvent {
         artwork_mime_type,
         position_known,
         captured_at,
+        measured_at_epoch_secs,
     }))
 }
 
@@ -482,6 +532,68 @@ fn decode_artwork(data: Option<&str>, mime_type: Option<&str>) -> Option<Decoded
         return None;
     }
     decode_and_bound_artwork(&decoded).ok()
+}
+
+/// Parses the adapter's UTC `YYYY-MM-DDTHH:MM:SS[.ffffff]Z` measurement timestamp.
+///
+/// The vendored adapter emits whole-second ISO-8601 by default and epoch microseconds
+/// when `--micros` is used. Dates are validated before conversion so a malformed payload
+/// cannot produce a plausible-looking but wrong playback age.
+fn parse_iso8601_utc_secs(value: &str) -> Option<f64> {
+    let value = value.trim();
+    if !(20..=40).contains(&value.len()) || !value.ends_with('Z') {
+        return None;
+    }
+    let body = &value[..value.len() - 1];
+    let (date, time) = body.split_once('T').or_else(|| body.split_once(' '))?;
+
+    let mut date_parts = date.split('-');
+    let year: i64 = date_parts.next()?.parse().ok()?;
+    let month: u32 = date_parts.next()?.parse().ok()?;
+    let day: u32 = date_parts.next()?.parse().ok()?;
+    if date_parts.next().is_some()
+        || !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+    {
+        return None;
+    }
+
+    let mut time_parts = time.split(':');
+    let hour: u32 = time_parts.next()?.parse().ok()?;
+    let minute: u32 = time_parts.next()?.parse().ok()?;
+    let second: f64 = time_parts.next()?.parse().ok()?;
+    if time_parts.next().is_some() || hour > 23 || minute > 59 || !(0.0..60.0).contains(&second) {
+        return None;
+    }
+
+    let days = days_from_civil(year, month, day);
+    Some(days as f64 * 86_400.0 + f64::from(hour) * 3_600.0 + f64::from(minute) * 60.0 + second)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+/// Days since the Unix epoch for a proleptic Gregorian civil date.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let month_prime = i64::from((month + 9) % 12);
+    let day_of_year = (153 * month_prime + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 fn bounded_secs(value: f64) -> f64 {

@@ -233,3 +233,38 @@ fn disconnecting_or_retargeting_display_clears_stale_wake_rect_and_resets_inside
         Some(EdgeWakeEvent::PointerEntered)
     );
 }
+
+#[test]
+fn compact_pill_focus_rect_wakes_on_the_wings_not_only_the_notch_band() {
+    use glance_core::display::NotchGeometry;
+
+    let displays = vec![macbook_display()];
+    let mut tracker = PassiveEdgeTracker::new(&displays, Some(1));
+    let notch = NotchGeometry::from_display(&displays[0]);
+    tracker.set_focus_rect(Some(displays[0].compact_pill_rect(notch)));
+
+    // A wing point (x=540) is outside the 262 pt notch band but inside the 460 pt pill.
+    assert_eq!(
+        tracker.on_mouse_moved_top_down(540.0, 26.0),
+        Some(EdgeWakeEvent::PointerEntered),
+        "the left wing must expand the compact pill"
+    );
+    // Leaving the pill emits Left even while still inside the old notch band.
+    assert_eq!(
+        tracker.on_mouse_moved_top_down(756.0, 60.0),
+        Some(EdgeWakeEvent::PointerLeft)
+    );
+    // The right wing is symmetric.
+    assert_eq!(
+        tracker.on_mouse_moved_top_down(975.0, 26.0),
+        Some(EdgeWakeEvent::PointerEntered)
+    );
+
+    // Clearing the focus restores the ordinary top-edge notch band; the wing is now outside
+    // it, so the tracker reports the leave instead of silently changing regions.
+    tracker.set_focus_rect(None);
+    assert_eq!(
+        tracker.on_mouse_moved_top_down(540.0, 26.0),
+        Some(EdgeWakeEvent::PointerLeft)
+    );
+}

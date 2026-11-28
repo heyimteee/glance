@@ -248,46 +248,6 @@ fn typography_uses_system_faces_and_tabular_numbers_without_extra_font_pages() {
 }
 
 #[test]
-fn settings_path_has_no_specular_emboss_glass_or_gradient_tokens() {
-    let source = include_str!("../src/settings.rs");
-    for banned in [
-        "border_gradient",
-        "box_shadow",
-        "border_specular",
-        "accent_platinum",
-        "accent_slate",
-        ".blur(",
-        "Shadow",
-        "linear_gradient",
-        "radial_gradient",
-        "surface_card()",
-        "canvas_bg()",
-        "ink_primary()",
-    ] {
-        assert!(
-            !source.contains(banned),
-            "the Settings path must not use `{banned}` any more"
-        );
-    }
-    assert!(
-        source.contains("Palette::for_appearance(cx.system_dark())"),
-        "Settings must resolve its palette from the system appearance"
-    );
-    assert!(
-        source.contains("cx.focus_ring"),
-        "Settings must set a visible focus ring"
-    );
-    assert!(
-        source.contains(".focusable(true)"),
-        "Settings controls must be reachable from the keyboard"
-    );
-    assert!(
-        source.contains(".label("),
-        "Settings controls must expose an accessible name"
-    );
-}
-
-#[test]
 fn harmonize_artwork_accent_desaturates_neon_cover_art_to_quiet_gallery_tone() {
     let neon_magenta = OklchAccent::new(0.92, 0.34, 325.0);
     let neon_cyan = OklchAccent::new(0.88, 0.28, 195.0);
@@ -515,4 +475,29 @@ fn media_time_style_matches_the_rune_fallback_font_and_accent() {
     assert_eq!(style.track_height, 2.0);
     assert_eq!(style.thumb_size, 6.0);
     assert_eq!(style.corner_radius, 1.0);
+}
+
+#[test]
+fn compact_media_time_style_uses_the_shared_spectrum_height_and_paused_ink() {
+    let style = theme::compact_media_time_style();
+    assert_eq!(
+        style.bar_height,
+        glance_core::media_time::COMPACT_SPECTRUM_HEIGHT,
+        "the compact native bars must share the Rune spectrum's 13 pt column"
+    );
+    let source = include_str!("../src/theme.rs");
+    assert!(
+        source.contains("bar_height: COMPACT_SPECTRUM_HEIGHT"),
+        "the compact style must derive its bar height from the shared spectrum constant, \
+         never a second literal that can drift"
+    );
+    assert_eq!(style.bar_color, theme::to_srgb(theme::notch::accent()));
+    assert_eq!(
+        style.paused_bar_color,
+        theme::to_srgb(theme::notch::ink_tertiary().alpha(0.70)),
+        "paused bars use ink_tertiary at alpha 0.70"
+    );
+    assert_eq!(style.bar_width, 2.5);
+    assert_eq!(style.bar_stride, 4.5);
+    assert_eq!(style.bar_corner_radius, 1.25);
 }

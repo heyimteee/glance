@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use glance_core::display::{DisplayGeometry, Rect};
 use glance_core::machine::{NotchConfig, NotchPhase, NotchSession, NotchTab};
-use glance_core::platform::{FakePlatform, PlatformCommand, PlatformEvent};
+use glance_core::platform::{FakePlatform, PlatformCommand, PlatformEvent, ShelfClipboardItem};
 use glance_core::shelf::{
     BookmarkValidation, SHELF_MAX_ITEMS, SHELF_TEXT_MAX_BYTES, SHELF_TEXT_TOTAL_MAX_BYTES,
     ShelfEntry, ShelfFile, ShelfFileCategory, ShelfStore, ShelfText, decode_shelf_text_utf8,
@@ -549,10 +549,10 @@ fn cmd_c_writes_only_the_selected_text_snippet_to_the_general_pasteboard() {
     session.dispatch(PlatformEvent::ShelfCopyRequested);
     assert_eq!(
         session.platform().commands(),
-        &[PlatformCommand::WritePasteboardText {
-            text: text.to_string(),
+        &[PlatformCommand::WritePasteboardSelection {
+            items: vec![ShelfClipboardItem::Text(text.to_string())],
         }],
-        "Cmd+C must copy the exact selected snippet"
+        "Cmd+C must copy the exact selected snippet in one selection write"
     );
     assert_eq!(
         session.machine().shelf().selected_id(),
@@ -565,12 +565,12 @@ fn cmd_c_writes_only_the_selected_text_snippet_to_the_general_pasteboard() {
     session.platform_mut().clear_commands();
     session.dispatch(PlatformEvent::ShelfCopyRequested);
     assert!(
-        !session
-            .platform()
-            .commands()
-            .iter()
-            .any(|command| matches!(command, PlatformCommand::WritePasteboardText { .. })),
-        "a file copy must not use the text payload"
+        session.platform().commands().iter().any(|command| matches!(
+            command,
+            PlatformCommand::WritePasteboardSelection { items }
+                if matches!(items.as_slice(), [ShelfClipboardItem::File(_)])
+        )),
+        "a file copy must carry a file URL, never only a text snippet"
     );
 
     // Hidden/Home remain mouse-only; their keys never reach the Shelf.
@@ -582,7 +582,7 @@ fn cmd_c_writes_only_the_selected_text_snippet_to_the_general_pasteboard() {
             .platform()
             .commands()
             .iter()
-            .any(|command| matches!(command, PlatformCommand::WritePasteboardText { .. })),
+            .any(|command| matches!(command, PlatformCommand::WritePasteboardSelection { .. })),
         "a hidden shelf must not write to the pasteboard"
     );
 }

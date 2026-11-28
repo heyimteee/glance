@@ -9,8 +9,10 @@
 //! - `hitTest:` returns nil, so the existing Rune seek hit-region still receives drags.
 //! - The view is a plain layer-backed `NSView`, never a `CAMetalLayer`: a 253×14 pt row at 2× is
 //!   ~28 KB of backing store.
-//! - No timer, thread or run loop is created here. The UI's existing Rune poll calls
-//!   [`apply_media_time_update`] at whole-second boundaries.
+//! - The expanded row is updated by the UI's Rune poll at whole-second boundaries. The compact
+//!   left wing is native-only: its elapsed digits are pre-rendered images, the seconds roll in
+//!   a window-server `contents` animation, and a native tick only refreshes the prefix and its
+//!   evidence. A Rune timer wake would invalidate the runtime and build a frame Rune never draws.
 //! - The style (font, colors, track geometry) is passed in from `glance-ui`; this module never
 //!   imports the theme.
 //! - Hidden whenever the app hides it (compact/collapse/tab switch/paused) with no work.
@@ -92,6 +94,10 @@ pub struct MediaTimeOverlayStats {
     pub view_frame_y: f32,
     /// Frame origin that keeps the row at `row_top` in the parent's coordinates.
     pub expected_view_y: f32,
+    /// Whether the last accepted frame was the compact left wing (not the expanded seek row).
+    pub compact: bool,
+    /// How many of the three compact bars carry a running window-server animation.
+    pub synth_animating: u64,
 }
 
 /// Pure data view of the native layer for live tests and probes.
@@ -99,6 +105,8 @@ pub struct MediaTimeOverlayStats {
 pub struct MediaTimeOverlaySnapshot {
     pub visible: bool,
     pub hidden: bool,
+    /// Whether the layer is showing the compact left wing.
+    pub compact: bool,
     pub elapsed: String,
     pub duration: String,
     pub progress: f32,
@@ -110,6 +118,24 @@ pub struct MediaTimeOverlaySnapshot {
     pub duration_frame: [f32; 4],
     /// Resolved native label font size in points.
     pub font_size: f32,
+    /// Elapsed label alignment mode (`left`/`right`/`center`/…).
+    pub elapsed_alignment: String,
+    /// Duration label alignment mode (`left`/`right`/`center`/…).
+    pub duration_alignment: String,
+    /// Resolved elapsed label colour (`sRGB` components).
+    pub elapsed_color: [f32; 4],
+    /// Resolved duration label colour (`sRGB` components).
+    pub duration_color: [f32; 4],
+    /// Resolved fill colour of the first compact synth bar (all three share a colour).
+    pub bar_color: [f32; 4],
+    /// Whether the expanded seek fill is hidden (unknown elapsed position).
+    pub fill_hidden: bool,
+    /// Whether the expanded seek thumb is hidden (unknown elapsed position).
+    pub thumb_hidden: bool,
+    /// Compact synth bar frames in the native view's bottom-up points (`x, y, w, h`).
+    pub bar_frames: [[f32; 4]; 3],
+    /// Compact bars with a live `CAAnimation` attached.
+    pub animating_bars: usize,
 }
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -126,6 +152,10 @@ static PARENT_HEIGHT_BITS: AtomicU32 = AtomicU32::new(0);
 static VIEW_FRAME_Y_BITS: AtomicU32 = AtomicU32::new(0);
 static EXPECTED_VIEW_Y_BITS: AtomicU32 = AtomicU32::new(0);
 static PARENT_FLIPPED: AtomicBool = AtomicBool::new(false);
+static COMPACT: AtomicBool = AtomicBool::new(false);
+static SYNTH_ANIMATING: AtomicU64 = AtomicU64::new(0);
+/// Whether the compact native one-shot label timer is armed (gate evidence).
+static COMPACT_TIMER_ARMED: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 fn store_f32(slot: &AtomicU32, value: f32) {
@@ -135,6 +165,12 @@ fn store_f32(slot: &AtomicU32, value: f32) {
 #[inline]
 fn load_f32(slot: &AtomicU32) -> f32 {
     f32::from_bits(slot.load(Ordering::Relaxed))
+}
+
+/// Whether the compact native label timer is armed right now. The gate asserts it is off while
+/// hidden or paused and on while playing.
+pub fn compact_timer_armed() -> bool {
+    COMPACT_TIMER_ARMED.load(Ordering::Relaxed)
 }
 
 pub fn media_time_overlay_stats() -> MediaTimeOverlayStats {
@@ -153,6 +189,8 @@ pub fn media_time_overlay_stats() -> MediaTimeOverlayStats {
         parent_flipped: PARENT_FLIPPED.load(Ordering::Relaxed),
         view_frame_y: load_f32(&VIEW_FRAME_Y_BITS),
         expected_view_y: load_f32(&EXPECTED_VIEW_Y_BITS),
+        compact: COMPACT.load(Ordering::Relaxed),
+        synth_animating: SYNTH_ANIMATING.load(Ordering::Relaxed),
     }
 }
 
@@ -161,67 +199,146 @@ mod imp {
     use std::cell::RefCell;
 
     use glance_core::display::Rect;
+    use glance_core::media::format_media_time_into;
     use glance_core::media_time::{
+        COMPACT_SYNTH_BARS, CompactMediaGeometry, CompactMediaTimeStyle, CompactSynth,
         MediaTimeFrame, MediaTimeGeometry, MediaTimeStyle, MediaTimeUpdate, RgbaSrgb,
+        compact_synth_key_times, next_compact_tick,
     };
-    use objc2::rc::Retained;
+    use objc2::rc::{Retained, Weak};
     use objc2::runtime::{AnyObject, NSObjectProtocol};
-    use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+    use objc2::{
+        AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
+    };
     use objc2_app_kit::{
-        NSAutoresizingMaskOptions, NSBitmapImageFileType, NSBitmapImageRepPropertyKey, NSFont,
-        NSFontWeightBold, NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSView,
+        NSAutoresizingMaskOptions, NSBitmapImageFileType, NSBitmapImageRep,
+        NSBitmapImageRepPropertyKey, NSDeviceRGBColorSpace, NSFont, NSFontWeightBold,
+        NSFontWeightMedium, NSFontWeightRegular, NSFontWeightSemibold, NSGraphicsContext, NSView,
         NSWindow,
     };
     use objc2_core_foundation::CGFloat;
-    use objc2_core_graphics::CGColor;
-    use objc2_foundation::{NSDictionary, NSPoint, NSRect, NSSize, NSString};
-    use objc2_quartz_core::{
-        CALayer, CATextLayer, CATransaction, kCAAlignmentLeft, kCAAlignmentRight, kCATruncationNone,
+    use objc2_core_graphics::{CGColor, CGImage};
+    use objc2_foundation::{
+        NSArray, NSDictionary, NSNumber, NSObject, NSPoint, NSRect, NSSize, NSString, NSTimer,
     };
+    use objc2_quartz_core::{
+        CAKeyframeAnimation, CALayer, CAMediaTiming, CATextLayer, CATransaction, CATransform3D,
+        kCAAlignmentCenter, kCAAlignmentLeft, kCAAlignmentRight, kCATruncationNone,
+    };
+    use std::cell::Cell;
     use std::sync::atomic::Ordering;
 
     use super::MediaTimeOverlaySnapshot;
     use super::{
-        EXPECTED_VIEW_Y_BITS, HIDES, INSTALLED, INSTALLS, LAST_DURATION_MS, LAST_ELAPSED_MS,
-        LAST_PROGRESS_BP, PARENT_FLIPPED, PARENT_HEIGHT_BITS, ROW_TOP_BITS, SHOWS, UPDATES,
-        VIEW_FRAME_Y_BITS, VISIBLE, local_layer_y, overlay_frame_origin_y, store_f32,
-        thumb_origin_x,
+        COMPACT, COMPACT_TIMER_ARMED, EXPECTED_VIEW_Y_BITS, HIDES, INSTALLED, INSTALLS,
+        LAST_DURATION_MS, LAST_ELAPSED_MS, LAST_PROGRESS_BP, PARENT_FLIPPED, PARENT_HEIGHT_BITS,
+        ROW_TOP_BITS, SHOWS, SYNTH_ANIMATING, UPDATES, VIEW_FRAME_Y_BITS, VISIBLE, local_layer_y,
+        overlay_frame_origin_y, store_f32, thumb_origin_x,
     };
 
     /// Row height of the Rune scrubber row, used for vertically centering native labels.
     const LABEL_LINE_HEIGHT: f64 = 12.0;
 
+    /// Compact elapsed cells (enough for `M:SS`; longer `H:MM:SS` falls back to the text layer).
+    const COMPACT_GLYPH_CELLS: usize = 5;
+    /// Glyph image slots: `0`-`9`, colon, dash.
+    const COMPACT_GLYPH_IMAGES: usize = 12;
+    const GLYPH_COLON: usize = 10;
+    const GLYPH_DASH: usize = 11;
+
     struct MediaTimeIvars {
         elapsed: Retained<CATextLayer>,
+        /// Compact elapsed digits as pre-rendered images. The clock tick swaps only the
+        /// changed slots, so no `CATextLayer` re-lays-out the string every second.
+        compact_glyphs: [Retained<CALayer>; COMPACT_GLYPH_CELLS],
+        /// Glyph images for `0`-`9`, colon and dash (see [`COMPACT_GLYPH_IMAGES`]).
+        compact_glyph_images: RefCell<Vec<Option<Retained<CGImage>>>>,
+        compact_glyph_digit_width: Cell<f64>,
+        compact_glyph_narrow_width: Cell<f64>,
+        /// Compact elapsed box in view-local points, set by the geometry pass.
+        compact_glyph_box: Cell<[f64; 4]>,
+        /// Last compact text laid out as glyph images, for change-only updates.
+        compact_glyph_text: RefCell<String>,
         duration: Retained<CATextLayer>,
         fill: Retained<CALayer>,
         thumb: Retained<CALayer>,
+        /// Three compact synth bars. Always present (hidden in the expanded mode) so switching
+        /// modes never adds or removes layers.
+        bars: [Retained<CALayer>; COMPACT_SYNTH_BARS],
+        compact: Cell<bool>,
         style: RefCell<Option<MediaTimeStyle>>,
+        compact_style: RefCell<Option<CompactMediaTimeStyle>>,
+        /// Last compact geometry applied, so the 1 Hz label tick never re-frames the view or
+        /// its seven layers; only a real layout change pays that AppKit work.
+        compact_geometry: RefCell<Option<CompactMediaGeometry>>,
+        synth: RefCell<Option<CompactSynth>>,
         frame: RefCell<Option<MediaTimeFrame>>,
+        /// One-shot native tick for the compact elapsed label (`None` while paused/hidden).
+        compact_timer: RefCell<Option<Retained<NSTimer>>>,
+        /// Reused weak timer target; the timer never retains the view.
+        compact_target: RefCell<Option<Retained<CompactTickTarget>>>,
+        /// Elapsed position and wall instant the next compact tick advances from.
+        compact_base: Cell<Option<(f64, std::time::Instant)>>,
     }
 
     define_class!(
-        #[unsafe(super(NSView))]
+            #[unsafe(super(NSView))]
+            #[thread_kind = MainThreadOnly]
+            #[name = "GlanceMediaTimeOverlayView"]
+            #[ivars = MediaTimeIvars]
+            struct GlanceMediaTimeOverlayView;
+
+            unsafe impl NSObjectProtocol for GlanceMediaTimeOverlayView {}
+
+            impl GlanceMediaTimeOverlayView {
+                /// The overlay is purely visual: every pointer event reaches the Rune seek bar.
+                #[unsafe(method(hitTest:))]
+                fn hit_test(&self, _point: NSPoint) -> *mut NSView {
+                    std::ptr::null_mut()
+                }
+
+                #[unsafe(method(isOpaque))]
+                fn is_opaque(&self) -> bool {
+                    false
+                }
+
+        }
+    );
+
+    struct CompactTickTargetIvars {
+        view: Weak<GlanceMediaTimeOverlayView>,
+    }
+
+    define_class!(
+        /// Weak NSTimer target: the timer never retains its view, so hide/teardown cannot
+        /// leave a ticking cycle behind.
+        #[unsafe(super(NSObject))]
         #[thread_kind = MainThreadOnly]
-        #[name = "GlanceMediaTimeOverlayView"]
-        #[ivars = MediaTimeIvars]
-        struct GlanceMediaTimeOverlayView;
+        #[name = "GlanceCompactTickTarget"]
+        #[ivars = CompactTickTargetIvars]
+        struct CompactTickTarget;
 
-        unsafe impl NSObjectProtocol for GlanceMediaTimeOverlayView {}
-
-        impl GlanceMediaTimeOverlayView {
-            /// The overlay is purely visual: every pointer event reaches the Rune seek bar.
-            #[unsafe(method(hitTest:))]
-            fn hit_test(&self, _point: NSPoint) -> *mut NSView {
-                std::ptr::null_mut()
-            }
-
-            #[unsafe(method(isOpaque))]
-            fn is_opaque(&self) -> bool {
-                false
+        impl CompactTickTarget {
+            #[unsafe(method(compactTick:))]
+            fn compact_tick(&self, timer: &NSTimer) {
+                let Some(view) = self.ivars().view.load() else {
+                    timer.invalidate();
+                    return;
+                };
+                view.compact_tick();
             }
         }
     );
+
+    impl CompactTickTarget {
+        fn new(mtm: MainThreadMarker, view: &GlanceMediaTimeOverlayView) -> Retained<Self> {
+            let this = mtm.alloc().set_ivars(CompactTickTargetIvars {
+                view: Weak::new(view),
+            });
+            // SAFETY: `NSObject`'s designated initializer runs on a freshly allocated proxy.
+            unsafe { msg_send![super(this), init] }
+        }
+    }
 
     impl GlanceMediaTimeOverlayView {
         fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
@@ -231,13 +348,34 @@ mod imp {
             let duration = make_text_layer(unsafe { kCAAlignmentRight });
             let fill = make_shape_layer();
             let thumb = make_shape_layer();
+            let bars = std::array::from_fn(|_| make_bar_layer());
+            let compact_glyphs = std::array::from_fn(|_| {
+                let layer = CALayer::new();
+                layer.setContentsScale(2.0);
+                layer.setHidden(true);
+                layer
+            });
             let this = mtm.alloc().set_ivars(MediaTimeIvars {
                 elapsed,
+                compact_glyphs,
+                compact_glyph_images: RefCell::new(Vec::new()),
+                compact_glyph_digit_width: Cell::new(0.0),
+                compact_glyph_narrow_width: Cell::new(0.0),
+                compact_glyph_box: Cell::new([0.0; 4]),
+                compact_glyph_text: RefCell::new(String::new()),
                 duration,
                 fill,
                 thumb,
+                bars,
+                compact: Cell::new(false),
                 style: RefCell::new(None),
+                compact_style: RefCell::new(None),
+                compact_geometry: RefCell::new(None),
+                synth: RefCell::new(None),
                 frame: RefCell::new(None),
+                compact_timer: RefCell::new(None),
+                compact_target: RefCell::new(None),
+                compact_base: Cell::new(None),
             });
             // SAFETY: `NSView`'s designated initializer runs on a freshly allocated subclass
             // whose ivars were initialized through `set_ivars`.
@@ -248,8 +386,15 @@ mod imp {
                 let ivars = view.ivars();
                 root.addSublayer(&ivars.elapsed);
                 root.addSublayer(&ivars.duration);
+                for glyph in &ivars.compact_glyphs {
+                    root.addSublayer(glyph);
+                }
                 root.addSublayer(&ivars.fill);
                 root.addSublayer(&ivars.thumb);
+                for bar in &ivars.bars {
+                    bar.setHidden(true);
+                    root.addSublayer(bar);
+                }
             }
             view.setHidden(true);
             view
@@ -264,8 +409,17 @@ mod imp {
             CATransaction::begin();
             CATransaction::setDisableActions(true);
 
+            self.stop_compact_timer();
+            self.enter_mode(false);
             self.apply_style(style);
+            self.stop_synth();
             let ivars = self.ivars();
+            ivars.fill.setHidden(!frame.elapsed_known);
+            ivars.thumb.setHidden(!frame.elapsed_known);
+            ivars.duration.setHidden(false);
+            for bar in &ivars.bars {
+                bar.setHidden(true);
+            }
 
             // Anchor this view over the whole scrubber row. Rune reports the row top-down; the
             // panel's content view is winit's flipped `WinitView`, so the row's `y` is already
@@ -362,6 +516,29 @@ mod imp {
                 (frame.progress.clamp(0.0, 1.0) * 10_000.0) as u64,
                 Ordering::Relaxed,
             );
+            COMPACT.store(false, Ordering::Relaxed);
+        }
+
+        /// Switches the shared elapsed/duration layers between the expanded and compact modes.
+        ///
+        /// Both modes write the same two text layers, so a stale per-mode style cache would keep
+        /// the other mode's font, colour and alignment after a switch. The cache is keyed by the
+        /// active mode: entering a different mode invalidates both caches and the next style
+        /// apply writes every attribute again.
+        fn enter_mode(&self, compact: bool) {
+            let ivars = self.ivars();
+            if ivars.compact.get() == compact {
+                return;
+            }
+            *ivars.style.borrow_mut() = None;
+            *ivars.compact_style.borrow_mut() = None;
+            *ivars.compact_geometry.borrow_mut() = None;
+            for glyph in &ivars.compact_glyphs {
+                glyph.removeAllAnimations();
+                glyph.setHidden(true);
+            }
+            ivars.elapsed.setHidden(false);
+            ivars.compact.set(compact);
         }
 
         fn apply_style(&self, style: &MediaTimeStyle) {
@@ -369,19 +546,15 @@ mod imp {
             if ivars.style.borrow().as_ref() == Some(style) {
                 return;
             }
-            let font = resolved_font(style);
-            // SAFETY: `font` is a live `NSFont`/`CTFont` bridged object; `CATextLayer.setFont:`
-            // copies its argument.
-            unsafe {
-                ivars.elapsed.setFont(Some(
-                    &*(Retained::as_ptr(&font) as *const objc2_core_foundation::CFType),
-                ));
-                ivars.duration.setFont(Some(
-                    &*(Retained::as_ptr(&font) as *const objc2_core_foundation::CFType),
-                ));
-            }
-            ivars.elapsed.setFontSize(f64::from(style.font_size));
-            ivars.duration.setFontSize(f64::from(style.font_size));
+            let font = resolved_font_parts(&style.font_family, style.font_size, style.font_weight);
+            set_text_font(&ivars.elapsed, &font, style.font_size);
+            set_text_font(&ivars.duration, &font, style.font_size);
+            // SAFETY: the alignment constants are immutable QuartzCore strings.
+            let left = unsafe { kCAAlignmentLeft };
+            // SAFETY: the alignment constants are immutable QuartzCore strings.
+            let right = unsafe { kCAAlignmentRight };
+            ivars.elapsed.setAlignmentMode(left);
+            ivars.duration.setAlignmentMode(right);
             set_text_color(&ivars.elapsed, style.elapsed_color);
             set_text_color(&ivars.duration, style.duration_color);
             set_layer_color(&ivars.fill, style.fill_color);
@@ -393,10 +566,518 @@ mod imp {
             *self.ivars().style.borrow_mut() = Some(style.clone());
         }
 
+        fn apply_compact_style(&self, style: &CompactMediaTimeStyle) {
+            let ivars = self.ivars();
+            if ivars.compact_style.borrow().as_ref() == Some(style) {
+                return;
+            }
+            let font = resolved_font_parts(&style.font_family, style.font_size, style.font_weight);
+            set_text_font(&ivars.elapsed, &font, style.font_size);
+            set_text_font(&ivars.duration, &font, style.font_size);
+            // Rune lays the compact elapsed label with `.align(End)`; the shared text layer is
+            // left-aligned in expanded mode, so each mode owns the alignment.
+            // SAFETY: the alignment constant is an immutable QuartzCore string.
+            let right = unsafe { kCAAlignmentRight };
+            ivars.elapsed.setAlignmentMode(right);
+            ivars.duration.setAlignmentMode(right);
+            set_text_color(&ivars.elapsed, style.elapsed_color);
+            set_text_color(&ivars.duration, style.duration_color);
+            let digit_width = (f64::from(style.font_size) * 0.62).max(1.0);
+            let narrow_width = (f64::from(style.font_size) * 0.36).max(1.0);
+            ivars.compact_glyph_digit_width.set(digit_width);
+            ivars.compact_glyph_narrow_width.set(narrow_width);
+            let glyph_height = f64::from(style.font_size) * 1.4;
+            let mut images = Vec::with_capacity(COMPACT_GLYPH_IMAGES);
+            for index in 0..COMPACT_GLYPH_IMAGES {
+                let text = match index {
+                    0..=9 => char::from_digit(index as u32, 10)
+                        .map(|digit| digit.to_string())
+                        .unwrap_or_default(),
+                    GLYPH_COLON => String::from(":"),
+                    _ => String::from("\u{2013}"),
+                };
+                let width = if index < 10 {
+                    digit_width
+                } else {
+                    narrow_width
+                };
+                images.push(render_glyph_image(&text, style, width, glyph_height, 2.0));
+            }
+            *ivars.compact_glyph_images.borrow_mut() = images;
+            // Appearance/font changed: force the next layout to write every slot from the new
+            // images instead of trusting the cached text.
+            ivars.compact_glyph_text.borrow_mut().clear();
+            for bar in &ivars.bars {
+                bar.setCornerRadius(f64::from(style.bar_corner_radius));
+                bar.setMasksToBounds(true);
+            }
+            // The playing/paused bar colour depends on the synth state, so force the next
+            // `apply_synth` to run after a style change even for an unchanged chord.
+            *ivars.synth.borrow_mut() = None;
+            *self.ivars().compact_style.borrow_mut() = Some(style.clone());
+        }
+
+        /// Places the compact elapsed/duration labels and the three synth bars in one small
+        /// native view. No Metal drawable, timer or thread is involved.
+        fn apply_compact(
+            &self,
+            style: &CompactMediaTimeStyle,
+            geometry: &CompactMediaGeometry,
+            frame: &MediaTimeFrame,
+            synth: &CompactSynth,
+        ) {
+            let mode_changed = !self.ivars().compact.get();
+            let style_changed = self.ivars().compact_style.borrow().as_ref() != Some(style);
+            let geometry_changed =
+                self.ivars().compact_geometry.borrow().as_ref() != Some(geometry);
+            let text_changed = self.ivars().frame.borrow().as_ref() != Some(frame);
+            let synth_changed = self.ivars().synth.borrow().as_ref() != Some(synth);
+            // A text-only tick is one `CATextLayer.string` write: no layer is re-framed and
+            // nothing animates, so it needs neither a transaction nor a layout pass.
+            let needs_transaction =
+                mode_changed || style_changed || geometry_changed || text_changed || synth_changed;
+            if needs_transaction {
+                CATransaction::begin();
+                CATransaction::setDisableActions(true);
+            }
+
+            self.enter_mode(true);
+            if style_changed {
+                self.apply_compact_style(style);
+            }
+            let ivars = self.ivars();
+            if geometry_changed {
+                ivars.fill.setHidden(true);
+                ivars.thumb.setHidden(true);
+                ivars.duration.setHidden(geometry.duration.is_none());
+                for bar in &ivars.bars {
+                    bar.setHidden(false);
+                }
+
+                let row = geometry.native_frame();
+                // SAFETY: the view is attached to the live panel's content view on the main thread.
+                let parent = unsafe { self.superview() };
+                let parent_height = parent
+                    .as_ref()
+                    .map(|parent| parent.bounds().size.height)
+                    .unwrap_or(row.height as f64);
+                let parent_flipped = parent.as_ref().is_some_and(|parent| parent.isFlipped());
+                let assigned_y =
+                    overlay_frame_origin_y(row.y, row.height, parent_height, parent_flipped);
+                let expected_y = if parent_flipped {
+                    f64::from(row.y)
+                } else {
+                    parent_height - f64::from(row.y + row.height)
+                };
+                store_f32(&ROW_TOP_BITS, row.y);
+                store_f32(&PARENT_HEIGHT_BITS, parent_height as f32);
+                store_f32(&VIEW_FRAME_Y_BITS, assigned_y as f32);
+                store_f32(&EXPECTED_VIEW_Y_BITS, expected_y as f32);
+                PARENT_FLIPPED.store(parent_flipped, Ordering::Relaxed);
+                self.setFrame(NSRect::new(
+                    NSPoint::new(row.x as f64, assigned_y),
+                    NSSize::new(row.width as f64, row.height as f64),
+                ));
+
+                let scale = self
+                    .window()
+                    .map(|window| window.backingScaleFactor())
+                    .unwrap_or(2.0);
+                for layer in [
+                    &*ivars.elapsed,
+                    &*ivars.duration,
+                    &*ivars.fill,
+                    &*ivars.thumb,
+                    &*ivars.bars[0],
+                    &*ivars.bars[1],
+                    &*ivars.bars[2],
+                ] {
+                    layer.setContentsScale(scale);
+                }
+
+                let elapsed_top = f64::from(geometry.elapsed.y - row.y);
+                let elapsed_h = f64::from(geometry.elapsed.height.max(1.0));
+                let elapsed_x = f64::from(geometry.elapsed.x - row.x);
+                let elapsed_w = f64::from(geometry.elapsed.width);
+                let elapsed_y = local_layer_y(elapsed_top, elapsed_h, f64::from(row.height));
+                ivars.elapsed.setFrame(NSRect::new(
+                    NSPoint::new(elapsed_x, elapsed_y),
+                    NSSize::new(elapsed_w, elapsed_h),
+                ));
+                ivars
+                    .compact_glyph_box
+                    .set([elapsed_x, elapsed_y, elapsed_w, elapsed_h]);
+                if let Some(duration) = geometry.duration {
+                    let top = f64::from(duration.y - row.y);
+                    let height = f64::from(duration.height.max(1.0));
+                    ivars.duration.setFrame(NSRect::new(
+                        NSPoint::new(
+                            f64::from(duration.x - row.x),
+                            local_layer_y(top, height, f64::from(row.height)),
+                        ),
+                        NSSize::new(f64::from(duration.width), height),
+                    ));
+                }
+
+                let bar_h = style.bar_height.max(1.0);
+                for (index, bar) in ivars.bars.iter().enumerate() {
+                    let x = f64::from(geometry.spectrum.x - row.x)
+                        + f64::from(index as f32 * style.bar_stride);
+                    let top = f64::from(geometry.spectrum.y - row.y)
+                        + (f64::from(geometry.spectrum.height) - f64::from(bar_h)) * 0.5;
+                    set_bar_geometry(
+                        bar,
+                        x,
+                        top,
+                        f64::from(style.bar_width),
+                        f64::from(bar_h),
+                        f64::from(row.height),
+                    );
+                }
+                *ivars.compact_geometry.borrow_mut() = Some(*geometry);
+            }
+
+            if text_changed {
+                self.update_compact_glyphs(&frame.elapsed_text);
+                if geometry.duration.is_some() {
+                    set_text(&ivars.duration, &frame.duration_text);
+                }
+            } else if geometry_changed {
+                self.update_compact_glyphs(&frame.elapsed_text);
+            }
+
+            if synth_changed {
+                self.apply_synth(style, synth);
+            }
+
+            if self.isHidden() {
+                self.setHidden(false);
+            }
+            if needs_transaction {
+                CATransaction::commit();
+            }
+
+            *ivars.frame.borrow_mut() = Some(frame.clone());
+            VISIBLE.store(true, Ordering::Relaxed);
+            SHOWS.fetch_add(1, Ordering::Relaxed);
+            UPDATES.fetch_add(1, Ordering::Relaxed);
+            LAST_ELAPSED_MS.store(
+                (frame.elapsed_secs.max(0.0) * 1000.0) as u64,
+                Ordering::Relaxed,
+            );
+            LAST_DURATION_MS.store(
+                (frame.duration_secs.max(0.0) * 1000.0) as u64,
+                Ordering::Relaxed,
+            );
+            LAST_PROGRESS_BP.store(
+                (frame.progress.clamp(0.0, 1.0) * 10_000.0) as u64,
+                Ordering::Relaxed,
+            );
+            COMPACT.store(true, Ordering::Relaxed);
+            self.schedule_compact_timer();
+        }
+
+        /// Starts or stops the window-server rhythm only when the synth spec changed.
+        ///
+        /// Label ticks pass the same [`CompactSynth`] again, so a 1 Hz update never restarts the
+        /// loop or creates a second animation.
+        fn apply_synth(&self, style: &CompactMediaTimeStyle, synth: &CompactSynth) {
+            let ivars = self.ivars();
+            if ivars.synth.borrow().as_ref() == Some(synth) {
+                return;
+            }
+            // Bars are accent while the track plays and the dimmed Rune ink_tertiary while
+            // paused; Reduce Motion only stops the animation, it does not recolour the bars.
+            let bar_color = if synth.playing {
+                style.bar_color
+            } else {
+                style.paused_bar_color
+            };
+            for bar in &ivars.bars {
+                set_layer_color(bar, bar_color);
+                bar.removeAllAnimations();
+            }
+            if synth.animate {
+                let key_path = NSString::from_str("transform.scale.y");
+                for (index, bar) in ivars.bars.iter().enumerate() {
+                    let bar_synth = synth.bars[index];
+                    let values: Vec<Retained<NSNumber>> = bar_synth
+                        .values
+                        .iter()
+                        .map(|value| NSNumber::new_f32(*value))
+                        .collect();
+                    let values = NSArray::from_retained_slice(&values);
+                    let key_times: Vec<Retained<NSNumber>> = compact_synth_key_times()
+                        .iter()
+                        .map(|time| NSNumber::new_f64(*time))
+                        .collect();
+                    let key_times = NSArray::from_retained_slice(&key_times);
+                    let animation = CAKeyframeAnimation::animationWithKeyPath(Some(&key_path));
+                    // SAFETY: every element is an `NSNumber`, the type the key path expects.
+                    unsafe {
+                        let values = &*(Retained::as_ptr(&values) as *const NSArray);
+                        animation.setValues(Some(values));
+                    }
+                    animation.setKeyTimes(Some(&key_times));
+                    animation.setDuration(f64::from(bar_synth.duration_secs));
+                    animation.setRepeatCount(f32::INFINITY);
+                    animation.setRemovedOnCompletion(false);
+                    bar.addAnimation_forKey(
+                        &animation,
+                        Some(&NSString::from_str("glance-compact-synth")),
+                    );
+                    bar.setTransform(CATransform3D::new_scale(
+                        1.0,
+                        f64::from(bar_synth.values[0]),
+                        1.0,
+                    ));
+                }
+            } else {
+                for (index, bar) in ivars.bars.iter().enumerate() {
+                    let scale = f64::from(synth.heights[index] / style.bar_height.max(1.0));
+                    bar.setTransform(CATransform3D::new_scale(1.0, scale.clamp(0.05, 1.0), 1.0));
+                }
+            }
+            let animating = if synth.animate {
+                COMPACT_SYNTH_BARS as u64
+            } else {
+                0
+            };
+            SYNTH_ANIMATING.store(animating, Ordering::Relaxed);
+            *ivars.synth.borrow_mut() = Some(*synth);
+        }
+
+        fn stop_synth(&self) {
+            let ivars = self.ivars();
+            for bar in &ivars.bars {
+                bar.removeAllAnimations();
+                bar.setHidden(true);
+            }
+            *ivars.synth.borrow_mut() = None;
+            SYNTH_ANIMATING.store(0, Ordering::Relaxed);
+        }
+
         fn hide(&self) {
+            self.stop_compact_timer();
+            for glyph in &self.ivars().compact_glyphs {
+                glyph.removeAllAnimations();
+            }
+            self.stop_synth();
+            self.ivars().compact.set(false);
             self.setHidden(true);
             VISIBLE.store(false, Ordering::Relaxed);
+            COMPACT.store(false, Ordering::Relaxed);
             HIDES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    impl GlanceMediaTimeOverlayView {
+        /// Stops the compact elapsed tick. Called when the left wing hides, playback pauses,
+        /// the expanded row takes over, or the native view is replaced.
+        fn stop_compact_timer(&self) {
+            if let Some(timer) = self.ivars().compact_timer.borrow_mut().take() {
+                timer.invalidate();
+            }
+            self.ivars().compact_base.set(None);
+            COMPACT_TIMER_ARMED.store(false, Ordering::Relaxed);
+        }
+
+        /// Arms exactly one one-shot tick at the next displayed-second boundary.
+        fn start_compact_timer(&self, delay: f64, elapsed: f64) {
+            self.stop_compact_timer();
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            let target = {
+                let mut slot = self.ivars().compact_target.borrow_mut();
+                slot.get_or_insert_with(|| CompactTickTarget::new(mtm, self))
+                    .clone()
+            };
+            // SAFETY: the target is the weak proxy for this live view and the selector is an
+            // `@objc` method. `repeats=false`: the tick re-arms itself at the next boundary.
+            let timer = unsafe {
+                NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                    delay.max(0.001),
+                    &target,
+                    sel!(compactTick:),
+                    None,
+                    false,
+                )
+            };
+            self.ivars()
+                .compact_base
+                .set(Some((elapsed, std::time::Instant::now())));
+            *self.ivars().compact_timer.borrow_mut() = Some(timer);
+            COMPACT_TIMER_ARMED.store(true, Ordering::Relaxed);
+        }
+
+        /// Re-arms from the authoritative frame at the next displayed-second boundary. Live
+        /// streams with an unknown duration still tick; only a paused or unknown position stops.
+        fn schedule_compact_timer(&self) {
+            let (elapsed, known, playing, rate) = {
+                let frame = self.ivars().frame.borrow();
+                let Some(frame) = frame.as_ref() else {
+                    return;
+                };
+                (
+                    frame.elapsed_secs,
+                    frame.elapsed_known,
+                    frame.playing,
+                    frame.playback_rate,
+                )
+            };
+            if !playing || !known {
+                return;
+            }
+            let Some(delay) = next_compact_tick(elapsed, known, playing, rate) else {
+                return;
+            };
+            self.start_compact_timer(delay, elapsed);
+        }
+
+        /// One clock-driven tick: advance from the frame's authoritative position and rate,
+        /// write the current glyphs, then request the next whole displayed second.
+        fn compact_tick(&self) {
+            if !self.ivars().compact.get() {
+                self.stop_compact_timer();
+                return;
+            }
+            let ivars = self.ivars();
+            let mut frame_ref = ivars.frame.borrow_mut();
+            let Some(frame) = frame_ref.as_mut() else {
+                return;
+            };
+            if !frame.playing || !frame.elapsed_known {
+                drop(frame_ref);
+                self.stop_compact_timer();
+                return;
+            }
+            let now = std::time::Instant::now();
+            let (base, at) = ivars
+                .compact_base
+                .take()
+                .unwrap_or((frame.elapsed_secs, now));
+            let rate = frame.playback_rate.clamp(0.1, 4.0);
+            let elapsed = (base + now.saturating_duration_since(at).as_secs_f64() * rate).max(0.0);
+            frame.elapsed_secs = elapsed;
+            format_media_time_into(&mut frame.elapsed_text, elapsed);
+            self.update_compact_glyphs(&frame.elapsed_text);
+            LAST_ELAPSED_MS.store((elapsed.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
+            UPDATES.fetch_add(1, Ordering::Relaxed);
+            drop(frame_ref);
+            self.schedule_compact_timer();
+        }
+
+        /// Writes the compact elapsed label as pre-rendered glyph images. Every text change
+        /// re-lays the slots; only changed cells get a new image. No CoreText runs here.
+        fn update_compact_glyphs(&self, text: &str) {
+            let ivars = self.ivars();
+            if ivars.compact_glyph_text.borrow().as_str() == text {
+                return;
+            }
+            let images = ivars.compact_glyph_images.borrow();
+            let digit_width = ivars.compact_glyph_digit_width.get();
+            let narrow_width = ivars.compact_glyph_narrow_width.get();
+            let mut cells: [Option<(usize, f64)>; COMPACT_GLYPH_CELLS] =
+                [None; COMPACT_GLYPH_CELLS];
+            let mut cell_count = 0;
+            for (cell, character) in text.chars().enumerate() {
+                if cell >= COMPACT_GLYPH_CELLS {
+                    break;
+                }
+                let index = match character {
+                    '0'..='9' => character as usize - '0' as usize,
+                    ':' => GLYPH_COLON,
+                    '\u{2013}' => GLYPH_DASH,
+                    _ => break,
+                };
+                cells[cell] = Some((
+                    index,
+                    if index < 10 {
+                        digit_width
+                    } else {
+                        narrow_width
+                    },
+                ));
+                cell_count += 1;
+            }
+            let usable = cell_count > 0
+                && cell_count == text.chars().count()
+                && images.len() >= COMPACT_GLYPH_IMAGES
+                && images.iter().all(Option::is_some);
+            if !usable {
+                ivars.elapsed.setHidden(false);
+                for glyph in &ivars.compact_glyphs {
+                    glyph.setHidden(true);
+                }
+                set_text(&ivars.elapsed, text);
+                *ivars.compact_glyph_text.borrow_mut() = text.to_owned();
+                return;
+            }
+            ivars.elapsed.setHidden(true);
+            CATransaction::begin();
+            CATransaction::setDisableActions(true);
+            let [x, y, width, height] = ivars.compact_glyph_box.get();
+            let total: f64 = cells.iter().flatten().map(|(_, cell)| *cell).sum();
+            let mut cursor = x + (width - total).max(0.0);
+            let mut previous = ['\0'; COMPACT_GLYPH_CELLS];
+            for (cell, character) in ivars.compact_glyph_text.borrow().chars().enumerate() {
+                if cell >= COMPACT_GLYPH_CELLS {
+                    break;
+                }
+                previous[cell] = character;
+            }
+            let mut current = ['\0'; COMPACT_GLYPH_CELLS];
+            for (cell, character) in text.chars().enumerate() {
+                if cell >= COMPACT_GLYPH_CELLS {
+                    break;
+                }
+                current[cell] = character;
+            }
+            let width_of = |character: char| match character {
+                '0'..='9' => digit_width,
+                ':' | '\u{2013}' => narrow_width,
+                _ => 0.0,
+            };
+            // The layout is recomputed on every text change; frames are written only when the
+            // computed geometry differs (a digit/colon swap moves every later slot).
+            let layout_changed = (0..COMPACT_GLYPH_CELLS)
+                .any(|cell| width_of(current[cell]) != width_of(previous[cell]));
+            for (cell, glyph) in ivars.compact_glyphs.iter().enumerate() {
+                let Some((index, cell_width)) = cells[cell] else {
+                    if previous[cell] != '\0' || !glyph.isHidden() {
+                        glyph.setHidden(true);
+                    }
+                    continue;
+                };
+                if layout_changed || previous[cell] == '\0' {
+                    glyph.setFrame(NSRect::new(
+                        NSPoint::new(cursor, y),
+                        NSSize::new(cell_width, height),
+                    ));
+                }
+                if current[cell] != previous[cell] {
+                    if let Some(image) = images.get(index).and_then(Option::as_ref) {
+                        let contents: *const AnyObject = Retained::as_ptr(image).cast();
+                        // SAFETY: `image` is a live `CGImage` and `contents` takes an object.
+                        unsafe {
+                            glyph.setContents(Some(&*contents));
+                        }
+                    }
+                    glyph.setHidden(false);
+                }
+                cursor += cell_width;
+            }
+            CATransaction::commit();
+            let mut last = ivars.compact_glyph_text.borrow_mut();
+            last.clear();
+            last.push_str(text);
+        }
+    }
+
+    impl Drop for GlanceMediaTimeOverlayView {
+        fn drop(&mut self) {
+            self.stop_compact_timer();
         }
     }
 
@@ -437,6 +1118,53 @@ mod imp {
         )
     }
 
+    /// Renders one compact clock glyph into a straight-alpha bitmap at `scale`.
+    fn render_glyph_image(
+        text: &str,
+        style: &CompactMediaTimeStyle,
+        cell_width: f64,
+        cell_height: f64,
+        scale: f64,
+    ) -> Option<Retained<CGImage>> {
+        let width = (cell_width * scale).round().max(1.0) as isize;
+        let height = (cell_height * scale).round().max(1.0) as isize;
+        // SAFETY: null planes make AppKit allocate the bitmap; the remaining arguments are the
+        // documented 8-bit RGBA non-planar device-RGB form.
+        let rep = unsafe {
+            NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+                NSBitmapImageRep::alloc(),
+                std::ptr::null_mut(),
+                width,
+                height,
+                8,
+                4,
+                true,
+                false,
+                NSDeviceRGBColorSpace,
+                0,
+                0,
+            )
+        }?;
+        let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
+        NSGraphicsContext::saveGraphicsState_class();
+        NSGraphicsContext::setCurrentContext(Some(&context));
+        let layer = CATextLayer::new();
+        layer.setFrame(NSRect::new(
+            NSPoint::ZERO,
+            NSSize::new(width as f64, height as f64),
+        ));
+        let font_size = (f64::from(style.font_size) * scale) as f32;
+        let font = resolved_font_parts(&style.font_family, font_size, style.font_weight);
+        set_text_font(&layer, &font, font_size);
+        // SAFETY: the alignment constant is an immutable QuartzCore string.
+        layer.setAlignmentMode(unsafe { kCAAlignmentCenter });
+        set_text_color(&layer, style.elapsed_color);
+        set_text(&layer, text);
+        layer.renderInContext(&context.CGContext());
+        NSGraphicsContext::restoreGraphicsState_class();
+        rep.CGImage()
+    }
+
     fn set_text(layer: &CATextLayer, text: &str) {
         let string = NSString::from_str(text);
         // SAFETY: `setString:` takes an object of the documented string type; the live
@@ -464,10 +1192,10 @@ mod imp {
         )
     }
 
-    fn resolved_font(style: &MediaTimeStyle) -> Retained<NSFont> {
-        let size = f64::from(style.font_size);
-        let weight = ns_weight(style.font_weight);
-        let family = style.font_family.trim();
+    fn resolved_font_parts(family: &str, font_size: f32, font_weight: f32) -> Retained<NSFont> {
+        let size = f64::from(font_size);
+        let weight = ns_weight(font_weight);
+        let family = family.trim();
         if !family.is_empty()
             && !family.eq_ignore_ascii_case("system")
             && !family.eq_ignore_ascii_case("system font")
@@ -478,6 +1206,41 @@ mod imp {
             }
         }
         NSFont::systemFontOfSize_weight(size, weight)
+    }
+
+    fn set_text_font(layer: &CATextLayer, font: &NSFont, font_size: f32) {
+        let font = font as *const NSFont as *const objc2_core_foundation::CFType;
+        // SAFETY: `font` is a live `NSFont`/`CTFont` bridged object; `CATextLayer.setFont:`
+        // copies its argument.
+        unsafe {
+            layer.setFont(Some(&*font));
+        }
+        layer.setFontSize(f64::from(font_size));
+    }
+
+    fn make_bar_layer() -> Retained<CALayer> {
+        let layer = CALayer::new();
+        layer.setMasksToBounds(true);
+        layer.setContentsScale(2.0);
+        layer
+    }
+
+    /// Places a bar by bounds/position (not `frame`) so a running scale transform never makes
+    /// the frame setter ambiguous.
+    fn set_bar_geometry(
+        bar: &CALayer,
+        x: f64,
+        top: f64,
+        width: f64,
+        height: f64,
+        view_height: f64,
+    ) {
+        bar.setBounds(NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(width, height),
+        ));
+        let bottom = local_layer_y(top, height, view_height);
+        bar.setPosition(NSPoint::new(x + width * 0.5, bottom + height * 0.5));
     }
 
     fn ns_weight(css_weight: f32) -> CGFloat {
@@ -520,6 +1283,7 @@ mod imp {
         // Replacing avoids stacking layers when on_created fires again for a recreated panel.
         for view in content.subviews().to_vec() {
             if let Ok(old) = view.clone().downcast::<GlanceMediaTimeOverlayView>() {
+                old.stop_compact_timer();
                 old.removeFromSuperview();
             }
         }
@@ -556,6 +1320,12 @@ mod imp {
                     geometry,
                     frame,
                 } => view.apply(&style, &geometry, &frame),
+                MediaTimeUpdate::ShowCompact {
+                    style,
+                    geometry,
+                    frame,
+                    synth,
+                } => view.apply_compact(&style, &geometry, &frame, &synth),
             }
             true
         })
@@ -569,11 +1339,14 @@ mod imp {
     pub fn clear_media_time_overlay() {
         VIEW.with_borrow_mut(|slot| {
             if let Some(view) = slot.take() {
+                view.stop_compact_timer();
                 view.removeFromSuperview();
             }
         });
         INSTALLED.store(false, Ordering::Relaxed);
         VISIBLE.store(false, Ordering::Relaxed);
+        COMPACT.store(false, Ordering::Relaxed);
+        SYNTH_ANIMATING.store(0, Ordering::Relaxed);
     }
 
     /// Live-test seam: the native view must never capture the pointer.
@@ -624,7 +1397,8 @@ mod imp {
         })
     }
 
-    /// Live-test seam: number of native sublayers (text ×2, fill, thumb; no Metal layer).
+    /// Live-test seam: number of native sublayers (text ×2, fill, thumb, 3 synth bars; no
+    /// Metal layer). Fixed forever, so switching compact/expanded never leaks a layer.
     pub fn media_time_overlay_sublayer_count() -> usize {
         VIEW.with_borrow(|slot| {
             slot.as_ref()
@@ -667,6 +1441,20 @@ mod imp {
                     elapsed_frame: layer_frame(&ivars.elapsed),
                     duration_frame: layer_frame(&ivars.duration),
                     font_size: ivars.elapsed.fontSize() as f32,
+                    elapsed_alignment: alignment_name(&ivars.elapsed),
+                    duration_alignment: alignment_name(&ivars.duration),
+                    elapsed_color: text_color(&ivars.elapsed),
+                    duration_color: text_color(&ivars.duration),
+                    bar_color: layer_color(&ivars.bars[0]),
+                    fill_hidden: ivars.fill.isHidden(),
+                    thumb_hidden: ivars.thumb.isHidden(),
+                    compact: ivars.compact.get(),
+                    bar_frames: std::array::from_fn(|index| layer_frame(&ivars.bars[index])),
+                    animating_bars: ivars
+                        .bars
+                        .iter()
+                        .filter(|bar| bar.animationKeys().is_some_and(|keys| keys.count() > 0))
+                        .count(),
                 }
             })
         })
@@ -698,7 +1486,7 @@ mod imp {
         })
     }
 
-    fn layer_frame(layer: &CATextLayer) -> [f32; 4] {
+    fn layer_frame(layer: &CALayer) -> [f32; 4] {
         let frame = layer.frame();
         [
             frame.origin.x as f32,
@@ -708,7 +1496,52 @@ mod imp {
         ]
     }
 
+    fn alignment_name(layer: &CATextLayer) -> String {
+        layer.alignmentMode().to_string()
+    }
+
+    fn text_color(layer: &CATextLayer) -> [f32; 4] {
+        layer
+            .foregroundColor()
+            .as_deref()
+            .map(color_components)
+            .unwrap_or([0.0; 4])
+    }
+
+    fn layer_color(layer: &CALayer) -> [f32; 4] {
+        layer
+            .backgroundColor()
+            .as_deref()
+            .map(color_components)
+            .unwrap_or([0.0; 4])
+    }
+
+    fn color_components(color: &CGColor) -> [f32; 4] {
+        let count = CGColor::number_of_components(Some(color));
+        if count == 0 {
+            return [0.0; 4];
+        }
+        // SAFETY: `components` returns `count` live `CGFloat` components owned by `color`.
+        let components = CGColor::components(Some(color));
+        if components.is_null() {
+            return [0.0; 4];
+        }
+        let mut rgba = [0.0_f32; 4];
+        for (index, value) in rgba.iter_mut().enumerate().take(count.min(4)) {
+            // SAFETY: `index < count` is inside the component array.
+            *value = unsafe { *components.add(index) } as f32;
+        }
+        if count == 3 {
+            rgba[3] = 1.0;
+        }
+        rgba
+    }
+
     /// A live window for the harness: creates a transparent borderless NSWindow and returns it.
+    ///
+    /// The window is fully transparent (alpha 0) so the harness can run on a live desktop — even
+    /// under the quiz hold — without showing the native text on screen. Layer assignment,
+    /// animations and the offscreen `cacheDisplay` QA capture are unaffected.
     pub fn test_window(frame: NSRect) -> Option<Retained<NSWindow>> {
         let mtm = MainThreadMarker::new()?;
         let _app = objc2_app_kit::NSApplication::sharedApplication(mtm);
@@ -726,6 +1559,7 @@ mod imp {
         unsafe {
             window.setReleasedWhenClosed(false);
             window.setOpaque(false);
+            window.setAlphaValue(0.0);
             window.setBackgroundColor(Some(&objc2_app_kit::NSColor::clearColor()));
         }
         window.orderFrontRegardless();

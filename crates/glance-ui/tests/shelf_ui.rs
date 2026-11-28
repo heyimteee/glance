@@ -1,21 +1,24 @@
+use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use glance_core::display::{NotchDimensions, NotchGeometry};
 use glance_core::machine::{NotchConfig, NotchPhase, NotchTab};
-use glance_core::platform::{PlatformCommand, PlatformEvent};
+use glance_core::platform::{PlatformCommand, PlatformEvent, ShelfClipboardItem};
 use glance_core::share::ShareFileSpec;
 use glance_core::shelf::{ShelfEntry, ThumbnailImage};
 use glance_ui::notch_shell::{KEY_NOTCH_CORE, NotchShellState, on_key, poll, view};
 use glance_ui::shelf::{
     KEY_AIRDROP_DROP_ERROR, KEY_AIRDROP_SLOT, KEY_SHELF_DROP_ERROR, KEY_SHELF_EMPTY,
-    KEY_SHELF_GRID, KEY_SHELF_PAGE_NEXT, KEY_SHELF_PAGE_PREV, KEY_SHELF_SHARE_ALL, KEY_SHELF_SLOT,
-    shelf_drag_item, shelf_item_detail_key, shelf_item_icon_key, shelf_item_key,
-    shelf_item_name_key, shelf_thumb_key,
+    KEY_SHELF_GRID, KEY_SHELF_HEADER, KEY_SHELF_PAGE_NEXT, KEY_SHELF_PAGE_PREV,
+    KEY_SHELF_SELECTION_COUNT, KEY_SHELF_SHARE_ALL, KEY_SHELF_SLOT, ShelfTrayMetrics,
+    shelf_drag_item, shelf_drag_item_for_tile, shelf_item_detail_key, shelf_item_icon_key,
+    shelf_item_key, shelf_item_name_key, shelf_thumb_key,
 };
 use glance_ui::theme;
-use rune::{Env, Key, KeyEvent, Mods, Runtime};
+use rune::{Env, Key, KeyEvent, Mods, PhysicalInput, Runtime};
 
 fn make_runtime(
     config: NotchConfig,
@@ -75,6 +78,12 @@ fn secondary_click_key(rt: &mut Runtime<NotchShellState>, key: &str) {
     rt.frame(1.0 / 120.0);
 }
 
+fn click_key_with_mods(rt: &mut Runtime<NotchShellState>, key: &str, mods: Mods) {
+    rt.physical_input(PhysicalInput::Modifiers(mods));
+    click_key(rt, key);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+}
+
 fn assert_contained_in(child: [f32; 4], parent: [f32; 4], label: &str) {
     let eps = 0.5;
     assert!(
@@ -98,10 +107,11 @@ fn empty_and_drop_hover_shelf_render_within_bounds_with_zero_blurs() {
     assert_contained_in(airdrop, core, KEY_AIRDROP_SLOT);
     assert_contained_in(shelf, core, KEY_SHELF_SLOT);
     assert_contained_in(empty, shelf, KEY_SHELF_EMPTY);
-    assert!(
-        airdrop[1] + airdrop[3] <= shelf[1] + 0.5,
-        "the AirDrop action {airdrop:?} must sit above the shelf list {shelf:?}"
-    );
+    assert_eq!(airdrop, [57.0, 49.0, 154.0, 125.0]);
+    assert_eq!(shelf, [223.0, 49.0, 400.0, 125.0]);
+    assert_eq!(airdrop[1], shelf[1], "columns share the content top");
+    assert_eq!(airdrop[3], shelf[3], "columns share the content height");
+    assert_eq!(shelf[0], airdrop[0] + airdrop[2] + 12.0);
     assert!(rt.elements().iter().all(|e| e.blur == 0.0));
 
     // Drag files over the shelf tray -> highlights drop target cleanly.
@@ -119,6 +129,21 @@ fn empty_and_drop_hover_shelf_render_within_bounds_with_zero_blurs() {
     rt.drag_files_leave();
     rt.frame(1.0 / 120.0);
     assert!(!rt.state.machine().drop().is_shelf_highlighted());
+
+    // The AirDrop column is the left drop zone, not the action row's right edge.
+    let cx = airdrop[0] + airdrop[2] * 0.5;
+    let cy = airdrop[1] + airdrop[3] * 0.5;
+    rt.drag_files(vec![PathBuf::from("/tmp/example.png")], Some((cx, cy)));
+    rt.frame(1.0 / 120.0);
+    rt.frame(1.0 / 120.0);
+    assert!(rt.state.machine().drop().is_airdrop_highlighted());
+    assert!(!rt.state.machine().drop().is_shelf_highlighted());
+    assert!(
+        rt.presented(glance_ui::shelf::KEY_AIRDROP_DROP_BADGE)
+            .is_some()
+    );
+    rt.drag_files_leave();
+    rt.frame(1.0 / 120.0);
 }
 
 #[test]
@@ -360,6 +385,55 @@ fn tab_switching_and_shelf_pagination_work_cleanly_within_bounds() {
 }
 
 #[test]
+fn four_tiles_per_page_keep_all_sixteen_items_reachable() {
+    let (mut rt, _) = make_runtime(NotchConfig::default());
+    let items: Vec<ShelfEntry> = (0..16)
+        .map(|i| ShelfEntry::from_path(format!("/Users/tester/Files/item-{i:02}.pdf")))
+        .collect();
+    let ids: Vec<String> = items.iter().map(|item| item.id().to_string()).collect();
+    rt.update(|state, _tx| {
+        state.set_shelf_scene(items, Vec::new());
+    });
+    rt.frame(1.0 / 120.0);
+
+    let (tray, _) = rt.presented(KEY_SHELF_SLOT).expect("shelf tray");
+    let (grid, _) = rt.presented(KEY_SHELF_GRID).expect("shelf grid");
+    assert_eq!(rt.state.machine().shelf().page_count(), 4);
+
+    for page in 0..4 {
+        assert_eq!(rt.state.machine().shelf().page(), page);
+        let visible = &ids[page * 4..page * 4 + 4];
+        for (index, id) in visible.iter().enumerate() {
+            let (tile, _) = rt.presented(&shelf_item_key(id)).expect("visible tile");
+            assert_eq!(tile[2], 88.0);
+            assert_eq!(tile[0], grid[0] + index as f32 * 96.0);
+            assert_contained_in(tile, grid, "tile");
+            assert_contained_in(tile, tray, "tile in tray");
+        }
+        for hidden in &ids[..] {
+            if !visible.contains(hidden) {
+                assert!(
+                    rt.presented(&shelf_item_key(hidden)).is_none(),
+                    "page {page} must not lay out item {hidden}"
+                );
+            }
+        }
+        if page < 3 {
+            click_key(&mut rt, KEY_SHELF_PAGE_NEXT);
+        }
+    }
+
+    // The last page is the end: an extra click cannot advance past page 4.
+    click_key(&mut rt, KEY_SHELF_PAGE_NEXT);
+    assert_eq!(rt.state.machine().shelf().page(), 3);
+
+    click_key(&mut rt, KEY_SHELF_PAGE_PREV);
+    assert_eq!(rt.state.machine().shelf().page(), 2);
+    assert!(rt.presented(&shelf_item_key(&ids[8])).is_some());
+    assert!(rt.presented(&shelf_item_key(&ids[12])).is_none());
+}
+
+#[test]
 fn staged_shelf_cards_enable_native_drag_out_and_stale_thumbnails_never_allocate_gpu_pixels() {
     let config = NotchConfig {
         hover_delay: Duration::from_millis(100),
@@ -418,7 +492,7 @@ fn staged_shelf_cards_enable_native_drag_out_and_stale_thumbnails_never_allocate
 }
 
 #[test]
-fn text_shelf_rows_show_first_line_character_detail_and_drag_as_plain_text() {
+fn text_shelf_tiles_show_the_first_line_only_and_drag_as_plain_text() {
     let (mut rt, commands) = make_runtime(NotchConfig::default());
 
     let entry = ShelfEntry::text("First line\nSecond line").expect("text entry");
@@ -433,31 +507,43 @@ fn text_shelf_rows_show_first_line_character_detail_and_drag_as_plain_text() {
         .elements()
         .into_iter()
         .find(|el| el.key.as_deref() == Some(shelf_item_name_key(&id).as_str()))
-        .expect("text row name");
+        .expect("text tile name");
     assert_eq!(name.text.as_deref(), Some("First line"));
     let detail = rt
         .elements()
         .into_iter()
         .find(|el| el.key.as_deref() == Some(shelf_item_detail_key(&id).as_str()))
-        .expect("text row detail");
+        .expect("text tile detail");
     assert_eq!(detail.text.as_deref(), Some("22 characters"));
+    assert!(
+        !rt.elements().iter().any(|el| el
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains("Second line"))),
+        "the full text must never be laid out in a tile"
+    );
 
     assert!(
         rt.presented(&shelf_item_icon_key(&id)).is_some(),
-        "text rows must show a dedicated text glyph"
+        "text tiles must show a dedicated text glyph"
     );
     assert!(
         rt.presented(&shelf_thumb_key(&id)).is_none(),
-        "text rows must never mount a thumbnail image"
+        "text tiles must never mount a thumbnail image"
     );
     assert_eq!(rt.state.shelf_pixels_len(), 0);
+
+    let (tile, _) = rt
+        .presented(&shelf_item_key(&id))
+        .expect("text tile element");
+    assert_eq!(tile[2], 88.0, "a text tile keeps the 88 pt tile width");
 
     let row = rt
         .elements()
         .into_iter()
         .find(|el| el.key.as_deref() == Some(shelf_item_key(&id).as_str()))
-        .expect("text row");
-    assert!(row.drag_out, "text rows must support native drag-out");
+        .expect("text tile");
+    assert!(row.drag_out, "text tiles must support native drag-out");
 
     let drag = shelf_drag_item(
         rt.state.machine().shelf().get(&id).expect("staged text"),
@@ -638,8 +724,8 @@ fn cmd_c_writes_the_selected_text_or_file_payload_and_ignores_other_chords() {
     rt.frame(1.0 / 120.0);
     assert_eq!(
         commands.lock().expect("commands lock").as_slice(),
-        &[PlatformCommand::WritePasteboardText {
-            text: text.to_string(),
+        &[PlatformCommand::WritePasteboardSelection {
+            items: vec![ShelfClipboardItem::Text(text.to_string())],
         }],
         "Cmd+C must write the exact selected snippet"
     );
@@ -655,11 +741,11 @@ fn cmd_c_writes_the_selected_text_or_file_payload_and_ignores_other_chords() {
     rt.frame(1.0 / 120.0);
     assert_eq!(
         commands.lock().expect("commands lock").as_slice(),
-        &[PlatformCommand::WritePasteboardFiles {
-            items: vec![ShareFileSpec {
+        &[PlatformCommand::WritePasteboardSelection {
+            items: vec![ShelfClipboardItem::File(ShareFileSpec {
                 path: PathBuf::from("/Users/tester/Desktop/Report.pdf"),
                 bookmark_b64: None,
-            }],
+            })],
         }],
         "Cmd+C on a file must hand the real file URL to the pasteboard adapter"
     );
@@ -688,7 +774,7 @@ fn cmd_c_writes_the_selected_text_or_file_payload_and_ignores_other_chords() {
             .lock()
             .expect("commands lock")
             .iter()
-            .any(|command| matches!(command, PlatformCommand::WritePasteboardText { .. })),
+            .any(|command| matches!(command, PlatformCommand::WritePasteboardSelection { .. })),
         "Shift+Cmd+C must not copy the Shelf selection"
     );
 }
@@ -751,6 +837,610 @@ fn selecting_a_row_uses_the_monochrome_accent_hairline_and_clears_paste_highligh
 }
 
 #[test]
+fn cmd_and_shift_clicks_build_an_ordered_selection_and_show_the_count() {
+    let (mut rt, _) = make_runtime(NotchConfig::default());
+    let entries: Vec<ShelfEntry> = ["A", "B", "C", "D"]
+        .into_iter()
+        .map(|name| ShelfEntry::from_path(format!("/Users/tester/Desktop/{name}.pdf")))
+        .collect();
+    let ids: Vec<String> = entries.iter().map(|entry| entry.id().to_string()).collect();
+    rt.update(|state, _tx| {
+        state.set_shelf_scene(entries, Vec::new());
+    });
+    rt.frame(1.0 / 120.0);
+
+    let border = |rt: &Runtime<NotchShellState>, id: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some(shelf_item_key(id).as_str()))
+            .and_then(|el| el.border_color)
+    };
+
+    click_key(&mut rt, &shelf_item_key(&ids[0]));
+    step_seconds(&mut rt, 0.4);
+    assert_eq!(rt.state.machine().shelf().selected_ids(), [ids[0].clone()]);
+    assert!(
+        rt.presented(KEY_SHELF_SELECTION_COUNT).is_none(),
+        "a single selection keeps the plain shelf count"
+    );
+
+    click_key_with_mods(
+        &mut rt,
+        &shelf_item_key(&ids[2]),
+        Mods {
+            cmd: true,
+            logo: true,
+            ..Mods::default()
+        },
+    );
+    step_seconds(&mut rt, 0.4);
+    assert_eq!(
+        rt.state.machine().shelf().selected_ids(),
+        [ids[0].clone(), ids[2].clone()],
+        "Cmd-click toggles the clicked tile into the ordered selection"
+    );
+    let count = rt
+        .elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some(KEY_SHELF_SELECTION_COUNT))
+        .expect("a multi-selection shows its count");
+    assert_eq!(count.text.as_deref(), Some("2 selected"));
+    assert_eq!(
+        border(&rt, &ids[0]),
+        Some(theme::notch::accent().alpha(0.45)),
+        "every selected tile keeps the selected hairline"
+    );
+    assert_eq!(
+        border(&rt, &ids[2]),
+        Some(theme::notch::accent().alpha(0.45))
+    );
+    assert_eq!(
+        border(&rt, &ids[1]),
+        Some(theme::notch::hairline()),
+        "unselected tiles stay neutral"
+    );
+
+    click_key_with_mods(
+        &mut rt,
+        &shelf_item_key(&ids[1]),
+        Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    step_seconds(&mut rt, 0.4);
+    assert_eq!(
+        rt.state.machine().shelf().selected_ids(),
+        [ids[1].clone(), ids[2].clone()],
+        "Shift-click extends from the Cmd-click anchor instead of accumulating"
+    );
+    assert_eq!(
+        rt.state.machine().shelf().selected_id(),
+        Some(ids[1].as_str())
+    );
+    assert_eq!(
+        border(&rt, &ids[0]),
+        Some(theme::notch::hairline()),
+        "the range replaces the previous selection"
+    );
+
+    click_key_with_mods(
+        &mut rt,
+        &shelf_item_key(&ids[1]),
+        Mods {
+            cmd: true,
+            logo: true,
+            ..Mods::default()
+        },
+    );
+    step_seconds(&mut rt, 0.4);
+    assert_eq!(rt.state.machine().shelf().selected_ids(), [ids[2].clone()]);
+    assert!(
+        rt.presented(KEY_SHELF_SELECTION_COUNT).is_none(),
+        "the count disappears when one tile is left selected"
+    );
+
+    click_key(&mut rt, &shelf_item_key(&ids[3]));
+    step_seconds(&mut rt, 0.4);
+    assert_eq!(
+        rt.state.machine().shelf().selected_ids(),
+        [ids[3].clone()],
+        "a plain click replaces the whole selection"
+    );
+}
+
+#[test]
+fn multi_drag_carries_every_selected_file_and_an_unselected_tile_only_itself() {
+    let (mut rt, _) = make_runtime(NotchConfig::default());
+    let entries: Vec<ShelfEntry> = ["A", "B", "C"]
+        .into_iter()
+        .map(|name| ShelfEntry::from_path(format!("/Users/tester/Desktop/{name}.pdf")))
+        .collect();
+    let ids: Vec<String> = entries.iter().map(|entry| entry.id().to_string()).collect();
+    let paths: Vec<PathBuf> = entries
+        .iter()
+        .map(|entry| entry.path().expect("file path").to_path_buf())
+        .collect();
+    rt.update(|state, _tx| {
+        state.set_shelf_scene(entries, Vec::new());
+    });
+    rt.frame(1.0 / 120.0);
+
+    click_key(&mut rt, &shelf_item_key(&ids[0]));
+    click_key_with_mods(
+        &mut rt,
+        &shelf_item_key(&ids[1]),
+        Mods {
+            cmd: true,
+            logo: true,
+            ..Mods::default()
+        },
+    );
+    step_seconds(&mut rt, 0.4);
+    assert_eq!(
+        rt.state.machine().shelf().selected_ids(),
+        [ids[0].clone(), ids[1].clone()]
+    );
+
+    // Dragging a selected tile carries the whole selection, in visual order.
+    let drag = shelf_drag_item_for_tile(&rt.state, &ids[0]).expect("multi drag item");
+    assert_eq!(drag.paths(), &[paths[0].clone(), paths[1].clone()]);
+    assert!(
+        drag.offers(rune::DragOperation::Copy),
+        "a multi-file drag is copy-only"
+    );
+    assert!(
+        !drag.allows_move(),
+        "a multi-file drag must never offer to move or delete the originals"
+    );
+    assert_eq!(
+        drag.plain_text(),
+        None,
+        "files must drag as file URLs, not a joined path string"
+    );
+
+    // An unselected tile's press selects just it before its drag starts, so its payload is
+    // only that tile even while another multi-selection exists.
+    click_key(&mut rt, &shelf_item_key(&ids[2]));
+    step_seconds(&mut rt, 0.4);
+    assert_eq!(
+        rt.state.machine().shelf().selected_ids(),
+        [ids[2].clone()],
+        "an unselected tile press replaces the previous multi-selection"
+    );
+    let drag = shelf_drag_item_for_tile(&rt.state, &ids[2]).expect("single drag item");
+    assert_eq!(drag.paths(), &[paths[2].clone()]);
+
+    // The payload rule also holds for a tile outside a live multi-selection: it drags only
+    // itself rather than the unrelated selected files.
+    click_key_with_mods(
+        &mut rt,
+        &shelf_item_key(&ids[0]),
+        Mods {
+            cmd: true,
+            logo: true,
+            ..Mods::default()
+        },
+    );
+    step_seconds(&mut rt, 0.4);
+    assert_eq!(
+        rt.state.machine().shelf().selected_ids(),
+        [ids[0].clone(), ids[2].clone()]
+    );
+    let drag = shelf_drag_item_for_tile(&rt.state, &ids[1]).expect("unselected drag item");
+    assert_eq!(drag.paths(), &[paths[1].clone()]);
+    let drag = shelf_drag_item_for_tile(&rt.state, &ids[0]).expect("selected drag item");
+    assert_eq!(drag.paths(), &[paths[0].clone(), paths[2].clone()]);
+}
+
+#[test]
+fn backspace_and_forward_delete_remove_the_selection_once_and_ignore_key_repeat() {
+    let (mut rt, commands) = make_runtime(NotchConfig::default());
+    let entries: Vec<ShelfEntry> = ["A", "B", "C"]
+        .into_iter()
+        .map(|name| ShelfEntry::from_path(format!("/Users/tester/Desktop/{name}.pdf")))
+        .collect();
+    let ids: Vec<String> = entries.iter().map(|entry| entry.id().to_string()).collect();
+    rt.update(|state, _tx| {
+        state.set_shelf_scene(entries, Vec::new());
+    });
+    rt.frame(1.0 / 120.0);
+
+    click_key(&mut rt, &shelf_item_key(&ids[0]));
+    click_key_with_mods(
+        &mut rt,
+        &shelf_item_key(&ids[2]),
+        Mods {
+            cmd: true,
+            logo: true,
+            ..Mods::default()
+        },
+    );
+    step_seconds(&mut rt, 0.4);
+    assert_eq!(
+        rt.state.machine().shelf().selected_ids(),
+        [ids[0].clone(), ids[2].clone()]
+    );
+
+    let save_count = |commands: &Arc<Mutex<Vec<PlatformCommand>>>| {
+        commands
+            .lock()
+            .expect("commands lock")
+            .iter()
+            .filter(|command| matches!(command, PlatformCommand::SaveShelf(_)))
+            .count()
+    };
+
+    commands.lock().expect("commands lock").clear();
+    rt.key(KeyEvent {
+        key: Key::Backspace,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(
+        rt.state
+            .machine()
+            .shelf()
+            .items()
+            .iter()
+            .map(ShelfEntry::id)
+            .collect::<Vec<_>>(),
+        [ids[1].as_str()],
+        "⌫ removes every selected tile in one pass"
+    );
+    assert_eq!(
+        rt.state.machine().shelf().selected_ids(),
+        [ids[1].clone()],
+        "the neighbouring tile becomes selected"
+    );
+    assert_eq!(
+        save_count(&commands),
+        1,
+        "the whole removal persists with exactly one save"
+    );
+
+    // The OS auto-repeat of a held ⌫ must not remove the next tile.
+    commands.lock().expect("commands lock").clear();
+    rt.repeat_key(KeyEvent {
+        key: Key::Backspace,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(
+        save_count(&commands),
+        0,
+        "a repeated ⌫ must not save or remove another entry"
+    );
+    assert_eq!(rt.state.machine().shelf().items().len(), 1);
+
+    // ⌦ (forward delete) removes the remaining selection too.
+    commands.lock().expect("commands lock").clear();
+    rt.key(KeyEvent {
+        key: Key::Delete,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 120.0);
+    assert!(rt.state.machine().shelf().is_empty());
+    assert_eq!(save_count(&commands), 1);
+
+    // Home and a hidden notch are mouse-only: their keys belong to the app underneath.
+    let extra: Vec<ShelfEntry> = ["D", "E"]
+        .into_iter()
+        .map(|name| ShelfEntry::from_path(format!("/Users/tester/Desktop/{name}.pdf")))
+        .collect();
+    rt.update(|state, tx| {
+        state.set_shelf_scene(extra, Vec::new());
+        let first = state.machine().shelf().items()[0].id().to_string();
+        let _ = state.dispatch(PlatformEvent::SelectShelfItem { id: first }, tx);
+        let _ = state.dispatch(PlatformEvent::SelectTab(NotchTab::Home), tx);
+    });
+    commands.lock().expect("commands lock").clear();
+    rt.key(KeyEvent {
+        key: Key::Backspace,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state.machine().shelf().items().len(), 2);
+    assert_eq!(save_count(&commands), 0, "Home must not delete Shelf items");
+
+    rt.update(|state, _tx| {
+        state.set_scene_tab(NotchTab::Shelf);
+        state.set_scene_phase(NotchPhase::WarmDormant);
+    });
+    commands.lock().expect("commands lock").clear();
+    rt.key(KeyEvent {
+        key: Key::Delete,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state.machine().shelf().items().len(), 2);
+    assert_eq!(
+        save_count(&commands),
+        0,
+        "a hidden Shelf must not delete items"
+    );
+
+    // A modifier turns Delete into another app's chord.
+    rt.update(|state, _tx| {
+        state.set_scene_phase(NotchPhase::ExpandedNotch);
+        state.set_scene_tab(NotchTab::Shelf);
+    });
+    commands.lock().expect("commands lock").clear();
+    rt.key(KeyEvent {
+        key: Key::Backspace,
+        mods: Mods {
+            cmd: true,
+            logo: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state.machine().shelf().items().len(), 2);
+    assert_eq!(
+        save_count(&commands),
+        0,
+        "Cmd+⌫ must not remove Shelf items"
+    );
+}
+
+static OUTGOING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[test]
+fn tray_tiles_render_from_the_same_metrics_the_press_hit_test_uses() {
+    let (mut rt, _) = make_runtime(NotchConfig::default());
+    let entries: Vec<ShelfEntry> = ["A", "B", "C", "D"]
+        .into_iter()
+        .map(|name| ShelfEntry::from_path(format!("/Users/tester/Desktop/{name}.pdf")))
+        .collect();
+    let ids: Vec<String> = entries.iter().map(|entry| entry.id().to_string()).collect();
+    rt.update(|state, _tx| {
+        state.set_shelf_scene(entries, Vec::new());
+    });
+    rt.frame(1.0 / 120.0);
+
+    let (tray, _) = rt.presented(KEY_SHELF_SLOT).expect("shelf tray");
+    let metrics = ShelfTrayMetrics::STANDARD;
+    let pitch = metrics.tile_width + metrics.tile_gap;
+    for (column, id) in ids.iter().enumerate() {
+        let (tile, _) = rt
+            .presented(&shelf_item_key(id))
+            .unwrap_or_else(|| panic!("tile {column} must be presented"));
+        let expected_x = tray[0] + metrics.pad_x + column as f32 * pitch;
+        let expected_y = tray[1] + metrics.pad_y + metrics.header_height + metrics.section_gap;
+        assert!(
+            (tile[0] - expected_x).abs() < 0.5,
+            "tile {column} x must come from the tray metrics: tile={tile:?} expected_x={expected_x}"
+        );
+        assert!((tile[1] - expected_y).abs() < 0.5);
+        assert!((tile[2] - metrics.tile_width).abs() < 0.5);
+        assert!(
+            (tile[3] - metrics.grid_height(tray[3])).abs() < 0.5,
+            "tile height uses the shared grid height: tile={tile:?} tray={tray:?}"
+        );
+
+        // The same metric call the window-wide press observer uses maps the tile centre back
+        // to this column, so a mouse-down selects exactly the tile under the pointer.
+        let local_x = metrics.pad_x + column as f32 * pitch + metrics.tile_width * 0.5;
+        let local_y = metrics.pad_y + metrics.header_height + metrics.section_gap + 1.0;
+        assert_eq!(
+            metrics.tile_index_at(local_x, local_y, tray[3]),
+            Some(column)
+        );
+    }
+    // The inter-tile gap and the header are not tiles.
+    let gap_x = metrics.pad_x + metrics.tile_width + metrics.tile_gap * 0.5;
+    let body_y = metrics.pad_y + metrics.header_height + metrics.section_gap + 1.0;
+    assert_eq!(metrics.tile_index_at(gap_x, body_y, tray[3]), None);
+    assert_eq!(
+        metrics.tile_index_at(metrics.pad_x + 1.0, metrics.pad_y + 1.0, tray[3]),
+        None,
+        "the count/paging header is not part of the tile grid"
+    );
+}
+
+#[test]
+fn releasing_a_plain_press_on_a_selected_tile_collapses_the_selection_but_dragging_keeps_it() {
+    let (mut rt, _) = make_runtime(NotchConfig::default());
+    let entries: Vec<ShelfEntry> = ["A", "B", "C"]
+        .into_iter()
+        .map(|name| ShelfEntry::from_path(format!("/Users/tester/Desktop/{name}.pdf")))
+        .collect();
+    let ids: Vec<String> = entries.iter().map(|entry| entry.id().to_string()).collect();
+    let paths: Vec<PathBuf> = entries
+        .iter()
+        .map(|entry| entry.path().expect("file path").to_path_buf())
+        .collect();
+    rt.update(|state, _tx| {
+        state.set_shelf_scene(entries, Vec::new());
+    });
+    rt.frame(1.0 / 120.0);
+
+    click_key(&mut rt, &shelf_item_key(&ids[0]));
+    click_key_with_mods(
+        &mut rt,
+        &shelf_item_key(&ids[1]),
+        Mods {
+            cmd: true,
+            logo: true,
+            ..Mods::default()
+        },
+    );
+    step_seconds(&mut rt, 0.4);
+    assert_eq!(
+        rt.state.machine().shelf().selected_ids(),
+        [ids[0].clone(), ids[1].clone()]
+    );
+
+    // Mouse-down on a tile that is already selected keeps the whole selection, so a drag that
+    // starts from it can carry every selected file.
+    let (rect, _) = rt.presented(&shelf_item_key(&ids[0])).expect("tile A");
+    let (x, y) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(
+        rt.state.machine().shelf().selected_ids(),
+        [ids[0].clone(), ids[1].clone()],
+        "pressing a selected tile must not collapse the selection before a drag"
+    );
+    let drag = shelf_drag_item_for_tile(&rt.state, &ids[0]).expect("drag payload");
+    assert_eq!(
+        drag.paths(),
+        &[paths[0].clone(), paths[1].clone()],
+        "a held press on a selected tile still drags the whole selection"
+    );
+
+    // Releasing the same press without dragging is a plain click: collapse to that tile.
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(
+        rt.state.machine().shelf().selected_ids(),
+        [ids[0].clone()],
+        "a plain click released without dragging collapses to the clicked tile"
+    );
+
+    // Pressing an unselected tile still selects just it on mouse-down, before any release, so
+    // the following drag can only carry that tile.
+    let (rect, _) = rt.presented(&shelf_item_key(&ids[2])).expect("tile C");
+    let (x, y) = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(
+        rt.state.machine().shelf().selected_ids(),
+        [ids[2].clone()],
+        "mouse-down on an unselected tile selects it immediately"
+    );
+    let drag = shelf_drag_item_for_tile(&rt.state, &ids[2]).expect("single drag payload");
+    assert_eq!(drag.paths(), &[paths[2].clone()]);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(
+        rt.state.machine().shelf().selected_ids(),
+        [ids[2].clone()],
+        "releasing the press keeps the single selection"
+    );
+
+    // A press on the tray header or in the gap between tiles must not select an unrelated
+    // tile: only a press actually inside a tile starts the drag-on-down selection.
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.frame(1.0 / 120.0);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state.machine().shelf().selected_ids(), [ids[2].clone()]);
+    let (header, _) = rt.presented(KEY_SHELF_HEADER).expect("tray header");
+    let (hx, hy) = (header[0] + header[2] * 0.5, header[1] + header[3] * 0.5);
+    rt.pointer_move(hx, hy);
+    rt.pointer_down(hx, hy);
+    rt.frame(1.0 / 120.0);
+    rt.pointer_up(hx, hy);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(
+        rt.state.machine().shelf().selected_ids(),
+        [ids[2].clone()],
+        "a header press must not select a tile"
+    );
+    click_key(&mut rt, &shelf_item_key(&ids[0]));
+    let (rect_b, _) = rt.presented(&shelf_item_key(&ids[1])).expect("tile B");
+    let (rect_c, _) = rt.presented(&shelf_item_key(&ids[2])).expect("tile C");
+    let (gx, gy) = (
+        rect_b[0] + rect_b[2] + (rect_c[0] - rect_b[0] - rect_b[2]) * 0.5,
+        rect_b[1] + rect_b[3] * 0.5,
+    );
+    rt.pointer_move(gx, gy);
+    rt.pointer_down(gx, gy);
+    rt.frame(1.0 / 120.0);
+    rt.pointer_up(gx, gy);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(
+        rt.state.machine().shelf().selected_ids(),
+        [ids[0].clone()],
+        "a press in the inter-tile gap must not select a tile"
+    );
+
+    // Cmd/Shift clicks still toggle and extend on release, not on mouse-down.
+    click_key_with_mods(
+        &mut rt,
+        &shelf_item_key(&ids[2]),
+        Mods {
+            cmd: true,
+            logo: true,
+            ..Mods::default()
+        },
+    );
+    step_seconds(&mut rt, 0.4);
+    assert_eq!(
+        rt.state.machine().shelf().selected_ids(),
+        [ids[0].clone(), ids[2].clone()]
+    );
+    click_key_with_mods(
+        &mut rt,
+        &shelf_item_key(&ids[1]),
+        Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    step_seconds(&mut rt, 0.4);
+    assert_eq!(
+        rt.state.machine().shelf().selected_ids(),
+        [ids[1].clone(), ids[2].clone()],
+        "Shift-click extends from the Cmd-click anchor"
+    );
+}
+
+#[test]
+fn multi_drag_uses_the_friendly_outgoing_path_for_a_pasted_image() {
+    let dir = std::env::temp_dir().join(format!(
+        "glance-ui-outgoing-{}-{}",
+        std::process::id(),
+        OUTGOING_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&dir).expect("create outgoing temp dir");
+    let stored = dir.join("content-hash.png");
+    let friendly = dir.join("Pasted Image.png");
+    let other = dir.join("Report.pdf");
+    fs::write(&stored, b"png").expect("write stored image");
+    fs::write(&friendly, b"png").expect("write friendly hard-link stand-in");
+    fs::write(&other, b"pdf").expect("write other file");
+
+    let mut image = ShelfEntry::from_path(&stored);
+    let file = image.as_file_mut().expect("image file entry");
+    file.display_name_override = Some("Pasted Image.png".into());
+    file.export_path = Some(friendly.clone());
+    let image_id = image.id().to_string();
+    let other_entry = ShelfEntry::from_path(&other);
+    let other_id = other_entry.id().to_string();
+
+    let (mut rt, _) = make_runtime(NotchConfig::default());
+    rt.update(|state, _tx| {
+        state.set_shelf_scene(vec![image, other_entry], Vec::new());
+    });
+    rt.frame(1.0 / 120.0);
+    click_key(&mut rt, &shelf_item_key(&image_id));
+    click_key_with_mods(
+        &mut rt,
+        &shelf_item_key(&other_id),
+        Mods {
+            cmd: true,
+            logo: true,
+            ..Mods::default()
+        },
+    );
+    step_seconds(&mut rt, 0.4);
+
+    let drag = shelf_drag_item_for_tile(&rt.state, &image_id).expect("multi drag item");
+    assert_eq!(
+        drag.paths(),
+        &[friendly, other],
+        "a multi drag exposes the friendly hard link, not the cache hash"
+    );
+
+    fs::remove_dir_all(&dir).expect("clean outgoing temp dir");
+}
+
+#[test]
 fn space_opens_the_native_preview_only_in_the_shelf_keyboard_mode() {
     let (mut rt, commands) = make_runtime(NotchConfig::default());
     let file = ShelfEntry::from_path("/Users/tester/Desktop/Report.pdf");
@@ -777,8 +1467,8 @@ fn space_opens_the_native_preview_only_in_the_shelf_keyboard_mode() {
         commands
             .lock()
             .expect("commands lock")
-            .contains(&PlatformCommand::PreviewShelfItem {
-                entry: Box::new(snippet.clone())
+            .contains(&PlatformCommand::PreviewShelfItems {
+                entries: vec![snippet.clone()]
             }),
         "Space on the selected Shelf entry must open the native Quick Look preview"
     );
@@ -798,7 +1488,7 @@ fn space_opens_the_native_preview_only_in_the_shelf_keyboard_mode() {
             .lock()
             .expect("commands lock")
             .iter()
-            .any(|command| matches!(command, PlatformCommand::PreviewShelfItem { .. })),
+            .any(|command| matches!(command, PlatformCommand::PreviewShelfItems { .. })),
         "Shift+Space must not open Quick Look"
     );
 
@@ -818,7 +1508,7 @@ fn space_opens_the_native_preview_only_in_the_shelf_keyboard_mode() {
             .lock()
             .expect("commands lock")
             .iter()
-            .any(|command| matches!(command, PlatformCommand::PreviewShelfItem { .. })),
+            .any(|command| matches!(command, PlatformCommand::PreviewShelfItems { .. })),
         "Home must never open Quick Look"
     );
 
@@ -838,7 +1528,69 @@ fn space_opens_the_native_preview_only_in_the_shelf_keyboard_mode() {
             .lock()
             .expect("commands lock")
             .iter()
-            .any(|command| matches!(command, PlatformCommand::PreviewShelfItem { .. })),
+            .any(|command| matches!(command, PlatformCommand::PreviewShelfItems { .. })),
         "a hidden notch must not open Quick Look"
+    );
+}
+
+#[test]
+fn a_pasted_image_drags_from_its_friendly_export_link() {
+    let dir =
+        std::env::temp_dir().join(format!("glance-shelf-image-export-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create export dir");
+    let export = dir.join("Screenshot.png");
+    std::fs::write(&export, b"image bytes").expect("write export link stand-in");
+
+    let mut entry = ShelfEntry::from_path(
+        "/Users/tester/Library/Application Support/Glance/Drop Cache/\
+         Pasted Image 0123456789abcdef.png",
+    );
+    if let Some(file) = entry.as_file_mut() {
+        file.display_name_override = Some(String::from("Screenshot"));
+        file.export_path = Some(export.clone());
+    }
+
+    let drag = shelf_drag_item(&entry, None).expect("image drag item");
+    assert_eq!(drag.paths(), std::slice::from_ref(&export));
+    assert!(
+        !drag.paths()[0]
+            .to_string_lossy()
+            .contains("0123456789abcdef"),
+        "the outbound drag must not expose the content hash"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_pasted_image_tile_shows_the_human_title_not_the_cache_hash() {
+    let (mut rt, _) = make_runtime(NotchConfig::default());
+    let mut entry = ShelfEntry::from_path(
+        "/Users/tester/Library/Application Support/Glance/Drop Cache/\
+         Pasted Image 0123456789abcdef.png",
+    );
+    if let Some(file) = entry.as_file_mut() {
+        file.display_name_override = Some(String::from("Screenshot"));
+    }
+    let id = entry.id().to_string();
+
+    rt.update(|state, _tx| {
+        state.set_shelf_scene(vec![entry], Vec::new());
+    });
+    rt.frame(1.0 / 120.0);
+
+    let title = rt
+        .elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some(shelf_item_name_key(&id).as_str()))
+        .expect("image card title");
+    assert_eq!(title.text.as_deref(), Some("Screenshot"));
+    assert!(
+        !title
+            .text
+            .as_deref()
+            .unwrap_or_default()
+            .contains("0123456789abcdef"),
+        "the tile title must never show the content hash"
     );
 }

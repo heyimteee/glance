@@ -108,42 +108,6 @@ fn find_element_label(tree: &Value, key: &str) -> String {
         .to_string()
 }
 
-fn find_element_fill(tree: &Value, key: &str) -> String {
-    let elements = tree["elements"].as_array().expect("elements array");
-    let el = elements
-        .iter()
-        .find(|e| e["key"].as_str() == Some(key))
-        .unwrap_or_else(|| panic!("missing element with key {key:?} in tree"));
-    el["fill"]
-        .as_str()
-        .unwrap_or_else(|| panic!("missing fill for element {key:?}"))
-        .to_string()
-}
-
-fn assert_all_text_inside_window(tree: &Value) {
-    for element in tree["elements"].as_array().expect("elements array") {
-        let has_text = element["text"].as_str().is_some_and(|t| !t.is_empty());
-        if !has_text {
-            continue;
-        }
-        let rect = element["rect"].as_array().expect("element rect");
-        let (x, y, w, h) = (
-            rect[0].as_f64().unwrap_or(0.0),
-            rect[1].as_f64().unwrap_or(0.0),
-            rect[2].as_f64().unwrap_or(0.0),
-            rect[3].as_f64().unwrap_or(0.0),
-        );
-        if w <= 0.0 || h <= 0.0 {
-            continue;
-        }
-        assert!(
-            x >= -0.5 && y >= -0.5 && x + w <= 720.5 && y + h <= 500.5,
-            "text {:?} overflows 720x500 at {rect:?}",
-            element["text"].as_str().unwrap_or("")
-        );
-    }
-}
-
 fn assert_rect_approx(actual: [f64; 4], expected: [f64; 4], eps: f64) {
     for i in 0..4 {
         assert!(
@@ -381,8 +345,56 @@ fn headless_expanded_scenes_render_metal_png_and_exact_expanded_bounds() {
     assert_valid_png(&shelf_snap);
     let shelf_tree = read_tree(&shelf_tree_path);
     assert_zero_blurs_and_warnings(&shelf_tree);
-    assert!(has_element(&shelf_tree, "slot-airdrop"));
-    assert!(has_element(&shelf_tree, "slot-shelf"));
+    assert_rect_approx(
+        find_element_rect(&shelf_tree, "slot-airdrop"),
+        [57.0, 49.0, 154.0, 125.0],
+        0.5,
+    );
+    assert_rect_approx(
+        find_element_rect(&shelf_tree, "slot-shelf"),
+        [223.0, 49.0, 400.0, 125.0],
+        0.5,
+    );
+
+    // Text entries render as bounded tiles: the first line is laid out, never the full text.
+    let text_snap = tmp.path().join("expanded-shelf-text.png");
+    let text_tree_path = tmp.path().join("expanded-shelf-text.json");
+    run_glance(&[
+        "--scene",
+        "expanded-shelf-text",
+        "--snap",
+        text_snap.to_str().expect("utf8"),
+        "--tree",
+        text_tree_path.to_str().expect("utf8"),
+    ]);
+    assert_valid_png(&text_snap);
+    let text_tree = read_tree(&text_tree_path);
+    assert_zero_blurs_and_warnings(&text_tree);
+    let elements = text_tree["elements"].as_array().expect("elements array");
+    let tile_count = elements
+        .iter()
+        .filter(|e| {
+            e["key"].as_str().is_some_and(|key| {
+                key.starts_with("shelf-item-")
+                    && !key.starts_with("shelf-item-icon-")
+                    && !key.starts_with("shelf-item-name-")
+                    && !key.starts_with("shelf-item-detail-")
+            })
+        })
+        .count();
+    assert_eq!(tile_count, 4, "one page holds four text tiles");
+    assert!(
+        elements
+            .iter()
+            .any(|e| e["text"].as_str() == Some("Ship the v1.3 Shelf")),
+        "the text tile title is the bounded first line"
+    );
+    assert!(
+        !elements.iter().any(|e| e["text"]
+            .as_str()
+            .is_some_and(|text| text.contains('\n') || text.contains("with four text tiles"))),
+        "the tile must never lay out the full multi-line snippet"
+    );
 }
 
 #[test]
@@ -1345,16 +1357,20 @@ fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
     let airdrop = find_element_rect(&empty_tree, "slot-airdrop");
     let shelf = find_element_rect(&empty_tree, "slot-shelf");
     // The rendered zones must match the shared core drop layout exactly.
-    assert_rect_approx(header, [57.0, 49.0, 566.0, 22.0], 0.6);
-    assert_rect_approx(airdrop, [503.0, 49.0, 120.0, 22.0], 0.6);
-    assert_rect_approx(shelf, [57.0, 77.0, 566.0, 97.0], 0.6);
+    assert_rect_approx(header, [235.0, 57.0, 376.0, 14.0], 0.6);
+    assert_rect_approx(airdrop, [57.0, 49.0, 154.0, 125.0], 0.6);
+    assert_rect_approx(shelf, [223.0, 49.0, 400.0, 125.0], 0.6);
     assert_rect_contained_in(airdrop, core, "slot-airdrop");
     assert_rect_contained_in(shelf, core, "slot-shelf");
     assert!(
-        airdrop[1] + airdrop[3] <= shelf[1] + 0.5,
-        "the AirDrop action {airdrop:?} must sit above the shelf list {shelf:?}"
+        (airdrop[0] + airdrop[2] + 12.0 - shelf[0]).abs() <= 0.5,
+        "the tray {shelf:?} must sit 12 pt right of the AirDrop column {airdrop:?}"
     );
-    assert_rect_contained_in(airdrop, header, "slot-airdrop");
+    assert!(
+        (airdrop[1] - shelf[1]).abs() <= 0.5 && (airdrop[3] - shelf[3]).abs() <= 0.5,
+        "the AirDrop column and tray share the content row"
+    );
+    assert_rect_contained_in(header, shelf, "shelf-header");
     assert_rect_contained_in(
         find_element_rect(&empty_tree, "shelf-empty"),
         shelf,
@@ -1398,7 +1414,7 @@ fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
     assert_zero_blurs_and_warnings(&hover_tree);
     let hover_shelf = find_element_rect(&hover_tree, "slot-shelf");
     let hover_header = find_element_rect(&hover_tree, "shelf-header");
-    assert_rect_approx(hover_shelf, [57.0, 77.0, 566.0, 97.0], 0.6);
+    assert_rect_approx(hover_shelf, [223.0, 49.0, 400.0, 125.0], 0.6);
     assert_rect_contained_in(
         find_element_rect(&hover_tree, "shelf-drop-badge"),
         hover_header,
@@ -1440,8 +1456,8 @@ fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
         "AirDrop hover must not highlight the Shelf"
     );
 
-    // 5. Populated shelf scene: 5 staged cards — one text snippet plus four files
-    //    (2 QuickLook RGBA thumbnails + 2 vector icons).
+    // 5. Populated shelf scene: 5 staged entries — one text snippet plus four files
+    //    (2 QuickLook RGBA thumbnails + 2 vector icons), four tiles per page.
     let pop_snap = tmp.path().join("expanded-shelf-populated.png");
     let pop_tree_path = tmp.path().join("expanded-shelf-populated.json");
     run_glance(&[
@@ -1462,7 +1478,7 @@ fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
     assert!(!has_element(&pop_tree, "shelf-empty"));
 
     let elements = pop_tree["elements"].as_array().expect("elements array");
-    // Only the row itself is a card; its icon/name/detail/thumbnail children share the
+    // Only the tile itself is an entry; its icon/name/detail/thumbnail children share the
     // `shelf-item-*`/`shelf-thumb-*` prefixes but are not separate entries.
     let card_keys: Vec<&str> = elements
         .iter()
@@ -1485,7 +1501,7 @@ fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
     assert_eq!(
         card_keys.len(),
         4,
-        "expected 4 visible cards on page 0, got {card_keys:?}"
+        "expected 4 visible tiles on page 0, got {card_keys:?}"
     );
     assert_eq!(
         find_element_text(&pop_tree, "shelf-count"),
@@ -1500,7 +1516,7 @@ fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
     assert!(has_element(&pop_tree, "shelf-page-prev"));
     assert!(has_element(&pop_tree, "shelf-page-next"));
 
-    // The text card is a first-class row: first-line name, character detail, and no thumbnail.
+    // The text tile is a first-class entry: first-line name, character detail, and no thumbnail.
     let note = glance_core::shelf::ShelfEntry::text(
         "Remember to ship the v1.2 Shelf\nText snippets stay bounded",
     )
@@ -1508,7 +1524,7 @@ fn headless_expanded_shelf_empty_hover_and_populated_scenes_render_cleanly() {
     let note_key = format!("shelf-item-{}", note.id());
     assert!(
         card_keys.contains(&note_key.as_str()),
-        "the text snippet must render as a Shelf card: {card_keys:?}"
+        "the text snippet must render as a Shelf tile: {card_keys:?}"
     );
     assert_eq!(
         find_element_text(&pop_tree, &format!("shelf-item-name-{}", note.id())),
@@ -1990,172 +2006,4 @@ fn headless_script_airdrop_zone_drop_starts_share_without_staging_and_fences_col
         has_element(&share_tree, "airdrop-status-badge"),
         "picking Share… from context menu must keep close-fence held while pointer is outside"
     );
-}
-
-#[test]
-fn headless_settings_window_scenes_and_scripted_interactions_render_with_zero_blurs() {
-    let tmp = TempDir::new("settings-scenes");
-
-    // 1. All 3 Settings scenes render crisp 720x500 Metal PNGs with zero blurs/warnings and exact bounds.
-    let cases = [
-        (
-            "settings-general",
-            &[
-                "settings-sidebar",
-                "settings-content",
-                "settings-display-auto",
-                "settings-toggle-auto-switch",
-                "settings-fs-any-app",
-                "settings-slider-hover-delay",
-                "settings-dormant-60",
-                "settings-toggle-capture",
-                "settings-toggle-menubar",
-            ][..],
-        ),
-        (
-            "settings-media-calendar",
-            &[
-                "settings-sidebar",
-                "settings-content",
-                "settings-toggle-mediaremote",
-                "settings-media-helper-status",
-                "settings-toggle-calendar",
-                "settings-calendar-auth-badge",
-                "settings-calendar-request-btn",
-            ][..],
-        ),
-        (
-            "settings-memory",
-            &[
-                "settings-sidebar",
-                "settings-content",
-                "settings-memory-footprint",
-                "settings-memory-phase-badge",
-                "settings-stat-peak",
-                "settings-stat-resident",
-                "settings-stat-cpu",
-                "settings-stat-fds",
-                "settings-btn-force-deep-dormant",
-            ][..],
-        ),
-    ];
-
-    for (scene, expected_keys) in cases {
-        let snap = tmp.path().join(format!("{scene}.png"));
-        let tree_path = tmp.path().join(format!("{scene}.json"));
-        run_glance(&[
-            "--window",
-            "settings",
-            "--scene",
-            scene,
-            "--snap",
-            snap.to_str().expect("utf8"),
-            "--tree",
-            tree_path.to_str().expect("utf8"),
-        ]);
-        assert_valid_png(&snap);
-        let tree = read_tree(&tree_path);
-        assert_zero_blurs_and_warnings(&tree);
-
-        let root = find_element_rect(&tree, "settings-root");
-        assert_rect_approx(root, [0.0, 0.0, 720.0, 500.0], 0.5);
-        for key in expected_keys {
-            assert_rect_contained_in(find_element_rect(&tree, key), root, key);
-        }
-        if scene == "settings-memory" {
-            let current = find_element_text(&tree, "settings-memory-footprint");
-            assert_ne!(
-                current, "Measuring…",
-                "deterministic scene snaps show the settled current footprint"
-            );
-            assert!(
-                current.ends_with(" MB"),
-                "the Memory scene must render a numeric settled footprint, got {current:?}"
-            );
-        }
-    }
-
-    // 2. Scripted navigation from General -> Media & Calendar -> Memory & Performance + Force Deep Dormant!
-    let nav_script = tmp.path().join("settings-nav.json");
-    let nav_snap = tmp.path().join("settings-nav-after.png");
-    let nav_tree_path = tmp.path().join("settings-nav-after.json");
-    fs::write(
-        &nav_script,
-        r#"[
-            {"t": 0.05, "type": "click", "key": "settings-toggle-capture"},
-            {"t": 0.12, "type": "click", "key": "settings-fs-now-playing"},
-            {"t": 0.20, "type": "click", "key": "settings-nav-media"},
-            {"t": 0.30, "type": "click", "key": "settings-toggle-mediaremote"},
-            {"t": 0.40, "type": "click", "key": "settings-nav-memory"},
-            {"t": 0.55, "type": "click", "key": "settings-btn-force-deep-dormant"}
-        ]"#,
-    )
-    .expect("write settings nav script");
-    run_glance(&[
-        "--window",
-        "settings",
-        "--scene",
-        "settings-general",
-        "--script",
-        nav_script.to_str().expect("utf8"),
-        "--at",
-        "0.85",
-        "--snap",
-        nav_snap.to_str().expect("utf8"),
-        "--tree",
-        nav_tree_path.to_str().expect("utf8"),
-    ]);
-    assert_valid_png(&nav_snap);
-    let nav_tree = read_tree(&nav_tree_path);
-    assert_zero_blurs_and_warnings(&nav_tree);
-    assert!(has_element(&nav_tree, "settings-memory-footprint"));
-    assert!(has_element(&nav_tree, "settings-btn-force-deep-dormant"));
-}
-
-#[test]
-fn headless_settings_monochrome_tabs_cover_light_and_dark_without_clipping() {
-    let tmp = TempDir::new("settings-monochrome");
-
-    for (theme, canvas, accent) in [
-        ("light", "#f5f5f5ff", "#3f7492ff"),
-        ("dark", "#0a0a0aff", "#a9c7dcff"),
-    ] {
-        for scene in [
-            "settings-general",
-            "settings-media-calendar",
-            "settings-memory",
-        ] {
-            let snap = tmp.path().join(format!("{scene}-{theme}.png"));
-            let tree_path = tmp.path().join(format!("{scene}-{theme}.json"));
-            run_glance(&[
-                "--window",
-                "settings",
-                "--scene",
-                scene,
-                "--theme",
-                theme,
-                "--snap",
-                snap.to_str().expect("utf8"),
-                "--tree",
-                tree_path.to_str().expect("utf8"),
-            ]);
-            assert_valid_png(&snap);
-            let tree = read_tree(&tree_path);
-            assert_zero_blurs_and_warnings(&tree);
-
-            let root = find_element_rect(&tree, "settings-root");
-            assert_rect_approx(root, [0.0, 0.0, 720.0, 500.0], 0.5);
-            assert_eq!(
-                find_element_fill(&tree, "settings-root"),
-                canvas,
-                "{scene} must use the {theme} monochrome canvas"
-            );
-            assert_eq!(
-                find_element_fill(&tree, "settings-nav-active-pill"),
-                accent,
-                "{scene} must mark the active tab with the glacier accent"
-            );
-            assert_all_text_inside_window(&tree);
-        }
-    }
 }

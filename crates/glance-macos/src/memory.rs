@@ -10,6 +10,40 @@ use glance_core::telemetry::{
     shelf_thumbnail_bytes,
 };
 
+/// One `malloc_zone_statistics` reading.
+///
+/// `size_allocated` is the virtual memory the zone has reserved from the kernel (the
+/// `footprint` table's "virtual"), `size_in_use` is the live requested bytes (its "allocated"),
+/// and [`Self::frag_pct`] is the free-but-reserved share between them. macOS does not expose a
+/// per-zone dirty-page count through this API; the release gate reads that from
+/// `/usr/bin/footprint`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MallocZoneSample {
+    pub blocks_in_use: u64,
+    pub size_in_use: u64,
+    pub max_size_in_use: u64,
+    pub size_allocated: u64,
+}
+
+impl MallocZoneSample {
+    /// Reserved-but-unused share of the zone, in percent (`0` when nothing is reserved).
+    pub fn frag_pct(self) -> f64 {
+        if self.size_allocated == 0 {
+            0.0
+        } else {
+            (1.0 - self.size_in_use as f64 / self.size_allocated as f64) * 100.0
+        }
+    }
+}
+
+/// The default zone (where system `malloc` and Rust's `System` allocator land) and the sum of
+/// every registered zone, sampled together.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MallocZoneSamples {
+    pub default_zone: MallocZoneSample,
+    pub all_zones: MallocZoneSample,
+}
+
 /// Snapshot of the current process's physical footprint and cumulative CPU time.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ProcessMetrics {
@@ -31,7 +65,6 @@ mod imp {
     use super::ProcessMetrics;
 
     const RUSAGE_INFO_V4: i32 = 4;
-    const DISPATCH_TIME_NOW: u64 = 0;
 
     /// Exact ABI layout of macOS `struct rusage_info_v4` (`<sys/resource.h>`).
     #[repr(C)]
@@ -81,21 +114,31 @@ mod imp {
     }
 
     unsafe extern "C" {
-        static mut _dispatch_main_q: c_void;
         fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut c_void) -> i32;
         fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
         fn malloc_zone_pressure_relief(zone: *mut c_void, goal: usize) -> usize;
-        fn dispatch_time(when: u64, delta: i64) -> u64;
-        fn dispatch_after_f(
-            when: u64,
-            queue: *mut c_void,
-            context: *mut c_void,
-            work: extern "C" fn(*mut c_void),
-        );
+        fn malloc_default_zone() -> *mut c_void;
+        fn malloc_zone_statistics(zone: *mut c_void, stats: *mut MallocStatistics);
     }
 
-    extern "C" fn run_deferred_trim(_ctx: *mut c_void) {
-        trim_malloc_zones();
+    /// Exact ABI layout of macOS `malloc_statistics_t` (`<malloc/malloc.h>`).
+    #[repr(C)]
+    struct MallocStatistics {
+        blocks_in_use: u32,
+        size_in_use: usize,
+        max_size_in_use: usize,
+        size_allocated: usize,
+    }
+
+    impl From<MallocStatistics> for super::MallocZoneSample {
+        fn from(stats: MallocStatistics) -> Self {
+            Self {
+                blocks_in_use: u64::from(stats.blocks_in_use),
+                size_in_use: stats.size_in_use as u64,
+                max_size_in_use: stats.max_size_in_use as u64,
+                size_allocated: stats.size_allocated as u64,
+            }
+        }
     }
 
     fn ticks_to_seconds() -> f64 {
@@ -148,35 +191,91 @@ mod imp {
         }
     }
 
-    /// Schedules a single one-shot `malloc_zone_pressure_relief` on the main GCD queue after
-    /// `delay_ms` milliseconds so pages freed asynchronously by Rune's `overlay.hide()` / `park()`
-    /// on the subsequent event-loop turn are promptly returned to XNU without spawning threads.
-    pub fn schedule_deferred_malloc_trim(delay_ms: u64) {
-        let delta_ns = i64::try_from(delay_ms.saturating_mul(1_000_000)).unwrap_or(i64::MAX);
-        // SAFETY: `_dispatch_main_q` is libSystem's static main GCD queue, `run_deferred_trim`
-        // is an `extern "C"` function that never unwinds or dereferences its null context, and
-        // `dispatch_after_f` schedules a single one-shot main-queue callback.
+    /// Reads `malloc_zone_statistics` for the default zone and for all zones summed.
+    ///
+    /// Both calls are read-only introspection; passing `NULL` to `malloc_zone_statistics` is the
+    /// documented "sum up all zones" form.
+    pub fn malloc_zone_samples() -> super::MallocZoneSamples {
+        let mut default_stats = MaybeUninit::<MallocStatistics>::zeroed();
+        let mut all_stats = MaybeUninit::<MallocStatistics>::zeroed();
+        // SAFETY: `default_stats` and `all_stats` are valid out-pointers for the documented
+        // `malloc_statistics_t`, and `malloc_default_zone()` returns a live zone pointer (a
+        // `NULL` zone argument is the documented all-zones form).
         unsafe {
-            let when = dispatch_time(DISPATCH_TIME_NOW, delta_ns);
-            dispatch_after_f(
-                when,
-                std::ptr::addr_of_mut!(_dispatch_main_q),
-                std::ptr::null_mut(),
-                run_deferred_trim,
-            );
+            let default_zone = malloc_default_zone();
+            malloc_zone_statistics(default_zone, default_stats.as_mut_ptr());
+            malloc_zone_statistics(std::ptr::null_mut(), all_stats.as_mut_ptr());
+            super::MallocZoneSamples {
+                default_zone: default_stats.assume_init().into(),
+                all_zones: all_stats.assume_init().into(),
+            }
+        }
+    }
+
+    /// Requests one `malloc_zone_pressure_relief` on a short-lived worker after `delay_ms`,
+    /// off the main thread and without an idle timer.
+    ///
+    /// The first caller spawns a named worker; further requests while it runs are coalesced into
+    /// one more pass, so a burst of artwork or track changes costs one thread and at most two
+    /// relief calls. Once the queue is drained the thread exits, so nothing wakes when idle.
+    /// The delay covers pages freed by Rune's `hide()`/`park()` on the next event-loop turn.
+    pub fn request_malloc_trim(delay_ms: u64) {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        static REQUESTS: AtomicU64 = AtomicU64::new(0);
+        static WORKER: AtomicBool = AtomicBool::new(false);
+        /// Shortest delay any pending request asked for; the worker must not make an early
+        /// caller wait for a later, longer one.
+        static MIN_DELAY_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+        MIN_DELAY_MS.fetch_min(delay_ms, Ordering::AcqRel);
+        REQUESTS.fetch_add(1, Ordering::Release);
+        if WORKER.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let spawned = std::thread::Builder::new()
+            .name("glance-malloc-trim".into())
+            .spawn(move || {
+                let mut done = 0;
+                loop {
+                    let target = REQUESTS.load(Ordering::Acquire);
+                    if target == done {
+                        WORKER.store(false, Ordering::Release);
+                        // A request that arrived between the load and the store has no worker:
+                        // take it back, or hand it to the caller that just spawned one.
+                        if REQUESTS.load(Ordering::Acquire) == done
+                            || WORKER.swap(true, Ordering::AcqRel)
+                        {
+                            return;
+                        }
+                        continue;
+                    }
+                    let delay = MIN_DELAY_MS.swap(u64::MAX, Ordering::AcqRel);
+                    if delay != u64::MAX && delay > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(delay));
+                    }
+                    trim_malloc_zones();
+                    done = target;
+                }
+            });
+        if spawned.is_err() {
+            WORKER.store(false, Ordering::Release);
         }
     }
 }
 
 #[cfg(target_os = "macos")]
 pub use imp::{
-    current_process_metrics, process_metrics_for_pid, schedule_deferred_malloc_trim,
+    current_process_metrics, malloc_zone_samples, process_metrics_for_pid, request_malloc_trim,
     trim_malloc_zones,
 };
 
 #[cfg(not(target_os = "macos"))]
 pub fn current_process_metrics() -> Option<ProcessMetrics> {
     None
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn malloc_zone_samples() -> MallocZoneSamples {
+    MallocZoneSamples::default()
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -188,7 +287,7 @@ pub fn process_metrics_for_pid(_pid: u32) -> Option<ProcessMetrics> {
 pub fn trim_malloc_zones() {}
 
 #[cfg(not(target_os = "macos"))]
-pub fn schedule_deferred_malloc_trim(_delay_ms: u64) {}
+pub fn request_malloc_trim(_delay_ms: u64) {}
 
 /// Captures one live [`MemoryTelemetry`] sample from `procwatch::snapshot()`, computing
 /// instantaneous CPU utilization percentage against `prev_cpu_s = Some((prev_cpu_secs, prev_time_secs))`.
@@ -237,6 +336,7 @@ pub fn sample_procwatch_telemetry(
         heap_live_bytes,
         artwork_bytes,
         shelf_thumbnail_bytes,
+        gpu_driver_bytes: 0,
         unaccounted_bytes,
         phase,
         sample_seq,
@@ -251,4 +351,20 @@ fn gauge_bytes(snap: &procwatch::Snapshot, name: &str, fallback: u64) -> u64 {
         .iter()
         .find(|&&(gauge, _)| gauge == name)
         .map_or(fallback, |&(_, value)| value.max(0) as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MallocZoneSample;
+
+    #[test]
+    fn frag_pct_is_the_unused_share_of_the_zone_reservation() {
+        let sample = MallocZoneSample {
+            size_in_use: 17,
+            size_allocated: 68,
+            ..MallocZoneSample::default()
+        };
+        assert!((sample.frag_pct() - 75.0).abs() < 0.01);
+        assert_eq!(MallocZoneSample::default().frag_pct(), 0.0);
+    }
 }

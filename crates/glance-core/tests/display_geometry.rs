@@ -137,8 +137,23 @@ fn computes_closed_and_expanded_concave_notch_dimensions_and_hit_rects() {
     assert_eq!(compact.height, 38.0);
     assert_eq!(compact.top_corner_radius, 6.0);
     assert_eq!(compact.bottom_corner_radius, 14.0);
-    assert_eq!(NotchDimensions::warm_dormant_canvas_size(), (260.0, 44.0));
-    assert_eq!(NotchDimensions::compact_pill_canvas_size(), (460.0, 52.0));
+    // #53: every phase shares the expanded overlay width so the panel origin never moves;
+    // only the height changes. The compact pill itself stays 460 pt wide.
+    assert_eq!(NotchDimensions::warm_dormant_canvas_size(), (680.0, 44.0));
+    assert_eq!(NotchDimensions::compact_pill_canvas_size(), (680.0, 52.0));
+    assert_eq!(
+        NotchDimensions::compact_battery_pill_canvas_size(),
+        (680.0, 52.0)
+    );
+    assert_eq!(
+        NotchDimensions::warm_dormant_canvas_size().0,
+        NotchDimensions::OVERLAY_CANVAS_WIDTH
+    );
+    assert_eq!(
+        NotchDimensions::compact_pill_canvas_size().0,
+        NotchDimensions::OVERLAY_CANVAS_WIDTH
+    );
+    assert_eq!(NotchDimensions::compact_pill(geom).total_width(), 460.0);
 }
 
 #[test]
@@ -216,4 +231,32 @@ fn computes_top_edge_wake_rect_centered_on_notch_and_matches_top_screen_pixel() 
         external.top_edge_hysteresis_rect(),
         Rect::new(2663.5, 0.0, 257.0, 37.0)
     );
+}
+
+#[test]
+fn compact_pill_focus_rect_covers_the_visible_pill_shape_but_not_the_canvas() {
+    let macbook = DisplayGeometry {
+        uuid: "MACBOOK-UUID".into(),
+        display_id: 1,
+        name: Some("Built-in Retina Display".into()),
+        frame: Rect::new(0.0, 0.0, 1512.0, 982.0),
+        visible_frame: Rect::new(0.0, 38.0, 1512.0, 944.0),
+        scale: 2.0,
+        safe_area_top: 38.0,
+        aux_top_left_width: 657.0,
+        aux_top_right_width: 657.0,
+        is_primary: true,
+    };
+    let notch = NotchGeometry::from_display(&macbook);
+    let pill = macbook.compact_pill_rect(notch);
+
+    // 460 pt wide, 52 pt tall, centered: [526, 986] x [0, 52].
+    assert_eq!(pill, Rect::new(526.0, 0.0, 460.0, 52.0));
+    // Both wings and the center are inside; the transparent 680 pt canvas is not.
+    assert!(pill.contains(526.0, 26.0));
+    assert!(pill.contains(756.0, 26.0));
+    assert!(pill.contains(985.0, 51.0));
+    assert!(!pill.contains(525.0, 26.0));
+    assert!(!pill.contains(986.0, 26.0));
+    assert!(!pill.contains(756.0, 52.0));
 }

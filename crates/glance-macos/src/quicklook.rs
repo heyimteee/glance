@@ -1,7 +1,7 @@
 //! Native Space Quick Look for the Shelf (`QLPreviewPanel` / QuickLookUI).
 //!
 //! Unlike the thumbnail path, this uses the real Quick Look preview panel. It exists only while
-//! a preview is open: the controller, its temporary text file, and any security-scoped access
+//! a preview is open: the controller, every temporary text file, and every security-scoped access
 //! guard are dropped on close, and no timer or polling loop is installed.
 //!
 //! Focus contract:
@@ -13,26 +13,29 @@
 //!   handoff). The controller only asks the core to resume the Shelf keys while Glance still
 //!   owns the keyboard session; a close caused by the user switching apps does not steal them.
 //! - The pasteboard and cursor are never touched.
+//!
+//! The panel previews the whole Shelf selection: one page per entry, file URLs and bounded
+//! temporary `.txt` items together.
 
 /// Snapshot of the live preview controller, used by the opt-in live harness.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PreviewState {
     pub open: bool,
     pub focused: bool,
-    pub item_url: Option<String>,
+    pub item_urls: Vec<String>,
     pub current_item_url: Option<String>,
-    pub temp_path: Option<std::path::PathBuf>,
+    pub temp_paths: Vec<std::path::PathBuf>,
     pub security_scoped: bool,
 }
 
 impl PreviewState {
-    pub const fn closed() -> Self {
+    pub fn closed() -> Self {
         Self {
             open: false,
             focused: false,
-            item_url: None,
+            item_urls: Vec::new(),
             current_item_url: None,
-            temp_path: None,
+            temp_paths: Vec::new(),
             security_scoped: false,
         }
     }
@@ -96,13 +99,10 @@ mod imp {
         item_url: String,
         temp_path: Option<PathBuf>,
         access: Option<SecurityScopedAccess>,
-        on_close: Option<Box<dyn FnOnce(bool)>>,
-        panel: PanelSettings,
-        previous_frontmost: Option<i32>,
     }
 
     impl PreviewItem {
-        fn from_entry(entry: &ShelfEntry, panel: PanelSettings) -> Option<Self> {
+        fn from_entry(entry: &ShelfEntry) -> Option<Self> {
             let (url, temp_path, access) = match entry {
                 ShelfEntry::File(file) => {
                     let resolved = file
@@ -129,27 +129,18 @@ mod imp {
                     (url, Some(path), None)
                 }
             };
-            let item_url = url.absoluteString()?.to_string();
+            let Some(item_url) = url.absoluteString().map(|url| url.to_string()) else {
+                if let Some(path) = temp_path {
+                    drop(fs::remove_file(path));
+                }
+                return None;
+            };
             Some(Self {
                 url,
                 item_url,
                 temp_path,
                 access,
-                on_close: None,
-                panel,
-                previous_frontmost: None,
             })
-        }
-
-        /// `resume_keys` is true only while Glance still owns the keyboard session; closing
-        /// because the user switched apps must not steal the keys back.
-        fn finish(mut self, resume_keys: bool) {
-            self.remove_temp_file();
-            // The security-scoped guard is dropped while the app is still on the main thread.
-            let _ = self.access.take();
-            if let Some(on_close) = self.on_close.take() {
-                on_close(resume_keys);
-            }
         }
 
         fn remove_temp_file(&mut self) {
@@ -162,6 +153,42 @@ mod imp {
     impl Drop for PreviewItem {
         fn drop(&mut self) {
             self.remove_temp_file();
+        }
+    }
+
+    /// Releases every item created for an open that never reached the panel.
+    ///
+    /// `PreviewItem::Drop` is the backstop; this explicit drain also documents that a later
+    /// entry's failure must remove already-written temp files and release security scopes
+    /// before returning.
+    fn cleanup_items(mut items: Vec<PreviewItem>) {
+        for item in &mut items {
+            item.remove_temp_file();
+            let _ = item.access.take();
+        }
+    }
+
+    /// Everything one open preview owns: its pages, the panel settings to restore, who was
+    /// frontmost before it opened, and the single close callback.
+    struct PreviewSession {
+        items: Vec<PreviewItem>,
+        panel: PanelSettings,
+        previous_frontmost: Option<i32>,
+        on_close: Option<Box<dyn FnOnce(bool)>>,
+    }
+
+    impl PreviewSession {
+        /// `resume_keys` is true only while Glance still owns the keyboard session; closing
+        /// because the user switched apps must not steal the keys back.
+        fn finish(mut self, resume_keys: bool) {
+            for mut item in self.items.drain(..) {
+                item.remove_temp_file();
+                // The security-scoped guard is dropped while the app is still on the main thread.
+                let _ = item.access.take();
+            }
+            if let Some(on_close) = self.on_close.take() {
+                on_close(resume_keys);
+            }
         }
     }
 
@@ -193,7 +220,7 @@ mod imp {
     }
 
     struct PreviewIvars {
-        item: RefCell<Option<PreviewItem>>,
+        session: RefCell<Option<PreviewSession>>,
         observers: RefCell<Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
     }
 
@@ -209,25 +236,28 @@ mod imp {
         impl GlanceShelfQuickLookController {
             #[unsafe(method(numberOfPreviewItemsInPreviewPanel:))]
             fn number_of_preview_items(&self, _panel: &AnyObject) -> isize {
-                if self.ivars().item.borrow().is_some() {
-                    1
-                } else {
-                    0
-                }
+                self.ivars()
+                    .session
+                    .borrow()
+                    .as_ref()
+                    .map_or(0, |session| session.items.len() as isize)
             }
 
             #[unsafe(method(previewPanel:previewItemAtIndex:))]
             fn preview_item_at(&self, _panel: &AnyObject, index: isize) -> *mut AnyObject {
-                if index != 0 {
+                let Ok(index) = usize::try_from(index) else {
                     return std::ptr::null_mut();
-                }
-                let item = self.ivars().item.borrow();
-                match item.as_ref() {
-                    // The data source returns an autoreleased `id`; the controller owns the URL
-                    // for the whole panel lifetime.
-                    Some(item) => Retained::as_ptr(&item.url) as *const AnyObject as *mut AnyObject,
-                    None => std::ptr::null_mut(),
-                }
+                };
+                let session = self.ivars().session.borrow();
+                let Some(item) = session
+                    .as_ref()
+                    .and_then(|session| session.items.get(index))
+                else {
+                    return std::ptr::null_mut();
+                };
+                // The data source returns an autoreleased `id`; the controller owns every URL
+                // for the whole panel lifetime.
+                Retained::as_ptr(&item.url) as *const AnyObject as *mut AnyObject
             }
 
             /// Quick Look invokes this delegate hook for events it does not consume. Space and
@@ -241,8 +271,6 @@ mod imp {
                 if event.r#type() == NSEventType::KeyDown
                     && matches!(event.keyCode(), 49 | 53)
                 {
-                    // Quick Look normally consumes the key-down and orders itself out; this
-                    // hook is the fallback for versions that forward it to the delegate.
                     // SAFETY: `panel` is the live QLPreviewPanel passed by Quick Look.
                     unsafe {
                         let _: () = msg_send![panel, orderOut: Option::<&AnyObject>::None];
@@ -268,9 +296,9 @@ mod imp {
     );
 
     impl GlanceShelfQuickLookController {
-        fn new(mtm: MainThreadMarker, item: PreviewItem) -> Retained<Self> {
+        fn new(mtm: MainThreadMarker, session: PreviewSession) -> Retained<Self> {
             let this = mtm.alloc().set_ivars(PreviewIvars {
-                item: RefCell::new(Some(item)),
+                session: RefCell::new(Some(session)),
                 observers: RefCell::new(Vec::new()),
             });
             // SAFETY: `NSObject`'s init on an allocated `MainThreadOnly` subclass with its ivars
@@ -278,8 +306,8 @@ mod imp {
             unsafe { msg_send![super(this), init] }
         }
 
-        fn take_item(&self) -> Option<PreviewItem> {
-            self.ivars().item.borrow_mut().take()
+        fn take_session(&self) -> Option<PreviewSession> {
+            self.ivars().session.borrow_mut().take()
         }
 
         fn store_observer(&self, token: Retained<ProtocolObject<dyn NSObjectProtocol>>) {
@@ -404,16 +432,16 @@ mod imp {
         }
     }
 
-    /// Opens the native panel for one selected Shelf entry.
+    /// Opens the native panel for the whole selected Shelf payload, in selection order.
     ///
-    /// Returns `false` without side effects when another preview is already open, the entry has
-    /// no valid payload, the panel cannot become key, or the process is not on AppKit's main
-    /// thread.
-    pub fn preview_shelf_entry(entry: &ShelfEntry, on_close: Box<dyn FnOnce(bool)>) -> bool {
-        let Some(_mtm) = MainThreadMarker::new() else {
+    /// Returns `false` without side effects when another preview is already open, the selection
+    /// is empty, any entry has no valid payload, the panel cannot become key, or the process is
+    /// not on AppKit's main thread.
+    pub fn preview_shelf_entries(entries: &[ShelfEntry], on_close: Box<dyn FnOnce(bool)>) -> bool {
+        let Some(mtm) = MainThreadMarker::new() else {
             return false;
         };
-        if PREVIEW.with(|slot| slot.borrow().is_some()) {
+        if entries.is_empty() || PREVIEW.with(|slot| slot.borrow().is_some()) {
             return false;
         }
         let Some(panel) = shared_panel() else {
@@ -421,17 +449,26 @@ mod imp {
         };
         let panel_obj: &AnyObject = &panel;
         let settings = panel_settings(panel_obj);
-        let Some(mut item) = PreviewItem::from_entry(entry, settings) else {
-            return false;
-        };
-        item.on_close = Some(on_close);
+        let mut items = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let Some(item) = PreviewItem::from_entry(entry) else {
+                cleanup_items(items);
+                return false;
+            };
+            items.push(item);
+        }
         // The previous app must remain frontmost throughout a nonactivating preview. Comparing
         // it on close also catches a user switch even if the resign-active notification races.
-        item.previous_frontmost = frontmost_pid();
-        let controller = GlanceShelfQuickLookController::new(_mtm, item);
+        let session = PreviewSession {
+            items,
+            panel: settings,
+            previous_frontmost: frontmost_pid(),
+            on_close: Some(on_close),
+        };
+        let controller = GlanceShelfQuickLookController::new(mtm, session);
 
         // Install the resign-key observer before showing: Quick Look's own close path orders the
-        // panel out, and that notification is where the controller and temp file are released.
+        // panel out, and that notification is where the controller and temp files are released.
         let center = NSNotificationCenter::defaultCenter();
         let queue = NSOperationQueue::mainQueue();
         let block = RcBlock::new(|_notification: NonNull<NSNotification>| {
@@ -496,7 +533,7 @@ mod imp {
         true
     }
 
-    /// Closes the active native preview, including its temp file and security-scoped access.
+    /// Closes the active native preview, including every temp file and security-scoped access.
     pub fn close_preview() -> bool {
         let Some(_mtm) = MainThreadMarker::new() else {
             return false;
@@ -518,16 +555,16 @@ mod imp {
         let switched = USER_SWITCHED.with(|flag| flag.replace(false));
         let previous_frontmost = controller
             .ivars()
-            .item
+            .session
             .borrow()
             .as_ref()
-            .and_then(|item| item.previous_frontmost);
+            .and_then(|session| session.previous_frontmost);
         let resume_keys = !switched && frontmost_pid() == previous_frontmost;
-        if let Some(item) = controller.take_item() {
+        if let Some(session) = controller.take_session() {
             if let Some(panel) = panel.as_deref() {
-                apply_panel_settings(panel, &item.panel);
+                apply_panel_settings(panel, &session.panel);
             }
-            item.finish(resume_keys);
+            session.finish(resume_keys);
         }
         true
     }
@@ -538,8 +575,8 @@ mod imp {
             let Some(controller) = slot.as_ref() else {
                 return PreviewState::closed();
             };
-            let item = controller.ivars().item.borrow();
-            let Some(item) = item.as_ref() else {
+            let session = controller.ivars().session.borrow();
+            let Some(session) = session.as_ref() else {
                 return PreviewState::closed();
             };
             let panel = shared_panel();
@@ -548,24 +585,34 @@ mod imp {
             PreviewState {
                 open: true,
                 focused,
-                item_url: Some(item.item_url.clone()),
+                item_urls: session
+                    .items
+                    .iter()
+                    .map(|item| item.item_url.clone())
+                    .collect(),
                 current_item_url,
-                temp_path: item.temp_path.clone(),
-                security_scoped: item
-                    .access
-                    .as_ref()
-                    .is_some_and(SecurityScopedAccess::is_active),
+                temp_paths: session
+                    .items
+                    .iter()
+                    .filter_map(|item| item.temp_path.clone())
+                    .collect(),
+                security_scoped: session.items.iter().any(|item| item.access.is_some())
+                    && session.items.iter().all(|item| {
+                        item.access
+                            .as_ref()
+                            .is_none_or(SecurityScopedAccess::is_active)
+                    }),
             }
         })
     }
 }
 
 #[cfg(target_os = "macos")]
-pub use imp::{close_preview, preview_shelf_entry, preview_state};
+pub use imp::{close_preview, preview_shelf_entries, preview_state};
 
 #[cfg(not(target_os = "macos"))]
-pub fn preview_shelf_entry(
-    _entry: &glance_core::shelf::ShelfEntry,
+pub fn preview_shelf_entries(
+    _entries: &[glance_core::shelf::ShelfEntry],
     _on_close: Box<dyn FnOnce(bool)>,
 ) -> bool {
     false
@@ -577,6 +624,6 @@ pub const fn close_preview() -> bool {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub const fn preview_state() -> PreviewState {
+pub fn preview_state() -> PreviewState {
     PreviewState::closed()
 }

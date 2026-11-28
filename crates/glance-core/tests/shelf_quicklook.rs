@@ -40,13 +40,13 @@ fn open_shelf(items: Vec<ShelfEntry>) -> NotchSession<FakePlatform> {
     session
 }
 
-fn previewed(session: &NotchSession<FakePlatform>) -> Option<&ShelfEntry> {
+fn previewed(session: &NotchSession<FakePlatform>) -> Option<&[ShelfEntry]> {
     session
         .platform()
         .commands()
         .iter()
         .find_map(|command| match command {
-            PlatformCommand::PreviewShelfItem { entry } => Some(entry.as_ref()),
+            PlatformCommand::PreviewShelfItems { entries } => Some(entries.as_slice()),
             _ => None,
         })
 }
@@ -62,11 +62,13 @@ fn space_previews_the_selected_text_entry_through_the_native_panel() {
 
     assert_eq!(
         previewed(&session),
-        Some(&entry),
+        Some([entry.clone()].as_slice()),
         "Space in the Shelf must hand the exact selected entry to the native preview"
     );
     assert_eq!(
-        previewed(&session).and_then(ShelfEntry::text_contents),
+        previewed(&session)
+            .and_then(|entries| entries.first())
+            .and_then(ShelfEntry::text_contents),
         Some(text)
     );
     assert!(
@@ -99,10 +101,57 @@ fn space_previews_the_selected_file_entry_with_its_bookmark() {
 
     session.dispatch(PlatformEvent::ShelfQuickLookRequested);
 
-    let entry = previewed(&session).expect("file preview command");
+    let entries = previewed(&session).expect("file preview command");
+    assert_eq!(entries.len(), 1);
+    let entry = &entries[0];
     assert_eq!(entry, &file);
     assert_eq!(entry.path(), file.path());
     assert_eq!(entry.bookmark_b64(), file.bookmark_b64());
+}
+
+#[test]
+fn space_previews_every_selected_entry_in_visual_order() {
+    let file_a = ShelfEntry::from_path_with_meta(
+        "/Users/tester/Desktop/A.pdf",
+        120,
+        false,
+        Some(b"bookmark-a"),
+    );
+    let file_a_id = file_a.id().to_string();
+    let text = "second selected entry";
+    let snippet = ShelfEntry::text(text).expect("text");
+    let snippet_id = snippet.id().to_string();
+    let file_c = ShelfEntry::from_path("/Users/tester/Desktop/C.pdf");
+    let file_c_id = file_c.id().to_string();
+    let mut session = open_shelf(vec![file_a.clone(), snippet.clone(), file_c.clone()]);
+
+    session.dispatch(PlatformEvent::ToggleShelfSelection {
+        id: snippet_id.clone(),
+    });
+    session.dispatch(PlatformEvent::ToggleShelfSelection {
+        id: file_c_id.clone(),
+    });
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::ShelfQuickLookRequested);
+
+    assert_eq!(
+        previewed(&session),
+        Some([file_a.clone(), snippet.clone(), file_c.clone()].as_slice()),
+        "Space must preview the whole selection, in visual order"
+    );
+    assert_eq!(
+        session.machine().shelf().selected_ids(),
+        [file_a_id.as_str(), snippet_id.as_str(), file_c_id.as_str()],
+        "opening Quick Look never changes the selection"
+    );
+    assert!(
+        !session.platform().commands().iter().any(|command| matches!(
+            command,
+            PlatformCommand::PrepareShelfItem { .. }
+                | PlatformCommand::RequestShelfThumbnail { .. }
+        )),
+        "Quick Look must not request file preparation or thumbnail work"
+    );
 }
 
 #[test]

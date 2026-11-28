@@ -106,6 +106,19 @@ impl DisplayGeometry {
             silhouette.height + extra_height,
         )
     }
+
+    /// Exact visible compact-pill shape in top-down global screen points.
+    ///
+    /// The 680 pt overlay canvas is mostly transparent; only the centered 460 x 52 pt pill
+    /// (both wings plus the notch core) takes pointer input. The passive hover band and the
+    /// click-through boundary both use this rect, never the canvas.
+    pub fn compact_pill_rect(&self, geometry: NotchGeometry) -> Rect {
+        let dimensions = NotchDimensions::compact_pill(geometry);
+        let width = dimensions.total_width().min(self.frame.width);
+        let height = NotchDimensions::COMPACT_PILL_CANVAS_HEIGHT.min(self.frame.height);
+        let x = self.frame.x + (self.frame.width - width) * 0.5;
+        Rect::new(x, self.frame.y, width, height)
+    }
 }
 
 /// Resolved hardware notch (or non-notched fallback) dimensions for a display.
@@ -210,10 +223,16 @@ impl NotchDimensions {
 
     /// Total width of the Tier 1 compact live-activity pill (including shoulders).
     ///
-    /// Fills the `460 pt` compact canvas symmetrically for a 202 pt MacBook housing: a 448 pt
-    /// core plus two 6 pt concave shoulders leaves 123 pt per wing (vs 97 pt at 408 pt total)
-    /// for the 24 pt artwork and the two-line title/artist block.
+    /// Fills the `460 pt` pill symmetrically for a 202 pt MacBook housing: a 448 pt core plus
+    /// two 6 pt concave shoulders leaves 123 pt per wing (vs 97 pt at 408 pt total) for the
+    /// 24 pt artwork and the two-line title/artist block. The pill is independent of the
+    /// overlay canvas width, which stays at 680 pt in every phase (#53).
     pub const COMPACT_PILL_MIN_TOTAL_WIDTH: f32 = 460.0;
+    /// Maximum visual width of the compact live-activity pill, including shoulders.
+    ///
+    /// The pill keeps its 460 pt geometry even though its overlay canvas is 680 pt wide, so
+    /// the wider canvas never stretches the compact layout.
+    pub const COMPACT_PILL_MAX_TOTAL_WIDTH: f32 = 460.0;
     /// Horizontal wing padding added to the hardware notch core for compact live activities.
     ///
     /// `202 + 246 = 448 pt` core (`460 pt` total with the two 6 pt shoulders).
@@ -231,16 +250,23 @@ impl NotchDimensions {
     pub const EXPANDED_TOP_RADIUS: f32 = 19.0;
     pub const EXPANDED_BOTTOM_RADIUS: f32 = 24.0;
 
-    /// Compact retained canvas for Tier 0a Warm Dormant (`260 × 44` pt -> ~0.36 MB drawables @ 2x).
-    pub const WARM_DORMANT_CANVAS_WIDTH: f32 = 260.0;
+    /// Warm Dormant canvas (`680 × 44` pt).
+    ///
+    /// The width matches the expanded overlay canvas so the panel origin never moves when the
+    /// shell widens; only the height changes between phases (#53). Warm Dormant draws an empty
+    /// transparent root, so the extra drawable width costs memory but paints nothing.
+    pub const WARM_DORMANT_CANVAS_WIDTH: f32 = 680.0;
     pub const WARM_DORMANT_CANVAS_HEIGHT: f32 = 44.0;
 
-    /// Compact canvas for Tier 1 live-activity pills (`460 × 52` pt).
-    pub const COMPACT_PILL_CANVAS_WIDTH: f32 = 460.0;
+    /// Compact canvas for Tier 1 live-activity pills (`680 × 52` pt).
+    ///
+    /// The width is the fixed overlay width, not the pill's visual width; the pill itself
+    /// stays capped at [`Self::COMPACT_PILL_MAX_TOTAL_WIDTH`].
+    pub const COMPACT_PILL_CANVAS_WIDTH: f32 = 680.0;
     pub const COMPACT_PILL_CANVAS_HEIGHT: f32 = 52.0;
 
-    /// Compact canvas for Tier 1 transient battery alert pills (`460 × 52` pt -> ~0.37 MB @ 2x).
-    pub const COMPACT_BATTERY_PILL_CANVAS_WIDTH: f32 = 460.0;
+    /// Compact canvas for Tier 1 transient battery alert pills (`680 × 52` pt).
+    pub const COMPACT_BATTERY_PILL_CANVAS_WIDTH: f32 = 680.0;
     pub const COMPACT_BATTERY_PILL_CANVAS_HEIGHT: f32 = 52.0;
 
     /// Overlay canvas width giving horizontal spring-overshoot headroom while keeping
@@ -286,12 +312,12 @@ impl NotchDimensions {
 
     /// Compact live-activity pill dimensions flanking the closed notch (460 pt total width).
     ///
-    /// The total is capped to the retained [`Self::COMPACT_PILL_CANVAS_WIDTH`] so every wing
-    /// stays symmetric and visible; a wider hardware notch gets narrower (but equal) wings
-    /// rather than a pill clipped by the compact canvas.
+    /// The total is capped to [`Self::COMPACT_PILL_MAX_TOTAL_WIDTH`] independently of the
+    /// wider 680 pt overlay canvas so every wing stays symmetric and visible; a wider hardware
+    /// notch gets narrower (but equal) wings rather than a pill clipped by the canvas.
     pub const fn compact_pill(geometry: NotchGeometry) -> Self {
         let min_core = Self::COMPACT_PILL_MIN_TOTAL_WIDTH - 2.0 * Self::CLOSED_TOP_RADIUS;
-        let max_core = Self::COMPACT_PILL_CANVAS_WIDTH - 2.0 * Self::CLOSED_TOP_RADIUS;
+        let max_core = Self::COMPACT_PILL_MAX_TOTAL_WIDTH - 2.0 * Self::CLOSED_TOP_RADIUS;
         let grown = geometry.width + Self::COMPACT_PILL_WING_EXTRA;
         let core_width = grown.max(min_core).min(max_core).max(geometry.width);
         Self {

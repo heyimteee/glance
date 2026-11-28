@@ -17,7 +17,18 @@ static FORWARDED_KEY_REQUESTS: AtomicU64 = AtomicU64::new(0);
 /// the suppression path was actually exercised by the Shelf stage.
 static SUPPRESSED_KEY_REQUESTS: AtomicU64 = AtomicU64::new(0);
 
-use glance_core::background::BackgroundMode;
+/// Hover-scoped `Cmd+V` registrations that reached the platform. The background gate requires
+/// zero: automated runs must never grab the user's paste chord.
+static FORWARDED_PASTE_SHORTCUTS: AtomicU64 = AtomicU64::new(0);
+
+/// Hover-scoped `Cmd+V` registrations dropped by `BackgroundMode`; the gate requires at least
+/// one, proving the hover register path was exercised and suppressed.
+static SUPPRESSED_PASTE_SHORTCUTS: AtomicU64 = AtomicU64::new(0);
+
+/// Cross-thread mirror of the native scoped shortcut registration (false = free).
+static SHELF_PASTE_SHORTCUT_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+use glance_core::background::{BackgroundMode, HoverPasteStageEvidence};
 use glance_core::battery::{BatteryAlertKind, BatterySnapshot};
 use glance_core::calendar::{
     CalendarAuthStatus, CalendarColor, CalendarDayBounds, CalendarItem, CalendarItemKind,
@@ -30,6 +41,8 @@ use glance_core::display::{
 };
 use glance_core::drop::{DropTarget, DropZone};
 use glance_core::focus::FocusSnapshot;
+#[cfg(target_os = "macos")]
+use glance_core::hotkey::{ShelfPasteShortcut, ShelfPasteShortcutChange};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
 use glance_core::media::{
     DecodedArtwork, MediaCommand, MediaProvider, MediaTrack, PlaybackState, RepeatMode,
@@ -44,119 +57,54 @@ use glance_core::share::{ActiveShareSession, ShareTarget};
 use glance_core::shelf::decode_base64;
 use glance_core::shelf::{ShelfEntry, ShelfStore, ThumbnailImage};
 use glance_core::telemetry::{
-    GATE_SETTLE_MIN_MS, GATE_SETTLE_STEP_MS, GateMode, MemoryTelemetry, ReleaseGateMetrics,
-    SettleSample, StageSettlement, artwork_rgba_bytes, shelf_thumbnail_bytes,
+    GATE_PEAK_CAPTURE_MB, GATE_PEAK_SAMPLE_MS, GATE_SETTLE_MIN_MS, GATE_SETTLE_STEP_MS, GateMode,
+    PeakSample, ReleaseGateMetrics, SettleSample, StagePeak, StageSettlement, artwork_rgba_bytes,
+    shelf_thumbnail_bytes,
 };
 use glance_ui::notch_shell::{self, NotchShellState};
-use glance_ui::settings::{self as settings_ui, SETTINGS_WINDOW_SIZE, SettingsWindowState};
 use rune::{
     Align, AnyWindowSpec, App, AppHandle, AppSpec, DisplayTarget, GpuBackend, KeyPolicy,
     NativeDisplayId, OverlayHandle, OverlayInput, OverlayLevel, OverlayOptions, OverlayPlacement,
-    OverlaySpec, RunOptions, ScreenEdge, Tx, WindowHandle, WindowOptions, WindowSpec,
+    OverlaySpec, RunOptions, ScreenEdge, Tx, WindowOptions, WindowSpec,
 };
 
+#[derive(Clone)]
 struct OpenSettingsWindow {
-    app: AppHandle<SettingsWindowState>,
-    window: WindowHandle,
-}
-
-/// Cross-thread mirror of the Settings window's visibility (its `SettingsModel` lives on the
-/// Rune thread). Each open creates a fresh Rune Host/Runtime and each close finishes and drops
-/// it, so the parked process holds no hidden Settings state.
-static SETTINGS_VISIBLE: AtomicBool = AtomicBool::new(false);
-
-/// Cross-thread mirror of whether the Settings window has an outstanding one-shot telemetry
-/// wake. The release gate asserts this is false after the settle sample, proving no periodic
-/// timer was reintroduced.
-static SETTINGS_PENDING_TIMER: AtomicBool = AtomicBool::new(false);
-
-/// Sentinel for "no settled current footprint yet" in [`SETTINGS_DISPLAYED_MB_BITS`].
-const SETTINGS_DISPLAYED_MEASURING: u64 = u64::MAX;
-
-/// Cross-thread mirror of the value the Memory tab renders as `CURRENT FOOTPRINT`
-/// (`f64::to_bits`, or [`SETTINGS_DISPLAYED_MEASURING`] while measuring). The release gate
-/// asserts the displayed value is settled and within the 55 MB ceiling, not just the process
-/// footprint at the sample instant.
-static SETTINGS_DISPLAYED_MB_BITS: AtomicU64 = AtomicU64::new(SETTINGS_DISPLAYED_MEASURING);
-
-/// Cross-thread mirror of whether the Settings Host/Runtime has been released. `true` until a
-/// host is opened, set `true` by the Rune `on_close` hook, and set `false` when the lazy open
-/// path creates the next host. The release gate waits for this (not just [`SETTINGS_VISIBLE`],
-/// which the close request clears at once) before it samples or reopens.
-static SETTINGS_HOST_CLOSED: AtomicBool = AtomicBool::new(true);
-
-/// Monotonic count of completed Settings `on_close` hooks. The gate uses the delta to prove the
-/// Rune hook ran for a close rather than merely observing an already-closed slot.
-static SETTINGS_HOST_CLOSE_COUNT: AtomicU64 = AtomicU64::new(0);
-
-/// Monotonic identity of each lazily created Settings window. Rune refuses a new window whose
-/// key is still registered (the closed host is dropped at the end of the turn, after a same-turn
-/// reopen is queued), so every recreate gets a generation-qualified key.
-static SETTINGS_WINDOW_GENERATION: AtomicU64 = AtomicU64::new(0);
-
-/// Last on-screen position of the Settings window, in the physical desktop coordinates
-/// [`WindowOptions::position`] takes. The close hook captures it before the host is dropped so a
-/// lazy recreate keeps the place the user dragged it to.
-static SETTINGS_LAST_POSITION: Mutex<Option<(i32, i32)>> = Mutex::new(None);
-
-fn next_settings_window_key(counter: &AtomicU64) -> String {
-    let generation = counter.fetch_add(1, Ordering::Relaxed) + 1;
-    format!("settings-{generation}")
-}
-
-fn settings_last_position() -> Option<(i32, i32)> {
-    SETTINGS_LAST_POSITION
-        .lock()
-        .ok()
-        .and_then(|position| *position)
-}
-
-fn remember_settings_position(window: &WindowHandle) {
-    if let Some(placement) = window.placement()
-        && let Ok(mut position) = SETTINGS_LAST_POSITION.lock()
-    {
-        *position = Some(placement.position);
-    }
-}
-
-fn publish_settings_displayed(state: &SettingsWindowState) {
-    let bits = if SETTINGS_VISIBLE.load(Ordering::Relaxed) {
-        state
-            .displayed_current_mb()
-            .map(f64::to_bits)
-            .unwrap_or(SETTINGS_DISPLAYED_MEASURING)
-    } else {
-        SETTINGS_DISPLAYED_MEASURING
-    };
-    SETTINGS_DISPLAYED_MB_BITS.store(bits, Ordering::Relaxed);
-}
-
-fn settings_displayed_mb() -> Option<f64> {
-    let bits = SETTINGS_DISPLAYED_MB_BITS.load(Ordering::Relaxed);
-    (bits != SETTINGS_DISPLAYED_MEASURING).then(|| f64::from_bits(bits))
-}
-
-fn on_settings_visibility(state: &mut SettingsWindowState, visible: bool, tx: &mut Tx) {
-    SETTINGS_VISIBLE.store(visible, Ordering::Relaxed);
-    settings_ui::on_visibility(state, visible, tx);
-    SETTINGS_PENDING_TIMER.store(state.has_pending_telemetry_timer(), Ordering::Relaxed);
-    publish_settings_displayed(state);
-}
-
-/// Settings `poll` entrypoint that also publishes the one-shot timer state and the displayed
-/// current footprint to the release gate.
-fn poll_settings(state: &mut SettingsWindowState, now: f64, tx: &mut Tx) -> bool {
-    let changed = settings_ui::poll(state, now, tx);
-    SETTINGS_PENDING_TIMER.store(state.has_pending_telemetry_timer(), Ordering::Relaxed);
-    publish_settings_displayed(state);
-    changed
+    status: glance_macos::settings_window::SettingsWindowStatus,
 }
 
 type SettingsWindowSlot = Arc<Mutex<Option<OpenSettingsWindow>>>;
 
-thread_local! {
-    static ACTIVE_SETTINGS_SLOT: RefCell<Option<SettingsWindowSlot>> = const { RefCell::new(None) };
+fn settings_visible(settings_slot: &SettingsWindowSlot) -> bool {
+    settings_slot
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|open| open.status.is_visible()))
+        .unwrap_or(false)
 }
+
+fn settings_status(
+    settings_slot: &SettingsWindowSlot,
+) -> Option<glance_macos::settings_window::SettingsWindowStatus> {
+    settings_slot
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|open| open.status.clone()))
+}
+
+fn settings_displayed_mb(settings_slot: &SettingsWindowSlot) -> Option<f64> {
+    settings_status(settings_slot).and_then(|status| status.displayed_mb())
+}
+
+/// Cross-thread mirror of whether the native Settings window exists. `true` until a window is
+/// created, set `true` by the close callback, and set `false` on the next lazy open.
+static SETTINGS_HOST_CLOSED: AtomicBool = AtomicBool::new(true);
+
+/// Monotonic count of completed Settings close callbacks.
+static SETTINGS_HOST_CLOSE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic identity of each lazily created Settings window.
+static SETTINGS_WINDOW_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(target_os = "macos")]
 type CalendarSlot = Arc<Mutex<Option<glance_macos::calendar::LazyEventKitAdapter>>>;
@@ -576,6 +524,89 @@ fn sample_amber_artwork() -> Option<DecodedArtwork> {
     bound_rgba_and_extract_accent(&rgba, DIM, DIM).ok()
 }
 
+/// Per-cycle cover art for the soak. When the gate passes `GLANCE_SOAK_ARTWORK`, the real
+/// ImageIO decode path runs on a PNG; otherwise this synthetic 176 px cover matches the
+/// product's `ARTWORK_MAX_DIM` bound.
+fn sample_soak_artwork(dim: u32, phase: u32) -> Option<DecodedArtwork> {
+    let mut rgba = vec![0u8; (dim * dim * 4) as usize];
+    for y in 0..dim {
+        let ny = y as f32 / (dim - 1) as f32;
+        for x in 0..dim {
+            let nx = x as f32 / (dim - 1) as f32;
+            let dx = nx - 0.5;
+            let dy = ny - 0.46;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let ring = (dist * 90.0) as u32;
+            let (r, g, b) = if dist < 0.24 {
+                let t = (ny * 1.6).clamp(0.0, 1.0);
+                (236.0 - 46.0 * t, 206.0 - 72.0 * t, 168.0 - 58.0 * t)
+            } else if (ring + phase).is_multiple_of(11) {
+                (198.0, 176.0, 146.0)
+            } else {
+                let glow = (1.0 - dist).clamp(0.0, 1.0).powi(2);
+                (
+                    26.0 + 92.0 * (1.0 - ny) + 34.0 * glow,
+                    27.0 + 70.0 * (1.0 - ny) + 24.0 * glow,
+                    31.0 + 48.0 * (1.0 - ny) + 18.0 * glow,
+                )
+            };
+            let idx = ((y * dim + x) * 4) as usize;
+            rgba[idx] = r.clamp(0.0, 255.0) as u8;
+            rgba[idx + 1] = g.clamp(0.0, 255.0) as u8;
+            rgba[idx + 2] = b.clamp(0.0, 255.0) as u8;
+            rgba[idx + 3] = 255;
+        }
+    }
+    bound_rgba_and_extract_accent(&rgba, dim, dim).ok()
+}
+
+/// Three 96 px Shelf thumbnails, matching `THUMBNAIL_MAX_DIMENSION`.
+fn sample_soak_shelf_scene() -> (Vec<ShelfEntry>, Vec<(String, ThumbnailImage)>) {
+    const DIM: u32 = 96;
+    let entries = [
+        (
+            "/Users/tester/Pictures/Soak-Coast.png",
+            "photo",
+            (52.0, 84.0, 120.0),
+        ),
+        (
+            "/Users/tester/Documents/Soak-Plan.pdf",
+            "pdf",
+            (176.0, 64.0, 58.0),
+        ),
+        ("/Users/tester/Code/soak.rs", "code", (74.0, 132.0, 96.0)),
+    ];
+    let mut items = Vec::new();
+    let mut thumbs = Vec::new();
+    for (path, tone, base) in entries {
+        let entry = ShelfEntry::from_path_with_meta(path, 2_450_000, false, None);
+        let id = entry.id().to_owned();
+        let mut rgba = vec![0u8; (DIM * DIM * 4) as usize];
+        for y in 0..DIM {
+            let ny = y as f32 / (DIM - 1) as f32;
+            for x in 0..DIM {
+                let nx = x as f32 / (DIM - 1) as f32;
+                let band = ((nx * 7.0 + ny * 3.0) as u32).is_multiple_of(3);
+                let weight = if band { 1.18 } else { 0.82 };
+                let idx = ((y * DIM + x) * 4) as usize;
+                rgba[idx] = (base.0 * weight + 24.0 * nx).clamp(0.0, 255.0) as u8;
+                rgba[idx + 1] = (base.1 * weight + 18.0 * ny).clamp(0.0, 255.0) as u8;
+                rgba[idx + 2] = (base.2 * weight + 30.0 * (1.0 - ny)).clamp(0.0, 255.0) as u8;
+                rgba[idx + 3] = 255;
+            }
+        }
+        if let Some(thumb) = ThumbnailImage::try_new(DIM, DIM, rgba) {
+            thumbs.push((id, thumb));
+        }
+        let _ = tone;
+        items.push(entry);
+    }
+    if let Some(note) = ShelfEntry::text("Soak note: buffers and layouts stay bounded") {
+        items.push(note);
+    }
+    (items, thumbs)
+}
+
 fn sample_playing_track() -> MediaTrack {
     MediaTrack {
         provider: MediaProvider::Spotify,
@@ -776,6 +807,20 @@ fn notch_app_spec() -> AppSpec<NotchShellState> {
                 s.set_scene_phase(NotchPhase::ExpandedNotch);
                 let (items, thumbs) = sample_populated_shelf_scene();
                 s.set_shelf_scene(items, thumbs);
+            }),
+            ("expanded-shelf-text", |s| {
+                s.set_scene_tab(NotchTab::Shelf);
+                s.set_scene_phase(NotchPhase::ExpandedNotch);
+                let items: Vec<ShelfEntry> = [
+                    "Ship the v1.3 Shelf\nwith four text tiles per page",
+                    "First line only\nSecond line never renders",
+                    "Cmd+V works while hovering\nthe notch stays unfocused",
+                    "Four pages hold all sixteen items",
+                ]
+                .into_iter()
+                .map(|text| ShelfEntry::text(text).expect("sample text shelf entry"))
+                .collect();
+                s.set_shelf_scene(items, Vec::new());
             }),
             ("expanded-shelf-airdrop-hover", |s| {
                 s.set_scene_tab(NotchTab::Shelf);
@@ -983,110 +1028,6 @@ fn notch_app_spec() -> AppSpec<NotchShellState> {
     }
 }
 
-fn sample_settings_displays() -> Vec<DisplayGeometry> {
-    vec![
-        DisplayGeometry {
-            uuid: "SCENE-MBP-14".into(),
-            display_id: 1,
-            name: Some("Built-in Liquid Retina XDR".into()),
-            frame: Rect::new(0.0, 0.0, 1512.0, 982.0),
-            visible_frame: Rect::new(0.0, 38.0, 1512.0, 944.0),
-            scale: 2.0,
-            safe_area_top: 38.0,
-            aux_top_left_width: 646.0,
-            aux_top_right_width: 646.0,
-            is_primary: true,
-        },
-        DisplayGeometry {
-            uuid: "SCENE-STUDIO-27".into(),
-            display_id: 2,
-            name: Some("Studio Display".into()),
-            frame: Rect::new(1512.0, 0.0, 2560.0, 1440.0),
-            visible_frame: Rect::new(1512.0, 25.0, 2560.0, 1415.0),
-            scale: 2.0,
-            safe_area_top: 0.0,
-            aux_top_left_width: 0.0,
-            aux_top_right_width: 0.0,
-            is_primary: false,
-        },
-    ]
-}
-
-fn sample_settings_telemetry(phase: NotchPhase) -> MemoryTelemetry {
-    const MIB: u64 = 1024 * 1024;
-    let footprint = (15.2 * MIB as f64) as u64;
-    let heap_live = (2.1 * MIB as f64) as u64;
-    let artwork = 123_904;
-    let shelf = 147_456;
-    MemoryTelemetry {
-        footprint_bytes: footprint,
-        footprint_peak_bytes: (32.4 * MIB as f64) as u64,
-        resident_bytes: (24.1 * MIB as f64) as u64,
-        cpu_pct: 0.01,
-        open_fds: 16,
-        heap_live_bytes: heap_live,
-        artwork_bytes: artwork,
-        shelf_thumbnail_bytes: shelf,
-        unaccounted_bytes: Some((footprint - heap_live - artwork - shelf) as i64),
-        phase,
-        sample_seq: 1,
-    }
-}
-
-fn settings_app_spec() -> AppSpec<SettingsWindowState> {
-    AppSpec {
-        title: "Glance Settings",
-        size: SETTINGS_WINDOW_SIZE,
-        min_size: Some(SETTINGS_WINDOW_SIZE),
-        init: SettingsWindowState::default,
-        view: settings_ui::view,
-        scenes: &[
-            ("settings-general", |s| {
-                s.set_for_scene(
-                    SettingsTab::General,
-                    AppConfig::default(),
-                    sample_settings_displays(),
-                    CalendarAuthStatus::Disabled,
-                    NotchPhase::WarmDormant,
-                    sample_settings_telemetry(NotchPhase::WarmDormant),
-                );
-            }),
-            ("settings-media-calendar", |s| {
-                let cfg = AppConfig {
-                    calendar_enabled: true,
-                    ..AppConfig::default()
-                };
-                s.set_for_scene(
-                    SettingsTab::MediaAndCalendar,
-                    cfg,
-                    sample_settings_displays(),
-                    CalendarAuthStatus::NotDetermined,
-                    NotchPhase::CompactPill,
-                    sample_settings_telemetry(NotchPhase::CompactPill),
-                );
-            }),
-            ("settings-memory", |s| {
-                s.set_for_scene(
-                    SettingsTab::MemoryAndPerformance,
-                    AppConfig::default(),
-                    sample_settings_displays(),
-                    CalendarAuthStatus::Authorized,
-                    NotchPhase::DeepDormant,
-                    sample_settings_telemetry(NotchPhase::DeepDormant),
-                );
-            }),
-        ],
-        fonts: &[],
-        families: (
-            "-apple-system, BlinkMacSystemFont, sans-serif",
-            "SF Mono, Menlo, monospace",
-        ),
-        setup: None,
-        poll: Some(poll_settings),
-        on_key: Some(settings_ui::on_key),
-    }
-}
-
 const fn encode_phase(phase: NotchPhase) -> u8 {
     match phase {
         NotchPhase::WarmDormant => 0,
@@ -1168,51 +1109,14 @@ fn native_root_app_spec() -> AppSpec<()> {
 }
 
 fn trim_ephemeral_caches() {
-    glance_macos::memory::trim_malloc_zones();
-    glance_macos::memory::schedule_deferred_malloc_trim(200);
-}
-
-fn on_settings_close(state: &mut SettingsWindowState, tx: &mut Tx) {
-    // Cooperatively hand activation back to the app Settings was opened from. A user switch
-    // already invalidated the session, so this is a no-op in that case. Runs while Glance is
-    // still active so `yieldActivation` + the previous app's `activate` are allowed.
-    glance_macos::focus::end_settings_focus();
-    SETTINGS_VISIBLE.store(false, Ordering::Relaxed);
-    SETTINGS_PENDING_TIMER.store(false, Ordering::Relaxed);
-    SETTINGS_DISPLAYED_MB_BITS.store(SETTINGS_DISPLAYED_MEASURING, Ordering::Relaxed);
-    settings_ui::on_close(state, tx);
-    ACTIVE_SETTINGS_SLOT.with(|slot| {
-        if let Ok(guard) = slot.try_borrow()
-            && let Some(shared) = guard.as_ref()
-            && let Ok(mut open) = shared.lock()
-        {
-            if let Some(window) = open.as_ref() {
-                remember_settings_position(&window.window);
-            }
-            *open = None;
-        }
-    });
-    SETTINGS_HOST_CLOSED.store(true, Ordering::Relaxed);
-    SETTINGS_HOST_CLOSE_COUNT.fetch_add(1, Ordering::Relaxed);
-    glance_macos::memory::schedule_deferred_malloc_trim(200);
+    // Off the main thread and coalesced: drops the freed artwork/decode pages, and any pages
+    // Rune releases on its next event-loop turn, without a main-queue timer or idle wake.
+    glance_macos::memory::request_malloc_trim(200);
 }
 
 fn close_open_settings(settings_slot: &SettingsWindowSlot) {
-    let open = settings_slot.lock().ok().and_then(|guard| {
-        guard
-            .as_ref()
-            .map(|open| (open.app.clone(), open.window.clone()))
-    });
-    if let Some((app, window)) = open {
-        SETTINGS_VISIBLE.store(false, Ordering::Relaxed);
-        SETTINGS_PENDING_TIMER.store(false, Ordering::Relaxed);
-        SETTINGS_DISPLAYED_MB_BITS.store(SETTINGS_DISPLAYED_MEASURING, Ordering::Relaxed);
-        app.update(settings_ui::on_close);
-        // Close, not hide: the Settings App is created without `keep_running`, so Rune runs
-        // `on_settings_close` and finishes the host. The event loop then drops the Host and its
-        // Runtime (SettingsWindowState, retained tree, scene, text state). The next open takes
-        // the lazy `App::new` + `open_window` path again; `SETTINGS_HOST_CLOSED` proves it.
-        window.close();
+    if settings_status(settings_slot).is_some() {
+        glance_macos::settings_window::close_active();
     }
 }
 
@@ -1220,27 +1124,26 @@ fn sync_open_settings_from_overlay(
     overlay: &OverlayHandle<NotchShellState>,
     settings_slot: &SettingsWindowSlot,
 ) {
-    let open_app = settings_slot
-        .lock()
-        .ok()
-        .and_then(|guard| guard.as_ref().map(|open| open.app.clone()));
-    let Some(target_settings) = open_app else {
+    if settings_status(settings_slot).is_none() {
         return;
-    };
+    }
     overlay.update(move |state, _tx| {
         let machine = state.machine();
-        let cfg = machine.app_config().clone();
-        let displays = machine.connected_displays().to_vec();
-        let cal_auth = machine.calendar().auth_status();
-        let phase = machine.phase();
-        let media_helper = machine.media().helper_info().clone();
-        target_settings.update(move |settings, _tx| {
-            settings
-                .model_mut()
-                .sync_from_notch(cfg, displays, cal_auth, phase);
-            settings.model_mut().sync_media_helper(media_helper);
+        glance_macos::settings_window::sync(glance_macos::settings_window::SettingsSync {
+            config: machine.app_config().clone(),
+            displays: machine.connected_displays().to_vec(),
+            calendar_auth: machine.calendar().auth_status(),
+            phase: machine.phase(),
+            media_helper: machine.media().helper_info().clone(),
         });
     });
+}
+
+/// Harness entry is explicit: `--glance-harness=<name>` must be on the command line before
+/// its env trigger can start anything. A stray environment variable can never turn the
+/// shipped app into a gate, soak or QA harness.
+fn harness_active(name: &str) -> bool {
+    std::env::args().any(|arg| arg == format!("--glance-harness={name}"))
 }
 
 /// The process-wide background/gate policy (#48).
@@ -1248,11 +1151,18 @@ fn sync_open_settings_from_overlay(
 /// `GLANCE_BACKGROUND` covers live harnesses. The release gate implies background mode too, so
 /// a gate launched with only `GLANCE_RELEASE_GATE` / `GLANCE_GATE_MODE` is still show-only and
 /// key-free. A foreground user run leaves both signals unset.
+fn pacing_probe_enabled() -> bool {
+    harness_active("pacing") && std::env::var_os("GLANCE_PACING_PROBE").is_some()
+}
+
 fn background_mode() -> BackgroundMode {
+    let qa_background = std::env::args().any(|arg| arg == "--settings-qa-background");
     BackgroundMode::from_signals(
-        std::env::var_os("GLANCE_BACKGROUND").is_some(),
-        std::env::var_os("GLANCE_RELEASE_GATE").is_some()
-            || std::env::var_os("GLANCE_GATE_MODE").is_some(),
+        std::env::var_os("GLANCE_BACKGROUND").is_some() || qa_background,
+        (harness_active("release-gate")
+            && (std::env::var_os("GLANCE_RELEASE_GATE").is_some()
+                || std::env::var_os("GLANCE_GATE_MODE").is_some()))
+            || (harness_active("soak") && std::env::var_os("GLANCE_SOAK").is_some()),
     )
 }
 
@@ -1266,7 +1176,30 @@ fn open_or_focus_settings_from_overlay(
     live_phase: &Arc<AtomicU8>,
     tab: SettingsTab,
 ) {
+    // QA-only: open directly on the captured pane so a screenshot child never pays a runtime
+    // pane switch before its first sample.
+    let tab = std::env::args()
+        .position(|arg| arg == "--settings-qa-state")
+        .and_then(|index| std::env::args().nth(index + 1))
+        .map_or(tab, |state| {
+            if state.contains("-focus-") {
+                if state.contains("primary-memory") {
+                    SettingsTab::MemoryAndPerformance
+                } else {
+                    SettingsTab::General
+                }
+            } else if state.starts_with("evidence-memory") {
+                SettingsTab::MemoryAndPerformance
+            } else {
+                match state.split('-').nth(1).unwrap_or("general") {
+                    "media" => SettingsTab::MediaAndCalendar,
+                    "memory" => SettingsTab::MemoryAndPerformance,
+                    _ => SettingsTab::General,
+                }
+            }
+        });
     let slot = Arc::clone(settings_slot);
+    let slot_for_close = Arc::clone(settings_slot);
     let phase_atomic = Arc::clone(live_phase);
     let action_overlay = overlay.clone();
     let open_mode = settings_open_mode();
@@ -1278,67 +1211,9 @@ fn open_or_focus_settings_from_overlay(
         let phase = machine.phase();
         let media_helper = machine.media().helper_info().clone();
 
-        if let Ok(mut guard) = slot.lock() {
-            if let Some(existing) = guard.as_ref() {
-                SETTINGS_VISIBLE.store(true, Ordering::Relaxed);
-                SETTINGS_HOST_CLOSED.store(false, Ordering::Relaxed);
-                existing.app.update(move |settings, tx| {
-                    settings
-                        .model_mut()
-                        .sync_from_notch(cfg, displays, cal_auth, phase);
-                    settings.model_mut().sync_media_helper(media_helper);
-                    settings.open_on_tab(tab, tx);
-                    // Publish the fresh open state now: the show notification that follows is
-                    // the same open, and the release gate must never read a stale timer/readout.
-                    SETTINGS_PENDING_TIMER
-                        .store(settings.has_pending_telemetry_timer(), Ordering::Relaxed);
-                    publish_settings_displayed(settings);
-                });
-                if open_mode.should_focus() {
-                    // Capture the user's app before Settings activates Glance; closing hands
-                    // activation back cooperatively unless the user switched meanwhile.
-                    glance_macos::focus::begin_settings_focus();
-                    existing.window.show();
-                    existing.window.focus();
-                } else {
-                    // Background/gate open: show only, never activate or capture.
-                    existing.window.show();
-                }
-                return;
-            }
-
-            // Instantiate Settings 100% lazily on first open and on every reopen (0 MB at
-            // startup). The App is created without `keep_running`, so `window.close()` finishes
-            // the Host and drops its Runtime; `.release_gpu_when_closed()` still gives back the
-            // NSWindow, CAMetalLayer, IOSurface and Gpu at once. The next open rebuilds from
-            // `settings_app_spec()`; `SETTINGS_HOST_CLOSED` proves the old Host is gone first.
-            let settings_key = next_settings_window_key(&SETTINGS_WINDOW_GENERATION);
-            let settings_app = App::new(settings_app_spec())
-                .release_gpu_when_closed()
-                .gpu_backend(GpuBackend::Metal)
-                // The borderless window needs explicit drag-region scoping for Rune's
-                // `.window_drag()` header, and AppKit needs `setMovable` on every native
-                // creation (borderless windows default to non-movable).
-                .chrome(rune::Chrome {
-                    drag_regions: true,
-                    ..rune::Chrome::DEFAULT
-                })
-                .on_window(|window| {
-                    #[cfg(target_os = "macos")]
-                    {
-                        let _ = glance_macos::window::enable_settings_window_movement(
-                            window.window_number(),
-                        );
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    let _ = window;
-                })
-                .on_close(on_settings_close)
-                .on_visibility(on_settings_visibility);
-            let app_handle = settings_app.handle();
-
-            let sink_overlay = action_overlay.clone();
-            let action_sink = Arc::new(move |action: SettingsAction| match action {
+        let sink_overlay = action_overlay.clone();
+        let action_sink: glance_core::settings::SettingsActionSink =
+            Arc::new(move |action: SettingsAction| match action {
                 SettingsAction::ConfigChanged(cfg) => {
                     sink_overlay.update(move |state, tx| {
                         let _ = state.dispatch(PlatformEvent::ConfigUpdated(cfg), tx);
@@ -1356,71 +1231,101 @@ fn open_or_focus_settings_from_overlay(
                 }
             });
 
-            let sampler_start = Instant::now();
-            let prev_cpu: Arc<Mutex<Option<(f64, f64)>>> = Arc::new(Mutex::new(None));
-            let sampler_phase = Arc::clone(&phase_atomic);
-            let telemetry_sampler = Arc::new(move |_fallback_phase: NotchPhase, seq: u64| {
+        let sampler_start = Instant::now();
+        let prev_cpu: Arc<Mutex<Option<(f64, f64)>>> = Arc::new(Mutex::new(None));
+        let sampler_phase = Arc::clone(&phase_atomic);
+        let telemetry_sampler: glance_core::settings::SettingsTelemetrySampler = {
+            let prev_cpu = Arc::clone(&prev_cpu);
+            Arc::new(move |_fallback_phase: NotchPhase, seq: u64| {
                 let live = decode_phase(sampler_phase.load(Ordering::Relaxed));
                 let now_secs = sampler_start.elapsed().as_secs_f64();
-                let prev = prev_cpu.lock().ok().and_then(|g| *g);
+                let prev = prev_cpu.lock().ok().and_then(|guard| *guard);
                 let (sample, next_prev) =
                     glance_macos::memory::sample_procwatch_telemetry(prev, now_secs, live, seq);
                 if let Ok(mut cpu_guard) = prev_cpu.lock() {
                     *cpu_guard = Some(next_prev);
                 }
                 sample
-            });
+            })
+        };
+        let light_sampler: glance_core::settings::SettingsLightSampler = {
+            let prev_cpu = Arc::clone(&prev_cpu);
+            Arc::new(move || {
+                let now_secs = sampler_start.elapsed().as_secs_f64();
+                let usage = procwatch::usage();
+                let metrics = glance_macos::memory::current_process_metrics();
+                let cpu_pct = match (
+                    prev_cpu.lock().ok().and_then(|guard| *guard),
+                    metrics.map(|metrics| metrics.cpu_seconds),
+                ) {
+                    (Some((prev_cpu_s, prev_time_s)), Some(cpu_s)) if now_secs > prev_time_s => {
+                        ((cpu_s - prev_cpu_s).max(0.0) / (now_secs - prev_time_s)) * 100.0
+                    }
+                    _ => 0.0,
+                };
+                if let Some(metrics) = metrics
+                    && let Ok(mut guard) = prev_cpu.lock()
+                {
+                    *guard = Some((metrics.cpu_seconds, now_secs));
+                }
+                glance_core::settings::SettingsLightUsage {
+                    footprint_bytes: usage.footprint.unwrap_or(0),
+                    footprint_peak_bytes: usage.footprint_peak.unwrap_or(0),
+                    resident_bytes: usage.resident.unwrap_or(0),
+                    cpu_pct,
+                    open_fds: usage.fds.unwrap_or(0),
+                }
+            })
+        };
 
-            let close_slot = Arc::clone(&slot);
-            let close_handler = Arc::new(move || {
-                close_open_settings(&close_slot);
-            });
+        let close_slot = Arc::clone(&slot_for_close);
+        let close_handler: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            // Cooperatively hand activation back to the app Settings was opened from. A user
+            // switch already invalidated the session, so this is a no-op in that case.
+            glance_macos::focus::end_settings_focus();
+            SETTINGS_HOST_CLOSED.store(true, Ordering::Relaxed);
+            SETTINGS_HOST_CLOSE_COUNT.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut guard) = close_slot.lock() {
+                *guard = None;
+            }
+            glance_macos::memory::request_malloc_trim(200);
+        });
 
-            SETTINGS_VISIBLE.store(true, Ordering::Relaxed);
+        let is_new_window = settings_status(&slot).is_none();
+        if is_new_window {
+            SETTINGS_WINDOW_GENERATION.fetch_add(1, Ordering::Relaxed);
             SETTINGS_HOST_CLOSED.store(false, Ordering::Relaxed);
-            app_handle.update(move |settings, tx| {
-                settings.set_action_sink(action_sink);
-                settings.set_telemetry_sampler(telemetry_sampler);
-                settings.set_close_handler(close_handler);
-                settings
-                    .model_mut()
-                    .sync_from_notch(cfg, displays, cal_auth, phase);
-                settings.model_mut().sync_media_helper(media_helper);
-                settings.open_on_tab(tab, tx);
-                SETTINGS_PENDING_TIMER
-                    .store(settings.has_pending_telemetry_timer(), Ordering::Relaxed);
-                publish_settings_displayed(settings);
-            });
-
-            // Frameless Soft Studio window (`borderless: true`): follows the system light/dark
-            // appearance with an integrated drag header + close control while avoiding macOS 27's
-            // one-time Liquid Glass NSTitlebarView / SwiftUI chrome overhead (~6 MB).
-            let focused = open_mode.should_focus();
-            let spec = WindowSpec::from_app(settings_key, settings_app).options(WindowOptions {
-                visible: focused,
-                borderless: true,
-                position: settings_last_position(),
-                min_size: Some(SETTINGS_WINDOW_SIZE),
-                max_size: Some(SETTINGS_WINDOW_SIZE),
-                resizable: false,
-                ..Default::default()
-            });
-            // Capture before the first window is created: `visible: true` may make AppKit
-            // order it in, and a background open must not activate at all.
-            if focused {
-                glance_macos::focus::begin_settings_focus();
+        }
+        let request = glance_macos::settings_window::SettingsRequest {
+            config: cfg,
+            displays,
+            calendar_auth: cal_auth,
+            phase,
+            media_helper,
+            tab,
+            action_sink,
+            telemetry_sampler,
+            light_sampler,
+            on_close: close_handler,
+        };
+        match glance_macos::settings_window::open_or_focus(
+            request,
+            open_mode.should_focus(),
+            glance_macos::settings_window::last_position(),
+        ) {
+            Ok(status) => {
+                SETTINGS_HOST_CLOSED.store(false, Ordering::Relaxed);
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(OpenSettingsWindow { status });
+                }
             }
-            let window = rune::open_window(spec);
-            if focused {
-                window.focus();
-            } else {
-                // Background/gate: create hidden, then order in without activation or keys.
-                window.show();
+            Err(err) => {
+                eprintln!("glance: failed to open native Settings window: {err}");
+                SETTINGS_HOST_CLOSED.store(true, Ordering::Relaxed);
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = None;
+                }
             }
-            *guard = Some(OpenSettingsWindow {
-                app: app_handle,
-                window,
-            });
         }
     });
 }
@@ -1498,6 +1403,21 @@ fn wire_overlay_command_sink(
         });
     }
 
+    // #60: the only Cmd+V the app ever claims, and only while the pointer holds the notch
+    // open. The command sink below owns the lifecycle; background mode drops the register
+    // command before it can reach this controller.
+    #[cfg(target_os = "macos")]
+    let shelf_paste_shortcut = {
+        let press_overlay = overlay.clone();
+        let backend =
+            glance_ui::hotkey::RuneShelfPasteShortcut::new(app_handle.clone(), move || {
+                press_overlay.update(|state, tx| {
+                    let _ = state.dispatch(PlatformEvent::ShelfPasteHotkeyPressed, tx);
+                });
+            });
+        Arc::new(Mutex::new(ShelfPasteShortcut::new(backend)))
+    };
+
     let raw_sink = Arc::new(move |cmd: PlatformCommand| match cmd {
         PlatformCommand::SetOverlayDisplay { display_id } => {
             let target = display_id.map_or(DisplayTarget::Primary, |id| {
@@ -1525,10 +1445,11 @@ fn wire_overlay_command_sink(
             cmd_overlay.set_input(input);
         }
         PlatformCommand::PrewarmOverlay => {
-            // Create/warm the panel and GPU surface during the hover delay. The view is still
-            // the empty dormant root, so nothing visible changes; the live phase stays Deep
-            // Dormant until the expand's own ShowOverlay.
-            cmd_overlay.show();
+            // Create/warm the panel, GPU surface and renderer during the hover delay without
+            // marking the overlay shown. The later ShowOverlay is then a real reveal: AppKit
+            // primes its occlusion state and the first grow frames draw instead of backing off
+            // as an alpha-zero prewarmed panel (the released-open stall).
+            cmd_overlay.prewarm();
         }
         PlatformCommand::ShowOverlay => {
             cmd_phase.store(encode_phase(NotchPhase::CompactPill), Ordering::Relaxed);
@@ -1537,14 +1458,14 @@ fn wire_overlay_command_sink(
         PlatformCommand::EnterWarmDormant => {
             cmd_phase.store(encode_phase(NotchPhase::WarmDormant), Ordering::Relaxed);
             // In WarmDormant, `view()` renders an empty transparent root with `OverlayInput::None`
-            // at compact 260x44 size: resign key status immediately, stop CVDisplayLink & pointer
-            // polling after 1 clear frame, and purge free malloc magazines while keeping the Metal
-            // surface warm for sub-5 ms reveal without burning CPU.
+            // at the fixed 680x44 canvas: resign key status immediately, stop CVDisplayLink &
+            // pointer polling after 1 clear frame, and purge free malloc magazines while keeping
+            // the Metal surface warm for sub-5 ms reveal without burning CPU.
             glance_macos::hover::resign_key_window();
             if cmd_overlay.window_number().is_none() {
                 cmd_overlay.show();
             }
-            glance_macos::memory::schedule_deferred_malloc_trim(200);
+            glance_macos::memory::request_malloc_trim(200);
         }
         PlatformCommand::ParkGpuSurface => {
             cmd_phase.store(encode_phase(NotchPhase::DeepDormant), Ordering::Relaxed);
@@ -1554,7 +1475,14 @@ fn wire_overlay_command_sink(
             // fresh one; it holds no window and no backing store while hidden.
             cmd_overlay.hide();
             // Return pages freed by the dropped surface/renderer to XNU promptly.
-            glance_macos::memory::schedule_deferred_malloc_trim(200);
+            glance_macos::memory::request_malloc_trim(200);
+        }
+        PlatformCommand::ReleaseGpuSurface => {
+            // Same park path as Deep Dormant without changing the live phase: the machine is
+            // still WarmDormant and keeps its caches. The next reveal's prewarm recreates the
+            // panel, surface, renderer and device during the hover delay.
+            cmd_overlay.hide();
+            glance_macos::memory::request_malloc_trim(200);
         }
         PlatformCommand::TrimEphemeralCaches => {
             #[cfg(target_os = "macos")]
@@ -1586,6 +1514,18 @@ fn wire_overlay_command_sink(
             #[cfg(not(target_os = "macos"))]
             let _ = enabled;
         }
+        PlatformCommand::SetPassiveEdgeFocus(focus) => {
+            #[cfg(target_os = "macos")]
+            EDGE_MONITOR.with(|slot| {
+                if let Ok(mut guard) = slot.try_borrow_mut()
+                    && let Some(monitor) = guard.as_mut()
+                {
+                    monitor.set_focus_rect(focus);
+                }
+            });
+            #[cfg(not(target_os = "macos"))]
+            let _ = focus;
+        }
         PlatformCommand::RequestOverlayKeys => {
             cmd_phase.store(encode_phase(NotchPhase::ExpandedNotch), Ordering::Relaxed);
             cmd_overlay.request_keys();
@@ -1596,6 +1536,34 @@ fn wire_overlay_command_sink(
             #[cfg(target_os = "macos")]
             glance_macos::quicklook::close_preview();
             cmd_overlay.release_keys();
+        }
+        PlatformCommand::SetShelfPasteShortcut { enabled } => {
+            #[cfg(target_os = "macos")]
+            {
+                let change = shelf_paste_shortcut
+                    .lock()
+                    .map(|mut shortcut| shortcut.set_enabled(enabled));
+                match change {
+                    Ok(ShelfPasteShortcutChange::Registered) => {
+                        SHELF_PASTE_SHORTCUT_REGISTERED.store(true, Ordering::Relaxed);
+                    }
+                    Ok(ShelfPasteShortcutChange::Unregistered) => {
+                        SHELF_PASTE_SHORTCUT_REGISTERED.store(false, Ordering::Relaxed);
+                    }
+                    Ok(ShelfPasteShortcutChange::Failed(error)) => {
+                        // There is no focus fallback: clicking the Shelf tab still pastes.
+                        eprintln!(
+                            "glance: hover paste unavailable ({error}); click the Shelf tab to paste"
+                        );
+                    }
+                    Ok(ShelfPasteShortcutChange::Unchanged) => {}
+                    Err(_) => {
+                        SHELF_PASTE_SHORTCUT_REGISTERED.store(false, Ordering::Relaxed);
+                    }
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = enabled;
         }
         PlatformCommand::InitCalendar => {
             #[cfg(target_os = "macos")]
@@ -1615,6 +1583,12 @@ fn wire_overlay_command_sink(
             #[cfg(not(target_os = "macos"))]
             let _ = week_offset_weeks;
         }
+        PlatformCommand::RecheckCalendarAuth => {
+            #[cfg(target_os = "macos")]
+            with_lazy_calendar(&calendar_slot, &cmd_overlay, |adapter| {
+                adapter.recheck_auth();
+            });
+        }
         PlatformCommand::SetReminderCompleted { id, completed } => {
             #[cfg(target_os = "macos")]
             with_lazy_calendar(&calendar_slot, &cmd_overlay, |adapter| {
@@ -1632,47 +1606,79 @@ fn wire_overlay_command_sink(
         }
         PlatformCommand::ReadShelfPasteboard => {
             // Cmd+V completed in the Shelf's explicit key mode: read the general pasteboard
-            // synchronously on the UI thread, bounded before it becomes a Rust allocation.
-            // File URLs win over the text fallback (our own file copy publishes both, and a
-            // Finder file copy is a file, not a snippet). The result feeds the existing
-            // ShelfFilesPasted / ShelfTextsPasted flow through the overlay on its next update.
-            // No thread, timer, FD, or pasteboard cache is created.
+            // synchronously on the UI thread in priority order (file URLs, then PNG/TIFF image
+            // data, then text). Image bytes are size-checked and header-probed by the reader,
+            // then materialized off the main thread through the same bounded, content-addressed
+            // drop cache a dropped image uses. Every result feeds the existing
+            // ShelfFilesPasted / ShelfTextsPasted / DropPayloadRejected flows through the
+            // overlay on its next update. File and text pastes create no thread, timer, FD, or
+            // pasteboard cache.
             #[cfg(target_os = "macos")]
             {
-                let files = glance_macos::pasteboard::read_general_file_paths();
                 let overlay = cmd_overlay.clone();
-                if !files.is_empty() {
-                    overlay.update(move |state, tx| {
-                        let _ =
-                            state.dispatch(PlatformEvent::ShelfFilesPasted { paths: files }, tx);
-                    });
-                } else if let Some(text) = glance_macos::pasteboard::read_general_text() {
-                    overlay.update(move |state, tx| {
-                        let _ = state
-                            .dispatch(PlatformEvent::ShelfTextsPasted { texts: vec![text] }, tx);
-                    });
+                match glance_macos::pasteboard::read_general_clipboard() {
+                    Ok(Some(glance_macos::pasteboard::ClipboardPayload::Files(files))) => {
+                        overlay.update(move |state, tx| {
+                            let _ = state
+                                .dispatch(PlatformEvent::ShelfFilesPasted { paths: files }, tx);
+                        });
+                    }
+                    Ok(Some(glance_macos::pasteboard::ClipboardPayload::Image {
+                        data,
+                        display_name,
+                        ..
+                    })) => {
+                        let sink: Arc<dyn Fn(PlatformEvent) + Send + Sync> =
+                            Arc::new(move |event| {
+                                overlay.update(move |state, tx| {
+                                    let _ = state.dispatch(event, tx);
+                                });
+                            });
+                        glance_macos::drop::materialize_pasted_image(data, display_name, sink);
+                    }
+                    Ok(Some(glance_macos::pasteboard::ClipboardPayload::Text(text))) => {
+                        overlay.update(move |state, tx| {
+                            let _ = state.dispatch(
+                                PlatformEvent::ShelfTextsPasted { texts: vec![text] },
+                                tx,
+                            );
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        overlay.update(move |state, tx| {
+                            let _ = state.dispatch(
+                                PlatformEvent::DropPayloadRejected {
+                                    zone: DropZone::Shelf,
+                                    message: error.message(),
+                                },
+                                tx,
+                            );
+                        });
+                    }
                 }
             }
         }
-        PlatformCommand::WritePasteboardText { text } => {
-            // Cmd+C on a selected text snippet: the exact, already-bounded snippet becomes the
-            // general pasteboard's plain-text flavor.
+        PlatformCommand::WritePasteboardSelection { items } => {
+            // Cmd+C copies the whole Shelf selection in one pasteboard write: real file URLs
+            // (with bookmarks) plus exact text snippets. Originals are only referenced.
             #[cfg(target_os = "macos")]
             {
-                let _ = glance_macos::pasteboard::write_general_text(&text);
+                let _ = glance_macos::pasteboard::write_general_selection(&items);
             }
             #[cfg(not(target_os = "macos"))]
-            let _ = text;
+            let _ = items;
         }
-        PlatformCommand::PreviewShelfItem { entry } => {
-            // Space in the Shelf's explicit keyboard mode. The controller is alive only while
-            // the native panel is open; on close it releases its resources and asks the core
-            // whether the Shelf may take its keys back.
+        PlatformCommand::PreviewShelfItems { entries } => {
+            // Space in the Shelf's explicit keyboard mode previews the whole selection in one
+            // native panel. The controller is alive only while it is open; on close it releases
+            // every temp file and scope, then asks the core whether the Shelf may take its keys
+            // back.
             #[cfg(target_os = "macos")]
             {
                 let overlay = cmd_overlay.clone();
-                let _ = glance_macos::quicklook::preview_shelf_entry(
-                    &entry,
+                let _ = glance_macos::quicklook::preview_shelf_entries(
+                    &entries,
                     Box::new(move |resume_keys| {
                         overlay.update(move |state, tx| {
                             let _ = state
@@ -1682,17 +1688,7 @@ fn wire_overlay_command_sink(
                 );
             }
             #[cfg(not(target_os = "macos"))]
-            let _ = entry;
-        }
-        PlatformCommand::WritePasteboardFiles { items } => {
-            // Cmd+C on a selected file: real file URLs plus the path fallback, never a bare
-            // path-only clipboard. The original file is only referenced.
-            #[cfg(target_os = "macos")]
-            {
-                let _ = glance_macos::pasteboard::write_general_files(&items);
-            }
-            #[cfg(not(target_os = "macos"))]
-            let _ = items;
+            let _ = entries;
         }
         PlatformCommand::SaveShelf(items) => {
             #[cfg(target_os = "macos")]
@@ -1701,7 +1697,12 @@ fn wire_overlay_command_sink(
                     .iter()
                     .filter_map(|item| item.path().map(|p| p.to_path_buf()))
                     .collect();
+                let exported_paths: Vec<std::path::PathBuf> = items
+                    .iter()
+                    .filter_map(|item| item.export_path().map(|p| p.to_path_buf()))
+                    .collect();
                 glance_macos::drop::retain_cached_paths(&retained_paths);
+                glance_macos::drop::retain_exported_paths(&exported_paths);
                 with_lazy_shelf(&shelf_slot, &shelf_store, &cmd_overlay, |adapter| {
                     adapter.save_items(items);
                 });
@@ -1709,13 +1710,18 @@ fn wire_overlay_command_sink(
             #[cfg(not(target_os = "macos"))]
             let _ = items;
         }
-        PlatformCommand::PrepareShelfItem { id, path, epoch } => {
+        PlatformCommand::PrepareShelfItem {
+            id,
+            path,
+            epoch,
+            export_name,
+        } => {
             #[cfg(target_os = "macos")]
             with_lazy_shelf(&shelf_slot, &shelf_store, &cmd_overlay, |adapter| {
-                adapter.prepare_item(id, path, epoch);
+                adapter.prepare_item(id, path, epoch, export_name);
             });
             #[cfg(not(target_os = "macos"))]
-            let _ = (id, path, epoch);
+            let _ = (id, path, epoch, export_name);
         }
         PlatformCommand::RequestShelfThumbnail {
             id,
@@ -1855,14 +1861,29 @@ fn wire_overlay_command_sink(
 
     // #48 background mode: drop every explicit key request before it reaches the native
     // overlay. The gate asserts forwarded=0 and suppressed>=1 (the Shelf stage requests keys).
+    // #60 also drops the hover-scoped Cmd+V registration: a gate or live harness must never
+    // grab the user's paste chord.
     let background = background_mode();
     let sink = Arc::new(move |cmd: PlatformCommand| {
         if !background.forwards_command(&cmd) {
-            SUPPRESSED_KEY_REQUESTS.fetch_add(1, Ordering::Relaxed);
+            if matches!(
+                cmd,
+                PlatformCommand::SetShelfPasteShortcut { enabled: true }
+            ) {
+                SUPPRESSED_PASTE_SHORTCUTS.fetch_add(1, Ordering::Relaxed);
+            } else {
+                SUPPRESSED_KEY_REQUESTS.fetch_add(1, Ordering::Relaxed);
+            }
             return;
         }
         if matches!(cmd, PlatformCommand::RequestOverlayKeys) {
             FORWARDED_KEY_REQUESTS.fetch_add(1, Ordering::Relaxed);
+        }
+        if matches!(
+            cmd,
+            PlatformCommand::SetShelfPasteShortcut { enabled: true }
+        ) {
+            FORWARDED_PASTE_SHORTCUTS.fetch_add(1, Ordering::Relaxed);
         }
         raw_sink(cmd);
     });
@@ -1956,14 +1977,7 @@ fn with_lazy_airdrop(
 }
 
 fn on_quit(_state: &mut (), _tx: &mut Tx) {
-    ACTIVE_SETTINGS_SLOT.with(|slot| {
-        if let Ok(mut guard) = slot.try_borrow_mut()
-            && let Some(shared) = guard.take()
-            && let Ok(mut open) = shared.lock()
-        {
-            *open = None;
-        }
-    });
+    glance_macos::settings_window::close_active();
     #[cfg(target_os = "macos")]
     {
         glance_macos::drop::shutdown_drop_cache();
@@ -2038,11 +2052,14 @@ fn install_overlay_drop_target(
 }
 
 fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
+    #[cfg(target_os = "macos")]
+    if let Some(index) = std::env::args().position(|arg| arg == "--settings-qa-appearance")
+        && let Some(value) = std::env::args().nth(index + 1)
+    {
+        glance_macos::settings_window::qa_prepare_appearance(value == "dark");
+    }
     let live_phase = Arc::new(AtomicU8::new(encode_phase(NotchPhase::WarmDormant)));
     let settings_slot: SettingsWindowSlot = Arc::new(Mutex::new(None));
-    ACTIVE_SETTINGS_SLOT.with(|slot| {
-        *slot.borrow_mut() = Some(Arc::clone(&settings_slot));
-    });
     let (config_store, initial_config) = load_runtime_config();
     let shelf_store = load_runtime_shelf_store();
 
@@ -2161,20 +2178,550 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
         });
     }
 
+    // Manual live check: `--open-settings memory|general` opens the real Settings window
+    // without any capture/QA instrumentation, so footprint and CPU can be measured externally.
+    #[cfg(target_os = "macos")]
+    if let Some(index) = std::env::args().position(|arg| arg == "--open-settings") {
+        let tab = std::env::args()
+            .nth(index + 1)
+            .unwrap_or_else(|| String::from("general"));
+        let capture_path = std::env::args()
+            .position(|arg| arg == "--open-settings-capture")
+            .and_then(|index| std::env::args().nth(index + 1));
+        let open_overlay = overlay.clone();
+        let open_slot = Arc::clone(&settings_slot);
+        if let Err(err) = std::thread::Builder::new()
+            .name("glance-open-settings".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_millis(2000));
+                open_overlay.update(move |state, tx| {
+                    let action = if tab == "memory" {
+                        TrayAction::OpenMemoryMonitor
+                    } else {
+                        TrayAction::OpenSettings
+                    };
+                    let _ = state.dispatch(PlatformEvent::TrayAction(action), tx);
+                });
+                if let Some(path) = capture_path {
+                    std::thread::sleep(Duration::from_secs(7));
+                    eprintln!(
+                        "OPEN_SETTINGS status={:?}",
+                        settings_status(&open_slot).map(|status| (
+                            status.is_open(),
+                            status.is_visible(),
+                            status.is_ready()
+                        ))
+                    );
+                    open_overlay.update(move |_state, _tx| {
+                        let _captured = glance_macos::settings_window::qa_capture(&path);
+                    });
+                }
+            })
+        {
+            eprintln!("glance: failed to spawn open-settings thread: {err}");
+        }
+    }
+
+    // Test-only native Settings QA: `GLANCE_SETTINGS_QA_DIR` opens the real window, captures
+    // the audited light/dark pane set at 720 and 1100 pt, closes it, and quits. Never enabled in
+    // normal runs.
+    #[cfg(target_os = "macos")]
+    let settings_qa = harness_active("settings-qa");
+    #[cfg(target_os = "macos")]
+    let qa_dir = settings_qa
+        .then(|| {
+            std::env::var("GLANCE_SETTINGS_QA_DIR").ok().or_else(|| {
+                let args: Vec<String> = std::env::args().collect();
+                args.iter()
+                    .position(|arg| arg == "--settings-qa-dir")
+                    .and_then(|index| args.get(index + 1).cloned())
+            })
+        })
+        .flatten();
+    #[cfg(target_os = "macos")]
+    let measure_settings = settings_qa && std::env::var_os("GLANCE_SETTINGS_MEASURE").is_some();
+    #[cfg(target_os = "macos")]
+    let qa_state = settings_qa
+        .then(|| {
+            std::env::var("GLANCE_SETTINGS_QA_STATE").ok().or_else(|| {
+                let args: Vec<String> = std::env::args().collect();
+                args.iter()
+                    .position(|arg| arg == "--settings-qa-state")
+                    .and_then(|index| args.get(index + 1).cloned())
+            })
+        })
+        .flatten();
+    #[cfg(target_os = "macos")]
+    if let Some(dir) = qa_dir {
+        let qa_overlay = overlay.clone();
+        let qa_slot = Arc::clone(&settings_slot);
+        let qa_app = app_handle.clone();
+        if let Err(err) = std::thread::Builder::new()
+            .name("glance-settings-qa".into())
+            .spawn(move || {
+                if std::env::var_os("GLANCE_SETTINGS_QA_SEQUENCE").is_some() {
+                    // One process, one window: 10 s launch settle, then a 60 s idle/pane walk.
+                    std::thread::sleep(Duration::from_secs(10));
+                    qa_overlay.update(|state, tx| {
+                        let _ = state.dispatch(
+                            PlatformEvent::TrayAction(TrayAction::OpenSettings),
+                            tx,
+                        );
+                    });
+                    let ready_start = Instant::now();
+                    while ready_start.elapsed() < Duration::from_secs(5) {
+                        if settings_status(&qa_slot).is_some_and(|status| status.is_ready()) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    qa_overlay.update(|_state, _tx| {
+                        glance_macos::settings_window::qa_activate_app();
+                    });
+                    std::thread::sleep(Duration::from_secs(1));
+                    let steps = [
+                        ("general-open", 0usize, 15u64),
+                        ("media", 1, 15),
+                        ("memory", 2, 20),
+                        ("general-return", 0, 10),
+                    ];
+                    let mut previous_cpu: Option<(f64, Instant)> = None;
+                    for (name, pane, seconds) in steps {
+                        qa_overlay.update(move |_state, _tx| {
+                            glance_macos::settings_window::qa_select_pane(pane);
+                        });
+                        std::thread::sleep(Duration::from_millis(500));
+                        qa_overlay.update(|_state, _tx| {
+                            glance_macos::settings_window::qa_activate_app();
+                        });
+                        let mut peak = 0u64;
+                        let mut settled = 0u64;
+                        let mut cpu_pct = 0.0f64;
+                        for tick in 0..(seconds * 10) {
+                            if let Some(metrics) =
+                                glance_macos::memory::current_process_metrics()
+                            {
+                                peak = peak.max(metrics.phys_footprint_bytes);
+                                settled = metrics.phys_footprint_bytes;
+                                println!(
+                                    "SEQ_SAMPLE step={name} t_ms={} footprint_mb={:.1}",
+                                    tick * 100,
+                                    metrics.phys_footprint_bytes as f64 / (1024.0 * 1024.0)
+                                );
+                                if tick % 10 == 0 {
+                                    let now = Instant::now();
+                                    if let Some((previous, at)) = previous_cpu {
+                                        let elapsed = now.duration_since(at).as_secs_f64();
+                                        if elapsed > 0.0 {
+                                            cpu_pct = ((metrics.cpu_seconds - previous).max(0.0)
+                                                / elapsed)
+                                                * 100.0;
+                                        }
+                                    }
+                                    previous_cpu = Some((metrics.cpu_seconds, now));
+                                    println!(
+                                        "SEQ_CPU step={name} t_ms={} cpu_pct={cpu_pct:.4}",
+                                        tick * 100
+                                    );
+                                }
+                            }
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                        println!(
+                            "SEQ_STEP step={name} seconds={seconds} peak_mb={:.1} settled_mb={:.1} cpu_pct={cpu_pct:.4}",
+                            peak as f64 / (1024.0 * 1024.0),
+                            settled as f64 / (1024.0 * 1024.0)
+                        );
+                    }
+                    qa_overlay.update(|_state, _tx| {
+                        glance_macos::settings_window::close_active();
+                    });
+                    std::thread::sleep(Duration::from_millis(600));
+                    println!("SEQ_DONE");
+                    qa_app.quit();
+                    return;
+                }
+                // QA children open after the notch overlay's one-time launch drawable has
+                // unmapped, so the session's open-time sample is Settings memory, not launch
+                // graphics. The parent/measure paths keep their short startup delay.
+                let opening_delay = if qa_state.is_some() {
+                    Duration::from_secs(10)
+                } else {
+                    Duration::from_millis(1500)
+                };
+                std::thread::sleep(opening_delay);
+                if qa_state.is_none() && !measure_settings {
+                    // One fresh process per state: repeated in-process captures retain
+                    // WindowServer/bitmap caches and make the process look like a leak. The
+                    // parent only drives the audited, real-app child launches.
+                    let exe = std::env::current_exe().ok();
+                    let bundle = exe
+                        .as_ref()
+                        .and_then(|exe| exe.ancestors().nth(3))
+                        .map(std::path::Path::to_path_buf);
+                    if let Some(bundle) = bundle {
+                        let mut states = Vec::new();
+                        for (appearance, _dark) in [("light", false), ("dark", true)] {
+                            for pane in ["general", "media", "memory"] {
+                                for size in ["720x500", "1100x760"] {
+                                    for scroll in ["top", "bottom"] {
+                                        states.push(format!("{appearance}-{pane}-{size}-{scroll}"));
+                                    }
+                                }
+                            }
+                        }
+                        states.push(String::from("evidence-memory-overbudget-720"));
+                        states.push(String::from("display-menu-720"));
+                        for (appearance, _dark) in [("light", false), ("dark", true)] {
+                            for focus in ["switch", "preview", "primary-memory"] {
+                                states.push(format!("{appearance}-focus-{focus}-720"));
+                            }
+                        }
+                        for state in states {
+                            println!("GLANCE_SETTINGS_QA child={state}");
+                            let opened = std::process::Command::new("/usr/bin/open")
+                                .args(["-W", "-n"])
+                                .arg(&bundle)
+                                .arg("--args")
+                                .arg("--settings-qa-state")
+                                .arg(&state)
+                                .arg("--settings-qa-appearance")
+                                .arg(if state.starts_with("dark") {
+                                    "dark"
+                                } else {
+                                    "light"
+                                })
+                                .arg("--settings-qa-dir")
+                                .arg(&dir)
+                                .status();
+                            if let Err(err) = opened {
+                                eprintln!("glance: QA child launch failed: {err}");
+                            }
+                        }
+                        qa_app.quit();
+                        return;
+                    }
+                }
+                if measure_settings {
+                    // Warm the notch's Metal path once, then park it, matching a live session
+                    // that has used the overlay before opening Settings.
+                    qa_overlay.update(|state, tx| {
+                        let _ = state.dispatch(PlatformEvent::ToggleNotch, tx);
+                    });
+                    std::thread::sleep(Duration::from_secs(2));
+                    qa_overlay.update(|state, tx| {
+                        let _ = state.dispatch(PlatformEvent::ForceDeepDormant, tx);
+                    });
+                    let park_start = Instant::now();
+                    while park_start.elapsed() < Duration::from_secs(5) {
+                        if qa_overlay.window_number().is_none()
+                            && qa_overlay.surface_description().is_none()
+                        {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    std::thread::sleep(Duration::from_millis(3200));
+                    glance_macos::memory::trim_malloc_zones();
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+                qa_overlay.update(|state, tx| {
+                    let _ = state
+                        .dispatch(PlatformEvent::TrayAction(TrayAction::OpenMemoryMonitor), tx);
+                });
+                let ready_start = Instant::now();
+                while ready_start.elapsed() < Duration::from_secs(4) {
+                    if settings_status(&qa_slot).is_some_and(|status| status.is_ready()) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if let Some(state) = qa_state {
+                    let mut appearance = String::from("light");
+                    let pane;
+                    let mut width = 720.0;
+                    let mut height = 500.0;
+                    let mut bottom = false;
+                    let mut focus: Option<String> = None;
+                    let mut over_budget = false;
+                    let mut display_menu = false;
+                    if state.contains("-focus-") {
+                        let (appearance_part, rest) =
+                            state.split_once("-focus-").unwrap_or(("light", "switch"));
+                        appearance = appearance_part.to_string();
+                        let kind = rest.split('-').next().unwrap_or("switch");
+                        focus = Some(kind.to_string());
+                        pane = if kind == "primary" { 2 } else { 0 };
+                    } else if state.starts_with("evidence-memory-overbudget") {
+                        over_budget = true;
+                        pane = 2;
+                    } else if state.starts_with("display-menu") {
+                        display_menu = true;
+                        pane = 0;
+                    } else {
+                        let parts: Vec<&str> = state.split('-').collect();
+                        appearance = parts.first().copied().unwrap_or("light").to_string();
+                        pane = match parts.get(1).copied().unwrap_or("general") {
+                            "media" => 1,
+                            "memory" => 2,
+                            _ => 0,
+                        };
+                        if parts.get(2).copied() == Some("1100x760") {
+                            width = 1100.0;
+                            height = 760.0;
+                        }
+                        bottom = parts.get(3).copied() == Some("bottom");
+                    }
+                    let dark = appearance == "dark";
+                    eprintln!(
+                        "GLANCE_SETTINGS_QA_STATE active_before={:?} target={pane}",
+                        glance_macos::settings_window::qa_active_tab()
+                    );
+                    qa_overlay.update(move |_state, _tx| {
+                        glance_macos::settings_window::qa_activate_app();
+                        glance_macos::settings_window::qa_set_appearance(dark);
+                        glance_macos::settings_window::qa_select_pane(pane);
+                        glance_macos::settings_window::qa_resize(width, height);
+                        glance_macos::settings_window::qa_scroll(bottom);
+                    });
+                    std::thread::sleep(Duration::from_millis(1200));
+                    qa_overlay.update(|_state, _tx| {
+                        glance_macos::settings_window::qa_activate_app();
+                    });
+                    std::thread::sleep(Duration::from_millis(3000));
+                    if let Some(kind) = focus {
+                        qa_overlay.update(move |_state, _tx| {
+                            glance_macos::settings_window::qa_focus(&kind);
+                        });
+                        std::thread::sleep(Duration::from_millis(2000));
+                    }
+                    let path = std::path::PathBuf::from(&dir).join(format!("{state}.png"));
+                    if display_menu {
+                        qa_overlay.update(move |_state, _tx| {
+                            let _ = glance_macos::settings_window::qa_open_display_menu_and_capture(
+                                &path.to_string_lossy(),
+                            );
+                        });
+                        std::thread::sleep(Duration::from_millis(2500));
+                        println!("GLANCE_SETTINGS_QA_STATE done={state}");
+                        // Dismissing an NSMenu and immediately tearing down its window can
+                        // dealloc AppKit's menu window inside the tracking callout; this QA
+                        // child has already written its artifact, so exit cleanly instead.
+                        std::process::exit(0);
+                    } else {
+                        if over_budget {
+                            qa_overlay.update(|_state, _tx| {
+                                glance_macos::settings_window::qa_inject_memory_mb(173.0);
+                            });
+                            std::thread::sleep(Duration::from_millis(250));
+                        } else {
+                            glance_macos::memory::trim_malloc_zones();
+                            std::thread::sleep(Duration::from_millis(250));
+                            qa_overlay.update(|_state, _tx| {
+                                glance_macos::settings_window::qa_sample_memory_now();
+                            });
+                            std::thread::sleep(Duration::from_millis(150));
+                        }
+                        qa_overlay.update(move |_state, _tx| {
+                            let _captured =
+                                glance_macos::settings_window::qa_capture(&path.to_string_lossy());
+                        });
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                    qa_overlay.update(|_state, _tx| {
+                        glance_macos::settings_window::close_active();
+                    });
+                    std::thread::sleep(Duration::from_millis(500));
+                    println!("GLANCE_SETTINGS_QA_STATE done={state}");
+                    qa_app.quit();
+                    return;
+                }
+                if let Ok(once_path) = std::env::var("GLANCE_SETTINGS_CAPTURE_ONCE") {
+                    std::thread::sleep(Duration::from_secs(8));
+                    println!("GLANCE_CAPTURE_ONCE before");
+                    let _ = glance_macos::settings_window::qa_capture(&once_path);
+                    println!("GLANCE_CAPTURE_ONCE after");
+                    std::thread::sleep(Duration::from_secs(10));
+                    return;
+                }
+                if measure_settings {
+                    println!("GLANCE_SETTINGS_MEASURE READY pid={}", std::process::id());
+                    std::thread::sleep(Duration::from_secs(10));
+                    println!("GLANCE_SETTINGS_MEASURE redraw");
+                    qa_overlay.update(|_state, _tx| {
+                        glance_macos::settings_window::qa_redraw();
+                    });
+                    std::thread::sleep(Duration::from_secs(1));
+                    println!("GLANCE_SETTINGS_MEASURE pane=general");
+                    qa_overlay.update(|_state, _tx| {
+                        glance_macos::settings_window::qa_select_pane(0);
+                    });
+                    std::thread::sleep(Duration::from_secs(1));
+                    println!("GLANCE_SETTINGS_MEASURE pane=media");
+                    qa_overlay.update(|_state, _tx| {
+                        glance_macos::settings_window::qa_select_pane(1);
+                    });
+                    std::thread::sleep(Duration::from_secs(1));
+                    println!("GLANCE_SETTINGS_MEASURE pane=memory");
+                    qa_overlay.update(|_state, _tx| {
+                        glance_macos::settings_window::qa_select_pane(2);
+                    });
+                    std::thread::sleep(Duration::from_secs(10));
+                    println!(
+                        "GLANCE_SETTINGS_MEASURE SETTLED status={:?}",
+                        settings_status(&qa_slot).map(|status| status.displayed_mb())
+                    );
+                    return;
+                }
+                let root = std::path::PathBuf::from(dir);
+                drop(std::fs::create_dir_all(&root));
+                println!(
+                    "GLANCE_SETTINGS_QA displays={:?}",
+                    glance_macos::settings_window::qa_display_titles()
+                );
+                let wait_ready = || {
+                    let start = Instant::now();
+                    while start.elapsed() < Duration::from_secs(4) {
+                        if settings_status(&qa_slot).is_some_and(|status| status.is_ready()) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                };
+                let open_settings = || {
+                    qa_overlay.update(|state, tx| {
+                        let _ = state
+                            .dispatch(PlatformEvent::TrayAction(TrayAction::OpenMemoryMonitor), tx);
+                    });
+                    wait_ready();
+                };
+                let close_settings = || {
+                    qa_overlay.update(|_state, _tx| {
+                        glance_macos::settings_window::close_active();
+                    });
+                    std::thread::sleep(Duration::from_millis(1200));
+                };
+                let mut first_state = true;
+                let panes = ["general", "media", "memory"];
+                for (appearance, dark) in [("light", false), ("dark", true)] {
+                    for (index, pane) in panes.iter().enumerate() {
+                        for (size, width, height) in
+                            [("720x500", 720.0, 500.0), ("1100x760", 1100.0, 760.0)]
+                        {
+                            if !first_state {
+                                open_settings();
+                            }
+                            first_state = false;
+                            let name = format!("{appearance}-{pane}-{size}");
+                            // Set up the state, then let the one-time AppKit compositor pool
+                            // reclaim before capturing. Without this settle, rapid QA captures
+                            // accumulate the pool/bitmaps and make the process look like a leak.
+                            qa_overlay.update(move |_state, _tx| {
+                                glance_macos::settings_window::qa_set_appearance(dark);
+                                glance_macos::settings_window::qa_select_pane(index);
+                                glance_macos::settings_window::qa_resize(width, height);
+                                glance_macos::settings_window::qa_scroll(false);
+                            });
+                            std::thread::sleep(Duration::from_millis(4600));
+                            let top = root.join(format!("{name}-top.png"));
+                            qa_overlay.update(move |_state, _tx| {
+                                let _captured = glance_macos::settings_window::qa_capture(
+                                    &top.to_string_lossy(),
+                                );
+                                glance_macos::settings_window::qa_scroll(true);
+                            });
+                            std::thread::sleep(Duration::from_millis(4600));
+                            let bottom = root.join(format!("{name}-bottom.png"));
+                            qa_overlay.update(move |_state, _tx| {
+                                let _captured = glance_macos::settings_window::qa_capture(
+                                    &bottom.to_string_lossy(),
+                                );
+                            });
+                            std::thread::sleep(Duration::from_millis(250));
+                            close_settings();
+                        }
+                    }
+                }
+                // Synthetic over-budget evidence: the normal process now settles at ~40 MB,
+                // so inject one 173 MB sample to prove the clay budget state renders.
+                open_settings();
+                std::thread::sleep(Duration::from_millis(4600));
+                qa_overlay.update(|_state, _tx| {
+                    glance_macos::settings_window::qa_set_appearance(false);
+                    glance_macos::settings_window::qa_select_pane(2);
+                    glance_macos::settings_window::qa_resize(720.0, 500.0);
+                    glance_macos::settings_window::qa_inject_memory_mb(173.0);
+                });
+                std::thread::sleep(Duration::from_millis(350));
+                let over_path = root.join("evidence-memory-overbudget-720.png");
+                qa_overlay.update(move |_state, _tx| {
+                    let _captured =
+                        glance_macos::settings_window::qa_capture(&over_path.to_string_lossy());
+                });
+                close_settings();
+
+                // Six focus states in both appearances.
+                for (appearance, dark) in [("light", false), ("dark", true)] {
+                    open_settings();
+                    qa_overlay.update(move |_state, _tx| {
+                        glance_macos::settings_window::qa_set_appearance(dark);
+                        glance_macos::settings_window::qa_select_pane(0);
+                        glance_macos::settings_window::qa_resize(720.0, 500.0);
+                        glance_macos::settings_window::qa_focus("switch");
+                    });
+                    std::thread::sleep(Duration::from_millis(500));
+                    let switch_path = root.join(format!("{appearance}-focus-switch-720.png"));
+                    qa_overlay.update(move |_state, _tx| {
+                        let _captured = glance_macos::settings_window::qa_capture(
+                            &switch_path.to_string_lossy(),
+                        );
+                        glance_macos::settings_window::qa_focus("preview");
+                    });
+                    std::thread::sleep(Duration::from_millis(400));
+                    let preview_path = root.join(format!("{appearance}-focus-preview-720.png"));
+                    qa_overlay.update(move |_state, _tx| {
+                        let _captured = glance_macos::settings_window::qa_capture(
+                            &preview_path.to_string_lossy(),
+                        );
+                        glance_macos::settings_window::qa_select_pane(2);
+                        glance_macos::settings_window::qa_focus("primary");
+                    });
+                    std::thread::sleep(Duration::from_millis(400));
+                    let primary_path =
+                        root.join(format!("{appearance}-focus-primary-memory-720.png"));
+                    qa_overlay.update(move |_state, _tx| {
+                        let _captured = glance_macos::settings_window::qa_capture(
+                            &primary_path.to_string_lossy(),
+                        );
+                    });
+                    close_settings();
+                }
+                std::thread::sleep(Duration::from_millis(700));
+                eprintln!("glance: Settings QA captures written to {}", root.display());
+                qa_app.quit();
+            })
+        {
+            eprintln!("glance: failed to spawn Settings QA thread: {err}");
+        }
+    }
+
     let mut initial_fullscreen_states = Vec::new();
 
     #[cfg(target_os = "macos")]
     {
+        let quiet_probe = pacing_probe_enabled();
         let edge_overlay = overlay.clone();
-        if let Some(monitor) = glance_macos::hover::install_passive_edge_monitor(
-            initial_displays.clone(),
-            initial_target_id,
-            move |wake_event| {
-                edge_overlay.update(move |state, tx| {
-                    let _ = state.dispatch(wake_event.into_platform_event(), tx);
-                });
-            },
-        ) {
+        if !quiet_probe
+            && let Some(monitor) = glance_macos::hover::install_passive_edge_monitor(
+                initial_displays.clone(),
+                initial_target_id,
+                move |wake_event| {
+                    edge_overlay.update(move |state, tx| {
+                        let _ = state.dispatch(wake_event.into_platform_event(), tx);
+                    });
+                },
+            )
+        {
             EDGE_MONITOR.with(|slot| {
                 *slot.borrow_mut() = Some(monitor);
             });
@@ -2237,41 +2784,68 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
 
         let media_overlay = overlay.clone();
         let settings_slot_for_media = Arc::clone(&settings_slot);
-        let media_monitor = glance_macos::media::MediaMonitor::new(
-            universal_media_remote,
-            Arc::new(move |update| match update {
-                glance_macos::media::MediaUpdate::Playback {
-                    mut track,
-                    captured_age_secs,
-                } => {
-                    media_overlay.update(move |state, tx| {
-                        track.receipt_at(tx.clock(), captured_age_secs);
-                        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
-                    });
-                }
-                glance_macos::media::MediaUpdate::Cleared { provider } => {
-                    media_overlay.update(move |state, tx| {
-                        let _ = state.dispatch(PlatformEvent::MediaSourceCleared { provider }, tx);
-                    });
-                }
-                glance_macos::media::MediaUpdate::Artwork(decoded) => {
-                    media_overlay.update(move |state, tx| {
-                        let _ = state.set_artwork(decoded, tx);
-                    });
-                }
-                glance_macos::media::MediaUpdate::HelperStatus(info) => {
-                    let status_overlay = media_overlay.clone();
-                    media_overlay.update(move |state, tx| {
-                        let _ = state.dispatch(PlatformEvent::MediaHelperStatusChanged(info), tx);
-                    });
-                    sync_open_settings_from_overlay(&status_overlay, &settings_slot_for_media);
-                }
-            }),
-        );
-        media_monitor.probe_running_players();
-        MEDIA_MONITOR.with(|slot| {
-            *slot.borrow_mut() = Some(media_monitor);
+        let media_monitor = (!quiet_probe).then(|| {
+            glance_macos::media::MediaMonitor::new(
+                universal_media_remote,
+                Arc::new(move |update| match update {
+                    glance_macos::media::MediaUpdate::Playback {
+                        mut track,
+                        measured_age_secs,
+                        receipt_latency_secs,
+                    } => {
+                        media_overlay.update(move |state, tx| {
+                            if let Some(measured_age_secs) = measured_age_secs {
+                                // The adapter timestamp is authoritative; let the clock apply
+                                // the full measurement age with its playing-time rule.
+                                track.position_timestamp_secs = tx.clock();
+                                let _ = state.dispatch(
+                                    PlatformEvent::MediaPlaybackObserved {
+                                        track,
+                                        measured_age_secs,
+                                        receipt_latency_secs,
+                                    },
+                                    tx,
+                                );
+                            } else {
+                                // Native AppleScript/notification captures keep receipt-age
+                                // semantics: advance now, then anchor at this receipt instant.
+                                track.receipt_at(tx.clock(), receipt_latency_secs);
+                                let _ =
+                                    state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
+                            }
+                        });
+                    }
+                    glance_macos::media::MediaUpdate::Cleared { provider } => {
+                        media_overlay.update(move |state, tx| {
+                            let _ =
+                                state.dispatch(PlatformEvent::MediaSourceCleared { provider }, tx);
+                        });
+                    }
+                    glance_macos::media::MediaUpdate::Artwork(decoded) => {
+                        media_overlay.update(move |state, tx| {
+                            let _ = state.set_artwork(decoded, tx);
+                        });
+                        // The decoded source and the old cover are unreachable once Rune has the new
+                        // pixels; give their pages back off the main thread.
+                        glance_macos::memory::request_malloc_trim(0);
+                    }
+                    glance_macos::media::MediaUpdate::HelperStatus(info) => {
+                        let status_overlay = media_overlay.clone();
+                        media_overlay.update(move |state, tx| {
+                            let _ =
+                                state.dispatch(PlatformEvent::MediaHelperStatusChanged(info), tx);
+                        });
+                        sync_open_settings_from_overlay(&status_overlay, &settings_slot_for_media);
+                    }
+                }),
+            )
         });
+        if let Some(media_monitor) = media_monitor {
+            media_monitor.probe_running_players();
+            MEDIA_MONITOR.with(|slot| {
+                *slot.borrow_mut() = Some(media_monitor);
+            });
+        }
 
         let battery_overlay = overlay.clone();
         if let Some(monitor) = glance_macos::battery::install_battery_monitor(move |event| {
@@ -2310,14 +2884,201 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
         spawn_startup_shelf_loader(store, overlay.clone());
     }
 
-    if std::env::var_os("GLANCE_RELEASE_GATE").is_some() {
+    if harness_active("release-gate") && std::env::var_os("GLANCE_RELEASE_GATE").is_some() {
         spawn_release_gate(overlay, app_handle, settings_slot);
-    } else if std::env::var_os("GLANCE_MEDIA_TIME_PROBE").is_some() {
+    } else if harness_active("soak") && std::env::var_os("GLANCE_SOAK").is_some() {
+        spawn_soak(overlay, app_handle, settings_slot);
+    } else if pacing_probe_enabled() {
+        spawn_pacing_probe(overlay, app_handle);
+    } else if harness_active("compact-live")
+        && std::env::var_os("GLANCE_COMPACT_LIVE_PROBE").is_some()
+    {
+        spawn_compact_live_probe(overlay);
+    } else if harness_active("media-time") && std::env::var_os("GLANCE_MEDIA_TIME_PROBE").is_some()
+    {
         spawn_media_time_probe(overlay, app_handle);
-    } else if std::env::var_os("GLANCE_DORMANT_PROBE").is_some() {
+    } else if harness_active("dormant") && std::env::var_os("GLANCE_DORMANT_PROBE").is_some() {
         spawn_dormant_probe(overlay, app_handle);
-    } else if let Some(trials) = wake_autopilot_trials() {
+    } else if harness_active("wake-autopilot")
+        && let Some(trials) = wake_autopilot_trials()
+    {
         spawn_wake_autopilot(overlay, app_handle, trials);
+    }
+}
+
+/// Reads the newest product wake-trace sample (dispatch → first grow frame) from the overlay.
+///
+/// The release gate uses this for its advisory `GATE_REVEAL_LATENCY` line; it is also the
+/// headless-friendly alternative to a real cursor warp for a synthetic hover.
+fn latest_wake_sample(
+    overlay: &OverlayHandle<NotchShellState>,
+) -> Option<glance_core::wake::WakeSample> {
+    let slot = Arc::new(Mutex::new(None));
+    let out = Arc::clone(&slot);
+    overlay.update(move |state, _tx| {
+        if let Some(latest) = state.wake_trace().latest()
+            && let Ok(mut guard) = out.lock()
+        {
+            *guard = Some(*latest);
+        }
+    });
+    std::thread::sleep(Duration::from_millis(6));
+    slot.lock().ok().and_then(|guard| *guard)
+}
+
+fn latency_percentile(mut samples: Vec<f64>, p: f64) -> f64 {
+    if samples.is_empty() {
+        return f64::NAN;
+    }
+    samples.sort_by(f64::total_cmp);
+    let rank = (p / 100.0 * (samples.len() - 1) as f64).round() as usize;
+    samples[rank.min(samples.len() - 1)]
+}
+
+/// `GLANCE_PACING_PROBE=1` measures the grow's present cadence with the retained surface and
+/// after the product's 3 s GPU release. Synthetic events only; no cursor, keys, media or
+/// passive-edge monitor. Diagnostic; no product path uses it.
+fn spawn_pacing_probe(overlay: OverlayHandle<NotchShellState>, app_handle: AppHandle<()>) {
+    use std::time::Instant;
+    let trials: usize = std::env::var("GLANCE_PACING_PROBE_TRIALS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(12);
+    let hover_delay_secs = std::env::var("GLANCE_HOVER_DELAY_MS")
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .unwrap_or(100.0)
+        / 1000.0;
+    if let Err(err) = std::thread::Builder::new()
+        .name("glance-pacing-probe".into())
+        .spawn(move || {
+            let dispatch = |event: PlatformEvent| {
+                overlay.update(move |state, tx| {
+                    let _ = state.dispatch(event, tx);
+                });
+            };
+            let collapse = || {
+                dispatch(PlatformEvent::EscapePressed);
+                dispatch(PlatformEvent::PointerLeftNotch);
+            };
+            let measure = || -> Option<(Vec<f64>, f64)> {
+                let baseline_window = overlay.window_number();
+                let baseline_presents = overlay.surface_stats().totals.presents;
+                let mut last_window = baseline_window;
+                let mut last_presents = baseline_presents;
+                let mut times = Vec::new();
+                eprintln!(
+                    "PACING_PROBE_DISPATCH window={baseline_window:?} presents={baseline_presents}"
+                );
+                let start = Instant::now();
+                dispatch(PlatformEvent::PointerEnteredNotch);
+                while start.elapsed() < Duration::from_millis(900) {
+                    let stats = overlay.surface_stats();
+                    let window = overlay.window_number();
+                    if window != last_window {
+                        last_window = window;
+                        last_presents = stats.totals.presents;
+                    }
+                    if stats.totals.presents != last_presents {
+                        times.push(start.elapsed().as_secs_f64());
+                        last_presents = stats.totals.presents;
+                    }
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                collapse();
+                std::thread::sleep(Duration::from_millis(300));
+                let cutoff = hover_delay_secs * 0.9;
+                let grow: Vec<f64> = times.into_iter().filter(|at| *at >= cutoff).collect();
+                let first = *grow.first()?;
+                let last = *grow.last()?;
+                Some((grow, last - first))
+            };
+
+            std::thread::sleep(Duration::from_millis(1500));
+            dispatch(PlatformEvent::MediaPlaybackCleared);
+            collapse();
+            std::thread::sleep(Duration::from_millis(350));
+
+            let mut warm_intervals = Vec::new();
+            let mut warm_presents = Vec::new();
+            for trial in 0..trials {
+                collapse();
+                std::thread::sleep(Duration::from_millis(1000));
+                let Some((grow, span)) = measure() else {
+                    eprintln!("PACING_PROBE phase=warm trial={trial} no_presents");
+                    continue;
+                };
+                let intervals: Vec<f64> =
+                    grow.windows(2).map(|pair| (pair[1] - pair[0]) * 1000.0).collect();
+                let max_gap = intervals.iter().copied().fold(0.0, f64::max);
+                let long_gaps = intervals.iter().filter(|gap| **gap > 12.0).count();
+                println!(
+                    "PACING_PROBE phase=warm trial={trial} presents={} span_ms={:.2} fps={:.1} p50_ms={:.2} p95_ms={:.2} long_gaps={long_gaps} max_gap_ms={max_gap:.2}",
+                    grow.len(),
+                    span * 1000.0,
+                    (grow.len().saturating_sub(1)) as f64 / span.max(1e-9),
+                    latency_percentile(intervals.clone(), 50.0),
+                    latency_percentile(intervals.clone(), 95.0),
+                );
+                warm_intervals.extend(intervals);
+                warm_presents.push(grow.len());
+            }
+
+            let mut release_intervals = Vec::new();
+            let mut release_presents = Vec::new();
+            let mut release_parked = 0;
+            for trial in 0..trials {
+                collapse();
+                let wait = Instant::now();
+                while wait.elapsed() < Duration::from_secs(5) && overlay.window_number().is_some() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if overlay.window_number().is_none() {
+                    release_parked += 1;
+                }
+                let Some((grow, span)) = measure() else {
+                    eprintln!("PACING_PROBE phase=release trial={trial} no_presents");
+                    continue;
+                };
+                let intervals: Vec<f64> =
+                    grow.windows(2).map(|pair| (pair[1] - pair[0]) * 1000.0).collect();
+                let max_gap = intervals.iter().copied().fold(0.0, f64::max);
+                let long_gaps = intervals.iter().filter(|gap| **gap > 12.0).count();
+                println!(
+                    "PACING_PROBE phase=release trial={trial} presents={} span_ms={:.2} fps={:.1} p50_ms={:.2} p95_ms={:.2} long_gaps={long_gaps} max_gap_ms={max_gap:.2}",
+                    grow.len(),
+                    span * 1000.0,
+                    (grow.len().saturating_sub(1)) as f64 / span.max(1e-9),
+                    latency_percentile(intervals.clone(), 50.0),
+                    latency_percentile(intervals.clone(), 95.0),
+                );
+                release_intervals.extend(intervals);
+                release_presents.push(grow.len());
+            }
+
+            let p50 = |values: &[usize]| {
+                if values.is_empty() {
+                    return f64::NAN;
+                }
+                let mut sorted = values.to_vec();
+                sorted.sort_unstable();
+                sorted[sorted.len() / 2] as f64
+            };
+            println!(
+                "PACING_PROBE_SUMMARY warm_trials={} warm_p50_interval_ms={:.2} warm_p95_interval_ms={:.2} warm_presents_p50={:.0} release_trials={} release_p50_interval_ms={:.2} release_p95_interval_ms={:.2} release_presents_p50={:.0} release_parked={release_parked}/{trials}",
+                warm_presents.len(),
+                latency_percentile(warm_intervals.clone(), 50.0),
+                latency_percentile(warm_intervals, 95.0),
+                p50(&warm_presents),
+                release_presents.len(),
+                latency_percentile(release_intervals.clone(), 50.0),
+                latency_percentile(release_intervals, 95.0),
+                p50(&release_presents),
+            );
+            app_handle.quit();
+        })
+    {
+        eprintln!("failed to spawn pacing probe: {err}");
     }
 }
 
@@ -2574,6 +3335,100 @@ fn spawn_dormant_probe(overlay: OverlayHandle<NotchShellState>, app_handle: AppH
         })
     {
         eprintln!("failed to spawn dormant probe thread: {err}");
+    }
+}
+
+/// Live proof for ticket #54 (`GLANCE_COMPACT_LIVE_PROBE=1`) on real playback.
+///
+/// Play any track (Apple Music, Spotify or a browser) and leave Glance in its compact pill.
+/// Once the native left wing is attached with all three bars animating, the probe measures a
+/// five-second idle window and prints every left-wing contract value: no Rune Metal presents,
+/// at most one app wake per displayed second, the synth running in the window server, and the
+/// settled footprint. It never sends play/pause/next and never touches another app.
+fn spawn_compact_live_probe(overlay: OverlayHandle<NotchShellState>) {
+    use std::time::Instant;
+
+    if let Err(err) = std::thread::Builder::new()
+        .name("glance-compact-live-probe".into())
+        .spawn(move || {
+            let mb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+            let stats = || glance_macos::media_time::media_time_overlay_stats();
+            let snap = || procwatch::snapshot().unwrap_or_default();
+
+            println!(
+                "COMPACT_LIVE_PROBE waiting=1 hint=\"play a track; the compact pill will attach the native left wing\""
+            );
+            let start = Instant::now();
+            let mut ready = stats();
+            while start.elapsed() < Duration::from_secs(120) {
+                ready = stats();
+                if ready.compact && ready.visible && ready.synth_animating == 3 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            if !(ready.compact && ready.visible && ready.synth_animating == 3) {
+                println!(
+                    "COMPACT_LIVE_PROBE result ok=false reason=no_compact_playback compact={} visible={} synth_bars={} waited_s={:.1}",
+                    ready.compact,
+                    ready.visible,
+                    ready.synth_animating,
+                    start.elapsed().as_secs_f64()
+                );
+                return;
+            }
+            println!(
+                "COMPACT_LIVE_PROBE ready=1 wait_ms={:.0} elapsed_ms={} synth_bars={}",
+                start.elapsed().as_secs_f64() * 1000.0,
+                ready.last_elapsed_ms,
+                ready.synth_animating
+            );
+
+            // Let the pill settle after attaching, then measure a clean idle window.
+            std::thread::sleep(Duration::from_millis(1500));
+            let s0 = overlay.surface_stats().totals;
+            let n0 = stats();
+            let p0 = snap();
+            let measured = Instant::now();
+            std::thread::sleep(Duration::from_secs(5));
+            let seconds = measured.elapsed().as_secs_f64();
+            let p1 = snap();
+            let n1 = stats();
+            let s1 = overlay.surface_stats().totals;
+
+            let presents = s1.presents.saturating_sub(s0.presents);
+            let redraws = s1.redraws.saturating_sub(s0.redraws);
+            let wakes = s1.wakes.saturating_sub(s0.wakes);
+            let updates = n1.updates.saturating_sub(n0.updates);
+            let idle_cpu_pct = if seconds > 0.0 {
+                ((p1.cpu_s - p0.cpu_s).max(0.0) / seconds) * 100.0
+            } else {
+                0.0
+            };
+            let elapsed_advanced = n1.last_elapsed_ms > n0.last_elapsed_ms;
+            let footprint_mb = mb(p1.footprint);
+            let peak_mb = mb(p1.footprint_peak);
+            let ok = n1.compact
+                && n1.visible
+                && n1.synth_animating == 3
+                && presents == 0
+                && wakes <= seconds.ceil() as u64 + 2
+                && updates >= (seconds.floor() as u64).saturating_sub(1)
+                && elapsed_advanced;
+            println!(
+                "COMPACT_LIVE_PROBE result ok={ok} compact={} visible={} synth_bars={} updates={updates} elapsed_advanced={elapsed_advanced} presents={presents} redraws={redraws} wakes={wakes} seconds={seconds:.2} idle_cpu_pct={idle_cpu_pct:.4} footprint_mb={footprint_mb:.2} peak_mb={peak_mb:.2}",
+                n1.compact, n1.visible, n1.synth_animating
+            );
+            println!(
+                "COMPACT_LIVE_PROBE checks left_wing_presents={} wakes_per_second={:.2} idle_cpu_under_0_05={} compact_under_30mb={}",
+                presents == 0,
+                wakes as f64 / seconds.max(1e-9),
+                idle_cpu_pct < 0.05,
+                footprint_mb < 30.0
+            );
+        })
+    {
+        eprintln!("failed to spawn compact live probe thread: {err}");
     }
 }
 
@@ -2949,6 +3804,452 @@ impl GateFocusProbe {
     }
 }
 
+/// Samples `procwatch` footprint every [`GATE_PEAK_SAMPLE_MS`] for one stage transition and
+/// prints the advisory `GATE_PEAK` line once the stage's settled plateau is known.
+///
+/// The sampler also prints `GATE_PEAK_ALERT` at the first sample above its pre-transition
+/// baseline + [`GATE_PEAK_CAPTURE_MB`]; the outer script runs `/usr/bin/footprint --pid` at that
+/// moment so the transient has a category breakdown, not just a number.
+struct StagePeakSampler {
+    stop: Arc<AtomicBool>,
+    samples: Arc<Mutex<Vec<PeakSample>>>,
+    stage: String,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StagePeakSampler {
+    fn start(stage: impl Into<String>) -> Self {
+        let stage = stage.into();
+        let stop = Arc::new(AtomicBool::new(false));
+        let samples = Arc::new(Mutex::new(Vec::new()));
+        let baseline_mb = procwatch::usage()
+            .footprint
+            .map_or(0.0, |bytes| bytes as f64 / (1024.0 * 1024.0));
+        let threshold_mb = baseline_mb + GATE_PEAK_CAPTURE_MB;
+        let thread_stage = stage.clone();
+        let thread_stop = Arc::clone(&stop);
+        let thread_samples = Arc::clone(&samples);
+        let handle = std::thread::Builder::new()
+            .name("glance-stage-peak".into())
+            .spawn(move || {
+                let started = Instant::now();
+                let mut alerted = false;
+                while !thread_stop.load(Ordering::Relaxed) {
+                    let elapsed_ms = started.elapsed().as_millis() as u64;
+                    let footprint_mb = procwatch::usage()
+                        .footprint
+                        .map_or(0.0, |bytes| bytes as f64 / (1024.0 * 1024.0));
+                    if !alerted && footprint_mb > threshold_mb {
+                        alerted = true;
+                        println!(
+                            "GATE_PEAK_ALERT stage={thread_stage} t_ms={elapsed_ms} footprint_mb={footprint_mb:.2} threshold_mb={threshold_mb:.2} baseline_mb={baseline_mb:.2}"
+                        );
+                    }
+                    if let Ok(mut samples) = thread_samples.lock() {
+                        samples.push(PeakSample {
+                            elapsed_ms,
+                            footprint_mb,
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(GATE_PEAK_SAMPLE_MS));
+                }
+            })
+            .ok();
+        Self {
+            stop,
+            samples,
+            stage,
+            handle,
+        }
+    }
+
+    /// Stops the sampler, computes the transient against `settled_mb`, and prints `GATE_PEAK`.
+    fn finish(self, settled_mb: f64) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle {
+            drop(handle.join());
+        }
+        let samples = self
+            .samples
+            .lock()
+            .map(|samples| samples.clone())
+            .unwrap_or_default();
+        let peak = StagePeak::from_samples(&samples, settled_mb);
+        println!("{}", peak.gate_line(&self.stage));
+    }
+}
+
+/// Reports the one-time startup transient separately from interaction stages: the first Metal
+/// device/pipeline/surface pool is paid once at launch and must never be read as compact or
+/// expanded retention.
+fn spawn_startup_peak_sampler() {
+    if let Err(err) = std::thread::Builder::new()
+        .name("glance-startup-peak".into())
+        .spawn(|| {
+            let window = Duration::from_millis(6200);
+            let started = Instant::now();
+            let mut samples = Vec::new();
+            while started.elapsed() < window {
+                if let Some(footprint) = procwatch::usage().footprint {
+                    samples.push(PeakSample {
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        footprint_mb: footprint as f64 / (1024.0 * 1024.0),
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(GATE_PEAK_SAMPLE_MS));
+            }
+            let settled_mb = samples
+                .last()
+                .map_or(0.0, |sample| sample.footprint_mb);
+            let peak = StagePeak::from_samples(&samples, settled_mb);
+            println!(
+                "GATE_STARTUP_PEAK peak_mb={:.2} t_peak_ms={} settled_mb={:.2} transient_mb={:.2} window_ms={} samples={} advisory=true",
+                peak.peak_mb,
+                peak.t_peak_ms,
+                peak.settled_mb,
+                peak.transient_mb,
+                window.as_millis(),
+                peak.samples,
+            );
+        })
+    {
+        eprintln!("failed to spawn startup peak sampler: {err}");
+    }
+}
+
+/// Long-session allocator soak (#64): env-gated `GLANCE_SOAK=1` run that replays the user's
+/// hover/tab/calendar/media/Settings pattern for a bounded duration and prints one
+/// `SOAK_CYCLE` line per cycle with the process footprint and live `malloc_zone_statistics`.
+///
+/// Advisory evidence only: it never asserts a ceiling and never runs together with the release
+/// gate. Background mode is implied, so no stage takes the keyboard or moves the cursor, and
+/// the overlay is collapsed for the last few seconds of every cycle so #63's GPU release runs.
+fn spawn_soak(
+    overlay: OverlayHandle<NotchShellState>,
+    app_handle: AppHandle<()>,
+    settings_slot: SettingsWindowSlot,
+) {
+    let thread_app = app_handle.clone();
+    if let Err(err) = std::thread::Builder::new()
+        .name("glance-soak".into())
+        .spawn(move || {
+            let minutes = std::env::var("GLANCE_SOAK_MINUTES")
+                .ok()
+                .and_then(|value| value.parse::<f64>().ok())
+                .unwrap_or(20.0)
+                .clamp(1.0, 180.0);
+            let cycle_ms = std::env::var("GLANCE_SOAK_CYCLE_MS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(24_000)
+                .clamp(5_000, 300_000);
+            let parked_ms = std::env::var("GLANCE_SOAK_PARKED_MS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(10_000)
+                .clamp(3_000, 120_000);
+            let cycles = ((minutes * 60_000.0) / cycle_ms as f64).ceil().max(1.0) as u64;
+            let pid = std::process::id();
+            let mb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+            let zone_mb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
+
+            // Let the one-time startup pools (Metal, AppKit, shader cache) settle before cycle 0,
+            // so the sweep measures interaction churn rather than launch transients.
+            std::thread::sleep(Duration::from_secs(8));
+            let started = Instant::now();
+            println!(
+                "SOAK_START pid={pid} minutes={minutes} cycle_ms={cycle_ms} cycles={cycles} allocator=system background=true"
+            );
+
+            let mut footprints = Vec::new();
+            let mut prev_cpu = procwatch::snapshot().map_or(0.0, |snap| snap.cpu_s);
+            let mut prev_t = Instant::now();
+
+            for cycle in 0..cycles {
+                let cycle_start = Instant::now();
+                let use_hover = cycle % 2 == 0;
+
+                // Hover-expand (even) / menu-bar toggle (odd), matching the user's reveal paths.
+                overlay.update(move |state, tx| {
+                    let event = if use_hover {
+                        PlatformEvent::PointerEnteredNotch
+                    } else {
+                        PlatformEvent::ToggleNotch
+                    };
+                    let _ = state.dispatch(event, tx);
+                });
+                std::thread::sleep(Duration::from_millis(900));
+
+                // Calendar: a new week snapshot on a week change (every third cycle, as a user
+                // browsing weeks would), otherwise just a day selection that reuses the loaded
+                // snapshot exactly like `SelectCalendarDay` does in the product.
+                if std::env::var_os("GLANCE_SOAK_NO_CALENDAR").is_none() {
+                    let selected_day = (cycle as usize) % DAYS_PER_WEEK;
+                    let refresh = cycle == 0 || cycle % 3 == 0;
+                    overlay.update(move |state, tx| {
+                        if refresh {
+                            let week_offset = ((cycle / 3) % 2) as i32;
+                            state.set_calendar_scene(
+                                CalendarAuthStatus::Authorized,
+                                Some(sample_calendar_scene_for_week(week_offset)),
+                                SCENE_NOW_UTC,
+                            );
+                            state.set_calendar_selected_day_scene(selected_day);
+                        } else {
+                            let _ = state.dispatch(
+                                PlatformEvent::SelectCalendarDay {
+                                    index: selected_day,
+                                },
+                                tx,
+                            );
+                        }
+                        let _ = state.dispatch(PlatformEvent::SelectTab(NotchTab::Home), tx);
+                    });
+                    std::thread::sleep(Duration::from_millis(450));
+                }
+
+                // Now/Shelf tab switches. The Shelf scene is populated once and re-populated
+                // every fifth cycle, not on every tab switch.
+                if std::env::var_os("GLANCE_SOAK_NO_SHELF").is_none() {
+                    let refresh = cycle % 5 == 0;
+                    let (shelf_items, shelf_thumbs) = sample_soak_shelf_scene();
+                    overlay.update(move |state, tx| {
+                        if refresh {
+                            state.set_shelf_scene(shelf_items, shelf_thumbs);
+                        }
+                        let _ = state.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf), tx);
+                    });
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+                overlay.update(|state, tx| {
+                    let _ = state.dispatch(PlatformEvent::SelectTab(NotchTab::Home), tx);
+                });
+                std::thread::sleep(Duration::from_millis(300));
+
+                // Media snapshot + a fresh 512x512 cover (alternating playing/paused).
+                let playing = cycle % 2 == 0;
+                overlay.update(move |state, tx| {
+                    let track = if playing {
+                        sample_playing_track()
+                    } else {
+                        sample_paused_track()
+                    };
+                    let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
+                });
+                std::thread::sleep(Duration::from_millis(250));
+                if std::env::var_os("GLANCE_SOAK_NO_ARTWORK").is_none() && (cycle % 2 == 0 || cycle < 2)
+                {
+                    let artwork = std::env::var("GLANCE_SOAK_ARTWORK")
+                        .ok()
+                        .and_then(|spec| {
+                            let paths = spec.split(':').collect::<Vec<_>>();
+                            let path = paths[(cycle as usize) % paths.len()];
+                            let encoded = std::fs::read(path).ok()?;
+                            glance_macos::artwork::decode_and_bound_artwork(&encoded).ok()
+                        })
+                        .or_else(|| sample_soak_artwork(176, cycle as u32 * 7));
+                    if let Some(artwork) = artwork {
+                        overlay.update(move |state, tx| {
+                            let _ = state.set_artwork(artwork, tx);
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(450));
+                }
+                if cycle % 5 == 4 {
+                    overlay.update(|state, tx| {
+                        let _ = state.dispatch(PlatformEvent::MediaPlaybackCleared, tx);
+                    });
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+
+                // Settings open -> every pane -> close, every fifth cycle (a few times a session).
+                let settings_every = std::env::var("GLANCE_SOAK_SETTINGS_EVERY")
+                    .ok()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(5)
+                    .clamp(1, 1000);
+                if cycle % settings_every == 0 {
+                    overlay.update(|state, tx| {
+                        let _ = state
+                            .dispatch(PlatformEvent::TrayAction(TrayAction::OpenSettings), tx);
+                    });
+                    let open_start = Instant::now();
+                    while open_start.elapsed() < Duration::from_secs(2) {
+                        if settings_status(&settings_slot).is_some_and(|status| status.is_ready()) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    std::thread::sleep(Duration::from_millis(350));
+                    for pane in 0..3usize {
+                        overlay.update(move |_state, _tx| {
+                            glance_macos::settings_window::qa_select_pane(pane);
+                        });
+                        std::thread::sleep(Duration::from_millis(450));
+                    }
+                    close_open_settings(&settings_slot);
+                    let close_start = Instant::now();
+                    while close_start.elapsed() < Duration::from_secs(4) {
+                        if SETTINGS_HOST_CLOSED.load(Ordering::Relaxed)
+                            && !settings_status(&settings_slot)
+                                .is_some_and(|status| status.is_open())
+                        {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+
+                // Collapse and hold parked long enough for #63's 3 s overlay-device release.
+                overlay.update(move |state, tx| {
+                    let event = if use_hover {
+                        PlatformEvent::PointerLeftNotch
+                    } else {
+                        PlatformEvent::ToggleNotch
+                    };
+                    let _ = state.dispatch(event, tx);
+                });
+                let parked_ms = if cycle % 4 == 0 { parked_ms + 4_000 } else { parked_ms };
+                std::thread::sleep(Duration::from_millis(parked_ms));
+
+                let now = Instant::now();
+                let snap = procwatch::snapshot().unwrap_or_default();
+                let dt = now.duration_since(prev_t).as_secs_f64();
+                let cpu_pct = if dt > 0.0 {
+                    ((snap.cpu_s - prev_cpu).max(0.0) / dt) * 100.0
+                } else {
+                    0.0
+                };
+                prev_cpu = snap.cpu_s;
+                prev_t = now;
+                let zones = glance_macos::memory::malloc_zone_samples();
+                let stats = overlay.surface_stats();
+                let footprint_mb = mb(snap.footprint);
+                footprints.push(footprint_mb);
+                println!(
+                    "SOAK_CYCLE cycle={cycle} t_s={:.1} cycle_ms={} footprint_mb={footprint_mb:.2} peak_mb={:.2} cpu_pct={cpu_pct:.3} threads={} fds={} heap_mb={:.2} default_inuse_mb={:.2} default_alloc_mb={:.2} default_frag_pct={:.1} all_inuse_mb={:.2} all_alloc_mb={:.2} all_frag_pct={:.1} blocks={} presents={} wakes={} ov_win={:?}",
+                    started.elapsed().as_secs_f64(),
+                    cycle_start.elapsed().as_millis(),
+                    mb(snap.footprint_peak),
+                    snap.threads.len(),
+                    snap.fds,
+                    snap.heap.as_ref().map_or(0.0, |heap| mb(heap.live.max(0) as u64)),
+                    zone_mb(zones.default_zone.size_in_use),
+                    zone_mb(zones.default_zone.size_allocated),
+                    zones.default_zone.frag_pct(),
+                    zone_mb(zones.all_zones.size_in_use),
+                    zone_mb(zones.all_zones.size_allocated),
+                    zones.all_zones.frag_pct(),
+                    zones.all_zones.blocks_in_use,
+                    stats.totals.presents,
+                    stats.totals.wakes,
+                    overlay.window_number(),
+                );
+
+                // Pad the cycle to its nominal length so the sweep covers a fixed wall-clock span.
+                let elapsed_ms = cycle_start.elapsed().as_millis() as u64;
+                if elapsed_ms < cycle_ms {
+                    std::thread::sleep(Duration::from_millis(cycle_ms - elapsed_ms));
+                }
+            }
+
+            // Final quiet settle: stop interacting and let #63's GPU release and the collapsed
+            // overlay's malloc pressure relief finish, then take the acceptance reading.
+            let final_ms = std::env::var("GLANCE_SOAK_FINAL_MS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(20_000)
+                .clamp(5_000, 120_000);
+            std::thread::sleep(Duration::from_millis(final_ms));
+            let settled_snap = procwatch::snapshot().unwrap_or_default();
+            let settled_zones = glance_macos::memory::malloc_zone_samples();
+            let settled_mb = mb(settled_snap.footprint);
+            println!(
+                "SOAK_SETTLED settle_ms={final_ms} footprint_mb={settled_mb:.2} peak_mb={:.2} heap_mb={:.2} default_inuse_mb={:.2} default_alloc_mb={:.2} default_frag_pct={:.1} all_inuse_mb={:.2} all_alloc_mb={:.2} all_frag_pct={:.1} blocks={} ov_win={:?}",
+                mb(settled_snap.footprint_peak),
+                settled_snap.heap.as_ref().map_or(0.0, |heap| mb(heap.live.max(0) as u64)),
+                zone_mb(settled_zones.default_zone.size_in_use),
+                zone_mb(settled_zones.default_zone.size_allocated),
+                settled_zones.default_zone.frag_pct(),
+                zone_mb(settled_zones.all_zones.size_in_use),
+                zone_mb(settled_zones.all_zones.size_allocated),
+                settled_zones.all_zones.frag_pct(),
+                settled_zones.all_zones.blocks_in_use,
+                overlay.window_number(),
+            );
+
+            let median = |values: &mut [f64]| -> f64 {
+                if values.is_empty() {
+                    return 0.0;
+                }
+                values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                values[values.len() / 2]
+            };
+            let mut first = footprints.iter().take(5).copied().collect::<Vec<_>>();
+            let first_mb = median(&mut first);
+            let max_mb = footprints.iter().copied().fold(0.0, f64::max);
+            let zones = glance_macos::memory::malloc_zone_samples();
+            println!(
+                "SOAK_DONE cycles={} seconds={:.1} first_mb={first_mb:.2} settled_mb={settled_mb:.2} drift_mb={:.2} max_mb={max_mb:.2} default_inuse_mb={:.2} default_alloc_mb={:.2} default_frag_pct={:.1} all_inuse_mb={:.2} all_alloc_mb={:.2} all_frag_pct={:.1}",
+                footprints.len(),
+                started.elapsed().as_secs_f64(),
+                settled_mb - first_mb,
+                zone_mb(zones.default_zone.size_in_use),
+                zone_mb(zones.default_zone.size_allocated),
+                zones.default_zone.frag_pct(),
+                zone_mb(zones.all_zones.size_in_use),
+                zone_mb(zones.all_zones.size_allocated),
+                zones.all_zones.frag_pct(),
+            );
+            std::thread::sleep(Duration::from_millis(150));
+            thread_app.quit();
+        })
+    {
+        eprintln!("failed to spawn malloc soak: {err}");
+        app_handle.quit();
+    }
+}
+
+/// The scene calendar shifted by `week_offset` weeks (0 current, 1 next), for soak renders.
+fn sample_calendar_scene_for_week(week_offset: i32) -> CalendarWeekSnapshot {
+    let base = sample_calendar_scene_snapshot();
+    if week_offset == 0 {
+        return base;
+    }
+    let shift = i64::from(week_offset) * 7 * 24 * 3_600;
+    let bounds = base
+        .days()
+        .iter()
+        .map(|day| CalendarDayBounds {
+            start_epoch_secs: day.start_epoch_secs() + shift,
+            end_epoch_secs: day.end_epoch_secs() + shift,
+            utc_offset_secs: day.utc_offset_secs(),
+            weekday_label: day.weekday_label().to_owned(),
+            date_label: day.date_label().to_owned(),
+        })
+        .collect::<Vec<_>>();
+    let mut items: Vec<CalendarItem> = Vec::new();
+    for day in base.days() {
+        for item in day.items() {
+            if items.iter().any(|seen| seen.id == item.id) {
+                continue;
+            }
+            items.push(CalendarItem {
+                start_epoch_secs: item.start_epoch_secs + shift,
+                end_epoch_secs: item.end_epoch_secs + shift,
+                ..item.clone()
+            });
+        }
+    }
+    let next_midnight = bounds
+        .last()
+        .map_or(SCENE_DAY_START_UTC + 24 * 3_600 + shift, |day| {
+            day.end_epoch_secs
+        });
+    CalendarWeekSnapshot::new(week_offset, next_midnight, bounds, items, SCENE_NOW_UTC)
+}
+
 /// Automated Apple M4 v1.0.0 footprint, idle CPU, Settings GPU release, and 10-cycle churn
 /// release-gate driver (`GLANCE_RELEASE_GATE=1`).
 ///
@@ -2987,7 +4288,7 @@ fn spawn_release_gate(
                 let ov_win = overlay.window_number();
                 let ov_surf = overlay.surface_description().is_some();
                 let stats = overlay.surface_stats();
-                let set_win = SETTINGS_VISIBLE.load(Ordering::Relaxed);
+                let set_win = settings_visible(&settings_slot);
                 println!(
                     "GATE_STAGE stage={stage} pid={pid} footprint_mb={:.2} peak_mb={:.2} resident_mb={:.2} fds={} heap_mb={:.2} art_b={} shelf_b={} ov_win={ov_win:?} ov_surf={ov_surf} set_win={set_win:?} pres={} redr={} wakes={} pace={}",
                     mb(snap.footprint),
@@ -3069,10 +4370,7 @@ fn spawn_release_gate(
             }
 
             let settings_ready = |slot: &SettingsWindowSlot| {
-                slot.lock()
-                    .ok()
-                    .and_then(|guard| guard.as_ref().map(|open| open.window.clone()))
-                    .is_some_and(|window| window.is_ready())
+                settings_status(slot).is_some_and(|status| status.is_ready())
             };
 
             let wait_for_settings_ready =
@@ -3113,7 +4411,7 @@ fn spawn_release_gate(
                             timing.first_frame_ms = Some(start.elapsed().as_millis() as u64);
                             timing.generation = SETTINGS_WINDOW_GENERATION.load(Ordering::Relaxed);
                         }
-                        if timing.displayed_ms.is_none() && settings_displayed_mb().is_some() {
+                        if timing.displayed_ms.is_none() && settings_displayed_mb(slot).is_some() {
                             timing.displayed_ms = Some(start.elapsed().as_millis() as u64);
                         }
                         if timing.first_frame_ms.is_some() && timing.displayed_ms.is_some() {
@@ -3125,7 +4423,7 @@ fn spawn_release_gate(
                 };
 
             let settings_slot_open = |slot: &SettingsWindowSlot| {
-                slot.lock().map(|guard| guard.is_some()).unwrap_or(false)
+                settings_status(slot).is_some_and(|status| status.is_open())
             };
 
             let last_settings_close_count =
@@ -3148,7 +4446,7 @@ fn spawn_release_gate(
                     "GATE_SETTINGS_HOST stage={stage} closed={} close_count={close_count} close_delta={close_delta} slot_open={} visible={} generation={} closed_ms={}",
                     SETTINGS_HOST_CLOSED.load(Ordering::Relaxed),
                     settings_slot_open(slot),
-                    SETTINGS_VISIBLE.load(Ordering::Relaxed),
+                    settings_visible(slot),
                     SETTINGS_WINDOW_GENERATION.load(Ordering::Relaxed),
                     closed_ms.map_or_else(|| String::from("timeout"), |ms| ms.to_string()),
                 );
@@ -3161,7 +4459,7 @@ fn spawn_release_gate(
             overlay.update(|state, tx| {
                 let _ = state.dispatch(PlatformEvent::FullscreenStateChanged(Vec::new()), tx);
             });
-            std::thread::sleep(Duration::from_millis(6500));
+            std::thread::sleep(Duration::from_millis(10500));
             let w0 = snap_now();
             let wt0 = Instant::now();
             std::thread::sleep(Duration::from_millis(2000));
@@ -3203,6 +4501,7 @@ fn spawn_release_gate(
             //    23.6–27.8 MB clean plateau), so the early 6 s reading is diagnostic only and
             //    the measured compact stage is the late settled plateau.
             let compact_start = Instant::now();
+            let compact_peak = StagePeakSampler::start("compact_music");
             let mut artwork_peak = 0u64;
             overlay.update(|state, tx| {
                 let _ = state.dispatch(PlatformEvent::FullscreenStateChanged(Vec::new()), tx);
@@ -3223,8 +4522,53 @@ fn spawn_release_gate(
             let (cm, compact_music_settlement) =
                 sample_settled("compact_music", compact_early_mb, compact_start);
             let compact_music_mb = mb(cm.footprint);
+            compact_peak.finish(compact_music_mb);
             checkpoint("compact_music", &cm);
             focus_probe.check("compact_music");
+
+            // 3b. Compact-playing live-media stage (#54): the native left wing must do all the
+            //     work. A settled compact pill with a playing track may arm at most one app wake
+            //     per displayed second, must present zero Rune/Metal frames, and must keep its
+            //     three synth bars in the window server. CPU is measured over the same window;
+            //     the outer gate applies the <0.05% ceiling on a quiet host.
+            std::thread::sleep(Duration::from_millis(1200));
+            let compact_play_s0 = overlay.surface_stats().totals;
+            let compact_play_n0 = glance_macos::media_time::media_time_overlay_stats();
+            let compact_play_p0 = snap_now();
+            let compact_play_started = Instant::now();
+            std::thread::sleep(Duration::from_secs(3));
+            let compact_play_seconds = compact_play_started.elapsed().as_secs_f64();
+            let compact_play_p1 = snap_now();
+            let compact_play_n1 = glance_macos::media_time::media_time_overlay_stats();
+            let compact_play_s1 = overlay.surface_stats().totals;
+            let compact_playing = snap_now();
+            checkpoint("compact_playing", &compact_playing);
+            focus_probe.check("compact_playing");
+            let compact_play_presents = compact_play_s1.presents.saturating_sub(compact_play_s0.presents);
+            let compact_play_redraws = compact_play_s1.redraws.saturating_sub(compact_play_s0.redraws);
+            let compact_play_wakes = compact_play_s1.wakes.saturating_sub(compact_play_s0.wakes);
+            let compact_play_updates = compact_play_n1.updates.saturating_sub(compact_play_n0.updates);
+            let compact_play_cpu_pct = if compact_play_seconds > 0.0 {
+                ((compact_play_p1.cpu_s - compact_play_p0.cpu_s).max(0.0) / compact_play_seconds)
+                    * 100.0
+            } else {
+                0.0
+            };
+            let compact_play_timer = glance_macos::media_time::compact_timer_armed();
+            let compact_play_ok = compact_play_n1.compact
+                && compact_play_n1.visible
+                && compact_play_n1.synth_animating == 3
+                && compact_play_presents == 0
+                && compact_play_wakes <= compact_play_seconds.ceil() as u64 + 2
+                && compact_play_updates + 1 >= compact_play_seconds.floor() as u64
+                && compact_play_timer;
+            println!(
+                "GATE_COMPACT_PLAYING stage=compact_playing seconds={compact_play_seconds:.2} presents={compact_play_presents} redraws={compact_play_redraws} wakes={compact_play_wakes} updates={compact_play_updates} timer={compact_play_timer} synth_bars={} compact={} visible={} idle_cpu_pct={compact_play_cpu_pct:.4} footprint_mb={:.2} ok={compact_play_ok}",
+                compact_play_n1.synth_animating,
+                compact_play_n1.compact,
+                compact_play_n1.visible,
+                mb(compact_playing.footprint),
+            );
 
             // 4. Expanded Notch with Home + Shelf populated thumbnails. The expanded reveal pays
             //    its own first-surface graphics pool; keep the legacy 9.4 s reading as evidence
@@ -3233,6 +4577,7 @@ fn spawn_release_gate(
             //    track plays (the native 1 Hz media-time layer adds no Rune frames), so the
             //    scene stays valid through the late sample without pausing it.
             let expanded_start = Instant::now();
+            let expanded_peak = StagePeakSampler::start("expanded");
             let mut shelf_peak = 0u64;
             overlay.update(|state, tx| {
                 let _ = state.dispatch(PlatformEvent::ToggleNotch, tx);
@@ -3253,8 +4598,58 @@ fn spawn_release_gate(
             let (ex, expanded_settlement) =
                 sample_settled("expanded", expanded_early_mb, expanded_start);
             let expanded_mb = mb(ex.footprint);
+            expanded_peak.finish(expanded_mb);
             checkpoint("expanded", &ex);
             focus_probe.check("expanded");
+
+            // 4b. Hover-scoped Cmd+V proof (#60). The expanded reveal above came from
+            //     ToggleNotch, whose pointer is elsewhere, so it never claimed the shortcut.
+            //     A synthetic pointer entry on the already-expanded notch must now run the
+            //     hover registration path: background mode drops the registration (never the
+            //     user's chord), no native grab survives, and no overlay keys are requested.
+            //     Leaving releases it exactly once; the hover evidence is asserted per stage
+            //     and again in GATE_HOTKEYS.
+            let hover_suppressed_before = SUPPRESSED_PASTE_SHORTCUTS.load(Ordering::Relaxed);
+            let hover_forwarded_before = FORWARDED_PASTE_SHORTCUTS.load(Ordering::Relaxed);
+            let hover_keys_before = FORWARDED_KEY_REQUESTS.load(Ordering::Relaxed);
+            let hover_peak = StagePeakSampler::start("hover");
+            overlay.update(|state, tx| {
+                let _ = state.dispatch(PlatformEvent::PointerEnteredNotch, tx);
+            });
+            let hover_enter_wait = Instant::now();
+            while hover_enter_wait.elapsed() < Duration::from_millis(600)
+                && SUPPRESSED_PASTE_SHORTCUTS.load(Ordering::Relaxed) == hover_suppressed_before
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            overlay.update(|state, tx| {
+                let _ = state.dispatch(PlatformEvent::PointerLeftNotch, tx);
+            });
+            // Give the UI thread a beat to apply the release before sampling the mirror.
+            std::thread::sleep(Duration::from_millis(160));
+            let hover_evidence = HoverPasteStageEvidence {
+                suppressed: SUPPRESSED_PASTE_SHORTCUTS
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(hover_suppressed_before),
+                forwarded: FORWARDED_PASTE_SHORTCUTS
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(hover_forwarded_before),
+                registered: SHELF_PASTE_SHORTCUT_REGISTERED.load(Ordering::Relaxed),
+            };
+            let hover_keys_forwarded = FORWARDED_KEY_REQUESTS
+                .load(Ordering::Relaxed)
+                .saturating_sub(hover_keys_before);
+            let hover_paste_ok = hover_evidence.passed() && hover_keys_forwarded == 0;
+            println!(
+                "GATE_HOVER_PASTE stage=hover_paste suppressed={} forwarded={} registered={} keys_forwarded={hover_keys_forwarded} passed={hover_paste_ok}",
+                hover_evidence.suppressed, hover_evidence.forwarded, hover_evidence.registered,
+            );
+            checkpoint("hover_paste", &snap_now());
+            focus_probe.check("hover_paste");
+            hover_peak.finish(procwatch::usage().footprint.map_or(0.0, mb));
+            if !hover_paste_ok {
+                RELEASE_GATE_FAILED.store(true, Ordering::Relaxed);
+            }
 
             // 5. Collapse to WarmDormant briefly so the 680x220 surface drops cleanly, then park
             //    into DeepDormant, open lazy frameless Settings on Memory tab, close it, and
@@ -3264,6 +4659,10 @@ fn spawn_release_gate(
                 let _ = state.dispatch(PlatformEvent::EscapePressed, tx);
             });
             std::thread::sleep(Duration::from_millis(120));
+            println!(
+                "GATE_COMPACT_TIMER stage=compact_cleared armed={}",
+                glance_macos::media_time::compact_timer_armed()
+            );
             overlay.update(|state, tx| {
                 let _ = state.dispatch(PlatformEvent::ForceDeepDormant, tx);
             });
@@ -3273,10 +4672,15 @@ fn spawn_release_gate(
             std::thread::sleep(Duration::from_millis(400));
             let before_settings = snap_now();
             checkpoint("deep_dormant_pre_settings", &before_settings);
+            println!(
+                "GATE_COMPACT_TIMER stage=deep_dormant_pre_settings armed={}",
+                glance_macos::media_time::compact_timer_armed()
+            );
             focus_probe.check("deep_dormant_pre_settings");
 
             let settings_open_start = Instant::now();
             focus_probe.check("settings_open_request");
+            let settings_open_peak = StagePeakSampler::start("settings_open");
             overlay.update(|state, tx| {
                 let _ = state.dispatch(PlatformEvent::TrayAction(TrayAction::OpenMemoryMonitor), tx);
             });
@@ -3311,8 +4715,10 @@ fn spawn_release_gate(
             let (during_settings, settings_open_settlement) =
                 sample_settled("settings_open", settings_early_mb, settings_open_start);
             let settings_open_mb = mb(during_settings.footprint);
-            let settings_displayed_mb = settings_displayed_mb();
-            let settings_idle_no_timer = !SETTINGS_PENDING_TIMER.load(Ordering::Relaxed);
+            settings_open_peak.finish(settings_open_mb);
+            let settings_displayed_mb = settings_displayed_mb(&settings_slot);
+            let settings_idle_no_timer = settings_status(&settings_slot)
+                .is_some_and(|status| !status.has_pending_timer());
             let settings_cpu_t0 = snap_now();
             let settings_cpu_clock = Instant::now();
             std::thread::sleep(Duration::from_millis(1000));
@@ -3331,6 +4737,7 @@ fn spawn_release_gate(
                 None => println!("GATE_SETTINGS_DISPLAY displayed_mb=measuring"),
             }
 
+            let settings_close_peak = StagePeakSampler::start("settings_close");
             close_open_settings(&settings_slot);
             wait_for_settings_closed(&settings_slot, "settings_closed");
             focus_probe.check("settings_closed_hook");
@@ -3338,17 +4745,22 @@ fn spawn_release_gate(
             glance_macos::memory::trim_malloc_zones();
             std::thread::sleep(Duration::from_millis(500));
             let after_settings = snap_now();
+            settings_close_peak.finish(mb(after_settings.footprint));
             let settings_first_delta_mb =
                 mb(after_settings.footprint) - mb(before_settings.footprint);
             checkpoint("settings_closed", &after_settings);
+            println!(
+                "GATE_COMPACT_TIMER stage=settings_closed armed={}",
+                glance_macos::media_time::compact_timer_armed()
+            );
             focus_probe.check("settings_closed");
 
-            // Second open of the lazily recreated Settings window. Every open pays Rune's
-            // App/Runtime + glyph atlas + AppKit scaffolding now, so this is the warm refill
-            // path (#29/#36) rather than a retained-runtime hover; measure its reopen latency
-            // and the same late settled plateau as the first open.
+            // Second open of the native Settings window. The window, its AppKit views and its
+            // observers are recreated lazily, so this is the warm refill path; measure its
+            // reopen latency and the same late settled plateau as the first open.
             let settings_warm_start = Instant::now();
             focus_probe.check("settings_open_warm_request");
+            let settings_open_warm_peak = StagePeakSampler::start("settings_open_warm");
             overlay.update(|state, tx| {
                 let _ = state.dispatch(PlatformEvent::TrayAction(TrayAction::OpenMemoryMonitor), tx);
             });
@@ -3380,8 +4792,10 @@ fn spawn_release_gate(
             let (during_settings_warm, settings_open_warm_settlement) =
                 sample_settled("settings_open_warm", settings_warm_early_mb, settings_warm_start);
             let settings_open_warm_mb = mb(during_settings_warm.footprint);
+            settings_open_warm_peak.finish(settings_open_warm_mb);
             checkpoint("settings_open_warm", &during_settings_warm);
             focus_probe.check("settings_open_warm");
+            let settings_close_warm_peak = StagePeakSampler::start("settings_closed_warm");
             close_open_settings(&settings_slot);
             wait_for_settings_closed(&settings_slot, "settings_closed_warm");
             focus_probe.check("settings_closed_warm_hook");
@@ -3389,18 +4803,20 @@ fn spawn_release_gate(
             glance_macos::memory::trim_malloc_zones();
             std::thread::sleep(Duration::from_millis(400));
             let after_settings_warm = snap_now();
+            settings_close_warm_peak.finish(mb(after_settings_warm.footprint));
             let settings_closed_delta_mb =
                 mb(after_settings_warm.footprint) - mb(after_settings.footprint);
             checkpoint("settings_closed_warm", &after_settings_warm);
             focus_probe.check("settings_closed_warm");
 
             // Post-warmup baseline for the 10-cycle leak measurement: one full cycle has already
-            // paid every one-time allocation (Metal pools, Settings runtime, Rune atlases).
+            // paid every one-time allocation (Metal pools, AppKit/WindowServer caches).
             let mut churn_baseline_mb = mb(after_settings_warm.footprint);
             let mut churn_baseline_fds = i64::from(after_settings_warm.fds);
 
             // 6. 10-cycle churn: expand + artwork + shelf thumbnails + Settings open/close + DeepDormant!
             for cycle in 0..10u32 {
+                let churn_peak = StagePeakSampler::start(format!("churn_{cycle}"));
                 overlay.update(move |state, tx| {
                     let _ = state.dispatch(PlatformEvent::ToggleNotch, tx);
                     let _ = state.dispatch(
@@ -3433,7 +4849,7 @@ fn spawn_release_gate(
                     });
                     let open_wait = Instant::now();
                     while open_wait.elapsed() < Duration::from_secs(2) {
-                        let ready = SETTINGS_VISIBLE.load(Ordering::Relaxed);
+                        let ready = settings_visible(&settings_slot);
                         if ready {
                             break;
                         }
@@ -3468,6 +4884,7 @@ fn spawn_release_gate(
                     churn_baseline_fds = i64::from(baseline.fds);
                 }
                 let cyc_snap = snap_now();
+                churn_peak.finish(mb(cyc_snap.footprint));
                 let cyc_stats = overlay.surface_stats();
                 println!(
                     "GATE_CYCLE cycle={cycle} had_settings={} footprint_mb={:.2} heap_mb={:.2} fds={} ov_win={:?} set_win={:?} pres={} pace={}",
@@ -3476,7 +4893,7 @@ fn spawn_release_gate(
                     cyc_snap.heap.as_ref().map_or(0.0, |h| mb(h.live.max(0) as u64)),
                     cyc_snap.fds,
                     overlay.window_number(),
-                    SETTINGS_VISIBLE.load(Ordering::Relaxed),
+                    settings_visible(&settings_slot),
                     cyc_stats.totals.presents,
                     cyc_stats.pacing,
                 );
@@ -3511,6 +4928,10 @@ fn spawn_release_gate(
             std::thread::sleep(Duration::from_millis(800));
             let final_snap = snap_now();
             checkpoint("post_churn_deep_dormant", &final_snap);
+            println!(
+                "GATE_COMPACT_TIMER stage=post_churn_deep_dormant armed={}",
+                glance_macos::media_time::compact_timer_armed()
+            );
             focus_probe.check("post_churn_deep_dormant");
 
             let deep_dormant_final_mb = mb(final_snap.footprint);
@@ -3519,11 +4940,81 @@ fn spawn_release_gate(
             let fd_delta = i64::from(final_snap.fds) - churn_baseline_fds;
             let settings_host_released_after_churn = SETTINGS_HOST_CLOSED.load(Ordering::Relaxed);
 
-            // 7. Same-turn close→reopen proof. The close request is queued and the reopen is
-            //    queued as soon as the Rune close hook releases the slot, without the multi-second
-            //    gate wait. Rune has not necessarily dropped the finished host yet; the
-            //    generation-qualified key must let the new host start anyway, and the new host
-            //    must reach its first frame.
+            // 6b. Fast churn: ten reveal + Settings cycles inside ten seconds, with no 10 s rest
+            //     between them, so the driver pool's reclaim window cannot hide steady-state
+            //     growth. The outer gate captures `/usr/bin/footprint` at each cycle line and
+            //     reports Malloc Small deltas as advisory evidence (no new ceiling is enforced).
+            let fast_churn_start = Instant::now();
+            let fast_churn_baseline = snap_now();
+            println!(
+                "GATE_CHURN_FAST_BASELINE footprint_mb={:.2} fds={}",
+                mb(fast_churn_baseline.footprint),
+                fast_churn_baseline.fds,
+            );
+            for cycle in 0..10u32 {
+                let cycle_start = Instant::now();
+                overlay.update(|state, tx| {
+                    let _ = state.dispatch(PlatformEvent::ToggleNotch, tx);
+                });
+                std::thread::sleep(Duration::from_millis(120));
+                overlay.update(|state, tx| {
+                    let _ = state.dispatch(PlatformEvent::TrayAction(TrayAction::OpenSettings), tx);
+                });
+                let open_wait = Instant::now();
+                while open_wait.elapsed() < Duration::from_millis(900) {
+                    if settings_ready(&settings_slot) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                std::thread::sleep(Duration::from_millis(60));
+                close_open_settings(&settings_slot);
+                let close_wait = Instant::now();
+                while close_wait.elapsed() < Duration::from_millis(900) {
+                    if SETTINGS_HOST_CLOSED.load(Ordering::Relaxed)
+                        && !settings_slot_open(&settings_slot)
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                overlay.update(|state, tx| {
+                    let _ = state.dispatch(PlatformEvent::MediaPlaybackCleared, tx);
+                    let _ = state.dispatch(PlatformEvent::EscapePressed, tx);
+                    let _ = state.dispatch(PlatformEvent::ForceDeepDormant, tx);
+                });
+                wait_for_overlay_parked(&overlay);
+                let cycle_snap = snap_now();
+                println!(
+                    "GATE_CHURN_FAST cycle={cycle} elapsed_ms={} footprint_mb={:.2} heap_mb={:.2} fds={} set_win={} ov_win={:?}",
+                    cycle_start.elapsed().as_millis(),
+                    mb(cycle_snap.footprint),
+                    cycle_snap.heap.as_ref().map_or(0.0, |h| mb(h.live.max(0) as u64)),
+                    cycle_snap.fds,
+                    settings_visible(&settings_slot),
+                    overlay.window_number(),
+                );
+            }
+            let fast_churn_seconds = fast_churn_start.elapsed().as_secs_f64();
+            let fast_churn_end = snap_now();
+            println!(
+                "GATE_CHURN_FAST_SUMMARY cycles=10 seconds={fast_churn_seconds:.3} within_10s={} footprint_mb={:.2}",
+                fast_churn_seconds < 10.0,
+                mb(fast_churn_end.footprint),
+            );
+            std::thread::sleep(Duration::from_secs(10));
+            let fast_churn_rest = snap_now();
+            println!(
+                "GATE_CHURN_FAST_REST footprint_mb={:.2} fds={}",
+                mb(fast_churn_rest.footprint),
+                fast_churn_rest.fds,
+            );
+            last_settings_close_count.set(SETTINGS_HOST_CLOSE_COUNT.load(Ordering::Relaxed));
+
+            // 7. Same-turn close→reopen proof. The close request is dispatched to the main
+            //    thread and the reopen is queued as soon as the close callback releases the slot,
+            //    without the multi-second gate wait. The generation-qualified status must let
+            //    the new native window start immediately and reach its first frame.
             let rapid_first_start = Instant::now();
             focus_probe.check("rapid_open_request");
             overlay.update(|state, tx| {
@@ -3580,6 +5071,119 @@ fn spawn_release_gate(
             close_open_settings(&settings_slot);
             wait_for_settings_closed(&settings_slot, "rapid_reopen_closed");
             focus_probe.check("rapid_reopen_closed");
+
+            // 8. Advisory reveal latency (#63): synthetic hover → first grow frame with the
+            //    retained warm surface, then after the product's own short GPU release. The
+            //    wake trace timestamps are the product's, so no cursor is moved and no extra
+            //    thread or timer is involved. This is evidence only; it never fails the gate.
+            const REVEAL_TRIALS: usize = 5;
+            focus_probe.check("reveal_latency_start");
+            let mut warm_latency_ms = Vec::with_capacity(REVEAL_TRIALS);
+            let mut release_latency_ms = Vec::with_capacity(REVEAL_TRIALS);
+            let mut release_parked = 0usize;
+            overlay.update(|state, tx| {
+                let _ = state.dispatch(PlatformEvent::MediaPlaybackCleared, tx);
+                let _ = state.dispatch(PlatformEvent::PointerLeftNotch, tx);
+                let _ = state.dispatch(PlatformEvent::EscapePressed, tx);
+            });
+            std::thread::sleep(Duration::from_millis(250));
+            // A DeepDormant gate may have parked the surface before this stage; wake once and
+            // collapse to the retained WarmDormant shell the warm trials measure.
+            if overlay.window_number().is_none() {
+                overlay.update(|state, tx| {
+                    let _ = state.dispatch(PlatformEvent::ToggleNotch, tx);
+                });
+                std::thread::sleep(Duration::from_millis(700));
+                overlay.update(|state, tx| {
+                    let _ = state.dispatch(PlatformEvent::EscapePressed, tx);
+                    let _ = state.dispatch(PlatformEvent::PointerLeftNotch, tx);
+                });
+                std::thread::sleep(Duration::from_millis(350));
+            }
+
+            for _ in 0..REVEAL_TRIALS {
+                // Warm path: the release deadline is three seconds, so a one-second quiet
+                // window keeps the retained device.
+                let before = latest_wake_sample(&overlay).map(|sample| sample.entered_at);
+                overlay.update(|state, tx| {
+                    let _ = state.dispatch(PlatformEvent::PointerEnteredNotch, tx);
+                });
+                let started = Instant::now();
+                let mut sample = None;
+                while started.elapsed() < Duration::from_millis(1200) {
+                    if let Some(candidate) = latest_wake_sample(&overlay)
+                        && before != Some(candidate.entered_at)
+                        && candidate.first_frame_at.is_some()
+                    {
+                        sample = Some(candidate);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if let Some(sample) = sample
+                    && let Some(first_frame) = sample.first_frame_at
+                {
+                    warm_latency_ms.push((first_frame - sample.entered_at) * 1000.0);
+                }
+                overlay.update(|state, tx| {
+                    let _ = state.dispatch(PlatformEvent::EscapePressed, tx);
+                    let _ = state.dispatch(PlatformEvent::PointerLeftNotch, tx);
+                });
+                std::thread::sleep(Duration::from_millis(1100));
+            }
+
+            for _ in 0..REVEAL_TRIALS {
+                // Release path: collapse, let the product's short timer hide and drop the
+                // device, then hover exactly as a user would after the idle window.
+                overlay.update(|state, tx| {
+                    let _ = state.dispatch(PlatformEvent::EscapePressed, tx);
+                    let _ = state.dispatch(PlatformEvent::PointerLeftNotch, tx);
+                });
+                let wait = Instant::now();
+                while wait.elapsed() < Duration::from_secs(5) && overlay.window_number().is_some() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if overlay.window_number().is_none() {
+                    release_parked += 1;
+                }
+                let before = latest_wake_sample(&overlay).map(|sample| sample.entered_at);
+                overlay.update(|state, tx| {
+                    let _ = state.dispatch(PlatformEvent::PointerEnteredNotch, tx);
+                });
+                let started = Instant::now();
+                let mut sample = None;
+                while started.elapsed() < Duration::from_millis(1500) {
+                    if let Some(candidate) = latest_wake_sample(&overlay)
+                        && before != Some(candidate.entered_at)
+                        && candidate.first_frame_at.is_some()
+                    {
+                        sample = Some(candidate);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                if let Some(sample) = sample
+                    && let Some(first_frame) = sample.first_frame_at
+                {
+                    release_latency_ms.push((first_frame - sample.entered_at) * 1000.0);
+                }
+                overlay.update(|state, tx| {
+                    let _ = state.dispatch(PlatformEvent::EscapePressed, tx);
+                    let _ = state.dispatch(PlatformEvent::PointerLeftNotch, tx);
+                });
+                std::thread::sleep(Duration::from_millis(350));
+            }
+            let warm_p50 = latency_percentile(warm_latency_ms.clone(), 50.0);
+            let warm_p95 = latency_percentile(warm_latency_ms.clone(), 95.0);
+            let release_p50 = latency_percentile(release_latency_ms.clone(), 50.0);
+            let release_p95 = latency_percentile(release_latency_ms.clone(), 95.0);
+            let extra_p95 = release_p95 - warm_p95;
+            println!(
+                "GATE_REVEAL_LATENCY warm_p50_ms={warm_p50:.2} warm_p95_ms={warm_p95:.2} release_p50_ms={release_p50:.2} release_p95_ms={release_p95:.2} extra_p95_ms={extra_p95:.2} warm_trials={} release_trials={} release_parked={release_parked}/{REVEAL_TRIALS} advisory=true",
+                warm_latency_ms.len(),
+                release_latency_ms.len(),
+            );
+            focus_probe.check("reveal_latency_end");
             focus_probe.finish();
 
             let metrics = ReleaseGateMetrics {
@@ -3613,9 +5217,18 @@ fn spawn_release_gate(
             println!(
                 "GATE_KEYS forwarded={forwarded_key_requests} suppressed={suppressed_key_requests} unchanged={key_requests_ok}"
             );
+            let forwarded_paste_shortcuts = FORWARDED_PASTE_SHORTCUTS.load(Ordering::Relaxed);
+            let suppressed_paste_shortcuts = SUPPRESSED_PASTE_SHORTCUTS.load(Ordering::Relaxed);
+            let paste_shortcut_registered = SHELF_PASTE_SHORTCUT_REGISTERED.load(Ordering::Relaxed);
+            let paste_shortcuts_ok = forwarded_paste_shortcuts == 0
+                && suppressed_paste_shortcuts > 0
+                && !paste_shortcut_registered;
+            println!(
+                "GATE_HOTKEYS forwarded={forwarded_paste_shortcuts} suppressed={suppressed_paste_shortcuts} registered={paste_shortcut_registered} unchanged={paste_shortcuts_ok}"
+            );
             let memory_passed = result.passed_for(gate_mode);
             let focus_ok = focus_probe.unchanged();
-            let passed = memory_passed && focus_ok && key_requests_ok;
+            let passed = memory_passed && focus_ok && key_requests_ok && paste_shortcuts_ok;
             let certified = gate_mode.certifies_memory() && passed;
             let settings_displayed_label = metrics
                 .settings_displayed_mb
@@ -3697,6 +5310,9 @@ fn spawn_release_gate(
 }
 
 fn main() {
+    if harness_active("release-gate") && std::env::var_os("GLANCE_RELEASE_GATE").is_some() {
+        spawn_startup_peak_sampler();
+    }
     let headless = rune::is_headless();
     rune::run_windows_with(RunOptions { accessory: true }, move |_displays| {
         if headless {
@@ -3704,13 +5320,6 @@ fn main() {
                 .accessory()
                 .gpu_backend(GpuBackend::Metal)
                 .windowless();
-            let settings_app = App::new(settings_app_spec())
-                .keep_running()
-                .release_gpu_when_closed()
-                .gpu_backend(GpuBackend::Metal)
-                .on_close(settings_ui::on_close)
-                .on_visibility(settings_ui::on_visibility);
-
             let notch_spec: AnyWindowSpec = WindowSpec::from_app("notch", app)
                 .options(WindowOptions {
                     transparent: true,
@@ -3718,26 +5327,12 @@ fn main() {
                     ..Default::default()
                 })
                 .boxed();
-
-            let settings_spec: AnyWindowSpec = WindowSpec::from_app("settings", settings_app)
-                .options(WindowOptions {
-                    visible: false,
-                    min_size: Some(SETTINGS_WINDOW_SIZE),
-                    max_size: Some(SETTINGS_WINDOW_SIZE),
-                    resizable: false,
-                    ..Default::default()
-                })
-                .boxed();
-
-            return vec![notch_spec, settings_spec];
+            return vec![notch_spec];
         }
 
-        // Native macOS runtime: ultra-lean windowless root host + notch overlay.
-        // Settings is NOT instantiated at startup (0 MB RAM, 0 MB GPU). The live window opens
-        // lazily with `.release_gpu_when_closed()` and without `.keep_running()`: closing it
-        // finishes the Rune Host/Runtime and immediately releases its NSWindow, CAMetalLayer,
-        // 5.76 MB IOSurface, and Metal device. The headless factory below is separate and keeps
-        // its window for scene/snapshot tooling.
+        // Native macOS runtime: ultra-lean windowless root host + notch overlay. Settings is a
+        // native AppKit window created lazily by `glance_macos::settings_window`; it never
+        // creates a Rune host, Metal device or surface.
         let mut root_app = App::new(native_root_app_spec())
             .accessory()
             .gpu_backend(GpuBackend::Metal)
@@ -3760,57 +5355,5 @@ fn main() {
 
     if RELEASE_GATE_FAILED.load(Ordering::Relaxed) {
         std::process::exit(1);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rune::{Env, Runtime};
-
-    #[test]
-    fn settings_window_keys_are_unique_for_every_lazy_recreate() {
-        let counter = AtomicU64::new(0);
-        let first = next_settings_window_key(&counter);
-        let second = next_settings_window_key(&counter);
-        assert_eq!(first, "settings-1");
-        assert_eq!(second, "settings-2");
-        assert_ne!(
-            first, second,
-            "a same-turn reopen must not reuse the key of the host Rune has not dropped yet"
-        );
-    }
-
-    #[test]
-    fn settings_close_hook_releases_the_slot_and_marks_the_host_closed() {
-        let slot: SettingsWindowSlot = Arc::new(Mutex::new(None));
-        ACTIVE_SETTINGS_SLOT.with(|active| *active.borrow_mut() = Some(Arc::clone(&slot)));
-        let app = App::new(settings_app_spec()).handle();
-        let window = rune::open_window(WindowSpec::from_app(
-            "settings-test",
-            App::new(settings_app_spec()),
-        ));
-        SETTINGS_VISIBLE.store(true, Ordering::Relaxed);
-        SETTINGS_HOST_CLOSED.store(false, Ordering::Relaxed);
-        *slot.lock().expect("settings slot") = Some(OpenSettingsWindow { app, window });
-
-        let mut rt = Runtime::new(
-            SettingsWindowState::default(),
-            settings_ui::view,
-            SETTINGS_WINDOW_SIZE,
-            Env::new(true, 2.0),
-        );
-        rt.update(on_settings_close);
-
-        assert!(
-            slot.lock().expect("settings slot").is_none(),
-            "the close hook must release the AppHandle/WindowHandle slot"
-        );
-        assert!(
-            SETTINGS_HOST_CLOSED.load(Ordering::Relaxed),
-            "the close hook must mark the Host/Runtime released for the gate"
-        );
-        assert!(!SETTINGS_VISIBLE.load(Ordering::Relaxed));
-        ACTIVE_SETTINGS_SLOT.with(|active| *active.borrow_mut() = None);
     }
 }

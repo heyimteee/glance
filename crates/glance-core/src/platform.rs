@@ -6,7 +6,7 @@ use rune_core::machine::Attempt;
 use crate::battery::BatterySnapshot;
 use crate::calendar::{CalendarAuthStatus, CalendarWeekSnapshot};
 use crate::config::AppConfig;
-use crate::display::{DisplayFullscreenState, DisplayGeometry};
+use crate::display::{DisplayFullscreenState, DisplayGeometry, Rect};
 use crate::drop::DropZone;
 use crate::machine::NotchTab;
 use crate::media::{DecodedArtwork, MediaCommand, MediaProvider, MediaTrack};
@@ -26,6 +26,9 @@ pub enum TimerKind {
     HoverLeave,
     /// Quiet window in `WarmDormant` before parking the Metal surface in `DeepDormant`.
     DeepDormant,
+    /// Short idle window in `WarmDormant` before releasing the overlay GPU device while the
+    /// shell stays warm and cache-warm for the next reveal.
+    GpuRelease,
     /// One-shot midnight day-rollover wake to refresh the loaded Calendar week.
     CalendarMidnightRollover,
     /// Short idle grace window after playback pauses before returning CompactPill to Dormant.
@@ -121,6 +124,9 @@ pub enum PlatformEvent {
     SetCloseFence { fenced: bool },
     /// Explicit request to park the Metal surface and trim ephemeral caches immediately.
     ForceDeepDormant,
+    /// The Settings window became visible (`true`) or closed (`false`). While it is open it
+    /// shares the overlay's Rune `Gpu`, so releasing the overlay device cannot free the
+    /// driver pool; the short release waits until Settings closes.
     /// A previously scheduled one-shot timer fired with its fencing [`Attempt`].
     TimerFired { kind: TimerKind, attempt: Attempt },
     /// An action dispatched from the native macOS menu bar status item (or shortcut).
@@ -164,10 +170,19 @@ pub enum PlatformEvent {
     /// creates Shelf entries and asks the macOS adapter for security-scoped bookmarks and
     /// thumbnails; the original files are never moved or deleted.
     ShelfFilesPasted { paths: Vec<PathBuf> },
+    /// One clipboard image was materialized into the content-addressed drop cache. `path` is
+    /// the cache file; `display_name` is the human title ("Screenshot" or "Pasted Image") that
+    /// must replace the cache hash in the Shelf.
+    ShelfImagePasted { path: PathBuf, display_name: String },
     /// The user pressed `Cmd+V` in Shelf keyboard mode; the platform adapter should read the
-    /// general pasteboard (file URLs first, plain text as the fallback) and answer with
-    /// [`Self::ShelfFilesPasted`] or [`Self::ShelfTextsPasted`].
+    /// general pasteboard (file URLs first, image data second, plain text as the fallback) and
+    /// answer with [`Self::ShelfFilesPasted`], [`Self::ShelfImagePasted`],
+    /// [`Self::ShelfTextsPasted`], or a bounded rejection.
     ShelfPasteRequested,
+    /// The scoped system-wide `Cmd+V` shortcut fired. It is only live while the notch is
+    /// hover-expanded; the core switches to the Shelf tab and asks for the same bounded
+    /// pasteboard read, without taking keyboard focus.
+    ShelfPasteHotkeyPressed,
     /// The user pressed `Cmd+C` in Shelf keyboard mode; the platform adapter should write the
     /// selected Shelf payload to the general pasteboard.
     ShelfCopyRequested,
@@ -180,6 +195,16 @@ pub enum PlatformEvent {
     ShelfQuickLookClosed { resume_keys: bool },
     /// A Shelf row was clicked/selected (enters Shelf keyboard mode in #45).
     SelectShelfItem { id: String },
+    /// Mouse-down on a Shelf tile. Selects an unselected tile before its drag-out starts, but
+    /// keeps an existing multi-selection when the pressed tile is already in it, as AppKit
+    /// tables do, so dragging a selected tile can carry the whole selection.
+    PressShelfItem { id: String },
+    /// The user Cmd-clicked a Shelf row: toggle it in the ordered selection.
+    ToggleShelfSelection { id: String },
+    /// The user Shift-clicked a Shelf row: select the range from the anchor to this row.
+    ExtendShelfSelection { id: String },
+    /// The user pressed ⌫/⌦ in Shelf keyboard mode: remove every selected entry in one pass.
+    RemoveShelfSelection,
     /// macOS worker finished resolving canonical path, file size, and security-scoped bookmark.
     ShelfItemPrepared {
         id: String,
@@ -187,6 +212,8 @@ pub enum PlatformEvent {
         bookmark_b64: Option<String>,
         file_size: u64,
         is_dir: bool,
+        /// Friendly, symlink-free hard link created for a pasted image's drag-out/copy.
+        export_path: Option<PathBuf>,
     },
     /// A staged file was missing or invalid during background preparation and should be removed.
     ShelfItemInvalidated { id: String },
@@ -220,8 +247,22 @@ pub enum PlatformEvent {
     ShareCancelled { session_id: u64 },
     /// Active macOS sharing session failed (`didFailToShareItems:error:` or unavailable).
     ShareFailed { session_id: u64, reason: String },
-    /// Active media metadata or playback state arrived from a native provider.
+    /// Active media metadata or playback state arrived already anchored at local receipt.
+    ///
+    /// Used by native providers and by receipt-aged adapter snapshots without a provider
+    /// measurement instant; the position is advanced by local capture latency before
+    /// dispatch. Keeps the receipt-age stale-backward guard.
     MediaPlaybackUpdated(MediaTrack),
+    /// Active media metadata/state arrived with an explicit provider measurement age.
+    ///
+    /// `measured_age_secs` is the wall-clock age of the provider's measurement instant at
+    /// receipt; `receipt_latency_secs` is the local capture-to-receipt latency. The position
+    /// is not pre-advanced: the clock applies playing-time and authority rules itself.
+    MediaPlaybackObserved {
+        track: MediaTrack,
+        measured_age_secs: f64,
+        receipt_latency_secs: f64,
+    },
     /// Active media session ended or player quit.
     MediaPlaybackCleared,
     /// One media provider's session ended while other sources may remain active.
@@ -235,6 +276,16 @@ pub enum PlatformEvent {
         command: MediaCommand,
         now_secs: f64,
     },
+}
+
+/// One selected Shelf payload in a single general-pasteboard write (`Cmd+C`).
+///
+/// Files carry their real path plus any persisted security-scoped bookmark so the adapter can
+/// resolve a moved original; text snippets stay exact UTF-8.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShelfClipboardItem {
+    File(ShareFileSpec),
+    Text(String),
 }
 
 /// Commands emitted by Glance's core state machine across the `PlatformBridge` seam.
@@ -257,10 +308,18 @@ pub enum PlatformCommand {
     EnterWarmDormant,
     /// Enter Tier 0b Deep Dormant: hide overlay & park/release Metal surface, panel, and GPU.
     ParkGpuSurface,
+    /// Release the overlay GPU device after a short idle while staying in `WarmDormant`: hide
+    /// the zero-alpha panel, drop its Rune surface/renderer/device, and keep the runtime's
+    /// caches warm for the next reveal. The next hover prewarms a fresh device during the
+    /// hover delay.
+    ReleaseGpuSurface,
     /// Flush ephemeral artwork/thumbnail/staging caches on Deep Dormant entry or manual trim.
     TrimEphemeralCaches,
     /// Enable or disable the passive global top-edge hover & drag wake monitor.
     SetPassiveEdgeMonitor { enabled: bool },
+    /// Restrict passive hover and the click-through boundary to this exact screen rect while
+    /// the compact pill is shown; `None` restores the top-edge notch band.
+    SetPassiveEdgeFocus(Option<Rect>),
     /// Enter the overlay's explicit keyboard mode without application activation: the
     /// nonactivating panel takes the keys (`KeyPolicy::Explicit`) and Escape reaches it.
     ///
@@ -270,6 +329,10 @@ pub enum PlatformCommand {
     /// Leave the overlay's explicit keyboard mode and resign the panel key. The previous app
     /// was never activated, so its key window returns without a click.
     ReleaseOverlayKeys,
+    /// Claim (`true`) or release (`false`) the temporary system-wide `Cmd+V` shortcut that
+    /// belongs to a hover-expanded notch. Registration never takes keyboard focus; it only
+    /// routes the chord to the Shelf while the pointer is over the open notch.
+    SetShelfPasteShortcut { enabled: bool },
     /// Schedule a one-shot attempt-fenced timer (zero polling when idle).
     ScheduleTimer {
         kind: TimerKind,
@@ -294,6 +357,11 @@ pub enum PlatformCommand {
     RequestCalendarAccess,
     /// Query one week of events & due reminders off the main thread.
     RefreshCalendar { week_offset_weeks: i32 },
+    /// Re-read TCC authorization without instantiating or touching an `EKEventStore`.
+    ///
+    /// Emitted when the notch expands (or a store change is observed) while access is not
+    /// granted, so a grant made in System Settings is picked up without a relaunch.
+    RecheckCalendarAuth,
     /// Persist a reminder's toggled completion state in EventKit.
     SetReminderCompleted { id: String, completed: bool },
     /// Tear down EventKit store & observer when Calendar is disabled.
@@ -306,22 +374,23 @@ pub enum PlatformCommand {
     /// [`crate::shelf::SHELF_TEXT_MAX_BYTES`]). The adapter answers with
     /// [`PlatformEvent::ShelfFilesPasted`] or [`PlatformEvent::ShelfTextsPasted`].
     ReadShelfPasteboard,
-    /// Write exact plain UTF-8 text to the general pasteboard (`Cmd+C` on a selected snippet).
-    WritePasteboardText { text: String },
-    /// Write staged files to the general pasteboard as real `public.file-url` + `public.url`
-    /// representations, with the path as the `public.utf8-plain-text` fallback for text-only
-    /// targets (`Cmd+C` on a selected file).
-    WritePasteboardFiles { items: Vec<ShareFileSpec> },
-    /// Open the native `QLPreviewPanel` for one selected Shelf entry. File entries preview
-    /// through their security-scoped URL; text entries preview through a bounded temporary
-    /// `.txt` that is removed when the panel closes.
-    PreviewShelfItem { entry: Box<ShelfEntry> },
+    /// Write every selected Shelf payload to the general pasteboard in one clear + write:
+    /// files as real `public.file-url` + `public.url` representations (path fallback for
+    /// text-only targets), text snippets as `public.utf8-plain-text` items, in selection order.
+    WritePasteboardSelection { items: Vec<ShelfClipboardItem> },
+    /// Open the native `QLPreviewPanel` for every selected Shelf entry, in selection order. File
+    /// entries preview through their security-scoped URL; each text entry previews through its
+    /// own bounded temporary `.txt`, all removed when the panel closes.
+    PreviewShelfItems { entries: Vec<ShelfEntry> },
     /// Resolve canonical path, create a security-scoped `NSURL` bookmark, and kick off an
     /// epoch-fenced async QuickLook thumbnail (`<= 96×96` RGBA8) for a newly dropped file.
     PrepareShelfItem {
         id: String,
         path: PathBuf,
         epoch: u64,
+        /// Human file name to expose on drag-out/copy when the entry has a friendly title
+        /// (pasted images). `None` keeps the real path and file name.
+        export_name: Option<String>,
     },
     /// Lazily generate an epoch-fenced `<= 96×96` QuickLook thumbnail for an existing staged item.
     RequestShelfThumbnail {
@@ -380,12 +449,14 @@ pub struct FakePlatform {
     surface_warm: bool,
     prewarm_requests: u32,
     passive_edge_monitor_enabled: bool,
+    passive_edge_focus: Option<Rect>,
     overlay_input: OverlayInputMode,
     overlay_size: Option<(f32, f32)>,
     overlay_display_id: Option<u32>,
     cache_trim_count: u32,
     exclude_from_capture: bool,
     menu_bar_icon_visible: bool,
+    shelf_paste_shortcut_registered: bool,
     saved_configs: Vec<AppConfig>,
     saved_shelf_snapshots: Vec<Vec<ShelfEntry>>,
     last_opened_settings_tab: Option<SettingsTab>,
@@ -409,12 +480,14 @@ impl FakePlatform {
             surface_warm: false,
             prewarm_requests: 0,
             passive_edge_monitor_enabled: false,
+            passive_edge_focus: None,
             overlay_input: OverlayInputMode::None,
             overlay_size: None,
             overlay_display_id: None,
             cache_trim_count: 0,
             exclude_from_capture: false,
             menu_bar_icon_visible: true,
+            shelf_paste_shortcut_registered: false,
             saved_configs: Vec::new(),
             saved_shelf_snapshots: Vec::new(),
             last_opened_settings_tab: None,
@@ -456,6 +529,10 @@ impl FakePlatform {
         self.passive_edge_monitor_enabled
     }
 
+    pub const fn passive_edge_focus(&self) -> Option<Rect> {
+        self.passive_edge_focus
+    }
+
     pub const fn overlay_input(&self) -> OverlayInputMode {
         self.overlay_input
     }
@@ -490,6 +567,11 @@ impl FakePlatform {
 
     pub const fn menu_bar_icon_visible(&self) -> bool {
         self.menu_bar_icon_visible
+    }
+
+    /// Whether the fake backend currently holds the scoped `Cmd+V` registration.
+    pub const fn shelf_paste_shortcut_registered(&self) -> bool {
+        self.shelf_paste_shortcut_registered
     }
 
     pub fn saved_configs(&self) -> &[AppConfig] {
@@ -565,17 +647,28 @@ impl PlatformBridge for FakePlatform {
                 self.gpu_parked = true;
                 self.surface_warm = false;
             }
+            PlatformCommand::ReleaseGpuSurface => {
+                self.overlay_visible = false;
+                self.gpu_parked = true;
+                self.surface_warm = false;
+            }
             PlatformCommand::TrimEphemeralCaches => {
                 self.cache_trim_count = self.cache_trim_count.saturating_add(1);
             }
             PlatformCommand::SetPassiveEdgeMonitor { enabled } => {
                 self.passive_edge_monitor_enabled = *enabled;
             }
+            PlatformCommand::SetPassiveEdgeFocus(focus) => {
+                self.passive_edge_focus = *focus;
+            }
             PlatformCommand::SetExcludeFromCapture { excluded } => {
                 self.exclude_from_capture = *excluded;
             }
             PlatformCommand::SetMenuBarIconVisible { visible } => {
                 self.menu_bar_icon_visible = *visible;
+            }
+            PlatformCommand::SetShelfPasteShortcut { enabled } => {
+                self.shelf_paste_shortcut_registered = *enabled;
             }
             PlatformCommand::SaveConfig(cfg) => {
                 self.saved_configs.push((**cfg).clone());
@@ -595,12 +688,12 @@ impl PlatformBridge for FakePlatform {
             PlatformCommand::RequestOverlayKeys
             | PlatformCommand::ReleaseOverlayKeys
             | PlatformCommand::ReadShelfPasteboard
-            | PlatformCommand::WritePasteboardText { .. }
-            | PlatformCommand::WritePasteboardFiles { .. }
-            | PlatformCommand::PreviewShelfItem { .. }
+            | PlatformCommand::WritePasteboardSelection { .. }
+            | PlatformCommand::PreviewShelfItems { .. }
             | PlatformCommand::InitCalendar
             | PlatformCommand::RequestCalendarAccess
             | PlatformCommand::RefreshCalendar { .. }
+            | PlatformCommand::RecheckCalendarAuth
             | PlatformCommand::SetReminderCompleted { .. }
             | PlatformCommand::ShutdownCalendar
             | PlatformCommand::PrepareShelfItem { .. }

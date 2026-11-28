@@ -6,13 +6,16 @@ set -euo pipefail
 # required macOS 14+ TCC usage descriptions.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="1.2.0"
+VERSION="1.3.0"
 APP_NAME="Glance"
 BUNDLE_ID="com.heyimteee.glance"
 DIST_DIR="${ROOT_DIR}/dist"
 APP_DIR="${DIST_DIR}/${APP_NAME}.app"
 TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
 BIN_PATH="${TARGET_DIR}/release/glance-app"
+# LaunchServices applies LSEnvironment to Finder/Login Item launches. The gate exports the
+# same value when it execs the binary directly, so both paths measure the shipped allocator.
+MALLOC_SPACE_EFFICIENT="${GLANCE_MALLOC_SPACE_EFFICIENT:-1}"
 ICON_SRC="${ROOT_DIR}/assets/app-icon.png"
 ADAPTER_SRC="${ROOT_DIR}/vendor/mediaremote-adapter"
 ADAPTER_DEST="${APP_DIR}/Contents/Resources/MediaRemoteAdapter"
@@ -107,6 +110,11 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
     <string>${APP_NAME}</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
+    <key>LSEnvironment</key>
+    <dict>
+        <key>MallocSpaceEfficient</key>
+        <string>${MALLOC_SPACE_EFFICIENT}</string>
+    </dict>
     <key>CFBundleShortVersionString</key>
     <string>${VERSION}</string>
     <key>CFBundleVersion</key>

@@ -7,13 +7,15 @@ use glance_macos::drop::{
 const EPS: f32 = 0.01;
 
 #[test]
-fn dormant_and_expanded_panel_points_map_into_the_same_expanded_canvas() {
+fn dormant_compact_and_expanded_panel_points_map_into_the_same_expanded_canvas() {
     let layout = DropLayout::default();
 
-    // A 260 pt warm-dormant panel is centered inside the 680 pt canvas.
-    let (x, y) = canvas_point(0.0, 0.0, 260.0, 44.0, true, &layout);
-    assert!((x - 210.0).abs() <= EPS);
-    assert!(y.abs() <= EPS);
+    // #53: every phase uses the same 680 pt panel, so a point maps identically after a resize.
+    let (x, y) = canvas_point(340.0, 20.0, 680.0, 44.0, true, &layout);
+    assert!((x - 340.0).abs() <= EPS);
+    assert!((y - 20.0).abs() <= EPS);
+
+    // The half-width compensation remains generic for any narrower legacy panel.
     let (x, y) = canvas_point(130.0, 20.0, 260.0, 44.0, true, &layout);
     assert!((x - 340.0).abs() <= EPS);
     assert!((y - 20.0).abs() <= EPS);
@@ -35,8 +37,13 @@ fn appkit_view_points_route_to_the_shared_zones_in_both_flip_directions() {
         Some(DropZone::Shelf)
     );
     assert_eq!(
-        target_at_view_point(&layout, 560.0, 60.0, 680.0, 220.0, true).zone,
+        target_at_view_point(&layout, 134.0, 115.0, 680.0, 220.0, true).zone,
         Some(DropZone::AirDrop)
+    );
+    assert_eq!(
+        target_at_view_point(&layout, 217.0, 115.0, 680.0, 220.0, true).zone,
+        None,
+        "the gap between the AirDrop column and the tray is neutral"
     );
     assert_eq!(
         target_at_view_point(&layout, 340.0, 30.0, 680.0, 220.0, true).zone,

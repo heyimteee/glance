@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Automated Apple M4 v1.2.0 memory footprint, idle CPU, Settings GPU release, and 10-cycle
+# Automated Apple M4 v1.3.0 memory footprint, idle CPU, Settings GPU release, and 10-cycle
 # churn release gate against the real bundled `dist/Glance.app/Contents/MacOS/Glance`.
 # Cross-checks `procwatch::snapshot()` against macOS `/usr/bin/footprint --pid <pid>`.
 # Settings, compact and expanded are measured on the settled late plateau (>= 14 s, two readings
@@ -14,23 +14,26 @@ set -euo pipefail
 #   --functional (default)  runs every stage in Background mode and reports all memory
 #                           evidence; no memory ceiling or settle plateau is certified.
 #   --final                 the quiet-host release acceptance; every ceiling must pass.
-# Both modes assert GATE_FOCUS/GATE_CURSOR unchanged, zero forwarded overlay key requests, and
-# background show-only Settings.
+# Both modes assert GATE_FOCUS/GATE_CURSOR unchanged, zero forwarded overlay key requests,
+# zero forwarded hover-paste shortcut registrations, and background show-only Settings.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_BIN="${ROOT_DIR}/dist/Glance.app/Contents/MacOS/Glance"
+APP_BIN="${GLANCE_APP_BIN:-${ROOT_DIR}/dist/Glance.app/Contents/MacOS/Glance}"
 VERBOSE=0
 REBUILD=0
 MODE=functional
+SOAK_MINUTES="${GLANCE_SOAK_MINUTES:-20}"
 
 for arg in "$@"; do
   case "${arg}" in
     --functional) MODE=functional ;;
     --final) MODE=final ;;
+    --soak) MODE=soak ;;
+    --soak-minutes=*) SOAK_MINUTES="${arg#--soak-minutes=}" ;;
     --verbose) VERBOSE=1 ;;
     --build) REBUILD=1 ;;
     *)
-      echo "usage: $0 [--functional|--final] [--build] [--verbose]" >&2
+      echo "usage: $0 [--functional|--final|--soak [--soak-minutes=N]] [--build] [--verbose]" >&2
       exit 2
       ;;
   esac
@@ -41,14 +44,122 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 
-if [[ "${MODE}" == "final" ]]; then
-  echo "==> FINAL mode: quiet-host release acceptance with every v1 ceiling."
+if [[ "${MODE}" == "soak" ]]; then
+  echo "==> SOAK mode: ${SOAK_MINUTES} min long-session malloc soak (advisory evidence only)."
 else
-  echo "==> FUNCTIONAL mode: all stages, memory evidence only (not release certification)."
+  if [[ "${MODE}" == "final" ]]; then
+    echo "==> FINAL mode: quiet-host release acceptance with every v1 ceiling."
+  else
+    echo "==> FUNCTIONAL mode: all stages, memory evidence only (not release certification)."
+  fi
 fi
 
 if [[ "${REBUILD}" -eq 1 ]] || [[ ! -x "${APP_BIN}" ]]; then
   "${ROOT_DIR}/scripts/bundle-macos.sh"
+fi
+
+# One numeric footprint column (MB) by exact category name; the soak's advisory cross-check.
+soak_fp_column_mb() {
+  local file="$1" category="$2"
+  [[ -f "${file}" ]] || { echo "n/a"; return 0; }
+  awk -v cat="${category}" '
+    {
+      name = $8
+      for (i = 9; i <= NF; i++) name = name " " $i
+      if (name == cat) {
+        v = $1; u = $2;
+        if (u == "GB") v *= 1024; else if (u == "KB") v /= 1024;
+        printf "%.2f", v; found = 1; exit
+      }
+    }
+    END { if (!found) printf "n/a" }
+  ' "${file}"
+}
+
+# Advisory long-session malloc soak (#64): replays the user's hover/tab/calendar/media/Settings
+# pattern for N minutes and prints the app's per-cycle `SOAK_CYCLE` zone statistics plus an
+# exact `/usr/bin/footprint` Malloc Small / owned-graphics reading per cycle. No ceiling is
+# enforced; the soak is evidence for future allocator work.
+run_malloc_soak() {
+  local minutes="$1"
+  local log fp_dir app_pid caffeinate_pid="" seen=0 total line cycle
+  if [[ -n "${GLANCE_SOAK_KEEP_DIR:-}" ]]; then
+    mkdir -p "${GLANCE_SOAK_KEEP_DIR}"
+    log="${GLANCE_SOAK_KEEP_DIR}/soak.log"
+    fp_dir="${GLANCE_SOAK_KEEP_DIR}/footprint"
+    mkdir -p "${fp_dir}"
+    : >"${log}"
+  else
+    log="$(mktemp "${TMPDIR:-/tmp}/glance-soak.XXXXXX.log")"
+    fp_dir="$(mktemp -d "${TMPDIR:-/tmp}/glance-soak-fp.XXXXXX")"
+  fi
+  if command -v caffeinate >/dev/null 2>&1; then
+    caffeinate -di &
+    caffeinate_pid=$!
+  fi
+  MallocSpaceEfficient="${MallocSpaceEfficient:-1}" \
+    GLANCE_SOAK=1 GLANCE_BACKGROUND=1 GLANCE_SOAK_MINUTES="${minutes}" \
+    GLANCE_SOAK_ARTWORK="${ROOT_DIR}/assets/app-icon.png:${ROOT_DIR}/assets/logo.png" \
+    "${APP_BIN}" --glance-harness=soak >"${log}" 2>&1 &
+  app_pid=$!
+  echo "==> Malloc soak pid=${app_pid} minutes=${minutes} (per-cycle /usr/bin/footprint sampling)"
+  local rows="${fp_dir}/rows.txt"
+  : > "${rows}"
+  while kill -0 "${app_pid}" 2>/dev/null; do
+    if [[ -f "${log}" ]]; then
+      total="$(wc -l < "${log}" | tr -d ' ')"
+      if (( total > seen )); then
+        tail -n +$((seen + 1)) "${log}" | head -n $((total - seen)) > "${fp_dir}/new.txt"
+        while IFS= read -r line; do
+          case "${line}" in
+            SOAK_START*) echo "${line}" ;;
+            SOAK_DONE*) echo "${line}" ;;
+            SOAK_SETTLED*)
+              echo "${line}"
+              /usr/bin/footprint --pid "${app_pid}" >"${fp_dir}/settled.txt" 2>&1 || true
+              echo "SOAK_SETTLED_FOOTPRINT malloc_small_mb=$(soak_fp_column_mb "${fp_dir}/settled.txt" 'Malloc Small') owned_graphics_mb=$(soak_fp_column_mb "${fp_dir}/settled.txt" 'Owned physical footprint (unmapped) (graphics)')"
+              ;;
+            SOAK_CYCLE*)
+              echo "${line}"
+              cycle="$(printf '%s\n' "${line}" | sed -n 's/.*cycle=\([0-9]*\).*/\1/p')"
+              /usr/bin/footprint --pid "${app_pid}" >"${fp_dir}/cycle-${cycle}.txt" 2>&1 || true
+              local malloc_small gfx zone_line
+              malloc_small="$(soak_fp_column_mb "${fp_dir}/cycle-${cycle}.txt" 'Malloc Small')"
+              gfx="$(soak_fp_column_mb "${fp_dir}/cycle-${cycle}.txt" 'Owned physical footprint (unmapped) (graphics)')"
+              zone_line="$(grep -m1 'DefaultMallocZone_' "${fp_dir}/cycle-${cycle}.txt" || true)"
+              echo "SOAK_FOOTPRINT cycle=${cycle} malloc_small_mb=${malloc_small} owned_graphics_mb=${gfx} ${zone_line}"
+              printf '%s %s %s\n' "${cycle}" "${malloc_small}" "${gfx}" >>"${rows}"
+              ;;
+          esac
+        done <"${fp_dir}/new.txt"
+        seen="${total}"
+      fi
+    fi
+    sleep 0.1
+  done
+  set +e
+  wait "${app_pid}"
+  local soak_exit=$?
+  set -e
+  [[ -n "${caffeinate_pid}" ]] && kill "${caffeinate_pid}" 2>/dev/null || true
+  echo ""
+  echo "=== Soak Malloc Small / owned graphics per cycle (advisory) ==="
+  awk '{ if ($2 != "n/a") { if (first == "") first = $2; last = $2; if (max == "" || $2 > max) max = $2 } } END { printf "SOAK_FOOTPRINT_SUMMARY malloc_small_first_mb=%s malloc_small_last_mb=%s malloc_small_max_mb=%s\n", (first == "" ? "n/a" : first), (last == "" ? "n/a" : last), (max == "" ? "n/a" : max) }' "${rows}"
+  grep '^SOAK_DONE ' "${log}" || echo "  (missing SOAK_DONE: soak ended early)"
+  if [[ "${soak_exit}" -ne 0 ]]; then
+    echo "  SOAK FAILED (exit=${soak_exit}); log tail:" >&2
+    tail -n 20 "${log}" >&2
+  fi
+  if [[ -z "${GLANCE_SOAK_KEEP_DIR:-}" ]]; then
+    rm -f "${log}"
+    rm -rf "${fp_dir}"
+  fi
+  return "${soak_exit}"
+}
+
+if [[ "${MODE}" == "soak" ]]; then
+  run_malloc_soak "${SOAK_MINUTES}"
+  exit $?
 fi
 
 prune_rust_artifacts() {
@@ -62,7 +173,7 @@ LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/glance-release-gate.XXXXXX.log")"
 FP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/glance-footprint.XXXXXX")"
 trap 'rm -f "${LOG_FILE}"; rm -rf "${FP_DIR}"; prune_rust_artifacts' EXIT
 
-echo "==> Running Apple M4 v1.2.0 memory release gate (${MODE}) against ${APP_BIN}..."
+echo "==> Running Apple M4 v1.3.0 memory release gate (${MODE}) against ${APP_BIN}..."
 
 # Keep display/idle sleep awake during automated gate sampling so macOS battery App Nap /
 # display dim does not stall Apple Silicon AGXMetalG16G background pool reclamation.
@@ -76,10 +187,17 @@ trap '[[ -n "${CAFFEINATE_PID}" ]] && kill "${CAFFEINATE_PID}" 2>/dev/null || tr
 # Run Glance.app in automated gate mode, reading checkpoints live to run `/usr/bin/footprint`.
 # Background mode is explicit and also implied by GLANCE_RELEASE_GATE; `GLANCE_GATE_MODE`
 # selects functional evidence vs the final quiet-host certification.
-GLANCE_BACKGROUND=1 GLANCE_RELEASE_GATE=1 GLANCE_GATE_MODE="${MODE}" GLANCE_GATE_HOLD_MS=1200 "${APP_BIN}" >"${LOG_FILE}" 2>&1 &
+# Direct exec must measure the same allocator Finder/Login Item get from LSEnvironment.
+# An explicit MallocSpaceEfficient in the caller's environment wins.
+MallocSpaceEfficient="${MallocSpaceEfficient:-1}" \
+  GLANCE_BACKGROUND=1 GLANCE_RELEASE_GATE=1 GLANCE_GATE_MODE="${MODE}" GLANCE_GATE_HOLD_MS=1200 \
+  "${APP_BIN}" --glance-harness=release-gate >"${LOG_FILE}" 2>&1 &
 APP_PID=$!
 
 SAMPLED_STAGES=""
+PEAK_STAGES=""
+CHURN_FAST_SEEN=""
+CHURN_FAST_PIDS=""
 while kill -0 "${APP_PID}" 2>/dev/null; do
   if [[ -f "${LOG_FILE}" ]]; then
     while IFS= read -r line; do
@@ -92,9 +210,46 @@ while kill -0 "${APP_PID}" 2>/dev/null; do
           fi
         fi
       fi
+      # Stage-local peak crossing: capture the category breakdown while the transient is live.
+      if [[ "${line}" == GATE_PEAK_ALERT\ * ]]; then
+        stage="$(echo "${line}" | sed -n 's/.*stage=\([^ ]*\).*/\1/p')"
+        if [[ -n "${stage}" ]] && [[ "${PEAK_STAGES}" != *" ${stage} "* ]]; then
+          PEAK_STAGES="${PEAK_STAGES} ${stage} "
+          if kill -0 "${APP_PID}" 2>/dev/null; then
+            /usr/bin/footprint --pid "${APP_PID}" >"${FP_DIR}/peak-${stage}.txt" 2>&1 || true
+          fi
+        fi
+      fi
+      # Fast churn: capture Malloc Small after every cycle, in parallel with the app, so the
+      # 10-cycle loop itself stays under 10 s.
+      if [[ "${line}" == GATE_CHURN_FAST_BASELINE\ * ]]; then
+        if [[ "${CHURN_FAST_SEEN}" != *"|baseline|"* ]] && kill -0 "${APP_PID}" 2>/dev/null; then
+          CHURN_FAST_SEEN="${CHURN_FAST_SEEN}|baseline|"
+          /usr/bin/footprint --pid "${APP_PID}" >"${FP_DIR}/churn-fast-baseline.txt" 2>&1 &
+          CHURN_FAST_PIDS="${CHURN_FAST_PIDS} $!"
+        fi
+      fi
+      if [[ "${line}" == GATE_CHURN_FAST\ * ]]; then
+        cycle="$(echo "${line}" | sed -n 's/^GATE_CHURN_FAST cycle=\([0-9]*\).*/\1/p')"
+        if [[ -n "${cycle}" ]] && [[ "${CHURN_FAST_SEEN}" != *"|${cycle}|"* ]] && kill -0 "${APP_PID}" 2>/dev/null; then
+          CHURN_FAST_SEEN="${CHURN_FAST_SEEN}|${cycle}|"
+          /usr/bin/footprint --pid "${APP_PID}" >"${FP_DIR}/churn-fast-${cycle}.txt" 2>&1 &
+          CHURN_FAST_PIDS="${CHURN_FAST_PIDS} $!"
+        fi
+      fi
+      if [[ "${line}" == GATE_CHURN_FAST_REST\ * ]]; then
+        if [[ "${CHURN_FAST_SEEN}" != *"|rest|"* ]] && kill -0 "${APP_PID}" 2>/dev/null; then
+          CHURN_FAST_SEEN="${CHURN_FAST_SEEN}|rest|"
+          /usr/bin/footprint --pid "${APP_PID}" >"${FP_DIR}/churn-fast-rest.txt" 2>&1 &
+          CHURN_FAST_PIDS="${CHURN_FAST_PIDS} $!"
+        fi
+      fi
     done < "${LOG_FILE}"
   fi
-  sleep 0.25
+  sleep 0.05
+done
+for churn_pid in ${CHURN_FAST_PIDS}; do
+  wait "${churn_pid}" 2>/dev/null || true
 done
 
 set +e
@@ -118,6 +273,7 @@ sed -n 's/^GATE_STAGE stage=\([a-z_]*\) .*footprint_mb=\([0-9.]*\).*/\1 \2/p' "$
 # and the graphics variants never alias each other.
 fp_column_mb() {
   local file="$1" category="$2" col="${3:-1}"
+  [[ -f "${file}" ]] || { echo "n/a"; return 0; }
   awk -v cat="${category}" -v col="${col}" '
     {
       name = $8
@@ -150,8 +306,36 @@ emit_settle_categories() {
   echo "GATE_SETTLE_CATEGORY stage=${stage} phys_footprint_mb=${fp:-n/a} iosurface_mb=${ios} ioaccelerator_mb=${acc} ioaccelerator_reclaimable_mb=${acc_recl} owned_graphics_dirty_mb=${gfx} owned_graphics_reclaimable_mb=${gfx_recl} malloc_small_mb=${malloc_small}"
 }
 
+# DefaultMallocZone fragmentation percentage from the malloc-zone table (`50%` -> `50`).
+fp_malloc_zone_frag_pct() {
+  local file="$1"
+  [[ -f "${file}" ]] || { echo "n/a"; return 0; }
+  awk '/DefaultMallocZone_/ { gsub("%", "", $9); print $9; found = 1; exit } END { if (!found) print "n/a" }' "${file}"
+}
+
+# First-crossing category evidence for a stage peak. This is advisory: no peak ceiling is
+# enforced yet (the leader sets them with the user after the memory fixes land).
+emit_peak_categories() {
+  local stage="$1"
+  local file="${FP_DIR}/peak-${stage}.txt"
+  if [[ ! -f "${file}" ]]; then
+    echo "GATE_PEAK_CATEGORY stage=${stage} capture=missing"
+    return 0
+  fi
+  local fp ios acc acc_recl gfx gfx_recl malloc_small frag
+  fp="$(sed -n 's/.*Physical footprint: *\([0-9][0-9.]*\)M.*/\1/p' "${file}" | head -n 1)"
+  ios="$(fp_column_mb "${file}" 'IOSurface')"
+  acc="$(fp_column_mb "${file}" 'IOAccelerator (graphics)' 1)"
+  acc_recl="$(fp_column_mb "${file}" 'IOAccelerator (graphics)' 5)"
+  gfx="$(fp_column_mb "${file}" 'Owned physical footprint (unmapped) (graphics)' 1)"
+  gfx_recl="$(fp_column_mb "${file}" 'Owned physical footprint (unmapped) (graphics)' 5)"
+  malloc_small="$(fp_column_mb "${file}" 'Malloc Small')"
+  frag="$(fp_malloc_zone_frag_pct "${file}")"
+  echo "GATE_PEAK_CATEGORY stage=${stage} phys_footprint_mb=${fp:-n/a} iosurface_mb=${ios} ioaccelerator_mb=${acc} ioaccelerator_reclaimable_mb=${acc_recl} owned_graphics_dirty_mb=${gfx} owned_graphics_reclaimable_mb=${gfx_recl} malloc_small_mb=${malloc_small} default_malloc_zone_frag_pct=${frag}"
+}
+
 CROSSCHECK_FAILED=0
-for stage in warm_dormant deep_dormant compact_music compact_music_warm expanded deep_dormant_pre_settings settings_open settings_open_warm settings_closed settings_closed_warm post_churn_deep_dormant; do
+for stage in warm_dormant deep_dormant compact_music compact_playing compact_music_warm expanded deep_dormant_pre_settings settings_open settings_open_warm settings_closed settings_closed_warm post_churn_deep_dormant; do
   if [[ -f "${FP_DIR}/${stage}.txt" ]]; then
     summary="$(grep -E 'phys_footprint:' "${FP_DIR}/${stage}.txt" | head -n 1 || true)"
     fp_mb="$(sed -n 's/.*phys_footprint: \([0-9][0-9]*\) MB.*/\1/p' "${FP_DIR}/${stage}.txt" | head -n 1)"
@@ -168,7 +352,7 @@ for stage in warm_dormant deep_dormant compact_music compact_music_warm expanded
     case "${stage}" in
       warm_dormant) ceiling=22 ;;
       deep_dormant) ceiling=18 ;;
-      compact_music|compact_music_warm) ceiling=30 ;;
+      compact_music|compact_music_warm|compact_playing) ceiling=30 ;;
       expanded) ceiling=46 ;;
       settings_open|settings_open_warm) ceiling=55 ;;
       settings_closed|settings_closed_warm|post_churn_deep_dormant) ceiling=30 ;;
@@ -211,7 +395,7 @@ done
 
 echo ""
 echo "=== Settled Category Diagnostic ==="
-for stage in warm_dormant deep_dormant compact_music_early compact_music expanded_early expanded settings_open_early settings_open settings_open_warm_early settings_open_warm post_churn_deep_dormant; do
+for stage in warm_dormant deep_dormant compact_music_early compact_music compact_playing expanded_early expanded settings_open_early settings_open settings_open_warm_early settings_open_warm post_churn_deep_dormant; do
   emit_settle_categories "${stage}"
 done
 if grep -q "^GATE_HOST_BASELINE " "${LOG_FILE}"; then
@@ -219,6 +403,53 @@ if grep -q "^GATE_HOST_BASELINE " "${LOG_FILE}"; then
 else
   echo "  (missing GATE_HOST_BASELINE: host deep/warm baseline not recorded)" >&2
 fi
+
+# v1.3 memory spike: stage-local peaks and the fast churn are reported as advisory evidence.
+# They are deliberately NOT ceilings yet; the leader sets those with the user after the fixes.
+echo ""
+echo "=== Stage Peak (advisory, no ceiling enforced) ==="
+if grep -q "^GATE_STARTUP_PEAK " "${LOG_FILE}"; then
+  grep "^GATE_STARTUP_PEAK " "${LOG_FILE}"
+else
+  echo "  (missing GATE_STARTUP_PEAK: startup transient not captured)"
+fi
+if grep -q "^GATE_PEAK " "${LOG_FILE}"; then
+  grep "^GATE_PEAK " "${LOG_FILE}"
+else
+  echo "  (no GATE_PEAK lines)"
+fi
+
+# #63 reveal latency is advisory: warm retained shell vs the product's short GPU release.
+grep "^GATE_REVEAL_LATENCY " "${LOG_FILE}" || echo "  (no GATE_REVEAL_LATENCY line)"
+for stage in ${PEAK_STAGES}; do
+  emit_peak_categories "${stage}"
+done
+
+echo ""
+echo "=== Fast Churn Malloc Small (advisory, no ceiling enforced) ==="
+grep "^GATE_CHURN_FAST_SUMMARY " "${LOG_FILE}" || echo "  (no GATE_CHURN_FAST_SUMMARY line)"
+FAST_SUMMARY="$(grep '^GATE_CHURN_FAST_SUMMARY ' "${LOG_FILE}" | tail -n 1 || true)"
+FAST_WITHIN_10S="$(echo "${FAST_SUMMARY}" | sed -n 's/.*within_10s=\([^ ]*\).*/\1/p')"
+FAST_BASE_MALLOC="$(fp_column_mb "${FP_DIR}/churn-fast-baseline.txt" 'Malloc Small')"
+FAST_REST_MALLOC="$(fp_column_mb "${FP_DIR}/churn-fast-rest.txt" 'Malloc Small')"
+FAST_PREV=""
+FAST_MAX_DELTA="0"
+for cycle in 0 1 2 3 4 5 6 7 8 9; do
+  file="${FP_DIR}/churn-fast-${cycle}.txt"
+  malloc_mb="$(fp_column_mb "${file}" 'Malloc Small')"
+  delta_mb="n/a"
+  if [[ "${malloc_mb}" =~ ^[0-9]+([.][0-9]+)?$ ]] && [[ "${FAST_PREV}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    delta_mb="$(awk -v a="${malloc_mb}" -v b="${FAST_PREV}" 'BEGIN { printf "%.2f", a - b }')"
+    FAST_MAX_DELTA="$(awk -v a="${FAST_MAX_DELTA}" -v b="${delta_mb}" 'BEGIN { printf "%.2f", (b > a ? b : a) }')"
+  fi
+  echo "GATE_CHURN_FAST_MALLOC cycle=${cycle} malloc_small_mb=${malloc_mb} delta_mb=${delta_mb}"
+  FAST_PREV="${malloc_mb}"
+done
+FAST_TOTAL_DELTA="n/a"
+if [[ "${FAST_BASE_MALLOC}" =~ ^[0-9]+([.][0-9]+)?$ ]] && [[ "${FAST_REST_MALLOC}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+  FAST_TOTAL_DELTA="$(awk -v a="${FAST_REST_MALLOC}" -v b="${FAST_BASE_MALLOC}" 'BEGIN { printf "%.2f", a - b }')"
+fi
+echo "GATE_CHURN_FAST_ADVISORY baseline_malloc_small_mb=${FAST_BASE_MALLOC} rest_malloc_small_mb=${FAST_REST_MALLOC} total_delta_mb=${FAST_TOTAL_DELTA} max_cycle_delta_mb=${FAST_MAX_DELTA} within_10s=${FAST_WITHIN_10S:-n/a}"
 
 # The settled-sample contract is part of the gate: a late plateau at >= 14 s with two readings
 # within 1 MB. Checking it before the exit status keeps a transient measurement race visibly
@@ -240,6 +471,62 @@ if ! grep -q "^GATE_HOST_BASELINE host=" "${LOG_FILE}"; then
   SETTLE_CONTRACT_FAILED=1
 fi
 
+# Compact playing (#54): the left wing is native. Zero Rune/Metal presents, at most one app
+# wake per displayed second, three window-server synth bars, and (final only) idle CPU <0.05%.
+COMPACT_PLAYING_FAILED=0
+COMPACT_PLAYING_LINE="$(grep '^GATE_COMPACT_PLAYING ' "${LOG_FILE}" | tail -n 1 || true)"
+if [[ -z "${COMPACT_PLAYING_LINE}" ]]; then
+  if [[ "${MODE}" == "final" ]]; then
+    echo "  CROSS-CHECK FAILED: compact_playing stage evidence is missing" >&2
+    COMPACT_PLAYING_FAILED=1
+  else
+    echo "  FUNCTIONAL: compact_playing stage evidence is missing"
+  fi
+else
+  cp_value() { echo "${COMPACT_PLAYING_LINE}" | sed -n "s/.* $1=\([^ ]*\).*/\1/p" | head -n 1; }
+  cp_presents="$(cp_value presents)"
+  cp_wakes="$(cp_value wakes)"
+  cp_seconds="$(cp_value seconds)"
+  cp_synth="$(cp_value synth_bars)"
+  cp_compact="$(cp_value compact)"
+  cp_visible="$(cp_value visible)"
+  cp_cpu="$(cp_value idle_cpu_pct)"
+  cp_mb="$(cp_value footprint_mb)"
+  cp_ok="$(cp_value ok)"
+  cp_timer="$(cp_value timer)"
+  echo "GATE_COMPACT_PLAYING_EVIDENCE presents=${cp_presents:-?} wakes=${cp_wakes:-?} seconds=${cp_seconds:-?} idle_cpu_pct=${cp_cpu:-?} synth_bars=${cp_synth:-?} footprint_mb=${cp_mb:-?}"
+  # Functional mode reports the compact-playing evidence; only the quiet-host --final run
+  # enforces the left-wing contract (a busy host can inject unrelated Rune presents/wakes).
+  if [[ "${MODE}" == "final" ]]; then
+    if [[ "${cp_presents:-x}" != "0" ]]; then
+      echo "  CROSS-CHECK FAILED: compact_playing presented ${cp_presents:-?} Rune/Metal frames; the left wing must cost zero presents" >&2
+      COMPACT_PLAYING_FAILED=1
+    fi
+    if [[ "${cp_compact:-x}" != "true" || "${cp_visible:-x}" != "true" || "${cp_synth:-x}" != "3" ]]; then
+      echo "  CROSS-CHECK FAILED: compact native left wing not attached (compact=${cp_compact:-?} visible=${cp_visible:-?} synth_bars=${cp_synth:-?})" >&2
+      COMPACT_PLAYING_FAILED=1
+    fi
+    if [[ "${cp_ok:-x}" != "true" ]]; then
+      echo "  CROSS-CHECK FAILED: compact_playing contract failed (${COMPACT_PLAYING_LINE})" >&2
+      COMPACT_PLAYING_FAILED=1
+    fi
+    if [[ -n "${cp_wakes}" && -n "${cp_seconds}" ]] && ! awk -v w="${cp_wakes}" -v s="${cp_seconds}" 'BEGIN { exit !(w <= int(s) + 3) }'; then
+      echo "  CROSS-CHECK FAILED: compact_playing armed ${cp_wakes} wakes over ${cp_seconds}s (more than one per displayed second)" >&2
+      COMPACT_PLAYING_FAILED=1
+    fi
+    if [[ -n "${cp_cpu}" ]] && ! awk -v c="${cp_cpu}" 'BEGIN { exit !(c < 0.05) }'; then
+      echo "  CROSS-CHECK FAILED: compact_playing idle CPU ${cp_cpu}% is not under 0.05%" >&2
+      COMPACT_PLAYING_FAILED=1
+    fi
+    if [[ "${cp_timer:-x}" != "true" ]]; then
+      echo "  CROSS-CHECK FAILED: compact_playing label timer was not armed" >&2
+      COMPACT_PLAYING_FAILED=1
+    fi
+  else
+    echo "  FUNCTIONAL: compact_playing evidence reported; left-wing presents/wakes/CPU are not certified on a busy host"
+  fi
+fi
+
 if [[ "${CROSSCHECK_FAILED}" -ne 0 ]]; then
   echo ""
   echo "RELEASE GATE FAILED: /usr/bin/footprint cross-check disagreed with procwatch or a ceiling" >&2
@@ -249,6 +536,12 @@ fi
 if [[ "${SETTLE_CONTRACT_FAILED}" -ne 0 ]]; then
   echo ""
   echo "RELEASE GATE FAILED: settled-sample contract unmet (measurement race, not a ceiling breach)" >&2
+  exit 1
+fi
+
+if [[ "${COMPACT_PLAYING_FAILED}" -ne 0 ]]; then
+  echo ""
+  echo "RELEASE GATE FAILED: compact playing left-wing contract unmet (presents/wakes/synth/CPU)" >&2
   exit 1
 fi
 
@@ -301,6 +594,28 @@ fi
 if ! grep -q "^GATE_KEYS forwarded=0 suppressed=[1-9][0-9]* unchanged=true" "${LOG_FILE}"; then
   echo ""
   echo "RELEASE GATE FAILED: background key suppression was not exercised or a key request was forwarded" >&2
+  exit 1
+fi
+# #60 hover paste: the hover-expanded stage emits the scoped Cmd+V registration; background
+# mode must drop it (suppressed>=1), never forward one, and leave no native registration.
+if ! grep -q "^GATE_HOTKEYS forwarded=0 suppressed=[1-9][0-9]* registered=false unchanged=true" "${LOG_FILE}"; then
+  echo ""
+  echo "RELEASE GATE FAILED: the scoped Shelf paste shortcut was registered or not suppressed in background mode" >&2
+  exit 1
+fi
+
+COMPACT_TIMER_FAILED=0
+if [[ "${MODE}" == "final" ]]; then
+  for stage in compact_cleared deep_dormant_pre_settings settings_closed post_churn_deep_dormant; do
+    if ! grep -q "^GATE_COMPACT_TIMER stage=${stage} armed=false" "${LOG_FILE}"; then
+      echo "  CROSS-CHECK FAILED: compact label timer was still armed at ${stage}" >&2
+      COMPACT_TIMER_FAILED=1
+    fi
+  done
+fi
+if [[ "${COMPACT_TIMER_FAILED}" -ne 0 ]]; then
+  echo ""
+  echo "RELEASE GATE FAILED: the compact label timer survived hide/pause" >&2
   exit 1
 fi
 
@@ -359,7 +674,7 @@ fi
 
 if [[ "${MODE}" == "final" ]]; then
   echo ""
-  echo "RELEASE GATE PASSED: All Glance v1.2.0 Apple M4 ceilings verified; focus/cursor/key contract unchanged."
+  echo "RELEASE GATE PASSED: All Glance v1.3.0 Apple M4 ceilings verified; focus/cursor/key contract unchanged."
 else
   echo ""
   echo "FUNCTIONAL GATE PASSED: all stages and memory evidence reported; focus/cursor/key contract unchanged."

@@ -4,7 +4,7 @@
 //! Zero OS or AppKit dependencies; macOS bookmark creation/resolution and QuickLook
 //! thumbnail generation plug cleanly across the `PlatformBridge` seam.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -142,6 +142,21 @@ pub struct ShelfFile {
     /// Whether this entry represents a directory/package.
     #[serde(default)]
     pub is_dir: bool,
+    /// Optional human title shown in the Shelf instead of the real file name.
+    ///
+    /// Only pasted clipboard images set it: their cache file is content-addressed, so the
+    /// real name carries a hash that means nothing to the user. Regular files display their
+    /// real name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name_override: Option<String>,
+    /// Optional app-owned hard-link path with a human file name for drag-out and copy.
+    ///
+    /// Pasted images keep their content-addressed cache path as the dedupe identity and get
+    /// a stable, symlink-free hard link ("Screenshot.png" / "Pasted Image.png") so an
+    /// outbound drag or `Cmd+C` writes a sensible name. Regular files leave this `None` and
+    /// use `path`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_path: Option<PathBuf>,
     /// Unix epoch timestamp (seconds) when the item was staged.
     #[serde(default)]
     pub added_epoch_secs: u64,
@@ -184,8 +199,27 @@ impl ShelfFile {
             category,
             extension,
             is_dir,
+            display_name_override: None,
+            export_path: None,
             added_epoch_secs: 0,
         }
+    }
+
+    /// The title the Shelf shows for this file: the friendly override when present, otherwise
+    /// the real file name.
+    pub fn visible_name(&self) -> &str {
+        self.display_name_override
+            .as_deref()
+            .unwrap_or(&self.display_name)
+    }
+
+    /// The path an outbound drag or copy should expose: the friendly hard link when it still
+    /// exists, otherwise the real (content-addressed) cache path.
+    pub fn outgoing_path(&self) -> &Path {
+        self.export_path
+            .as_deref()
+            .filter(|path| path.exists())
+            .unwrap_or(&self.path)
     }
 
     /// Returns the normalized path identity string used to deduplicate staged files.
@@ -355,7 +389,7 @@ impl ShelfEntry {
 
     pub fn display_name(&self) -> &str {
         match self {
-            Self::File(file) => &file.display_name,
+            Self::File(file) => file.visible_name(),
             Self::Text(text) => &text.display_name,
         }
     }
@@ -398,6 +432,16 @@ impl ShelfEntry {
 
     pub fn path(&self) -> Option<&Path> {
         self.as_file().map(|file| file.path.as_path())
+    }
+
+    /// The path an outbound drag/copy should expose (friendly hard link when present).
+    pub fn outgoing_path(&self) -> Option<&Path> {
+        self.as_file().map(ShelfFile::outgoing_path)
+    }
+
+    /// Optional friendly hard-link path for outbound drag/copy.
+    pub fn export_path(&self) -> Option<&Path> {
+        self.as_file().and_then(|file| file.export_path.as_deref())
     }
 
     pub fn bookmark_b64(&self) -> Option<&str> {
@@ -1277,19 +1321,133 @@ impl ThumbnailCache {
     }
 }
 
+/// Ephemeral Shelf multi-selection: an ordered set (visual item order) with an anchor that
+/// Shift-click extends from and a lead that keyboard actions target.
+///
+/// The anchor may reference a live entry that is not selected (Cmd-click toggled it off), as
+/// AppKit's table selection does. The lead is always a selected entry while the set is non-empty.
+/// Selection is never persisted: [`ShelfState`] drops it on restart, and `shelf.json` only carries
+/// the staged entries.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ShelfSelection {
+    ids: Vec<String>,
+    anchor: Option<String>,
+    lead: Option<String>,
+}
+
+impl ShelfSelection {
+    fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.ids.iter().any(|selected| selected == id)
+    }
+
+    fn lead(&self) -> Option<&str> {
+        self.lead.as_deref()
+    }
+
+    fn anchor(&self) -> Option<&str> {
+        self.anchor.as_deref()
+    }
+
+    fn clear(&mut self) {
+        self.ids.clear();
+        self.anchor = None;
+        self.lead = None;
+    }
+
+    /// A plain click: exactly one entry, which becomes both anchor and lead.
+    fn replace(&mut self, id: &str) {
+        self.ids.clear();
+        self.ids.push(id.to_owned());
+        self.anchor = Some(id.to_owned());
+        self.lead = Some(id.to_owned());
+    }
+
+    /// A Cmd-click: toggles one entry, moves the anchor there, and keeps a live lead.
+    fn toggle(&mut self, id: &str) {
+        if let Some(idx) = self.ids.iter().position(|selected| selected == id) {
+            self.ids.remove(idx);
+            if self.lead.as_deref() == Some(id) {
+                self.lead = self.ids.last().cloned();
+            }
+        } else {
+            self.ids.push(id.to_owned());
+            self.lead = Some(id.to_owned());
+        }
+        if self.ids.is_empty() {
+            self.anchor = None;
+            self.lead = None;
+        } else {
+            self.anchor = Some(id.to_owned());
+        }
+    }
+
+    /// Drops entries that no longer exist. The anchor survives while its entry does, even when
+    /// the anchor itself is not selected. Returns `true` when anything changed.
+    ///
+    /// The previous state is compared field-by-field; it is never cloned just to detect a
+    /// change, because this runs on every staged item, removal and tab activation.
+    fn retain_live(&mut self, mut live: impl FnMut(&str) -> bool) -> bool {
+        let mut changed = false;
+        let ids_before = self.ids.len();
+        self.ids.retain(|id| live(id));
+        if self.ids.len() != ids_before {
+            changed = true;
+        }
+        if self.ids.is_empty() {
+            if self.anchor.is_some() {
+                self.anchor = None;
+                changed = true;
+            }
+            if self.lead.is_some() {
+                self.lead = None;
+                changed = true;
+            }
+            return changed;
+        }
+        let lead_is_live = self
+            .lead
+            .as_deref()
+            .is_some_and(|lead| self.ids.iter().any(|id| id == lead));
+        if !lead_is_live {
+            let next_lead = self.ids.last().cloned();
+            if self.lead != next_lead {
+                self.lead = next_lead;
+                changed = true;
+            }
+        }
+        let anchor_is_live = self.anchor.as_deref().is_some_and(&mut live);
+        if !anchor_is_live {
+            let next_anchor = self.lead.clone();
+            if self.anchor != next_anchor {
+                self.anchor = next_anchor;
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
 /// Pure, event-driven Shelf state machine embedded in [`crate::machine::NotchMachine`].
 ///
-/// Tracks staged [`ShelfEntry`] payloads (files and text snippets), selection/highlight state,
-/// paging across the 4-slot tray, and the strict 16-item LRU [`ThumbnailCache`] with monotonic
-/// epoch fencing so async QuickLook completions arriving after a `DeepDormant` flush can never
-/// repopulate memory.
+/// Tracks staged [`ShelfEntry`] payloads (files and text snippets), ephemeral multi-selection
+/// and paste-highlight state, paging across the 4-slot tray, and the strict 16-item LRU
+/// [`ThumbnailCache`] with monotonic epoch fencing so async QuickLook completions arriving after
+/// a `DeepDormant` flush can never repopulate memory.
 #[derive(Clone, Debug, Default)]
 pub struct ShelfState {
     items: Vec<ShelfEntry>,
     thumbnails: ThumbnailCache,
     requested_thumbnails: HashSet<String>,
     thumbnail_epoch: u64,
-    selected_id: Option<String>,
+    selection: ShelfSelection,
     highlighted_ids: HashSet<String>,
     page: usize,
     revision: u64,
@@ -1346,13 +1504,37 @@ impl ShelfState {
         self.page + 1 < self.page_count()
     }
 
-    /// Selected shelf entry (keyboard mode target), if any.
+    /// Lead selected shelf entry (keyboard mode target), if any.
     pub fn selected_id(&self) -> Option<&str> {
-        self.selected_id.as_deref()
+        self.selection.lead()
+    }
+
+    /// Every selected entry id, in visual (shelf item) order.
+    pub fn selected_ids(&self) -> &[String] {
+        &self.selection.ids
+    }
+
+    /// Selected entries in visual order, ready for copy, preview, or a multi-item drag payload.
+    pub fn selected_entries(&self) -> Vec<&ShelfEntry> {
+        self.selection
+            .ids
+            .iter()
+            .filter_map(|id| self.get(id))
+            .collect()
+    }
+
+    pub fn selection_count(&self) -> usize {
+        self.selection.len()
     }
 
     pub fn is_selected(&self, id: &str) -> bool {
-        self.selected_id.as_deref() == Some(id)
+        self.selection.contains(id)
+    }
+
+    /// Anchor a Shift-click extends from. It may name a live but unselected entry after a
+    /// Cmd-click toggled that entry off.
+    pub fn selection_anchor(&self) -> Option<&str> {
+        self.selection.anchor()
     }
 
     /// `true` for items staged by the most recent paste that have not been re-selected.
@@ -1406,7 +1588,7 @@ impl ShelfState {
                 let _ = self.thumbnails.insert(id, img);
             }
         }
-        self.selected_id = None;
+        self.selection.clear();
         self.highlighted_ids.clear();
         self.page = 0;
         self.bump_revision();
@@ -1482,6 +1664,7 @@ impl ShelfState {
                     id: file.id.clone(),
                     path: file.path.clone(),
                     epoch,
+                    export_name: file.display_name_override.clone(),
                 });
             }
         }
@@ -1536,9 +1719,14 @@ impl ShelfState {
             .filter(|id| self.items.iter().any(|item| item.id() == id.as_str()))
             .cloned()
             .collect();
-        self.selected_id = new_ids
-            .into_iter()
-            .find(|id| self.items.iter().any(|item| item.id() == id.as_str()));
+        if let Some(first) = new_ids
+            .iter()
+            .find(|id| self.items.iter().any(|item| item.id() == id.as_str()))
+        {
+            self.selection.replace(first);
+        } else {
+            self.selection.clear();
+        }
         let _ = self.retain_live_selection();
         self.bump_revision();
 
@@ -1552,12 +1740,62 @@ impl ShelfState {
     /// nothing is copied, moved, or deleted. Empty, duplicate, and already-staged URLs are
     /// ignored; the 16-item cap is enforced like every other staging path.
     pub(crate) fn on_files_pasted(&mut self, paths: Vec<PathBuf>) -> Effects<PlatformCommand> {
+        self.stage_pasted_files(paths, None)
+    }
+
+    /// Stages one materialized clipboard image with a human title override.
+    ///
+    /// The cache file stays content-addressed; only the visible title changes.
+    pub(crate) fn on_image_pasted(
+        &mut self,
+        path: PathBuf,
+        display_name: String,
+    ) -> Effects<PlatformCommand> {
+        self.stage_pasted_files(vec![path], Some(display_name))
+    }
+
+    /// The id of an existing entry with the same content as `path`, if any.
+    ///
+    /// Used by the image paste path to present an already-staged content-addressed image
+    /// instead of returning early on a duplicate.
+    pub(crate) fn same_content_id(&self, path: &Path) -> Option<String> {
+        let candidate = ShelfEntry::from_path(path);
+        self.items
+            .iter()
+            .find(|item| item.same_content(&candidate))
+            .map(|item| item.id().to_owned())
+    }
+
+    /// Reveals an existing entry: pages to it, replaces the selection with it and highlights
+    /// it like a fresh paste. Returns `false` when the id is no longer staged.
+    pub(crate) fn present_existing_item(&mut self, id: &str) -> bool {
+        let Some(index) = self.items.iter().position(|item| item.id() == id) else {
+            return false;
+        };
+        self.page = (index / SHELF_PAGE_SIZE).min(self.page_count().saturating_sub(1));
+        self.highlighted_ids.clear();
+        self.highlighted_ids.insert(id.to_owned());
+        self.selection.replace(id);
+        self.bump_revision();
+        true
+    }
+
+    fn stage_pasted_files(
+        &mut self,
+        paths: Vec<PathBuf>,
+        display_name_override: Option<String>,
+    ) -> Effects<PlatformCommand> {
         let mut added: Vec<ShelfEntry> = Vec::new();
         for raw_path in paths {
             if raw_path.as_os_str().is_empty() || added.len() >= SHELF_MAX_ITEMS {
                 continue;
             }
-            let entry = ShelfEntry::from_path(&raw_path);
+            let mut entry = ShelfEntry::from_path(&raw_path);
+            if let Some(display_name) = &display_name_override
+                && let Some(file) = entry.as_file_mut()
+            {
+                file.display_name_override = Some(display_name.clone());
+            }
             if self
                 .items
                 .iter()
@@ -1582,6 +1820,7 @@ impl ShelfState {
                     id: file.id.clone(),
                     path: file.path.clone(),
                     epoch,
+                    export_name: file.display_name_override.clone(),
                 });
             }
         }
@@ -1596,9 +1835,14 @@ impl ShelfState {
             .filter(|id| self.items.iter().any(|item| item.id() == id.as_str()))
             .cloned()
             .collect();
-        self.selected_id = new_ids
-            .into_iter()
-            .find(|id| self.items.iter().any(|item| item.id() == id.as_str()));
+        if let Some(first) = new_ids
+            .iter()
+            .find(|id| self.items.iter().any(|item| item.id() == id.as_str()))
+        {
+            self.selection.replace(first);
+        } else {
+            self.selection.clear();
+        }
         let _ = self.retain_live_selection();
         self.bump_revision();
 
@@ -1606,16 +1850,86 @@ impl ShelfState {
         effects
     }
 
-    /// Selects a shelf row and clears the transient paste highlight.
+    /// Selects a shelf row as the whole selection (a plain click) and clears the transient paste
+    /// highlight. Clicking the already lead-selected entry is a no-op.
     pub(crate) fn on_select_item(&mut self, id: &str) -> Effects<PlatformCommand> {
         if !self.items.iter().any(|item| item.id() == id) {
             return Effects::none();
         }
         let highlight_changed = !self.highlighted_ids.is_empty();
-        if self.selected_id.as_deref() == Some(id) && !highlight_changed {
+        let already_only_selected = self.selection.ids.len() == 1
+            && self.selection.ids[0] == id
+            && self.selection.anchor.as_deref() == Some(id)
+            && self.selection.lead.as_deref() == Some(id);
+        if already_only_selected && !highlight_changed {
             return Effects::none();
         }
-        self.selected_id = Some(id.to_owned());
+        self.selection.replace(id);
+        self.highlighted_ids.clear();
+        self.bump_revision();
+        Effects::none()
+    }
+
+    /// Mouse-down: selects an unselected tile (replacing the selection) and leaves an existing
+    /// multi-selection intact when the tile is already part of it. The subsequent drag payload
+    /// is therefore the whole selection for a selected tile and just this tile otherwise.
+    pub(crate) fn on_press_item(&mut self, id: &str) -> Effects<PlatformCommand> {
+        if !self.items.iter().any(|item| item.id() == id) {
+            return Effects::none();
+        }
+        let highlight_changed = !self.highlighted_ids.is_empty();
+        if self.selection.contains(id) {
+            if highlight_changed {
+                self.highlighted_ids.clear();
+                self.bump_revision();
+            }
+            return Effects::none();
+        }
+        self.selection.replace(id);
+        self.highlighted_ids.clear();
+        self.bump_revision();
+        Effects::none()
+    }
+
+    /// Cmd-click: toggles one entry in the ordered selection and moves the anchor there.
+    pub(crate) fn on_toggle_selection_item(&mut self, id: &str) -> Effects<PlatformCommand> {
+        if !self.items.iter().any(|item| item.id() == id) {
+            return Effects::none();
+        }
+        self.selection.toggle(id);
+        self.sort_selection_by_item_order();
+        self.highlighted_ids.clear();
+        self.bump_revision();
+        Effects::none()
+    }
+
+    /// Shift-click: selects the inclusive range between the anchor and the clicked entry,
+    /// replacing the previous selection and keeping the anchor where it was.
+    pub(crate) fn on_extend_selection(&mut self, id: &str) -> Effects<PlatformCommand> {
+        let order: Vec<&str> = self.items.iter().map(ShelfEntry::id).collect();
+        let Some(target) = order.iter().position(|candidate| *candidate == id) else {
+            return Effects::none();
+        };
+        let anchor = self
+            .selection
+            .anchor()
+            .and_then(|anchor| order.iter().position(|candidate| *candidate == anchor));
+        let Some(anchor) = anchor else {
+            self.selection.replace(id);
+            self.highlighted_ids.clear();
+            self.bump_revision();
+            return Effects::none();
+        };
+        let (start, end) = if anchor <= target {
+            (anchor, target)
+        } else {
+            (target, anchor)
+        };
+        self.selection.ids = order[start..=end]
+            .iter()
+            .map(|id| (*id).to_owned())
+            .collect();
+        self.selection.lead = Some(id.to_owned());
         self.highlighted_ids.clear();
         self.bump_revision();
         Effects::none()
@@ -1625,10 +1939,10 @@ impl ShelfState {
     /// the first shelf entry so Shelf keyboard mode always has a target.
     pub(crate) fn on_tab_activated(&mut self) -> Effects<PlatformCommand> {
         let mut changed = self.retain_live_selection();
-        if self.selected_id.is_none()
+        if self.selection.is_empty()
             && let Some(first) = self.items.first()
         {
-            self.selected_id = Some(first.id().to_owned());
+            self.selection.replace(first.id());
             changed = true;
         }
         if changed {
@@ -1644,6 +1958,7 @@ impl ShelfState {
         bookmark_b64: Option<String>,
         file_size: u64,
         is_dir: bool,
+        export_path: Option<PathBuf>,
     ) -> Effects<PlatformCommand> {
         let Some(idx) = self.items.iter().position(|item| item.id() == id) else {
             return Effects::none();
@@ -1655,6 +1970,7 @@ impl ShelfState {
         let normalized = normalize_path(&canonical_path);
         let target_key = normalized.to_string_lossy().into_owned();
         let decoded_bm = bookmark_b64.as_deref().and_then(decode_base64);
+        let export_path = export_path.filter(|path| !path.as_os_str().is_empty());
 
         // If canonicalization reveals this file duplicates another already-staged entry,
         // merge the fresh bookmark into the surviving entry and drop the duplicate.
@@ -1675,17 +1991,25 @@ impl ShelfState {
             {
                 file.set_bookmark_bytes(Some(&bm));
             }
+            if let Some(export_path) = export_path
+                && let Some(file) = self.items[dup_idx].as_file_mut()
+            {
+                file.export_path = Some(export_path);
+            }
             self.items.remove(idx);
             self.thumbnails.remove(&id);
             self.requested_thumbnails.remove(&id);
             self.clamp_page();
-            self.reconcile_selection_after_removal(idx);
+            self.reconcile_selection_after_removal(&id, idx);
             self.bump_revision();
             return Effects::one(PlatformCommand::SaveShelf(self.items.clone()));
         }
 
         if let Some(file) = self.items[idx].as_file_mut() {
             file.apply_resolved_metadata(normalized, decoded_bm, file_size, is_dir);
+            if export_path.is_some() {
+                file.export_path = export_path;
+            }
         }
         self.bump_revision();
         Effects::one(PlatformCommand::SaveShelf(self.items.clone()))
@@ -1739,7 +2063,42 @@ impl ShelfState {
         self.thumbnails.remove(id);
         self.requested_thumbnails.remove(id);
         self.clamp_page();
-        self.reconcile_selection_after_removal(idx);
+        self.reconcile_selection_after_removal(id, idx);
+        self.bump_revision();
+        Effects::one(PlatformCommand::SaveShelf(self.items.clone()))
+    }
+
+    /// Deletes every selected entry in one pass with exactly one `SaveShelf` effect, then selects
+    /// the neighbouring entry where the removed block started (the previous entry when the block
+    /// ran to the end). Only staged references are removed; files on disk are never touched.
+    pub(crate) fn on_remove_selection(&mut self) -> Effects<PlatformCommand> {
+        if self.selection.is_empty() {
+            return Effects::none();
+        }
+        let selected: HashSet<&str> = self.selection.ids.iter().map(String::as_str).collect();
+        let Some(first_removed_idx) = self
+            .items
+            .iter()
+            .position(|item| selected.contains(item.id()))
+        else {
+            let _ = self.retain_live_selection();
+            return Effects::none();
+        };
+        let before = self.items.len();
+        self.items.retain(|item| !selected.contains(item.id()));
+        if self.items.len() == before {
+            return Effects::none();
+        }
+        for id in &self.selection.ids {
+            self.thumbnails.remove(id);
+            self.requested_thumbnails.remove(id);
+        }
+        self.selection.clear();
+        self.clamp_page();
+        if !self.items.is_empty() {
+            let neighbor = first_removed_idx.min(self.items.len() - 1);
+            self.selection.replace(self.items[neighbor].id());
+        }
         self.bump_revision();
         Effects::one(PlatformCommand::SaveShelf(self.items.clone()))
     }
@@ -1811,37 +2170,52 @@ impl ShelfState {
             changed = true;
         }
         if self
-            .selected_id
-            .as_deref()
-            .is_some_and(|id| !self.items.iter().any(|item| item.id() == id))
+            .selection
+            .retain_live(|id| self.items.iter().any(|item| item.id() == id))
         {
-            self.selected_id = None;
             changed = true;
         }
         changed
     }
 
-    /// After removing `removed_idx`, keeps the selection on a live neighbor.
-    fn reconcile_selection_after_removal(&mut self, removed_idx: usize) {
-        if self.selected_id.is_none()
-            || self
-                .selected_id
-                .as_deref()
-                .is_some_and(|id| self.items.iter().any(|item| item.id() == id))
-        {
-            let _ = self.retain_live_selection();
+    /// After removing `removed_id` at index `removed_idx`, keeps the selection on live entries.
+    /// When the removed entry was the only selected entry, its visual neighbour takes over; when
+    /// other selected entries remain, they stay selected and the lead moves to the neighbour only
+    /// if it was removed.
+    fn reconcile_selection_after_removal(&mut self, removed_id: &str, removed_idx: usize) {
+        let was_selected = self.selection.contains(removed_id);
+        let was_lead = self.selection.lead() == Some(removed_id);
+        let was_anchor = self.selection.anchor() == Some(removed_id);
+        let _ = self.retain_live_selection();
+        if !was_selected {
             return;
         }
-        self.selected_id = if self.items.is_empty() {
-            None
-        } else {
-            Some(
-                self.items[removed_idx.min(self.items.len() - 1)]
-                    .id()
-                    .to_owned(),
-            )
-        };
+        let neighbour = (!self.items.is_empty()).then(|| {
+            self.items[removed_idx.min(self.items.len() - 1)]
+                .id()
+                .to_owned()
+        });
+        if self.selection.is_empty() {
+            if let Some(neighbour) = neighbour {
+                self.selection.replace(&neighbour);
+            }
+            return;
+        }
+        if was_lead
+            && let Some(neighbour) = neighbour
+            && self.selection.contains(&neighbour)
+        {
+            self.selection.lead = Some(neighbour);
+        }
+        if was_anchor {
+            self.selection.anchor = self.selection.lead.clone();
+        }
         let _ = self.retain_live_selection();
+    }
+
+    /// Keeps `ids` in visual shelf order after a Cmd-click insertion.
+    fn sort_selection_by_item_order(&mut self) {
+        order_selection_ids(&mut self.selection.ids, &self.items);
     }
 
     fn clamp_page(&mut self) {
@@ -1854,6 +2228,20 @@ impl ShelfState {
     fn bump_revision(&mut self) {
         self.revision = self.revision.wrapping_add(1);
     }
+}
+
+/// Sorts selected ids into visual item order using one position index.
+///
+/// A missing item keeps its earlier relative position at the end (`usize::MAX`); the stable
+/// sort means repeated calls never reshuffle unknown ids. Building the map once avoids an
+/// `items.iter().position()` scan per comparison.
+fn order_selection_ids(ids: &mut [String], items: &[ShelfEntry]) {
+    let positions: HashMap<&str, usize> = items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| (item.id(), index))
+        .collect();
+    ids.sort_by_key(|id| positions.get(id.as_str()).copied().unwrap_or(usize::MAX));
 }
 
 /// Zero-dependency RFC 4648 standard Base64 encoder (used for `NSURL` security-scoped bookmarks).
@@ -1936,4 +2324,61 @@ pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod selection_order_tests {
+    use super::*;
+
+    fn entries(count: usize) -> Vec<ShelfEntry> {
+        (0..count)
+            .map(|index| ShelfEntry::from_path(format!("/Users/tester/Desktop/item-{index}.pdf")))
+            .collect()
+    }
+
+    #[test]
+    fn selection_ids_follow_visual_item_order_in_one_index_pass() {
+        let items = entries(16);
+        let mut ids = vec![
+            items[15].id().to_owned(),
+            String::from("missing-entry"),
+            items[2].id().to_owned(),
+            items[7].id().to_owned(),
+        ];
+        order_selection_ids(&mut ids, &items);
+        assert_eq!(
+            ids,
+            vec![
+                items[2].id().to_owned(),
+                items[7].id().to_owned(),
+                items[15].id().to_owned(),
+                String::from("missing-entry"),
+            ],
+            "visual order wins; ids with no live item stay last in their prior order"
+        );
+    }
+
+    #[test]
+    fn retain_live_reports_a_change_only_when_a_selection_or_highlight_actually_moves() {
+        let items = entries(3);
+        let ids: Vec<String> = items.iter().map(|item| item.id().to_owned()).collect();
+        let mut state = ShelfState {
+            items,
+            ..ShelfState::default()
+        };
+        state.selection.replace(&ids[1]);
+        state.highlighted_ids.insert(ids[2].clone());
+        assert!(
+            !state.retain_live_selection(),
+            "a live selection and highlight must not report a change"
+        );
+        assert_eq!(state.selection.lead(), Some(ids[1].as_str()));
+
+        state.selection.ids.push(String::from("gone"));
+        assert!(
+            state.retain_live_selection(),
+            "removing a stale selected id must report a change"
+        );
+        assert_eq!(state.selection.ids, vec![ids[1].clone()]);
+    }
 }

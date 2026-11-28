@@ -51,13 +51,42 @@ impl BackgroundMode {
     /// The notch already uses Rune's `KeyPolicy::Explicit`, so hover/media/reveals never ask
     /// for keys. This gate covers the remaining explicit Shelf gesture: while background mode
     /// is on, even `RequestOverlayKeys` is dropped, so no programmatic stage can take the keys.
+    /// The hover-scoped `Cmd+V` registration is dropped for the same reason: automated runs
+    /// must never grab the user's paste chord.
     pub const fn key_requests_allowed(self) -> bool {
         !self.enabled
     }
 
     /// Whether a command produced by the pure state machine may reach the platform sink.
     pub fn forwards_command(self, command: &PlatformCommand) -> bool {
-        self.key_requests_allowed() || !matches!(command, PlatformCommand::RequestOverlayKeys)
+        if self.key_requests_allowed() {
+            return true;
+        }
+        !matches!(
+            command,
+            PlatformCommand::RequestOverlayKeys
+                | PlatformCommand::SetShelfPasteShortcut { enabled: true }
+        )
+    }
+}
+
+/// Counters from the release gate's synthetic hover-expand stage (#60).
+///
+/// `suppressed` counts the scoped `Cmd+V` registrations dropped by [`BackgroundMode`],
+/// `forwarded` counts any that reached the platform, and `registered` is the native
+/// registration mirror after the pointer left. The stage is the gate's proof that the hover
+/// register path ran at all; without it `suppressed` stays zero and the gate must fail.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HoverPasteStageEvidence {
+    pub suppressed: u64,
+    pub forwarded: u64,
+    pub registered: bool,
+}
+
+impl HoverPasteStageEvidence {
+    /// Whether the stage exercised the hover registration and left no native grab behind.
+    pub const fn passed(self) -> bool {
+        self.suppressed >= 1 && self.forwarded == 0 && !self.registered
     }
 }
 
@@ -78,10 +107,51 @@ mod tests {
     fn only_explicit_key_requests_are_suppressed() {
         let background = BackgroundMode::from_signals(false, true);
         assert!(!background.forwards_command(&PlatformCommand::RequestOverlayKeys));
+        assert!(
+            !background.forwards_command(&PlatformCommand::SetShelfPasteShortcut { enabled: true })
+        );
         assert!(background.forwards_command(&PlatformCommand::ReleaseOverlayKeys));
+        assert!(
+            background.forwards_command(&PlatformCommand::SetShelfPasteShortcut { enabled: false })
+        );
         assert!(
             background
                 .forwards_command(&PlatformCommand::SetOverlayInput(OverlayInputMode::Regions))
+        );
+        // The GPU lifetime policy is not a key policy: a background gate/live harness must
+        // still observe the same idle release the user gets.
+        assert!(background.forwards_command(&PlatformCommand::ReleaseGpuSurface));
+        assert!(background.forwards_command(&PlatformCommand::ParkGpuSurface));
+    }
+
+    #[test]
+    fn a_background_hover_stage_must_prove_suppression_without_a_native_registration() {
+        // The release gate's hover-expand stage is the only proof that the pointer-driven
+        // Cmd+V registration path actually ran. It passes only when one registration was
+        // emitted and dropped by background mode, nothing was forwarded, and no native grab
+        // survived.
+        let evidence = |suppressed: u64, forwarded: u64, registered: bool| {
+            HoverPasteStageEvidence {
+                suppressed,
+                forwarded,
+                registered,
+            }
+            .passed()
+        };
+
+        assert!(evidence(1, 0, false));
+        assert!(evidence(2, 0, false));
+        assert!(
+            !evidence(0, 0, false),
+            "a gate run that never emitted a hover registration proves nothing"
+        );
+        assert!(
+            !evidence(1, 1, false),
+            "a forwarded registration would grab the user's paste chord"
+        );
+        assert!(
+            !evidence(1, 0, true),
+            "a native registration must not survive the hover stage"
         );
     }
 }

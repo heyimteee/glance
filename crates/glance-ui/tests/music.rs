@@ -92,6 +92,27 @@ fn sample_large_artwork() -> glance_core::media::DecodedArtwork {
     bound_rgba_and_extract_accent(&rgba, 256, 256).expect("bound 256x256 RGBA artwork")
 }
 
+fn compact_updates(log: &NativeLog) -> Vec<(String, bool, bool)> {
+    native_updates(log)
+        .into_iter()
+        .filter_map(|update| match update {
+            MediaTimeUpdate::ShowCompact { frame, synth, .. } => {
+                Some((frame.elapsed_text, synth.playing, synth.animate))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn last_compact_update(log: &NativeLog) -> Option<(String, bool, bool)> {
+    compact_updates(log).last().cloned()
+}
+
+fn displayed_seconds(text: &str) -> u64 {
+    let (minutes, seconds) = text.split_once(':').expect("m:ss label");
+    minutes.parse::<u64>().expect("minutes") * 60 + seconds.parse::<u64>().expect("seconds")
+}
+
 fn step_seconds(rt: &mut Runtime<NotchShellState>, seconds: f64) {
     let steps = (seconds * 60.0).ceil() as usize;
     let dt = 1.0 / 60.0;
@@ -420,7 +441,349 @@ fn paused_player_has_zero_timers_and_deep_dormant_trims_reused_artwork_slot() {
 }
 
 #[test]
-fn compact_music_spectrum_burst_settles_to_zero_wakes_and_rearms_on_track_change() {
+fn compact_native_labels_tick_once_per_displayed_second_without_a_rune_burst() {
+    let (mut rt, log) = make_runtime_with_native(true);
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::MediaPlaybackUpdated(sample_track(PlaybackState::Playing)),
+            tx,
+        );
+    });
+    step_seconds(&mut rt, 0.6);
+
+    assert_eq!(rt.state.machine().phase(), NotchPhase::CompactPill);
+    assert!(rt.state.native_compact_media_visible());
+    assert!(rt.state.native_compact_media_active());
+    assert_eq!(
+        rt.state.music_visuals_compact_left_opacity(),
+        0.0,
+        "the native layer owns the compact left wing, so Rune must not draw it"
+    );
+    let at_entry = compact_updates(&log).len();
+    assert!(
+        at_entry >= 1,
+        "compact playback must hand the first native frame to the layer"
+    );
+
+    // The Rune fallback bars are frozen while the native synth owns the wing: no 30 Hz burst,
+    // no per-frame `Live` writes.
+    let bars_before: Vec<[f32; 4]> = (0..3)
+        .map(|i| {
+            rt.presented(&format!("music-spectrum-bar-{i}"))
+                .expect("compact spectrum bar")
+                .0
+        })
+        .collect();
+    step_seconds(&mut rt, 2.6);
+    let bars_after: Vec<[f32; 4]> = (0..3)
+        .map(|i| {
+            rt.presented(&format!("music-spectrum-bar-{i}"))
+                .expect("compact spectrum bar")
+                .0
+        })
+        .collect();
+    assert_eq!(
+        bars_before, bars_after,
+        "the Rune left wing must stay still while the window server animates the native bars"
+    );
+
+    let updates = compact_updates(&log);
+    let new_updates = &updates[at_entry..];
+    assert!(
+        new_updates.is_empty(),
+        "a settled compact pill must not tick Rune; the native view rolls the label, got {}",
+        new_updates.len()
+    );
+    assert_eq!(
+        rt.state.next_media_time_deadline(),
+        None,
+        "the native view owns the compact label tick"
+    );
+}
+
+#[test]
+fn compact_native_paused_freezes_time_and_stops_the_synth() {
+    let (mut rt, log) = make_runtime_with_native(true);
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::MediaPlaybackUpdated(sample_track(PlaybackState::Playing)),
+            tx,
+        );
+    });
+    step_seconds(&mut rt, 0.6);
+
+    let mut paused = sample_track(PlaybackState::Paused);
+    paused.position_secs = 92.0;
+    paused.playback_rate = 0.0;
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(paused), tx);
+    });
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(
+        rt.state.next_media_time_deadline(),
+        None,
+        "paused compact playback must arm no native wake"
+    );
+    let (frozen, playing, animate) = last_compact_update(&log).expect("paused native frame");
+    assert_eq!(frozen, "1:32");
+    assert!(!playing);
+    assert!(
+        !animate,
+        "the synth must stop its window-server loop on pause"
+    );
+    assert_eq!(rt.state.music_visuals_compact_left_opacity(), 0.0);
+
+    let count = compact_updates(&log).len();
+    step_seconds(&mut rt, 2.0);
+    assert_eq!(
+        compact_updates(&log).len(),
+        count,
+        "a paused pill must not send label updates"
+    );
+    assert_eq!(
+        last_compact_update(&log).expect("frozen frame").0,
+        "1:32",
+        "the paused value must stay frozen"
+    );
+    assert_eq!(rt.state.next_media_time_deadline(), None);
+
+    // Resume replans from the frozen second and restarts the synth.
+    let mut resumed = sample_track(PlaybackState::Playing);
+    resumed.position_secs = 92.0;
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(resumed), tx);
+    });
+    rt.frame(1.0 / 60.0);
+    let (_, playing, animate) = last_compact_update(&log).expect("resumed frame");
+    assert!(playing && animate);
+    assert_eq!(rt.state.next_media_time_deadline(), None);
+}
+
+#[test]
+fn compact_native_late_wake_shows_the_current_clock() {
+    let (mut rt, log) = make_runtime_with_native(true);
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::MediaPlaybackUpdated(sample_track(PlaybackState::Playing)),
+            tx,
+        );
+    });
+    step_seconds(&mut rt, 0.5);
+    assert!(rt.state.native_compact_media_active());
+    let count = compact_updates(&log).len();
+
+    // Simulate the app being busy/sleeping through four seconds, then a media update landing:
+    // the shell must hand the native layer the current clock, not the stale one.
+    rt.clock += 4.0;
+    let mut late = sample_track(PlaybackState::Playing);
+    late.position_secs = 51.0;
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(late), tx);
+    });
+    rt.frame(1.0 / 60.0);
+    let updates = compact_updates(&log);
+    let (text, playing, animate) = updates
+        .get(count)
+        .cloned()
+        .expect("the media update must deliver a fresh frame");
+    assert!(playing && animate);
+    assert!(
+        displayed_seconds(&text) >= 50,
+        "a late update must show the current clock (0:50+), not the missed 0:47: {text}"
+    );
+    assert_eq!(rt.state.next_media_time_deadline(), None);
+}
+
+#[test]
+fn compact_native_double_speed_ticks_twice_per_second() {
+    let (mut rt, log) = make_runtime_with_native(true);
+    let mut fast = sample_track(PlaybackState::Playing);
+    fast.playback_rate = 2.0;
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(fast), tx);
+    });
+    step_seconds(&mut rt, 0.4);
+    assert!(rt.state.native_compact_media_active());
+    let at_entry = compact_updates(&log).len();
+
+    step_seconds(&mut rt, 2.0);
+    assert_eq!(
+        compact_updates(&log).len(),
+        at_entry,
+        "2x playback is rolled by the native contents animation, not by Rune"
+    );
+    assert_eq!(rt.state.next_media_time_deadline(), None);
+    let rate = native_updates(&log)
+        .iter()
+        .rev()
+        .find_map(|update| match update {
+            MediaTimeUpdate::ShowCompact { frame, .. } => Some(frame.playback_rate),
+            _ => None,
+        });
+    assert_eq!(
+        rate,
+        Some(2.0),
+        "the native layer must receive the playback rate for its digit cadence"
+    );
+}
+
+#[test]
+fn compact_native_synth_stays_static_under_reduce_motion() {
+    let (mut rt, log) = make_runtime_with_native(true);
+    rt.set_system_reduced_motion(true);
+    rt.frame(1.0 / 60.0);
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::MediaPlaybackUpdated(sample_track(PlaybackState::Playing)),
+            tx,
+        );
+    });
+    step_seconds(&mut rt, 0.6);
+
+    let (_, playing, animate) = last_compact_update(&log).expect("reduced native frame");
+    assert!(playing);
+    assert!(
+        !animate,
+        "Reduce Motion must hand the layer static bars, never a loop"
+    );
+    assert_eq!(rt.state.music_visuals_compact_left_opacity(), 0.0);
+    assert_eq!(
+        rt.state.next_media_time_deadline(),
+        None,
+        "the labels tick natively under Reduce Motion; only the synth stops"
+    );
+
+    // Turning Reduce Motion off lets the next displayed second start the loop.
+    rt.set_system_reduced_motion(false);
+    rt.frame(1.0 / 60.0);
+    step_seconds(&mut rt, 1.1);
+    let (_, playing, animate) = last_compact_update(&log).expect("full-motion native frame");
+    assert!(playing && animate);
+}
+
+#[test]
+fn compact_native_layers_detach_on_expand_and_dormant_and_reattach_on_collapse() {
+    let (mut rt, log) = make_runtime_with_native(true);
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::MediaPlaybackUpdated(sample_track(PlaybackState::Playing)),
+            tx,
+        );
+    });
+    step_seconds(&mut rt, 0.6);
+    assert!(rt.state.native_compact_media_active());
+
+    // Expand: the native compact wing detaches before the shell grows over the Rune fallback.
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::NotchClicked, tx);
+    });
+    assert!(!rt.state.native_compact_media_active());
+    assert_eq!(rt.state.music_visuals_compact_left_opacity(), 1.0);
+    assert_eq!(rt.state.next_media_time_deadline(), None);
+    assert!(matches!(
+        native_updates(&log).last(),
+        Some(MediaTimeUpdate::Hide)
+    ));
+    step_seconds(&mut rt, 0.8);
+    assert!(
+        rt.state.native_media_time_active(),
+        "expanded seek row owns it"
+    );
+    let expanded_compact_updates = compact_updates(&log).len();
+    step_seconds(&mut rt, 1.2);
+    assert_eq!(
+        compact_updates(&log).len(),
+        expanded_compact_updates,
+        "an expanded notch must never tick the compact left wing"
+    );
+    assert!(matches!(
+        native_updates(&log).last(),
+        Some(MediaTimeUpdate::Show { .. })
+    ));
+
+    // Collapse back into compact: the native left wing reattaches after the shrink lands.
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::EscapePressed, tx);
+    });
+    assert!(!rt.state.native_compact_media_active());
+    step_seconds(&mut rt, 0.7);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::CompactPill);
+    assert!(rt.state.native_compact_media_active());
+    assert_eq!(rt.state.music_visuals_compact_left_opacity(), 0.0);
+    assert!(matches!(
+        native_updates(&log).last(),
+        Some(MediaTimeUpdate::ShowCompact { .. })
+    ));
+    assert_eq!(rt.state.next_media_time_deadline(), None);
+
+    // Dormant detaches everything and arms no timer.
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::ForceDeepDormant, tx);
+    });
+    assert!(!rt.state.native_compact_media_active());
+    assert_eq!(rt.state.music_visuals_compact_left_opacity(), 1.0);
+    assert_eq!(
+        rt.state.next_media_time_deadline(),
+        None,
+        "phase {:?} compact_visible={} presentation_visible={} clock {}",
+        rt.state.machine().phase(),
+        rt.state.native_compact_media_visible(),
+        rt.state.presentation().is_visible(),
+        rt.clock
+    );
+    // The wake scheduled just before the forced park fires once, finds no media-time
+    // deadline and arms nothing; one second later the loop is empty and dormant never ticks.
+    let dormant_compact_updates = compact_updates(&log).len();
+    step_seconds(&mut rt, 1.0);
+    assert_eq!(compact_updates(&log).len(), dormant_compact_updates);
+    assert_eq!(rt.wake_deadline(), None);
+    assert!(matches!(
+        native_updates(&log).last(),
+        Some(MediaTimeUpdate::Hide)
+    ));
+}
+
+#[test]
+fn compact_native_sink_rejection_keeps_the_rune_left_wing_visible() {
+    let (mut rt, log) = make_runtime_with_native(false);
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::MediaPlaybackUpdated(sample_track(PlaybackState::Playing)),
+            tx,
+        );
+    });
+    step_seconds(&mut rt, 0.6);
+
+    assert_eq!(rt.state.machine().phase(), NotchPhase::CompactPill);
+    assert!(rt.state.native_compact_media_visible());
+    assert!(!rt.state.native_compact_media_active());
+    assert_eq!(
+        rt.state.music_visuals_compact_left_opacity(),
+        1.0,
+        "a rejected native install must leave the Rune left wing visible"
+    );
+    assert!(
+        !compact_updates(&log).is_empty(),
+        "the UI still runs the compact native install attempt"
+    );
+    assert!(
+        rt.presented(KEY_COMPACT_SPECTRUM).is_some(),
+        "the Rune 3-bar fallback stays laid out"
+    );
+    assert!(
+        rt.presented(KEY_COMPACT_TIME).is_some(),
+        "the Rune time cluster stays laid out"
+    );
+    assert_eq!(
+        rt.state.next_media_time_deadline(),
+        None,
+        "a sink that accepted nothing must not arm a wake it cannot display"
+    );
+}
+
+#[test]
+fn compact_without_a_native_sink_keeps_the_kinetic_rune_burst() {
     let (mut rt, _commands) = make_runtime();
     rt.update(|state, tx| {
         let _ = state.dispatch(
@@ -429,46 +792,19 @@ fn compact_music_spectrum_burst_settles_to_zero_wakes_and_rearms_on_track_change
         );
     });
 
-    // During the 1.8s intro burst, live ticks run and spectrum bars animate.
+    // Without a native layer the Rune fallback keeps its 1.8 s intro burst.
     step_seconds(&mut rt, 0.4);
     assert!(
         rt.wake_deadline().is_some(),
-        "compact music must tick during the 1.8s kinetic intro burst"
+        "headless compact music must keep its Rune fallback burst"
     );
-
-    // After the 1.8s burst completes, bars settle to poised equilibrium with ZERO continuous wakes
-    // so Apple Silicon AGXMetalG16G reclaims its driver pool cleanly.
     step_seconds(&mut rt, 1.7);
     assert_eq!(
         rt.wake_deadline(),
         None,
-        "after 1.8s burst settles, compact music must schedule ZERO continuous GPU wakes"
+        "the Rune fallback settles to zero continuous wakes"
     );
-    let settled_bars: Vec<[f32; 4]> = (0..3)
-        .map(|i| {
-            rt.presented(&format!("music-spectrum-bar-{i}"))
-                .expect("settled spectrum bar")
-                .0
-        })
-        .collect();
-    // Settled playing bars remain distinctly elevated above minimal resting bars.
-    assert!(
-        settled_bars.iter().any(|r| r[3] >= 7.0),
-        "settled playing equilibrium waveform should remain visibly poised: {settled_bars:?}"
-    );
-
-    // Changing tracks immediately re-arms a fresh 1.8s kinetic burst!
-    let mut next_track = sample_track(PlaybackState::Playing);
-    next_track.track_id = "am-99".into();
-    next_track.title = "Blinding Lights".into();
-    rt.update(|state, tx| {
-        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(next_track), tx);
-    });
-    rt.frame(1.0 / 60.0);
-    assert!(
-        rt.wake_deadline().is_some(),
-        "changing track must re-arm the 1.8s kinetic equalizer burst"
-    );
+    assert_eq!(rt.state.music_visuals_compact_left_opacity(), 1.0);
 }
 
 #[test]
@@ -772,7 +1108,7 @@ fn last_native_show(
             MediaTimeUpdate::Show {
                 geometry, frame, ..
             } => Some((geometry, frame)),
-            MediaTimeUpdate::Hide => None,
+            MediaTimeUpdate::ShowCompact { .. } | MediaTimeUpdate::Hide => None,
         })
 }
 
@@ -917,7 +1253,7 @@ fn double_speed_native_clock_ticks_twice_per_second_without_skipping_a_label() {
         .iter()
         .filter_map(|update| match update {
             MediaTimeUpdate::Show { frame, .. } => Some(frame.elapsed_secs),
-            MediaTimeUpdate::Hide => None,
+            MediaTimeUpdate::ShowCompact { .. } | MediaTimeUpdate::Hide => None,
         })
         .collect();
     elapsed.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
@@ -1055,23 +1391,30 @@ fn native_layer_hides_on_compact_tab_collapse_and_during_drag_then_resyncs() {
         released.progress
     );
 
-    // Collapse and Deep Dormant leave no native layer and no timer.
+    // Collapsing returns to the compact pill, where the native left wing reattaches; Deep
+    // Dormant then detaches every native layer and arms no timer.
     rt.update(|state, tx| {
         let _ = state.dispatch(PlatformEvent::EscapePressed, tx);
     });
     step_seconds(&mut rt, 0.5);
     assert!(!rt.state.native_media_time_active());
+    assert!(rt.state.native_compact_media_active());
     assert_eq!(rt.state.next_media_time_deadline(), None);
     assert!(matches!(
         native_updates(&log).last(),
-        Some(MediaTimeUpdate::Hide)
+        Some(MediaTimeUpdate::ShowCompact { .. })
     ));
     rt.update(|state, tx| {
         let _ = state.dispatch(PlatformEvent::ForceDeepDormant, tx);
     });
-    step_seconds(&mut rt, 0.1);
+    step_seconds(&mut rt, 1.0);
+    assert!(!rt.state.native_compact_media_active());
     assert_eq!(rt.state.next_media_time_deadline(), None);
     assert_eq!(rt.wake_deadline(), None);
+    assert!(matches!(
+        native_updates(&log).last(),
+        Some(MediaTimeUpdate::Hide)
+    ));
 }
 
 #[test]

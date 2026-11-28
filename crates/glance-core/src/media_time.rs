@@ -17,6 +17,14 @@ use crate::media::{
 
 /// Native label/fill cadence while the clock is playing (`1 Hz`).
 pub const NATIVE_MEDIA_TIME_TICK_SECS: f64 = 1.0;
+/// Compact left-wing synth bars rendered natively by the window server.
+pub const COMPACT_SYNTH_BARS: usize = 3;
+/// Keyframes in one bar's looping Core Animation rhythm.
+pub const COMPACT_SYNTH_KEYFRAMES: usize = 5;
+/// Height of the compact synth column in points.
+pub const COMPACT_SPECTRUM_HEIGHT: f32 = 13.0;
+/// Resting compact bar heights while playback is paused.
+pub const COMPACT_SYNTH_PAUSED_HEIGHTS: [f32; COMPACT_SYNTH_BARS] = [3.8, 5.2, 3.4];
 /// Cadence that would be needed to keep a native layer moving during a drag (`4 Hz`).
 ///
 /// The shipping path hides the native layer while the pointer drags and lets the existing
@@ -110,6 +118,202 @@ impl Default for MediaTimeStyle {
     }
 }
 
+/// Theme/font values for the compact left-wing native layer.
+///
+/// Kept separate from [`MediaTimeStyle`]: the compact pill uses 9 pt tabular numbers and three
+/// synth bars, where the expanded card uses a 9.5 pt seek row with a fill and thumb.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompactMediaTimeStyle {
+    /// A CSS-like family name; empty, `"System Font"` and `"system"` resolve to the macOS
+    /// system UI font.
+    pub font_family: String,
+    pub font_size: f32,
+    /// CSS-like weight (`400` regular, `500` medium, `600` semibold).
+    pub font_weight: f32,
+    pub elapsed_color: RgbaSrgb,
+    pub duration_color: RgbaSrgb,
+    /// Bar fill while playing (`accent`).
+    pub bar_color: RgbaSrgb,
+    /// Dimmed bar fill while paused or after the track ends.
+    pub paused_bar_color: RgbaSrgb,
+    pub bar_width: f32,
+    pub bar_stride: f32,
+    pub bar_height: f32,
+    pub bar_corner_radius: f32,
+}
+
+impl Default for CompactMediaTimeStyle {
+    fn default() -> Self {
+        Self {
+            font_family: String::from("System Font"),
+            font_size: 9.0,
+            font_weight: 500.0,
+            elapsed_color: RgbaSrgb::new(0.64, 0.63, 0.61, 1.0),
+            duration_color: RgbaSrgb::new(0.43, 0.42, 0.40, 1.0),
+            bar_color: RgbaSrgb::new(0.66, 0.78, 0.86, 1.0),
+            paused_bar_color: RgbaSrgb::new(0.49, 0.49, 0.49, 0.70),
+            bar_width: 2.5,
+            bar_stride: 4.5,
+            bar_height: COMPACT_SPECTRUM_HEIGHT,
+            bar_corner_radius: 1.25,
+        }
+    }
+}
+
+/// Pure positions of the compact left-wing pieces in overlay-window points (top-down).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CompactMediaGeometry {
+    /// The 3-bar synth column laid out by Rune.
+    pub spectrum: Rect,
+    /// The elapsed label box (fixed width, right-aligned text).
+    pub elapsed: Rect,
+    /// The duration label box when the track reports a usable duration.
+    pub duration: Option<Rect>,
+}
+
+impl CompactMediaGeometry {
+    pub fn from_pill_parts(spectrum: Rect, elapsed: Rect, duration: Option<Rect>) -> Self {
+        Self {
+            spectrum,
+            elapsed,
+            duration,
+        }
+    }
+
+    /// One native view frame covering the bars and both labels, with no negative extent.
+    pub fn native_frame(&self) -> Rect {
+        let mut min_x = self.spectrum.x.min(self.elapsed.x);
+        let mut min_y = self.spectrum.y.min(self.elapsed.y);
+        let mut max_x = self
+            .spectrum
+            .x
+            .max(self.elapsed.x)
+            .max(self.spectrum.x + self.spectrum.width.max(0.0))
+            .max(self.elapsed.x + self.elapsed.width.max(0.0));
+        let mut max_y = self
+            .spectrum
+            .y
+            .max(self.elapsed.y)
+            .max(self.spectrum.y + self.spectrum.height.max(0.0))
+            .max(self.elapsed.y + self.elapsed.height.max(0.0));
+        if let Some(duration) = self.duration {
+            min_x = min_x.min(duration.x);
+            min_y = min_y.min(duration.y);
+            max_x = max_x.max(duration.x + duration.width.max(0.0));
+            max_y = max_y.max(duration.y + duration.height.max(0.0));
+        }
+        Rect::new(
+            min_x,
+            min_y,
+            (max_x - min_x).max(0.0),
+            (max_y - min_y).max(0.0),
+        )
+    }
+}
+
+/// Keyframe times for one compact synth loop, evenly spanning `0.0..=1.0`.
+///
+/// One entry per [`COMPACT_SYNTH_KEYFRAMES`] value, shared by the native `CAKeyframeAnimation`
+/// so the window-server rhythm cannot drift from the pure synth shape.
+pub fn compact_synth_key_times() -> [f64; COMPACT_SYNTH_KEYFRAMES] {
+    std::array::from_fn(|step| step as f64 / (COMPACT_SYNTH_KEYFRAMES - 1) as f64)
+}
+
+/// One bar's looping rhythm: keyframe scales for a `bar_height` column, and its wall duration.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CompactSynthBar {
+    pub duration_secs: f32,
+    pub values: [f32; COMPACT_SYNTH_KEYFRAMES],
+}
+
+/// Native compact synth state seeded from the playing track.
+///
+/// `heights` is what a paused or Reduce Motion frame rests on; `bars` is the looping rhythm the
+/// window server runs while playing. Everything here is pure data so the macOS layer only builds
+/// a `CAKeyframeAnimation` from it and never computes a curve on the app thread.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CompactSynth {
+    pub playing: bool,
+    /// Whether the window server should animate. `false` for pause or Reduce Motion.
+    pub animate: bool,
+    pub seed: u64,
+    pub heights: [f32; COMPACT_SYNTH_BARS],
+    pub bars: [CompactSynthBar; COMPACT_SYNTH_BARS],
+}
+
+impl CompactSynth {
+    /// Seeds a stable rhythm from `track_id` and the current play/motion state.
+    ///
+    /// The same track always produces the same seed and loop; a different track gets its own
+    /// duration and keyframe order, so the compact pill has a recognisable per-track rhythm.
+    pub fn for_track(track_id: &str, playing: bool, reduced_motion: bool) -> Self {
+        let seed = fnv1a(track_id);
+        let heights = if playing {
+            compact_track_harmonic_heights(track_id)
+        } else {
+            COMPACT_SYNTH_PAUSED_HEIGHTS
+        };
+        let bars = std::array::from_fn(|bar| compact_synth_bar(seed, bar, heights[bar]));
+        Self {
+            playing,
+            animate: playing && !reduced_motion,
+            seed,
+            heights,
+            bars,
+        }
+    }
+}
+
+/// FNV-1a seed shared by the Rune waveform and the native synth.
+pub(crate) fn fnv1a(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+/// Musical 3-bar equilibrium chord seeded by `track_id` (`5.0..=11.5 pt`).
+///
+/// Shared by the Rune fallback waveform and [`CompactSynth`] so the native bars and the
+/// headless scene agree on a track's chord.
+pub fn compact_track_harmonic_heights(track_id: &str) -> [f32; COMPACT_SYNTH_BARS] {
+    if track_id.is_empty() {
+        return [6.5, 11.0, 5.5];
+    }
+    let hash = fnv1a(track_id);
+    let ranges: [(f32, f32); COMPACT_SYNTH_BARS] = [(5.0, 8.0), (8.5, 11.5), (6.5, 9.5)];
+    std::array::from_fn(|i| {
+        let byte = ((hash >> (i * 8)) & 0xFF) as f32 / 255.0;
+        let (lo, hi) = ranges[i];
+        lo + (hi - lo) * byte
+    })
+}
+
+fn compact_synth_bar(seed: u64, bar: usize, height: f32) -> CompactSynthBar {
+    let base = (height / COMPACT_SPECTRUM_HEIGHT).clamp(0.15, 1.0);
+    let low = (base * 0.55).max(0.15);
+    let high = (base * 1.12).min(1.0);
+    let pattern = [
+        (base * 0.72).clamp(low, high),
+        high,
+        low,
+        (base * 1.02).clamp(low, high),
+        (base * 0.86).clamp(low, high),
+    ];
+    let phase = ((seed >> (bar * 8)) & 0xFF) as usize % COMPACT_SYNTH_KEYFRAMES;
+    let mut values = std::array::from_fn(|i| pattern[(i + phase) % COMPACT_SYNTH_KEYFRAMES]);
+    // Close the loop: the last keyframe returns to the first, so the repeating animation never
+    // snaps when the window server wraps it.
+    values[COMPACT_SYNTH_KEYFRAMES - 1] = values[0];
+    let duration_byte = ((seed >> (bar * 8 + 7)) & 0xFF) as f32 / 255.0;
+    CompactSynthBar {
+        duration_secs: 1.15 + duration_byte * 0.75,
+        values,
+    }
+}
+
 /// Pure positions of the native layer pieces in overlay-window points (top-down).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MediaTimeGeometry {
@@ -150,27 +354,46 @@ impl MediaTimeGeometry {
     }
 }
 
+/// The label shown when a position is unknown; never a fabricated `0:00`.
+pub const UNKNOWN_MEDIA_TIME_TEXT: &str = "–:––";
+
 /// One displayed native frame: formatted labels plus the raw clock values and progress.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MediaTimeFrame {
     pub elapsed_secs: f64,
     pub duration_secs: f64,
     pub progress: f32,
+    /// Whether `elapsed_secs` came from a real position anchor.
+    ///
+    /// A metadata-only track with no clock anchor has no trustworthy origin, so the elapsed
+    /// label must read [`UNKNOWN_MEDIA_TIME_TEXT`] and the seek fill must stay empty instead
+    /// of rendering a fabricated `0:00`.
+    pub elapsed_known: bool,
     pub elapsed_text: String,
     pub duration_text: String,
     pub playing: bool,
+    /// Media seconds per wall second, clamped by the clock for label scheduling.
+    pub playback_rate: f64,
 }
 
 impl MediaTimeFrame {
     /// Reads the single monotonic clock at `now_secs`.
     ///
-    /// A clock that has not seen this session (metadata-only startup) falls back to the track's
-    /// own estimate rather than showing a fabricated `0:00`; a live clock wins otherwise.
+    /// A live clock wins; otherwise a track that carries a real measured position is advanced
+    /// from it. When neither has a position anchor, the frame reports an unknown elapsed time
+    /// rather than showing a fabricated `0:00`. The duration is independent of that anchor and
+    /// stays visible whenever the provider reported one.
     pub fn at(track: &MediaTrack, clock: &PlaybackClock, now_secs: f64) -> Self {
-        let elapsed = if clock.is_active() {
-            clock.elapsed_at(now_secs)
+        let (elapsed, elapsed_known) = if clock.is_active() {
+            if clock.position_known() {
+                (clock.elapsed_at(now_secs), true)
+            } else {
+                (0.0, false)
+            }
+        } else if track.position_known {
+            (track.estimated_position_at(now_secs), true)
         } else {
-            track.estimated_position_at(now_secs)
+            (0.0, false)
         };
         let duration = if track.duration_secs.is_finite() && track.duration_secs > 0.0 {
             track.duration_secs
@@ -180,10 +403,20 @@ impl MediaTimeFrame {
         Self {
             elapsed_secs: elapsed,
             duration_secs: duration,
-            progress: progress_fraction(elapsed, duration),
-            elapsed_text: format_media_time(elapsed),
+            progress: if elapsed_known {
+                progress_fraction(elapsed, duration)
+            } else {
+                0.0
+            },
+            elapsed_known,
+            elapsed_text: if elapsed_known {
+                format_media_time(elapsed)
+            } else {
+                String::from(UNKNOWN_MEDIA_TIME_TEXT)
+            },
             duration_text: format_media_time(duration),
             playing: track.playback_state == PlaybackState::Playing,
+            playback_rate: track.playback_rate,
         }
     }
 }
@@ -199,6 +432,13 @@ pub enum MediaTimeUpdate {
         style: MediaTimeStyle,
         geometry: MediaTimeGeometry,
         frame: MediaTimeFrame,
+    },
+    /// The compact left wing: native elapsed/duration labels plus the window-server synth.
+    ShowCompact {
+        style: CompactMediaTimeStyle,
+        geometry: CompactMediaGeometry,
+        frame: MediaTimeFrame,
+        synth: CompactSynth,
     },
     Hide,
 }
@@ -243,6 +483,20 @@ pub fn next_update_due(
     let wall_delay = media_delay / clamp_playback_rate(playback_rate);
     let delay = wall_delay + NATIVE_MEDIA_TIME_BOUNDARY_GUARD_SECS;
     Some(now_secs + delay.max(NATIVE_MEDIA_TIME_MIN_DELAY_SECS))
+}
+
+/// Wall delay to the next compact label boundary, or `None` when the clock is paused or has
+/// no trustworthy position. The compact native view arms exactly one one-shot timer with it.
+pub fn next_compact_tick(
+    elapsed_secs: f64,
+    elapsed_known: bool,
+    playing: bool,
+    playback_rate: f64,
+) -> Option<f64> {
+    if !elapsed_known || !elapsed_secs.is_finite() {
+        return None;
+    }
+    next_update_due(0.0, elapsed_secs, playing, false, playback_rate)
 }
 
 /// The whole-second boundary this frame's elapsed time is heading for, for tests and probes.

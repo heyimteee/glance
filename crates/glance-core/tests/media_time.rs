@@ -5,12 +5,15 @@
 
 use glance_core::display::Rect;
 use glance_core::media::{
-    MediaProvider, MediaTrack, PlaybackClock, PlaybackObservation, PlaybackState, RepeatMode,
+    MediaProvider, MediaTrack, PlaybackClock, PlaybackContent, PlaybackObservation,
+    PlaybackObservationAge, PlaybackState, RepeatMode,
 };
 use glance_core::media_time::{
-    MediaTimeFrame, MediaTimeGeometry, MediaTimeStyle, NATIVE_MEDIA_TIME_MIN_DELAY_SECS,
-    NATIVE_MEDIA_TIME_SCRUB_TICK_SECS, NATIVE_MEDIA_TIME_TICK_SECS, clamp_playback_rate,
-    next_label_second, next_update_due,
+    COMPACT_SYNTH_BARS, COMPACT_SYNTH_KEYFRAMES, CompactMediaGeometry, CompactMediaTimeStyle,
+    CompactSynth, MediaTimeFrame, MediaTimeGeometry, MediaTimeStyle,
+    NATIVE_MEDIA_TIME_MIN_DELAY_SECS, NATIVE_MEDIA_TIME_SCRUB_TICK_SECS,
+    NATIVE_MEDIA_TIME_TICK_SECS, clamp_playback_rate, next_compact_tick, next_label_second,
+    next_update_due,
 };
 
 fn track(state: PlaybackState, position_secs: f64) -> MediaTrack {
@@ -41,11 +44,17 @@ fn play(clock: &mut PlaybackClock, position_secs: f64, now: f64) {
 fn play_at_rate(clock: &mut PlaybackClock, position_secs: f64, now: f64, rate: f64) {
     clock.observe(
         PlaybackObservation {
-            identity: "spotify:track:midnight-city",
-            position_secs,
+            content: PlaybackContent::new(
+                "Midnight City",
+                "M83",
+                "Hurry Up, We're Dreaming",
+                243.0,
+            ),
+            position_secs: Some(position_secs),
             duration_secs: 243.0,
             playback_state: PlaybackState::Playing,
             rate,
+            age: PlaybackObservationAge::Receipt,
         },
         now,
     );
@@ -289,6 +298,66 @@ fn metadata_only_track_with_an_inactive_clock_uses_the_track_estimate_not_zero()
         "an inactive clock must not fabricate 0:00"
     );
     assert_eq!(frame.elapsed_text, "0:15");
+    assert!(frame.elapsed_known);
+}
+
+#[test]
+fn compact_synth_keyframe_times_span_the_loop_evenly() {
+    // Core Animation needs one key time per chord value, evenly spanning 0..=1 so the loop's
+    // rhythm is exactly the 5-keyframe shape the pure synth produced. A second hand-written
+    // list in the native view can drift from `COMPACT_SYNTH_KEYFRAMES`; this is the one source.
+    let times = glance_core::media_time::compact_synth_key_times();
+    assert_eq!(times, [0.0, 0.25, 0.5, 0.75, 1.0]);
+    assert!(
+        times.windows(2).all(|pair| pair[1] > pair[0]),
+        "key times must be strictly increasing"
+    );
+}
+
+#[test]
+fn an_unknown_position_without_a_clock_anchor_renders_an_unknown_elapsed_state() {
+    // A metadata-only snapshot has no trustworthy origin. Showing 0:00 would be a fabricated
+    // playback position, so every native seam must render "–:––" with an empty seek fill
+    // while the duration the provider did report stays visible.
+    let clock = PlaybackClock::new();
+    let mut media = track(PlaybackState::Playing, 0.0);
+    media.position_known = false;
+    let frame = MediaTimeFrame::at(&media, &clock, 100.0);
+    assert!(!frame.elapsed_known);
+    assert_eq!(frame.elapsed_text, "–:––");
+    assert_eq!(frame.elapsed_secs, 0.0);
+    assert_eq!(frame.progress, 0.0, "an unknown position has no fill");
+    assert_eq!(frame.duration_text, "4:03");
+    assert!((frame.duration_secs - 243.0).abs() < 1e-9);
+}
+
+#[test]
+fn an_active_clock_that_has_not_anchored_a_position_is_still_unknown() {
+    // The clock can know the new song and play state while its first measurement is still
+    // missing (a metadata-only MediaRemote update). That anchor is not a real 0:00 either.
+    let mut clock = PlaybackClock::new();
+    clock.observe(
+        PlaybackObservation {
+            content: PlaybackContent::new(
+                "Midnight City",
+                "M83",
+                "Hurry Up, We're Dreaming",
+                243.0,
+            ),
+            position_secs: None,
+            duration_secs: 243.0,
+            playback_state: PlaybackState::Playing,
+            rate: 1.0,
+            age: PlaybackObservationAge::Receipt,
+        },
+        100.0,
+    );
+    let media = track(PlaybackState::Playing, 0.0);
+    let frame = MediaTimeFrame::at(&media, &clock, 105.0);
+    assert!(!frame.elapsed_known);
+    assert_eq!(frame.elapsed_text, "–:––");
+    assert_eq!(frame.progress, 0.0);
+    assert_eq!(frame.duration_text, "4:03");
 }
 
 #[test]
@@ -320,4 +389,133 @@ fn style_defaults_are_plain_theme_data_not_a_glance_ui_import() {
     assert!(style.fill_color.a > 0.5);
     assert!(style.track_height > 0.0);
     assert!(style.thumb_size > 0.0);
+}
+
+#[test]
+fn compact_geometry_spans_the_bars_and_both_time_labels() {
+    // Compact pill after #53: 448 pt core centred in the 680 pt canvas, 202 pt housing.
+    // The left wing starts 12 pt inside the core; the time cluster ends 12 pt before the
+    // housing. Both labels are fixed 30 pt boxes, so their laid-out rects are exact.
+    let spectrum = Rect::new(128.0, 12.5, 11.5, 13.0);
+    let elapsed = Rect::new(158.7, 13.06, 30.0, 11.88);
+    let duration = Rect::new(197.0, 13.06, 30.0, 11.88);
+
+    let geometry = CompactMediaGeometry::from_pill_parts(spectrum, elapsed, Some(duration));
+    assert_eq!(geometry.spectrum, spectrum);
+    assert_eq!(geometry.elapsed, elapsed);
+    assert_eq!(geometry.duration, Some(duration));
+
+    let frame = geometry.native_frame();
+    assert_eq!(frame.x, spectrum.x);
+    assert_eq!(frame.y, spectrum.y);
+    assert!((frame.x + frame.width - (duration.x + duration.width)).abs() < 1e-6);
+    assert!((frame.y + frame.height - (spectrum.y + spectrum.height)).abs() < 1e-6);
+
+    // A duration-less track (radio/stream) spans only the bars and the elapsed box.
+    let unknown = CompactMediaGeometry::from_pill_parts(spectrum, elapsed, None);
+    let frame = unknown.native_frame();
+    assert!((frame.x + frame.width - (elapsed.x + elapsed.width)).abs() < 1e-6);
+    assert_eq!(frame.y, spectrum.y);
+    assert_eq!(unknown.duration, None);
+
+    // Degenerate rects never produce a negative native frame.
+    let empty = CompactMediaGeometry::from_pill_parts(
+        Rect::new(0.0, 0.0, 0.0, 0.0),
+        Rect::new(-4.0, 0.0, 0.0, 0.0),
+        None,
+    );
+    let frame = empty.native_frame();
+    assert!(frame.width >= 0.0);
+    assert!(frame.height >= 0.0);
+}
+
+#[test]
+fn compact_synth_rhythm_is_seeded_by_the_track_and_stops_when_paused() {
+    let playing = CompactSynth::for_track("am-42", true, false);
+    assert!(playing.playing);
+    assert!(playing.animate);
+    assert_eq!(playing.heights.len(), COMPACT_SYNTH_BARS);
+    assert_eq!(playing.bars.len(), COMPACT_SYNTH_BARS);
+    for (bar, height) in playing.bars.iter().zip(playing.heights) {
+        assert_eq!(bar.values.len(), COMPACT_SYNTH_KEYFRAMES);
+        assert!(
+            (1.0..=2.2).contains(&bar.duration_secs),
+            "a bar loop must run for a human-visible 1–2.2 s, got {}",
+            bar.duration_secs
+        );
+        let scale = height / 13.0;
+        assert!(
+            bar.values.iter().all(|v| (0.15..=1.0).contains(v)),
+            "keyframe scales stay inside the bar: {bar:?}"
+        );
+        assert!(
+            bar.values.iter().any(|v| (*v - scale).abs() > 0.05),
+            "the loop must actually move around the seeded equilibrium: {bar:?}"
+        );
+        assert_eq!(
+            bar.values[0],
+            bar.values[COMPACT_SYNTH_KEYFRAMES - 1],
+            "the repeating loop must close without a snap: {bar:?}"
+        );
+    }
+
+    // The same track always gets the same rhythm; another track gets another one.
+    assert_eq!(playing, CompactSynth::for_track("am-42", true, false));
+    let other = CompactSynth::for_track("am-99", true, false);
+    assert_ne!(playing.seed, other.seed);
+    assert_ne!(playing.bars, other.bars);
+
+    // Paused playback rests on the compact paused heights, with no animation.
+    let paused = CompactSynth::for_track("am-42", false, false);
+    assert!(!paused.playing);
+    assert!(!paused.animate);
+    assert_eq!(paused.heights, [3.8, 5.2, 3.4]);
+
+    // Reduce Motion keeps the playing chord but never animates it.
+    let reduced = CompactSynth::for_track("am-42", true, true);
+    assert!(reduced.playing);
+    assert!(!reduced.animate);
+    assert_eq!(reduced.heights, playing.heights);
+    assert!(reduced.bars.iter().all(|bar| bar.duration_secs > 0.0));
+}
+
+#[test]
+fn compact_style_defaults_match_the_rune_left_wing() {
+    let style = CompactMediaTimeStyle::default();
+    assert_eq!(style.font_family, "System Font");
+    assert_eq!(style.font_size, 9.0);
+    assert_eq!(style.font_weight, 500.0);
+    assert_eq!(style.bar_width, 2.5);
+    assert_eq!(style.bar_stride, 4.5);
+    assert_eq!(style.bar_height, 13.0);
+    assert_eq!(style.bar_corner_radius, 1.25);
+    assert!(style.elapsed_color.a >= style.duration_color.a);
+}
+
+#[test]
+fn compact_tick_targets_the_next_displayed_second_across_rates_seeks_and_rollovers() {
+    let one = |elapsed: f64| next_compact_tick(elapsed, true, true, 1.0).expect("1x tick");
+    // Mid-second and a seek within the same second both target the same boundary.
+    assert!((one(10.10) - 0.902).abs() < 1e-9);
+    assert!((one(10.90) - 0.102).abs() < 1e-9);
+    assert!(one(10.999_999) >= NATIVE_MEDIA_TIME_MIN_DELAY_SECS);
+
+    // 2x and 0.5x divide the wall delay, never skip or double a media second.
+    let fast = next_compact_tick(10.0, true, true, 2.0).expect("2x tick");
+    assert!((fast - 0.502).abs() < 1e-9);
+    let slow = next_compact_tick(10.0, true, true, 0.5).expect("0.5x tick");
+    assert!((slow - 2.002).abs() < 1e-9);
+
+    // Whole-minute and whole-hour rollovers format the next second, not the previous one.
+    assert_eq!(next_label_second(59.0), 60);
+    assert!((one(59.6) - 0.402).abs() < 1e-9);
+    assert_eq!(next_label_second(3599.0), 3600);
+    assert!((one(3599.6) - 0.402).abs() < 1e-9);
+}
+
+#[test]
+fn compact_tick_is_absent_for_paused_or_unknown_elapsed() {
+    assert_eq!(next_compact_tick(10.0, true, false, 1.0), None);
+    assert_eq!(next_compact_tick(10.0, false, true, 1.0), None);
+    assert_eq!(next_compact_tick(f64::NAN, true, true, 1.0), None);
 }

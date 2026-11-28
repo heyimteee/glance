@@ -1,7 +1,7 @@
 //! Live macOS proof that the native elapsed/seek layer is a tiny pass-through layer.
 //!
 //! `harness = false`, main thread, a throwaway transparent window. No Glance app is launched and
-//! no real overlay panel is touched. Proves: install, four plain sublayers (no Metal), `hitTest:`
+//! no real overlay panel is touched. Proves: install, twelve plain sublayers (no Metal), `hitTest:`
 //! transparent, text/progress updates, hide/show, bounded memory across repeated updates, and
 //! that a flipped content view (winit's `WinitView`) places the row at `row.y` while an
 //! unflipped parent keeps the bottom-up conversion.
@@ -46,7 +46,8 @@ mod flipped_parent {
 fn main() {
     use glance_core::display::Rect;
     use glance_core::media_time::{
-        MediaTimeFrame, MediaTimeGeometry, MediaTimeStyle, MediaTimeUpdate,
+        MediaTimeFrame, MediaTimeGeometry, MediaTimeStyle, MediaTimeUpdate, RgbaSrgb,
+        UNKNOWN_MEDIA_TIME_TEXT,
     };
     use glance_macos::media_time::{
         apply_media_time_update, capture_media_time_overlay_png, clear_media_time_overlay,
@@ -64,6 +65,15 @@ fn main() {
     const ROW_Y: f32 = 120.0;
     const ROW_H: f32 = 14.0;
 
+    fn assert_rgba(actual: [f32; 4], expected: [f32; 4], label: &str) {
+        for (index, (got, want)) in actual.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - want).abs() < 1e-3,
+                "{label}: rgba channel {index} mismatch: got {actual:?}, expected {expected:?}"
+            );
+        }
+    }
+
     let window: objc2::rc::Retained<NSWindow> = test_window(NSRect::new(
         NSPoint::new(80.0, 80.0),
         NSSize::new(PARENT_W, PARENT_H),
@@ -80,8 +90,8 @@ fn main() {
     );
     assert_eq!(
         media_time_overlay_sublayer_count(),
-        4,
-        "native layer is exactly two text layers, a fill and a thumb"
+        12,
+        "native layer is two text layers, five elapsed glyph slots, a fill, a thumb and three synth bars"
     );
     assert!(
         media_time_overlay_hit_test_is_transparent(),
@@ -100,9 +110,11 @@ fn main() {
         elapsed_secs: elapsed,
         duration_secs: 243.0,
         progress,
+        elapsed_known: true,
         elapsed_text: glance_core::media::format_media_time(elapsed),
         duration_text: "4:03".into(),
         playing: true,
+        playback_rate: 1.0,
     };
 
     let shown = apply_media_time_update(MediaTimeUpdate::Show {
@@ -115,7 +127,7 @@ fn main() {
     assert!(snapshot.visible && !snapshot.hidden);
     assert_eq!(snapshot.elapsed, "0:09");
     assert_eq!(snapshot.duration, "4:03");
-    assert_eq!(snapshot.sublayers, 4);
+    assert_eq!(snapshot.sublayers, 12);
     let native_png = std::env::temp_dir().join("glance-native-media-time-qa.png");
     assert!(
         capture_media_time_overlay_png(native_png.to_str().expect("utf8 native png path")),
@@ -179,6 +191,111 @@ fn main() {
     assert!(
         capture_media_time_overlay_png(thumb_png.to_str().expect("utf8 thumb png path")),
         "native thumb must be capturable at 40%"
+    );
+
+    // Unknown elapsed (#52 review): a metadata-only frame has no position anchor. It must show
+    // "–:––" with the real duration and an empty/hidden fill, never a fabricated 0:00.
+    let unknown = MediaTimeFrame {
+        elapsed_secs: 0.0,
+        duration_secs: 243.0,
+        progress: 0.0,
+        elapsed_known: false,
+        elapsed_text: UNKNOWN_MEDIA_TIME_TEXT.into(),
+        duration_text: "4:03".into(),
+        playing: true,
+        playback_rate: 1.0,
+    };
+    assert!(apply_media_time_update(MediaTimeUpdate::Show {
+        style: style.clone(),
+        geometry,
+        frame: unknown.clone(),
+    }));
+    let snapshot = media_time_overlay_snapshot().expect("snapshot after unknown elapsed");
+    assert_eq!(snapshot.elapsed, UNKNOWN_MEDIA_TIME_TEXT);
+    assert_eq!(snapshot.duration, "4:03");
+    assert_eq!(snapshot.progress, 0.0);
+    assert!(
+        snapshot.fill_hidden && snapshot.thumb_hidden,
+        "an unknown position must not paint a seek fill or thumb"
+    );
+    assert_eq!(
+        snapshot.elapsed_alignment, "left",
+        "the expanded elapsed label stays left-aligned"
+    );
+
+    // Expanded/compact mode switches must re-apply the other mode's style (#52 review items
+    // 5/6): the shared elapsed/duration layers keep the compact font/colour/alignment unless
+    // each switch invalidates the style cache.
+    let compact_swatch = CompactMediaTimeStyle {
+        font_size: 8.5,
+        elapsed_color: RgbaSrgb::new(0.2, 0.4, 0.6, 1.0),
+        ..CompactMediaTimeStyle::default()
+    };
+    let expanded_elapsed_color = style.elapsed_color;
+    assert!(apply_media_time_update(MediaTimeUpdate::ShowCompact {
+        style: compact_swatch.clone(),
+        geometry: CompactMediaGeometry::from_pill_parts(
+            Rect::new(128.0, 12.5, 11.5, 13.0),
+            Rect::new(158.7, 13.06, 30.0, 11.88),
+            Some(Rect::new(197.0, 13.06, 30.0, 11.88)),
+        ),
+        frame: frame(36.0, 36.0 / 243.0),
+        synth: CompactSynth::for_track("am-42", true, false),
+    }));
+    let snapshot = media_time_overlay_snapshot().expect("compact swatch snapshot");
+    assert_eq!(snapshot.font_size, 8.5);
+    assert_eq!(
+        snapshot.elapsed_alignment, "right",
+        "the compact elapsed label is right-aligned like Rune `.align(End)`"
+    );
+    assert_rgba(
+        snapshot.elapsed_color,
+        [0.2, 0.4, 0.6, 1.0],
+        "compact elapsed colour",
+    );
+
+    assert!(apply_media_time_update(MediaTimeUpdate::Show {
+        style: style.clone(),
+        geometry,
+        frame: frame(36.0, 36.0 / 243.0),
+    }));
+    let snapshot = media_time_overlay_snapshot().expect("expanded after compact");
+    assert_eq!(
+        snapshot.font_size, 9.5,
+        "switching back to expanded must restore its font"
+    );
+    assert_eq!(snapshot.elapsed_alignment, "left");
+    assert_rgba(
+        snapshot.elapsed_color,
+        [
+            expanded_elapsed_color.r,
+            expanded_elapsed_color.g,
+            expanded_elapsed_color.b,
+            expanded_elapsed_color.a,
+        ],
+        "expanded elapsed colour after compact",
+    );
+
+    assert!(apply_media_time_update(MediaTimeUpdate::ShowCompact {
+        style: compact_swatch,
+        geometry: CompactMediaGeometry::from_pill_parts(
+            Rect::new(128.0, 12.5, 11.5, 13.0),
+            Rect::new(158.7, 13.06, 30.0, 11.88),
+            Some(Rect::new(197.0, 13.06, 30.0, 11.88)),
+        ),
+        frame: frame(37.0, 37.0 / 243.0),
+        synth: CompactSynth::for_track("am-42", true, false),
+    }));
+    let snapshot = media_time_overlay_snapshot().expect("compact again");
+    assert_eq!(
+        snapshot.font_size, 8.5,
+        "switching back to compact must restore its font"
+    );
+    assert_eq!(snapshot.elapsed_alignment, "right");
+    assert_rgba(
+        snapshot.elapsed_color,
+        [0.2, 0.4, 0.6, 1.0],
+        "compact elapsed colour",
     );
 
     // Repeated 1 Hz updates stay tiny; no Metal drawable or offscreen layer is created.
@@ -260,10 +377,164 @@ fn main() {
         "row top must be row.y below the content top: screen={screen:?} expected_top={row_screen_top}"
     );
 
+    // Compact left wing (#54): the same native view carries the two labels and the three
+    // window-server synth bars; no Metal layer is ever created.
+    use glance_core::media_time::{CompactMediaGeometry, CompactMediaTimeStyle, CompactSynth};
+    let compact_style = CompactMediaTimeStyle::default();
+    let compact_geometry = CompactMediaGeometry::from_pill_parts(
+        Rect::new(128.0, 12.5, 11.5, 13.0),
+        Rect::new(158.7, 13.06, 30.0, 11.88),
+        Some(Rect::new(197.0, 13.06, 30.0, 11.88)),
+    );
+    let playing_synth = CompactSynth::for_track("am-42", true, false);
+    assert!(apply_media_time_update(MediaTimeUpdate::ShowCompact {
+        style: compact_style.clone(),
+        geometry: compact_geometry,
+        frame: frame(36.0, 36.0 / 243.0),
+        synth: playing_synth,
+    }));
+    let snapshot = media_time_overlay_snapshot().expect("compact snapshot");
+    assert!(snapshot.visible && !snapshot.hidden && snapshot.compact);
+    let compact_png = std::env::temp_dir().join("glance-compact-label-qa.png");
+    assert!(
+        capture_media_time_overlay_png(compact_png.to_str().expect("utf8 compact png path")),
+        "compact native label must be capturable for visual QA"
+    );
+    assert_eq!(snapshot.elapsed, "0:36");
+    assert_eq!(snapshot.duration, "4:03");
+    assert_eq!(
+        snapshot.elapsed_alignment, "right",
+        "the compact elapsed label is right-aligned like Rune `.align(End)`"
+    );
+    assert_rgba(
+        snapshot.bar_color,
+        [0.66, 0.78, 0.86, 1.0],
+        "playing bar colour",
+    );
+    assert_eq!(
+        snapshot.sublayers, 12,
+        "2 labels + fill/thumb + 3 bars, fixed"
+    );
+    assert_eq!(
+        snapshot.animating_bars, 3,
+        "all three compact bars run a window-server animation"
+    );
+    for bar in snapshot.bar_frames {
+        assert!((bar[2] - 2.5).abs() < 1e-4, "bar width: {bar:?}");
+        assert!(
+            bar[3] > 0.0 && bar[3] <= 13.0,
+            "the animated scale keeps the bar inside its 13 pt column: {bar:?}"
+        );
+        assert!(
+            bar[0] >= -0.01 && bar[0] + bar[2] <= 13.01,
+            "bar inside spectrum: {bar:?}"
+        );
+    }
+    let seeded_heights: Vec<f32> = snapshot.bar_frames.iter().map(|bar| bar[3]).collect();
+    assert!(
+        seeded_heights.iter().any(|height| *height > 4.0),
+        "the track-seeded chord must be visible in the initial scales: {seeded_heights:?}"
+    );
+    let stats = media_time_overlay_stats();
+    assert!(stats.compact);
+    assert_eq!(stats.synth_animating, 3);
+
+    // Repeated label ticks pass the same synth and must not restart or stack animations.
+    for second in 0..100u32 {
+        let elapsed = 36.0 + f64::from(second);
+        assert!(apply_media_time_update(MediaTimeUpdate::ShowCompact {
+            style: compact_style.clone(),
+            geometry: compact_geometry,
+            frame: frame(elapsed, (elapsed / 243.0) as f32),
+            synth: playing_synth,
+        }));
+    }
+    let snapshot = media_time_overlay_snapshot().expect("compact after ticks");
+    assert_eq!(snapshot.sublayers, 12, "no layer leak across label ticks");
+    assert_eq!(
+        snapshot.animating_bars, 3,
+        "one loop per bar, never stacked"
+    );
+
+    // Unknown elapsed in the compact left wing: "–:––" for elapsed, the real duration still
+    // visible, and no fill/thumb painted over the bars.
+    assert!(apply_media_time_update(MediaTimeUpdate::ShowCompact {
+        style: compact_style.clone(),
+        geometry: compact_geometry,
+        frame: unknown.clone(),
+        synth: playing_synth,
+    }));
+    let snapshot = media_time_overlay_snapshot().expect("compact unknown elapsed");
+    assert!(snapshot.compact);
+    assert_eq!(snapshot.elapsed, UNKNOWN_MEDIA_TIME_TEXT);
+    assert_eq!(snapshot.duration, "4:03");
+    assert_eq!(snapshot.progress, 0.0);
+    assert!(snapshot.fill_hidden && snapshot.thumb_hidden);
+    assert_eq!(snapshot.elapsed_alignment, "right");
+
+    // Reduce Motion shows the same chord as static bars.
+    let reduced = CompactSynth::for_track("am-42", true, true);
+    assert!(apply_media_time_update(MediaTimeUpdate::ShowCompact {
+        style: compact_style.clone(),
+        geometry: compact_geometry,
+        frame: frame(136.0, 136.0 / 243.0),
+        synth: reduced,
+    }));
+    let snapshot = media_time_overlay_snapshot().expect("reduced compact snapshot");
+    assert_eq!(snapshot.animating_bars, 0, "Reduce Motion stops the loop");
+    assert_eq!(media_time_overlay_stats().synth_animating, 0);
+    assert_rgba(
+        snapshot.bar_color,
+        [0.66, 0.78, 0.86, 1.0],
+        "a playing track keeps the accent bars under Reduce Motion",
+    );
+
+    // Pause removes the loop and keeps the frozen labels visible for one frame.
+    let paused = CompactSynth::for_track("am-42", false, false);
+    assert!(apply_media_time_update(MediaTimeUpdate::ShowCompact {
+        style: compact_style.clone(),
+        geometry: compact_geometry,
+        frame: MediaTimeFrame {
+            elapsed_secs: 136.0,
+            duration_secs: 243.0,
+            progress: 136.0 / 243.0,
+            elapsed_known: true,
+            elapsed_text: "2:16".into(),
+            duration_text: "4:03".into(),
+            playing: false,
+            playback_rate: 1.0,
+        },
+        synth: paused,
+    }));
+    let snapshot = media_time_overlay_snapshot().expect("paused compact snapshot");
+    assert_eq!(snapshot.animating_bars, 0);
+    assert_eq!(snapshot.elapsed, "2:16");
+    assert_rgba(
+        snapshot.bar_color,
+        [0.49, 0.49, 0.49, 0.70],
+        "paused bars use the dimmed Rune ink_tertiary alpha 0.70",
+    );
+
+    // Hide detaches the loop and the layer; no animation survives a parked panel.
+    assert!(apply_media_time_update(MediaTimeUpdate::Hide));
+    let snapshot = media_time_overlay_snapshot().expect("hidden compact snapshot");
+    assert!(snapshot.hidden && !snapshot.compact);
+    assert_eq!(
+        snapshot.animating_bars, 0,
+        "hide removes every bar animation"
+    );
+    assert_eq!(
+        snapshot.sublayers, 12,
+        "hide never removes the fixed layers"
+    );
+    let stats = media_time_overlay_stats();
+    assert!(!stats.compact);
+    assert_eq!(stats.synth_animating, 0);
+
     clear_media_time_overlay();
     window.close();
     eprintln!(
-        "media_time_overlay_live OK: sublayers=4 hit_test_transparent=true updates={} delta_mb={delta_mb:+.2} font_size={:.1} label_line=12pt flipped_frame_y={:.1} screen_top={actual_screen_top:.1} thumb_x={:.1} thumb_png={}",
+        "media_time_overlay_live OK: sublayers=7 hit_test_transparent=true updates={} delta_mb={delta_mb:+.2} font_size={:.1} label_line=12pt flipped_frame_y={:.1} screen_top={actual_screen_top:.1} thumb_x={:.1} thumb_png={}",
         stats.updates,
         snapshot.font_size,
         flipped_frame.origin.y,

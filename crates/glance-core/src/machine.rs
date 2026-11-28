@@ -8,13 +8,13 @@ use crate::calendar::CalendarState;
 use crate::config::AppConfig;
 use crate::display::{
     DisplayFullscreenState, DisplayGeometry, DisplaySelection, NotchDimensions, NotchGeometry,
-    resolve_target_display, should_auto_hide_for_fullscreen,
+    Rect, resolve_target_display, should_auto_hide_for_fullscreen,
 };
 use crate::drop::{DropLayout, DropState, DropTarget, DropZone};
 use crate::media::{DecodedArtwork, MediaCommand, MediaProvider, MediaState, MediaTrack};
 use crate::platform::{
-    OverlayInputMode, PlatformBridge, PlatformCommand, PlatformEvent, SettingsTab, TimerKind,
-    TrayAction,
+    OverlayInputMode, PlatformBridge, PlatformCommand, PlatformEvent, SettingsTab,
+    ShelfClipboardItem, TimerKind, TrayAction,
 };
 use crate::share::{ShareAnchor, ShareFileSpec, ShareState, ShareTarget};
 use crate::shelf::ShelfState;
@@ -81,6 +81,28 @@ impl Default for NotchConfig {
 /// cursor is already within the wake band.
 pub const SYNTHETIC_HOVER_DEBOUNCE: Duration = Duration::from_millis(120);
 
+/// How long the closed shell stays warm before releasing its Rune GPU device.
+///
+/// The first three seconds absorb the common quick re-hover; after that the shell keeps its
+/// phase and caches but not its device, and the next hover prewarms a fresh one during the
+/// existing hover delay. The event loop owns the deadline (a Rune timer): no thread or polling
+/// timer is added.
+pub const GPU_RELEASE_DELAY: Duration = Duration::from_secs(3);
+
+/// How a Shelf row click changes the ephemeral multi-selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShelfClick {
+    /// Plain click: replace the selection with the clicked entry.
+    Replace,
+    /// Mouse-down on a tile: select it unless it is already part of the selection, so a drag
+    /// that begins on a selected tile keeps the whole selection.
+    Press,
+    /// Cmd-click: toggle the clicked entry and move the anchor there.
+    Toggle,
+    /// Shift-click: select the range from the anchor to the clicked entry.
+    Extend,
+}
+
 /// Pure, allocation-minimal state machine driving the two-stage Tier 0 Dormant and
 /// expanded notch lifecycle.
 ///
@@ -95,6 +117,9 @@ pub struct NotchMachine {
     phase: NotchPhase,
     active_tab: NotchTab,
     hovered: bool,
+    /// Actual pointer presence in the notch/wake band, unlike `hovered`, which a pasted
+    /// result also raises to keep the notch open. Only real hover owns `Cmd+V`.
+    pointer_inside: bool,
     drop: DropState,
     /// An AirDrop-zone drop that arrived before the expanded overlay existed; shared as soon
     /// as `expand` has queued the resize/show commands.
@@ -121,11 +146,17 @@ pub struct NotchMachine {
     pending_hover_leave: Option<Attempt>,
     deep_dormant_seq: Seq,
     pending_deep_dormant: Option<Attempt>,
+    gpu_release_seq: Seq,
+    pending_gpu_release: Option<Attempt>,
+    /// The WarmDormant surface/device was released and the next wake must prewarm it again.
+    gpu_released: bool,
     calendar: CalendarState,
     media: MediaState,
     battery: BatteryState,
     shelf: ShelfState,
     share: ShareState,
+    /// Whether the scoped `Cmd+V` shortcut is currently registered for a hover-expanded notch.
+    shelf_paste_shortcut_registered: bool,
 }
 
 impl NotchMachine {
@@ -159,6 +190,7 @@ impl NotchMachine {
             phase: NotchPhase::WarmDormant,
             active_tab: NotchTab::Home,
             hovered: false,
+            pointer_inside: false,
             drop: DropState::new(),
             pending_airdrop_drop: None,
             dismissed: false,
@@ -179,11 +211,15 @@ impl NotchMachine {
             pending_hover_leave: None,
             deep_dormant_seq: Seq::default(),
             pending_deep_dormant: None,
+            gpu_release_seq: Seq::default(),
+            pending_gpu_release: None,
+            gpu_released: false,
             calendar,
             media,
             battery: BatteryState::default(),
             shelf: ShelfState::new(),
             share: ShareState::new(),
+            shelf_paste_shortcut_registered: false,
         }
     }
 
@@ -268,6 +304,11 @@ impl NotchMachine {
         self.hovered
     }
 
+    /// Actual pointer presence in the notch/pill band, independent of the hover delay.
+    pub const fn is_pointer_inside(&self) -> bool {
+        self.pointer_inside
+    }
+
     pub const fn is_dragging(&self) -> bool {
         self.drop.is_active()
     }
@@ -304,11 +345,17 @@ impl NotchMachine {
         self.prewarmed_surface
     }
 
+    /// Whether the scoped `Cmd+V` shortcut is claimed for the hover-expanded notch.
+    pub const fn is_shelf_paste_shortcut_registered(&self) -> bool {
+        self.shelf_paste_shortcut_registered
+    }
+
     pub const fn has_pending_timers(&self) -> bool {
         self.pending_hover_enter.is_some()
             || self.pending_synthetic_hover.is_some()
             || self.pending_hover_leave.is_some()
             || self.pending_deep_dormant.is_some()
+            || self.pending_gpu_release.is_some()
             || self.calendar.has_pending_timer()
             || self.media.has_pending_timer()
             || self.battery.has_pending_timer()
@@ -446,6 +493,8 @@ impl NotchMachine {
     pub fn set_phase_for_scene(&mut self, phase: NotchPhase) {
         self.phase = phase;
         self.hovered = false;
+        self.pointer_inside = false;
+        self.shelf_paste_shortcut_registered = false;
         self.drop.clear();
         self.pending_airdrop_drop = None;
         self.dismissed = false;
@@ -460,10 +509,13 @@ impl NotchMachine {
         self.pending_synthetic_hover = None;
         self.pending_hover_leave = None;
         self.pending_deep_dormant = None;
+        self.pending_gpu_release = None;
+        self.gpu_released = matches!(phase, NotchPhase::DeepDormant);
         let _ = self.hover_enter_seq.next();
         let _ = self.synthetic_hover_seq.next();
         let _ = self.hover_leave_seq.next();
         let _ = self.deep_dormant_seq.next();
+        let _ = self.gpu_release_seq.next();
     }
 
     /// Applies one [`PlatformEvent`] and returns the ordered inline [`Effects`] to execute.
@@ -542,30 +594,44 @@ impl NotchMachine {
             }
             PlatformEvent::ShelfTextsPasted { texts } => self.on_shelf_texts_pasted(texts),
             PlatformEvent::ShelfFilesPasted { paths } => self.on_shelf_files_pasted(paths),
+            PlatformEvent::ShelfImagePasted { path, display_name } => {
+                self.on_shelf_image_pasted(path, display_name)
+            }
             PlatformEvent::ShelfPasteRequested => self.on_shelf_paste_requested(),
+            PlatformEvent::ShelfPasteHotkeyPressed => self.on_shelf_paste_hotkey_pressed(),
             PlatformEvent::ShelfCopyRequested => self.on_shelf_copy_requested(),
             PlatformEvent::ShelfQuickLookRequested => self.on_shelf_quicklook_requested(),
             PlatformEvent::ShelfQuickLookClosed { resume_keys } => {
                 self.on_shelf_quicklook_closed(resume_keys)
             }
             PlatformEvent::SelectShelfItem { id } => {
-                let mut effects = self.shelf.on_select_item(&id);
-                // Clicking a Shelf row selects it and enters the same explicit keyboard mode as
-                // the Shelf tab; the panel takes the keys without activating Glance.
-                if self.is_expanded() && self.active_tab == NotchTab::Shelf {
-                    effects.push(PlatformCommand::RequestOverlayKeys);
-                }
-                effects
+                self.on_shelf_selection_click(id, ShelfClick::Replace)
             }
+            PlatformEvent::PressShelfItem { id } => {
+                self.on_shelf_selection_click(id, ShelfClick::Press)
+            }
+            PlatformEvent::ToggleShelfSelection { id } => {
+                self.on_shelf_selection_click(id, ShelfClick::Toggle)
+            }
+            PlatformEvent::ExtendShelfSelection { id } => {
+                self.on_shelf_selection_click(id, ShelfClick::Extend)
+            }
+            PlatformEvent::RemoveShelfSelection => self.shelf.on_remove_selection(),
             PlatformEvent::ShelfItemPrepared {
                 id,
                 canonical_path,
                 bookmark_b64,
                 file_size,
                 is_dir,
-            } => self
-                .shelf
-                .on_item_prepared(id, canonical_path, bookmark_b64, file_size, is_dir),
+                export_path,
+            } => self.shelf.on_item_prepared(
+                id,
+                canonical_path,
+                bookmark_b64,
+                file_size,
+                is_dir,
+                export_path,
+            ),
             PlatformEvent::ShelfItemInvalidated { id } => self.shelf.on_item_invalidated(&id),
             PlatformEvent::ShelfThumbnailReady {
                 id,
@@ -611,6 +677,11 @@ impl NotchMachine {
                 }
             }
             PlatformEvent::MediaPlaybackUpdated(track) => self.on_media_playback_updated(track),
+            PlatformEvent::MediaPlaybackObserved {
+                track,
+                measured_age_secs,
+                receipt_latency_secs,
+            } => self.on_media_playback_observed(track, measured_age_secs, receipt_latency_secs),
             PlatformEvent::MediaPlaybackCleared => self.on_media_playback_cleared(),
             PlatformEvent::MediaSourceCleared { provider } => {
                 self.on_media_source_cleared(provider)
@@ -627,6 +698,25 @@ impl NotchMachine {
                 self.on_media_transport(command, now_secs)
             }
         }
+    }
+
+    /// Clicking a Shelf row selects it (plain, Cmd, or Shift) and enters the same explicit
+    /// keyboard mode as the Shelf tab; the panel takes the keys without activating Glance.
+    fn on_shelf_selection_click(
+        &mut self,
+        id: String,
+        click: ShelfClick,
+    ) -> Effects<PlatformCommand> {
+        let mut effects = match click {
+            ShelfClick::Replace => self.shelf.on_select_item(&id),
+            ShelfClick::Press => self.shelf.on_press_item(&id),
+            ShelfClick::Toggle => self.shelf.on_toggle_selection_item(&id),
+            ShelfClick::Extend => self.shelf.on_extend_selection(&id),
+        };
+        if self.is_expanded() && self.active_tab == NotchTab::Shelf {
+            effects.push(PlatformCommand::RequestOverlayKeys);
+        }
+        effects
     }
 
     fn on_select_tab(&mut self, tab: NotchTab) -> Effects<PlatformCommand> {
@@ -719,6 +809,11 @@ impl NotchMachine {
                     effects.push(PlatformCommand::SetOverlayDisplay {
                         display_id: Some(next_id),
                     });
+                    if self.phase == NotchPhase::CompactPill {
+                        effects.push(PlatformCommand::SetPassiveEdgeFocus(
+                            self.compact_pill_focus_rect(),
+                        ));
+                    }
                 }
                 if was_suspended {
                     if self.should_show_compact_pill() {
@@ -757,10 +852,12 @@ impl NotchMachine {
 
     fn enter_suspended(&mut self) -> Effects<PlatformCommand> {
         self.hovered = false;
+        self.pointer_inside = false;
         self.drop.clear();
         self.pending_airdrop_drop = None;
         self.dismissed = false;
         self.prewarmed_surface = false;
+        self.gpu_released = true;
         self.close_fenced = false;
         let mut effects = self.share.cancel_active();
         effects.extend(self.cancel_all_timers());
@@ -768,6 +865,7 @@ impl NotchMachine {
         let _ = self.shelf.clear_thumbnails();
         self.media.on_deep_dormant();
         effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
+        effects.extend(self.unregister_shelf_paste_shortcut());
         effects.push(PlatformCommand::ReleaseOverlayKeys);
         effects.push(PlatformCommand::ParkGpuSurface);
         effects.push(PlatformCommand::TrimEphemeralCaches);
@@ -776,7 +874,19 @@ impl NotchMachine {
     }
 
     fn on_pointer_wake_armed(&mut self, pointer_inside: bool) -> Effects<PlatformCommand> {
+        self.pointer_inside = pointer_inside;
         let mut effects = self.cancel_synthetic_hover();
+        if pointer_inside && self.phase == NotchPhase::CompactPill {
+            effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::Regions));
+            // The monitor was armed with the cursor already on the pill: treat that as the
+            // normal entry so a wing hover still expands after the configured delay.
+            self.hovered = true;
+            if self.config.hover_delay.is_zero() {
+                effects.extend(self.expand());
+            } else {
+                effects.extend(self.arm_hover_enter());
+            }
+        }
         if !pointer_inside {
             // The cursor was outside when tracking resumed, so there is nothing to leave; a
             // surface warmed for an entry the monitor missed must not stay hidden-but-live.
@@ -795,6 +905,7 @@ impl NotchMachine {
         }
         // A parked cursor synthesizes an entry after a short debounce; warm the surface now so
         // that debounce overlaps surface creation rather than following it.
+        effects.extend(self.cancel_gpu_release());
         effects.extend(self.prewarm_for_wake(false));
         // Wake-band entry is the earliest moment a missed now-playing start can be
         // recovered; the supervisor throttles/dedups the probe while the helper runs.
@@ -804,14 +915,23 @@ impl NotchMachine {
     }
 
     fn on_pointer_entered(&mut self) -> Effects<PlatformCommand> {
+        self.pointer_inside = true;
         let mut effects = self.cancel_synthetic_hover();
+        if self.phase == NotchPhase::CompactPill {
+            effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::Regions));
+        }
         if self.display_suspended || self.dismissed || self.hovered {
+            effects.extend(self.sync_shelf_paste_shortcut());
             return effects;
         }
         self.hovered = true;
         effects.extend(match self.phase {
             NotchPhase::WarmDormant => {
                 let mut e = self.cancel_deep_dormant();
+                e.extend(self.cancel_gpu_release());
+                // A released warm shell has no surface; make the device while the hover
+                // delay runs instead of paying it after the timer.
+                e.extend(self.prewarm_for_wake(true));
                 if self.config.hover_delay.is_zero() {
                     e.extend(self.expand());
                 } else {
@@ -829,20 +949,33 @@ impl NotchMachine {
                 e
             }
             NotchPhase::CompactPill => {
+                // A click on the visible pill must reach Glance for the whole hover delay,
+                // not fall through: arm Regions on entry, then arm the reveal.
+                let mut e =
+                    Effects::one(PlatformCommand::SetOverlayInput(OverlayInputMode::Regions));
                 if self.config.hover_delay.is_zero() {
-                    self.expand()
+                    e.extend(self.expand());
                 } else {
-                    self.arm_hover_enter()
+                    e.extend(self.arm_hover_enter());
                 }
+                e
             }
             NotchPhase::ExpandedNotch => self.cancel_hover_leave(),
         });
+        effects.extend(self.sync_shelf_paste_shortcut());
         effects
     }
 
     fn on_pointer_left(&mut self) -> Effects<PlatformCommand> {
+        self.pointer_inside = false;
         self.dismissed = false;
         let mut effects = self.cancel_synthetic_hover();
+        if self.phase == NotchPhase::CompactPill {
+            effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
+        }
+        // Cmd+V belongs to the app underneath from the first pointer-left event: the collapse
+        // grace only keeps the notch visible, it never keeps the chord captured.
+        effects.extend(self.unregister_shelf_paste_shortcut());
         if !self.hovered {
             // A wake-armed prewarm exists before the synthetic entry marks the notch hovered;
             // leaving the band in that window must still release the surface.
@@ -1076,51 +1209,62 @@ impl NotchMachine {
         }
     }
 
-    /// `Cmd+C` in the open Shelf copies the selected payload: a file becomes a real file URL
-    /// (plus its security-scoped bookmark) and a text snippet becomes plain text. Selecting a
-    /// file never writes a bare path as text; the path fallback is added by the pasteboard
-    /// adapter alongside the file URL for text-only targets.
+    /// The hover-scoped `Cmd+V` fired. Only the exact state that owns the registration accepts
+    /// it: an expanded notch with the pointer still inside. The Home tab switches to the Shelf
+    /// and asks for one bounded pasteboard read; it never asks for overlay keys.
+    fn on_shelf_paste_hotkey_pressed(&mut self) -> Effects<PlatformCommand> {
+        if !self.is_expanded() || !self.pointer_inside || !self.shelf_paste_shortcut_registered {
+            return Effects::none();
+        }
+        self.active_tab = NotchTab::Shelf;
+        let mut effects = self.shelf.on_tab_activated();
+        effects.extend(self.shelf.request_visible_thumbnails());
+        effects.push(PlatformCommand::ReadShelfPasteboard);
+        effects
+    }
+
+    /// `Cmd+C` in the open Shelf copies the whole selection in one clipboard write: every
+    /// selected file as a real file URL (plus its security-scoped bookmark) and every selected
+    /// text snippet as plain text, in visual order. A file is never written as a bare path.
+    ///
+    /// Each selected snippet is its own [`ShelfClipboardItem::Text`], so the pasteboard keeps
+    /// the sources separate. Dragging the same selection is one drag payload and therefore
+    /// joins texts with `\n` in `glance-ui`; the two paths deliberately differ.
     fn on_shelf_copy_requested(&mut self) -> Effects<PlatformCommand> {
         if !self.is_expanded() || self.active_tab != NotchTab::Shelf {
             return Effects::none();
         }
-        let Some(entry) = self.shelf.selected_id().and_then(|id| self.shelf.get(id)) else {
+        let items: Vec<ShelfClipboardItem> = self
+            .shelf
+            .selected_entries()
+            .into_iter()
+            .map(|entry| match entry {
+                crate::shelf::ShelfEntry::Text(text) => ShelfClipboardItem::Text(text.text.clone()),
+                crate::shelf::ShelfEntry::File(file) => ShelfClipboardItem::File(ShareFileSpec {
+                    path: file.outgoing_path().to_path_buf(),
+                    bookmark_b64: file.bookmark_b64.clone(),
+                }),
+            })
+            .collect();
+        if items.is_empty() {
             return Effects::none();
-        };
-        match entry {
-            crate::shelf::ShelfEntry::Text(text) => {
-                Effects::one(PlatformCommand::WritePasteboardText {
-                    text: text.text.clone(),
-                })
-            }
-            crate::shelf::ShelfEntry::File(file) => {
-                Effects::one(PlatformCommand::WritePasteboardFiles {
-                    items: vec![ShareFileSpec {
-                        path: file.path.clone(),
-                        bookmark_b64: file.bookmark_b64.clone(),
-                    }],
-                })
-            }
         }
+        Effects::one(PlatformCommand::WritePasteboardSelection { items })
     }
 
-    /// Space in the open Shelf previews exactly the selected entry; Home, hidden notches, and
-    /// empty shelves are silent. The entry is cloned once (text stays within its 64 KiB cap).
+    /// Space in the open Shelf previews the whole selection in one Quick Look panel; Home,
+    /// hidden notches, and empty shelves are silent. Entries are cloned once (text stays within
+    /// its 64 KiB cap) and keep visual selection order.
     fn on_shelf_quicklook_requested(&mut self) -> Effects<PlatformCommand> {
         if !self.is_expanded() || self.active_tab != NotchTab::Shelf {
             return Effects::none();
         }
-        let Some(entry) = self
-            .shelf
-            .selected_id()
-            .and_then(|id| self.shelf.get(id))
-            .cloned()
-        else {
+        let entries: Vec<crate::shelf::ShelfEntry> =
+            self.shelf.selected_entries().into_iter().cloned().collect();
+        if entries.is_empty() {
             return Effects::none();
-        };
-        Effects::one(PlatformCommand::PreviewShelfItem {
-            entry: Box::new(entry),
-        })
+        }
+        Effects::one(PlatformCommand::PreviewShelfItems { entries })
     }
 
     /// The native panel closed. Only when Glance still owns the keyboard session and the Shelf
@@ -1170,6 +1314,43 @@ impl NotchMachine {
         let paste_effects = self.shelf.on_files_pasted(paths);
         if paste_effects.is_empty() {
             return Effects::none();
+        }
+        self.drop.clear();
+        self.drop.clear_rejection();
+        self.active_tab = NotchTab::Shelf;
+        self.hovered = true;
+        let mut effects = if self.phase != NotchPhase::ExpandedNotch {
+            self.expand()
+        } else {
+            self.cancel_hover_leave()
+        };
+        effects.extend(paste_effects);
+        effects
+    }
+
+    /// Stages one materialized clipboard image with a human title, switches to the Shelf tab,
+    /// and reveals the notch. The cache file stays content-addressed; only the visible title
+    /// is replaced.
+    fn on_shelf_image_pasted(
+        &mut self,
+        path: std::path::PathBuf,
+        display_name: String,
+    ) -> Effects<PlatformCommand> {
+        if self.display_suspended {
+            return Effects::none();
+        }
+        // A repeat paste resolves to the same content-addressed cache file. It must not become
+        // a duplicate, but it must still present the existing entry (reveal the tab, page to
+        // it, select and highlight it) exactly like a fresh paste.
+        let existing_id = self.shelf.same_content_id(&path);
+        let paste_effects = self.shelf.on_image_pasted(path, display_name);
+        if paste_effects.is_empty() {
+            let Some(id) = existing_id else {
+                return Effects::none();
+            };
+            if !self.shelf.present_existing_item(&id) {
+                return Effects::none();
+            }
         }
         self.drop.clear();
         self.drop.clear_rejection();
@@ -1248,6 +1429,28 @@ impl NotchMachine {
         let prev_auto_hidden = self.is_fullscreen_auto_hidden();
         let (desired_active, mut effects) =
             self.media.on_playback_updated(track, self.media_active);
+        let active_changed = self.media_active != desired_active;
+        self.media_active = desired_active;
+        if active_changed || self.is_fullscreen_auto_hidden() != prev_auto_hidden {
+            effects.extend(self.reconcile_live_activity(prev_alert));
+        }
+        effects
+    }
+
+    fn on_media_playback_observed(
+        &mut self,
+        track: MediaTrack,
+        measured_age_secs: f64,
+        receipt_latency_secs: f64,
+    ) -> Effects<PlatformCommand> {
+        let prev_alert = self.battery.has_active_alert();
+        let prev_auto_hidden = self.is_fullscreen_auto_hidden();
+        let (desired_active, mut effects) = self.media.on_playback_observed(
+            track,
+            measured_age_secs,
+            receipt_latency_secs,
+            self.media_active,
+        );
         let active_changed = self.media_active != desired_active;
         self.media_active = desired_active;
         if active_changed || self.is_fullscreen_auto_hidden() != prev_auto_hidden {
@@ -1418,6 +1621,7 @@ impl NotchMachine {
                 effects.extend(self.media.cancel_pause_grace());
                 effects.extend(self.battery.cancel_dismiss_timer());
                 effects.extend(self.share.cancel_active());
+                effects.extend(self.unregister_shelf_paste_shortcut());
                 effects.push(PlatformCommand::QuitApp);
                 effects
             }
@@ -1551,6 +1755,27 @@ impl NotchMachine {
                     Effects::none()
                 }
             }
+            TimerKind::GpuRelease => {
+                if self.pending_gpu_release != Some(attempt) {
+                    return Effects::none();
+                }
+                // The deadline is one-shot even when the state moved on while it was queued
+                // (a prewarmed brush, a compact wake, or a Settings open). No stale pending
+                // attempt may survive a fired slot.
+                self.pending_gpu_release = None;
+                if self.phase == NotchPhase::WarmDormant
+                    && !self.should_show_compact_pill()
+                    && !self.hovered
+                    && !self.drop.is_active()
+                    && !self.display_suspended
+                {
+                    self.prewarmed_surface = false;
+                    self.gpu_released = true;
+                    Effects::one(PlatformCommand::ReleaseGpuSurface)
+                } else {
+                    Effects::none()
+                }
+            }
             TimerKind::CalendarMidnightRollover => self.calendar.on_midnight_fired(attempt),
             TimerKind::MediaPauseIdleGrace => {
                 if self.media.on_pause_grace_fired(attempt) {
@@ -1591,12 +1816,17 @@ impl NotchMachine {
         let mut effects = self.cancel_all_timers();
         self.dismissed = false;
         self.prewarmed_surface = false;
+        self.gpu_released = false;
         self.phase = NotchPhase::ExpandedNotch;
         let (width, height) = NotchDimensions::overlay_canvas_size();
         effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: false });
+        effects.push(PlatformCommand::SetPassiveEdgeFocus(None));
         effects.push(PlatformCommand::ResizeOverlay { width, height });
         effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::Regions));
         effects.push(PlatformCommand::ShowOverlay);
+        if self.pointer_inside {
+            effects.extend(self.register_shelf_paste_shortcut());
+        }
         // A hover/automatic reveal is mouse-only: never take the keyboard from the app the
         // user is typing in. The Shelf tab (and Shelf item clicks) request keys explicitly.
         effects.push(PlatformCommand::ProbeMediaNowPlaying);
@@ -1612,6 +1842,35 @@ impl NotchMachine {
         effects
     }
 
+    /// Claims the scoped `Cmd+V` shortcut once. Duplicate requests are silent so a re-entered
+    /// hover or a second expand command cannot churn the native registration.
+    fn register_shelf_paste_shortcut(&mut self) -> Effects<PlatformCommand> {
+        if self.shelf_paste_shortcut_registered {
+            return Effects::none();
+        }
+        self.shelf_paste_shortcut_registered = true;
+        Effects::one(PlatformCommand::SetShelfPasteShortcut { enabled: true })
+    }
+
+    /// Releases the scoped shortcut once; safe to call from every terminal transition.
+    fn unregister_shelf_paste_shortcut(&mut self) -> Effects<PlatformCommand> {
+        if !self.shelf_paste_shortcut_registered {
+            return Effects::none();
+        }
+        self.shelf_paste_shortcut_registered = false;
+        Effects::one(PlatformCommand::SetShelfPasteShortcut { enabled: false })
+    }
+
+    /// The single hover-scoped invariant: only an expanded notch with the real pointer inside
+    /// owns `Cmd+V`. Every transition that can change either half calls this.
+    fn sync_shelf_paste_shortcut(&mut self) -> Effects<PlatformCommand> {
+        if self.phase == NotchPhase::ExpandedNotch && self.pointer_inside {
+            self.register_shelf_paste_shortcut()
+        } else {
+            self.unregister_shelf_paste_shortcut()
+        }
+    }
+
     fn collapse_from_expanded(&mut self) -> Effects<PlatformCommand> {
         self.share.clear_transient_on_collapse();
         if self.display_suspended {
@@ -1623,19 +1882,42 @@ impl NotchMachine {
         }
     }
 
+    /// Exact screen rect of the visible compact pill for passive hover and click-through.
+    fn compact_pill_focus_rect(&self) -> Option<Rect> {
+        let display = self
+            .active_display
+            .as_ref()
+            .or_else(|| self.connected_displays.first())?;
+        Some(display.compact_pill_rect(self.geometry))
+    }
+
     fn enter_compact_pill(&mut self) -> Effects<PlatformCommand> {
         self.prewarmed_surface = false;
+        self.gpu_released = false;
         let mut effects = self.cancel_deep_dormant();
+        effects.extend(self.cancel_gpu_release());
         effects.extend(self.cancel_hover_leave());
         effects.extend(self.cancel_hover_enter());
         effects.extend(self.cancel_synthetic_hover());
         self.hovered = false;
         self.phase = NotchPhase::CompactPill;
         let (width, height) = self.compact_pill_canvas_size();
+        effects.extend(self.unregister_shelf_paste_shortcut());
         effects.push(PlatformCommand::ReleaseOverlayKeys);
-        effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: false });
+        // The compact pill is passive while the pointer is away: the native monitor owns
+        // hover anywhere on its 460 pt shape, so Rune's 120 Hz Regions poll never runs on an
+        // idle playing pill. While the pointer is inside, Regions is armed so a click is
+        // consumed by Glance instead of falling through to the app underneath.
+        effects.push(PlatformCommand::SetPassiveEdgeFocus(
+            self.compact_pill_focus_rect(),
+        ));
+        effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: true });
+        effects.push(PlatformCommand::SetOverlayInput(if self.pointer_inside {
+            OverlayInputMode::Regions
+        } else {
+            OverlayInputMode::None
+        }));
         effects.push(PlatformCommand::ResizeOverlay { width, height });
-        effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::Regions));
         effects.push(PlatformCommand::ShowOverlay);
         effects
     }
@@ -1644,6 +1926,7 @@ impl NotchMachine {
         self.prewarmed_surface = false;
         let mut effects = self.cancel_hover_leave();
         effects.extend(self.cancel_deep_dormant());
+        effects.extend(self.cancel_gpu_release());
         effects.extend(self.cancel_synthetic_hover());
         self.hovered = false;
         effects.extend(self.cancel_hover_enter());
@@ -1654,11 +1937,16 @@ impl NotchMachine {
         }
 
         self.phase = NotchPhase::WarmDormant;
+        // `EnterWarmDormant` keeps or recreates the retained surface, so a release that fired
+        // while the collapse was animating is no longer true.
+        self.gpu_released = false;
         let (width, height) = NotchDimensions::warm_dormant_canvas_size();
+        effects.extend(self.unregister_shelf_paste_shortcut());
         effects.push(PlatformCommand::ReleaseOverlayKeys);
         effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
         effects.push(PlatformCommand::ResizeOverlay { width, height });
         effects.push(PlatformCommand::EnterWarmDormant);
+        effects.push(PlatformCommand::SetPassiveEdgeFocus(None));
         effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: true });
         if !self.hovered && !self.drop.is_active() {
             effects.extend(self.arm_deep_dormant());
@@ -1671,14 +1959,17 @@ impl NotchMachine {
         self.phase = NotchPhase::DeepDormant;
         self.hovered = false;
         self.prewarmed_surface = false;
+        self.gpu_released = true;
         let _ = self.shelf.clear_thumbnails();
         self.media.on_deep_dormant();
         if reset_overlay_input {
             effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
         }
+        effects.extend(self.unregister_shelf_paste_shortcut());
         effects.push(PlatformCommand::ReleaseOverlayKeys);
         effects.push(PlatformCommand::ParkGpuSurface);
         effects.push(PlatformCommand::TrimEphemeralCaches);
+        effects.push(PlatformCommand::SetPassiveEdgeFocus(None));
         effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: true });
         effects
     }
@@ -1689,7 +1980,8 @@ impl NotchMachine {
     /// visible. `require_hover_delay` is false for the synthetic wake-armed path, whose own
     /// debounce already provides lead time even when the hover delay is zero.
     fn prewarm_for_wake(&mut self, require_hover_delay: bool) -> Effects<PlatformCommand> {
-        if self.phase != NotchPhase::DeepDormant
+        let released_warm = self.phase == NotchPhase::WarmDormant && self.gpu_released;
+        if (self.phase != NotchPhase::DeepDormant && !released_warm)
             || self.prewarmed_surface
             || self.display_suspended
             || self.is_fullscreen_auto_hidden()
@@ -1698,7 +1990,17 @@ impl NotchMachine {
             return Effects::none();
         }
         self.prewarmed_surface = true;
-        Effects::one(PlatformCommand::PrewarmOverlay)
+        self.gpu_released = false;
+        let mut effects = self.cancel_gpu_release();
+        if released_warm {
+            // A released warm shell has no surface. Create it at the expanded canvas during
+            // the hover delay so the grow's first frame does not also have to reconfigure a
+            // surface at the warm size.
+            let (width, height) = NotchDimensions::overlay_canvas_size();
+            effects.push(PlatformCommand::ResizeOverlay { width, height });
+        }
+        effects.push(PlatformCommand::PrewarmOverlay);
+        effects
     }
 
     /// Parks a prewarmed-but-never-shown surface after the pointer leaves or a wake is cancelled.
@@ -1707,7 +2009,8 @@ impl NotchMachine {
             return Effects::none();
         }
         self.prewarmed_surface = false;
-        Effects::one(PlatformCommand::ParkGpuSurface)
+        self.gpu_released = true;
+        Effects::one(PlatformCommand::ReleaseGpuSurface)
     }
 
     fn arm_hover_enter(&mut self) -> Effects<PlatformCommand> {
@@ -1721,13 +2024,35 @@ impl NotchMachine {
     }
 
     fn arm_deep_dormant(&mut self) -> Effects<PlatformCommand> {
+        let mut effects = self.arm_gpu_release();
         let attempt = self.deep_dormant_seq.next();
         self.pending_deep_dormant = Some(attempt);
-        Effects::one(PlatformCommand::ScheduleTimer {
+        effects.push(PlatformCommand::ScheduleTimer {
             kind: TimerKind::DeepDormant,
             attempt,
             delay: self.config.deep_dormant_timeout,
-        })
+        });
+        effects
+    }
+
+    /// Arms the short idle release that drops the Rune device while keeping the warm phase
+    /// and its caches. Re-arming replaces a stale deadline; the attempt token fences a late
+    /// completion from an earlier quiet window.
+    fn arm_gpu_release(&mut self) -> Effects<PlatformCommand> {
+        let mut effects = self.cancel_gpu_release();
+        // A DeepDormant quiet window that ends at or before the short release would park the
+        // same surface anyway; scheduling both would only leave a redundant wake behind.
+        if self.gpu_released || self.config.deep_dormant_timeout <= GPU_RELEASE_DELAY {
+            return effects;
+        }
+        let attempt = self.gpu_release_seq.next();
+        self.pending_gpu_release = Some(attempt);
+        effects.push(PlatformCommand::ScheduleTimer {
+            kind: TimerKind::GpuRelease,
+            attempt,
+            delay: GPU_RELEASE_DELAY,
+        });
+        effects
     }
 
     fn cancel_all_timers(&mut self) -> Effects<PlatformCommand> {
@@ -1735,6 +2060,7 @@ impl NotchMachine {
         effects.extend(self.cancel_synthetic_hover());
         effects.extend(self.cancel_hover_leave());
         effects.extend(self.cancel_deep_dormant());
+        effects.extend(self.cancel_gpu_release());
         effects
     }
 
@@ -1786,6 +2112,17 @@ impl NotchMachine {
             let _ = self.deep_dormant_seq.next();
             Effects::one(PlatformCommand::CancelTimer {
                 kind: TimerKind::DeepDormant,
+            })
+        } else {
+            Effects::none()
+        }
+    }
+
+    fn cancel_gpu_release(&mut self) -> Effects<PlatformCommand> {
+        if self.pending_gpu_release.take().is_some() {
+            let _ = self.gpu_release_seq.next();
+            Effects::one(PlatformCommand::CancelTimer {
+                kind: TimerKind::GpuRelease,
             })
         } else {
             Effects::none()

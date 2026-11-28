@@ -31,11 +31,17 @@ pub const SPOTIFY_NOTIFICATION: &str = "com.spotify.client.PlaybackStateChanged"
 /// Updates delivered from the native macOS media adapter across the bridge boundary.
 #[derive(Clone, Debug)]
 pub enum MediaUpdate {
-    /// Fresh track metadata and playback state; `captured_age_secs` indicates how long
-    /// ago the snapshot was captured so the UI thread can anchor accurately to `tx.clock()`.
+    /// Fresh track metadata and playback state.
+    ///
+    /// `measured_age_secs` is the provider measurement age at receipt (MediaRemote's
+    /// measurement instant), when one is available. `receipt_latency_secs` is the local
+    /// capture-to-receipt latency. The UI thread passes them to the clock separately so the
+    /// playing-time and authority rules can be applied; the position is not pre-advanced by
+    /// the measured age.
     Playback {
         track: MediaTrack,
-        captured_age_secs: f64,
+        measured_age_secs: Option<f64>,
+        receipt_latency_secs: f64,
     },
     /// Active player stopped completely or quit.
     Cleared { provider: MediaProvider },
@@ -527,7 +533,8 @@ mod imp {
                 if let Some(track) = parse_notification_fields(provider, &fields) {
                     sink(MediaUpdate::Playback {
                         track,
-                        captured_age_secs: 0.0,
+                        measured_age_secs: None,
+                        receipt_latency_secs: 0.0,
                     });
                     enqueue_worker(
                         &worker,
@@ -766,10 +773,13 @@ mod imp {
     }
 
     fn desc_f64(list: &NSAppleEventDescriptor, idx: isize) -> f64 {
+        desc_f64_opt(list, idx).unwrap_or(0.0)
+    }
+
+    fn desc_f64_opt(list: &NSAppleEventDescriptor, idx: isize) -> Option<f64> {
         list.descriptorAtIndex(idx)
             .map(|d| d.doubleValue())
             .filter(|v| v.is_finite())
-            .unwrap_or(0.0)
     }
 
     fn desc_i32(list: &NSAppleEventDescriptor, idx: isize) -> i32 {
@@ -813,7 +823,7 @@ mod imp {
     ) {
         let script = if fetch_artwork {
             r#"tell application "Music"
-                if player state is stopped then return {false, "", "", "", 0, 0, false, 1, missing value}
+                if player state is stopped then return {false, "", "", "", 0, 0, false, 1, false, missing value}
                 set isPlaying to (player state is playing)
                 set tName to ""
                 set tArtist to ""
@@ -822,12 +832,18 @@ mod imp {
                 set tDur to 0
                 set tShuf to false
                 set tRep to 1
+                set tPosKnown to false
                 set tArt to missing value
                 try
                     set tName to name of current track
                     set tArtist to artist of current track
                     set tAlbum to album of current track
+                end try
+                try
                     set tPos to player position
+                    set tPosKnown to true
+                end try
+                try
                     set tDur to duration of current track
                 end try
                 try
@@ -846,11 +862,11 @@ mod imp {
                 try
                     set tArt to data of artwork 1 of current track
                 end try
-                return {isPlaying, tName, tArtist, tAlbum, tPos, tDur, tShuf, tRep, tArt}
+                return {isPlaying, tName, tArtist, tAlbum, tPos, tDur, tShuf, tRep, tPosKnown, tArt}
             end tell"#
         } else {
             r#"tell application "Music"
-                if player state is stopped then return {false, "", "", "", 0, 0, false, 1}
+                if player state is stopped then return {false, "", "", "", 0, 0, false, 1, false}
                 set isPlaying to (player state is playing)
                 set tName to ""
                 set tArtist to ""
@@ -859,11 +875,17 @@ mod imp {
                 set tDur to 0
                 set tShuf to false
                 set tRep to 1
+                set tPosKnown to false
                 try
                     set tName to name of current track
                     set tArtist to artist of current track
                     set tAlbum to album of current track
+                end try
+                try
                     set tPos to player position
+                    set tPosKnown to true
+                end try
+                try
                     set tDur to duration of current track
                 end try
                 try
@@ -879,14 +901,14 @@ mod imp {
                         set tRep to 1
                     end if
                 end try
-                return {isPlaying, tName, tArtist, tAlbum, tPos, tDur, tShuf, tRep}
+                return {isPlaying, tName, tArtist, tAlbum, tPos, tDur, tShuf, tRep, tPosKnown}
             end tell"#
         };
 
         let Some(desc) = run_applescript(script) else {
             return;
         };
-        if desc.numberOfItems() < 8 {
+        if desc.numberOfItems() < 9 {
             return;
         }
 
@@ -894,7 +916,10 @@ mod imp {
         let title = desc_string(&desc, 2);
         let artist = desc_string(&desc, 3);
         let album = desc_string(&desc, 4);
-        let position_secs = desc_f64(&desc, 5).max(0.0);
+        let position = desc_f64_opt(&desc, 5).map(|position| position.max(0.0));
+        // `player position` has its own AppleScript `try`: a failed read is unknown, not 0.
+        let position_known = desc_bool(&desc, 9) && position.is_some();
+        let position_secs = position.unwrap_or(0.0);
         let duration_secs = desc_f64(&desc, 6).max(0.0);
         let shuffle = desc_bool(&desc, 7);
         let repeat = match desc_i32(&desc, 8) {
@@ -926,7 +951,7 @@ mod imp {
             duration_secs,
             position_secs,
             position_timestamp_secs: 0.0,
-            position_known: true,
+            position_known,
             playback_rate: if is_playing { 1.0 } else { 0.0 },
             playback_state: if is_playing {
                 PlaybackState::Playing
@@ -942,13 +967,14 @@ mod imp {
         store_current_identity(current_identity, Some(identity.clone()));
         sink(MediaUpdate::Playback {
             track,
-            captured_age_secs: started.elapsed().as_secs_f64(),
+            measured_age_secs: None,
+            receipt_latency_secs: started.elapsed().as_secs_f64(),
         });
 
         if fetch_artwork
             && state.last_inline_identity.as_ref() != Some(&identity)
-            && desc.numberOfItems() >= 9
-            && let Some(art_desc) = desc.descriptorAtIndex(9)
+            && desc.numberOfItems() >= 10
+            && let Some(art_desc) = desc.descriptorAtIndex(10)
         {
             let data = art_desc.data();
             let length = data.length();
@@ -972,7 +998,7 @@ mod imp {
         current_identity: &Arc<Mutex<Option<MediaIdentity>>>,
     ) {
         let script = r#"tell application "Spotify"
-            if player state is stopped then return {false, "", "", "", 0, 0, false, false, ""}
+            if player state is stopped then return {false, "", "", "", 0, 0, false, false, false, ""}
             set isPlaying to (player state is playing)
             set tName to ""
             set tArtist to ""
@@ -981,24 +1007,32 @@ mod imp {
             set tDur to 0
             set tShuf to false
             set tRep to false
+            set tPosKnown to false
             set tArtUrl to ""
             try
                 set tName to name of current track
                 set tArtist to artist of current track
                 set tAlbum to album of current track
+            end try
+            try
                 set tPos to player position
+                set tPosKnown to true
+            end try
+            try
                 set tDur to duration of current track
+            end try
+            try
                 set tShuf to shuffling
                 set tRep to repeating
                 set tArtUrl to artwork url of current track
             end try
-            return {isPlaying, tName, tArtist, tAlbum, tPos, tDur, tShuf, tRep, tArtUrl}
+            return {isPlaying, tName, tArtist, tAlbum, tPos, tDur, tShuf, tRep, tPosKnown, tArtUrl}
         end tell"#;
 
         let Some(desc) = run_applescript(script) else {
             return;
         };
-        if desc.numberOfItems() < 9 {
+        if desc.numberOfItems() < 10 {
             return;
         }
 
@@ -1006,7 +1040,9 @@ mod imp {
         let title = desc_string(&desc, 2);
         let artist = desc_string(&desc, 3);
         let album = desc_string(&desc, 4);
-        let position_secs = desc_f64(&desc, 5).max(0.0);
+        let position = desc_f64_opt(&desc, 5).map(|position| position.max(0.0));
+        let position_known = desc_bool(&desc, 9) && position.is_some();
+        let position_secs = position.unwrap_or(0.0);
         // Spotify AppleScript `duration of current track` is in milliseconds -> divide by 1000!
         let duration_secs = (desc_f64(&desc, 6) / 1000.0).max(0.0);
         let shuffle = desc_bool(&desc, 7);
@@ -1015,7 +1051,7 @@ mod imp {
         } else {
             RepeatMode::Off
         };
-        let art_url = desc_string(&desc, 9);
+        let art_url = desc_string(&desc, 10);
 
         if title.is_empty() && artist.is_empty() {
             if !is_playing {
@@ -1045,7 +1081,7 @@ mod imp {
             duration_secs,
             position_secs,
             position_timestamp_secs: 0.0,
-            position_known: true,
+            position_known,
             playback_rate: if is_playing { 1.0 } else { 0.0 },
             playback_state: if is_playing {
                 PlaybackState::Playing
@@ -1061,7 +1097,8 @@ mod imp {
         store_current_identity(current_identity, Some(identity.clone()));
         sink(MediaUpdate::Playback {
             track,
-            captured_age_secs: started.elapsed().as_secs_f64(),
+            measured_age_secs: None,
+            receipt_latency_secs: started.elapsed().as_secs_f64(),
         });
 
         if fetch_artwork
