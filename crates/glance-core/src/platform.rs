@@ -9,10 +9,10 @@ use crate::config::AppConfig;
 use crate::display::{DisplayFullscreenState, DisplayGeometry};
 use crate::drop::DropZone;
 use crate::machine::NotchTab;
-use crate::media::{MediaCommand, MediaProvider, MediaTrack, OklchAccent};
+use crate::media::{DecodedArtwork, MediaCommand, MediaProvider, MediaTrack};
 use crate::media_adapter::MediaHelperInfo;
 use crate::share::{ShareAnchor, ShareFileSpec, ShareTarget};
-use crate::shelf::{ShelfItem, ThumbnailImage};
+use crate::shelf::{ShelfEntry, ThumbnailImage};
 
 /// Timer categories scheduled by the core notch state machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -155,8 +155,31 @@ pub enum PlatformEvent {
     },
     /// User selected a specific expanded notch tab (`Home` or `Shelf`).
     SelectTab(NotchTab),
-    /// Startup-validated shelf items loaded from `shelf.json` (zero eager thumbnails).
-    ShelfItemsLoaded(Vec<ShelfItem>),
+    /// Startup-validated shelf entries (files and text) loaded from `shelf.json`
+    /// (zero eager thumbnails).
+    ShelfItemsLoaded(Vec<ShelfEntry>),
+    /// One or more text snippets were pasted into the Shelf (`Cmd+V` completion seam).
+    ShelfTextsPasted { texts: Vec<String> },
+    /// One or more file URLs were pasted into the Shelf (`Cmd+V` completion seam). The core
+    /// creates Shelf entries and asks the macOS adapter for security-scoped bookmarks and
+    /// thumbnails; the original files are never moved or deleted.
+    ShelfFilesPasted { paths: Vec<PathBuf> },
+    /// The user pressed `Cmd+V` in Shelf keyboard mode; the platform adapter should read the
+    /// general pasteboard (file URLs first, plain text as the fallback) and answer with
+    /// [`Self::ShelfFilesPasted`] or [`Self::ShelfTextsPasted`].
+    ShelfPasteRequested,
+    /// The user pressed `Cmd+C` in Shelf keyboard mode; the platform adapter should write the
+    /// selected Shelf payload to the general pasteboard.
+    ShelfCopyRequested,
+    /// The user pressed Space in Shelf keyboard mode; the platform adapter should open the
+    /// native Quick Look panel for the selected entry.
+    ShelfQuickLookRequested,
+    /// The native Quick Look panel closed. `resume_keys` is `true` only while Glance still owns
+    /// the keyboard session (the previous app never lost focus); a close caused by the user
+    /// switching apps passes `false` so the Shelf does not steal the keys back.
+    ShelfQuickLookClosed { resume_keys: bool },
+    /// A Shelf row was clicked/selected (enters Shelf keyboard mode in #45).
+    SelectShelfItem { id: String },
     /// macOS worker finished resolving canonical path, file size, and security-scoped bookmark.
     ShelfItemPrepared {
         id: String,
@@ -203,11 +226,8 @@ pub enum PlatformEvent {
     MediaPlaybackCleared,
     /// One media provider's session ended while other sources may remain active.
     MediaSourceCleared { provider: MediaProvider },
-    /// Off-thread bounded artwork decode finished with a fresh OKLCH accent color.
-    MediaArtworkUpdated {
-        accent: OklchAccent,
-        fingerprint: u64,
-    },
+    /// Off-thread bounded artwork decode finished for the current track.
+    MediaArtworkUpdated(DecodedArtwork),
     /// Lazy Browser & System Media helper lifecycle/status changed.
     MediaHelperStatusChanged(MediaHelperInfo),
     /// User triggered a playback transport control or seek scrubber interaction.
@@ -226,6 +246,10 @@ pub enum PlatformCommand {
     ResizeOverlay { width: f32, height: f32 },
     /// Configure overlay pointer hit-testing mode (`None` in Dormant eliminates 120 Hz poll).
     SetOverlayInput(OverlayInputMode),
+    /// Create/warm the hidden overlay surface during the hover delay, without showing notch
+    /// content. The app shows an empty transparent panel and reuses that surface for the
+    /// following [`ShowOverlay`].
+    PrewarmOverlay,
     /// Show/reveal the overlay surface (instant ~0.4 ms from WarmDormant, unpark from DeepDormant).
     ShowOverlay,
     /// Enter Tier 0a Warm Dormant: visually hidden compact retained surface with zero drawable
@@ -237,8 +261,15 @@ pub enum PlatformCommand {
     TrimEphemeralCaches,
     /// Enable or disable the passive global top-edge hover & drag wake monitor.
     SetPassiveEdgeMonitor { enabled: bool },
-    /// Request non-activating keyboard delivery (`KeyPolicy::OnDemand`) so Escape collapses.
+    /// Enter the overlay's explicit keyboard mode without application activation: the
+    /// nonactivating panel takes the keys (`KeyPolicy::Explicit`) and Escape reaches it.
+    ///
+    /// Only an explicit keyboard gesture (the Shelf tab, and Shelf item clicks) emits this;
+    /// hovering, expanding, media controls and automatic reveals never do.
     RequestOverlayKeys,
+    /// Leave the overlay's explicit keyboard mode and resign the panel key. The previous app
+    /// was never activated, so its key window returns without a click.
+    ReleaseOverlayKeys,
     /// Schedule a one-shot attempt-fenced timer (zero polling when idle).
     ScheduleTimer {
         kind: TimerKind,
@@ -267,8 +298,24 @@ pub enum PlatformCommand {
     SetReminderCompleted { id: String, completed: bool },
     /// Tear down EventKit store & observer when Calendar is disabled.
     ShutdownCalendar,
-    /// Atomically persist staged shelf bookmarks to `~/Library/Application Support/Glance/shelf.json`.
-    SaveShelf(Vec<ShelfItem>),
+    /// Atomically persist staged shelf files and text to
+    /// `~/Library/Application Support/Glance/shelf.json`.
+    SaveShelf(Vec<ShelfEntry>),
+    /// Read the general pasteboard for a Shelf paste: file URLs first (bounded to
+    /// [`crate::shelf::SHELF_MAX_ITEMS`]), then plain UTF-8 text (bounded to
+    /// [`crate::shelf::SHELF_TEXT_MAX_BYTES`]). The adapter answers with
+    /// [`PlatformEvent::ShelfFilesPasted`] or [`PlatformEvent::ShelfTextsPasted`].
+    ReadShelfPasteboard,
+    /// Write exact plain UTF-8 text to the general pasteboard (`Cmd+C` on a selected snippet).
+    WritePasteboardText { text: String },
+    /// Write staged files to the general pasteboard as real `public.file-url` + `public.url`
+    /// representations, with the path as the `public.utf8-plain-text` fallback for text-only
+    /// targets (`Cmd+C` on a selected file).
+    WritePasteboardFiles { items: Vec<ShareFileSpec> },
+    /// Open the native `QLPreviewPanel` for one selected Shelf entry. File entries preview
+    /// through their security-scoped URL; text entries preview through a bounded temporary
+    /// `.txt` that is removed when the panel closes.
+    PreviewShelfItem { entry: Box<ShelfEntry> },
     /// Resolve canonical path, create a security-scoped `NSURL` bookmark, and kick off an
     /// epoch-fenced async QuickLook thumbnail (`<= 96×96` RGBA8) for a newly dropped file.
     PrepareShelfItem {
@@ -306,6 +353,8 @@ pub enum PlatformCommand {
     },
     /// Dynamically enable or disable opt-in universal MediaRemote tracking.
     SetUniversalMediaRemote { enabled: bool },
+    /// Probe the current system now-playing item (notch opened/woke) without waiting for audio.
+    ProbeMediaNowPlaying,
 }
 
 /// Primary OS seam between pure Glance state logic and native macOS platform adapters.
@@ -328,6 +377,8 @@ pub struct FakePlatform {
     pending_timers: Vec<(TimerKind, Attempt, Duration)>,
     overlay_visible: bool,
     gpu_parked: bool,
+    surface_warm: bool,
+    prewarm_requests: u32,
     passive_edge_monitor_enabled: bool,
     overlay_input: OverlayInputMode,
     overlay_size: Option<(f32, f32)>,
@@ -336,7 +387,7 @@ pub struct FakePlatform {
     exclude_from_capture: bool,
     menu_bar_icon_visible: bool,
     saved_configs: Vec<AppConfig>,
-    saved_shelf_snapshots: Vec<Vec<ShelfItem>>,
+    saved_shelf_snapshots: Vec<Vec<ShelfEntry>>,
     last_opened_settings_tab: Option<SettingsTab>,
     quit_requested: bool,
 }
@@ -355,6 +406,8 @@ impl FakePlatform {
             pending_timers: Vec::new(),
             overlay_visible: false,
             gpu_parked: false,
+            surface_warm: false,
+            prewarm_requests: 0,
             passive_edge_monitor_enabled: false,
             overlay_input: OverlayInputMode::None,
             overlay_size: None,
@@ -387,6 +440,16 @@ impl FakePlatform {
 
     pub const fn gpu_parked(&self) -> bool {
         self.gpu_parked
+    }
+
+    /// Whether a native overlay surface exists (prewarmed or shown), even while invisible.
+    pub const fn surface_warm(&self) -> bool {
+        self.surface_warm
+    }
+
+    /// How many prewarm requests the machine emitted.
+    pub const fn prewarm_requests(&self) -> u32 {
+        self.prewarm_requests
     }
 
     pub const fn passive_edge_monitor_enabled(&self) -> bool {
@@ -433,7 +496,7 @@ impl FakePlatform {
         &self.saved_configs
     }
 
-    pub fn saved_shelf_snapshots(&self) -> &[Vec<ShelfItem>] {
+    pub fn saved_shelf_snapshots(&self) -> &[Vec<ShelfEntry>] {
         &self.saved_shelf_snapshots
     }
 
@@ -481,17 +544,26 @@ impl PlatformBridge for FakePlatform {
             PlatformCommand::SetOverlayInput(mode) => {
                 self.overlay_input = *mode;
             }
+            PlatformCommand::PrewarmOverlay => {
+                // The surface exists but no notch content is shown yet.
+                self.prewarm_requests = self.prewarm_requests.saturating_add(1);
+                self.gpu_parked = false;
+                self.surface_warm = true;
+            }
             PlatformCommand::ShowOverlay => {
                 self.overlay_visible = true;
                 self.gpu_parked = false;
+                self.surface_warm = true;
             }
             PlatformCommand::EnterWarmDormant => {
                 self.overlay_visible = false;
                 self.gpu_parked = false;
+                self.surface_warm = true;
             }
             PlatformCommand::ParkGpuSurface => {
                 self.overlay_visible = false;
                 self.gpu_parked = true;
+                self.surface_warm = false;
             }
             PlatformCommand::TrimEphemeralCaches => {
                 self.cache_trim_count = self.cache_trim_count.saturating_add(1);
@@ -521,6 +593,11 @@ impl PlatformBridge for FakePlatform {
                 self.overlay_display_id = *display_id;
             }
             PlatformCommand::RequestOverlayKeys
+            | PlatformCommand::ReleaseOverlayKeys
+            | PlatformCommand::ReadShelfPasteboard
+            | PlatformCommand::WritePasteboardText { .. }
+            | PlatformCommand::WritePasteboardFiles { .. }
+            | PlatformCommand::PreviewShelfItem { .. }
             | PlatformCommand::InitCalendar
             | PlatformCommand::RequestCalendarAccess
             | PlatformCommand::RefreshCalendar { .. }
@@ -532,7 +609,8 @@ impl PlatformBridge for FakePlatform {
             | PlatformCommand::ShareItems { .. }
             | PlatformCommand::CancelShare { .. }
             | PlatformCommand::SendMediaCommand { .. }
-            | PlatformCommand::SetUniversalMediaRemote { .. } => {}
+            | PlatformCommand::SetUniversalMediaRemote { .. }
+            | PlatformCommand::ProbeMediaNowPlaying => {}
         }
         self.commands.push(command);
     }

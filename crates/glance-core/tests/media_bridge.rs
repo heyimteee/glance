@@ -2,8 +2,8 @@ use glance_core::config::AppConfig;
 use glance_core::display::{DisplayGeometry, Rect};
 use glance_core::machine::{NotchConfig, NotchPhase, NotchSession};
 use glance_core::media::{
-    DEFAULT_PAUSE_IDLE_GRACE, MediaCommand, MediaProvider, MediaTrack, OklchAccent, PlaybackState,
-    RepeatMode,
+    DEFAULT_PAUSE_IDLE_GRACE, DecodedArtwork, MediaCommand, MediaProvider, MediaTrack,
+    PlaybackState, RepeatMode, bound_rgba_and_extract_accent,
 };
 use glance_core::platform::{FakePlatform, PlatformCommand, PlatformEvent, TimerKind, TrayAction};
 
@@ -22,6 +22,11 @@ fn macbook_display() -> DisplayGeometry {
     }
 }
 
+fn sample_artwork() -> DecodedArtwork {
+    let rgba = [213u8, 140, 110, 255].repeat(16 * 16);
+    bound_rgba_and_extract_accent(&rgba, 16, 16).expect("bounded sample artwork")
+}
+
 fn sample_track(provider: MediaProvider, state: PlaybackState) -> MediaTrack {
     MediaTrack {
         provider,
@@ -34,7 +39,9 @@ fn sample_track(provider: MediaProvider, state: PlaybackState) -> MediaTrack {
         duration_secs: 243.0,
         position_secs: 45.0,
         position_timestamp_secs: 1_000.0,
+        position_known: true,
         playback_state: state,
+        playback_rate: 1.0,
         shuffle: false,
         repeat: RepeatMode::Off,
         artwork_key: Some("art-1".into()),
@@ -309,13 +316,15 @@ fn artwork_update_and_opt_in_universal_media_remote_config_toggle_cleanly() {
         "an explicit universal_media_remote=false must emit zero MediaRemote activation commands"
     );
 
-    // Artwork update records OKLCH accent and bumps revision once.
+    // Artwork update records the decoded cover/accent and bumps revision once.
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(sample_track(
+        MediaProvider::Spotify,
+        PlaybackState::Playing,
+    )));
     let rev0 = session.machine().media().revision();
-    let accent = OklchAccent::new(0.68, 0.18, 150.0);
-    session.dispatch(PlatformEvent::MediaArtworkUpdated {
-        accent,
-        fingerprint: 0xABCD_1234,
-    });
+    let artwork = sample_artwork();
+    let accent = artwork.accent;
+    session.dispatch(PlatformEvent::MediaArtworkUpdated(artwork));
     assert_eq!(session.machine().media().accent(), accent);
     assert!(session.machine().media().has_artwork());
     assert!(session.machine().media().revision() > rev0);

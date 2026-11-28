@@ -369,7 +369,9 @@ fn playing_track(provider: MediaProvider, id: &str) -> MediaTrack {
         duration_secs: 200.0,
         position_secs: 20.0,
         position_timestamp_secs: 0.0,
+        position_known: true,
         playback_state: PlaybackState::Playing,
+        playback_rate: 1.0,
         shuffle: false,
         repeat: RepeatMode::Off,
         artwork_key: Some(id.into()),
@@ -857,7 +859,10 @@ fn randomized_multimonitor_and_fullscreen_walk_preserves_dormancy_and_hover_inva
                     }
                 }
                 NotchPhase::DeepDormant => {
-                    assert!(p.gpu_parked(), "step {step}");
+                    assert!(
+                        p.gpu_parked() || p.surface_warm(),
+                        "step {step}: DeepDormant is parked unless a hover prewarmed the surface"
+                    );
                     assert!(!p.overlay_visible(), "step {step}");
                     assert_eq!(p.overlay_input(), OverlayInputMode::None, "step {step}");
                     assert!(p.passive_edge_monitor_enabled(), "step {step}");

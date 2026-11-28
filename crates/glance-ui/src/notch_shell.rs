@@ -1,5 +1,6 @@
 //! Single-draw-call concave dynamic notch shell built on Rune's native Metal backend.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -7,35 +8,29 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use glance_core::battery::{BatteryAlertKind, BatterySnapshot};
 use glance_core::calendar::{CalendarAuthStatus, CalendarWeekSnapshot};
 use glance_core::config::AppConfig;
-use glance_core::display::{DisplayGeometry, NotchGeometry};
+use glance_core::display::{DisplayGeometry, NotchDimensions, NotchGeometry, Rect};
 use glance_core::drop::{DropLayout, DropTarget, DropZone};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
-use glance_core::media::{DecodedArtwork, MediaCommand, MediaTrack, OklchAccent};
+use glance_core::media::{DecodedArtwork, MediaCommand, MediaTrack};
+use glance_core::media_time::{
+    MediaTimeFrame, MediaTimeGeometry, MediaTimeSink, MediaTimeStyle, MediaTimeUpdate,
+    next_update_due,
+};
+use glance_core::motion::MotionSpec;
 use glance_core::platform::{PlatformCommand, PlatformEvent, TimerKind, TrayAction};
 use glance_core::presentation::ShellPresentation;
 use glance_core::share::{ActiveShareSession, ShareOutcome};
-use glance_core::shelf::{ShelfItem, ThumbnailImage};
+use glance_core::shelf::{ShelfEntry, ThumbnailImage};
 use glance_core::telemetry::set_shelf_thumbnail_bytes;
+use glance_core::wake::{WakeStage, WakeTrace};
 use rune::machine::{Attempt, Effects};
 use rune::{
-    Cursor, Cx, Drag, El, Icon, Key, KeyEvent, Pixels, Spring, TextStyle, Transition, Tx, col, el,
-    hairline, row, spacer, text,
+    Cursor, Cx, Drag, El, Key, KeyEvent, Pixels, Spring, Transition, Tx, col, el, hairline, row,
+    spacer, text,
 };
 
-use crate::music::{MusicLiveVisuals, SCRUBBER_TICK_SECS, SPECTRUM_TICK_SECS};
+use crate::music::{MusicLiveVisuals, SEEK_LABEL_WIDTH, SEEK_TRACK_WIDTH, SPECTRUM_TICK_SECS};
 use crate::{battery, calendar_strip, icons, music, shelf, theme};
-
-/// Precision 120 Hz unified expansion spring: width and height grow together, height-led,
-/// so the notch reads as one shape opening downward rather than a sideways slide.
-pub const NOTCH_SPRING_EXPAND: Spring = theme::NOTCH_SPRING_EXPAND;
-/// Poised spring for compact live-activity pill appearances.
-pub const NOTCH_SPRING_COMPACT: Spring = theme::NOTCH_SPRING_COMPACT;
-/// Brisk, critically damped collapse spring (faster exit than enter, zero bounce off bezel).
-pub const NOTCH_SPRING_COLLAPSE: Spring = theme::NOTCH_SPRING_COLLAPSE;
-/// Critically damped spring for the single content-carrying active tab capsule.
-pub const TAB_CAPSULE_SPRING: Spring = theme::PILL_SPRING;
-/// Default public notch spring alias.
-pub const NOTCH_SPRING: Spring = NOTCH_SPRING_EXPAND;
 
 pub const KEY_NOTCH_ROOT: &str = "notch-root";
 pub const KEY_NOTCH_SILHOUETTE: &str = "notch-silhouette";
@@ -44,10 +39,15 @@ pub const KEY_NOTCH_CORE: &str = "notch-core";
 pub const KEY_NOTCH_SHOULDER_RIGHT: &str = "notch-shoulder-right";
 pub const KEY_NOTCH_HEADER: &str = "notch-header";
 pub const KEY_NOTCH_CONTENT: &str = "notch-content";
+/// The one 1 px vertical hairline between Media and Calendar.
+pub const KEY_NOTCH_PANE_DIVIDER: &str = "notch-pane-divider";
+/// The expanded body's fixed-size frame, centered in the growing/shrinking shell and clipped
+/// to it so the content never spills or slides sideways.
+pub const KEY_NOTCH_EXPANDED_BODY: &str = "notch-expanded-body";
 pub const KEY_NOTCH_DROP_READY_RIM: &str = "notch-drop-ready-rim";
 pub const KEY_NOTCH_SETTINGS_BTN: &str = "notch-settings-btn";
-/// The one matched Home/Shelf capsule that flies between the two tab slots.
-pub const KEY_TAB_ACTIVE_CAPSULE: &str = "tab-active-capsule";
+/// The one matched Home/Shelf underline that flies between the two tab slots.
+pub const KEY_TAB_ACTIVE_UNDERLINE: &str = "tab-active-underline";
 
 type CommandSink = Arc<dyn Fn(PlatformCommand) + Send + Sync>;
 
@@ -84,20 +84,32 @@ pub struct NotchShellState {
     shelf_pixel_pool: Vec<Pixels>,
     music_visuals: MusicLiveVisuals,
     next_spectrum_due: Option<f64>,
-    next_scrubber_due: Option<f64>,
+    /// 1 Hz native elapsed/seek wake while the expanded media pane is visible and playing.
+    next_media_time_due: Option<f64>,
+    native_media_time_sink: Option<MediaTimeSink>,
+    native_media_time_style: MediaTimeStyle,
+    native_media_time_geometry: Option<MediaTimeGeometry>,
+    native_media_time_active: bool,
+    native_media_time_last: Option<MediaTimeUpdate>,
     /// Two-frame shell presentation: previous geometry first, then the unified grow spring.
     presentation: ShellPresentation,
+    /// Last Reduce Motion value observed by `view`; read by dispatch/collapse/spectrum paths.
+    reduced_motion: Cell<bool>,
     /// Collapse commands held until the shell has shrunk into its target shape.
     deferred_collapse: Vec<PlatformCommand>,
     /// Closed shell held for one settled frame before an explicit park hides the overlay.
     park_settle_frames: u8,
     park_settle_dims: Option<glance_core::display::NotchDimensions>,
+    /// Bounded enter → prewarm → surface → first frame → content → settled evidence.
+    wake_trace: WakeTrace,
+    /// `GLANCE_WAKE_TRACE` opts into one diagnostics line per settled wake.
+    wake_trace_logging: bool,
     command_sink: Option<CommandSink>,
 }
 
 impl NotchShellState {
     pub fn new(config: NotchConfig, geometry: NotchGeometry) -> Self {
-        Self {
+        let mut state = Self {
             machine: NotchMachine::with_geometry(config, geometry),
             hover_enter: None,
             synthetic_hover: None,
@@ -111,17 +123,27 @@ impl NotchShellState {
             shelf_pixel_pool: Vec::new(),
             music_visuals: MusicLiveVisuals::new(),
             next_spectrum_due: None,
-            next_scrubber_due: None,
+            next_media_time_due: None,
+            native_media_time_sink: None,
+            native_media_time_style: theme::media_time_style(),
+            native_media_time_geometry: None,
+            native_media_time_active: false,
+            native_media_time_last: None,
             presentation: ShellPresentation::default(),
+            reduced_motion: Cell::new(false),
             deferred_collapse: Vec::new(),
             park_settle_frames: 0,
             park_settle_dims: None,
+            wake_trace: WakeTrace::default(),
+            wake_trace_logging: std::env::var_os("GLANCE_WAKE_TRACE").is_some(),
             command_sink: None,
-        }
+        };
+        state.presentation.set_motion(state.motion_spec());
+        state
     }
 
     pub fn from_app_config(config: AppConfig, geometry: NotchGeometry) -> Self {
-        Self {
+        let mut state = Self {
             machine: NotchMachine::from_app_config(config, geometry),
             hover_enter: None,
             synthetic_hover: None,
@@ -135,13 +157,23 @@ impl NotchShellState {
             shelf_pixel_pool: Vec::new(),
             music_visuals: MusicLiveVisuals::new(),
             next_spectrum_due: None,
-            next_scrubber_due: None,
+            next_media_time_due: None,
+            native_media_time_sink: None,
+            native_media_time_style: theme::media_time_style(),
+            native_media_time_geometry: None,
+            native_media_time_active: false,
+            native_media_time_last: None,
             presentation: ShellPresentation::default(),
+            reduced_motion: Cell::new(false),
             deferred_collapse: Vec::new(),
             park_settle_frames: 0,
             park_settle_dims: None,
+            wake_trace: WakeTrace::default(),
+            wake_trace_logging: std::env::var_os("GLANCE_WAKE_TRACE").is_some(),
             command_sink: None,
-        }
+        };
+        state.presentation.set_motion(state.motion_spec());
+        state
     }
 
     pub fn with_command_sink(mut self, sink: CommandSink) -> Self {
@@ -149,8 +181,154 @@ impl NotchShellState {
         self
     }
 
+    /// The shared motion language for this animation-speed preference.
+    pub fn motion_spec(&self) -> MotionSpec {
+        self.machine.app_config().motion_spec()
+    }
+
+    /// The shared motion language after Reduce Motion is applied.
+    pub fn motion_spec_for(&self, reduced_motion: bool) -> MotionSpec {
+        self.machine.app_config().motion_spec_for(reduced_motion)
+    }
+
+    /// Whether the latest `view` pass observed the system Reduce Motion preference.
+    ///
+    /// `view` is the only place Rune exposes the preference, so it records the frame's value
+    /// here. The next dispatch — entrance, collapse deadline or music/spectrum sync — then uses
+    /// the reduced spec without a timer, thread, or extra wake.
+    pub fn reduced_motion(&self) -> bool {
+        self.reduced_motion.get()
+    }
+
     pub fn set_command_sink(&mut self, sink: CommandSink) {
         self.command_sink = Some(sink);
+    }
+
+    /// Installs the native elapsed/seek sink (the macOS app wires this to `glance-macos`).
+    pub fn with_native_media_time_sink(mut self, sink: MediaTimeSink) -> Self {
+        self.native_media_time_sink = Some(sink);
+        self
+    }
+
+    pub fn set_native_media_time_sink(&mut self, sink: MediaTimeSink) {
+        self.native_media_time_sink = Some(sink);
+    }
+
+    /// Whether the expanded Home media pane is currently showing the native seek row.
+    ///
+    /// The native elapsed/seek view is an AppKit sibling above the Rune surface, outside the
+    /// Rune scissor. It may only appear once the shell has actually settled at its expanded
+    /// geometry; during priming/growing the Rune `Live` seek fallback is visible instead, and
+    /// the shell clip keeps it inside the notch.
+    pub fn native_media_time_visible(&self) -> bool {
+        let presentation_ready = !self.presentation.is_visible()
+            || (self.presentation.is_growing() && self.presentation.growth_settled());
+        self.machine.is_expanded()
+            && self.machine.active_tab() == NotchTab::Home
+            && self.machine.media().track().is_some()
+            && presentation_ready
+            && !self.music_visuals.is_scrubbing()
+    }
+
+    /// Whether the last native update was accepted (Rune seek visuals are hidden behind it).
+    pub const fn native_media_time_active(&self) -> bool {
+        self.native_media_time_active
+    }
+
+    pub fn native_media_time_last_update(&self) -> Option<&MediaTimeUpdate> {
+        self.native_media_time_last.as_ref()
+    }
+
+    pub const fn next_media_time_deadline(&self) -> Option<f64> {
+        self.next_media_time_due
+    }
+
+    pub const fn media_time_geometry(&self) -> Option<MediaTimeGeometry> {
+        self.native_media_time_geometry
+    }
+
+    pub fn media_time_style(&self) -> &MediaTimeStyle {
+        &self.native_media_time_style
+    }
+
+    /// Current opacity of the Rune seek fallback (`0` = native layer owns the display).
+    pub fn music_visuals_opacity(&self) -> f32 {
+        self.music_visuals.seek_visual_opacity()
+    }
+
+    /// Layout seam from the expanded pane: derives every native box from one laid-out row.
+    pub fn set_media_time_scrubber_layout(&mut self, rect: [f32; 4], tx: &mut Tx) {
+        let row = Rect::new(rect[0], rect[1], rect[2], rect[3]);
+        self.native_media_time_geometry = Some(MediaTimeGeometry::from_scrubber_row(
+            row,
+            SEEK_TRACK_WIDTH,
+            SEEK_LABEL_WIDTH,
+            self.native_media_time_style.track_height,
+        ));
+        self.refresh_native_media_time(tx.clock(), true);
+        if let Some(due) = self.next_media_time_due {
+            tx.wake_at(due);
+        }
+        tx.live_only();
+    }
+
+    /// Recomputes the native frame from [`glance_core::media::PlaybackClock`] and hands it to
+    /// the sink. Pure UI-thread work: no timer, thread or GPU submit is created here.
+    fn refresh_native_media_time(&mut self, now: f64, force: bool) {
+        let Some(sink) = self.native_media_time_sink.clone() else {
+            self.native_media_time_active = false;
+            self.music_visuals.set_native_seek_visible(false);
+            self.next_media_time_due = None;
+            return;
+        };
+
+        if !self.native_media_time_visible() {
+            if !self
+                .native_media_time_last
+                .as_ref()
+                .is_some_and(|update| matches!(update, MediaTimeUpdate::Hide))
+            {
+                let _ = sink(MediaTimeUpdate::Hide);
+                self.native_media_time_last = Some(MediaTimeUpdate::Hide);
+            }
+            self.native_media_time_active = false;
+            self.music_visuals.set_native_seek_visible(false);
+            self.next_media_time_due = None;
+            return;
+        }
+
+        let (Some(geometry), Some(track)) = (
+            self.native_media_time_geometry,
+            self.machine.media().track(),
+        ) else {
+            return;
+        };
+        let frame = MediaTimeFrame::at(track, self.machine.media().clock(), now);
+        let playing = frame.playing;
+        let elapsed = frame.elapsed_secs;
+        let playback_rate = track.playback_rate;
+        let update = MediaTimeUpdate::Show {
+            style: self.native_media_time_style.clone(),
+            geometry,
+            frame,
+        };
+        if force || self.native_media_time_last.as_ref() != Some(&update) {
+            let accepted = sink(update.clone());
+            self.native_media_time_active = accepted;
+            self.music_visuals.set_native_seek_visible(accepted);
+            self.native_media_time_last = Some(update);
+            if !accepted {
+                // No native layer (headless scene or failed install): keep the Rune `Live`
+                // fallback visible and do not arm a timer nothing can display.
+                self.next_media_time_due = None;
+                return;
+            }
+        }
+        self.next_media_time_due = if playing {
+            next_update_due(now, elapsed, true, false, playback_rate)
+        } else {
+            None
+        };
     }
 
     pub const fn machine(&self) -> &NotchMachine {
@@ -163,6 +341,27 @@ impl NotchShellState {
 
     pub const fn calendar_now_epoch_secs(&self) -> i64 {
         self.calendar_now_epoch_secs
+    }
+
+    /// Bounded recent wake evidence (oldest first).
+    pub const fn wake_trace(&self) -> &WakeTrace {
+        &self.wake_trace
+    }
+
+    /// The current shell presentation (entrance/collapse stage and geometry).
+    pub const fn presentation(&self) -> &ShellPresentation {
+        &self.presentation
+    }
+
+    /// Records that the native overlay surface exists. The app calls this from Rune's
+    /// `on_created`, which fires for a prewarmed or first-shown panel before it draws.
+    pub fn note_overlay_surface_ready(&mut self, now: f64) {
+        self.wake_trace.mark(WakeStage::Surface, now);
+    }
+
+    /// Enables the one-line-per-settled-wake diagnostics for tests and live harnesses.
+    pub fn set_wake_trace_logging(&mut self, enabled: bool) {
+        self.wake_trace_logging = enabled;
     }
 
     /// Returns the bounded GPU `Pixels` thumbnail handle for shelf item `id`, if cached.
@@ -197,7 +396,7 @@ impl NotchShellState {
     /// headless `--scene` snapshots and UI tests. Drop state is configured separately.
     pub fn set_shelf_scene(
         &mut self,
-        items: Vec<ShelfItem>,
+        items: Vec<ShelfEntry>,
         thumbnails: Vec<(String, ThumbnailImage)>,
     ) {
         self.clear_shelf_pixels();
@@ -262,18 +461,12 @@ impl NotchShellState {
         self.music_visuals.artwork_pixel_size()
     }
 
-    /// Uploads bounded (`<= 180×180`, `<= 126 KB`) off-thread decoded artwork into the single
-    /// reused GPU pixel slot and applies its OKLCH accent color through `PlatformEvent`.
+    /// Stores the bounded decoded cover in the durable [`glance_core::media::ArtworkStore`]
+    /// and uploads it into the single reused GPU pixel slot when a media surface is visible.
     pub fn set_artwork(&mut self, decoded: DecodedArtwork, tx: &mut Tx) -> bool {
-        self.music_visuals
-            .set_artwork(decoded.width, decoded.height, decoded.rgba);
-        self.dispatch(
-            PlatformEvent::MediaArtworkUpdated {
-                accent: decoded.accent,
-                fingerprint: decoded.fingerprint,
-            },
-            tx,
-        )
+        let changed = self.dispatch(PlatformEvent::MediaArtworkUpdated(decoded), tx);
+        self.sync_artwork_pixels();
+        changed
     }
 
     /// Directly configures Music state, optional bounded artwork, and clock for headless scenes.
@@ -284,25 +477,42 @@ impl NotchShellState {
         now_secs: f64,
     ) {
         self.media_pause_grace = None;
-        let (accent, has_artwork) = match artwork {
-            Some(art) => {
-                let accent = art.accent;
-                self.music_visuals
-                    .set_artwork(art.width, art.height, art.rgba);
-                (accent, true)
-            }
-            None => {
-                self.music_visuals.clear_artwork();
-                (OklchAccent::DEFAULT_NEUTRAL, false)
-            }
-        };
         self.machine
             .media_mut()
-            .set_for_scene(track, accent, has_artwork);
+            .set_for_scene(track, artwork, now_secs);
         self.next_spectrum_due = None;
-        self.next_scrubber_due = None;
-        self.music_visuals
-            .sync_from_track(self.machine.media().track(), now_secs, true);
+        self.next_media_time_due = None;
+        self.native_media_time_geometry = None;
+        self.native_media_time_last = None;
+        self.native_media_time_active = false;
+        self.music_visuals.set_native_seek_visible(false);
+        self.sync_artwork_pixels();
+        self.music_visuals.sync_from_track(
+            self.machine.media().track(),
+            now_secs,
+            true,
+            Some(self.machine.media().clock()),
+            self.motion_spec_for(self.reduced_motion.get()),
+        );
+    }
+
+    /// Re-uploads the retained cover into the GPU slot after Deep Dormant/reopen, and
+    /// clears it when a real track change or source clear removed the current cover.
+    fn sync_artwork_pixels(&mut self) {
+        if self.machine.is_dormant() {
+            return;
+        }
+        let fingerprint = self.machine.media().artwork_fingerprint();
+        if let Some(artwork) = self.machine.media().artwork() {
+            if self.music_visuals.artwork_fingerprint() != Some(artwork.fingerprint) {
+                let (width, height) = (artwork.width, artwork.height);
+                let rgba = artwork.rgba.clone();
+                self.music_visuals
+                    .set_artwork(width, height, rgba, artwork.fingerprint);
+            }
+        } else if fingerprint.is_none() && self.music_visuals.artwork_pixel_size() != (1, 1) {
+            self.music_visuals.clear_artwork();
+        }
     }
 
     pub(crate) fn handle_music_scrub_drag(&mut self, drag: &Drag, tx: &mut Tx) {
@@ -311,8 +521,10 @@ impl NotchShellState {
             .media()
             .track()
             .map_or(0.0, |t| t.duration_secs);
-        if let Some(target_secs) = self.music_visuals.handle_scrub_drag(drag, duration) {
-            let now = tx.clock();
+        let was_scrubbing = self.music_visuals.is_scrubbing();
+        let target = self.music_visuals.handle_scrub_drag(drag, duration);
+        let now = tx.clock();
+        if let Some(target_secs) = target {
             let _ = self.dispatch(
                 PlatformEvent::MediaTransport {
                     command: MediaCommand::Seek {
@@ -322,7 +534,17 @@ impl NotchShellState {
                 },
                 tx,
             );
-        } else {
+        }
+        let scrubbing = self.music_visuals.is_scrubbing();
+        if target.is_none() && was_scrubbing != scrubbing {
+            // Hide the native layer for the drag (the 120 Hz Rune `Live` preview owns it) and
+            // resync the native frame from the clock when the drag is cancelled.
+            self.refresh_native_media_time(now, true);
+            if let Some(due) = self.next_media_time_due {
+                tx.wake_at(due);
+            }
+        }
+        if target.is_none() {
             tx.live_only();
         }
     }
@@ -339,12 +561,36 @@ impl NotchShellState {
         self.deferred_collapse.clear();
         self.park_settle_frames = 0;
         self.park_settle_dims = None;
+        self.next_media_time_due = None;
+        self.native_media_time_geometry = None;
+        self.native_media_time_last = None;
+        self.native_media_time_active = false;
+        self.music_visuals.set_native_seek_visible(false);
         self.machine.set_phase_for_scene(phase);
     }
 
     /// Forces active expanded tab for deterministic headless `--scene` snapshots.
     pub fn set_scene_tab(&mut self, tab: NotchTab) {
         self.machine.set_active_tab(tab);
+    }
+
+    /// Deterministic first visible grow frame: compact shell primed toward the expanded target,
+    /// with the body mounted and clipped. Used by headless pixel evidence for #31.
+    pub fn set_scene_wake_priming(&mut self) {
+        self.set_scene_phase(NotchPhase::ExpandedNotch);
+        let from = NotchDimensions::compact_pill(self.machine.geometry());
+        self.presentation
+            .begin_expand(from, NotchDimensions::expanded(), 0.0);
+    }
+
+    /// Deterministic mid-collapse frame: expanded body kept fixed while the shell has already
+    /// been retargeted to the closed notch. Used by headless pixel evidence for #31.
+    pub fn set_scene_wake_collapsing(&mut self) {
+        self.set_scene_phase(NotchPhase::ExpandedNotch);
+        let from = NotchDimensions::expanded();
+        let to = NotchDimensions::closed(self.machine.geometry());
+        self.presentation.begin_expand(from, from, 0.0);
+        let _ = self.presentation.begin_collapse(from, to, 0.0);
     }
 
     /// Directly configures Battery snapshot and optional active alert for deterministic `--scene` snapshots.
@@ -365,6 +611,7 @@ impl NotchShellState {
         let effects = self.machine.start_dormant();
         let defer_collapse = self.sync_shell_presentation(prev_phase, prev_dims, tx);
         self.apply_effects(effects, tx, defer_collapse);
+        self.refresh_native_media_time(tx.clock(), true);
         self.machine.phase() != prev_phase
     }
 
@@ -380,6 +627,11 @@ impl NotchShellState {
         self.machine
             .calendar_mut()
             .set_for_scene(auth_status, snapshot, now_epoch_secs);
+    }
+
+    /// Directly selects a day for deterministic headless scenes (calendar snapshots/tests).
+    pub fn set_calendar_selected_day_scene(&mut self, index: usize) {
+        self.machine.calendar_mut().select_day_for_scene(index);
     }
 
     /// Updates connected displays through the core state machine.
@@ -412,6 +664,29 @@ impl NotchShellState {
         let was_compact_music =
             prev_phase == NotchPhase::CompactPill && !self.machine.battery().has_active_alert();
 
+        // Wake evidence starts at the earliest pointer event that can lead to an expansion.
+        // A prewarm command later reuses this sample rather than starting a second one.
+        if !prev_phase.is_expanded()
+            && matches!(
+                &event,
+                PlatformEvent::PointerEnteredNotch
+                    | PlatformEvent::TimerFired {
+                        kind: TimerKind::SyntheticHoverEnter,
+                        ..
+                    }
+            )
+        {
+            self.wake_trace.begin_if_idle(prev_phase, tx.clock());
+        }
+        let cancel_wake = matches!(
+            &event,
+            PlatformEvent::PointerLeftNotch
+                | PlatformEvent::ForceDeepDormant
+                | PlatformEvent::PointerWakeArmed {
+                    pointer_inside: false
+                }
+        );
+
         if let PlatformEvent::CalendarUpdated { now_epoch_secs, .. } = &event {
             self.calendar_now_epoch_secs = *now_epoch_secs;
         }
@@ -440,24 +715,29 @@ impl NotchShellState {
         let is_compact_music =
             self.machine.is_compact_pill() && !self.machine.battery().has_active_alert();
         let entered_compact_music = is_compact_music && !was_compact_music;
-        let entered_expanded_home = self.machine.is_expanded()
-            && self.machine.active_tab() == NotchTab::Home
-            && (prev_phase != NotchPhase::ExpandedNotch || prev_tab != NotchTab::Home);
 
         if self.machine.is_dormant() {
             self.music_visuals.disarm_spectrum_burst();
             self.next_spectrum_due = None;
-            self.next_scrubber_due = None;
+            self.next_media_time_due = None;
         } else {
-            if entered_expanded_home {
-                self.next_scrubber_due = None;
-            }
             self.music_visuals.sync_from_track(
                 self.machine.media().track(),
                 now,
                 entered_compact_music,
+                Some(self.machine.media().clock()),
+                self.motion_spec_for(self.reduced_motion.get()),
             );
             self.schedule_music_live_tick_if_needed(now, tx);
+        }
+        self.refresh_native_media_time(now, true);
+        if let Some(due) = self.next_media_time_due {
+            tx.wake_at(due);
+        }
+        self.sync_artwork_pixels();
+
+        if cancel_wake {
+            self.wake_trace.cancel_if_pending(now);
         }
 
         self.machine.phase() != prev_phase
@@ -473,11 +753,9 @@ impl NotchShellState {
     fn schedule_music_live_tick_if_needed(&mut self, now: f64, tx: &mut Tx) {
         if !self.machine.media().is_playing() {
             self.next_spectrum_due = None;
-            self.next_scrubber_due = None;
             return;
         }
         if self.machine.is_compact_pill() && !self.machine.battery().has_active_alert() {
-            self.next_scrubber_due = None;
             if self.music_visuals.is_spectrum_burst_active(now) {
                 let due = now + SPECTRUM_TICK_SECS;
                 self.next_spectrum_due = Some(due);
@@ -485,20 +763,8 @@ impl NotchShellState {
             } else {
                 self.next_spectrum_due = None;
             }
-        } else if self.machine.is_expanded()
-            && self.machine.active_tab() == NotchTab::Home
-            && !self.music_visuals.is_scrubbing()
-        {
-            self.next_spectrum_due = None;
-            let due = self
-                .next_scrubber_due
-                .filter(|&d| d > now)
-                .unwrap_or(now + SCRUBBER_TICK_SECS);
-            self.next_scrubber_due = Some(due);
-            tx.wake_at(due);
         } else {
             self.next_spectrum_due = None;
-            self.next_scrubber_due = None;
         }
     }
 
@@ -512,14 +778,21 @@ impl NotchShellState {
         prev_dims: glance_core::display::NotchDimensions,
         tx: &mut Tx,
     ) -> bool {
+        self.presentation
+            .set_motion(self.motion_spec_for(self.reduced_motion.get()));
         let next_phase = self.machine.phase();
         if next_phase == prev_phase {
             return self.presentation.is_collapsing();
         }
         if next_phase == NotchPhase::ExpandedNotch && !prev_phase.is_expanded() {
             self.deferred_collapse.clear();
+            // A new show cancels a park still settling its closed-shell frame.
+            self.park_settle_frames = 0;
+            self.park_settle_dims = None;
+            let now = tx.clock();
+            self.wake_trace.begin_if_idle(prev_phase, now);
             self.presentation
-                .begin_expand(prev_dims, self.machine.dimensions(), tx.clock());
+                .begin_expand(prev_dims, self.machine.dimensions(), now);
             if let Some(due) = self.presentation.next_deadline() {
                 tx.wake_at(due);
             }
@@ -543,13 +816,18 @@ impl NotchShellState {
 
         // A direct park or an override while collapsing: the new phase's own resize/show/
         // park commands are authoritative, so drop anything the previous collapse held.
-        let was_visible = self.presentation.is_visible();
+        // Anything but an already-parked DeepDormant may still have a visible overlay (the
+        // warm/compact shell has no presentation), so give it a settled empty frame. The
+        // runtime's at-rest release then keeps only the closed shell, not the expanded body.
+        let may_be_visible =
+            self.presentation.is_visible() || prev_phase != NotchPhase::DeepDormant;
         self.deferred_collapse.clear();
-        if next_phase == NotchPhase::DeepDormant && was_visible {
+        if next_phase == NotchPhase::DeepDormant && may_be_visible {
             // Hold the closed shell for one settled frame; the app hides shortly after, so
             // the surface releases cleanly and its pacing lands on idle.
             self.park_settle_frames = 1;
             self.park_settle_dims = Some(self.machine.dimensions());
+            tx.wake_at(tx.clock() + 2.0 / 120.0);
         }
         self.presentation.reset();
         false
@@ -562,7 +840,11 @@ impl NotchShellState {
         defer_collapse: bool,
     ) {
         for cmd in effects {
-            if defer_collapse && Self::defer_during_collapse(&cmd) {
+            // A direct park holds the hide until the closed shell has committed, so the last
+            // tree is empty and an overlay at rest releases the collapsed content caches.
+            let settle_park =
+                self.park_settle_frames > 0 && matches!(cmd, PlatformCommand::ParkGpuSurface);
+            if (defer_collapse && Self::defer_during_collapse(&cmd)) || settle_park {
                 self.deferred_collapse.push(cmd);
             } else {
                 self.apply_command(cmd, tx);
@@ -602,6 +884,15 @@ impl NotchShellState {
             PlatformCommand::CancelTimer { kind } => {
                 *self.timer_slot_mut(kind) = None;
             }
+            PlatformCommand::ReleaseOverlayKeys => {
+                // Drop element focus now and let the native sink resign the nonactivating
+                // panel's key window. The previous app was never activated, so its key window
+                // is waiting behind the notch.
+                tx.blur();
+                if let Some(sink) = &self.command_sink {
+                    sink(PlatformCommand::ReleaseOverlayKeys);
+                }
+            }
             other @ PlatformCommand::EnterWarmDormant => {
                 tx.settle();
                 tx.blur();
@@ -623,9 +914,25 @@ impl NotchShellState {
                 self.music_visuals.clear_artwork();
                 self.music_visuals.disarm_spectrum_burst();
                 self.next_spectrum_due = None;
-                self.next_scrubber_due = None;
+                self.next_media_time_due = None;
+                self.native_media_time_active = false;
+                self.music_visuals.set_native_seek_visible(false);
+                if let Some(sink) = self.native_media_time_sink.clone() {
+                    let _ = sink(MediaTimeUpdate::Hide);
+                    self.native_media_time_last = Some(MediaTimeUpdate::Hide);
+                }
                 if let Some(sink) = &self.command_sink {
                     sink(PlatformCommand::TrimEphemeralCaches);
+                }
+            }
+            PlatformCommand::PrewarmOverlay => {
+                // The overlay surface is created now, but the dormant view stays empty: only the
+                // following ShowOverlay reveals the notch.
+                self.wake_trace
+                    .begin_if_idle(self.machine.phase(), tx.clock());
+                self.wake_trace.mark(WakeStage::Prewarm, tx.clock());
+                if let Some(sink) = &self.command_sink {
+                    sink(PlatformCommand::PrewarmOverlay);
                 }
             }
             other @ (PlatformCommand::SetOverlayDisplay { .. }
@@ -640,6 +947,10 @@ impl NotchShellState {
             | PlatformCommand::SetReminderCompleted { .. }
             | PlatformCommand::ShutdownCalendar
             | PlatformCommand::SaveShelf(_)
+            | PlatformCommand::ReadShelfPasteboard
+            | PlatformCommand::WritePasteboardText { .. }
+            | PlatformCommand::WritePasteboardFiles { .. }
+            | PlatformCommand::PreviewShelfItem { .. }
             | PlatformCommand::PrepareShelfItem { .. }
             | PlatformCommand::RequestShelfThumbnail { .. }
             | PlatformCommand::RevealShelfItem { .. }
@@ -651,7 +962,8 @@ impl NotchShellState {
             | PlatformCommand::OpenSettings { .. }
             | PlatformCommand::QuitApp
             | PlatformCommand::SendMediaCommand { .. }
-            | PlatformCommand::SetUniversalMediaRemote { .. }) => {
+            | PlatformCommand::SetUniversalMediaRemote { .. }
+            | PlatformCommand::ProbeMediaNowPlaying) => {
                 if let Some(sink) = &self.command_sink {
                     sink(other);
                 }
@@ -677,12 +989,24 @@ impl NotchShellState {
         const EPS: f64 = 1e-6;
         let mut changed = false;
 
+        // Reduce Motion may change while the shell is already awake. `view` records it in the
+        // Cell; reconcile here so an in-flight collapse deadline uses the reduced spec without
+        // waiting for a dispatch or creating a new timer/thread.
+        let reduced_motion = self.reduced_motion.get();
+        if self.presentation.motion().is_reduced() != reduced_motion {
+            self.presentation
+                .set_motion(self.motion_spec_for(reduced_motion));
+        }
+
         if self.park_settle_frames == 1 {
             // This commit renders the settled closed shell; the next commit may go empty.
             self.park_settle_frames = 2;
+            changed = true;
         } else if self.park_settle_frames == 2 {
             self.park_settle_frames = 0;
             self.park_settle_dims = None;
+            // The body is gone from the last committed tree; release the surface now.
+            self.flush_deferred_collapse(tx);
             changed = true;
         }
 
@@ -693,8 +1017,16 @@ impl NotchShellState {
             tx.wake_at(now + glance_core::presentation::PRIME_RETARGET_SECS);
             changed = true;
         }
-        if tick.shape_advanced || tick.content_mounted {
+        if tick.shape_advanced || tick.content_mounted || tick.growth_settled {
             changed = true;
+        }
+        if tick.growth_settled {
+            // The grow landed; the native AppKit elapsed/seek row may appear now, while the
+            // Rune seek fallback it covers has been visible and shell-clipped until here.
+            self.refresh_native_media_time(now, true);
+            if let Some(due) = self.next_media_time_due {
+                tx.wake_at(due);
+            }
         }
         if tick.collapse_finished {
             self.flush_deferred_collapse(tx);
@@ -727,9 +1059,49 @@ impl NotchShellState {
             }
         }
 
+        // Wake evidence for this frame, after any timer above started the expand. These marks
+        // only read state the animation already advances; they never schedule an extra wake or
+        // allocate on the idle path.
+        if self.wake_trace.is_pending() && self.presentation.is_visible() {
+            self.wake_trace.mark(WakeStage::FirstFrame, now);
+            if self.presentation.shows_content(false) {
+                self.wake_trace.mark(WakeStage::Content, now);
+            }
+        }
+        if self.wake_trace.is_pending()
+            && let Some(due) = self.presentation.growth_settle_deadline()
+            && now >= due
+            && self.wake_trace.mark(WakeStage::Settled, now)
+            && self.wake_trace_logging
+            && let Some(line) = self.wake_trace.settled_diagnostics()
+        {
+            eprintln!("{line}");
+        }
+
+        // Native elapsed/seek: one wake at the next whole second while the expanded media
+        // pane is visible and playing. This updates only the small AppKit layer, so it never
+        // commits a Rune/Metal frame; paused or hidden playback leaves no deadline at all.
+        if let Some(due) = self.next_media_time_due {
+            if now + EPS >= due {
+                self.refresh_native_media_time(now, true);
+                if let Some(next) = self.next_media_time_due {
+                    tx.wake_at(next);
+                }
+            } else {
+                tx.wake_at(due);
+            }
+        }
+
+        if reduced_motion {
+            // A burst armed before the preference changed is shortened on the next frame; it
+            // never restarts or extends, so no new wake is introduced.
+            let reduced_burst_secs = self.motion_spec_for(true).spectrum_burst_secs;
+            self.music_visuals
+                .clamp_spectrum_burst(now, reduced_burst_secs);
+        }
+
         if self.machine.media().is_playing() {
             if self.machine.is_compact_pill() && !self.machine.battery().has_active_alert() {
-                self.next_scrubber_due = None;
                 if self.music_visuals.has_spectrum_burst() {
                     let due = self.next_spectrum_due.unwrap_or(now);
                     if now + EPS >= due {
@@ -750,33 +1122,11 @@ impl NotchShellState {
                 } else {
                     self.next_spectrum_due = None;
                 }
-            } else if self.machine.is_expanded()
-                && self.machine.active_tab() == NotchTab::Home
-                && !self.music_visuals.is_scrubbing()
-                && let Some(track) = self.machine.media().track()
-            {
-                self.next_spectrum_due = None;
-                match self.next_scrubber_due {
-                    Some(due) if now + EPS < due => {
-                        tx.wake_at(due);
-                    }
-                    _ => {
-                        self.music_visuals.tick_scrubber(track, now);
-                        if !changed {
-                            tx.live_only();
-                        }
-                        let next_due = now + SCRUBBER_TICK_SECS;
-                        self.next_scrubber_due = Some(next_due);
-                        tx.wake_at(next_due);
-                    }
-                }
             } else {
                 self.next_spectrum_due = None;
-                self.next_scrubber_due = None;
             }
         } else {
             self.next_spectrum_due = None;
-            self.next_scrubber_due = None;
         }
 
         changed
@@ -787,6 +1137,40 @@ impl NotchShellState {
             return self.dispatch(PlatformEvent::EscapePressed, tx);
         }
         let plain_cmd = !event.mods.shift && !event.mods.alt && !event.mods.ctrl;
+        let plain_space = !event.mods.cmd
+            && !event.mods.shift
+            && !event.mods.alt
+            && !event.mods.ctrl
+            && event.key == Key::Text(" ".into());
+        // The Shelf is the notch's only keyboard mode; Space there asks the platform for the
+        // native Quick Look preview of the selected entry. Home, hover and media never reach it.
+        if plain_space
+            && self.machine.is_expanded()
+            && self.machine.active_tab() == NotchTab::Shelf
+            && self.machine.shelf().selected_id().is_some()
+        {
+            let _ = self.dispatch(PlatformEvent::ShelfQuickLookRequested, tx);
+            return true;
+        }
+        // The Shelf is the notch's only keyboard mode; Cmd+V there asks the platform for one
+        // bounded pasteboard read (file URLs first, text fallback) and Cmd+C copies the
+        // selected payload. Home, hover and media never reach this branch.
+        if plain_cmd && self.machine.is_expanded() && self.machine.active_tab() == NotchTab::Shelf {
+            if event.is_command('v') {
+                let _ = self.dispatch(PlatformEvent::ShelfPasteRequested, tx);
+                return true;
+            }
+            let has_selection = self
+                .machine
+                .shelf()
+                .selected_id()
+                .and_then(|id| self.machine.shelf().get(id))
+                .is_some();
+            if event.is_command('c') && has_selection {
+                let _ = self.dispatch(PlatformEvent::ShelfCopyRequested, tx);
+                return true;
+            }
+        }
         if plain_cmd && event.is_command(',') {
             let _ = self.dispatch(PlatformEvent::TrayAction(TrayAction::OpenSettings), tx);
             return true;
@@ -817,6 +1201,10 @@ pub fn on_key(state: &mut NotchShellState, event: &KeyEvent, tx: &mut Tx) -> boo
 /// leaving all surrounding transparent space 100% click-through under `OverlayInput::Regions`.
 pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
     let reduced_motion = cx.is_reduced_motion();
+    // Dispatch, collapse deadlines and the music spectrum all run outside `view`, so record
+    // the frame's preference for them here. This is one `Cell` store: no timer, thread or wake.
+    state.reduced_motion.set(reduced_motion);
+    let motion = state.motion_spec_for(reduced_motion);
     let park_settle = state.park_settle_dims;
     let presentation_dims = state.presentation.dimensions_for_motion(reduced_motion);
     let Some(dims) = presentation_dims
@@ -828,24 +1216,28 @@ pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
 
     let collapsing = state.presentation.is_collapsing() || park_settle.is_some();
     let expanded = state.machine.is_expanded() && !collapsing;
-    let show_expanded_body = expanded
-        && if state.presentation.is_visible() {
-            state.presentation.shows_content(reduced_motion)
-        } else {
-            true
-        };
+    // The body is present from the first visible grow frame and stays in place while the
+    // shell shrinks, so the clip — not a late mount — is the only reveal/exit.
+    let body_during_collapse = state.presentation.is_collapsing();
+    let show_expanded_body = body_during_collapse
+        || (expanded
+            && if state.presentation.is_visible() {
+                state.presentation.shows_content(reduced_motion)
+            } else {
+                true
+            });
     let show_compact_body = !expanded && !state.presentation.is_visible() && park_settle.is_none();
 
     let top_r = dims.top_corner_radius;
     let bottom_r = dims.bottom_corner_radius;
-    let shell_spring = if reduced_motion || park_settle.is_some() {
+    let shell_spring = if park_settle.is_some() {
         Spring::NONE
     } else if collapsing {
-        NOTCH_SPRING_COLLAPSE
+        motion.notch_exit
     } else if expanded {
-        NOTCH_SPRING_EXPAND
+        motion.notch_enter
     } else {
-        NOTCH_SPRING_COMPACT
+        motion.compact_pill
     };
 
     let left_shoulder = icons::icon(&icons::NOTCH_SHOULDER_LEFT, top_r, theme::NOTCH_BLACK)
@@ -863,13 +1255,18 @@ pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
         .fill(theme::NOTCH_BLACK)
         .corners([0.0, 0.0, bottom_r, bottom_r])
         .continuous_corners()
+        // A hard rectangular instance clip on the animated core: descendants are clipped to
+        // the present shell bounds each frame, with no offscreen layer and no rounded mask.
+        .clip_fade(0.0, 0.0, 0.0, 0.0)
+        .items_center()
         .motion(shell_spring);
 
     if expanded {
-        core = core.border_sides([0.0, 0.75, 0.75, 0.75], theme::hairline_subtle());
-        if show_expanded_body {
-            core = core.child(expanded_body(state));
-        }
+        core = core.border_sides([0.0, 1.0, 1.0, 1.0], theme::notch::hairline());
+    }
+    if show_expanded_body {
+        let body = expanded_body_frame(state, motion, reduced_motion, body_during_collapse);
+        core = core.child(body);
     } else if show_compact_body {
         if state.machine.battery().has_active_alert() {
             core = core.child(battery::compact_alert_view(state.machine.battery()));
@@ -885,7 +1282,10 @@ pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
             el().key(KEY_NOTCH_DROP_READY_RIM)
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .corners([0.0, 0.0, bottom_r, bottom_r])
-                .border_sides([0.0, 1.0, 1.0, 1.0], theme::ink_primary().alpha(0.30))
+                .border_sides(
+                    [0.0, 1.0, 1.0, 1.0],
+                    theme::notch::ink_primary().alpha(0.22),
+                )
                 .transition(Transition::none()),
         );
     }
@@ -925,108 +1325,110 @@ pub fn view(state: &NotchShellState, cx: &mut Cx<NotchShellState>) -> El {
         .child(silhouette)
 }
 
-/// One Home/Shelf tab slot. The active slot mounts one matched capsule whose own box carries
-/// the pill background and border and whose children are its icon, label and count, so the
-/// whole content flies as one object and no sibling pill can cover the destination icon. The
-/// inactive slot mounts a plain icon/label row.
+/// One plain Home/Shelf nav slot. The active slot mounts one matched 1 px glacier underline,
+/// so the only tab chrome is a quiet rule rather than a segmented capsule.
 struct TabSpec {
     slot_key: &'static str,
-    content_key: &'static str,
-    icon_key: &'static str,
     label_key: &'static str,
     count_key: &'static str,
-    glyph: &'static Icon,
     label: &'static str,
     tab: NotchTab,
 }
 
-fn tab_button(spec: &TabSpec, active: bool, count: usize) -> El {
+fn tab_button(spec: &TabSpec, active: bool, count: usize, motion: MotionSpec) -> El {
     let tab = spec.tab;
-    let slot = row()
-        .key(spec.slot_key)
-        .radius(7.0)
-        .items_center()
-        // The active capsule paints its own opaque fill above this wash, as the old pill did.
-        .hover(theme::ink_primary().alpha(if active { 0.14 } else { 0.06 }))
-        .press_scale(0.96)
-        .cursor(Cursor::Pointer)
-        .on_press_tx(move |s: &mut NotchShellState, tx| {
-            s.dispatch(PlatformEvent::SelectTab(tab), tx);
-        });
-
-    // The active capsule is a distinct child of its slot, so it unmounts from the old slot and
-    // mounts in the new one, letting Rune match it. Inactive content is a separate plain row.
-    let mut content = row()
-        .key(if active {
-            KEY_TAB_ACTIVE_CAPSULE
-        } else {
-            spec.content_key
-        })
-        .px(9.5)
-        .py(3.5)
-        .radius(7.0)
-        .items_center()
-        .gap(5.0)
-        .transition(Transition::none());
-    if active {
-        content = content
-            .fill(theme::surface_raised())
-            .border_gradient(
-                1.0,
-                theme::border_specular_top(),
-                theme::border_specular_bottom(),
-            )
-            .matched(KEY_TAB_ACTIVE_CAPSULE)
-            .matched_crop()
-            .motion(TAB_CAPSULE_SPRING);
-    }
-    content = content
-        .child(
-            icons::icon(
-                spec.glyph,
-                11.0,
-                if active {
-                    theme::ink_primary()
-                } else {
-                    theme::ink_tertiary()
-                },
-            )
-            .key(spec.icon_key)
-            .transition(Transition::none()),
-        )
-        .child(
-            text(spec.label)
-                .key(spec.label_key)
-                .font(TextStyle::new(11.5, if active { 600.0 } else { 500.0 }))
-                .color(if active {
-                    theme::ink_primary()
-                } else {
-                    theme::ink_secondary()
-                })
+    let mut label_row = row().items_center().gap(4.0).child(
+        text(spec.label)
+            .key(spec.label_key)
+            .font(theme::body(11.5, if active { 600.0 } else { 500.0 }))
+            .color(if active {
+                theme::notch::ink_primary()
+            } else {
+                theme::notch::ink_secondary()
+            })
+            .transition(Transition::none())
+            .single_line(),
+    );
+    if count > 0 {
+        label_row = label_row.child(
+            text(count.to_string())
+                .key(spec.count_key)
+                .font(theme::number(9.5, 500.0))
+                .color(theme::notch::ink_tertiary())
                 .transition(Transition::none())
                 .single_line(),
         );
-    if active && count > 0 {
-        content = content.child(
-            el().px(5.0)
-                .py(1.0)
-                .radius(5.0)
-                .fill(theme::ink_primary().alpha(0.14))
-                .transition(Transition::none())
-                .child(
-                    text(count.to_string())
-                        .key(spec.count_key)
-                        .font(TextStyle::new(9.5, 600.0))
-                        .color(theme::ink_primary())
-                        .transition(Transition::none())
-                        .single_line(),
-                ),
+    }
+
+    let mut slot = col()
+        .key(spec.slot_key)
+        .h_full()
+        .justify_center()
+        .gap(2.0)
+        .cursor(Cursor::Pointer)
+        .on_press_tx(move |s: &mut NotchShellState, tx| {
+            s.dispatch(PlatformEvent::SelectTab(tab), tx);
+        })
+        .child(label_row);
+
+    if active {
+        slot = slot.child(
+            el().key(KEY_TAB_ACTIVE_UNDERLINE)
+                .w_full()
+                .h(1.0)
+                .fill(theme::notch::accent())
+                .matched(KEY_TAB_ACTIVE_UNDERLINE)
+                .motion(motion.tab_capsule)
+                .transition(Transition::none()),
         );
     }
-    slot.child(content)
+    slot
 }
 
-fn expanded_body(state: &NotchShellState) -> El {
+/// The expanded body's fixed target-size frame.
+///
+/// It is laid out once at the expanded core size and centered inside the animated core, so a
+/// growing or shrinking shell only changes how much of it the core's clip reveals. The body
+/// never reflows with the shell and never translates horizontally. While collapsing it stays
+/// mounted but inert; the shell closes over it.
+fn expanded_body_frame(
+    state: &NotchShellState,
+    motion: MotionSpec,
+    reduced_motion: bool,
+    inert: bool,
+) -> El {
+    let target = NotchDimensions::expanded();
+    // The priming frame draws the body 5 pt low; the retarget frame moves it to 0 and the
+    // MotionSpec's content_reveal spring lifts it into place. A layout offset (not a presence
+    // opacity) keeps this off the offscreen-layer path, and the shell clip does the reveal.
+    let reveal_offset = if reduced_motion || !state.presentation.is_priming() {
+        0.0
+    } else {
+        5.0
+    };
+    let mut body = expanded_body(state, motion);
+    if !state.presentation.growth_settled() {
+        // While the shell is opening, mount the body's whole first-mount subtree at once.
+        // Per-node entrance fades would each need an offscreen opacity layer; the shell's
+        // rectangular clip is the only reveal we want. Once settled, normal content motion
+        // (tab capsule, calendar selection, controls) animates as usual.
+        body = body.instant_changes();
+    }
+    let mut frame = col()
+        .key(KEY_NOTCH_EXPANDED_BODY)
+        .w(target.core_width)
+        .h(target.height)
+        .offset(0.0, reveal_offset)
+        .offset_motion(motion.content_reveal)
+        .transition(Transition::none())
+        .child(body);
+    if inert {
+        frame = frame.inert();
+    }
+    frame
+}
+
+fn expanded_body(state: &NotchShellState, motion: MotionSpec) -> El {
     let active_tab = state.machine.active_tab();
     let home_active = active_tab == NotchTab::Home;
     let shelf_active = active_tab == NotchTab::Shelf;
@@ -1034,52 +1436,45 @@ fn expanded_body(state: &NotchShellState) -> El {
     let tab_home = tab_button(
         &TabSpec {
             slot_key: "tab-home",
-            content_key: "tab-home-content",
-            icon_key: "tab-home-icon",
             label_key: "tab-home-label",
             count_key: "tab-home-count",
-            glyph: &icons::HOME_ICON,
-            label: "Home",
+            label: "Now",
             tab: NotchTab::Home,
         },
         home_active,
         0,
+        motion,
     );
 
     let shelf_count = state.machine.shelf().items().len();
     let tab_shelf = tab_button(
         &TabSpec {
             slot_key: "tab-shelf",
-            content_key: "tab-shelf-content",
-            icon_key: "tab-shelf-icon",
             label_key: "tab-shelf-label",
             count_key: "tab-shelf-count",
-            glyph: &icons::SHELF_TRAY_ICON,
             label: "Shelf",
             tab: NotchTab::Shelf,
         },
         shelf_active,
         shelf_count,
+        motion,
     );
 
-    let segmented_tabs = row()
-        .key("notch-tab-track")
-        .padding(2.5)
-        .radius(9.5)
-        .fill(theme::notch_well_fill())
-        .border(1.0, theme::hairline_subtle())
+    let nav = row()
+        .key("notch-tabs")
+        .h_full()
         .items_center()
-        .gap(2.0)
+        .gap(18.0)
         .child(tab_home)
         .child(tab_shelf);
 
     let settings_btn = el()
         .key(KEY_NOTCH_SETTINGS_BTN)
-        .size(22.0, 22.0)
-        .radius(6.5)
-        .fill(theme::notch_well_fill())
-        .hover(theme::ink_primary().alpha(0.12))
-        .border(1.0, theme::border_subtle())
+        .label("Open Settings")
+        .size(20.0, 20.0)
+        .radius(4.0)
+        .hover(theme::notch::ink_primary().alpha(0.06))
+        .motion(motion.control)
         .press_scale(0.94)
         .cursor(Cursor::Pointer)
         .center()
@@ -1088,18 +1483,17 @@ fn expanded_body(state: &NotchShellState) -> El {
         })
         .child(icons::icon(
             &icons::SETTINGS_GEAR_ICON,
-            11.5,
-            theme::ink_secondary(),
+            12.0,
+            theme::notch::ink_secondary(),
         ));
 
-    let esc_badge = el()
+    let esc_hint = el()
         .key("notch-esc-hint")
-        .h(22.0)
-        .px(7.5)
-        .radius(6.5)
-        .fill(theme::notch_well_fill())
-        .hover(theme::ink_primary().alpha(0.12))
-        .border(1.0, theme::border_subtle())
+        .h(20.0)
+        .px(2.0)
+        .radius(3.0)
+        .hover(theme::notch::ink_primary().alpha(0.06))
+        .motion(motion.control)
         .press_scale(0.94)
         .cursor(Cursor::Pointer)
         .center()
@@ -1107,27 +1501,17 @@ fn expanded_body(state: &NotchShellState) -> El {
             s.dispatch(PlatformEvent::EscapePressed, tx);
         })
         .child(
-            text("ESC")
-                .font(TextStyle::new(9.5, 600.0))
-                .color(theme::ink_secondary())
+            text("esc")
+                .font(theme::body(9.5, 500.0))
+                .color(theme::notch::ink_tertiary())
                 .single_line(),
         );
 
     let header_status = battery::header_pill_view(state.machine.battery()).unwrap_or_else(|| {
-        row()
-            .items_center()
-            .gap(5.0)
-            .child(icons::icon(
-                &icons::GLANCE_MARK_ICON,
-                12.0,
-                theme::ink_tertiary(),
-            ))
-            .child(
-                text("Glance")
-                    .font(TextStyle::new(10.5, 500.0))
-                    .color(theme::ink_tertiary())
-                    .single_line(),
-            )
+        text("Glance")
+            .font(theme::body(9.5, 600.0))
+            .color(theme::notch::ink_tertiary())
+            .single_line()
     });
 
     let header = row()
@@ -1136,20 +1520,27 @@ fn expanded_body(state: &NotchShellState) -> El {
         .h(DropLayout::HEADER_HEIGHT)
         .items_center()
         .gap(6.0)
-        .child(segmented_tabs)
+        .child(nav)
         .child(spacer())
         .child(header_status)
         .child(settings_btn)
-        .child(esc_badge);
+        .child(esc_hint);
 
     let content = match active_tab {
         NotchTab::Home => row()
             .key(KEY_NOTCH_CONTENT)
             .w_full()
             .grow(1.0)
-            .gap(12.0)
+            .min_w(0.0)
+            .gap(4.0)
             .transition(Transition::none())
             .child(music::expanded_player_view(state))
+            .child(
+                el().key(KEY_NOTCH_PANE_DIVIDER)
+                    .w(1.0)
+                    .h_full()
+                    .fill(theme::notch::hairline()),
+            )
             .child(calendar_strip::view(state)),
         NotchTab::Shelf => shelf::view(state),
     };
@@ -1158,12 +1549,13 @@ fn expanded_body(state: &NotchShellState) -> El {
         .key("notch-expanded-inner")
         .w_full()
         .h_full()
+        .motion(motion.content_reveal)
         .px(DropLayout::CONTENT_PADDING)
         .pt(DropLayout::INNER_TOP_PADDING)
         .pb(DropLayout::INNER_BOTTOM_PADDING)
         .gap(DropLayout::INNER_GAP)
         .transition(Transition::none())
         .child(header)
-        .child(hairline(theme::hairline_subtle()))
+        .child(hairline(theme::notch::hairline()))
         .child(content)
 }

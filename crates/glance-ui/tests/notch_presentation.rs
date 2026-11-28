@@ -5,7 +5,8 @@ use glance_core::display::{NotchDimensions, NotchGeometry};
 use glance_core::machine::{NotchConfig, NotchPhase};
 use glance_core::platform::{PlatformCommand, PlatformEvent};
 use glance_ui::notch_shell::{
-    KEY_NOTCH_CONTENT, KEY_NOTCH_SILHOUETTE, NotchShellState, on_key, poll, view,
+    KEY_NOTCH_CONTENT, KEY_NOTCH_CORE, KEY_NOTCH_EXPANDED_BODY, KEY_NOTCH_SILHOUETTE,
+    NotchShellState, on_key, poll, view,
 };
 use rune::{Env, Runtime};
 
@@ -53,6 +54,80 @@ fn rect_approx(actual: [f32; 4], expected: [f32; 4], eps: f32) {
     }
 }
 
+fn element_rect(rt: &Runtime<NotchShellState>, key: &str) -> [f32; 4] {
+    rt.elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing element {key:?}"))
+        .rect
+}
+
+fn visible_rect(rt: &Runtime<NotchShellState>, key: &str) -> [f32; 4] {
+    rt.elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing element {key:?}"))
+        .visible
+}
+
+fn assert_contained(inner: [f32; 4], outer: [f32; 4], label: &str, eps: f32) {
+    if inner[2] <= eps || inner[3] <= eps {
+        // Fully clipped: nothing paints, so there is no spill to check.
+        return;
+    }
+    assert!(
+        inner[0] + eps >= outer[0]
+            && inner[1] + eps >= outer[1]
+            && inner[0] + inner[2] <= outer[0] + outer[2] + eps
+            && inner[1] + inner[3] <= outer[1] + outer[3] + eps,
+        "{label} {inner:?} must stay inside {outer:?}"
+    );
+}
+
+fn assert_content_subtree_is_opaque_and_unblurred(rt: &Runtime<NotchShellState>, body_key: &str) {
+    let elements = rt.elements();
+    let body = elements
+        .iter()
+        .position(|el| el.key.as_deref() == Some(body_key))
+        .unwrap_or_else(|| panic!("missing {body_key:?}"));
+    // Rune can carry one very small whole-window opacity (the shell shows ~0.99 on its
+    // first commits). Content must not add a second, node-level fade on top of it.
+    let shell_opacity = elements
+        .iter()
+        .find(|el| el.key.as_deref() == Some(KEY_NOTCH_CORE))
+        .map_or(1.0, |el| el.opacity);
+    assert!(
+        shell_opacity > 0.95,
+        "the shell itself must be effectively opaque: {shell_opacity}"
+    );
+    for (index, el) in elements.iter().enumerate() {
+        let mut is_content = index == body;
+        let mut current = index;
+        while !is_content {
+            match elements[current].parent {
+                Some(parent) if parent == body => is_content = true,
+                Some(parent) => current = parent,
+                None => break,
+            }
+        }
+        if !is_content {
+            continue;
+        }
+        assert!(
+            (el.opacity - shell_opacity).abs() < 1e-6,
+            "content must not fade through an offscreen opacity layer: {:?} \
+             opacity={} shell={shell_opacity}",
+            el.key,
+            el.opacity
+        );
+        assert_eq!(
+            el.blur, 0.0,
+            "content must not allocate an offscreen blur layer: {:?}",
+            el.key
+        );
+    }
+}
+
 fn expand_from_compact(rt: &mut Runtime<NotchShellState>) {
     rt.update(|state, tx| {
         let _ = state.dispatch(PlatformEvent::MediaActivityChanged { active: true }, tx);
@@ -65,21 +140,49 @@ fn expand_from_compact(rt: &mut Runtime<NotchShellState>) {
 }
 
 #[test]
-fn expansion_trace_keeps_the_previous_shape_then_grows_with_a_fixed_center_and_top() {
+fn expansion_trace_keeps_the_previous_shape_then_grows_with_content_on_the_first_frame() {
     let (mut rt, _) = make_runtime();
     expand_from_compact(&mut rt);
 
-    // First visible expanded frame: exactly the compact pill shape, centered in 680 x 220.
+    // First visible expanded frame: exactly the compact pill shape, centered in 680 x 220,
+    // with the expanded body already mounted at its fixed target layout inside the shell clip.
     rt.frame(1.0 / 120.0);
     let (first, _) = rt
         .presented(KEY_NOTCH_SILHOUETTE)
         .expect("first expanded frame must show the shell");
-    rect_approx(first, [180.0, 0.0, 320.0, 38.0], 0.6);
+    rect_approx(first, [110.0, 0.0, 460.0, 38.0], 0.6);
+    let body_first = element_rect(&rt, KEY_NOTCH_EXPANDED_BODY);
     assert!(
-        rt.presented(KEY_NOTCH_CONTENT).is_none(),
-        "expanded content must not mount before the shell is substantially open"
+        (body_first[0] - 39.0).abs() <= 0.6
+            && (body_first[2] - 602.0).abs() <= 0.6
+            && (body_first[3] - 190.0).abs() <= 0.6,
+        "the first frame's body must be target-sized and centered: {body_first:?}"
+    );
+    let (content_first, _) = rt
+        .presented(KEY_NOTCH_CONTENT)
+        .expect("expanded content must be present on the first visible grow frame");
+    // At the previous (closed) geometry only the top slice of the body is inside the core;
+    // that slice is the header, not an empty shell. The player/calendar row is mounted but
+    // clipped until the shell grows taller.
+    let header_visible = visible_rect(&rt, KEY_NOTCH_EXPANDED_BODY);
+    assert!(
+        header_visible[3] > 0.0,
+        "the first grow frame must paint part of the expanded body: {header_visible:?}"
+    );
+    assert_contained(
+        header_visible,
+        element_rect(&rt, KEY_NOTCH_CORE),
+        "first-frame body",
+        0.6,
+    );
+    assert_contained(
+        visible_rect(&rt, KEY_NOTCH_CONTENT),
+        element_rect(&rt, KEY_NOTCH_CORE),
+        "first-frame content",
+        0.6,
     );
 
+    let body_before = body_first;
     let mut last = first;
     let mut content_seen = false;
     let mut intermediate_seen = false;
@@ -109,20 +212,25 @@ fn expansion_trace_keeps_the_previous_shape_then_grows_with_a_fixed_center_and_t
         if rect[2] > 320.5 && rect[2] < 639.5 && rect[3] > 38.5 && rect[3] < 189.5 {
             intermediate_seen = true;
         }
+        // The fixed body is centered in the growing core and never reflows or shifts; only
+        // the core's clip reveals more of it.
+        let body = element_rect(&rt, KEY_NOTCH_EXPANDED_BODY);
+        assert!(
+            (body[0] - body_before[0]).abs() <= 0.05 && (body[2] - body_before[2]).abs() <= 0.05,
+            "content body must stay put while the shell grows: before={body_before:?} now={body:?}"
+        );
+        let core = element_rect(&rt, KEY_NOTCH_CORE);
+        let visible = visible_rect(&rt, KEY_NOTCH_CONTENT);
+        assert_contained(visible, core, "growing content", 0.6);
         if let Some((content, _)) = rt.presented(KEY_NOTCH_CONTENT) {
             content_seen = true;
             assert!(
-                content[0] >= rect[0] - 0.6
-                    && content[0] + content[2] <= rect[0] + rect[2] + 0.6
-                    && content[1] + content[3] <= rect[1] + rect[3] + 0.6,
-                "expanded content must stay inside the painted shell without a clip: \
-                 content={content:?} shell={rect:?}"
-            );
-            assert!(
-                rect[2] > 620.0,
-                "content must not mount until the shell is substantially open: {rect:?}"
+                (content[0] - content_first[0]).abs() < 0.6,
+                "content must not slide sideways while growing: \
+                 before={content_first:?} now={content:?}"
             );
         }
+        assert_content_subtree_is_opaque_and_unblurred(&rt, KEY_NOTCH_EXPANDED_BODY);
         last = rect;
         frames += 1;
         if rect[2] >= 639.5 && rect[3] >= 189.5 && content_seen {
@@ -131,7 +239,10 @@ fn expansion_trace_keeps_the_previous_shape_then_grows_with_a_fixed_center_and_t
     }
 
     rect_approx(last, [20.0, 0.0, 640.0, 190.0], 0.6);
-    assert!(content_seen, "expanded content must mount once open");
+    assert!(
+        content_seen,
+        "expanded content must stay present through the grow"
+    );
     assert!(
         intermediate_seen,
         "the grow must show intermediate widths/heights, not snap from 320x38 to 640x190"
@@ -139,10 +250,6 @@ fn expansion_trace_keeps_the_previous_shape_then_grows_with_a_fixed_center_and_t
     assert!(
         animated,
         "the grow must run an animation across multiple frames"
-    );
-    assert!(
-        rt.elements().iter().all(|e| e.blur == 0.0),
-        "the grow presentation must not allocate offscreen blur layers"
     );
 }
 
@@ -157,6 +264,7 @@ fn collapse_shrinks_in_place_before_resizing_or_hiding_the_overlay() {
     let (content_before, _) = rt
         .presented(KEY_NOTCH_CONTENT)
         .expect("expanded Home content before collapse");
+    let body_before = element_rect(&rt, KEY_NOTCH_EXPANDED_BODY);
     rt.update(|state, tx| {
         // Stop live media while expanded so Escape shrinks all the way into the closed notch.
         let _ = state.dispatch(PlatformEvent::MediaActivityChanged { active: false }, tx);
@@ -169,8 +277,8 @@ fn collapse_shrinks_in_place_before_resizing_or_hiding_the_overlay() {
 
     assert_eq!(rt.state.machine().phase(), NotchPhase::WarmDormant);
     assert!(
-        rt.presented(KEY_NOTCH_CONTENT).is_none(),
-        "expanded content must not survive into the collapsing shell"
+        rt.presented(KEY_NOTCH_CONTENT).is_some(),
+        "the expanded body stays in place while the shell shrinks over it"
     );
     let (shrinking, _) = rt
         .presented(KEY_NOTCH_SILHOUETTE)
@@ -184,6 +292,13 @@ fn collapse_shrinks_in_place_before_resizing_or_hiding_the_overlay() {
         "a collapsing shell must not accept pointer input"
     );
     assert!(
+        rt.elements()
+            .iter()
+            .find(|el| el.key.as_deref() == Some(KEY_NOTCH_EXPANDED_BODY))
+            .is_some_and(|el| el.inert),
+        "the kept body must be inert while collapsing"
+    );
+    assert!(
         !commands.lock().expect("commands lock").iter().any(|cmd| {
             matches!(
                 cmd,
@@ -193,20 +308,35 @@ fn collapse_shrinks_in_place_before_resizing_or_hiding_the_overlay() {
         "the overlay must not resize or hide before the shell has landed"
     );
 
-    // Trace the whole shrink: if any exiting content frame is still presented, it must not
-    // translate to the right relative to the canvas.
+    // Trace the whole shrink: content stays mounted at the same x, clipped to the shrinking
+    // core, and never translates right relative to the canvas.
     for _ in 0..36 {
         rt.frame(1.0 / 120.0);
         if let Some((content, _)) = rt.presented(KEY_NOTCH_CONTENT) {
             assert!(
-                content[0] <= content_before[0] + 0.6,
-                "collapsing content must not slide right: before={content_before:?} now={content:?}"
+                (content[0] - content_before[0]).abs() <= 0.6,
+                "collapsing content must stay put: before={content_before:?} now={content:?}"
+            );
+            let body = element_rect(&rt, KEY_NOTCH_EXPANDED_BODY);
+            assert!(
+                (body[0] - body_before[0]).abs() <= 0.6,
+                "collapsing body must not slide right: before={body_before:?} now={body:?}"
+            );
+            assert_contained(
+                visible_rect(&rt, KEY_NOTCH_CONTENT),
+                element_rect(&rt, KEY_NOTCH_CORE),
+                "collapsing content",
+                0.6,
             );
         }
     }
 
     // Within the collapse settle window the platform handoff runs exactly once.
     assert!(rt.presented(KEY_NOTCH_SILHOUETTE).is_none());
+    assert!(
+        rt.presented(KEY_NOTCH_CONTENT).is_none(),
+        "the body unmounts once the shell has landed"
+    );
     let log = commands.lock().expect("commands lock");
     assert!(log.iter().any(|cmd| matches!(
         cmd,
@@ -222,11 +352,24 @@ fn reduced_motion_settles_on_the_expanded_shape_without_a_grow_trace() {
     rt.set_system_reduced_motion(true);
     expand_from_compact(&mut rt);
 
+    assert!(
+        rt.state.reduced_motion(),
+        "view must record the system Reduce Motion preference for dispatch"
+    );
     rt.frame(1.0 / 120.0);
     let (first, _) = rt
         .presented(KEY_NOTCH_SILHOUETTE)
         .expect("reduced motion shows the shell immediately");
     rect_approx(first, [20.0, 0.0, 640.0, 190.0], 0.6);
+    assert!(
+        rt.state.presentation().motion().is_reduced(),
+        "the shell presentation must consume the reduced spec, not the full spring"
+    );
+    assert_eq!(
+        rt.state.presentation().motion().content_mount_delay_secs,
+        0.0,
+        "Reduce Motion must not reintroduce a content gate"
+    );
     assert!(
         rt.presented(KEY_NOTCH_CONTENT).is_some(),
         "reduced motion mounts the expanded content with the shell"
@@ -238,6 +381,51 @@ fn reduced_motion_settles_on_the_expanded_shape_without_a_grow_trace() {
             .expect("reduced motion keeps the shell");
         rect_approx(rect, [20.0, 0.0, 640.0, 190.0], 0.6);
     }
+}
+
+#[test]
+fn reduce_motion_collapse_skips_the_260ms_hold() {
+    let (mut rt, commands) = make_runtime();
+    rt.set_system_reduced_motion(true);
+    expand_from_compact(&mut rt);
+    step_seconds(&mut rt, 0.6);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::ExpandedNotch);
+    assert!(rt.state.presentation().motion().is_reduced());
+    assert_eq!(
+        rt.state.presentation().motion().collapse_settle_secs,
+        0.0,
+        "Reduce Motion lands the collapse without the full-motion hold"
+    );
+
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaActivityChanged { active: false }, tx);
+    });
+    commands.lock().expect("commands lock").clear();
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::default(),
+    });
+
+    // The first frame dispatches Escape and starts the collapse; the next poll advances the
+    // reduced spec's zero settle and releases the deferred warm handoff. The full-motion path
+    // would still be shrinking for 260 ms.
+    rt.frame(1.0 / 120.0);
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::WarmDormant);
+    assert!(
+        rt.presented(KEY_NOTCH_SILHOUETTE).is_none(),
+        "the reduced collapse must not keep the shell visible for 260 ms"
+    );
+    let log = commands.lock().expect("commands lock");
+    assert!(
+        log.contains(&PlatformCommand::EnterWarmDormant),
+        "the warm handoff must run on the first frame after a reduced collapse"
+    );
+    assert!(log.iter().any(|cmd| matches!(
+        cmd,
+        PlatformCommand::ResizeOverlay { width, height }
+            if (*width, *height) == NotchDimensions::warm_dormant_canvas_size()
+    )));
 }
 
 #[test]
@@ -329,7 +517,10 @@ fn cold_warm_dormant_entrance_primes_the_closed_notch_before_growing() {
         .presented(KEY_NOTCH_SILHOUETTE)
         .expect("first visible frame");
     rect_approx(first, [233.0, 0.0, 214.0, 38.0], 0.6);
-    assert!(rt.presented(KEY_NOTCH_CONTENT).is_none());
+    assert!(
+        rt.presented(KEY_NOTCH_CONTENT).is_some(),
+        "the body is mounted and clipped to the closed shell on the first visible frame"
+    );
 
     step_seconds(&mut rt, 0.6);
     let (settled, _) = rt
@@ -373,6 +564,40 @@ fn deep_park_during_a_collapse_discards_the_deferred_warm_handoff() {
     assert!(
         !log.contains(&PlatformCommand::EnterWarmDormant),
         "a parked overlay must not receive the stale warm handoff"
+    );
+}
+
+#[test]
+fn direct_park_commits_an_empty_shell_before_releasing_the_surface() {
+    let (mut rt, commands) = make_runtime();
+    expand_from_compact(&mut rt);
+    step_seconds(&mut rt, 0.4);
+    commands.lock().expect("commands lock").clear();
+
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::ForceDeepDormant, tx);
+    });
+    rt.frame(1.0 / 120.0);
+
+    // The body unmounts on the first committed frame, but the surface is held until the
+    // empty shell has committed, so the runtime at rest never keeps the expanded content tree.
+    assert_eq!(rt.state.machine().phase(), NotchPhase::DeepDormant);
+    assert!(rt.presented(KEY_NOTCH_EXPANDED_BODY).is_none());
+    assert!(
+        !commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::ParkGpuSurface),
+        "the surface must wait for the settled empty shell"
+    );
+
+    step_seconds(&mut rt, 0.1);
+    assert!(
+        commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::ParkGpuSurface),
+        "the park must run once the empty shell has settled"
     );
 }
 

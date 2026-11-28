@@ -69,7 +69,12 @@ fn main() {
         HelperTimings {
             sustained_output: Duration::from_millis(250),
             idle_grace: Duration::from_millis(600),
-            memory_refresh: Duration::from_secs(1),
+            pause_grace: Duration::from_millis(900),
+            memory_refresh: Duration::from_millis(250),
+            backoff_base: Duration::from_millis(80),
+            max_health_attempts: 2,
+            probe_timeout: Duration::from_millis(1500),
+            confirm_timeout: Duration::from_millis(2500),
         },
         Arc::new(move |update| {
             if let Ok(mut guard) = sink_updates.lock() {
@@ -82,7 +87,7 @@ fn main() {
         MediaHelperStatus::Idle,
         "constructing the supervisor must not start the helper"
     );
-    assert_eq!(helper_process_count(), 0, "no helper at idle");
+    assert_eq!(helper_process_count(&root), 0, "no helper at idle");
 
     supervisor.on_audio_output(true);
     let active = wait_for_status(
@@ -96,7 +101,7 @@ fn main() {
         supervisor.status()
     );
     assert!(
-        wait_until(Duration::from_secs(5), || helper_process_count() > 0),
+        wait_until(Duration::from_secs(5), || helper_process_count(&root) > 0),
         "adapter process must be running while active"
     );
 
@@ -108,9 +113,11 @@ fn main() {
     assert!(memory, "active helper must report measured memory");
     let active_status = supervisor.status();
     let active_memory_mb = active_status.memory_mb().unwrap_or(0.0);
+    let (helper_children, helper_children_kb) = perl_children_memory();
     eprintln!(
-        "media_adapter_live: helper active memory after first snapshot/refresh rss={:.1} MB status={active_status:?}",
-        active_memory_mb
+        "media_adapter_live: helper active memory after first snapshot/refresh rss={:.1} MB status={active_status:?} perl_children={helper_children} total_rss={:.1} MB",
+        active_memory_mb,
+        helper_children_kb as f64 / 1024.0
     );
     assert!(
         active_memory_mb > 1.0,
@@ -144,11 +151,69 @@ fn main() {
         supervisor.status()
     );
     assert!(
-        wait_until(Duration::from_secs(4), || helper_process_count() == 0),
+        wait_until(Duration::from_secs(4), || helper_process_count(&root) == 0),
         "no adapter process may remain when idle"
     );
     eprintln!("media_adapter_live: helper stopped after idle grace, zero processes");
     supervisor.shutdown();
+
+    // 3b. Notch-open probe path with the real adapter: no audio trigger, just a now-playing
+    //     probe. With no live track it must stay idle and leave no process.
+    let probe_updates: Arc<Mutex<Vec<MediaUpdate>>> = Arc::new(Mutex::new(Vec::new()));
+    let probe_sink = Arc::clone(&probe_updates);
+    let probe_supervisor = SystemMediaSupervisor::new_injected(
+        true,
+        Some(paths.clone()),
+        HelperTimings {
+            sustained_output: Duration::from_millis(250),
+            idle_grace: Duration::from_millis(500),
+            pause_grace: Duration::from_millis(900),
+            memory_refresh: Duration::from_secs(1),
+            backoff_base: Duration::from_millis(80),
+            max_health_attempts: 2,
+            probe_timeout: Duration::from_millis(1500),
+            confirm_timeout: Duration::from_millis(2500),
+        },
+        Arc::new(move |update| {
+            if let Ok(mut guard) = probe_sink.lock() {
+                guard.push(update);
+            }
+        }),
+    );
+    let probe_started = std::time::Instant::now();
+    probe_supervisor.probe_now_playing();
+    if live_state.is_some() {
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                probe_supervisor.status().status == MediaHelperStatus::Active
+                    && probe_updates.lock().is_ok_and(|guard| {
+                        guard
+                            .iter()
+                            .any(|update| matches!(update, MediaUpdate::Playback { .. }))
+                    })
+            }),
+            "notch probe must recover the live track; status={:?}",
+            probe_supervisor.status()
+        );
+        eprintln!(
+            "media_adapter_live: notch probe recovered the live track in {:?}",
+            probe_started.elapsed()
+        );
+    } else {
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                probe_supervisor.status().status == MediaHelperStatus::Idle
+            }),
+            "probe without a live track must stay idle; status={:?}",
+            probe_supervisor.status()
+        );
+        eprintln!("media_adapter_live: notch probe correctly missed (no live track)");
+    }
+    assert!(
+        wait_until(Duration::from_secs(4), || helper_process_count(&root) == 0),
+        "probe helper must stop after its bounded grace"
+    );
+    probe_supervisor.shutdown();
 
     // 4. Fail closed when the adapter is incomplete; no endless retries.
     let bogus_root = std::env::temp_dir().join("glance-t21-missing-adapter");
@@ -158,7 +223,12 @@ fn main() {
         HelperTimings {
             sustained_output: Duration::from_millis(50),
             idle_grace: Duration::from_millis(100),
+            pause_grace: Duration::from_millis(200),
             memory_refresh: Duration::from_millis(200),
+            backoff_base: Duration::from_millis(50),
+            max_health_attempts: 2,
+            probe_timeout: Duration::from_millis(500),
+            confirm_timeout: Duration::from_millis(2500),
         },
         Arc::new(|_| {}),
     );
@@ -307,7 +377,7 @@ fn main() {
     }
     media_monitor.shutdown();
     assert!(
-        wait_until(Duration::from_secs(4), || helper_process_count() == 0),
+        wait_until(Duration::from_secs(4), || helper_process_count(&root) == 0),
         "no adapter process after monitor shutdown"
     );
 
@@ -409,9 +479,39 @@ fn silent_wav_bytes(duration: std::time::Duration) -> Vec<u8> {
 }
 
 #[cfg(target_os = "macos")]
-fn helper_process_count() -> usize {
+fn perl_children_memory() -> (usize, u64) {
+    let pid = std::process::id().to_string();
     let Ok(output) = std::process::Command::new("/usr/bin/pgrep")
-        .args(["-f", "mediaremote-adapter.pl"])
+        .args(["-P", &pid, "perl"])
+        .output()
+    else {
+        return (0, 0);
+    };
+    let mut count = 0;
+    let mut rss_kb = 0u64;
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let child = line.trim();
+        if child.is_empty() {
+            continue;
+        }
+        count += 1;
+        if let Ok(ps) = std::process::Command::new("/bin/ps")
+            .args(["-o", "rss=", "-p", child])
+            .output()
+        {
+            rss_kb += String::from_utf8_lossy(&ps.stdout)
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(0);
+        }
+    }
+    (count, rss_kb)
+}
+
+fn helper_process_count(root: &std::path::Path) -> usize {
+    let pattern = format!("{}/mediaremote-adapter.pl", root.display());
+    let Ok(output) = std::process::Command::new("/usr/bin/pgrep")
+        .args(["-f", &pattern])
         .output()
     else {
         return 0;

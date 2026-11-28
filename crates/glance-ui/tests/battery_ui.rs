@@ -193,14 +193,14 @@ fn compact_battery_alert_auto_dismisses_back_to_active_music_compact_pill() {
     assert!(rt.presented(KEY_COMPACT_BATTERY).is_some());
     assert!(rt.presented(KEY_COMPACT_BATTERY_BOLT).is_none());
 
-    // Step past 3s auto-dismiss + spring settle -> stays in CompactPill at Music 320x38 dimensions.
+    // Step past 3s auto-dismiss + spring settle -> stays in CompactPill at Music 460x38 dimensions.
     step_seconds(&mut rt, 3.3);
     assert_eq!(rt.state.machine().phase(), NotchPhase::CompactPill);
     assert!(rt.presented(KEY_COMPACT_BATTERY).is_none());
     let (sil, _) = rt
         .presented(KEY_NOTCH_SILHOUETTE)
         .expect("music compact pill preserved");
-    assert_rect_approx(sil, [180.0, 0.0, 320.0, 38.0], 0.5);
+    assert_rect_approx(sil, [110.0, 0.0, 460.0, 38.0], 0.5);
     assert_eq!(rt.wake_deadline(), None);
 }
 

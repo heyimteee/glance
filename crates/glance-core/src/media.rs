@@ -8,12 +8,18 @@ use std::io::Cursor;
 use std::time::Duration;
 
 use image::imageops::FilterType;
-use image::{DynamicImage, GenericImageView, ImageReader, RgbaImage};
+use image::{DynamicImage, GenericImageView, ImageReader, Limits, RgbaImage};
 use rune_core::machine::{Attempt, Effects, Seq};
 use serde::{Deserialize, Serialize};
 
 use crate::media_adapter::MediaHelperInfo;
 use crate::platform::{PlatformCommand, TimerKind};
+
+pub use crate::media_artwork::{
+    ARTWORK_RECENT_CACHE_CAP, ArtworkDeliveryDedupe, ArtworkKey, ArtworkStore, FallbackCover,
+    MediaIdentity, StoredArtwork, generated_fallback_cover,
+};
+pub use crate::media_clock::{DEFAULT_CLOCK_DRIFT_TOLERANCE, PlaybackClock, PlaybackObservation};
 
 /// Default pause idle grace window before a paused music compact pill returns to Tier 0 Dormant.
 pub const DEFAULT_PAUSE_IDLE_GRACE: Duration = Duration::from_secs(5);
@@ -24,6 +30,17 @@ pub const ARTWORK_MAX_DIM: u32 = 176;
 
 /// Hard byte cap (`126 KiB`) for decoded straight-alpha RGBA8 artwork buffers.
 pub const ARTWORK_MAX_BYTES: usize = 126 * 1024;
+
+/// Hard cap on encoded artwork bytes accepted before any decode (16 MiB).
+pub const ARTWORK_MAX_ENCODED_BYTES: usize = 16 * 1024 * 1024;
+
+/// Largest source dimension accepted before decode. Covers are downsampled to
+/// [`ARTWORK_MAX_DIM`], so accepting an extremely large decompression-bomb header buys
+/// nothing and risks unbounded decoder allocation.
+pub const ARTWORK_MAX_SOURCE_DIM: u32 = 4_096;
+
+/// Largest decoder working allocation accepted while reading a cover (64 MiB).
+pub const ARTWORK_MAX_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
 
 /// Downsample dimension (`16 × 16 × 4 = 1 KB`) used for OKLCH accent color extraction.
 pub const ACCENT_SAMPLE_DIM: u32 = 16;
@@ -175,20 +192,68 @@ pub struct MediaTrack {
     pub duration_secs: f64,
     pub position_secs: f64,
     pub position_timestamp_secs: f64,
+    /// Whether `position_secs` came from the provider or is an unknown/metadata-only value.
+    #[serde(default = "default_true")]
+    pub position_known: bool,
     pub playback_state: PlaybackState,
+    /// Provider playback rate (`1.0` normal, `0.0`/missing pauses local advance).
+    #[serde(default = "default_playback_rate")]
+    pub playback_rate: f64,
     pub shuffle: bool,
     pub repeat: RepeatMode,
     pub artwork_key: Option<String>,
 }
 
+/// Serde default for legacy persisted tracks without an explicit rate.
+fn default_playback_rate() -> f64 {
+    1.0
+}
+
+/// Serde default for legacy persisted tracks that always carried a position.
+fn default_true() -> bool {
+    true
+}
+
 impl MediaTrack {
+    /// Re-anchors a captured provider snapshot at the local monotonic receipt instant.
+    ///
+    /// Provider captures (AppleScript query start, adapter line parse) happen before the
+    /// snapshot reaches the UI thread. Advancing a playing position by that measured age
+    /// and stamping the receipt instant is the only clock anchor Glance uses; the adapter's
+    /// own timestamp is never mixed into app time.
+    pub fn receipt_at(&mut self, receipt_secs: f64, captured_age_secs: f64) {
+        if !receipt_secs.is_finite() {
+            return;
+        }
+        if self.playback_state == PlaybackState::Playing && self.position_known {
+            let rate = if self.playback_rate.is_finite() && self.playback_rate > 0.0 {
+                self.playback_rate.clamp(0.1, 4.0)
+            } else {
+                1.0
+            };
+            let age = if captured_age_secs.is_finite() {
+                captured_age_secs.clamp(0.0, 60.0)
+            } else {
+                0.0
+            };
+            if self.duration_secs.is_finite() && self.duration_secs > 0.0 {
+                self.position_secs =
+                    (self.position_secs + age * rate).clamp(0.0, self.duration_secs);
+            } else {
+                self.position_secs = (self.position_secs + age * rate).max(0.0);
+            }
+        }
+        self.position_timestamp_secs = receipt_secs;
+    }
+
     /// Estimates current playback position at `now_secs` without any polling timer.
     pub fn estimated_position_at(&self, now_secs: f64) -> f64 {
-        estimate_elapsed_secs(
+        estimate_elapsed_secs_at_rate(
             self.position_secs,
             self.position_timestamp_secs,
             self.duration_secs,
             self.playback_state,
+            self.playback_rate,
             now_secs,
         )
     }
@@ -223,6 +288,7 @@ impl MediaTrack {
 #[derive(Debug)]
 pub enum ArtworkError {
     Empty,
+    TooLarge,
     InvalidDimensions,
     Decode(String),
 }
@@ -231,6 +297,7 @@ impl fmt::Display for ArtworkError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Empty => write!(f, "artwork byte buffer is empty"),
+            Self::TooLarge => write!(f, "encoded artwork exceeds the bounded input limit"),
             Self::InvalidDimensions => write!(f, "artwork dimensions or RGBA byte length invalid"),
             Self::Decode(msg) => write!(f, "failed to decode artwork image: {msg}"),
         }
@@ -257,11 +324,21 @@ pub fn decode_and_bound_artwork(encoded: &[u8]) -> Result<DecodedArtwork, Artwor
     if encoded.is_empty() {
         return Err(ArtworkError::Empty);
     }
+    if encoded.len() > ARTWORK_MAX_ENCODED_BYTES {
+        return Err(ArtworkError::TooLarge);
+    }
 
     let fingerprint = fnv1a_64(encoded);
-    let reader = ImageReader::new(Cursor::new(encoded))
+    let mut reader = ImageReader::new(Cursor::new(encoded))
         .with_guessed_format()
         .map_err(|err| ArtworkError::Decode(err.to_string()))?;
+    // Reject an outsized header before the decoder allocates its full-resolution frame:
+    // album covers are downsampled to <=176 px, so a giant source only enables bombs.
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(ARTWORK_MAX_SOURCE_DIM);
+    limits.max_image_height = Some(ARTWORK_MAX_SOURCE_DIM);
+    limits.max_alloc = Some(ARTWORK_MAX_DECODE_ALLOC);
+    reader.limits(limits);
     let decoded = reader
         .decode()
         .map_err(|err| ArtworkError::Decode(err.to_string()))?;
@@ -279,6 +356,9 @@ pub fn bound_rgba_and_extract_accent(
 ) -> Result<DecodedArtwork, ArtworkError> {
     if width == 0 || height == 0 {
         return Err(ArtworkError::InvalidDimensions);
+    }
+    if width > ARTWORK_MAX_SOURCE_DIM || height > ARTWORK_MAX_SOURCE_DIM {
+        return Err(ArtworkError::TooLarge);
     }
     let expected_len = (width as usize)
         .checked_mul(height as usize)
@@ -452,6 +532,25 @@ pub fn estimate_elapsed_secs(
     state: PlaybackState,
     now_secs: f64,
 ) -> f64 {
+    estimate_elapsed_secs_at_rate(
+        position_secs,
+        timestamp_secs,
+        duration_secs,
+        state,
+        1.0,
+        now_secs,
+    )
+}
+
+/// Rate-aware elapsed estimation used for podcasts and other non-1× playback.
+pub fn estimate_elapsed_secs_at_rate(
+    position_secs: f64,
+    timestamp_secs: f64,
+    duration_secs: f64,
+    state: PlaybackState,
+    rate: f64,
+    now_secs: f64,
+) -> f64 {
     if !position_secs.is_finite() {
         return 0.0;
     }
@@ -471,7 +570,12 @@ pub fn estimate_elapsed_secs(
             } else {
                 0.0
             };
-            base + delta
+            let rate = if rate.is_finite() && rate > 0.0 {
+                rate.clamp(0.1, 4.0)
+            } else {
+                1.0
+            };
+            base + delta * rate
         }
     };
 
@@ -538,7 +642,9 @@ pub struct MediaState {
     native_source: Option<MediaTrack>,
     system_source: Option<MediaTrack>,
     accent: OklchAccent,
-    artwork_fingerprint: Option<u64>,
+    artwork: ArtworkStore,
+    fallback: Option<FallbackCover>,
+    clock: PlaybackClock,
     pause_idle_grace: Duration,
     pause_grace_seq: Seq,
     pending_pause_grace: Option<Attempt>,
@@ -565,7 +671,9 @@ impl MediaState {
             native_source: None,
             system_source: None,
             accent: OklchAccent::DEFAULT_NEUTRAL,
-            artwork_fingerprint: None,
+            artwork: ArtworkStore::new(),
+            fallback: None,
+            clock: PlaybackClock::new(),
             pause_idle_grace: DEFAULT_PAUSE_IDLE_GRACE,
             pause_grace_seq: Seq::default(),
             pending_pause_grace: None,
@@ -583,12 +691,35 @@ impl MediaState {
         self.accent
     }
 
-    pub const fn has_artwork(&self) -> bool {
-        self.artwork_fingerprint.is_some()
+    /// The retained current cover, if any. Survives pause/play, helper restart and Deep Dormant.
+    pub fn artwork(&self) -> Option<&DecodedArtwork> {
+        self.artwork.current()
     }
 
-    pub const fn artwork_fingerprint(&self) -> Option<u64> {
-        self.artwork_fingerprint
+    pub fn has_artwork(&self) -> bool {
+        self.artwork.has_current()
+    }
+
+    pub fn artwork_fingerprint(&self) -> Option<u64> {
+        self.artwork.current().map(|art| art.fingerprint)
+    }
+
+    /// Deterministic generated cover used when the source provides no artwork.
+    pub fn fallback_cover(&self) -> Option<&FallbackCover> {
+        self.fallback.as_ref()
+    }
+
+    /// The single monotonic playback clock shared by every elapsed/progress read.
+    pub const fn clock(&self) -> &PlaybackClock {
+        &self.clock
+    }
+
+    pub fn playback_position_at(&self, now_secs: f64) -> f64 {
+        self.clock.elapsed_at(now_secs)
+    }
+
+    pub fn playback_progress_at(&self, now_secs: f64) -> f32 {
+        self.clock.progress_at(now_secs)
     }
 
     pub fn is_playing(&self) -> bool {
@@ -640,21 +771,44 @@ impl MediaState {
     pub fn set_for_scene(
         &mut self,
         track: Option<MediaTrack>,
-        accent: OklchAccent,
-        has_artwork: bool,
+        artwork: Option<DecodedArtwork>,
+        now_secs: f64,
     ) {
         self.native_source = None;
         self.system_source = None;
         self.track = None;
+        self.artwork.clear_source();
+        self.clock.clear();
+        self.accent = OklchAccent::DEFAULT_NEUTRAL;
+        self.fallback = None;
         if let Some(track) = track {
+            let identity = MediaIdentity::from_track(&track);
             match source_slot(track.provider) {
                 MediaSourceSlot::Native => self.native_source = Some(track.clone()),
                 MediaSourceSlot::System => self.system_source = Some(track.clone()),
             }
+            self.artwork.sync_identity(Some(identity.clone()));
+            if let Some(artwork) = artwork {
+                let key = ArtworkKey::from_fingerprint(artwork.fingerprint);
+                let _ = self.artwork.store(&identity, key, artwork);
+            }
+            self.clock.observe(
+                PlaybackObservation {
+                    identity: identity.key(),
+                    position_secs: if track.position_known {
+                        track.position_secs
+                    } else {
+                        0.0
+                    },
+                    duration_secs: track.duration_secs,
+                    playback_state: track.playback_state,
+                    rate: track.playback_rate,
+                },
+                now_secs,
+            );
             self.track = Some(track);
+            self.refresh_accent();
         }
-        self.accent = accent;
-        self.artwork_fingerprint = has_artwork.then_some(1);
         self.pending_pause_grace = None;
         let _ = self.pause_grace_seq.next();
         self.revision = self.revision.wrapping_add(1);
@@ -709,14 +863,16 @@ impl MediaState {
     /// Clears the active media session (player exited or stopped) and cancels pause grace.
     pub(crate) fn on_playback_cleared(&mut self) -> Effects<PlatformCommand> {
         let had_data = self.track.is_some()
-            || self.artwork_fingerprint.is_some()
+            || self.artwork.has_current()
             || self.native_source.is_some()
             || self.system_source.is_some();
         self.track = None;
         self.native_source = None;
         self.system_source = None;
-        self.artwork_fingerprint = None;
+        self.clock.clear();
+        self.artwork.clear_source();
         self.accent = OklchAccent::DEFAULT_NEUTRAL;
+        self.fallback = None;
         if had_data {
             self.revision = self.revision.wrapping_add(1);
         }
@@ -745,24 +901,65 @@ impl MediaState {
     fn reconcile_selection(&mut self, currently_active: bool) -> (bool, Effects<PlatformCommand>) {
         let previous = self.track.take();
         let selected = self.select_source().cloned();
-        let identity_changed = match (&previous, &selected) {
+        let previous_identity = previous.as_ref().map(MediaIdentity::from_track);
+        let next_identity = selected.as_ref().map(MediaIdentity::from_track);
+        let identity_changed = previous_identity != next_identity;
+        // Position/timestamp-only snapshots keep the same visible track. The native clock
+        // reads the position directly, so they must not force a Rune repaint.
+        let visible_changed = match (previous.as_ref(), selected.as_ref()) {
+            (Some(previous), Some(selected)) => !Self::same_visible_track(previous, selected),
             (None, None) => false,
-            (Some(prev), Some(next)) => {
-                prev.provider != next.provider
-                    || prev.track_id != next.track_id
-                    || prev.artwork_key != next.artwork_key
-                    || prev.source_bundle_id != next.source_bundle_id
-            }
             _ => true,
         };
-        if identity_changed {
-            self.artwork_fingerprint = None;
-            self.accent = OklchAccent::DEFAULT_NEUTRAL;
+
+        let mut accent_changed = identity_changed;
+        if selected.is_none() && previous.is_some() {
+            // No source is selected any more: this is a real source clear, not a paused
+            // track waiting to resume.
+            self.artwork.clear_source();
+        } else if identity_changed {
+            // A real track change may release the visible cover; the same-identity path
+            // is a metadata-only update and never clears it.
+            accent_changed |= self.artwork.sync_identity(next_identity.clone());
         }
-        if previous != selected {
+
+        if visible_changed {
             self.revision = self.revision.wrapping_add(1);
         }
         self.track = selected;
+
+        match self.track.as_ref() {
+            Some(track) => {
+                let identity = MediaIdentity::from_track(track);
+                let observed_position = if track.position_known {
+                    track.position_secs
+                } else if !identity_changed {
+                    // A metadata-only snapshot must not look like a seek to 0:00.
+                    self.clock.elapsed_at(track.position_timestamp_secs)
+                } else {
+                    0.0
+                };
+                let duration_secs = if track.duration_secs > 0.0 {
+                    track.duration_secs
+                } else {
+                    self.clock.duration_secs()
+                };
+                self.clock.observe(
+                    PlaybackObservation {
+                        identity: identity.key(),
+                        position_secs: observed_position,
+                        duration_secs,
+                        playback_state: track.playback_state,
+                        rate: track.playback_rate,
+                    },
+                    track.position_timestamp_secs,
+                );
+            }
+            None => self.clock.clear(),
+        }
+        if accent_changed || self.track.is_none() {
+            self.refresh_accent();
+        }
 
         let state = self.track.as_ref().map(|track| track.playback_state);
         match state {
@@ -785,6 +982,24 @@ impl MediaState {
         }
     }
 
+    /// Compares the fields that can change the rendered media card. Position and receipt
+    /// timestamp are deliberately excluded: helpers resend them on a cadence while the track
+    /// is unchanged, and the native elapsed clock already owns those updates.
+    fn same_visible_track(a: &MediaTrack, b: &MediaTrack) -> bool {
+        a.provider == b.provider
+            && a.source_bundle_id == b.source_bundle_id
+            && a.source_label == b.source_label
+            && a.title == b.title
+            && a.artist == b.artist
+            && a.album == b.album
+            && a.duration_secs == b.duration_secs
+            && a.position_known == b.position_known
+            && a.playback_state == b.playback_state
+            && a.playback_rate == b.playback_rate
+            && a.shuffle == b.shuffle
+            && a.repeat == b.repeat
+    }
+
     fn mirror_selected_track(&mut self) {
         let Some(track) = self.track.clone() else {
             return;
@@ -799,10 +1014,13 @@ impl MediaState {
             *entry = track;
         }
     }
-
-    pub(crate) fn set_universal_media_remote(&mut self, enabled: bool) -> Effects<PlatformCommand> {
+    pub(crate) fn set_universal_media_remote(
+        &mut self,
+        enabled: bool,
+        currently_active: bool,
+    ) -> (bool, Effects<PlatformCommand>) {
         if self.universal_media_remote == enabled {
-            return Effects::none();
+            return (currently_active, Effects::none());
         }
         self.universal_media_remote = enabled;
         self.helper_info = if enabled {
@@ -811,24 +1029,57 @@ impl MediaState {
             MediaHelperInfo::disabled()
         };
         self.revision = self.revision.wrapping_add(1);
-        Effects::one(PlatformCommand::SetUniversalMediaRemote { enabled })
+        let mut effects = Effects::one(PlatformCommand::SetUniversalMediaRemote { enabled });
+        if enabled {
+            return (currently_active, effects);
+        }
+
+        // Disabling Browser & System Media is a real source removal: do not keep a
+        // selected MediaRemote track/clock/cover that no helper will ever clear.
+        let had_system = self.system_source.take().is_some()
+            || self
+                .track
+                .as_ref()
+                .is_some_and(|track| track.provider == MediaProvider::MediaRemote);
+        if !had_system {
+            return (currently_active, effects);
+        }
+        let (desired_active, reconcile_effects) = self.reconcile_selection(currently_active);
+        effects.extend(reconcile_effects);
+        (desired_active, effects)
     }
 
-    /// Updates OKLCH accent & artwork presence when an off-thread artwork decode finishes.
-    pub(crate) fn on_artwork_updated(&mut self, accent: OklchAccent, fingerprint: u64) {
-        if self.artwork_fingerprint == Some(fingerprint) && self.accent == accent {
-            return;
+    /// Stores an off-thread decoded cover for the current stable track identity.
+    ///
+    /// Metadata-only snapshots are handled by identity reconciliation and never reach here,
+    /// so they cannot erase a retained cover.
+    pub(crate) fn on_artwork_decoded(&mut self, decoded: DecodedArtwork) -> bool {
+        let Some(track) = self.track.as_ref() else {
+            return false;
+        };
+        let identity = MediaIdentity::from_track(track);
+        let key = ArtworkKey::from_fingerprint(decoded.fingerprint);
+        if !self.artwork.store(&identity, key, decoded) {
+            return false;
         }
-        self.accent = accent;
-        self.artwork_fingerprint = Some(fingerprint);
+        self.refresh_accent();
         self.revision = self.revision.wrapping_add(1);
+        true
     }
 
-    /// Clears cached artwork presence on Deep Dormant trim while keeping compact track metadata.
-    pub(crate) fn clear_artwork_cache(&mut self) {
-        if self.artwork_fingerprint.take().is_some() {
-            self.revision = self.revision.wrapping_add(1);
-        }
+    /// Deep Dormant keeps the current cover (and its 126 KB) but releases the recent cache.
+    pub(crate) fn on_deep_dormant(&mut self) {
+        let _ = self.artwork.trim_for_dormant();
+    }
+
+    fn refresh_accent(&mut self) {
+        self.fallback = self.track.as_ref().map(generated_fallback_cover);
+        self.accent = self
+            .artwork
+            .current()
+            .map(|art| art.accent)
+            .or_else(|| self.fallback.as_ref().map(|fallback| fallback.accent))
+            .unwrap_or(OklchAccent::DEFAULT_NEUTRAL);
     }
 
     /// Handles a user transport action, returning `(Option<desired_media_active>, effects)`.
@@ -846,27 +1097,33 @@ impl MediaState {
 
         match command {
             MediaCommand::PlayPause => {
-                let elapsed = track.estimated_position_at(now_secs);
-                track.position_secs = elapsed;
+                track.position_secs = self.clock.elapsed_at(now_secs);
                 track.position_timestamp_secs = now_secs;
-                track.playback_state = match track.playback_state {
-                    PlaybackState::Playing => PlaybackState::Paused,
-                    PlaybackState::Paused | PlaybackState::Stopped => PlaybackState::Playing,
-                };
+                if track.playback_state == PlaybackState::Playing {
+                    self.clock.pause(now_secs);
+                    track.playback_state = PlaybackState::Paused;
+                    track.playback_rate = 0.0;
+                } else {
+                    track.playback_state = PlaybackState::Playing;
+                    track.playback_rate = 1.0;
+                    self.clock.play(now_secs);
+                }
                 self.revision = self.revision.wrapping_add(1);
             }
             MediaCommand::Play => {
-                let elapsed = track.estimated_position_at(now_secs);
-                track.position_secs = elapsed;
+                track.position_secs = self.clock.elapsed_at(now_secs);
                 track.position_timestamp_secs = now_secs;
                 track.playback_state = PlaybackState::Playing;
+                track.playback_rate = 1.0;
+                self.clock.play(now_secs);
                 self.revision = self.revision.wrapping_add(1);
             }
             MediaCommand::Pause => {
-                let elapsed = track.estimated_position_at(now_secs);
-                track.position_secs = elapsed;
+                track.position_secs = self.clock.elapsed_at(now_secs);
                 track.position_timestamp_secs = now_secs;
                 track.playback_state = PlaybackState::Paused;
+                track.playback_rate = 0.0;
+                self.clock.pause(now_secs);
                 self.revision = self.revision.wrapping_add(1);
             }
             MediaCommand::Seek { position_secs } => {
@@ -881,6 +1138,7 @@ impl MediaState {
                 };
                 track.position_secs = clamped;
                 track.position_timestamp_secs = now_secs;
+                self.clock.seek(clamped, now_secs);
                 self.revision = self.revision.wrapping_add(1);
                 outbound = MediaCommand::Seek {
                     position_secs: clamped,

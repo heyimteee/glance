@@ -21,22 +21,24 @@ fn assert_rect_approx(actual: Rect, expected: Rect) {
 }
 
 #[test]
-fn shared_drop_layout_matches_the_expanded_notch_and_shelf_columns() {
+fn shared_drop_layout_matches_the_expanded_notch_and_shelf_list() {
     let layout = DropLayout::default();
 
     assert_rect_approx(layout.canvas, Rect::new(0.0, 0.0, 680.0, 220.0));
     assert_rect_approx(layout.shell, Rect::new(20.0, 0.0, 640.0, 190.0));
-    // Content is inset 18 pt from the 602 pt core, below the 26.4 pt header.
-    assert_rect_approx(layout.content, Rect::new(57.0, 59.4, 566.0, 114.6));
-    // AirDrop is 154 pt, then a 12 pt gap, then the Shelf takes the rest.
-    assert_rect_approx(layout.airdrop, Rect::new(57.0, 59.4, 154.0, 114.6));
-    assert_rect_approx(layout.shelf, Rect::new(223.0, 59.4, 400.0, 114.6));
+    // Content is inset 18 pt from the 602 pt core, below the 24 pt header + 5 pt gaps.
+    assert_rect_approx(layout.content, Rect::new(57.0, 49.0, 566.0, 125.0));
+    // AirDrop is the right-aligned action in the top row; the list spans the full width below.
+    assert_rect_approx(layout.airdrop, Rect::new(503.0, 49.0, 120.0, 22.0));
+    assert_rect_approx(layout.shelf, Rect::new(57.0, 77.0, 566.0, 97.0));
     assert!(
-        (layout.airdrop.x + layout.airdrop.width + DropLayout::ZONE_GAP - layout.shelf.x).abs()
-            <= EPS
+        (layout.shelf.x - layout.content.x).abs() <= EPS
+            && (layout.shelf.width - layout.content.width).abs() <= EPS
     );
     assert!(
-        (layout.shelf.x + layout.shelf.width - (layout.content.x + layout.content.width)).abs()
+        (layout.shelf.y
+            - (layout.content.y + DropLayout::SHELF_ACTION_HEIGHT + DropLayout::SHELF_ACTION_GAP))
+            .abs()
             <= EPS
     );
 }
@@ -53,7 +55,7 @@ fn drop_layout_hit_testing_is_zone_explicit_and_neutral_inside_the_shell() {
         }
     );
     assert_eq!(
-        layout.target_at(134.0, 115.0),
+        layout.target_at(560.0, 60.0),
         DropTarget {
             active: true,
             zone: Some(DropZone::AirDrop)
@@ -69,12 +71,12 @@ fn drop_layout_hit_testing_is_zone_explicit_and_neutral_inside_the_shell() {
         }
     );
     assert_eq!(
-        layout.target_at(217.0, 115.0),
+        layout.target_at(177.0, 60.0),
         DropTarget {
             active: true,
             zone: None
         },
-        "the gap between columns is neutral, not Shelf"
+        "the rest of the action row is neutral, not AirDrop"
     );
     assert_eq!(
         layout.target_at(340.0, 180.0),
@@ -85,14 +87,14 @@ fn drop_layout_hit_testing_is_zone_explicit_and_neutral_inside_the_shell() {
         "the shell area below the content row is neutral"
     );
 
-    // Exact column boundaries.
-    assert_eq!(
-        layout.target_at(210.99, 115.0).zone,
-        Some(DropZone::AirDrop)
-    );
-    assert_eq!(layout.target_at(211.0, 115.0).zone, None);
-    assert_eq!(layout.target_at(222.99, 115.0).zone, None);
-    assert_eq!(layout.target_at(223.0, 115.0).zone, Some(DropZone::Shelf));
+    // Exact action-row and list boundaries: the visible action starts at x=503.
+    assert_eq!(layout.target_at(502.99, 60.0).zone, None);
+    assert_eq!(layout.target_at(503.0, 60.0).zone, Some(DropZone::AirDrop));
+    assert_eq!(layout.target_at(622.99, 60.0).zone, Some(DropZone::AirDrop));
+    assert_eq!(layout.target_at(623.0, 60.0).zone, None);
+    assert_eq!(layout.target_at(134.0, 60.0).zone, None);
+    assert_eq!(layout.target_at(280.0, 76.99).zone, None);
+    assert_eq!(layout.target_at(280.0, 77.0).zone, Some(DropZone::Shelf));
     assert_eq!(layout.target_at(623.0, 115.0).zone, None);
 
     // Outside the shell canvas margins nothing accepts a drop at all.
@@ -247,7 +249,7 @@ mod machine {
         assert!(!session.machine().drop().is_active());
         assert_eq!(session.machine().shelf().items().len(), 2);
         assert_eq!(
-            session.machine().shelf().items()[0].display_name,
+            session.machine().shelf().items()[0].display_name(),
             "Proposal.pdf"
         );
         assert_eq!(session.platform().saved_shelf_snapshots().len(), 1);

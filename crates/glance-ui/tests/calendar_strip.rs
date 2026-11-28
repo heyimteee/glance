@@ -2,16 +2,16 @@ use std::sync::{Arc, Mutex};
 
 use glance_core::calendar::{
     CalendarAuthStatus, CalendarColor, CalendarDayBounds, CalendarItem, CalendarItemKind,
-    CalendarWeekSnapshot, DAYS_PER_WEEK, local_day_start_epoch_secs,
+    CalendarWeekSnapshot, DAYS_PER_WEEK, MAX_ITEMS_PER_DAY, local_day_start_epoch_secs,
 };
 use glance_core::display::{NotchDimensions, NotchGeometry};
 use glance_core::machine::{NotchConfig, NotchPhase};
 use glance_core::platform::{PlatformCommand, PlatformEvent};
 use glance_ui::calendar_strip::{
-    KEY_CALENDAR_CARD, KEY_CALENDAR_DAY_SELECTED, KEY_CALENDAR_DENIED, KEY_CALENDAR_EMPTY,
-    KEY_CALENDAR_ENABLE_BTN, KEY_CALENDAR_LIST, KEY_CALENDAR_NEXT_WEEK, KEY_CALENDAR_PREV_WEEK,
-    KEY_CALENDAR_REQUEST_BTN, KEY_CALENDAR_SETTINGS_BTN, KEY_CALENDAR_TODAY,
-    KEY_CALENDAR_TODAY_MARKER, KEY_CALENDAR_WEEK_BAR,
+    KEY_CALENDAR_CARD, KEY_CALENDAR_COUNT, KEY_CALENDAR_DAY_SELECTED, KEY_CALENDAR_DENIED,
+    KEY_CALENDAR_EMPTY, KEY_CALENDAR_ENABLE_BTN, KEY_CALENDAR_LIST, KEY_CALENDAR_NEXT_WEEK,
+    KEY_CALENDAR_PREV_WEEK, KEY_CALENDAR_REQUEST_BTN, KEY_CALENDAR_SETTINGS_BTN,
+    KEY_CALENDAR_TODAY, KEY_CALENDAR_TODAY_MARKER, KEY_CALENDAR_WEEK_BAR,
 };
 use glance_ui::notch_shell::{NotchShellState, on_key, poll, view};
 use rune::{Env, Runtime};
@@ -134,6 +134,37 @@ fn busy_week(now: i64) -> CalendarWeekSnapshot {
     week_snapshot(now, items)
 }
 
+fn truncated_week(now: i64) -> CalendarWeekSnapshot {
+    let tuesday = WEEK_START_UTC + 24 * HOUR;
+    let friday = WEEK_START_UTC + 4 * 24 * HOUR;
+    let mut items: Vec<CalendarItem> = (0..MAX_ITEMS_PER_DAY + 4)
+        .map(|index| {
+            let start = tuesday + 7 * HOUR + index as i64 * 10 * MIN;
+            event(
+                &format!("ev-tue-{index}"),
+                "Busy Tuesday",
+                start,
+                start + 8 * MIN,
+            )
+        })
+        .collect();
+    items.push(event(
+        "ev-friday-retro",
+        "Friday Retro",
+        friday + 15 * HOUR,
+        friday + 16 * HOUR,
+    ));
+    week_snapshot(now, items)
+}
+
+fn element_text(rt: &Runtime<NotchShellState>, key: &str) -> String {
+    rt.elements()
+        .iter()
+        .find(|el| !el.exiting && el.key.as_deref() == Some(key))
+        .and_then(|el| el.text.clone())
+        .unwrap_or_else(|| panic!("expected text for {key:?}"))
+}
+
 fn click_key(rt: &mut Runtime<NotchShellState>, key: &str) {
     let (rect, _) = rt
         .presented(key)
@@ -171,6 +202,17 @@ fn assert_contained_in(child: [f32; 4], parent: [f32; 4], label: &str) {
     );
 }
 
+fn assert_horizontally_centered(child: [f32; 4], parent: [f32; 4], label: &str) {
+    let eps = 0.75;
+    let child_center = child[0] + child[2] * 0.5;
+    let parent_center = parent[0] + parent[2] * 0.5;
+    assert!(
+        (child_center - parent_center).abs() <= eps,
+        "{label} rect {child:?} must be centered in {parent:?}: child_center={child_center}, \
+         parent_center={parent_center}"
+    );
+}
+
 fn set_authorized_week(rt: &mut Runtime<NotchShellState>, snapshot: CalendarWeekSnapshot) {
     rt.update(|state, _tx| {
         state.set_calendar_scene(CalendarAuthStatus::Authorized, Some(snapshot), NOW_UTC);
@@ -188,6 +230,7 @@ fn disabled_state_renders_enable_cta_and_clicking_enables_without_collapsing_not
         .presented(KEY_CALENDAR_ENABLE_BTN)
         .expect("enable button");
     assert_contained_in(btn_rect, card_rect, "calendar-enable");
+    assert_horizontally_centered(btn_rect, card_rect, "calendar-enable");
     assert!(rt.elements().iter().all(|e| e.blur == 0.0));
 
     click_key(&mut rt, KEY_CALENDAR_ENABLE_BTN);
@@ -222,6 +265,7 @@ fn not_determined_state_renders_allow_access_cta_and_requests_access_without_col
         .presented(KEY_CALENDAR_REQUEST_BTN)
         .expect("allow access button");
     assert_contained_in(btn_rect, card_rect, "calendar-request-access");
+    assert_horizontally_centered(btn_rect, card_rect, "calendar-request-access");
     assert!(rt.elements().iter().all(|e| e.blur == 0.0));
 
     click_key(&mut rt, KEY_CALENDAR_REQUEST_BTN);
@@ -253,6 +297,7 @@ fn denied_and_empty_week_render_cleanly_inside_card_with_zero_blur() {
         .expect("privacy settings button");
     assert_contained_in(denied_rect, card_rect, "calendar-denied");
     assert_contained_in(settings_rect, card_rect, "calendar-open-settings");
+    assert_horizontally_centered(settings_rect, card_rect, "calendar-open-settings");
     assert!(rt.elements().iter().all(|e| e.blur == 0.0));
 
     let empty = week_snapshot(NOW_UTC, Vec::new());
@@ -535,4 +580,36 @@ fn midnight_rollover_schedules_single_wake_and_refreshes_the_loaded_week() {
         None,
         "after firing midnight rollover, zero periodic timers remain"
     );
+}
+
+#[test]
+fn truncation_badge_is_attributed_to_the_selected_day_only() {
+    let (mut rt, _commands) = make_runtime();
+    set_authorized_week(&mut rt, truncated_week(NOW_UTC));
+
+    // Today is Tuesday: it dropped four rows, so the selected day shows "+4".
+    assert_eq!(rt.state.machine().calendar().selected_day(), 1);
+    let tuesday_count = element_text(&rt, KEY_CALENDAR_COUNT);
+    assert!(
+        tuesday_count.ends_with("+4"),
+        "the truncated selected day must show its own +4: {tuesday_count:?}"
+    );
+
+    // Friday is complete in the same truncated week: no "+N" may leak onto it.
+    click_key(&mut rt, "calendar-day-4");
+    assert_eq!(rt.state.machine().calendar().selected_day(), 4);
+    let friday_count = element_text(&rt, KEY_CALENDAR_COUNT);
+    assert_eq!(friday_count, "1 item");
+    assert!(
+        !friday_count.contains('+'),
+        "a complete day must never display another day's truncation: {friday_count:?}"
+    );
+
+    // Monday is empty: still no truncation badge.
+    click_key(&mut rt, "calendar-day-0");
+    let monday_count = element_text(&rt, KEY_CALENDAR_COUNT);
+    assert_eq!(monday_count, "Clear");
+    assert!(!monday_count.contains('+'));
+    assert!(rt.state.machine().is_expanded());
+    assert!(rt.elements().iter().all(|e| e.blur == 0.0));
 }

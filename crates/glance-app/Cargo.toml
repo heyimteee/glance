@@ -18,7 +18,20 @@ procwatch = { workspace = true }
 rune = { workspace = true }
 
 [dev-dependencies]
+image = { workspace = true }
 serde_json = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-core-foundation = { workspace = true, features = ["std", "objc2", "CFCGTypes"] }
+objc2-core-graphics = { workspace = true, features = [
+    "std",
+    "CGEvent",
+    "CGEventTypes",
+    "CGDirectDisplay",
+    "CGError",
+    "CGGeometry",
+    "CGRemoteOperation",
+] }
 
 [lints]
 workspace = true

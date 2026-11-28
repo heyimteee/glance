@@ -6,7 +6,7 @@ use glance_core::drop::DropZone;
 use glance_core::machine::{NotchConfig, NotchPhase, NotchSession, NotchTab};
 use glance_core::platform::{FakePlatform, PlatformCommand, PlatformEvent, TimerKind, TrayAction};
 use glance_core::share::{ShareAnchor, ShareFileSpec, ShareOutcome, ShareTarget};
-use glance_core::shelf::ShelfItem;
+use glance_core::shelf::ShelfEntry;
 
 fn mbp_display() -> DisplayGeometry {
     DisplayGeometry {
@@ -137,8 +137,8 @@ fn airdrop_zone_highlight_is_zone_explicit_and_staged_share_fences_collapse_unti
 
     // Quick AirDrop of already-staged items still fences auto-collapse until completion.
     session.dispatch(PlatformEvent::ShelfItemsLoaded(vec![
-        ShelfItem::from_path(&p1),
-        ShelfItem::from_path(&p2),
+        ShelfEntry::from_path(&p1),
+        ShelfEntry::from_path(&p2),
     ]));
     session.platform_mut().clear_commands();
     session.dispatch(PlatformEvent::ShareStagedShelfItems {
@@ -220,8 +220,8 @@ fn share_cancelled_and_share_failed_clear_fence_cleanly_and_resume_collapse() {
 
     // 1. Cancelled share resets quietly and resumes collapse on pointer leave.
     session.platform_mut().clear_commands();
-    let notes = ShelfItem::from_path("/Users/tester/Desktop/Notes.txt");
-    let notes_id = notes.id.clone();
+    let notes = ShelfEntry::from_path("/Users/tester/Desktop/Notes.txt");
+    let notes_id = notes.id().to_string();
     session.dispatch(PlatformEvent::ShelfItemsLoaded(vec![notes]));
     session.dispatch(PlatformEvent::ShareShelfItem {
         id: notes_id,
@@ -257,8 +257,8 @@ fn share_cancelled_and_share_failed_clear_fence_cleanly_and_resume_collapse() {
     session.dispatch(PlatformEvent::ToggleNotch);
     session.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf));
     session.dispatch(PlatformEvent::PointerEnteredNotch);
-    let missing = ShelfItem::from_path("/Users/tester/Desktop/Missing.pdf");
-    let missing_id = missing.id.clone();
+    let missing = ShelfEntry::from_path("/Users/tester/Desktop/Missing.pdf");
+    let missing_id = missing.id().to_string();
     session.dispatch(PlatformEvent::ShelfItemsLoaded(vec![missing]));
     session.dispatch(PlatformEvent::ShareShelfItem {
         id: missing_id,
@@ -296,9 +296,9 @@ fn share_cancelled_and_share_failed_clear_fence_cleanly_and_resume_collapse() {
 #[test]
 fn context_menu_airdrop_and_system_share_dispatch_bookmarks_and_survive_popup_fence_release() {
     let mut session = NotchSession::start(fast_config(), FakePlatform::new(vec![mbp_display()]));
-    let mut staged = ShelfItem::from_path("/Users/tester/Documents/Budget.pdf");
-    staged.bookmark_b64 = Some("Ym9va21hcmstYnVkZ2V0".into());
-    let staged_id = staged.id.clone();
+    let mut staged = ShelfEntry::from_path("/Users/tester/Documents/Budget.pdf");
+    staged.as_file_mut().expect("file").bookmark_b64 = Some("Ym9va21hcmstYnVkZ2V0".into());
+    let staged_id = staged.id().to_string();
 
     session.dispatch(PlatformEvent::ShelfItemsLoaded(vec![staged]));
     session.dispatch(PlatformEvent::ToggleNotch);
@@ -429,10 +429,10 @@ fn quick_share_of_staged_items_empty_guards_reentrant_fencing_and_teardown_clean
     );
 
     // Stage 2 items with bookmarks and trigger quick AirDrop of all staged items.
-    let mut a = ShelfItem::from_path("/Users/tester/A.png");
-    a.bookmark_b64 = Some("Ym0tYQ==".into());
-    let mut b = ShelfItem::from_path("/Users/tester/B.pdf");
-    b.bookmark_b64 = Some("Ym0tYg==".into());
+    let mut a = ShelfEntry::from_path("/Users/tester/A.png");
+    a.as_file_mut().expect("file").bookmark_b64 = Some("Ym0tYQ==".into());
+    let mut b = ShelfEntry::from_path("/Users/tester/B.pdf");
+    b.as_file_mut().expect("file").bookmark_b64 = Some("Ym0tYg==".into());
     session.dispatch(PlatformEvent::ShelfItemsLoaded(vec![a, b]));
     session.platform_mut().clear_commands();
 

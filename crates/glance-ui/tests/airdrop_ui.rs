@@ -6,11 +6,11 @@ use glance_core::display::{NotchDimensions, NotchGeometry};
 use glance_core::machine::{NotchConfig, NotchPhase, NotchTab};
 use glance_core::platform::{PlatformCommand, PlatformEvent};
 use glance_core::share::ShareTarget;
-use glance_core::shelf::ShelfItem;
+use glance_core::shelf::ShelfEntry;
 use glance_ui::notch_shell::{KEY_NOTCH_CORE, NotchShellState, on_key, poll, view};
 use glance_ui::shelf::{
     KEY_AIRDROP_DROP_BADGE, KEY_AIRDROP_SEND_STAGED, KEY_AIRDROP_SLOT, KEY_AIRDROP_STATUS_BADGE,
-    KEY_SHELF_SHARE_ALL, KEY_SHELF_SLOT, shelf_item_key,
+    KEY_SHELF_SHARE_ALL, shelf_item_key,
 };
 use rune::{Env, Runtime};
 
@@ -201,7 +201,7 @@ fn airdrop_zone_drop_starts_a_fenced_share_without_staging() {
 
     // 5. Quick AirDrop of a staged item still fences auto-collapse until completion.
     let (mut rt, commands) = make_runtime(config);
-    let staged = ShelfItem::from_path("/Users/tester/Desktop/PitchDeck.pdf");
+    let staged = ShelfEntry::from_path("/Users/tester/Desktop/PitchDeck.pdf");
     rt.update(|state, _tx| {
         state.set_shelf_scene(vec![staged], Vec::new());
     });
@@ -337,9 +337,9 @@ fn shelf_context_menu_and_quick_actions_invoke_airdrop_and_system_share_with_boo
     };
     let (mut rt, commands) = make_runtime(config);
 
-    let mut item = ShelfItem::from_path("/Users/tester/Documents/Contract.pdf");
-    item.bookmark_b64 = Some("Ym0tY29udHJhY3Q=".into());
-    let item_id = item.id.clone();
+    let mut item = ShelfEntry::from_path("/Users/tester/Documents/Contract.pdf");
+    item.as_file_mut().expect("file").bookmark_b64 = Some("Ym0tY29udHJhY3Q=".into());
+    let item_id = item.id().to_string();
 
     rt.update(|state, _tx| {
         state.set_shelf_scene(vec![item], Vec::new());
@@ -448,11 +448,11 @@ fn shelf_context_menu_and_quick_actions_invoke_airdrop_and_system_share_with_boo
     rt.frame(1.0 / 120.0);
 
     // 4. Clicking quick-share button in Shelf header triggers SystemShare for staged items!
-    let (shelf, _) = rt.presented(KEY_SHELF_SLOT).expect("shelf slot");
+    let (header, _) = rt.presented("shelf-header").expect("shelf action row");
     let (share_btn, _) = rt
         .presented(KEY_SHELF_SHARE_ALL)
         .expect("quick-share button should appear when shelf has staged items");
-    assert_contained_in(share_btn, shelf, KEY_SHELF_SHARE_ALL);
+    assert_contained_in(share_btn, header, KEY_SHELF_SHARE_ALL);
 
     commands.lock().expect("commands lock").clear();
     click_key(&mut rt, KEY_SHELF_SHARE_ALL);

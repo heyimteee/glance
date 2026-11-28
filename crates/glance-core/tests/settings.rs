@@ -2,6 +2,7 @@ use glance_core::calendar::CalendarAuthStatus;
 use glance_core::config::{AppConfig, FullscreenAutoHide};
 use glance_core::display::{DisplayGeometry, Rect};
 use glance_core::machine::NotchPhase;
+use glance_core::motion::MotionSpeedTier;
 use glance_core::platform::SettingsTab;
 use glance_core::settings::{
     DEEP_DORMANT_SECS_MAX, DEEP_DORMANT_SECS_MIN, HOVER_DELAY_MS_MAX, HOVER_DELAY_MS_MIN,
@@ -140,6 +141,36 @@ fn general_settings_edits_mutate_config_clamp_bounds_and_emit_live_actions() {
 }
 
 #[test]
+fn animation_speed_edits_clamp_and_stay_independent_of_hover_delay() {
+    let mut model = SettingsModel::new(AppConfig::default());
+    assert_eq!(model.config().motion_speed.get(), 1.0);
+    assert_eq!(model.config().hover_delay_ms, 100);
+
+    let action = model.set_motion_speed_tier(MotionSpeedTier::Snappy);
+    assert!(
+        matches!(action, Some(SettingsAction::ConfigChanged(ref cfg)) if cfg.motion_speed.get() == 2.0),
+        "Snappy must persist 2.0x through ConfigChanged"
+    );
+    assert_eq!(model.config().hover_delay_ms, 100);
+    assert_eq!(model.set_motion_speed(2.0), None, "same value is a no-op");
+
+    let action = model.set_motion_speed(9.0);
+    assert_eq!(action, None, "clamping to the current value emits nothing");
+    let action = model.set_motion_speed(0.1);
+    assert!(
+        matches!(action, Some(SettingsAction::ConfigChanged(ref cfg)) if cfg.motion_speed.get() == 0.5),
+        "out-of-range speeds clamp to Calm"
+    );
+
+    model.set_hover_delay_ms(250);
+    assert_eq!(
+        model.config().motion_speed.get(),
+        0.5,
+        "changing hover delay must not change animation speed"
+    );
+}
+
+#[test]
 fn media_and_calendar_edits_and_force_deep_dormant_emit_expected_actions() {
     let mut model = SettingsModel::new(AppConfig::default());
 
@@ -213,4 +244,24 @@ fn sync_from_notch_and_telemetry_updates_increment_revision_only_on_change() {
     model.update_telemetry(sample.clone());
     assert!(model.revision() > rev1);
     assert_eq!(model.telemetry(), &sample);
+}
+
+#[test]
+fn settings_open_mode_exposes_focus_versus_background_without_a_gate() {
+    use glance_core::settings::SettingsOpenMode;
+
+    assert_eq!(
+        SettingsOpenMode::from_background(false),
+        SettingsOpenMode::Focused
+    );
+    assert!(SettingsOpenMode::from_background(false).should_focus());
+
+    assert_eq!(
+        SettingsOpenMode::from_background(true),
+        SettingsOpenMode::Background
+    );
+    assert!(
+        !SettingsOpenMode::from_background(true).should_focus(),
+        "a background/gate open shows the window without activating Glance"
+    );
 }

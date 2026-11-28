@@ -1,23 +1,19 @@
-//! Ticket #18: the active Home/Shelf tab is one matched capsule that carries its
-//! background, icon, label and count as a single object, so the destination content is
-//! never covered by a sibling pill flight.
+//! Ticket #39: the Home/Shelf nav is plain system-face text with a single matched 1 px
+//! glacier underline. There is no segmented capsule or chip background.
 
 use std::sync::{Arc, Mutex};
 
 use glance_core::display::{NotchDimensions, NotchGeometry};
 use glance_core::machine::{NotchConfig, NotchPhase, NotchTab};
 use glance_core::platform::PlatformCommand;
-use glance_core::shelf::ShelfItem;
-use glance_ui::notch_shell::{NotchShellState, on_key, poll, view};
+use glance_core::shelf::ShelfEntry;
+use glance_ui::notch_shell::{KEY_TAB_ACTIVE_UNDERLINE, NotchShellState, on_key, poll, view};
 use glance_ui::theme;
 use rune::{ElementInfo, Env, Runtime};
 
 const KEY_TAB_HOME: &str = "tab-home";
 const KEY_TAB_SHELF: &str = "tab-shelf";
-const KEY_ACTIVE_CAPSULE: &str = "tab-active-capsule";
-const KEY_HOME_ICON: &str = "tab-home-icon";
 const KEY_HOME_LABEL: &str = "tab-home-label";
-const KEY_SHELF_ICON: &str = "tab-shelf-icon";
 const KEY_SHELF_LABEL: &str = "tab-shelf-label";
 const KEY_SHELF_COUNT: &str = "tab-shelf-count";
 
@@ -31,8 +27,8 @@ fn make_runtime(tab: NotchTab) -> (Runtime<NotchShellState>, Arc<Mutex<Vec<Platf
                     guard.push(cmd);
                 }
             }));
-    let items: Vec<ShelfItem> = (0..2)
-        .map(|i| ShelfItem::from_path(format!("/Users/tester/Files/file-{i}.txt")))
+    let items: Vec<ShelfEntry> = (0..2)
+        .map(|i| ShelfEntry::from_path(format!("/Users/tester/Files/file-{i}.txt")))
         .collect();
     state.set_shelf_scene(items, Vec::new());
     state.set_scene_tab(tab);
@@ -109,35 +105,51 @@ fn is_descendant_of(els: &[ElementInfo], child: &ElementInfo, ancestor_key: &str
 }
 
 #[test]
-fn the_active_tab_flies_as_one_capsule_carrying_the_destination_icon_and_label() {
+fn the_active_underline_flies_to_the_destination_plain_label() {
     let (mut rt, _) = make_runtime(NotchTab::Home);
     step_seconds(&mut rt, 0.2);
 
     let (home_rest, home_alpha) = rt
-        .presented(KEY_ACTIVE_CAPSULE)
-        .expect("the active Home capsule must render at rest");
+        .presented(KEY_TAB_ACTIVE_UNDERLINE)
+        .expect("the active Now underline must render at rest");
     assert!(
         home_alpha > 0.99,
-        "the resting capsule must be fully opaque"
+        "the resting underline must be fully opaque"
     );
+    {
+        let els = rt.elements();
+        let underline = live(&els, KEY_TAB_ACTIVE_UNDERLINE);
+        assert_eq!(underline.fill, theme::notch::accent());
+        assert!((underline.rect[3] - 1.0).abs() < 0.6, "1 px rule");
+        assert!(is_descendant_of(&els, underline, KEY_TAB_HOME));
+        assert_eq!(
+            count_key(&els, "tab-active-capsule"),
+            0,
+            "the segmented capsule is gone"
+        );
+        assert_eq!(count_text(&els, "Now"), 1);
+        assert_eq!(count_text(&els, "Shelf"), 1);
+        assert_eq!(live(&els, KEY_SHELF_COUNT).text.as_deref(), Some("2"));
+    }
 
-    // Learn the Shelf slot once, then return Home so the strip below starts from Home.
+    // Learn the Shelf slot once, then return Now so the flight below starts from Now.
     click_key(&mut rt, KEY_TAB_SHELF);
     step_seconds(&mut rt, 0.4);
     assert_eq!(rt.state.machine().active_tab(), NotchTab::Shelf);
     let (shelf_rest, _) = rt
-        .presented(KEY_ACTIVE_CAPSULE)
-        .expect("the active Shelf capsule must render at rest");
+        .presented(KEY_TAB_ACTIVE_UNDERLINE)
+        .expect("the active Shelf underline must render at rest");
+    assert!(shelf_rest[0] > home_rest[0] + 8.0);
 
     click_key(&mut rt, KEY_TAB_HOME);
     step_seconds(&mut rt, 0.4);
     assert_eq!(rt.state.machine().active_tab(), NotchTab::Home);
     let (home_again, _) = rt
-        .presented(KEY_ACTIVE_CAPSULE)
-        .expect("the Home capsule must settle back on its slot");
+        .presented(KEY_TAB_ACTIVE_UNDERLINE)
+        .expect("the Now underline must settle back on its slot");
     rect_approx(home_again, home_rest, 0.5);
 
-    // Fly Home -> Shelf and inspect every frame of the flight.
+    // Fly Now -> Shelf and inspect every frame of the underline flight.
     click_key(&mut rt, KEY_TAB_SHELF);
     let mut previous_x: Option<f32> = None;
     for frame in 0..48 {
@@ -147,84 +159,63 @@ fn the_active_tab_flies_as_one_capsule_carrying_the_destination_icon_and_label()
             "frame {frame}: the destination tab must be active for the whole flight"
         );
 
-        let (capsule, alpha) = rt
-            .presented(KEY_ACTIVE_CAPSULE)
-            .unwrap_or_else(|| panic!("frame {frame}: the destination capsule must exist"));
+        let (underline, alpha) = rt
+            .presented(KEY_TAB_ACTIVE_UNDERLINE)
+            .unwrap_or_else(|| panic!("frame {frame}: the destination underline must exist"));
         assert!(
             alpha > 0.99,
-            "frame {frame}: the flying capsule must stay opaque, got {alpha}"
+            "frame {frame}: the flying underline must stay opaque, got {alpha}"
         );
 
         let els = rt.elements();
-        let capsule_el = live(&els, KEY_ACTIVE_CAPSULE);
-        let icon = live(&els, KEY_SHELF_ICON);
+        let underline_el = live(&els, KEY_TAB_ACTIVE_UNDERLINE);
         let label = live(&els, KEY_SHELF_LABEL);
         assert!(
-            is_descendant_of(&els, capsule_el, KEY_TAB_SHELF),
-            "frame {frame}: the matched capsule must belong to the destination slot"
-        );
-
-        assert!(
-            icon.opacity > 0.99 && label.opacity > 0.99,
-            "frame {frame}: the destination icon/label must be painted, got icon={} label={}",
-            icon.opacity,
-            label.opacity
+            is_descendant_of(&els, underline_el, KEY_TAB_SHELF),
+            "frame {frame}: the matched underline must belong to the destination slot"
         );
         assert_eq!(
             label.text.as_deref(),
             Some("Shelf"),
-            "frame {frame}: the capsule must carry the destination label"
-        );
-        assert!(
-            is_descendant_of(&els, icon, KEY_TAB_SHELF),
-            "frame {frame}: the destination icon must ride inside the matched capsule"
-        );
-        assert!(
-            is_descendant_of(&els, label, KEY_TAB_SHELF),
-            "frame {frame}: the destination label must ride inside the matched capsule"
+            "frame {frame}: the destination label must be painted"
         );
         assert_eq!(
-            count_key(&els, KEY_SHELF_ICON),
+            count_key(&els, KEY_TAB_ACTIVE_UNDERLINE),
             1,
-            "frame {frame}: no duplicate active icon may paint underneath"
-        );
-        assert_eq!(
-            count_text(&els, "Shelf"),
-            1,
-            "frame {frame}: no duplicate active label may paint underneath"
+            "frame {frame}: exactly one underline may paint"
         );
         assert_eq!(
             count_key(&els, "tab-active-pill-bg"),
             0,
-            "frame {frame}: the old sibling pill flight is removed"
+            "frame {frame}: the old sibling pill is removed"
         );
         assert!(
             els.iter().all(|e| e.blur == 0.0),
-            "frame {frame}: the capsule flight must not allocate an offscreen blur layer"
+            "frame {frame}: the underline flight must not allocate an offscreen blur layer"
         );
 
         if let Some(previous) = previous_x {
             assert!(
-                capsule[0] + 0.25 >= previous,
-                "frame {frame}: the capsule must travel toward the destination without \
+                underline[0] + 0.25 >= previous,
+                "frame {frame}: the underline must travel toward the destination without \
                  jumping backwards: previous_x={previous}, x={}",
-                capsule[0]
+                underline[0]
             );
         }
         if frame == 0 {
             assert!(
-                (capsule[0] - home_rest[0]).abs() <= 6.0,
-                "frame 0: the capsule must take off from the Home slot: home_x={}, capsule={capsule:?}",
+                (underline[0] - home_rest[0]).abs() <= 8.0,
+                "frame 0: the underline must take off from the Now slot: now_x={}, underline={underline:?}",
                 home_rest[0]
             );
         }
         assert!(
-            capsule[0] <= shelf_rest[0] + 0.5,
-            "frame {frame}: the capsule must not overshoot the destination slot: \
-             capsule={capsule:?}, shelf_x={}",
+            underline[0] <= shelf_rest[0] + 0.5,
+            "frame {frame}: the underline must not overshoot the destination slot: \
+             underline={underline:?}, shelf_x={}",
             shelf_rest[0]
         );
-        previous_x = Some(capsule[0]);
+        previous_x = Some(underline[0]);
 
         if frame < 47 {
             rt.frame(1.0 / 120.0);
@@ -232,100 +223,75 @@ fn the_active_tab_flies_as_one_capsule_carrying_the_destination_icon_and_label()
     }
 
     let (landed, _) = rt
-        .presented(KEY_ACTIVE_CAPSULE)
-        .expect("the flying capsule must land");
+        .presented(KEY_TAB_ACTIVE_UNDERLINE)
+        .expect("the flying underline must land");
     rect_approx(landed, shelf_rest, 0.5);
 
     let els = rt.elements();
     assert_eq!(
         live(&els, KEY_HOME_LABEL).text.as_deref(),
-        Some("Home"),
+        Some("Now"),
         "the inactive tab keeps its plain label"
     );
-    assert_eq!(count_text(&els, "Home"), 1);
+    assert_eq!(count_text(&els, "Now"), 1);
     assert_eq!(count_text(&els, "Shelf"), 1);
+    assert_eq!(count_key(&els, "tab-active-capsule"), 0);
 }
 
 #[test]
-fn only_the_active_tab_draws_the_capsule_and_inactive_tabs_stay_plain() {
+fn only_the_active_tab_draws_the_underline_and_slots_stay_plain() {
     let (mut rt, _) = make_runtime(NotchTab::Home);
     step_seconds(&mut rt, 0.2);
 
     {
         let els = rt.elements();
-        let capsule = live(&els, KEY_ACTIVE_CAPSULE);
+        let underline = live(&els, KEY_TAB_ACTIVE_UNDERLINE);
         assert!(
-            capsule.fill.a > 0.99,
-            "the matched capsule's own box is the background, got {:?}",
-            capsule.fill
-        );
-        assert_eq!(
-            capsule.fill,
-            theme::surface_raised(),
-            "the capsule keeps the Machined Obsidian raised-surface token"
-        );
-        assert!(
-            is_descendant_of(&els, capsule, KEY_TAB_HOME),
-            "the capsule must sit in the active Home slot"
+            is_descendant_of(&els, underline, KEY_TAB_HOME),
+            "the underline must sit in the active Now slot"
         );
         assert!(
             live(&els, KEY_TAB_HOME).fill.a < 0.01 && live(&els, KEY_TAB_SHELF).fill.a < 0.01,
-            "the tab slots themselves draw no background"
+            "the nav slots themselves draw no background"
         );
-        assert_eq!(capsule.radius, 7.0);
         assert_eq!(
-            count_key(&els, "tab-active-pill-bg"),
+            count_key(&els, "tab-active-capsule"),
             0,
-            "the sibling pill background is removed"
+            "no capsule is drawn"
         );
-        assert_eq!(count_text(&els, "Home"), 1);
+        assert_eq!(count_text(&els, "Now"), 1);
         assert_eq!(count_text(&els, "Shelf"), 1);
-        assert_eq!(
-            count_key(&els, KEY_SHELF_COUNT),
-            0,
-            "inactive tabs render plain icon/label only; the count belongs to the capsule"
-        );
-        assert_eq!(live(&els, KEY_SHELF_ICON).opacity, 1.0);
+        assert_eq!(live(&els, KEY_SHELF_COUNT).text.as_deref(), Some("2"));
+        assert!(live(&els, KEY_TAB_SHELF).rect[3] > 0.0);
         assert_eq!(live(&els, KEY_SHELF_LABEL).text.as_deref(), Some("Shelf"));
+        assert_eq!(live(&els, KEY_HOME_LABEL).text.as_deref(), Some("Now"));
     }
 
     click_key(&mut rt, KEY_TAB_SHELF);
     step_seconds(&mut rt, 0.4);
 
     let els = rt.elements();
-    let capsule = live(&els, KEY_ACTIVE_CAPSULE);
+    let underline = live(&els, KEY_TAB_ACTIVE_UNDERLINE);
     assert!(
-        is_descendant_of(&els, capsule, KEY_TAB_SHELF),
-        "the single capsule must move to the active Shelf slot"
-    );
-    assert!(
-        capsule.fill.a > 0.99,
-        "the active Shelf capsule must own the background, got {:?}",
-        capsule.fill
+        is_descendant_of(&els, underline, KEY_TAB_SHELF),
+        "the single underline must move to the active Shelf slot"
     );
     assert!(
         live(&els, KEY_TAB_HOME).fill.a < 0.01,
-        "the now-inactive Home tab must draw no capsule"
+        "the now-inactive Now tab must draw no capsule"
     );
-
-    let count = live(&els, KEY_SHELF_COUNT);
-    assert_eq!(count.text.as_deref(), Some("2"));
-    assert_eq!(count_key(&els, KEY_SHELF_COUNT), 1);
-    assert!(
-        is_descendant_of(&els, count, KEY_ACTIVE_CAPSULE),
-        "the active count must ride inside the capsule"
-    );
+    assert_eq!(live(&els, KEY_SHELF_COUNT).text.as_deref(), Some("2"));
     assert_eq!(
         live(&els, KEY_HOME_LABEL).text.as_deref(),
-        Some("Home"),
-        "the inactive Home tab remains legible as a plain label"
+        Some("Now"),
+        "the inactive Now tab remains legible as a plain label"
     );
 }
 
 #[test]
-fn switching_tabs_after_the_grow_entrance_still_carries_the_capsule_content() {
-    // Enter through the ticketed #17 two-frame grow presentation rather than a scene
-    // override, so the capsule fix cannot regress the entrance path.
+fn switching_tabs_after_the_grow_entrance_still_carries_the_underline() {
+    // Enter through the ticketed #31 two-frame grow presentation rather than a scene
+    // override, so the nav fix cannot regress the entrance path.
     let (mut rt, _) = make_runtime(NotchTab::Home);
     rt.update(|state, tx| {
         let _ = state.start_dormant(tx);
@@ -340,17 +306,13 @@ fn switching_tabs_after_the_grow_entrance_still_carries_the_capsule_content() {
     click_key(&mut rt, KEY_TAB_SHELF);
     for frame in 0..48 {
         let els = rt.elements();
-        let capsule_el = live(&els, KEY_ACTIVE_CAPSULE);
-        let icon = live(&els, KEY_SHELF_ICON);
+        let underline = live(&els, KEY_TAB_ACTIVE_UNDERLINE);
         let label = live(&els, KEY_SHELF_LABEL);
         assert!(
-            is_descendant_of(&els, capsule_el, KEY_TAB_SHELF),
-            "frame {frame}: the matched capsule must belong to the destination slot"
+            is_descendant_of(&els, underline, KEY_TAB_SHELF),
+            "frame {frame}: the matched underline must belong to the destination slot"
         );
-        assert!(
-            icon.opacity > 0.99 && label.opacity > 0.99,
-            "frame {frame}: the capsule content must survive the grow entrance path"
-        );
+        assert_eq!(label.text.as_deref(), Some("Shelf"), "frame {frame}");
         assert_eq!(count_text(&els, "Shelf"), 1, "frame {frame}");
         if frame < 47 {
             rt.frame(1.0 / 120.0);
@@ -364,15 +326,15 @@ fn switching_tabs_after_the_grow_entrance_still_carries_the_capsule_content() {
 }
 
 #[test]
-fn rapid_tab_switching_always_keeps_exactly_one_active_icon_and_label() {
+fn rapid_tab_switching_always_keeps_exactly_one_underline_and_label() {
     let (mut rt, _) = make_runtime(NotchTab::Home);
     step_seconds(&mut rt, 0.2);
 
     for switch in 0..6 {
         let destination = if switch % 2 == 0 {
-            (KEY_TAB_SHELF, KEY_SHELF_ICON, "Shelf")
+            (KEY_TAB_SHELF, "Shelf")
         } else {
-            (KEY_TAB_HOME, KEY_HOME_ICON, "Home")
+            (KEY_TAB_HOME, "Now")
         };
         click_key(&mut rt, destination.0);
         // Interrupt the flight on most switches with the next click.
@@ -381,18 +343,18 @@ fn rapid_tab_switching_always_keeps_exactly_one_active_icon_and_label() {
         }
         let els = rt.elements();
         assert_eq!(
-            count_key(&els, destination.1),
+            count_key(&els, KEY_TAB_ACTIVE_UNDERLINE),
             1,
-            "switch {switch}: exactly one destination icon"
+            "switch {switch}: exactly one active underline"
         );
         assert_eq!(
-            count_text(&els, destination.2),
+            count_text(&els, destination.1),
             1,
             "switch {switch}: exactly one destination label"
         );
         assert!(
-            live(&els, destination.1).opacity > 0.99,
-            "switch {switch}: the destination icon stays painted mid-flight"
+            live(&els, KEY_TAB_ACTIVE_UNDERLINE).opacity > 0.99,
+            "switch {switch}: the destination underline stays painted mid-flight"
         );
     }
 }

@@ -67,15 +67,16 @@ mod imp {
     use glance_core::platform::PlatformEvent;
     use glance_core::share::{ShareAnchor, ShareFileSpec, ShareTarget};
     use glance_core::shelf::{decode_base64, normalize_path};
-    use objc2::rc::Retained;
+    use objc2::rc::{Retained, Weak};
     use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
     use objc2::{
         AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send,
     };
     use objc2_app_kit::{
-        NSApplication, NSSharingContentScope, NSSharingService, NSSharingServiceDelegate,
-        NSSharingServiceNameSendViaAirDrop, NSSharingServicePicker, NSSharingServicePickerDelegate,
-        NSView, NSWindow,
+        NSApplication, NSBackingStoreType, NSColor, NSScreen, NSSharingContentScope,
+        NSSharingService, NSSharingServiceDelegate, NSSharingServiceNameSendViaAirDrop,
+        NSSharingServicePicker, NSSharingServicePickerDelegate, NSView, NSWindow,
+        NSWindowStyleMask,
     };
     use objc2_foundation::{
         NSArray, NSError, NSObject, NSPoint, NSRect, NSRectEdge, NSSize, NSString, NSURL,
@@ -83,6 +84,7 @@ mod imp {
 
     use super::{anchor_rect_in_view, is_user_cancelled_error};
     use crate::shelf::{SecurityScopedAccess, resolve_security_scoped_bookmark};
+    use crate::window::centered_origin;
 
     type EventSink = Arc<dyn Fn(PlatformEvent) + Send + Sync>;
 
@@ -92,12 +94,80 @@ mod imp {
         Failed(String),
     }
 
+    /// A lazy, transparent, borderless window centered on the active display.
+    ///
+    /// AirDrop uses `sharingService:sourceWindowForShareItems:sharingContentScope:` to place its
+    /// sheet; returning the top-edge notch overlay cramps it against the screen edge. This host
+    /// exists only while a direct AirDrop session is active and is released with that session.
+    struct ShareHostWindow {
+        window: Retained<NSWindow>,
+    }
+
+    impl ShareHostWindow {
+        fn centered(mtm: MainThreadMarker, around: Option<&NSWindow>) -> Option<Self> {
+            let screen = around
+                .and_then(|window| window.screen())
+                .or_else(|| NSScreen::mainScreen(mtm))?;
+            let visible = screen.visibleFrame();
+            let (x, y) = centered_origin(
+                (
+                    visible.origin.x,
+                    visible.origin.y,
+                    visible.size.width,
+                    visible.size.height,
+                ),
+                (1.0, 1.0),
+            );
+            let rect = NSRect::new(NSPoint::new(x, y), NSSize::new(1.0, 1.0));
+            // SAFETY: `mtm` proves main-thread execution; a borderless buffered `NSWindow` with
+            // a 1x1 content rect is a valid AppKit window. Deferred creation is not used.
+            let window: Retained<NSWindow> = unsafe {
+                NSWindow::initWithContentRect_styleMask_backing_defer(
+                    NSWindow::alloc(mtm),
+                    rect,
+                    NSWindowStyleMask::Borderless,
+                    NSBackingStoreType::Buffered,
+                    false,
+                )
+            };
+            // SAFETY: `window` is a live `NSWindow` on the AppKit main thread. It has no delegate
+            // and `setReleasedWhenClosed(false)` keeps this retained handle authoritative.
+            unsafe {
+                window.setReleasedWhenClosed(false);
+                window.setOpaque(false);
+                window.setBackgroundColor(Some(&NSColor::clearColor()));
+                window.setHasShadow(false);
+                window.setIgnoresMouseEvents(true);
+                window.setAlphaValue(0.0);
+            }
+            window.orderFrontRegardless();
+            Some(Self { window })
+        }
+
+        fn frame(&self) -> (f64, f64, f64, f64) {
+            let NSRect { origin, size } = self.window.frame();
+            (origin.x, origin.y, size.width, size.height)
+        }
+    }
+
+    impl Drop for ShareHostWindow {
+        fn drop(&mut self) {
+            // `setReleasedWhenClosed(false)` keeps this retained handle authoritative. AppKit may
+            // defer the final deallocation to its next run-loop turn, but the window leaves the
+            // screen and the controller drops its last reference with the session.
+            self.window.orderOut(None);
+            self.window.close();
+        }
+    }
+
     struct ActiveNativeSession {
         session_id: u64,
         /// Retained delegate (AppKit holds only weak references via `setDelegate:`).
         _delegate: Retained<GlanceSharingDelegate>,
         service: Option<Retained<NSSharingService>>,
         picker: Option<Retained<NSSharingServicePicker>>,
+        /// Centered AirDrop source host; absent for the notch-anchored Share picker.
+        host: Option<ShareHostWindow>,
         /// RAII security-scoped URL access guards released unconditionally on teardown.
         scoped_guards: Vec<SecurityScopedAccess>,
     }
@@ -113,6 +183,7 @@ mod imp {
             if let Some(service) = self.service.take() {
                 service.setDelegate(None);
             }
+            self.host.take();
             self.scoped_guards.clear();
         }
     }
@@ -125,13 +196,16 @@ mod imp {
             if let Some(service) = self.service.take() {
                 service.setDelegate(None);
             }
+            self.host.take();
             self.scoped_guards.clear();
         }
     }
 
     struct DelegateIvars {
         session_id: u64,
-        anchor_window: Option<Retained<NSWindow>>,
+        /// Window AppKit should place the service sheet around: the centered host for direct
+        /// AirDrop, or the notch overlay for a service chosen from the Share picker.
+        source_window: Option<Retained<NSWindow>>,
         active: Rc<RefCell<Option<ActiveNativeSession>>>,
         sink: EventSink,
     }
@@ -192,7 +266,7 @@ mod imp {
                 unsafe {
                     *sharing_content_scope.as_ptr() = NSSharingContentScope::Item;
                 }
-                self.ivars().anchor_window.clone()
+                self.ivars().source_window.clone()
             }
         }
 
@@ -243,19 +317,24 @@ mod imp {
         fn new(
             mtm: MainThreadMarker,
             session_id: u64,
-            anchor_window: Option<Retained<NSWindow>>,
+            source_window: Option<Retained<NSWindow>>,
             active: Rc<RefCell<Option<ActiveNativeSession>>>,
             sink: EventSink,
         ) -> Retained<Self> {
             let this = mtm.alloc().set_ivars(DelegateIvars {
                 session_id,
-                anchor_window,
+                source_window,
                 active,
                 sink,
             });
             // SAFETY: `NSObject`'s designated initializer `init` is valid on a freshly allocated
             // `GlanceSharingDelegate` whose ivars were initialized via `set_ivars`.
             unsafe { msg_send![super(this), init] }
+        }
+
+        /// Test seam: the same window `sharingService:sourceWindowForShareItems:` returns.
+        fn source_window_for_probe(&self) -> Option<Retained<NSWindow>> {
+            self.ivars().source_window.clone()
         }
 
         fn finish_session(&self, finish: ShareFinish) {
@@ -411,10 +490,18 @@ mod imp {
                         // `NSPasteboardWriting`.
                         let can_perform = unsafe { service.canPerformWithItems(Some(&ns_items)) };
                         if can_perform {
+                            // Direct AirDrop is centered on the active display through a lazy,
+                            // transparent host, while the Share picker itself stays notch-anchored.
+                            let host =
+                                ShareHostWindow::centered(self.mtm, anchor_window.as_deref());
+                            let source_window = host
+                                .as_ref()
+                                .map(|host| host.window.clone())
+                                .or_else(|| anchor_window.clone());
                             let delegate = GlanceSharingDelegate::new(
                                 self.mtm,
                                 session_id,
-                                anchor_window,
+                                source_window,
                                 Rc::clone(&self.active),
                                 Arc::clone(&self.sink),
                             );
@@ -424,6 +511,7 @@ mod imp {
                                 _delegate: delegate,
                                 service: Some(service.clone()),
                                 picker: None,
+                                host,
                                 scoped_guards,
                             });
                             // SAFETY: `ns_items` contains valid file `NSURL` objects on the main thread.
@@ -528,6 +616,7 @@ mod imp {
                 _delegate: delegate,
                 service: None,
                 picker: Some(picker.clone()),
+                host: None,
                 scoped_guards,
             });
             picker.showRelativeToRect_ofView_preferredEdge(rect, &view, edge);
@@ -564,6 +653,16 @@ mod imp {
         pub remaining_scoped_guards: usize,
         pub picker_cancel_callback_emitted: bool,
         pub service_complete_callback_emitted: bool,
+        /// The lazy AirDrop host's center matches the active display's visible center.
+        pub host_centered: bool,
+        /// Direct AirDrop's delegate returned the centered host as its source window.
+        pub source_window_is_host: bool,
+        /// The Share picker's delegate still returns the notch-anchored overlay window.
+        pub picker_source_is_anchor: bool,
+        /// The share session was cleared (and with it the controller's host reference).
+        pub host_session_cleared: bool,
+        /// The centered host is off screen after teardown, so it costs no idle UI or input.
+        pub host_off_screen: bool,
     }
 
     /// Live macOS verification helper: exercises real `NSSharingService` lookup,
@@ -621,6 +720,7 @@ mod imp {
             _delegate: delegate.clone(),
             service: Some(service.clone()),
             picker: Some(picker.clone()),
+            host: None,
             scoped_guards,
         });
 
@@ -637,16 +737,41 @@ mod imp {
                 .ok()
                 .is_some_and(|log| log.contains(&PlatformEvent::ShareCancelled { session_id: 1 }));
 
-        // Second session: dispatch `sharingService:didShareItems:` via real Objective-C message send
-        // -> must clear session + security-scoped guards and emit `ShareCompleted { session_id: 2 }`.
+        // Second session: direct AirDrop sourced from the lazy centered host. Dispatch
+        // `sharingService:didShareItems:` -> must release the host, clear the session +
+        // security-scoped guards and emit `ShareCompleted { session_id: 2 }`.
+        let host = ShareHostWindow::centered(mtm, None)
+            .ok_or_else(|| String::from("failed to create centered share host"))?;
+        let host_weak = Weak::from_retained(&host.window);
+        let host_centered = NSScreen::mainScreen(mtm).is_some_and(|screen| {
+            let visible = screen.visibleFrame();
+            let frame = host.frame();
+            let want_x = visible.origin.x + visible.size.width * 0.5;
+            let want_y = visible.origin.y + visible.size.height * 0.5;
+            (frame.0 + frame.2 * 0.5 - want_x).abs() < 0.5
+                && (frame.1 + frame.3 * 0.5 - want_y).abs() < 0.5
+        });
+
         let (_, scoped_guards_2) = resolve_share_urls(&[spec]);
-        let delegate2 = GlanceSharingDelegate::new(mtm, 2, None, Rc::clone(&active), sink);
+        let delegate2 = GlanceSharingDelegate::new(
+            mtm,
+            2,
+            Some(host.window.clone()),
+            Rc::clone(&active),
+            Arc::clone(&sink),
+        );
+        let source_window = delegate2.source_window_for_probe();
+        let source_window_is_host = source_window
+            .as_ref()
+            .is_some_and(|window| std::ptr::eq(&**window, &*host.window));
+        drop(source_window);
         service.setDelegate(Some(ProtocolObject::from_ref(&*delegate2)));
         *active.borrow_mut() = Some(ActiveNativeSession {
             session_id: 2,
             _delegate: delegate2.clone(),
             service: Some(service.clone()),
             picker: None,
+            host: Some(host),
             scoped_guards: scoped_guards_2,
         });
         // SAFETY: Selector matches `NSSharingServiceDelegate` implemented on `GlanceSharingDelegate`.
@@ -659,6 +784,29 @@ mod imp {
                 .lock()
                 .ok()
                 .is_some_and(|log| log.contains(&PlatformEvent::ShareCompleted { session_id: 2 }));
+        // The delegate (and its source-window clone) is normally owned only by the session;
+        // this local handle is dropped first so the check reflects teardown alone.
+        drop(delegate2);
+        let host_session_cleared = active.borrow().is_none();
+        // AppKit may defer deallocation of a closed window to its next run-loop turn, but it
+        // must already be off screen: the host is not an idle layer, input surface or repaint.
+        let host_off_screen = host_weak.load().is_none_or(|window| !window.isVisible());
+
+        // The Share picker keeps its source window anchored to the notch overlay.
+        let anchor = ShareHostWindow::centered(mtm, None)
+            .ok_or_else(|| String::from("failed to create anchored picker source"))?;
+        let picker_delegate = GlanceSharingDelegate::new(
+            mtm,
+            3,
+            Some(anchor.window.clone()),
+            Rc::clone(&active),
+            Arc::clone(&sink),
+        );
+        let picker_source = picker_delegate.source_window_for_probe();
+        let picker_source_is_anchor = picker_source
+            .as_ref()
+            .is_some_and(|window| std::ptr::eq(&**window, &*anchor.window));
+        drop(picker_source);
 
         let remaining_scoped_guards = active
             .borrow()
@@ -672,6 +820,11 @@ mod imp {
             remaining_scoped_guards,
             picker_cancel_callback_emitted,
             service_complete_callback_emitted,
+            host_centered,
+            source_window_is_host,
+            picker_source_is_anchor,
+            host_session_cleared,
+            host_off_screen,
         })
     }
 }
