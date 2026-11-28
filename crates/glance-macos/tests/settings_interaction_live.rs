@@ -1396,46 +1396,58 @@ fn main() {
             settings_window::qa_spin(0.5);
             let pairs = [(0, 1), (0, 2), (1, 0), (1, 2), (2, 0), (2, 1)];
             let mut passes = 0;
-            for round in 0..20 {
-                for (from, to) in pairs {
-                    click_sidebar(from);
-                    assert_live_sidebar(&format!("r{round}-{from}-{to}-a"), false);
-                    click_sidebar(to);
-                    assert_live_sidebar(&format!("r{round}-{from}-{to}-b"), false);
+            // The auditor's light-mode matrix is folded into the permanent scenario: every
+            // transition pair, hover and key resign/become runs in dark and light, measured
+            // from real screen pixels with exactly one accent pill and ≥4.5:1 labels.
+            for (appearance, dark, rounds) in [("dark", true, 20usize), ("light", false, 3usize)] {
+                settings_window::qa_set_appearance(dark);
+                settings_window::qa_spin(0.3);
+                assert_eq!(
+                    settings_window::qa_is_dark(),
+                    dark,
+                    "the {appearance} matrix must run in the requested appearance"
+                );
+                for round in 0..rounds {
+                    for (from, to) in pairs {
+                        click_sidebar(from);
+                        assert_live_sidebar(&format!("{appearance}-r{round}-{from}-{to}-a"), dark);
+                        click_sidebar(to);
+                        assert_live_sidebar(&format!("{appearance}-r{round}-{from}-{to}-b"), dark);
+                        passes += 2;
+                    }
+                    // Hover a non-selected row, then select another; the hover must never paint a
+                    // second accent pill, and the deselected row must repaint.
+                    settings_window::qa_hover_row(0);
+                    click_sidebar(2);
+                    assert_live_sidebar(&format!("{appearance}-r{round}-hover-select"), dark);
+                    passes += 1;
+                    // Key-window resign/become through the real notifications.
+                    let window = settings_window_handle();
+                    let center = objc2_foundation::NSNotificationCenter::defaultCenter();
+                    // SAFETY: The notification name is an AppKit constant and the window is live.
+                    let resign = unsafe {
+                        objc2_foundation::NSNotification::notificationWithName_object(
+                            objc2_app_kit::NSWindowDidResignKeyNotification,
+                            Some(&window),
+                        )
+                    };
+                    center.postNotification(&resign);
+                    settings_window::qa_spin(0.15);
+                    assert_live_sidebar(&format!("{appearance}-r{round}-resign"), dark);
+                    // SAFETY: The notification name is an AppKit constant and the window is live.
+                    let become_note = unsafe {
+                        objc2_foundation::NSNotification::notificationWithName_object(
+                            objc2_app_kit::NSWindowDidBecomeKeyNotification,
+                            Some(&window),
+                        )
+                    };
+                    center.postNotification(&become_note);
+                    settings_window::qa_spin(0.15);
+                    assert_live_sidebar(&format!("{appearance}-r{round}-become"), dark);
                     passes += 2;
                 }
-                // Hover a non-selected row, then select another; the hover must never paint a
-                // second accent pill, and the deselected row must repaint.
-                settings_window::qa_hover_row(0);
-                click_sidebar(2);
-                assert_live_sidebar(&format!("r{round}-hover-select"), false);
-                passes += 1;
-                // Key-window resign/become through the real notifications.
-                let window = settings_window_handle();
-                let center = objc2_foundation::NSNotificationCenter::defaultCenter();
-                // SAFETY: The notification name is an AppKit constant and the window is live.
-                let resign = unsafe {
-                    objc2_foundation::NSNotification::notificationWithName_object(
-                        objc2_app_kit::NSWindowDidResignKeyNotification,
-                        Some(&window),
-                    )
-                };
-                center.postNotification(&resign);
-                settings_window::qa_spin(0.15);
-                assert_live_sidebar(&format!("r{round}-resign"), false);
-                // SAFETY: The notification name is an AppKit constant and the window is live.
-                let become_note = unsafe {
-                    objc2_foundation::NSNotification::notificationWithName_object(
-                        objc2_app_kit::NSWindowDidBecomeKeyNotification,
-                        Some(&window),
-                    )
-                };
-                center.postNotification(&become_note);
-                settings_window::qa_spin(0.15);
-                assert_live_sidebar(&format!("r{round}-become"), false);
-                passes += 2;
             }
-            eprintln!("LIVE_SIDEBAR_OK passes={passes}");
+            eprintln!("LIVE_SIDEBAR_OK passes={passes} dark_rounds=20 light_rounds=3");
             close();
         }
         "keyboard" => {
