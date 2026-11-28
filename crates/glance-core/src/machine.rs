@@ -8,7 +8,7 @@ use crate::calendar::CalendarState;
 use crate::config::AppConfig;
 use crate::display::{
     DisplayFullscreenState, DisplayGeometry, DisplaySelection, NotchDimensions, NotchGeometry,
-    resolve_target_display, should_auto_hide_for_fullscreen,
+    Rect, resolve_target_display, should_auto_hide_for_fullscreen,
 };
 use crate::drop::{DropLayout, DropState, DropTarget, DropZone};
 use crate::media::{DecodedArtwork, MediaCommand, MediaProvider, MediaState, MediaTrack};
@@ -150,8 +150,6 @@ pub struct NotchMachine {
     pending_gpu_release: Option<Attempt>,
     /// The WarmDormant surface/device was released and the next wake must prewarm it again.
     gpu_released: bool,
-    /// The Settings window is visible and shares the overlay's `Gpu`.
-    settings_open: bool,
     calendar: CalendarState,
     media: MediaState,
     battery: BatteryState,
@@ -216,7 +214,6 @@ impl NotchMachine {
             gpu_release_seq: Seq::default(),
             pending_gpu_release: None,
             gpu_released: false,
-            settings_open: false,
             calendar,
             media,
             battery: BatteryState::default(),
@@ -305,6 +302,11 @@ impl NotchMachine {
 
     pub const fn is_hovered(&self) -> bool {
         self.hovered
+    }
+
+    /// Actual pointer presence in the notch/pill band, independent of the hover delay.
+    pub const fn is_pointer_inside(&self) -> bool {
+        self.pointer_inside
     }
 
     pub const fn is_dragging(&self) -> bool {
@@ -509,7 +511,6 @@ impl NotchMachine {
         self.pending_deep_dormant = None;
         self.pending_gpu_release = None;
         self.gpu_released = matches!(phase, NotchPhase::DeepDormant);
-        self.settings_open = false;
         let _ = self.hover_enter_seq.next();
         let _ = self.synthetic_hover_seq.next();
         let _ = self.hover_leave_seq.next();
@@ -551,9 +552,6 @@ impl NotchMachine {
             PlatformEvent::LowPowerModeChanged { enabled } => self.on_low_power_mode(enabled),
             PlatformEvent::SetCloseFence { fenced } => self.on_close_fence(fenced),
             PlatformEvent::ForceDeepDormant => self.on_force_deep_dormant(),
-            PlatformEvent::SettingsVisibilityChanged { open } => {
-                self.on_settings_visibility_changed(open)
-            }
             PlatformEvent::TimerFired { kind, attempt } => self.on_timer_fired(kind, attempt),
             PlatformEvent::TrayAction(action) => self.on_tray_action(action),
             PlatformEvent::ConfigUpdated(config) => self.on_config_updated(*config),
@@ -811,6 +809,11 @@ impl NotchMachine {
                     effects.push(PlatformCommand::SetOverlayDisplay {
                         display_id: Some(next_id),
                     });
+                    if self.phase == NotchPhase::CompactPill {
+                        effects.push(PlatformCommand::SetPassiveEdgeFocus(
+                            self.compact_pill_focus_rect(),
+                        ));
+                    }
                 }
                 if was_suspended {
                     if self.should_show_compact_pill() {
@@ -873,6 +876,17 @@ impl NotchMachine {
     fn on_pointer_wake_armed(&mut self, pointer_inside: bool) -> Effects<PlatformCommand> {
         self.pointer_inside = pointer_inside;
         let mut effects = self.cancel_synthetic_hover();
+        if pointer_inside && self.phase == NotchPhase::CompactPill {
+            effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::Regions));
+            // The monitor was armed with the cursor already on the pill: treat that as the
+            // normal entry so a wing hover still expands after the configured delay.
+            self.hovered = true;
+            if self.config.hover_delay.is_zero() {
+                effects.extend(self.expand());
+            } else {
+                effects.extend(self.arm_hover_enter());
+            }
+        }
         if !pointer_inside {
             // The cursor was outside when tracking resumed, so there is nothing to leave; a
             // surface warmed for an entry the monitor missed must not stay hidden-but-live.
@@ -903,6 +917,9 @@ impl NotchMachine {
     fn on_pointer_entered(&mut self) -> Effects<PlatformCommand> {
         self.pointer_inside = true;
         let mut effects = self.cancel_synthetic_hover();
+        if self.phase == NotchPhase::CompactPill {
+            effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::Regions));
+        }
         if self.display_suspended || self.dismissed || self.hovered {
             effects.extend(self.sync_shelf_paste_shortcut());
             return effects;
@@ -932,11 +949,16 @@ impl NotchMachine {
                 e
             }
             NotchPhase::CompactPill => {
+                // A click on the visible pill must reach Glance for the whole hover delay,
+                // not fall through: arm Regions on entry, then arm the reveal.
+                let mut e =
+                    Effects::one(PlatformCommand::SetOverlayInput(OverlayInputMode::Regions));
                 if self.config.hover_delay.is_zero() {
-                    self.expand()
+                    e.extend(self.expand());
                 } else {
-                    self.arm_hover_enter()
+                    e.extend(self.arm_hover_enter());
                 }
+                e
             }
             NotchPhase::ExpandedNotch => self.cancel_hover_leave(),
         });
@@ -948,6 +970,9 @@ impl NotchMachine {
         self.pointer_inside = false;
         self.dismissed = false;
         let mut effects = self.cancel_synthetic_hover();
+        if self.phase == NotchPhase::CompactPill {
+            effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
+        }
         // Cmd+V belongs to the app underneath from the first pointer-left event: the collapse
         // grace only keeps the notch visible, it never keeps the chord captured.
         effects.extend(self.unregister_shelf_paste_shortcut());
@@ -1551,29 +1576,6 @@ impl NotchMachine {
         }
     }
 
-    /// Settings shares the overlay's Rune `Gpu` while it is open, so the overlay's driver pool
-    /// cannot be released anyway. Cancel the short release for the open window and re-arm it
-    /// from the same quiet state once Settings closes.
-    fn on_settings_visibility_changed(&mut self, open: bool) -> Effects<PlatformCommand> {
-        if self.settings_open == open {
-            return Effects::none();
-        }
-        self.settings_open = open;
-        if open {
-            return self.cancel_gpu_release();
-        }
-        if self.phase == NotchPhase::WarmDormant
-            && !self.gpu_released
-            && !self.hovered
-            && !self.drop.is_active()
-            && !self.display_suspended
-        {
-            self.arm_gpu_release()
-        } else {
-            Effects::none()
-        }
-    }
-
     fn on_force_deep_dormant(&mut self) -> Effects<PlatformCommand> {
         self.hovered = false;
         self.dismissed = true;
@@ -1818,6 +1820,7 @@ impl NotchMachine {
         self.phase = NotchPhase::ExpandedNotch;
         let (width, height) = NotchDimensions::overlay_canvas_size();
         effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: false });
+        effects.push(PlatformCommand::SetPassiveEdgeFocus(None));
         effects.push(PlatformCommand::ResizeOverlay { width, height });
         effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::Regions));
         effects.push(PlatformCommand::ShowOverlay);
@@ -1879,6 +1882,15 @@ impl NotchMachine {
         }
     }
 
+    /// Exact screen rect of the visible compact pill for passive hover and click-through.
+    fn compact_pill_focus_rect(&self) -> Option<Rect> {
+        let display = self
+            .active_display
+            .as_ref()
+            .or_else(|| self.connected_displays.first())?;
+        Some(display.compact_pill_rect(self.geometry))
+    }
+
     fn enter_compact_pill(&mut self) -> Effects<PlatformCommand> {
         self.prewarmed_surface = false;
         self.gpu_released = false;
@@ -1892,12 +1904,19 @@ impl NotchMachine {
         let (width, height) = self.compact_pill_canvas_size();
         effects.extend(self.unregister_shelf_paste_shortcut());
         effects.push(PlatformCommand::ReleaseOverlayKeys);
-        // The compact pill is a passive top-edge surface: the native hover band wakes it and
-        // the expanded notch takes pointer regions. `Regions` on the persistent pill would arm
-        // Rune's 120 Hz pointer poll for as long as media plays, so an idle pill stays
-        // click-through like WarmDormant and the passive monitor owns the reveal.
-        effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
+        // The compact pill is passive while the pointer is away: the native monitor owns
+        // hover anywhere on its 460 pt shape, so Rune's 120 Hz Regions poll never runs on an
+        // idle playing pill. While the pointer is inside, Regions is armed so a click is
+        // consumed by Glance instead of falling through to the app underneath.
+        effects.push(PlatformCommand::SetPassiveEdgeFocus(
+            self.compact_pill_focus_rect(),
+        ));
         effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: true });
+        effects.push(PlatformCommand::SetOverlayInput(if self.pointer_inside {
+            OverlayInputMode::Regions
+        } else {
+            OverlayInputMode::None
+        }));
         effects.push(PlatformCommand::ResizeOverlay { width, height });
         effects.push(PlatformCommand::ShowOverlay);
         effects
@@ -1927,6 +1946,7 @@ impl NotchMachine {
         effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
         effects.push(PlatformCommand::ResizeOverlay { width, height });
         effects.push(PlatformCommand::EnterWarmDormant);
+        effects.push(PlatformCommand::SetPassiveEdgeFocus(None));
         effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: true });
         if !self.hovered && !self.drop.is_active() {
             effects.extend(self.arm_deep_dormant());
@@ -1949,6 +1969,7 @@ impl NotchMachine {
         effects.push(PlatformCommand::ReleaseOverlayKeys);
         effects.push(PlatformCommand::ParkGpuSurface);
         effects.push(PlatformCommand::TrimEphemeralCaches);
+        effects.push(PlatformCommand::SetPassiveEdgeFocus(None));
         effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: true });
         effects
     }
@@ -2021,10 +2042,7 @@ impl NotchMachine {
         let mut effects = self.cancel_gpu_release();
         // A DeepDormant quiet window that ends at or before the short release would park the
         // same surface anyway; scheduling both would only leave a redundant wake behind.
-        if self.settings_open
-            || self.gpu_released
-            || self.config.deep_dormant_timeout <= GPU_RELEASE_DELAY
-        {
+        if self.gpu_released || self.config.deep_dormant_timeout <= GPU_RELEASE_DELAY {
             return effects;
         }
         let attempt = self.gpu_release_seq.next();
