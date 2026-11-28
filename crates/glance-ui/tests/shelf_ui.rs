@@ -1,0 +1,844 @@
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use glance_core::display::{NotchDimensions, NotchGeometry};
+use glance_core::machine::{NotchConfig, NotchPhase, NotchTab};
+use glance_core::platform::{PlatformCommand, PlatformEvent};
+use glance_core::share::ShareFileSpec;
+use glance_core::shelf::{ShelfEntry, ThumbnailImage};
+use glance_ui::notch_shell::{KEY_NOTCH_CORE, NotchShellState, on_key, poll, view};
+use glance_ui::shelf::{
+    KEY_AIRDROP_DROP_ERROR, KEY_AIRDROP_SLOT, KEY_SHELF_DROP_ERROR, KEY_SHELF_EMPTY,
+    KEY_SHELF_GRID, KEY_SHELF_PAGE_NEXT, KEY_SHELF_PAGE_PREV, KEY_SHELF_SHARE_ALL, KEY_SHELF_SLOT,
+    shelf_drag_item, shelf_item_detail_key, shelf_item_icon_key, shelf_item_key,
+    shelf_item_name_key, shelf_thumb_key,
+};
+use glance_ui::theme;
+use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+fn make_runtime(
+    config: NotchConfig,
+) -> (Runtime<NotchShellState>, Arc<Mutex<Vec<PlatformCommand>>>) {
+    let commands = Arc::new(Mutex::new(Vec::new()));
+    let sink_log = Arc::clone(&commands);
+    let mut state = NotchShellState::new(config, NotchGeometry::macbook_pro_default())
+        .with_command_sink(Arc::new(move |cmd| {
+            if let Ok(mut guard) = sink_log.lock() {
+                guard.push(cmd);
+            }
+        }));
+    state.set_scene_tab(NotchTab::Shelf);
+    state.set_scene_phase(NotchPhase::ExpandedNotch);
+
+    let mut rt = Runtime::new(
+        state,
+        view,
+        NotchDimensions::overlay_canvas_size(),
+        Env::new(true, 2.0),
+    );
+    rt.poll = Some(poll);
+    rt.on_key = Some(on_key);
+    rt.frame(0.0);
+    (rt, commands)
+}
+
+fn step_seconds(rt: &mut Runtime<NotchShellState>, seconds: f64) {
+    let steps = (seconds * 120.0).ceil() as usize;
+    let dt = 1.0 / 120.0;
+    for _ in 0..steps {
+        rt.frame(dt);
+    }
+}
+
+fn click_key(rt: &mut Runtime<NotchShellState>, key: &str) {
+    let (rect, _) = rt
+        .presented(key)
+        .unwrap_or_else(|| panic!("expected key {key:?} to be presented"));
+    let cx = rect[0] + rect[2] * 0.5;
+    let cy = rect[1] + rect[3] * 0.5;
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(1.0 / 120.0);
+}
+
+fn secondary_click_key(rt: &mut Runtime<NotchShellState>, key: &str) {
+    let (rect, _) = rt
+        .presented(key)
+        .unwrap_or_else(|| panic!("expected key {key:?} to be presented"));
+    let cx = rect[0] + rect[2] * 0.5;
+    let cy = rect[1] + rect[3] * 0.5;
+    rt.pointer_move(cx, cy);
+    rt.secondary_down(cx, cy);
+    rt.secondary_up(cx, cy);
+    rt.frame(1.0 / 120.0);
+}
+
+fn assert_contained_in(child: [f32; 4], parent: [f32; 4], label: &str) {
+    let eps = 0.5;
+    assert!(
+        child[0] + eps >= parent[0]
+            && child[1] + eps >= parent[1]
+            && child[0] + child[2] <= parent[0] + parent[2] + eps
+            && child[1] + child[3] <= parent[1] + parent[3] + eps,
+        "{label} rect {child:?} overflows parent {parent:?}"
+    );
+}
+
+#[test]
+fn empty_and_drop_hover_shelf_render_within_bounds_with_zero_blurs() {
+    let (mut rt, _) = make_runtime(NotchConfig::default());
+
+    let (core, _) = rt.presented(KEY_NOTCH_CORE).expect("notch core");
+    let (airdrop, _) = rt.presented(KEY_AIRDROP_SLOT).expect("airdrop slot");
+    let (shelf, _) = rt.presented(KEY_SHELF_SLOT).expect("shelf slot");
+    let (empty, _) = rt.presented(KEY_SHELF_EMPTY).expect("empty shelf body");
+
+    assert_contained_in(airdrop, core, KEY_AIRDROP_SLOT);
+    assert_contained_in(shelf, core, KEY_SHELF_SLOT);
+    assert_contained_in(empty, shelf, KEY_SHELF_EMPTY);
+    assert!(
+        airdrop[1] + airdrop[3] <= shelf[1] + 0.5,
+        "the AirDrop action {airdrop:?} must sit above the shelf list {shelf:?}"
+    );
+    assert!(rt.elements().iter().all(|e| e.blur == 0.0));
+
+    // Drag files over the shelf tray -> highlights drop target cleanly.
+    let cx = shelf[0] + shelf[2] * 0.5;
+    let cy = shelf[1] + shelf[3] * 0.5;
+    rt.drag_files(vec![PathBuf::from("/tmp/example.png")], Some((cx, cy)));
+    rt.frame(1.0 / 120.0);
+    rt.frame(1.0 / 120.0);
+
+    assert!(rt.state.machine().drop().is_shelf_highlighted());
+    assert!(rt.state.machine().is_expanded());
+    assert!(rt.elements().iter().all(|e| e.blur == 0.0));
+
+    // Leave drag -> clears highlight.
+    rt.drag_files_leave();
+    rt.frame(1.0 / 120.0);
+    assert!(!rt.state.machine().drop().is_shelf_highlighted());
+}
+
+#[test]
+fn rejected_payloads_show_a_bounded_message_in_the_destination_zone() {
+    let (mut rt, _) = make_runtime(NotchConfig::default());
+    rt.update(|state, _tx| {
+        state.set_drop_rejection_scene(
+            glance_core::drop::DropZone::Shelf,
+            "Payload too large (max 64.0 MB)",
+        );
+    });
+    rt.frame(1.0 / 120.0);
+
+    let (header, _) = rt.presented("shelf-header").expect("shelf action row");
+    let (badge, _) = rt
+        .presented(KEY_SHELF_DROP_ERROR)
+        .expect("shelf drop error");
+    assert_contained_in(badge, header, KEY_SHELF_DROP_ERROR);
+    assert!(rt.presented(KEY_AIRDROP_DROP_ERROR).is_none());
+    assert!(rt.elements().iter().all(|e| e.blur == 0.0));
+
+    let (mut rt, _) = make_runtime(NotchConfig::default());
+    rt.update(|state, _tx| {
+        state.set_drop_rejection_scene(
+            glance_core::drop::DropZone::AirDrop,
+            "That image can’t be dropped (unknown image format)",
+        );
+    });
+    rt.frame(1.0 / 120.0);
+
+    let (airdrop, _) = rt.presented(KEY_AIRDROP_SLOT).expect("airdrop slot");
+    let (badge, _) = rt
+        .presented(KEY_AIRDROP_DROP_ERROR)
+        .expect("airdrop drop error");
+    assert_contained_in(badge, airdrop, KEY_AIRDROP_DROP_ERROR);
+    assert!(rt.presented(KEY_SHELF_DROP_ERROR).is_none());
+    assert!(rt.elements().iter().all(|e| e.blur == 0.0));
+}
+
+#[test]
+fn dropping_files_stages_cards_mounts_pixels_and_deep_dormant_releases_100_percent_gpu_handles() {
+    let config = NotchConfig {
+        hover_delay: Duration::from_millis(200),
+        leave_delay: Duration::from_millis(250),
+        deep_dormant_timeout: Duration::from_secs(1),
+    };
+    let (mut rt, commands) = make_runtime(config);
+
+    let (shelf, _) = rt.presented(KEY_SHELF_SLOT).expect("shelf slot");
+    let cx = shelf[0] + shelf[2] * 0.5;
+    let cy = shelf[1] + shelf[3] * 0.5;
+
+    let path_a = PathBuf::from("/Users/tester/Documents/Spec.pdf");
+    let path_b = PathBuf::from("/Users/tester/Pictures/Mockup.png");
+    rt.drop_files(vec![path_a.clone(), path_b.clone(), path_a], Some((cx, cy)));
+    rt.frame(1.0 / 120.0);
+    rt.frame(1.0 / 120.0);
+
+    assert!(rt.state.machine().is_expanded());
+    assert_eq!(rt.state.machine().shelf().items().len(), 2);
+
+    let id_a = rt.state.machine().shelf().items()[0].id().to_string();
+    let id_b = rt.state.machine().shelf().items()[1].id().to_string();
+
+    let (grid, _) = rt.presented(KEY_SHELF_GRID).expect("shelf grid");
+    let (card_a, _) = rt.presented(&shelf_item_key(&id_a)).expect("card a");
+    let (card_b, _) = rt.presented(&shelf_item_key(&id_b)).expect("card b");
+    assert_contained_in(grid, shelf, KEY_SHELF_GRID);
+    assert_contained_in(card_a, shelf, "card a");
+    assert_contained_in(card_b, shelf, "card b");
+    assert!(rt.elements().iter().all(|e| e.blur == 0.0));
+
+    // Deliver thumbnail -> Pixels handle created and mounted in view.
+    let epoch = rt.state.machine().shelf().thumbnail_epoch();
+    let thumb = ThumbnailImage::try_new(64, 64, vec![0x88; 64 * 64 * 4]).expect("64x64");
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::ShelfThumbnailReady {
+                id: id_a.clone(),
+                epoch,
+                thumbnail: thumb,
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state.shelf_pixels_len(), 1);
+    assert!(rt.presented(&shelf_thumb_key(&id_a)).is_some());
+
+    // Collapse to WarmDormant and expire 1s DeepDormant timeout -> 100% flush of cache & GPU Pixels!
+    commands.lock().expect("commands lock").clear();
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::EscapePressed, tx);
+    });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::WarmDormant);
+
+    step_seconds(&mut rt, 1.2);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::DeepDormant);
+    assert_eq!(rt.state.machine().shelf().thumbnail_cache_bytes(), 0);
+    assert_eq!(
+        rt.state.shelf_pixels_len(),
+        0,
+        "DeepDormant TrimEphemeralCaches must release 100% of GPU Pixels handles"
+    );
+    assert!(
+        commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::TrimEphemeralCaches)
+    );
+}
+
+#[test]
+fn right_click_context_menu_fences_collapse_and_handles_reveal_cancel_and_remove() {
+    let config = NotchConfig {
+        hover_delay: Duration::from_millis(100),
+        leave_delay: Duration::from_millis(120),
+        deep_dormant_timeout: Duration::from_secs(60),
+    };
+    let (mut rt, commands) = make_runtime(config);
+
+    let item = ShelfEntry::from_path("/Users/tester/Desktop/Report.pdf");
+    let thumb = ThumbnailImage::try_new(48, 48, vec![0xCC; 48 * 48 * 4]).expect("48x48");
+    let item_id = item.id().to_string();
+    rt.update(|state, _tx| {
+        state.set_shelf_scene(vec![item], vec![(item_id.clone(), thumb)]);
+    });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state.shelf_pixels_len(), 1);
+
+    // 1. Right-click item -> opens native popup menu & activates close fence.
+    secondary_click_key(&mut rt, &shelf_item_key(&item_id));
+    assert!(
+        rt.state.machine().is_close_fenced(),
+        "opening context menu must fence auto-collapse"
+    );
+    let menu = rt.popup_menu().expect("popup menu must be open");
+    assert_eq!(
+        menu.find("reveal").map(|i| i.title()),
+        Some("Reveal in Finder")
+    );
+    assert_eq!(menu.find("remove").map(|i| i.title()), Some("Remove"));
+
+    // Move pointer completely outside notch while menu is open -> must NOT collapse!
+    rt.pointer_move(5.0, 210.0);
+    step_seconds(&mut rt, 0.4);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::ExpandedNotch);
+
+    // Pick "reveal" -> emits RevealShelfItem and releases close fence.
+    commands.lock().expect("commands lock").clear();
+    rt.resolve_popup(Some("reveal")).expect("resolve reveal");
+    rt.frame(1.0 / 120.0);
+    assert!(!rt.state.machine().is_close_fenced());
+    assert!(commands.lock().expect("commands lock").iter().any(|c| {
+        matches!(
+            c,
+            PlatformCommand::RevealShelfItem { path, .. }
+                if path == &PathBuf::from("/Users/tester/Desktop/Report.pdf")
+        )
+    }));
+
+    // Keep pointer back inside so notch stays expanded for next menu check.
+    let (core, _) = rt.presented(KEY_NOTCH_CORE).expect("core");
+    rt.pointer_move(core[0] + core[2] * 0.5, core[1] + core[3] * 0.5);
+    rt.frame(1.0 / 120.0);
+
+    // 2. Open menu and cancel -> un-fences cleanly without deleting item.
+    secondary_click_key(&mut rt, &shelf_item_key(&item_id));
+    assert!(rt.state.machine().is_close_fenced());
+    rt.resolve_popup(None).expect("cancel menu");
+    rt.frame(1.0 / 120.0);
+    assert!(!rt.state.machine().is_close_fenced());
+    assert_eq!(rt.state.machine().shelf().items().len(), 1);
+
+    // 3. Open menu and pick "remove" -> removes item, releases GPU Pixels, saves shelf.
+    commands.lock().expect("commands lock").clear();
+    secondary_click_key(&mut rt, &shelf_item_key(&item_id));
+    rt.resolve_popup(Some("remove")).expect("resolve remove");
+    rt.frame(1.0 / 120.0);
+
+    assert!(!rt.state.machine().is_close_fenced());
+    assert!(rt.state.machine().shelf().is_empty());
+    assert_eq!(rt.state.shelf_pixels_len(), 0);
+    assert!(rt.presented(KEY_SHELF_EMPTY).is_some());
+    assert!(
+        commands
+            .lock()
+            .expect("commands lock")
+            .iter()
+            .any(|c| matches!(c, PlatformCommand::SaveShelf(items) if items.is_empty()))
+    );
+}
+
+#[test]
+fn tab_switching_and_shelf_pagination_work_cleanly_within_bounds() {
+    let (mut rt, _) = make_runtime(NotchConfig::default());
+
+    let items: Vec<ShelfEntry> = (0..6)
+        .map(|i| ShelfEntry::from_path(format!("/Users/tester/Files/file-{i}.txt")))
+        .collect();
+    let id_0 = items[0].id().to_string();
+    let id_4 = items[4].id().to_string();
+
+    rt.update(|state, _tx| {
+        state.set_shelf_scene(items, Vec::new());
+    });
+    rt.frame(1.0 / 120.0);
+
+    let (shelf, _) = rt.presented(KEY_SHELF_SLOT).expect("shelf slot");
+    assert!(rt.presented(&shelf_item_key(&id_0)).is_some());
+    assert!(rt.presented(&shelf_item_key(&id_4)).is_none());
+
+    // Page forward -> items 4 & 5 appear cleanly contained inside slot-shelf.
+    click_key(&mut rt, KEY_SHELF_PAGE_NEXT);
+    assert_eq!(rt.state.machine().shelf().page(), 1);
+    let (card_4, _) = rt.presented(&shelf_item_key(&id_4)).expect("card 4");
+    assert_contained_in(card_4, shelf, "card 4");
+
+    // Page back -> page 0 restored.
+    click_key(&mut rt, KEY_SHELF_PAGE_PREV);
+    assert_eq!(rt.state.machine().shelf().page(), 0);
+    assert!(rt.presented(&shelf_item_key(&id_0)).is_some());
+
+    // Switch to Home and back to Shelf via header tabs.
+    click_key(&mut rt, "tab-home");
+    assert_eq!(rt.state.machine().active_tab(), NotchTab::Home);
+    assert_eq!(
+        rt.presented(KEY_SHELF_SLOT),
+        None,
+        "calendar={:?}, media={:?}",
+        rt.presented("slot-calendar"),
+        rt.presented("slot-media")
+    );
+
+    click_key(&mut rt, "tab-shelf");
+    assert_eq!(rt.state.machine().active_tab(), NotchTab::Shelf);
+    assert!(rt.presented(KEY_SHELF_SLOT).is_some());
+}
+
+#[test]
+fn staged_shelf_cards_enable_native_drag_out_and_stale_thumbnails_never_allocate_gpu_pixels() {
+    let config = NotchConfig {
+        hover_delay: Duration::from_millis(100),
+        leave_delay: Duration::from_millis(120),
+        deep_dormant_timeout: Duration::from_secs(60),
+    };
+    let (mut rt, _) = make_runtime(config);
+
+    let item = ShelfEntry::from_path("/Users/tester/Desktop/Deck.key");
+    let item_id = item.id().to_string();
+    let item_key = shelf_item_key(&item_id);
+
+    rt.update(|state, _tx| {
+        state.set_shelf_scene(vec![item], Vec::new());
+    });
+    rt.frame(1.0 / 120.0);
+
+    // Every staged shelf item card must advertise native OS drag-out support in Rune.
+    let card_el = rt
+        .elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some(item_key.as_str()))
+        .expect("shelf item card element must exist");
+    assert!(
+        card_el.drag_out,
+        "shelf item card must enable Rune El::drag_out for native macOS drag-out"
+    );
+
+    // Record pre-DeepDormant epoch, force DeepDormant, re-open Shelf, and deliver a stale thumbnail
+    // from the old epoch -> must NOT allocate or retain a GPU Pixels handle!
+    let stale_epoch = rt.state.machine().shelf().thumbnail_epoch();
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::ForceDeepDormant, tx);
+        let _ = state.dispatch(PlatformEvent::DragEnteredNotch, tx);
+    });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(rt.state.shelf_pixels_len(), 0);
+
+    let stale_thumb = ThumbnailImage::try_new(48, 48, vec![0xEE; 48 * 48 * 4]).expect("48x48");
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::ShelfThumbnailReady {
+                id: item_id.clone(),
+                epoch: stale_epoch,
+                thumbnail: stale_thumb,
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(
+        rt.state.shelf_pixels_len(),
+        0,
+        "stale-epoch thumbnail completion must never allocate a GPU Pixels handle"
+    );
+}
+
+#[test]
+fn text_shelf_rows_show_first_line_character_detail_and_drag_as_plain_text() {
+    let (mut rt, commands) = make_runtime(NotchConfig::default());
+
+    let entry = ShelfEntry::text("First line\nSecond line").expect("text entry");
+    let id = entry.id().to_string();
+    let expected_text = entry.text_contents().expect("text").to_owned();
+    rt.update(|state, _tx| {
+        state.set_shelf_scene(vec![entry], Vec::new());
+    });
+    rt.frame(1.0 / 120.0);
+
+    let name = rt
+        .elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some(shelf_item_name_key(&id).as_str()))
+        .expect("text row name");
+    assert_eq!(name.text.as_deref(), Some("First line"));
+    let detail = rt
+        .elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some(shelf_item_detail_key(&id).as_str()))
+        .expect("text row detail");
+    assert_eq!(detail.text.as_deref(), Some("22 characters"));
+
+    assert!(
+        rt.presented(&shelf_item_icon_key(&id)).is_some(),
+        "text rows must show a dedicated text glyph"
+    );
+    assert!(
+        rt.presented(&shelf_thumb_key(&id)).is_none(),
+        "text rows must never mount a thumbnail image"
+    );
+    assert_eq!(rt.state.shelf_pixels_len(), 0);
+
+    let row = rt
+        .elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some(shelf_item_key(&id).as_str()))
+        .expect("text row");
+    assert!(row.drag_out, "text rows must support native drag-out");
+
+    let drag = shelf_drag_item(
+        rt.state.machine().shelf().get(&id).expect("staged text"),
+        None,
+    )
+    .expect("text drag item");
+    assert_eq!(drag.plain_text(), Some(expected_text.as_str()));
+    assert!(
+        drag.paths().is_empty(),
+        "text drag must not carry a file URL"
+    );
+
+    assert!(
+        rt.presented(KEY_SHELF_SHARE_ALL).is_none(),
+        "a text-only shelf must not advertise file sharing"
+    );
+
+    let file = ShelfEntry::from_path("/Users/tester/Desktop/Notes.txt");
+    let file_drag = shelf_drag_item(&file, None).expect("file drag item");
+    assert_eq!(
+        file_drag.paths(),
+        &[PathBuf::from("/Users/tester/Desktop/Notes.txt")]
+    );
+    assert!(
+        file_drag.offers(rune::DragOperation::Copy),
+        "a file drag must offer a copy"
+    );
+    assert!(
+        !file_drag.allows_move(),
+        "a file drag must never offer to move or delete the original"
+    );
+    assert_eq!(
+        file_drag.plain_text(),
+        None,
+        "the file drag must keep Rune's automatic path fallback as plain text; \
+         setting it explicitly would mask the file URL for text-only targets"
+    );
+
+    assert!(
+        !commands
+            .lock()
+            .expect("commands")
+            .iter()
+            .any(|command| matches!(
+                command,
+                PlatformCommand::PrepareShelfItem { .. }
+                    | PlatformCommand::RequestShelfThumbnail { .. }
+            )),
+        "rendering a text row must not request file preparation or thumbnails"
+    );
+}
+
+#[test]
+fn mixed_shelf_header_counts_files_and_text_items() {
+    let (mut rt, _) = make_runtime(NotchConfig::default());
+    let file = ShelfEntry::from_path("/Users/tester/Desktop/Report.pdf");
+    let text = ShelfEntry::text("snippet").expect("text");
+    rt.update(|state, _tx| {
+        state.set_shelf_scene(vec![file, text], Vec::new());
+    });
+    rt.frame(1.0 / 120.0);
+
+    let count = rt
+        .elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some("shelf-count"))
+        .expect("shelf count");
+    assert_eq!(count.text.as_deref(), Some("2 items"));
+}
+
+#[test]
+fn cmd_v_asks_for_a_shelf_pasteboard_read_only_while_the_shelf_has_keys() {
+    let (mut rt, commands) = make_runtime(NotchConfig::default());
+    let cmd_mods = Mods {
+        cmd: true,
+        ..Mods::default()
+    };
+
+    commands.lock().expect("commands lock").clear();
+    rt.key(KeyEvent {
+        key: Key::Command('v'),
+        mods: cmd_mods,
+    });
+    rt.frame(1.0 / 120.0);
+    assert!(
+        commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::ReadShelfPasteboard),
+        "Cmd+V in the open Shelf must hand the pasteboard read to the platform"
+    );
+
+    // Home and a hidden notch are mouse-only: the shortcut belongs to the app underneath.
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::SelectTab(NotchTab::Home), tx);
+    });
+    commands.lock().expect("commands lock").clear();
+    rt.key(KeyEvent {
+        key: Key::Command('v'),
+        mods: cmd_mods,
+    });
+    rt.frame(1.0 / 120.0);
+    assert!(
+        !commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::ReadShelfPasteboard),
+        "only the Shelf keyboard mode may read the pasteboard"
+    );
+
+    rt.update(|state, _tx| state.set_scene_phase(NotchPhase::WarmDormant));
+    commands.lock().expect("commands lock").clear();
+    rt.key(KeyEvent {
+        key: Key::Command('v'),
+        mods: cmd_mods,
+    });
+    rt.frame(1.0 / 120.0);
+    assert!(
+        !commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::ReadShelfPasteboard),
+        "a hidden shelf must not read the pasteboard"
+    );
+
+    // Another modifier turns the chord into someone else's shortcut.
+    rt.update(|state, _tx| {
+        state.set_scene_phase(NotchPhase::ExpandedNotch);
+        state.set_scene_tab(NotchTab::Shelf);
+    });
+    commands.lock().expect("commands lock").clear();
+    rt.key(KeyEvent {
+        key: Key::Command('v'),
+        mods: Mods {
+            cmd: true,
+            shift: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 120.0);
+    assert!(
+        !commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::ReadShelfPasteboard),
+        "Shift+Cmd+V must not be treated as a Shelf paste"
+    );
+}
+
+#[test]
+fn cmd_c_writes_the_selected_text_or_file_payload_and_ignores_other_chords() {
+    let (mut rt, commands) = make_runtime(NotchConfig::default());
+    let file = ShelfEntry::from_path("/Users/tester/Desktop/Report.pdf");
+    let file_id = file.id().to_string();
+    let text = "exact snippet\nsecond line";
+    let snippet = ShelfEntry::text(text).expect("text");
+    let text_id = snippet.id().to_string();
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::ShelfItemsLoaded(vec![file, snippet]), tx);
+        let _ = state.dispatch(
+            PlatformEvent::SelectShelfItem {
+                id: text_id.clone(),
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 120.0);
+
+    let cmd_mods = Mods {
+        cmd: true,
+        ..Mods::default()
+    };
+    commands.lock().expect("commands lock").clear();
+    rt.key(KeyEvent {
+        key: Key::Command('c'),
+        mods: cmd_mods,
+    });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(
+        commands.lock().expect("commands lock").as_slice(),
+        &[PlatformCommand::WritePasteboardText {
+            text: text.to_string(),
+        }],
+        "Cmd+C must write the exact selected snippet"
+    );
+
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::SelectShelfItem { id: file_id }, tx);
+    });
+    commands.lock().expect("commands lock").clear();
+    rt.key(KeyEvent {
+        key: Key::Command('c'),
+        mods: cmd_mods,
+    });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(
+        commands.lock().expect("commands lock").as_slice(),
+        &[PlatformCommand::WritePasteboardFiles {
+            items: vec![ShareFileSpec {
+                path: PathBuf::from("/Users/tester/Desktop/Report.pdf"),
+                bookmark_b64: None,
+            }],
+        }],
+        "Cmd+C on a file must hand the real file URL to the pasteboard adapter"
+    );
+
+    // Shift+Cmd+C is another app's chord.
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::SelectShelfItem {
+                id: text_id.clone(),
+            },
+            tx,
+        );
+    });
+    commands.lock().expect("commands lock").clear();
+    rt.key(KeyEvent {
+        key: Key::Command('c'),
+        mods: Mods {
+            cmd: true,
+            shift: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 120.0);
+    assert!(
+        !commands
+            .lock()
+            .expect("commands lock")
+            .iter()
+            .any(|command| matches!(command, PlatformCommand::WritePasteboardText { .. })),
+        "Shift+Cmd+C must not copy the Shelf selection"
+    );
+}
+
+#[test]
+fn selecting_a_row_uses_the_monochrome_accent_hairline_and_clears_paste_highlight() {
+    let (mut rt, _) = make_runtime(NotchConfig::default());
+
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::ShelfTextsPasted {
+                texts: vec!["alpha".into(), "beta".into()],
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 120.0);
+
+    let alpha = ShelfEntry::text("alpha").expect("alpha").id().to_string();
+    let beta = ShelfEntry::text("beta").expect("beta").id().to_string();
+    assert_eq!(
+        rt.state.machine().shelf().selected_id(),
+        Some(alpha.as_str())
+    );
+    assert!(rt.state.machine().shelf().is_highlighted(&alpha));
+    assert!(rt.state.machine().shelf().is_highlighted(&beta));
+
+    let border = |rt: &Runtime<NotchShellState>, id: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|el| el.key.as_deref() == Some(shelf_item_key(id).as_str()))
+            .and_then(|el| el.border_color)
+    };
+    assert_eq!(
+        border(&rt, &beta),
+        Some(theme::notch::accent().alpha(0.72)),
+        "newly pasted rows use the stronger accent hairline"
+    );
+
+    click_key(&mut rt, &shelf_item_key(&beta));
+    step_seconds(&mut rt, 0.4);
+    assert_eq!(
+        rt.state.machine().shelf().selected_id(),
+        Some(beta.as_str())
+    );
+    assert!(
+        !rt.state.machine().shelf().is_highlighted(&alpha),
+        "selecting a row clears the transient paste highlight"
+    );
+    assert_eq!(
+        border(&rt, &beta),
+        Some(theme::notch::accent().alpha(0.45)),
+        "the selected row settles to the quiet accent hairline"
+    );
+    assert_eq!(
+        border(&rt, &alpha),
+        Some(theme::notch::hairline()),
+        "unselected rows fall back to the neutral hairline"
+    );
+}
+
+#[test]
+fn space_opens_the_native_preview_only_in_the_shelf_keyboard_mode() {
+    let (mut rt, commands) = make_runtime(NotchConfig::default());
+    let file = ShelfEntry::from_path("/Users/tester/Desktop/Report.pdf");
+    let text = "Remember to ship the Quick Look preview";
+    let snippet = ShelfEntry::text(text).expect("text");
+    let text_id = snippet.id().to_string();
+    rt.update(|state, tx| {
+        state.set_shelf_scene(vec![file, snippet.clone()], Vec::new());
+        let _ = state.dispatch(
+            PlatformEvent::SelectShelfItem {
+                id: text_id.clone(),
+            },
+            tx,
+        );
+    });
+
+    commands.lock().expect("commands lock").clear();
+    rt.key(KeyEvent {
+        key: Key::Text(" ".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 120.0);
+    assert!(
+        commands
+            .lock()
+            .expect("commands lock")
+            .contains(&PlatformCommand::PreviewShelfItem {
+                entry: Box::new(snippet.clone())
+            }),
+        "Space on the selected Shelf entry must open the native Quick Look preview"
+    );
+
+    // A modifier turns Space into someone else's shortcut.
+    commands.lock().expect("commands lock").clear();
+    rt.key(KeyEvent {
+        key: Key::Text(" ".into()),
+        mods: Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 120.0);
+    assert!(
+        !commands
+            .lock()
+            .expect("commands lock")
+            .iter()
+            .any(|command| matches!(command, PlatformCommand::PreviewShelfItem { .. })),
+        "Shift+Space must not open Quick Look"
+    );
+
+    // Home is mouse-only, even with a live selection.
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::SelectShelfItem { id: text_id }, tx);
+        let _ = state.dispatch(PlatformEvent::SelectTab(NotchTab::Home), tx);
+    });
+    commands.lock().expect("commands lock").clear();
+    rt.key(KeyEvent {
+        key: Key::Text(" ".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 120.0);
+    assert!(
+        !commands
+            .lock()
+            .expect("commands lock")
+            .iter()
+            .any(|command| matches!(command, PlatformCommand::PreviewShelfItem { .. })),
+        "Home must never open Quick Look"
+    );
+
+    // Nor does a hidden notch.
+    rt.update(|state, _tx| {
+        state.set_scene_tab(NotchTab::Shelf);
+        state.set_scene_phase(NotchPhase::WarmDormant);
+    });
+    commands.lock().expect("commands lock").clear();
+    rt.key(KeyEvent {
+        key: Key::Text(" ".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 120.0);
+    assert!(
+        !commands
+            .lock()
+            .expect("commands lock")
+            .iter()
+            .any(|command| matches!(command, PlatformCommand::PreviewShelfItem { .. })),
+        "a hidden notch must not open Quick Look"
+    );
+}

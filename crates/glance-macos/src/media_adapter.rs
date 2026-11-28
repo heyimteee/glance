@@ -1,0 +1,1533 @@
+//! Lazy Browser & System Media helper supervisor.
+//!
+//! The BSD-3 MediaRemoteAdapter is executed by Apple's signed `/usr/bin/perl` only while
+//! a media session is worth tracking: sustained non-system output, a now-playing probe
+//! when the notch opens/wakes, or a track that is still loaded through its bounded pause
+//! grace. The helper is never launched unconditionally at app start, never polled, and is
+//! stopped after a bounded grace. Adapter output is parsed line-by-line with strict size
+//! bounds; artwork is decoded off-main through the existing bounded artwork pipeline
+//! before it reaches the UI.
+//!
+//! Every spawned adapter (stream or one-shot) gets a parent-death watchdog process. That
+//! watchdog re-parents to launchd when Glance exits abruptly and terminates the adapter,
+//! so no `/usr/bin/perl` helper survives a crash or SIGTERM.
+
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use glance_core::media::{
+    ArtworkDeliveryDedupe, DecodedArtwork, MediaIdentity, MediaProvider, PlaybackState,
+    decode_and_bound_artwork,
+};
+use glance_core::media_adapter::{
+    ADAPTER_MAX_LINE_BYTES, AdapterEvent, AdapterNowPlaying, MediaHelperInfo, parse_adapter_line_at,
+};
+use glance_core::media_session::{
+    MediaGraceKind, MediaSession, MediaSessionAction, MediaSessionEvent, MediaSessionPhase,
+};
+
+use crate::audio_activity::AudioActivityMonitor;
+use crate::media::MediaUpdate;
+use crate::memory::process_metrics_for_pid;
+
+/// Production delay of sustained non-system output before spawning the helper.
+pub const HELPER_SUSTAINED_OUTPUT: Duration = Duration::from_millis(500);
+/// Production idle grace after audio stops with no loaded track before terminating the helper.
+pub const HELPER_IDLE_GRACE: Duration = Duration::from_secs(8);
+/// Production grace for a loaded/paused track after audio stops.
+pub const HELPER_PAUSE_GRACE: Duration = Duration::from_secs(30);
+/// Production refresh cadence for the helper's measured memory while active.
+pub const HELPER_MEMORY_REFRESH: Duration = Duration::from_secs(5);
+/// Base retry delay after a health check or helper start failure.
+pub const HELPER_BACKOFF_BASE: Duration = Duration::from_secs(1);
+/// Failed starts before Browser & System Media is marked unavailable on this macOS version.
+pub const HELPER_MAX_HEALTH_ATTEMPTS: u32 = 3;
+/// Hard timeout for the adapter health check (`test`).
+pub const ADAPTER_HEALTH_TIMEOUT: Duration = Duration::from_secs(2);
+/// Hard timeout for a one-shot `get`.
+pub const ADAPTER_GET_TIMEOUT: Duration = Duration::from_secs(8);
+/// Notch-open probe budget: recovery must beat the 1.5 s recognition target.
+pub const ADAPTER_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+/// How long a helper started purely from audio may wait for a real now-playing track.
+pub const HELPER_CONFIRM_TIMEOUT: Duration = Duration::from_secs(4);
+/// Minimum spacing between notch-open probes while the helper is idle.
+const PROBE_THROTTLE: Duration = Duration::from_secs(1);
+/// Hard cap on adapter error text retained in Settings.
+const ADAPTER_ERROR_MAX_CHARS: usize = 180;
+/// Resource directory name inside `Glance.app/Contents/Resources`.
+pub const ADAPTER_RESOURCE_DIR: &str = "MediaRemoteAdapter";
+
+/// A tiny watchdog that re-parents to launchd when Glance exits and then terminates the
+/// adapter. `getppid` avoids relying on signal delivery or waitable zombies.
+const PARENT_DEATH_WATCHDOG: &str = r#"my ($parent, $child) = @ARGV;
+$SIG{TERM} = sub { exit 0 };
+$SIG{INT} = sub { exit 0 };
+while (getppid() == $parent) {
+    if (!kill 0, $child) { exit 0; }
+    select undef, undef, undef, 0.5;
+}
+kill 'TERM', $child;
+select undef, undef, undef, 0.75;
+kill 'KILL', $child;
+exit 0;
+"#;
+
+type UpdateSink = Arc<dyn Fn(MediaUpdate) + Send + Sync>;
+
+/// Resolved locations of the vendored adapter script, framework, and entitlement
+/// test client used by the `test` health check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdapterPaths {
+    pub script: PathBuf,
+    pub framework: PathBuf,
+    pub test_client: PathBuf,
+}
+
+impl AdapterPaths {
+    pub fn new(root: impl AsRef<Path>) -> Self {
+        let root = root.as_ref();
+        Self {
+            script: root.join("mediaremote-adapter.pl"),
+            framework: root.join("MediaRemoteAdapter.framework"),
+            test_client: root.join("MediaRemoteAdapterTestClient"),
+        }
+    }
+
+    /// Finds the adapter in the app bundle, an explicit test override, or the repo vendor
+    /// directory when running an unbundled development build.
+    pub fn bundled() -> Option<Self> {
+        if let Some(dir) = std::env::var_os("GLANCE_MEDIAREMOTE_ADAPTER_DIR") {
+            let paths = Self::new(dir);
+            if paths.is_complete() {
+                return Some(paths);
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        if let Some(resource_dir) = bundled_resource_dir() {
+            let paths = Self::new(resource_dir.join(ADAPTER_RESOURCE_DIR));
+            if paths.is_complete() {
+                return Some(paths);
+            }
+        }
+
+        let mut candidates = Vec::new();
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd);
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(parent) = exe.parent()
+        {
+            candidates.push(parent.to_path_buf());
+        }
+        for base in candidates {
+            for ancestor in base.ancestors().take(8) {
+                let paths = Self::new(ancestor.join("vendor").join("mediaremote-adapter"));
+                if paths.is_complete() {
+                    return Some(paths);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.script.is_file()
+            && self.framework.join("MediaRemoteAdapter").exists()
+            && self.test_client.is_file()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn bundled_resource_dir() -> Option<PathBuf> {
+    use objc2::rc::autoreleasepool;
+    use objc2_foundation::NSBundle;
+
+    autoreleasepool(|_| {
+        let bundle = NSBundle::mainBundle();
+        let url = bundle.resourceURL()?;
+        let path = url.path()?;
+        Some(PathBuf::from(path.to_string()))
+    })
+}
+
+/// Adapter lifecycle timings. Tests use shorter values; production uses the spec defaults.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HelperTimings {
+    pub sustained_output: Duration,
+    /// Stop delay with no loaded track.
+    pub idle_grace: Duration,
+    /// Keep-alive for a loaded (usually paused) track.
+    pub pause_grace: Duration,
+    /// How often the active helper's measured memory is refreshed.
+    pub memory_refresh: Duration,
+    /// Base delay for health/start retries (doubled per attempt).
+    pub backoff_base: Duration,
+    /// Failed starts before failing closed.
+    pub max_health_attempts: u32,
+    /// Budget for a notch-open now-playing probe.
+    pub probe_timeout: Duration,
+    /// An audio-started helper must deliver a real track within this window.
+    pub confirm_timeout: Duration,
+}
+
+impl Default for HelperTimings {
+    fn default() -> Self {
+        Self {
+            sustained_output: HELPER_SUSTAINED_OUTPUT,
+            idle_grace: HELPER_IDLE_GRACE,
+            pause_grace: HELPER_PAUSE_GRACE,
+            memory_refresh: HELPER_MEMORY_REFRESH,
+            backoff_base: HELPER_BACKOFF_BASE,
+            max_health_attempts: HELPER_MAX_HEALTH_ATTEMPTS,
+            probe_timeout: ADAPTER_PROBE_TIMEOUT,
+            confirm_timeout: HELPER_CONFIRM_TIMEOUT,
+        }
+    }
+}
+
+/// One bounded adapter process result, stamped with its spawn instant.
+struct AdapterRun {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    captured_at: Instant,
+}
+
+/// One-shot adapter health check (`test`). Runs off-main; callers own the thread.
+pub fn health_check(paths: &AdapterPaths) -> Result<(), String> {
+    if !paths.is_complete() {
+        return Err("adapter files are missing from the app bundle".to_string());
+    }
+    let mut command = perl_command(paths);
+    command.arg(&paths.test_client);
+    command.arg("test");
+    let output = run_with_timeout(command, ADAPTER_HEALTH_TIMEOUT)?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(command_error("health check", &output.stderr))
+    }
+}
+
+/// Reads one bounded Now Playing snapshot (`get`) for live verification.
+pub fn probe_now_playing(paths: &AdapterPaths) -> Result<AdapterNowPlaying, String> {
+    probe_now_playing_with_timeout(paths, ADAPTER_GET_TIMEOUT)
+}
+
+/// Reads one bounded Now Playing snapshot with an explicit budget.
+pub fn probe_now_playing_with_timeout(
+    paths: &AdapterPaths,
+    timeout: Duration,
+) -> Result<AdapterNowPlaying, String> {
+    if !paths.is_complete() {
+        return Err("adapter files are missing from the app bundle".to_string());
+    }
+    let mut command = perl_command(paths);
+    command.arg("get");
+    let output = run_with_timeout(command, timeout)?;
+    if !output.status.success() {
+        return Err(command_error("get", &output.stderr));
+    }
+    if output.stdout.len() > ADAPTER_MAX_LINE_BYTES {
+        return Err("adapter get output exceeded the bounded line limit".to_string());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // The local spawn instant is the capture anchor: process runtime is playback age,
+    // not an unknown amount of unaccounted drift.
+    match parse_adapter_line_at(stdout.trim(), output.captured_at) {
+        AdapterEvent::Snapshot(snapshot) => Ok(*snapshot),
+        AdapterEvent::Cleared => Err("adapter reports no active now-playing session".to_string()),
+        AdapterEvent::Ignored => {
+            Err("adapter returned a malformed now-playing payload".to_string())
+        }
+    }
+}
+
+fn perl_command(paths: &AdapterPaths) -> Command {
+    let mut command = Command::new("/usr/bin/perl");
+    command
+        .arg(&paths.script)
+        .arg(&paths.framework)
+        .stdin(Stdio::null());
+    command
+}
+
+/// Runs a one-shot adapter command with a hard timeout while draining both pipes.
+///
+/// A `get` payload can carry artwork and easily exceed the OS pipe buffer. Reading only
+/// after exit would deadlock the child and turn every artwork-bearing probe into a
+/// timeout, so both pipes get bounded drain readers for the lifetime of the process.
+fn run_with_timeout(mut command: Command, timeout: Duration) -> Result<AdapterRun, String> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let captured_at = Instant::now();
+    let mut child = command
+        .spawn()
+        .map_err(|err| format!("failed to launch adapter: {err}"))?;
+    let Some(watchdog) = spawn_parent_death_watchdog(child.id()) else {
+        drop(child.kill());
+        drop(child.wait());
+        return Err("failed to start adapter parent-death watchdog".to_string());
+    };
+    let mut watchdog = Some(watchdog);
+    let Some(stdout) = child.stdout.take() else {
+        drop(child.kill());
+        drop(child.wait());
+        stop_watchdog(&mut watchdog);
+        return Err("adapter process has no stdout pipe".to_string());
+    };
+    let Some(stderr) = child.stderr.take() else {
+        drop(child.kill());
+        drop(child.wait());
+        stop_watchdog(&mut watchdog);
+        return Err("adapter process has no stderr pipe".to_string());
+    };
+    let mut readers = Vec::with_capacity(2);
+    for (pipe, cap) in [
+        (
+            Box::new(stdout) as Box<dyn Read + Send>,
+            ADAPTER_MAX_LINE_BYTES,
+        ),
+        (Box::new(stderr), ADAPTER_ERROR_MAX_CHARS * 4),
+    ] {
+        match spawn_bounded_drain(pipe, cap) {
+            Ok(reader) => readers.push(reader),
+            Err(err) => {
+                drop(child.kill());
+                drop(child.wait());
+                stop_watchdog(&mut watchdog);
+                join_drains(readers);
+                return Err(format!("failed to start adapter output drain: {err}"));
+            }
+        }
+    }
+
+    let deadline = captured_at + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                stop_watchdog(&mut watchdog);
+                let (stdout, stderr) = join_drains(readers);
+                return Ok(AdapterRun {
+                    status,
+                    stdout,
+                    stderr,
+                    captured_at,
+                });
+            }
+            Ok(None) if Instant::now() >= deadline => {
+                drop(child.kill());
+                drop(child.wait());
+                stop_watchdog(&mut watchdog);
+                join_drains(readers);
+                return Err("adapter timed out".to_string());
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+            Err(err) => {
+                drop(child.kill());
+                drop(child.wait());
+                stop_watchdog(&mut watchdog);
+                join_drains(readers);
+                return Err(format!("failed to wait for adapter: {err}"));
+            }
+        }
+    }
+}
+
+fn spawn_bounded_drain(
+    mut pipe: Box<dyn Read + Send>,
+    cap: usize,
+) -> io::Result<JoinHandle<Vec<u8>>> {
+    thread::Builder::new()
+        .name("glance-media-probe-drain".into())
+        .spawn(move || {
+            let mut retained = Vec::new();
+            let mut buf = [0u8; 8 * 1024];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        let remaining = cap.saturating_sub(retained.len());
+                        if remaining > 0 {
+                            retained.extend_from_slice(&buf[..read.min(remaining)]);
+                        }
+                        // Keep draining past the cap so the child never blocks on a full pipe.
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            retained
+        })
+}
+
+fn join_drains(readers: Vec<JoinHandle<Vec<u8>>>) -> (Vec<u8>, Vec<u8>) {
+    let mut outputs = readers
+        .into_iter()
+        .map(|reader| reader.join().unwrap_or_else(|_| Vec::new()));
+    (
+        outputs.next().unwrap_or_default(),
+        outputs.next().unwrap_or_default(),
+    )
+}
+
+/// Spawns the parent-death watchdog for one adapter process.
+fn spawn_parent_death_watchdog(child_pid: u32) -> Option<Child> {
+    use std::os::unix::process::CommandExt as _;
+
+    Command::new("/usr/bin/perl")
+        .arg("-e")
+        .arg(PARENT_DEATH_WATCHDOG)
+        .arg(std::process::id().to_string())
+        .arg(child_pid.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // Its own group keeps the watchdog alive when only the app's process group is
+        // signalled; it then re-parents and cleans up the adapter.
+        .process_group(0)
+        .spawn()
+        .ok()
+}
+
+fn stop_watchdog(watchdog: &mut Option<Child>) {
+    if let Some(mut watchdog) = watchdog.take() {
+        drop(watchdog.kill());
+        drop(watchdog.wait());
+    }
+}
+
+fn command_error(stage: &str, stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let text = text.trim();
+    let text = if text.is_empty() {
+        "no error output"
+    } else {
+        text
+    };
+    let bounded: String = text.chars().take(ADAPTER_ERROR_MAX_CHARS).collect();
+    format!("adapter {stage} failed: {bounded}")
+}
+
+enum Msg {
+    OutputActive(bool),
+    Reader(ReaderEvent),
+    ProbeNowPlaying,
+    Enable,
+    Disable,
+    Stop,
+}
+
+enum ReaderEvent {
+    Snapshot(AdapterEvent),
+    Failed(String),
+    Ended,
+}
+
+enum LineRead {
+    Line(Vec<u8>),
+    Oversized,
+    Eof,
+}
+
+/// Adapter-side artwork delivery state shared by the supervisor loop and async fetches.
+#[derive(Default)]
+struct ArtworkState {
+    current: Option<MediaIdentity>,
+    dedupe: ArtworkDeliveryDedupe,
+    request: Option<(MediaIdentity, String, Instant)>,
+}
+
+/// Retry a failed/slow URL cover after this long without adding a timer.
+const ARTWORK_URL_RETRY: Duration = Duration::from_secs(30);
+
+struct Shared {
+    paths: Option<AdapterPaths>,
+    timings: HelperTimings,
+    sink: UpdateSink,
+    enabled: AtomicBool,
+    stopping: AtomicBool,
+    status: Mutex<MediaHelperInfo>,
+    tx: Sender<Msg>,
+    failed_os: Mutex<Option<String>>,
+    last_probe: Mutex<Option<Instant>>,
+    artwork: Mutex<ArtworkState>,
+}
+
+impl Shared {
+    fn set_status(&self, info: MediaHelperInfo) {
+        let changed = match self.status.lock() {
+            Ok(mut status) => {
+                if *status == info {
+                    false
+                } else {
+                    *status = info.clone();
+                    true
+                }
+            }
+            Err(_) => false,
+        };
+        if changed {
+            (self.sink)(MediaUpdate::HelperStatus(info));
+        }
+    }
+
+    fn current_status(&self) -> MediaHelperInfo {
+        self.status
+            .lock()
+            .map(|status| status.clone())
+            .unwrap_or_default()
+    }
+
+    fn clear_failure(&self) {
+        if let Ok(mut failed) = self.failed_os.lock() {
+            *failed = None;
+        }
+    }
+
+    fn fail(&self, reason: impl Into<String>) {
+        if let Ok(mut failed) = self.failed_os.lock() {
+            *failed = Some(current_os_version());
+        }
+        self.set_status(MediaHelperInfo::unavailable(reason, None));
+    }
+
+    fn can_probe_now(&self) -> bool {
+        let Ok(mut last) = self.last_probe.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        if last.is_some_and(|last| now.duration_since(last) < PROBE_THROTTLE) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
+
+    fn set_current_identity(&self, identity: &MediaIdentity) {
+        if let Ok(mut artwork) = self.artwork.lock() {
+            artwork.current = Some(identity.clone());
+        }
+    }
+
+    fn is_current_identity(&self, identity: &MediaIdentity) -> bool {
+        self.artwork
+            .lock()
+            .is_ok_and(|artwork| artwork.current.as_ref() == Some(identity))
+    }
+
+    fn deliver_artwork(&self, identity: &MediaIdentity, artwork: DecodedArtwork) {
+        let should_send = self
+            .artwork
+            .lock()
+            .is_ok_and(|mut state| state.dedupe.should_send(identity, artwork.fingerprint));
+        if should_send {
+            (self.sink)(MediaUpdate::Artwork(artwork));
+        }
+    }
+
+    fn should_request_artwork(&self, identity: &MediaIdentity, url: &str) -> bool {
+        let Ok(mut state) = self.artwork.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        if state
+            .request
+            .as_ref()
+            .is_some_and(|(last_id, last_url, at)| {
+                last_id == identity
+                    && last_url == url
+                    && now.duration_since(*at) < ARTWORK_URL_RETRY
+            })
+        {
+            return false;
+        }
+        state.request = Some((identity.clone(), url.to_string(), now));
+        true
+    }
+
+    fn reset_artwork(&self) {
+        if let Ok(mut artwork) = self.artwork.lock() {
+            *artwork = ArtworkState::default();
+        }
+    }
+}
+
+/// Lazy helper supervisor. Construction never spawns the adapter; the process starts
+/// only after sustained non-system audio output is reported by CoreAudio.
+pub struct SystemMediaSupervisor {
+    shared: Arc<Shared>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+    receiver: Mutex<Option<Receiver<Msg>>>,
+    audio: Mutex<Option<AudioActivityMonitor>>,
+    audio_trigger: bool,
+}
+
+impl SystemMediaSupervisor {
+    pub fn new(
+        enabled: bool,
+        paths: Option<AdapterPaths>,
+        timings: HelperTimings,
+        sink: UpdateSink,
+    ) -> Self {
+        Self::create(enabled, paths, timings, sink, true)
+    }
+
+    /// Deterministic construction for tests and harnesses: the CoreAudio listener is not
+    /// installed, so callers must inject transitions with [`Self::on_audio_output`].
+    pub fn new_injected(
+        enabled: bool,
+        paths: Option<AdapterPaths>,
+        timings: HelperTimings,
+        sink: UpdateSink,
+    ) -> Self {
+        Self::create(enabled, paths, timings, sink, false)
+    }
+
+    fn create(
+        enabled: bool,
+        paths: Option<AdapterPaths>,
+        timings: HelperTimings,
+        sink: UpdateSink,
+        audio_trigger: bool,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let shared = Arc::new(Shared {
+            paths,
+            timings,
+            sink,
+            enabled: AtomicBool::new(enabled),
+            stopping: AtomicBool::new(false),
+            status: Mutex::new(if enabled {
+                MediaHelperInfo::idle()
+            } else {
+                MediaHelperInfo::disabled()
+            }),
+            tx,
+            failed_os: Mutex::new(None),
+            last_probe: Mutex::new(None),
+            artwork: Mutex::new(ArtworkState::default()),
+        });
+        let supervisor = Self {
+            shared,
+            thread: Mutex::new(None),
+            receiver: Mutex::new(Some(rx)),
+            audio: Mutex::new(None),
+            audio_trigger,
+        };
+        if enabled {
+            supervisor.ensure_thread();
+            supervisor.install_audio_monitor();
+            if supervisor.shared.paths.is_none() {
+                supervisor
+                    .shared
+                    .fail("adapter not found in the app bundle");
+            }
+        }
+        supervisor
+    }
+
+    /// Spawns the event-driven supervisor thread lazily on first enable; a disabled
+    /// install keeps zero helper threads alive.
+    fn ensure_thread(&self) {
+        if self.thread.lock().is_ok_and(|thread| thread.is_some()) {
+            return;
+        }
+        let receiver = self
+            .receiver
+            .lock()
+            .ok()
+            .and_then(|mut receiver| receiver.take());
+        let Some(receiver) = receiver else {
+            return;
+        };
+        let shared = Arc::clone(&self.shared);
+        match thread::Builder::new()
+            .name("glance-media-adapter".into())
+            .spawn(move || run_supervisor(shared, receiver))
+        {
+            Ok(thread) => {
+                if let Ok(mut slot) = self.thread.lock() {
+                    *slot = Some(thread);
+                }
+            }
+            Err(_) => {
+                self.shared.fail("failed to start media helper supervisor");
+            }
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.shared.enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn status(&self) -> MediaHelperInfo {
+        self.shared.current_status()
+    }
+
+    /// Starts/stops the event-driven audio watcher without ever starting the helper
+    /// unless audio output is actually detected.
+    pub fn set_enabled(&self, enabled: bool) {
+        if self.shared.enabled.swap(enabled, Ordering::Relaxed) == enabled {
+            return;
+        }
+        if enabled {
+            self.shared.clear_failure();
+            self.shared.set_status(MediaHelperInfo::idle());
+            if self.shared.paths.is_none() {
+                self.shared.fail("adapter not found in the app bundle");
+            } else {
+                self.ensure_thread();
+                self.install_audio_monitor();
+                drop(self.shared.tx.send(Msg::Enable));
+            }
+        } else {
+            drop(self.shared.tx.send(Msg::Disable));
+            self.shared.reset_artwork();
+            if let Ok(mut audio) = self.audio.lock() {
+                *audio = None;
+            }
+            self.shared.set_status(MediaHelperInfo::disabled());
+        }
+    }
+
+    fn install_audio_monitor(&self) {
+        if !self.audio_trigger {
+            return;
+        }
+        if self.audio.lock().is_ok_and(|audio| audio.is_some()) {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        let sink = Arc::new(move |active: bool| {
+            if shared.enabled.load(Ordering::Relaxed) {
+                drop(shared.tx.send(Msg::OutputActive(active)));
+            }
+        });
+        let monitor = AudioActivityMonitor::install(sink);
+        match monitor {
+            Some(monitor) => {
+                if let Ok(mut audio) = self.audio.lock() {
+                    *audio = Some(monitor);
+                }
+            }
+            None => self
+                .shared
+                .fail("CoreAudio audio-activity listener is unavailable"),
+        }
+    }
+
+    /// Test/independent-integration seam: inject a CoreAudio activity transition.
+    pub fn on_audio_output(&self, active: bool) {
+        if self.shared.enabled.load(Ordering::Relaxed) {
+            drop(self.shared.tx.send(Msg::OutputActive(active)));
+        }
+    }
+
+    /// Notch-open/wake probe: recovers a track even when the audio watcher missed its start.
+    pub fn probe_now_playing(&self) {
+        if self.shared.enabled.load(Ordering::Relaxed) {
+            drop(self.shared.tx.send(Msg::ProbeNowPlaying));
+        }
+    }
+
+    pub fn shutdown(&self) {
+        self.shared.stopping.store(true, Ordering::SeqCst);
+        drop(self.shared.tx.send(Msg::Stop));
+        if let Ok(mut audio) = self.audio.lock() {
+            *audio = None;
+        }
+        let thread = self.thread.lock().ok().and_then(|mut thread| thread.take());
+        if let Some(thread) = thread
+            && thread.join().is_err()
+        {
+            // Supervisor thread exited abnormally; teardown continues.
+        }
+        if let Ok(mut receiver) = self.receiver.lock() {
+            *receiver = None;
+        }
+    }
+}
+
+impl Drop for SystemMediaSupervisor {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+enum SustainedOutcome {
+    Start { probe: bool },
+    Cancelled,
+    Stopped,
+}
+
+fn run_supervisor(shared: Arc<Shared>, rx: Receiver<Msg>) {
+    let mut session = MediaSession::with_max_health_attempts(
+        shared.enabled.load(Ordering::Relaxed),
+        shared.timings.max_health_attempts,
+    );
+    loop {
+        if shared.stopping.load(Ordering::Relaxed) {
+            return;
+        }
+        match session.phase() {
+            MediaSessionPhase::Stopped { .. } => {
+                let msg = match rx.recv() {
+                    Ok(msg) => msg,
+                    Err(_) => return,
+                };
+                match msg {
+                    Msg::Enable => {
+                        session.handle(MediaSessionEvent::Enabled);
+                        shared.set_status(idle_status(&shared));
+                    }
+                    Msg::Disable => {
+                        session.handle(MediaSessionEvent::Disabled);
+                        shared.set_status(MediaHelperInfo::disabled());
+                    }
+                    Msg::Stop => {
+                        session.handle(MediaSessionEvent::Shutdown);
+                        shared.set_status(idle_status(&shared));
+                        return;
+                    }
+                    Msg::OutputActive(_) | Msg::ProbeNowPlaying | Msg::Reader(_) => {}
+                }
+            }
+            MediaSessionPhase::Idle => {
+                let msg = match rx.recv() {
+                    Ok(msg) => msg,
+                    Err(_) => return,
+                };
+                match msg {
+                    Msg::OutputActive(active) => {
+                        if !active {
+                            session.handle(MediaSessionEvent::AudioOutput { active: false });
+                            continue;
+                        }
+                        session.handle(MediaSessionEvent::AudioOutput { active: true });
+                        match wait_for_sustained(&shared, &rx, &mut session) {
+                            SustainedOutcome::Start { probe } => {
+                                let found = probe && probe_session(&shared, &mut session);
+                                if found {
+                                    begin_helper_session(&shared, &rx, &mut session, true);
+                                } else {
+                                    session.handle(MediaSessionEvent::AudioSustained);
+                                    begin_helper_session(&shared, &rx, &mut session, false);
+                                }
+                            }
+                            SustainedOutcome::Cancelled | SustainedOutcome::Stopped => {}
+                        }
+                    }
+                    Msg::ProbeNowPlaying => {
+                        if shared.can_probe_now() && probe_session(&shared, &mut session) {
+                            begin_helper_session(&shared, &rx, &mut session, true);
+                        }
+                    }
+                    Msg::Enable => {
+                        session.handle(MediaSessionEvent::Enabled);
+                        shared.set_status(idle_status(&shared));
+                    }
+                    Msg::Disable => {
+                        session.handle(MediaSessionEvent::Disabled);
+                        shared.set_status(MediaHelperInfo::disabled());
+                    }
+                    Msg::Stop => {
+                        session.handle(MediaSessionEvent::Shutdown);
+                        shared.set_status(idle_status(&shared));
+                        return;
+                    }
+                    Msg::Reader(_) => {}
+                }
+            }
+            MediaSessionPhase::Probing => {
+                // A probe runs synchronously in `Idle`; this only covers a re-entrant
+                // event that left the phase probing. Resolve it as a miss.
+                session.handle(MediaSessionEvent::ProbeFinished { found: false });
+                shared.set_status(idle_status(&shared));
+            }
+            MediaSessionPhase::Backoff { attempt } => {
+                let delay = backoff_delay(&shared.timings, attempt);
+                match rx.recv_timeout(delay) {
+                    Err(RecvTimeoutError::Timeout) => {
+                        let effects = session.handle(MediaSessionEvent::RetryElapsed);
+                        if actions_contain(&effects, MediaSessionAction::StartHelper) {
+                            begin_helper_session(&shared, &rx, &mut session, false);
+                        }
+                    }
+                    Ok(Msg::Disable) => {
+                        session.handle(MediaSessionEvent::Disabled);
+                        shared.set_status(MediaHelperInfo::disabled());
+                    }
+                    Ok(Msg::Stop) => {
+                        session.handle(MediaSessionEvent::Shutdown);
+                        shared.set_status(idle_status(&shared));
+                        return;
+                    }
+                    Ok(Msg::Enable) => {
+                        session.handle(MediaSessionEvent::Enabled);
+                    }
+                    Ok(Msg::OutputActive(active)) => {
+                        session.handle(MediaSessionEvent::AudioOutput { active });
+                    }
+                    Ok(Msg::ProbeNowPlaying) | Ok(Msg::Reader(_)) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+            }
+            MediaSessionPhase::Active { .. } | MediaSessionPhase::Grace { .. } => {
+                // Defensive: an active phase means a helper should exist. If a previous
+                // loop returned without moving the session (e.g. an interrupted start),
+                // start one now rather than spinning on an empty phase.
+                begin_helper_session(&shared, &rx, &mut session, false);
+            }
+        }
+    }
+}
+
+fn wait_for_sustained(
+    shared: &Arc<Shared>,
+    rx: &Receiver<Msg>,
+    session: &mut MediaSession,
+) -> SustainedOutcome {
+    let deadline = Instant::now() + shared.timings.sustained_output;
+    let mut probe = false;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return SustainedOutcome::Start { probe };
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(Msg::OutputActive(active)) => {
+                let effects = session.handle(MediaSessionEvent::AudioOutput { active });
+                if !active {
+                    drop(effects);
+                    return SustainedOutcome::Cancelled;
+                }
+            }
+            Ok(Msg::ProbeNowPlaying) => probe = true,
+            Ok(Msg::Disable) => {
+                session.handle(MediaSessionEvent::Disabled);
+                shared.set_status(MediaHelperInfo::disabled());
+                return SustainedOutcome::Stopped;
+            }
+            Ok(Msg::Stop) => {
+                session.handle(MediaSessionEvent::Shutdown);
+                shared.set_status(idle_status(shared));
+                return SustainedOutcome::Stopped;
+            }
+            Ok(Msg::Enable) => {
+                session.handle(MediaSessionEvent::Enabled);
+            }
+            Ok(Msg::Reader(_)) => {}
+            Err(RecvTimeoutError::Timeout) => return SustainedOutcome::Start { probe },
+            Err(RecvTimeoutError::Disconnected) => return SustainedOutcome::Stopped,
+        }
+    }
+}
+
+/// Runs one notch-open now-playing probe. Returns `true` when it found a track and the
+/// session moved to an active phase ready for the stream helper.
+fn probe_session(shared: &Arc<Shared>, session: &mut MediaSession) -> bool {
+    if !matches!(session.phase(), MediaSessionPhase::Idle) {
+        return false;
+    }
+    let effects = session.handle(MediaSessionEvent::NotchProbe);
+    if !actions_contain(&effects, MediaSessionAction::ProbeNowPlaying) {
+        return false;
+    }
+    let Some(paths) = shared.paths.clone() else {
+        session.handle(MediaSessionEvent::ProbeFinished { found: false });
+        shared.set_status(shared.current_status());
+        return false;
+    };
+    shared.set_status(MediaHelperInfo::probing());
+    match probe_now_playing_with_timeout(&paths, shared.timings.probe_timeout) {
+        Ok(snapshot) => {
+            let playing = snapshot.track.playback_state == PlaybackState::Playing;
+            deliver_snapshot(shared, snapshot);
+            session.handle(MediaSessionEvent::ProbeFinished { found: true });
+            session.handle(MediaSessionEvent::Snapshot { playing });
+            if !playing && !session.audio_active() {
+                // A paused probe result gets the bounded pause grace immediately. A playing
+                // one stays live without a grace; CoreAudio/stream pause events end it.
+                let _ = session.handle(MediaSessionEvent::AudioOutput { active: false });
+            }
+            true
+        }
+        Err(_reason) => {
+            session.handle(MediaSessionEvent::ProbeFinished { found: false });
+            shared.set_status(idle_status(shared));
+            false
+        }
+    }
+}
+
+fn begin_helper_session(
+    shared: &Arc<Shared>,
+    rx: &Receiver<Msg>,
+    session: &mut MediaSession,
+    skip_health_check: bool,
+) {
+    let Some(paths) = shared.paths.clone() else {
+        let effects = session.handle(MediaSessionEvent::HealthCheckFailed);
+        finish_start_failure(
+            shared,
+            &effects,
+            "adapter not found in the app bundle".to_string(),
+        );
+        return;
+    };
+    shared.set_status(MediaHelperInfo::starting());
+    if !skip_health_check && let Err(reason) = health_check(&paths) {
+        let effects = session.handle(MediaSessionEvent::HealthCheckFailed);
+        finish_start_failure(shared, &effects, reason);
+        return;
+    }
+    shared.clear_failure();
+    if !shared.enabled.load(Ordering::Relaxed) {
+        session.handle(MediaSessionEvent::Disabled);
+        shared.set_status(MediaHelperInfo::disabled());
+        return;
+    }
+
+    let mut command = perl_command(&paths);
+    command
+        .arg("stream")
+        .arg("--no-diff")
+        .arg("--debounce=250")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            let effects = session.handle(MediaSessionEvent::HelperExited);
+            finish_start_failure(
+                shared,
+                &effects,
+                format!("failed to launch adapter stream: {err}"),
+            );
+            return;
+        }
+    };
+    let helper_pid = child.id();
+    let Some(watchdog) = spawn_parent_death_watchdog(helper_pid) else {
+        drop(child.kill());
+        drop(child.wait());
+        let effects = session.handle(MediaSessionEvent::HelperExited);
+        finish_start_failure(
+            shared,
+            &effects,
+            "failed to start adapter parent-death watchdog".to_string(),
+        );
+        return;
+    };
+    let mut watchdog = Some(watchdog);
+    let Some(stdout) = child.stdout.take() else {
+        drop(child.kill());
+        drop(child.wait());
+        stop_watchdog(&mut watchdog);
+        let effects = session.handle(MediaSessionEvent::HelperExited);
+        finish_start_failure(
+            shared,
+            &effects,
+            "adapter stream has no stdout pipe".to_string(),
+        );
+        return;
+    };
+    let reader_tx = shared.tx.clone();
+    let reader = match thread::Builder::new()
+        .name("glance-media-adapter-reader".into())
+        .spawn(move || read_adapter_stream(stdout, reader_tx))
+    {
+        Ok(reader) => reader,
+        Err(err) => {
+            drop(child.kill());
+            drop(child.wait());
+            stop_watchdog(&mut watchdog);
+            let effects = session.handle(MediaSessionEvent::HelperExited);
+            finish_start_failure(
+                shared,
+                &effects,
+                format!("failed to start adapter reader: {err}"),
+            );
+            return;
+        }
+    };
+
+    session.handle(MediaSessionEvent::HelperStarted);
+    shared.set_status(MediaHelperInfo::active_unmeasured());
+    run_helper_session_loop(shared, rx, session, child, reader, watchdog);
+}
+
+fn run_helper_session_loop(
+    shared: &Arc<Shared>,
+    rx: &Receiver<Msg>,
+    session: &mut MediaSession,
+    mut child: Child,
+    reader: JoinHandle<()>,
+    mut watchdog: Option<Child>,
+) {
+    let helper_pid = child.id();
+    let watchdog_pid = watchdog.as_ref().map(Child::id);
+    let mut grace_deadline = session.grace_kind().map(|kind| {
+        let delay = match kind {
+            MediaGraceKind::Pause => shared.timings.pause_grace,
+            MediaGraceKind::Idle => shared.timings.idle_grace,
+        };
+        Instant::now() + delay
+    });
+    let mut stop_for_grace = false;
+    let mut failure: Option<String> = None;
+    let memory_refresh = shared.timings.memory_refresh.max(Duration::from_millis(50));
+    let mut next_memory_sample = Instant::now() + memory_refresh;
+    let mut measured_memory = false;
+    let mut had_snapshot = false;
+    let mut confirm_deadline = Some(Instant::now() + shared.timings.confirm_timeout);
+
+    loop {
+        let grace_wait = grace_deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or(Duration::from_secs(3_600));
+        let confirm_wait = confirm_deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or(Duration::from_secs(3_600));
+        let memory_wait = next_memory_sample.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(grace_wait.min(confirm_wait).min(memory_wait)) {
+            Ok(Msg::OutputActive(active)) => {
+                let effects = session.handle(MediaSessionEvent::AudioOutput { active });
+                apply_session_effects(
+                    &effects,
+                    &shared.timings,
+                    &mut grace_deadline,
+                    &mut stop_for_grace,
+                );
+            }
+            Ok(Msg::ProbeNowPlaying) | Ok(Msg::Enable) => {}
+            Ok(Msg::Reader(ReaderEvent::Snapshot(event))) => match event {
+                AdapterEvent::Snapshot(snapshot) => {
+                    let snapshot = *snapshot;
+                    let playing = snapshot.track.playback_state == PlaybackState::Playing;
+                    deliver_snapshot(shared, snapshot);
+                    had_snapshot = true;
+                    confirm_deadline = None;
+                    let effects = session.handle(MediaSessionEvent::Snapshot { playing });
+                    apply_session_effects(
+                        &effects,
+                        &shared.timings,
+                        &mut grace_deadline,
+                        &mut stop_for_grace,
+                    );
+                    if !measured_memory {
+                        // The helper has loaded the framework and read a real snapshot,
+                        // so its footprint now reflects the streaming process rather
+                        // than the ~0.1 MB resident immediately after fork/exec.
+                        measured_memory = true;
+                        sample_helper_memory(shared, helper_pid, watchdog_pid);
+                        next_memory_sample = Instant::now() + memory_refresh;
+                    }
+                }
+                AdapterEvent::Cleared => {
+                    if had_snapshot {
+                        // A helper that starts and immediately reports no session did not
+                        // own the current cover; only a clear after this helper delivered a
+                        // track is a real source clear. This keeps covers across restarts.
+                        had_snapshot = false;
+                        shared.reset_artwork();
+                        let effects = session.handle(MediaSessionEvent::TrackCleared);
+                        apply_session_effects(
+                            &effects,
+                            &shared.timings,
+                            &mut grace_deadline,
+                            &mut stop_for_grace,
+                        );
+                        shared.sink_ref()(MediaUpdate::Cleared {
+                            provider: MediaProvider::MediaRemote,
+                        });
+                    }
+                }
+                AdapterEvent::Ignored => {}
+            },
+            Ok(Msg::Reader(ReaderEvent::Failed(reason))) => {
+                failure = Some(reason);
+                break;
+            }
+            Ok(Msg::Reader(ReaderEvent::Ended)) => {
+                failure = Some("adapter stream ended unexpectedly".to_string());
+                break;
+            }
+            Ok(Msg::Disable) => {
+                stop_helper(&mut child, reader, &mut watchdog);
+                session.handle(MediaSessionEvent::Disabled);
+                shared.set_status(MediaHelperInfo::disabled());
+                shared.reset_artwork();
+                if had_snapshot {
+                    shared.sink_ref()(MediaUpdate::Cleared {
+                        provider: MediaProvider::MediaRemote,
+                    });
+                }
+                return;
+            }
+            Ok(Msg::Stop) => {
+                stop_helper(&mut child, reader, &mut watchdog);
+                session.handle(MediaSessionEvent::Shutdown);
+                shared.set_status(idle_status(shared));
+                shared.reset_artwork();
+                return;
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let now = Instant::now();
+                if now >= next_memory_sample {
+                    // Covers adapters that stay active without a now-playing snapshot,
+                    // and keeps the Settings value honest while media is playing.
+                    measured_memory = true;
+                    sample_helper_memory(shared, helper_pid, watchdog_pid);
+                    next_memory_sample = now + memory_refresh;
+                }
+                if confirm_deadline.is_some_and(|deadline| now >= deadline) {
+                    let effects = session.handle(MediaSessionEvent::NoTrackTimeout);
+                    apply_session_effects(
+                        &effects,
+                        &shared.timings,
+                        &mut grace_deadline,
+                        &mut stop_for_grace,
+                    );
+                    confirm_deadline = None;
+                }
+                if grace_deadline.is_some_and(|deadline| now >= deadline) {
+                    let effects = session.handle(MediaSessionEvent::GraceElapsed);
+                    apply_session_effects(
+                        &effects,
+                        &shared.timings,
+                        &mut grace_deadline,
+                        &mut stop_for_grace,
+                    );
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                stop_helper(&mut child, reader, &mut watchdog);
+                return;
+            }
+        }
+        if stop_for_grace {
+            break;
+        }
+    }
+
+    stop_helper(&mut child, reader, &mut watchdog);
+    if stop_for_grace {
+        // A real idle stop is not a source clear: the last track/cover stay retained for
+        // Deep Dormant/reopen and the next probe. No `Cleared` is emitted here.
+        shared.set_status(idle_status(shared));
+        return;
+    }
+    if let Some(reason) = failure {
+        if session.phase().is_active() {
+            let effects = session.handle(MediaSessionEvent::HelperExited);
+            finish_start_failure(shared, &effects, reason);
+        } else {
+            shared.set_status(MediaHelperInfo::starting());
+        }
+    }
+}
+
+fn apply_session_effects(
+    effects: &rune_core::machine::Effects<MediaSessionAction>,
+    timings: &HelperTimings,
+    grace_deadline: &mut Option<Instant>,
+    stop_for_grace: &mut bool,
+) {
+    for action in effects.clone() {
+        match action {
+            MediaSessionAction::ArmGrace { kind, .. } => {
+                let delay = match kind {
+                    MediaGraceKind::Pause => timings.pause_grace,
+                    MediaGraceKind::Idle => timings.idle_grace,
+                };
+                *grace_deadline = Some(Instant::now() + delay);
+            }
+            MediaSessionAction::CancelGrace => *grace_deadline = None,
+            MediaSessionAction::StopHelper => *stop_for_grace = true,
+            MediaSessionAction::StartHelper
+            | MediaSessionAction::ProbeNowPlaying
+            | MediaSessionAction::ScheduleRetry { .. }
+            | MediaSessionAction::MarkUnavailable => {}
+        }
+    }
+}
+
+fn actions_contain(
+    effects: &rune_core::machine::Effects<MediaSessionAction>,
+    expected: MediaSessionAction,
+) -> bool {
+    effects.clone().into_iter().any(|action| action == expected)
+}
+
+fn finish_start_failure(
+    shared: &Shared,
+    effects: &rune_core::machine::Effects<MediaSessionAction>,
+    reason: String,
+) {
+    if actions_contain(effects, MediaSessionAction::MarkUnavailable) {
+        shared.fail(reason);
+    } else {
+        shared.set_status(MediaHelperInfo::starting());
+    }
+}
+
+fn backoff_delay(timings: &HelperTimings, attempt: u32) -> Duration {
+    let exponent = attempt.saturating_sub(1).min(5);
+    timings
+        .backoff_base
+        .saturating_mul(1u32 << exponent)
+        .min(Duration::from_secs(30))
+}
+
+fn idle_status(shared: &Shared) -> MediaHelperInfo {
+    if shared.enabled.load(Ordering::Relaxed) {
+        MediaHelperInfo::idle()
+    } else {
+        MediaHelperInfo::disabled()
+    }
+}
+
+fn deliver_snapshot(shared: &Arc<Shared>, snapshot: AdapterNowPlaying) {
+    let age = snapshot.captured_at.elapsed().as_secs_f64();
+    let artwork = snapshot.artwork;
+    let artwork_url = snapshot.artwork_url;
+    let mut track = snapshot.track;
+    // The app anchors this position at its own receipt clock using `age`; the adapter's
+    // timestamp field is never carried across the boundary.
+    track.position_timestamp_secs = 0.0;
+    let identity = MediaIdentity::from_track(&track);
+    shared.set_current_identity(&identity);
+
+    // Playback always crosses the boundary first. Artwork bytes (inline or URL) are a
+    // later, independently droppable update, so a slow/unreachable cover cannot delay
+    // elapsed time or the track card.
+    shared.sink_ref()(MediaUpdate::Playback {
+        track,
+        captured_age_secs: age,
+    });
+    if let Some(artwork) = artwork {
+        shared.deliver_artwork(&identity, artwork);
+    } else if let Some(url) = artwork_url
+        && shared.should_request_artwork(&identity, &url)
+    {
+        let weak = Arc::downgrade(shared);
+        fetch_artwork_url_async(url, move |artwork| {
+            if let Some(shared) = weak.upgrade()
+                && shared.is_current_identity(&identity)
+            {
+                shared.deliver_artwork(&identity, artwork);
+            }
+        });
+    }
+}
+
+/// Starts a bounded, non-blocking HTTPS artwork fetch.
+///
+/// The request has a short idle timeout, refuses non-public hosts before it is issued and
+/// rejects oversized bodies before copying them. The completion runs on URLSession's own
+/// queue; no Glance thread, timer, or main-thread work is added.
+#[cfg(target_os = "macos")]
+pub(crate) fn fetch_artwork_url_async(
+    url: String,
+    deliver: impl Fn(DecodedArtwork) + Send + 'static,
+) {
+    use block2::RcBlock;
+    use glance_core::media::ARTWORK_MAX_ENCODED_BYTES;
+    use glance_core::media_adapter::artwork_url_is_fetchable;
+    use objc2::rc::autoreleasepool;
+    use objc2_foundation::{
+        NSData, NSError, NSString, NSURL, NSURLRequest, NSURLRequestCachePolicy, NSURLResponse,
+        NSURLSession,
+    };
+
+    const ARTWORK_FETCH_TIMEOUT: f64 = 3.0;
+
+    if !artwork_url_is_fetchable(&url) {
+        return;
+    }
+    autoreleasepool(|_| {
+        let Some(ns_url) = NSURL::URLWithString(&NSString::from_str(&url)) else {
+            return;
+        };
+        let request = NSURLRequest::requestWithURL_cachePolicy_timeoutInterval(
+            &ns_url,
+            NSURLRequestCachePolicy::ReloadIgnoringLocalCacheData,
+            ARTWORK_FETCH_TIMEOUT,
+        );
+        let block = RcBlock::new(
+            move |data: *mut NSData, response: *mut NSURLResponse, error: *mut NSError| {
+                if !error.is_null() || data.is_null() {
+                    return;
+                }
+                // SAFETY: URLSession passes live `NSData`/`NSURLResponse` objects for the
+                // duration of this completion block.
+                let data = unsafe { &*data };
+                let length = data.length();
+                if length == 0 || length > ARTWORK_MAX_ENCODED_BYTES {
+                    return;
+                }
+                if !response.is_null() {
+                    // SAFETY: URLSession passes a live `NSURLResponse` for the duration of
+                    // this completion block.
+                    let expected = unsafe { &*response }.expectedContentLength();
+                    if expected > 0 && expected as usize > ARTWORK_MAX_ENCODED_BYTES {
+                        return;
+                    }
+                }
+                // Copy only after both the declared and actual lengths are bounded.
+                let bytes = data.to_vec();
+                if let Ok(artwork) = decode_and_bound_artwork(&bytes) {
+                    deliver(artwork);
+                }
+            },
+        );
+        let session = NSURLSession::sharedSession();
+        // SAFETY: the completion block is sendable (it captures only `Send` values) and is
+        // copied by URLSession for the lifetime of the task.
+        let task = unsafe { session.dataTaskWithRequest_completionHandler(&request, &block) };
+        task.resume();
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn fetch_artwork_url_async(
+    _url: String,
+    _deliver: impl Fn(DecodedArtwork) + Send + 'static,
+) {
+}
+
+impl Shared {
+    fn sink_ref(&self) -> &UpdateSink {
+        &self.sink
+    }
+}
+
+fn stop_helper(child: &mut Child, reader: JoinHandle<()>, watchdog: &mut Option<Child>) {
+    drop(child.kill());
+    drop(child.wait());
+    stop_watchdog(watchdog);
+    if reader.join().is_err() {
+        // Reader already exited; child wait above is authoritative.
+    }
+}
+
+/// Samples the adapter and its parent-death watchdog and publishes their combined
+/// measured memory. A failed `proc_pid_rusage` (process already exited) leaves the previous
+/// status untouched.
+fn sample_helper_memory(shared: &Shared, pid: u32, watchdog_pid: Option<u32>) {
+    let mut bytes = 0u64;
+    for pid in std::iter::once(pid).chain(watchdog_pid) {
+        if let Some(metrics) = process_metrics_for_pid(pid) {
+            bytes += metrics.phys_footprint_bytes.max(metrics.resident_bytes);
+        }
+    }
+    if bytes > 0 {
+        shared.set_status(MediaHelperInfo::active(bytes));
+    }
+}
+
+fn read_adapter_stream(stdout: std::process::ChildStdout, tx: Sender<Msg>) {
+    let mut reader = BufReader::new(stdout);
+    loop {
+        match read_bounded_line(&mut reader, ADAPTER_MAX_LINE_BYTES) {
+            Ok(LineRead::Line(bytes)) => {
+                let event = match std::str::from_utf8(&bytes) {
+                    Ok(line) => parse_adapter_line_at(line, Instant::now()),
+                    Err(_) => AdapterEvent::Ignored,
+                };
+                // Never fetch artwork on this reader: a URL must not delay the next
+                // metadata line. The supervisor forwards the snapshot first and resolves
+                // the bounded HTTPS cover independently.
+                if tx.send(Msg::Reader(ReaderEvent::Snapshot(event))).is_err() {
+                    return;
+                }
+            }
+            Ok(LineRead::Oversized) => {
+                if tx
+                    .send(Msg::Reader(ReaderEvent::Snapshot(AdapterEvent::Ignored)))
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Ok(LineRead::Eof) => break,
+            Err(err) => {
+                drop(tx.send(Msg::Reader(ReaderEvent::Failed(format!(
+                    "failed to read adapter output: {err}"
+                )))));
+                return;
+            }
+        }
+    }
+    drop(tx.send(Msg::Reader(ReaderEvent::Ended)));
+}
+
+/// Reads one newline-terminated line while never retaining more than `max` bytes.
+fn read_bounded_line(reader: &mut impl BufRead, max: usize) -> io::Result<LineRead> {
+    let mut line = Vec::new();
+    let mut oversized = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return if oversized {
+                Ok(LineRead::Oversized)
+            } else if line.is_empty() {
+                Ok(LineRead::Eof)
+            } else {
+                Ok(LineRead::Line(line))
+            };
+        }
+        if let Some(newline) = available.iter().position(|byte| *byte == b'\n') {
+            if !oversized {
+                let remaining = max.saturating_sub(line.len());
+                if newline > remaining {
+                    oversized = true;
+                } else {
+                    line.extend_from_slice(&available[..newline]);
+                }
+            }
+            reader.consume(newline + 1);
+            return Ok(if oversized {
+                LineRead::Oversized
+            } else {
+                LineRead::Line(line)
+            });
+        }
+        if !oversized {
+            let remaining = max.saturating_sub(line.len());
+            if available.len() > remaining {
+                oversized = true;
+            } else {
+                line.extend_from_slice(available);
+            }
+        }
+        let consumed = available.len();
+        reader.consume(consumed);
+    }
+}
+
+fn current_os_version() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2::rc::autoreleasepool;
+        use objc2_foundation::NSProcessInfo;
+
+        autoreleasepool(|_| {
+            NSProcessInfo::processInfo()
+                .operatingSystemVersionString()
+                .to_string()
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        String::new()
+    }
+}

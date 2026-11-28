@@ -1,0 +1,367 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Automated Apple M4 v1.2.0 memory footprint, idle CPU, Settings GPU release, and 10-cycle
+# churn release gate against the real bundled `dist/Glance.app/Contents/MacOS/Glance`.
+# Cross-checks `procwatch::snapshot()` against macOS `/usr/bin/footprint --pid <pid>`.
+# Settings, compact and expanded are measured on the settled late plateau (>= 14 s, two readings
+# within 1 MB), because their first-paint Glance-owned graphics/IOAccelerator pool (up to ~55 MB
+# on Settings, 43-82 MB on compact, 56-58 MB on expanded) releases by 10-14 s. The early 6 s /
+# 9.4 s readings are kept only as `GATE_SETTLE`/`GATE_SETTLE_CATEGORY` diagnostic evidence,
+# never as retention.
+#
+# #48 modes:
+#   --functional (default)  runs every stage in Background mode and reports all memory
+#                           evidence; no memory ceiling or settle plateau is certified.
+#   --final                 the quiet-host release acceptance; every ceiling must pass.
+# Both modes assert GATE_FOCUS/GATE_CURSOR unchanged, zero forwarded overlay key requests, and
+# background show-only Settings.
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+APP_BIN="${ROOT_DIR}/dist/Glance.app/Contents/MacOS/Glance"
+VERBOSE=0
+REBUILD=0
+MODE=functional
+
+for arg in "$@"; do
+  case "${arg}" in
+    --functional) MODE=functional ;;
+    --final) MODE=final ;;
+    --verbose) VERBOSE=1 ;;
+    --build) REBUILD=1 ;;
+    *)
+      echo "usage: $0 [--functional|--final] [--build] [--verbose]" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ "$(uname -s)" != "Darwin" ]]; then
+  echo "error: scripts/verify-release-gate.sh must run on macOS" >&2
+  exit 1
+fi
+
+if [[ "${MODE}" == "final" ]]; then
+  echo "==> FINAL mode: quiet-host release acceptance with every v1 ceiling."
+else
+  echo "==> FUNCTIONAL mode: all stages, memory evidence only (not release certification)."
+fi
+
+if [[ "${REBUILD}" -eq 1 ]] || [[ ! -x "${APP_BIN}" ]]; then
+  "${ROOT_DIR}/scripts/bundle-macos.sh"
+fi
+
+prune_rust_artifacts() {
+  local prune="${ROOT_DIR}/scripts/prune-rust-artifacts.sh"
+  if [[ -x "${prune}" ]]; then
+    "${prune}" --apply --age-days 7 --keep glance-target-v12-base --quiet >/dev/null 2>&1 || true
+  fi
+}
+
+LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/glance-release-gate.XXXXXX.log")"
+FP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/glance-footprint.XXXXXX")"
+trap 'rm -f "${LOG_FILE}"; rm -rf "${FP_DIR}"; prune_rust_artifacts' EXIT
+
+echo "==> Running Apple M4 v1.2.0 memory release gate (${MODE}) against ${APP_BIN}..."
+
+# Keep display/idle sleep awake during automated gate sampling so macOS battery App Nap /
+# display dim does not stall Apple Silicon AGXMetalG16G background pool reclamation.
+CAFFEINATE_PID=""
+if command -v caffeinate >/dev/null 2>&1; then
+  caffeinate -di &
+  CAFFEINATE_PID=$!
+fi
+trap '[[ -n "${CAFFEINATE_PID}" ]] && kill "${CAFFEINATE_PID}" 2>/dev/null || true; rm -f "${LOG_FILE}"; rm -rf "${FP_DIR}"; prune_rust_artifacts' EXIT
+
+# Run Glance.app in automated gate mode, reading checkpoints live to run `/usr/bin/footprint`.
+# Background mode is explicit and also implied by GLANCE_RELEASE_GATE; `GLANCE_GATE_MODE`
+# selects functional evidence vs the final quiet-host certification.
+GLANCE_BACKGROUND=1 GLANCE_RELEASE_GATE=1 GLANCE_GATE_MODE="${MODE}" GLANCE_GATE_HOLD_MS=1200 "${APP_BIN}" >"${LOG_FILE}" 2>&1 &
+APP_PID=$!
+
+SAMPLED_STAGES=""
+while kill -0 "${APP_PID}" 2>/dev/null; do
+  if [[ -f "${LOG_FILE}" ]]; then
+    while IFS= read -r line; do
+      if [[ "${line}" == GATE_STAGE\ * ]]; then
+        stage="$(echo "${line}" | sed -n 's/.*stage=\([^ ]*\).*/\1/p')"
+        if [[ -n "${stage}" ]] && [[ "${SAMPLED_STAGES}" != *"|${stage}|"* ]]; then
+          SAMPLED_STAGES="${SAMPLED_STAGES}|${stage}|"
+          if kill -0 "${APP_PID}" 2>/dev/null; then
+            /usr/bin/footprint --pid "${APP_PID}" >"${FP_DIR}/${stage}.txt" 2>&1 || true
+          fi
+        fi
+      fi
+    done < "${LOG_FILE}"
+  fi
+  sleep 0.25
+done
+
+set +e
+wait "${APP_PID}"
+GATE_EXIT=$?
+set -e
+
+echo ""
+echo "=== procwatch Release Gate Output ==="
+cat "${LOG_FILE}"
+
+echo ""
+echo "=== /usr/bin/footprint Cross-Check ==="
+# procwatch's own reading per stage, for an independent cross-check (bash 3.2 on macOS).
+PROC_MB_FILE="${FP_DIR}/procwatch-mb.txt"
+sed -n 's/^GATE_STAGE stage=\([a-z_]*\) .*footprint_mb=\([0-9.]*\).*/\1 \2/p' "${LOG_FILE}" > "${PROC_MB_FILE}"
+
+# Reads one numeric column (in MB) from the /usr/bin/footprint category table.
+# $1 = file, $2 = exact category name (for example `Malloc Small`), $3 = value column
+# (1 = dirty, 5 = reclaimable). Categories are compared field-wise so `Malloc Small (empty)`
+# and the graphics variants never alias each other.
+fp_column_mb() {
+  local file="$1" category="$2" col="${3:-1}"
+  awk -v cat="${category}" -v col="${col}" '
+    {
+      name = $8
+      for (i = 9; i <= NF; i++) name = name " " $i
+      if (name == cat) {
+        v = $col; u = $(col + 1);
+        if (u == "GB") v *= 1024; else if (u == "KB") v /= 1024;
+        printf "%.2f", v; found = 1; exit
+      }
+    }
+    END { if (!found) printf "n/a" }
+  ' "${file}"
+}
+
+# Prints the settled category breakdown (heap is in the app's GATE_SETTLE line; these are the
+# /usr/bin/footprint categories) so a transient graphics pool is distinguishable from a stable
+# overage without changing any ceiling.
+emit_settle_categories() {
+  local stage="$1"
+  local file="${FP_DIR}/${stage}.txt"
+  [[ -f "${file}" ]] || return 0
+  local fp ios acc acc_recl gfx gfx_recl malloc_small
+  fp="$(sed -n 's/.*phys_footprint: \([0-9][0-9]*\) MB.*/\1/p' "${file}" | head -n 1)"
+  ios="$(fp_column_mb "${file}" 'IOSurface')"
+  acc="$(fp_column_mb "${file}" 'IOAccelerator (graphics)' 1)"
+  acc_recl="$(fp_column_mb "${file}" 'IOAccelerator (graphics)' 5)"
+  gfx="$(fp_column_mb "${file}" 'Owned physical footprint (unmapped) (graphics)' 1)"
+  gfx_recl="$(fp_column_mb "${file}" 'Owned physical footprint (unmapped) (graphics)' 5)"
+  malloc_small="$(fp_column_mb "${file}" 'Malloc Small')"
+  echo "GATE_SETTLE_CATEGORY stage=${stage} phys_footprint_mb=${fp:-n/a} iosurface_mb=${ios} ioaccelerator_mb=${acc} ioaccelerator_reclaimable_mb=${acc_recl} owned_graphics_dirty_mb=${gfx} owned_graphics_reclaimable_mb=${gfx_recl} malloc_small_mb=${malloc_small}"
+}
+
+CROSSCHECK_FAILED=0
+for stage in warm_dormant deep_dormant compact_music compact_music_warm expanded deep_dormant_pre_settings settings_open settings_open_warm settings_closed settings_closed_warm post_churn_deep_dormant; do
+  if [[ -f "${FP_DIR}/${stage}.txt" ]]; then
+    summary="$(grep -E 'phys_footprint:' "${FP_DIR}/${stage}.txt" | head -n 1 || true)"
+    fp_mb="$(sed -n 's/.*phys_footprint: \([0-9][0-9]*\) MB.*/\1/p' "${FP_DIR}/${stage}.txt" | head -n 1)"
+    proc_mb="$(awk -v s="${stage}" '$1 == s { print $2; exit }' "${PROC_MB_FILE}")"
+    echo "  ${stage}: ${summary:-<process exited before sample>} (procwatch ${proc_mb:-?} MB)"
+    if [[ -n "${fp_mb}" && -n "${proc_mb}" ]]; then
+      delta="$(awk -v a="${fp_mb}" -v b="${proc_mb}" 'BEGIN { d=a-b; if (d<0) d=-d; printf "%.0f", d }')"
+      if (( delta > 4 )); then
+        echo "  CROSS-CHECK FAILED: ${stage} footprint ${fp_mb} MB vs procwatch ${proc_mb} MB" >&2
+        CROSSCHECK_FAILED=1
+      fi
+    fi
+    ceiling=""
+    case "${stage}" in
+      warm_dormant) ceiling=22 ;;
+      deep_dormant) ceiling=18 ;;
+      compact_music|compact_music_warm) ceiling=30 ;;
+      expanded) ceiling=46 ;;
+      settings_open|settings_open_warm) ceiling=55 ;;
+      settings_closed|settings_closed_warm|post_churn_deep_dormant) ceiling=30 ;;
+    esac
+    # Functional mode reports all memory readings but does not certify any ceiling; only the
+    # quiet-host --final run may fail them.
+    if [[ "${MODE}" != "final" ]]; then
+      ceiling=""
+    fi
+    if [[ -n "${ceiling}" && -n "${fp_mb}" ]] && (( fp_mb > ceiling )); then
+      echo "  CROSS-CHECK FAILED: ${stage} /usr/bin/footprint ${fp_mb} MB exceeds ${ceiling} MB" >&2
+      CROSSCHECK_FAILED=1
+    fi
+    if [[ "${MODE}" == "final" && ( "${stage}" == "settings_open" || "${stage}" == "settings_open_warm" ) ]]; then
+      # The visible Settings window's driver pages are dormant/reclaimable once the on-demand
+      # sample settles. Fail only on dirty graphics pages; reclaimable ones are not a leak.
+      gfx_mb="$(awk '$NF == "(graphics)" && /Owned physical footprint/ { v=$1; if ($2=="KB") v/=1024; else if ($2=="GB") v*=1024; if (v>max) max=v } END { printf "%.0f", max }' "${FP_DIR}/${stage}.txt")"
+      if [[ -n "${gfx_mb}" ]] && (( gfx_mb > 15 )); then
+        echo "  CROSS-CHECK FAILED: ${stage} dirty graphics ${gfx_mb} MB exceeds 15 MB" >&2
+        CROSSCHECK_FAILED=1
+      fi
+    fi
+    if [[ "${MODE}" == "final" && ( "${stage}" == "deep_dormant" || "${stage}" == "settings_closed" || "${stage}" == "post_churn_deep_dormant" ) ]]; then
+      # A hidden native window keeps a sub-megabyte backing surface; a live Metal drawable is
+      # megabytes, so fail only when dirty IOSurface pages reach 1 MB.
+      io_kb="$(awk '$NF == "IOSurface" { if ($2 == "MB") kb += $1 * 1024; else if ($2 == "KB") kb += $1; else kb += 0 } END { printf "%.0f", kb }' "${FP_DIR}/${stage}.txt")"
+      if (( io_kb >= 1024 )); then
+        echo "  CROSS-CHECK FAILED: ${stage} still holds ${io_kb} KB of IOSurface pages" >&2
+        CROSSCHECK_FAILED=1
+      fi
+    fi
+    if [[ "${VERBOSE}" -eq 1 ]] || [[ "${GATE_EXIT}" -ne 0 ]]; then
+      if [[ "${stage}" == "deep_dormant" || "${stage}" == "warm_dormant" || "${stage}" == "expanded" || "${stage}" == "deep_dormant_pre_settings" || "${stage}" == "settings_open" || "${stage}" == "settings_open_warm" || "${stage}" == "settings_closed" || "${stage}" == "post_churn_deep_dormant" ]]; then
+        echo "--- /usr/bin/footprint detail (${stage}) ---"
+        head -n 38 "${FP_DIR}/${stage}.txt"
+      fi
+    fi
+  fi
+done
+
+echo ""
+echo "=== Settled Category Diagnostic ==="
+for stage in warm_dormant deep_dormant compact_music_early compact_music expanded_early expanded settings_open_early settings_open settings_open_warm_early settings_open_warm post_churn_deep_dormant; do
+  emit_settle_categories "${stage}"
+done
+if grep -q "^GATE_HOST_BASELINE " "${LOG_FILE}"; then
+  grep "^GATE_HOST_BASELINE " "${LOG_FILE}"
+else
+  echo "  (missing GATE_HOST_BASELINE: host deep/warm baseline not recorded)" >&2
+fi
+
+# The settled-sample contract is part of the gate: a late plateau at >= 14 s with two readings
+# within 1 MB. Checking it before the exit status keeps a transient measurement race visibly
+# distinct from the retention/ceiling failures recorded by GATE_SUMMARY. The category evidence
+# above is printed even when a known post-churn ceiling failure aborts the run (#43).
+SETTLE_CONTRACT_FAILED=0
+for stage in compact_music expanded settings_open settings_open_warm; do
+  if ! grep -q "^GATE_SETTLE stage=${stage} .* settled=true" "${LOG_FILE}"; then
+    if [[ "${MODE}" == "final" ]]; then
+      echo "  CROSS-CHECK FAILED: ${stage} never reached a settled plateau (>= 14 s, two readings within 1 MB)" >&2
+      SETTLE_CONTRACT_FAILED=1
+    else
+      echo "  FUNCTIONAL: ${stage} did not reach a settled plateau; its memory reading is evidence only"
+    fi
+  fi
+done
+if ! grep -q "^GATE_HOST_BASELINE host=" "${LOG_FILE}"; then
+  echo "  CROSS-CHECK FAILED: host deep/warm baseline was not recorded" >&2
+  SETTLE_CONTRACT_FAILED=1
+fi
+
+if [[ "${CROSSCHECK_FAILED}" -ne 0 ]]; then
+  echo ""
+  echo "RELEASE GATE FAILED: /usr/bin/footprint cross-check disagreed with procwatch or a ceiling" >&2
+  exit 1
+fi
+
+if [[ "${SETTLE_CONTRACT_FAILED}" -ne 0 ]]; then
+  echo ""
+  echo "RELEASE GATE FAILED: settled-sample contract unmet (measurement race, not a ceiling breach)" >&2
+  exit 1
+fi
+
+if [[ "${GATE_EXIT}" -ne 0 ]]; then
+  echo ""
+  echo "RELEASE GATE FAILED (exit=${GATE_EXIT})" >&2
+  exit "${GATE_EXIT}"
+fi
+
+if ! grep -q "^GATE_MODE mode=${MODE} certified=" "${LOG_FILE}"; then
+  echo ""
+  echo "RELEASE GATE FAILED: app gate mode does not match the requested ${MODE} mode" >&2
+  exit 1
+fi
+
+# #48 focus/cursor contract: every stage must leave the user's frontmost app, key window and
+# pointer exactly as found, and Glance must never become active.
+if ! grep -q "^GATE_FOCUS stage=start " "${LOG_FILE}"; then
+  echo ""
+  echo "RELEASE GATE FAILED: missing initial GATE_FOCUS evidence" >&2
+  exit 1
+fi
+if ! grep -q "^GATE_CURSOR stage=start " "${LOG_FILE}"; then
+  echo ""
+  echo "RELEASE GATE FAILED: missing initial GATE_CURSOR evidence" >&2
+  exit 1
+fi
+if ! grep -q "^GATE_FOCUS_SUMMARY unchanged=true " "${LOG_FILE}"; then
+  echo ""
+  echo "RELEASE GATE FAILED: focus evidence changed during a programmatic stage" >&2
+  exit 1
+fi
+if grep -q "^GATE_FOCUS .*unchanged=false" "${LOG_FILE}"; then
+  echo ""
+  echo "RELEASE GATE FAILED: a stage changed the frontmost app, key window, or activation" >&2
+  exit 1
+fi
+if grep -q "^GATE_CURSOR .*unchanged=false" "${LOG_FILE}"; then
+  echo ""
+  echo "RELEASE GATE FAILED: a stage moved the cursor" >&2
+  exit 1
+fi
+if grep -q "^GATE_FOCUS .*active=true" "${LOG_FILE}"; then
+  echo ""
+  echo "RELEASE GATE FAILED: Glance activated during a background gate stage" >&2
+  exit 1
+fi
+# The Shelf stage emits RequestOverlayKeys; background mode must drop it (suppressed>=1) and
+# never forward one to the native overlay.
+if ! grep -q "^GATE_KEYS forwarded=0 suppressed=[1-9][0-9]* unchanged=true" "${LOG_FILE}"; then
+  echo ""
+  echo "RELEASE GATE FAILED: background key suppression was not exercised or a key request was forwarded" >&2
+  exit 1
+fi
+
+if [[ "${MODE}" == "final" ]]; then
+  if ! grep -q "^GATE_SUMMARY passed=true certified=true mode=final " "${LOG_FILE}"; then
+    echo ""
+    echo "RELEASE GATE FAILED: missing final GATE_SUMMARY passed=true certified=true" >&2
+    exit 1
+  fi
+else
+  if ! grep -q "^GATE_SUMMARY passed=true certified=false mode=functional " "${LOG_FILE}"; then
+    echo ""
+    echo "RELEASE GATE FAILED: missing functional GATE_SUMMARY passed=true certified=false" >&2
+    exit 1
+  fi
+fi
+
+if ! grep -q "GATE_SETTINGS_SETTLED .*pending_timer=false" "${LOG_FILE}"; then
+  echo ""
+  echo "RELEASE GATE FAILED: Settings window still has a pending telemetry timer after settle" >&2
+  exit 1
+fi
+
+if ! grep -q "GATE_SETTINGS_DISPLAY displayed_mb=" "${LOG_FILE}"; then
+  echo ""
+  echo "RELEASE GATE FAILED: missing displayed Settings footprint readout" >&2
+  exit 1
+fi
+
+if [[ "${MODE}" == "final" ]] && grep -q "GATE_SETTINGS_DISPLAY displayed_mb=measuring" "${LOG_FILE}"; then
+  echo ""
+  echo "RELEASE GATE FAILED: Settings Memory tab was still measuring at the gate sample" >&2
+  exit 1
+fi
+
+# #43: closing Settings must finish the Rune Host and drop its Runtime, not hide it. The Rune
+# on_close hook sets SETTINGS_HOST_CLOSED and clears the slot; each close must run exactly one
+# hook, and the same-turn close→reopen must create the next generation without a key collision.
+for stage in settings_closed settings_closed_warm; do
+  if ! grep -q "^GATE_SETTINGS_HOST stage=${stage} closed=true close_count=[0-9]* close_delta=1 slot_open=false " "${LOG_FILE}"; then
+    echo ""
+    echo "RELEASE GATE FAILED: ${stage} did not release the Settings Host/Runtime (or ran ${stage}'s close hook twice)" >&2
+    exit 1
+  fi
+done
+if ! grep -q "^GATE_SETTINGS_RAPID_REOPEN passed=true " "${LOG_FILE}"; then
+  echo ""
+  echo "RELEASE GATE FAILED: same-turn Settings close→reopen did not lazily recreate the host" >&2
+  exit 1
+fi
+if ! grep -q "settings_host_released=true" "${LOG_FILE}"; then
+  echo ""
+  echo "RELEASE GATE FAILED: GATE_SUMMARY reports a retained Settings host after close" >&2
+  exit 1
+fi
+
+if [[ "${MODE}" == "final" ]]; then
+  echo ""
+  echo "RELEASE GATE PASSED: All Glance v1.2.0 Apple M4 ceilings verified; focus/cursor/key contract unchanged."
+else
+  echo ""
+  echo "FUNCTIONAL GATE PASSED: all stages and memory evidence reported; focus/cursor/key contract unchanged."
+  echo "NOT A RELEASE CERTIFICATION: run --final on a quiet host for the memory ceilings."
+fi

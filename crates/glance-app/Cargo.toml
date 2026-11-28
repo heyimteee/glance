@@ -1,0 +1,37 @@
+[package]
+name = "glance-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Glance macOS dynamic notch accessory entrypoint and headless verification runner."
+
+[features]
+default = []
+dev-tooling = ["rune/tooling"]
+
+[dependencies]
+glance-core = { path = "../glance-core" }
+glance-macos = { path = "../glance-macos" }
+glance-ui = { path = "../glance-ui" }
+procwatch = { workspace = true }
+rune = { workspace = true }
+
+[dev-dependencies]
+image = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-core-foundation = { workspace = true, features = ["std", "objc2", "CFCGTypes"] }
+objc2-core-graphics = { workspace = true, features = [
+    "std",
+    "CGEvent",
+    "CGEventTypes",
+    "CGDirectDisplay",
+    "CGError",
+    "CGGeometry",
+    "CGRemoteOperation",
+] }
+
+[lints]
+workspace = true

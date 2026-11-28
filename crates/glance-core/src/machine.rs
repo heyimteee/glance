@@ -1,0 +1,1877 @@
+use std::time::Duration;
+
+use rune_core::machine::{Attempt, Effects, Seq};
+use serde::{Deserialize, Serialize};
+
+use crate::battery::{BatterySnapshot, BatteryState};
+use crate::calendar::CalendarState;
+use crate::config::AppConfig;
+use crate::display::{
+    DisplayFullscreenState, DisplayGeometry, DisplaySelection, NotchDimensions, NotchGeometry,
+    resolve_target_display, should_auto_hide_for_fullscreen,
+};
+use crate::drop::{DropLayout, DropState, DropTarget, DropZone};
+use crate::media::{DecodedArtwork, MediaCommand, MediaProvider, MediaState, MediaTrack};
+use crate::platform::{
+    OverlayInputMode, PlatformBridge, PlatformCommand, PlatformEvent, SettingsTab, TimerKind,
+    TrayAction,
+};
+use crate::share::{ShareAnchor, ShareFileSpec, ShareState, ShareTarget};
+use crate::shelf::ShelfState;
+
+/// High-level lifecycle and visual tier of the Glance notch shell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NotchPhase {
+    /// Tier 0a: Hidden compact retained surface (`alpha = 0`, zero drawable callbacks,
+    /// zero 120 Hz pointer polling, sub-5 ms instant reveal).
+    #[default]
+    WarmDormant,
+    /// Tier 0b: Metal surface parked and ephemeral caches trimmed after the quiet timeout.
+    DeepDormant,
+    /// Tier 1: Compact live-activity pill flanking the closed notch (Music or Battery).
+    CompactPill,
+    /// Tier 2: Full expanded notch hosting Home or Shelf content.
+    ExpandedNotch,
+}
+
+impl NotchPhase {
+    pub const fn is_dormant(self) -> bool {
+        matches!(self, Self::WarmDormant | Self::DeepDormant)
+    }
+
+    pub const fn is_visible(self) -> bool {
+        matches!(self, Self::CompactPill | Self::ExpandedNotch)
+    }
+
+    pub const fn is_expanded(self) -> bool {
+        matches!(self, Self::ExpandedNotch)
+    }
+}
+
+/// Active content tab when the notch is expanded.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NotchTab {
+    #[default]
+    Home,
+    Shelf,
+}
+
+/// Configurable interaction and dormancy timings for the notch shell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotchConfig {
+    /// Delay before hovering the closed/dormant notch triggers expansion.
+    pub hover_delay: Duration,
+    /// Grace period after the pointer leaves the expanded notch before collapsing.
+    pub leave_delay: Duration,
+    /// Quiet period in `WarmDormant` before parking the Metal surface in `DeepDormant`.
+    pub deep_dormant_timeout: Duration,
+}
+
+impl Default for NotchConfig {
+    fn default() -> Self {
+        Self {
+            hover_delay: Duration::from_millis(100),
+            leave_delay: Duration::from_millis(300),
+            deep_dormant_timeout: Duration::from_secs(60),
+        }
+    }
+}
+
+/// Debounce before a re-armed passive edge monitor synthesizes a pointer entry when the
+/// cursor is already within the wake band.
+pub const SYNTHETIC_HOVER_DEBOUNCE: Duration = Duration::from_millis(120);
+
+/// Pure, allocation-minimal state machine driving the two-stage Tier 0 Dormant and
+/// expanded notch lifecycle.
+///
+/// All delayed transitions (`HoverEnter`, `HoverLeave`, `DeepDormant`) are fenced with
+/// [`rune_core::machine::Attempt`] tokens from [`Seq`] so stale timer completions can
+/// never mutate state out of order, and zero timers remain active while resting in
+/// `DeepDormant`, `CompactPill`, or `ExpandedNotch`.
+#[derive(Clone, Debug)]
+pub struct NotchMachine {
+    config: NotchConfig,
+    app_config: AppConfig,
+    phase: NotchPhase,
+    active_tab: NotchTab,
+    hovered: bool,
+    drop: DropState,
+    /// An AirDrop-zone drop that arrived before the expanded overlay existed; shared as soon
+    /// as `expand` has queued the resize/show commands.
+    pending_airdrop_drop: Option<Vec<std::path::PathBuf>>,
+    /// Set by a deliberate dismissal (Escape or explicit toggle-close); cleared only by a
+    /// real pointer leave or by re-arming the monitor with the cursor outside the band.
+    dismissed: bool,
+    /// A hidden overlay surface was created during the hover delay and is waiting for the
+    /// expand's `ShowOverlay`; a leave before then parks it again.
+    prewarmed_surface: bool,
+    media_active: bool,
+    close_fenced: bool,
+    connected_displays: Vec<DisplayGeometry>,
+    active_display: Option<DisplayGeometry>,
+    active_display_uuid_hint: Option<String>,
+    display_suspended: bool,
+    fullscreen_states: Vec<DisplayFullscreenState>,
+    geometry: NotchGeometry,
+    hover_enter_seq: Seq,
+    pending_hover_enter: Option<Attempt>,
+    synthetic_hover_seq: Seq,
+    pending_synthetic_hover: Option<Attempt>,
+    hover_leave_seq: Seq,
+    pending_hover_leave: Option<Attempt>,
+    deep_dormant_seq: Seq,
+    pending_deep_dormant: Option<Attempt>,
+    calendar: CalendarState,
+    media: MediaState,
+    battery: BatteryState,
+    shelf: ShelfState,
+    share: ShareState,
+}
+
+impl NotchMachine {
+    pub fn new(config: NotchConfig) -> Self {
+        Self::with_geometry(config, NotchGeometry::fallback())
+    }
+
+    pub fn with_geometry(config: NotchConfig, geometry: NotchGeometry) -> Self {
+        let app_config = AppConfig {
+            hover_delay_ms: u64::try_from(config.hover_delay.as_millis()).unwrap_or(u64::MAX),
+            leave_delay_ms: u64::try_from(config.leave_delay.as_millis()).unwrap_or(u64::MAX),
+            deep_dormant_secs: config.deep_dormant_timeout.as_secs(),
+            ..AppConfig::default()
+        };
+        let mut machine = Self::from_app_config(app_config, geometry);
+        machine.config = config;
+        machine
+    }
+
+    pub fn from_app_config(app_config: AppConfig, geometry: NotchGeometry) -> Self {
+        let config = app_config.notch_config();
+        let calendar = if app_config.calendar_enabled {
+            CalendarState::enabled_lazy()
+        } else {
+            CalendarState::disabled()
+        };
+        let media = MediaState::new(app_config.universal_media_remote);
+        Self {
+            config,
+            app_config,
+            phase: NotchPhase::WarmDormant,
+            active_tab: NotchTab::Home,
+            hovered: false,
+            drop: DropState::new(),
+            pending_airdrop_drop: None,
+            dismissed: false,
+            prewarmed_surface: false,
+            media_active: false,
+            close_fenced: false,
+            connected_displays: Vec::new(),
+            active_display: None,
+            active_display_uuid_hint: None,
+            display_suspended: false,
+            fullscreen_states: Vec::new(),
+            geometry,
+            hover_enter_seq: Seq::default(),
+            pending_hover_enter: None,
+            synthetic_hover_seq: Seq::default(),
+            pending_synthetic_hover: None,
+            hover_leave_seq: Seq::default(),
+            pending_hover_leave: None,
+            deep_dormant_seq: Seq::default(),
+            pending_deep_dormant: None,
+            calendar,
+            media,
+            battery: BatteryState::default(),
+            shelf: ShelfState::new(),
+            share: ShareState::new(),
+        }
+    }
+
+    pub const fn config(&self) -> NotchConfig {
+        self.config
+    }
+
+    /// Sets runtime interaction/dormancy timings directly (e.g. startup env overrides)
+    /// without mutating persisted [`AppConfig`] preferences.
+    pub fn set_config(&mut self, config: NotchConfig) {
+        self.config = config;
+    }
+
+    pub const fn app_config(&self) -> &AppConfig {
+        &self.app_config
+    }
+
+    /// Updates timings and reschedules an active `DeepDormant` countdown if the timeout changed.
+    pub fn update_config(&mut self, config: NotchConfig) -> Effects<PlatformCommand> {
+        let prev_timeout = self.config.deep_dormant_timeout;
+        self.config = config;
+        self.reschedule_deep_dormant_if_needed(prev_timeout)
+    }
+
+    fn reschedule_deep_dormant_if_needed(
+        &mut self,
+        prev_timeout: Duration,
+    ) -> Effects<PlatformCommand> {
+        if self.phase == NotchPhase::WarmDormant
+            && self.pending_deep_dormant.is_some()
+            && self.config.deep_dormant_timeout != prev_timeout
+        {
+            let mut effects = self.cancel_deep_dormant();
+            if self.config.deep_dormant_timeout.is_zero() {
+                effects.extend(self.enter_deep_dormant(false));
+            } else {
+                effects.extend(self.arm_deep_dormant());
+            }
+            effects
+        } else {
+            Effects::none()
+        }
+    }
+
+    pub const fn phase(&self) -> NotchPhase {
+        self.phase
+    }
+
+    pub const fn active_tab(&self) -> NotchTab {
+        self.active_tab
+    }
+
+    pub fn set_active_tab(&mut self, tab: NotchTab) {
+        self.active_tab = tab;
+    }
+
+    pub const fn is_dormant(&self) -> bool {
+        self.phase.is_dormant()
+    }
+
+    pub const fn is_warm_dormant(&self) -> bool {
+        matches!(self.phase, NotchPhase::WarmDormant)
+    }
+
+    pub const fn is_deep_dormant(&self) -> bool {
+        matches!(self.phase, NotchPhase::DeepDormant)
+    }
+
+    pub const fn is_compact_pill(&self) -> bool {
+        matches!(self.phase, NotchPhase::CompactPill)
+    }
+
+    pub const fn is_expanded(&self) -> bool {
+        self.phase.is_expanded()
+    }
+
+    pub const fn is_visible(&self) -> bool {
+        self.phase.is_visible()
+    }
+
+    pub const fn is_hovered(&self) -> bool {
+        self.hovered
+    }
+
+    pub const fn is_dragging(&self) -> bool {
+        self.drop.is_active()
+    }
+
+    /// The single drop truth: active drag + explicit zone under the pointer.
+    pub const fn drop(&self) -> &DropState {
+        &self.drop
+    }
+
+    /// Directly configures the drop target for deterministic headless `--scene` snapshots.
+    pub fn set_drop_for_scene(&mut self, target: DropTarget) {
+        self.drop.apply(target);
+    }
+
+    /// Directly shows a rejected payload outcome in deterministic headless scenes.
+    pub fn set_drop_rejection_for_scene(&mut self, zone: DropZone, message: &str) {
+        self.drop.reject(zone, message);
+    }
+
+    pub const fn has_live_activity(&self) -> bool {
+        self.media_active || self.battery.has_active_alert()
+    }
+
+    pub const fn is_media_active(&self) -> bool {
+        self.media_active
+    }
+
+    pub const fn is_close_fenced(&self) -> bool {
+        self.close_fenced || self.share.is_active()
+    }
+
+    /// Whether a hidden surface was prewarmed and is waiting for the hover delay to expire.
+    pub const fn has_prewarmed_surface(&self) -> bool {
+        self.prewarmed_surface
+    }
+
+    pub const fn has_pending_timers(&self) -> bool {
+        self.pending_hover_enter.is_some()
+            || self.pending_synthetic_hover.is_some()
+            || self.pending_hover_leave.is_some()
+            || self.pending_deep_dormant.is_some()
+            || self.calendar.has_pending_timer()
+            || self.media.has_pending_timer()
+            || self.battery.has_pending_timer()
+    }
+
+    pub const fn calendar(&self) -> &CalendarState {
+        &self.calendar
+    }
+
+    pub fn calendar_mut(&mut self) -> &mut CalendarState {
+        &mut self.calendar
+    }
+
+    pub const fn media(&self) -> &MediaState {
+        &self.media
+    }
+
+    pub fn media_mut(&mut self) -> &mut MediaState {
+        &mut self.media
+    }
+
+    pub const fn battery(&self) -> &BatteryState {
+        &self.battery
+    }
+
+    pub fn battery_mut(&mut self) -> &mut BatteryState {
+        &mut self.battery
+    }
+
+    pub const fn shelf(&self) -> &ShelfState {
+        &self.shelf
+    }
+
+    pub fn shelf_mut(&mut self) -> &mut ShelfState {
+        &mut self.shelf
+    }
+
+    pub const fn share(&self) -> &ShareState {
+        &self.share
+    }
+
+    pub fn share_mut(&mut self) -> &mut ShareState {
+        &mut self.share
+    }
+
+    pub const fn geometry(&self) -> NotchGeometry {
+        self.geometry
+    }
+
+    pub fn active_display(&self) -> Option<&DisplayGeometry> {
+        self.active_display.as_ref()
+    }
+
+    pub fn connected_displays(&self) -> &[DisplayGeometry] {
+        &self.connected_displays
+    }
+
+    pub const fn is_display_suspended(&self) -> bool {
+        self.display_suspended
+    }
+
+    pub fn fullscreen_states(&self) -> &[DisplayFullscreenState] {
+        &self.fullscreen_states
+    }
+
+    pub fn is_active_display_fullscreen(&self) -> bool {
+        let Some(active) = self.active_display.as_ref() else {
+            return false;
+        };
+        self.fullscreen_states
+            .iter()
+            .any(|s| s.is_fullscreen && s.display_uuid.eq_ignore_ascii_case(&active.uuid))
+    }
+
+    pub fn is_fullscreen_auto_hidden(&self) -> bool {
+        should_auto_hide_for_fullscreen(
+            self.app_config.fullscreen_auto_hide,
+            self.active_display.as_ref().map(|d| d.uuid.as_str()),
+            &self.fullscreen_states,
+            self.now_playing_bundle_id(),
+        )
+    }
+
+    fn now_playing_bundle_id(&self) -> Option<&str> {
+        if !self.media_active {
+            return None;
+        }
+        self.media
+            .track()
+            .and_then(|track| track.resolved_bundle_id())
+    }
+
+    pub fn should_show_compact_pill(&self) -> bool {
+        self.has_live_activity() && !self.display_suspended && !self.is_fullscreen_auto_hidden()
+    }
+
+    pub const fn dimensions(&self) -> NotchDimensions {
+        match self.phase {
+            NotchPhase::WarmDormant | NotchPhase::DeepDormant => {
+                NotchDimensions::closed(self.geometry)
+            }
+            NotchPhase::CompactPill => {
+                if self.battery.has_active_alert() {
+                    NotchDimensions::compact_battery_pill(self.geometry)
+                } else {
+                    NotchDimensions::compact_pill(self.geometry)
+                }
+            }
+            NotchPhase::ExpandedNotch => NotchDimensions::expanded(),
+        }
+    }
+
+    const fn compact_pill_canvas_size(&self) -> (f32, f32) {
+        if self.battery.has_active_alert() {
+            NotchDimensions::compact_battery_pill_canvas_size()
+        } else {
+            NotchDimensions::compact_pill_canvas_size()
+        }
+    }
+
+    /// Emits initial Tier 0 Dormant (or `CompactPill` if live activity is already active)
+    /// commands when starting a live session.
+    pub fn start_dormant(&mut self) -> Effects<PlatformCommand> {
+        if self.display_suspended {
+            self.enter_suspended()
+        } else if self.should_show_compact_pill() {
+            self.enter_compact_pill()
+        } else {
+            self.enter_warm_dormant()
+        }
+    }
+
+    /// Directly forces phase for deterministic headless scenes (`--scene`), clearing any
+    /// in-flight timers cleanly.
+    pub fn set_phase_for_scene(&mut self, phase: NotchPhase) {
+        self.phase = phase;
+        self.hovered = false;
+        self.drop.clear();
+        self.pending_airdrop_drop = None;
+        self.dismissed = false;
+        self.prewarmed_surface = false;
+        self.close_fenced = false;
+        self.share.set_for_scene(None, None);
+        self.display_suspended = false;
+        self.fullscreen_states.clear();
+        self.media_active = matches!(phase, NotchPhase::CompactPill);
+        let _ = self.battery.dismiss_alert();
+        self.pending_hover_enter = None;
+        self.pending_synthetic_hover = None;
+        self.pending_hover_leave = None;
+        self.pending_deep_dormant = None;
+        let _ = self.hover_enter_seq.next();
+        let _ = self.synthetic_hover_seq.next();
+        let _ = self.hover_leave_seq.next();
+        let _ = self.deep_dormant_seq.next();
+    }
+
+    /// Applies one [`PlatformEvent`] and returns the ordered inline [`Effects`] to execute.
+    pub fn handle(&mut self, event: PlatformEvent) -> Effects<PlatformCommand> {
+        match event {
+            PlatformEvent::DisplaysChanged(displays) => self.on_displays_changed(displays),
+            PlatformEvent::ActiveDisplayChanged { display_uuid } => {
+                self.on_active_display_changed(display_uuid)
+            }
+            PlatformEvent::FullscreenStateChanged(states) => {
+                self.on_fullscreen_state_changed(states)
+            }
+            PlatformEvent::PointerEnteredNotch => self.on_pointer_entered(),
+            PlatformEvent::PointerLeftNotch => self.on_pointer_left(),
+            PlatformEvent::PointerWakeArmed { pointer_inside } => {
+                self.on_pointer_wake_armed(pointer_inside)
+            }
+            PlatformEvent::DragEnteredNotch => self.on_drag_wake(),
+            PlatformEvent::DragLeftNotch => self.on_drop_session_changed(false, None),
+            PlatformEvent::DropSessionChanged { active, zone } => {
+                self.on_drop_session_changed(active, zone)
+            }
+            PlatformEvent::DropFilesDropped { zone, paths } => {
+                self.on_drop_files_dropped(zone, paths)
+            }
+            PlatformEvent::DropPayloadRejected { zone, message } => {
+                self.on_drop_payload_rejected(zone, message)
+            }
+            PlatformEvent::NotchClicked | PlatformEvent::ToggleNotch => self.on_toggle(),
+            PlatformEvent::EscapePressed => self.on_escape(),
+            PlatformEvent::MediaActivityChanged { active } => self.on_media_activity(active),
+            PlatformEvent::BatteryAlertChanged { active } => self.on_battery_alert(active),
+            PlatformEvent::BatteryUpdated(snapshot) => self.on_battery_updated(snapshot),
+            PlatformEvent::LowPowerModeChanged { enabled } => self.on_low_power_mode(enabled),
+            PlatformEvent::SetCloseFence { fenced } => self.on_close_fence(fenced),
+            PlatformEvent::ForceDeepDormant => self.on_force_deep_dormant(),
+            PlatformEvent::TimerFired { kind, attempt } => self.on_timer_fired(kind, attempt),
+            PlatformEvent::TrayAction(action) => self.on_tray_action(action),
+            PlatformEvent::ConfigUpdated(config) => self.on_config_updated(*config),
+            PlatformEvent::SetCalendarEnabled(enabled) => {
+                self.app_config.calendar_enabled = enabled;
+                self.calendar.set_enabled(enabled, self.is_expanded())
+            }
+            PlatformEvent::CalendarAccessRequested => {
+                self.app_config.calendar_enabled = true;
+                self.calendar.on_access_requested()
+            }
+            PlatformEvent::CalendarAuthChanged(status) => self.calendar.on_auth_changed(status),
+            PlatformEvent::CalendarUpdated {
+                snapshot,
+                now_epoch_secs,
+            } => self.calendar.on_updated(snapshot, now_epoch_secs),
+            PlatformEvent::CalendarStoreChanged => self.calendar.on_store_changed(),
+            PlatformEvent::SelectCalendarDay { index } => self.calendar.on_select_day(index),
+            PlatformEvent::SelectCalendarWeek { week_offset } => {
+                self.calendar.on_select_week(week_offset)
+            }
+            PlatformEvent::CalendarToday => self.calendar.on_return_to_today(),
+            PlatformEvent::ToggleReminder { id } => self.calendar.on_toggle_reminder(id),
+            PlatformEvent::CalendarReminderSaveFailed {
+                id,
+                reverted_completed,
+            } => {
+                self.calendar
+                    .on_reminder_save_failed(&id, reverted_completed);
+                Effects::none()
+            }
+            PlatformEvent::SelectTab(tab) => self.on_select_tab(tab),
+            PlatformEvent::ShelfItemsLoaded(items) => {
+                let mut effects = self.shelf.on_items_loaded(items);
+                if self.is_expanded() && self.active_tab == NotchTab::Shelf {
+                    effects.extend(self.shelf.on_tab_activated());
+                    effects.extend(self.shelf.request_visible_thumbnails());
+                }
+                effects
+            }
+            PlatformEvent::ShelfTextsPasted { texts } => self.on_shelf_texts_pasted(texts),
+            PlatformEvent::ShelfFilesPasted { paths } => self.on_shelf_files_pasted(paths),
+            PlatformEvent::ShelfPasteRequested => self.on_shelf_paste_requested(),
+            PlatformEvent::ShelfCopyRequested => self.on_shelf_copy_requested(),
+            PlatformEvent::ShelfQuickLookRequested => self.on_shelf_quicklook_requested(),
+            PlatformEvent::ShelfQuickLookClosed { resume_keys } => {
+                self.on_shelf_quicklook_closed(resume_keys)
+            }
+            PlatformEvent::SelectShelfItem { id } => {
+                let mut effects = self.shelf.on_select_item(&id);
+                // Clicking a Shelf row selects it and enters the same explicit keyboard mode as
+                // the Shelf tab; the panel takes the keys without activating Glance.
+                if self.is_expanded() && self.active_tab == NotchTab::Shelf {
+                    effects.push(PlatformCommand::RequestOverlayKeys);
+                }
+                effects
+            }
+            PlatformEvent::ShelfItemPrepared {
+                id,
+                canonical_path,
+                bookmark_b64,
+                file_size,
+                is_dir,
+            } => self
+                .shelf
+                .on_item_prepared(id, canonical_path, bookmark_b64, file_size, is_dir),
+            PlatformEvent::ShelfItemInvalidated { id } => self.shelf.on_item_invalidated(&id),
+            PlatformEvent::ShelfThumbnailReady {
+                id,
+                epoch,
+                thumbnail,
+            } => {
+                let _ = self.shelf.on_thumbnail_ready(id, epoch, thumbnail);
+                Effects::none()
+            }
+            PlatformEvent::RevealShelfItem { id } => self.shelf.on_reveal_item(&id),
+            PlatformEvent::RemoveShelfItem { id } => self.shelf.on_remove_item(&id),
+            PlatformEvent::SetShelfPage { page } => self.shelf.on_set_page(
+                page,
+                self.is_expanded() && self.active_tab == NotchTab::Shelf,
+            ),
+            PlatformEvent::ShareShelfItem { id, target, anchor } => {
+                self.on_share_shelf_item(&id, target, anchor)
+            }
+            PlatformEvent::ShareStagedShelfItems { target, anchor } => {
+                self.on_share_staged_shelf_items(target, anchor)
+            }
+            PlatformEvent::ShareCompleted { session_id } => {
+                if self.share.on_completed(session_id) && self.phase == NotchPhase::ExpandedNotch {
+                    self.maybe_schedule_collapse()
+                } else {
+                    Effects::none()
+                }
+            }
+            PlatformEvent::ShareCancelled { session_id } => {
+                if self.share.on_cancelled(session_id) && self.phase == NotchPhase::ExpandedNotch {
+                    self.maybe_schedule_collapse()
+                } else {
+                    Effects::none()
+                }
+            }
+            PlatformEvent::ShareFailed { session_id, reason } => {
+                if self.share.on_failed(session_id, reason)
+                    && self.phase == NotchPhase::ExpandedNotch
+                {
+                    self.maybe_schedule_collapse()
+                } else {
+                    Effects::none()
+                }
+            }
+            PlatformEvent::MediaPlaybackUpdated(track) => self.on_media_playback_updated(track),
+            PlatformEvent::MediaPlaybackCleared => self.on_media_playback_cleared(),
+            PlatformEvent::MediaSourceCleared { provider } => {
+                self.on_media_source_cleared(provider)
+            }
+            PlatformEvent::MediaArtworkUpdated(artwork) => {
+                self.on_media_artwork_updated(artwork);
+                Effects::none()
+            }
+            PlatformEvent::MediaHelperStatusChanged(info) => {
+                self.media.on_helper_status(info);
+                Effects::none()
+            }
+            PlatformEvent::MediaTransport { command, now_secs } => {
+                self.on_media_transport(command, now_secs)
+            }
+        }
+    }
+
+    fn on_select_tab(&mut self, tab: NotchTab) -> Effects<PlatformCommand> {
+        self.active_tab = tab;
+        if !self.is_expanded() || tab != NotchTab::Shelf {
+            return Effects::none();
+        }
+        // The Shelf is the notch's only keyboard mode. Re-clicking its active tab requests the
+        // keys again, so a collapse/re-expand does not need a second click to type.
+        let mut effects = Effects::one(PlatformCommand::RequestOverlayKeys);
+        effects.extend(self.shelf.on_tab_activated());
+        effects.extend(self.shelf.request_visible_thumbnails());
+        effects
+    }
+
+    fn on_displays_changed(&mut self, displays: Vec<DisplayGeometry>) -> Effects<PlatformCommand> {
+        self.connected_displays = displays;
+        self.reconcile_display_selection()
+    }
+
+    fn on_active_display_changed(
+        &mut self,
+        display_uuid: Option<String>,
+    ) -> Effects<PlatformCommand> {
+        if self.active_display_uuid_hint == display_uuid {
+            return Effects::none();
+        }
+        self.active_display_uuid_hint = display_uuid;
+        if self.connected_displays.is_empty() {
+            return Effects::none();
+        }
+        self.reconcile_display_selection()
+    }
+
+    fn on_fullscreen_state_changed(
+        &mut self,
+        states: Vec<DisplayFullscreenState>,
+    ) -> Effects<PlatformCommand> {
+        if self.fullscreen_states == states {
+            return Effects::none();
+        }
+        let prev_alert = self.battery.has_active_alert();
+        self.fullscreen_states = states;
+        self.reconcile_live_activity(prev_alert)
+    }
+
+    fn reconcile_display_selection(&mut self) -> Effects<PlatformCommand> {
+        let was_suspended = self.display_suspended;
+        let prev_display = self.active_display.clone();
+        let prev_display_id = prev_display.as_ref().map(|d| d.display_id);
+        let prev_geometry = self.geometry;
+        let prev_auto_hidden = self.is_fullscreen_auto_hidden();
+        let prev_alert = self.battery.has_active_alert();
+
+        let selection = resolve_target_display(
+            &self.connected_displays,
+            self.app_config.preferred_display_uuid.as_deref(),
+            self.app_config.auto_switch_display,
+            self.active_display_uuid_hint.as_deref(),
+        );
+
+        match selection {
+            DisplaySelection::Preferred(selected)
+            | DisplaySelection::Primary(selected)
+            | DisplaySelection::Fallback(selected) => {
+                self.display_suspended = false;
+                self.geometry = NotchGeometry::from_display(&selected);
+                let target_changed = was_suspended
+                    || prev_display.as_ref().is_none_or(|prev| {
+                        prev.display_id != selected.display_id
+                            || prev.frame != selected.frame
+                            || prev_geometry != self.geometry
+                    });
+                let switched_monitor =
+                    prev_display_id.is_some_and(|prev_id| prev_id != selected.display_id);
+                let next_id = selected.display_id;
+                self.active_display = Some(selected);
+
+                let mut effects = Effects::none();
+                let mut cleared_hover = false;
+                if switched_monitor && self.phase != NotchPhase::ExpandedNotch {
+                    if self.hovered {
+                        self.hovered = false;
+                        cleared_hover = true;
+                    }
+                    effects.extend(self.cancel_hover_enter());
+                    effects.extend(self.cancel_synthetic_hover());
+                }
+                if target_changed {
+                    effects.push(PlatformCommand::SetOverlayDisplay {
+                        display_id: Some(next_id),
+                    });
+                }
+                if was_suspended {
+                    if self.should_show_compact_pill() {
+                        effects.extend(self.enter_compact_pill());
+                    } else {
+                        effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: true });
+                    }
+                } else if self.is_fullscreen_auto_hidden() != prev_auto_hidden {
+                    effects.extend(self.reconcile_live_activity(prev_alert));
+                }
+                if cleared_hover
+                    && self.phase == NotchPhase::WarmDormant
+                    && !self.drop.is_active()
+                    && self.pending_deep_dormant.is_none()
+                {
+                    if self.config.deep_dormant_timeout.is_zero() {
+                        effects.extend(self.enter_deep_dormant(false));
+                    } else {
+                        effects.extend(self.arm_deep_dormant());
+                    }
+                }
+                effects
+            }
+            DisplaySelection::Suspended => {
+                self.display_suspended = true;
+                self.active_display = None;
+                self.geometry = NotchGeometry::fallback();
+                if was_suspended && self.phase == NotchPhase::DeepDormant {
+                    Effects::none()
+                } else {
+                    self.enter_suspended()
+                }
+            }
+        }
+    }
+
+    fn enter_suspended(&mut self) -> Effects<PlatformCommand> {
+        self.hovered = false;
+        self.drop.clear();
+        self.pending_airdrop_drop = None;
+        self.dismissed = false;
+        self.prewarmed_surface = false;
+        self.close_fenced = false;
+        let mut effects = self.share.cancel_active();
+        effects.extend(self.cancel_all_timers());
+        self.phase = NotchPhase::DeepDormant;
+        let _ = self.shelf.clear_thumbnails();
+        self.media.on_deep_dormant();
+        effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
+        effects.push(PlatformCommand::ReleaseOverlayKeys);
+        effects.push(PlatformCommand::ParkGpuSurface);
+        effects.push(PlatformCommand::TrimEphemeralCaches);
+        effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: false });
+        effects
+    }
+
+    fn on_pointer_wake_armed(&mut self, pointer_inside: bool) -> Effects<PlatformCommand> {
+        let mut effects = self.cancel_synthetic_hover();
+        if !pointer_inside {
+            // The cursor was outside when tracking resumed, so there is nothing to leave; a
+            // surface warmed for an entry the monitor missed must not stay hidden-but-live.
+            self.dismissed = false;
+            effects.extend(self.park_prewarmed_surface());
+            return effects;
+        }
+        if self.dismissed
+            || self.hovered
+            || self.drop.is_active()
+            || self.display_suspended
+            || self.is_fullscreen_auto_hidden()
+            || !self.phase.is_dormant()
+        {
+            return effects;
+        }
+        // A parked cursor synthesizes an entry after a short debounce; warm the surface now so
+        // that debounce overlaps surface creation rather than following it.
+        effects.extend(self.prewarm_for_wake(false));
+        // Wake-band entry is the earliest moment a missed now-playing start can be
+        // recovered; the supervisor throttles/dedups the probe while the helper runs.
+        effects.push(PlatformCommand::ProbeMediaNowPlaying);
+        effects.extend(self.arm_synthetic_hover());
+        effects
+    }
+
+    fn on_pointer_entered(&mut self) -> Effects<PlatformCommand> {
+        let mut effects = self.cancel_synthetic_hover();
+        if self.display_suspended || self.dismissed || self.hovered {
+            return effects;
+        }
+        self.hovered = true;
+        effects.extend(match self.phase {
+            NotchPhase::WarmDormant => {
+                let mut e = self.cancel_deep_dormant();
+                if self.config.hover_delay.is_zero() {
+                    e.extend(self.expand());
+                } else {
+                    e.extend(self.arm_hover_enter());
+                }
+                e
+            }
+            NotchPhase::DeepDormant => {
+                let mut e = self.prewarm_for_wake(true);
+                if self.config.hover_delay.is_zero() {
+                    e.extend(self.expand());
+                } else {
+                    e.extend(self.arm_hover_enter());
+                }
+                e
+            }
+            NotchPhase::CompactPill => {
+                if self.config.hover_delay.is_zero() {
+                    self.expand()
+                } else {
+                    self.arm_hover_enter()
+                }
+            }
+            NotchPhase::ExpandedNotch => self.cancel_hover_leave(),
+        });
+        effects
+    }
+
+    fn on_pointer_left(&mut self) -> Effects<PlatformCommand> {
+        self.dismissed = false;
+        let mut effects = self.cancel_synthetic_hover();
+        if !self.hovered {
+            // A wake-armed prewarm exists before the synthetic entry marks the notch hovered;
+            // leaving the band in that window must still release the surface.
+            effects.extend(self.park_prewarmed_surface());
+            return effects;
+        }
+        self.hovered = false;
+        effects.extend(match self.phase {
+            NotchPhase::WarmDormant => {
+                let mut e = self.cancel_hover_enter();
+                if !self.drop.is_active() && self.pending_deep_dormant.is_none() {
+                    if self.config.deep_dormant_timeout.is_zero() {
+                        e.extend(self.enter_deep_dormant(false));
+                    } else {
+                        e.extend(self.arm_deep_dormant());
+                    }
+                }
+                e
+            }
+            NotchPhase::DeepDormant => {
+                let mut e = self.cancel_hover_enter();
+                e.extend(self.park_prewarmed_surface());
+                e
+            }
+            NotchPhase::CompactPill => self.cancel_hover_enter(),
+            NotchPhase::ExpandedNotch => self.maybe_schedule_collapse(),
+        });
+        effects
+    }
+
+    /// Passive top-edge drag wake. It must never downgrade an already zone-accurate session
+    /// reported by the native drop view back to the neutral shell.
+    fn on_drag_wake(&mut self) -> Effects<PlatformCommand> {
+        if self.drop.is_active() {
+            return Effects::none();
+        }
+        self.on_drop_session_changed(true, None)
+    }
+
+    fn on_drop_session_changed(
+        &mut self,
+        active: bool,
+        zone: Option<DropZone>,
+    ) -> Effects<PlatformCommand> {
+        if self.display_suspended {
+            return Effects::none();
+        }
+        let was_active = self.drop.is_active();
+        let changed = self.drop.apply(DropTarget { active, zone });
+        if !active {
+            if !changed {
+                return Effects::none();
+            }
+            return match self.phase {
+                NotchPhase::ExpandedNotch => self.maybe_schedule_collapse(),
+                NotchPhase::WarmDormant if !self.hovered && self.pending_deep_dormant.is_none() => {
+                    if self.config.deep_dormant_timeout.is_zero() {
+                        self.enter_deep_dormant(false)
+                    } else {
+                        self.arm_deep_dormant()
+                    }
+                }
+                NotchPhase::WarmDormant | NotchPhase::DeepDormant | NotchPhase::CompactPill => {
+                    Effects::none()
+                }
+            };
+        }
+
+        if was_active {
+            // Zone-only changes are pure highlight revisions; keeping the open shell and its
+            // thumbnails untouched is what makes drag tracking cheap and flicker-free.
+            return Effects::none();
+        }
+
+        let was_shelf = self.is_expanded() && self.active_tab == NotchTab::Shelf;
+        self.active_tab = NotchTab::Shelf;
+        match self.phase {
+            NotchPhase::WarmDormant | NotchPhase::DeepDormant | NotchPhase::CompactPill => {
+                self.expand()
+            }
+            NotchPhase::ExpandedNotch => {
+                let mut effects = self.cancel_hover_leave();
+                if !was_shelf {
+                    effects.extend(self.shelf.request_visible_thumbnails());
+                }
+                effects
+            }
+        }
+    }
+
+    fn on_drop_files_dropped(
+        &mut self,
+        zone: DropZone,
+        paths: Vec<std::path::PathBuf>,
+    ) -> Effects<PlatformCommand> {
+        if self.display_suspended {
+            return Effects::none();
+        }
+        let was_shelf = self.is_expanded() && self.active_tab == NotchTab::Shelf;
+        self.drop.clear();
+        self.drop.clear_rejection();
+        if zone == DropZone::AirDrop && paths.is_empty() {
+            return match self.phase {
+                NotchPhase::ExpandedNotch => self.maybe_schedule_collapse(),
+                NotchPhase::WarmDormant | NotchPhase::DeepDormant | NotchPhase::CompactPill => {
+                    Effects::none()
+                }
+            };
+        }
+        self.active_tab = NotchTab::Shelf;
+        match zone {
+            DropZone::Shelf => {
+                // Staging a file keeps the notch open for confirmation.
+                self.hovered = true;
+                let drop_effects = self.shelf.on_files_dropped(paths);
+                let mut effects = if self.phase != NotchPhase::ExpandedNotch {
+                    self.expand()
+                } else {
+                    let mut e = self.cancel_hover_leave();
+                    if !was_shelf {
+                        e.extend(self.shelf.request_visible_thumbnails());
+                    }
+                    e
+                };
+                effects.extend(drop_effects);
+                effects
+            }
+            DropZone::AirDrop => {
+                // AirDrop is a share-only destination: files are never staged onto the Shelf.
+                // A drop that beats the expansion is queued and flushed by `expand` after the
+                // overlay resize/show commands, so the native sheet anchors to the visible panel.
+                if self.phase != NotchPhase::ExpandedNotch {
+                    self.pending_airdrop_drop = Some(paths);
+                    return self.expand();
+                }
+                self.pending_airdrop_drop = None;
+                let mut effects = self.cancel_hover_leave();
+                effects.extend(self.begin_airdrop_drop_share(paths));
+                effects
+            }
+        }
+    }
+
+    /// Shows a refused promise/image payload by opening the Shelf tab with a bounded reason.
+    ///
+    /// A rejection arrives after `performDragOperation`, so the drag session may have ended
+    /// already; opening here is what makes an otherwise silent failure visible.
+    fn on_drop_payload_rejected(
+        &mut self,
+        zone: DropZone,
+        message: String,
+    ) -> Effects<PlatformCommand> {
+        if self.display_suspended {
+            return Effects::none();
+        }
+        self.drop.reject(zone, &message);
+        self.hovered = true;
+        self.active_tab = NotchTab::Shelf;
+        if self.phase != NotchPhase::ExpandedNotch {
+            self.expand()
+        } else {
+            self.cancel_hover_leave()
+        }
+    }
+
+    /// Starts the native AirDrop share for files dropped over the AirDrop zone, anchored inside
+    /// that zone on the expanded overlay.
+    fn begin_airdrop_drop_share(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+    ) -> Effects<PlatformCommand> {
+        let items = paths
+            .into_iter()
+            .map(|path| ShareFileSpec {
+                path,
+                bookmark_b64: None,
+            })
+            .collect();
+        let zone = DropLayout::default().airdrop;
+        let anchor = Some(ShareAnchor {
+            x: zone.x + zone.width * 0.5,
+            y: zone.y + zone.height * 0.5,
+        });
+        self.share.begin_share(ShareTarget::AirDrop, items, anchor)
+    }
+
+    fn on_toggle(&mut self) -> Effects<PlatformCommand> {
+        if self.display_suspended {
+            return Effects::none();
+        }
+        match self.phase {
+            NotchPhase::WarmDormant | NotchPhase::DeepDormant | NotchPhase::CompactPill => {
+                self.expand()
+            }
+            NotchPhase::ExpandedNotch => {
+                self.hovered = false;
+                self.drop.clear();
+                self.dismissed = true;
+                let mut effects = self.share.cancel_active();
+                effects.extend(self.collapse_from_expanded());
+                effects
+            }
+        }
+    }
+
+    fn on_escape(&mut self) -> Effects<PlatformCommand> {
+        match self.phase {
+            NotchPhase::ExpandedNotch => {
+                self.hovered = false;
+                self.drop.clear();
+                self.dismissed = true;
+                let mut effects = self.share.cancel_active();
+                effects.extend(self.collapse_from_expanded());
+                effects
+            }
+            NotchPhase::WarmDormant | NotchPhase::DeepDormant | NotchPhase::CompactPill => {
+                Effects::none()
+            }
+        }
+    }
+
+    /// The Shelf is the notch's only keyboard mode, so a `Cmd+V` that reaches the core can
+    /// only mean "paste here" while that mode is open. The platform adapter performs one
+    /// bounded general-pasteboard read (file URLs first, plain text as the fallback) and
+    /// answers with [`PlatformEvent::ShelfFilesPasted`] or [`PlatformEvent::ShelfTextsPasted`].
+    fn on_shelf_paste_requested(&mut self) -> Effects<PlatformCommand> {
+        if self.is_expanded() && self.active_tab == NotchTab::Shelf {
+            Effects::one(PlatformCommand::ReadShelfPasteboard)
+        } else {
+            Effects::none()
+        }
+    }
+
+    /// `Cmd+C` in the open Shelf copies the selected payload: a file becomes a real file URL
+    /// (plus its security-scoped bookmark) and a text snippet becomes plain text. Selecting a
+    /// file never writes a bare path as text; the path fallback is added by the pasteboard
+    /// adapter alongside the file URL for text-only targets.
+    fn on_shelf_copy_requested(&mut self) -> Effects<PlatformCommand> {
+        if !self.is_expanded() || self.active_tab != NotchTab::Shelf {
+            return Effects::none();
+        }
+        let Some(entry) = self.shelf.selected_id().and_then(|id| self.shelf.get(id)) else {
+            return Effects::none();
+        };
+        match entry {
+            crate::shelf::ShelfEntry::Text(text) => {
+                Effects::one(PlatformCommand::WritePasteboardText {
+                    text: text.text.clone(),
+                })
+            }
+            crate::shelf::ShelfEntry::File(file) => {
+                Effects::one(PlatformCommand::WritePasteboardFiles {
+                    items: vec![ShareFileSpec {
+                        path: file.path.clone(),
+                        bookmark_b64: file.bookmark_b64.clone(),
+                    }],
+                })
+            }
+        }
+    }
+
+    /// Space in the open Shelf previews exactly the selected entry; Home, hidden notches, and
+    /// empty shelves are silent. The entry is cloned once (text stays within its 64 KiB cap).
+    fn on_shelf_quicklook_requested(&mut self) -> Effects<PlatformCommand> {
+        if !self.is_expanded() || self.active_tab != NotchTab::Shelf {
+            return Effects::none();
+        }
+        let Some(entry) = self
+            .shelf
+            .selected_id()
+            .and_then(|id| self.shelf.get(id))
+            .cloned()
+        else {
+            return Effects::none();
+        };
+        Effects::one(PlatformCommand::PreviewShelfItem {
+            entry: Box::new(entry),
+        })
+    }
+
+    /// The native panel closed. Only when Glance still owns the keyboard session and the Shelf
+    /// keyboard mode is still open does the panel take the keys again; closing because the user
+    /// switched away must never steal them back.
+    fn on_shelf_quicklook_closed(&mut self, resume_keys: bool) -> Effects<PlatformCommand> {
+        if resume_keys && self.is_expanded() && self.active_tab == NotchTab::Shelf {
+            Effects::one(PlatformCommand::RequestOverlayKeys)
+        } else {
+            Effects::none()
+        }
+    }
+
+    /// Stages pasted text, switches to the Shelf tab, reveals the notch, and keeps the new
+    /// items on page 0. Text never requests file preparation or QuickLook thumbnails.
+    fn on_shelf_texts_pasted(&mut self, texts: Vec<String>) -> Effects<PlatformCommand> {
+        if self.display_suspended {
+            return Effects::none();
+        }
+        let paste_effects = self.shelf.on_texts_pasted(texts);
+        if paste_effects.is_empty() {
+            return Effects::none();
+        }
+        self.drop.clear();
+        self.drop.clear_rejection();
+        self.active_tab = NotchTab::Shelf;
+        self.hovered = true;
+        let mut effects = if self.phase != NotchPhase::ExpandedNotch {
+            self.expand()
+        } else {
+            self.cancel_hover_leave()
+        };
+        effects.extend(paste_effects);
+        effects
+    }
+
+    /// Stages pasted file URLs, switches to the Shelf tab, reveals the notch, and keeps the new
+    /// files on page 0. The platform adapter creates the security-scoped bookmark and requests
+    /// the bounded thumbnail through [`PlatformCommand::PrepareShelfItem`].
+    fn on_shelf_files_pasted(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+    ) -> Effects<PlatformCommand> {
+        if self.display_suspended {
+            return Effects::none();
+        }
+        let paste_effects = self.shelf.on_files_pasted(paths);
+        if paste_effects.is_empty() {
+            return Effects::none();
+        }
+        self.drop.clear();
+        self.drop.clear_rejection();
+        self.active_tab = NotchTab::Shelf;
+        self.hovered = true;
+        let mut effects = if self.phase != NotchPhase::ExpandedNotch {
+            self.expand()
+        } else {
+            self.cancel_hover_leave()
+        };
+        effects.extend(paste_effects);
+        effects
+    }
+
+    fn on_share_shelf_item(
+        &mut self,
+        id: &str,
+        target: ShareTarget,
+        anchor: Option<ShareAnchor>,
+    ) -> Effects<PlatformCommand> {
+        let Some(file) = self
+            .shelf
+            .get(id)
+            .and_then(crate::shelf::ShelfEntry::as_file)
+        else {
+            return Effects::none();
+        };
+        let spec = ShareFileSpec {
+            path: file.path.clone(),
+            bookmark_b64: file.bookmark_b64.clone(),
+        };
+        let share_effects = self.share.begin_share(target, vec![spec], anchor);
+        if share_effects.is_empty() {
+            return Effects::none();
+        }
+        let mut effects = self.cancel_hover_leave();
+        effects.extend(share_effects);
+        effects
+    }
+
+    fn on_share_staged_shelf_items(
+        &mut self,
+        target: ShareTarget,
+        anchor: Option<ShareAnchor>,
+    ) -> Effects<PlatformCommand> {
+        let specs: Vec<ShareFileSpec> = self
+            .shelf
+            .items()
+            .iter()
+            .filter_map(crate::shelf::ShelfEntry::as_file)
+            .map(|file| ShareFileSpec {
+                path: file.path.clone(),
+                bookmark_b64: file.bookmark_b64.clone(),
+            })
+            .collect();
+        let share_effects = self.share.begin_share(target, specs, anchor);
+        if share_effects.is_empty() {
+            return Effects::none();
+        }
+        let mut effects = self.cancel_hover_leave();
+        effects.extend(share_effects);
+        effects
+    }
+
+    fn on_media_activity(&mut self, active: bool) -> Effects<PlatformCommand> {
+        if self.media_active == active {
+            return Effects::none();
+        }
+        let prev_alert = self.battery.has_active_alert();
+        self.media_active = active;
+        self.reconcile_live_activity(prev_alert)
+    }
+
+    fn on_media_playback_updated(&mut self, track: MediaTrack) -> Effects<PlatformCommand> {
+        let prev_alert = self.battery.has_active_alert();
+        let prev_auto_hidden = self.is_fullscreen_auto_hidden();
+        let (desired_active, mut effects) =
+            self.media.on_playback_updated(track, self.media_active);
+        let active_changed = self.media_active != desired_active;
+        self.media_active = desired_active;
+        if active_changed || self.is_fullscreen_auto_hidden() != prev_auto_hidden {
+            effects.extend(self.reconcile_live_activity(prev_alert));
+        }
+        effects
+    }
+
+    fn on_media_playback_cleared(&mut self) -> Effects<PlatformCommand> {
+        let prev_alert = self.battery.has_active_alert();
+        let prev_auto_hidden = self.is_fullscreen_auto_hidden();
+        let mut effects = self.media.on_playback_cleared();
+        let active_changed = self.media_active;
+        self.media_active = false;
+        if active_changed || self.is_fullscreen_auto_hidden() != prev_auto_hidden {
+            effects.extend(self.reconcile_live_activity(prev_alert));
+        }
+        effects
+    }
+
+    fn on_media_source_cleared(&mut self, provider: MediaProvider) -> Effects<PlatformCommand> {
+        let prev_alert = self.battery.has_active_alert();
+        let prev_auto_hidden = self.is_fullscreen_auto_hidden();
+        let (desired_active, mut effects) =
+            self.media.on_source_cleared(provider, self.media_active);
+        let active_changed = self.media_active != desired_active;
+        self.media_active = desired_active;
+        if active_changed || self.is_fullscreen_auto_hidden() != prev_auto_hidden {
+            effects.extend(self.reconcile_live_activity(prev_alert));
+        }
+        effects
+    }
+
+    fn on_media_artwork_updated(&mut self, artwork: DecodedArtwork) {
+        self.media.on_artwork_decoded(artwork);
+    }
+
+    fn on_media_transport(
+        &mut self,
+        command: MediaCommand,
+        now_secs: f64,
+    ) -> Effects<PlatformCommand> {
+        let prev_alert = self.battery.has_active_alert();
+        let prev_auto_hidden = self.is_fullscreen_auto_hidden();
+        let (desired_active, mut effects) =
+            self.media
+                .on_transport(command, now_secs, self.media_active);
+        let mut active_changed = false;
+        if let Some(active) = desired_active
+            && self.media_active != active
+        {
+            self.media_active = active;
+            active_changed = true;
+        }
+        if active_changed || self.is_fullscreen_auto_hidden() != prev_auto_hidden {
+            effects.extend(self.reconcile_live_activity(prev_alert));
+        }
+        effects
+    }
+
+    fn on_battery_alert(&mut self, active: bool) -> Effects<PlatformCommand> {
+        let prev_alert = self.battery.has_active_alert();
+        let mut effects = self.battery.on_manual_alert_changed(active);
+        if prev_alert != self.battery.has_active_alert() {
+            effects.extend(self.reconcile_live_activity(prev_alert));
+        }
+        effects
+    }
+
+    fn on_battery_updated(
+        &mut self,
+        snapshot: Option<BatterySnapshot>,
+    ) -> Effects<PlatformCommand> {
+        let prev_alert = self.battery.has_active_alert();
+        let mut effects = self.battery.on_updated(snapshot);
+        effects.extend(self.reconcile_live_activity(prev_alert));
+        effects
+    }
+
+    fn on_low_power_mode(&mut self, enabled: bool) -> Effects<PlatformCommand> {
+        self.battery.on_low_power_mode_changed(enabled)
+    }
+
+    fn reconcile_live_activity(&mut self, prev_alert: bool) -> Effects<PlatformCommand> {
+        if self.display_suspended {
+            return Effects::none();
+        }
+        if self.should_show_compact_pill() {
+            match self.phase {
+                NotchPhase::WarmDormant | NotchPhase::DeepDormant => self.enter_compact_pill(),
+                NotchPhase::CompactPill => {
+                    if self.battery.has_active_alert() != prev_alert {
+                        let (width, height) = self.compact_pill_canvas_size();
+                        Effects::one(PlatformCommand::ResizeOverlay { width, height })
+                    } else {
+                        Effects::none()
+                    }
+                }
+                NotchPhase::ExpandedNotch => Effects::none(),
+            }
+        } else {
+            match self.phase {
+                NotchPhase::CompactPill => self.enter_warm_dormant(),
+                NotchPhase::WarmDormant | NotchPhase::DeepDormant | NotchPhase::ExpandedNotch => {
+                    Effects::none()
+                }
+            }
+        }
+    }
+
+    fn on_close_fence(&mut self, fenced: bool) -> Effects<PlatformCommand> {
+        if self.close_fenced == fenced {
+            return Effects::none();
+        }
+        self.close_fenced = fenced;
+        if self.phase != NotchPhase::ExpandedNotch {
+            return Effects::none();
+        }
+        if self.is_close_fenced() {
+            self.cancel_hover_leave()
+        } else {
+            self.maybe_schedule_collapse()
+        }
+    }
+
+    fn on_force_deep_dormant(&mut self) -> Effects<PlatformCommand> {
+        self.hovered = false;
+        self.dismissed = true;
+        self.drop.clear();
+        self.pending_airdrop_drop = None;
+        self.close_fenced = false;
+        let mut effects = self.share.cancel_active();
+        effects.extend(self.battery.dismiss_alert());
+        if self.phase == NotchPhase::DeepDormant {
+            effects.extend(self.cancel_all_timers());
+            effects.extend(self.park_prewarmed_surface());
+            let _ = self.shelf.clear_thumbnails();
+            self.media.on_deep_dormant();
+            effects.push(PlatformCommand::TrimEphemeralCaches);
+            effects
+        } else {
+            let needs_input_reset = self.phase.is_visible();
+            effects.extend(self.enter_deep_dormant(needs_input_reset));
+            effects
+        }
+    }
+
+    fn on_tray_action(&mut self, action: TrayAction) -> Effects<PlatformCommand> {
+        match action {
+            TrayAction::ToggleGlance => self.on_toggle(),
+            TrayAction::OpenSettings => Effects::one(PlatformCommand::OpenSettings {
+                tab: SettingsTab::General,
+            }),
+            TrayAction::OpenMemoryMonitor => Effects::one(PlatformCommand::OpenSettings {
+                tab: SettingsTab::MemoryAndPerformance,
+            }),
+            TrayAction::ToggleExcludeFromCapture => {
+                let excluded = !self.app_config.exclude_from_capture;
+                self.app_config.exclude_from_capture = excluded;
+                Effects::two(
+                    PlatformCommand::SetExcludeFromCapture { excluded },
+                    PlatformCommand::SaveConfig(Box::new(self.app_config.clone())),
+                )
+            }
+            TrayAction::Quit => {
+                let mut effects = self.cancel_all_timers();
+                effects.extend(self.calendar.cancel_midnight_timer());
+                effects.extend(self.media.cancel_pause_grace());
+                effects.extend(self.battery.cancel_dismiss_timer());
+                effects.extend(self.share.cancel_active());
+                effects.push(PlatformCommand::QuitApp);
+                effects
+            }
+        }
+    }
+
+    fn on_config_updated(&mut self, next: AppConfig) -> Effects<PlatformCommand> {
+        if next == self.app_config {
+            return Effects::none();
+        }
+
+        let exclude_changed = next.exclude_from_capture != self.app_config.exclude_from_capture;
+        let tray_visible_changed = next.show_menu_bar_icon != self.app_config.show_menu_bar_icon;
+        let calendar_changed = next.calendar_enabled != self.app_config.calendar_enabled;
+        let media_remote_changed =
+            next.universal_media_remote != self.app_config.universal_media_remote;
+        let hover_changed = next.hover_delay_ms != self.app_config.hover_delay_ms;
+        let leave_changed = next.leave_delay_ms != self.app_config.leave_delay_ms;
+        let deep_dormant_changed = next.deep_dormant_secs != self.app_config.deep_dormant_secs;
+        let display_pref_changed = next.preferred_display_uuid
+            != self.app_config.preferred_display_uuid
+            || next.auto_switch_display != self.app_config.auto_switch_display;
+        let fullscreen_policy_changed =
+            next.fullscreen_auto_hide != self.app_config.fullscreen_auto_hide;
+        let prev_alert = self.battery.has_active_alert();
+        let excluded = next.exclude_from_capture;
+        let visible = next.show_menu_bar_icon;
+        let calendar_enabled = next.calendar_enabled;
+        let universal_media_remote = next.universal_media_remote;
+        let prev_deep_timeout = self.config.deep_dormant_timeout;
+
+        if hover_changed {
+            self.config.hover_delay = Duration::from_millis(next.hover_delay_ms);
+        }
+        if leave_changed {
+            self.config.leave_delay = Duration::from_millis(next.leave_delay_ms);
+        }
+        if deep_dormant_changed {
+            self.config.deep_dormant_timeout = next.deep_dormant_timeout();
+        }
+        self.app_config = next;
+
+        let mut effects = Effects::none();
+        if exclude_changed {
+            effects.push(PlatformCommand::SetExcludeFromCapture { excluded });
+        }
+        if tray_visible_changed {
+            effects.push(PlatformCommand::SetMenuBarIconVisible { visible });
+        }
+        if calendar_changed {
+            effects.extend(
+                self.calendar
+                    .set_enabled(calendar_enabled, self.is_expanded()),
+            );
+        }
+        if media_remote_changed {
+            let prev_auto_hidden = self.is_fullscreen_auto_hidden();
+            let (desired_active, media_effects) = self
+                .media
+                .set_universal_media_remote(universal_media_remote, self.media_active);
+            let active_changed = self.media_active != desired_active;
+            self.media_active = desired_active;
+            effects.extend(media_effects);
+            if active_changed || self.is_fullscreen_auto_hidden() != prev_auto_hidden {
+                effects.extend(self.reconcile_live_activity(prev_alert));
+            }
+        }
+        if deep_dormant_changed {
+            effects.extend(self.reschedule_deep_dormant_if_needed(prev_deep_timeout));
+        }
+        if display_pref_changed && !self.connected_displays.is_empty() {
+            effects.extend(self.reconcile_display_selection());
+        }
+        if fullscreen_policy_changed {
+            effects.extend(self.reconcile_live_activity(prev_alert));
+        }
+        effects.push(PlatformCommand::SaveConfig(Box::new(
+            self.app_config.clone(),
+        )));
+        effects
+    }
+
+    fn on_timer_fired(&mut self, kind: TimerKind, attempt: Attempt) -> Effects<PlatformCommand> {
+        match kind {
+            TimerKind::HoverEnter => {
+                if self.phase != NotchPhase::ExpandedNotch
+                    && self.hovered
+                    && self.pending_hover_enter == Some(attempt)
+                {
+                    self.pending_hover_enter = None;
+                    self.expand()
+                } else {
+                    Effects::none()
+                }
+            }
+            TimerKind::SyntheticHoverEnter => {
+                if !self.dismissed
+                    && !self.hovered
+                    && !self.phase.is_expanded()
+                    && self.pending_synthetic_hover == Some(attempt)
+                {
+                    self.pending_synthetic_hover = None;
+                    self.on_pointer_entered()
+                } else {
+                    Effects::none()
+                }
+            }
+            TimerKind::HoverLeave => {
+                if self.phase == NotchPhase::ExpandedNotch
+                    && !self.hovered
+                    && !self.drop.is_active()
+                    && !self.is_close_fenced()
+                    && self.pending_hover_leave == Some(attempt)
+                {
+                    self.pending_hover_leave = None;
+                    self.collapse_from_expanded()
+                } else {
+                    Effects::none()
+                }
+            }
+            TimerKind::DeepDormant => {
+                if self.phase == NotchPhase::WarmDormant
+                    && !self.should_show_compact_pill()
+                    && !self.hovered
+                    && !self.drop.is_active()
+                    && self.pending_deep_dormant == Some(attempt)
+                {
+                    self.pending_deep_dormant = None;
+                    self.enter_deep_dormant(false)
+                } else {
+                    Effects::none()
+                }
+            }
+            TimerKind::CalendarMidnightRollover => self.calendar.on_midnight_fired(attempt),
+            TimerKind::MediaPauseIdleGrace => {
+                if self.media.on_pause_grace_fired(attempt) {
+                    self.on_media_activity(false)
+                } else {
+                    Effects::none()
+                }
+            }
+            TimerKind::BatteryAlertDismiss => {
+                let prev_alert = self.battery.has_active_alert();
+                if self.battery.on_dismiss_timer_fired(attempt) {
+                    self.reconcile_live_activity(prev_alert)
+                } else {
+                    Effects::none()
+                }
+            }
+        }
+    }
+
+    fn maybe_schedule_collapse(&mut self) -> Effects<PlatformCommand> {
+        if self.hovered || self.drop.is_active() || self.is_close_fenced() {
+            return Effects::none();
+        }
+        if self.config.leave_delay.is_zero() {
+            self.collapse_from_expanded()
+        } else {
+            let attempt = self.hover_leave_seq.next();
+            self.pending_hover_leave = Some(attempt);
+            Effects::one(PlatformCommand::ScheduleTimer {
+                kind: TimerKind::HoverLeave,
+                attempt,
+                delay: self.config.leave_delay,
+            })
+        }
+    }
+
+    fn expand(&mut self) -> Effects<PlatformCommand> {
+        let mut effects = self.cancel_all_timers();
+        self.dismissed = false;
+        self.prewarmed_surface = false;
+        self.phase = NotchPhase::ExpandedNotch;
+        let (width, height) = NotchDimensions::overlay_canvas_size();
+        effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: false });
+        effects.push(PlatformCommand::ResizeOverlay { width, height });
+        effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::Regions));
+        effects.push(PlatformCommand::ShowOverlay);
+        // A hover/automatic reveal is mouse-only: never take the keyboard from the app the
+        // user is typing in. The Shelf tab (and Shelf item clicks) request keys explicitly.
+        effects.push(PlatformCommand::ProbeMediaNowPlaying);
+        effects.extend(self.calendar.on_notch_expanded());
+        if self.active_tab == NotchTab::Shelf {
+            effects.extend(self.shelf.request_visible_thumbnails());
+        }
+        // A drop that arrived before the expanded layout existed is applied only now, after
+        // the resize/show commands above, so its native sheet anchors to the visible overlay.
+        if let Some(paths) = self.pending_airdrop_drop.take() {
+            effects.extend(self.begin_airdrop_drop_share(paths));
+        }
+        effects
+    }
+
+    fn collapse_from_expanded(&mut self) -> Effects<PlatformCommand> {
+        self.share.clear_transient_on_collapse();
+        if self.display_suspended {
+            self.enter_suspended()
+        } else if self.should_show_compact_pill() {
+            self.enter_compact_pill()
+        } else {
+            self.enter_warm_dormant()
+        }
+    }
+
+    fn enter_compact_pill(&mut self) -> Effects<PlatformCommand> {
+        self.prewarmed_surface = false;
+        let mut effects = self.cancel_deep_dormant();
+        effects.extend(self.cancel_hover_leave());
+        effects.extend(self.cancel_hover_enter());
+        effects.extend(self.cancel_synthetic_hover());
+        self.hovered = false;
+        self.phase = NotchPhase::CompactPill;
+        let (width, height) = self.compact_pill_canvas_size();
+        effects.push(PlatformCommand::ReleaseOverlayKeys);
+        effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: false });
+        effects.push(PlatformCommand::ResizeOverlay { width, height });
+        effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::Regions));
+        effects.push(PlatformCommand::ShowOverlay);
+        effects
+    }
+
+    fn enter_warm_dormant(&mut self) -> Effects<PlatformCommand> {
+        self.prewarmed_surface = false;
+        let mut effects = self.cancel_hover_leave();
+        effects.extend(self.cancel_deep_dormant());
+        effects.extend(self.cancel_synthetic_hover());
+        self.hovered = false;
+        effects.extend(self.cancel_hover_enter());
+
+        if !self.hovered && !self.drop.is_active() && self.config.deep_dormant_timeout.is_zero() {
+            effects.extend(self.enter_deep_dormant(true));
+            return effects;
+        }
+
+        self.phase = NotchPhase::WarmDormant;
+        let (width, height) = NotchDimensions::warm_dormant_canvas_size();
+        effects.push(PlatformCommand::ReleaseOverlayKeys);
+        effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
+        effects.push(PlatformCommand::ResizeOverlay { width, height });
+        effects.push(PlatformCommand::EnterWarmDormant);
+        effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: true });
+        if !self.hovered && !self.drop.is_active() {
+            effects.extend(self.arm_deep_dormant());
+        }
+        effects
+    }
+
+    fn enter_deep_dormant(&mut self, reset_overlay_input: bool) -> Effects<PlatformCommand> {
+        let mut effects = self.cancel_all_timers();
+        self.phase = NotchPhase::DeepDormant;
+        self.hovered = false;
+        self.prewarmed_surface = false;
+        let _ = self.shelf.clear_thumbnails();
+        self.media.on_deep_dormant();
+        if reset_overlay_input {
+            effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
+        }
+        effects.push(PlatformCommand::ReleaseOverlayKeys);
+        effects.push(PlatformCommand::ParkGpuSurface);
+        effects.push(PlatformCommand::TrimEphemeralCaches);
+        effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: true });
+        effects
+    }
+
+    /// Warms the overlay surface before a hover/expand can show content.
+    ///
+    /// Only Deep Dormant has no surface; Warm Dormant retains one and Compact Pill is already
+    /// visible. `require_hover_delay` is false for the synthetic wake-armed path, whose own
+    /// debounce already provides lead time even when the hover delay is zero.
+    fn prewarm_for_wake(&mut self, require_hover_delay: bool) -> Effects<PlatformCommand> {
+        if self.phase != NotchPhase::DeepDormant
+            || self.prewarmed_surface
+            || self.display_suspended
+            || self.is_fullscreen_auto_hidden()
+            || (require_hover_delay && self.config.hover_delay.is_zero())
+        {
+            return Effects::none();
+        }
+        self.prewarmed_surface = true;
+        Effects::one(PlatformCommand::PrewarmOverlay)
+    }
+
+    /// Parks a prewarmed-but-never-shown surface after the pointer leaves or a wake is cancelled.
+    fn park_prewarmed_surface(&mut self) -> Effects<PlatformCommand> {
+        if !self.prewarmed_surface {
+            return Effects::none();
+        }
+        self.prewarmed_surface = false;
+        Effects::one(PlatformCommand::ParkGpuSurface)
+    }
+
+    fn arm_hover_enter(&mut self) -> Effects<PlatformCommand> {
+        let attempt = self.hover_enter_seq.next();
+        self.pending_hover_enter = Some(attempt);
+        Effects::one(PlatformCommand::ScheduleTimer {
+            kind: TimerKind::HoverEnter,
+            attempt,
+            delay: self.config.hover_delay,
+        })
+    }
+
+    fn arm_deep_dormant(&mut self) -> Effects<PlatformCommand> {
+        let attempt = self.deep_dormant_seq.next();
+        self.pending_deep_dormant = Some(attempt);
+        Effects::one(PlatformCommand::ScheduleTimer {
+            kind: TimerKind::DeepDormant,
+            attempt,
+            delay: self.config.deep_dormant_timeout,
+        })
+    }
+
+    fn cancel_all_timers(&mut self) -> Effects<PlatformCommand> {
+        let mut effects = self.cancel_hover_enter();
+        effects.extend(self.cancel_synthetic_hover());
+        effects.extend(self.cancel_hover_leave());
+        effects.extend(self.cancel_deep_dormant());
+        effects
+    }
+
+    fn cancel_hover_enter(&mut self) -> Effects<PlatformCommand> {
+        if self.pending_hover_enter.take().is_some() {
+            let _ = self.hover_enter_seq.next();
+            Effects::one(PlatformCommand::CancelTimer {
+                kind: TimerKind::HoverEnter,
+            })
+        } else {
+            Effects::none()
+        }
+    }
+
+    fn arm_synthetic_hover(&mut self) -> Effects<PlatformCommand> {
+        let attempt = self.synthetic_hover_seq.next();
+        self.pending_synthetic_hover = Some(attempt);
+        Effects::one(PlatformCommand::ScheduleTimer {
+            kind: TimerKind::SyntheticHoverEnter,
+            attempt,
+            delay: SYNTHETIC_HOVER_DEBOUNCE,
+        })
+    }
+
+    fn cancel_synthetic_hover(&mut self) -> Effects<PlatformCommand> {
+        if self.pending_synthetic_hover.take().is_some() {
+            let _ = self.synthetic_hover_seq.next();
+            Effects::one(PlatformCommand::CancelTimer {
+                kind: TimerKind::SyntheticHoverEnter,
+            })
+        } else {
+            Effects::none()
+        }
+    }
+
+    fn cancel_hover_leave(&mut self) -> Effects<PlatformCommand> {
+        if self.pending_hover_leave.take().is_some() {
+            let _ = self.hover_leave_seq.next();
+            Effects::one(PlatformCommand::CancelTimer {
+                kind: TimerKind::HoverLeave,
+            })
+        } else {
+            Effects::none()
+        }
+    }
+
+    fn cancel_deep_dormant(&mut self) -> Effects<PlatformCommand> {
+        if self.pending_deep_dormant.take().is_some() {
+            let _ = self.deep_dormant_seq.next();
+            Effects::one(PlatformCommand::CancelTimer {
+                kind: TimerKind::DeepDormant,
+            })
+        } else {
+            Effects::none()
+        }
+    }
+}
+
+/// Deep coordinator pairing [`NotchMachine`] with any [`PlatformBridge`] adapter.
+pub struct NotchSession<P: PlatformBridge> {
+    machine: NotchMachine,
+    platform: P,
+}
+
+impl<P: PlatformBridge> NotchSession<P> {
+    /// Captures the initial display snapshot from `platform` and enters Tier 0 Dormant.
+    pub fn start(config: NotchConfig, platform: P) -> Self {
+        let initial_displays = platform.displays();
+        let mut session = Self {
+            machine: NotchMachine::new(config),
+            platform,
+        };
+        session.dispatch(PlatformEvent::DisplaysChanged(initial_displays));
+        let startup = session.machine.start_dormant();
+        for cmd in startup {
+            session.platform.execute(cmd);
+        }
+        session
+    }
+
+    /// Initializes the notch session with a full persisted [`AppConfig`], syncs initial
+    /// platform preferences alongside the display snapshot, and enters Tier 0 Dormant.
+    pub fn start_with_config(config: AppConfig, platform: P) -> Self {
+        let initial_displays = platform.displays();
+        let exclude = config.exclude_from_capture;
+        let show_tray = config.show_menu_bar_icon;
+        let universal_media_remote = config.universal_media_remote;
+        let mut session = Self {
+            machine: NotchMachine::from_app_config(config, NotchGeometry::fallback()),
+            platform,
+        };
+        session
+            .platform
+            .execute(PlatformCommand::SetExcludeFromCapture { excluded: exclude });
+        session
+            .platform
+            .execute(PlatformCommand::SetMenuBarIconVisible { visible: show_tray });
+        if universal_media_remote {
+            session
+                .platform
+                .execute(PlatformCommand::SetUniversalMediaRemote { enabled: true });
+        }
+        session.dispatch(PlatformEvent::DisplaysChanged(initial_displays));
+        let startup = session.machine.start_dormant();
+        for cmd in startup {
+            session.platform.execute(cmd);
+        }
+        session
+    }
+
+    pub fn dispatch(&mut self, event: PlatformEvent) {
+        let effects = self.machine.handle(event);
+        for cmd in effects {
+            self.platform.execute(cmd);
+        }
+    }
+
+    pub fn update_config(&mut self, config: NotchConfig) {
+        let effects = self.machine.update_config(config);
+        for cmd in effects {
+            self.platform.execute(cmd);
+        }
+    }
+
+    pub fn machine(&self) -> &NotchMachine {
+        &self.machine
+    }
+
+    pub fn machine_mut(&mut self) -> &mut NotchMachine {
+        &mut self.machine
+    }
+
+    pub fn platform(&self) -> &P {
+        &self.platform
+    }
+
+    pub fn platform_mut(&mut self) -> &mut P {
+        &mut self.platform
+    }
+}

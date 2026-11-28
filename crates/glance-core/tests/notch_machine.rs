@@ -1,0 +1,720 @@
+use std::time::Duration;
+
+use glance_core::display::{DisplayGeometry, NotchDimensions, Rect};
+use glance_core::machine::{NotchConfig, NotchPhase, NotchSession, NotchTab};
+use glance_core::platform::{
+    FakePlatform, OverlayInputMode, PlatformCommand, PlatformEvent, TimerKind,
+};
+
+fn macbook_display() -> DisplayGeometry {
+    DisplayGeometry {
+        uuid: "MACBOOK-UUID".into(),
+        display_id: 42,
+        name: Some("Built-in Retina Display".into()),
+        frame: Rect::new(0.0, 0.0, 1512.0, 982.0),
+        visible_frame: Rect::new(0.0, 38.0, 1512.0, 944.0),
+        scale: 2.0,
+        safe_area_top: 38.0,
+        aux_top_left_width: 657.0,
+        aux_top_right_width: 657.0,
+        is_primary: true,
+    }
+}
+
+fn external_display() -> DisplayGeometry {
+    DisplayGeometry {
+        uuid: "EXTERNAL-UUID".into(),
+        display_id: 99,
+        name: Some("External Monitor".into()),
+        frame: Rect::new(0.0, 0.0, 2560.0, 1440.0),
+        visible_frame: Rect::new(0.0, 25.0, 2560.0, 1415.0),
+        scale: 2.0,
+        safe_area_top: 0.0,
+        aux_top_left_width: 0.0,
+        aux_top_right_width: 0.0,
+        is_primary: true,
+    }
+}
+
+#[test]
+fn startup_enters_warm_dormant_with_passive_edge_monitor_and_deep_dormant_timer() {
+    let platform = FakePlatform::new(vec![macbook_display()]);
+    let session = NotchSession::start(NotchConfig::default(), platform);
+
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(session.machine().is_dormant());
+    assert_eq!(session.machine().geometry().width, 202.0);
+    assert_eq!(session.machine().geometry().height, 38.0);
+    assert!(!session.platform().overlay_visible());
+    assert!(!session.platform().gpu_parked());
+    assert_eq!(session.platform().overlay_input(), OverlayInputMode::None);
+    assert!(session.platform().passive_edge_monitor_enabled());
+    assert_eq!(
+        session.platform().overlay_size(),
+        Some(NotchDimensions::warm_dormant_canvas_size())
+    );
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::SetOverlayDisplay {
+                display_id: Some(42)
+            })
+    );
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::EnterWarmDormant)
+    );
+
+    let (_, delay) = session
+        .platform()
+        .pending_timer(TimerKind::DeepDormant)
+        .expect("deep-dormant one-shot timer must be scheduled on WarmDormant entry");
+    assert_eq!(delay, Duration::from_secs(60));
+    assert_eq!(session.platform().pending_timers().len(), 1);
+}
+
+#[test]
+fn deep_dormant_timer_parks_gpu_and_trims_caches_with_zero_remaining_timers() {
+    let config = NotchConfig {
+        deep_dormant_timeout: Duration::from_secs(45),
+        ..NotchConfig::default()
+    };
+    let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
+    session.platform_mut().clear_commands();
+
+    let fired = session
+        .platform_mut()
+        .fire_timer(TimerKind::DeepDormant)
+        .expect("pending deep-dormant timer fires");
+    session.dispatch(fired);
+
+    assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
+    assert!(session.machine().is_dormant());
+    assert!(!session.machine().has_pending_timers());
+    assert!(session.platform().pending_timers().is_empty());
+    assert!(session.platform().gpu_parked());
+    assert!(!session.platform().overlay_visible());
+    assert!(session.platform().passive_edge_monitor_enabled());
+    assert_eq!(session.platform().cache_trim_count(), 1);
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::ParkGpuSurface)
+    );
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::TrimEphemeralCaches)
+    );
+}
+
+#[test]
+fn hovering_from_warm_dormant_cancels_deep_dormant_fences_stale_attempts_and_rearms_on_early_leave()
+{
+    let config = NotchConfig {
+        hover_delay: Duration::from_millis(220),
+        leave_delay: Duration::from_millis(300),
+        deep_dormant_timeout: Duration::from_secs(60),
+    };
+    let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
+    let (stale_deep_attempt, _) = session
+        .platform()
+        .pending_timer(TimerKind::DeepDormant)
+        .expect("initial deep-dormant timer");
+    session.platform_mut().clear_commands();
+
+    // Pointer enters top-edge notch: cancels DeepDormant and schedules HoverEnter.
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::DeepDormant)
+            .is_none(),
+        "DeepDormant must be cancelled while hovering"
+    );
+    let (stale_hover_attempt, hover_delay) = session
+        .platform()
+        .pending_timer(TimerKind::HoverEnter)
+        .expect("hover-enter timer scheduled");
+    assert_eq!(hover_delay, Duration::from_millis(220));
+
+    // Stale DeepDormant completion arriving late must be ignored.
+    session.dispatch(PlatformEvent::TimerFired {
+        kind: TimerKind::DeepDormant,
+        attempt: stale_deep_attempt,
+    });
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(!session.platform().gpu_parked());
+
+    // Pointer leaves early -> cancels HoverEnter and re-arms a fresh DeepDormant attempt.
+    session.dispatch(PlatformEvent::PointerLeftNotch);
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::HoverEnter)
+            .is_none()
+    );
+    let (fresh_deep_attempt, _) = session
+        .platform()
+        .pending_timer(TimerKind::DeepDormant)
+        .expect("DeepDormant re-armed on early leave");
+    assert_ne!(stale_deep_attempt, fresh_deep_attempt);
+
+    // Late stale HoverEnter must be fenced.
+    session.dispatch(PlatformEvent::TimerFired {
+        kind: TimerKind::HoverEnter,
+        attempt: stale_hover_attempt,
+    });
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+
+    // Re-entering and letting the fresh HoverEnter timer fire reveals ExpandedNotch.
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    let fired = session
+        .platform_mut()
+        .fire_timer(TimerKind::HoverEnter)
+        .expect("hover-enter timer fires");
+    session.dispatch(fired);
+
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+    assert_eq!(session.machine().dimensions(), NotchDimensions::expanded());
+    assert!(session.platform().overlay_visible());
+    assert!(!session.platform().gpu_parked());
+    assert_eq!(
+        session.platform().overlay_input(),
+        OverlayInputMode::Regions
+    );
+    assert!(!session.platform().passive_edge_monitor_enabled());
+    assert!(
+        !session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::RequestOverlayKeys),
+        "hovering the notch must never take the keyboard from the frontmost app"
+    );
+    assert!(session.platform().pending_timers().is_empty());
+}
+
+#[test]
+fn clicking_the_shelf_tab_is_the_only_notch_key_request() {
+    let config = NotchConfig {
+        hover_delay: Duration::ZERO,
+        leave_delay: Duration::from_millis(300),
+        deep_dormant_timeout: Duration::from_secs(60),
+    };
+    let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf));
+    assert_eq!(session.machine().active_tab(), NotchTab::Shelf);
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::RequestOverlayKeys),
+        "clicking the Shelf tab enters the notch's explicit keyboard mode"
+    );
+
+    // Re-clicking the active Shelf tab after a release asks for the keys again, so a collapsed
+    // and re-expanded Shelf can type on the first tab click.
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf));
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::RequestOverlayKeys)
+    );
+
+    // Home is mouse-only.
+    session.dispatch(PlatformEvent::SelectTab(NotchTab::Home));
+    assert_eq!(session.machine().active_tab(), NotchTab::Home);
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::SelectTab(NotchTab::Home));
+    assert!(
+        !session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::RequestOverlayKeys),
+        "the Home tab never takes the keys"
+    );
+}
+
+#[test]
+fn collapsing_the_notch_releases_the_keys() {
+    let config = NotchConfig {
+        hover_delay: Duration::ZERO,
+        leave_delay: Duration::ZERO,
+        deep_dormant_timeout: Duration::from_secs(60),
+    };
+    let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    session.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf));
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::PointerLeftNotch);
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::ReleaseOverlayKeys),
+        "leaving the Shelf resigns the panel key so the previous app's key window returns"
+    );
+
+    // Deep Dormant/Park is also a release point.
+    session.platform_mut().clear_commands();
+    let deep = session
+        .platform_mut()
+        .fire_timer(TimerKind::DeepDormant)
+        .expect("deep-dormant timer fires");
+    session.dispatch(deep);
+    assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::ReleaseOverlayKeys)
+    );
+}
+
+#[test]
+fn collapsing_to_the_compact_pill_releases_the_keys() {
+    let config = NotchConfig {
+        hover_delay: Duration::ZERO,
+        leave_delay: Duration::ZERO,
+        deep_dormant_timeout: Duration::from_secs(60),
+    };
+    let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    session.dispatch(PlatformEvent::SelectTab(NotchTab::Shelf));
+    session.dispatch(PlatformEvent::MediaActivityChanged { active: true });
+
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::PointerLeftNotch);
+    assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::ReleaseOverlayKeys),
+        "the visible compact pill must resign the key instead of keeping it"
+    );
+}
+
+#[test]
+fn hovering_from_deep_dormant_prewarms_then_parks_on_brief_brush_and_wakes_after_hover_delay() {
+    let config = NotchConfig {
+        hover_delay: Duration::from_millis(200),
+        leave_delay: Duration::from_millis(250),
+        deep_dormant_timeout: Duration::from_secs(30),
+    };
+    let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
+    let deep = session
+        .platform_mut()
+        .fire_timer(TimerKind::DeepDormant)
+        .expect("enter deep dormant");
+    session.dispatch(deep);
+    assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
+    session.platform_mut().clear_commands();
+
+    // Brief cursor brush enters and leaves before the hover delay: the surface is prewarmed
+    // (GPU unparked) but the notch never shows, and leaving parks it again.
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
+    assert!(!session.platform().overlay_visible());
+    assert!(session.platform().surface_warm());
+    assert!(!session.platform().gpu_parked());
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::PrewarmOverlay)
+    );
+    session.dispatch(PlatformEvent::PointerLeftNotch);
+    assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
+    assert!(!session.platform().surface_warm());
+    assert!(session.platform().gpu_parked());
+    assert!(session.platform().pending_timers().is_empty());
+
+    // Sustained hover wakes cleanly from DeepDormant to ExpandedNotch.
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    let hover = session
+        .platform_mut()
+        .fire_timer(TimerKind::HoverEnter)
+        .expect("hover timer fires");
+    session.dispatch(hover);
+
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+    assert!(session.platform().overlay_visible());
+    assert!(!session.platform().gpu_parked());
+    assert_eq!(
+        session.platform().overlay_size(),
+        Some(NotchDimensions::overlay_canvas_size())
+    );
+}
+
+#[test]
+fn file_drag_entry_wakes_immediately_onto_shelf_from_warm_or_deep_dormant_and_blocks_auto_collapse()
+{
+    let config = NotchConfig {
+        hover_delay: Duration::from_millis(250),
+        leave_delay: Duration::from_millis(300),
+        deep_dormant_timeout: Duration::from_secs(60),
+    };
+    let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
+    let deep = session
+        .platform_mut()
+        .fire_timer(TimerKind::DeepDormant)
+        .expect("enter deep dormant");
+    session.dispatch(deep);
+    session.platform_mut().clear_commands();
+
+    // Dragging a file into the top edge wakes with zero hover delay straight onto Shelf.
+    session.dispatch(PlatformEvent::DragEnteredNotch);
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+    assert_eq!(session.machine().active_tab(), NotchTab::Shelf);
+    assert!(session.platform().overlay_visible());
+    assert!(!session.platform().gpu_parked());
+    assert!(session.platform().pending_timers().is_empty());
+
+    // Pointer leaving while drag is still active does not start collapse timer.
+    session.dispatch(PlatformEvent::PointerLeftNotch);
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+    assert!(session.platform().pending_timers().is_empty());
+
+    // Once drag ends/leaves (and pointer is outside), leave grace collapses back to WarmDormant.
+    session.dispatch(PlatformEvent::DragLeftNotch);
+    let leave = session
+        .platform_mut()
+        .fire_timer(TimerKind::HoverLeave)
+        .expect("hover-leave timer scheduled after drag ends");
+    session.dispatch(leave);
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(!session.platform().overlay_visible());
+    assert!(session.platform().passive_edge_monitor_enabled());
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::DeepDormant)
+            .is_some()
+    );
+}
+
+#[test]
+fn media_and_battery_live_activities_wake_to_compact_pill_and_return_to_warm_dormant_when_idle() {
+    let mut session = NotchSession::start(
+        NotchConfig {
+            hover_delay: Duration::ZERO,
+            leave_delay: Duration::ZERO,
+            deep_dormant_timeout: Duration::from_secs(60),
+        },
+        FakePlatform::new(vec![macbook_display()]),
+    );
+    let deep = session
+        .platform_mut()
+        .fire_timer(TimerKind::DeepDormant)
+        .expect("enter deep dormant");
+    session.dispatch(deep);
+    assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
+    session.platform_mut().clear_commands();
+
+    // Music playback starts -> wakes DeepDormant into CompactPill.
+    session.dispatch(PlatformEvent::MediaActivityChanged { active: true });
+    assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
+    assert!(session.platform().overlay_visible());
+    assert!(!session.platform().gpu_parked());
+    assert_eq!(
+        session.platform().overlay_size(),
+        Some(NotchDimensions::compact_pill_canvas_size())
+    );
+    assert!(session.platform().pending_timers().is_empty());
+
+    // Hovering CompactPill expands to ExpandedNotch; leaving collapses back to CompactPill.
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+    session.dispatch(PlatformEvent::PointerLeftNotch);
+    assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
+
+    // Battery alert starts concurrently; stopping music alone keeps CompactPill active.
+    session.dispatch(PlatformEvent::BatteryAlertChanged { active: true });
+    session.dispatch(PlatformEvent::MediaActivityChanged { active: false });
+    assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
+
+    // Once battery alert also finishes, transitions to WarmDormant and arms DeepDormant.
+    session.dispatch(PlatformEvent::BatteryAlertChanged { active: false });
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(!session.platform().overlay_visible());
+    assert!(session.platform().passive_edge_monitor_enabled());
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::DeepDormant)
+            .is_some()
+    );
+}
+
+#[test]
+fn close_fence_blocks_auto_collapse_until_released_and_escape_or_toggle_still_dismisses() {
+    let mut session = NotchSession::start(
+        NotchConfig {
+            hover_delay: Duration::ZERO,
+            leave_delay: Duration::from_millis(300),
+            deep_dormant_timeout: Duration::from_secs(60),
+        },
+        FakePlatform::new(vec![macbook_display()]),
+    );
+
+    session.dispatch(PlatformEvent::ToggleNotch);
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+
+    // Open share/AirDrop close fence -> pointer leaving must not schedule collapse.
+    session.dispatch(PlatformEvent::SetCloseFence { fenced: true });
+    session.dispatch(PlatformEvent::PointerLeftNotch);
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+    assert!(session.platform().pending_timers().is_empty());
+
+    // Releasing the close fence while pointer is outside resumes leave grace delay.
+    session.dispatch(PlatformEvent::SetCloseFence { fenced: false });
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::HoverLeave)
+            .is_some()
+    );
+
+    // Pressing Escape collapses immediately to WarmDormant and cancels HoverLeave.
+    session.dispatch(PlatformEvent::EscapePressed);
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::HoverLeave)
+            .is_none()
+    );
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::DeepDormant)
+            .is_some()
+    );
+}
+
+#[test]
+fn force_deep_dormant_immediately_parks_gpu_trims_caches_and_zero_timeout_skips_warm_wait() {
+    let mut session = NotchSession::start(
+        NotchConfig {
+            hover_delay: Duration::ZERO,
+            leave_delay: Duration::ZERO,
+            deep_dormant_timeout: Duration::ZERO,
+        },
+        FakePlatform::new(vec![macbook_display()]),
+    );
+    // Zero deep-dormant timeout goes straight to DeepDormant at startup.
+    assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
+    assert!(session.platform().gpu_parked());
+    assert_eq!(session.platform().cache_trim_count(), 1);
+    assert!(session.platform().pending_timers().is_empty());
+
+    // Wake via click, then invoke ForceDeepDormant -> immediately parks and trims again.
+    session.dispatch(PlatformEvent::NotchClicked);
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+    session.dispatch(PlatformEvent::ForceDeepDormant);
+    assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
+    assert!(session.platform().gpu_parked());
+    assert_eq!(session.platform().cache_trim_count(), 2);
+    assert!(session.platform().pending_timers().is_empty());
+
+    // Duplicate ForceDeepDormant remains DeepDormant and still performs cache trim idempotently.
+    session.dispatch(PlatformEvent::ForceDeepDormant);
+    assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
+    assert_eq!(session.platform().cache_trim_count(), 3);
+}
+
+#[test]
+fn displays_changed_recalculates_notch_geometry_and_updates_target_display() {
+    let mut session = NotchSession::start(
+        NotchConfig::default(),
+        FakePlatform::new(vec![macbook_display()]),
+    );
+    session.platform_mut().clear_commands();
+
+    session.dispatch(PlatformEvent::DisplaysChanged(vec![external_display()]));
+
+    assert!(!session.machine().geometry().has_hardware_notch);
+    assert_eq!(session.machine().geometry().width, 185.0);
+    assert_eq!(session.machine().geometry().height, 25.0);
+    assert_eq!(
+        session.platform().commands(),
+        &[PlatformCommand::SetOverlayDisplay {
+            display_id: Some(99)
+        }]
+    );
+}
+
+#[test]
+fn updating_deep_dormant_timeout_reschedules_or_immediately_parks_when_warm_dormant() {
+    let mut session = NotchSession::start(
+        NotchConfig {
+            deep_dormant_timeout: Duration::from_secs(60),
+            ..NotchConfig::default()
+        },
+        FakePlatform::new(vec![macbook_display()]),
+    );
+    let (old_attempt, _) = session
+        .platform()
+        .pending_timer(TimerKind::DeepDormant)
+        .expect("initial 60s timer");
+
+    session.update_config(NotchConfig {
+        deep_dormant_timeout: Duration::from_secs(15),
+        ..NotchConfig::default()
+    });
+    let (new_attempt, delay) = session
+        .platform()
+        .pending_timer(TimerKind::DeepDormant)
+        .expect("rescheduled 15s timer");
+    assert_ne!(old_attempt, new_attempt);
+    assert_eq!(delay, Duration::from_secs(15));
+
+    // Stale 60s attempt must be fenced.
+    session.dispatch(PlatformEvent::TimerFired {
+        kind: TimerKind::DeepDormant,
+        attempt: old_attempt,
+    });
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+
+    // Updating timeout to zero immediately parks GPU surface.
+    session.update_config(NotchConfig {
+        deep_dormant_timeout: Duration::ZERO,
+        ..NotchConfig::default()
+    });
+    assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
+    assert!(session.platform().gpu_parked());
+    assert!(session.platform().pending_timers().is_empty());
+}
+
+#[test]
+fn exhaustive_event_walk_maintains_zero_illegal_states_and_strict_platform_invariants() {
+    let mut session = NotchSession::start(
+        NotchConfig {
+            hover_delay: Duration::from_millis(200),
+            leave_delay: Duration::from_millis(250),
+            deep_dormant_timeout: Duration::from_secs(60),
+        },
+        FakePlatform::new(vec![macbook_display()]),
+    );
+
+    let mut seed: u64 = 0x5EED_CAFE_1234_ABCD;
+    let mut next_u32 = || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 32) as u32
+    };
+
+    for step in 0..2_000 {
+        let choice = next_u32() % 15;
+        let event = match choice {
+            0 => PlatformEvent::PointerEnteredNotch,
+            1 => PlatformEvent::PointerLeftNotch,
+            2 => PlatformEvent::DragEnteredNotch,
+            3 => PlatformEvent::DragLeftNotch,
+            4 => PlatformEvent::NotchClicked,
+            5 => PlatformEvent::ToggleNotch,
+            6 => PlatformEvent::EscapePressed,
+            7 => PlatformEvent::MediaActivityChanged { active: true },
+            8 => PlatformEvent::MediaActivityChanged { active: false },
+            9 => PlatformEvent::BatteryAlertChanged { active: true },
+            10 => PlatformEvent::BatteryAlertChanged { active: false },
+            11 => PlatformEvent::SetCloseFence { fenced: true },
+            12 => PlatformEvent::SetCloseFence { fenced: false },
+            13 => PlatformEvent::ForceDeepDormant,
+            _ => {
+                // Fire either an active timer or a stale/synthetic attempt.
+                let kinds = [
+                    TimerKind::HoverEnter,
+                    TimerKind::HoverLeave,
+                    TimerKind::DeepDormant,
+                ];
+                let kind = kinds[(next_u32() as usize) % kinds.len()];
+                if (next_u32() & 1) == 0 {
+                    if let Some(ev) = session.platform_mut().fire_timer(kind) {
+                        ev
+                    } else {
+                        PlatformEvent::TimerFired {
+                            kind,
+                            attempt: rune_core::machine::Attempt(next_u32() % 5),
+                        }
+                    }
+                } else {
+                    PlatformEvent::TimerFired {
+                        kind,
+                        attempt: rune_core::machine::Attempt(next_u32() % 5),
+                    }
+                }
+            }
+        };
+
+        session.dispatch(event.clone());
+
+        let m = session.machine();
+        let p = session.platform();
+        assert_eq!(
+            p.overlay_visible(),
+            m.is_visible(),
+            "step {step} ({event:?}): overlay_visible mismatch in {:?}",
+            m.phase()
+        );
+        assert_eq!(
+            p.gpu_parked(),
+            m.is_deep_dormant() && !p.surface_warm(),
+            "step {step} ({event:?}): parking must match DeepDormant or an in-flight prewarm in {:?}",
+            m.phase()
+        );
+        assert_eq!(
+            p.passive_edge_monitor_enabled(),
+            m.is_dormant(),
+            "step {step} ({event:?}): passive monitor mismatch in {:?}",
+            m.phase()
+        );
+        assert_eq!(
+            p.overlay_input(),
+            if m.is_visible() {
+                OverlayInputMode::Regions
+            } else {
+                OverlayInputMode::None
+            },
+            "step {step} ({event:?}): overlay input mismatch in {:?}",
+            m.phase()
+        );
+
+        match m.phase() {
+            NotchPhase::WarmDormant => {
+                assert!(p.pending_timer(TimerKind::HoverLeave).is_none());
+                assert!(!m.has_live_activity());
+            }
+            NotchPhase::DeepDormant => {
+                assert!(p.pending_timer(TimerKind::HoverLeave).is_none());
+                assert!(p.pending_timer(TimerKind::DeepDormant).is_none());
+            }
+            NotchPhase::CompactPill => {
+                assert!(m.has_live_activity());
+                assert!(p.pending_timer(TimerKind::HoverLeave).is_none());
+                assert!(p.pending_timer(TimerKind::DeepDormant).is_none());
+            }
+            NotchPhase::ExpandedNotch => {
+                assert!(p.pending_timer(TimerKind::HoverEnter).is_none());
+                assert!(p.pending_timer(TimerKind::DeepDormant).is_none());
+            }
+        }
+    }
+}

@@ -1,0 +1,323 @@
+//! Native elapsed/seek layer contract: frame truth, clamp/seek resync, cadence and geometry.
+//!
+//! These are pure tests: no AppKit, no timer and no GPU. They prove the values the native
+//! layer renders and exactly when the UI arms its next 1 Hz wake.
+
+use glance_core::display::Rect;
+use glance_core::media::{
+    MediaProvider, MediaTrack, PlaybackClock, PlaybackObservation, PlaybackState, RepeatMode,
+};
+use glance_core::media_time::{
+    MediaTimeFrame, MediaTimeGeometry, MediaTimeStyle, NATIVE_MEDIA_TIME_MIN_DELAY_SECS,
+    NATIVE_MEDIA_TIME_SCRUB_TICK_SECS, NATIVE_MEDIA_TIME_TICK_SECS, clamp_playback_rate,
+    next_label_second, next_update_due,
+};
+
+fn track(state: PlaybackState, position_secs: f64) -> MediaTrack {
+    MediaTrack {
+        provider: MediaProvider::Spotify,
+        source_bundle_id: Some("com.spotify.client".into()),
+        source_label: "Spotify".into(),
+        track_id: "spotify:track:midnight-city".into(),
+        title: "Midnight City".into(),
+        artist: "M83".into(),
+        album: "Hurry Up, We're Dreaming".into(),
+        duration_secs: 243.0,
+        position_secs,
+        position_timestamp_secs: 0.0,
+        position_known: true,
+        playback_rate: 1.0,
+        playback_state: state,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        artwork_key: None,
+    }
+}
+
+fn play(clock: &mut PlaybackClock, position_secs: f64, now: f64) {
+    play_at_rate(clock, position_secs, now, 1.0);
+}
+
+fn play_at_rate(clock: &mut PlaybackClock, position_secs: f64, now: f64, rate: f64) {
+    clock.observe(
+        PlaybackObservation {
+            identity: "spotify:track:midnight-city",
+            position_secs,
+            duration_secs: 243.0,
+            playback_state: PlaybackState::Playing,
+            rate,
+        },
+        now,
+    );
+}
+
+fn rate_track(state: PlaybackState, position_secs: f64, rate: f64) -> MediaTrack {
+    MediaTrack {
+        playback_rate: rate,
+        ..track(state, position_secs)
+    }
+}
+
+#[test]
+fn elapsed_tracks_real_playback_within_a_quarter_second() {
+    let mut clock = PlaybackClock::new();
+    play(&mut clock, 9.0, 100.0);
+    let media = track(PlaybackState::Playing, 9.0);
+
+    // The scenario from the ticket: real playback is 0:36 while the old label showed 0:09.
+    let frame = MediaTimeFrame::at(&media, &clock, 127.0);
+    assert!(
+        (frame.elapsed_secs - 36.0).abs() < 0.25,
+        "elapsed must follow the real monotonic clock, got {:.3}",
+        frame.elapsed_secs
+    );
+    assert_eq!(frame.elapsed_text, "0:36");
+    assert_eq!(frame.duration_text, "4:03");
+    assert!((frame.progress - 36.0 / 243.0).abs() < 1e-6);
+    assert!(frame.playing);
+
+    // A sub-second sample stays well inside the ±250 ms acceptance bound.
+    let later = MediaTimeFrame::at(&media, &clock, 130.24);
+    assert!((later.elapsed_secs - 39.24).abs() < 0.25);
+    assert_eq!(later.elapsed_text, "0:39");
+}
+
+#[test]
+fn one_hz_cadence_lands_whole_second_boundaries_only() {
+    // At 9.0 s the next label change is 10.0 s: one full second away plus the guard.
+    let due = next_update_due(100.0, 9.0, true, false, 1.0).expect("playing arms a tick");
+    assert!((due - 101.002).abs() < 1e-9);
+    assert_eq!(next_label_second(9.0), 10);
+
+    // Joined mid-second, the wake is shortened so the label changes just past :36.0.
+    let due = next_update_due(127.62, 36.62, true, false, 1.0).expect("playing arms a tick");
+    assert!(
+        (due - (127.62 + 0.38 + 0.002)).abs() < 1e-9,
+        "next tick must land just past the whole second, got {due}"
+    );
+    assert!(due - 127.62 <= NATIVE_MEDIA_TIME_TICK_SECS + 0.01);
+
+    // A tick that lands exactly on a boundary never degenerates into a spin.
+    let due = next_update_due(100.0, 36.0, true, false, 1.0).expect("playing arms a tick");
+    assert!(due - 100.0 >= 0.05);
+    assert!(due - 100.0 <= 1.01);
+}
+
+#[test]
+fn double_speed_arms_half_second_ticks_and_never_skips_a_media_second() {
+    let mut clock = PlaybackClock::new();
+    play_at_rate(&mut clock, 0.0, 100.0, 2.0);
+    let media = rate_track(PlaybackState::Playing, 0.0, 2.0);
+
+    // From 0:00 at exactly a whole second, 2x must arm ~0.5 s, not 1 s.
+    let mut now = 100.0;
+    let mut labels = Vec::new();
+    for _ in 0..3 {
+        let frame = MediaTimeFrame::at(&media, &clock, now);
+        labels.push(frame.elapsed_text.clone());
+        let due = next_update_due(now, frame.elapsed_secs, frame.playing, false, 2.0)
+            .expect("2x playing arms a tick");
+        let wall = due - now;
+        assert!(
+            (0.49..=0.51).contains(&wall),
+            "2x whole second must arm ~0.5 s, got {wall:.6}s"
+        );
+        if labels.len() == 1 {
+            assert!(
+                (wall - 0.502).abs() < 1e-6,
+                "2x from an exact boundary must arm half a second plus the guard, got {wall:.6}s"
+            );
+        }
+        assert!(
+            wall >= NATIVE_MEDIA_TIME_MIN_DELAY_SECS,
+            "2x cadence must never collapse into a zero-length spin"
+        );
+        now = due;
+    }
+    assert_eq!(
+        labels,
+        ["0:00", "0:01", "0:02"],
+        "a 2x label must show every second instead of skipping 0:01"
+    );
+}
+
+#[test]
+fn half_speed_arms_two_second_ticks_without_double_waking_a_second() {
+    let mut clock = PlaybackClock::new();
+    play_at_rate(&mut clock, 9.0, 100.0, 0.5);
+    let media = rate_track(PlaybackState::Playing, 9.0, 0.5);
+
+    let due = next_update_due(100.0, 9.0, true, false, 0.5).expect("0.5x playing arms a tick");
+    assert!(
+        (due - 102.002).abs() < 1e-9,
+        "0.5x must arm a two-second wall delay, got {:.3}",
+        due - 100.0
+    );
+
+    // A 1 Hz wake halfway through would re-send the unchanged 0:09 and double-wake.
+    let midpoint = MediaTimeFrame::at(&media, &clock, 101.002);
+    assert_eq!(midpoint.elapsed_text, "0:09");
+    assert_eq!(next_label_second(midpoint.elapsed_secs), 10);
+    assert!(
+        due - 101.002 > 0.9,
+        "the armed wake must stay past the unchanged second"
+    );
+
+    // At the scheduled boundary the label changes once, then waits another ~2 s.
+    let at_due = MediaTimeFrame::at(&media, &clock, due);
+    assert_eq!(at_due.elapsed_text, "0:10");
+    let next = next_update_due(due, at_due.elapsed_secs, true, false, 0.5)
+        .expect("0.5x keeps arming after the boundary");
+    assert!(
+        (next - due - 2.0).abs() < 1e-6,
+        "0.5x must not wake again for the same media second, got {:.3}",
+        next - due
+    );
+    let at_next = MediaTimeFrame::at(&media, &clock, next);
+    assert_eq!(at_next.elapsed_text, "0:11");
+}
+
+#[test]
+fn normal_speed_and_missing_rates_keep_the_one_hz_cadence() {
+    let baseline = next_update_due(100.0, 9.0, true, false, 1.0);
+    assert_eq!(baseline, Some(101.002));
+    assert_eq!(
+        next_update_due(100.0, 9.0, true, false, f64::NAN),
+        baseline,
+        "a non-finite rate must fall back to 1x, not arm no tick"
+    );
+    assert_eq!(
+        next_update_due(100.0, 9.0, true, false, 0.0),
+        baseline,
+        "a paused/unknown rate must fall back to the normal cadence"
+    );
+    assert_eq!(next_update_due(100.0, 9.0, true, false, -2.0), baseline);
+}
+
+#[test]
+fn playback_rate_is_clamped_and_never_arms_a_zero_length_spin() {
+    assert_eq!(clamp_playback_rate(0.0), 1.0);
+    assert_eq!(clamp_playback_rate(-2.0), 1.0);
+    assert_eq!(clamp_playback_rate(f64::NAN), 1.0);
+    assert_eq!(clamp_playback_rate(f64::INFINITY), 1.0);
+    assert_eq!(clamp_playback_rate(0.01), 0.1);
+    assert_eq!(clamp_playback_rate(16.0), 8.0);
+    assert_eq!(clamp_playback_rate(1.25), 1.25);
+
+    // Above the ceiling the cadence stays at most 8 label updates per wall second.
+    let fast = next_update_due(100.0, 9.0, true, false, 16.0).expect("clamped fast tick");
+    assert!((fast - 100.125 - 0.002).abs() < 1e-9);
+
+    // Below the floor it waits at most ten wall seconds for the next label.
+    let slow = next_update_due(100.0, 9.0, true, false, 0.01).expect("clamped slow tick");
+    assert!((slow - 110.002).abs() < 1e-9);
+
+    // Fractional second at the fastest rate still yields a real wake, never a zero spin.
+    let spin = next_update_due(100.0, 35.999_999, true, false, 1_000.0)
+        .expect("a boundary tick is still a real wake");
+    assert!(
+        (spin - 100.0 - NATIVE_MEDIA_TIME_MIN_DELAY_SECS).abs() < 1e-12,
+        "boundary ticks must be floored to the minimum delay, got {:.9}",
+        spin - 100.0
+    );
+}
+
+#[test]
+fn paused_stopped_and_hidden_playback_arm_zero_timers() {
+    assert_eq!(next_update_due(100.0, 36.0, false, false, 1.0), None);
+    // A playback rate never resurrects a paused timer, whatever the provider reports.
+    assert_eq!(next_update_due(100.0, 36.0, false, false, 2.0), None);
+    assert_eq!(next_update_due(100.0, 36.0, false, false, 0.5), None);
+    // Scrubbing is the only non-playing state a native layer would ever follow.
+    let scrub_due = next_update_due(100.0, 36.0, false, true, 1.0).expect("scrub cadence");
+    assert!((scrub_due - (100.0 + NATIVE_MEDIA_TIME_SCRUB_TICK_SECS)).abs() < 1e-9);
+    // The scrub tick is wall-clock based and independent of the playback rate.
+    assert_eq!(
+        next_update_due(100.0, 36.0, false, true, 2.0),
+        Some(scrub_due)
+    );
+}
+
+#[test]
+fn seek_resyncs_the_frame_immediately_and_replans_the_next_tick() {
+    let mut clock = PlaybackClock::new();
+    play(&mut clock, 9.0, 100.0);
+    let media = track(PlaybackState::Playing, 9.0);
+
+    clock.seek(120.0, 110.0);
+    let frame = MediaTimeFrame::at(&media, &clock, 110.0);
+    assert_eq!(frame.elapsed_text, "2:00");
+    assert!((frame.elapsed_secs - 120.0).abs() < 1e-9);
+    assert!((frame.progress - 120.0 / 243.0).abs() < 1e-6);
+
+    // Whole-second scheduling from the new anchor: next label just past 2:01.
+    let due = next_update_due(110.0, frame.elapsed_secs, frame.playing, false, 1.0)
+        .expect("playing seeks arm the next tick");
+    assert!((due - 111.002).abs() < 1e-9);
+
+    // A seek past the end clamps through the clock, never showing an impossible time.
+    clock.seek(900.0, 111.0);
+    let clamped = MediaTimeFrame::at(&media, &clock, 111.0);
+    assert!((clamped.elapsed_secs - 243.0).abs() < 1e-9);
+    assert_eq!(clamped.elapsed_text, "4:03");
+    assert_eq!(clamped.progress, 1.0);
+}
+
+#[test]
+fn pause_freezes_the_label_and_resume_replans_from_the_frozen_second() {
+    let mut clock = PlaybackClock::new();
+    play(&mut clock, 9.0, 100.0);
+    let media = track(PlaybackState::Playing, 9.0);
+    clock.pause(109.5);
+    let paused = MediaTimeFrame::at(&media, &clock, 200.0);
+    assert_eq!(paused.elapsed_text, "0:18");
+    assert!((paused.elapsed_secs - 18.5).abs() < 1e-9);
+    // `MediaTimeFrame::at` still reads the clock; the track's state is what stops compare.
+    clock.play(200.0);
+    let resumed = MediaTimeFrame::at(&media, &clock, 200.0);
+    assert!((resumed.elapsed_secs - 18.5).abs() < 1e-9);
+}
+
+#[test]
+fn metadata_only_track_with_an_inactive_clock_uses_the_track_estimate_not_zero() {
+    let clock = PlaybackClock::new();
+    let mut media = track(PlaybackState::Playing, 12.0);
+    media.position_timestamp_secs = 50.0;
+    let frame = MediaTimeFrame::at(&media, &clock, 53.0);
+    assert!(
+        (frame.elapsed_secs - media.estimated_position_at(53.0)).abs() < 1e-9,
+        "an inactive clock must not fabricate 0:00"
+    );
+    assert_eq!(frame.elapsed_text, "0:15");
+}
+
+#[test]
+fn geometry_splits_labels_and_seek_track_from_the_laid_out_row() {
+    // The expanded card's scrubber row: 277 pt card - 24 px - 26*2 labels - 12 gaps = 253 pt.
+    let row = Rect::new(180.0, 120.0, 253.0, 14.0);
+    let geometry = MediaTimeGeometry::from_scrubber_row(row, 188.0, 26.0, 3.0);
+
+    assert_eq!(geometry.scrubber, row);
+    assert_eq!(geometry.elapsed, Rect::new(180.0, 120.0, 26.0, 14.0));
+    assert_eq!(geometry.duration, Rect::new(407.0, 120.0, 26.0, 14.0));
+    // Two equal 6.5 pt gaps around the 188 pt track.
+    assert_eq!(geometry.track, Rect::new(212.5, 125.5, 188.0, 3.0));
+
+    // A row narrower than the fixed pieces degrades without negative boxes.
+    let tight =
+        MediaTimeGeometry::from_scrubber_row(Rect::new(0.0, 0.0, 100.0, 14.0), 188.0, 26.0, 3.0);
+    assert!(tight.track.width >= 0.0);
+    assert_eq!(tight.elapsed.width, 26.0);
+    assert_eq!(tight.duration.x, 74.0);
+}
+
+#[test]
+fn style_defaults_are_plain_theme_data_not_a_glance_ui_import() {
+    let style = MediaTimeStyle::default();
+    assert_eq!(style.font_family, "System Font");
+    assert_eq!(style.font_size, 9.5);
+    assert_eq!(style.font_weight, 500.0);
+    assert!(style.fill_color.a > 0.5);
+    assert!(style.track_height > 0.0);
+    assert!(style.thumb_size > 0.0);
+}

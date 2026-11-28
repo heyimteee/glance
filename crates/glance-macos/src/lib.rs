@@ -1,0 +1,21 @@
+//! Thin macOS native FFI adapters implementing Glance's `PlatformBridge` seam.
+
+pub mod airdrop;
+pub mod audio_activity;
+pub mod battery;
+pub mod calendar;
+pub mod display;
+pub mod drop;
+pub mod focus;
+pub mod fullscreen;
+pub mod hover;
+pub mod media;
+pub mod media_adapter;
+pub mod media_time;
+pub mod memory;
+pub mod pasteboard;
+pub mod quicklook;
+pub mod shelf;
+pub mod tray;
+mod tray_icon_mask;
+pub mod window;

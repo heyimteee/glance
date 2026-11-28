@@ -1,0 +1,208 @@
+[package]
+name = "glance-macos"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Thin macOS FFI adapters implementing Glance's PlatformBridge seam."
+
+[dependencies]
+glance-core = { path = "../glance-core" }
+procwatch = { workspace = true }
+rune-core = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { workspace = true }
+objc2 = { workspace = true }
+objc2-app-kit = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "NSApplication",    "NSBitmapImageRep",
+    "NSButton",
+    "NSCell",
+    "NSColor",
+    "NSControl",
+    "NSEvent",
+    "NSGraphics",
+    "NSFont",
+    "NSFontDescriptor",
+    "NSImage",
+    "NSImageRep",
+    "NSMenu",
+    "NSMenuItem",
+    "NSPanel",
+    "NSDragging",
+    "NSFilePromiseReceiver",
+    "NSPasteboard",
+    "NSPasteboardItem",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSSharingService",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+    "objc2-quartz-core",
+    "libc",
+] }
+objc2-core-foundation = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "objc2",
+    "CFArray",
+    "CFBase",
+    "CFCGTypes",
+    "CFDictionary",
+    "CFNumber",
+    "CFRunLoop",
+    "CFString",
+    "CFUUID",
+] }
+objc2-core-graphics = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "CGBitmapContext",
+    "CGColor",
+    "CGColorSpace",
+    "CGContext",
+    "CGDirectDisplay",
+    "CGEvent",
+    "CGEventSource",
+    "CGEventTypes",
+    "CGGeometry",
+    "CGImage",
+    "CGRemoteOperation",
+    "CGWindow",
+    "CGWindowLevel",
+    "libc",
+] }
+objc2-event-kit = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "objc2-core-graphics",
+    "EKCalendar",
+    "EKCalendarItem",
+    "EKEvent",
+    "EKEventStore",
+    "EKObject",
+    "EKReminder",
+    "EKTypes",
+] }
+objc2-foundation = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "NSAppleEventDescriptor",
+    "NSAppleScript",
+    "NSArray",
+    "NSBundle",
+    "NSCalendar",
+    "NSData",
+    "NSDate",
+    "NSDateFormatter",
+    "NSDictionary",
+    "NSDistributedNotificationCenter",
+    "NSError",
+    "NSGeometry",
+    "NSNotification",
+    "NSObject",
+    "NSOperation",
+    "NSPredicate",
+    "NSProcessInfo",
+    "NSString",
+    "NSTimer",
+    "NSTimeZone",
+    "NSURL",
+    "NSURLRequest",
+    "NSURLResponse",
+    "NSURLSession",
+    "NSValue",
+] }
+objc2-quick-look-thumbnailing = { workspace = true, features = [
+    "std",
+    "bitflags",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "QLThumbnailGenerationRequest",
+    "QLThumbnailGenerator",
+    "QLThumbnailRepresentation",
+] }
+objc2-quartz-core = { workspace = true, features = [
+    "std",
+    "CALayer",
+    "CATextLayer",
+    "CATransaction",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+] }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "display_live"
+harness = false
+
+[[test]]
+name = "hover_live"
+harness = false
+
+[[test]]
+name = "calendar_live"
+harness = false
+
+[[test]]
+name = "tray_live"
+harness = false
+
+[[test]]
+name = "media_live"
+harness = false
+
+[[test]]
+name = "media_time_overlay_live"
+harness = false
+
+[[test]]
+name = "media_adapter_live"
+harness = false
+
+[[test]]
+name = "battery_live"
+harness = false
+
+[[test]]
+name = "fullscreen_live"
+harness = false
+
+[[test]]
+name = "shelf_live"
+harness = false
+
+[[test]]
+name = "pasteboard_live"
+harness = false
+
+[[test]]
+name = "quicklook_live"
+harness = false
+
+[[test]]
+name = "airdrop_live"
+harness = false
+
+[[test]]
+name = "memory_live"
+harness = false
+
+[[test]]
+name = "settings_window_live"
+harness = false
