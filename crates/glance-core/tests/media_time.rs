@@ -12,7 +12,8 @@ use glance_core::media_time::{
     COMPACT_SYNTH_BARS, COMPACT_SYNTH_KEYFRAMES, CompactMediaGeometry, CompactMediaTimeStyle,
     CompactSynth, MediaTimeFrame, MediaTimeGeometry, MediaTimeStyle,
     NATIVE_MEDIA_TIME_MIN_DELAY_SECS, NATIVE_MEDIA_TIME_SCRUB_TICK_SECS,
-    NATIVE_MEDIA_TIME_TICK_SECS, clamp_playback_rate, next_label_second, next_update_due,
+    NATIVE_MEDIA_TIME_TICK_SECS, clamp_playback_rate, next_compact_tick, next_label_second,
+    next_update_due,
 };
 
 fn track(state: PlaybackState, position_secs: f64) -> MediaTrack {
@@ -489,4 +490,32 @@ fn compact_style_defaults_match_the_rune_left_wing() {
     assert_eq!(style.bar_height, 13.0);
     assert_eq!(style.bar_corner_radius, 1.25);
     assert!(style.elapsed_color.a >= style.duration_color.a);
+}
+
+#[test]
+fn compact_tick_targets_the_next_displayed_second_across_rates_seeks_and_rollovers() {
+    let one = |elapsed: f64| next_compact_tick(elapsed, true, true, 1.0).expect("1x tick");
+    // Mid-second and a seek within the same second both target the same boundary.
+    assert!((one(10.10) - 0.902).abs() < 1e-9);
+    assert!((one(10.90) - 0.102).abs() < 1e-9);
+    assert!(one(10.999_999) >= NATIVE_MEDIA_TIME_MIN_DELAY_SECS);
+
+    // 2x and 0.5x divide the wall delay, never skip or double a media second.
+    let fast = next_compact_tick(10.0, true, true, 2.0).expect("2x tick");
+    assert!((fast - 0.502).abs() < 1e-9);
+    let slow = next_compact_tick(10.0, true, true, 0.5).expect("0.5x tick");
+    assert!((slow - 2.002).abs() < 1e-9);
+
+    // Whole-minute and whole-hour rollovers format the next second, not the previous one.
+    assert_eq!(next_label_second(59.0), 60);
+    assert!((one(59.6) - 0.402).abs() < 1e-9);
+    assert_eq!(next_label_second(3599.0), 3600);
+    assert!((one(3599.6) - 0.402).abs() < 1e-9);
+}
+
+#[test]
+fn compact_tick_is_absent_for_paused_or_unknown_elapsed() {
+    assert_eq!(next_compact_tick(10.0, true, false, 1.0), None);
+    assert_eq!(next_compact_tick(10.0, false, true, 1.0), None);
+    assert_eq!(next_compact_tick(f64::NAN, true, true, 1.0), None);
 }

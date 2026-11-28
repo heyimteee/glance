@@ -223,6 +223,10 @@ mod imp {
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         static REQUESTS: AtomicU64 = AtomicU64::new(0);
         static WORKER: AtomicBool = AtomicBool::new(false);
+        /// Shortest delay any pending request asked for; the worker must not make an early
+        /// caller wait for a later, longer one.
+        static MIN_DELAY_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+        MIN_DELAY_MS.fetch_min(delay_ms, Ordering::AcqRel);
         REQUESTS.fetch_add(1, Ordering::Release);
         if WORKER.swap(true, Ordering::AcqRel) {
             return;
@@ -244,8 +248,9 @@ mod imp {
                         }
                         continue;
                     }
-                    if delay_ms > 0 {
-                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    let delay = MIN_DELAY_MS.swap(u64::MAX, Ordering::AcqRel);
+                    if delay != u64::MAX && delay > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(delay));
                     }
                     trim_malloc_zones();
                     done = target;

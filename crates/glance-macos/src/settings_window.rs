@@ -1483,7 +1483,6 @@ impl SettingsWindowController {
     }
 
     /// Forces the window's pane for the offscreen/debug QA harness.
-    #[allow(dead_code)]
     fn qa_select_pane(&self, index: usize) {
         if self.ivars().session.borrow().model().active_tab()
             == tab_from_index(index).unwrap_or(SettingsTab::General)
@@ -1493,7 +1492,6 @@ impl SettingsWindowController {
         self.show_pane(index);
     }
 
-    #[allow(dead_code)]
     fn qa_resize(&self, width: f64, height: f64) {
         let Some(window) = self
             .ivars()
@@ -1508,7 +1506,6 @@ impl SettingsWindowController {
         window.setFrame_display(NSRect::new(frame.origin, NSSize::new(width, height)), true);
     }
 
-    #[allow(dead_code)]
     fn qa_frame(&self) -> Option<(f64, f64, f64, f64, f64, f64)> {
         let window = self
             .ivars()
@@ -1629,7 +1626,6 @@ impl SettingsWindowController {
         true
     }
 
-    #[allow(dead_code)]
     fn qa_redraw(&self) {
         let Some(window) = self
             .ivars()
@@ -1646,7 +1642,6 @@ impl SettingsWindowController {
         window.displayIfNeeded();
     }
 
-    #[allow(dead_code)]
     fn qa_scroll(&self, bottom: bool) {
         let Some(scroll) = self
             .ivars()
@@ -1673,7 +1668,6 @@ impl SettingsWindowController {
         self.update_scroll_edge();
     }
 
-    #[allow(dead_code)]
     fn qa_focus(&self, kind: &str) {
         let guard = self.ivars().ui.borrow();
         let Some(ui) = guard.as_ref() else {
@@ -1827,7 +1821,6 @@ pub fn window_number() -> Option<u32> {
 /// not draw key-window traffic lights or deliver focus events until it is activated. Activation
 /// keeps the accessory policy (no Dock tile) and never runs in normal Glance: Settings must not
 /// take activation by itself (#48).
-#[allow(dead_code)]
 pub fn qa_activate_app() {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
@@ -1858,7 +1851,6 @@ pub fn qa_activate_app() {
     }
 }
 
-#[allow(dead_code)]
 pub fn qa_select_pane(index: usize) {
     let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
     if let Some(controller) = controller {
@@ -1866,7 +1858,6 @@ pub fn qa_select_pane(index: usize) {
     }
 }
 
-#[allow(dead_code)]
 pub fn qa_resize(width: f64, height: f64) {
     let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
     if let Some(controller) = controller {
@@ -1874,7 +1865,6 @@ pub fn qa_resize(width: f64, height: f64) {
     }
 }
 
-#[allow(dead_code)]
 pub fn qa_active_tab() -> Option<usize> {
     WINDOW.with(|slot| {
         let guard = slot.borrow();
@@ -1890,7 +1880,6 @@ pub fn qa_active_tab() -> Option<usize> {
     })
 }
 
-#[allow(dead_code)]
 pub fn qa_display_titles() -> Vec<String> {
     let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
     let Some(controller) = controller else {
@@ -1908,7 +1897,6 @@ pub fn qa_display_titles() -> Vec<String> {
         .collect()
 }
 
-#[allow(dead_code)]
 pub fn qa_sample_memory_now() {
     let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
     if let Some(controller) = controller {
@@ -1953,7 +1941,6 @@ pub fn qa_sample_memory_now() {
     }
 }
 
-#[allow(dead_code)]
 pub fn qa_click_refresh() {
     let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
     if let Some(controller) = controller {
@@ -1961,7 +1948,6 @@ pub fn qa_click_refresh() {
     }
 }
 
-#[allow(dead_code)]
 pub fn qa_inject_memory_mb(mb: f64) {
     let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
     let Some(controller) = controller else {
@@ -1979,7 +1965,6 @@ pub fn qa_inject_memory_mb(mb: f64) {
     controller.publish_status();
 }
 
-#[allow(dead_code)]
 pub fn qa_set_appearance(dark: bool) {
     theme::set_qa_dark(Some(dark));
     if let Some(mtm) = MainThreadMarker::new() {
@@ -1993,7 +1978,6 @@ pub fn qa_set_appearance(dark: bool) {
 
 /// QA-only: set the app appearance before the Settings window exists, so a light-theme capture
 /// does not pay a full runtime appearance transition.
-#[allow(dead_code)]
 pub fn qa_prepare_appearance(dark: bool) {
     // Window-local: `configure` applies this to the Settings window only. Never repaint the
     // whole accessory app for a light capture (that allocates a second appearance pass and
@@ -2001,7 +1985,6 @@ pub fn qa_prepare_appearance(dark: bool) {
     theme::set_qa_dark(Some(dark));
 }
 
-#[allow(dead_code)]
 pub fn qa_redraw() {
     let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
     if let Some(controller) = controller {
@@ -2009,7 +1992,6 @@ pub fn qa_redraw() {
     }
 }
 
-#[allow(dead_code)]
 pub fn qa_scroll(bottom: bool) {
     let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
     if let Some(controller) = controller {
@@ -2017,7 +1999,6 @@ pub fn qa_scroll(bottom: bool) {
     }
 }
 
-#[allow(dead_code)]
 pub fn qa_focus(kind: &str) {
     let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
     if let Some(controller) = controller {
@@ -2025,26 +2006,22 @@ pub fn qa_focus(kind: &str) {
     }
 }
 
-#[allow(dead_code)]
 pub fn qa_frame() -> Option<(f64, f64, f64, f64, f64, f64)> {
     let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
     controller.and_then(|controller| controller.qa_frame())
 }
 
-#[allow(dead_code)]
 pub fn qa_capture(path: &str) -> bool {
     let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
     controller.is_some_and(|controller| controller.qa_capture(path))
 }
 
 /// QA-only: open the real display popup menu, capture the menu window, then dismiss it.
-#[allow(dead_code)]
 pub fn qa_open_display_menu_and_capture(path: &str) -> bool {
     let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
     controller.is_some_and(|controller| controller.qa_open_display_menu_and_capture(path))
 }
 
-#[allow(dead_code)]
 pub fn qa_spin(seconds: f64) {
     use objc2_foundation::{NSDate, NSRunLoop};
     let date = NSDate::dateWithTimeIntervalSinceNow(seconds);

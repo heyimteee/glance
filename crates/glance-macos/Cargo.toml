@@ -42,6 +42,7 @@ objc2-app-kit = { workspace = true, features = [
     "NSControl",
     "NSEvent",
     "NSGraphics",
+    "NSGraphicsContext",
     "NSFont",
     "NSFontDescriptor",
     "NSImage",
@@ -171,6 +172,7 @@ objc2-quick-look-thumbnailing = { workspace = true, features = [
 ] }
 objc2-quartz-core = { workspace = true, features = [
     "std",
+    "CABase",
     "CAAnimation",
     "CALayer",
     "CAMediaTiming",

@@ -607,17 +607,28 @@ pub fn progress_fraction(elapsed_secs: f64, duration_secs: f64) -> f32 {
 
 /// Formats a media timestamp in seconds as `"m:ss"` (or `"h:mm:ss"` for tracks >= 1 hour).
 pub fn format_media_time(secs: f64) -> String {
+    let mut text = String::new();
+    format_media_time_into(&mut text, secs);
+    text
+}
+
+/// Formats into an existing buffer so the 1 Hz native label tick never allocates.
+pub fn format_media_time_into(text: &mut String, secs: f64) {
+    use std::fmt::Write as _;
+
+    text.clear();
     if !secs.is_finite() || secs <= 0.0 {
-        return String::from("0:00");
+        text.push_str("0:00");
+        return;
     }
     let total = secs.floor() as u64;
     let hours = total / 3_600;
     let minutes = (total % 3_600) / 60;
     let seconds = total % 60;
     if hours > 0 {
-        format!("{hours}:{minutes:02}:{seconds:02}")
+        write!(text, "{hours}:{minutes:02}:{seconds:02}").ok();
     } else {
-        format!("{minutes}:{seconds:02}")
+        write!(text, "{minutes}:{seconds:02}").ok();
     }
 }
 
