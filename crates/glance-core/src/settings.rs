@@ -758,7 +758,8 @@ pub fn memory_presentation(session: &SettingsSession) -> MemoryPresentation {
         },
         peak: format_mb(session.session_peak_bytes().max(telemetry.footprint_bytes)),
         peak_tooltip: format!(
-            "Lifetime high-water since launch: {} — includes one-time launch graphics",
+            "Session peak since this Settings window opened: {} · lifetime high-water since launch: {} — includes one-time launch graphics",
+            format_mb(session.session_peak_bytes().max(telemetry.footprint_bytes)),
             format_mb(telemetry.footprint_peak_bytes)
         ),
         settled: session
