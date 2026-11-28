@@ -8,10 +8,14 @@ use crate::calendar::CalendarAuthStatus;
 use crate::config::{AppConfig, FullscreenAutoHide};
 use crate::display::DisplayGeometry;
 use crate::machine::NotchPhase;
-use crate::media_adapter::MediaHelperInfo;
+use crate::media_adapter::{MediaHelperInfo, MediaHelperStatus};
 use crate::motion::{MotionSpec, MotionSpeed, MotionSpeedTier};
 use crate::platform::SettingsTab;
-use crate::telemetry::MemoryTelemetry;
+use crate::telemetry::{
+    BudgetHealth, MemoryTelemetry, V1MemoryCeilings, format_compact_bytes, format_mb, phase_label,
+};
+
+use std::sync::Arc;
 
 /// Minimum configurable hover-to-expand delay in milliseconds.
 pub const HOVER_DELAY_MS_MIN: u64 = 0;
@@ -63,6 +67,169 @@ pub enum SettingsAction {
     RequestCalendarAccess,
     /// User clicked the one-click "Force Deep Dormant & Trim Caches" button.
     ForceDeepDormant,
+}
+
+/// Fixed native Settings content size in logical points.
+pub const SETTINGS_WINDOW_SIZE: (f64, f64) = (720.0, 500.0);
+
+/// One-shot delay after the Memory tab becomes visible so the readout settles past the native
+/// window's first-paint compositor peak. Never rescheduled into a periodic loop.
+pub const SETTLE_SAMPLE_SECS: f64 = 2.5;
+
+/// Rapid follow-up sample after clicking "Trim & Park Now".
+pub const FORCE_DORMANT_FOLLOWUP_SECS: f64 = 0.30;
+
+/// While the Memory pane is visibly open it re-samples at most once per second.
+pub const MEMORY_REFRESH_SECS: f64 = 1.0;
+
+/// Neutral placeholder shown as `CURRENT FOOTPRINT` until the settle sample lands.
+pub const MEASURING_FOOTPRINT_LABEL: &str = "Measuring…";
+
+/// Explicit cockpit annotation when the Settings-open budget is exceeded.
+pub const OVER_BUDGET_LABEL: &str = "Over 55 MB budget";
+
+/// LEAP signal line. At 720 pt the full sentence truncates, so the narrow copy reports the same
+/// delta in MB; the full sentence stays at 1100 pt.
+pub fn unaccounted_delta_text(kb: i64, narrow: bool) -> String {
+    if narrow {
+        format!("Unaccounted {:+} MB since open", kb / 1024)
+    } else {
+        format!(
+            "Unaccounted Δ {:+} KB since open · growth is the leak signal.",
+            kb
+        )
+    }
+}
+
+/// Displayed application version; the release bump and this label move together.
+pub const APP_VERSION_LABEL: &str = "1.3.0";
+
+/// Callback type for the host bridge that applies [`SettingsAction`]s.
+pub type SettingsActionSink = Arc<dyn Fn(SettingsAction) + Send + Sync>;
+/// Callback type for one full `procwatch` memory sample (heap, gauges and thread walk).
+pub type SettingsTelemetrySampler = Arc<dyn Fn(NotchPhase, u64) -> MemoryTelemetry + Send + Sync>;
+
+/// Cheap footprint/CPU/fd sample used by the once-per-second visible Memory refresh.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SettingsLightUsage {
+    pub footprint_bytes: u64,
+    pub footprint_peak_bytes: u64,
+    pub resident_bytes: u64,
+    pub cpu_pct: f64,
+    pub open_fds: u32,
+}
+
+/// Callback type for the cheap once-per-second refresh.
+pub type SettingsLightSampler = Arc<dyn Fn() -> SettingsLightUsage + Send + Sync>;
+
+/// Semantic tone for a status chip; the view maps it onto its palette.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusTone {
+    Neutral,
+    Sage,
+    Sand,
+    Clay,
+    Accent,
+}
+
+/// One display choice in the native popup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplayOption {
+    pub label: String,
+    pub uuid: Option<String>,
+}
+
+/// Calendar permission status and the single CTA that matches it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalendarCallToAction {
+    RequestAccess,
+    OpenPrivacySettings,
+    ManageInSystemSettings,
+    Hidden,
+}
+
+/// Everything the Media & Calendar pane renders for EventKit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CalendarPresentation {
+    pub status_label: &'static str,
+    pub tone: StatusTone,
+    pub note: &'static str,
+    pub call_to_action: CalendarCallToAction,
+    pub call_to_action_label: &'static str,
+}
+
+/// Everything the Media & Calendar pane renders for the lazy helper.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaHelperPresentation {
+    pub status_label: String,
+    pub tone: StatusTone,
+    pub note: &'static str,
+    /// Longer status for the chip tooltip (for example the measured helper RSS).
+    pub detail: Option<String>,
+}
+
+/// One subsystem breakdown row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubsystemTone {
+    Heap,
+    Artwork,
+    Shelf,
+    Runtime,
+    Gpu,
+}
+
+/// One subsystem meter row, already formatted for the view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubsystemRow {
+    pub label: &'static str,
+    pub value: String,
+    pub fraction_milli: u16,
+    pub tone: SubsystemTone,
+    pub primary_value: bool,
+}
+
+/// One budget-ledger entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LedgerItem {
+    pub label: &'static str,
+    pub active: bool,
+}
+
+/// Formatted Memory & Performance readout.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MemoryPresentation {
+    pub footprint_label: String,
+    pub measuring: bool,
+    pub settled_note: &'static str,
+    pub ceiling_label: String,
+    pub phase_label: String,
+    pub health: BudgetHealth,
+    pub ratio: f64,
+    pub peak: String,
+    pub peak_tooltip: String,
+    pub settled: String,
+    pub cpu: String,
+    pub open_files: String,
+    pub subsystems: [SubsystemRow; 5],
+    pub ledger: [LedgerItem; 4],
+    pub unaccounted_delta_kb: i64,
+    pub refresh_note: &'static str,
+}
+
+/// Formatted general-pane display selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplaySelection {
+    pub options: Vec<DisplayOption>,
+    pub selected_index: usize,
+}
+
+/// Formatted animation-speed row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MotionPresentation {
+    pub tier: MotionSpeedTier,
+    pub speed_label: String,
+    pub caption: &'static str,
+    pub reduced: bool,
 }
 
 /// Pure domain state for Glance's lazy secondary Settings window.
@@ -352,5 +519,744 @@ impl SettingsModel {
 
     fn bump_revision(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+    }
+}
+
+/// Stable sidebar order for the three Settings panes.
+pub const fn tab_index(tab: SettingsTab) -> usize {
+    match tab {
+        SettingsTab::General => 0,
+        SettingsTab::MediaAndCalendar => 1,
+        SettingsTab::MemoryAndPerformance => 2,
+    }
+}
+
+/// Maps a sidebar row back to its pane.
+pub const fn tab_from_index(index: usize) -> Option<SettingsTab> {
+    match index {
+        0 => Some(SettingsTab::General),
+        1 => Some(SettingsTab::MediaAndCalendar),
+        2 => Some(SettingsTab::MemoryAndPerformance),
+        _ => None,
+    }
+}
+
+/// Pane title and subtitle, matching the audited native prototype.
+pub const fn tab_header(tab: SettingsTab) -> (&'static str, &'static str) {
+    match tab {
+        SettingsTab::General => (
+            "General",
+            "Display targeting, reveal timing, and privacy defaults",
+        ),
+        SettingsTab::MediaAndCalendar => (
+            "Media & Calendar",
+            "Event-driven playback and an on-demand calendar",
+        ),
+        SettingsTab::MemoryAndPerformance => (
+            "Memory & Performance",
+            "Live Apple Silicon footprint and subsystem telemetry",
+        ),
+    }
+}
+
+/// Display popup rows: `Primary (Auto)` first, then every connected display in host order.
+pub fn display_selection(model: &SettingsModel) -> DisplaySelection {
+    let mut options = vec![DisplayOption {
+        label: String::from("Primary (Auto)"),
+        uuid: None,
+    }];
+    let mut selected_index = 0;
+    for display in model.displays() {
+        let label = display
+            .name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .map_or_else(|| String::from("Display"), str::to_owned);
+        if model
+            .config()
+            .preferred_display_uuid
+            .as_deref()
+            .is_some_and(|uuid| uuid.eq_ignore_ascii_case(&display.uuid))
+        {
+            selected_index = options.len();
+        }
+        options.push(DisplayOption {
+            label,
+            uuid: Some(display.uuid.clone()),
+        });
+    }
+    if selected_index >= options.len() {
+        selected_index = 0;
+    }
+    DisplaySelection {
+        options,
+        selected_index,
+    }
+}
+
+/// EventKit status chip, explanatory note and the CTA that keeps the existing flow.
+pub const fn calendar_presentation(auth: CalendarAuthStatus) -> CalendarPresentation {
+    match auth {
+        CalendarAuthStatus::Disabled => CalendarPresentation {
+            status_label: "Unloaded",
+            tone: StatusTone::Neutral,
+            note: "EventKit stays unloaded while this is off.",
+            call_to_action: CalendarCallToAction::Hidden,
+            call_to_action_label: "",
+        },
+        CalendarAuthStatus::NotDetermined => CalendarPresentation {
+            status_label: "Not Determined",
+            tone: StatusTone::Sand,
+            note: "macOS asks only when you request access.",
+            call_to_action: CalendarCallToAction::RequestAccess,
+            call_to_action_label: "Request Access",
+        },
+        CalendarAuthStatus::Authorized => CalendarPresentation {
+            status_label: "Authorized",
+            tone: StatusTone::Sage,
+            note: "Reads the local calendar only; no network.",
+            call_to_action: CalendarCallToAction::ManageInSystemSettings,
+            call_to_action_label: "Manage in System Settings…",
+        },
+        CalendarAuthStatus::Denied => CalendarPresentation {
+            status_label: "Denied",
+            tone: StatusTone::Clay,
+            note: "Enable Calendar access in System Settings to restore it.",
+            call_to_action: CalendarCallToAction::OpenPrivacySettings,
+            call_to_action_label: "Open Privacy Settings",
+        },
+    }
+}
+
+/// Browser & System Media helper chip and explanatory note.
+pub fn media_helper_presentation(helper: &MediaHelperInfo) -> MediaHelperPresentation {
+    match helper.status {
+        MediaHelperStatus::Disabled => MediaHelperPresentation {
+            status_label: String::from("Off"),
+            tone: StatusTone::Neutral,
+            note: "No helper process starts until a media source plays.",
+            detail: None,
+        },
+        MediaHelperStatus::Idle => MediaHelperPresentation {
+            status_label: String::from("Stopped"),
+            tone: StatusTone::Sage,
+            note: "Starts when browser or system audio plays.",
+            detail: None,
+        },
+        MediaHelperStatus::Starting => MediaHelperPresentation {
+            status_label: String::from("Starting…"),
+            tone: StatusTone::Sand,
+            note: "Waiting for the first now-playing snapshot.",
+            detail: None,
+        },
+        MediaHelperStatus::Probing => MediaHelperPresentation {
+            status_label: String::from("Probing…"),
+            tone: StatusTone::Sand,
+            note: "Looking for the active track after the notch opened.",
+            detail: None,
+        },
+        MediaHelperStatus::Active => MediaHelperPresentation {
+            status_label: String::from("Active"),
+            tone: StatusTone::Sage,
+            note: "Stops after an idle grace when playback ends.",
+            detail: Some(helper.memory_bytes.map_or_else(
+                || String::from("Active · measuring helper"),
+                |bytes| format!("Active · {} helper", format_compact_bytes(bytes)),
+            )),
+        },
+        MediaHelperStatus::Unavailable => MediaHelperPresentation {
+            status_label: String::from("Unavailable"),
+            tone: StatusTone::Clay,
+            note: "Glance retries when audio starts again.",
+            detail: helper
+                .detail
+                .as_ref()
+                .map(|detail| format!("Unavailable · {detail}")),
+        },
+    }
+}
+
+/// Budget ledger labels in notch-phase order.
+pub const BUDGET_LEDGER_LABELS: [&str; 4] = [
+    "Deep ≤ 18 MB",
+    "Warm ≤ 22 MB",
+    "Compact ≤ 30 MB",
+    "Expanded ≤ 46 MB",
+];
+
+fn fraction_milli(numerator: u64, denominator: u64) -> u16 {
+    if denominator == 0 {
+        return 0;
+    }
+    let milli = (u128::from(numerator) * 1000) / u128::from(denominator);
+    u16::try_from(milli.min(1000)).unwrap_or(1000)
+}
+
+fn subsystem_row(
+    label: &'static str,
+    bytes: u64,
+    denominator: u64,
+    tone: SubsystemTone,
+) -> SubsystemRow {
+    SubsystemRow {
+        label,
+        value: format_mb(bytes),
+        fraction_milli: fraction_milli(bytes, denominator),
+        tone,
+        primary_value: matches!(tone, SubsystemTone::Gpu),
+    }
+}
+
+/// Formats the live Memory & Performance pane. While measuring, the first-paint value is never
+/// presented as the current footprint.
+pub fn memory_presentation(session: &SettingsSession) -> MemoryPresentation {
+    let telemetry = session.model.telemetry();
+    let measuring = session.is_measuring();
+    let total = telemetry.footprint_bytes.max(1);
+    let gpu = telemetry.gpu_driver_bytes.min(telemetry.footprint_bytes);
+    let os_runtime = telemetry.os_runtime_non_neg_bytes();
+    let health = telemetry.budget_health_for_ceiling(V1MemoryCeilings::SETTINGS_OPEN_MB);
+    let phase = telemetry.phase;
+    let ledger = [
+        LedgerItem {
+            label: BUDGET_LEDGER_LABELS[0],
+            active: phase == NotchPhase::DeepDormant,
+        },
+        LedgerItem {
+            label: BUDGET_LEDGER_LABELS[1],
+            active: phase == NotchPhase::WarmDormant,
+        },
+        LedgerItem {
+            label: BUDGET_LEDGER_LABELS[2],
+            active: phase == NotchPhase::CompactPill,
+        },
+        LedgerItem {
+            label: BUDGET_LEDGER_LABELS[3],
+            active: phase == NotchPhase::ExpandedNotch,
+        },
+    ];
+    MemoryPresentation {
+        footprint_label: session.displayed_current_mb().map_or_else(
+            || String::from(MEASURING_FOOTPRINT_LABEL),
+            |mb| format!("{mb:.1} MB"),
+        ),
+        measuring,
+        settled_note: if measuring {
+            "First-paint peak excluded · settles in 2.5 s"
+        } else {
+            "Settled after 2.5 s · Refresh re-samples"
+        },
+        ceiling_label: format!("Ceiling ≤ {:.0} MB", V1MemoryCeilings::SETTINGS_OPEN_MB),
+        phase_label: format!("Notch: {}", phase_label(phase)),
+        health,
+        ratio: if measuring {
+            0.0
+        } else {
+            telemetry
+                .ceiling_ratio_for(V1MemoryCeilings::SETTINGS_OPEN_MB)
+                .clamp(0.0, 1.0)
+        },
+        peak: format_mb(session.session_peak_bytes().max(telemetry.footprint_bytes)),
+        peak_tooltip: format!(
+            "Lifetime high-water since launch: {} — includes one-time launch graphics",
+            format_mb(telemetry.footprint_peak_bytes)
+        ),
+        settled: session
+            .settled_footprint_bytes()
+            .map_or_else(|| String::from("—"), format_mb),
+        cpu: format!("{:.2}%", telemetry.cpu_pct),
+        open_files: telemetry.open_fds.to_string(),
+        subsystems: [
+            subsystem_row(
+                "Rust Heap",
+                telemetry.heap_live_bytes,
+                total,
+                SubsystemTone::Heap,
+            ),
+            subsystem_row(
+                "Album Artwork",
+                telemetry.artwork_bytes,
+                total,
+                SubsystemTone::Artwork,
+            ),
+            subsystem_row(
+                "Shelf Thumbnails",
+                telemetry.shelf_thumbnail_bytes,
+                total,
+                SubsystemTone::Shelf,
+            ),
+            subsystem_row(
+                "OS & Metal Runtime",
+                os_runtime,
+                total,
+                SubsystemTone::Runtime,
+            ),
+            subsystem_row("GPU Driver Pool", gpu, total, SubsystemTone::Gpu),
+        ],
+        ledger,
+        unaccounted_delta_kb: session.unaccounted_delta_bytes() / 1024,
+        refresh_note: if measuring {
+            "Sampling on demand"
+        } else {
+            "Sampled on demand"
+        },
+    }
+}
+
+/// Formats the animation-speed row.
+pub fn motion_presentation(model: &SettingsModel, reduced: bool) -> MotionPresentation {
+    let speed = model.config().motion_speed;
+    MotionPresentation {
+        tier: speed.tier(),
+        speed_label: format!("{:.1}×", speed.get()),
+        caption: if reduced {
+            "Reduce Motion is on"
+        } else {
+            "Overlay animation speed"
+        },
+        reduced,
+    }
+}
+
+/// Native Settings controller state: the pure model plus the only three one-shot timers the
+/// window may own. No thread, no implicit poll loop, and every timer is cancelled when the
+/// window closes or leaves the Memory pane.
+#[derive(Clone)]
+pub struct SettingsSession {
+    model: SettingsModel,
+    action_sink: Option<SettingsActionSink>,
+    telemetry_sampler: Option<SettingsTelemetrySampler>,
+    light_sampler: Option<SettingsLightSampler>,
+    sample_seq: u64,
+    settle_sample_due: Option<f64>,
+    rapid_sample_due: Option<f64>,
+    auto_sample_due: Option<f64>,
+    measuring_footprint: bool,
+    unaccounted_baseline: Option<i64>,
+    session_peak_bytes: u64,
+    settled_footprint_bytes: Option<u64>,
+    motion_preview_on: bool,
+}
+
+impl Default for SettingsSession {
+    fn default() -> Self {
+        Self::new(AppConfig::default())
+    }
+}
+
+impl SettingsSession {
+    pub fn new(config: AppConfig) -> Self {
+        Self {
+            model: SettingsModel::new(config),
+            action_sink: None,
+            telemetry_sampler: None,
+            light_sampler: None,
+            sample_seq: 0,
+            settle_sample_due: None,
+            rapid_sample_due: None,
+            auto_sample_due: None,
+            measuring_footprint: false,
+            unaccounted_baseline: None,
+            session_peak_bytes: 0,
+            settled_footprint_bytes: None,
+            motion_preview_on: false,
+        }
+    }
+
+    pub fn with_action_sink(mut self, sink: SettingsActionSink) -> Self {
+        self.action_sink = Some(sink);
+        self
+    }
+
+    pub fn with_telemetry_sampler(mut self, sampler: SettingsTelemetrySampler) -> Self {
+        self.telemetry_sampler = Some(sampler);
+        self
+    }
+
+    pub fn with_light_sampler(mut self, sampler: SettingsLightSampler) -> Self {
+        self.light_sampler = Some(sampler);
+        self
+    }
+
+    pub fn set_action_sink(&mut self, sink: SettingsActionSink) {
+        self.action_sink = Some(sink);
+    }
+
+    pub fn set_telemetry_sampler(&mut self, sampler: SettingsTelemetrySampler) {
+        self.telemetry_sampler = Some(sampler);
+    }
+
+    pub fn set_light_sampler(&mut self, sampler: SettingsLightSampler) {
+        self.light_sampler = Some(sampler);
+    }
+
+    pub const fn model(&self) -> &SettingsModel {
+        &self.model
+    }
+
+    pub fn model_mut(&mut self) -> &mut SettingsModel {
+        &mut self.model
+    }
+
+    pub fn motion_spec(&self, reduced_motion: bool) -> MotionSpec {
+        self.model.motion_spec(reduced_motion)
+    }
+
+    pub fn toggle_motion_preview(&mut self) {
+        self.motion_preview_on = !self.motion_preview_on;
+    }
+
+    pub const fn motion_preview_on(&self) -> bool {
+        self.motion_preview_on
+    }
+
+    pub const fn has_pending_telemetry_timer(&self) -> bool {
+        self.settle_sample_due.is_some() || self.rapid_sample_due.is_some()
+    }
+
+    /// The next deadline any Settings-owned timer must service.
+    pub fn next_deadline(&self) -> Option<f64> {
+        match (
+            self.settle_sample_due,
+            self.rapid_sample_due,
+            self.auto_sample_due,
+        ) {
+            (Some(a), Some(b), Some(c)) => Some(a.min(b).min(c)),
+            (Some(a), Some(b), None) | (Some(a), None, Some(b)) | (None, Some(a), Some(b)) => {
+                Some(a.min(b))
+            }
+            (Some(due), None, None) | (None, Some(due), None) | (None, None, Some(due)) => {
+                Some(due)
+            }
+            (None, None, None) => None,
+        }
+    }
+
+    pub const fn is_measuring(&self) -> bool {
+        self.measuring_footprint
+    }
+
+    pub fn displayed_current_mb(&self) -> Option<f64> {
+        if self.measuring_footprint {
+            None
+        } else {
+            Some(self.model.telemetry().footprint_mb())
+        }
+    }
+
+    pub const fn memory_budget_ceiling_mb(&self) -> f64 {
+        V1MemoryCeilings::SETTINGS_OPEN_MB
+    }
+
+    pub fn memory_budget_ratio(&self) -> f64 {
+        self.model
+            .telemetry()
+            .ceiling_ratio_for(self.memory_budget_ceiling_mb())
+    }
+
+    pub fn memory_budget_health(&self) -> BudgetHealth {
+        self.model
+            .telemetry()
+            .budget_health_for_ceiling(self.memory_budget_ceiling_mb())
+    }
+
+    pub fn unaccounted_delta_bytes(&self) -> i64 {
+        let current = self.model.telemetry().unaccounted_bytes.unwrap_or(0);
+        current - self.unaccounted_baseline.unwrap_or(current)
+    }
+
+    /// Highest `phys_footprint` sampled by this Settings session (open sample + ticks/refresh).
+    pub const fn session_peak_bytes(&self) -> u64 {
+        self.session_peak_bytes
+    }
+
+    /// `phys_footprint` at the 2.5 s settle sample for the current Memory visit.
+    pub const fn settled_footprint_bytes(&self) -> Option<u64> {
+        self.settled_footprint_bytes
+    }
+
+    fn emit(&self, action: Option<SettingsAction>) {
+        if let Some(action) = action
+            && let Some(sink) = &self.action_sink
+        {
+            sink(action);
+        }
+    }
+
+    fn sample_now(&mut self) -> bool {
+        let Some(sampler) = &self.telemetry_sampler else {
+            return false;
+        };
+        self.sample_seq = self.sample_seq.wrapping_add(1);
+        let sample = sampler(self.model.notch_phase(), self.sample_seq);
+        if self.unaccounted_baseline.is_none()
+            && !self.measuring_footprint
+            && sample.unaccounted_bytes.is_some()
+        {
+            // Baseline at the first settled sample. The first-paint allocations are not a leak
+            // and would otherwise show as a ~20 MB "growth" on a fresh window.
+            self.unaccounted_baseline = sample.unaccounted_bytes;
+        }
+        let changed = self.model.update_telemetry(sample);
+        self.session_peak_bytes = self
+            .session_peak_bytes
+            .max(self.model.telemetry().footprint_bytes);
+        changed
+    }
+
+    /// Cheap 1 Hz refresh: keeps the last full sample's heap/gauges/unaccounted breakdown and
+    /// updates only the fields procwatch can read without walking threads or heaps.
+    fn sample_light(&mut self) -> bool {
+        let Some(sampler) = &self.light_sampler else {
+            return self.sample_now();
+        };
+        let usage = sampler();
+        self.sample_seq = self.sample_seq.wrapping_add(1);
+        let mut sample = self.model.telemetry().clone();
+        sample.footprint_bytes = usage.footprint_bytes;
+        sample.footprint_peak_bytes = sample.footprint_peak_bytes.max(usage.footprint_peak_bytes);
+        sample.resident_bytes = usage.resident_bytes;
+        sample.cpu_pct = usage.cpu_pct;
+        sample.open_fds = usage.open_fds;
+        sample.phase = self.model.notch_phase();
+        sample.sample_seq = self.sample_seq;
+        let changed = self.model.update_telemetry(sample);
+        self.session_peak_bytes = self
+            .session_peak_bytes
+            .max(self.model.telemetry().footprint_bytes);
+        changed
+    }
+
+    fn cancel_telemetry_timers(&mut self) {
+        self.settle_sample_due = None;
+        self.rapid_sample_due = None;
+        self.auto_sample_due = None;
+    }
+
+    /// Schedules one immediate sample, one settle sample and the visible-pane refresh cadence.
+    fn sample_if_visible(&mut self, now: f64, hold_current_display: bool) {
+        self.cancel_telemetry_timers();
+        if self.model.should_poll_telemetry() {
+            self.measuring_footprint = hold_current_display;
+            let _ = self.sample_now();
+            self.settle_sample_due = Some(now + SETTLE_SAMPLE_SECS);
+        } else {
+            self.measuring_footprint = false;
+        }
+    }
+
+    /// Opens visibly onto `tab`.
+    pub fn open_on_tab(&mut self, tab: SettingsTab, now: f64) {
+        self.model.set_visible(true);
+        self.model.select_tab(tab);
+        self.unaccounted_baseline = None;
+        self.session_peak_bytes = 0;
+        self.settled_footprint_bytes = None;
+        self.sample_if_visible(now, true);
+    }
+
+    /// Switches panes from the sidebar; entering Memory samples immediately and shows the value.
+    pub fn select_tab(&mut self, tab: SettingsTab, now: f64) -> bool {
+        if !self.model.select_tab(tab) {
+            return false;
+        }
+        if matches!(tab, SettingsTab::MemoryAndPerformance) {
+            // Swapping the page document allocates a one-time drawable; sampling it would
+            // report that transient as Settings memory. Measure the settle sample instead.
+            self.settled_footprint_bytes = None;
+            self.cancel_telemetry_timers();
+            self.measuring_footprint = true;
+            self.settle_sample_due = Some(now + SETTLE_SAMPLE_SECS);
+            true
+        } else {
+            self.sample_if_visible(now, false);
+            true
+        }
+    }
+
+    /// Handles a hide/show transition.
+    pub fn handle_visibility(&mut self, visible: bool, now: f64) {
+        if self.model.is_visible() == visible {
+            return;
+        }
+        if visible {
+            self.unaccounted_baseline = None;
+            self.session_peak_bytes = 0;
+            self.settled_footprint_bytes = None;
+        }
+        self.model.set_visible(visible);
+        if visible {
+            self.sample_if_visible(now, true);
+        } else {
+            self.cancel_telemetry_timers();
+            self.measuring_footprint = false;
+        }
+    }
+
+    /// Cancels every timer immediately when the window closes.
+    pub fn handle_close(&mut self) {
+        self.model.set_visible(false);
+        self.cancel_telemetry_timers();
+        self.measuring_footprint = false;
+        self.unaccounted_baseline = None;
+    }
+
+    /// Samples on demand (Refresh) and shows the value immediately.
+    pub fn refresh_telemetry(&mut self) -> bool {
+        if self.model.should_poll_telemetry() {
+            let sampled = self.sample_now();
+            self.measuring_footprint = false;
+            sampled
+        } else {
+            false
+        }
+    }
+
+    /// Emits Force Deep Dormant, samples immediately, and schedules the one rapid follow-up.
+    pub fn trigger_force_deep_dormant(&mut self, now: f64) -> bool {
+        let action = self.model.force_deep_dormant();
+        self.emit(Some(action));
+        if self.model.should_poll_telemetry() {
+            let _ = self.sample_now();
+            self.measuring_footprint = false;
+            self.rapid_sample_due = Some(now + FORCE_DORMANT_FOLLOWUP_SECS);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Re-arms the 1 Hz refresh when the Memory pane becomes the key window.
+    pub fn enable_auto_refresh(&mut self, now: f64) {
+        if self.model.should_poll_telemetry() {
+            self.auto_sample_due = Some(now + MEMORY_REFRESH_SECS);
+        }
+    }
+
+    /// Servicing hook for the native window's one-shot timer; never schedules a thread.
+    pub fn poll(&mut self, now: f64) -> bool {
+        self.poll_with_auto(now, true)
+    }
+
+    /// Like [`Self::poll`], but an inactive/background window stops the visible refresh after
+    /// its current tick. One-shot settle and Trim follow-up samples still fire.
+    pub fn poll_with_auto(&mut self, now: f64, allow_auto: bool) -> bool {
+        if !allow_auto {
+            self.auto_sample_due = None;
+        }
+        if !self.model.should_poll_telemetry() {
+            self.cancel_telemetry_timers();
+            self.measuring_footprint = false;
+            return false;
+        }
+        let settle_ready = self.settle_sample_due.is_some_and(|due| now >= due);
+        let rapid_ready = self.rapid_sample_due.is_some_and(|due| now >= due);
+        let auto_ready = self.auto_sample_due.is_some_and(|due| now >= due);
+        if !(settle_ready || rapid_ready || auto_ready) {
+            return false;
+        }
+        if settle_ready {
+            self.settle_sample_due = None;
+        }
+        if rapid_ready {
+            self.rapid_sample_due = None;
+        }
+        if settle_ready || rapid_ready {
+            self.measuring_footprint = false;
+        }
+        if auto_ready {
+            self.auto_sample_due = Some(now + MEMORY_REFRESH_SECS);
+        }
+        if settle_ready || rapid_ready {
+            let sampled = self.sample_now();
+            if settle_ready {
+                self.settled_footprint_bytes = Some(self.model.telemetry().footprint_bytes);
+            }
+            sampled
+        } else {
+            self.sample_light()
+        }
+    }
+
+    /// Calendar prompt: persists the enabled preference and then asks macOS for access.
+    pub fn request_calendar_access(&mut self) -> bool {
+        let Some(action) = self.model.request_calendar_access() else {
+            return false;
+        };
+        let config = self.model.config().clone();
+        self.emit(Some(SettingsAction::ConfigChanged(Box::new(config))));
+        self.emit(Some(action));
+        true
+    }
+
+    /// Display picker selection; emits the persisted config when it changed.
+    pub fn select_display(&mut self, uuid: Option<String>) -> bool {
+        let action = self.model.select_display(uuid);
+        let changed = action.is_some();
+        self.emit(action);
+        changed
+    }
+
+    pub fn set_auto_switch_display(&mut self, enabled: bool) -> bool {
+        let action = self.model.set_auto_switch_display(enabled);
+        let changed = action.is_some();
+        self.emit(action);
+        changed
+    }
+
+    pub fn set_fullscreen_auto_hide(&mut self, policy: FullscreenAutoHide) -> bool {
+        let action = self.model.set_fullscreen_auto_hide(policy);
+        let changed = action.is_some();
+        self.emit(action);
+        changed
+    }
+
+    pub fn set_hover_delay_ms(&mut self, ms: u64) -> bool {
+        let action = self.model.set_hover_delay_ms(ms);
+        let changed = action.is_some();
+        self.emit(action);
+        changed
+    }
+
+    pub fn set_motion_speed_tier(&mut self, tier: MotionSpeedTier) -> bool {
+        let action = self.model.set_motion_speed_tier(tier);
+        let changed = action.is_some();
+        self.emit(action);
+        changed
+    }
+
+    pub fn set_deep_dormant_secs(&mut self, secs: u64) -> bool {
+        let action = self.model.set_deep_dormant_secs(secs);
+        let changed = action.is_some();
+        self.emit(action);
+        changed
+    }
+
+    pub fn set_exclude_from_capture(&mut self, excluded: bool) -> bool {
+        let action = self.model.set_exclude_from_capture(excluded);
+        let changed = action.is_some();
+        self.emit(action);
+        changed
+    }
+
+    pub fn set_show_menu_bar_icon(&mut self, visible: bool) -> bool {
+        let action = self.model.set_show_menu_bar_icon(visible);
+        let changed = action.is_some();
+        self.emit(action);
+        changed
+    }
+
+    pub fn set_universal_media_remote(&mut self, enabled: bool) -> bool {
+        let action = self.model.set_universal_media_remote(enabled);
+        let changed = action.is_some();
+        self.emit(action);
+        changed
+    }
+
+    pub fn set_calendar_enabled(&mut self, enabled: bool) -> bool {
+        let action = self.model.set_calendar_enabled(enabled);
+        let changed = action.is_some();
+        self.emit(action);
+        changed
     }
 }

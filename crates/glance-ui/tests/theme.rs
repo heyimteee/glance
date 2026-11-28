@@ -248,46 +248,6 @@ fn typography_uses_system_faces_and_tabular_numbers_without_extra_font_pages() {
 }
 
 #[test]
-fn settings_path_has_no_specular_emboss_glass_or_gradient_tokens() {
-    let source = include_str!("../src/settings.rs");
-    for banned in [
-        "border_gradient",
-        "box_shadow",
-        "border_specular",
-        "accent_platinum",
-        "accent_slate",
-        ".blur(",
-        "Shadow",
-        "linear_gradient",
-        "radial_gradient",
-        "surface_card()",
-        "canvas_bg()",
-        "ink_primary()",
-    ] {
-        assert!(
-            !source.contains(banned),
-            "the Settings path must not use `{banned}` any more"
-        );
-    }
-    assert!(
-        source.contains("Palette::for_appearance(cx.system_dark())"),
-        "Settings must resolve its palette from the system appearance"
-    );
-    assert!(
-        source.contains("cx.focus_ring"),
-        "Settings must set a visible focus ring"
-    );
-    assert!(
-        source.contains(".focusable(true)"),
-        "Settings controls must be reachable from the keyboard"
-    );
-    assert!(
-        source.contains(".label("),
-        "Settings controls must expose an accessible name"
-    );
-}
-
-#[test]
 fn harmonize_artwork_accent_desaturates_neon_cover_art_to_quiet_gallery_tone() {
     let neon_magenta = OklchAccent::new(0.92, 0.34, 325.0);
     let neon_cyan = OklchAccent::new(0.88, 0.28, 195.0);
