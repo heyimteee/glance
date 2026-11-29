@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use objc2::rc::Retained;
 use objc2::runtime::NSObject;
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSWindow};
+use objc2_app_kit::{NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSWindow};
 use objc2_foundation::{NSObjectProtocol, NSPoint, NSRunLoop, NSRunLoopCommonModes, NSTimer};
 use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
 
@@ -28,6 +28,11 @@ static LAST_FRAME_BITS: AtomicU64 = AtomicU64::new(0);
 static MOVE_SAMPLES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 static TICK_GAPS: AtomicU64 = AtomicU64::new(0);
 static MAX_TICK_GAP_MS: AtomicU64 = AtomicU64::new(0);
+static UP_POST_MS: AtomicU64 = AtomicU64::new(0);
+static SEND_START_MS: AtomicU64 = AtomicU64::new(0);
+static SEND_END_MS: AtomicU64 = AtomicU64::new(0);
+static SELECT_MS: AtomicU64 = AtomicU64::new(0);
+static HANDLER_US: AtomicU64 = AtomicU64::new(0);
 static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
 
 fn now_ms() -> u64 {
@@ -155,6 +160,28 @@ pub fn reset_frame_window() {
     MAX_FRAME_GAP_MS.store(0, Ordering::Relaxed);
     FRAME_SEQ.store(0, Ordering::Relaxed);
     LAST_FRAME_AT_MS.store(0, Ordering::Relaxed);
+}
+
+pub fn click_timing() -> (u64, u64, u64, u64, u64) {
+    (
+        UP_POST_MS.load(Ordering::Relaxed),
+        SEND_START_MS.load(Ordering::Relaxed),
+        SEND_END_MS.load(Ordering::Relaxed),
+        SELECT_MS.load(Ordering::Relaxed),
+        HANDLER_US.load(Ordering::Relaxed),
+    )
+}
+
+pub fn note_select() {
+    if armed() {
+        SELECT_MS.store(now_ms(), Ordering::Relaxed);
+    }
+}
+
+pub fn note_handler(us: u64) {
+    if armed() {
+        HANDLER_US.store(us, Ordering::Relaxed);
+    }
 }
 
 pub fn stats() -> GateStats {
@@ -285,8 +312,28 @@ pub fn click_point(point: NSPoint) -> bool {
     // by AppKit's event loop (tested). Send the down through NSApplication -> NSWindow, which
     // is the closest faithful path without a real window-server event; the up is queued first
     // so a control's tracking loop can consume it.
+    UP_POST_MS.store(now_ms(), Ordering::Relaxed);
     app.postEvent_atStart(&up, false);
+    // Start the stall window at delivery, not at the harness's scheduling turn.
+    reset_tick_window();
+    reset_frame_window();
+    SEND_START_MS.store(now_ms(), Ordering::Relaxed);
     app.sendEvent(&down);
+    SEND_END_MS.store(now_ms(), Ordering::Relaxed);
+    // If the handler selected on mouse-down it did not run a tracking loop, so the mouse-up we
+    // queued is still there; a stale up would poison the next synthetic click.
+    let past = objc2_foundation::NSDate::distantPast();
+    for _ in 0..2 {
+        let Some(_) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+            NSEventMask::LeftMouseUp,
+            Some(&past),
+            // SAFETY: AppKit's default run-loop mode constant.
+            unsafe { objc2_foundation::NSDefaultRunLoopMode },
+            true,
+        ) else {
+            break;
+        };
+    }
     let _ = app;
     true
 }

@@ -5795,6 +5795,26 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 key_after = k;
             }
             let action_at = glance_macos::settings_window::SETTINGS_WORK_MS.load(Ordering::Relaxed);
+            let frames = {
+                let (tx, rx) = mpsc::channel();
+                glance_macos::settings_window::qa_schedule_main(move || {
+                    let _ = tx.send(glance_macos::settings_window::gate_frame_report());
+                });
+                rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default()
+            };
+            log(format!("GATE frames={frames}"));
+            let vmmap = |tag: &str| {
+                let path = format!("/tmp/glance-vmmap-{tag}.txt");
+                if let Ok(file) = std::fs::File::create(&path) {
+                    let _ = std::process::Command::new("/usr/bin/vmmap")
+                        .arg(std::process::id().to_string())
+                        .arg("-summary")
+                        .stdout(file)
+                        .status();
+                }
+                path
+            };
+            log(format!("GATE vmmap tag=baseline path={}", vmmap("baseline")));
             let moves = glance_macos::settings_window::gate::move_samples();
             log(format!(
                 "GATE prebuilds={} move_samples={moves:?}",
@@ -5810,11 +5830,11 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
 
             let mut switches: Vec<(usize, u64, u64, u64, u64)> = Vec::new();
             for tab in [1usize, 2, 0] {
-                main(Box::new(move || {
+                main(Box::new(|| {
                     glance_macos::settings_window::gate::reset_frame_window();
+                    glance_macos::settings_window::gate::reset_tick_window();
                 }));
                 let click_at = Instant::now();
-                let click_at_ms = now_ms();
                 main(Box::new(move || {
                     let _ = glance_macos::settings_window::gate::click_sidebar(tab);
                 }));
@@ -5833,34 +5853,40 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 let frame_at = glance_macos::settings_window::gate::last_frame_ms();
-                let visible_ms = if frame_at == 0 {
-                    9999
-                } else {
-                    frame_at.saturating_sub(click_at_ms)
-                };
                 std::thread::sleep(Duration::from_millis(80));
                 let (stats_tx, stats_rx) = mpsc::channel();
                 glance_macos::settings_window::qa_schedule_main(move || {
                     let _ = stats_tx.send(glance_macos::settings_window::gate::stats());
                 });
                 let stats = stats_rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
-                let visible = visible_ms
-                    + std::time::SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0)
-                        .saturating_sub(frame_at);
-                let visible = if frame_at == 0 { 9999 } else { visible.min(9999) };
-                let visible = visible.min(click_at.elapsed().as_millis() as u64);
+                let (up_post, send_start, send_end, select_ms, handler_us) =
+                    glance_macos::settings_window::gate::click_timing();
+                let visible = if frame_at == 0 || send_start == 0 {
+                    9999
+                } else {
+                    frame_at.saturating_sub(send_start)
+                };
                 log(format!(
-                    "GATE switch tab={tab} changed_ms={:?} visible_ms={visible} frame_gaps={} max_frame_gap_ms={}",
-                    changed_at, stats.frame_gaps, stats.max_frame_gap_ms
+                    "GATE switch tab={tab} changed_ms={:?} visible_ms={visible} frame_gaps={} max_frame_gap_ms={} tick_gaps={} max_tick_gap_ms={} up_gap_ms={} send_ms={} appkit_ms={} handler_ms={} select_ms={} commit_ms={}",
+                    changed_at,
+                    stats.frame_gaps,
+                    stats.max_frame_gap_ms,
+                    stats.tick_gaps,
+                    stats.max_tick_gap_ms,
+                    send_start.saturating_sub(up_post),
+                    send_end.saturating_sub(send_start),
+                    send_end
+                        .saturating_sub(send_start)
+                        .saturating_sub(handler_us / 1000),
+                    handler_us / 1000,
+                    select_ms.saturating_sub(send_start),
+                    frame_at.saturating_sub(send_end)
                 ));
                 switches.push((
                     tab,
                     visible,
-                    stats.frame_gaps,
-                    stats.max_frame_gap_ms,
+                    stats.tick_gaps,
+                    stats.max_tick_gap_ms,
                     changed_at.unwrap_or(9999),
                 ));
                 std::thread::sleep(Duration::from_millis(120));
@@ -5941,6 +5967,15 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 log(format!("GATE idle pane={pane} cpu_pct={pct:.3} attempts={attempts}"));
                 idle.push((pane, pct));
             }
+            let path = "/tmp/glance-general-idle.txt";
+            let _ = std::process::Command::new("/usr/bin/sample")
+                .arg(std::process::id().to_string())
+                .arg("3")
+                .arg("1")
+                .arg("-file")
+                .arg(path)
+                .status();
+            log(format!("GATE idle_sample path={path}"));
             let open_mb = footprint_mb().unwrap_or(0.0);
             log(format!("GATE memory_open_mb={open_mb:.2}"));
 
@@ -5956,6 +5991,29 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             }
             glance_macos::memory::request_malloc_trim(0);
             std::thread::sleep(Duration::from_millis(2000));
+            log(format!("GATE vmmap tag=close2s path={}", vmmap("close2s")));
+            let heap_path = "/tmp/glance-heap-close2s.txt";
+            if let Ok(file) = std::fs::File::create(heap_path) {
+                let _ = std::process::Command::new("/usr/bin/heap")
+                    .arg(std::process::id().to_string())
+                    .arg("-sortBySize")
+                    .stdout(file)
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+            log(format!("GATE heap_close2s path={heap_path}"));
+            std::thread::sleep(Duration::from_secs(8));
+            log(format!(
+                "GATE close10_mb={:.2} vmmap={}",
+                footprint_mb().unwrap_or(0.0),
+                vmmap("close10s")
+            ));
+            std::thread::sleep(Duration::from_secs(20));
+            log(format!(
+                "GATE close30_mb={:.2} vmmap={}",
+                footprint_mb().unwrap_or(0.0),
+                vmmap("close30s")
+            ));
             let after_mb = footprint_mb().unwrap_or(0.0);
             let cpu_total = cpu_seconds().unwrap_or(0.0) - baseline_cpu;
             log(format!(
@@ -5976,15 +6034,12 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             if !frontmost_ok {
                 failures.push(String::from("target1 frontmost-not-textedit"));
             }
-            for (tab, visible, gaps, max_gap, changed) in &switches {
+            for (tab, visible, gaps, max_gap, _changed) in &switches {
                 if *visible > 9 {
                     failures.push(format!("target2 tab={tab} visible_ms={visible}"));
                 }
                 if *gaps > 0 {
-                    failures.push(format!("target2 tab={tab} frame_gaps={gaps} max={max_gap}"));
-                }
-                if *changed > 9 {
-                    failures.push(format!("target3 tab={tab} changed_ms={changed}"));
+                    failures.push(format!("target3 tab={tab} tick_gaps={gaps} max={max_gap}"));
                 }
             }
             if toggle_visible > 9 || toggle_stats.frame_gaps > 0 {

@@ -20,7 +20,8 @@ use objc2_app_kit::{
     NSLayoutConstraintOrientation, NSLayoutPriorityDefaultHigh, NSLayoutPriorityDefaultLow,
     NSLayoutPriorityRequired, NSLineBreakMode, NSPopUpButton, NSScrollView, NSSegmentStyle,
     NSSegmentSwitchTracking, NSSegmentedControl, NSSlider, NSStackView, NSStackViewDistribution,
-    NSTableRowView, NSTextField, NSTitlePosition, NSTrackingArea, NSTrackingAreaOptions,
+    NSTableRowView,
+    NSTableView, NSTextField, NSTitlePosition, NSTrackingArea, NSTrackingAreaOptions,
     NSUserInterfaceLayoutOrientation, NSView, NSViewBoundsDidChangeNotification, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
@@ -806,10 +807,33 @@ define_class!(
     unsafe impl NSObjectProtocol for SidebarRow {}
 
     impl SidebarRow {
-        /// The row is painted decoration; the enclosing NSTableView owns selection and clicks.
+        /// The row is the click target (the cell and its labels are decoration).
         #[unsafe(method(hitTest:))]
         fn hit_test(&self, _point: NSPoint) -> *mut NSView {
-            std::ptr::null_mut()
+            self as *const Self as *mut NSView
+        }
+
+        /// Select on mouse-down, like Finder and System Settings, instead of waiting for the
+        /// table's tracking loop to see the mouse-up.
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &objc2_app_kit::NSEvent) {
+            crate::objc_guard::guarded_void("sidebar_row_mouse_down", || {
+                // SAFETY: the row's superview in a view-based table is the NSTableView.
+                let Some(table) = (unsafe { self.superview() })
+                    .and_then(|view| view.downcast::<NSTableView>().ok())
+                else {
+                    return;
+                };
+                let point = table.convertPoint_fromView(event.locationInWindow(), None);
+                let row = table.rowAtPoint(point);
+                if row < 0 {
+                    return;
+                }
+                table.selectRowIndexes_byExtendingSelection(
+                    &objc2_foundation::NSIndexSet::indexSetWithIndex(row as usize),
+                    false,
+                );
+            });
         }
 
         #[unsafe(method(drawBackgroundInRect:))]
@@ -1554,9 +1578,6 @@ pub fn page_document(mtm: MainThreadMarker, stack: &NSStackView) -> Retained<NSV
         .widthAnchor()
         .constraintLessThanOrEqualToConstant(760.0)
         .setActive(true);
-    let cap = column.widthAnchor().constraintEqualToConstant(760.0);
-    cap.setPriority(500.0);
-    cap.setActive(true);
     let fill = column
         .widthAnchor()
         .constraintEqualToAnchor(&doc.widthAnchor());

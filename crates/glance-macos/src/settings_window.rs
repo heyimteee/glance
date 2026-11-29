@@ -371,6 +371,7 @@ struct ControllerIvars {
     reduced_motion: Cell<bool>,
     suppress_selection: Cell<bool>,
     first_show: Cell<bool>,
+    initial_pane: Cell<usize>,
     park_before: Cell<Option<u64>>,
     park_feedback_until: Cell<Option<f64>>,
     scroll_edge_pending: Cell<bool>,
@@ -467,6 +468,7 @@ define_class!(
         #[unsafe(method(tableViewSelectionDidChange:))]
         fn selection_did_change(&self, _notification: &NSNotification) {
             crate::objc_guard::guarded_void("selection_did_change", || {
+            gate::note_select();
             if self.ivars().suppress_selection.get() {
                 return;
             }
@@ -694,8 +696,11 @@ define_class!(
                 if !self.ivars().status.is_open() {
                     return;
                 }
+                let initial = self.ivars().initial_pane.get();
+                let order = [initial, (initial + 1) % 3, (initial + 2) % 3];
                 let mut built = false;
-                for index in 0..3 {
+                let mut built_index = 0usize;
+                for index in order {
                     let exists = self
                         .ivars()
                         .ui
@@ -704,10 +709,23 @@ define_class!(
                         .is_some_and(|ui| ui.pages.get(index).is_some_and(Option::is_some));
                     if !exists {
                         built = self.ensure_page(index);
+                        built_index = index;
                         if built {
                             PANE_PREBUILDS.fetch_add(1, Ordering::Relaxed);
                         }
                         break;
+                    }
+                }
+                if built {
+                    let attach = self
+                        .ivars()
+                        .ui
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|ui| ui.pane == usize::MAX);
+                    if attach {
+                        self.attach_page(built_index);
+                        self.install_focus_chain(built_index);
                     }
                 }
                 if built {
@@ -829,6 +847,7 @@ impl SettingsWindowController {
             reduced_motion: Cell::new(views::reduce_motion_enabled()),
             suppress_selection: Cell::new(false),
             first_show: Cell::new(false),
+            initial_pane: Cell::new(0),
             park_before: Cell::new(None),
             park_feedback_until: Cell::new(None),
             scroll_edge_pending: Cell::new(false),
@@ -1150,10 +1169,8 @@ impl SettingsWindowController {
             .constraintEqualToAnchor_constant(&page_scroll.trailingAnchor(), 24.0)
             .setActive(true);
 
-        // Panes are built lazily. Settings opens on one tab; retaining the other two view trees
-        // costs several MB for content the user has not asked to see. Switching builds the pane
-        // on demand and keeps it for instant return.
         let initial_index = tab_index(request.tab);
+        self.ivars().initial_pane.set(initial_index);
         let (initial_view, general, media, memory) = {
             let session = self.ivars().session.borrow();
             match initial_index {
@@ -1573,6 +1590,7 @@ impl SettingsWindowController {
     }
 
     fn show_pane(&self, index: usize) {
+        let started = Instant::now();
         let Some(tab) = tab_from_index(index) else {
             return;
         };
@@ -1592,6 +1610,7 @@ impl SettingsWindowController {
         self.apply_snapshot();
         self.publish_status();
         self.schedule_timer();
+        gate::note_handler(started.elapsed().as_micros() as u64);
     }
 
     fn select_row(&self, index: usize) {
@@ -1744,8 +1763,9 @@ impl SettingsWindowController {
         if harness_bottom_left() {
             place_bottom_left(&window);
         }
-        // Resolve the content layout before ordering front and restore the intended size, so
-        // AppKit cannot grow the window to the pane's fitting width after it is visible.
+        // First layout of the chrome/table must happen before the window is ordered front; it is
+        // the remaining open-path block (~50-100 ms on the first build) and is tracked as the
+        // target-3 open residual.
         if let Some(content) = window.contentView() {
             content.layoutSubtreeIfNeeded();
         }
@@ -1758,6 +1778,21 @@ impl SettingsWindowController {
                 // documented escape hatch is `activateIgnoringOtherApps(true)`. This is a user
                 // gesture (status menu / notch), so taking focus is correct.
                 let _ = focus::activate_settings_app();
+                // macOS may decline the first cooperative activation; retry once shortly after,
+                // only while the app is still inactive (never steal focus from a user switch).
+                std::thread::Builder::new()
+                    .name("glance-settings-activate".into())
+                    .spawn(|| {
+                        std::thread::sleep(Duration::from_millis(120));
+                        schedule_main_unsend(|| {
+                            if let Some(mtm) = MainThreadMarker::new()
+                                && !NSApplication::sharedApplication(mtm).isActive()
+                            {
+                                let _ = focus::activate_settings_app();
+                            }
+                        });
+                    })
+                    .ok();
                 if qa {
                     self.ivars().qa_force_active.set(true);
                 }
@@ -2587,6 +2622,42 @@ pub fn qa_selected_row_count() -> usize {
 }
 
 /// QA-only: a sidebar row rectangle in window coordinates.
+/// Frames of the window and its layout chain, for the gate's geometry evidence.
+pub fn gate_frame_report() -> String {
+    let Some(window) = gate_current_window() else {
+        return String::from("no-window");
+    };
+    let mut report = format!("win={:?}", window.frame());
+    if let Some(content) = window.contentView() {
+        report.push_str(&format!(" content={:?}", content.frame()));
+        for view in content.subviews().iter() {
+            let name = objc2::runtime::AnyObject::class(&view).name().to_string_lossy().into_owned();
+            report.push_str(&format!(" {name}={:?}", view.frame()));
+        }
+        let page = WINDOW.with(|slot| {
+            let Ok(guard) = slot.try_borrow() else {
+                return String::new();
+            };
+            let Some(open) = guard.as_ref() else {
+                return String::new();
+            };
+            let Ok(ui) = open.controller.ivars().ui.try_borrow() else {
+                return String::new();
+            };
+            let Some(ui) = ui.as_ref() else {
+                return String::new();
+            };
+            let mut text = format!(" page_scroll={:?}", ui.page_scroll.frame());
+            if let Some(doc) = ui.page_scroll.documentView() {
+                text.push_str(&format!(" doc={:?}", doc.frame()));
+            }
+            text
+        });
+        report.push_str(&page);
+    }
+    report
+}
+
 /// The open Settings window, for the gate module.
 fn gate_current_window() -> Option<Retained<views::SettingsWindow>> {
     WINDOW.with(|slot| {
