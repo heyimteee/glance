@@ -52,6 +52,10 @@ fn main() {
         stdout.contains("COLD_OPEN_PASS true"),
         "cold first open did not prove tab/control effects:\n{stdout}"
     );
+    assert!(
+        stdout.contains("COLD_OPEN_PHASE Ok(Some(\"Warm Dormant\"))"),
+        "the Settings phase label did not follow the real notch after Preview collapsed:\n{stdout}"
+    );
     drop(std::fs::remove_dir_all(home));
 }
 
