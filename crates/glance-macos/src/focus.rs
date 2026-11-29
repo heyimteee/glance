@@ -122,6 +122,23 @@ mod imp {
         true
     }
 
+    /// Activates another app by bundle id from the main thread (gate setup: put TextEdit in
+    /// front before opening Settings). Never used by product code.
+    pub fn activate_bundle(bundle_id: &str) -> bool {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        let _ = mtm;
+        use objc2_foundation::NSString;
+        let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(
+            &NSString::from_str(bundle_id),
+        );
+        let Some(app) = apps.iter().next() else {
+            return false;
+        };
+        app.activateWithOptions(NSApplicationActivationOptions::empty())
+    }
+
     /// The current session phase, for the live focus harness.
     pub fn settings_focus_phase() -> SettingsFocusPhase {
         SESSION.with(|session| session.borrow().phase())
@@ -156,8 +173,14 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 pub use imp::{
-    begin_settings_focus, capture_focus_snapshot, end_settings_focus, settings_focus_phase,
+    activate_bundle, begin_settings_focus, capture_focus_snapshot, end_settings_focus,
+    settings_focus_phase,
 };
+
+#[cfg(not(target_os = "macos"))]
+pub fn activate_bundle(_bundle_id: &str) -> bool {
+    false
+}
 
 #[cfg(not(target_os = "macos"))]
 pub fn begin_settings_focus() -> bool {

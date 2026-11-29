@@ -4,6 +4,7 @@
 //! Metal device and no Rune view), and torn down on close so every view, observer and timer is
 //! released. [`glance_core::settings::SettingsSession`] remains the only state/action bridge.
 
+pub mod gate;
 mod pages;
 mod theme;
 mod views;
@@ -1644,6 +1645,7 @@ impl SettingsWindowController {
             window.orderFrontRegardless();
         }
         window.displayIfNeeded();
+        gate::note_shown(&window);
         self.ivars().first_show.set(true);
         if focused {
             let now = self.now();
@@ -2417,6 +2419,16 @@ pub fn qa_selected_row_count() -> usize {
 }
 
 /// QA-only: a sidebar row rectangle in window coordinates.
+/// The open Settings window, for the gate module.
+fn gate_current_window() -> Option<Retained<views::SettingsWindow>> {
+    WINDOW.with(|slot| {
+        let slot = slot.try_borrow().ok()?;
+        let open = slot.as_ref()?;
+        let ui = open.controller.ivars().ui.try_borrow().ok()?;
+        ui.as_ref().map(|ui| ui.window.clone())
+    })
+}
+
 pub fn qa_sidebar_row_rect(row: usize) -> Option<NSRect> {
     let controller =
         WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()))?;

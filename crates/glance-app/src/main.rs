@@ -108,6 +108,19 @@ static SETTINGS_HOST_CLOSE_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Monotonic identity of each lazily created Settings window.
 static SETTINGS_WINDOW_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// Monotonic count of Calendar authorization re-reads requested by the app (gate evidence).
+static CALENDAR_RECHECKS: AtomicU64 = AtomicU64::new(0);
+
+/// Unix ms when the Settings open request was built (gate evidence).
+static SETTINGS_REQUEST_MS: AtomicU64 = AtomicU64::new(0);
+
+fn unix_ms_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 #[cfg(target_os = "macos")]
 type CalendarSlot = Arc<Mutex<Option<glance_macos::calendar::LazyEventKitAdapter>>>;
 #[cfg(target_os = "macos")]
@@ -1206,6 +1219,8 @@ fn open_or_focus_settings_from_overlay(
     let action_overlay = overlay.clone();
     let open_mode = settings_open_mode();
     overlay.update(move |state, _tx| {
+        SETTINGS_REQUEST_MS.store(unix_ms_now(), Ordering::Relaxed);
+        glance_macos::settings_window::gate::reset_tick_window_if_armed();
         let machine = state.machine();
         let cfg = machine.app_config().clone();
         let displays = machine.connected_displays().to_vec();
@@ -1608,6 +1623,7 @@ fn wire_overlay_command_sink(
             let _ = week_offset_weeks;
         }
         PlatformCommand::RecheckCalendarAuth => {
+            CALENDAR_RECHECKS.fetch_add(1, Ordering::Relaxed);
             #[cfg(target_os = "macos")]
             with_lazy_calendar(&calendar_slot, &cmd_overlay, |adapter| {
                 adapter.recheck_auth();
@@ -2296,11 +2312,20 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
     if harness_active("release-gate")
         || harness_active("settings-soak")
         || harness_active("cold-open")
+        || harness_active("gate-settings")
         || std::env::var_os("GLANCE_SETTINGS_QA_DIR").is_some()
         || std::env::var_os("GLANCE_RELEASE_GATE").is_some()
         || std::env::var_os("GLANCE_GATE_MODE").is_some()
     {
         glance_macos::settings_window::qa_set_bottom_left(true);
+    }
+
+    // Settings gate harness (#84): measures the real open path, activation, frame cadence,
+    // geometry, idle CPU and memory, then asserts every target. Driven by
+    // `scripts/gate-settings.sh`; measurement only, no behaviour changes.
+    #[cfg(target_os = "macos")]
+    if harness_active("gate-settings") {
+        spawn_gate_settings_harness(Arc::clone(&settings_slot), app_handle.clone());
     }
 
     // Cold first-open harness: simulates choosing "Settings…" from the status-item menu while
@@ -5607,6 +5632,378 @@ fn spawn_release_gate(
         eprintln!("failed to spawn release gate thread: {err}");
         RELEASE_GATE_FAILED.store(true, Ordering::Relaxed);
         app_handle.quit();
+    }
+}
+
+
+/// Settings gate harness (#84). Writes `GATE ...` lines to `--gate-out` (or
+/// `/tmp/glance-gate-settings.log`) and exits the app when done.
+#[cfg(target_os = "macos")]
+fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::AppHandle<()>) {
+    use std::io::Write;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    let args: Vec<String> = std::env::args().collect();
+    let path = args
+        .iter()
+        .position(|arg| arg == "--gate-out")
+        .and_then(|index| args.get(index + 1))
+        .cloned()
+        .unwrap_or_else(|| String::from("/tmp/glance-gate-settings.log"));
+    if let Ok(mut file) = std::fs::File::create(&path) {
+        let _ = writeln!(file, "GATE start pid={}", std::process::id());
+    }
+    let log = move |line: String| {
+        if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&path) {
+            let _ = writeln!(file, "{line}");
+        }
+        eprintln!("{line}");
+    };
+    let log = Arc::new(log);
+
+    let spawned = std::thread::Builder::new()
+        .name("glance-gate-settings".into())
+        .spawn(move || {
+            let main = |f: Box<dyn FnOnce() + Send>| {
+                let (tx, rx) = mpsc::channel();
+                glance_macos::settings_window::qa_schedule_main(move || {
+                    f();
+                    let _ = tx.send(());
+                });
+                let _ = rx.recv_timeout(Duration::from_secs(30));
+            };
+            let active_tab = || {
+                let (tx, rx) = mpsc::channel();
+                glance_macos::settings_window::qa_schedule_main(move || {
+                    let _ = tx.send(glance_macos::settings_window::qa_active_tab());
+                });
+                rx.recv_timeout(Duration::from_secs(10)).ok().flatten()
+            };
+            let preview_running = || {
+                let (tx, rx) = mpsc::channel();
+                glance_macos::settings_window::qa_schedule_main(move || {
+                    let running = glance_macos::settings_window::qa_preview_state()
+                        .is_some_and(|(running, _, _)| running);
+                    let _ = tx.send(running);
+                });
+                rx.recv_timeout(Duration::from_secs(10)).unwrap_or(false)
+            };
+            let footprint_mb = || {
+                glance_macos::memory::current_process_metrics()
+                    .map(|m| m.phys_footprint_bytes as f64 / 1_048_576.0)
+            };
+            let cpu_seconds =
+                || glance_macos::memory::current_process_metrics().map(|m| m.cpu_seconds);
+
+            std::thread::sleep(Duration::from_secs(6));
+            main(Box::new(|| {
+                glance_macos::focus::activate_bundle("com.apple.TextEdit");
+            }));
+            std::thread::sleep(Duration::from_millis(400));
+            let (front_tx, front_rx) = mpsc::channel();
+            glance_macos::settings_window::qa_schedule_main(move || {
+                let snapshot = glance_macos::focus::capture_focus_snapshot();
+                let _ = front_tx.send((snapshot.frontmost_label(), snapshot.glance_active));
+            });
+            let (frontmost, active) = front_rx
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_default();
+            log(format!("GATE frontmost={frontmost} active={active}"));
+            let frontmost_ok = frontmost.contains("com.apple.TextEdit");
+            if !frontmost_ok {
+                log(String::from(
+                    "GATE warn=frontmost-is-not-textedit; activation is measured against whatever is frontmost",
+                ));
+            }
+
+            let baseline = footprint_mb().unwrap_or(0.0);
+            let baseline_cpu = cpu_seconds().unwrap_or(0.0);
+            log(format!("GATE baseline_mb={baseline:.2}"));
+
+            main(Box::new(|| glance_macos::settings_window::gate::arm()));
+            let click_menu = Instant::now();
+            let (menu_tx, menu_rx) = mpsc::channel();
+            glance_macos::settings_window::qa_schedule_main(move || {
+                let opened = STATUS_ITEM.with(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .is_some_and(|controller| controller.qa_open_settings_menu())
+                });
+                let _ = menu_tx.send(opened);
+            });
+            let opened = menu_rx.recv_timeout(Duration::from_secs(20)).unwrap_or(false);
+            let menu_ms = click_menu.elapsed().as_millis() as u64;
+            let action_at = SETTINGS_REQUEST_MS.load(Ordering::Relaxed);
+            log(format!("GATE menu={opened} menu_ms={menu_ms} request_ms={action_at}"));
+
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(10) {
+                if settings_status(&settings_slot).is_some_and(|status| status.is_ready()) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            std::thread::sleep(Duration::from_millis(250));
+            let shown = glance_macos::settings_window::gate::shown_ms();
+            let first = glance_macos::settings_window::gate::first_frame_ms();
+            let (state_tx, state_rx) = mpsc::channel();
+            glance_macos::settings_window::qa_schedule_main(move || {
+                let _ = state_tx.send(glance_macos::settings_window::gate::stats());
+            });
+            let open_stats = state_rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+            let mut active_after = false;
+            let mut key_after = false;
+            let (state_tx, state_rx) = mpsc::channel();
+            glance_macos::settings_window::qa_schedule_main(move || {
+                let _ = state_tx.send(glance_macos::settings_window::gate::active_key());
+            });
+            if let Ok((a, k)) = state_rx.recv_timeout(Duration::from_secs(5)) {
+                active_after = a;
+                key_after = k;
+            }
+            let open_ms = shown.saturating_sub(action_at);
+            let first_ms = first.saturating_sub(action_at);
+            log(format!(
+                "GATE open_ms={open_ms} first_frame_ms={first_ms} active={active_after} key={key_after} tick_gaps={} max_tick_gap_ms={} frame_gaps={} max_frame_gap_ms={}",
+                open_stats.tick_gaps, open_stats.max_tick_gap_ms, open_stats.frame_gaps, open_stats.max_frame_gap_ms
+            ));
+            std::thread::sleep(Duration::from_millis(400));
+
+            let mut switches: Vec<(usize, u64, u64, u64, u64)> = Vec::new();
+            for tab in [1usize, 2, 0] {
+                main(Box::new(move || {
+                    glance_macos::settings_window::gate::reset_frame_window();
+                }));
+                let click_at = Instant::now();
+                let click_at_ms = now_ms();
+                main(Box::new(move || {
+                    let _ = glance_macos::settings_window::gate::click_sidebar(tab);
+                }));
+                let seq_before = glance_macos::settings_window::gate::frame_seq();
+                let mut changed_at = None;
+                while click_at.elapsed() < Duration::from_secs(3) {
+                    if active_tab() == Some(tab) {
+                        changed_at = Some(click_at.elapsed().as_millis() as u64);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                while glance_macos::settings_window::gate::frame_seq() <= seq_before
+                    && click_at.elapsed() < Duration::from_secs(3)
+                {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let frame_at = glance_macos::settings_window::gate::last_frame_ms();
+                let visible_ms = if frame_at == 0 {
+                    9999
+                } else {
+                    frame_at.saturating_sub(click_at_ms)
+                };
+                std::thread::sleep(Duration::from_millis(80));
+                let (stats_tx, stats_rx) = mpsc::channel();
+                glance_macos::settings_window::qa_schedule_main(move || {
+                    let _ = stats_tx.send(glance_macos::settings_window::gate::stats());
+                });
+                let stats = stats_rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+                let visible = visible_ms
+                    + std::time::SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0)
+                        .saturating_sub(frame_at);
+                let visible = if frame_at == 0 { 9999 } else { visible.min(9999) };
+                let visible = visible.min(click_at.elapsed().as_millis() as u64);
+                log(format!(
+                    "GATE switch tab={tab} changed_ms={:?} visible_ms={visible} frame_gaps={} max_frame_gap_ms={}",
+                    changed_at, stats.frame_gaps, stats.max_frame_gap_ms
+                ));
+                switches.push((
+                    tab,
+                    visible,
+                    stats.frame_gaps,
+                    stats.max_frame_gap_ms,
+                    changed_at.unwrap_or(9999),
+                ));
+                std::thread::sleep(Duration::from_millis(120));
+            }
+
+            // Toggle: the motion preview on General is visible and does not persist config.
+            let _ = active_tab();
+            main(Box::new(|| {
+                let _ = glance_macos::settings_window::gate::click_sidebar(0);
+            }));
+            std::thread::sleep(Duration::from_millis(150));
+            main(Box::new(|| {
+                glance_macos::settings_window::gate::reset_frame_window();
+            }));
+            let toggle_at = Instant::now();
+            let toggle_at_ms = now_ms();
+            main(Box::new(|| {
+                let _ = glance_macos::settings_window::gate::click_control("motion-preview");
+            }));
+            let seq_before = glance_macos::settings_window::gate::frame_seq();
+            let mut preview = false;
+            while toggle_at.elapsed() < Duration::from_secs(2) {
+                if preview_running() {
+                    preview = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            while glance_macos::settings_window::gate::frame_seq() <= seq_before
+                && toggle_at.elapsed() < Duration::from_secs(2)
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let toggle_frame = glance_macos::settings_window::gate::last_frame_ms();
+            let (toggle_tx, toggle_rx) = mpsc::channel();
+            glance_macos::settings_window::qa_schedule_main(move || {
+                let _ = toggle_tx.send(glance_macos::settings_window::gate::stats());
+            });
+            let toggle_stats = toggle_rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+            let toggle_visible = if toggle_frame == 0 {
+                9999
+            } else {
+                toggle_frame.saturating_sub(toggle_at_ms)
+            };
+            log(format!(
+                "GATE toggle preview={preview} visible_ms={toggle_visible} frame_gaps={} max_frame_gap_ms={}",
+                toggle_stats.frame_gaps, toggle_stats.max_frame_gap_ms
+            ));
+            std::thread::sleep(Duration::from_millis(300));
+
+            // Idle CPU per pane, instruments stopped so the measurement is the product's own.
+            main(Box::new(|| glance_macos::settings_window::gate::stop_instruments()));
+            let mut idle: Vec<(usize, f64)> = Vec::new();
+            for pane in [0usize, 1, 2] {
+                main(Box::new(move || {
+                    let _ = glance_macos::settings_window::gate::click_sidebar(pane);
+                }));
+                std::thread::sleep(Duration::from_millis(600));
+                let mut pct = f64::MAX;
+                let mut attempts = 0;
+                while attempts < 4 {
+                    let (pointer_tx, pointer_rx) = mpsc::channel();
+                    glance_macos::settings_window::qa_schedule_main(move || {
+                        let _ = pointer_tx
+                            .send(glance_macos::settings_window::gate::pointer_inside_window());
+                    });
+                    let inside = pointer_rx.recv_timeout(Duration::from_secs(5)).unwrap_or(true);
+                    let cpu0 = cpu_seconds().unwrap_or(0.0);
+                    std::thread::sleep(Duration::from_secs(4));
+                    let cpu1 = cpu_seconds().unwrap_or(0.0);
+                    pct = (cpu1 - cpu0) / 4.0 * 100.0;
+                    attempts += 1;
+                    if !inside || pct <= 0.2 {
+                        break;
+                    }
+                }
+                log(format!("GATE idle pane={pane} cpu_pct={pct:.3} attempts={attempts}"));
+                idle.push((pane, pct));
+            }
+            let open_mb = footprint_mb().unwrap_or(0.0);
+            log(format!("GATE memory_open_mb={open_mb:.2}"));
+
+            let close_at = Instant::now();
+            main(Box::new(glance_macos::settings_window::close_active));
+            let mut closed = false;
+            while close_at.elapsed() < Duration::from_secs(5) {
+                if !glance_macos::settings_window::is_open() {
+                    closed = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(600));
+            let after_mb = footprint_mb().unwrap_or(0.0);
+            let cpu_total = cpu_seconds().unwrap_or(0.0) - baseline_cpu;
+            log(format!(
+                "GATE memory_close closed={closed} close_ms={} after_mb={after_mb:.2} cpu_total_s={cpu_total:.3}",
+                close_at.elapsed().as_millis()
+            ));
+            let rechecks = CALENDAR_RECHECKS.load(Ordering::Relaxed);
+            log(format!("GATE calendar_rechecks={rechecks}"));
+
+            // Verdict ---------------------------------------------------------------------------
+            let mut failures: Vec<String> = Vec::new();
+            if !(first_ms > 0 && first_ms < 150) {
+                failures.push(format!("target1 first_frame_ms={first_ms}"));
+            }
+            if !(active_after && key_after) {
+                failures.push(format!("target1 active={active_after} key={key_after}"));
+            }
+            if !frontmost_ok {
+                failures.push(String::from("target1 frontmost-not-textedit"));
+            }
+            for (tab, visible, gaps, max_gap, changed) in &switches {
+                if *visible > 9 {
+                    failures.push(format!("target2 tab={tab} visible_ms={visible}"));
+                }
+                if *gaps > 0 {
+                    failures.push(format!("target2 tab={tab} frame_gaps={gaps} max={max_gap}"));
+                }
+                if *changed > 9 {
+                    failures.push(format!("target3 tab={tab} changed_ms={changed}"));
+                }
+            }
+            if toggle_visible > 9 || toggle_stats.frame_gaps > 0 {
+                failures.push(format!(
+                    "target2 toggle visible_ms={toggle_visible} gaps={}",
+                    toggle_stats.frame_gaps
+                ));
+            }
+            if open_stats.max_tick_gap_ms > 9 {
+                failures.push(format!(
+                    "target3 open max_tick_gap_ms={} gaps={}",
+                    open_stats.max_tick_gap_ms, open_stats.tick_gaps
+                ));
+            }
+            let moves = toggle_stats.window_moves;
+            if moves > 0 {
+                failures.push(format!("target4 window_moves={moves}"));
+            }
+            for (pane, pct) in &idle {
+                if *pct > 0.2 {
+                    failures.push(format!("target5 pane={pane} cpu_pct={pct:.3}"));
+                }
+            }
+            if rechecks == 0 {
+                failures.push(String::from("target6 calendar_rechecks=0"));
+            }
+            let ceiling = std::env::var("GLANCE_GATE_OPEN_MB")
+                .ok()
+                .and_then(|value| value.parse::<f64>().ok())
+                .unwrap_or(26.0);
+            let close_allowance = baseline + 2.0;
+            if open_mb > ceiling {
+                failures.push(format!("target7 open_mb={open_mb:.2} ceiling={ceiling:.2}"));
+            }
+            if after_mb > close_allowance {
+                failures.push(format!(
+                    "target7 after_mb={after_mb:.2} baseline+2={close_allowance:.2}"
+                ));
+            }
+            for failure in &failures {
+                log(format!("GATE fail={failure}"));
+            }
+            if failures.is_empty() {
+                log(String::from("GATE PASS"));
+            } else {
+                log(format!("GATE FAIL count={}", failures.len()));
+            }
+            log(String::from("GATE done"));
+            app.quit();
+        });
+    if let Err(err) = spawned {
+        eprintln!("glance: gate-settings harness thread failed: {err}");
     }
 }
 

@@ -7,8 +7,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="1.3.2"
-APP_NAME="Glance"
-BUNDLE_ID="com.heyimteee.glance"
+APP_NAME="${GLANCE_APP_NAME:-Glance}"
+BUNDLE_ID="${GLANCE_BUNDLE_ID:-com.heyimteee.glance}"
 DIST_DIR="${ROOT_DIR}/dist"
 APP_DIR="${DIST_DIR}/${APP_NAME}.app"
 TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"

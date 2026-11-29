@@ -1,0 +1,365 @@
+//! Gate instrumentation for `scripts/gate-settings.sh`.
+//!
+//! This is measurement, not behaviour: it observes the real window (frame cadence, geometry,
+//! activation) and delivers clicks through `NSApplication.postEvent`, which is the closest
+//! faithful path to a window-server click that does not move the user's cursor. See the gate
+//! script for why `CGEvent.postToPid` cannot be used for mouse events (tested: keyboard arrives,
+//! mouse is dropped for a non-frontmost window).
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use objc2::rc::Retained;
+use objc2::runtime::NSObject;
+use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSWindow};
+use objc2_foundation::{NSObjectProtocol, NSPoint, NSRunLoop, NSRunLoopCommonModes, NSTimer};
+use objc2_quartz_core::{CAFrameRateRange, CADisplayLink};
+
+static ARMED: AtomicBool = AtomicBool::new(false);
+static SHOW_AT_MS: AtomicU64 = AtomicU64::new(0);
+static FIRST_FRAME_AT_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_FRAME_AT_MS: AtomicU64 = AtomicU64::new(0);
+static FRAME_SEQ: AtomicU64 = AtomicU64::new(0);
+static FRAME_GAPS: AtomicU64 = AtomicU64::new(0);
+static MAX_FRAME_GAP_MS: AtomicU64 = AtomicU64::new(0);
+static WINDOW_MOVES: AtomicU64 = AtomicU64::new(0);
+static LAST_FRAME_BITS: AtomicU64 = AtomicU64::new(0);
+static TICK_GAPS: AtomicU64 = AtomicU64::new(0);
+static MAX_TICK_GAP_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GateStats {
+    pub frames: u64,
+    pub frame_gaps: u64,
+    pub max_frame_gap_ms: u64,
+    pub window_moves: u64,
+    pub tick_gaps: u64,
+    pub max_tick_gap_ms: u64,
+    pub shown_ms: u64,
+    pub first_frame_ms: u64,
+    pub frame_seq: u64,
+    pub last_frame_ms: u64,
+}
+
+pub fn armed() -> bool {
+    ARMED.load(Ordering::Relaxed)
+}
+
+/// Arms the gate: starts the 8 ms main-thread tick and resets counters. Must run on main.
+pub fn arm() {
+    ARMED.store(true, Ordering::Relaxed);
+    SHOW_AT_MS.store(0, Ordering::Relaxed);
+    FIRST_FRAME_AT_MS.store(0, Ordering::Relaxed);
+    LAST_FRAME_AT_MS.store(0, Ordering::Relaxed);
+    FRAME_SEQ.store(0, Ordering::Relaxed);
+    FRAME_GAPS.store(0, Ordering::Relaxed);
+    MAX_FRAME_GAP_MS.store(0, Ordering::Relaxed);
+    WINDOW_MOVES.store(0, Ordering::Relaxed);
+    LAST_FRAME_BITS.store(0, Ordering::Relaxed);
+    TICK_GAPS.store(0, Ordering::Relaxed);
+    MAX_TICK_GAP_MS.store(0, Ordering::Relaxed);
+    LAST_TICK_MS.store(now_ms(), Ordering::Relaxed);
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let target = target(mtm);
+    let timer = unsafe {
+        NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
+            0.008,
+            &target,
+            sel!(gateTick:),
+            None,
+            true,
+        )
+    };
+    unsafe {
+        NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+    }
+    TARGET_TIMER.with(|slot| {
+        *slot.borrow_mut() = Some(timer);
+    });
+}
+
+/// Stops both instruments (used while measuring idle CPU).
+pub fn stop_instruments() {
+    ARMED.store(false, Ordering::Relaxed);
+    TARGET_TIMER.with(|slot| {
+        if let Some(timer) = slot.borrow_mut().take() {
+            timer.invalidate();
+        }
+    });
+    TARGET_LINK.with(|slot| {
+        if let Some(link) = slot.borrow_mut().take() {
+            link.invalidate();
+        }
+    });
+}
+
+pub fn reset_tick_window_if_armed() {
+    if armed() {
+        reset_tick_window();
+    }
+}
+
+/// Whether the pointer is inside the Settings window (idle CPU is only meaningful when it is not).
+pub fn pointer_inside_window() -> bool {
+    let Some(window) = super::gate_current_window() else {
+        return false;
+    };
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let point = NSEvent::mouseLocation();
+    let frame = window.frame();
+    point.x >= frame.origin.x
+        && point.x <= frame.origin.x + frame.size.width
+        && point.y >= frame.origin.y
+        && point.y <= frame.origin.y + frame.size.height
+}
+
+pub fn reset_tick_window() {
+    TICK_GAPS.store(0, Ordering::Relaxed);
+    MAX_TICK_GAP_MS.store(0, Ordering::Relaxed);
+    LAST_TICK_MS.store(now_ms(), Ordering::Relaxed);
+}
+
+pub fn active_key() -> (bool, bool) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return (false, false);
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    (app.isActive(), app.keyWindow().is_some())
+}
+
+pub fn reset_frame_window() {
+    FRAME_GAPS.store(0, Ordering::Relaxed);
+    MAX_FRAME_GAP_MS.store(0, Ordering::Relaxed);
+    FRAME_SEQ.store(0, Ordering::Relaxed);
+    LAST_FRAME_AT_MS.store(0, Ordering::Relaxed);
+}
+
+pub fn stats() -> GateStats {
+    let shown = SHOW_AT_MS.load(Ordering::Relaxed);
+    GateStats {
+        frames: FRAME_SEQ.load(Ordering::Relaxed),
+        frame_gaps: FRAME_GAPS.load(Ordering::Relaxed),
+        max_frame_gap_ms: MAX_FRAME_GAP_MS.load(Ordering::Relaxed),
+        window_moves: WINDOW_MOVES.load(Ordering::Relaxed),
+        tick_gaps: TICK_GAPS.load(Ordering::Relaxed),
+        max_tick_gap_ms: MAX_TICK_GAP_MS.load(Ordering::Relaxed),
+        shown_ms: shown,
+        first_frame_ms: FIRST_FRAME_AT_MS.load(Ordering::Relaxed),
+        frame_seq: FRAME_SEQ.load(Ordering::Relaxed),
+        last_frame_ms: LAST_FRAME_AT_MS.load(Ordering::Relaxed),
+    }
+}
+
+pub fn frame_seq() -> u64 {
+    FRAME_SEQ.load(Ordering::Relaxed)
+}
+
+pub fn last_frame_ms() -> u64 {
+    LAST_FRAME_AT_MS.load(Ordering::Relaxed)
+}
+
+pub fn shown_ms() -> u64 {
+    SHOW_AT_MS.load(Ordering::Relaxed)
+}
+
+pub fn first_frame_ms() -> u64 {
+    FIRST_FRAME_AT_MS.load(Ordering::Relaxed)
+}
+
+/// Called from `show()` after the window is displayed.
+pub fn note_shown(window: &NSWindow) {
+    if !armed() {
+        return;
+    }
+    SHOW_AT_MS.store(now_ms(), Ordering::Relaxed);
+    FIRST_FRAME_AT_MS.store(0, Ordering::Relaxed);
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let target = target(mtm);
+    if TARGET_LINK.with(|slot| slot.borrow().is_some()) {
+        return;
+    }
+    // SAFETY: the target is the live gate object; the selector is defined on it.
+    let link = unsafe { window.displayLinkWithTarget_selector(&target, sel!(gateFrame:)) };
+    link.setPreferredFrameRateRange(CAFrameRateRange {
+        minimum: 60.0,
+        maximum: 120.0,
+        preferred: 120.0,
+    });
+    unsafe {
+        link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes);
+    }
+    TARGET_LINK.with(|slot| {
+        *slot.borrow_mut() = Some(link);
+    });
+}
+
+/// Clicks a sidebar row through the queued application event path.
+pub fn click_sidebar(index: usize) -> bool {
+    let Some(rect) = super::qa_sidebar_row_rect(index) else {
+        return false;
+    };
+    click_point(NSPoint::new(
+        rect.origin.x + rect.size.width / 2.0,
+        rect.origin.y + rect.size.height / 2.0,
+    ))
+}
+
+/// Clicks a named control through the queued application event path.
+pub fn click_control(id: &str) -> bool {
+    let Some(window) = super::gate_current_window() else {
+        return false;
+    };
+    let Some(content) = window.contentView() else {
+        return false;
+    };
+    let Some(control) = super::qa_find_view(&content, id) else {
+        return false;
+    };
+    // SAFETY: the control is live in this window's hierarchy.
+    let rect: objc2_foundation::NSRect = unsafe {
+        msg_send![&*control, convertRect: control.bounds(), toView: std::ptr::null::<objc2_app_kit::NSView>()]
+    };
+    click_point(NSPoint::new(
+        rect.origin.x + rect.size.width / 2.0,
+        rect.origin.y + rect.size.height / 2.0,
+    ))
+}
+
+pub fn click_point(point: NSPoint) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let Some(window) = super::gate_current_window() else {
+        return false;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let make = |kind| {
+        NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind,
+            point,
+            NSEventModifierFlags::empty(),
+            objc2_foundation::NSProcessInfo::processInfo().systemUptime(),
+            window.windowNumber(),
+            None,
+            1,
+            1,
+            1.0,
+        )
+    };
+    let Some(down) = make(NSEventType::LeftMouseDown) else {
+        return false;
+    };
+    let Some(up) = make(NSEventType::LeftMouseUp) else {
+        return false;
+    };
+    // Queue both through the application, in order, exactly as the window server would deliver
+    // them (the down is processed first and may run a tracking loop that consumes the up).
+    app.postEvent_atStart(&up, false);
+    app.postEvent_atStart(&down, false);
+    let _ = app;
+    true
+}
+
+// -------------------------------------------------------------------------------------------------
+
+use std::cell::RefCell;
+
+thread_local! {
+    static TARGET_TIMER: RefCell<Option<Retained<NSTimer>>> = const { RefCell::new(None) };
+    static TARGET_LINK: RefCell<Option<Retained<CADisplayLink>>> = const { RefCell::new(None) };
+    static TARGET: RefCell<Option<Retained<GateTarget>>> = const { RefCell::new(None) };
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "GlanceSettingsGateTarget"]
+    #[ivars = ()]
+    struct GateTarget;
+
+    unsafe impl NSObjectProtocol for GateTarget {}
+
+    impl GateTarget {
+        #[unsafe(method(gateTick:))]
+        fn gate_tick(&self, _timer: &NSTimer) {
+            let now = now_ms();
+            let last = LAST_TICK_MS.swap(now, Ordering::Relaxed);
+            let gap = now.saturating_sub(last);
+            if gap > 9 {
+                TICK_GAPS.fetch_add(1, Ordering::Relaxed);
+                MAX_TICK_GAP_MS.fetch_max(gap, Ordering::Relaxed);
+            }
+        }
+
+        #[unsafe(method(gateFrame:))]
+        fn gate_frame(&self, _link: &CADisplayLink) {
+            let now = now_ms();
+            if SHOW_AT_MS.load(Ordering::Relaxed) != 0
+                && FIRST_FRAME_AT_MS.load(Ordering::Relaxed) == 0
+            {
+                FIRST_FRAME_AT_MS.store(now, Ordering::Relaxed);
+            }
+            let seq = FRAME_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+            let last = LAST_FRAME_AT_MS.swap(now, Ordering::Relaxed);
+            let _ = seq;
+            if last != 0 {
+                let gap = now.saturating_sub(last);
+                if gap > 9 {
+                    FRAME_GAPS.fetch_add(1, Ordering::Relaxed);
+                    MAX_FRAME_GAP_MS.fetch_max(gap, Ordering::Relaxed);
+                }
+            }
+            if let Some(window) = super::gate_current_window() {
+                let frame = window.frame();
+                let bits = format!(
+                    "{:.1},{:.1},{:.1},{:.1}",
+                    frame.origin.x, frame.origin.y, frame.size.width, frame.size.height
+                );
+                let hash = fnv(&bits);
+                let previous = LAST_FRAME_BITS.swap(hash, Ordering::Relaxed);
+                if previous != 0 && previous != hash {
+                    WINDOW_MOVES.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+);
+
+fn fnv(text: &str) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn target(mtm: MainThreadMarker) -> Retained<GateTarget> {
+    TARGET.with(|slot| {
+        if let Some(existing) = slot.borrow().as_ref() {
+            return existing.clone();
+        }
+        // SAFETY: allocating and initializing our NSObject subclass on the main thread.
+        let created: Retained<GateTarget> = unsafe {
+            let this = mtm.alloc::<GateTarget>().set_ivars(());
+            msg_send![super(this), init]
+        };
+        *slot.borrow_mut() = Some(created.clone());
+        created
+    })
+}
