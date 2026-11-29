@@ -1471,6 +1471,9 @@ fn wire_overlay_command_sink(
         PlatformCommand::ShowOverlay => {
             cmd_phase.store(encode_phase(NotchPhase::CompactPill), Ordering::Relaxed);
             cmd_overlay.show();
+            // Settings stays open while the real notch expands/collapses (including Preview);
+            // relay the new phase so its status label follows the real notch on every change.
+            sync_open_settings_from_overlay(&cmd_overlay, &cmd_settings);
         }
         PlatformCommand::EnterWarmDormant => {
             cmd_phase.store(encode_phase(NotchPhase::WarmDormant), Ordering::Relaxed);
@@ -1483,6 +1486,7 @@ fn wire_overlay_command_sink(
                 cmd_overlay.show();
             }
             glance_macos::memory::request_malloc_trim(200);
+            sync_open_settings_from_overlay(&cmd_overlay, &cmd_settings);
         }
         PlatformCommand::ParkGpuSurface => {
             cmd_phase.store(encode_phase(NotchPhase::DeepDormant), Ordering::Relaxed);
@@ -1493,6 +1497,7 @@ fn wire_overlay_command_sink(
             cmd_overlay.hide();
             // Return pages freed by the dropped surface/renderer to XNU promptly.
             glance_macos::memory::request_malloc_trim(200);
+            sync_open_settings_from_overlay(&cmd_overlay, &cmd_settings);
         }
         PlatformCommand::ReleaseGpuSurface => {
             // Same park path as Deep Dormant without changing the live phase: the machine is
@@ -1546,6 +1551,7 @@ fn wire_overlay_command_sink(
         PlatformCommand::RequestOverlayKeys => {
             cmd_phase.store(encode_phase(NotchPhase::ExpandedNotch), Ordering::Relaxed);
             cmd_overlay.request_keys();
+            sync_open_settings_from_overlay(&cmd_overlay, &cmd_settings);
         }
         PlatformCommand::ReleaseOverlayKeys => {
             // Rune resigns the nonactivating panel key on macOS and drops layer-shell keyboard
@@ -1553,6 +1559,7 @@ fn wire_overlay_command_sink(
             #[cfg(target_os = "macos")]
             glance_macos::quicklook::close_preview();
             cmd_overlay.release_keys();
+            sync_open_settings_from_overlay(&cmd_overlay, &cmd_settings);
         }
         PlatformCommand::SetShelfPasteShortcut { enabled } => {
             #[cfg(target_os = "macos")]
@@ -2343,9 +2350,20 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                 });
                 let probe = probe_rx.recv_timeout(Duration::from_secs(10));
                 println!("COLD_OPEN_PROBE {probe:?}");
+                // The real-notch Preview keeps running after the probe returns; wait past its
+                // 0.6 s default collapse, then read the footer label the user sees.
+                std::thread::sleep(Duration::from_secs(2));
+                let (phase_tx, phase_rx) = mpsc::channel();
+                glance_macos::settings_window::qa_schedule_main(move || {
+                    let _sent = phase_tx.send(glance_macos::settings_window::qa_phase_label());
+                });
+                let phase = phase_rx.recv_timeout(Duration::from_secs(5));
+                println!("COLD_OPEN_PHASE {phase:?}");
                 let pass = probe.as_ref().is_ok_and(|(state, clicks, preview)| {
                     state.0 && clicks.0 && clicks.1 && *preview
-                });
+                }) && phase
+                    .as_ref()
+                    .is_ok_and(|label| label.as_deref() == Some("Warm Dormant"));
                 println!("COLD_OPEN_PASS {pass}");
                 if !pass {
                     cold_app.quit();

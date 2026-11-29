@@ -104,7 +104,7 @@ pub fn unaccounted_delta_text(kb: i64, narrow: bool) -> String {
 }
 
 /// Displayed application version; the release bump and this label move together.
-pub const APP_VERSION_LABEL: &str = "1.3.1";
+pub const APP_VERSION_LABEL: &str = "1.3.2";
 
 /// Callback type for the host bridge that applies [`SettingsAction`]s.
 pub type SettingsActionSink = Arc<dyn Fn(SettingsAction) + Send + Sync>;
@@ -509,11 +509,14 @@ impl SettingsModel {
         true
     }
 
-    pub fn update_telemetry(&mut self, telemetry: MemoryTelemetry) -> bool {
+    pub fn update_telemetry(&mut self, mut telemetry: MemoryTelemetry) -> bool {
+        // The live phase is authoritative and arrives through `sync_from_notch`. A sample
+        // captured during a Preview can land after the real notch has already collapsed; it
+        // must not roll the phase (and the Settings status label) back to Expanded.
+        telemetry.phase = self.notch_phase;
         if self.telemetry == telemetry {
             return false;
         }
-        self.notch_phase = telemetry.phase;
         self.telemetry = telemetry;
         self.bump_revision();
         true

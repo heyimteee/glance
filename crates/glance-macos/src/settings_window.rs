@@ -2205,6 +2205,15 @@ pub fn qa_active_tab() -> Option<usize> {
     })
 }
 
+/// QA-only: the status label the Settings footer currently shows.
+pub fn qa_phase_label() -> Option<String> {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    let controller = controller?;
+    let guard = controller.ivars().ui.borrow();
+    let label = guard.as_ref()?.sidebar_phase.stringValue();
+    Some(label.to_string())
+}
+
 pub fn qa_display_titles() -> Vec<String> {
     let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
     let Some(controller) = controller else {
