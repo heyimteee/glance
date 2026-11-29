@@ -2316,6 +2316,7 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                     glance_macos::settings_window::close_active();
                     let _sent = close_tx.send(());
                 });
+                std::thread::sleep(Duration::from_secs(2));
                 let _closed = close_rx.recv_timeout(Duration::from_secs(5));
                 std::thread::sleep(Duration::from_millis(800));
                 println!("COLD_OPEN_DONE");

@@ -12,6 +12,10 @@ use objc2::{
     AllocAnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class,
     msg_send, sel,
 };
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_quartz_core::{
+    CAMediaTiming, CAShapeLayer, CASpringAnimation, CATransform3D,
+};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSApplication, NSBezierPath, NSBitmapImageFileType,
     NSBitmapImageRep, NSBox, NSBoxType, NSButton, NSButtonType, NSColor, NSControlStateValueOff,
@@ -1143,7 +1147,7 @@ impl Bar {
 // Animation-speed preview swatch
 
 pub struct NotchPreviewIvars {
-    progress: Cell<f64>,
+    silhouette: Retained<CAShapeLayer>,
 }
 
 define_class!(
@@ -1156,63 +1160,10 @@ define_class!(
     unsafe impl NSObjectProtocol for NotchPreview {}
 
     impl NotchPreview {
-        #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _dirty: NSRect) {
-            crate::objc_guard::guarded_void("draw_rect", || {
-                let palette = palette();
-                let bounds = self.bounds();
-                let progress = self.ivars().progress.get().clamp(0.0, 1.0);
-                // Expand from the compact pill to the expanded notch and back.
-                let travel = (progress * 2.0).min(2.0 - progress * 2.0).clamp(0.0, 1.0);
-                let width = 48.0 + (bounds.size.width - 48.0) * travel;
-                let height = 14.0 + 16.0 * travel;
-                let body = NSRect::new(
-                    NSPoint::new(
-                        bounds.origin.x + (bounds.size.width - width) / 2.0,
-                        bounds.origin.y + (bounds.size.height - height) / 2.0,
-                    ),
-                    NSSize::new(width, height),
-                );
-                // Black notch silhouette: body, two shoulders and the centre notch bump.
-                palette.ink.color().setFill();
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                    body,
-                    height / 2.0,
-                    height / 2.0,
-                )
-                .fill();
-                let shoulder = 13.0 + 5.0 * travel;
-                for side in 0..2 {
-                    let rect = NSRect::new(
-                        NSPoint::new(
-                            if side == 0 {
-                                body.origin.x + 4.0
-                            } else {
-                                body.origin.x + body.size.width - shoulder - 4.0
-                            },
-                            body.origin.y + body.size.height - 4.0,
-                        ),
-                        NSSize::new(shoulder, 5.0),
-                    );
-                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, 2.5, 2.5)
-                        .fill();
-                }
-                let notch_width = 18.0 + 10.0 * travel;
-                let notch = NSRect::new(
-                    NSPoint::new(
-                        bounds.origin.x + (bounds.size.width - notch_width) / 2.0,
-                        body.origin.y + body.size.height - 5.0,
-                    ),
-                    NSSize::new(notch_width, 6.0),
-                );
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(notch, 2.5, 2.5).fill();
-            });
-        }
-
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn appearance_changed(&self) {
             crate::objc_guard::guarded_void("appearance_changed", || {
-                self.setNeedsDisplayInRect(self.bounds());
+                self.apply_palette();
             });
         }
     }
@@ -1220,30 +1171,95 @@ define_class!(
 
 impl NotchPreview {
     pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
-        let this = mtm.alloc().set_ivars(NotchPreviewIvars {
-            progress: Cell::new(0.0),
-        });
-        // SAFETY: Initializing the allocated subclass with its superclass initializer.
+        let this = mtm.alloc();
+        let silhouette = CAShapeLayer::new();
+        // SAFETY: Initializing the allocated NSView subclass with its superclass initializer.
         let view: Retained<Self> = unsafe {
-            msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(128.0, 20.0))]
+            msg_send![super(this.set_ivars(NotchPreviewIvars { silhouette: silhouette.clone() })), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(128.0, 26.0))]
         };
         view.widthAnchor()
             .constraintEqualToConstant(128.0)
             .setActive(true);
         view.heightAnchor()
-            .constraintEqualToConstant(20.0)
+            .constraintEqualToConstant(26.0)
             .setActive(true);
+        view.setWantsLayer(true);
+        if let Some(layer) = view.layer() {
+            layer.addSublayer(&silhouette);
+        }
+        silhouette.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(128.0, 26.0)));
+        view.apply_palette();
+        view.set_compact_transform();
         view
     }
 
-    pub fn progress(&self) -> f64 {
-        self.ivars().progress.get()
+    fn apply_palette(&self) {
+        let palette = palette();
+        let path = silhouette_path();
+        self.ivars().silhouette.setPath(Some(&path));
+        self.ivars()
+            .silhouette
+            .setFillColor(Some(&palette.ink.color().CGColor()));
     }
 
-    pub fn set_progress(&self, progress: f64) {
-        self.ivars().progress.set(progress.clamp(0.0, 1.0));
-        self.setNeedsDisplayInRect(self.bounds());
+    fn set_compact_transform(&self) {
+        let compact = CATransform3D::new_scale(0.42, 0.50, 1.0);
+        self.ivars().silhouette.setTransform(compact);
     }
+
+    /// Native Core Animation: the window server interpolates the spring; the app does no
+    /// per-frame work. Reduce Motion is handled by the caller (no animation).
+    pub fn animate(&self, duration_secs: f64, bounce: f64) {
+        let duration = duration_secs.clamp(0.12, 2.4) / 2.0;
+        let stiffness = (std::f64::consts::TAU / duration).powi(2);
+        let damping = (2.0 * stiffness.sqrt() * (1.0 - bounce.clamp(0.0, 0.9))).max(0.1);
+        for (key, from, to) in [
+            ("transform.scale.x", 0.42, 1.0),
+            ("transform.scale.y", 0.50, 1.0),
+        ] {
+            let animation = CASpringAnimation::animationWithKeyPath(Some(&NSString::from_str(key)));
+            animation.setMass(1.0);
+            animation.setStiffness(stiffness);
+            animation.setDamping(damping);
+            animation.setInitialVelocity(0.0);
+            animation.setDuration(duration);
+            animation.setAutoreverses(true);
+            animation.setRemovedOnCompletion(true);
+            let from = NSNumber::new_f64(from);
+            let to = NSNumber::new_f64(to);
+            // SAFETY: NSNumber values live through this call; the animation copies them.
+            unsafe {
+                animation.setFromValue(Some(&from));
+                animation.setToValue(Some(&to));
+            }
+            self.ivars().silhouette.addAnimation_forKey(&animation, None);
+        }
+    }
+
+    pub fn stop(&self) {
+        self.ivars().silhouette.removeAllAnimations();
+        self.set_compact_transform();
+    }
+}
+
+fn silhouette_path() -> Retained<objc2_core_graphics::CGPath> {
+    let palette = palette();
+    let _ = palette;
+    // Expanded silhouette in the 128×26 layer: body plus two shoulders and a centre bump.
+    let body = NSRect::new(NSPoint::new(5.0, 2.0), NSSize::new(118.0, 20.0));
+    let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(body, 10.0, 10.0);
+    for side in 0..2 {
+        let shoulder = NSRect::new(
+            NSPoint::new(if side == 0 { 14.0 } else { 94.0 }, 19.0),
+            NSSize::new(20.0, 5.0),
+        );
+        let part = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(shoulder, 2.5, 2.5);
+        path.appendBezierPath(&part);
+    }
+    let notch = NSRect::new(NSPoint::new(54.0, 20.0), NSSize::new(20.0, 5.0));
+    let part = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(notch, 2.5, 2.5);
+    path.appendBezierPath(&part);
+    path.CGPath()
 }
 
 // -------------------------------------------------------------------------------------------------
