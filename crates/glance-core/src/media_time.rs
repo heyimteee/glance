@@ -357,6 +357,83 @@ impl MediaTimeGeometry {
 /// The label shown when a position is unknown; never a fabricated `0:00`.
 pub const UNKNOWN_MEDIA_TIME_TEXT: &str = "–:––";
 
+/// Font size of the expanded seek row's time labels.
+pub const SEEK_TIME_FONT_SIZE: f32 = 9.5;
+/// Font size of the compact pill's time labels for `m:ss`.
+pub const COMPACT_TIME_FONT_SIZE: f32 = 9.0;
+/// The compact labels shrink for `h:mm:ss` rather than clipping; this is the floor.
+pub const COMPACT_TIME_MIN_FONT_SIZE: f32 = 7.0;
+/// Smallest compact/expanded label box, wide enough for `m:ss` and `–:––`.
+pub const MIN_TIME_LABEL_WIDTH: f32 = 30.0;
+/// Horizontal space reserved for the compact `/` separator.
+pub const COMPACT_TIME_SLASH_WIDTH: f32 = 3.0;
+/// Gap between compact time pieces.
+pub const COMPACT_TIME_ROW_GAP: f32 = 2.0;
+/// Minimum clear space between the compact spectrum bars and the time cluster.
+pub const COMPACT_TIME_MIN_SPACER: f32 = 1.0;
+
+/// Width of a tabular-digit time string at `font_size`, including a 1.5 pt safety margin.
+///
+/// Calibrated against the system font's `tnum` advances (SF Pro medium): digit `0.664 em`,
+/// colon `0.334 em`, en dash `0.618 em`. The margin covers font substitution and fractional
+/// backing-scale rounding.
+pub fn media_time_text_width(text: &str, font_size: f32) -> f32 {
+    let em: f32 = text
+        .chars()
+        .map(|character| match character {
+            '0'..='9' => 0.664,
+            ':' => 0.334,
+            '–' => 0.618,
+            _ => 0.5,
+        })
+        .sum();
+    font_size * em + 1.5
+}
+
+/// Label-box width that always fits the longest time text this track can display.
+///
+/// The duration sets the longest format (`m:ss` below an hour, `h:mm:ss` above it), and the
+/// unknown-position text is measured too so `–:––` never clips. Boxes never shrink below
+/// [`MIN_TIME_LABEL_WIDTH`], which keeps the short-track layout unchanged.
+pub fn media_time_label_width(font_size: f32, duration_secs: f64) -> f32 {
+    let duration =
+        media_time_text_width(&crate::media::format_media_time(duration_secs), font_size);
+    let unknown = media_time_text_width(UNKNOWN_MEDIA_TIME_TEXT, font_size);
+    duration.max(unknown).max(MIN_TIME_LABEL_WIDTH).ceil()
+}
+
+/// Compact `(font_size, label_width)` for the available label column.
+///
+/// Both labels and the `/` must fit beside the spectrum bars. Instead of clipping, the compact
+/// clock shrinks from 9 pt toward [`COMPACT_TIME_MIN_FONT_SIZE`]; the returned width is the
+/// box the text needs at that size, capped by `available_label_width` so the box cannot collide
+/// with the bars or the hardware notch.
+pub fn compact_time_font_and_width(available_label_width: f32, duration_secs: f64) -> (f32, f32) {
+    let max_width = available_label_width.max(1.0);
+    let required_at_full = media_time_label_width(COMPACT_TIME_FONT_SIZE, duration_secs);
+    let font = (COMPACT_TIME_FONT_SIZE * (max_width / required_at_full))
+        .clamp(COMPACT_TIME_MIN_FONT_SIZE, COMPACT_TIME_FONT_SIZE);
+    let width = media_time_label_width(font, duration_secs).min(max_width);
+    (font, width)
+}
+
+/// The compact label width available for one side of the `/` at a given wing content width.
+pub fn compact_time_available_label_width(content_width: f32, spectrum_width: f32) -> f32 {
+    let reserved = spectrum_width
+        + COMPACT_TIME_MIN_SPACER
+        + COMPACT_TIME_SLASH_WIDTH
+        + 2.0 * COMPACT_TIME_ROW_GAP;
+    ((content_width - reserved) * 0.5).max(0.0)
+}
+
+/// Inverse of [`compact_time_font_and_width`] from an already-laid-out compact label box.
+pub fn compact_time_font_for_width(label_width: f32, duration_secs: f64) -> f32 {
+    let label_width = label_width.max(1.0);
+    let required_at_full = media_time_label_width(COMPACT_TIME_FONT_SIZE, duration_secs);
+    (COMPACT_TIME_FONT_SIZE * (label_width / required_at_full))
+        .clamp(COMPACT_TIME_MIN_FONT_SIZE, COMPACT_TIME_FONT_SIZE)
+}
+
 /// One displayed native frame: formatted labels plus the raw clock values and progress.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MediaTimeFrame {

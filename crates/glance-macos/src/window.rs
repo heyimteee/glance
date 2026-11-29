@@ -91,6 +91,41 @@ mod imp {
         Some(frame_rect(&window))
     }
 
+    /// Captures one on-screen window through the compositor (`CGWindowListCreateImage`).
+    ///
+    /// Live-test only: this is the real rendered window, not a forced view redraw. Returns
+    /// `false` when macOS denies the image (for example, missing Screen Recording TCC).
+    #[allow(deprecated)]
+    pub fn capture_window_png(window_number: u32, path: &str) -> bool {
+        use objc2::AllocAnyThread;
+        use objc2::runtime::AnyObject;
+        use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSBitmapImageRepPropertyKey};
+        use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+        use objc2_core_graphics::{
+            CGWindowImageOption, CGWindowListCreateImage, CGWindowListOption,
+        };
+        use objc2_foundation::{NSDictionary, NSString};
+
+        let Some(image) = CGWindowListCreateImage(
+            CGRect::new(CGPoint::ZERO, CGSize::ZERO),
+            CGWindowListOption::OptionIncludingWindow,
+            window_number,
+            CGWindowImageOption::BoundsIgnoreFraming | CGWindowImageOption::BestResolution,
+        ) else {
+            return false;
+        };
+        let rep = NSBitmapImageRep::initWithCGImage(NSBitmapImageRep::alloc(), &image);
+        let properties: objc2::rc::Retained<NSDictionary<NSBitmapImageRepPropertyKey, AnyObject>> =
+            NSDictionary::new();
+        // SAFETY: `rep` is a live bitmap representation; PNG encoding is a normal AppKit call.
+        let Some(data) = (unsafe {
+            rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &properties)
+        }) else {
+            return false;
+        };
+        data.writeToFile_atomically(&NSString::from_str(path), true)
+    }
+
     fn frame_rect(window: &NSWindow) -> (f64, f64, f64, f64) {
         let NSRect { origin, size } = window.frame();
         (origin.x, origin.y, size.width, size.height)
@@ -407,11 +442,11 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 pub use imp::{
-    OverlayKeyModifiers, OverlayMouseKind, OverlayWindowStatus, deactivate_glance,
-    enable_settings_window_movement, enable_window_movement, main_screen_visible_origin,
-    move_window_by, overlay_first_mouse_pinned, overlay_window_status, pin_overlay_first_mouse,
-    schedule_overlay_mouse, send_overlay_key, send_overlay_mouse, window_frame,
-    window_movement_flags,
+    OverlayKeyModifiers, OverlayMouseKind, OverlayWindowStatus, capture_window_png,
+    deactivate_glance, enable_settings_window_movement, enable_window_movement,
+    main_screen_visible_origin, move_window_by, overlay_first_mouse_pinned, overlay_window_status,
+    pin_overlay_first_mouse, schedule_overlay_mouse, send_overlay_key, send_overlay_mouse,
+    window_frame, window_movement_flags,
 };
 
 #[cfg(not(target_os = "macos"))]
@@ -502,6 +537,11 @@ pub fn window_movement_flags(_window_number: Option<u32>) -> Option<(bool, bool)
 #[cfg(not(target_os = "macos"))]
 pub fn window_frame(_window_number: Option<u32>) -> Option<(f64, f64, f64, f64)> {
     None
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn capture_window_png(_window_number: u32, _path: &str) -> bool {
+    false
 }
 
 #[cfg(not(target_os = "macos"))]

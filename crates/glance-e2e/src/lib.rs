@@ -46,13 +46,16 @@ pub struct PendingTimer {
 }
 
 /// A compact, renderer-independent view of the visible media content.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct MediaContent {
     pub title: String,
     pub artist: String,
     pub provider: String,
     pub playing: bool,
     pub paused: bool,
+    pub duration_secs: f64,
+    pub position_secs: f64,
+    pub position_known: bool,
 }
 
 /// A compact, renderer-independent view of the Calendar strip.
@@ -275,6 +278,9 @@ impl NotchDriver for CoreNotchDriver {
             provider: track.provider.display_name().to_string(),
             playing: track.playback_state == PlaybackState::Playing,
             paused: track.playback_state == PlaybackState::Paused,
+            duration_secs: track.duration_secs,
+            position_secs: track.position_secs,
+            position_known: track.position_known,
         });
         NotchContent {
             phase: machine.phase(),

@@ -364,3 +364,76 @@ fn force_deep_dormant_does_not_synthesize_under_a_parked_cursor() {
             .is_some()
     );
 }
+
+#[test]
+fn compact_outside_rearm_cancels_a_pending_hover_reveal() {
+    let mut session = session();
+    session.dispatch(PlatformEvent::MediaActivityChanged { active: true });
+    assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
+
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    assert!(session.machine().is_hovered());
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::HoverEnter)
+            .is_some()
+    );
+
+    // A focus re-arm with the cursor outside is a leave in everything but name.
+    session.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: false,
+    });
+    assert!(!session.machine().is_hovered());
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::HoverEnter)
+            .is_none(),
+        "the stale reveal must be cancelled"
+    );
+    assert_eq!(
+        session.platform().overlay_input(),
+        glance_core::platform::OverlayInputMode::None,
+        "an outside re-arm restores click-through"
+    );
+    assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
+}
+
+#[test]
+fn compact_rearm_inside_respects_the_dismissal_fence_until_a_real_leave() {
+    let mut session = session();
+    session.dispatch(PlatformEvent::MediaActivityChanged { active: true });
+    session.dispatch(PlatformEvent::ToggleNotch);
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+
+    // Escape dismisses back into the still-active compact pill.
+    session.dispatch(PlatformEvent::EscapePressed);
+    assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
+
+    session.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: true,
+    });
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::HoverEnter)
+            .is_none(),
+        "a parked cursor must not bypass the dismissal fence"
+    );
+    assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
+
+    // A real outside re-arm clears the fence; the next parked-inside re-arm opens normally.
+    session.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: false,
+    });
+    session.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: true,
+    });
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::HoverEnter)
+            .is_some()
+    );
+}

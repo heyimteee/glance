@@ -43,6 +43,8 @@ struct LiveObservation {
     close_fenced: bool,
     media_active: bool,
     media: Option<LiveMedia>,
+    native_media_time: Option<LiveNativeMediaTime>,
+    edge_monitor: Option<LiveEdgeMonitor>,
     battery_alert: Option<String>,
     calendar: LiveCalendar,
     shelf: LiveShelf,
@@ -71,6 +73,39 @@ struct LiveMedia {
     artist: String,
     playing: bool,
     paused: bool,
+    duration_secs: f64,
+    position_secs: f64,
+}
+
+/// Native AppKit label/seek layer state, for media-time label assertions.
+#[derive(Clone, Debug, Deserialize, Default)]
+pub struct LiveNativeMediaTime {
+    pub installed: bool,
+    pub visible: bool,
+    pub compact: bool,
+    pub elapsed: String,
+    pub duration: String,
+    pub elapsed_frame: [f32; 4],
+    pub duration_frame: [f32; 4],
+    pub font_size: f32,
+    pub active: bool,
+    pub elapsed_alignment: String,
+    pub duration_alignment: String,
+    pub compact_timer_armed: bool,
+    pub updates: u64,
+    pub elapsed_hidden: bool,
+    pub visible_glyphs: usize,
+    pub elapsed_string: String,
+    pub duration_string: String,
+    pub view_frame: Option<(f64, f64, f64, f64)>,
+}
+
+/// The actual passive hover monitor state (not the last command's logical flag).
+#[derive(Clone, Debug, Deserialize, Default)]
+pub struct LiveEdgeMonitor {
+    pub enabled: bool,
+    pub focus: Option<(f32, f32, f32, f32)>,
+    pub pointer_inside: bool,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -131,6 +166,16 @@ impl LiveAppDriver {
     ///
     /// The binary is `GLANCE_E2E_BIN` when set, else `glance-app` beside the test executable.
     pub fn new() -> Self {
+        Self::spawn(false)
+    }
+
+    /// Like [`Self::new`], but installs the real passive global monitor in the child so hover
+    /// scenarios can inject pointer samples through the product tracking path.
+    pub fn with_edge_monitor() -> Self {
+        Self::spawn(true)
+    }
+
+    fn spawn(edge_monitor: bool) -> Self {
         let bin = binary_path();
         let temp_home = std::env::temp_dir().join(format!(
             "glance-live-e2e-{}-{}",
@@ -146,6 +191,10 @@ impl LiveAppDriver {
             .env("GLANCE_BACKGROUND", "1")
             .env("HOME", &temp_home)
             .env("CFFIXED_USER_HOME", &temp_home)
+            .env(
+                "GLANCE_LIVE_EDGE_MONITOR",
+                if edge_monitor { "1" } else { "0" },
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -293,6 +342,8 @@ fn initial_observation() -> LiveObservation {
         close_fenced: false,
         media_active: false,
         media: None,
+        native_media_time: None,
+        edge_monitor: None,
         battery_alert: None,
         calendar: LiveCalendar::default(),
         shelf: LiveShelf::default(),
@@ -331,6 +382,9 @@ fn convert_content(observation: &LiveObservation) -> NotchContent {
         provider: MediaProvider::AppleMusic.display_name().to_string(),
         playing: media.playing,
         paused: media.paused,
+        duration_secs: media.duration_secs,
+        position_secs: media.position_secs,
+        position_known: true,
     });
     NotchContent {
         phase: phase(&observation.phase),
@@ -536,6 +590,9 @@ impl NotchDriver for LiveAppDriver {
                     glance_core::media::PlaybackState::Paused => "paused",
                     _ => "stopped",
                 },
+                "duration_secs": track.duration_secs,
+                "position_secs": track.position_secs,
+                "position_known": track.position_known,
             }),
             PlatformEvent::MediaPlaybackCleared => serde_json::json!({ "cmd": "media-cleared" }),
             PlatformEvent::BatteryUpdated(Some(snapshot)) => serde_json::json!({
@@ -778,6 +835,31 @@ impl LiveAppDriver {
 
     pub fn window_number(&self) -> Option<u32> {
         self.last.window_number
+    }
+
+    /// Deliver one pointer sample through the child's real passive monitor tracker.
+    pub fn pointer(&mut self, x: f64, y: f64) {
+        self.run(serde_json::json!({ "cmd": "pointer", "x": x, "y": y }));
+    }
+
+    /// Native media-time snapshot (labels, frames, compact timer).
+    pub fn native_media_time(&self) -> Option<LiveNativeMediaTime> {
+        self.last.native_media_time.clone()
+    }
+
+    /// Actual passive monitor state inside the app.
+    pub fn edge_monitor(&self) -> Option<LiveEdgeMonitor> {
+        self.last.edge_monitor.clone()
+    }
+
+    /// Capture the native media-time layer from the app process to a PNG.
+    pub fn capture_native_media_time(&mut self, path: &str) {
+        self.run(serde_json::json!({ "cmd": "capture-native", "path": path }));
+    }
+
+    /// Capture the real composited overlay window to a PNG (compositor pixels).
+    pub fn capture_window(&mut self, path: &str) {
+        self.run(serde_json::json!({ "cmd": "capture-window", "path": path }));
     }
 
     /// Delivers one synthetic overlay mouse event through the live harness.

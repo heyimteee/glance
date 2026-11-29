@@ -7,7 +7,9 @@ use glance_core::media::{
     ARTWORK_MAX_DIM, MediaCommand, MediaProvider, MediaTrack, PlaybackState, RepeatMode,
     bound_rgba_and_extract_accent,
 };
-use glance_core::media_time::{MediaTimeUpdate, NATIVE_MEDIA_TIME_TICK_SECS};
+use glance_core::media_time::{
+    MediaTimeUpdate, NATIVE_MEDIA_TIME_TICK_SECS, media_time_text_width,
+};
 use glance_core::motion::REDUCED_MOTION_FEEDBACK_SECS;
 use glance_core::platform::{PlatformCommand, PlatformEvent};
 use glance_ui::music::{
@@ -15,7 +17,7 @@ use glance_ui::music::{
     KEY_EXPANDED_ART, KEY_MUSIC_BTN_NEXT, KEY_MUSIC_BTN_PLAY_PAUSE, KEY_MUSIC_BTN_PREV,
     KEY_MUSIC_BTN_REPEAT, KEY_MUSIC_BTN_SHUFFLE, KEY_MUSIC_CARD, KEY_MUSIC_FALLBACK_ART,
     KEY_MUSIC_META_SUBTITLE, KEY_MUSIC_SEEK_BAR, KEY_MUSIC_SEEK_FILL, KEY_MUSIC_SOURCE_LABEL,
-    PLAYER_CONTENT_WIDTH, SEEK_LABEL_WIDTH, SEEK_TRACK_WIDTH,
+    PLAYER_CONTENT_WIDTH, SEEK_LABEL_WIDTH, SEEK_ROW_GAP, SEEK_TRACK_WIDTH,
 };
 use glance_ui::notch_shell::{KEY_NOTCH_CORE, NotchShellState, on_key, poll, view};
 use rune::{Env, Runtime};
@@ -1117,6 +1119,115 @@ fn native_show_count(log: &NativeLog) -> usize {
         .iter()
         .filter(|update| matches!(update, MediaTimeUpdate::Show { .. }))
         .count()
+}
+
+#[test]
+fn hour_long_track_grows_labels_and_shrinks_the_seek_track_without_overlap() {
+    let (mut rt, log) = make_runtime_with_native(true);
+    let mut track = sample_track(PlaybackState::Playing);
+    track.duration_secs = 5_316.0;
+    track.position_secs = 1_335.0;
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track.clone()), tx);
+    });
+    step_seconds(&mut rt, 0.1);
+
+    // Compact: 1:28:36 must fit both label boxes at the same font size, beside the bars.
+    let compact = native_updates(&log)
+        .into_iter()
+        .rev()
+        .find_map(|update| match update {
+            MediaTimeUpdate::ShowCompact {
+                style,
+                geometry,
+                frame,
+                ..
+            } => Some((style, geometry, frame)),
+            _ => None,
+        })
+        .expect("compact native frame");
+    assert_eq!(compact.2.duration_text, "1:28:36");
+    assert!(
+        compact.0.font_size >= 7.0 && compact.0.font_size <= 9.0,
+        "compact font shrinks instead of clipping: {}",
+        compact.0.font_size
+    );
+    let compact_required = media_time_text_width(&compact.2.duration_text, compact.0.font_size);
+    assert!(
+        compact.1.elapsed.width + 0.01 >= compact_required,
+        "compact elapsed box {} must fit {compact_required}",
+        compact.1.elapsed.width
+    );
+    let compact_duration = compact.1.duration.expect("compact duration box");
+    assert!(
+        compact_duration.width + 0.01 >= compact_required,
+        "compact duration box {} must fit {compact_required}",
+        compact_duration.width
+    );
+    assert!(
+        compact.1.elapsed.x + compact.1.elapsed.width <= compact_duration.x,
+        "compact labels must not overlap: {:?} / {:?}",
+        compact.1.elapsed,
+        compact_duration
+    );
+
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::NotchClicked, tx);
+    });
+    step_seconds(&mut rt, 0.9);
+    let (geometry, frame) = last_native_show(&log).expect("expanded native frame");
+    assert_eq!(frame.elapsed_text, "22:15");
+    assert_eq!(frame.duration_text, "1:28:36");
+    let label_width = geometry.elapsed.width;
+    assert!(
+        label_width >= media_time_text_width(&frame.duration_text, 9.5),
+        "expanded label box {label_width} must fit 1:28:36"
+    );
+    assert!(
+        (geometry.track.width - (PLAYER_CONTENT_WIDTH - 2.0 * label_width - 2.0 * SEEK_ROW_GAP))
+            .abs()
+            < 0.01,
+        "the track gives up exactly the label growth: {:?}",
+        geometry.track
+    );
+    assert!(
+        geometry.elapsed.x + geometry.elapsed.width <= geometry.track.x + 0.01,
+        "elapsed label overlaps the track: {:?} / {:?}",
+        geometry.elapsed,
+        geometry.track
+    );
+    assert!(
+        geometry.track.x + geometry.track.width <= geometry.duration.x + 0.01,
+        "track overlaps the duration label: {:?} / {:?}",
+        geometry.track,
+        geometry.duration
+    );
+    assert!(
+        geometry.duration.x + geometry.duration.width
+            <= geometry.scrubber.x + geometry.scrubber.width + 0.01,
+        "duration label exits the player row"
+    );
+
+    // Ten hours turns the format into two-digit hours: 10:00:00 is the longest format in play.
+    let mut ten_hours = track.clone();
+    ten_hours.duration_secs = 36_000.0;
+    ten_hours.position_secs = 35_999.0;
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(ten_hours), tx);
+    });
+    step_seconds(&mut rt, 0.9);
+    let (geometry, frame) = last_native_show(&log).expect("10 h native frame");
+    assert_eq!(frame.duration_text, "10:00:00");
+    assert!(
+        geometry.elapsed.width >= media_time_text_width("10:00:00", 9.5),
+        "10 h label box {} must fit 10:00:00",
+        geometry.elapsed.width
+    );
+    assert!(geometry.elapsed.x + geometry.elapsed.width <= geometry.track.x + 0.01);
+    assert!(
+        geometry.duration.x + geometry.duration.width
+            <= geometry.scrubber.x + geometry.scrubber.width + 0.01
+    );
 }
 
 #[test]

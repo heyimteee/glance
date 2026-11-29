@@ -195,6 +195,41 @@ fn playback_appears_as_a_compact_pill_and_pause_returns_to_dormant() {
 }
 
 #[test]
+fn hour_long_media_still_shows_the_pill_and_opens_on_hover() {
+    let mut driver = open_driver();
+    let mut long = track(PlaybackState::Playing, "Long video");
+    long.duration_secs = 5_316.0;
+    long.position_secs = 1_335.0;
+    driver.dispatch(PlatformEvent::MediaPlaybackUpdated(long));
+
+    assert_eq!(driver.phase(), glance_e2e::NotchPhase::CompactPill);
+    let compact = content(driver.as_ref());
+    assert_eq!(compact.dimensions, Some((680.0, 52.0)));
+    assert!(compact.media_active);
+    let media = compact.media.expect("hour track media");
+    assert!((media.duration_secs - 5_316.0).abs() < 0.01);
+    assert!((media.position_secs - 1_335.0).abs() < 0.01);
+    assert!(media.playing);
+
+    driver.dispatch(PlatformEvent::PointerEnteredNotch);
+    let slack = driver.timing_slack();
+    advance(
+        driver.as_mut(),
+        HOVER_DELAY + slack + Duration::from_millis(1),
+    );
+    assert_eq!(driver.phase(), glance_e2e::NotchPhase::ExpandedNotch);
+    assert!(content(driver.as_ref()).overlay_visible);
+
+    // Ten hours uses the two-digit-hour format but the same reveal path.
+    let mut ten_hours = track(PlaybackState::Playing, "Ten hour stream");
+    ten_hours.duration_secs = 36_000.0;
+    ten_hours.position_secs = 35_999.0;
+    driver.dispatch(PlatformEvent::MediaPlaybackUpdated(ten_hours));
+    let media = content(driver.as_ref()).media.expect("10 h media");
+    assert!((media.duration_secs - 36_000.0).abs() < 0.01);
+}
+
+#[test]
 fn clearing_playback_drops_the_compact_pill_immediately() {
     let mut driver = open_driver();
     driver.dispatch(PlatformEvent::MediaPlaybackUpdated(track(

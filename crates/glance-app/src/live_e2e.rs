@@ -239,8 +239,24 @@ enum LiveCommand {
         title: String,
         artist: String,
         state: String,
+        #[serde(default)]
+        duration_secs: Option<f64>,
+        #[serde(default)]
+        position_secs: Option<f64>,
+        #[serde(default)]
+        position_known: Option<bool>,
     },
     MediaCleared,
+    Pointer {
+        x: f64,
+        y: f64,
+    },
+    CaptureNative {
+        path: String,
+    },
+    CaptureWindow {
+        path: String,
+    },
     Battery {
         level: u8,
         plugged: bool,
@@ -347,6 +363,8 @@ struct LiveObservation {
     close_fenced: bool,
     media_active: bool,
     media: Option<LiveMedia>,
+    native_media_time: Option<LiveNativeMediaTime>,
+    edge_monitor: Option<LiveEdgeMonitor>,
     battery_alert: Option<String>,
     calendar: LiveCalendar,
     shelf: LiveShelf,
@@ -374,6 +392,37 @@ struct LiveMedia {
     artist: String,
     playing: bool,
     paused: bool,
+    duration_secs: f64,
+    position_secs: f64,
+}
+
+#[derive(Debug, Serialize, Default)]
+struct LiveNativeMediaTime {
+    installed: bool,
+    visible: bool,
+    compact: bool,
+    elapsed: String,
+    duration: String,
+    elapsed_frame: [f32; 4],
+    duration_frame: [f32; 4],
+    font_size: f32,
+    active: bool,
+    elapsed_alignment: String,
+    duration_alignment: String,
+    compact_timer_armed: bool,
+    updates: u64,
+    elapsed_hidden: bool,
+    visible_glyphs: usize,
+    elapsed_string: String,
+    duration_string: String,
+    view_frame: Option<(f64, f64, f64, f64)>,
+}
+
+#[derive(Debug, Serialize, Default)]
+struct LiveEdgeMonitor {
+    enabled: bool,
+    focus: Option<(f32, f32, f32, f32)>,
+    pointer_inside: bool,
 }
 
 #[derive(Debug, Serialize, Default)]
@@ -470,7 +519,48 @@ fn observe(state: &NotchShellState, tx: &Tx) -> LiveObservation {
         artist: track.artist.clone(),
         playing: track.playback_state == glance_core::media::PlaybackState::Playing,
         paused: track.playback_state == glance_core::media::PlaybackState::Paused,
+        duration_secs: track.duration_secs,
+        position_secs: track.position_secs,
     });
+    let native_media_time = glance_macos::media_time::media_time_overlay_snapshot().map(|snap| {
+        let stats = glance_macos::media_time::media_time_overlay_stats();
+        LiveNativeMediaTime {
+            installed: stats.installed,
+            visible: snap.visible && !snap.hidden,
+            compact: snap.compact,
+            elapsed: snap.elapsed,
+            duration: snap.duration,
+            elapsed_frame: snap.elapsed_frame,
+            duration_frame: snap.duration_frame,
+            font_size: snap.font_size,
+            active: state.native_media_time_active(),
+            elapsed_alignment: snap.elapsed_alignment,
+            duration_alignment: snap.duration_alignment,
+            compact_timer_armed: glance_macos::media_time::compact_timer_armed(),
+            updates: stats.updates,
+            elapsed_hidden: snap.elapsed_hidden,
+            visible_glyphs: snap.visible_glyphs,
+            elapsed_string: snap.elapsed_string.clone(),
+            duration_string: snap.duration_string.clone(),
+            view_frame: glance_macos::media_time::media_time_overlay_frame().map(|frame| {
+                (
+                    frame.origin.x,
+                    frame.origin.y,
+                    frame.size.width,
+                    frame.size.height,
+                )
+            }),
+        }
+    });
+    #[cfg(target_os = "macos")]
+    let edge_monitor =
+        crate::edge_monitor_state().map(|(enabled, focus, pointer_inside)| LiveEdgeMonitor {
+            enabled,
+            focus,
+            pointer_inside,
+        });
+    #[cfg(not(target_os = "macos"))]
+    let edge_monitor = None;
     let calendar = machine.calendar();
     let shelf = machine.shelf();
     LiveObservation {
@@ -498,6 +588,8 @@ fn observe(state: &NotchShellState, tx: &Tx) -> LiveObservation {
         close_fenced: machine.is_close_fenced(),
         media_active: machine.is_media_active(),
         media,
+        native_media_time,
+        edge_monitor,
         battery_alert: machine
             .battery()
             .active_alert()
@@ -577,7 +669,14 @@ fn zone(value: Option<&str>) -> Option<DropZone> {
     }
 }
 
-fn media_track(title: String, artist: String, state: &str) -> glance_core::media::MediaTrack {
+fn media_track(
+    title: String,
+    artist: String,
+    state: &str,
+    duration_secs: Option<f64>,
+    position_secs: Option<f64>,
+    position_known: Option<bool>,
+) -> glance_core::media::MediaTrack {
     let playback_state = match state {
         "playing" => glance_core::media::PlaybackState::Playing,
         "paused" => glance_core::media::PlaybackState::Paused,
@@ -593,10 +692,10 @@ fn media_track(title: String, artist: String, state: &str) -> glance_core::media
         title,
         artist,
         album: String::new(),
-        duration_secs: 243.0,
-        position_secs: 45.0,
+        duration_secs: duration_secs.unwrap_or(243.0),
+        position_secs: position_secs.unwrap_or(45.0),
         position_timestamp_secs: 1_000.0,
-        position_known: true,
+        position_known: position_known.unwrap_or(true),
         playback_state,
         playback_rate: 1.0,
         shuffle: false,
@@ -808,14 +907,44 @@ fn execute(
             title,
             artist,
             state: playback,
+            duration_secs,
+            position_secs,
+            position_known,
         } => {
             dispatch(
                 state,
                 tx,
-                PlatformEvent::MediaPlaybackUpdated(media_track(title, artist, &playback)),
+                PlatformEvent::MediaPlaybackUpdated(media_track(
+                    title,
+                    artist,
+                    &playback,
+                    duration_secs,
+                    position_secs,
+                    position_known,
+                )),
             );
         }
         LiveCommand::MediaCleared => dispatch(state, tx, PlatformEvent::MediaPlaybackCleared),
+        LiveCommand::Pointer { x, y } => {
+            // Deliver on the main queue, after this Rune state borrow ends, exactly like a
+            // passive monitor callback. A disabled monitor stays inert.
+            #[cfg(target_os = "macos")]
+            glance_macos::hover::schedule_injected_pointer(
+                crate::inject_edge_pointer_now,
+                x as f32,
+                y as f32,
+            );
+            #[cfg(not(target_os = "macos"))]
+            let _ = (x, y);
+        }
+        LiveCommand::CaptureNative { path } => {
+            let _ = glance_macos::media_time::capture_media_time_overlay_png(&path);
+        }
+        LiveCommand::CaptureWindow { path } => {
+            if let Some(number) = window {
+                let _ = glance_macos::window::capture_window_png(number, &path);
+            }
+        }
         LiveCommand::Battery {
             level,
             plugged,

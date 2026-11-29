@@ -1983,6 +1983,45 @@ fn with_lazy_airdrop(
     });
 }
 
+/// Live-harness seam: the passive monitor's observable state, read without disturbing it.
+#[cfg(target_os = "macos")]
+pub(crate) type EdgeMonitorState = (bool, Option<(f32, f32, f32, f32)>, bool);
+
+#[cfg(target_os = "macos")]
+pub(crate) fn edge_monitor_state() -> Option<EdgeMonitorState> {
+    EDGE_MONITOR.with(|slot| {
+        slot.try_borrow().ok().and_then(|guard| {
+            guard.as_ref().map(|monitor| {
+                (
+                    monitor.is_enabled(),
+                    monitor
+                        .focus_rect()
+                        .map(|rect| (rect.x, rect.y, rect.width, rect.height)),
+                    monitor.pointer_inside(),
+                )
+            })
+        })
+    })
+}
+
+/// Live-harness seam: deliver one pointer sample through the real passive tracker on the main
+/// thread, with the monitor temporarily released so a resulting command can re-enter it.
+#[cfg(target_os = "macos")]
+pub(crate) fn inject_edge_pointer_now(x: f32, y: f32) {
+    let monitor = EDGE_MONITOR.with(|slot| slot.borrow_mut().take());
+    if let Some(mut monitor) = monitor {
+        monitor.park_test_pointer_top_down(x, y);
+        monitor.inject_mouse_moved_top_down(x, y);
+        EDGE_MONITOR.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut()
+                && guard.is_none()
+            {
+                *guard = Some(monitor);
+            }
+        });
+    }
+}
+
 fn on_quit(_state: &mut (), _tx: &mut Tx) {
     glance_macos::settings_window::close_active();
     #[cfg(target_os = "macos")]
@@ -2856,8 +2895,12 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
     #[cfg(target_os = "macos")]
     {
         let quiet_probe = pacing_probe_enabled() || std::env::var_os("GLANCE_LIVE_E2E").is_some();
+        // The live harness normally skips the global monitor so a real cursor cannot perturb a
+        // scenario. Hover scenarios that need the real passive path opt in explicitly.
+        let live_edge_monitor =
+            std::env::var("GLANCE_LIVE_EDGE_MONITOR").ok().as_deref() == Some("1");
         let edge_overlay = overlay.clone();
-        if !quiet_probe
+        if (!quiet_probe || live_edge_monitor)
             && let Some(monitor) = glance_macos::hover::install_passive_edge_monitor(
                 initial_displays.clone(),
                 initial_target_id,

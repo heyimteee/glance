@@ -886,10 +886,12 @@ impl NotchMachine {
     fn on_pointer_wake_armed(&mut self, pointer_inside: bool) -> Effects<PlatformCommand> {
         self.pointer_inside = pointer_inside;
         let mut effects = self.cancel_synthetic_hover();
-        if pointer_inside && self.phase == NotchPhase::CompactPill {
+        if pointer_inside && self.phase == NotchPhase::CompactPill && !self.dismissed {
             effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::Regions));
             // The monitor was armed with the cursor already on the pill: treat that as the
-            // normal entry so a wing hover still expands after the configured delay.
+            // normal entry so a wing hover still expands after the configured delay. A
+            // deliberate dismissal fences this synthetic entry exactly like a real entry; the
+            // outside branch below clears the fence once the cursor has genuinely left.
             self.hovered = true;
             if self.config.hover_delay.is_zero() {
                 effects.extend(self.expand());
@@ -906,6 +908,15 @@ impl NotchMachine {
                 effects.extend(self.sync_shelf_paste_shortcut());
                 effects.extend(self.maybe_schedule_collapse());
                 return effects;
+            }
+            if self.phase == NotchPhase::CompactPill {
+                // A focus/wake re-arm with the cursor outside means the pending reveal is no
+                // longer hovered. Without this, a stale hover timer could open the notch even
+                // though the pointer had already left the pill. The pill is click-through
+                // again until the next real entry.
+                self.hovered = false;
+                effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
+                effects.extend(self.cancel_hover_enter());
             }
             // The cursor was outside when tracking resumed, so there is nothing to leave; a
             // surface warmed for an entry the monitor missed must not stay hidden-but-live.
