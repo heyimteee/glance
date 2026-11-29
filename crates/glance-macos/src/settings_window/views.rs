@@ -9,7 +9,7 @@ use std::ffi::c_void;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol};
 use objc2::{
-    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class,
+    AllocAnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class,
     msg_send, sel,
 };
 use objc2_app_kit::{
@@ -503,6 +503,16 @@ define_class!(
     unsafe impl NSObjectProtocol for ToggleView {}
 
     impl ToggleView {
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &objc2_app_kit::NSEvent) {
+            crate::objc_guard::guarded_void("toggle_mouse_down", || {
+                // SAFETY: Forwarding the same event to NSButton's tracking path. Without this
+                // override, a first-open click delivered through -[NSWindow sendEvent:] never
+                // reaches NSButton's cell tracking and the action is silently dropped.
+                let _: () = unsafe { msg_send![super(self), mouseDown: event] };
+            });
+        }
+
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
             crate::objc_guard::guarded_void("draw_rect", || {
@@ -663,6 +673,16 @@ define_class!(
     unsafe impl NSObjectProtocol for FocusButtonView {}
 
     impl FocusButtonView {
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &objc2_app_kit::NSEvent) {
+            crate::objc_guard::guarded_void("focus_button_mouse_down", || {
+                // SAFETY: Forwarding the same event to NSButton's tracking path. Without this
+                // override, a first-open click delivered through -[NSWindow sendEvent:] never
+                // reaches NSButton's cell tracking and the action is silently dropped.
+                let _: () = unsafe { msg_send![super(self), mouseDown: event] };
+            });
+        }
+
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
             crate::objc_guard::guarded("accepts_first_responder", false, || true)
@@ -776,6 +796,27 @@ impl FlippedView {
     }
 }
 
+fn forward_sidebar_mouse_down(view: &NSView, event: &objc2_app_kit::NSEvent) {
+    // SAFETY: The view is live; superview is a normal AppKit query.
+    let mut current = unsafe { view.superview() };
+    for _ in 0..8 {
+        let Some(candidate) = current else {
+            return;
+        };
+        // SAFETY: Class query and mouseDown on a live AppKit view.
+        let is_table: bool = unsafe {
+            msg_send![&*candidate, isKindOfClass: objc2_app_kit::NSTableView::class()]
+        };
+        if is_table {
+            // SAFETY: The table is live and receives the same NSEvent AppKit would route.
+            let _: () = unsafe { msg_send![&*candidate, mouseDown: event] };
+            return;
+        }
+        // SAFETY: The candidate is live; superview is a normal AppKit query.
+        current = unsafe { candidate.superview() };
+    }
+}
+
 // -------------------------------------------------------------------------------------------------
 // Sidebar table row + cell
 
@@ -793,6 +834,15 @@ define_class!(
     unsafe impl NSObjectProtocol for SidebarRow {}
 
     impl SidebarRow {
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &objc2_app_kit::NSEvent) {
+            crate::objc_guard::guarded_void("sidebar_row_mouse_down", || {
+                // SAFETY: The superview chain is live; the helper forwards to the table.
+                let me: &NSView = unsafe { &*(self as *const Self as *const NSView) };
+                forward_sidebar_mouse_down(me, event);
+            });
+        }
+
         #[unsafe(method(drawBackgroundInRect:))]
         fn draw_background(&self, _dirty_rect: NSRect) {
             crate::objc_guard::guarded_void("draw_background", || {
@@ -908,6 +958,24 @@ define_class!(
     unsafe impl NSObjectProtocol for NavCell {}
 
     impl NavCell {
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, _point: NSPoint) -> *mut NSView {
+            crate::objc_guard::guarded("nav_cell_hit_test", std::ptr::null_mut(), || {
+                // SAFETY: Returning this live cell view; it forwards the click to the table and
+                // the hierarchy owns the lifetime.
+                self as *const Self as *mut NSView
+            })
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &objc2_app_kit::NSEvent) {
+            crate::objc_guard::guarded_void("nav_cell_mouse_down", || {
+                // SAFETY: The superview chain is live; the helper forwards to the table.
+                let me: &NSView = unsafe { &*(self as *const Self as *const NSView) };
+                forward_sidebar_mouse_down(me, event);
+            });
+        }
+
         #[unsafe(method(setSelected:))]
         fn set_selected(&self, selected: bool) {
             crate::objc_guard::guarded_void("set_selected", || {
@@ -1096,35 +1164,48 @@ define_class!(
                 let progress = self.ivars().progress.get().clamp(0.0, 1.0);
                 // Expand from the compact pill to the expanded notch and back.
                 let travel = (progress * 2.0).min(2.0 - progress * 2.0).clamp(0.0, 1.0);
-                let width = 44.0 + (bounds.size.width - 44.0) * travel;
-                let height = 12.0 + 4.0 * travel;
-                let rect = NSRect::new(
+                let width = 48.0 + (bounds.size.width - 48.0) * travel;
+                let height = 14.0 + 16.0 * travel;
+                let body = NSRect::new(
                     NSPoint::new(
                         bounds.origin.x + (bounds.size.width - width) / 2.0,
                         bounds.origin.y + (bounds.size.height - height) / 2.0,
                     ),
                     NSSize::new(width, height),
                 );
-                let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                    rect,
+                // Black notch silhouette: body, two shoulders and the centre notch bump.
+                palette.ink.color().setFill();
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                    body,
                     height / 2.0,
                     height / 2.0,
-                );
-                palette.accent.color().setFill();
-                path.fill();
+                )
+                .fill();
+                let shoulder = 13.0 + 5.0 * travel;
+                for side in 0..2 {
+                    let rect = NSRect::new(
+                        NSPoint::new(
+                            if side == 0 {
+                                body.origin.x + 4.0
+                            } else {
+                                body.origin.x + body.size.width - shoulder - 4.0
+                            },
+                            body.origin.y + body.size.height - 4.0,
+                        ),
+                        NSSize::new(shoulder, 5.0),
+                    );
+                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect, 2.5, 2.5)
+                        .fill();
+                }
                 let notch_width = 18.0 + 10.0 * travel;
                 let notch = NSRect::new(
                     NSPoint::new(
                         bounds.origin.x + (bounds.size.width - notch_width) / 2.0,
-                        rect.origin.y + rect.size.height - 4.0,
+                        body.origin.y + body.size.height - 5.0,
                     ),
-                    NSSize::new(notch_width, 4.0),
+                    NSSize::new(notch_width, 6.0),
                 );
-                let notch_path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                    notch, 2.0, 2.0,
-                );
-                palette.on_accent.color().setFill();
-                notch_path.fill();
+                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(notch, 2.5, 2.5).fill();
             });
         }
 
@@ -1181,6 +1262,14 @@ define_class!(
         #[unsafe(method(sendEvent:))]
         fn send_event(&self, event: &objc2_app_kit::NSEvent) {
             crate::objc_guard::guarded_void("send_event", || {
+                if std::env::var_os("GLANCE_COLD_DEBUG").is_some() {
+                    eprintln!(
+                        "COLD_SEND type={:?} key={} active={}",
+                        event.r#type(),
+                        self.isKeyWindow(),
+                        MainThreadMarker::new().is_some_and(|mtm| NSApplication::sharedApplication(mtm).isActive())
+                    );
+                }
                 let app_active = objc2::MainThreadMarker::new().is_some_and(|mtm| {
                     objc2_app_kit::NSApplication::sharedApplication(mtm).isActive()
                 });
@@ -1432,7 +1521,7 @@ fn background_mouse_down(window: &SettingsWindow, event: &objc2_app_kit::NSEvent
     false
 }
 
-fn drain_queued_mouse_up() {
+pub(super) fn drain_queued_mouse_up() {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };

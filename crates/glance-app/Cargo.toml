@@ -42,3 +42,7 @@ workspace = true
 [[test]]
 name = "hotkey_live"
 harness = false
+
+[[test]]
+name = "cold_open_live"
+harness = false

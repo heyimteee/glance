@@ -67,6 +67,8 @@ pub enum SettingsAction {
     RequestCalendarAccess,
     /// User clicked the one-click "Force Deep Dormant & Trim Caches" button.
     ForceDeepDormant,
+    /// User pressed Preview: play the real notch expand/collapse once at this duration.
+    PreviewNotch { duration_ms: u64 },
 }
 
 /// Fixed native Settings content size in logical points.
@@ -909,6 +911,12 @@ impl SettingsSession {
         }
         let spec = self.motion_spec(false);
         f64::from(spec.notch_enter.duration + spec.notch_exit.duration)
+    }
+
+    /// Emits the real-notch preview action; the host expands and collapses once.
+    pub fn preview_notch(&mut self) {
+        let duration_ms = (self.preview_motion_duration(false) * 1000.0).round() as u64;
+        self.emit(Some(SettingsAction::PreviewNotch { duration_ms }));
     }
 
     pub const fn has_pending_telemetry_timer(&self) -> bool {
