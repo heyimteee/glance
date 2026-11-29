@@ -123,6 +123,11 @@ impl PassiveEdgeTracker {
         self.primary_height
     }
 
+    /// Whether the last sample was inside the active wake/focus shape.
+    pub const fn pointer_inside(&self) -> bool {
+        self.pointer_inside
+    }
+
     /// Synchronizes initial inside/outside state from the current top-down pointer position
     /// when arming the monitor and returns whether the pointer is already inside the band.
     ///
@@ -141,6 +146,14 @@ impl PassiveEdgeTracker {
     pub fn sync_initial_pointer_appkit(&mut self, x: f32, y: f32) -> bool {
         let (tx, ty) = appkit_point_to_top_down(self.primary_height, x, y);
         self.sync_initial_pointer_top_down(tx, ty)
+    }
+
+    /// Re-evaluates the pointer against a new focus shape without resetting an in-flight
+    /// drag. Returns whether the pointer is inside the active shape.
+    pub fn sync_focus_pointer_appkit(&mut self, x: f32, y: f32) -> bool {
+        let (tx, ty) = appkit_point_to_top_down(self.primary_height, x, y);
+        self.pointer_inside = self.contains_point(tx, ty, false);
+        self.pointer_inside
     }
 
     /// Processes a passive `MouseMoved` sample in top-down screen points.
@@ -281,7 +294,7 @@ mod imp {
         NSApplication, NSEvent, NSEventMask, NSEventType, NSPasteboard, NSPasteboardNameDrag,
         NSPasteboardType, NSPasteboardTypeFileURL, NSPasteboardTypeString, NSPasteboardTypeURL,
     };
-    use objc2_foundation::NSArray;
+    use objc2_foundation::{NSArray, NSOperationQueue};
 
     use super::{EdgeWakeEvent, PassiveEdgeTracker};
 
@@ -292,6 +305,20 @@ mod imp {
         drag_pasteboard: Retained<NSPasteboard>,
         valid_drag_types: Retained<NSArray<NSPasteboardType>>,
         on_event: Rc<dyn Fn(EdgeWakeEvent)>,
+        /// Live-harness only: the cursor position to use instead of `NSEvent::mouseLocation`
+        /// (AppKit bottom-up points), so a synthetic pointer can be parked without moving the
+        /// real cursor.
+        pointer_override: Option<(f32, f32)>,
+    }
+
+    impl MonitorState {
+        fn pointer_location(&self) -> (f32, f32) {
+            if let Some((x, y)) = self.pointer_override {
+                return (x, y);
+            }
+            let loc = NSEvent::mouseLocation();
+            (loc.x as f32, loc.y as f32)
+        }
     }
 
     /// Main-thread RAII passive global top-edge monitor (`NSEvent` global mouse/drag monitor).
@@ -331,6 +358,7 @@ mod imp {
                 drag_pasteboard,
                 valid_drag_types,
                 on_event: Rc::new(on_event),
+                pointer_override: None,
             }));
 
             Self { state, token: None }
@@ -340,17 +368,64 @@ mod imp {
             self.token.is_some()
         }
 
+        /// The exact compact-pill focus rect currently driving hover, if any.
+        pub fn focus_rect(&self) -> Option<Rect> {
+            self.state.borrow().tracker.focus_rect()
+        }
+
+        /// Whether the tracker last saw the pointer inside the active shape.
+        pub fn pointer_inside(&self) -> bool {
+            self.state.borrow().tracker.pointer_inside()
+        }
+
+        /// Test seam: routes one AppKit mouse sample through the exact passive tracker and
+        /// callback the global monitor uses. A disabled monitor stays inert, proving the
+        /// hover path is armed rather than bypassing it.
+        pub fn inject_mouse_moved_appkit(&mut self, x: f32, y: f32) {
+            let (wake_event, callback) = {
+                let mut state = self.state.borrow_mut();
+                if self.token.is_none() {
+                    return;
+                }
+                let wake = state.tracker.on_mouse_moved_appkit(x, y);
+                (wake, wake.map(|_| Rc::clone(&state.on_event)))
+            };
+            if let (Some(event), Some(callback)) = (wake_event, callback) {
+                callback(event);
+            }
+        }
+
+        /// Test seam: park a synthetic cursor in top-down screen points so subsequent
+        /// `set_focus_rect`/`set_enabled` rechecks use it instead of the real pointer.
+        pub fn park_test_pointer_top_down(&mut self, x: f32, y: f32) {
+            let mut state = self.state.borrow_mut();
+            let height = state.tracker.primary_height();
+            state.pointer_override = Some((x, height - y));
+        }
+
+        /// Test seam in top-down screen points, the coordinate space live tests use.
+        pub fn inject_mouse_moved_top_down(&mut self, x: f32, y: f32) {
+            self.park_test_pointer_top_down(x, y);
+            let (wake_event, callback) = {
+                let mut state = self.state.borrow_mut();
+                if self.token.is_none() {
+                    return;
+                }
+                let wake = state.tracker.on_mouse_moved_top_down(x, y);
+                (wake, wake.map(|_| Rc::clone(&state.on_event)))
+            };
+            if let (Some(event), Some(callback)) = (wake_event, callback) {
+                callback(event);
+            }
+        }
+
         pub fn set_displays(&mut self, displays: Vec<DisplayGeometry>) {
             let mut state = self.state.borrow_mut();
             let target = state.target_display_id;
             state.tracker.set_displays(&displays, target);
             let armed_inside = if self.token.is_some() {
-                let loc = NSEvent::mouseLocation();
-                Some(
-                    state
-                        .tracker
-                        .sync_initial_pointer_appkit(loc.x as f32, loc.y as f32),
-                )
+                let (x, y) = state.pointer_location();
+                Some(state.tracker.sync_initial_pointer_appkit(x, y))
             } else {
                 None
             };
@@ -367,10 +442,13 @@ mod imp {
             let mut state = self.state.borrow_mut();
             state.tracker.set_focus_rect(focus);
             let event = if self.token.is_some() {
-                let loc = NSEvent::mouseLocation();
-                state
-                    .tracker
-                    .recheck_focus_appkit(loc.x as f32, loc.y as f32)
+                let (x, y) = state.pointer_location();
+                // A focus change is a tracking re-arm: report the current inside state so a
+                // parked cursor still arms the reveal and an outside cursor clears any
+                // deliberate-dismissal fence. `recheck_focus_appkit` alone only reported
+                // entry, leaving both the machine's hover state and the fence stale.
+                let pointer_inside = state.tracker.sync_focus_pointer_appkit(x, y);
+                Some(EdgeWakeEvent::Armed { pointer_inside })
             } else {
                 None
             };
@@ -387,12 +465,8 @@ mod imp {
             let displays = state.displays.clone();
             state.tracker.set_displays(&displays, display_id);
             let armed_inside = if self.token.is_some() {
-                let loc = NSEvent::mouseLocation();
-                Some(
-                    state
-                        .tracker
-                        .sync_initial_pointer_appkit(loc.x as f32, loc.y as f32),
-                )
+                let (x, y) = state.pointer_location();
+                Some(state.tracker.sync_initial_pointer_appkit(x, y))
             } else {
                 None
             };
@@ -408,12 +482,11 @@ mod imp {
                 if self.token.is_some() {
                     return;
                 }
-                let loc = NSEvent::mouseLocation();
-                let pointer_inside = self
-                    .state
-                    .borrow_mut()
-                    .tracker
-                    .sync_initial_pointer_appkit(loc.x as f32, loc.y as f32);
+                let pointer_inside = {
+                    let mut state = self.state.borrow_mut();
+                    let (x, y) = state.pointer_location();
+                    state.tracker.sync_initial_pointer_appkit(x, y)
+                };
 
                 let state = Rc::clone(&self.state);
                 let block = RcBlock::new(move |event: NonNull<NSEvent>| {
@@ -498,6 +571,15 @@ mod imp {
         }
     }
 
+    /// Test seam: run one pointer delivery on the main queue, after the caller's current Rune
+    /// state borrow ends. This mirrors an AppKit monitor callback without moving the cursor.
+    pub fn schedule_injected_pointer(deliver: impl Fn(f32, f32) + 'static, x: f32, y: f32) {
+        let block = RcBlock::new(move || deliver(x, y));
+        // SAFETY: the main queue is process-wide and the block is a valid `block2` closure;
+        // AppKit copies it for the queued operation.
+        unsafe { NSOperationQueue::mainQueue().addOperationWithBlock(&block) };
+    }
+
     /// Convenience main-thread installer so `objc2` types never leak across the crate seam.
     pub fn install_passive_edge_monitor(
         displays: Vec<DisplayGeometry>,
@@ -521,7 +603,12 @@ mod imp {
 }
 
 #[cfg(target_os = "macos")]
-pub use imp::{GlobalEdgeMonitor, install_passive_edge_monitor, resign_key_window};
+pub use imp::{
+    GlobalEdgeMonitor, install_passive_edge_monitor, resign_key_window, schedule_injected_pointer,
+};
 
 #[cfg(not(target_os = "macos"))]
 pub fn resign_key_window() {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn schedule_injected_pointer(_deliver: impl Fn(f32, f32) + 'static, _x: f32, _y: f32) {}

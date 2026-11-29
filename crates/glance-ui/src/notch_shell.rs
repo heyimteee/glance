@@ -29,8 +29,13 @@ use rune::{
     spacer, text,
 };
 
-use crate::music::{MusicLiveVisuals, SEEK_LABEL_WIDTH, SEEK_TRACK_WIDTH, SPECTRUM_TICK_SECS};
+use crate::music::{
+    MusicLiveVisuals, PLAYER_CONTENT_WIDTH, SEEK_LABEL_WIDTH, SEEK_ROW_GAP, SPECTRUM_TICK_SECS,
+};
 use crate::{battery, calendar_strip, icons, music, shelf, theme};
+use glance_core::media_time::{
+    SEEK_TIME_FONT_SIZE, compact_time_font_for_width, media_time_label_width,
+};
 
 pub const KEY_NOTCH_ROOT: &str = "notch-root";
 pub const KEY_NOTCH_SILHOUETTE: &str = "notch-silhouette";
@@ -348,10 +353,50 @@ impl NotchShellState {
     /// Layout seam from the expanded pane: derives every native box from one laid-out row.
     pub fn set_media_time_scrubber_layout(&mut self, rect: [f32; 4], tx: &mut Tx) {
         let row = Rect::new(rect[0], rect[1], rect[2], rect[3]);
+        let duration_secs = self
+            .machine
+            .media()
+            .track()
+            .map_or(0.0, |track| track.duration_secs);
+        let label_width =
+            media_time_label_width(SEEK_TIME_FONT_SIZE, duration_secs).max(SEEK_LABEL_WIDTH);
+        let track_width = (PLAYER_CONTENT_WIDTH - 2.0 * label_width - 2.0 * SEEK_ROW_GAP).max(60.0);
         self.native_media_time_geometry = Some(MediaTimeGeometry::from_scrubber_row(
             row,
-            SEEK_TRACK_WIDTH,
-            SEEK_LABEL_WIDTH,
+            track_width,
+            label_width,
+            self.native_media_time_style.track_height,
+        ));
+        self.refresh_native_media_time(tx.clock(), true);
+        if let Some(due) = self.next_media_time_due {
+            tx.wake_at(due);
+        }
+        tx.live_only();
+    }
+
+    /// Layout seam from the seek track itself.
+    ///
+    /// The scrubber row keeps a fixed 270 pt width, so Taffy need not re-lay the row when the
+    /// time labels grow for `h:mm:ss`. The track element does move and resize; deriving the row
+    /// from its laid-out rect keeps the native labels and track aligned after a format change.
+    pub fn set_media_time_track_layout(&mut self, rect: [f32; 4], tx: &mut Tx) {
+        let duration_secs = self
+            .machine
+            .media()
+            .track()
+            .map_or(0.0, |track| track.duration_secs);
+        let label_width =
+            media_time_label_width(SEEK_TIME_FONT_SIZE, duration_secs).max(SEEK_LABEL_WIDTH);
+        let row = Rect::new(
+            rect[0] - SEEK_ROW_GAP - label_width,
+            rect[1],
+            PLAYER_CONTENT_WIDTH,
+            rect[3],
+        );
+        self.native_media_time_geometry = Some(MediaTimeGeometry::from_scrubber_row(
+            row,
+            rect[2],
+            label_width,
             self.native_media_time_style.track_height,
         ));
         self.refresh_native_media_time(tx.clock(), true);
@@ -464,8 +509,10 @@ impl NotchShellState {
         let track_id = track.track_id.clone();
         let playing = frame.playing;
         let synth = CompactSynth::for_track(&track_id, playing, self.reduced_motion.get());
+        let mut style = self.native_compact_style.clone();
+        style.font_size = compact_time_font_for_width(geometry.elapsed.width, frame.duration_secs);
         let update = MediaTimeUpdate::ShowCompact {
-            style: self.native_compact_style.clone(),
+            style,
             geometry,
             frame,
             synth,

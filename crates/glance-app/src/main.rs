@@ -1231,6 +1231,21 @@ fn open_or_focus_settings_from_overlay(
                         let _ = state.dispatch(PlatformEvent::ForceDeepDormant, tx);
                     });
                 }
+                SettingsAction::PreviewNotch { duration_ms } => {
+                    let preview = sink_overlay.clone();
+                    preview.update(|state, tx| {
+                        let _ = state.dispatch(PlatformEvent::ToggleNotch, tx);
+                    });
+                    let preview = sink_overlay.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs_f64(
+                            (duration_ms as f64 / 1000.0).clamp(0.2, 3.0),
+                        ));
+                        preview.update(|state, tx| {
+                            let _ = state.dispatch(PlatformEvent::ToggleNotch, tx);
+                        });
+                    });
+                }
             });
 
         let sampler_start = Instant::now();
@@ -1456,6 +1471,9 @@ fn wire_overlay_command_sink(
         PlatformCommand::ShowOverlay => {
             cmd_phase.store(encode_phase(NotchPhase::CompactPill), Ordering::Relaxed);
             cmd_overlay.show();
+            // Settings stays open while the real notch expands/collapses (including Preview);
+            // relay the new phase so its status label follows the real notch on every change.
+            sync_open_settings_from_overlay(&cmd_overlay, &cmd_settings);
         }
         PlatformCommand::EnterWarmDormant => {
             cmd_phase.store(encode_phase(NotchPhase::WarmDormant), Ordering::Relaxed);
@@ -1468,6 +1486,7 @@ fn wire_overlay_command_sink(
                 cmd_overlay.show();
             }
             glance_macos::memory::request_malloc_trim(200);
+            sync_open_settings_from_overlay(&cmd_overlay, &cmd_settings);
         }
         PlatformCommand::ParkGpuSurface => {
             cmd_phase.store(encode_phase(NotchPhase::DeepDormant), Ordering::Relaxed);
@@ -1478,6 +1497,7 @@ fn wire_overlay_command_sink(
             cmd_overlay.hide();
             // Return pages freed by the dropped surface/renderer to XNU promptly.
             glance_macos::memory::request_malloc_trim(200);
+            sync_open_settings_from_overlay(&cmd_overlay, &cmd_settings);
         }
         PlatformCommand::ReleaseGpuSurface => {
             // Same park path as Deep Dormant without changing the live phase: the machine is
@@ -1531,6 +1551,7 @@ fn wire_overlay_command_sink(
         PlatformCommand::RequestOverlayKeys => {
             cmd_phase.store(encode_phase(NotchPhase::ExpandedNotch), Ordering::Relaxed);
             cmd_overlay.request_keys();
+            sync_open_settings_from_overlay(&cmd_overlay, &cmd_settings);
         }
         PlatformCommand::ReleaseOverlayKeys => {
             // Rune resigns the nonactivating panel key on macOS and drops layer-shell keyboard
@@ -1538,6 +1559,7 @@ fn wire_overlay_command_sink(
             #[cfg(target_os = "macos")]
             glance_macos::quicklook::close_preview();
             cmd_overlay.release_keys();
+            sync_open_settings_from_overlay(&cmd_overlay, &cmd_settings);
         }
         PlatformCommand::SetShelfPasteShortcut { enabled } => {
             #[cfg(target_os = "macos")]
@@ -1983,6 +2005,45 @@ fn with_lazy_airdrop(
     });
 }
 
+/// Live-harness seam: the passive monitor's observable state, read without disturbing it.
+#[cfg(target_os = "macos")]
+pub(crate) type EdgeMonitorState = (bool, Option<(f32, f32, f32, f32)>, bool);
+
+#[cfg(target_os = "macos")]
+pub(crate) fn edge_monitor_state() -> Option<EdgeMonitorState> {
+    EDGE_MONITOR.with(|slot| {
+        slot.try_borrow().ok().and_then(|guard| {
+            guard.as_ref().map(|monitor| {
+                (
+                    monitor.is_enabled(),
+                    monitor
+                        .focus_rect()
+                        .map(|rect| (rect.x, rect.y, rect.width, rect.height)),
+                    monitor.pointer_inside(),
+                )
+            })
+        })
+    })
+}
+
+/// Live-harness seam: deliver one pointer sample through the real passive tracker on the main
+/// thread, with the monitor temporarily released so a resulting command can re-enter it.
+#[cfg(target_os = "macos")]
+pub(crate) fn inject_edge_pointer_now(x: f32, y: f32) {
+    let monitor = EDGE_MONITOR.with(|slot| slot.borrow_mut().take());
+    if let Some(mut monitor) = monitor {
+        monitor.park_test_pointer_top_down(x, y);
+        monitor.inject_mouse_moved_top_down(x, y);
+        EDGE_MONITOR.with(|slot| {
+            if let Ok(mut guard) = slot.try_borrow_mut()
+                && guard.is_none()
+            {
+                *guard = Some(monitor);
+            }
+        });
+    }
+}
+
 fn on_quit(_state: &mut (), _tx: &mut Tx) {
     glance_macos::settings_window::close_active();
     #[cfg(target_os = "macos")]
@@ -2234,11 +2295,94 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
     #[cfg(target_os = "macos")]
     if harness_active("release-gate")
         || harness_active("settings-soak")
+        || harness_active("cold-open")
         || std::env::var_os("GLANCE_SETTINGS_QA_DIR").is_some()
         || std::env::var_os("GLANCE_RELEASE_GATE").is_some()
         || std::env::var_os("GLANCE_GATE_MODE").is_some()
     {
         glance_macos::settings_window::qa_set_bottom_left(true);
+    }
+
+    // Cold first-open harness: simulates choosing "Settings…" from the status-item menu while
+    // menu tracking is active, then probes the first Settings window with real clicks. The menu
+    // is opened from the main queue, not from inside a Rune/winit event callback.
+    #[cfg(target_os = "macos")]
+    if harness_active("cold-open") {
+        let cold_slot = Arc::clone(&settings_slot);
+        let cold_app = app_handle.clone();
+        if let Err(err) = std::thread::Builder::new()
+            .name("glance-cold-open".into())
+            .spawn(move || {
+                use std::sync::mpsc;
+                std::thread::sleep(Duration::from_secs(8));
+                let active_path = std::env::var_os("GLANCE_COLD_ACTIVE").is_some();
+                let (opened_tx, opened_rx) = mpsc::channel();
+                glance_macos::settings_window::qa_schedule_main(move || {
+                    if active_path {
+                        glance_macos::settings_window::qa_activate_app();
+                        std::thread::sleep(Duration::from_millis(400));
+                    }
+                    let opened = STATUS_ITEM.with(|slot| {
+                        slot.borrow()
+                            .as_ref()
+                            .is_some_and(|controller| controller.qa_open_settings_menu())
+                    });
+                    let _sent = opened_tx.send(opened);
+                });
+                println!(
+                    "COLD_OPEN_MENU opened={:?}",
+                    opened_rx.recv_timeout(Duration::from_secs(10))
+                );
+                let ready_start = Instant::now();
+                while ready_start.elapsed() < Duration::from_secs(10) {
+                    if settings_status(&cold_slot).is_some_and(|status| status.is_ready()) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                std::thread::sleep(Duration::from_secs(3));
+                let (probe_tx, probe_rx) = mpsc::channel();
+                glance_macos::settings_window::qa_schedule_main(move || {
+                    let state = glance_macos::settings_window::qa_cold_state();
+                    let clicks = glance_macos::settings_window::qa_cold_click_probe();
+                    let preview = glance_macos::settings_window::qa_cold_preview_probe();
+                    let _sent = probe_tx.send((state, clicks, preview));
+                });
+                let probe = probe_rx.recv_timeout(Duration::from_secs(10));
+                println!("COLD_OPEN_PROBE {probe:?}");
+                // The real-notch Preview keeps running after the probe returns; wait past its
+                // 0.6 s default collapse, then read the footer label the user sees.
+                std::thread::sleep(Duration::from_secs(2));
+                let (phase_tx, phase_rx) = mpsc::channel();
+                glance_macos::settings_window::qa_schedule_main(move || {
+                    let _sent = phase_tx.send(glance_macos::settings_window::qa_phase_label());
+                });
+                let phase = phase_rx.recv_timeout(Duration::from_secs(5));
+                println!("COLD_OPEN_PHASE {phase:?}");
+                let pass = probe.as_ref().is_ok_and(|(state, clicks, preview)| {
+                    state.0 && clicks.0 && clicks.1 && *preview
+                }) && phase
+                    .as_ref()
+                    .is_ok_and(|label| label.as_deref() == Some("Warm Dormant"));
+                println!("COLD_OPEN_PASS {pass}");
+                if !pass {
+                    cold_app.quit();
+                    std::process::exit(3);
+                }
+                let (close_tx, close_rx) = mpsc::channel();
+                glance_macos::settings_window::qa_schedule_main(move || {
+                    glance_macos::settings_window::close_active();
+                    let _sent = close_tx.send(());
+                });
+                std::thread::sleep(Duration::from_secs(2));
+                let _closed = close_rx.recv_timeout(Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(800));
+                println!("COLD_OPEN_DONE");
+                cold_app.quit();
+            })
+        {
+            eprintln!("glance: cold-open thread failed: {err}");
+        }
     }
 
     // Real-app Settings soak: `--glance-harness=settings-soak` opens Settings through the normal
@@ -2856,8 +3000,12 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
     #[cfg(target_os = "macos")]
     {
         let quiet_probe = pacing_probe_enabled() || std::env::var_os("GLANCE_LIVE_E2E").is_some();
+        // The live harness normally skips the global monitor so a real cursor cannot perturb a
+        // scenario. Hover scenarios that need the real passive path opt in explicitly.
+        let live_edge_monitor =
+            std::env::var("GLANCE_LIVE_EDGE_MONITOR").ok().as_deref() == Some("1");
         let edge_overlay = overlay.clone();
-        if !quiet_probe
+        if (!quiet_probe || live_edge_monitor)
             && let Some(monitor) = glance_macos::hover::install_passive_edge_monitor(
                 initial_displays.clone(),
                 initial_target_id,

@@ -57,3 +57,20 @@ fn settings_edits_reach_the_notch_machine_with_the_spec_values() {
     // Snappy halves every named motion duration: 0.36 s → 0.18 s.
     assert!((machine.app_config().motion_spec().notch_enter.duration - 0.18).abs() < 1e-6);
 }
+
+#[test]
+fn preview_emits_the_real_notch_action_with_the_selected_motion_duration() {
+    use std::sync::{Arc, Mutex};
+    let actions = Arc::new(Mutex::new(Vec::new()));
+    let sink_actions = Arc::clone(&actions);
+    let sink: glance_core::settings::SettingsActionSink = Arc::new(move |action| {
+        sink_actions.lock().expect("actions").push(action);
+    });
+    let mut session = SettingsSession::new(AppConfig::default()).with_action_sink(sink);
+    session.preview_notch();
+    let actions = actions.lock().expect("actions");
+    assert!(matches!(
+        actions.as_slice(),
+        [SettingsAction::PreviewNotch { duration_ms }] if *duration_ms == 600
+    ));
+}

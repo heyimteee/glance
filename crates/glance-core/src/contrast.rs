@@ -603,6 +603,14 @@ pub fn settings_pairings() -> Vec<Pairing> {
             p.canvas,
         );
 
+        row(
+            "notch preview silhouette",
+            "expanded/compact",
+            Element::NonText,
+            p.ink,
+            p.card,
+        );
+
         // Tinted chips: the tint is alpha-composited over the card first.
         for (tone_name, tone) in [
             ("sage", p.sage),

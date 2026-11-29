@@ -243,7 +243,12 @@ fn sync_from_notch_and_telemetry_updates_increment_revision_only_on_change() {
     };
     model.update_telemetry(sample.clone());
     assert!(model.revision() > rev1);
-    assert_eq!(model.telemetry(), &sample);
+    // The live phase comes from `sync_from_notch`; a telemetry sample only carries memory
+    // evidence and must not relabel the notch (a Preview sample can land after collapse).
+    assert_eq!(model.notch_phase(), NotchPhase::CompactPill);
+    let mut expected = sample;
+    expected.phase = NotchPhase::CompactPill;
+    assert_eq!(model.telemetry(), &expected);
 }
 
 #[test]

@@ -90,8 +90,8 @@ fn main() {
     );
     assert_eq!(
         media_time_overlay_sublayer_count(),
-        12,
-        "native layer is two text layers, five elapsed glyph slots, a fill, a thumb and three synth bars"
+        15,
+        "native layer is two text layers, eight elapsed glyph slots, a fill, a thumb and three synth bars"
     );
     assert!(
         media_time_overlay_hit_test_is_transparent(),
@@ -127,7 +127,7 @@ fn main() {
     assert!(snapshot.visible && !snapshot.hidden);
     assert_eq!(snapshot.elapsed, "0:09");
     assert_eq!(snapshot.duration, "4:03");
-    assert_eq!(snapshot.sublayers, 12);
+    assert_eq!(snapshot.sublayers, 15);
     let native_png = std::env::temp_dir().join("glance-native-media-time-qa.png");
     assert!(
         capture_media_time_overlay_png(native_png.to_str().expect("utf8 native png path")),
@@ -265,6 +265,10 @@ fn main() {
         "switching back to expanded must restore its font"
     );
     assert_eq!(snapshot.elapsed_alignment, "left");
+    assert!(
+        !snapshot.elapsed_hidden && snapshot.visible_glyphs == 0,
+        "expanded mode must own the text layer after a compact glyph frame"
+    );
     assert_rgba(
         snapshot.elapsed_color,
         [
@@ -274,6 +278,43 @@ fn main() {
             expanded_elapsed_color.a,
         ],
         "expanded elapsed colour after compact",
+    );
+
+    // #82: `hide()` resets the mode flag. It must also clear the compact glyph slots, or the
+    // next expanded apply early-returns and the compact clock paints over the seek row.
+    let hour_frame = MediaTimeFrame {
+        elapsed_secs: 4_000.0,
+        duration_secs: 5_316.0,
+        progress: 4_000.0 / 5_316.0,
+        elapsed_known: true,
+        elapsed_text: glance_core::media::format_media_time(4_000.0),
+        duration_text: glance_core::media::format_media_time(5_316.0),
+        playing: true,
+        playback_rate: 1.0,
+    };
+    assert!(apply_media_time_update(MediaTimeUpdate::ShowCompact {
+        style: CompactMediaTimeStyle::default(),
+        geometry: CompactMediaGeometry::from_pill_parts(
+            Rect::new(128.0, 12.5, 11.5, 13.0),
+            Rect::new(133.0, 13.06, 40.0, 11.88),
+            Some(Rect::new(188.0, 13.06, 40.0, 11.88)),
+        ),
+        frame: hour_frame.clone(),
+        synth: CompactSynth::for_track("am-42", true, false),
+    }));
+    let compact_hour = media_time_overlay_snapshot().expect("compact hour frame");
+    assert!(compact_hour.elapsed_hidden, "compact glyphs own the clock");
+    assert!(compact_hour.visible_glyphs >= 7);
+    assert!(apply_media_time_update(MediaTimeUpdate::Hide));
+    assert!(apply_media_time_update(MediaTimeUpdate::Show {
+        style: style.clone(),
+        geometry,
+        frame: hour_frame,
+    }));
+    let restored = media_time_overlay_snapshot().expect("expanded after hide");
+    assert!(
+        !restored.elapsed_hidden && restored.visible_glyphs == 0,
+        "hide must reset the compact glyph layers before the next expanded apply"
     );
 
     assert!(apply_media_time_update(MediaTimeUpdate::ShowCompact {
@@ -412,7 +453,7 @@ fn main() {
         "playing bar colour",
     );
     assert_eq!(
-        snapshot.sublayers, 12,
+        snapshot.sublayers, 15,
         "2 labels + fill/thumb + 3 bars, fixed"
     );
     assert_eq!(
@@ -450,7 +491,7 @@ fn main() {
         }));
     }
     let snapshot = media_time_overlay_snapshot().expect("compact after ticks");
-    assert_eq!(snapshot.sublayers, 12, "no layer leak across label ticks");
+    assert_eq!(snapshot.sublayers, 15, "no layer leak across label ticks");
     assert_eq!(
         snapshot.animating_bars, 3,
         "one loop per bar, never stacked"
@@ -524,7 +565,7 @@ fn main() {
         "hide removes every bar animation"
     );
     assert_eq!(
-        snapshot.sublayers, 12,
+        snapshot.sublayers, 15,
         "hide never removes the fixed layers"
     );
     let stats = media_time_overlay_stats();

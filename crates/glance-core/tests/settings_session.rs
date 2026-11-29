@@ -566,3 +566,42 @@ fn preview_motion_uses_the_shared_motion_spec_at_the_selected_speed() {
     assert!(session.set_motion_speed_tier(MotionSpeedTier::Snappy));
     assert!((session.preview_motion_duration(false) - 0.30).abs() < 1e-6);
 }
+
+#[test]
+fn a_preview_collapse_and_a_stale_sample_keep_the_live_phase_label() {
+    let mut session = SettingsSession::new(AppConfig::default());
+    let config = AppConfig::default();
+    assert!(session.model_mut().sync_from_notch(
+        config.clone(),
+        Vec::new(),
+        CalendarAuthStatus::NotDetermined,
+        NotchPhase::ExpandedNotch,
+    ));
+    session.preview_notch();
+    assert_eq!(session.model().notch_phase(), NotchPhase::ExpandedNotch);
+    assert_eq!(memory_presentation(&session).phase_label, "Notch: Expanded");
+
+    // The real notch collapses after the preview; the host relays the real phase.
+    assert!(session.model_mut().sync_from_notch(
+        config,
+        Vec::new(),
+        CalendarAuthStatus::NotDetermined,
+        NotchPhase::WarmDormant,
+    ));
+    assert_eq!(session.model().notch_phase(), NotchPhase::WarmDormant);
+    assert_eq!(
+        memory_presentation(&session).phase_label,
+        "Notch: Warm Dormant"
+    );
+
+    // A telemetry sample captured while the preview was expanded may land after the collapse;
+    // it must not roll the authoritative live phase back to Expanded.
+    session
+        .model_mut()
+        .update_telemetry(telemetry(NotchPhase::ExpandedNotch, 1, 17));
+    assert_eq!(session.model().notch_phase(), NotchPhase::WarmDormant);
+    assert_eq!(
+        memory_presentation(&session).phase_label,
+        "Notch: Warm Dormant"
+    );
+}

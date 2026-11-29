@@ -136,6 +136,13 @@ pub struct MediaTimeOverlaySnapshot {
     pub bar_frames: [[f32; 4]; 3],
     /// Compact bars with a live `CAAnimation` attached.
     pub animating_bars: usize,
+    /// Whether the expanded text layer is hidden (compact glyphs own the clock).
+    pub elapsed_hidden: bool,
+    /// Compact glyph layers currently visible.
+    pub visible_glyphs: usize,
+    /// The shared expanded text layers' current strings (diagnostic for blank-label races).
+    pub elapsed_string: String,
+    pub duration_string: String,
 }
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -239,8 +246,8 @@ mod imp {
     /// Row height of the Rune scrubber row, used for vertically centering native labels.
     const LABEL_LINE_HEIGHT: f64 = 12.0;
 
-    /// Compact elapsed cells (enough for `M:SS`; longer `H:MM:SS` falls back to the text layer).
-    const COMPACT_GLYPH_CELLS: usize = 5;
+    /// Compact elapsed cells (enough for `HH:MM:SS`; longer strings use the text layer).
+    const COMPACT_GLYPH_CELLS: usize = 8;
     /// Glyph image slots: `0`-`9`, colon, dash.
     const COMPACT_GLYPH_IMAGES: usize = 12;
     const GLYPH_COLON: usize = 10;
@@ -254,7 +261,8 @@ mod imp {
         /// Glyph images for `0`-`9`, colon and dash (see [`COMPACT_GLYPH_IMAGES`]).
         compact_glyph_images: RefCell<Vec<Option<Retained<CGImage>>>>,
         compact_glyph_digit_width: Cell<f64>,
-        compact_glyph_narrow_width: Cell<f64>,
+        compact_glyph_colon_width: Cell<f64>,
+        compact_glyph_dash_width: Cell<f64>,
         /// Compact elapsed box in view-local points, set by the geometry pass.
         compact_glyph_box: Cell<[f64; 4]>,
         /// Last compact text laid out as glyph images, for change-only updates.
@@ -360,7 +368,8 @@ mod imp {
                 compact_glyphs,
                 compact_glyph_images: RefCell::new(Vec::new()),
                 compact_glyph_digit_width: Cell::new(0.0),
-                compact_glyph_narrow_width: Cell::new(0.0),
+                compact_glyph_colon_width: Cell::new(0.0),
+                compact_glyph_dash_width: Cell::new(0.0),
                 compact_glyph_box: Cell::new([0.0; 4]),
                 compact_glyph_text: RefCell::new(String::new()),
                 duration,
@@ -414,6 +423,12 @@ mod imp {
             self.apply_style(style);
             self.stop_synth();
             let ivars = self.ivars();
+            // The expanded row owns the shared text layer; never leave a compact glyph slot
+            // painting over the labels after a mode switch.
+            for glyph in &ivars.compact_glyphs {
+                glyph.setHidden(true);
+            }
+            ivars.elapsed.setHidden(false);
             ivars.fill.setHidden(!frame.elapsed_known);
             ivars.thumb.setHidden(!frame.elapsed_known);
             ivars.duration.setHidden(false);
@@ -492,10 +507,11 @@ mod imp {
                 NSSize::new(thumb, thumb),
             ));
 
-            if ivars.frame.borrow().as_ref() != Some(frame) {
-                set_text(&ivars.elapsed, &frame.elapsed_text);
-                set_text(&ivars.duration, &frame.duration_text);
-            }
+            // Always write the shared text layers. After a compact->expanded switch the frame
+            // can be unchanged, but the compact mode owned the clock through its glyph slots
+            // and the expanded text layer was hidden with an empty/stale string.
+            set_text(&ivars.elapsed, &frame.elapsed_text);
+            set_text(&ivars.duration, &frame.duration_text);
 
             self.setHidden(false);
             CATransaction::commit();
@@ -528,6 +544,15 @@ mod imp {
         fn enter_mode(&self, compact: bool) {
             let ivars = self.ivars();
             if ivars.compact.get() == compact {
+                // A compact label tick can leave the glyph slots visible and the text layer
+                // hidden without changing the mode flag. An expanded apply must always restore
+                // its own text layer, otherwise the compact clock paints over the seek row.
+                if !compact {
+                    for glyph in &ivars.compact_glyphs {
+                        glyph.setHidden(true);
+                    }
+                    ivars.elapsed.setHidden(false);
+                }
                 return;
             }
             *ivars.style.borrow_mut() = None;
@@ -582,10 +607,14 @@ mod imp {
             ivars.duration.setAlignmentMode(right);
             set_text_color(&ivars.elapsed, style.elapsed_color);
             set_text_color(&ivars.duration, style.duration_color);
-            let digit_width = (f64::from(style.font_size) * 0.62).max(1.0);
-            let narrow_width = (f64::from(style.font_size) * 0.36).max(1.0);
+            // Tabular SF Pro medium advances: every digit shares the widest cell so the
+            // clock never jitters; colon and en dash keep their own narrower cells.
+            let digit_width = (f64::from(style.font_size) * 0.664).max(1.0);
+            let colon_width = (f64::from(style.font_size) * 0.334).max(1.0);
+            let dash_width = (f64::from(style.font_size) * 0.618).max(1.0);
             ivars.compact_glyph_digit_width.set(digit_width);
-            ivars.compact_glyph_narrow_width.set(narrow_width);
+            ivars.compact_glyph_colon_width.set(colon_width);
+            ivars.compact_glyph_dash_width.set(dash_width);
             let glyph_height = f64::from(style.font_size) * 1.4;
             let mut images = Vec::with_capacity(COMPACT_GLYPH_IMAGES);
             for index in 0..COMPACT_GLYPH_IMAGES {
@@ -598,8 +627,10 @@ mod imp {
                 };
                 let width = if index < 10 {
                     digit_width
+                } else if index == GLYPH_DASH {
+                    dash_width
                 } else {
-                    narrow_width
+                    colon_width
                 };
                 images.push(render_glyph_image(&text, style, width, glyph_height, 2.0));
             }
@@ -861,7 +892,11 @@ mod imp {
             self.stop_compact_timer();
             for glyph in &self.ivars().compact_glyphs {
                 glyph.removeAllAnimations();
+                // Hiding resets the mode flag; also restore the shared text layer so the next
+                // expanded apply cannot inherit a visible compact glyph clock.
+                glyph.setHidden(true);
             }
+            self.ivars().elapsed.setHidden(false);
             self.stop_synth();
             self.ivars().compact.set(false);
             self.setHidden(true);
@@ -977,7 +1012,8 @@ mod imp {
             }
             let images = ivars.compact_glyph_images.borrow();
             let digit_width = ivars.compact_glyph_digit_width.get();
-            let narrow_width = ivars.compact_glyph_narrow_width.get();
+            let colon_width = ivars.compact_glyph_colon_width.get();
+            let dash_width = ivars.compact_glyph_dash_width.get();
             let mut cells: [Option<(usize, f64)>; COMPACT_GLYPH_CELLS] =
                 [None; COMPACT_GLYPH_CELLS];
             let mut cell_count = 0;
@@ -995,8 +1031,10 @@ mod imp {
                     index,
                     if index < 10 {
                         digit_width
+                    } else if index == GLYPH_DASH {
+                        dash_width
                     } else {
-                        narrow_width
+                        colon_width
                     },
                 ));
                 cell_count += 1;
@@ -1036,7 +1074,8 @@ mod imp {
             }
             let width_of = |character: char| match character {
                 '0'..='9' => digit_width,
-                ':' | '\u{2013}' => narrow_width,
+                ':' => colon_width,
+                '\u{2013}' => dash_width,
                 _ => 0.0,
             };
             // The layout is recomputed on every text change; frames are written only when the
@@ -1205,7 +1244,9 @@ mod imp {
                 return font;
             }
         }
-        NSFont::systemFontOfSize_weight(size, weight)
+        // The clock uses tabular (`tnum`) digits: every digit advances identically, so the
+        // 1 Hz label update never shifts the colon or the seek-track edge.
+        NSFont::monospacedDigitSystemFontOfSize_weight(size, weight)
     }
 
     fn set_text_font(layer: &CATextLayer, font: &NSFont, font_size: f32) {
@@ -1455,6 +1496,14 @@ mod imp {
                         .iter()
                         .filter(|bar| bar.animationKeys().is_some_and(|keys| keys.count() > 0))
                         .count(),
+                    elapsed_hidden: ivars.elapsed.isHidden(),
+                    visible_glyphs: ivars
+                        .compact_glyphs
+                        .iter()
+                        .filter(|glyph| !glyph.isHidden())
+                        .count(),
+                    elapsed_string: layer_string(&ivars.elapsed),
+                    duration_string: layer_string(&ivars.duration),
                 }
             })
         })
@@ -1484,6 +1533,17 @@ mod imp {
             };
             png.writeToFile_atomically(&NSString::from_str(path), true)
         })
+    }
+
+    fn layer_string(layer: &CATextLayer) -> String {
+        layer
+            .string()
+            .and_then(|value| {
+                value
+                    .downcast_ref::<NSString>()
+                    .map(|text| text.to_string())
+            })
+            .unwrap_or_default()
     }
 
     fn layer_frame(layer: &CALayer) -> [f32; 4] {

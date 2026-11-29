@@ -8,6 +8,10 @@ use glance_core::media::{
     estimate_elapsed_secs, estimate_elapsed_secs_at_rate, format_media_time,
     format_media_time_into, progress_fraction,
 };
+use glance_core::media_time::{
+    compact_time_available_label_width, compact_time_font_and_width, media_time_label_width,
+    media_time_text_width,
+};
 
 fn track(state: PlaybackState) -> MediaTrack {
     MediaTrack {
@@ -214,4 +218,41 @@ fn artwork_errors_have_bounded_human_messages() {
     ] {
         assert!(error.to_string().contains(needle), "{error}");
     }
+}
+
+#[test]
+fn hour_long_labels_size_their_boxes_for_the_longest_format_in_play() {
+    // The short-track layout is unchanged: 30 pt still fits `4:03` and `–:––`.
+    assert_eq!(media_time_label_width(9.5, 243.0), 30.0);
+    assert_eq!(media_time_label_width(9.0, 243.0), 30.0);
+
+    // Real `tnum` measurements from SF Pro medium are 37.64/43.92 pt at 9.5 pt for these
+    // strings; the box must be at least that wide plus a safety margin.
+    let hour = media_time_label_width(9.5, 5_316.0);
+    let ten_hours = media_time_label_width(9.5, 36_000.0);
+    assert!(hour >= 37.64 + 1.0, "1:28:36 box {hour}");
+    assert!(ten_hours >= 43.92 + 1.0, "10:00:00 box {ten_hours}");
+    assert!(ten_hours > hour, "two-digit hours must grow the box");
+    assert!(
+        media_time_text_width("–:––", 9.5) <= media_time_label_width(9.5, 5_316.0),
+        "the unknown-position text must fit too"
+    );
+
+    // The compact clock shrinks instead of clipping, and still fits both labels beside the
+    // 11.5 pt spectrum column at the reference 14-inch wing width (88 pt).
+    let available = compact_time_available_label_width(88.0, 11.5);
+    assert!(available >= 34.0, "reference wing available {available}");
+    let (font, width) = compact_time_font_and_width(available, 36_000.0);
+    assert!((7.0..=9.0).contains(&font), "compact font {font}");
+    assert!(
+        width <= available + 0.01,
+        "compact box {width} > {available}"
+    );
+    assert!(
+        media_time_text_width("10:00:00", font) <= width + 0.01,
+        "compact box {width} must fit 10:00:00 at {font} pt"
+    );
+    let (short_font, short_width) = compact_time_font_and_width(available, 243.0);
+    assert_eq!(short_font, 9.0, "short tracks keep the 9 pt compact clock");
+    assert_eq!(short_width, 30.0);
 }
