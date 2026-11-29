@@ -20,11 +20,14 @@ mod imp {
     use std::ffi::CString;
     use std::sync::OnceLock;
 
+    use block2::RcBlock;
     use objc2::MainThreadMarker;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder};
-    use objc2_app_kit::{NSApplication, NSView, NSWindow};
-    use objc2_foundation::{NSPoint, NSRect};
+    use objc2_app_kit::{
+        NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSView, NSWindow,
+    };
+    use objc2_foundation::{NSOperationQueue, NSPoint, NSRect, NSString};
 
     fn resolve_window(
         mtm: MainThreadMarker,
@@ -91,6 +94,227 @@ mod imp {
     fn frame_rect(window: &NSWindow) -> (f64, f64, f64, f64) {
         let NSRect { origin, size } = window.frame();
         (origin.x, origin.y, size.width, size.height)
+    }
+
+    /// Observable state of the live overlay window, for the live parity suite.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct OverlayWindowStatus {
+        pub frame: (f64, f64, f64, f64),
+        pub visible: bool,
+        pub alpha: f64,
+        pub ignores_mouse: bool,
+        pub is_key: bool,
+    }
+
+    /// Main screen `visibleFrame` origin (Dock/menu-bar aware), for harness placement checks.
+    pub fn main_screen_visible_origin() -> Option<(f64, f64)> {
+        let mtm = MainThreadMarker::new()?;
+        let screen = objc2_app_kit::NSScreen::mainScreen(mtm)?;
+        let frame = screen.visibleFrame();
+        Some((frame.origin.x, frame.origin.y))
+    }
+
+    /// Deactivates Glance if a synthetic event or a background Settings open activated it.
+    pub fn deactivate_glance() {
+        if let Some(mtm) = MainThreadMarker::new() {
+            NSApplication::sharedApplication(mtm).deactivate();
+        }
+    }
+
+    /// Reads the overlay window's frame/visibility/alpha/input state. `None` when parked.
+    pub fn overlay_window_status(window_number: Option<u32>) -> Option<OverlayWindowStatus> {
+        let mtm = MainThreadMarker::new()?;
+        let window = resolve_window(mtm, window_number)?;
+        Some(OverlayWindowStatus {
+            frame: frame_rect(&window),
+            visible: window.isVisible(),
+            alpha: window.alphaValue(),
+            ignores_mouse: window.ignoresMouseEvents(),
+            is_key: window.isKeyWindow(),
+        })
+    }
+
+    /// Synthetic in-process mouse event kinds used by the live E2E harness.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum OverlayMouseKind {
+        Moved,
+        Entered,
+        Exited,
+        Down,
+        Up,
+        Dragged,
+    }
+
+    fn event_type(kind: OverlayMouseKind) -> NSEventType {
+        match kind {
+            OverlayMouseKind::Moved => NSEventType::MouseMoved,
+            OverlayMouseKind::Entered => NSEventType::MouseEntered,
+            OverlayMouseKind::Exited => NSEventType::MouseExited,
+            OverlayMouseKind::Down => NSEventType::LeftMouseDown,
+            OverlayMouseKind::Up => NSEventType::LeftMouseUp,
+            OverlayMouseKind::Dragged => NSEventType::LeftMouseDragged,
+        }
+    }
+
+    /// Delivers a synthesized `NSEvent` to the overlay's content view in process.
+    ///
+    /// This never posts to the global event stream and never moves the real cursor; the event
+    /// exists only inside this process, exactly as a test harness would hand it to AppKit.
+    pub fn send_overlay_mouse(
+        window_number: Option<u32>,
+        kind: OverlayMouseKind,
+        x: f64,
+        y: f64,
+        clicks: isize,
+    ) -> bool {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        let Some(window) = resolve_window(mtm, window_number) else {
+            return false;
+        };
+        let Some(view) = window.contentView() else {
+            return false;
+        };
+        let height = view.bounds().size.height;
+        let location = NSPoint::new(x, if view.isFlipped() { y } else { height - y });
+        let event = match kind {
+            OverlayMouseKind::Entered | OverlayMouseKind::Exited => {
+                // Tracking events must use AppKit's enter/exit factory; `mouseEventWithType:`
+                // raises NSException for these event types.
+                // SAFETY: type is a valid enter/exit type and the remaining arguments are the
+                // documented neutral values; the returned event is retained for this call.
+                unsafe {
+                    NSEvent::enterExitEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_trackingNumber_userData(
+                        event_type(kind),
+                        location,
+                        NSEventModifierFlags::empty(),
+                        0.0,
+                        window.windowNumber(),
+                        None,
+                        0,
+                        0,
+                        std::ptr::null_mut(),
+                    )
+                }
+            }
+            _ => NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+                event_type(kind),
+                location,
+                NSEventModifierFlags::empty(),
+                0.0,
+                window.windowNumber(),
+                None,
+                0,
+                clicks.max(1),
+                1.0,
+            ),
+        };
+        let Some(event) = event else {
+            return false;
+        };
+        let event = &*event;
+        // SAFETY: `event` is a live NSEvent and `view` is the overlay content view; the
+        // responder methods take one object argument and return void.
+        unsafe {
+            let _: () = match kind {
+                OverlayMouseKind::Moved => objc2::msg_send![&view, mouseMoved: event],
+                OverlayMouseKind::Entered => objc2::msg_send![&view, mouseEntered: event],
+                OverlayMouseKind::Exited => objc2::msg_send![&view, mouseExited: event],
+                OverlayMouseKind::Down => objc2::msg_send![&view, mouseDown: event],
+                OverlayMouseKind::Up => objc2::msg_send![&view, mouseUp: event],
+                OverlayMouseKind::Dragged => objc2::msg_send![&view, mouseDragged: event],
+            };
+        }
+        true
+    }
+
+    /// Modifiers for a synthesized overlay key event.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct OverlayKeyModifiers {
+        pub command: bool,
+        pub shift: bool,
+        pub alt: bool,
+        pub ctrl: bool,
+    }
+
+    /// Schedules a synthetic mouse event on the main queue, after the current overlay state
+    /// borrow is released. Tracking callbacks (`mouseEntered:`/`mouseExited:`) must never run
+    /// re-entrantly inside a state update; AppKit would otherwise re-enter Rune's state borrow.
+    pub fn schedule_overlay_mouse(
+        window_number: Option<u32>,
+        kind: OverlayMouseKind,
+        x: f64,
+        y: f64,
+        clicks: isize,
+    ) {
+        let Some(_mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let block = RcBlock::new(move || {
+            let _ = send_overlay_mouse(window_number, kind, x, y, clicks);
+        });
+        // SAFETY: the main NSOperationQueue is process-wide and the block is a valid
+        // `block2` closure; AppKit copies it for the queued operation.
+        unsafe { NSOperationQueue::mainQueue().addOperationWithBlock(&block) };
+    }
+
+    /// Delivers a synthesized key event to the overlay content view in process.
+    pub fn send_overlay_key(
+        window_number: Option<u32>,
+        key_code: u16,
+        characters: &str,
+        modifiers: OverlayKeyModifiers,
+        down: bool,
+    ) -> bool {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        let Some(window) = resolve_window(mtm, window_number) else {
+            return false;
+        };
+        let Some(view) = window.contentView() else {
+            return false;
+        };
+        let mut flags = NSEventModifierFlags::empty();
+        if modifiers.command {
+            flags |= NSEventModifierFlags::Command;
+        }
+        if modifiers.shift {
+            flags |= NSEventModifierFlags::Shift;
+        }
+        if modifiers.alt {
+            flags |= NSEventModifierFlags::Option;
+        }
+        if modifiers.ctrl {
+            flags |= NSEventModifierFlags::Control;
+        }
+        let text = NSString::from_str(characters);
+        let Some(event) = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            if down { NSEventType::KeyDown } else { NSEventType::KeyUp },
+            NSPoint::new(0.0, 0.0),
+            flags,
+            0.0,
+            window.windowNumber(),
+            None,
+            &text,
+            &text,
+            false,
+            key_code,
+        ) else {
+            return false;
+        };
+        let event = &*event;
+        // SAFETY: `event` is a live NSEvent and `view` is the overlay content view; keyDown:/
+        // keyUp: take one object argument and return void.
+        unsafe {
+            let _: () = if down {
+                objc2::msg_send![&view, keyDown: event]
+            } else {
+                objc2::msg_send![&view, keyUp: event]
+            };
+        }
+        true
     }
 
     /// The overlay's content view, the object AppKit asks `acceptsFirstMouse:`.
@@ -183,9 +407,87 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 pub use imp::{
-    enable_settings_window_movement, enable_window_movement, move_window_by,
-    overlay_first_mouse_pinned, pin_overlay_first_mouse, window_frame, window_movement_flags,
+    OverlayKeyModifiers, OverlayMouseKind, OverlayWindowStatus, deactivate_glance,
+    enable_settings_window_movement, enable_window_movement, main_screen_visible_origin,
+    move_window_by, overlay_first_mouse_pinned, overlay_window_status, pin_overlay_first_mouse,
+    schedule_overlay_mouse, send_overlay_key, send_overlay_mouse, window_frame,
+    window_movement_flags,
 };
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OverlayWindowStatus {
+    pub frame: (f64, f64, f64, f64),
+    pub visible: bool,
+    pub alpha: f64,
+    pub ignores_mouse: bool,
+    pub is_key: bool,
+}
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayMouseKind {
+    Moved,
+    Entered,
+    Exited,
+    Down,
+    Up,
+    Dragged,
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn deactivate_glance() {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn main_screen_visible_origin() -> Option<(f64, f64)> {
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn overlay_window_status(_window_number: Option<u32>) -> Option<OverlayWindowStatus> {
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn send_overlay_mouse(
+    _window_number: Option<u32>,
+    _kind: OverlayMouseKind,
+    _x: f64,
+    _y: f64,
+    _clicks: isize,
+) -> bool {
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OverlayKeyModifiers {
+    pub command: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub ctrl: bool,
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn schedule_overlay_mouse(
+    _window_number: Option<u32>,
+    _kind: OverlayMouseKind,
+    _x: f64,
+    _y: f64,
+    _clicks: isize,
+) {
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn send_overlay_key(
+    _window_number: Option<u32>,
+    _key_code: u16,
+    _characters: &str,
+    _modifiers: OverlayKeyModifiers,
+    _down: bool,
+) -> bool {
+    false
+}
 
 #[cfg(not(target_os = "macos"))]
 pub fn enable_settings_window_movement(_window_number: Option<u32>) -> bool {

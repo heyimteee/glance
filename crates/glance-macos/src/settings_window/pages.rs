@@ -19,6 +19,7 @@ use glance_core::telemetry::V1MemoryCeilings;
 use glance_core::settings::StatusTone;
 use glance_core::telemetry::BudgetHealth;
 
+use super::theme::RgbColor;
 use super::{SettingsSession, SettingsWindowController, theme, views};
 
 pub struct GeneralPane {
@@ -31,6 +32,7 @@ pub struct GeneralPane {
     pub motion_control: Retained<NSSegmentedControl>,
     pub motion_value: Retained<views::ThemedLabel>,
     pub preview: Retained<NSButton>,
+    pub motion_preview: Retained<views::NotchPreview>,
     pub motion_caption: Retained<views::ThemedLabel>,
     pub capture: Retained<views::ToggleView>,
     pub menubar: Retained<views::ToggleView>,
@@ -113,6 +115,7 @@ pub fn build_general(
         controller,
         objc2::sel!(displayChanged:),
     );
+    views::set_identifier(&display_popup, "display");
     display_popup
         .widthAnchor()
         .constraintGreaterThanOrEqualToConstant(210.0)
@@ -136,6 +139,7 @@ pub fn build_general(
         controller,
         objc2::sel!(autoSwitchChanged:),
     );
+    views::set_identifier(&auto_switch, "auto-switch");
     display_stack.addArrangedSubview(&views::setting_row(
         mtm,
         "Auto-Switch Display",
@@ -159,6 +163,7 @@ pub fn build_general(
         controller,
         objc2::sel!(fullscreenChanged:),
     );
+    views::set_identifier(&fullscreen, "fullscreen");
     display_stack.addArrangedSubview(&views::setting_row(
         mtm,
         "Full-Screen Auto-Hide",
@@ -185,6 +190,7 @@ pub fn build_general(
         controller,
         objc2::sel!(hoverDec:),
     );
+    views::set_identifier(&hover_dec, "hover-dec");
     hover_control.addArrangedSubview(&hover_dec);
     let slider = NSSlider::new(mtm);
     slider.setMinValue(0.0);
@@ -192,7 +198,8 @@ pub fn build_general(
     slider.setDoubleValue(cfg.hover_delay_ms as f64);
     slider.setContinuous(true);
     slider.setControlSize(objc2_app_kit::NSControlSize::Small);
-    slider.setTrackFillColor(Some(&theme::palette().accent.color()));
+    slider.setTrackFillColor(Some(&theme::palette().accent_ink.color()));
+    views::set_identifier(&slider, "hover-slider");
     slider
         .heightAnchor()
         .constraintEqualToConstant(20.0)
@@ -247,6 +254,7 @@ pub fn build_general(
         controller,
         objc2::sel!(hoverInc:),
     );
+    views::set_identifier(&hover_inc, "hover-inc");
     hover_control.addArrangedSubview(&hover_inc);
     hover_control.addArrangedSubview(&hover_value_host);
     timing_stack.addArrangedSubview(&views::setting_row(
@@ -275,6 +283,7 @@ pub fn build_general(
         controller,
         objc2::sel!(dormantChanged:),
     );
+    views::set_identifier(&dormant, "dormant-timeout");
     timing_stack.addArrangedSubview(&views::setting_row(
         mtm,
         "Deep Dormant Timeout",
@@ -298,7 +307,9 @@ pub fn build_general(
         controller,
         objc2::sel!(motionChanged:),
     );
+    views::set_identifier(&motion_control, "motion-speed");
     let preview = views::preview_button(mtm, controller, objc2::sel!(previewChanged:));
+    views::set_identifier(&preview, "motion-preview");
     focus_chain.push(Retained::into_super(Retained::into_super(
         motion_control.clone(),
     )));
@@ -337,10 +348,15 @@ pub fn build_general(
     let motion_row = views::hstack(mtm, 6.0);
     motion_row.addArrangedSubview(&motion_control);
     motion_row.addArrangedSubview(&motion_value_host);
+    let motion_preview = views::NotchPreview::new(mtm);
+    let preview_row = views::hstack(mtm, 8.0);
+    preview_row.addArrangedSubview(&motion_preview);
+    preview_row.addArrangedSubview(&views::spacer(mtm));
+    preview_row.addArrangedSubview(&preview);
     let motion_cluster = views::vstack(mtm, 4.0);
     motion_cluster.setAlignment(NSLayoutAttribute::Trailing);
     motion_cluster.addArrangedSubview(&motion_row);
-    motion_cluster.addArrangedSubview(&preview);
+    motion_cluster.addArrangedSubview(&preview_row);
     let motion_caption = views::text(
         mtm,
         motion.caption,
@@ -371,6 +387,7 @@ pub fn build_general(
         controller,
         objc2::sel!(captureChanged:),
     );
+    views::set_identifier(&capture, "exclude-capture");
     privacy_stack.addArrangedSubview(&views::setting_row(
         mtm,
         "Exclude from Screen Capture",
@@ -389,6 +406,7 @@ pub fn build_general(
         controller,
         objc2::sel!(menubarChanged:),
     );
+    views::set_identifier(&menubar, "menu-bar-icon");
     privacy_stack.addArrangedSubview(&views::setting_row(
         mtm,
         "Show Menu Bar Icon",
@@ -413,6 +431,7 @@ pub fn build_general(
             motion_control,
             motion_value,
             preview,
+            motion_preview,
             motion_caption,
             capture,
             menubar,
@@ -481,6 +500,7 @@ pub fn build_media(
         controller,
         objc2::sel!(mediaRemoteChanged:),
     );
+    views::set_identifier(&media_switch, "media-remote");
     media_stack.addArrangedSubview(&views::setting_row(
         mtm,
         "Browser & System Media",
@@ -513,6 +533,7 @@ pub fn build_media(
         controller,
         objc2::sel!(calendarChanged:),
     );
+    views::set_identifier(&calendar_switch, "calendar-enabled");
     calendar_stack.addArrangedSubview(&views::setting_row(
         mtm,
         "Today’s Schedule & Reminders",
@@ -535,6 +556,7 @@ pub fn build_media(
         controller,
         objc2::sel!(calendarCta:),
     );
+    views::set_identifier(&manage, "calendar-cta");
     if matches!(
         calendar.call_to_action,
         glance_core::settings::CalendarCallToAction::Hidden
@@ -565,6 +587,20 @@ pub fn build_media(
     );
     page.addArrangedSubview(&calendar_note);
 
+    let mut focus_chain = vec![
+        Retained::into_super(Retained::into_super(Retained::into_super(
+            media_switch.clone(),
+        ))),
+        Retained::into_super(Retained::into_super(Retained::into_super(
+            calendar_switch.clone(),
+        ))),
+    ];
+    if !matches!(
+        calendar.call_to_action,
+        glance_core::settings::CalendarCallToAction::Hidden
+    ) {
+        focus_chain.push(Retained::into_super(Retained::into_super(manage.clone())));
+    }
     let view = page_document(mtm, &page);
     (
         view,
@@ -575,10 +611,7 @@ pub fn build_media(
             auth_chip,
             calendar_cta: manage,
             calendar_note,
-            focus_chain: vec![
-                Retained::into_super(Retained::into_super(Retained::into_super(media_switch))),
-                Retained::into_super(Retained::into_super(Retained::into_super(calendar_switch))),
-            ],
+            focus_chain,
         },
     )
 }
@@ -726,6 +759,7 @@ pub fn build_memory(
         theme::Ink::Tertiary,
     );
     let refresh = views::push_button(mtm, "Refresh", controller, objc2::sel!(refreshMemory:));
+    views::set_identifier(&refresh, "refresh-memory");
     header_row.addArrangedSubview(&breakdown_header);
     header_row.addArrangedSubview(&views::spacer(mtm));
     header_row.addArrangedSubview(&updated);
@@ -823,6 +857,7 @@ pub fn build_memory(
         objc2::sel!(trimAndPark:),
         "Frees cached memory and parks the driver. Glance reopens instantly.",
     );
+    views::set_identifier(&park_button, "trim-park");
     footer.addArrangedSubview(&footer_left);
     footer.addArrangedSubview(&views::spacer(mtm));
     footer.addArrangedSubview(&park);
@@ -835,6 +870,10 @@ pub fn build_memory(
         .unwrap_or(1);
     views::set_ledger_active(&ledger.dots, &ledger.labels, active_ledger);
 
+    let focus_chain: Vec<Retained<NSView>> = vec![
+        Retained::into_super(Retained::into_super(refresh.clone())),
+        Retained::into_super(Retained::into_super(park_button.clone())),
+    ];
     let view = page_document(mtm, &page);
     (
         view,
@@ -859,7 +898,7 @@ pub fn build_memory(
             park_button,
             ledger_dots: ledger.dots,
             ledger_labels: ledger.labels,
-            focus_chain: Vec::new(),
+            focus_chain,
         },
     )
 }

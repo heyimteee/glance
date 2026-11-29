@@ -16,8 +16,11 @@ glance-macos = { path = "../glance-macos" }
 glance-ui = { path = "../glance-ui" }
 procwatch = { workspace = true }
 rune = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
+glance-e2e = { path = "../glance-e2e" }
 image = { workspace = true }
 serde_json = { workspace = true }
 

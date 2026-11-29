@@ -349,15 +349,32 @@ fn notch_surfaces_are_flat_near_black_and_meet_wcag_aa() {
     }
 
     let lum = |c: Color| relative_luminance(c);
-    assert!(lum(notch::surface_well()) < lum(notch::canvas_bg()));
+    // The seek trough is a state-conveying boundary; it must sit above the canvas and clear
+    // 3:1, not disappear into it.
+    assert!(lum(notch::surface_well()) > lum(notch::canvas_bg()));
+    let trough_ratio = glance_core::contrast::contrast_ratio(
+        glance_core::contrast::Srgba::new(
+            theme::to_srgb(notch::surface_well()).r,
+            theme::to_srgb(notch::surface_well()).g,
+            theme::to_srgb(notch::surface_well()).b,
+            1.0,
+        ),
+        glance_core::contrast::Srgba::new(
+            theme::to_srgb(notch::canvas_bg()).r,
+            theme::to_srgb(notch::canvas_bg()).g,
+            theme::to_srgb(notch::canvas_bg()).b,
+            1.0,
+        ),
+    );
+    assert!(trough_ratio >= 3.0, "seek trough is {trough_ratio:.2}:1");
     assert!(lum(notch::canvas_bg()) < lum(notch::surface_card()));
     assert!(lum(notch::surface_card()) < lum(notch::surface_raised()));
 
+    // No text is rendered on the seek trough; it is a non-text boundary (asserted above).
     for (surface_name, surface) in [
         ("canvas", notch::canvas_bg()),
         ("card", notch::surface_card()),
         ("raised", notch::surface_raised()),
-        ("well", notch::surface_well()),
     ] {
         for (ink_name, ink) in [
             ("primary", notch::ink_primary()),
@@ -494,8 +511,8 @@ fn compact_media_time_style_uses_the_shared_spectrum_height_and_paused_ink() {
     assert_eq!(style.bar_color, theme::to_srgb(theme::notch::accent()));
     assert_eq!(
         style.paused_bar_color,
-        theme::to_srgb(theme::notch::ink_tertiary().alpha(0.70)),
-        "paused bars use ink_tertiary at alpha 0.70"
+        theme::to_srgb(theme::notch::ink_tertiary().alpha(theme::notch::PAUSED_BAR_ALPHA)),
+        "paused bars use ink_tertiary at the accessible paused alpha"
     );
     assert_eq!(style.bar_width, 2.5);
     assert_eq!(style.bar_stride, 4.5);

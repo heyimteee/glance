@@ -720,13 +720,21 @@ impl NotchMachine {
     }
 
     fn on_select_tab(&mut self, tab: NotchTab) -> Effects<PlatformCommand> {
+        let leaving_shelf = self.active_tab == NotchTab::Shelf && tab != NotchTab::Shelf;
         self.active_tab = tab;
+        let mut effects = if leaving_shelf {
+            // The Shelf is the notch's only keyboard mode: returning to Home hands the keys
+            // back to the app underneath without collapsing the notch.
+            Effects::one(PlatformCommand::ReleaseOverlayKeys)
+        } else {
+            Effects::none()
+        };
         if !self.is_expanded() || tab != NotchTab::Shelf {
-            return Effects::none();
+            return effects;
         }
         // The Shelf is the notch's only keyboard mode. Re-clicking its active tab requests the
         // keys again, so a collapse/re-expand does not need a second click to type.
-        let mut effects = Effects::one(PlatformCommand::RequestOverlayKeys);
+        effects.push(PlatformCommand::RequestOverlayKeys);
         effects.extend(self.shelf.on_tab_activated());
         effects.extend(self.shelf.request_visible_thumbnails());
         effects
@@ -864,6 +872,8 @@ impl NotchMachine {
         self.phase = NotchPhase::DeepDormant;
         let _ = self.shelf.clear_thumbnails();
         self.media.on_deep_dormant();
+        effects.extend(self.media.cancel_pause_grace());
+        effects.extend(self.battery.dismiss_alert());
         effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
         effects.extend(self.unregister_shelf_paste_shortcut());
         effects.push(PlatformCommand::ReleaseOverlayKeys);
@@ -888,10 +898,20 @@ impl NotchMachine {
             }
         }
         if !pointer_inside {
+            // A tracker reset that reports the cursor outside an already-expanded notch is the
+            // same fact a pointer-left event carries: release the scoped chord and run the
+            // normal collapse grace. Otherwise the chord would outlive real pointer presence.
+            if self.phase == NotchPhase::ExpandedNotch {
+                self.hovered = false;
+                effects.extend(self.sync_shelf_paste_shortcut());
+                effects.extend(self.maybe_schedule_collapse());
+                return effects;
+            }
             // The cursor was outside when tracking resumed, so there is nothing to leave; a
             // surface warmed for an entry the monitor missed must not stay hidden-but-live.
             self.dismissed = false;
             effects.extend(self.park_prewarmed_surface());
+            effects.extend(self.sync_shelf_paste_shortcut());
             return effects;
         }
         if self.dismissed
@@ -901,6 +921,7 @@ impl NotchMachine {
             || self.is_fullscreen_auto_hidden()
             || !self.phase.is_dormant()
         {
+            effects.extend(self.sync_shelf_paste_shortcut());
             return effects;
         }
         // A parked cursor synthesizes an entry after a short debounce; warm the surface now so
@@ -911,6 +932,7 @@ impl NotchMachine {
         // recovered; the supervisor throttles/dedups the probe while the helper runs.
         effects.push(PlatformCommand::ProbeMediaNowPlaying);
         effects.extend(self.arm_synthetic_hover());
+        effects.extend(self.sync_shelf_paste_shortcut());
         effects
     }
 
@@ -1426,14 +1448,10 @@ impl NotchMachine {
 
     fn on_media_playback_updated(&mut self, track: MediaTrack) -> Effects<PlatformCommand> {
         let prev_alert = self.battery.has_active_alert();
-        let prev_auto_hidden = self.is_fullscreen_auto_hidden();
         let (desired_active, mut effects) =
             self.media.on_playback_updated(track, self.media_active);
-        let active_changed = self.media_active != desired_active;
         self.media_active = desired_active;
-        if active_changed || self.is_fullscreen_auto_hidden() != prev_auto_hidden {
-            effects.extend(self.reconcile_live_activity(prev_alert));
-        }
+        effects.extend(self.reconcile_live_activity(prev_alert));
         effects
     }
 
@@ -1444,43 +1462,31 @@ impl NotchMachine {
         receipt_latency_secs: f64,
     ) -> Effects<PlatformCommand> {
         let prev_alert = self.battery.has_active_alert();
-        let prev_auto_hidden = self.is_fullscreen_auto_hidden();
         let (desired_active, mut effects) = self.media.on_playback_observed(
             track,
             measured_age_secs,
             receipt_latency_secs,
             self.media_active,
         );
-        let active_changed = self.media_active != desired_active;
         self.media_active = desired_active;
-        if active_changed || self.is_fullscreen_auto_hidden() != prev_auto_hidden {
-            effects.extend(self.reconcile_live_activity(prev_alert));
-        }
+        effects.extend(self.reconcile_live_activity(prev_alert));
         effects
     }
 
     fn on_media_playback_cleared(&mut self) -> Effects<PlatformCommand> {
         let prev_alert = self.battery.has_active_alert();
-        let prev_auto_hidden = self.is_fullscreen_auto_hidden();
         let mut effects = self.media.on_playback_cleared();
-        let active_changed = self.media_active;
         self.media_active = false;
-        if active_changed || self.is_fullscreen_auto_hidden() != prev_auto_hidden {
-            effects.extend(self.reconcile_live_activity(prev_alert));
-        }
+        effects.extend(self.reconcile_live_activity(prev_alert));
         effects
     }
 
     fn on_media_source_cleared(&mut self, provider: MediaProvider) -> Effects<PlatformCommand> {
         let prev_alert = self.battery.has_active_alert();
-        let prev_auto_hidden = self.is_fullscreen_auto_hidden();
         let (desired_active, mut effects) =
             self.media.on_source_cleared(provider, self.media_active);
-        let active_changed = self.media_active != desired_active;
         self.media_active = desired_active;
-        if active_changed || self.is_fullscreen_auto_hidden() != prev_auto_hidden {
-            effects.extend(self.reconcile_live_activity(prev_alert));
-        }
+        effects.extend(self.reconcile_live_activity(prev_alert));
         effects
     }
 
@@ -1494,20 +1500,13 @@ impl NotchMachine {
         now_secs: f64,
     ) -> Effects<PlatformCommand> {
         let prev_alert = self.battery.has_active_alert();
-        let prev_auto_hidden = self.is_fullscreen_auto_hidden();
         let (desired_active, mut effects) =
             self.media
                 .on_transport(command, now_secs, self.media_active);
-        let mut active_changed = false;
-        if let Some(active) = desired_active
-            && self.media_active != active
-        {
+        if let Some(active) = desired_active {
             self.media_active = active;
-            active_changed = true;
         }
-        if active_changed || self.is_fullscreen_auto_hidden() != prev_auto_hidden {
-            effects.extend(self.reconcile_live_activity(prev_alert));
-        }
+        effects.extend(self.reconcile_live_activity(prev_alert));
         effects
     }
 
@@ -1536,7 +1535,11 @@ impl NotchMachine {
 
     fn reconcile_live_activity(&mut self, prev_alert: bool) -> Effects<PlatformCommand> {
         if self.display_suspended {
-            return Effects::none();
+            // A suspended notch has no surface to show a transient on. Drop the alert and its
+            // dismiss timer instead of waking a display-less app for them.
+            let mut effects = self.battery.dismiss_alert();
+            effects.extend(self.media.cancel_pause_grace());
+            return effects;
         }
         if self.should_show_compact_pill() {
             match self.phase {
@@ -1552,12 +1555,19 @@ impl NotchMachine {
                 NotchPhase::ExpandedNotch => Effects::none(),
             }
         } else {
-            match self.phase {
-                NotchPhase::CompactPill => self.enter_warm_dormant(),
-                NotchPhase::WarmDormant | NotchPhase::DeepDormant | NotchPhase::ExpandedNotch => {
-                    Effects::none()
-                }
+            // Nothing is visible and no automatic reveal can happen: a pause grace would only
+            // wake the app for a transition it cannot show.
+            let mut effects = if self.phase != NotchPhase::ExpandedNotch {
+                let mut effects = self.media.cancel_pause_grace();
+                effects.extend(self.battery.dismiss_alert());
+                effects
+            } else {
+                Effects::none()
+            };
+            if self.phase == NotchPhase::CompactPill {
+                effects.extend(self.enter_warm_dormant());
             }
+            effects
         }
     }
 
@@ -1962,6 +1972,8 @@ impl NotchMachine {
         self.gpu_released = true;
         let _ = self.shelf.clear_thumbnails();
         self.media.on_deep_dormant();
+        effects.extend(self.media.cancel_pause_grace());
+        effects.extend(self.battery.dismiss_alert());
         if reset_overlay_input {
             effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
         }

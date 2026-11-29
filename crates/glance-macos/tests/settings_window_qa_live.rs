@@ -116,6 +116,7 @@ fn main() {
         }),
         on_close: Arc::new(|| eprintln!("settings_window_qa_live: CLOSED")),
     };
+    settings_window::qa_set_bottom_left(true);
     let status = settings_window::open_or_focus(request, true, None).expect("open native settings");
     NSRunningApplication::currentApplication()
         .activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);

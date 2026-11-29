@@ -15,6 +15,7 @@ pub mod media;
 pub mod media_adapter;
 pub mod media_time;
 pub mod memory;
+pub mod objc_guard;
 pub mod pasteboard;
 pub mod quicklook;
 pub mod settings_window;

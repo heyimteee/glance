@@ -810,7 +810,7 @@ fn selecting_a_row_uses_the_monochrome_accent_hairline_and_clears_paste_highligh
     };
     assert_eq!(
         border(&rt, &beta),
-        Some(theme::notch::accent().alpha(0.72)),
+        Some(theme::notch::accent().alpha(theme::notch::TILE_HIGHLIGHTED_BORDER_ALPHA)),
         "newly pasted rows use the stronger accent hairline"
     );
 
@@ -826,7 +826,7 @@ fn selecting_a_row_uses_the_monochrome_accent_hairline_and_clears_paste_highligh
     );
     assert_eq!(
         border(&rt, &beta),
-        Some(theme::notch::accent().alpha(0.45)),
+        Some(theme::notch::accent().alpha(theme::notch::TILE_SELECTED_BORDER_ALPHA)),
         "the selected row settles to the quiet accent hairline"
     );
     assert_eq!(
@@ -887,12 +887,12 @@ fn cmd_and_shift_clicks_build_an_ordered_selection_and_show_the_count() {
     assert_eq!(count.text.as_deref(), Some("2 selected"));
     assert_eq!(
         border(&rt, &ids[0]),
-        Some(theme::notch::accent().alpha(0.45)),
+        Some(theme::notch::accent().alpha(theme::notch::TILE_SELECTED_BORDER_ALPHA)),
         "every selected tile keeps the selected hairline"
     );
     assert_eq!(
         border(&rt, &ids[2]),
-        Some(theme::notch::accent().alpha(0.45))
+        Some(theme::notch::accent().alpha(theme::notch::TILE_SELECTED_BORDER_ALPHA))
     );
     assert_eq!(
         border(&rt, &ids[1]),
