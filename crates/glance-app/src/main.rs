@@ -2288,6 +2288,7 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
     #[cfg(target_os = "macos")]
     if harness_active("release-gate")
         || harness_active("settings-soak")
+        || harness_active("cold-open")
         || std::env::var_os("GLANCE_SETTINGS_QA_DIR").is_some()
         || std::env::var_os("GLANCE_RELEASE_GATE").is_some()
         || std::env::var_os("GLANCE_GATE_MODE").is_some()
