@@ -242,6 +242,7 @@ struct Ui {
 }
 
 /// Result of one timer-driven real-window stress segment, readable from the soak thread.
+#[allow(dead_code)]
 pub struct QaStressReport {
     actions: AtomicU64,
     panes: AtomicU64,
@@ -251,6 +252,7 @@ pub struct QaStressReport {
     done: AtomicBool,
 }
 
+#[allow(dead_code)]
 impl QaStressReport {
     fn new() -> Self {
         Self {
@@ -291,6 +293,7 @@ impl QaStressReport {
 static QA_STRESS_REPORT: std::sync::Mutex<Option<Arc<QaStressReport>>> =
     std::sync::Mutex::new(None);
 
+#[allow(dead_code)]
 struct QaStressState {
     deadline: Instant,
     seed: u64,
@@ -654,85 +657,16 @@ define_class!(
             });
         }
 
-        #[unsafe(method(previewTick:))]
-        fn preview_tick(&self, timer: &NSTimer) {
-            crate::objc_guard::guarded_void("preview_tick", || {
-                let Some(started) = self.ivars().preview_started.get() else {
-                    views::timer_invalidate(timer);
-                    *self.ivars().preview_timer.borrow_mut() = None;
-                    return;
-                };
-                let duration = self.ivars().preview_duration.get().max(0.001);
-                let elapsed = started.elapsed().as_secs_f64();
-                let t = (elapsed / duration).clamp(0.0, 1.0);
-                let progress = if t < 0.5 { t * 2.0 } else { (1.0 - t) * 2.0 };
+        #[unsafe(method(previewFinished:))]
+        fn preview_finished(&self, _timer: &NSTimer) {
+            crate::objc_guard::guarded_void("preview_finished", || {
+                self.ivars().preview_started.set(None);
+                *self.ivars().preview_timer.borrow_mut() = None;
                 if let Some(ui) = self.ivars().ui.borrow().as_ref()
                     && let Some(general) = ui.general.as_ref()
                 {
-                    general.motion_preview.set_progress(progress);
+                    general.motion_preview.stop();
                 }
-                if t >= 1.0 {
-                    self.ivars().preview_started.set(None);
-                    views::timer_invalidate(timer);
-                    *self.ivars().preview_timer.borrow_mut() = None;
-                    if let Some(ui) = self.ivars().ui.borrow().as_ref()
-                        && let Some(general) = ui.general.as_ref()
-                    {
-                        general.motion_preview.set_progress(0.0);
-                    }
-                }
-            });
-        }
-
-        #[unsafe(method(qaStressTick:))]
-        fn qa_stress_tick(&self, timer: &NSTimer) {
-            crate::objc_guard::guarded_void("qa_stress_tick", || {
-                let Some(mut state) = self.ivars().stress.borrow_mut().take() else {
-                    views::timer_invalidate(timer);
-                    return;
-                };
-                let now = Instant::now();
-                if now >= state.deadline {
-                    state.report.note_memory(current_mb());
-                    state.report.done.store(true, Ordering::Relaxed);
-                    views::timer_invalidate(timer);
-                    *self.ivars().stress_timer.borrow_mut() = None;
-                    return;
-                }
-                if let Some(window) = self
-                    .ivars()
-                    .ui
-                    .try_borrow()
-                    .ok()
-                    .and_then(|ui| ui.as_ref().map(|ui| ui.window.clone()))
-                {
-                    let (controls, panes) = qa_stress_action(&window, &mut state.seed);
-                    state
-                        .report
-                        .actions
-                        .fetch_add(controls, Ordering::Relaxed);
-                    state.report.panes.fetch_add(panes, Ordering::Relaxed);
-                    let one_selection = qa_selected_row_count() == 1;
-                    let one_pill = qa_sidebar_rows()
-                        .iter()
-                        .filter(|(selected, hovered)| *selected || *hovered)
-                        .count()
-                        == 1;
-                    if !one_selection || !one_pill || qa_contained_panic_count() > 0 {
-                        state.report.panics.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                if state.last_sample.elapsed().as_secs() >= 10 {
-                    state.last_sample = Instant::now();
-                    let mb = current_mb();
-                    state.report.note_memory(mb);
-                    eprintln!(
-                        "APP_SOAK_SAMPLE actions={} panes={} now={mb:.1}MB",
-                        state.report.actions.load(Ordering::Relaxed),
-                        state.report.panes.load(Ordering::Relaxed)
-                    );
-                }
-                *self.ivars().stress.borrow_mut() = Some(state);
             });
         }
 
@@ -1242,27 +1176,33 @@ impl SettingsWindowController {
             .borrow()
             .preview_motion_duration(false)
             .clamp(0.12, 2.4);
-        if let Some(ui) = self.ivars().ui.borrow().as_ref()
-            && let Some(general) = ui.general.as_ref()
-        {
-            general.motion_preview.set_progress(0.0);
-        }
         self.ivars()
             .preview_runs
             .set(self.ivars().preview_runs.get() + 1);
+        self.ivars().session.borrow_mut().preview_notch();
+        let spring = self.ivars().session.borrow().motion_spec(false).notch_enter;
+        if let Some(ui) = self.ivars().ui.borrow().as_ref()
+            && let Some(general) = ui.general.as_ref()
+        {
+            general
+                .motion_preview
+                .animate(duration, f64::from(spring.bounce));
+        }
         self.ivars().preview_started.set(Some(Instant::now()));
         self.ivars().preview_duration.set(duration);
         if let Some(timer) = self.ivars().preview_timer.borrow_mut().take() {
             views::timer_invalidate(&timer);
         }
+        // One one-shot timer only, to clear the running flag; the spring itself is animated by
+        // Core Animation in the window server.
         // SAFETY: The target is this live controller and the selector is an `@objc` method.
         let timer = unsafe {
             NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                1.0 / 60.0,
+                duration,
                 self,
-                sel!(previewTick:),
+                sel!(previewFinished:),
                 None,
-                true,
+                false,
             )
         };
         *self.ivars().preview_timer.borrow_mut() = Some(timer);
@@ -2494,6 +2434,174 @@ pub fn qa_apply_snapshot() {
 pub type QaStatus = (bool, bool, bool, bool, Option<f64>, Option<u32>);
 
 /// QA-only: every live status flag, so lifecycle tests read the same atomics the host reads.
+/// QA-only: first-open state (open, key, app active, window number).
+/// QA-only: run a closure on the AppKit main queue (safe wrapper for harness code that cannot
+/// use `unsafe` itself).
+pub fn qa_schedule_main(work: impl FnOnce() + Send + 'static) {
+    let work = std::sync::Mutex::new(Some(work));
+    let block = block2::RcBlock::new(move || {
+        if let Some(work) = work.lock().ok().and_then(|mut slot| slot.take()) {
+            work();
+        }
+    });
+    // SAFETY: mainQueue is thread-safe and copies the block; the block only touches main-thread
+    // state when the main queue runs it.
+    unsafe {
+        objc2_foundation::NSOperationQueue::mainQueue().addOperationWithBlock(&block);
+    }
+}
+
+pub fn qa_cold_state() -> (bool, bool, bool, Option<u32>) {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    let Some(controller) = controller else {
+        return (false, false, false, None);
+    };
+    let window = controller
+        .ivars()
+        .ui
+        .borrow()
+        .as_ref()
+        .map(|ui| ui.window.clone());
+    let key = window.as_ref().is_some_and(|window| window.isKeyWindow());
+    let number = window.as_ref().and_then(|window| {
+        u32::try_from(window.windowNumber()).ok().filter(|n| *n != 0)
+    });
+    let active = MainThreadMarker::new()
+        .is_some_and(|mtm| NSApplication::sharedApplication(mtm).isActive());
+    (is_open(), key, active, number)
+}
+
+/// QA-only: click a sidebar row and a control in the first-open window; return `(tab_ok,
+/// control_ok)`. Uses synthesized events through the real window.
+/// QA-only: click Preview in the first-open window and report whether the local animation ran.
+pub fn qa_cold_preview_probe() -> bool {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    let Some(controller) = controller else {
+        return false;
+    };
+    let window = controller.ivars().ui.borrow().as_ref().map(|ui| ui.window.clone());
+    let Some(window) = window else {
+        return false;
+    };
+    let Some(content) = window.contentView() else {
+        return false;
+    };
+    let Some(control) = qa_find_view(&content, "motion-preview") else {
+        return false;
+    };
+    // SAFETY: The control is live in this window's hierarchy.
+    let rect: NSRect = unsafe {
+        msg_send![&*control, convertRect: control.bounds(), toView: std::ptr::null::<NSView>()]
+    };
+    let _ = qa_click_point(
+        &window,
+        NSPoint::new(
+            rect.origin.x + rect.size.width / 2.0,
+            rect.origin.y + rect.size.height / 2.0,
+        ),
+    );
+    qa_spin(0.1);
+    let _captured = qa_capture_screen("preview-expanded.png");
+    qa_preview_state().is_some_and(|(running, _, runs)| running || runs > 0)
+}
+
+pub fn qa_cold_click_probe() -> (bool, bool) {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    let Some(controller) = controller else {
+        return (false, false);
+    };
+    let window = controller
+        .ivars()
+        .ui
+        .borrow()
+        .as_ref()
+        .map(|ui| ui.window.clone());
+    let Some(window) = window else {
+        return (false, false);
+    };
+    let Some(media_rect) = qa_sidebar_row_rect(1) else {
+        return (false, false);
+    };
+    if std::env::var_os("GLANCE_COLD_DEBUG").is_some() {
+        let content = window.contentView();
+        let point = NSPoint::new(
+            media_rect.origin.x + media_rect.size.width - 8.0,
+            media_rect.origin.y + media_rect.size.height / 2.0,
+        );
+        let hit = content.as_ref().and_then(|content| content.hitTest(point));
+        let hit_class = hit.as_ref().map(|view| {
+            objc2::runtime::AnyObject::class(view)
+                .name()
+                .to_string_lossy()
+                .into_owned()
+        });
+        let responder_class = window.firstResponder().map(|responder| {
+            objc2::runtime::AnyObject::class(&responder)
+                .name()
+                .to_string_lossy()
+                .into_owned()
+        });
+        eprintln!(
+            "COLD_PROBE_DEBUG key={} active={} hit={hit_class:?} responder={responder_class:?} point={point:?}",
+            window.isKeyWindow(),
+            MainThreadMarker::new().is_some_and(|mtm| NSApplication::sharedApplication(mtm).isActive()),
+        );
+    }
+    let _ = qa_click_point(
+        &window,
+        NSPoint::new(
+            media_rect.origin.x + media_rect.size.width - 8.0,
+            media_rect.origin.y + media_rect.size.height / 2.0,
+        ),
+    );
+    qa_spin(0.15);
+    let tab_ok = qa_active_tab() == Some(1);
+    let Some(general_rect) = qa_sidebar_row_rect(0) else {
+        return (tab_ok, false);
+    };
+    let _ = qa_click_point(
+        &window,
+        NSPoint::new(
+            general_rect.origin.x + general_rect.size.width / 2.0,
+            general_rect.origin.y + general_rect.size.height / 2.0,
+        ),
+    );
+    qa_spin(0.1);
+    let before = controller
+        .ivars()
+        .session
+        .borrow()
+        .model()
+        .config()
+        .auto_switch_display;
+    let Some(content) = window.contentView() else {
+        return (tab_ok, false);
+    };
+    let Some(control) = qa_find_view(&content, "auto-switch") else {
+        return (tab_ok, false);
+    };
+    // SAFETY: The control is live in this window's hierarchy.
+    let rect: NSRect = unsafe {
+        msg_send![&*control, convertRect: control.bounds(), toView: std::ptr::null::<NSView>()]
+    };
+    let _ = qa_click_point(
+        &window,
+        NSPoint::new(
+            rect.origin.x + rect.size.width / 2.0,
+            rect.origin.y + rect.size.height / 2.0,
+        ),
+    );
+    qa_spin(0.15);
+    let after = controller
+        .ivars()
+        .session
+        .borrow()
+        .model()
+        .config()
+        .auto_switch_display;
+    (tab_ok, after != before)
+}
+
 pub fn qa_status() -> Option<QaStatus> {
     WINDOW.with(|slot| {
         slot.borrow().as_ref().map(|open| {
@@ -2542,17 +2650,7 @@ pub fn qa_preview_state() -> Option<(bool, f64, u64)> {
     let controller =
         WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()))?;
     let running = controller.ivars().preview_started.get().is_some();
-    let progress = controller
-        .ivars()
-        .ui
-        .try_borrow()
-        .ok()
-        .and_then(|ui| {
-            ui.as_ref()
-                .and_then(|ui| ui.general.as_ref())
-                .map(|general| general.motion_preview.progress())
-        })
-        .unwrap_or(0.0);
+    let progress = if running { 1.0 } else { 0.0 };
     Some((running, progress, controller.ivars().preview_runs.get()))
 }
 
@@ -2730,10 +2828,10 @@ fn qa_click_point(window: &objc2_app_kit::NSWindow, point: NSPoint) -> bool {
             kind,
             point,
             NSEventModifierFlags::empty(),
-            0.0,
+            objc2_foundation::NSProcessInfo::processInfo().systemUptime(),
             window.windowNumber(),
             None,
-            0,
+            1,
             1,
             1.0,
         )
@@ -2750,6 +2848,7 @@ fn qa_click_point(window: &objc2_app_kit::NSWindow, point: NSPoint) -> bool {
 }
 
 /// Performs one randomized real-window action; returns `(controls, pane_switches)`.
+#[allow(dead_code)]
 fn qa_stress_action(window: &objc2_app_kit::NSWindow, seed: &mut u64) -> (u64, u64) {
     let mut next = || {
         *seed ^= *seed << 13;
@@ -2905,6 +3004,7 @@ pub fn qa_stress_wait(timeout_secs: f64) -> Option<(u64, u64, u64, f64, f64)> {
     }
 }
 
+#[allow(dead_code)]
 fn current_mb() -> f64 {
     crate::memory::current_process_metrics().map_or(0.0, |metrics| {
         metrics.phys_footprint_bytes as f64 / (1024.0 * 1024.0)

@@ -80,6 +80,9 @@ fn main() {
                         guard.actions.push(String::from("force-deep-dormant"));
                         guard.force_deep_dormant += 1;
                     }
+                    SettingsAction::PreviewNotch { .. } => {
+                        guard.actions.push(String::from("preview-notch"));
+                    }
                 }
             })
         }

@@ -1231,6 +1231,21 @@ fn open_or_focus_settings_from_overlay(
                         let _ = state.dispatch(PlatformEvent::ForceDeepDormant, tx);
                     });
                 }
+                SettingsAction::PreviewNotch { duration_ms } => {
+                    let preview = sink_overlay.clone();
+                    preview.update(|state, tx| {
+                        let _ = state.dispatch(PlatformEvent::ToggleNotch, tx);
+                    });
+                    let preview = sink_overlay.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_secs_f64(
+                            (duration_ms as f64 / 1000.0).clamp(0.2, 3.0),
+                        ));
+                        preview.update(|state, tx| {
+                            let _ = state.dispatch(PlatformEvent::ToggleNotch, tx);
+                        });
+                    });
+                }
             });
 
         let sampler_start = Instant::now();
@@ -2278,6 +2293,77 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
         || std::env::var_os("GLANCE_GATE_MODE").is_some()
     {
         glance_macos::settings_window::qa_set_bottom_left(true);
+    }
+
+    // Cold first-open harness: simulates choosing "Settings…" from the status-item menu while
+    // menu tracking is active, then probes the first Settings window with real clicks. The menu
+    // is opened from the main queue, not from inside a Rune/winit event callback.
+    #[cfg(target_os = "macos")]
+    if harness_active("cold-open") {
+        let cold_slot = Arc::clone(&settings_slot);
+        let cold_app = app_handle.clone();
+        if let Err(err) = std::thread::Builder::new()
+            .name("glance-cold-open".into())
+            .spawn(move || {
+                use std::sync::mpsc;
+                std::thread::sleep(Duration::from_secs(8));
+                let active_path = std::env::var_os("GLANCE_COLD_ACTIVE").is_some();
+                let (opened_tx, opened_rx) = mpsc::channel();
+                glance_macos::settings_window::qa_schedule_main(move || {
+                    if active_path {
+                        glance_macos::settings_window::qa_activate_app();
+                        std::thread::sleep(Duration::from_millis(400));
+                    }
+                    let opened = STATUS_ITEM.with(|slot| {
+                        slot.borrow()
+                            .as_ref()
+                            .is_some_and(|controller| controller.qa_open_settings_menu())
+                    });
+                    let _sent = opened_tx.send(opened);
+                });
+                println!(
+                    "COLD_OPEN_MENU opened={:?}",
+                    opened_rx.recv_timeout(Duration::from_secs(10))
+                );
+                let ready_start = Instant::now();
+                while ready_start.elapsed() < Duration::from_secs(10) {
+                    if settings_status(&cold_slot).is_some_and(|status| status.is_ready()) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                std::thread::sleep(Duration::from_secs(3));
+                let (probe_tx, probe_rx) = mpsc::channel();
+                glance_macos::settings_window::qa_schedule_main(move || {
+                    let state = glance_macos::settings_window::qa_cold_state();
+                    let clicks = glance_macos::settings_window::qa_cold_click_probe();
+                    let preview = glance_macos::settings_window::qa_cold_preview_probe();
+                    let _sent = probe_tx.send((state, clicks, preview));
+                });
+                let probe = probe_rx.recv_timeout(Duration::from_secs(10));
+                println!("COLD_OPEN_PROBE {probe:?}");
+                let pass = probe
+                    .as_ref()
+                    .is_ok_and(|(state, clicks, preview)| state.0 && clicks.0 && clicks.1 && *preview);
+                println!("COLD_OPEN_PASS {pass}");
+                if !pass {
+                    cold_app.quit();
+                    std::process::exit(3);
+                }
+                let (close_tx, close_rx) = mpsc::channel();
+                glance_macos::settings_window::qa_schedule_main(move || {
+                    glance_macos::settings_window::close_active();
+                    let _sent = close_tx.send(());
+                });
+                std::thread::sleep(Duration::from_secs(2));
+                let _closed = close_rx.recv_timeout(Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(800));
+                println!("COLD_OPEN_DONE");
+                cold_app.quit();
+            })
+        {
+            eprintln!("glance: cold-open thread failed: {err}");
+        }
     }
 
     // Real-app Settings soak: `--glance-harness=settings-soak` opens Settings through the normal

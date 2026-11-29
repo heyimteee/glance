@@ -35,10 +35,11 @@ mod imp {
     };
     use objc2_app_kit::{
         NSApplication, NSBitmapFormat, NSBitmapImageRep, NSControlStateValueOff,
-        NSControlStateValueOn, NSDeviceRGBColorSpace, NSEventModifierFlags, NSImage, NSMenu,
-        NSMenuItem, NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+        NSControlStateValueOn, NSDeviceRGBColorSpace, NSEventModifierFlags,
+        NSEventTrackingRunLoopMode, NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem,
+        NSVariableStatusItemLength,
     };
-    use objc2_foundation::{NSObject, NSSize, NSString};
+    use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRunLoop, NSSize, NSTimer, NSString};
 
     use super::{TRAY_ICON_PIXELS, TRAY_ICON_POINTS, TrayConfig};
     use crate::tray_icon_mask::MENUBAR_ICON_ALPHA_36X36;
@@ -145,6 +146,48 @@ mod imp {
         Some(image)
     }
 
+    struct QaMenuTargetIvars {
+        menu: Retained<NSMenu>,
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "GlanceQaMenuTarget"]
+        #[ivars = QaMenuTargetIvars]
+        struct QaMenuTarget;
+
+        unsafe impl NSObjectProtocol for QaMenuTarget {}
+
+        impl QaMenuTarget {
+            #[unsafe(method(qaFire:))]
+            fn qa_fire(&self, _timer: &NSTimer) {
+                let menu = &self.ivars().menu;
+                let title = NSString::from_str("Settings…");
+                let index = menu.indexOfItemWithTitle(&title);
+                if index >= 0
+                    && let Some(item) = menu.itemAtIndex(index)
+                    && let Some(target) = item.target()
+                {
+                    // SAFETY: The target is the live GlanceStatusMenuTarget stored in the menu
+                    // controller; this is the same action AppKit sends while tracking.
+                    let _: () = unsafe { msg_send![&*target, onMenuAction: &*item] };
+                }
+                menu.cancelTracking();
+            }
+        }
+    );
+
+    impl QaMenuTarget {
+        fn new(mtm: MainThreadMarker, menu: &Retained<NSMenu>) -> Retained<Self> {
+            let this = mtm.alloc().set_ivars(QaMenuTargetIvars {
+                menu: menu.clone(),
+            });
+            // SAFETY: NSObject's designated initializer on a freshly allocated subclass.
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
     /// Main-thread RAII controller owning Glance's native `NSStatusItem`, `NSMenu`, and
     /// retained Objective-C action targets.
     ///
@@ -162,6 +205,35 @@ mod imp {
     }
 
     impl StatusItemController {
+        /// QA-only: open the status menu and choose "Settings…" while menu tracking is active.
+        pub fn qa_open_settings_menu(&self) -> bool {
+            let Some(status_item) = self.status_item.as_ref() else {
+                return false;
+            };
+            let Some(button) = status_item.button(self.mtm) else {
+                return false;
+            };
+            let target = QaMenuTarget::new(self.mtm, &self.menu);
+            // SAFETY: The target is the live QA timer target and the selector is its method.
+            let timer = unsafe {
+                NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
+                    0.35,
+                    &target,
+                    sel!(qaFire:),
+                    None,
+                    false,
+                )
+            };
+            // SAFETY: `timer` is live and event tracking is the mode an open status menu uses.
+            unsafe {
+                NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSEventTrackingRunLoopMode);
+            }
+            let _ = self
+                .menu
+                .popUpMenuPositioningItem_atLocation_inView(None, NSPoint::ZERO, Some(&button));
+            true
+        }
+
         /// Creates the status menu controller and optionally attaches the `NSStatusItem`
         /// immediately when `config.visible` is `true`.
         pub fn new(
