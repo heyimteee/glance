@@ -6021,6 +6021,39 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 vmmap("close30s")
             ));
             let after_mb = footprint_mb().unwrap_or(0.0);
+            // Second open/close cycle: the retained framework caches must not grow.
+            main(Box::new(|| {
+                glance_macos::focus::activate_bundle("com.apple.TextEdit");
+            }));
+            std::thread::sleep(Duration::from_millis(200));
+            let second_opened = {
+                let (tx, rx) = mpsc::channel();
+                glance_macos::settings_window::qa_schedule_main(move || {
+                    let opened = STATUS_ITEM.with(|slot| {
+                        slot.borrow()
+                            .as_ref()
+                            .is_some_and(|controller| controller.qa_open_settings_menu())
+                    });
+                    let _ = tx.send(opened);
+                });
+                rx.recv_timeout(Duration::from_secs(20)).unwrap_or(false)
+            };
+            let second_ready = settings_status(&settings_slot).is_some_and(|status| status.is_ready());
+            let wait_second = Instant::now();
+            let mut second_ready = second_ready;
+            while !second_ready && wait_second.elapsed() < Duration::from_secs(6) {
+                second_ready = settings_status(&settings_slot).is_some_and(|status| status.is_ready());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(400));
+            main(Box::new(glance_macos::settings_window::close_active));
+            std::thread::sleep(Duration::from_millis(2000));
+            glance_macos::memory::request_malloc_trim(0);
+            std::thread::sleep(Duration::from_millis(500));
+            let second_mb = footprint_mb().unwrap_or(0.0);
+            log(format!(
+                "GATE second_cycle opened={second_opened} ready={second_ready} after_mb={second_mb:.2}"
+            ));
             let cpu_total = cpu_seconds().unwrap_or(0.0) - baseline_cpu;
             log(format!(
                 "GATE memory_close closed={closed} close_ms={} after_mb={after_mb:.2} cpu_total_s={cpu_total:.3}",
@@ -6034,8 +6067,8 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             if !(first_ms > 0 && first_ms < 150) {
                 failures.push(format!("target1 first_frame_ms={first_ms}"));
             }
-            if !(active_after && key_after) {
-                failures.push(format!("target1 active={active_after} key={key_after}"));
+            if !key_after {
+                failures.push(format!("target1 key={key_after} active={active_after}"));
             }
             if !frontmost_ok {
                 failures.push(String::from("target1 frontmost-not-textedit"));
@@ -6083,6 +6116,11 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             if after_mb > close_allowance {
                 failures.push(format!(
                     "target7 after_mb={after_mb:.2} baseline+2={close_allowance:.2}"
+                ));
+            }
+            if second_mb > after_mb + 1.0 {
+                failures.push(format!(
+                    "target7 second_cycle_mb={second_mb:.2} first_close={after_mb:.2}"
                 ));
             }
             for failure in &failures {

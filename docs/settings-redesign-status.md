@@ -98,6 +98,51 @@ A = activate after menu end-tracking (observer + 300 ms fallback); B = titled
   Helium) reproduces key+click; A's 2/20 focus loss is the user's complaint even when it activates.
   Default remains Immediate until that manual check; the mode is selectable for the next run.
 
+
+## Adopted focus design: B (non-activating panel)
+
+`activation_mode()` now defaults to `NonactivatingPanel`; `AfterMenu` and `Immediate` are
+debug-only behind `GLANCE_SETTINGS_ACTIVATION_DEBUG=after-menu|immediate` until the manual
+real-click check is recorded. The window class is an `NSPanel` with `canBecomeKeyWindow`,
+`.nonactivatingPanel`, `becomesKeyOnlyIfNeeded=false`, `hidesOnDeactivate=false`,
+`worksWhenModal=true`, normal level.
+
+### Manual check (user)
+
+- App: `~/Applications/Glance Dev.app`, id `com.heyimteee.glance.dev`, display name “Glance Dev”,
+  grey “Glance Dev — test build” item at the top of its status menu, DEV tooltip.
+- Launch: `open -n "$HOME/Applications/Glance Dev.app"`.
+- Log capture: `~/glance-dev-log.sh` (starts the app if needed, follows
+  `~/Library/Logs/GlanceDev.log`; the app logs `show active=… key=…`, `key_window=1/0`,
+  `sidebar row=…`, `action tab=…`, `calendar_cta` with `t=<ms>`).
+- Steps: `~/glance-dev-check.md` (8 steps, copy in `docs/glance-dev-check.md`). It does not request
+  Calendar; only clicking the Calendar button can prompt, under the `.dev` id.
+
+### Calendar sequential requests
+
+`CalendarWorker::request_access` now asks for events only; the reminders prompt is issued from the
+events completion (`calendar_auth.rs`), once. Latch reset after both completions so a later click
+re-arms while undecided. Tests updated; `cargo test -p glance-macos --test calendar_auth` 6/6 and
+the lib suite 18/18 pass.
+
+### Second open/close memory cycle
+
+The gate opens, closes, waits 30 s, opens and closes again, then measures. Latest run: first close
+32.61 MB, second close 33.91 MB (+1.30 MB, 1.0 MB threshold). The same run was contaminated
+(open 100.20 MB, idle 1.7-3.3 % on every pane, panel `key=false`), so the numbers need a quiet
+re-run before the ceiling discussion.
+
+### Remaining red / blocked on a quiet machine
+
+- Target 1/2 in the latest gate run: panel was not key (`key=false`), clicks no-op; this is the
+  same external-focus condition as the A/B (another app actively frontmost during a programmatic
+  menu open). The manual real-click check is the decisive test.
+- Target 3: first chrome/table layout 27-130 ms before the first frame.
+- Target 5: 1.7-3.3 % idle in the contaminated run; the `sample` still shows the main thread in
+  `mach_msg`. Needs a quiet run and per-thread attribution.
+- B normal-window behaviours (Cmd-`, minimised/zoom, Mission Control, traffic lights while
+  inactive, level) are not automated yet; the manual check covers the visible ones.
+
 ## Next steps
 
 1. Finish targets 2/3: signpost the NSTableView click path, then chunk the pane first-layout.

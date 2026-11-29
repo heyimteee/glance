@@ -25,6 +25,7 @@ impl Default for TrayConfig {
 
 #[cfg(target_os = "macos")]
 mod imp {
+    use super::dev_build;
     use std::ptr;
     use std::sync::Arc;
 
@@ -248,6 +249,25 @@ mod imp {
             let sink: ActionSink = Arc::new(on_action);
             let menu = NSMenu::new(mtm);
             menu.setAutoenablesItems(true);
+            if dev_build() {
+                let title = NSString::from_str("Glance Dev — test build");
+                let empty = NSString::from_str("");
+                // SAFETY: the item is a new NSMenuItem allocated on the main thread; no action.
+                let item = unsafe {
+                    NSMenuItem::initWithTitle_action_keyEquivalent(
+                        mtm.alloc(),
+                        &title,
+                        None,
+                        &empty,
+                    )
+                };
+                item.setEnabled(false);
+                menu.insertItem_atIndex(&item, 0);
+                if let Some(separator) = NSMenuItem::separatorItem(mtm).into() {
+                    let separator: Retained<NSMenuItem> = separator;
+                    menu.insertItem_atIndex(&separator, 1);
+                }
+            }
 
             let mut action_items = Vec::with_capacity(5);
             let mut targets = Vec::with_capacity(5);
@@ -261,6 +281,7 @@ mod imp {
                 let key_ns = NSString::from_str(key_eq);
                 // SAFETY: `onMenuAction:` matches the exact Objective-C selector declared on
                 // `GlanceStatusMenuTarget` via `define_class!`.
+                // SAFETY: the item is a new NSMenuItem allocated on the main thread; no action.
                 let item = unsafe {
                     NSMenuItem::initWithTitle_action_keyEquivalent(
                         mtm.alloc(),
@@ -380,7 +401,8 @@ mod imp {
                 if let Some(icon) = menubar_template_image() {
                     button.setImage(Some(&icon));
                 }
-                button.setToolTip(Some(&NSString::from_str("Glance")));
+                let tip = if dev_build() { "Glance Dev (test build)" } else { "Glance" };
+                button.setToolTip(Some(&NSString::from_str(tip)));
             }
             item.setMenu(Some(&self.menu));
             self.status_item = Some(item);
@@ -424,3 +446,14 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 pub use imp::{StatusItemController, install_status_item, menubar_template_image};
+
+/// A `.dev` bundle or an explicit diagnostic launch gets a visible DEV marker in the menu.
+fn dev_build() -> bool {
+    if std::env::var_os("GLANCE_DEV_DIAG").is_some() {
+        return true;
+    }
+    objc2_foundation::NSBundle::mainBundle()
+        .bundleIdentifier()
+        .map(|id| id.to_string())
+        .is_some_and(|id| id.ends_with(".dev"))
+}

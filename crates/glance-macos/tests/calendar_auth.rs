@@ -113,7 +113,11 @@ fn events_and_reminders_are_requested_independently_without_blocking() {
     worker.handle(CalendarWorkerMessage::RequestAccess);
 
     assert_eq!(worker.backend().events_requests, 1);
-    assert_eq!(worker.backend().reminders_requests, 1);
+    assert_eq!(
+        worker.backend().reminders_requests,
+        0,
+        "reminders wait for the events completion"
+    );
     assert_eq!(
         worker.backend().created_generations,
         vec![1],
@@ -127,6 +131,15 @@ fn events_and_reminders_are_requested_independently_without_blocking() {
     // Clicking Allow Access again while a prompt is up must not double-prompt.
     worker.handle(CalendarWorkerMessage::RequestAccess);
     assert_eq!(worker.backend().events_requests, 1);
+    assert_eq!(worker.backend().reminders_requests, 0);
+
+    // The events completion (still undecided) asks for reminders, once.
+    worker.handle(CalendarWorkerMessage::GrantCompleted {
+        kind: GrantKind::Events,
+        granted: false,
+    });
+    assert_eq!(worker.backend().reminders_requests, 1);
+    worker.handle(CalendarWorkerMessage::RequestAccess);
     assert_eq!(worker.backend().reminders_requests, 1);
 }
 

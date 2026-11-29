@@ -6,6 +6,7 @@
 
 pub mod gate;
 mod pages;
+pub mod session_log;
 mod theme;
 mod views;
 
@@ -280,11 +281,16 @@ pub fn set_activation_mode(mode: ActivationMode) {
 }
 
 fn activation_mode() -> ActivationMode {
-    match ACTIVATION_MODE.load(Ordering::Relaxed) {
-        1 => ActivationMode::AfterMenu,
-        2 => ActivationMode::NonactivatingPanel,
-        _ => ActivationMode::Immediate,
+    // B (titled non-activating panel) is the adopted design. A and Immediate are debug-only until
+    // the manual real-click check is recorded.
+    if let Ok(value) = std::env::var("GLANCE_SETTINGS_ACTIVATION_DEBUG") {
+        return match value.as_str() {
+            "after-menu" => ActivationMode::AfterMenu,
+            "immediate" => ActivationMode::Immediate,
+            _ => ActivationMode::NonactivatingPanel,
+        };
     }
+    ActivationMode::NonactivatingPanel
 }
 
 static WINDOW_ID: AtomicU64 = AtomicU64::new(0);
@@ -428,6 +434,7 @@ define_class!(
         #[unsafe(method(windowDidBecomeKey:))]
         fn window_did_become_key(&self, _notification: &NSNotification) {
             crate::objc_guard::guarded_void("window_did_become_key", || {
+            session_log::log("key_window=1");
             self.window_became_key();
             });
         }
@@ -435,6 +442,7 @@ define_class!(
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &NSNotification) {
             crate::objc_guard::guarded_void("window_did_resign_key", || {
+                session_log::log("key_window=0");
                 self.clear_sidebar_hover();
                 self.invalidate_sidebar_rows();
             });
@@ -499,6 +507,7 @@ define_class!(
         fn selection_did_change(&self, _notification: &NSNotification) {
             crate::objc_guard::guarded_void("selection_did_change", || {
             gate::note_select();
+            session_log::log(&format!("sidebar row={}", self.ivars().ui.borrow().as_ref().map_or(-1, |ui| ui.table.selectedRow())));
             if self.ivars().suppress_selection.get() {
                 return;
             }
@@ -1359,6 +1368,10 @@ impl SettingsWindowController {
     }
 
     fn refresh_after_change(&self) {
+        session_log::log(&format!(
+            "action tab={}",
+            self.ivars().session.borrow().model().active_tab() as u8
+        ));
         self.ivars().session.borrow_mut().model_mut();
         self.apply_snapshot();
         self.publish_status();
@@ -1896,6 +1909,15 @@ impl SettingsWindowController {
             window.orderFrontRegardless();
         }
         window.displayIfNeeded();
+        if session_log::enabled() {
+            let mtm = MainThreadMarker::new();
+            let active = mtm.is_some_and(|mtm| NSApplication::sharedApplication(mtm).isActive());
+            session_log::log(&format!(
+                "show active={active} key={} panel={}",
+                window.isKeyWindow(),
+                window.isVisible()
+            ));
+        }
         gate::note_shown(&window);
         self.ivars().first_show.set(true);
         // Build the panes the user did not open on, on the next run-loop turns. They are hidden

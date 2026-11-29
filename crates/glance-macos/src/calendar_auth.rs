@@ -197,15 +197,12 @@ impl<B: CalendarBackend> CalendarWorker<B> {
             }
             CalendarAuthStatus::NotDetermined => {
                 self.ensure_store();
-                if let Some(store) = self.store.as_ref() {
-                    if !self.events_requested {
-                        self.events_requested = true;
-                        self.backend.request_events_access(store);
-                    }
-                    if !self.reminders_requested {
-                        self.reminders_requested = true;
-                        self.backend.request_reminders_access(store);
-                    }
+                if let Some(store) = self.store.as_ref()
+                    && !self.events_requested
+                {
+                    // One prompt at a time: reminders are requested from the events completion.
+                    self.events_requested = true;
+                    self.backend.request_events_access(store);
                 }
             }
             CalendarAuthStatus::Denied | CalendarAuthStatus::Disabled => {}
@@ -221,11 +218,24 @@ impl<B: CalendarBackend> CalendarWorker<B> {
             self.fetch(0);
             return;
         }
+        if status != CalendarAuthStatus::Disabled
+            && !self.reminders_requested
+        {
+            // Sequential prompts: events first, reminders only after the events completion.
+            self.reminders_requested = true;
+            if let Some(store) = self.store.as_ref() {
+                self.backend.request_reminders_access(store);
+            }
+            return;
+        }
         if !granted && status == CalendarAuthStatus::Denied {
             // Both prompts are resolved without access: the prompting store is not needed.
             self.store = None;
             self.pre_grant_store = false;
         }
+        // Both completions are in; a later click may ask again if TCC is still undecided.
+        self.events_requested = false;
+        self.reminders_requested = false;
     }
 
     fn refresh(&mut self, week_offset_weeks: i32) {
