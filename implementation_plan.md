@@ -1,4 +1,4 @@
-# Glance v1.3.1 — Ultra-Low-Memory macOS Notch & Live Activity App on Rune
+# Glance v1.3.2 — Ultra-Low-Memory macOS Notch & Live Activity App on Rune
 
 ## Goal Description
 
@@ -7,6 +7,20 @@ Build **Glance v1**, a **macOS-only**, memory- and speed-first dynamic notch & l
 Observed macOS Activity Monitor baseline for `TheBoringNotch`: **365.5 MB** physical memory footprint (5 threads, 556 ports, PID 1426 — excluding its separate `BoringNotchXPCHelper` process and `/usr/bin/perl` `mediaremote-adapter.pl` subprocess).
 
 Glance v1 targets **~16–18 MB cold dormant idle (~22 MB once Rune's fixed 5 MB text/image atlases are warm, ≤30 MB after Settings)**, **~22–25 MB compact live pill**, and **~30–46 MB expanded** (**88%–95% RAM reduction**) with sub-millisecond warm wake and zero-tick idle CPU.
+
+## v1.3.2 Release Delta (2026-11-30)
+
+v1.3.2 closes the P2 items from the #82 interaction audit and hardens the long-session media and Settings paths. Product behavior and every ceiling stay unchanged.
+
+| Area | v1.3.2 decision | Verification |
+| :--- | :--- | :--- |
+| **Hour-long media** | Expanded labels could remain the stale compact glyph clock after the notch hid: `hide()` left the compact glyphs visible and the next expanded `apply()` returned early because its mode flag was already false. `hide()` now hides every glyph and restores the shared text layer, `enter_mode(false)` enforces the expanded layers, and expanded `apply()` always rewrites both text layers. `media_time_label_width` reserves the longest format in play (`h:mm:ss`, up to `10:00:00`) and shrinks the seek track by exactly the same amount on both sides; compact slots grow from 5 to 8 glyph cells, shrink 9→7 pt only when needed, and use tabular (`tnum`) digits. | `media_labels`, `music` expanded 5,316 s/36,000 s geometry, `media_time_overlay_live`, `hour_media_live` real-screen pixels, e2e hour-media scenario. |
+| **Hover re-arm fence** | A passive focus re-arm with the pointer outside changed the tracker but never told the machine, leaving a deliberate-dismissal fence set so hover stopped opening the notch; the same bypass could hold the compact stage's GPU pool (~99 presents, ~54 MB dirty graphics in the gate cross-check). A focus change now emits `Armed { pointer_inside }`; an outside re-arm clears the fence, cancels a pending reveal and restores click-through, `sync_focus_pointer_appkit` re-evaluates without resetting a drag, and compact `PointerWakeArmed { pointer_inside:false }` removes hover. | `hover_rearm`, `hover_live`, `hour_media_live` deep-park hover recovery, gate compact presents. |
+| **Cold first Settings open** | On the first window, nav cells/labels swallowed `mouseDown` so `NSTableView` never saw the click, and custom `NSButton` subclasses needed explicit forwarding. Nav-cell hit-testing returns the cell and forwards `mouseDown` to the enclosing table, `ToggleView`/`FocusButtonView` forward to `NSButton`'s tracking path, and sidebar clicks drain the synthetic mouse-up. Status-menu `⌘,`, menu selection and gear paths open and respond inactive/active; `⌘,` is a status-menu key equivalent only, not a global hotkey. | `cold_open_live` inactive + active through the real status menu, `settings_interaction_live` first-open scenario. |
+| **Preview & phase label** | Preview is a native Core Animation notch miniature (body, shoulders, centre bump; compact → expanded → compact at the selected MotionSpec duration) plus a real-notch play through `SettingsAction::PreviewNotch`; inactive apps stay inactive and active Settings stays key. The Settings footer now follows the real phase on every change: the host relays `ShowOverlay`, `EnterWarmDormant`, `ParkGpuSurface` and key request/release, and `update_telemetry` normalizes a sample to the authoritative live phase so a stale preview sample cannot pin the label to Expanded. | `settings_session` preview-collapse + stale-sample red test, `cold_open_live` footer-label check, `settings_interaction_live` preview scenario. |
+| **Testing protocol** | Real-screen captures of our own bottom-left-placed windows, never forced redraws; hour-media parks its synthetic pointer outside before each scenario so the host cursor cannot choose the starting phase. | `hour_media_live`, `sidebar-live`, Settings QA captures. |
+
+**v1.3.2 final gate — TBD (final gate).** The quiet-host certification on the reference Apple M4 (macOS 27.2.1, real 220 pt notch) records deep **TBD (final gate)**, warm **TBD (final gate)**, compact **TBD (final gate)**, expanded **TBD (final gate)**, Settings open/warm **TBD (final gate)**, post-churn **TBD (final gate)** (churn delta **TBD (final gate)**, FD **TBD (final gate)**), compact-playing presents/wakes/idle CPU **TBD (final gate)**, and `Glance-v1.3.2-arm64.dmg` size/SHA-256 **TBD (final gate)**. Ceilings are unchanged from v1.3.1 (deep 18 / warm 22 / compact 30 / expanded 46 / Settings 55 MB, post-churn ≤30, churn <2, FD 0, idle CPU <0.05%), and the 43-stage focus/cursor/key evidence must remain unchanged.
 
 ## v1.3.1 Release Delta (2026-11-29)
 
@@ -44,13 +58,14 @@ v1.3 keeps the v1.2 memory, focus and Monochrome contracts and fixes the remaini
 
 **v1.3.0 final gate — certified at `00cb027` (ticket/61-release).** The quiet-host certification on the reference Apple M4 (macOS 27.2.1, real 220 pt notch) records deep **12.05 MB**, warm **12.05 MB**, compact **18.99 MB**, expanded **30.63 MB**, Settings open **26.24 MB** / warm **24.78 MB**, post-churn **21.25 MB** (churn delta **-0.38 MB**, FD **0**), compact-playing presents/wakes/idle CPU **0 / 0 / 0.0314%**, and `Glance-v1.3.0-arm64.dmg` **11 MB** / SHA-256 `7273c8ef2530684aaa063b8fdd0610142abd56d575b50ca6ba61617685c84bc4`. Advisory evidence: startup high-water **66.94 MB** (settles to 12.58 MB), per-stage peaks warm **67.50 MB**, compact **75.30 MB**, expanded **88.36 MB**, post-churn **113.61 MB**, reveal latency p50 **254.40 ms** / p95 **256.36 ms**. The 43-stage focus/cursor/key evidence remained unchanged.
 
-### Known Issues (v1.3.1)
+### Known Issues (v1.3.2)
 
 - **Startup GPU high-water 71–95 MB.** The one-time Metal/AGX shader, binary-archive and drawable pools are paid at launch; the process settles to the dormant footprint. `GATE_STARTUP_PEAK` records it separately and it is not a ceiling.
 - **~0.7 s Settings pane-switch transient ~100 MB.** The native pane document swap plus WindowServer/AppKit caches spike briefly while switching panes; the reading settles immediately and does not accumulate across panes.
 - **Hover GPU-driver pool ~55 MB while the Rune notch draws.** The AGX `Owned physical footprint (unmapped) (graphics)` pool is live only while the Metal overlay draws; it is reclaimable after idle and freed when #63 drops the device.
 - **Malloc fragmentation floor ~50 MB with Metal.** DefaultMallocZone reserves ~60 MB while only ~17 MB is live (77.7% fragmented in the #64 soak); the Metal binary-archive re-parse after a GPU release seeds the small-allocation churn, and `malloc_zone_pressure_relief` cannot return whole pages.
-- **Addressed by the planned v1.4.0 native Core Animation notch**, which removes the Metal device, drawable and AGX pool; the prototype measured **16.44 MB** settled / **16.61 MB** lifetime peak at 120 fps. The v1.3.1 final-gate values are certified above at `eacd097`.
+- **Addressed by the planned v1.4.0 native Core Animation notch**, which removes the Metal device, drawable and AGX pool; the prototype measured **16.44 MB** settled / **16.61 MB** lifetime peak at 120 fps. The v1.3.1 final-gate values are certified above at `eacd097`; v1.3.2 final-gate values are **TBD (final gate)**.
+- **⌘, is not a global hotkey.** It works only as the status menu's key equivalent (or the gear button); with the menu closed no global shortcut is registered.
 
 ## v1.2.0 Release Delta (2026-11-27)
 
