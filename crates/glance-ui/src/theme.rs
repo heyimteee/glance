@@ -349,10 +349,10 @@ pub mod notch {
 /// [`MediaTimeStyle`] data, so the Monochrome notch restyle only edits this function.
 ///
 /// The system SF Pro Text face at `9.5/500` is deliberately used instead of a mono face: the
-/// row's labels are fixed at [`crate::music::SEEK_LABEL_WIDTH`], and the system face is sleeker
-/// while tabular figures keep the clock from jittering. The native `CATextLayer` and the Rune
-/// fallback therefore resolve the same system face, size and weight and land on the same
-/// baseline at settle.
+/// labels are at least [`crate::music::SEEK_LABEL_WIDTH`] wide (growing for `h:mm:ss`), and the
+/// system face is sleeker while tabular (`tnum`) figures keep the clock from jittering. The
+/// native `CATextLayer` and the Rune fallback resolve the same face, size and weight and land
+/// on the same baseline at settle.
 pub fn media_time_style() -> MediaTimeStyle {
     MediaTimeStyle {
         font_family: String::from("System Font"),

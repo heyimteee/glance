@@ -39,6 +39,41 @@ fn main() {
         "arming must announce whether the cursor is already inside the wake band"
     );
 
+    // A focus change is a real tracking re-arm. It must report the current inside state, not
+    // only entry: an outside cursor clears a dismissal fence and a parked inside cursor arms
+    // the reveal.
+    let focus_events = Rc::new(Cell::new(0usize));
+    let focus_inside = Rc::new(Cell::new(None));
+    let focus_events_cb = Rc::clone(&focus_events);
+    let focus_inside_cb = Rc::clone(&focus_inside);
+    monitor = GlobalEdgeMonitor::new(mtm, displays.clone(), primary_id, move |event| {
+        if let EdgeWakeEvent::Armed { pointer_inside } = event {
+            focus_events_cb.set(focus_events_cb.get() + 1);
+            focus_inside_cb.set(Some(pointer_inside));
+        }
+    });
+    monitor.set_enabled(true);
+    monitor.park_test_pointer_top_down(756.0, 400.0);
+    monitor.set_focus_rect(Some(glance_core::display::Rect::new(
+        526.0, 0.0, 460.0, 52.0,
+    )));
+    assert_eq!(
+        focus_inside.get(),
+        Some(false),
+        "an outside focus re-arm must report outside so the machine clears its fence"
+    );
+    monitor.park_test_pointer_top_down(756.0, 20.0);
+    monitor.set_focus_rect(Some(glance_core::display::Rect::new(
+        526.0, 0.0, 460.0, 52.0,
+    )));
+    assert_eq!(
+        focus_inside.get(),
+        Some(true),
+        "a parked inside focus re-arm must arm the reveal"
+    );
+    assert!(focus_events.get() >= 2);
+    monitor.set_enabled(false);
+
     // Idempotent re-enable, display updates, target switch, disable, and Drop teardown.
     monitor.set_enabled(true);
     monitor.set_displays(displays);

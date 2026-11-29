@@ -718,6 +718,7 @@ name = "glance-e2e"
 version = "1.3.1"
 dependencies = [
  "glance-core",
+ "image",
  "procwatch",
  "serde",
  "serde_json",

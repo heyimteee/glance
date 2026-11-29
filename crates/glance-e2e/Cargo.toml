@@ -26,4 +26,10 @@ name = "live_window"
 name = "notch_mouse_events"
 
 [[test]]
+name = "hour_media_live"
+
+[[test]]
 name = "notch_stress"
+
+[dev-dependencies]
+image = { workspace = true }

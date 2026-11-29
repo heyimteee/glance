@@ -11,9 +11,15 @@
 //!   wakes/s) so Apple Silicon Metal driver pools reclaim cleanly.
 
 use glance_core::display::NotchDimensions;
+use std::cell::Cell;
+
 use glance_core::media::{
     MediaCommand, MediaTrack, PlaybackClock, PlaybackState, RepeatMode, format_media_time,
     progress_fraction,
+};
+use glance_core::media_time::{
+    COMPACT_TIME_ROW_GAP, SEEK_TIME_FONT_SIZE, compact_time_available_label_width,
+    compact_time_font_and_width, media_time_label_width,
 };
 use glance_core::motion::MotionSpec;
 use glance_core::platform::PlatformEvent;
@@ -62,7 +68,7 @@ pub const MEDIA_PANE_WIDTH: f32 = 300.0;
 pub const PLAYER_CONTENT_WIDTH: f32 = 270.0;
 
 /// Gap between a time label and the seek track, on each side.
-const SEEK_ROW_GAP: f32 = 6.0;
+pub const SEEK_ROW_GAP: f32 = 6.0;
 
 /// Exact compact 3-bar spectrum geometry.
 const SPECTRUM_BARS: usize = 3;
@@ -80,9 +86,6 @@ const COMPACT_GAP: f32 = 7.0;
 /// a cover placed exactly at the computed housing edge still catches the rounded black lip.
 const COMPACT_NOTCH_GAP: f32 = 8.0;
 const COMPACT_META_MIN_WIDTH: f32 = 40.0;
-
-/// Fixed width of each compact elapsed/duration label so `LiveText` GPU updates never reflow.
-const COMPACT_TIME_LABEL_WIDTH: f32 = 30.0;
 
 /// Seek track width inside the centered player block (`270 pt` minus labels and both gaps).
 pub const SEEK_TRACK_WIDTH: f32 =
@@ -115,7 +118,7 @@ pub struct MusicLiveVisuals {
     seek_visual_opacity: Live<f32>,
     elapsed_label: LiveText,
     duration_label: LiveText,
-    seek_track_width: f32,
+    seek_track_width: Cell<f32>,
     scrub_fraction: Option<f32>,
     spectrum_burst_until: Option<f64>,
     spectrum_settle_blend_secs: f64,
@@ -144,7 +147,7 @@ impl MusicLiveVisuals {
             seek_visual_opacity: Live::new(1.0),
             elapsed_label: LiveText::new("0:00"),
             duration_label: LiveText::new("0:00"),
-            seek_track_width: SEEK_TRACK_WIDTH,
+            seek_track_width: Cell::new(SEEK_TRACK_WIDTH),
             scrub_fraction: None,
             spectrum_burst_until: None,
             spectrum_settle_blend_secs: MotionSpec::STANDARD.spectrum_settle_blend_secs,
@@ -361,15 +364,25 @@ impl MusicLiveVisuals {
         }
     }
 
+    /// The laid-out seek track width for the current label format.
+    pub fn seek_track_width(&self) -> f32 {
+        self.seek_track_width.get()
+    }
+
+    /// Records the dynamic track width from the expanded player layout.
+    pub fn set_seek_track_width(&self, width: f32) {
+        self.seek_track_width.set(width.max(1.0));
+    }
+
     /// Handles pointer down/move/up dragging on the interactive seek scrubber at full 120 Hz.
     ///
     /// Returns `Some(target_position_secs)` when the drag finishes cleanly on `Phase::Up`.
     pub fn handle_scrub_drag(&mut self, drag: &Drag, duration_secs: f64) -> Option<f64> {
         let track_w = if drag.w > 1.0 {
-            self.seek_track_width = drag.w;
+            self.seek_track_width.set(drag.w);
             drag.w
         } else {
-            self.seek_track_width
+            self.seek_track_width.get()
         };
         let frac = (drag.x / track_w.max(1.0)).clamp(0.0, 1.0);
         let preview_secs = f64::from(frac) * duration_secs.max(0.0);
@@ -394,9 +407,10 @@ impl MusicLiveVisuals {
 
     fn apply_seek_visuals(&self, frac: f32, elapsed_secs: f64, duration_secs: f64) {
         let clamped = frac.clamp(0.0, 1.0);
-        let fill_w = clamped * self.seek_track_width;
-        let thumb_x = (fill_w - SEEK_THUMB_SIZE * 0.5)
-            .clamp(0.0, (self.seek_track_width - SEEK_THUMB_SIZE).max(0.0));
+        let track_width = self.seek_track_width.get();
+        let fill_w = clamped * track_width;
+        let thumb_x =
+            (fill_w - SEEK_THUMB_SIZE * 0.5).clamp(0.0, (track_width - SEEK_THUMB_SIZE).max(0.0));
 
         let _ = self
             .seek_fill_rect
@@ -535,25 +549,38 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
 
     let duration_known =
         track.is_some_and(|t| t.duration_secs.is_finite() && t.duration_secs > 0.0);
-    let mut time_cluster = row().key(KEY_COMPACT_TIME).items_center().gap(3.0).child(
-        text("")
-            .key(KEY_COMPACT_ELAPSED)
-            .live_text(&visuals.elapsed_label)
-            .font(theme::number(9.0, 500.0))
-            .color(theme::notch::ink_secondary())
-            .w(COMPACT_TIME_LABEL_WIDTH)
-            .align(rune::Align::End)
-            .single_line()
-            .live_opacity(&visuals.compact_left_opacity)
-            .on_layout_tx(|s: &mut NotchShellState, rect: [f32; 4], tx| {
-                s.set_compact_elapsed_layout(rect, tx);
-            }),
-    );
+    let duration_secs = track.map_or(0.0, |track| track.duration_secs);
+    // The left wing reads outward-to-inward: 12 pt inset, 3 bars, flexible spacer, then the
+    // time cluster right-aligned 12 pt before the centered camera housing.
+    let left_wing_content_width = (wing_width - COMPACT_INNER_PAD - COMPACT_INNER_PAD).max(0.0);
+    let spectrum_width = SPECTRUM_BAR_STRIDE * (SPECTRUM_BARS as f32 - 1.0) + SPECTRUM_BAR_WIDTH;
+    let available_label_width =
+        compact_time_available_label_width(left_wing_content_width, spectrum_width);
+    let (time_font_size, time_label_width) =
+        compact_time_font_and_width(available_label_width, duration_secs);
+    let mut time_cluster = row()
+        .key(KEY_COMPACT_TIME)
+        .items_center()
+        .gap(COMPACT_TIME_ROW_GAP)
+        .child(
+            text("")
+                .key(KEY_COMPACT_ELAPSED)
+                .live_text(&visuals.elapsed_label)
+                .font(theme::number(time_font_size, 500.0))
+                .color(theme::notch::ink_secondary())
+                .w(time_label_width)
+                .align(rune::Align::End)
+                .single_line()
+                .live_opacity(&visuals.compact_left_opacity)
+                .on_layout_tx(|s: &mut NotchShellState, rect: [f32; 4], tx| {
+                    s.set_compact_elapsed_layout(rect, tx);
+                }),
+        );
     if duration_known {
         time_cluster = time_cluster
             .child(
                 text("/")
-                    .font(theme::number(9.0, 500.0))
+                    .font(theme::number(time_font_size, 500.0))
                     .color(theme::notch::ink_tertiary())
                     .single_line(),
             )
@@ -561,9 +588,9 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
                 text("")
                     .key(KEY_COMPACT_DURATION)
                     .live_text(&visuals.duration_label)
-                    .font(theme::number(9.0, 500.0))
+                    .font(theme::number(time_font_size, 500.0))
                     .color(theme::notch::ink_tertiary())
-                    .w(COMPACT_TIME_LABEL_WIDTH)
+                    .w(time_label_width)
                     .align(rune::Align::End)
                     .single_line()
                     .live_opacity(&visuals.compact_left_opacity)
@@ -572,10 +599,6 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
                     }),
             );
     }
-
-    // The left wing reads outward-to-inward: 12 pt inset, 3 bars, flexible spacer, then the
-    // time cluster right-aligned 12 pt before the centered camera housing.
-    let left_wing_content_width = (wing_width - COMPACT_INNER_PAD - COMPACT_INNER_PAD).max(0.0);
     let left_wing = row()
         .w(left_wing_content_width)
         .items_center()
@@ -709,18 +732,30 @@ fn build_player_pane(state: &NotchShellState) -> El {
         .child(artwork)
         .child(meta_col);
 
+    // The label boxes grow with the longest format this track can display, and the track
+    // shrinks by the same amount on both sides so the centered row never overlaps its labels.
+    let label_width =
+        media_time_label_width(SEEK_TIME_FONT_SIZE, track.duration_secs).max(SEEK_LABEL_WIDTH);
+    let track_width = (PLAYER_CONTENT_WIDTH - 2.0 * label_width - 2.0 * SEEK_ROW_GAP).max(60.0);
+    visuals.set_seek_track_width(track_width);
+
     // Interactive Live seek scrubber (120 Hz drag, zero view rebuilds, glacier progress).
     let seek_track = el()
         .key(KEY_MUSIC_SEEK_BAR)
-        .w(SEEK_TRACK_WIDTH)
+        .w(track_width)
         .h(SEEK_HIT_HEIGHT)
         .cursor(Cursor::Pointer)
         .on_drag(|s: &mut NotchShellState, drag: &mut Drag, tx: &mut Tx| {
             s.handle_music_scrub_drag(drag, tx);
         })
+        // The row width is fixed, so a label-format change only moves/resizes this element.
+        // Its layout callback keeps the native geometry in step when the track gives up width.
+        .on_layout_tx(|s: &mut NotchShellState, rect: [f32; 4], tx| {
+            s.set_media_time_track_layout(rect, tx);
+        })
         .child(
             el().absolute(0.0, SEEK_TRACK_TOP)
-                .w(SEEK_TRACK_WIDTH)
+                .w(track_width)
                 .h(SEEK_TRACK_HEIGHT)
                 .radius(1.0)
                 .fill(theme::notch::surface_well()),
@@ -747,7 +782,7 @@ fn build_player_pane(state: &NotchShellState) -> El {
         .live_text(&visuals.elapsed_label)
         .font(theme::number(9.5, 500.0))
         .color(theme::notch::ink_secondary())
-        .w(SEEK_LABEL_WIDTH)
+        .w(label_width)
         .single_line()
         .live_opacity(&visuals.seek_visual_opacity);
 
@@ -756,7 +791,7 @@ fn build_player_pane(state: &NotchShellState) -> El {
         .live_text(&visuals.duration_label)
         .font(theme::number(9.5, 500.0))
         .color(theme::notch::ink_tertiary())
-        .w(SEEK_LABEL_WIDTH)
+        .w(label_width)
         .align(rune::Align::End)
         .single_line()
         .live_opacity(&visuals.seek_visual_opacity);
