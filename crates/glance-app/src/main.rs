@@ -5909,7 +5909,8 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 "GATE toggle preview={preview} visible_ms={toggle_visible} frame_gaps={} max_frame_gap_ms={}",
                 toggle_stats.frame_gaps, toggle_stats.max_frame_gap_ms
             ));
-            std::thread::sleep(Duration::from_millis(300));
+            // Let the preview animation finish before measuring idle CPU.
+            std::thread::sleep(Duration::from_millis(1200));
 
             // Idle CPU per pane, instruments stopped so the measurement is the product's own.
             main(Box::new(glance_macos::settings_window::gate::stop_instruments));

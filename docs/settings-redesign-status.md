@@ -36,13 +36,13 @@ document records the redesign's current numbers (`docs/gate-settings-redesign.tx
 
 | # | Target | v1.3.2 (`97e6ae7`) | Redesign now | Verdict |
 |---|---|---|---|---|
-| 1 | Cold open first frame <150 ms, active+key, first click works | open 96 ms, first frame 109 ms, `active=false key=false` | open **81 ms**, first frame **107 ms**, **active=true key=true**, first click changes the pane | **PASS** |
+| 1 | Cold open first frame <150 ms, active+key, first click works | open 96 ms, first frame 109 ms, `active=false key=false` | open **80 ms**, first frame **107–141 ms** (run variance), **active=true key=true**, first click changes the pane | **PASS (borderline)** |
 | 2 | Click → visible ≤8.3 ms, zero dropped frames | switch 45–66 ms, visible 131–150 ms, 1–2 gaps | switch **16–26 ms**, visible **104–111 ms**, 1–2 gaps | **FAIL** |
 | 3 | No main-thread block >8 ms | open gap 108 ms; switch 45–66 ms | open gap **23 ms**; switch **16–26 ms** | **FAIL** |
 | 4 | Zero moves/resizes after show | 1 move (720→1030 width) | **1 move (720→1030 width)** | **FAIL** |
-| 5 | Idle CPU ≈0 on every pane | General 1.0 %, Memory 0.7 % | General **1.10 %**, Media 0.12 %, Memory 0.07 % | **FAIL (General)** |
+| 5 | Idle CPU ≈0 on every pane | General 1.0 %, Memory 0.7 % | General **0.38 %**, Media 0.12 %, Memory 0.07 % | **FAIL (General)** |
 | 6 | Calendar immediate + persists | 0 rechecks; no re-read on open | **3 rechecks** (open, key, pane); update survival informational | **PASS (re-read)** |
-| 7 | Real-use memory | open 34–37 MB, after close 27–28 MB | open **39.3 MB** (retained panes), after close **27.4 MB**, baseline 12.5 | **Over** |
+| 7 | Real-use memory | open 34–37 MB, after close 27–28 MB | open **38.8 MB** (retained panes), after close **27.1 MB**, baseline 12.5 | **Over** |
 
 ## Why the remaining targets miss (measured, not guessed)
 
@@ -59,10 +59,10 @@ document records the redesign's current numbers (`docs/gate-settings-redesign.tx
   constraint chain still crosses into the window. Next: give the content view an explicit
   720×500 width/height constraint pair with priority 1000 against the window, and let the scroll
   view clip the 760 pt document (or wrap the document in a fixed-size container).
-- **Target 5 (General idle).** Media and Memory idle at 0.06–0.12 %; General is 1.10 %. The idle
-  phase runs right after the `motion-preview` toggle; the preview animation (0.6 s) is still
-  running for part of the window. Re-measure after a 1 s settle and with a `sample(1)` if it
-  persists; likely the CA preview, not a timer.
+- **Target 5 (General idle).** Media and Memory idle at 0.06–0.12 %; General is 0.38 % after a
+  1.2 s settle (1.10 % before it), so the preview animation was part of it but something General-
+  only still wakes ~3 times a second. Needs a `sample(1)` of the idle process; candidate: the
+  motion-preview spring's CADisplayLink or a General-pane observer.
 - **Target 7 (memory).** Retaining all three panes adds ~6 MB (39.3 MB open vs 33–37 MB when panes
   were built on demand). After close the process keeps ~14.9 MB over baseline even after a
   `malloc_zone_pressure_relief` and a 2 s wait; AppKit/text-system caches are not returned. The
