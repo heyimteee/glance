@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
-use objc2::runtime::{NSObjectProtocol, ProtocolObject};
+use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{
     ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
@@ -66,6 +66,7 @@ struct StatusInner {
     ready: AtomicBool,
     visible: AtomicBool,
     pending_timer: AtomicBool,
+    pending_open: AtomicBool,
     displayed_bits: AtomicU64,
     window_number: AtomicI64,
 }
@@ -78,6 +79,7 @@ impl Default for SettingsWindowStatus {
                 ready: AtomicBool::new(false),
                 visible: AtomicBool::new(false),
                 pending_timer: AtomicBool::new(false),
+                pending_open: AtomicBool::new(false),
                 displayed_bits: AtomicU64::new(DISPLAYED_MEASURING),
                 window_number: AtomicI64::new(0),
             }),
@@ -96,6 +98,15 @@ impl SettingsWindowStatus {
 
     pub fn is_visible(&self) -> bool {
         self.inner.visible.load(Ordering::Relaxed)
+    }
+
+    /// A window has been requested and is being built on the next run-loop turn.
+    pub fn is_pending(&self) -> bool {
+        self.inner.pending_open.load(Ordering::Relaxed)
+    }
+
+    fn set_pending_open(&self, pending: bool) {
+        self.inner.pending_open.store(pending, Ordering::Relaxed);
     }
 
     pub fn has_pending_timer(&self) -> bool {
@@ -162,6 +173,9 @@ pub struct SettingsRequest {
     pub telemetry_sampler: SettingsTelemetrySampler,
     pub light_sampler: glance_core::settings::SettingsLightSampler,
     pub on_close: Arc<dyn Fn() + Send + Sync>,
+    /// Re-reads Calendar authorization. Called on open, when the window becomes key, and when
+    /// the Media & Calendar pane appears.
+    pub on_recheck_calendar: Arc<dyn Fn() + Send + Sync>,
 }
 
 thread_local! {
@@ -206,6 +220,44 @@ fn place_bottom_left(window: &NSWindow) -> bool {
     true
 }
 
+/// The frame origin Settings uses when it opens. Computed once, before the window is ordered
+/// front: no `center()`, no autosave, no post-show `setFrame`.
+fn initial_settings_origin(mtm: MainThreadMarker, size: NSSize) -> NSPoint {
+    let remembered = LAST_POSITION.with(|position| *position.borrow());
+    let screens = NSScreen::screens(mtm);
+    let mut chosen = NSScreen::mainScreen(mtm);
+    for screen in screens.iter() {
+        // The notched built-in display reports a top safe-area inset; prefer it.
+        if screen.safeAreaInsets().top > 0.0 {
+            chosen = Some(screen);
+            break;
+        }
+    }
+    let Some(screen) = chosen else {
+        return NSPoint::new(0.0, 0.0);
+    };
+    let visible = screen.visibleFrame();
+    if let Some((x, y)) = remembered {
+        let fits = x >= visible.origin.x
+            && y >= visible.origin.y
+            && x + size.width <= visible.origin.x + visible.size.width
+            && y + size.height <= visible.origin.y + visible.size.height;
+        if fits {
+            return NSPoint::new(x, y);
+        }
+    }
+    NSPoint::new(
+        visible.origin.x + (visible.size.width - size.width) / 2.0,
+        visible.origin.y + (visible.size.height - size.height) / 2.0,
+    )
+}
+
+/// Unix ms when the deferred build actually starts (gate evidence).
+pub static SETTINGS_WORK_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Count of panes built by the post-show prebuild (gate evidence).
+pub static PANE_PREBUILDS: AtomicU64 = AtomicU64::new(0);
+
 static WINDOW_ID: AtomicU64 = AtomicU64::new(0);
 static CONTAINED_PANICS: AtomicU64 = AtomicU64::new(0);
 
@@ -232,9 +284,10 @@ struct Ui {
     bar_separator: Retained<views::Panel>,
     sidebar_phase: Retained<views::ThemedLabel>,
     sidebar_phase_dot: Retained<NSBox>,
+    detail: Retained<views::Panel>,
     page_scroll: Retained<NSScrollView>,
     pages: [Option<Retained<NSView>>; 3],
-    doc_widths: [Option<Retained<objc2_app_kit::NSLayoutConstraint>>; 3],
+    scrolls: [Option<Retained<NSScrollView>>; 3],
     pane: usize,
     general: Option<pages::GeneralPane>,
     media: Option<pages::MediaPane>,
@@ -311,6 +364,7 @@ struct ControllerIvars {
     session: RefCell<SettingsSession>,
     ui: RefCell<Option<Ui>>,
     on_close: RefCell<Option<CloseHandler>>,
+    on_recheck_calendar: RefCell<Option<Arc<dyn Fn() + Send + Sync>>>,
     timer: RefCell<Option<Retained<NSTimer>>>,
     preview_timer: RefCell<Option<Retained<NSTimer>>>,
     clock: Instant,
@@ -634,6 +688,42 @@ define_class!(
             });
         }
 
+        #[unsafe(method(prebuildNextPane:))]
+        fn prebuild_next_pane(&self, _sender: Option<&AnyObject>) {
+            crate::objc_guard::guarded_void("prebuild_next_pane", || {
+                if !self.ivars().status.is_open() {
+                    return;
+                }
+                let mut built = false;
+                for index in 0..3 {
+                    let exists = self
+                        .ivars()
+                        .ui
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|ui| ui.pages.get(index).is_some_and(Option::is_some));
+                    if !exists {
+                        built = self.ensure_page(index);
+                        if built {
+                            PANE_PREBUILDS.fetch_add(1, Ordering::Relaxed);
+                        }
+                        break;
+                    }
+                }
+                if built {
+                    // SAFETY: reschedules this live controller's selector on the main run loop.
+                    let _: () = unsafe {
+                        msg_send![
+                            self,
+                            performSelector: sel!(prebuildNextPane:),
+                            withObject: std::ptr::null_mut::<AnyObject>(),
+                            afterDelay: 0.02
+                        ]
+                    };
+                }
+            });
+        }
+
         #[unsafe(method(timerFired:))]
         fn timer_fired(&self, _timer: &NSTimer) {
             crate::objc_guard::guarded_void("timer_fired", || {
@@ -720,7 +810,7 @@ define_class!(
 );
 
 impl SettingsWindowController {
-    fn new(mtm: MainThreadMarker, request: SettingsRequest) -> Result<Retained<Self>, String> {
+    fn new(mtm: MainThreadMarker, request: &SettingsRequest) -> Result<Retained<Self>, String> {
         let status = SettingsWindowStatus::default();
         let id = WINDOW_ID.fetch_add(1, Ordering::Relaxed) + 1;
         let this = mtm.alloc().set_ivars(ControllerIvars {
@@ -732,6 +822,7 @@ impl SettingsWindowController {
             session: RefCell::new(SettingsSession::new(request.config.clone())),
             ui: RefCell::new(None),
             on_close: RefCell::new(Some(request.on_close.clone())),
+            on_recheck_calendar: RefCell::new(Some(request.on_recheck_calendar.clone())),
             timer: RefCell::new(None),
             preview_timer: RefCell::new(None),
             clock: Instant::now(),
@@ -750,8 +841,27 @@ impl SettingsWindowController {
         });
         // SAFETY: Initializing the allocated NSObject subclass.
         let controller: Retained<Self> = unsafe { msg_send![super(this), init] };
-        controller.configure(request, status)?;
         Ok(controller)
+    }
+
+    /// Builds and shows a window that `open_or_focus` created on a previous turn. Returns
+    /// without doing anything when the request was cancelled (closed) while pending.
+    fn configure_and_show(&self, request: SettingsRequest, focused: bool) -> Result<(), String> {
+        crate::settings_window::SETTINGS_WORK_MS.store(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+            Ordering::Relaxed,
+        );
+        let status = self.ivars().status.clone();
+        if !status.is_pending() {
+            return Ok(());
+        }
+        self.configure(request, status.clone())?;
+        status.set_pending_open(false);
+        self.show(focused);
+        Ok(())
     }
 
     fn configure(
@@ -780,28 +890,32 @@ impl SettingsWindowController {
         let palette = theme::palette();
         let sidebar = views::Panel::new(mtm, views::PanelStyle::Sidebar);
         let detail = views::Panel::new(mtm, views::PanelStyle::Canvas);
-        let sidebar_vc = objc2_app_kit::NSViewController::new(mtm);
-        sidebar_vc.setView(&sidebar);
-        let detail_vc = objc2_app_kit::NSViewController::new(mtm);
-        detail_vc.setView(&detail);
-        let split = objc2_app_kit::NSSplitViewController::new(mtm);
-        let sidebar_item = objc2_app_kit::NSSplitViewItem::sidebarWithViewController(&sidebar_vc);
-        sidebar_item.setMinimumThickness(SIDEBAR_WIDTH);
-        sidebar_item.setMaximumThickness(SIDEBAR_WIDTH);
-        sidebar_item.setCanCollapse(false);
-        split.addSplitViewItem(&sidebar_item);
-        let detail_item =
-            objc2_app_kit::NSSplitViewItem::splitViewItemWithViewController(&detail_vc);
-        detail_item.setMinimumThickness(0.0);
-        detail_item.setMaximumThickness(WINDOW_MAX);
-        split.addSplitViewItem(&detail_item);
-        split
-            .splitView()
-            .setDividerStyle(objc2_app_kit::NSSplitViewDividerStyle::Thin);
-        split.view().setAutoresizingMask(
+        // A plain container instead of NSSplitViewController: the split controller costs ~30 ms
+        // to realise on the main thread and adds nothing the fixed sidebar needs.
+        let content = views::Panel::new(mtm, views::PanelStyle::Canvas);
+        content.setFrame(NSRect::new(
+            NSPoint::ZERO,
+            NSSize::new(WINDOW_MIN_W, WINDOW_MIN_H),
+        ));
+        sidebar.setFrame(NSRect::new(
+            NSPoint::ZERO,
+            NSSize::new(SIDEBAR_WIDTH, WINDOW_MIN_H),
+        ));
+        sidebar.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewHeightSizable);
+        detail.setFrame(NSRect::new(
+            NSPoint::new(SIDEBAR_WIDTH, 0.0),
+            NSSize::new(WINDOW_MIN_W - SIDEBAR_WIDTH, WINDOW_MIN_H),
+        ));
+        detail.setAutoresizingMask(
             objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable
                 | objc2_app_kit::NSAutoresizingMaskOptions::ViewHeightSizable,
         );
+        content.setTranslatesAutoresizingMaskIntoConstraints(true);
+        sidebar.setTranslatesAutoresizingMaskIntoConstraints(true);
+        detail.setTranslatesAutoresizingMaskIntoConstraints(true);
+        content.addSubview(&sidebar);
+        content.addSubview(&detail);
+        content.setWantsLayer(false);
 
         let style = NSWindowStyleMask::Titled
             | NSWindowStyleMask::Closable
@@ -822,43 +936,27 @@ impl SettingsWindowController {
             views::set_window_for_appearance(&window, dark);
         }
         window.setOpaque(true);
-        split.view().setWantsLayer(false);
         window.setMinSize(NSSize::new(WINDOW_MIN_W, WINDOW_MIN_H));
         window.setMaxSize(NSSize::new(WINDOW_MAX, WINDOW_MAX));
         // SAFETY: The window is live and this only toggles its close policy.
         unsafe {
             window.setReleasedWhenClosed(false);
         }
-        window.setContentViewController(Some(&split));
+        window.setContentView(Some(&content));
         window.setContentSize(NSSize::new(WINDOW_MIN_W, WINDOW_MIN_H));
-        if let Some(content) = window.contentView() {
-            split.view().setFrameSize(content.bounds().size);
-        }
-        if harness_bottom_left() {
-            if !place_bottom_left(&window) {
-                window.center();
-            }
-        } else if let Some((x, y)) = LAST_POSITION.with(|position| *position.borrow()) {
-            window.setFrameOrigin(NSPoint::new(x, y));
-        } else {
-            window.center();
+        {
+            let frame = window.frame();
+            window.setFrameOrigin(initial_settings_origin(mtm, frame.size));
         }
         window.setDelegate(Some(ProtocolObject::from_ref(self)));
         // The controller builds the explicit key-view loop below; AppKit must not recalculate
         // it on display (that used to leave the sidebar table pointing at itself).
         window.setAutorecalculatesKeyViewLoop(false);
-        split
-            .splitView()
-            .setPosition_ofDividerAtIndex(SIDEBAR_WIDTH, 0);
 
-        let guide = window
-            .contentLayoutGuide()
-            .ok_or_else(|| String::from("contentLayoutGuide missing"))?;
-        // SAFETY: `contentLayoutGuide` is an NSLayoutGuide; these are its anchor properties.
-        let content_top: Retained<NSLayoutYAxisAnchor> = unsafe { msg_send![&*guide, topAnchor] };
-        // SAFETY: `contentLayoutGuide` is an NSLayoutGuide; this is its bottom anchor.
-        let content_bottom: Retained<NSLayoutYAxisAnchor> =
-            unsafe { msg_send![&*guide, bottomAnchor] };
+        // Constrain to the container view, not the window's content layout guide: guide
+        // constraints let AppKit resize the window to the pane's fitting width after show.
+        let content_top: Retained<NSLayoutYAxisAnchor> = content.topAnchor();
+        let content_bottom: Retained<NSLayoutYAxisAnchor> = content.bottomAnchor();
 
         let bar_separator = views::Panel::new(mtm, views::PanelStyle::Hairline);
         detail.addSubview(&bar_separator);
@@ -1074,7 +1172,14 @@ impl SettingsWindowController {
             }
         };
         let mut pages: [Option<Retained<NSView>>; 3] = std::array::from_fn(|_| None);
+        page_scroll.setDocumentView(Some(&initial_view));
+        let initial_width = initial_view
+            .widthAnchor()
+            .constraintEqualToAnchor(&page_scroll.contentView().widthAnchor());
+        initial_width.setActive(true);
         pages[initial_index] = Some(initial_view);
+        let mut scrolls: [Option<Retained<NSScrollView>>; 3] = std::array::from_fn(|_| None);
+        scrolls[initial_index] = Some(page_scroll.clone());
         let mut focus_chains: [Vec<Retained<NSView>>; 3] = std::array::from_fn(|_| Vec::new());
         if let Some(general) = general.as_ref() {
             focus_chains[0] = general.focus_chain.clone();
@@ -1091,9 +1196,10 @@ impl SettingsWindowController {
             bar_separator,
             sidebar_phase: footer_phase.clone(),
             sidebar_phase_dot: footer_dot,
+            detail: detail.clone(),
             page_scroll,
             pages,
-            doc_widths: std::array::from_fn(|_| None),
+            scrolls,
             pane: usize::MAX,
             general,
             media,
@@ -1378,6 +1484,44 @@ impl SettingsWindowController {
         let Some(ui) = guard.as_mut() else {
             return false;
         };
+        // Each pane keeps its own scroll view; switching is an isHidden toggle, not a document
+        // swap plus a whole-tree layout pass.
+        let anchor_scroll = ui.page_scroll.clone();
+        let scroll = views::page_scroll_shell(mtm);
+        views::observe_scroll_edge(self, &scroll);
+        ui.detail.addSubview(&scroll);
+        scroll.setTranslatesAutoresizingMaskIntoConstraints(false);
+        scroll
+            .topAnchor()
+            .constraintEqualToAnchor(&anchor_scroll.topAnchor())
+            .setActive(true);
+        scroll
+            .bottomAnchor()
+            .constraintEqualToAnchor(&anchor_scroll.bottomAnchor())
+            .setActive(true);
+        scroll
+            .leadingAnchor()
+            .constraintEqualToAnchor(&anchor_scroll.leadingAnchor())
+            .setActive(true);
+        scroll
+            .trailingAnchor()
+            .constraintEqualToAnchor(&anchor_scroll.trailingAnchor())
+            .setActive(true);
+        scroll.setDocumentView(Some(&view));
+        let width = view
+            .widthAnchor()
+            .constraintEqualToAnchor(&scroll.contentView().widthAnchor());
+        width.setActive(true);
+        // Lay the pane out once while it sits behind the active pane, so its first unhide is
+        // a z-order change and not a 20 ms first layout on the user's click.
+        ui.detail.addSubview_positioned_relativeTo(
+            &scroll,
+            objc2_app_kit::NSWindowOrderingMode::Below,
+            Some(&anchor_scroll),
+        );
+        scroll.layoutSubtreeIfNeeded();
+        scroll.setHidden(true);
+        ui.scrolls[index] = Some(scroll);
         ui.pages[index] = Some(view);
         if let Some(general) = general {
             ui.focus_chains[0] = general.focus_chain.clone();
@@ -1398,74 +1542,45 @@ impl SettingsWindowController {
         if !self.ensure_page(index) {
             return;
         }
-        let (doc, scroll, old_widths) = {
-            let guard = self.ivars().ui.borrow();
-            let Some(ui) = guard.as_ref() else {
-                return;
-            };
-            if ui.pane == index && ui.page_scroll.documentView().is_some() {
-                return;
-            }
-            let Some(doc) = ui.pages.get(index).and_then(Option::clone) else {
-                return;
-            };
-            // Take every other document's clip-width constraint out of the window before the
-            // old document leaves the hierarchy. They are deactivated below, outside this
-            // borrow: AppKit must never call back into Settings state while it is held.
-            let widths = ui
-                .doc_widths
-                .iter()
-                .enumerate()
-                .filter(|(old_index, _)| *old_index != index)
-                .filter_map(|(_, slot)| slot.clone())
-                .collect::<Vec<_>>();
-            (doc, ui.page_scroll.clone(), widths)
-        };
-        for old in old_widths {
-            old.setActive(false);
-        }
         {
             let mut guard = self.ivars().ui.borrow_mut();
             let Some(ui) = guard.as_mut() else {
                 return;
             };
-            for (old_index, slot) in ui.doc_widths.iter_mut().enumerate() {
-                if old_index != index {
-                    *slot = None;
+            if ui.pane == index {
+                return;
+            }
+            if let Some(scroll) = ui.scrolls[index].clone() {
+                ui.detail.addSubview_positioned_relativeTo(
+                    &scroll,
+                    objc2_app_kit::NSWindowOrderingMode::Above,
+                    None,
+                );
+                for (slot_index, slot) in ui.scrolls.iter().enumerate() {
+                    if let Some(other) = slot
+                        && slot_index != index
+                    {
+                        other.setHidden(true);
+                    }
                 }
+                scroll.setHidden(false);
+                ui.page_scroll = scroll;
             }
-        }
-        // `setDocumentView:` synchronously posts NSViewBoundsDidChangeNotification to our
-        // observer. Delivering that observer work here would re-enter state that AppKit is in
-        // the middle of mutating, so the observer defers; no Settings borrow may be held across
-        // any of these AppKit calls.
-        scroll.setDocumentView(Some(&doc));
-        let clip = scroll.contentView();
-        let width = doc
-            .widthAnchor()
-            .constraintEqualToAnchor(&clip.widthAnchor());
-        width.setActive(true);
-        clip.scrollToPoint(NSPoint::new(0.0, 0.0));
-        // SAFETY: The shared scroll view is live; `reflectScrolledClipView:` is its own method.
-        let _: () = unsafe { msg_send![&*scroll, reflectScrolledClipView: &*clip] };
-        clip.layoutSubtreeIfNeeded();
-        {
-            let mut guard = self.ivars().ui.borrow_mut();
-            let Some(ui) = guard.as_mut() else {
-                return;
-            };
-            ui.doc_widths[index] = Some(width);
             ui.pane = index;
         }
         self.update_nav_cells();
         self.update_scroll_edge();
-        self.flash_scroller();
     }
 
     fn show_pane(&self, index: usize) {
         let Some(tab) = tab_from_index(index) else {
             return;
         };
+        if tab == SettingsTab::MediaAndCalendar
+            && let Some(recheck) = self.ivars().on_recheck_calendar.borrow().as_ref()
+        {
+            recheck();
+        }
         let now = self.now();
         self.ivars().session.borrow_mut().select_tab(tab, now);
         if self.window_is_active() {
@@ -1593,6 +1708,9 @@ impl SettingsWindowController {
     }
 
     fn window_became_key(&self) {
+        if let Some(recheck) = self.ivars().on_recheck_calendar.borrow().as_ref() {
+            recheck();
+        }
         self.flash_scroller();
         self.update_scroll_edge();
         if !self.window_is_active() {
@@ -1626,12 +1744,20 @@ impl SettingsWindowController {
         if harness_bottom_left() {
             place_bottom_left(&window);
         }
+        // Resolve the content layout before ordering front and restore the intended size, so
+        // AppKit cannot grow the window to the pane's fitting width after it is visible.
+        if let Some(content) = window.contentView() {
+            content.layoutSubtreeIfNeeded();
+        }
+        window.setContentSize(NSSize::new(WINDOW_MIN_W, WINDOW_MIN_H));
         if focused {
             let _ = focus::begin_settings_focus();
             let mtm = MainThreadMarker::new();
-            if let Some(mtm) = mtm {
-                let app = NSApplication::sharedApplication(mtm);
-                app.activate();
+            if let Some(_mtm) = mtm {
+                // An accessory app cannot be activated by the cooperative `activate()`; the
+                // documented escape hatch is `activateIgnoringOtherApps(true)`. This is a user
+                // gesture (status menu / notch), so taking focus is correct.
+                let _ = focus::activate_settings_app();
                 if qa {
                     self.ivars().qa_force_active.set(true);
                 }
@@ -1647,6 +1773,21 @@ impl SettingsWindowController {
         window.displayIfNeeded();
         gate::note_shown(&window);
         self.ivars().first_show.set(true);
+        // Build the panes the user did not open on, on the next run-loop turns. They are hidden
+        // but retained, so the first tab switch is an isHidden toggle rather than a 12-23 ms
+        // construction on the click. This happens after the first frame, before a hand can
+        // reach the sidebar.
+        if std::env::var_os("GLANCE_NO_PANE_PREBUILD").is_none() {
+            // SAFETY: schedules a selector defined on this live controller.
+            unsafe {
+                let _: () = msg_send![
+                    self,
+                    performSelector: sel!(prebuildNextPane:),
+                    withObject: std::ptr::null_mut::<AnyObject>(),
+                    afterDelay: 0.03
+                ];
+            }
+        }
         if focused {
             let now = self.now();
             self.ivars().session.borrow_mut().enable_auto_refresh(now);
@@ -1698,6 +1839,7 @@ impl SettingsWindowController {
     }
 
     fn close(&self) {
+        self.ivars().status.set_pending_open(false);
         let Some(window) = self
             .ivars()
             .ui
@@ -1757,6 +1899,7 @@ impl SettingsWindowController {
         if let Some(on_close) = self.ivars().on_close.borrow_mut().take() {
             on_close();
         }
+        let _ = self.ivars().on_recheck_calendar.borrow_mut().take();
 
         let id = self.ivars().id;
         schedule_main(move || {
@@ -2059,27 +2202,37 @@ pub fn open_or_focus(
     if let Some((x, y)) = position {
         LAST_POSITION.with(|saved| *saved.borrow_mut() = Some((x, y)));
     }
+    (request.on_recheck_calendar)();
     let existing = WINDOW.with(|slot| {
         slot.borrow()
             .as_ref()
             .map(|open| (open.status.clone(), open.controller.clone()))
     });
     if let Some((status, controller)) = existing {
-        if status.is_open() {
-            controller.reopen(request, focused);
+        if status.is_open() || status.is_pending() {
+            schedule_main_unsend(move || controller.reopen(request, focused));
             return Ok(status);
         }
         WINDOW.with(|slot| *slot.borrow_mut() = None);
     }
-    let controller = SettingsWindowController::new(mtm, request)?;
+    let controller = SettingsWindowController::new(mtm, &request)?;
     let status = controller.ivars().status.clone();
-    controller.show(focused);
+    status.set_pending_open(true);
     WINDOW.with(|slot| {
         *slot.borrow_mut() = Some(OpenWindow {
             id: controller.ivars().id,
             controller: controller.clone(),
             status: status.clone(),
         });
+    });
+    // Build on the next main run-loop turn: `open_or_focus` is called from inside a Rune frame,
+    // and a 100 ms AppKit build there stalls the notch animation for a dozen frames.
+    let builder = controller.clone();
+    schedule_main_unsend(move || {
+        if let Err(err) = builder.configure_and_show(request, focused) {
+            eprintln!("glance: failed to configure native Settings window: {err}");
+            builder.ivars().status.set_pending_open(false);
+        }
     });
     Ok(status)
 }
@@ -2102,6 +2255,21 @@ pub fn close_active() {
         }
     } else {
         schedule_main(close_active);
+    }
+}
+
+/// Schedules main-thread-only work (an AppKit object that is neither Send nor Sync) on the next
+/// main-queue turn. The block is copied by the main queue and only ever runs there.
+fn schedule_main_unsend(work: impl FnOnce() + 'static) {
+    let work = RefCell::new(Some(work));
+    let block = block2::RcBlock::new(move || {
+        if let Some(work) = work.borrow_mut().take() {
+            work();
+        }
+    });
+    // SAFETY: mainQueue is thread-safe and copies the block; the block runs on the main thread.
+    unsafe {
+        objc2_foundation::NSOperationQueue::mainQueue().addOperationWithBlock(&block);
     }
 }
 

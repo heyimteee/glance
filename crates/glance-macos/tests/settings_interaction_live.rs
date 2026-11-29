@@ -158,6 +158,7 @@ fn main() {
                 open_fds: 17,
             }),
             on_close: Arc::new(|| {}),
+            on_recheck_calendar: Arc::new(|| {}),
         }
     }
 

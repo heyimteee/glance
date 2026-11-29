@@ -11,10 +11,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use objc2::rc::Retained;
 use objc2::runtime::NSObject;
-use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType, NSWindow};
 use objc2_foundation::{NSObjectProtocol, NSPoint, NSRunLoop, NSRunLoopCommonModes, NSTimer};
-use objc2_quartz_core::{CAFrameRateRange, CADisplayLink};
+use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
 
 static ARMED: AtomicBool = AtomicBool::new(false);
 static SHOW_AT_MS: AtomicU64 = AtomicU64::new(0);
@@ -25,6 +25,7 @@ static FRAME_GAPS: AtomicU64 = AtomicU64::new(0);
 static MAX_FRAME_GAP_MS: AtomicU64 = AtomicU64::new(0);
 static WINDOW_MOVES: AtomicU64 = AtomicU64::new(0);
 static LAST_FRAME_BITS: AtomicU64 = AtomicU64::new(0);
+static MOVE_SAMPLES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 static TICK_GAPS: AtomicU64 = AtomicU64::new(0);
 static MAX_TICK_GAP_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
@@ -72,6 +73,7 @@ pub fn arm() {
         return;
     };
     let target = target(mtm);
+    // SAFETY: NSTimer copies the target/selector; both live on the main thread.
     let timer = unsafe {
         NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
             0.008,
@@ -81,6 +83,7 @@ pub fn arm() {
             true,
         )
     };
+    // SAFETY: the timer is live and this adds it to the main run loop in common modes.
     unsafe {
         NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
     }
@@ -115,9 +118,9 @@ pub fn pointer_inside_window() -> bool {
     let Some(window) = super::gate_current_window() else {
         return false;
     };
-    let Some(mtm) = MainThreadMarker::new() else {
+    if MainThreadMarker::new().is_none() {
         return false;
-    };
+    }
     let point = NSEvent::mouseLocation();
     let frame = window.frame();
     point.x >= frame.origin.x
@@ -138,6 +141,13 @@ pub fn active_key() -> (bool, bool) {
     };
     let app = NSApplication::sharedApplication(mtm);
     (app.isActive(), app.keyWindow().is_some())
+}
+
+pub fn move_samples() -> Vec<String> {
+    MOVE_SAMPLES
+        .lock()
+        .map(|samples| samples.clone())
+        .unwrap_or_default()
 }
 
 pub fn reset_frame_window() {
@@ -200,6 +210,7 @@ pub fn note_shown(window: &NSWindow) {
         maximum: 120.0,
         preferred: 120.0,
     });
+    // SAFETY: the display link is live and this adds it to the main run loop.
     unsafe {
         link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes);
     }
@@ -244,6 +255,7 @@ pub fn click_point(point: NSPoint) -> bool {
     let Some(mtm) = MainThreadMarker::new() else {
         return false;
     };
+    let _ = mtm;
     let Some(window) = super::gate_current_window() else {
         return false;
     };
@@ -269,8 +281,12 @@ pub fn click_point(point: NSPoint) -> bool {
     };
     // Queue both through the application, in order, exactly as the window server would deliver
     // them (the down is processed first and may run a tracking loop that consumes the up).
+    // A from-scratch NSEvent has no CGEvent backing, and `postEvent:` does not get it routed
+    // by AppKit's event loop (tested). Send the down through NSApplication -> NSWindow, which
+    // is the closest faithful path without a real window-server event; the up is queued first
+    // so a control's tracking loop can consume it.
     app.postEvent_atStart(&up, false);
-    app.postEvent_atStart(&down, false);
+    app.sendEvent(&down);
     let _ = app;
     true
 }
@@ -334,6 +350,11 @@ define_class!(
                 let previous = LAST_FRAME_BITS.swap(hash, Ordering::Relaxed);
                 if previous != 0 && previous != hash {
                     WINDOW_MOVES.fetch_add(1, Ordering::Relaxed);
+                    if let Ok(mut samples) = MOVE_SAMPLES.lock()
+                        && samples.len() < 8
+                    {
+                        samples.push(bits);
+                    }
                 }
             }
         }

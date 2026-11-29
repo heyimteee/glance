@@ -115,6 +115,7 @@ fn main() {
             open_fds: 17,
         }),
         on_close: Arc::new(|| eprintln!("settings_window_qa_live: CLOSED")),
+        on_recheck_calendar: Arc::new(|| {}),
     };
     settings_window::qa_set_bottom_left(true);
     let status = settings_window::open_or_focus(request, true, None).expect("open native settings");

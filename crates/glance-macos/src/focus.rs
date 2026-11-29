@@ -139,6 +139,22 @@ mod imp {
         app.activateWithOptions(NSApplicationActivationOptions::empty())
     }
 
+    /// Activates Glance for a user-initiated Settings open.
+    ///
+    /// `NSApplication.activate()` is cooperative and is declined when no other app yields to a
+    /// menu-bar (accessory) app, so the Settings window would never become key. The documented
+    /// escape hatch for agent apps is `activateIgnoringOtherApps(true)`. This must only run for
+    /// a user gesture (status-menu item, notch click), never for background/harness opens.
+    pub fn activate_settings_app() -> bool {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+        app.isActive()
+    }
+
     /// The current session phase, for the live focus harness.
     pub fn settings_focus_phase() -> SettingsFocusPhase {
         SESSION.with(|session| session.borrow().phase())
@@ -173,12 +189,17 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 pub use imp::{
-    activate_bundle, begin_settings_focus, capture_focus_snapshot, end_settings_focus,
-    settings_focus_phase,
+    activate_bundle, activate_settings_app, begin_settings_focus, capture_focus_snapshot,
+    end_settings_focus, settings_focus_phase,
 };
 
 #[cfg(not(target_os = "macos"))]
 pub fn activate_bundle(_bundle_id: &str) -> bool {
+    false
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn activate_settings_app() -> bool {
     false
 }
 

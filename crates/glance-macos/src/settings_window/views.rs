@@ -9,20 +9,19 @@ use std::ffi::c_void;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol};
 use objc2::{
-    AllocAnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message,
-    define_class, msg_send, sel,
+    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class,
+    msg_send, sel,
 };
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSApplication, NSBezierPath, NSBitmapImageFileType,
-    NSBitmapImageRep, NSBox, NSBoxType, NSButton, NSButtonType, NSColor, NSControlStateValueOff,
-    NSControlStateValueOn, NSEventMask, NSFocusRingType, NSFontAttributeName,
-    NSForegroundColorAttributeName, NSImage, NSImageScaling, NSImageView, NSKernAttributeName,
-    NSLayoutAttribute, NSLayoutConstraintOrientation, NSLayoutPriorityDefaultHigh,
-    NSLayoutPriorityDefaultLow, NSLayoutPriorityRequired, NSLineBreakMode, NSPopUpButton,
-    NSScrollView, NSSegmentStyle, NSSegmentSwitchTracking, NSSegmentedControl, NSSlider,
-    NSStackView, NSStackViewDistribution, NSTableRowView, NSTextField, NSTitlePosition,
-    NSTrackingArea, NSTrackingAreaOptions, NSUserInterfaceLayoutOrientation, NSView,
-    NSViewBoundsDidChangeNotification, NSWindowStyleMask,
+    NSAppearance, NSAppearanceCustomization, NSBezierPath, NSBitmapImageFileType, NSBitmapImageRep,
+    NSBox, NSBoxType, NSButton, NSButtonType, NSColor, NSControlStateValueOff,
+    NSControlStateValueOn, NSFocusRingType, NSFontAttributeName, NSForegroundColorAttributeName,
+    NSImage, NSImageScaling, NSImageView, NSKernAttributeName, NSLayoutAttribute,
+    NSLayoutConstraintOrientation, NSLayoutPriorityDefaultHigh, NSLayoutPriorityDefaultLow,
+    NSLayoutPriorityRequired, NSLineBreakMode, NSPopUpButton, NSScrollView, NSSegmentStyle,
+    NSSegmentSwitchTracking, NSSegmentedControl, NSSlider, NSStackView, NSStackViewDistribution,
+    NSTableRowView, NSTextField, NSTitlePosition, NSTrackingArea, NSTrackingAreaOptions,
+    NSUserInterfaceLayoutOrientation, NSView, NSViewBoundsDidChangeNotification, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -296,6 +295,12 @@ define_class!(
     unsafe impl NSObjectProtocol for ThemedLabel {}
 
     impl ThemedLabel {
+        /// Labels are decoration: a click must reach the row/table underneath, not stop here.
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, _point: NSPoint) -> *mut NSView {
+            std::ptr::null_mut()
+        }
+
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn appearance_changed(&self) {
             crate::objc_guard::guarded_void("appearance_changed", || {
@@ -438,6 +443,12 @@ define_class!(
     unsafe impl NSObjectProtocol for ThemedImageView {}
 
     impl ThemedImageView {
+        /// Icons are decoration: a click must reach the control underneath, not stop here.
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, _point: NSPoint) -> *mut NSView {
+            std::ptr::null_mut()
+        }
+
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn appearance_changed(&self) {
             crate::objc_guard::guarded_void("appearance_changed", || {
@@ -505,16 +516,6 @@ define_class!(
     unsafe impl NSObjectProtocol for ToggleView {}
 
     impl ToggleView {
-        #[unsafe(method(mouseDown:))]
-        fn mouse_down(&self, event: &objc2_app_kit::NSEvent) {
-            crate::objc_guard::guarded_void("toggle_mouse_down", || {
-                // SAFETY: Forwarding the same event to NSButton's tracking path. Without this
-                // override, a first-open click delivered through -[NSWindow sendEvent:] never
-                // reaches NSButton's cell tracking and the action is silently dropped.
-                let _: () = unsafe { msg_send![super(self), mouseDown: event] };
-            });
-        }
-
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
             crate::objc_guard::guarded_void("draw_rect", || {
@@ -675,16 +676,6 @@ define_class!(
     unsafe impl NSObjectProtocol for FocusButtonView {}
 
     impl FocusButtonView {
-        #[unsafe(method(mouseDown:))]
-        fn mouse_down(&self, event: &objc2_app_kit::NSEvent) {
-            crate::objc_guard::guarded_void("focus_button_mouse_down", || {
-                // SAFETY: Forwarding the same event to NSButton's tracking path. Without this
-                // override, a first-open click delivered through -[NSWindow sendEvent:] never
-                // reaches NSButton's cell tracking and the action is silently dropped.
-                let _: () = unsafe { msg_send![super(self), mouseDown: event] };
-            });
-        }
-
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
             crate::objc_guard::guarded("accepts_first_responder", false, || true)
@@ -798,26 +789,6 @@ impl FlippedView {
     }
 }
 
-fn forward_sidebar_mouse_down(view: &NSView, event: &objc2_app_kit::NSEvent) {
-    // SAFETY: The view is live; superview is a normal AppKit query.
-    let mut current = unsafe { view.superview() };
-    for _ in 0..8 {
-        let Some(candidate) = current else {
-            return;
-        };
-        // SAFETY: Class query and mouseDown on a live AppKit view.
-        let is_table: bool =
-            unsafe { msg_send![&*candidate, isKindOfClass: objc2_app_kit::NSTableView::class()] };
-        if is_table {
-            // SAFETY: The table is live and receives the same NSEvent AppKit would route.
-            let _: () = unsafe { msg_send![&*candidate, mouseDown: event] };
-            return;
-        }
-        // SAFETY: The candidate is live; superview is a normal AppKit query.
-        current = unsafe { candidate.superview() };
-    }
-}
-
 // -------------------------------------------------------------------------------------------------
 // Sidebar table row + cell
 
@@ -835,13 +806,10 @@ define_class!(
     unsafe impl NSObjectProtocol for SidebarRow {}
 
     impl SidebarRow {
-        #[unsafe(method(mouseDown:))]
-        fn mouse_down(&self, event: &objc2_app_kit::NSEvent) {
-            crate::objc_guard::guarded_void("sidebar_row_mouse_down", || {
-                // SAFETY: The superview chain is live; the helper forwards to the table.
-                let me: &NSView = unsafe { &*(self as *const Self as *const NSView) };
-                forward_sidebar_mouse_down(me, event);
-            });
+        /// The row is painted decoration; the enclosing NSTableView owns selection and clicks.
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, _point: NSPoint) -> *mut NSView {
+            std::ptr::null_mut()
         }
 
         #[unsafe(method(drawBackgroundInRect:))]
@@ -959,22 +927,10 @@ define_class!(
     unsafe impl NSObjectProtocol for NavCell {}
 
     impl NavCell {
+        /// The cell is painted decoration; the enclosing NSTableView owns selection and clicks.
         #[unsafe(method(hitTest:))]
         fn hit_test(&self, _point: NSPoint) -> *mut NSView {
-            crate::objc_guard::guarded("nav_cell_hit_test", std::ptr::null_mut(), || {
-                // SAFETY: Returning this live cell view; it forwards the click to the table and
-                // the hierarchy owns the lifetime.
-                self as *const Self as *mut NSView
-            })
-        }
-
-        #[unsafe(method(mouseDown:))]
-        fn mouse_down(&self, event: &objc2_app_kit::NSEvent) {
-            crate::objc_guard::guarded_void("nav_cell_mouse_down", || {
-                // SAFETY: The superview chain is live; the helper forwards to the table.
-                let me: &NSView = unsafe { &*(self as *const Self as *const NSView) };
-                forward_sidebar_mouse_down(me, event);
-            });
+            std::ptr::null_mut()
         }
 
         #[unsafe(method(setSelected:))]
@@ -1274,62 +1230,6 @@ define_class!(
     unsafe impl NSObjectProtocol for SettingsWindow {}
 
     impl SettingsWindow {
-        #[unsafe(method(sendEvent:))]
-        fn send_event(&self, event: &objc2_app_kit::NSEvent) {
-            crate::objc_guard::guarded_void("send_event", || {
-                if std::env::var_os("GLANCE_COLD_DEBUG").is_some() {
-                    eprintln!(
-                        "COLD_SEND type={:?} key={} active={}",
-                        event.r#type(),
-                        self.isKeyWindow(),
-                        MainThreadMarker::new().is_some_and(|mtm| NSApplication::sharedApplication(mtm).isActive())
-                    );
-                }
-                let app_active = objc2::MainThreadMarker::new().is_some_and(|mtm| {
-                    objc2_app_kit::NSApplication::sharedApplication(mtm).isActive()
-                });
-                if matches!(event.r#type(), objc2_app_kit::NSEventType::LeftMouseDown)
-                    && !app_active
-                    && !self.isKeyWindow()
-                    && background_mouse_down(self, event)
-                {
-                    // The fallback consumed the down without a tracking loop, so the matching
-                    // synthetic up is still queued. Discard it instead of letting hundreds of
-                    // dead events accumulate across a long soak.
-                    drain_queued_mouse_up();
-                    // A real user click is the activation event macOS is waiting for (synthetic
-                    // events carry event number 0). Ask cooperatively — never
-                    // `ignoringOtherApps` — so a harness or background gate never steals focus;
-                    // if the system denies activation, the action above already took effect and
-                    // only keyboard focus stays pending.
-                    if event.eventNumber() != 0 {
-                        if let Some(mtm) = objc2::MainThreadMarker::new() {
-                            objc2_app_kit::NSApplication::sharedApplication(mtm).activate();
-                        }
-                        self.makeKeyWindow();
-                    }
-                    return;
-                }
-                if matches!(event.r#type(), objc2_app_kit::NSEventType::KeyDown)
-                    && !self.isKeyWindow()
-                    && background_key_down(self, event)
-                {
-                    return;
-                }
-                if matches!(
-                    event.r#type(),
-                    objc2_app_kit::NSEventType::LeftMouseDown
-                        | objc2_app_kit::NSEventType::RightMouseDown
-                        | objc2_app_kit::NSEventType::OtherMouseDown
-                ) && !self.isKeyWindow()
-                {
-                    self.makeKeyWindow();
-                }
-                // SAFETY: Forwarding the same event to NSWindow's implementation.
-                let _: () = unsafe { msg_send![super(self), sendEvent: event] };
-            });
-        }
-
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(
             &self,
@@ -1373,187 +1273,6 @@ define_class!(
         }
     }
 );
-
-/// Routes a key event to the first responder when the window cannot be key. Popups change their
-/// selection with the arrow keys without opening a menu, which is the background-safe path the
-/// harness and gate use.
-fn background_key_down(window: &SettingsWindow, event: &objc2_app_kit::NSEvent) -> bool {
-    use objc2::ClassType;
-    let Some(responder) = window.firstResponder() else {
-        return false;
-    };
-    // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-    let is_popup: bool =
-        unsafe { msg_send![&*responder, isKindOfClass: objc2_app_kit::NSPopUpButton::class()] };
-    if is_popup {
-        let key = event.keyCode();
-        let delta = match key {
-            125 => 1isize,
-            126 => -1,
-            _ => 0,
-        };
-        if delta != 0 {
-            let popup: &objc2_app_kit::NSPopUpButton =
-                // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-                unsafe { &*(Retained::as_ptr(&responder) as *const objc2_app_kit::NSPopUpButton) };
-            let count = popup.numberOfItems();
-            if count > 0 {
-                let current = popup.indexOfSelectedItem();
-                let next = if current < 0 {
-                    0
-                } else {
-                    (current + delta).rem_euclid(count)
-                };
-                popup.selectItemAtIndex(next);
-                // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-                let _: bool = unsafe {
-                    msg_send![popup, sendAction: popup.action(), to: popup.target().as_deref()]
-                };
-            }
-            return true;
-        }
-    }
-    false
-}
-
-/// Dispatches a synthesized click when the window cannot become key because the process is not
-/// the active application (background gate, or the instant before macOS completes a foreground
-/// activation). Returns true when the event was consumed.
-fn background_mouse_down(window: &SettingsWindow, event: &objc2_app_kit::NSEvent) -> bool {
-    use objc2::ClassType;
-    let Some(content) = window.contentView() else {
-        return false;
-    };
-    let point = event.locationInWindow();
-    let Some(hit) = content.hitTest(point) else {
-        return false;
-    };
-    let mut current: Retained<NSView> = hit;
-    for _ in 0..8 {
-        let local = current.convertPoint_fromView(point, None);
-        // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-        let is_popup: bool =
-            unsafe { msg_send![&*current, isKindOfClass: objc2_app_kit::NSPopUpButton::class()] };
-        if is_popup {
-            // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-            let popup: &objc2_app_kit::NSPopUpButton =
-                unsafe { &*(Retained::as_ptr(&current) as *const objc2_app_kit::NSPopUpButton) };
-            let count = popup.numberOfItems();
-            if popup.isEnabled() && count > 0 {
-                let current_index = popup.indexOfSelectedItem();
-                let next = if current_index < 0 {
-                    0
-                } else {
-                    (current_index + 1) % count
-                };
-                popup.selectItemAtIndex(next);
-                // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-                let _: bool = unsafe {
-                    msg_send![popup, sendAction: popup.action(), to: popup.target().as_deref()]
-                };
-            }
-            return true;
-        }
-        // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-        let is_button: bool =
-            unsafe { msg_send![&*current, isKindOfClass: objc2_app_kit::NSButton::class()] };
-        if is_button {
-            // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-            let button: &objc2_app_kit::NSButton =
-                unsafe { &*(Retained::as_ptr(&current) as *const objc2_app_kit::NSButton) };
-            if button.isEnabled() {
-                // SAFETY: The button is live and this is NSControl's own click simulation.
-                unsafe { button.performClick(None) };
-            }
-            return true;
-        }
-        // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-        let is_segmented: bool = unsafe {
-            msg_send![&*current, isKindOfClass: objc2_app_kit::NSSegmentedControl::class()]
-        };
-        if is_segmented {
-            // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-            let control: &objc2_app_kit::NSSegmentedControl = unsafe {
-                &*(Retained::as_ptr(&current) as *const objc2_app_kit::NSSegmentedControl)
-            };
-            let count = control.segmentCount().max(1);
-            let frame = current.bounds();
-            let index = ((local.x / (frame.size.width / count as f64)).floor() as isize)
-                .clamp(0, count - 1);
-            if control.isEnabledForSegment(index) {
-                control.setSelectedSegment(index);
-                // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-                let _: bool = unsafe {
-                    msg_send![
-                        control,
-                        sendAction: control.action(),
-                        to: control.target().as_deref()
-                    ]
-                };
-            }
-            return true;
-        }
-        // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-        let is_slider: bool =
-            unsafe { msg_send![&*current, isKindOfClass: objc2_app_kit::NSSlider::class()] };
-        if is_slider {
-            // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-            let slider: &objc2_app_kit::NSSlider =
-                unsafe { &*(Retained::as_ptr(&current) as *const objc2_app_kit::NSSlider) };
-            let frame = current.bounds();
-            let fraction = ((local.x - frame.origin.x) / frame.size.width).clamp(0.0, 1.0);
-            let value = slider.minValue() + fraction * (slider.maxValue() - slider.minValue());
-            slider.setDoubleValue(value);
-            // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-            let _: bool = unsafe {
-                msg_send![slider, sendAction: slider.action(), to: slider.target().as_deref()]
-            };
-            return true;
-        }
-        // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-        let is_table: bool =
-            unsafe { msg_send![&*current, isKindOfClass: objc2_app_kit::NSTableView::class()] };
-        if is_table {
-            // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-            let table: &objc2_app_kit::NSTableView =
-                unsafe { &*(Retained::as_ptr(&current) as *const objc2_app_kit::NSTableView) };
-            let row = table.rowAtPoint(local);
-            if row >= 0 {
-                table.selectRowIndexes_byExtendingSelection(
-                    &objc2_foundation::NSIndexSet::indexSetWithIndex(row as usize),
-                    false,
-                );
-            }
-            return true;
-        }
-        // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-        let superview = unsafe { current.superview() };
-        let Some(superview) = superview else {
-            break;
-        };
-        current = superview;
-    }
-    false
-}
-
-pub(super) fn drain_queued_mouse_up() {
-    let Some(mtm) = MainThreadMarker::new() else {
-        return;
-    };
-    let app = NSApplication::sharedApplication(mtm);
-    let past = objc2_foundation::NSDate::distantPast();
-    for _ in 0..4 {
-        let Some(_) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
-            NSEventMask::LeftMouseUp,
-            Some(&past),
-            // SAFETY: AppKit-linked run-loop mode constant.
-            unsafe { objc2_foundation::NSDefaultRunLoopMode },
-            true,
-        ) else {
-            break;
-        };
-    }
-}
 
 impl SettingsWindow {
     pub fn new(mtm: MainThreadMarker, rect: NSRect, style: NSWindowStyleMask) -> Retained<Self> {

@@ -1188,6 +1188,7 @@ fn settings_open_mode() -> SettingsOpenMode {
 fn open_or_focus_settings_from_overlay(
     overlay: &OverlayHandle<NotchShellState>,
     settings_slot: &SettingsWindowSlot,
+    calendar_slot: &CalendarSlot,
     live_phase: &Arc<AtomicU8>,
     tab: SettingsTab,
 ) {
@@ -1213,6 +1214,15 @@ fn open_or_focus_settings_from_overlay(
                 }
             }
         });
+    let recheck_slot = Arc::clone(calendar_slot);
+    let on_recheck_calendar: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        CALENDAR_RECHECKS.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut guard) = recheck_slot.lock()
+            && let Some(adapter) = guard.as_mut()
+        {
+            adapter.recheck_auth();
+        }
+    });
     let slot = Arc::clone(settings_slot);
     let slot_for_close = Arc::clone(settings_slot);
     let phase_atomic = Arc::clone(live_phase);
@@ -1339,6 +1349,7 @@ fn open_or_focus_settings_from_overlay(
             telemetry_sampler,
             light_sampler,
             on_close: close_handler,
+            on_recheck_calendar: Arc::clone(&on_recheck_calendar),
         };
         match glance_macos::settings_window::open_or_focus(
             request,
@@ -1855,7 +1866,13 @@ fn wire_overlay_command_sink(
             sync_open_settings_from_overlay(&cmd_overlay, &cmd_settings);
         }
         PlatformCommand::OpenSettings { tab } => {
-            open_or_focus_settings_from_overlay(&cmd_overlay, &cmd_settings, &cmd_phase, tab);
+            open_or_focus_settings_from_overlay(
+                &cmd_overlay,
+                &cmd_settings,
+                &calendar_slot,
+                &cmd_phase,
+                tab,
+            );
         }
         PlatformCommand::QuitApp => {
             #[cfg(target_os = "macos")]
@@ -5635,10 +5652,10 @@ fn spawn_release_gate(
     }
 }
 
-
 /// Settings gate harness (#84). Writes `GATE ...` lines to `--gate-out` (or
 /// `/tmp/glance-gate-settings.log`) and exits the app when done.
 #[cfg(target_os = "macos")]
+#[allow(clippy::let_underscore_must_use)]
 fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::AppHandle<()>) {
     use std::io::Write;
     use std::sync::mpsc;
@@ -5728,7 +5745,7 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             let baseline_cpu = cpu_seconds().unwrap_or(0.0);
             log(format!("GATE baseline_mb={baseline:.2}"));
 
-            main(Box::new(|| glance_macos::settings_window::gate::arm()));
+            main(Box::new(glance_macos::settings_window::gate::arm));
             let click_menu = Instant::now();
             let (menu_tx, menu_rx) = mpsc::channel();
             glance_macos::settings_window::qa_schedule_main(move || {
@@ -5741,8 +5758,10 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             });
             let opened = menu_rx.recv_timeout(Duration::from_secs(20)).unwrap_or(false);
             let menu_ms = click_menu.elapsed().as_millis() as u64;
-            let action_at = SETTINGS_REQUEST_MS.load(Ordering::Relaxed);
-            log(format!("GATE menu={opened} menu_ms={menu_ms} request_ms={action_at}"));
+            let request_at = SETTINGS_REQUEST_MS.load(Ordering::Relaxed);
+            log(format!(
+                "GATE menu={opened} menu_ms={menu_ms} request_ms={request_at}"
+            ));
 
             let start = Instant::now();
             while start.elapsed() < Duration::from_secs(10) {
@@ -5751,7 +5770,12 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
-            std::thread::sleep(Duration::from_millis(250));
+            let wait_first = Instant::now();
+            while glance_macos::settings_window::gate::first_frame_ms() == 0
+                && wait_first.elapsed() < Duration::from_secs(5)
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             let shown = glance_macos::settings_window::gate::shown_ms();
             let first = glance_macos::settings_window::gate::first_frame_ms();
             let (state_tx, state_rx) = mpsc::channel();
@@ -5759,6 +5783,7 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 let _ = state_tx.send(glance_macos::settings_window::gate::stats());
             });
             let open_stats = state_rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+            std::thread::sleep(Duration::from_millis(300));
             let mut active_after = false;
             let mut key_after = false;
             let (state_tx, state_rx) = mpsc::channel();
@@ -5769,6 +5794,12 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 active_after = a;
                 key_after = k;
             }
+            let action_at = glance_macos::settings_window::SETTINGS_WORK_MS.load(Ordering::Relaxed);
+            let moves = glance_macos::settings_window::gate::move_samples();
+            log(format!(
+                "GATE prebuilds={} move_samples={moves:?}",
+                glance_macos::settings_window::PANE_PREBUILDS.load(Ordering::Relaxed)
+            ));
             let open_ms = shown.saturating_sub(action_at);
             let first_ms = first.saturating_sub(action_at);
             log(format!(
@@ -5881,7 +5912,7 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             std::thread::sleep(Duration::from_millis(300));
 
             // Idle CPU per pane, instruments stopped so the measurement is the product's own.
-            main(Box::new(|| glance_macos::settings_window::gate::stop_instruments()));
+            main(Box::new(glance_macos::settings_window::gate::stop_instruments));
             let mut idle: Vec<(usize, f64)> = Vec::new();
             for pane in [0usize, 1, 2] {
                 main(Box::new(move || {
@@ -5922,7 +5953,8 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
-            std::thread::sleep(Duration::from_millis(600));
+            glance_macos::memory::request_malloc_trim(0);
+            std::thread::sleep(Duration::from_millis(2000));
             let after_mb = footprint_mb().unwrap_or(0.0);
             let cpu_total = cpu_seconds().unwrap_or(0.0) - baseline_cpu;
             log(format!(

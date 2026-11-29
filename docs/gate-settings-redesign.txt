@@ -1,0 +1,36 @@
+# Settings gate on the #84 redesign work-in-progress
+# Command: CARGO_TARGET_DIR=~/dev/glance-target-v13-t84 ./scripts/gate-settings.sh
+# See docs/settings-redesign-status.md for the target table and residuals.
+
+GATE start pid=86257
+GATE frontmost=82094:com.apple.TextEdit active=false
+GATE baseline_mb=12.56
+GATE menu=true menu_ms=597 request_ms=1795955158461
+GATE prebuilds=2 move_samples=["0.0,0.0,1030.0,500.0"]
+GATE open_ms=81 first_frame_ms=107 active=true key=true tick_gaps=1 max_tick_gap_ms=23 frame_gaps=0 max_frame_gap_ms=0
+GATE switch tab=1 changed_ms=Some(21) visible_ms=111 frame_gaps=2 max_frame_gap_ms=14
+GATE switch tab=2 changed_ms=Some(26) visible_ms=107 frame_gaps=1 max_frame_gap_ms=22
+GATE switch tab=0 changed_ms=Some(16) visible_ms=104 frame_gaps=1 max_frame_gap_ms=14
+GATE toggle preview=true visible_ms=3 frame_gaps=0 max_frame_gap_ms=0
+GATE idle pane=0 cpu_pct=1.097 attempts=1
+GATE idle pane=1 cpu_pct=0.124 attempts=1
+GATE idle pane=2 cpu_pct=0.068 attempts=1
+GATE memory_open_mb=39.25
+GATE memory_close closed=true close_ms=2042 after_mb=27.42 cpu_total_s=0.815
+GATE calendar_rechecks=3
+GATE fail=target2 tab=1 visible_ms=111
+GATE fail=target2 tab=1 frame_gaps=2 max=14
+GATE fail=target3 tab=1 changed_ms=21
+GATE fail=target2 tab=2 visible_ms=107
+GATE fail=target2 tab=2 frame_gaps=1 max=22
+GATE fail=target3 tab=2 changed_ms=26
+GATE fail=target2 tab=0 visible_ms=104
+GATE fail=target2 tab=0 frame_gaps=1 max=14
+GATE fail=target3 tab=0 changed_ms=16
+GATE fail=target3 open max_tick_gap_ms=23 gaps=1
+GATE fail=target4 window_moves=1
+GATE fail=target5 pane=0 cpu_pct=1.097
+GATE fail=target7 open_mb=39.25 ceiling=26.00
+GATE fail=target7 after_mb=27.42 baseline+2=14.56
+GATE FAIL count=14
+GATE done
