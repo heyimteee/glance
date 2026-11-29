@@ -28,7 +28,8 @@ use objc2_app_kit::{
     NSWorkspace,
 };
 use objc2_foundation::{
-    NSIndexSet, NSNotification, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer, NSURL,
+    NSIndexSet, NSNotification, NSNotificationCenter, NSRunLoop, NSRunLoopCommonModes, NSString,
+    NSTimer, NSURL,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
@@ -180,6 +181,7 @@ pub struct SettingsRequest {
 
 thread_local! {
     static WINDOW: RefCell<Option<OpenWindow>> = const { RefCell::new(None) };
+    static CURRENT_CONTROLLER: RefCell<Option<Retained<SettingsWindowController>>> = const { RefCell::new(None) };
     static LAST_POSITION: RefCell<Option<(f64, f64)>> = const { RefCell::new(None) };
 }
 
@@ -257,6 +259,33 @@ pub static SETTINGS_WORK_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Count of panes built by the post-show prebuild (gate evidence).
 pub static PANE_PREBUILDS: AtomicU64 = AtomicU64::new(0);
+
+/// How a user-initiated Settings open takes focus. Selected by experiment; see docs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivationMode {
+    Immediate,
+    AfterMenu,
+    NonactivatingPanel,
+}
+
+static ACTIVATION_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn set_activation_mode(mode: ActivationMode) {
+    let value = match mode {
+        ActivationMode::Immediate => 0,
+        ActivationMode::AfterMenu => 1,
+        ActivationMode::NonactivatingPanel => 2,
+    };
+    ACTIVATION_MODE.store(value, Ordering::Relaxed);
+}
+
+fn activation_mode() -> ActivationMode {
+    match ACTIVATION_MODE.load(Ordering::Relaxed) {
+        1 => ActivationMode::AfterMenu,
+        2 => ActivationMode::NonactivatingPanel,
+        _ => ActivationMode::Immediate,
+    }
+}
 
 static WINDOW_ID: AtomicU64 = AtomicU64::new(0);
 static CONTAINED_PANICS: AtomicU64 = AtomicU64::new(0);
@@ -372,6 +401,7 @@ struct ControllerIvars {
     suppress_selection: Cell<bool>,
     first_show: Cell<bool>,
     initial_pane: Cell<usize>,
+    activation_done: Cell<bool>,
     park_before: Cell<Option<u64>>,
     park_feedback_until: Cell<Option<f64>>,
     scroll_edge_pending: Cell<bool>,
@@ -742,6 +772,13 @@ define_class!(
             });
         }
 
+        #[unsafe(method(menuTrackingEnded:))]
+        fn menu_tracking_ended(&self, _notification: &NSNotification) {
+            crate::objc_guard::guarded_void("menu_tracking_ended", || {
+                self.activate_after_menu();
+            });
+        }
+
         #[unsafe(method(timerFired:))]
         fn timer_fired(&self, _timer: &NSTimer) {
             crate::objc_guard::guarded_void("timer_fired", || {
@@ -848,6 +885,7 @@ impl SettingsWindowController {
             suppress_selection: Cell::new(false),
             first_show: Cell::new(false),
             initial_pane: Cell::new(0),
+            activation_done: Cell::new(false),
             park_before: Cell::new(None),
             park_feedback_until: Cell::new(None),
             scroll_edge_pending: Cell::new(false),
@@ -946,6 +984,13 @@ impl SettingsWindowController {
             NSRect::new(NSPoint::ZERO, NSSize::new(WINDOW_MIN_W, WINDOW_MIN_H)),
             style,
         );
+        if activation_mode() == ActivationMode::NonactivatingPanel {
+            window.setStyleMask(window.styleMask() | NSWindowStyleMask::NonactivatingPanel);
+            window.setBecomesKeyOnlyIfNeeded(false);
+            window.setFloatingPanel(false);
+            window.setHidesOnDeactivate(false);
+            window.setWorksWhenModal(true);
+        }
         window.setTitle(&NSString::from_str("Glance Settings"));
         window.setTitleVisibility(objc2_app_kit::NSWindowTitleVisibility::Hidden);
         window.setTitlebarAppearsTransparent(true);
@@ -1244,6 +1289,36 @@ impl SettingsWindowController {
         self.schedule_timer();
         status.set_window_number(Some(window.windowNumber() as i64));
         Ok(())
+    }
+
+    /// Activates once, after the menu event loop has ended (or the fallback timer fires).
+    fn activate_after_menu(&self) {
+        if self.ivars().activation_done.replace(true) {
+            return;
+        }
+        let _ = focus::activate_settings_app();
+        if let Some(window) = self
+            .ivars()
+            .ui
+            .borrow()
+            .as_ref()
+            .map(|ui| ui.window.clone())
+        {
+            window.makeKeyAndOrderFront(None);
+        }
+        std::thread::Builder::new()
+            .name("glance-settings-activate-retry".into())
+            .spawn(|| {
+                std::thread::sleep(Duration::from_millis(150));
+                schedule_main_unsend(|| {
+                    if let Some(mtm) = MainThreadMarker::new()
+                        && !NSApplication::sharedApplication(mtm).isActive()
+                    {
+                        let _ = focus::activate_settings_app();
+                    }
+                });
+            })
+            .ok();
     }
 
     fn now(&self) -> f64 {
@@ -1770,34 +1845,49 @@ impl SettingsWindowController {
             content.layoutSubtreeIfNeeded();
         }
         window.setContentSize(NSSize::new(WINDOW_MIN_W, WINDOW_MIN_H));
+        self.ivars().activation_done.set(false);
         if focused {
             let _ = focus::begin_settings_focus();
-            let mtm = MainThreadMarker::new();
-            if let Some(_mtm) = mtm {
-                // An accessory app cannot be activated by the cooperative `activate()`; the
-                // documented escape hatch is `activateIgnoringOtherApps(true)`. This is a user
-                // gesture (status menu / notch), so taking focus is correct.
-                let _ = focus::activate_settings_app();
-                // macOS may decline the first cooperative activation; retry once shortly after,
-                // only while the app is still inactive (never steal focus from a user switch).
-                std::thread::Builder::new()
-                    .name("glance-settings-activate".into())
-                    .spawn(|| {
-                        std::thread::sleep(Duration::from_millis(120));
-                        schedule_main_unsend(|| {
-                            if let Some(mtm) = MainThreadMarker::new()
-                                && !NSApplication::sharedApplication(mtm).isActive()
-                            {
-                                let _ = focus::activate_settings_app();
-                            }
-                        });
-                    })
-                    .ok();
-                if qa {
-                    self.ivars().qa_force_active.set(true);
+            match activation_mode() {
+                ActivationMode::NonactivatingPanel => {
+                    // A non-activating panel is key without activating the app; the user's app
+                    // keeps focus and the panel behaves like a normal titled window.
+                    window.makeKeyAndOrderFront(None);
+                }
+                ActivationMode::AfterMenu => {
+                    // The status menu owns the event loop while it tracks; activating inside it
+                    // is best-effort and often declined. Activate when the menu ends, with a
+                    // short fallback for gear/⌘, opens that have no menu.
+                    let center = NSNotificationCenter::defaultCenter();
+                    // SAFETY: the observer is this live controller and the selector is its own.
+                    // SAFETY: the observer is this live controller and the selector is its own.
+                    unsafe {
+                        let observer: &AnyObject = &*(self as *const Self).cast();
+                        center.addObserver_selector_name_object(
+                            observer,
+                            sel!(menuTrackingEnded:),
+                            Some(objc2_app_kit::NSMenuDidEndTrackingNotification),
+                            None,
+                        );
+                    }
+                    std::thread::Builder::new()
+                        .name("glance-settings-fallback".into())
+                        .spawn(|| {
+                            std::thread::sleep(Duration::from_millis(300));
+                            schedule_main_unsend(|| {
+                                if let Some(controller) = CURRENT_CONTROLLER.with(|slot| slot.borrow().clone()) {
+                                    controller.activate_after_menu();
+                                }
+                            });
+                        })
+                        .ok();
+                    window.makeKeyAndOrderFront(None);
+                }
+                ActivationMode::Immediate => {
+                    let _ = focus::activate_settings_app();
+                    window.makeKeyAndOrderFront(None);
                 }
             }
-            window.makeKeyAndOrderFront(None);
             if qa {
                 window.makeKeyWindow();
                 qa_activate_app();
@@ -2251,6 +2341,7 @@ pub fn open_or_focus(
         WINDOW.with(|slot| *slot.borrow_mut() = None);
     }
     let controller = SettingsWindowController::new(mtm, &request)?;
+    CURRENT_CONTROLLER.with(|slot| *slot.borrow_mut() = Some(controller.clone()));
     let status = controller.ivars().status.clone();
     status.set_pending_open(true);
     WINDOW.with(|slot| {

@@ -1245,7 +1245,7 @@ fn silhouette_path() -> Retained<objc2_core_graphics::CGPath> {
 // Settings window (Cmd-W / Escape close)
 
 define_class!(
-    #[unsafe(super(objc2_app_kit::NSWindow))]
+    #[unsafe(super(objc2_app_kit::NSPanel))]
     #[thread_kind = MainThreadOnly]
     #[name = "GlanceSettingsWindow"]
     #[ivars = ()]
@@ -1254,6 +1254,16 @@ define_class!(
     unsafe impl NSObjectProtocol for SettingsWindow {}
 
     impl SettingsWindow {
+        #[unsafe(method(canBecomeKeyWindow))]
+        fn can_become_key(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(canBecomeMainWindow))]
+        fn can_become_main(&self) -> bool {
+            true
+        }
+
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(
             &self,

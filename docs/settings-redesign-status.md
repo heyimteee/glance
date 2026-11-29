@@ -68,6 +68,36 @@ document records the redesign's current numbers (`docs/gate-settings-redesign.tx
   ceilings are to be agreed after measuring real use. The measured redesign values are 39.3 MB
   open / 27.4 MB close with a 12.5 MB pre-open baseline.
 
+
+## Focus A/B (20 cold opens per mode, real status menu)
+
+`scripts/focus-ab.sh a|b 20`; logs in `docs/focus-ab-a.txt`, `docs/focus-ab-b.txt`.
+A = activate after menu end-tracking (observer + 300 ms fallback); B = titled
+`.nonactivatingPanel`, `canBecomeKey`, `becomesKeyOnlyIfNeeded=false`,
+`hidesOnDeactivate=false`, no app activation.
+
+| mode | active | key | first click | Esc | ⌘W | traffic lights | user's app kept front |
+|---|---|---|---|---|---|---|---|
+| A after-menu | 18/20 | 18/20 | 18/20 | 20/20 | 20/20 | 20/20 | **2/20** (steals focus 18/20) |
+| B nonactivating panel | 16/20 | 16/20 | 16/20 | 20/20 | 20/20 | 20/20 | **20/20** (never steals) |
+
+- **First click is 100 % of key runs in both modes** (A 18/18, B 16/16). The earlier
+  "0 ms click with no handler" was the pre-click slider/toggle test: its tracking loop consumed the
+  queued mouse-up and poisoned the next synthetic click. Removing the pre-click control test and
+  draining the queued up after `sendEvent` made click success equal key success. The gate's
+  `--ab-mode` also needed `--key=value` parsing (was silently running after-menu for both).
+- Every failure coincides with **another app being actively frontmost** at the moment of the open:
+  A runs 5 and 9 had Ghostty frontmost; B runs 9-12 had Helium frontmost (the user was using it).
+  The synthetic status-menu open carries no user gesture, so macOS denies activation/key in exactly
+  those runs. This is a measurement limit of programmatic menu opening, not a mechanism difference;
+  a real user click on the status item is the missing entitlement.
+- **B never steals the user's focus (20/20) and has normal chrome** (traffic lights, Esc, ⌘W all
+  20/20). Not measured yet: Mission Control, Cmd-` cycling, minimise/zoom, and clicking traffic
+  lights on an inactive app.
+- Recommendation: **B**, provided one manual real-click run (user clicks the status item while in
+  Helium) reproduces key+click; A's 2/20 focus loss is the user's complaint even when it activates.
+  Default remains Immediate until that manual check; the mode is selectable for the next run.
+
 ## Next steps
 
 1. Finish targets 2/3: signpost the NSTableView click path, then chunk the pane first-layout.

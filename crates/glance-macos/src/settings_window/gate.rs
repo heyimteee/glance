@@ -13,7 +13,9 @@ use objc2::rc::Retained;
 use objc2::runtime::NSObject;
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSWindow};
-use objc2_foundation::{NSObjectProtocol, NSPoint, NSRunLoop, NSRunLoopCommonModes, NSTimer};
+use objc2_foundation::{
+    NSObjectProtocol, NSPoint, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer,
+};
 use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
 
 static ARMED: AtomicBool = AtomicBool::new(false);
@@ -119,6 +121,111 @@ pub fn reset_tick_window_if_armed() {
 }
 
 /// Whether the pointer is inside the Settings window (idle CPU is only meaningful when it is not).
+fn key_event(code: u16, characters: &str, flags: NSEventModifierFlags) -> bool {
+    let Some(window) = super::gate_current_window() else {
+        return false;
+    };
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let keys = NSString::from_str(characters);
+    let Some(event) = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::KeyDown,
+            NSPoint::ZERO,
+            flags,
+            objc2_foundation::NSProcessInfo::processInfo().systemUptime(),
+            window.windowNumber(),
+            None,
+            &keys,
+            &keys,
+            false,
+            code,
+        )
+    else {
+        return false;
+    };
+    NSApplication::sharedApplication(mtm).sendEvent(&event);
+    true
+}
+
+pub fn key_arrow_down() -> bool {
+    key_event(125, "\u{f701}", NSEventModifierFlags::empty())
+}
+
+pub fn selected_row() -> Option<usize> {
+    super::qa_selected_row()
+}
+
+pub fn key_tab() -> bool {
+    key_event(48, "\t", NSEventModifierFlags::empty())
+}
+
+pub fn key_escape() -> bool {
+    key_event(53, "\u{1b}", NSEventModifierFlags::empty())
+}
+
+pub fn key_cmd_w() -> bool {
+    key_event(13, "w", NSEventModifierFlags::Command)
+}
+
+pub fn first_responder_class() -> Option<String> {
+    let window = super::gate_current_window()?;
+    let responder = window.firstResponder()?;
+    Some(
+        objc2::runtime::AnyObject::class(&responder)
+            .name()
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+pub fn frontmost_bundle() -> Option<String> {
+    let mtm = MainThreadMarker::new()?;
+    let _ = mtm;
+    use objc2_app_kit::NSWorkspace;
+    NSWorkspace::sharedWorkspace()
+        .frontmostApplication()?
+        .bundleIdentifier()
+        .map(|id| id.to_string())
+}
+
+pub fn traffic_lights() -> bool {
+    let Some(window) = super::gate_current_window() else {
+        return false;
+    };
+    use objc2_app_kit::NSWindowButton;
+    window.standardWindowButton(NSWindowButton::CloseButton).is_some()
+        && window.standardWindowButton(NSWindowButton::MiniaturizeButton).is_some()
+}
+
+pub fn control_enabled(id: &str) -> bool {
+    let Some(window) = super::gate_current_window() else {
+        return false;
+    };
+    let Some(content) = window.contentView() else {
+        return false;
+    };
+    let Some(control) = super::qa_find_view(&content, id) else {
+        return false;
+    };
+    // SAFETY: the control is live and NSControl's isEnabled is a normal property read.
+    unsafe {
+        let enabled: bool = msg_send![&*control, isEnabled];
+        enabled
+    }
+}
+
+pub fn slider_value(id: &str) -> Option<f64> {
+    let window = super::gate_current_window()?;
+    let content = window.contentView()?;
+    let control = super::qa_find_view(&content, id)?;
+    // SAFETY: the control is live; NSSlider's doubleValue is a normal property read.
+    Some(unsafe {
+        let value: f64 = msg_send![&*control, doubleValue];
+        value
+    })
+}
+
 pub fn pointer_inside_window() -> bool {
     let Some(window) = super::gate_current_window() else {
         return false;

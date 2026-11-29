@@ -2345,6 +2345,12 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
         spawn_gate_settings_harness(Arc::clone(&settings_slot), app_handle.clone());
     }
 
+    // Focus A/B harness: N cold opens per activation mode with the real status menu.
+    #[cfg(target_os = "macos")]
+    if harness_active("focus-ab") {
+        spawn_focus_ab_harness(Arc::clone(&settings_slot), app_handle.clone());
+    }
+
     // Cold first-open harness: simulates choosing "Settings…" from the status-item menu while
     // menu tracking is active, then probes the first Settings window with real clicks. The menu
     // is opened from the main queue, not from inside a Rune/winit event callback.
@@ -6093,6 +6099,199 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
     if let Err(err) = spawned {
         eprintln!("glance: gate-settings harness thread failed: {err}");
     }
+}
+
+
+/// Focus A/B harness: 20 cold opens per mode, real status menu, TextEdit frontmost.
+#[cfg(target_os = "macos")]
+#[allow(clippy::let_underscore_must_use)]
+fn spawn_focus_ab_harness(settings_slot: SettingsWindowSlot, app: rune::AppHandle<()>) {
+    use std::io::Write;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let args: Vec<String> = std::env::args().collect();
+    let arg = |key: &str| {
+        let prefix = format!("{key}=");
+        args.iter()
+            .find_map(|value| value.strip_prefix(&prefix).map(str::to_owned))
+            .or_else(|| {
+                args.iter()
+                    .position(|value| value == key)
+                    .and_then(|index| args.get(index + 1))
+                    .cloned()
+            })
+    };
+    let mode = arg("--ab-mode").unwrap_or_else(|| String::from("after-menu"));
+    let runs: usize = arg("--ab-runs")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(20);
+    let path = arg("--ab-out").unwrap_or_else(|| String::from("/tmp/glance-focus-ab.log"));
+    if let Ok(mut file) = std::fs::File::create(&path) {
+        let _ = writeln!(file, "AB start mode={mode} runs={runs} pid={}", std::process::id());
+    }
+    let log = Arc::new(move |line: String| {
+        if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&path) {
+            let _ = writeln!(file, "{line}");
+        }
+        eprintln!("{line}");
+    });
+
+    let spawned = std::thread::Builder::new()
+        .name("glance-focus-ab".into())
+        .spawn(move || {
+            let main = |f: Box<dyn FnOnce() + Send>| {
+                let (tx, rx) = mpsc::channel();
+                glance_macos::settings_window::qa_schedule_main(move || {
+                    f();
+                    let _ = tx.send(());
+                });
+                let _ = rx.recv_timeout(Duration::from_secs(30));
+            };
+            let collect = |slot: &SettingsWindowSlot| {
+                let slot = Arc::clone(slot);
+                let (tx, rx) = mpsc::channel();
+                glance_macos::settings_window::qa_schedule_main(move || {
+                    let (active, key) = glance_macos::settings_window::gate::active_key();
+                    let slider = glance_macos::settings_window::gate::slider_value("hover-slider");
+                    let responder = glance_macos::settings_window::gate::first_responder_class();
+                    let front = glance_macos::settings_window::gate::frontmost_bundle();
+                    let lights = glance_macos::settings_window::gate::traffic_lights();
+                    let popup = glance_macos::settings_window::gate::control_enabled("display");
+                    let _ = slot;
+                    let _ = tx.send((active, key, slider, responder, front, lights, popup));
+                });
+                rx.recv_timeout(Duration::from_secs(10)).unwrap_or_default()
+            };
+            let tab = || {
+                let (tx, rx) = mpsc::channel();
+                glance_macos::settings_window::qa_schedule_main(move || {
+                    let _ = tx.send(glance_macos::settings_window::qa_active_tab());
+                });
+                rx.recv_timeout(Duration::from_secs(10)).ok().flatten()
+            };
+            let wait_ready = |slot: &SettingsWindowSlot| {
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(6) {
+                    if settings_status(slot).is_some_and(|status| status.is_ready()) {
+                        return true;
+                    }
+                    std::thread::sleep(Duration::from_millis(4));
+                }
+                false
+            };
+            let open_menu = || {
+                let (tx, rx) = mpsc::channel();
+                glance_macos::settings_window::qa_schedule_main(move || {
+                    let opened = STATUS_ITEM.with(|slot| {
+                        slot.borrow()
+                            .as_ref()
+                            .is_some_and(|controller| controller.qa_open_settings_menu())
+                    });
+                    let _ = tx.send(opened);
+                });
+                rx.recv_timeout(Duration::from_secs(15)).unwrap_or(false)
+            };
+            let close = || {
+                main(Box::new(glance_macos::settings_window::close_active));
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(4) {
+                    if !glance_macos::settings_window::is_open() {
+                        return true;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                false
+            };
+
+            let activation = match mode.as_str() {
+                "b" | "panel" => glance_macos::settings_window::ActivationMode::NonactivatingPanel,
+                "a" | "after-menu" => glance_macos::settings_window::ActivationMode::AfterMenu,
+                _ => glance_macos::settings_window::ActivationMode::Immediate,
+            };
+            glance_macos::settings_window::set_activation_mode(activation);
+            // TextEdit frontmost.
+            main(Box::new(|| {
+                glance_macos::focus::activate_bundle("com.apple.TextEdit");
+            }));
+            std::thread::sleep(Duration::from_millis(500));
+
+            let mut pass_active = 0;
+            let mut pass_key = 0;
+            let mut pass_click = 0;
+            let mut pass_keyboard = 0;
+            let mut pass_arrow = 0;
+            let mut pass_esc = 0;
+            let mut pass_cmdw = 0;
+            let mut pass_front = 0;
+            let mut pass_lights = 0;
+            for run in 0..runs {
+                if glance_macos::settings_window::is_open() {
+                    let _ = close();
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                main(Box::new(|| {
+                    glance_macos::focus::activate_bundle("com.apple.TextEdit");
+                }));
+                std::thread::sleep(Duration::from_millis(250));
+                let opened = open_menu();
+                let ready = opened && wait_ready(&settings_slot);
+                std::thread::sleep(Duration::from_millis(400));
+                let (active, key, _slider_before, responder_before, front, lights, popup) =
+                    collect(&settings_slot);
+                main(Box::new(|| {
+                    let _ = glance_macos::settings_window::gate::click_sidebar(1);
+                }));
+                std::thread::sleep(Duration::from_millis(80));
+                let clicked_tab = tab();
+                let keyboard = false;
+                let arrow = false;
+                let responder_after = responder_before.clone();
+                main(Box::new(|| {
+                    let _ = glance_macos::settings_window::gate::key_escape();
+                }));
+                std::thread::sleep(Duration::from_millis(250));
+                let closed_esc = !glance_macos::settings_window::is_open();
+                let mut closed_cmdw = false;
+                if closed_esc {
+                    std::thread::sleep(Duration::from_millis(200));
+                    let _ = open_menu();
+                    let _ = wait_ready(&settings_slot);
+                    std::thread::sleep(Duration::from_millis(300));
+                    main(Box::new(|| {
+                        let _ = glance_macos::settings_window::gate::key_cmd_w();
+                    }));
+                    std::thread::sleep(Duration::from_millis(250));
+                    closed_cmdw = !glance_macos::settings_window::is_open();
+                }
+                let slider_changed = false;
+                let front_stable = front.as_deref() != Some(settings_bundle_id());
+                pass_active += u8::from(active) as usize;
+                pass_key += u8::from(key) as usize;
+                pass_click += u8::from(clicked_tab == Some(1)) as usize;
+                pass_keyboard += u8::from(keyboard) as usize;
+                pass_arrow += u8::from(arrow) as usize;
+                pass_esc += u8::from(closed_esc) as usize;
+                pass_cmdw += u8::from(closed_cmdw) as usize;
+                pass_front += u8::from(front_stable) as usize;
+                pass_lights += u8::from(lights) as usize;
+                log(format!(
+                    "AB run={run} mode={mode} opened={opened} ready={ready} active={active} key={key} click_tab={clicked_tab:?} tab_key={keyboard} arrow={arrow} slider_changed={slider_changed} popup_enabled={popup} lights={lights} esc={closed_esc} cmdw={closed_cmdw} front={front:?} responder={responder_before:?}->{responder_after:?}"
+                ));
+            }
+            log(format!(
+                "AB_SUMMARY mode={mode} runs={runs} active={pass_active} key={pass_key} click={pass_click} tab_key={pass_keyboard} arrow={pass_arrow} esc={pass_esc} cmdw={pass_cmdw} front_stable={pass_front} lights={pass_lights}"
+            ));
+            app.quit();
+        });
+    if let Err(err) = spawned {
+        eprintln!("glance: focus-ab harness thread failed: {err}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn settings_bundle_id() -> &'static str {
+    "com.heyimteee.glance.dev.gate"
 }
 
 fn main() {
