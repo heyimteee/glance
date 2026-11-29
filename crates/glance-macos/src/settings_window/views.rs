@@ -9,12 +9,8 @@ use std::ffi::c_void;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol};
 use objc2::{
-    AllocAnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class,
-    msg_send, sel,
-};
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_quartz_core::{
-    CAMediaTiming, CAShapeLayer, CASpringAnimation, CATransform3D,
+    AllocAnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message,
+    define_class, msg_send, sel,
 };
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSApplication, NSBezierPath, NSBitmapImageFileType,
@@ -28,10 +24,12 @@ use objc2_app_kit::{
     NSTrackingArea, NSTrackingAreaOptions, NSUserInterfaceLayoutOrientation, NSView,
     NSViewBoundsDidChangeNotification, NSWindowStyleMask,
 };
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
     NSArray, NSAttributedString, NSDictionary, NSNotificationCenter, NSNumber, NSPoint, NSRect,
     NSSize, NSString, NSTimer,
 };
+use objc2_quartz_core::{CAMediaTiming, CAShapeLayer, CASpringAnimation, CATransform3D};
 
 use glance_core::settings::StatusTone;
 
@@ -808,9 +806,8 @@ fn forward_sidebar_mouse_down(view: &NSView, event: &objc2_app_kit::NSEvent) {
             return;
         };
         // SAFETY: Class query and mouseDown on a live AppKit view.
-        let is_table: bool = unsafe {
-            msg_send![&*candidate, isKindOfClass: objc2_app_kit::NSTableView::class()]
-        };
+        let is_table: bool =
+            unsafe { msg_send![&*candidate, isKindOfClass: objc2_app_kit::NSTableView::class()] };
         if is_table {
             // SAFETY: The table is live and receives the same NSEvent AppKit would route.
             let _: () = unsafe { msg_send![&*candidate, mouseDown: event] };
@@ -1232,7 +1229,9 @@ impl NotchPreview {
                 animation.setFromValue(Some(&from));
                 animation.setToValue(Some(&to));
             }
-            self.ivars().silhouette.addAnimation_forKey(&animation, None);
+            self.ivars()
+                .silhouette
+                .addAnimation_forKey(&animation, None);
         }
     }
 

@@ -2464,10 +2464,12 @@ pub fn qa_cold_state() -> (bool, bool, bool, Option<u32>) {
         .map(|ui| ui.window.clone());
     let key = window.as_ref().is_some_and(|window| window.isKeyWindow());
     let number = window.as_ref().and_then(|window| {
-        u32::try_from(window.windowNumber()).ok().filter(|n| *n != 0)
+        u32::try_from(window.windowNumber())
+            .ok()
+            .filter(|n| *n != 0)
     });
-    let active = MainThreadMarker::new()
-        .is_some_and(|mtm| NSApplication::sharedApplication(mtm).isActive());
+    let active =
+        MainThreadMarker::new().is_some_and(|mtm| NSApplication::sharedApplication(mtm).isActive());
     (is_open(), key, active, number)
 }
 
@@ -2479,7 +2481,12 @@ pub fn qa_cold_preview_probe() -> bool {
     let Some(controller) = controller else {
         return false;
     };
-    let window = controller.ivars().ui.borrow().as_ref().map(|ui| ui.window.clone());
+    let window = controller
+        .ivars()
+        .ui
+        .borrow()
+        .as_ref()
+        .map(|ui| ui.window.clone());
     let Some(window) = window else {
         return false;
     };
@@ -2544,7 +2551,8 @@ pub fn qa_cold_click_probe() -> (bool, bool) {
         eprintln!(
             "COLD_PROBE_DEBUG key={} active={} hit={hit_class:?} responder={responder_class:?} point={point:?}",
             window.isKeyWindow(),
-            MainThreadMarker::new().is_some_and(|mtm| NSApplication::sharedApplication(mtm).isActive()),
+            MainThreadMarker::new()
+                .is_some_and(|mtm| NSApplication::sharedApplication(mtm).isActive()),
         );
     }
     let _ = qa_click_point(

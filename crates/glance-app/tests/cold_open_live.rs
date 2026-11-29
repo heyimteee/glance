@@ -18,11 +18,16 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|| root.join("dist/Glance.app/Contents/MacOS/Glance"));
     if !app.is_file() {
-        eprintln!("cold_open_live: {} missing; build dist/Glance.app first", app.display());
+        eprintln!(
+            "cold_open_live: {} missing; build dist/Glance.app first",
+            app.display()
+        );
         return;
     }
     let home = std::env::temp_dir().join(format!("glance-cold-live-{}", std::process::id()));
-    drop(std::fs::create_dir_all(home.join("Library/Application Support/Glance")));
+    drop(std::fs::create_dir_all(
+        home.join("Library/Application Support/Glance"),
+    ));
     let mut command = Command::new(&app);
     command
         .arg("--glance-harness=cold-open")
@@ -30,7 +35,9 @@ fn main() {
         .env("MallocSpaceEfficient", "1")
         .env("GLANCE_BACKGROUND", "1");
     if std::env::var_os("GLANCE_COLD_ACTIVE").is_some() {
-        command.env("GLANCE_COLD_ACTIVE", "1").env_remove("GLANCE_BACKGROUND");
+        command
+            .env("GLANCE_COLD_ACTIVE", "1")
+            .env_remove("GLANCE_BACKGROUND");
     }
     let output = command.output().expect("spawn cold-open harness");
     let stdout = String::from_utf8_lossy(&output.stdout);

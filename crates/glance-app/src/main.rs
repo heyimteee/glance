@@ -2342,9 +2342,9 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                 });
                 let probe = probe_rx.recv_timeout(Duration::from_secs(10));
                 println!("COLD_OPEN_PROBE {probe:?}");
-                let pass = probe
-                    .as_ref()
-                    .is_ok_and(|(state, clicks, preview)| state.0 && clicks.0 && clicks.1 && *preview);
+                let pass = probe.as_ref().is_ok_and(|(state, clicks, preview)| {
+                    state.0 && clicks.0 && clicks.1 && *preview
+                });
                 println!("COLD_OPEN_PASS {pass}");
                 if !pass {
                     cold_app.quit();

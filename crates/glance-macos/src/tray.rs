@@ -39,7 +39,9 @@ mod imp {
         NSEventTrackingRunLoopMode, NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem,
         NSVariableStatusItemLength,
     };
-    use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRunLoop, NSSize, NSTimer, NSString};
+    use objc2_foundation::{
+        NSObject, NSObjectProtocol, NSPoint, NSRunLoop, NSSize, NSString, NSTimer,
+    };
 
     use super::{TRAY_ICON_PIXELS, TRAY_ICON_POINTS, TrayConfig};
     use crate::tray_icon_mask::MENUBAR_ICON_ALPHA_36X36;
@@ -180,9 +182,9 @@ mod imp {
 
     impl QaMenuTarget {
         fn new(mtm: MainThreadMarker, menu: &Retained<NSMenu>) -> Retained<Self> {
-            let this = mtm.alloc().set_ivars(QaMenuTargetIvars {
-                menu: menu.clone(),
-            });
+            let this = mtm
+                .alloc()
+                .set_ivars(QaMenuTargetIvars { menu: menu.clone() });
             // SAFETY: NSObject's designated initializer on a freshly allocated subclass.
             unsafe { msg_send![super(this), init] }
         }
@@ -228,9 +230,11 @@ mod imp {
             unsafe {
                 NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSEventTrackingRunLoopMode);
             }
-            let _ = self
-                .menu
-                .popUpMenuPositioningItem_atLocation_inView(None, NSPoint::ZERO, Some(&button));
+            let _ = self.menu.popUpMenuPositioningItem_atLocation_inView(
+                None,
+                NSPoint::ZERO,
+                Some(&button),
+            );
             true
         }
 
