@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use objc2::rc::Retained;
-use objc2::runtime::NSObject;
+use objc2::runtime::{AnyObject, NSObject};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSWindow};
 use objc2_foundation::{
@@ -224,6 +224,46 @@ pub fn slider_value(id: &str) -> Option<f64> {
         let value: f64 = msg_send![&*control, doubleValue];
         value
     })
+}
+
+/// Real-input diagnostic: log every left mouse-down with its window, point and hit view.
+pub fn install_mouse_monitor() {
+    use objc2::runtime::AnyObject;
+    let handler = block2::RcBlock::new(|event: *mut NSEvent| -> *mut NSEvent {
+        // SAFETY: AppKit passes a live NSEvent to a local monitor on the main thread.
+        if let Some(event) = unsafe { event.as_ref() } {
+            let window = MainThreadMarker::new().and_then(|mtm| event.window(mtm));
+            let number = window.as_ref().map(|w| w.windowNumber()).unwrap_or(0);
+            let point = event.locationInWindow();
+            let hit = window
+                .as_ref()
+                .and_then(|w| w.contentView())
+                .and_then(|content| content.hitTest(point))
+                .map(|view| {
+                    objc2::runtime::AnyObject::class(&view)
+                        .name()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .unwrap_or_else(|| String::from("nil"));
+            super::session_log::log(&format!(
+                "mouse win={number} x={:.1} y={:.1} hit={hit}",
+                point.x, point.y
+            ));
+        }
+        event
+    });
+    // SAFETY: the monitor is installed on the main thread and the block returns the event.
+    let token: Option<Retained<AnyObject>> = unsafe {
+        msg_send![
+            objc2::class!(NSEvent),
+            addLocalMonitorForEventsMatchingMask: NSEventMask::LeftMouseDown,
+            handler: &*handler
+        ]
+    };
+    TARGET_MONITOR.with(|slot| {
+        *slot.borrow_mut() = token;
+    });
 }
 
 pub fn pointer_inside_window() -> bool {
@@ -450,6 +490,7 @@ pub fn click_point(point: NSPoint) -> bool {
 use std::cell::RefCell;
 
 thread_local! {
+    static TARGET_MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
     static TARGET_TIMER: RefCell<Option<Retained<NSTimer>>> = const { RefCell::new(None) };
     static TARGET_LINK: RefCell<Option<Retained<CADisplayLink>>> = const { RefCell::new(None) };
     static TARGET: RefCell<Option<Retained<GateTarget>>> = const { RefCell::new(None) };

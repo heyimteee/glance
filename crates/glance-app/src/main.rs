@@ -2337,6 +2337,43 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
         glance_macos::settings_window::qa_set_bottom_left(true);
     }
 
+    // Real-input certification (opt-in): the app waits for real HID events from the driver.
+    #[cfg(target_os = "macos")]
+    if harness_active("real-input") {
+        glance_macos::settings_window::set_real_input(true);
+        let real_app = app_handle.clone();
+        std::thread::Builder::new()
+            .name("glance-real-input".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_secs(3));
+                let (tx, rx) = std::sync::mpsc::channel();
+                glance_macos::settings_window::qa_schedule_main(move || {
+                    glance_macos::settings_window::gate::arm();
+                    glance_macos::settings_window::gate::install_mouse_monitor();
+                    let rect = STATUS_ITEM.with(|slot| {
+                        slot.borrow().as_ref().and_then(|controller| controller.qa_button_rect())
+                    });
+                    if let Some(rect) = rect
+                        && let Some(home) = std::env::var_os("HOME")
+                    {
+                        let mut path = std::path::PathBuf::from(home);
+                        path.push("Library/Logs");
+                        std::fs::create_dir_all(&path).ok();
+                        path.push("GlanceDev-targets.log");
+                        let text = format!(
+                            "status x={:.1} y={:.1} w={:.1} h={:.1}\n",
+                            rect.origin.x, rect.origin.y, rect.size.width, rect.size.height
+                        );
+                        std::fs::write(path, text).ok();
+                    }
+                    tx.send(()).ok();
+                });
+                rx.recv_timeout(Duration::from_secs(10)).ok();
+                let _ = real_app;
+            })
+            .ok();
+    }
+
     // Settings gate harness (#84): measures the real open path, activation, frame cadence,
     // geometry, idle CPU and memory, then asserts every target. Driven by
     // `scripts/gate-settings.sh`; measurement only, no behaviour changes.
@@ -5699,7 +5736,7 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 let (tx, rx) = mpsc::channel();
                 glance_macos::settings_window::qa_schedule_main(move || {
                     f();
-                    let _ = tx.send(());
+                    tx.send(()).ok();
                 });
                 let _ = rx.recv_timeout(Duration::from_secs(30));
             };
@@ -6182,7 +6219,7 @@ fn spawn_focus_ab_harness(settings_slot: SettingsWindowSlot, app: rune::AppHandl
                 let (tx, rx) = mpsc::channel();
                 glance_macos::settings_window::qa_schedule_main(move || {
                     f();
-                    let _ = tx.send(());
+                    tx.send(()).ok();
                 });
                 let _ = rx.recv_timeout(Duration::from_secs(30));
             };

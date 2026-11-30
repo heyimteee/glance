@@ -143,6 +143,45 @@ re-run before the ceiling discussion.
 - B normal-window behaviours (Cmd-`, minimised/zoom, Mission Control, traffic lights while
   inactive, level) are not automated yet; the manual check covers the visible ones.
 
+
+## Real-input certification (user-authorized run, 20 cold/warm opens)
+
+`scripts/gate-settings.sh --real-input [runs]` compiles `scripts/real_input_gate.swift` and posts
+real HID events at `kCGHIDEventTap`; preflight `CGPreflightPostEventAccess()` was true. It quits
+Helium, quits the user's Glance by PID, launches `~/Applications/Glance Dev.app`, opens a scratch
+TextEdit document, and restores everything. Report: `docs/real-input-report.txt`.
+
+| metric | result |
+|---|---|
+| panel key after open | **20/20** |
+| first sidebar click handled | **20/20** (p50 48 ms, p95 55 ms end-to-end incl. HID + 20 ms log polling) |
+| switch / Display popup / Animation Speed | **20/20 / 20/20 / 20/20** (visible hash changed) |
+| Esc closes | **20/20** |
+| TextEdit stayed frontmost | **20/20** |
+| open -> show (app request to visible) | **p50 89 ms, p95 98 ms** |
+| window frame after show | identical in all 20 (`540,315,720x500`) |
+| notch-gear reopen | **0/20** (the gear/hover path was not found by the CGWindowList probe; warm menu reopen 10/10) |
+
+**Design change forced by the measurement:** a normal-level non-activating panel is occluded by
+the active app's windows; the first row click landed in TextEdit and never reached Settings. Set
+`window.level = NSFloatingWindowLevel (3)`. Then every action passed. This is a trade-off against
+"normal window level": the panel floats above normal windows (below menus) without activating.
+
+**Restore verified:** cursor returned to `1660.1,781.0`, `/Applications/Glance.app` running,
+Discord untouched/running, Helium reopened, Glance Dev/TextEdit quit.
+
+## Current target numbers (quiet-ish gate run)
+
+- 1 cold open: **PASS** (request->show 81-90 ms, first frame 94-103 ms, panel key).
+- 2 click: in-app 2-5 ms; real HID end-to-end p50 48 ms (transport + gate log polling). Tab 0
+  first-switch 18-46 ms in some runs; toggle test could not find the preview button after a switch.
+- 3: open main-thread gap **100-109 ms** (first chrome/table layout); switch tick gaps 18-44 ms.
+- 5: General 0.09 %, Media 0.08-0.10 %, **Memory 0.74-0.82 %** (1 Hz telemetry tick; conditional
+  apply did not remove it).
+- 6: Calendar rechecks 6/open-cycle; sequential events->reminders tests 6/6.
+- 7: open **38.3 MB**, close **26.5 MB** (stable 10 s/30 s), second cycle **26.72 MB** (+0.19 MB,
+  passes the 1 MB no-growth check); absolute ceiling still over the background-mode 26 MB.
+
 ## Next steps
 
 1. Finish targets 2/3: signpost the NSTableView click path, then chunk the pane first-layout.

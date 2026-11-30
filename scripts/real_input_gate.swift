@@ -1,0 +1,466 @@
+// Real-input certification for the #84 Settings panel (opt-in; moves the real cursor).
+//
+// Preconditions (enforced by the caller): the user is away and has allowed real input for this
+// run. This script never touches Discord, never reads the pasteboard, never requests Calendar.
+//
+// It quits Helium (allowed), quits the user's Glance by exact PID, launches the .dev build,
+// opens a scratch TextEdit document, posts real HID events, and restores everything at the end.
+
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Foundation
+
+let screenHeight = NSScreen.screens.first?.frame.height ?? 1169
+
+func quartz(_ point: CGPoint) -> CGPoint {
+    CGPoint(x: point.x, y: screenHeight - point.y)
+}
+
+func sleepMs(_ ms: Int) {
+    usleep(useconds_t(ms * 1000))
+}
+
+func postMouse(_ type: CGEventType, at point: CGPoint) {
+    let source = CGEventSource(stateID: .hidSystemState)
+    guard let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: quartz(point), mouseButton: .left) else { return }
+    event.setIntegerValueField(.mouseEventClickState, value: 1)
+    event.post(tap: .cghidEventTap)
+}
+
+func click(_ point: CGPoint) {
+    postMouse(.mouseMoved, at: point)
+    sleepMs(40)
+    postMouse(.leftMouseDown, at: point)
+    sleepMs(70)
+    postMouse(.leftMouseUp, at: point)
+    sleepMs(160)
+}
+
+func key(_ code: CGKeyCode, flags: CGEventFlags = []) {
+    let source = CGEventSource(stateID: .hidSystemState)
+    if let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true) {
+        down.flags = flags
+        down.post(tap: .cghidEventTap)
+    }
+    sleepMs(35)
+    if let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false) {
+        up.flags = flags
+        up.post(tap: .cghidEventTap)
+    }
+    sleepMs(70)
+}
+
+func frontmostBundle() -> String? {
+    NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+}
+
+func running(_ bundle: String) -> NSRunningApplication? {
+    NSRunningApplication.runningApplications(withBundleIdentifier: bundle).first
+}
+
+func terminate(_ app: NSRunningApplication, label: String, waitMs: Int = 2000) {
+    let pid = app.processIdentifier
+    app.terminate()
+    var waited = 0
+    while app.isTerminated == false && waited < waitMs {
+        sleepMs(60)
+        waited += 60
+    }
+    if app.isTerminated == false {
+        kill(pid, SIGTERM)
+        sleepMs(300)
+    }
+    print("REAL quit \(label) pid=\(pid)")
+}
+
+func read(_ path: String) -> String {
+    (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+}
+
+struct Targets {
+    var status: CGRect?
+    var rows: [Int: CGRect] = [:]
+    var controls: [String: CGRect] = [:]
+    var window: CGRect?
+}
+
+func parseRect(_ parts: [String]) -> CGRect? {
+    var x = 0.0, y = 0.0, w = 0.0, h = 0.0
+    for part in parts {
+        let kv = part.split(separator: "=", maxSplits: 1).map(String.init)
+        guard kv.count == 2, let value = Double(kv[1]) else { continue }
+        switch kv[0] {
+        case "x": x = value
+        case "y": y = value
+        case "w": w = value
+        case "h": h = value
+        default: break
+        }
+    }
+    return w > 0 && h > 0 ? CGRect(x: x, y: y, width: w, height: h) : nil
+}
+
+func parseTargets(_ text: String) -> Targets {
+    var targets = Targets()
+    for line in text.split(separator: "\n") {
+        let parts = line.split(separator: " ").map(String.init)
+        guard let first = parts.first, let rect = parseRect(parts) else { continue }
+        switch first {
+        case "status": targets.status = rect
+        case "window": targets.window = rect
+        case "row":
+            if let indexPart = parts.first(where: { $0.hasPrefix("index=") }),
+               let index = Int(indexPart.dropFirst("index=".count)) {
+                targets.rows[index] = rect
+            }
+        case "ctl":
+            if let idPart = parts.first(where: { $0.hasPrefix("id=") }) {
+                targets.controls[String(idPart.dropFirst(3))] = rect
+            }
+        default: break
+        }
+    }
+    return targets
+}
+
+func waitFor(_ seconds: Double, _ predicate: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(seconds)
+    while Date() < deadline {
+        if predicate() { return true }
+        sleepMs(20)
+    }
+    return predicate()
+}
+
+func logOffset(_ path: String) -> UInt64 {
+    let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+    return (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
+}
+
+func newLogLines(_ path: String, from offset: UInt64) -> String {
+    guard let handle = FileHandle(forReadingAtPath: path) else { return "" }
+    defer { try? handle.close() }
+    try? handle.seek(toOffset: offset)
+    let data = handle.readDataToEndOfFile()
+    return String(data: data, encoding: .utf8) ?? ""
+}
+
+func logTime(_ line: String) -> UInt64? {
+    guard let range = line.range(of: "t=") else { return nil }
+    let rest = line[range.upperBound...]
+    let digits = rest.prefix(while: { $0.isNumber })
+    return UInt64(digits)
+}
+
+func nowMs() -> UInt64 {
+    UInt64(Date().timeIntervalSince1970 * 1000)
+}
+
+// ---------------------------------------------------------------------------------------------
+
+let home = NSHomeDirectory()
+let logPath = "\(home)/Library/Logs/GlanceDev.log"
+let targetsPath = "\(home)/Library/Logs/GlanceDev-targets.log"
+let devApp = "\(home)/Applications/Glance Dev.app"
+let devBundle = "com.heyimteee.glance.dev"
+let userGlancePid: pid_t = 25696
+let scratch = "/tmp/opencode/glance-real-input-scratch.txt"
+let reportPath = "/tmp/opencode/glance-real-input-report.txt"
+let runs = Int(CommandLine.arguments.dropFirst().first ?? "20") ?? 20
+
+guard CGPreflightPostEventAccess() else {
+    print("PREFLIGHT_FAILED post_event_access=false binary=\(CommandLine.arguments[0])")
+    print("Grant Accessibility/PostEvent permission to the exact binary above, then re-run.")
+    exit(2)
+}
+let cursor = CGEvent(source: nil)?.location ?? .zero
+print("REAL preflight post_event_access=true cursor=\(cursor.x),\(cursor.y)")
+
+let texteditWasRunning = running("com.apple.TextEdit") != nil
+let userGlanceWasRunning = kill(userGlancePid, 0) == 0
+
+func restore() {
+    // Only our scratch document, saving nothing.
+    let closeScript = """
+    tell application "TextEdit"
+        try
+            close (every document whose name is "glance-real-input-scratch.txt") saving no
+        end try
+    end tell
+    """
+    if let script = NSAppleScript(source: closeScript) {
+        var error: NSDictionary?
+        script.executeAndReturnError(&error)
+    }
+    if !texteditWasRunning, let textedit = running("com.apple.TextEdit") {
+        terminate(textedit, label: "TextEdit")
+    }
+    if let dev = running(devBundle) {
+        terminate(dev, label: "Glance Dev")
+    }
+    if userGlanceWasRunning {
+        let open = Process()
+        open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        open.arguments = ["-a", "/Applications/Glance.app"]
+        try? open.run()
+        open.waitUntilExit()
+        sleepMs(1200)
+    }
+    // Helium was quit for the run; reopen it without scripting it further.
+    if let helium = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "net.imput.helium") {
+        let config = NSWorkspace.OpenConfiguration()
+        config.activates = false
+        NSWorkspace.shared.openApplication(at: helium, configuration: config) { _, _ in }
+    }
+    CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: cursor, mouseButton: .left)?.post(tap: .cghidEventTap)
+    sleepMs(400)
+    let glance = running("com.heyimteee.glance")
+    let discord = running("com.hnc.Discord")
+    let helium = running("net.imput.helium")
+    print("REAL restored cursor=\(cursor.x),\(cursor.y) glance=\(glance != nil) discord=\(discord != nil) helium=\(helium != nil)")
+}
+
+defer { restore() }
+
+// Quit Helium gracefully (allowed for this run).
+if running("net.imput.helium") != nil {
+    if let script = NSAppleScript(source: "tell application \"Helium\" to quit") {
+        var error: NSDictionary?
+        script.executeAndReturnError(&error)
+    }
+    _ = waitFor(3.0) { running("net.imput.helium") == nil }
+    print("REAL quit Helium")
+}
+
+// Quit the user's Glance by exact PID.
+if userGlanceWasRunning {
+    kill(userGlancePid, SIGTERM)
+    _ = waitFor(3.0) { kill(userGlancePid, 0) != 0 }
+    print("REAL quit user Glance pid=\(userGlancePid)")
+}
+
+func launchDev() -> Bool {
+    if let dev = running(devBundle) {
+        terminate(dev, label: "Glance Dev (stale)")
+    }
+    try? "".write(toFile: targetsPath, atomically: true, encoding: .utf8)
+    let open = Process()
+    open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    open.arguments = ["-n", devApp, "--args", "--glance-harness=real-input"]
+    try? open.run()
+    open.waitUntilExit()
+    let launched = waitFor(6.0) { running(devBundle) != nil }
+    let status = waitFor(8.0) { read(targetsPath).contains("status ") }
+    return launched && status
+}
+
+func menuSettings() -> Bool {
+    guard let raw = statusRect ?? parseTargets(read(targetsPath)).status else { return false }
+    let point = CGPoint(x: raw.midX, y: raw.midY)
+    click(point)
+    sleepMs(350)
+    for _ in 0..<3 {
+        key(125) // Down
+    }
+    lastMenuReturnMs = nowMs()
+    key(36) // Return
+    return waitFor(6.0) { read(targetsPath).contains("window ") }
+}
+
+func clickControl(_ id: String, targets: Targets) -> Bool {
+    guard let rect = targets.controls[id] else { return false }
+    click(CGPoint(x: rect.midX, y: rect.midY))
+    return true
+}
+
+func notchGearClick() -> Bool {
+    // Hover the notch to expand, then click the gear in the header.
+    let notch = CGPoint(x: screenHeight == 1169 ? 900 : (NSScreen.screens.first?.frame.midX ?? 900), y: screenHeight - 8)
+    postMouse(.mouseMoved, at: notch)
+    sleepMs(700)
+    guard let dev = running(devBundle) else { return false }
+    let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+    let info = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []
+    var candidate: CGRect?
+    for window in info {
+        guard let owner = window[kCGWindowOwnerPID as String] as? pid_t, owner == dev.processIdentifier,
+              let boundsDict = window[kCGWindowBounds as String] as? [String: Any],
+              let x = boundsDict["X"] as? Double, let y = boundsDict["Y"] as? Double,
+              let w = boundsDict["Width"] as? Double, let h = boundsDict["Height"] as? Double else { continue }
+        if h > 160 && w > 400 {
+            // CGWindow bounds are top-left origin.
+            candidate = CGRect(x: x, y: screenHeight - y - h, width: w, height: h)
+            break
+        }
+    }
+    guard let frame = candidate else { return false }
+    let attempts: [CGPoint] = [
+        CGPoint(x: frame.maxX - 64, y: frame.maxY - 14),
+        CGPoint(x: frame.maxX - 84, y: frame.maxY - 14),
+        CGPoint(x: frame.maxX - 44, y: frame.maxY - 14),
+    ]
+    for point in attempts {
+        try? "".write(toFile: targetsPath, atomically: true, encoding: .utf8)
+        click(point)
+        if waitFor(0.9, { read(targetsPath).contains("window ") }) {
+            return true
+        }
+    }
+    return false
+}
+
+func readState(from offset: UInt64) -> String {
+    newLogLines(logPath, from: offset)
+}
+
+var lastMenuReturnMs: UInt64 = 0
+var statusRect: CGRect?
+var report: [String] = []
+var passKey = 0, passClick = 0, passSwitch = 0, passPopup = 0, passSpeed = 0, passEsc = 0, passGear = 0, passFront = 0
+var openLatencies: [UInt64] = [], clickLatencies: [UInt64] = []
+var framesSeen: Set<String> = []
+var lastFrame: String = ""
+
+for run in 0..<runs {
+    let cold = run % 2 == 0
+    if cold {
+        if !launchDev() {
+            report.append("REAL run=\(run) mode=cold launch=FAIL")
+            continue
+        }
+        if !waitFor(3.0, { read(targetsPath).contains("status ") }) {
+            report.append("REAL run=\(run) mode=cold status=FAIL")
+            continue
+        }
+    }
+    let initialTargets = parseTargets(read(targetsPath))
+    if let status = initialTargets.status { statusRect = status }
+
+    // Scratch TextEdit document frontmost for every run.
+    FileManager.default.createFile(atPath: scratch, contents: Data("Glance real-input scratch. Do not save.\n".utf8))
+    let openText = Process()
+    openText.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    openText.arguments = ["-a", "TextEdit", scratch]
+    try? openText.run()
+    openText.waitUntilExit()
+    sleepMs(600)
+    running("com.apple.TextEdit")?.activate(options: [])
+    sleepMs(400)
+
+    let before = logOffset(logPath)
+    let opened = menuSettings()
+    let log = readState(from: before)
+    let showLine = log.split(separator: "\n").first { $0.contains("show active=") }
+    let showTime = showLine.flatMap { logTime(String($0)) }
+    let requestLine = log.split(separator: "\n").first { $0.hasSuffix(" request") }
+    let requestTime = requestLine.flatMap { logTime(String($0)) }
+    let openMs = showTime.flatMap { show in requestTime.map { show > $0 ? show - $0 : 0 } } ?? 0
+    openLatencies.append(openMs)
+    let keyOK = log.contains("key_window=1") && log.contains("show active=")
+    if keyOK { passKey += 1 }
+
+    let targets = parseTargets(read(targetsPath))
+    var frontOK = frontmostBundle() == "com.apple.TextEdit"
+
+    // Controls first, while the General pane is showing.
+    let hashLine = log.split(separator: "\n").last { $0.contains("hash=") }.map(String.init) ?? ""
+    var hashBefore = hashLine
+    let switchLog = logOffset(logPath)
+    _ = clickControl("auto-switch", targets: targets)
+    sleepMs(300)
+    let switchLines = readState(from: switchLog)
+    let hashAfterSwitch = switchLines.split(separator: "\n").last { $0.contains("hash=") }.map(String.init) ?? ""
+    let switchOK = !hashAfterSwitch.isEmpty && hashAfterSwitch != hashBefore
+    if switchOK { passSwitch += 1 }
+    hashBefore = hashAfterSwitch
+
+    let popupLog = logOffset(logPath)
+    _ = clickControl("display", targets: targets)
+    sleepMs(300)
+    key(125)
+    key(36)
+    sleepMs(300)
+    let popupLines = readState(from: popupLog)
+    let hashAfterPopup = popupLines.split(separator: "\n").last { $0.contains("hash=") }.map(String.init) ?? ""
+    let popupOK = !hashAfterPopup.isEmpty && hashAfterPopup != hashBefore
+    if popupOK { passPopup += 1 }
+    hashBefore = hashAfterPopup
+
+    let speedLog = logOffset(logPath)
+    if let rect = targets.controls["motion-speed"] {
+        click(CGPoint(x: rect.maxX - 12, y: rect.midY))
+    }
+    sleepMs(300)
+    let speedLines = readState(from: speedLog)
+    let hashAfterSpeed = speedLines.split(separator: "\n").last { $0.contains("hash=") }.map(String.init) ?? ""
+    let speedOK = !hashAfterSpeed.isEmpty && hashAfterSpeed != hashBefore
+    if speedOK { passSpeed += 1 }
+
+    // Sidebar row 1: the first-click metric.
+    let clickStart = nowMs()
+    let rowBefore = logOffset(logPath)
+    var rowPoint: CGPoint?
+    if let row = targets.rows[1] {
+        rowPoint = CGPoint(x: row.midX, y: row.midY)
+    } else if let window = targets.window {
+        rowPoint = CGPoint(x: window.minX + 100, y: window.minY + window.height - 110)
+    }
+    if let point = rowPoint { click(point) }
+    sleepMs(250)
+    let rowLog = readState(from: rowBefore)
+    let clicked = rowLog.contains("sidebar row=1")
+    if clicked { passClick += 1 }
+    if let line = rowLog.split(separator: "\n").first(where: { $0.contains("sidebar row=1") }),
+       let t = logTime(String(line)) { clickLatencies.append(t > clickStart ? t - clickStart : 0) }
+    // Exercise the remaining rows.
+    for row in [2, 0] {
+        if let rect = targets.rows[row] {
+            click(CGPoint(x: rect.midX, y: rect.midY))
+            sleepMs(180)
+        }
+    }
+    frontOK = frontOK && frontmostBundle() == "com.apple.TextEdit"
+
+    key(48) // Tab
+    sleepMs(120)
+    let escLog = logOffset(logPath)
+    key(53) // Esc
+    sleepMs(450)
+    let escOK = readState(from: escLog).contains("closed")
+    if escOK { passEsc += 1 }
+
+    // Reopen: even runs via the notch gear, odd runs warm via the menu.
+    var gearOK = false
+    try? "".write(toFile: targetsPath, atomically: true, encoding: .utf8)
+    if run % 2 == 0 {
+        gearOK = notchGearClick()
+        if gearOK { passGear += 1 }
+    } else {
+        gearOK = menuSettings()
+    }
+
+    if frontOK { passFront += 1 }
+    let frameLine = targets.window.map { "\($0.origin.x),\($0.origin.y),\($0.size.width),\($0.size.height)" } ?? "?"
+    framesSeen.insert(frameLine)
+    lastFrame = hashAfterSpeed
+    let line = "REAL run=\(run) mode=\(cold ? "cold" : "warm") open=\(opened) key=\(keyOK) click=\(clicked) switch=\(switchOK) popup=\(popupOK) speed=\(speedOK) esc=\(escOK) gear=\(gearOK) front=\(frontOK) open_ms=\(openMs) click_ms=\(clickLatencies.last ?? 0) rows=\(targets.rows.count) rowpt=\(rowPoint.map { "\(Int($0.x)),\(Int($0.y))" } ?? "nil") frame=\(frameLine)"
+    report.append(line)
+    print(line)
+
+    if run % 2 == 1 {
+        // Close the warm window before the next cold relaunch.
+        key(53)
+        sleepMs(300)
+    }
+}
+
+func percentile(_ values: [UInt64], _ p: Double) -> UInt64 {
+    guard !values.isEmpty else { return 0 }
+    let sorted = values.sorted()
+    return sorted[Int((Double(sorted.count - 1) * p).rounded())]
+}
+
+report.append("REAL_SUMMARY runs=\(runs) key=\(passKey) click=\(passClick) switch=\(passSwitch) popup=\(passPopup) speed=\(passSpeed) esc=\(passEsc) gear=\(passGear) front=\(passFront) open_p50=\(percentile(openLatencies, 0.5)) open_p95=\(percentile(openLatencies, 0.95)) click_p50=\(percentile(clickLatencies, 0.5)) click_p95=\(percentile(clickLatencies, 0.95)) frames=\(framesSeen.count)")
+try? report.joined(separator: "\n").write(toFile: reportPath, atomically: true, encoding: .utf8)
+print(report.last!)

@@ -813,6 +813,13 @@ define_class!(
             self as *const Self as *mut NSView
         }
 
+        /// A non-activating panel is key but not main on first open; a real first click must
+        /// reach the row instead of being spent activating the window.
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: *mut objc2_app_kit::NSEvent) -> bool {
+            true
+        }
+
         /// Select on mouse-down, like Finder and System Settings, instead of waiting for the
         /// table's tracking loop to see the mouse-up.
         #[unsafe(method(mouseDown:))]

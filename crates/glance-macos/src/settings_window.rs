@@ -293,6 +293,37 @@ fn activation_mode() -> ActivationMode {
     ActivationMode::NonactivatingPanel
 }
 
+/// Real-input gate mode: write target rects and content hashes to the session log.
+static REAL_INPUT: AtomicBool = AtomicBool::new(false);
+
+pub fn set_real_input(enabled: bool) {
+    REAL_INPUT.store(enabled, Ordering::Relaxed);
+}
+
+fn real_input() -> bool {
+    REAL_INPUT.load(Ordering::Relaxed)
+}
+
+/// Fingerprint of the visible Settings state (config + active tab), for before/after comparisons.
+pub fn qa_state_fingerprint() -> u64 {
+    let text = WINDOW.with(|slot| {
+        let Ok(slot) = slot.try_borrow() else {
+            return String::new();
+        };
+        let Some(open) = slot.as_ref() else {
+            return String::new();
+        };
+        let session = open.controller.ivars().session.borrow();
+        format!("{:?}|{:?}", session.model().config(), session.model().active_tab())
+    });
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
 static WINDOW_ID: AtomicU64 = AtomicU64::new(0);
 static CONTAINED_PANICS: AtomicU64 = AtomicU64::new(0);
 
@@ -794,13 +825,16 @@ define_class!(
             *self.ivars().timer.borrow_mut() = None;
             let now = self.now();
             let active = self.window_is_active();
-            self.ivars()
+            let changed = self
+                .ivars()
                 .session
                 .borrow_mut()
                 .poll_with_auto(now, active);
             self.restore_park_feedback_if_due(now);
-            self.publish_status();
-            self.apply_snapshot();
+            if changed {
+                self.publish_status();
+                self.apply_snapshot();
+            }
             self.schedule_timer();
             });
         }
@@ -866,6 +900,15 @@ define_class!(
         #[unsafe(method(windowDidResize:))]
         fn window_did_resize(&self, _notification: &NSNotification) {
             crate::objc_guard::guarded_void("window_did_resize", || {
+            if session_log::enabled()
+                && let Some(window) = self.ivars().ui.borrow().as_ref().map(|ui| ui.window.clone())
+            {
+                let frame = window.frame();
+                session_log::log(&format!(
+                    "frame_resize x={:.1} y={:.1} w={:.1} h={:.1}",
+                    frame.origin.x, frame.origin.y, frame.size.width, frame.size.height
+                ));
+            }
             self.apply_snapshot();
             self.update_scroll_edge();
             });
@@ -999,6 +1042,10 @@ impl SettingsWindowController {
             window.setFloatingPanel(false);
             window.setHidesOnDeactivate(false);
             window.setWorksWhenModal(true);
+            // A normal-level non-activating panel is occluded by the active app's windows, and
+            // clicks in the overlap go to that app. Float it so it can be used without
+            // activating; it still sits below menus and alerts.
+            window.setLevel(objc2_app_kit::NSFloatingWindowLevel);
         }
         window.setTitle(&NSString::from_str("Glance Settings"));
         window.setTitleVisibility(objc2_app_kit::NSWindowTitleVisibility::Hidden);
@@ -1369,8 +1416,9 @@ impl SettingsWindowController {
 
     fn refresh_after_change(&self) {
         session_log::log(&format!(
-            "action tab={}",
-            self.ivars().session.borrow().model().active_tab() as u8
+            "action tab={} hash={}",
+            self.ivars().session.borrow().model().active_tab() as u8,
+            qa_state_fingerprint()
         ));
         self.ivars().session.borrow_mut().model_mut();
         self.apply_snapshot();
@@ -1919,6 +1967,10 @@ impl SettingsWindowController {
             ));
         }
         gate::note_shown(&window);
+        if real_input() {
+            write_real_input_targets();
+        }
+        session_log::log(&format!("state hash={}", qa_state_fingerprint()));
         self.ivars().first_show.set(true);
         // Build the panes the user did not open on, on the next run-loop turns. They are hidden
         // but retained, so the first tab switch is an isHidden toggle rather than a 12-23 ms
@@ -2025,6 +2077,7 @@ impl SettingsWindowController {
         self.ivars().status.set_visible(false);
         self.ivars().status.set_pending(false);
         self.ivars().status.set_displayed(None);
+        session_log::log("closed");
 
         let window = self
             .ivars()
@@ -2350,6 +2403,7 @@ pub fn open_or_focus(
         LAST_POSITION.with(|saved| *saved.borrow_mut() = Some((x, y)));
     }
     (request.on_recheck_calendar)();
+    session_log::log("request");
     let existing = WINDOW.with(|slot| {
         slot.borrow()
             .as_ref()
@@ -2735,6 +2789,59 @@ pub fn qa_selected_row_count() -> usize {
 }
 
 /// QA-only: a sidebar row rectangle in window coordinates.
+/// Writes the screen rects the real-input driver clicks (window-server coordinates).
+pub fn write_real_input_targets() -> bool {
+    let Some(window) = gate_current_window() else {
+        return false;
+    };
+    let Some(home) = std::env::var_os("HOME") else {
+        return false;
+    };
+    let mut path = std::path::PathBuf::from(home);
+    path.push("Library/Logs");
+    std::fs::create_dir_all(&path).ok();
+    path.push("GlanceDev-targets.log");
+    if let Some(content) = window.contentView() {
+        content.layoutSubtreeIfNeeded();
+    }
+    let mut text = String::new();
+    let frame = window.frame();
+    text.push_str(&format!(
+        "window x={:.1} y={:.1} w={:.1} h={:.1} number={}\n",
+        frame.origin.x,
+        frame.origin.y,
+        frame.size.width,
+        frame.size.height,
+        window.windowNumber()
+    ));
+    for row in 0..3 {
+        if let Some(rect) = qa_sidebar_row_rect(row) {
+            // row rect is in window coordinates; convert to screen (bottom-left origin).
+            let screen = window.convertRectToScreen(rect);
+            text.push_str(&format!(
+                "row index={row} x={:.1} y={:.1} w={:.1} h={:.1}\n",
+                screen.origin.x, screen.origin.y, screen.size.width, screen.size.height
+            ));
+        }
+    }
+    if let Some(content) = window.contentView() {
+        for id in ["auto-switch", "display", "motion-speed"] {
+            if let Some(view) = qa_find_view(&content, id) {
+                // SAFETY: the view is live in this window.
+                let rect: NSRect = unsafe {
+                    msg_send![&*view, convertRect: view.bounds(), toView: std::ptr::null::<NSView>()]
+                };
+                let screen = window.convertRectToScreen(rect);
+                text.push_str(&format!(
+                    "ctl id={id} x={:.1} y={:.1} w={:.1} h={:.1}\n",
+                    screen.origin.x, screen.origin.y, screen.size.width, screen.size.height
+                ));
+            }
+        }
+    }
+    std::fs::write(path, text).is_ok()
+}
+
 /// Frames of the window and its layout chain, for the gate's geometry evidence.
 pub fn gate_frame_report() -> String {
     let Some(window) = gate_current_window() else {

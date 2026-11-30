@@ -10,6 +10,14 @@
 # Activation itself is asserted separately (active + key before the click).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# Real-input certification: opt-in, moves the real cursor, quits Helium and the user's Glance.
+# The user must have explicitly allowed this run. Preflight is inside the driver.
+if [[ "${1:-}" == "--real-input" ]]; then
+    mkdir -p /tmp/opencode
+    xcrun swiftc -O "${ROOT}/scripts/real_input_gate.swift" -o /tmp/opencode/glance-real-input-gate
+    exec /tmp/opencode/glance-real-input-gate "${2:-20}"
+fi
 APP_NAME="GlanceGate"
 BUNDLE_ID="com.heyimteee.glance.dev.gate"
 APP="${ROOT}/dist/${APP_NAME}.app"

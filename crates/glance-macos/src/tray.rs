@@ -368,6 +368,16 @@ mod imp {
             &self.menu
         }
 
+        /// Screen rect of the status-item button, for the real-input driver.
+        pub fn qa_button_rect(&self) -> Option<objc2_foundation::NSRect> {
+            let status_item = self.status_item.as_ref()?;
+            let button = status_item.button(self.mtm)?;
+            let bounds = button.bounds();
+            let in_window = button.convertRect_toView(bounds, None);
+            let window = button.window()?;
+            Some(window.convertRectToScreen(in_window))
+        }
+
         pub fn status_item(&self) -> Option<&NSStatusItem> {
             self.status_item.as_deref()
         }
