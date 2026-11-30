@@ -274,32 +274,72 @@ func clickControl(_ id: String, targets: Targets) -> Bool {
     return true
 }
 
+func lastLevel(in text: String) -> Int? {
+    let lines = text.split(separator: "\n").filter { $0.contains("level=") }
+    guard let line = lines.last, let range = line.range(of: "level=") else { return nil }
+    return Int(line[range.upperBound...].prefix(while: { $0.isNumber }))
+}
+
+func windowRect(of pid: pid_t, minHeight: Double = 80) -> CGRect? {
+    let options: CGWindowListOption = [.optionAll, .excludeDesktopElements]
+    let info = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []
+    var best: CGRect?
+    for window in info {
+        guard let owner = window[kCGWindowOwnerPID as String] as? pid_t, owner == pid,
+              let bounds = window[kCGWindowBounds as String] as? [String: Any],
+              let x = bounds["X"] as? Double, let y = bounds["Y"] as? Double,
+              let w = bounds["Width"] as? Double, let h = bounds["Height"] as? Double,
+              h >= minHeight, w >= 120 else { continue }
+        let rect = CGRect(x: x, y: screenHeight - y - h, width: w, height: h)
+        if best == nil || rect.width * rect.height > best!.width * best!.height {
+            best = rect
+        }
+    }
+    return best
+}
+
+func levelTransition(targets: Targets) -> Bool {
+    guard let window = targets.window, let textedit = running("com.apple.TextEdit") else { return false }
+    let before = lastLevel(in: read(logPath))
+    guard before == 3 else { return false }
+    // Click the TextEdit window: Settings must resign key and drop to normal level.
+    if let te = windowRect(of: textedit.processIdentifier) {
+        click(CGPoint(x: te.midX, y: te.midY))
+    } else {
+        click(CGPoint(x: window.midX + 260, y: window.midY))
+    }
+    sleepMs(350)
+    let normal = lastLevel(in: read(logPath)) == 0
+    // Click the Settings title bar: it must come forward, become key and float again.
+    click(CGPoint(x: window.midX, y: window.maxY - 14))
+    sleepMs(350)
+    let restored = lastLevel(in: read(logPath)) == 3 && read(logPath).contains("key_window=1")
+    return normal && restored
+}
+
 func notchGearClick() -> Bool {
     // Hover the notch to expand, then click the gear in the header.
     let notch = CGPoint(x: screenHeight == 1169 ? 900 : (NSScreen.screens.first?.frame.midX ?? 900), y: screenHeight - 8)
     postMouse(.mouseMoved, at: notch)
     sleepMs(700)
     guard let dev = running(devBundle) else { return false }
-    let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
-    let info = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []
-    var candidate: CGRect?
-    for window in info {
-        guard let owner = window[kCGWindowOwnerPID as String] as? pid_t, owner == dev.processIdentifier,
-              let boundsDict = window[kCGWindowBounds as String] as? [String: Any],
-              let x = boundsDict["X"] as? Double, let y = boundsDict["Y"] as? Double,
-              let w = boundsDict["Width"] as? Double, let h = boundsDict["Height"] as? Double else { continue }
-        if h > 160 && w > 400 {
-            // CGWindow bounds are top-left origin.
-            candidate = CGRect(x: x, y: screenHeight - y - h, width: w, height: h)
-            break
+    if let frame = windowRect(of: dev.processIdentifier, minHeight: 120) {
+        print("REAL gear_frame=\(frame)")
+    } else {
+        // Try clicking the notch to expand, then look again.
+        click(notch)
+        sleepMs(700)
+    }
+    guard let frame = windowRect(of: dev.processIdentifier, minHeight: 120) else {
+        print("REAL gear_frame=none")
+        return false
+    }
+    var attempts: [CGPoint] = []
+    for dx in [44.0, 56.0, 68.0, 80.0, 92.0] {
+        for dy in [10.0, 18.0, 26.0, 34.0] {
+            attempts.append(CGPoint(x: frame.maxX - dx, y: frame.maxY - dy))
         }
     }
-    guard let frame = candidate else { return false }
-    let attempts: [CGPoint] = [
-        CGPoint(x: frame.maxX - 64, y: frame.maxY - 14),
-        CGPoint(x: frame.maxX - 84, y: frame.maxY - 14),
-        CGPoint(x: frame.maxX - 44, y: frame.maxY - 14),
-    ]
     for point in attempts {
         try? "".write(toFile: targetsPath, atomically: true, encoding: .utf8)
         click(point)
@@ -317,7 +357,7 @@ func readState(from offset: UInt64) -> String {
 var lastMenuReturnMs: UInt64 = 0
 var statusRect: CGRect?
 var report: [String] = []
-var passKey = 0, passClick = 0, passSwitch = 0, passPopup = 0, passSpeed = 0, passEsc = 0, passGear = 0, passFront = 0
+var passKey = 0, passClick = 0, passSwitch = 0, passPopup = 0, passSpeed = 0, passEsc = 0, passGear = 0, passFront = 0, passLevel = 0
 var openLatencies: [UInt64] = [], clickLatencies: [UInt64] = []
 var framesSeen: Set<String> = []
 var lastFrame: String = ""
@@ -420,6 +460,8 @@ for run in 0..<runs {
             sleepMs(180)
         }
     }
+    let levelOK = levelTransition(targets: targets)
+    if levelOK { passLevel += 1 }
     frontOK = frontOK && frontmostBundle() == "com.apple.TextEdit"
 
     key(48) // Tab
@@ -444,7 +486,7 @@ for run in 0..<runs {
     let frameLine = targets.window.map { "\($0.origin.x),\($0.origin.y),\($0.size.width),\($0.size.height)" } ?? "?"
     framesSeen.insert(frameLine)
     lastFrame = hashAfterSpeed
-    let line = "REAL run=\(run) mode=\(cold ? "cold" : "warm") open=\(opened) key=\(keyOK) click=\(clicked) switch=\(switchOK) popup=\(popupOK) speed=\(speedOK) esc=\(escOK) gear=\(gearOK) front=\(frontOK) open_ms=\(openMs) click_ms=\(clickLatencies.last ?? 0) rows=\(targets.rows.count) rowpt=\(rowPoint.map { "\(Int($0.x)),\(Int($0.y))" } ?? "nil") frame=\(frameLine)"
+    let line = "REAL run=\(run) mode=\(cold ? "cold" : "warm") open=\(opened) key=\(keyOK) click=\(clicked) switch=\(switchOK) popup=\(popupOK) speed=\(speedOK) esc=\(escOK) gear=\(gearOK) level=\(levelOK) front=\(frontOK) open_ms=\(openMs) click_ms=\(clickLatencies.last ?? 0) rows=\(targets.rows.count) rowpt=\(rowPoint.map { "\(Int($0.x)),\(Int($0.y))" } ?? "nil") frame=\(frameLine)"
     report.append(line)
     print(line)
 
@@ -461,6 +503,6 @@ func percentile(_ values: [UInt64], _ p: Double) -> UInt64 {
     return sorted[Int((Double(sorted.count - 1) * p).rounded())]
 }
 
-report.append("REAL_SUMMARY runs=\(runs) key=\(passKey) click=\(passClick) switch=\(passSwitch) popup=\(passPopup) speed=\(passSpeed) esc=\(passEsc) gear=\(passGear) front=\(passFront) open_p50=\(percentile(openLatencies, 0.5)) open_p95=\(percentile(openLatencies, 0.95)) click_p50=\(percentile(clickLatencies, 0.5)) click_p95=\(percentile(clickLatencies, 0.95)) frames=\(framesSeen.count)")
+report.append("REAL_SUMMARY runs=\(runs) key=\(passKey) click=\(passClick) switch=\(passSwitch) popup=\(passPopup) speed=\(passSpeed) esc=\(passEsc) gear=\(passGear) level=\(passLevel) front=\(passFront) open_p50=\(percentile(openLatencies, 0.5)) open_p95=\(percentile(openLatencies, 0.95)) click_p50=\(percentile(clickLatencies, 0.5)) click_p95=\(percentile(clickLatencies, 0.95)) frames=\(framesSeen.count)")
 try? report.joined(separator: "\n").write(toFile: reportPath, atomically: true, encoding: .utf8)
 print(report.last!)

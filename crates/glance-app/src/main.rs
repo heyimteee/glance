@@ -5981,6 +5981,13 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             // Let the preview animation finish before measuring idle CPU.
             std::thread::sleep(Duration::from_millis(1200));
 
+            let (level_tx, level_rx) = mpsc::channel();
+            glance_macos::settings_window::qa_schedule_main(move || {
+                let _ = level_tx.send(glance_macos::settings_window::gate::level_transition_check());
+            });
+            let level = level_rx.recv_timeout(Duration::from_secs(5)).unwrap_or(None);
+            log(format!("GATE level_check={level:?}"));
+
             // Idle CPU per pane, instruments stopped so the measurement is the product's own.
             main(Box::new(glance_macos::settings_window::gate::stop_instruments));
             let mut idle: Vec<(usize, f64)> = Vec::new();
@@ -6128,6 +6135,13 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 failures.push(format!(
                     "target3 open max_tick_gap_ms={} gaps={}",
                     open_stats.max_tick_gap_ms, open_stats.tick_gaps
+                ));
+            }
+            if let Some((initial, normal, restored)) = level
+                && (initial != 3 || normal != 0 || restored != 3)
+            {
+                failures.push(format!(
+                    "target4 level_initial={initial} normal={normal} restored={restored}"
                 ));
             }
             let moves = toggle_stats.window_moves;

@@ -266,6 +266,20 @@ pub fn install_mouse_monitor() {
     });
 }
 
+/// Float-only-while-focused self-check: floating while key, normal after resign, floating again.
+pub fn level_transition_check() -> Option<(i64, i64, i64)> {
+    let window = super::gate_current_window()?;
+    if MainThreadMarker::new().is_none() || !NSApplication::sharedApplication(MainThreadMarker::new()?).isActive() {
+        return None;
+    }
+    let initial = window.level() as i64;
+    window.resignKeyWindow();
+    let normal = window.level() as i64;
+    window.makeKeyWindow();
+    let restored = window.level() as i64;
+    Some((initial, normal, restored))
+}
+
 pub fn pointer_inside_window() -> bool {
     let Some(window) = super::gate_current_window() else {
         return false;

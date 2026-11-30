@@ -280,6 +280,21 @@ pub fn set_activation_mode(mode: ActivationMode) {
     ACTIVATION_MODE.store(value, Ordering::Relaxed);
 }
 
+/// Float only while the panel is key: it must not be occluded on open, but it must not float
+/// over other apps after the user clicks elsewhere either.
+fn apply_panel_level(window: &NSWindow, key: bool) {
+    if activation_mode() != ActivationMode::NonactivatingPanel {
+        return;
+    }
+    let level = if key {
+        objc2_app_kit::NSFloatingWindowLevel
+    } else {
+        objc2_app_kit::NSNormalWindowLevel
+    };
+    window.setLevel(level);
+    session_log::log(&format!("level={}", level));
+}
+
 fn activation_mode() -> ActivationMode {
     // B (titled non-activating panel) is the adopted design. A and Immediate are debug-only until
     // the manual real-click check is recorded.
@@ -466,6 +481,9 @@ define_class!(
         fn window_did_become_key(&self, _notification: &NSNotification) {
             crate::objc_guard::guarded_void("window_did_become_key", || {
             session_log::log("key_window=1");
+            if let Some(window) = self.ivars().ui.borrow().as_ref().map(|ui| ui.window.clone()) {
+                apply_panel_level(&window, true);
+            }
             self.window_became_key();
             });
         }
@@ -474,6 +492,9 @@ define_class!(
         fn window_did_resign_key(&self, _notification: &NSNotification) {
             crate::objc_guard::guarded_void("window_did_resign_key", || {
                 session_log::log("key_window=0");
+                if let Some(window) = self.ivars().ui.borrow().as_ref().map(|ui| ui.window.clone()) {
+                    apply_panel_level(&window, false);
+                }
                 self.clear_sidebar_hover();
                 self.invalidate_sidebar_rows();
             });
@@ -1970,7 +1991,11 @@ impl SettingsWindowController {
         if real_input() {
             write_real_input_targets();
         }
-        session_log::log(&format!("state hash={}", qa_state_fingerprint()));
+        session_log::log(&format!(
+            "state hash={} level={}",
+            qa_state_fingerprint(),
+            window.level()
+        ));
         self.ivars().first_show.set(true);
         // Build the panes the user did not open on, on the next run-loop turns. They are hidden
         // but retained, so the first tab switch is an isHidden toggle rather than a 12-23 ms
