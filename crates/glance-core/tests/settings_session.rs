@@ -605,3 +605,40 @@ fn a_preview_collapse_and_a_stale_sample_keep_the_live_phase_label() {
         "Notch: Warm Dormant"
     );
 }
+
+#[test]
+fn deferred_open_plans_a_full_sample_without_sampling_on_the_caller() {
+    use glance_core::settings::TelemetryPlan;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let mut session = SettingsSession::default();
+    session.set_telemetry_sampler({
+        let calls = calls.clone();
+        std::sync::Arc::new(move |phase, seq| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            glance_core::telemetry::MemoryTelemetry {
+                phase,
+                sample_seq: seq,
+                ..glance_core::telemetry::MemoryTelemetry::default()
+            }
+        })
+    });
+    session.set_light_sampler(std::sync::Arc::new(|| {
+        glance_core::settings::SettingsLightUsage::default()
+    }));
+    session.open_on_tab_deferred(SettingsTab::MemoryAndPerformance, 1.0);
+    assert_eq!(calls.load(Ordering::Relaxed), 0, "open must not sample");
+    assert_eq!(
+        session.telemetry_due(1.0, true),
+        Some(TelemetryPlan::Full)
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 0, "planning must not sample");
+    let _ = session.apply_full_sample(glance_core::telemetry::MemoryTelemetry {
+        footprint_bytes: 1,
+        ..glance_core::telemetry::MemoryTelemetry::default()
+    });
+    assert_eq!(session.telemetry_due(1.0, true), None);
+    // Entering another pane cancels whatever the Memory pane had scheduled.
+    session.select_tab(SettingsTab::General, 2.0);
+    assert_eq!(session.telemetry_due(10.0, true), None);
+}

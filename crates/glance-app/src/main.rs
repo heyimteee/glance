@@ -5788,7 +5788,10 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             let baseline_cpu = cpu_seconds().unwrap_or(0.0);
             log(format!("GATE baseline_mb={baseline:.2}"));
 
-            main(Box::new(glance_macos::settings_window::gate::arm));
+            main(Box::new(|| {
+                glance_macos::settings_window::gate::reset_build_stages();
+                glance_macos::settings_window::gate::arm();
+            }));
             let click_menu = Instant::now();
             let (menu_tx, menu_rx) = mpsc::channel();
             glance_macos::settings_window::qa_schedule_main(move || {
@@ -5859,42 +5862,21 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             };
             log(format!("GATE vmmap tag=baseline path={}", vmmap("baseline")));
             let mut failures: Vec<String> = Vec::new();
-            // Build-phase signposts from the deferred construction (session log).
-            std::thread::sleep(Duration::from_millis(400));
-            let build_log = std::fs::read_to_string(format!(
-                "{}/Library/Logs/GlanceDev.log",
-                std::env::var("HOME").unwrap_or_default()
-            ))
-            .unwrap_or_default();
-            let mut configure_us = 0u64;
-            let mut pane_us = 0u64;
-            for line in build_log.lines().rev() {
-                if configure_us == 0 && line.contains("build phase=configure us=") {
-                    configure_us = line
-                        .split("us=")
-                        .nth(1)
-                        .and_then(|value| value.trim().parse().ok())
-                        .unwrap_or(0);
-                }
-                if pane_us == 0 && line.contains("build phase=pane ") {
-                    pane_us = line
-                        .split("us=")
-                        .nth(1)
-                        .and_then(|value| value.trim().parse().ok())
-                        .unwrap_or(0);
-                }
-                if configure_us != 0 && pane_us != 0 {
-                    break;
+            // Staged chrome build: every stage must be a bounded unit (<= 4 ms), and the
+            // 8 ms tick detector above covers the gap between stages.
+            let (stages_tx, stages_rx) = mpsc::channel();
+            glance_macos::settings_window::qa_schedule_main(move || {
+                let _ = stages_tx.send(glance_macos::settings_window::gate::build_stages());
+            });
+            let stages = stages_rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+            log(format!("GATE build_stages={stages:?}"));
+            for (name, us) in &stages {
+                if *us > 4_000 {
+                    failures.push(format!("target3 stage={name} us={us}"));
                 }
             }
-            log(format!(
-                "GATE build_phases configure_us={configure_us} pane_us={pane_us}"
-            ));
-            if configure_us > 8_000 {
-                failures.push(format!("target3 configure_us={configure_us}"));
-            }
-            if pane_us > 8_000 {
-                failures.push(format!("target3 pane_build_us={pane_us} (after first frame)"));
+            if !stages.iter().any(|(name, _)| *name == "order_front") {
+                failures.push(String::from("target3 order_front_stage_missing"));
             }
             let moves = glance_macos::settings_window::gate::move_samples();
             log(format!(
@@ -6064,6 +6046,19 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 log(format!("GATE idle pane={pane} cpu_pct={pct:.3} attempts={attempts}"));
                 idle.push((pane, pct));
             }
+            // The sample must have run on the serial queue, not on main.
+            let telemetry_log = std::fs::read_to_string(format!(
+                "{}/Library/Logs/GlanceDev.log",
+                std::env::var("HOME").unwrap_or_default()
+            ))
+            .unwrap_or_default();
+            let telemetry_off_main = telemetry_log
+                .lines()
+                .any(|line| line.contains("telemetry thread=") && line.contains("main=false"));
+            log(format!("GATE telemetry_off_main={telemetry_off_main}"));
+            if !telemetry_off_main {
+                failures.push(String::from("target5 telemetry_sample_not_on_worker"));
+            }
             let path = "/tmp/glance-general-idle.txt";
             let _ = std::process::Command::new("/usr/bin/sample")
                 .arg(std::process::id().to_string())
@@ -6195,7 +6190,7 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 failures.push(format!("target4 window_moves={moves}"));
             }
             for (pane, pct) in &idle {
-                if *pct > 0.2 {
+                if *pct > 0.1 {
                     failures.push(format!("target5 pane={pane} cpu_pct={pct:.3}"));
                 }
             }

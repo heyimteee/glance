@@ -6,6 +6,7 @@
 
 pub mod gate;
 mod pages;
+mod telemetry;
 pub mod session_log;
 mod theme;
 mod views;
@@ -22,7 +23,7 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions, NSBox, NSColor, NSControlTextEditingDelegate,
-    NSEvent, NSEventModifierFlags, NSEventType, NSLayoutConstraintOrientation, NSLayoutYAxisAnchor,
+    NSEvent, NSEventModifierFlags, NSEventType, NSLayoutConstraintOrientation,
     NSMenu, NSRunningApplication, NSScreen, NSScrollView, NSTableView, NSTableViewDataSource,
     NSTableViewDelegate, NSTableViewSelectionHighlightStyle, NSTableViewStyle,
     NSUserInterfaceItemIdentification, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
@@ -41,7 +42,8 @@ use glance_core::machine::NotchPhase;
 use glance_core::media_adapter::MediaHelperInfo;
 use glance_core::platform::SettingsTab;
 use glance_core::settings::{
-    APP_VERSION_LABEL, SettingsActionSink, SettingsSession, SettingsTelemetrySampler,
+    SettingsLightSampler, SettingsTelemetrySampler, TelemetryPlan,
+    APP_VERSION_LABEL, SettingsActionSink, SettingsSession,
     display_selection, motion_presentation, tab_from_index, tab_index,
 };
 use glance_core::telemetry::phase_label;
@@ -436,6 +438,47 @@ struct QaStressState {
     report: Arc<QaStressReport>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BuildStage {
+    Window,
+    SidebarHeader,
+    SidebarTable,
+    Detail,
+    OrderFront,
+    Done,
+}
+
+impl BuildStage {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Window => "window",
+            Self::SidebarHeader => "sidebar_header",
+            Self::SidebarTable => "sidebar_table",
+            Self::Detail => "detail",
+            Self::OrderFront => "order_front",
+            Self::Done => "done",
+        }
+    }
+}
+
+/// Partial chrome while the staged build runs. Every view is retained; dropping this state
+/// (close or cancellation) releases a half-built window without touching a torn-down one.
+struct BuildState {
+    stage: BuildStage,
+    focused: bool,
+    initial_index: usize,
+    window: Option<Retained<views::SettingsWindow>>,
+    content: Option<Retained<views::Panel>>,
+    sidebar: Option<Retained<views::Panel>>,
+    detail: Option<Retained<views::Panel>>,
+    sidebar_stack: Option<Retained<objc2_app_kit::NSStackView>>,
+    table: Option<Retained<NSTableView>>,
+    bar_separator: Option<Retained<views::Panel>>,
+    page_scroll: Option<Retained<NSScrollView>>,
+    footer_phase: Option<Retained<views::ThemedLabel>>,
+    footer_dot: Option<Retained<NSBox>>,
+}
+
 struct ControllerIvars {
     id: u64,
     qa_force_active: Cell<bool>,
@@ -455,6 +498,11 @@ struct ControllerIvars {
     initial_pane: Cell<usize>,
     activation_done: Cell<bool>,
     last_telemetry: RefCell<Option<glance_core::telemetry::MemoryTelemetry>>,
+    build: RefCell<Option<BuildState>>,
+    telemetry_queue: RefCell<Option<telemetry::TelemetryQueue>>,
+    telemetry_samplers: RefCell<Option<(SettingsTelemetrySampler, SettingsLightSampler)>>,
+    telemetry_in_flight: Cell<bool>,
+    telemetry_seq: Cell<u64>,
     park_before: Cell<Option<u64>>,
     park_feedback_until: Cell<Option<f64>>,
     scroll_edge_pending: Cell<bool>,
@@ -774,7 +822,7 @@ define_class!(
             self.ivars()
                 .session
                 .borrow_mut()
-                .trigger_force_deep_dormant(now);
+                .trigger_force_deep_dormant_deferred(now);
             self.publish_status();
             self.apply_snapshot();
             self.schedule_timer();
@@ -855,11 +903,14 @@ define_class!(
             *self.ivars().timer.borrow_mut() = None;
             let now = self.now();
             let active = self.window_is_active();
-            let _sampled = self
+            let plan = self
                 .ivars()
                 .session
                 .borrow_mut()
-                .poll_with_auto(now, active);
+                .telemetry_due(now, active);
+            if let Some(plan) = plan {
+                self.request_telemetry(plan);
+            }
             self.restore_park_feedback_if_due(now);
             // Only redraw when a visible value actually changed. `sample_seq` and repeated
             // identical light samples must not force a 1 Hz whole-pane apply.
@@ -979,6 +1030,11 @@ impl SettingsWindowController {
             initial_pane: Cell::new(0),
             activation_done: Cell::new(false),
             last_telemetry: RefCell::new(None),
+            build: RefCell::new(None),
+            telemetry_queue: RefCell::new(None),
+            telemetry_samplers: RefCell::new(None),
+            telemetry_in_flight: Cell::new(false),
+            telemetry_seq: Cell::new(0),
             park_before: Cell::new(None),
             park_feedback_until: Cell::new(None),
             scroll_edge_pending: Cell::new(false),
@@ -994,8 +1050,9 @@ impl SettingsWindowController {
         Ok(controller)
     }
 
-    /// Builds and shows a window that `open_or_focus` created on a previous turn. Returns
-    /// without doing anything when the request was cancelled (closed) while pending.
+    /// Builds and shows a window that `open_or_focus` created on a previous turn. The chrome is
+    /// built in bounded stages on successive main-queue turns; the initial pane follows the
+    /// first frame. Returns without doing anything when the request was cancelled while pending.
     fn configure_and_show(&self, request: SettingsRequest, focused: bool) -> Result<(), String> {
         crate::settings_window::SETTINGS_WORK_MS.store(
             std::time::SystemTime::now()
@@ -1008,21 +1065,11 @@ impl SettingsWindowController {
         if !status.is_pending() {
             return Ok(());
         }
-        let build_start = Instant::now();
-        self.configure(request, status.clone())?;
-        session_log::log(&format!("build phase=configure us={}", build_start.elapsed().as_micros()));
-        status.set_pending_open(false);
-        self.show(focused);
-        Ok(())
-    }
-
-    fn configure(
-        &self,
-        request: SettingsRequest,
-        status: SettingsWindowStatus,
-    ) -> Result<(), String> {
-        let mtm = MainThreadMarker::new().ok_or_else(|| String::from("not main thread"))?;
-
+        MainThreadMarker::new().ok_or_else(|| String::from("not main thread"))?;
+        *self.ivars().telemetry_samplers.borrow_mut() = Some((
+            request.telemetry_sampler.clone(),
+            request.light_sampler.clone(),
+        ));
         {
             let mut session = self.ivars().session.borrow_mut();
             session.set_action_sink(request.action_sink);
@@ -1036,14 +1083,90 @@ impl SettingsWindowController {
             );
             session.model_mut().sync_media_helper(request.media_helper);
             let now = self.now();
-            session.open_on_tab(request.tab, now);
+            session.open_on_tab_deferred(request.tab, now);
         }
+        let initial_index = tab_index(request.tab);
+        self.ivars().initial_pane.set(initial_index);
+        *self.ivars().build.borrow_mut() = Some(BuildState {
+            stage: BuildStage::Window,
+            focused,
+            initial_index,
+            window: None,
+            content: None,
+            sidebar: None,
+            detail: None,
+            sidebar_stack: None,
+            table: None,
+            bar_separator: None,
+            page_scroll: None,
+            footer_phase: None,
+            footer_dot: None,
+        });
+        self.advance_build();
+        Ok(())
+    }
 
+    fn advance_build(&self) {
+        let Some(stage) = self.ivars().build.borrow().as_ref().map(|build| build.stage) else {
+            return;
+        };
+        if !self.ivars().status.is_pending() {
+            *self.ivars().build.borrow_mut() = None;
+            return;
+        }
+        let started = Instant::now();
+        let outcome = crate::objc_guard::guarded(
+            "build_stage",
+            Some(Err(String::from("build stage panicked"))),
+            || self.run_build_stage(stage),
+        );
+        let us = started.elapsed().as_micros() as u64;
+        session_log::log(&format!("build stage={} us={us}", stage.name()));
+        gate::note_build_stage(stage.name(), us);
+        match outcome {
+            Some(Ok(next)) => {
+                if let Some(build) = self.ivars().build.borrow_mut().as_mut() {
+                    build.stage = next;
+                }
+                // SAFETY: `self` is a live controller; the +1 retain keeps it alive until the
+                // scheduled stage runs (and the stage checks for cancellation).
+                let controller = unsafe { Retained::retain(self as *const Self as *mut Self) };
+                if let Some(controller) = controller {
+                    schedule_main_unsend(move || controller.advance_build());
+                }
+            }
+            Some(Err(err)) => {
+                eprintln!("glance: Settings build failed: {err}");
+                self.ivars().status.set_pending_open(false);
+                *self.ivars().build.borrow_mut() = None;
+            }
+            None => {
+                // Stage panicked and was contained; stop the build instead of leaving half a
+                // window. The controller stays alive for teardown.
+                self.ivars().status.set_pending_open(false);
+                *self.ivars().build.borrow_mut() = None;
+            }
+        }
+    }
+
+    fn run_build_stage(&self, stage: BuildStage) -> Option<Result<BuildStage, String>> {
+        match stage {
+            BuildStage::Window => Some(self.build_window()),
+            BuildStage::SidebarHeader => Some(self.build_sidebar_header()),
+            BuildStage::SidebarTable => Some(self.build_sidebar_table()),
+            BuildStage::Detail => Some(self.build_detail()),
+            BuildStage::OrderFront => {
+                Some(self.build_order_front().map(|()| BuildStage::Done))
+            }
+            BuildStage::Done => None,
+        }
+    }
+
+    fn build_window(&self) -> Result<BuildStage, String> {
+        let mtm = MainThreadMarker::new().ok_or_else(|| String::from("not main thread"))?;
         let palette = theme::palette();
         let sidebar = views::Panel::new(mtm, views::PanelStyle::Sidebar);
         let detail = views::Panel::new(mtm, views::PanelStyle::Canvas);
-        // A plain container instead of NSSplitViewController: the split controller costs ~30 ms
-        // to realise on the main thread and adds nothing the fixed sidebar needs.
         let content = views::Panel::new(mtm, views::PanelStyle::Canvas);
         content.setFrame(NSRect::new(
             NSPoint::ZERO,
@@ -1085,9 +1208,6 @@ impl SettingsWindowController {
             window.setFloatingPanel(false);
             window.setHidesOnDeactivate(false);
             window.setWorksWhenModal(true);
-            // A normal-level non-activating panel is occluded by the active app's windows, and
-            // clicks in the overlap go to that app. Float it so it can be used without
-            // activating; it still sits below menus and alerts.
             window.setLevel(objc2_app_kit::NSFloatingWindowLevel);
         }
         window.setTitle(&NSString::from_str("Glance Settings"));
@@ -1112,37 +1232,28 @@ impl SettingsWindowController {
             window.setFrameOrigin(initial_settings_origin(mtm, frame.size));
         }
         window.setDelegate(Some(ProtocolObject::from_ref(self)));
-        // The controller builds the explicit key-view loop below; AppKit must not recalculate
-        // it on display (that used to leave the sidebar table pointing at itself).
         window.setAutorecalculatesKeyViewLoop(false);
 
-        // Constrain to the container view, not the window's content layout guide: guide
-        // constraints let AppKit resize the window to the pane's fitting width after show.
-        let content_top: Retained<NSLayoutYAxisAnchor> = content.topAnchor();
-        let content_bottom: Retained<NSLayoutYAxisAnchor> = content.bottomAnchor();
+        if let Some(build) = self.ivars().build.borrow_mut().as_mut() {
+            build.window = Some(window);
+            build.content = Some(content);
+            build.sidebar = Some(sidebar);
+            build.detail = Some(detail);
+        }
+        Ok(BuildStage::SidebarHeader)
+    }
 
-        let bar_separator = views::Panel::new(mtm, views::PanelStyle::Hairline);
-        detail.addSubview(&bar_separator);
-        bar_separator.setTranslatesAutoresizingMaskIntoConstraints(false);
-        bar_separator
-            .topAnchor()
-            .constraintEqualToAnchor(&content_top)
-            .setActive(true);
-        bar_separator
-            .leadingAnchor()
-            .constraintEqualToAnchor(&detail.leadingAnchor())
-            .setActive(true);
-        detail
-            .trailingAnchor()
-            .constraintEqualToAnchor(&bar_separator.trailingAnchor())
-            .setActive(true);
-        bar_separator
-            .heightAnchor()
-            .constraintEqualToConstant(1.0)
-            .setActive(true);
-        bar_separator.setHidden(true);
-
-        // Sidebar ---------------------------------------------------------------------------------
+    fn build_sidebar_header(&self) -> Result<BuildStage, String> {
+        let mtm = MainThreadMarker::new().ok_or_else(|| String::from("not main thread"))?;
+        let (sidebar, content) = {
+            let build = self.ivars().build.borrow();
+            let build = build.as_ref().ok_or_else(|| String::from("no build"))?;
+            (
+                build.sidebar.clone().ok_or_else(|| String::from("no sidebar"))?,
+                build.content.clone().ok_or_else(|| String::from("no content"))?,
+            )
+        };
+        let content_top = content.topAnchor();
         let sidebar_stack = views::vstack(mtm, 0.0);
         sidebar.addSubview(&sidebar_stack);
         sidebar_stack.setTranslatesAutoresizingMaskIntoConstraints(false);
@@ -1189,13 +1300,39 @@ impl SettingsWindowController {
             .setActive(true);
 
         let nav_rule = views::rule(mtm, 0.0);
+        sidebar_stack.addArrangedSubview(&brand_host);
+        views::add_full(&sidebar_stack, &brand_host);
+        sidebar_stack.setCustomSpacing_afterView(22.0, &brand_host);
+        sidebar_stack.addArrangedSubview(&nav_rule);
+        views::add_full(&sidebar_stack, &nav_rule);
+        sidebar_stack.setCustomSpacing_afterView(12.0, &nav_rule);
+
+        if let Some(build) = self.ivars().build.borrow_mut().as_mut() {
+            build.sidebar_stack = Some(sidebar_stack);
+        }
+        Ok(BuildStage::SidebarTable)
+    }
+
+    fn build_sidebar_table(&self) -> Result<BuildStage, String> {
+        let mtm = MainThreadMarker::new().ok_or_else(|| String::from("not main thread"))?;
+        let (sidebar_stack, palette) = {
+            let build = self.ivars().build.borrow();
+            let build = build.as_ref().ok_or_else(|| String::from("no build"))?;
+            (
+                build
+                    .sidebar_stack
+                    .clone()
+                    .ok_or_else(|| String::from("no sidebar stack"))?,
+                theme::palette(),
+            )
+        };
         let table = NSTableView::new(mtm);
         views::set_identifier(&table, "sidebar");
         table.setStyle(NSTableViewStyle::Plain);
         table.setSelectionHighlightStyle(NSTableViewSelectionHighlightStyle::None);
-        table.setRowHeight(32.0);
-        table.setUsesAutomaticRowHeights(false);
         table.setHeaderView(None);
+        // Fixed-height rows: no automatic row-height measurement and no full-table layout pass.
+        table.setUsesAutomaticRowHeights(false);
         table.setRowHeight(30.0);
         table.setIntercellSpacing(NSSize::new(0.0, 2.0));
         table.setBackgroundColor(&NSColor::clearColor());
@@ -1261,11 +1398,6 @@ impl SettingsWindowController {
         footer_status.addArrangedSubview(&footer_phase);
         footer.addArrangedSubview(&footer_status);
         footer.addArrangedSubview(&footer_native);
-
-        brand_host.setContentHuggingPriority_forOrientation(
-            objc2_app_kit::NSLayoutPriorityDefaultHigh,
-            NSLayoutConstraintOrientation::Vertical,
-        );
         footer.setContentHuggingPriority_forOrientation(
             objc2_app_kit::NSLayoutPriorityDefaultHigh,
             NSLayoutConstraintOrientation::Vertical,
@@ -1274,12 +1406,6 @@ impl SettingsWindowController {
             objc2_app_kit::NSLayoutPriorityDefaultLow,
             NSLayoutConstraintOrientation::Vertical,
         );
-        sidebar_stack.addArrangedSubview(&brand_host);
-        views::add_full(&sidebar_stack, &brand_host);
-        sidebar_stack.setCustomSpacing_afterView(22.0, &brand_host);
-        sidebar_stack.addArrangedSubview(&nav_rule);
-        views::add_full(&sidebar_stack, &nav_rule);
-        sidebar_stack.setCustomSpacing_afterView(12.0, &nav_rule);
         sidebar_stack.addArrangedSubview(&table_scroll);
         views::add_full(&sidebar_stack, &table_scroll);
         table_scroll
@@ -1292,8 +1418,47 @@ impl SettingsWindowController {
         sidebar_stack.addArrangedSubview(&footer);
         views::add_full(&sidebar_stack, &footer);
 
-        // One shared scroll view: switching panes swaps only its document view, so AppKit does
-        // not create a new compositing surface for every pane.
+        if let Some(build) = self.ivars().build.borrow_mut().as_mut() {
+            build.table = Some(table);
+            build.footer_phase = Some(footer_phase);
+            build.footer_dot = Some(footer_dot);
+        }
+        Ok(BuildStage::Detail)
+    }
+
+    fn build_detail(&self) -> Result<BuildStage, String> {
+        let mtm = MainThreadMarker::new().ok_or_else(|| String::from("not main thread"))?;
+        let (detail, content) = {
+            let build = self.ivars().build.borrow();
+            let build = build.as_ref().ok_or_else(|| String::from("no build"))?;
+            (
+                build.detail.clone().ok_or_else(|| String::from("no detail"))?,
+                build.content.clone().ok_or_else(|| String::from("no content"))?,
+            )
+        };
+        let content_top = content.topAnchor();
+        let content_bottom = content.bottomAnchor();
+        let bar_separator = views::Panel::new(mtm, views::PanelStyle::Hairline);
+        detail.addSubview(&bar_separator);
+        bar_separator.setTranslatesAutoresizingMaskIntoConstraints(false);
+        bar_separator
+            .topAnchor()
+            .constraintEqualToAnchor(&content_top)
+            .setActive(true);
+        bar_separator
+            .leadingAnchor()
+            .constraintEqualToAnchor(&detail.leadingAnchor())
+            .setActive(true);
+        detail
+            .trailingAnchor()
+            .constraintEqualToAnchor(&bar_separator.trailingAnchor())
+            .setActive(true);
+        bar_separator
+            .heightAnchor()
+            .constraintEqualToConstant(1.0)
+            .setActive(true);
+        bar_separator.setHidden(true);
+
         let page_scroll = views::page_scroll_shell(mtm);
         views::observe_scroll_edge(self, &page_scroll);
         detail.addSubview(&page_scroll);
@@ -1315,10 +1480,31 @@ impl SettingsWindowController {
             .constraintEqualToAnchor_constant(&page_scroll.trailingAnchor(), 24.0)
             .setActive(true);
 
-        let initial_index = tab_index(request.tab);
-        self.ivars().initial_pane.set(initial_index);
-        // The initial pane is built after the window is on screen (prebuildNextPane:), so the
-        // chrome can be ordered front before any pane text is measured.
+        if let Some(build) = self.ivars().build.borrow_mut().as_mut() {
+            build.bar_separator = Some(bar_separator);
+            build.page_scroll = Some(page_scroll);
+        }
+        Ok(BuildStage::OrderFront)
+    }
+
+    fn build_order_front(&self) -> Result<(), String> {
+        let mtm = MainThreadMarker::new().ok_or_else(|| String::from("not main thread"))?;
+        let _ = mtm;
+        let (window, table, bar_separator, page_scroll, footer_phase, footer_dot, detail, initial_index, focused) = {
+            let build = self.ivars().build.borrow();
+            let build = build.as_ref().ok_or_else(|| String::from("no build"))?;
+            (
+                build.window.clone().ok_or_else(|| String::from("no window"))?,
+                build.table.clone().ok_or_else(|| String::from("no table"))?,
+                build.bar_separator.clone().ok_or_else(|| String::from("no separator"))?,
+                build.page_scroll.clone().ok_or_else(|| String::from("no scroll"))?,
+                build.footer_phase.clone().ok_or_else(|| String::from("no phase"))?,
+                build.footer_dot.clone().ok_or_else(|| String::from("no dot"))?,
+                build.detail.clone().ok_or_else(|| String::from("no detail"))?,
+                build.initial_index,
+                build.focused,
+            )
+        };
         let pages: [Option<Retained<NSView>>; 3] = std::array::from_fn(|_| None);
         let scrolls: [Option<Retained<NSScrollView>>; 3] = std::array::from_fn(|_| None);
         let focus_chains: [Vec<Retained<NSView>>; 3] = std::array::from_fn(|_| Vec::new());
@@ -1326,9 +1512,9 @@ impl SettingsWindowController {
             window: window.clone(),
             table: table.clone(),
             bar_separator,
-            sidebar_phase: footer_phase.clone(),
+            sidebar_phase: footer_phase,
             sidebar_phase_dot: footer_dot,
-            detail: detail.clone(),
+            detail,
             page_scroll,
             pages,
             scrolls,
@@ -1338,7 +1524,6 @@ impl SettingsWindowController {
             memory: None,
             focus_chains,
         });
-
         // SAFETY: Retaining the controller for the restyle hook; `clear_theme_registry` drops it
         // on close, so it cannot outlive the window.
         let controller = unsafe { Retained::retain(self as *const Self as *mut Self) }
@@ -1348,14 +1533,18 @@ impl SettingsWindowController {
         self.ivars().observer_count.set(2);
 
         self.select_row(initial_index);
-        if let Some(first) = self.ivars().ui.borrow().as_ref().map(|ui| ui.table.clone()) {
-            window.setInitialFirstResponder(Some(&first));
-            let _ = window.makeFirstResponder(Some(&first));
-        }
+        window.setInitialFirstResponder(Some(&table));
+        let _ = window.makeFirstResponder(Some(&table));
         self.apply_snapshot();
         self.publish_status();
         self.schedule_timer();
-        status.set_window_number(Some(window.windowNumber() as i64));
+        self.ivars()
+            .status
+            .set_window_number(Some(window.windowNumber() as i64));
+        self.ivars().status.set_pending_open(false);
+        *self.ivars().build.borrow_mut() = None;
+        self.stop_telemetry_queue();
+        self.show(focused);
         Ok(())
     }
 
@@ -1387,6 +1576,78 @@ impl SettingsWindowController {
                 });
             })
             .ok();
+    }
+
+    fn request_telemetry(&self, plan: TelemetryPlan) {
+        if self.ivars().telemetry_in_flight.get() {
+            return;
+        }
+        let samplers = self.ivars().telemetry_samplers.borrow().clone();
+        let Some((full, light)) = samplers else {
+            return;
+        };
+        if self.ivars().telemetry_queue.borrow().is_none() {
+            *self.ivars().telemetry_queue.borrow_mut() =
+                Some(telemetry::TelemetryQueue::start(full, light));
+        }
+        let request = match plan {
+            TelemetryPlan::Full => {
+                let seq = self.ivars().telemetry_seq.get().wrapping_add(1);
+                self.ivars().telemetry_seq.set(seq);
+                telemetry::Request::Full {
+                    phase: self.ivars().session.borrow().model().notch_phase(),
+                    seq,
+                }
+            }
+            TelemetryPlan::Light => telemetry::Request::Light,
+        };
+        let sent = self
+            .ivars()
+            .telemetry_queue
+            .borrow()
+            .as_ref()
+            .is_some_and(|queue| queue.request(request));
+        self.ivars().telemetry_in_flight.set(sent);
+    }
+
+    fn apply_telemetry_response(&self, response: telemetry::Response) {
+        self.ivars().telemetry_in_flight.set(false);
+        if !self.ivars().status.is_open() || self.ivars().ui.borrow().is_none() {
+            return;
+        }
+        let changed = {
+            let mut session = self.ivars().session.borrow_mut();
+            match response {
+                telemetry::Response::Full(sample) => session.apply_full_sample(sample),
+                telemetry::Response::Light(usage) => session.apply_light_sample(usage),
+            }
+        };
+        let sample = self.ivars().session.borrow().model().telemetry().clone();
+        let visible_changed = changed
+            && self
+                .ivars()
+                .last_telemetry
+                .borrow()
+                .as_ref()
+                .is_none_or(|last| !last.same_values(&sample));
+        if visible_changed {
+            *self.ivars().last_telemetry.borrow_mut() = Some(sample);
+            self.publish_status();
+            self.apply_snapshot();
+            if let Some(ui) = self.ivars().ui.borrow().as_ref()
+                && let Some(memory) = ui.memory.as_ref()
+            {
+                memory.updated.set_text("Sampled just now");
+            }
+        }
+        self.schedule_timer();
+    }
+
+    fn stop_telemetry_queue(&self) {
+        self.ivars().telemetry_in_flight.set(false);
+        if let Some(mut queue) = self.ivars().telemetry_queue.borrow_mut().take() {
+            queue.stop();
+        }
     }
 
     fn now(&self) -> f64 {
@@ -1749,6 +2010,9 @@ impl SettingsWindowController {
         }
         let now = self.now();
         self.ivars().session.borrow_mut().select_tab(tab, now);
+        if tab != SettingsTab::MemoryAndPerformance {
+            self.stop_telemetry_queue();
+        }
         if self.window_is_active() {
             self.ivars().session.borrow_mut().enable_auto_refresh(now);
         }
@@ -2070,6 +2334,8 @@ impl SettingsWindowController {
     }
 
     fn teardown_and_close(&self) {
+        self.ivars().status.set_pending_open(false);
+        *self.ivars().build.borrow_mut() = None;
         // Keep the controller alive through AppKit's close notification and the callback.
         // SAFETY: `self` is a live Objective-C object for the duration of this method.
         let keep_alive = unsafe { Retained::retain(self as *const Self as *mut Self) };
@@ -2426,8 +2692,12 @@ pub fn open_or_focus(
             .map(|open| (open.status.clone(), open.controller.clone()))
     });
     if let Some((status, controller)) = existing {
-        if status.is_open() || status.is_pending() {
+        if status.is_open() {
             schedule_main_unsend(move || controller.reopen(request, focused));
+            return Ok(status);
+        }
+        if status.is_pending() {
+            // A build is already running; the next open will reuse it.
             return Ok(status);
         }
         WINDOW.with(|slot| *slot.borrow_mut() = None);

@@ -182,6 +182,28 @@ Discord untouched/running, Helium reopened, Glance Dev/TextEdit quit.
 - 7: open **38.3 MB**, close **26.5 MB** (stable 10 s/30 s), second cycle **26.72 MB** (+0.19 MB,
   passes the 1 MB no-growth check); absolute ceiling still over the background-mode 26 MB.
 
+
+## Staged chrome build + telemetry queue (Linux-verified, Mac numbers pending)
+
+`SettingsBuild` runs the chrome as bounded stages on successive main-queue turns:
+`window` -> `sidebar_header` -> `sidebar_table` -> `detail` -> `order_front`, then the initial
+pane via `prebuildNextPane:` and the remaining panes in later idle turns. Each stage logs
+`build stage=<name> us=…` and records into `gate::build_stages`; the gate asserts every stage
+<= 4 ms, an `order_front` stage exists, and its 8 ms tick detector covers the gaps. The table
+uses fixed 30 pt rows with automatic row heights off; no whole-window `layoutSubtreeIfNeeded`.
+Close/cancel sets `pending_open=false`, drops `BuildState` and stops scheduling; a late stage
+sees no build and returns. A panic in a stage is contained and stops the build.
+
+`TelemetryQueue` is a dedicated `glance-telemetry` worker. The main thread only calls
+`SettingsSession::telemetry_due`; full/light samples run on the worker (`procwatch`, malloc
+stats) and post an immutable result to the main queue. The controller applies a snapshot only
+when a visible value changed, updates the Memory "Sampled just now" label on the response, and
+joins/stops the worker on pane switch and close. Late responses are dropped when the window is
+closed. Deferred entry points: `open_on_tab_deferred`, `trigger_force_deep_dormant_deferred`;
+the Refresh button now queues a full sample. Headless test covers the plan lifecycle (open plans
+without sampling, settle clears, leaving Memory cancels). Gate asserts a `telemetry thread=…
+main=false` line and idle <= 0.1 % per pane.
+
 ## Next steps
 
 1. Finish targets 2/3: signpost the NSTableView click path, then chunk the pane first-layout.

@@ -31,6 +31,7 @@ static MOVE_SAMPLES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::
 static TICK_GAPS: AtomicU64 = AtomicU64::new(0);
 static MAX_TICK_GAP_MS: AtomicU64 = AtomicU64::new(0);
 static UP_POST_MS: AtomicU64 = AtomicU64::new(0);
+static BUILD_STAGES: std::sync::Mutex<Vec<(&'static str, u64)>> = std::sync::Mutex::new(Vec::new());
 static SEND_START_MS: AtomicU64 = AtomicU64::new(0);
 static SEND_END_MS: AtomicU64 = AtomicU64::new(0);
 static SELECT_MS: AtomicU64 = AtomicU64::new(0);
@@ -331,6 +332,22 @@ pub fn click_timing() -> (u64, u64, u64, u64, u64) {
         SELECT_MS.load(Ordering::Relaxed),
         HANDLER_US.load(Ordering::Relaxed),
     )
+}
+
+pub fn note_build_stage(name: &'static str, us: u64) {
+    if let Ok(mut stages) = BUILD_STAGES.lock() {
+        stages.push((name, us));
+    }
+}
+
+pub fn build_stages() -> Vec<(&'static str, u64)> {
+    BUILD_STAGES.lock().map(|stages| stages.clone()).unwrap_or_default()
+}
+
+pub fn reset_build_stages() {
+    if let Ok(mut stages) = BUILD_STAGES.lock() {
+        stages.clear();
+    }
 }
 
 pub fn note_select() {
