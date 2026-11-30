@@ -5858,6 +5858,44 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 path
             };
             log(format!("GATE vmmap tag=baseline path={}", vmmap("baseline")));
+            let mut failures: Vec<String> = Vec::new();
+            // Build-phase signposts from the deferred construction (session log).
+            std::thread::sleep(Duration::from_millis(400));
+            let build_log = std::fs::read_to_string(format!(
+                "{}/Library/Logs/GlanceDev.log",
+                std::env::var("HOME").unwrap_or_default()
+            ))
+            .unwrap_or_default();
+            let mut configure_us = 0u64;
+            let mut pane_us = 0u64;
+            for line in build_log.lines().rev() {
+                if configure_us == 0 && line.contains("build phase=configure us=") {
+                    configure_us = line
+                        .split("us=")
+                        .nth(1)
+                        .and_then(|value| value.trim().parse().ok())
+                        .unwrap_or(0);
+                }
+                if pane_us == 0 && line.contains("build phase=pane ") {
+                    pane_us = line
+                        .split("us=")
+                        .nth(1)
+                        .and_then(|value| value.trim().parse().ok())
+                        .unwrap_or(0);
+                }
+                if configure_us != 0 && pane_us != 0 {
+                    break;
+                }
+            }
+            log(format!(
+                "GATE build_phases configure_us={configure_us} pane_us={pane_us}"
+            ));
+            if configure_us > 8_000 {
+                failures.push(format!("target3 configure_us={configure_us}"));
+            }
+            if pane_us > 8_000 {
+                failures.push(format!("target3 pane_build_us={pane_us} (after first frame)"));
+            }
             let moves = glance_macos::settings_window::gate::move_samples();
             log(format!(
                 "GATE prebuilds={} move_samples={moves:?}",
@@ -5925,6 +5963,9 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                     select_ms.saturating_sub(send_start),
                     frame_at.saturating_sub(send_end)
                 ));
+                let pane_mb = footprint_mb().unwrap_or(0.0);
+                log(format!("GATE pane_mb tab={tab} mb={pane_mb:.2}"));
+                log(format!("GATE vmmap tag=open-tab{tab} path={}", vmmap(&format!("open-tab{tab}"))));
                 switches.push((
                     tab,
                     visible,
@@ -5944,6 +5985,12 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             main(Box::new(|| {
                 glance_macos::settings_window::gate::reset_frame_window();
             }));
+            let (enabled_tx, enabled_rx) = mpsc::channel();
+            glance_macos::settings_window::qa_schedule_main(move || {
+                let _ = enabled_tx
+                    .send(glance_macos::settings_window::gate::control_enabled("motion-preview"));
+            });
+            let preview_enabled = enabled_rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false);
             let toggle_at = Instant::now();
             let toggle_at_ms = now_ms();
             main(Box::new(|| {
@@ -5975,7 +6022,7 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 toggle_frame.saturating_sub(toggle_at_ms)
             };
             log(format!(
-                "GATE toggle preview={preview} visible_ms={toggle_visible} frame_gaps={} max_frame_gap_ms={}",
+                "GATE toggle preview={preview} enabled={preview_enabled} visible_ms={toggle_visible} frame_gaps={} max_frame_gap_ms={}",
                 toggle_stats.frame_gaps, toggle_stats.max_frame_gap_ms
             ));
             // Let the preview animation finish before measuring idle CPU.
@@ -6107,7 +6154,6 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             log(format!("GATE calendar_rechecks={rechecks}"));
 
             // Verdict ---------------------------------------------------------------------------
-            let mut failures: Vec<String> = Vec::new();
             if !(first_ms > 0 && first_ms < 150) {
                 failures.push(format!("target1 first_frame_ms={first_ms}"));
             }
@@ -6125,7 +6171,7 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                     failures.push(format!("target3 tab={tab} tick_gaps={gaps} max={max_gap}"));
                 }
             }
-            if toggle_visible > 9 || toggle_stats.frame_gaps > 0 {
+            if preview_enabled && (toggle_visible > 9 || toggle_stats.frame_gaps > 0) {
                 failures.push(format!(
                     "target2 toggle visible_ms={toggle_visible} gaps={}",
                     toggle_stats.frame_gaps

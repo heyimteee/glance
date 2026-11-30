@@ -15,7 +15,7 @@ pub fn enabled() -> bool {
     bundle
         .bundleIdentifier()
         .map(|id| id.to_string())
-        .is_some_and(|id| id.ends_with(".dev"))
+        .is_some_and(|id| id.contains(".dev"))
 }
 
 fn path() -> Option<PathBuf> {

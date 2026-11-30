@@ -376,6 +376,22 @@ pub struct MemoryTelemetry {
 }
 
 impl MemoryTelemetry {
+    /// Whether two samples describe the same visible values. `sample_seq` is bookkeeping and
+    /// must not make the UI think anything changed (the 1 Hz light sample would redraw forever).
+    pub fn same_values(&self, other: &Self) -> bool {
+        self.footprint_bytes == other.footprint_bytes
+            && self.footprint_peak_bytes == other.footprint_peak_bytes
+            && self.resident_bytes == other.resident_bytes
+            && self.cpu_pct == other.cpu_pct
+            && self.open_fds == other.open_fds
+            && self.heap_live_bytes == other.heap_live_bytes
+            && self.artwork_bytes == other.artwork_bytes
+            && self.shelf_thumbnail_bytes == other.shelf_thumbnail_bytes
+            && self.gpu_driver_bytes == other.gpu_driver_bytes
+            && self.unaccounted_bytes == other.unaccounted_bytes
+            && self.phase == other.phase
+    }
+
     pub fn footprint_mb(&self) -> f64 {
         self.footprint_bytes as f64 / MIB
     }
@@ -809,5 +825,26 @@ impl ReleaseGateResult {
             ));
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod seq_tests {
+    use super::*;
+
+    #[test]
+    fn same_values_ignores_sample_seq() {
+        let base = MemoryTelemetry {
+            footprint_bytes: 20 << 20,
+            resident_bytes: 30 << 20,
+            cpu_pct: 0.5,
+            sample_seq: 1,
+            ..MemoryTelemetry::default()
+        };
+        let mut next = base.clone();
+        next.sample_seq = 2;
+        assert!(base.same_values(&next));
+        next.cpu_pct = 0.6;
+        assert!(!base.same_values(&next));
     }
 }

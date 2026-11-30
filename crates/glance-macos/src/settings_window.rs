@@ -454,6 +454,7 @@ struct ControllerIvars {
     first_show: Cell<bool>,
     initial_pane: Cell<usize>,
     activation_done: Cell<bool>,
+    last_telemetry: RefCell<Option<glance_core::telemetry::MemoryTelemetry>>,
     park_before: Cell<Option<u64>>,
     park_feedback_until: Cell<Option<f64>>,
     scroll_edge_pending: Cell<bool>,
@@ -791,6 +792,7 @@ define_class!(
                 let order = [initial, (initial + 1) % 3, (initial + 2) % 3];
                 let mut built = false;
                 let mut built_index = 0usize;
+                let build_start = Instant::now();
                 for index in order {
                     let exists = self
                         .ivars()
@@ -808,6 +810,10 @@ define_class!(
                     }
                 }
                 if built {
+                    session_log::log(&format!(
+                        "build phase=pane index={built_index} us={}",
+                        build_start.elapsed().as_micros()
+                    ));
                     let attach = self
                         .ivars()
                         .ui
@@ -817,6 +823,9 @@ define_class!(
                     if attach {
                         self.attach_page(built_index);
                         self.install_focus_chain(built_index);
+                        if real_input() {
+                            write_real_input_targets();
+                        }
                     }
                 }
                 if built {
@@ -846,13 +855,23 @@ define_class!(
             *self.ivars().timer.borrow_mut() = None;
             let now = self.now();
             let active = self.window_is_active();
-            let changed = self
+            let _sampled = self
                 .ivars()
                 .session
                 .borrow_mut()
                 .poll_with_auto(now, active);
             self.restore_park_feedback_if_due(now);
-            if changed {
+            // Only redraw when a visible value actually changed. `sample_seq` and repeated
+            // identical light samples must not force a 1 Hz whole-pane apply.
+            let sample = self.ivars().session.borrow().model().telemetry().clone();
+            let visible_changed = self
+                .ivars()
+                .last_telemetry
+                .borrow()
+                .as_ref()
+                .is_none_or(|last| !last.same_values(&sample));
+            if visible_changed {
+                *self.ivars().last_telemetry.borrow_mut() = Some(sample);
                 self.publish_status();
                 self.apply_snapshot();
             }
@@ -959,6 +978,7 @@ impl SettingsWindowController {
             first_show: Cell::new(false),
             initial_pane: Cell::new(0),
             activation_done: Cell::new(false),
+            last_telemetry: RefCell::new(None),
             park_before: Cell::new(None),
             park_feedback_until: Cell::new(None),
             scroll_edge_pending: Cell::new(false),
@@ -988,7 +1008,9 @@ impl SettingsWindowController {
         if !status.is_pending() {
             return Ok(());
         }
+        let build_start = Instant::now();
         self.configure(request, status.clone())?;
+        session_log::log(&format!("build phase=configure us={}", build_start.elapsed().as_micros()));
         status.set_pending_open(false);
         self.show(focused);
         Ok(())
@@ -1171,6 +1193,8 @@ impl SettingsWindowController {
         views::set_identifier(&table, "sidebar");
         table.setStyle(NSTableViewStyle::Plain);
         table.setSelectionHighlightStyle(NSTableViewSelectionHighlightStyle::None);
+        table.setRowHeight(32.0);
+        table.setUsesAutomaticRowHeights(false);
         table.setHeaderView(None);
         table.setRowHeight(30.0);
         table.setIntercellSpacing(NSSize::new(0.0, 2.0));
@@ -1293,42 +1317,11 @@ impl SettingsWindowController {
 
         let initial_index = tab_index(request.tab);
         self.ivars().initial_pane.set(initial_index);
-        let (initial_view, general, media, memory) = {
-            let session = self.ivars().session.borrow();
-            match initial_index {
-                0 => {
-                    let (view, handles) = pages::build_general(mtm, self, &session);
-                    (view, Some(handles), None, None)
-                }
-                1 => {
-                    let (view, handles) = pages::build_media(mtm, self, &session);
-                    (view, None, Some(handles), None)
-                }
-                _ => {
-                    let (view, handles) = pages::build_memory(mtm, self, &session);
-                    (view, None, None, Some(handles))
-                }
-            }
-        };
-        let mut pages: [Option<Retained<NSView>>; 3] = std::array::from_fn(|_| None);
-        page_scroll.setDocumentView(Some(&initial_view));
-        let initial_width = initial_view
-            .widthAnchor()
-            .constraintEqualToAnchor(&page_scroll.contentView().widthAnchor());
-        initial_width.setActive(true);
-        pages[initial_index] = Some(initial_view);
-        let mut scrolls: [Option<Retained<NSScrollView>>; 3] = std::array::from_fn(|_| None);
-        scrolls[initial_index] = Some(page_scroll.clone());
-        let mut focus_chains: [Vec<Retained<NSView>>; 3] = std::array::from_fn(|_| Vec::new());
-        if let Some(general) = general.as_ref() {
-            focus_chains[0] = general.focus_chain.clone();
-        }
-        if let Some(media) = media.as_ref() {
-            focus_chains[1] = media.focus_chain.clone();
-        }
-        if let Some(memory) = memory.as_ref() {
-            focus_chains[2] = memory.focus_chain.clone();
-        }
+        // The initial pane is built after the window is on screen (prebuildNextPane:), so the
+        // chrome can be ordered front before any pane text is measured.
+        let pages: [Option<Retained<NSView>>; 3] = std::array::from_fn(|_| None);
+        let scrolls: [Option<Retained<NSScrollView>>; 3] = std::array::from_fn(|_| None);
+        let focus_chains: [Vec<Retained<NSView>>; 3] = std::array::from_fn(|_| Vec::new());
         *self.ivars().ui.borrow_mut() = Some(Ui {
             window: window.clone(),
             table: table.clone(),
@@ -1340,9 +1333,9 @@ impl SettingsWindowController {
             pages,
             scrolls,
             pane: usize::MAX,
-            general,
-            media,
-            memory,
+            general: None,
+            media: None,
+            memory: None,
             focus_chains,
         });
 
@@ -1354,9 +1347,7 @@ impl SettingsWindowController {
         views::install_reduce_motion_observer(self, sel!(reduceMotionChanged:));
         self.ivars().observer_count.set(2);
 
-        self.attach_page(initial_index);
         self.select_row(initial_index);
-        self.install_focus_chain(initial_index);
         if let Some(first) = self.ivars().ui.borrow().as_ref().map(|ui| ui.table.clone()) {
             window.setInitialFirstResponder(Some(&first));
             let _ = window.makeFirstResponder(Some(&first));
