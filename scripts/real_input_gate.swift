@@ -283,17 +283,17 @@ func lastLevel(in text: String) -> Int? {
     return Int(line[range.upperBound...].prefix(while: { $0.isNumber }))
 }
 
-func windowRect(of pid: pid_t, minHeight: Double = 80) -> CGRect? {
-    let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+func windowRect(of pid: pid_t, minHeight: Double = 30) -> CGRect? {
+    let options: CGWindowListOption = [.optionAll, .excludeDesktopElements]
     let info = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []
     var best: CGRect?
     for window in info {
         guard let owner = window[kCGWindowOwnerPID as String] as? pid_t, owner == pid,
-              let onscreen = window[kCGWindowIsOnscreen as String] as? Bool, onscreen,
+
               let bounds = window[kCGWindowBounds as String] as? [String: Any],
               let x = bounds["X"] as? Double, let y = bounds["Y"] as? Double,
               let w = bounds["Width"] as? Double, let h = bounds["Height"] as? Double,
-              h >= minHeight, w >= 500 else { continue }
+              h >= minHeight, h <= 600, w >= 500 else { continue }
         let rect = CGRect(x: x, y: screenHeight - y - h, width: w, height: h)
         if best == nil || rect.width * rect.height > best!.width * best!.height {
             best = rect
@@ -327,14 +327,22 @@ func notchGearClick() -> Bool {
     postMouse(.mouseMoved, at: notch)
     sleepMs(700)
     guard let dev = running(devBundle) else { return false }
-    if let frame = windowRect(of: dev.processIdentifier, minHeight: 120) {
+    // Dump every window of the app so the notch panel can be identified.
+    let dumpOptions: CGWindowListOption = [.optionAll, .excludeDesktopElements]
+    let dump = CGWindowListCopyWindowInfo(dumpOptions, kCGNullWindowID) as? [[String: Any]] ?? []
+    for window in dump {
+        guard let owner = window[kCGWindowOwnerPID as String] as? pid_t, owner == dev.processIdentifier,
+              let bounds = window[kCGWindowBounds as String] as? [String: Any] else { continue }
+        print("REAL win bounds=\(bounds) layer=\(window[kCGWindowLayer as String] ?? "?") alpha=\(window[kCGWindowAlpha as String] ?? "?") onscreen=\(window[kCGWindowIsOnscreen as String] ?? "?")")
+    }
+    if let frame = windowRect(of: dev.processIdentifier, minHeight: 30) {
         print("REAL gear_frame=\(frame)")
     } else {
         // Try clicking the notch to expand, then look again.
         click(notch)
         sleepMs(700)
     }
-    guard let frame = windowRect(of: dev.processIdentifier, minHeight: 120) else {
+    guard let frame = windowRect(of: dev.processIdentifier, minHeight: 30) else {
         print("REAL gear_frame=none")
         return false
     }
@@ -361,7 +369,7 @@ func readState(from offset: UInt64) -> String {
 var lastMenuReturnMs: UInt64 = 0
 var statusRect: CGRect?
 var report: [String] = []
-var passKey = 0, passClick = 0, passSwitch = 0, passPopup = 0, passSpeed = 0, passEsc = 0, passGear = 0, passFront = 0, passLevel = 0
+var passKey = 0, passClick = 0, passRow2 = 0, passRow0 = 0, passSwitch = 0, passPopup = 0, passSpeed = 0, passEsc = 0, passGear = 0, passFront = 0, passLevel = 0
 var openLatencies: [UInt64] = [], clickLatencies: [UInt64] = []
 var framesSeen: Set<String> = []
 var lastFrame: String = ""
@@ -404,7 +412,7 @@ for run in 0..<runs {
     let keyOK = log.contains("key_window=1") && log.contains("show active=")
     if keyOK { passKey += 1 }
 
-    let targets = parseTargets(read(targetsPath))
+    var targets = parseTargets(read(targetsPath))
     let frontAtStart = frontmostBundle()
     if frontAtStart != "com.apple.TextEdit" {
         report.append("REAL ABORT user_returned front=\(frontAtStart ?? "nil")")
@@ -413,7 +421,40 @@ for run in 0..<runs {
     }
     var frontOK = true
 
-    // Controls first, while the General pane is showing.
+    // Sidebar rows first: this is the user's first interaction. Check every row.
+    var rowResults: [Int: Bool] = [:]
+    for row in [1, 2, 0] {
+        let rowLog = logOffset(logPath)
+        var rowPoint: CGPoint?
+        if let rect = targets.rows[row] {
+            rowPoint = CGPoint(x: rect.midX, y: rect.midY)
+        } else if let window = targets.window {
+            rowPoint = CGPoint(x: window.minX + 100, y: window.minY + window.height - 110)
+        }
+        let clickStart = nowMs()
+        if let point = rowPoint { click(point) }
+        sleepMs(300)
+        let lines = readState(from: rowLog)
+        let committed = lines.contains("sidebar row=\(row)")
+        if committed, let t = logTime(lines), t > clickStart { clickLatencies.append(t - clickStart) }
+        rowResults[row] = committed
+        print("REAL row row=\(row) committed=\(committed) lines=\(lines.split(separator: "\n").filter { $0.contains("sidebar row=") }.joined(separator: "|"))")
+        sleepMs(200)
+    }
+    let clicked = rowResults[1] == true
+    print("REAL targets rows=\(targets.rows.count) ctl=\(targets.controls.keys.sorted())")
+    let row2 = rowResults[2] == true
+    let row0 = rowResults[0] == true
+    if clicked { passClick += 1 }
+    if row2 { passRow2 += 1 }
+    if row0 { passRow0 += 1 }
+    frontOK = frontOK && frontmostBundle() == "com.apple.TextEdit"
+
+    // Re-read after row 0 attached General: the control rects are written per attach.
+    targets = parseTargets(read(targetsPath))
+    print("REAL targets_after_rows ctl=\(targets.controls.keys.sorted())")
+
+    // Controls, back on General (row 0).
     let hashLine = log.split(separator: "\n").last { $0.contains("hash=") }.map(String.init) ?? ""
     var hashBefore = hashLine
     let switchLog = logOffset(logPath)
@@ -447,29 +488,6 @@ for run in 0..<runs {
     let speedOK = !hashAfterSpeed.isEmpty && hashAfterSpeed != hashBefore
     if speedOK { passSpeed += 1 }
 
-    // Sidebar row 1: the first-click metric.
-    let clickStart = nowMs()
-    let rowBefore = logOffset(logPath)
-    var rowPoint: CGPoint?
-    if let row = targets.rows[1] {
-        rowPoint = CGPoint(x: row.midX, y: row.midY)
-    } else if let window = targets.window {
-        rowPoint = CGPoint(x: window.minX + 100, y: window.minY + window.height - 110)
-    }
-    if let point = rowPoint { click(point) }
-    sleepMs(250)
-    let rowLog = readState(from: rowBefore)
-    let clicked = rowLog.contains("sidebar row=1")
-    if clicked { passClick += 1 }
-    if let line = rowLog.split(separator: "\n").first(where: { $0.contains("sidebar row=1") }),
-       let t = logTime(String(line)) { clickLatencies.append(t > clickStart ? t - clickStart : 0) }
-    // Exercise the remaining rows.
-    for row in [2, 0] {
-        if let rect = targets.rows[row] {
-            click(CGPoint(x: rect.midX, y: rect.midY))
-            sleepMs(180)
-        }
-    }
     let levelOK = levelTransition(targets: targets)
     if levelOK { passLevel += 1 }
     frontOK = frontOK && frontmostBundle() == "com.apple.TextEdit"
@@ -496,7 +514,7 @@ for run in 0..<runs {
     let frameLine = targets.window.map { "\($0.origin.x),\($0.origin.y),\($0.size.width),\($0.size.height)" } ?? "?"
     framesSeen.insert(frameLine)
     lastFrame = hashAfterSpeed
-    let line = "REAL run=\(run) mode=\(cold ? "cold" : "warm") open=\(opened) key=\(keyOK) click=\(clicked) switch=\(switchOK) popup=\(popupOK) speed=\(speedOK) esc=\(escOK) gear=\(gearOK) level=\(levelOK) front=\(frontOK) open_ms=\(openMs) click_ms=\(clickLatencies.last ?? 0) rows=\(targets.rows.count) rowpt=\(rowPoint.map { "\(Int($0.x)),\(Int($0.y))" } ?? "nil") frame=\(frameLine)"
+    let line = "REAL run=\(run) mode=\(cold ? "cold" : "warm") open=\(opened) key=\(keyOK) click=\(clicked) row2=\(row2) row0=\(row0) switch=\(switchOK) popup=\(popupOK) speed=\(speedOK) esc=\(escOK) gear=\(gearOK) level=\(levelOK) front=\(frontOK) open_ms=\(openMs) click_ms=\(clickLatencies.last ?? 0) rows=\(targets.rows.count) frame=\(frameLine)"
     report.append(line)
     print(line)
 
@@ -513,6 +531,6 @@ func percentile(_ values: [UInt64], _ p: Double) -> UInt64 {
     return sorted[Int((Double(sorted.count - 1) * p).rounded())]
 }
 
-report.append("REAL_SUMMARY runs=\(runs) key=\(passKey) click=\(passClick) switch=\(passSwitch) popup=\(passPopup) speed=\(passSpeed) esc=\(passEsc) gear=\(passGear) level=\(passLevel) front=\(passFront) open_p50=\(percentile(openLatencies, 0.5)) open_p95=\(percentile(openLatencies, 0.95)) click_p50=\(percentile(clickLatencies, 0.5)) click_p95=\(percentile(clickLatencies, 0.95)) frames=\(framesSeen.count)")
+report.append("REAL_SUMMARY runs=\(runs) key=\(passKey) click=\(passClick) row2=\(passRow2) row0=\(passRow0) switch=\(passSwitch) popup=\(passPopup) speed=\(passSpeed) esc=\(passEsc) gear=\(passGear) level=\(passLevel) front=\(passFront) open_p50=\(percentile(openLatencies, 0.5)) open_p95=\(percentile(openLatencies, 0.95)) click_p50=\(percentile(clickLatencies, 0.5)) click_p95=\(percentile(clickLatencies, 0.95)) frames=\(framesSeen.count)")
 try? report.joined(separator: "\n").write(toFile: reportPath, atomically: true, encoding: .utf8)
 print(report.last!)

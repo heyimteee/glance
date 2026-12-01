@@ -6434,10 +6434,6 @@ fn main() {
         spawn_startup_peak_sampler();
     }
     let headless = rune::is_headless();
-    #[cfg(target_os = "macos")]
-    if !headless {
-        glance_macos::settings_window::prewarm_appkit();
-    }
     rune::run_windows_with(RunOptions { accessory: true }, move |_displays| {
         if headless {
             let app = App::new(notch_app_spec())

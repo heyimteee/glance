@@ -263,43 +263,6 @@ pub static SETTINGS_WORK_MS: AtomicU64 = AtomicU64::new(0);
 /// Count of panes built by the post-show prebuild (gate evidence).
 pub static PANE_PREBUILDS: AtomicU64 = AtomicU64::new(0);
 
-/// Warm AppKit's class/font/text/table machinery once at launch so the first Settings open does
-/// not pay first-use costs inside a measured build stage. The window is never shown and is
-/// released immediately; no Settings view tree is retained.
-pub fn prewarm_appkit() {
-    let Some(mtm) = MainThreadMarker::new() else {
-        return;
-    };
-    let window = views::SettingsWindow::new(
-        mtm,
-        NSRect::new(NSPoint::ZERO, NSSize::new(320.0, 200.0)),
-        NSWindowStyleMask::Titled,
-    );
-    let content = NSView::new(mtm);
-    let label = views::text(mtm, "warm", 12.0, theme::regular(), theme::Ink::Primary);
-    label.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(120.0, 20.0)));
-    content.addSubview(&label);
-    let table = NSTableView::new(mtm);
-    table.setRowHeight(30.0);
-    table.setUsesAutomaticRowHeights(false);
-    let column = objc2_app_kit::NSTableColumn::initWithIdentifier(
-        objc2_app_kit::NSTableColumn::alloc(mtm),
-        &NSString::from_str("warm"),
-    );
-    table.addTableColumn(&column);
-    let scroll = NSScrollView::new(mtm);
-    scroll.setDocumentView(Some(&table));
-    scroll.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(200.0, 120.0)));
-    content.addSubview(&scroll);
-    window.setContentView(Some(&content));
-    content.layoutSubtreeIfNeeded();
-    // SAFETY: the prewarm window is live and is not referenced after close.
-    unsafe {
-        window.setReleasedWhenClosed(true);
-    }
-    window.close();
-}
-
 /// How a user-initiated Settings open takes focus. Selected by experiment; see docs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActivationMode {
@@ -653,7 +616,12 @@ define_class!(
         fn selection_did_change(&self, _notification: &NSNotification) {
             crate::objc_guard::guarded_void("selection_did_change", || {
             gate::note_select();
-            session_log::log(&format!("sidebar row={}", self.ivars().ui.borrow().as_ref().map_or(-1, |ui| ui.table.selectedRow())));
+            let row = self.ivars().ui.borrow().as_ref().map_or(-1, |ui| ui.table.selectedRow());
+            let key = self.ivars().ui.borrow().as_ref().is_some_and(|ui| ui.window.isKeyWindow());
+            session_log::log(&format!(
+                "sidebar row={row} suppress={} key={key}",
+                self.ivars().suppress_selection.get()
+            ));
             if self.ivars().suppress_selection.get() {
                 return;
             }
@@ -2106,6 +2074,9 @@ impl SettingsWindowController {
         }
         self.update_nav_cells();
         self.update_scroll_edge();
+        if real_input() {
+            write_real_input_targets();
+        }
     }
 
     fn show_pane(&self, index: usize) {

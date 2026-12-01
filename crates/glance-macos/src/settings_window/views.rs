@@ -834,8 +834,23 @@ define_class!(
                 };
                 let point = table.convertPoint_fromView(event.locationInWindow(), None);
                 let row = table.rowAtPoint(point);
+                let window = self.window();
+                let key = window.as_ref().is_some_and(|window| window.isKeyWindow());
+                let active = MainThreadMarker::new()
+                    .is_some_and(|mtm| objc2_app_kit::NSApplication::sharedApplication(mtm).isActive());
+                let responder = window
+                    .as_ref()
+                    .and_then(|window| window.firstResponder())
+                    .map(|responder| {
+                        objc2::runtime::AnyObject::class(&responder)
+                            .name()
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .unwrap_or_default();
+                let selected_before = table.selectedRow();
                 crate::settings_window::session_log::log(&format!(
-                    "row_mouse_down row={row} point={:.1},{:.1}",
+                    "row_mouse_down row={row} point={:.1},{:.1} key={key} active={active} responder={responder} selected_before={selected_before}",
                     point.x, point.y
                 ));
                 if row < 0 {
