@@ -190,8 +190,9 @@ Discord untouched/running, Helium reopened, Glance Dev/TextEdit quit.
 `SettingsBuild` runs the chrome as bounded stages on successive main-queue turns:
 `window` -> `sidebar_header` -> `sidebar_table` -> `detail` -> `order_front`, then the initial
 pane via `prebuildNextPane:` and the remaining panes in later idle turns. Each stage logs
-`build stage=<name> us=…` and records into `gate::build_stages`; the gate asserts every stage
-<= 4 ms, an `order_front` stage exists, and its 8 ms tick detector covers the gaps. The table
+`build stage=<name> us=…` and records into `gate::build_stages`; the gate asserts every chrome stage
+<= 4 ms (pane realization/layout/display <= 8 ms), an `order_front` stage exists, and its 1 ms
+tick detector covers the gaps. The table
 uses fixed 30 pt rows with automatic row heights off; no whole-window `layoutSubtreeIfNeeded`.
 Close/cancel sets `pending_open=false`, drops `BuildState` and stops scheduling; a late stage
 sees no build and returns. A panic in a stage is contained and stops the build.
@@ -208,8 +209,113 @@ main=false` line and idle <= 0.1 % per pane.
 
 ## Next steps
 
-1. Finish targets 2/3: signpost the NSTableView click path, then chunk the pane first-layout.
+1. Targets 2/3: switch latency is now 3–8 ms with zero tick gaps; the remaining residuals are the
+   WindowServer window stage (shell decision in this document), the General pane build and first
+   sidebar layout, and the first Preview animation commit.
 2. Calendar: sequential events→reminders, re-arm after completion, Denied CTA poll.
 3. Agree the final real-use memory ceilings with the user (the new numbers are in
    `docs/gate-ca-evidence.md`).
 4. Migrate the older harnesses off `.regular`/`qa_activate_app`/background-only opens.
+
+## Latency slice — targets 2/3 (signpost attribution, shell measurement)
+
+Measured on the release `.dev.gate` bundle with TextEdit frontmost, real status-menu open and
+real NSEvent delivery. The gate's main-thread tick is now **1 ms** (was 8 ms) and every stage /
+sub-span records a `GATE trace` mark, so a gap >8 ms is a real block rather than timer
+coalescing. Raw evidence: `docs/gate-latency-final.txt` (never), `docs/gate-shell.txt` (launch) and
+`docs/gate-hover.txt` (hover).
+
+### Attribution (cold open)
+
+| span | first run (ec65d6b) | after | what the trace says |
+|---|---:|---:|---|
+| `window` | 15–19 ms | **16.0 ms** | NSWindow/NSPanel init is 12.8–17.8 ms of it; props <1 ms |
+| turn after `window` | 0.8–9.8 ms | **9.2 ms** | WindowServer/titlebar realization, not our views |
+| `sidebar_header` | 4.5–4.7 ms | **3.4 ms** | logo decode 0.4 ms, two labels 0.2 ms, layout 1.3 ms after prewarm |
+| table construction | 2.5–2.9 ms | **6.2 ms** (was 2.5 + a 31–35 ms implicit turn) | table 1.0–1.3 ms; first row view/display 5.4 ms in its own stage (was a 31–35 ms implicit turn) |
+| table/footer/layout | (same stage) | **1.6 + 0.7 ms** | footer 1.4–1.6 ms; sidebar layout 0.3–0.7 ms |
+| `detail` | 0.6–0.7 ms | **2.85 ms** | page-scroll constraints + first detail layout 2.3–2.4 ms |
+| `order_front` | 7.7–18 ms | **0.66 + present 0.99 ms** | prep/select/snapshot 0.7–1 ms; `present` 0.9–1.5 ms; deferred `makeKey` 5.3–6.5 ms in the next turn |
+| first pane build | 9–42 ms | **10.0 / 4.5 / 8.0 ms** (General/Media/Memory) | General 8.2–10.0 ms (header 0.3, display 2.4–3.2, timing 3.3, privacy 0.7, assembly 0.4); Media 3.5–4.1; Memory 6.8–7.5 |
+| pane layout | 25 / 6 / 8 ms | **≤0.107 ms per card** | one card per turn: 0.003–4.5 ms; the first General card 10–11 ms carries the page-document first layout |
+| pane pre-display | — (first display was on the click: 16–24 ms) | **≤2.36 ms per card** | one card per turn behind an opaque cover: 0.2–2.9 ms; one 9 ms card |
+| switch tab1 | 21–24 ms visible | **5 ms** (commit 4 ms) | handler 0–1 ms, commit 2–8 ms |
+| switch tab2 | 4–10 ms | **8 ms** (commit 6 ms) | handler 0–1 ms, commit 1–4 ms |
+| switch tab0 | 3–6 ms | **4 ms** (commit 3 ms) | handler 0–1 ms, commit 0–2 ms |
+| Preview toggle | 24–26 ms | **31 ms** (send 3, commit 28) | click 2–4 ms; first CA animation commit 20–21 ms |
+
+### Measured (never variant, full gate `docs/gate-latency-final.txt`)
+
+- Cold open **50 ms**, first frame **61 ms**, active + key, first click changes the pane.
+- Switch visible **5 / 8 / 4 ms** (tab1 / tab2 / tab0), commit **4 / 6 / 3 ms**, switch tick
+  gaps **0**.
+- Idle 30 s: General **0.009 %**, Media **0.017 %**, Memory **0.060 %** (main 0.043 %,
+  `glance-telemetry` 0.012 %).
+- Memory: open **27.42 MB** (resident 114.27 MB), close **23.20 MB** (resident 113.64 MB),
+  graphics **0.00 MB** at every sample.
+- Gate verdict: red only on the WindowServer realization (16 ms + 9 ms turn), the first
+  sidebar layout (6.2 ms), the General pane build (10 ms), the Preview animation commit
+  (28 ms) and the 37 ms post-open pre-display flush. Every switch, activation, idle-CPU,
+  memory and graphics assertion is green.
+
+### What changed
+
+- Chrome stages split into bounded turns: header layout, table row realization (one row per
+  turn), footer, sidebar layout ×2, detail, and present. Stages are scheduled with
+  `performSelector:` timers, not back-to-back main-queue blocks, so the 1 ms tick is not starved.
+- The NSTableView's first layout is forced inside its stage (5.3 ms), and rows are realized and
+  displayed one per turn; the 31–35 ms implicit table turn is gone.
+- Pane scrolls are frame-based (the detail panel is frame-based); adding a constrained scroll
+  used to force a window-wide constraint solve over every retained pane (~20 ms per install).
+- Pane layout and pre-display run as one-card-per-turn idle work. An opaque canvas cover sits
+  between the active pane and the pre-displaying pane, so the hidden pane's first-use drawing can
+  never show through transparent gaps.
+- The initial pane is attached only after its layout queue reports it laid out (the forced
+  `layoutSubtreeIfNeeded` in `attach_page` was a 16.8 ms block).
+- `attach_page` no longer re-inserts the scroll subtree (2.3 ms per switch); only `isHidden`
+  changes.
+- `order_front` no longer makes the panel key: the window is ordered front and displayed, then a
+  separate turn makes it key (5–6.5 ms WindowServer round-trip moved off the visible frame).
+- Launch-time prewarm (one idle turn, then dropped): fonts/text stack, both logo images, a page
+  header at 450 pt, popup/segmented/slider/scroll templates.
+- Memory: `MEMORY_REFRESH_SECS` 15 → 5 s; pane entry and Refresh still sample immediately.
+
+### Shell experiment (measurement only; not adopted)
+
+`GLANCE_SETTINGS_SHELL=launch|hover` pre-creates the empty `NSPanel` shell (all static
+properties, no content) and reuses it on open. Default is **never**. Full numbers are in
+`docs/gate-shell.txt`; the empty-shell probe is in the table below (its 3 s baseline still
+carried the launch prewarm temporaries, so the incremental cost is taken from the gate baseline
+with and without the shell).
+
+| variant | footprint / resident at 6 s | empty shell +30 s | window stage | open → show | first frame |
+|---|---:|---:|---:|---:|---:|
+| never | 15.61 / 88.02 MB | — | 16.0 ms | 50 ms | 61 ms |
+| launch | 17.25 / 90.62 MB (+1.64 / +2.60) | 16.16 / 86.95 MB (no growth) | **0.16 ms** | **35 ms** | **47 ms** |
+| hover (menu-open stand-in) | 17.20 / 90.09 MB (+1.59 / +2.07) | — | **0.19 ms** | **38 ms** | **51 ms** |
+
+### Residuals (honest list, never/launch full gates)
+
+- `window`: 16.0 ms + a 9.2 ms turn are WindowServer `NSPanel` realization (`init` alone is
+  12.8–17.8 ms). The pre-created shell removes them (**0.16–0.19 ms** window stage, open 50→35 ms,
+  first frame 61→47 ms) for +1.6 MB footprint / +2.6 MB resident; the user decides.
+- First sidebar layout: 6.2–7.4 ms in `sidebar_table` (table + first layout in one stage). The
+  old 31–35 ms implicit table turn is gone; this remaining block is above the 4 ms chrome target
+  but below the 8 ms gap target.
+- First pane build: General 10.0–12.5 ms, Memory 7.7–8.0 ms, Media 3.9–4.5 ms. A two-stage
+  General split was tried and reverted: it moved the page-document cost into the first card
+  layout (11 ms) and made total blocking worse.
+- Preview animation: click 2–4 ms, first CA commit 25–28 ms. The launch-time CA prewarm did not
+  move it; it is the window-server animation commit, not our handler.
+- Post-open pre-display flush: 37–39 ms in the after-open window (one forced `displayIfNeeded`
+  after the panes are made display-ready). It is outside the steady-state idle window; the 30 s
+  idle CPU is 0.009 / 0.017 / 0.060 %.
+- The 1 ms tick still reports 9–12 ms gaps around the first display commits; switch
+  visible/commit are 3–8 ms with zero tick gaps in the final run.
+
+## Gate assertions (targets 2/3)
+
+The gate now asserts: every chrome stage ≤4 ms; every pane/layout/display stage ≤8 ms; open and
+after-open main-thread gaps ≤8 ms (1 ms tick); switch visible and commit ≤9 ms with zero tick
+gaps; Preview visible ≤9 ms; idle CPU ≤0.1 % per 30 s pane; open ≤28.0 MB, close ≤23.6 MB,
+graphics ≤2.0 MB at every sample; zero moves/resizes after show.

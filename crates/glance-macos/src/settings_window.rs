@@ -187,6 +187,8 @@ thread_local! {
     static WINDOW: RefCell<Option<OpenWindow>> = const { RefCell::new(None) };
     static CURRENT_CONTROLLER: RefCell<Option<Retained<SettingsWindowController>>> = const { RefCell::new(None) };
     static LAST_POSITION: RefCell<Option<(f64, f64)>> = const { RefCell::new(None) };
+    /// Measurement-only pre-created empty NSPanel (`GLANCE_SETTINGS_SHELL=launch|hover`).
+    static PREBUILT_SHELL: RefCell<Option<Retained<views::SettingsWindow>>> = const { RefCell::new(None) };
 }
 
 /// Process-wide harness placement switch: all harness threads share it, not a thread-local.
@@ -374,9 +376,17 @@ struct Ui {
     sidebar_phase_dot: Retained<NSBox>,
     detail: Retained<views::Panel>,
     page_scroll: Retained<NSScrollView>,
+    pane_cover: Retained<views::Panel>,
     pages: [Option<Retained<NSView>>; 3],
     scrolls: [Option<Retained<NSScrollView>>; 3],
     pane: usize,
+    predisplayed: [bool; 3],
+    predisplay_in_flight: Option<usize>,
+    predisplay_cards: usize,
+    pane_layout: Vec<usize>,
+    pane_cards_laid_out: [usize; 3],
+    pane_laid_out: [bool; 3],
+    pane_layout_scheduled: bool,
     general: Option<pages::GeneralPane>,
     media: Option<pages::MediaPane>,
     memory: Option<pages::MemoryPane>,
@@ -449,9 +459,14 @@ enum BuildStage {
     Content,
     SidebarHeader,
     SidebarTable,
+    TableRows,
+    SidebarFooter,
+    SidebarLayout,
+    SidebarLayoutTail,
     Detail,
     Ui,
     OrderFront,
+    Present,
     Done,
 }
 
@@ -462,9 +477,14 @@ impl BuildStage {
             Self::Content => "content",
             Self::SidebarHeader => "sidebar_header",
             Self::SidebarTable => "sidebar_table",
+            Self::TableRows => "table_rows",
+            Self::SidebarFooter => "sidebar_footer",
+            Self::SidebarLayout => "sidebar_layout",
+            Self::SidebarLayoutTail => "sidebar_layout_tail",
             Self::Detail => "detail",
             Self::Ui => "ui",
             Self::OrderFront => "order_front",
+            Self::Present => "present",
             Self::Done => "done",
         }
     }
@@ -482,6 +502,7 @@ struct BuildState {
     detail: Option<Retained<views::Panel>>,
     sidebar_stack: Option<Retained<objc2_app_kit::NSStackView>>,
     table: Option<Retained<NSTableView>>,
+    table_row: usize,
     bar_separator: Option<Retained<views::Panel>>,
     page_scroll: Option<Retained<NSScrollView>>,
     footer_phase: Option<Retained<views::ThemedLabel>>,
@@ -631,6 +652,7 @@ define_class!(
         fn selection_did_change(&self, _notification: &NSNotification) {
             crate::objc_guard::guarded_void("selection_did_change", || {
             gate::note_select();
+            gate::trace_mark("selection");
             let row = self.ivars().ui.borrow().as_ref().map_or(-1, |ui| ui.table.selectedRow());
             let key = self.ivars().ui.borrow().as_ref().is_some_and(|ui| ui.window.isKeyWindow());
             session_log::log(&format!(
@@ -760,6 +782,7 @@ define_class!(
         #[unsafe(method(previewChanged:))]
         fn preview_changed(&self, _sender: &objc2_app_kit::NSButton) {
             crate::objc_guard::guarded_void("preview_changed", || {
+            session_log::log("preview clicked");
             self.preview_motion();
             });
         }
@@ -864,6 +887,7 @@ define_class!(
                 if !self.ivars().status.is_open() {
                     return;
                 }
+                gate::trace_mark("prebuild_begin");
                 let initial = self.ivars().initial_pane.get();
                 let order = [initial, (initial + 1) % 3, (initial + 2) % 3];
                 let mut built = false;
@@ -886,9 +910,9 @@ define_class!(
                     }
                 }
                 if built {
+                    let us = build_start.elapsed().as_micros() as u64;
                     session_log::log(&format!(
-                        "build phase=pane index={built_index} us={}",
-                        build_start.elapsed().as_micros()
+                        "build phase=pane index={built_index} us={us}"
                     ));
                     let attach = self
                         .ivars()
@@ -896,7 +920,14 @@ define_class!(
                         .borrow()
                         .as_ref()
                         .is_some_and(|ui| ui.pane == usize::MAX);
-                    if attach {
+                    if attach
+                        && self
+                            .ivars()
+                            .ui
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|ui| ui.pane_laid_out[built_index])
+                    {
                         self.attach_page(built_index);
                         self.install_focus_chain(built_index);
                         if real_input() {
@@ -904,16 +935,338 @@ define_class!(
                         }
                     }
                 }
+                gate::trace_mark("prebuild_end");
                 if built {
-                    // SAFETY: reschedules this live controller's selector on the main run loop.
+self.schedule_selector_after(sel!(prebuildNextPane:), 20);
+                } else {
+                    // Every pane exists; make each one display-ready while it is still in an
+                    // idle turn, so the first switch to it is a z-order change, not a first
+                    // layout/CA commit on the user's click.
                     let _: () = unsafe {
                         msg_send![
                             self,
-                            performSelector: sel!(prebuildNextPane:),
+                            performSelector: sel!(predisplayNextPane:),
                             withObject: std::ptr::null_mut::<AnyObject>(),
                             afterDelay: 0.02
                         ]
                     };
+                }
+            });
+        }
+
+        #[unsafe(method(advanceBuild:))]
+        fn advance_build_timer(&self, _sender: Option<&AnyObject>) {
+            self.advance_build();
+        }
+
+        #[unsafe(method(makeKeyDeferred:))]
+        fn make_key_deferred(&self, _sender: Option<&AnyObject>) {
+            crate::objc_guard::guarded_void("make_key_deferred", || {
+                if !self.ivars().status.is_open() {
+                    return;
+                }
+                if let Some(window) = self
+                    .ivars()
+                    .ui
+                    .borrow()
+                    .as_ref()
+                    .map(|ui| ui.window.clone())
+                {
+                    gate::trace_mark("make_key_begin");
+                    window.makeKeyWindow();
+                    gate::trace_mark("make_key_done");
+                }
+            });
+        }
+
+        #[unsafe(method(layoutNextPane:))]
+        fn layout_next_pane(&self, _sender: Option<&AnyObject>) {
+            crate::objc_guard::guarded_void("layout_next_pane", || {
+                if !self.ivars().status.is_open() {
+                    return;
+                }
+                let front = self
+                    .ivars()
+                    .ui
+                    .borrow()
+                    .as_ref()
+                    .and_then(|ui| ui.pane_layout.first().copied());
+                let Some(index) = front else {
+                    if let Some(ui) = self.ivars().ui.borrow_mut().as_mut() {
+                        ui.pane_layout_scheduled = false;
+                    }
+                    return;
+                };
+                let (scroll, card, card_count) = {
+                    let ui = self.ivars().ui.borrow();
+                    let Some(ui) = ui.as_ref() else {
+                        return;
+                    };
+                    let Some(scroll) = ui.scrolls[index].clone() else {
+                        return;
+                    };
+                    let card = ui.pane_cards_laid_out[index];
+                    let card_count = ui
+                        .pages[index]
+                        .as_ref()
+                        .and_then(|view| view.subviews().iter().next())
+                        .and_then(|column| column.subviews().iter().next())
+                        .map(|stack| stack.subviews().len())
+                        .unwrap_or(0);
+                    (scroll, card, card_count)
+                };
+                let selected = card < card_count;
+                if selected {
+                    let start = Instant::now();
+                    let card_view = {
+                        let ui = self.ivars().ui.borrow();
+                        let Some(ui) = ui.as_ref() else {
+                            return;
+                        };
+                        ui.pages[index]
+                            .as_ref()
+                            .and_then(|view| view.subviews().iter().next())
+                            .and_then(|column| column.subviews().iter().next())
+                            .and_then(|stack| {
+                                stack
+                                    .subviews()
+                                    .iter()
+                                    .nth(card)
+                                    .map(|view| view.clone())
+                            })
+                    };
+                    if let Some(card_view) = card_view {
+                        card_view.layoutSubtreeIfNeeded();
+                    }
+                    let us = start.elapsed().as_micros() as u64;
+                    gate::note_build_stage("pane_layout", us);
+                    session_log::log(&format!(
+                        "pane layout index={index} card={card} us={us}"
+                    ));
+                    if let Some(ui) = self.ivars().ui.borrow_mut().as_mut() {
+                        ui.pane_cards_laid_out[index] = card + 1;
+                    }
+                } else {
+                    let start = Instant::now();
+                    let page = self
+                        .ivars()
+                        .ui
+                        .borrow()
+                        .as_ref()
+                        .and_then(|ui| ui.pages[index].clone());
+                    if let Some(page) = page {
+                        page.layoutSubtreeIfNeeded();
+                    }
+                    let doc_us = start.elapsed().as_micros() as u64;
+                    gate::note_build_stage("pane_doc", doc_us);
+                    let settle_start = Instant::now();
+                    scroll.layoutSubtreeIfNeeded();
+                    let us = settle_start.elapsed().as_micros() as u64;
+                    gate::note_build_stage("pane_settle", us);
+                    session_log::log(&format!(
+                        "pane settle index={index} doc_us={doc_us} scroll_us={us}"
+                    ));
+                    if let Some(ui) = self.ivars().ui.borrow_mut().as_mut() {
+                        ui.pane_laid_out[index] = true;
+                        ui.pane_layout.remove(0);
+                        if ui.pane_layout.is_empty() {
+                            ui.pane_layout_scheduled = false;
+                        }
+                    }
+                    let attach_now = index == self.ivars().initial_pane.get()
+                        && self
+                            .ivars()
+                            .ui
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|ui| ui.pane == usize::MAX);
+                    if attach_now {
+                        self.attach_page(index);
+                        self.install_focus_chain(index);
+                        if real_input() {
+                            write_real_input_targets();
+                        }
+                    }
+                }
+                let has_more = self
+                    .ivars()
+                    .ui
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|ui| !ui.pane_layout.is_empty());
+                if has_more {
+self.schedule_selector_after(sel!(layoutNextPane:), 5);
+                } else if let Some(ui) = self.ivars().ui.borrow().as_ref()
+                    && ui.pane_layout_scheduled
+                {
+                } else {
+                    // All panes are laid out; make them display-ready next.
+                    let _: () = unsafe {
+                        msg_send![
+                            self,
+                            performSelector: sel!(predisplayNextPane:),
+                            withObject: std::ptr::null_mut::<AnyObject>(),
+                            afterDelay: 0.02
+                        ]
+                    };
+                }
+            });
+        }
+
+        #[unsafe(method(predisplayNextPane:))]
+        fn predisplay_next_pane(&self, _sender: Option<&AnyObject>) {
+            crate::objc_guard::guarded_void("predisplay_next_pane", || {
+                if !self.ivars().status.is_open() {
+                    return;
+                }
+                gate::trace_mark("predisplay_begin");
+                let (index, scroll, current) = {
+                    let ui = self.ivars().ui.borrow();
+                    let Some(ui) = ui.as_ref() else {
+                        return;
+                    };
+                    let target = (0..3).find(|&index| {
+                        index != ui.pane
+                            && ui.pane_laid_out[index]
+                            && !ui.predisplayed[index]
+                            && ui.scrolls[index].is_some()
+                    });
+                    let Some(index) = target else {
+                        gate::trace_mark("predisplay_done");
+                        return;
+                    };
+                    let Some(scroll) = ui.scrolls[index].clone() else {
+                        return;
+                    };
+                    (index, scroll, ui.page_scroll.clone())
+                };
+                // Leave the pane visible behind the active one for one display turn so AppKit
+                // actually draws and commits its text/layers. The active scroll covers the same
+                // rect and stays above it, so nothing flashes and hit testing still lands on
+                // the visible pane.
+                {
+                    let mut guard = self.ivars().ui.borrow_mut();
+                    let Some(ui) = guard.as_mut() else {
+                        return;
+                    };
+                    let cover = ui.pane_cover.clone();
+                    ui.detail.addSubview_positioned_relativeTo(
+                        &cover,
+                        objc2_app_kit::NSWindowOrderingMode::Below,
+                        Some(&current),
+                    );
+                    ui.pane_cover.setHidden(false);
+                    ui.detail.addSubview_positioned_relativeTo(
+                        &scroll,
+                        objc2_app_kit::NSWindowOrderingMode::Below,
+                        Some(&cover),
+                    );
+                    ui.predisplay_in_flight = Some(index);
+                }
+                scroll.setHidden(false);
+                // Draw one card per run-loop turn. Unhiding the whole pane made the window
+                // draw all of its first-use text and layers in one 66 ms turn.
+                if let Some(ui) = self.ivars().ui.borrow_mut().as_mut() {
+                    if let Some(page) = ui.pages[index].as_ref()
+                        && let Some(column) = page.subviews().iter().next()
+                        && let Some(stack) = column.subviews().iter().next()
+                    {
+                        for card in stack.subviews().iter() {
+                            card.setHidden(true);
+                        }
+                    }
+                    ui.predisplay_cards = 0;
+                }
+                session_log::log(&format!("predisplay index={index} shown"));
+                gate::trace_mark("predisplay_shown");
+self.schedule_selector_after(sel!(predisplayCard:), 2);
+            });
+        }
+
+        #[unsafe(method(predisplayCard:))]
+        fn predisplay_card(&self, _sender: Option<&AnyObject>) {
+            crate::objc_guard::guarded_void("predisplay_card", || {
+                if !self.ivars().status.is_open() {
+                    return;
+                }
+                let (index, cursor, card) = {
+                    let ui = self.ivars().ui.borrow();
+                    let Some(ui) = ui.as_ref() else {
+                        return;
+                    };
+                    let Some(index) = ui.predisplay_in_flight else {
+                        return;
+                    };
+                    let card = ui.pages[index]
+                        .as_ref()
+                        .and_then(|page| page.subviews().iter().next())
+                        .and_then(|column| column.subviews().iter().next())
+                        .and_then(|stack| stack.subviews().iter().nth(ui.predisplay_cards));
+                    (index, ui.predisplay_cards, card)
+                };
+                let Some(card) = card else {
+                    // No card left; finish through the selector so the timer path is identical.
+                    // SAFETY: schedules a selector defined on this live controller.
+                    let _: () = unsafe {
+                        msg_send![
+                            self,
+                            performSelector: sel!(predisplayFinish:),
+                            withObject: std::ptr::null_mut::<AnyObject>(),
+                            afterDelay: 0.0
+                        ]
+                    };
+                    return;
+                };
+                let start = Instant::now();
+                card.setHidden(false);
+                card.displayIfNeeded();
+                let us = start.elapsed().as_micros() as u64;
+                gate::note_build_stage("predisplay_card", us);
+                session_log::log(&format!(
+                    "predisplay index={index} card={cursor} us={us}"
+                ));
+                if let Some(ui) = self.ivars().ui.borrow_mut().as_mut() {
+                    ui.predisplay_cards = cursor + 1;
+                }
+self.schedule_selector_after(sel!(predisplayCard:), 2);
+            });
+        }
+
+        #[unsafe(method(predisplayFinish:))]
+        fn predisplay_finish(&self, _sender: Option<&AnyObject>) {
+            crate::objc_guard::guarded_void("predisplay_finish", || {
+                if !self.ivars().status.is_open() {
+                    return;
+                }
+                let finished = {
+                    let mut guard = self.ivars().ui.borrow_mut();
+                    let Some(ui) = guard.as_mut() else {
+                        return;
+                    };
+                    let index = ui.predisplay_in_flight.take();
+                    if let Some(index) = index {
+                        if let Some(page) = ui.pages[index].as_ref()
+                            && let Some(column) = page.subviews().iter().next()
+                            && let Some(stack) = column.subviews().iter().next()
+                        {
+                            for card in stack.subviews().iter() {
+                                card.setHidden(false);
+                            }
+                        }
+                        if let Some(scroll) = ui.scrolls[index].clone()
+                            && index != ui.pane
+                        {
+                            scroll.setHidden(true);
+                        }
+                        ui.pane_cover.setHidden(true);
+                        ui.window.displayIfNeeded();
+                        ui.predisplayed[index] = true;
+                    }
+                    index
+                };
+                gate::trace_mark("predisplay_end");
+                if finished.is_some() {
+self.schedule_selector_after(sel!(predisplayNextPane:), 20);
                 }
             });
         }
@@ -1079,6 +1432,9 @@ impl SettingsWindowController {
                 .unwrap_or(0),
             Ordering::Relaxed,
         );
+        // Target 3 is scoped to Settings work: start the 8 ms gap window at the request, not at
+        // the harness's earlier status-menu tracking.
+        gate::reset_tick_window_if_armed();
         let status = self.ivars().status.clone();
         if !status.is_pending() {
             return Ok(());
@@ -1115,6 +1471,7 @@ impl SettingsWindowController {
             detail: None,
             sidebar_stack: None,
             table: None,
+            table_row: 0,
             bar_separator: None,
             page_scroll: None,
             footer_phase: None,
@@ -1122,6 +1479,27 @@ impl SettingsWindowController {
         });
         self.advance_build();
         Ok(())
+    }
+
+    fn schedule_selector_after(&self, selector: objc2::runtime::Sel, millis: u64) {
+        // Wake on a background thread and then hand the selector to the main queue. A main-run
+        // loop `afterDelay:` timer coalesces with the gate's 1 ms tick and looks like a 20 ms
+        // main-thread block.
+        std::thread::Builder::new()
+            .name("glance-settings-delay".into())
+            .spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(millis));
+                schedule_main_unsend(move || {
+                    let controller = CURRENT_CONTROLLER.with(|slot| slot.borrow().clone());
+                    if let Some(controller) = controller {
+                        // SAFETY: the controller is live on the main thread and the selector is
+                        // defined on it; invoking it directly keeps the wake free of timer
+                        // coalescing with the 1 ms gate tick.
+                        let _: () = unsafe { msg_send![&*controller, performSelector: selector] };
+                    }
+                });
+            })
+            .ok();
     }
 
     fn advance_build(&self) {
@@ -1139,12 +1517,14 @@ impl SettingsWindowController {
             return;
         }
         let started = Instant::now();
+        gate::trace_mark("stage_start");
         let outcome = crate::objc_guard::guarded(
             "build_stage",
             Some(Err(String::from("build stage panicked"))),
             || self.run_build_stage(stage),
         );
         let us = started.elapsed().as_micros() as u64;
+        gate::trace_mark("stage_end");
         session_log::log(&format!("build stage={} us={us}", stage.name()));
         gate::note_build_stage(stage.name(), us);
         match outcome {
@@ -1156,7 +1536,17 @@ impl SettingsWindowController {
                 // scheduled stage runs (and the stage checks for cancellation).
                 let controller = unsafe { Retained::retain(self as *const Self as *mut Self) };
                 if let Some(controller) = controller {
-                    schedule_main_unsend(move || controller.advance_build());
+                    // A zero-delay performSelector timer (not a main-queue block) lets the
+                    // run loop service the 8 ms gate tick between stages. Back-to-back queue
+                    // blocks starved it and looked like one 30 ms main-thread block.
+                    let _: () = unsafe {
+                        msg_send![
+                            &*controller,
+                            performSelector: sel!(advanceBuild:),
+                            withObject: std::ptr::null_mut::<AnyObject>(),
+                            afterDelay: 0.0
+                        ]
+                    };
                 }
             }
             Some(Err(err)) => {
@@ -1179,52 +1569,42 @@ impl SettingsWindowController {
             BuildStage::Content => Some(self.build_content()),
             BuildStage::SidebarHeader => Some(self.build_sidebar_header()),
             BuildStage::SidebarTable => Some(self.build_sidebar_table()),
+            BuildStage::TableRows => Some(self.build_table_rows()),
+            BuildStage::SidebarFooter => Some(self.build_sidebar_footer()),
+            BuildStage::SidebarLayout => Some(self.build_sidebar_layout()),
+            BuildStage::SidebarLayoutTail => Some(self.build_sidebar_layout_tail()),
             BuildStage::Detail => Some(self.build_detail()),
             BuildStage::Ui => Some(self.build_ui()),
-            BuildStage::OrderFront => Some(self.build_order_front().map(|()| BuildStage::Done)),
+            BuildStage::OrderFront => Some(self.build_order_front()),
+            BuildStage::Present => Some(self.build_present()),
             BuildStage::Done => None,
         }
     }
 
     fn build_window(&self) -> Result<BuildStage, String> {
+        gate::trace_mark("window_begin");
         let mtm = MainThreadMarker::new().ok_or_else(|| String::from("not main thread"))?;
-        let palette = theme::palette();
-        let style = NSWindowStyleMask::Titled
-            | NSWindowStyleMask::Closable
-            | NSWindowStyleMask::Miniaturizable
-            | NSWindowStyleMask::Resizable
-            | NSWindowStyleMask::FullSizeContentView;
-        let window = views::SettingsWindow::new(
-            mtm,
-            NSRect::new(NSPoint::ZERO, NSSize::new(WINDOW_MIN_W, WINDOW_MIN_H)),
-            style,
-        );
-        if activation_mode() == ActivationMode::NonactivatingPanel {
-            window.setStyleMask(window.styleMask() | NSWindowStyleMask::NonactivatingPanel);
-            window.setBecomesKeyOnlyIfNeeded(false);
-            window.setFloatingPanel(false);
-            window.setHidesOnDeactivate(false);
-            window.setWorksWhenModal(true);
-            window.setLevel(objc2_app_kit::NSFloatingWindowLevel);
-        }
-        window.setTitle(&NSString::from_str("Glance Settings"));
-        window.setTitleVisibility(objc2_app_kit::NSWindowTitleVisibility::Hidden);
-        window.setTitlebarAppearsTransparent(true);
-        window.setTitlebarSeparatorStyle(objc2_app_kit::NSTitlebarSeparatorStyle::None);
-        window.setBackgroundColor(Some(&palette.canvas.color()));
+        let window = match PREBUILT_SHELL.with(|slot| slot.borrow_mut().take()) {
+            Some(window) => {
+                gate::trace_mark("window_reused");
+                window
+            }
+            None => {
+                let window = make_settings_window(mtm);
+                gate::trace_mark("window_alloc");
+                window
+            }
+        };
+        // The palette can change between launch and open; everything else was applied by
+        // `make_settings_window` (including for a pre-created shell).
+        window.setBackgroundColor(Some(&theme::palette().canvas.color()));
         if let Some(dark) = theme::qa_dark_override() {
             views::set_window_for_appearance(&window, dark);
-        }
-        window.setOpaque(true);
-        window.setMinSize(NSSize::new(WINDOW_MIN_W, WINDOW_MIN_H));
-        window.setMaxSize(NSSize::new(WINDOW_MAX, WINDOW_MAX));
-        // SAFETY: The window is live and this only toggles its close policy.
-        unsafe {
-            window.setReleasedWhenClosed(false);
         }
         if let Some(build) = self.ivars().build.borrow_mut().as_mut() {
             build.window = Some(window);
         }
+        gate::trace_mark("window_done");
         Ok(BuildStage::Content)
     }
 
@@ -1284,6 +1664,11 @@ impl SettingsWindowController {
         }
         window.setDelegate(Some(ProtocolObject::from_ref(self)));
         window.setAutorecalculatesKeyViewLoop(false);
+        // Initialize the window's constraint engine while the content view is still empty. The
+        // first solve over a populated sidebar was a 29 ms implicit turn.
+        gate::trace_mark("content_layout_begin");
+        content.layoutSubtreeIfNeeded();
+        gate::trace_mark("content_layout_done");
         if let Some(build) = self.ivars().build.borrow_mut().as_mut() {
             build.content = Some(content);
             build.sidebar = Some(sidebar);
@@ -1293,6 +1678,7 @@ impl SettingsWindowController {
     }
 
     fn build_sidebar_header(&self) -> Result<BuildStage, String> {
+        gate::trace_mark("header_begin");
         let mtm = MainThreadMarker::new().ok_or_else(|| String::from("not main thread"))?;
         let (sidebar, content) = {
             let build = self.ivars().build.borrow();
@@ -1328,9 +1714,11 @@ impl SettingsWindowController {
             .trailingAnchor()
             .constraintEqualToAnchor_constant(&sidebar_stack.trailingAnchor(), 16.0)
             .setActive(true);
+        gate::trace_mark("header_stack");
 
         let brand_row = views::hstack(mtm, 4.5);
         let mark = views::LogoView::new(mtm);
+        gate::trace_mark("header_logo");
         let mark_super: Retained<NSView> =
             Retained::into_super(Retained::into_super(Retained::into_super(mark.clone())));
         let brand_text = views::vstack(mtm, 1.0);
@@ -1342,6 +1730,7 @@ impl SettingsWindowController {
             theme::regular(),
             theme::Ink::Tertiary,
         );
+        gate::trace_mark("header_text");
         brand_text.addArrangedSubview(&brand);
         brand_text.addArrangedSubview(&version);
         brand_row.addArrangedSubview(&mark_super);
@@ -1358,28 +1747,33 @@ impl SettingsWindowController {
         sidebar_stack.addArrangedSubview(&brand_host);
         views::add_full(&sidebar_stack, &brand_host);
         sidebar_stack.setCustomSpacing_afterView(22.0, &brand_host);
+        gate::trace_mark("header_brand");
         sidebar_stack.addArrangedSubview(&nav_rule);
         views::add_full(&sidebar_stack, &nav_rule);
         sidebar_stack.setCustomSpacing_afterView(12.0, &nav_rule);
 
         if let Some(build) = self.ivars().build.borrow_mut().as_mut() {
-            build.sidebar_stack = Some(sidebar_stack);
+            build.sidebar_stack = Some(sidebar_stack.clone());
         }
+        // The first sidebar layout was a 29 ms implicit turn when left to the run loop. Do it
+        // here as a measured stage; if it is over budget the stage trace says which part.
+        gate::trace_mark("header_layout_begin");
+        sidebar_stack.layoutSubtreeIfNeeded();
+        gate::trace_mark("header_layout_done");
+        gate::trace_mark("header_done");
         Ok(BuildStage::SidebarTable)
     }
 
     fn build_sidebar_table(&self) -> Result<BuildStage, String> {
+        gate::trace_mark("table_begin");
         let mtm = MainThreadMarker::new().ok_or_else(|| String::from("not main thread"))?;
-        let (sidebar_stack, palette) = {
+        let sidebar_stack = {
             let build = self.ivars().build.borrow();
             let build = build.as_ref().ok_or_else(|| String::from("no build"))?;
-            (
-                build
-                    .sidebar_stack
-                    .clone()
-                    .ok_or_else(|| String::from("no sidebar stack"))?,
-                theme::palette(),
-            )
+            build
+                .sidebar_stack
+                .clone()
+                .ok_or_else(|| String::from("no sidebar stack"))?
         };
         let table = NSTableView::new(mtm);
         views::set_identifier(&table, "sidebar");
@@ -1414,7 +1808,72 @@ impl SettingsWindowController {
         table_scroll.setBorderType(objc2_app_kit::NSBorderType::NoBorder);
         table_scroll.setDrawsBackground(false);
         table_scroll.setDocumentView(Some(&table));
+        gate::trace_mark("table_view");
+        table_scroll.setContentHuggingPriority_forOrientation(
+            objc2_app_kit::NSLayoutPriorityDefaultLow,
+            NSLayoutConstraintOrientation::Vertical,
+        );
+        sidebar_stack.addArrangedSubview(&table_scroll);
+        views::add_full(&sidebar_stack, &table_scroll);
+        table_scroll
+            .heightAnchor()
+            .constraintGreaterThanOrEqualToConstant(120.0)
+            .setActive(true);
 
+        if let Some(build) = self.ivars().build.borrow_mut().as_mut() {
+            build.table = Some(table);
+        }
+        gate::trace_mark("table_layout_begin");
+        table_scroll.layoutSubtreeIfNeeded();
+        gate::trace_mark("table_layout_done");
+        gate::trace_mark("table_done");
+        Ok(BuildStage::TableRows)
+    }
+
+    fn build_table_rows(&self) -> Result<BuildStage, String> {
+        let (table, row) = {
+            let build = self.ivars().build.borrow();
+            let build = build.as_ref().ok_or_else(|| String::from("no build"))?;
+            (
+                build
+                    .table
+                    .clone()
+                    .ok_or_else(|| String::from("no table"))?,
+                build.table_row,
+            )
+        };
+        // Realize one row per run-loop turn. The first table layout otherwise creates all row
+        // views, cells and their layers in one 30 ms block on the next turn.
+        let _ = table.viewAtColumn_row_makeIfNecessary(0, row as isize, true);
+        if let Some(row_view) = table.rowViewAtRow_makeIfNecessary(row as isize, true) {
+            row_view.displayIfNeeded();
+        }
+        gate::trace_mark("table_row");
+        let next = row + 1;
+        if let Some(build) = self.ivars().build.borrow_mut().as_mut() {
+            build.table_row = next;
+        }
+        if next < 3 {
+            Ok(BuildStage::TableRows)
+        } else {
+            Ok(BuildStage::SidebarFooter)
+        }
+    }
+
+    fn build_sidebar_footer(&self) -> Result<BuildStage, String> {
+        gate::trace_mark("footer_begin");
+        let mtm = MainThreadMarker::new().ok_or_else(|| String::from("not main thread"))?;
+        let (sidebar_stack, palette) = {
+            let build = self.ivars().build.borrow();
+            let build = build.as_ref().ok_or_else(|| String::from("no build"))?;
+            (
+                build
+                    .sidebar_stack
+                    .clone()
+                    .ok_or_else(|| String::from("no sidebar stack"))?,
+                theme::palette(),
+            )
+        };
         let footer_rule = views::rule(mtm, 0.0);
         let footer = views::vstack(mtm, 5.0);
         let footer_status = views::hstack(mtm, 7.0);
@@ -1457,33 +1916,73 @@ impl SettingsWindowController {
             objc2_app_kit::NSLayoutPriorityDefaultHigh,
             NSLayoutConstraintOrientation::Vertical,
         );
-        table_scroll.setContentHuggingPriority_forOrientation(
-            objc2_app_kit::NSLayoutPriorityDefaultLow,
-            NSLayoutConstraintOrientation::Vertical,
-        );
-        sidebar_stack.addArrangedSubview(&table_scroll);
-        views::add_full(&sidebar_stack, &table_scroll);
-        table_scroll
-            .heightAnchor()
-            .constraintGreaterThanOrEqualToConstant(120.0)
-            .setActive(true);
         sidebar_stack.addArrangedSubview(&footer_rule);
         views::add_full(&sidebar_stack, &footer_rule);
         sidebar_stack.setCustomSpacing_afterView(12.0, &footer_rule);
         sidebar_stack.addArrangedSubview(&footer);
         views::add_full(&sidebar_stack, &footer);
-
         if let Some(build) = self.ivars().build.borrow_mut().as_mut() {
-            build.table = Some(table);
             build.footer_phase = Some(footer_phase);
             build.footer_dot = Some(footer_dot);
         }
+        gate::trace_mark("footer_done");
+        Ok(BuildStage::SidebarLayout)
+    }
+
+    fn build_sidebar_layout(&self) -> Result<BuildStage, String> {
+        gate::trace_mark("table_layout_begin");
+        let sidebar_stack = {
+            let build = self.ivars().build.borrow();
+            let build = build.as_ref().ok_or_else(|| String::from("no build"))?;
+            build
+                .sidebar_stack
+                .clone()
+                .ok_or_else(|| String::from("no sidebar stack"))?
+        };
+        for subview in sidebar_stack.subviews().iter().take(3) {
+            subview.layoutSubtreeIfNeeded();
+        }
+        gate::trace_mark("table_layout_children");
+        Ok(BuildStage::SidebarLayoutTail)
+    }
+
+    fn build_sidebar_layout_tail(&self) -> Result<BuildStage, String> {
+        let (sidebar_stack, sidebar, content) = {
+            let build = self.ivars().build.borrow();
+            let build = build.as_ref().ok_or_else(|| String::from("no build"))?;
+            (
+                build
+                    .sidebar_stack
+                    .clone()
+                    .ok_or_else(|| String::from("no sidebar stack"))?,
+                build
+                    .sidebar
+                    .clone()
+                    .ok_or_else(|| String::from("no sidebar"))?,
+                build
+                    .content
+                    .clone()
+                    .ok_or_else(|| String::from("no content"))?,
+            )
+        };
+        for subview in sidebar_stack.subviews().iter().skip(3) {
+            subview.layoutSubtreeIfNeeded();
+        }
+        gate::trace_mark("table_layout_children_tail");
+        sidebar_stack.layoutSubtreeIfNeeded();
+        gate::trace_mark("table_layout_stack");
+        sidebar.layoutSubtreeIfNeeded();
+        gate::trace_mark("table_layout_sidebar");
+        content.layoutSubtreeIfNeeded();
+        gate::trace_mark("table_layout_content");
+        gate::trace_mark("table_layout_done");
         Ok(BuildStage::Detail)
     }
 
     fn build_detail(&self) -> Result<BuildStage, String> {
+        gate::trace_mark("detail_begin");
         let mtm = MainThreadMarker::new().ok_or_else(|| String::from("not main thread"))?;
-        let (detail, content) = {
+        let (detail, content, sidebar) = {
             let build = self.ivars().build.borrow();
             let build = build.as_ref().ok_or_else(|| String::from("no build"))?;
             (
@@ -1495,6 +1994,10 @@ impl SettingsWindowController {
                     .content
                     .clone()
                     .ok_or_else(|| String::from("no content"))?,
+                build
+                    .sidebar
+                    .clone()
+                    .ok_or_else(|| String::from("no sidebar"))?,
             )
         };
         let content_top = content.topAnchor();
@@ -1545,10 +2048,22 @@ impl SettingsWindowController {
             build.bar_separator = Some(bar_separator);
             build.page_scroll = Some(page_scroll);
         }
+        // Force the first layout inside a measured stage instead of letting AppKit do it on
+        // the next run-loop turn (where it showed up as a 14 ms tick gap). The sub-marks say
+        // which subtree carries the cost and whether it needs splitting.
+        gate::trace_mark("detail_layout_begin");
+        sidebar.layoutSubtreeIfNeeded();
+        gate::trace_mark("detail_layout_sidebar");
+        detail.layoutSubtreeIfNeeded();
+        gate::trace_mark("detail_layout_detail");
+        content.layoutSubtreeIfNeeded();
+        gate::trace_mark("detail_layout_content");
+        gate::trace_mark("detail_done");
         Ok(BuildStage::Ui)
     }
 
     fn build_ui(&self) -> Result<BuildStage, String> {
+        let mtm = MainThreadMarker::new().ok_or_else(|| String::from("not main thread"))?;
         let (window, table, bar_separator, page_scroll, footer_phase, footer_dot, detail) = {
             let build = self.ivars().build.borrow();
             let build = build.as_ref().ok_or_else(|| String::from("no build"))?;
@@ -1586,6 +2101,20 @@ impl SettingsWindowController {
         let pages: [Option<Retained<NSView>>; 3] = std::array::from_fn(|_| None);
         let scrolls: [Option<Retained<NSScrollView>>; 3] = std::array::from_fn(|_| None);
         let focus_chains: [Vec<Retained<NSView>>; 3] = std::array::from_fn(|_| Vec::new());
+        // Opaque cover placed between an active pane and a pre-displaying pane so the hidden
+        // pane's first-use drawing can never show through the active pane's transparent gaps.
+        let pane_cover = views::Panel::new(mtm, views::PanelStyle::Canvas);
+        detail.addSubview(&pane_cover);
+        pane_cover.setTranslatesAutoresizingMaskIntoConstraints(true);
+        pane_cover.setFrame(page_scroll.frame());
+        pane_cover.setAutoresizingMask(
+            objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable
+                | objc2_app_kit::NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        pane_cover.setHidden(true);
+        // The placeholder scroll view is only a constraint anchor once a real pane exists;
+        // keeping it visible over the pane intercepts nothing useful and adds a composited view.
+        page_scroll.setHidden(true);
         *self.ivars().ui.borrow_mut() = Some(Ui {
             window,
             table,
@@ -1594,9 +2123,17 @@ impl SettingsWindowController {
             sidebar_phase_dot: footer_dot,
             detail,
             page_scroll,
+            pane_cover,
             pages,
             scrolls,
             pane: usize::MAX,
+            predisplayed: [false; 3],
+            predisplay_in_flight: None,
+            predisplay_cards: 0,
+            pane_layout: Vec::new(),
+            pane_cards_laid_out: [0; 3],
+            pane_laid_out: [false; 3],
+            pane_layout_scheduled: false,
             general: None,
             media: None,
             memory: None,
@@ -1612,8 +2149,9 @@ impl SettingsWindowController {
         Ok(BuildStage::OrderFront)
     }
 
-    fn build_order_front(&self) -> Result<(), String> {
-        let (window, table, initial_index, focused) = {
+    fn build_order_front(&self) -> Result<BuildStage, String> {
+        gate::trace_mark("of_begin");
+        let (window, table, initial_index) = {
             let build = self.ivars().build.borrow();
             let build = build.as_ref().ok_or_else(|| String::from("no build"))?;
             (
@@ -1626,22 +2164,33 @@ impl SettingsWindowController {
                     .clone()
                     .ok_or_else(|| String::from("no table"))?,
                 build.initial_index,
-                build.focused,
             )
         };
         self.select_row(initial_index);
+        gate::trace_mark("of_selected");
         window.setInitialFirstResponder(Some(&table));
         let _ = window.makeFirstResponder(Some(&table));
         self.apply_snapshot();
+        gate::trace_mark("of_snapshot");
         self.publish_status();
         self.schedule_timer();
         self.ivars()
             .status
             .set_window_number(Some(window.windowNumber() as i64));
+        gate::trace_mark("of_done");
+        Ok(BuildStage::Present)
+    }
+
+    fn build_present(&self) -> Result<BuildStage, String> {
+        let focused = {
+            let build = self.ivars().build.borrow();
+            build.as_ref().map(|build| build.focused).unwrap_or(false)
+        };
+        self.show(focused);
         self.ivars().status.set_pending_open(false);
         *self.ivars().build.borrow_mut() = None;
-        self.show(focused);
-        Ok(())
+        gate::trace_mark("present_done");
+        Ok(BuildStage::Done)
     }
 
     /// Activates once, after the menu event loop has ended (or the fallback timer fires).
@@ -1657,7 +2206,7 @@ impl SettingsWindowController {
             .as_ref()
             .map(|ui| ui.window.clone())
         {
-            window.makeKeyAndOrderFront(None);
+            window.makeKeyWindow();
         }
         std::thread::Builder::new()
             .name("glance-settings-activate-retry".into())
@@ -1811,8 +2360,10 @@ impl SettingsWindowController {
 
     fn preview_motion(&self) {
         if self.ivars().reduced_motion.get() {
+            session_log::log("preview skip=reduced-motion");
             return;
         }
+        session_log::log("preview start");
         let duration = self
             .ivars()
             .session
@@ -1986,6 +2537,7 @@ impl SettingsWindowController {
     }
 
     fn ensure_page(&self, index: usize) -> bool {
+        gate::trace_mark("pane_ensure_begin");
         {
             let guard = self.ivars().ui.borrow();
             if guard
@@ -1998,6 +2550,8 @@ impl SettingsWindowController {
         let Some(mtm) = MainThreadMarker::new() else {
             return false;
         };
+        gate::trace_mark("pane_build_begin");
+        let build_started = Instant::now();
         let (view, general, media, memory) = {
             let session = self.ivars().session.borrow();
             match index {
@@ -2016,6 +2570,7 @@ impl SettingsWindowController {
                 _ => return false,
             }
         };
+        gate::trace_mark("pane_built");
         let mut guard = self.ivars().ui.borrow_mut();
         let Some(ui) = guard.as_mut() else {
             return false;
@@ -2025,24 +2580,16 @@ impl SettingsWindowController {
         let anchor_scroll = ui.page_scroll.clone();
         let scroll = views::page_scroll_shell(mtm);
         views::observe_scroll_edge(self, &scroll);
+        // Frame-based, like the detail panel: adding a constrained scroll to the window forced
+        // a full constraint solve over every retained pane (~20 ms per pane install).
+        scroll.setTranslatesAutoresizingMaskIntoConstraints(true);
+        scroll.setFrame(anchor_scroll.frame());
+        scroll.setAutoresizingMask(
+            objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable
+                | objc2_app_kit::NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
         ui.detail.addSubview(&scroll);
-        scroll.setTranslatesAutoresizingMaskIntoConstraints(false);
-        scroll
-            .topAnchor()
-            .constraintEqualToAnchor(&anchor_scroll.topAnchor())
-            .setActive(true);
-        scroll
-            .bottomAnchor()
-            .constraintEqualToAnchor(&anchor_scroll.bottomAnchor())
-            .setActive(true);
-        scroll
-            .leadingAnchor()
-            .constraintEqualToAnchor(&anchor_scroll.leadingAnchor())
-            .setActive(true);
-        scroll
-            .trailingAnchor()
-            .constraintEqualToAnchor(&anchor_scroll.trailingAnchor())
-            .setActive(true);
+        gate::trace_mark("pane_scroll_added");
         scroll.setDocumentView(Some(&view));
         let width = view
             .widthAnchor()
@@ -2055,8 +2602,12 @@ impl SettingsWindowController {
             objc2_app_kit::NSWindowOrderingMode::Below,
             Some(&anchor_scroll),
         );
-        scroll.layoutSubtreeIfNeeded();
+        gate::trace_mark("pane_layout_enqueue");
+        ui.pane_layout.push(index);
+        ui.pane_cards_laid_out[index] = 0;
+        ui.pane_laid_out[index] = false;
         scroll.setHidden(true);
+        gate::trace_mark("pane_hidden");
         ui.scrolls[index] = Some(scroll);
         ui.pages[index] = Some(view);
         if let Some(general) = general {
@@ -2071,12 +2622,45 @@ impl SettingsWindowController {
             ui.focus_chains[2] = memory.focus_chain.clone();
             ui.memory = Some(memory);
         }
+        let schedule_layout = !ui.pane_layout_scheduled;
+        if schedule_layout {
+            ui.pane_layout_scheduled = true;
+        }
+        gate::trace_mark("pane_ensure_done");
+        gate::note_build_stage("pane_build", build_started.elapsed().as_micros() as u64);
+        drop(guard);
+        if schedule_layout {
+            // SAFETY: schedules a selector defined on this live controller.
+            let _: () = unsafe {
+                msg_send![
+                    self,
+                    performSelector: sel!(layoutNextPane:),
+                    withObject: std::ptr::null_mut::<AnyObject>(),
+                    afterDelay: 0.0
+                ]
+            };
+        }
         true
     }
 
     fn attach_page(&self, index: usize) {
+        gate::trace_mark("attach_begin");
         if !self.ensure_page(index) {
             return;
+        }
+        gate::trace_mark("attach_ensured");
+        {
+            // A click can beat the idle layout queue. Finish that pane's layout now so the
+            // first unhide is not a half-laid-out subtree.
+            let mut guard = self.ivars().ui.borrow_mut();
+            if let Some(ui) = guard.as_mut()
+                && !ui.pane_laid_out[index]
+                && let Some(scroll) = ui.scrolls[index].clone()
+            {
+                scroll.layoutSubtreeIfNeeded();
+                ui.pane_laid_out[index] = true;
+                ui.pane_layout.retain(|&queued| queued != index);
+            }
         }
         {
             let mut guard = self.ivars().ui.borrow_mut();
@@ -2086,12 +2670,11 @@ impl SettingsWindowController {
             if ui.pane == index {
                 return;
             }
+            ui.pane_cover.setHidden(true);
             if let Some(scroll) = ui.scrolls[index].clone() {
-                ui.detail.addSubview_positioned_relativeTo(
-                    &scroll,
-                    objc2_app_kit::NSWindowOrderingMode::Above,
-                    None,
-                );
+                // All panes were added to `detail` when they were built; only one is visible, so
+                // z-order among them does not matter. Re-inserting the subtree here cost ~2 ms
+                // per switch and forced layout; just toggle visibility.
                 for (slot_index, slot) in ui.scrolls.iter().enumerate() {
                     if let Some(other) = slot
                         && slot_index != index
@@ -2099,11 +2682,14 @@ impl SettingsWindowController {
                         other.setHidden(true);
                     }
                 }
+                gate::trace_mark("attach_unhide_begin");
                 scroll.setHidden(false);
+                gate::trace_mark("attach_unhide_done");
                 ui.page_scroll = scroll;
             }
             ui.pane = index;
         }
+        gate::trace_mark("attach_done");
         self.update_nav_cells();
         self.update_scroll_edge();
         if real_input() {
@@ -2112,6 +2698,7 @@ impl SettingsWindowController {
     }
 
     fn show_pane(&self, index: usize) {
+        gate::trace_mark("switch_begin");
         let started = Instant::now();
         let Some(tab) = tab_from_index(index) else {
             return;
@@ -2129,12 +2716,18 @@ impl SettingsWindowController {
         if self.window_is_active() {
             self.ivars().session.borrow_mut().enable_auto_refresh(now);
         }
+        gate::trace_mark("switch_prepared");
         self.attach_page(index);
+        gate::trace_mark("switch_attached");
         self.select_row(index);
+        gate::trace_mark("switch_row");
         self.install_focus_chain(index);
+        gate::trace_mark("switch_focus");
         self.apply_snapshot();
+        gate::trace_mark("switch_snapshot");
         self.publish_status();
         self.schedule_timer();
+        gate::trace_mark("switch_end");
         gate::note_handler(started.elapsed().as_micros() as u64);
     }
 
@@ -2273,6 +2866,7 @@ impl SettingsWindowController {
     }
 
     fn show(&self, focused: bool) {
+        gate::trace_mark("show_begin");
         let Some(window) = self
             .ivars()
             .ui
@@ -2288,13 +2882,15 @@ impl SettingsWindowController {
         if harness_bottom_left() {
             place_bottom_left(&window);
         }
+        gate::trace_mark("show_place");
         // First layout of the chrome/table must happen before the window is ordered front; it is
         // the remaining open-path block (~50-100 ms on the first build) and is tracked as the
         // target-3 open residual.
         if let Some(content) = window.contentView() {
+            gate::trace_mark("show_layout_begin");
             content.layoutSubtreeIfNeeded();
+            gate::trace_mark("show_layout_done");
         }
-        window.setContentSize(NSSize::new(WINDOW_MIN_W, WINDOW_MIN_H));
         self.ivars().activation_done.set(false);
         if focused {
             let _ = focus::begin_settings_focus();
@@ -2302,7 +2898,8 @@ impl SettingsWindowController {
                 ActivationMode::NonactivatingPanel => {
                     // A non-activating panel is key without activating the app; the user's app
                     // keeps focus and the panel behaves like a normal titled window.
-                    window.makeKeyAndOrderFront(None);
+                    window.orderFrontRegardless();
+                    gate::trace_mark("show_ordered");
                 }
                 ActivationMode::AfterMenu => {
                     // The status menu owns the event loop while it tracks; activating inside it
@@ -2333,11 +2930,11 @@ impl SettingsWindowController {
                             });
                         })
                         .ok();
-                    window.makeKeyAndOrderFront(None);
+                    window.orderFrontRegardless();
                 }
                 ActivationMode::Immediate => {
                     let _ = focus::activate_settings_app();
-                    window.makeKeyAndOrderFront(None);
+                    window.orderFrontRegardless();
                 }
             }
             if qa {
@@ -2347,7 +2944,23 @@ impl SettingsWindowController {
         } else {
             window.orderFrontRegardless();
         }
+        gate::trace_mark("show_ordered");
         window.displayIfNeeded();
+        gate::trace_mark("show_displayed");
+        if focused && !qa {
+            // Making the panel key is a WindowServer round-trip (~5 ms measured). Order it
+            // front and display first, then key it on the next run-loop turn so the visible
+            // frame is not blocked by that round-trip.
+            // SAFETY: schedules a selector defined on this live controller.
+            unsafe {
+                let _: () = msg_send![
+                    self,
+                    performSelector: sel!(makeKeyDeferred:),
+                    withObject: std::ptr::null_mut::<AnyObject>(),
+                    afterDelay: 0.0
+                ];
+            }
+        }
         if session_log::enabled() {
             let mtm = MainThreadMarker::new();
             let active = mtm.is_some_and(|mtm| NSApplication::sharedApplication(mtm).isActive());
@@ -2396,6 +3009,7 @@ impl SettingsWindowController {
         self.update_scroll_edge();
         self.publish_status();
         self.schedule_timer();
+        gate::trace_mark("show_end");
     }
 
     fn reopen(&self, request: SettingsRequest, focused: bool) {
@@ -2806,6 +3420,122 @@ fn open_calendar_privacy_settings() {
 }
 
 /// Opens (or refocuses) the native Settings window on the main thread.
+/// Builds the Settings panel shell with every static property applied but no content. Shared by
+/// the real open path and the measurement-only pre-created shell.
+fn make_settings_window(mtm: MainThreadMarker) -> Retained<views::SettingsWindow> {
+    let palette = theme::palette();
+    let nonactivating = activation_mode() == ActivationMode::NonactivatingPanel;
+    let mut style = NSWindowStyleMask::Titled
+        | NSWindowStyleMask::Closable
+        | NSWindowStyleMask::Miniaturizable
+        | NSWindowStyleMask::Resizable
+        | NSWindowStyleMask::FullSizeContentView;
+    if nonactivating {
+        style |= NSWindowStyleMask::NonactivatingPanel;
+    }
+    let window = views::SettingsWindow::new(
+        mtm,
+        NSRect::new(NSPoint::ZERO, NSSize::new(WINDOW_MIN_W, WINDOW_MIN_H)),
+        style,
+    );
+    if nonactivating {
+        window.setBecomesKeyOnlyIfNeeded(false);
+        window.setFloatingPanel(false);
+        window.setHidesOnDeactivate(false);
+        window.setWorksWhenModal(true);
+        window.setLevel(objc2_app_kit::NSFloatingWindowLevel);
+    }
+    window.setTitle(&NSString::from_str("Glance Settings"));
+    window.setTitleVisibility(objc2_app_kit::NSWindowTitleVisibility::Hidden);
+    window.setTitlebarAppearsTransparent(true);
+    window.setTitlebarSeparatorStyle(objc2_app_kit::NSTitlebarSeparatorStyle::None);
+    window.setBackgroundColor(Some(&palette.canvas.color()));
+    if let Some(dark) = theme::qa_dark_override() {
+        views::set_window_for_appearance(&window, dark);
+    }
+    window.setOpaque(true);
+    window.setMinSize(NSSize::new(WINDOW_MIN_W, WINDOW_MIN_H));
+    window.setMaxSize(NSSize::new(WINDOW_MAX, WINDOW_MAX));
+    // SAFETY: The window is live and this only toggles its close policy.
+    unsafe {
+        window.setReleasedWhenClosed(false);
+    }
+    window
+}
+
+/// Measurement experiment (#84 target 3): create the empty panel shell before the open path.
+/// `GLANCE_SETTINGS_SHELL=launch|hover`; anything else keeps the shipped never-create design.
+pub fn precreate_shell() {
+    precreate_shell_with(false);
+}
+
+/// Force the shell for the measurement probe, independent of the experiment env.
+pub fn precreate_shell_forced() {
+    precreate_shell_with(true);
+}
+
+fn precreate_shell_with(force: bool) {
+    if PREBUILT_SHELL.with(|slot| slot.borrow().is_some()) {
+        return;
+    }
+    let arg = gate_shell_arg();
+    let mode = std::env::var("GLANCE_SETTINGS_SHELL")
+        .ok()
+        .or(arg)
+        .unwrap_or_default();
+    if !force && mode != "launch" && mode != "hover" {
+        return;
+    }
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let window = make_settings_window(mtm);
+    let metrics = crate::memory::current_process_metrics();
+    let mb = metrics
+        .as_ref()
+        .map(|m| m.phys_footprint_bytes as f64 / 1_048_576.0)
+        .unwrap_or(0.0);
+    let resident = metrics
+        .as_ref()
+        .map(|m| m.resident_bytes as f64 / 1_048_576.0)
+        .unwrap_or(0.0);
+    session_log::log(&format!(
+        "shell precreated mode={mode} mb={mb:.2} resident_mb={resident:.2}"
+    ));
+    PREBUILT_SHELL.with(|slot| *slot.borrow_mut() = Some(window));
+}
+
+fn gate_shell_arg() -> Option<String> {
+    std::env::args().find_map(|arg| arg.strip_prefix("--gate-shell=").map(str::to_string))
+}
+
+/// Hook for the first real notch hover: the shell experiment only runs in `hover` mode.
+pub fn precreate_shell_on_hover() {
+    let arg = gate_shell_arg();
+    let mode = std::env::var("GLANCE_SETTINGS_SHELL").ok().or(arg);
+    if mode.as_deref() == Some("hover") {
+        precreate_shell();
+    }
+}
+
+/// Schedules the one-time Settings asset/text prewarm on an idle turn after launch.
+pub fn schedule_prewarm() {
+    std::thread::Builder::new()
+        .name("glance-settings-prewarm".into())
+        .spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            schedule_main_unsend(|| {
+                views::prewarm_text_system();
+                let arg = gate_shell_arg();
+                let mode = std::env::var("GLANCE_SETTINGS_SHELL").ok().or(arg);
+                if mode.as_deref() == Some("launch") {
+                    precreate_shell();
+                }
+            });
+        })
+        .ok();
+}
+
 pub fn open_or_focus(
     request: SettingsRequest,
     focused: bool,
@@ -3756,6 +4486,55 @@ fn qa_find_view(view: &NSView, id: &str) -> Option<Retained<NSView>> {
         }
     }
     None
+}
+
+/// QA-only: scroll a named control fully into view before a synthetic click.
+pub fn qa_scroll_control_into_view(id: &str) -> bool {
+    let Some(window) = gate_current_window() else {
+        return false;
+    };
+    let Some(content) = window.contentView() else {
+        return false;
+    };
+    let Some(control) = qa_find_view(&content, id) else {
+        return false;
+    };
+    let bounds = control.bounds();
+    control.scrollRectToVisible(bounds)
+}
+
+/// QA-only: describe where a synthetic click on a named control would land.
+pub fn qa_hit_test_control(id: &str) -> String {
+    let Some(window) = gate_current_window() else {
+        return String::from("no-window");
+    };
+    let Some(content) = window.contentView() else {
+        return String::from("no-content");
+    };
+    let Some(control) = qa_find_view(&content, id) else {
+        return format!("{id}: missing");
+    };
+    // SAFETY: the control is live; convertRect/bounds are ordinary geometry reads.
+    let rect: objc2_foundation::NSRect = unsafe {
+        msg_send![&*control, convertRect: control.bounds(), toView: std::ptr::null::<objc2_app_kit::NSView>()]
+    };
+    let point = NSPoint::new(
+        rect.origin.x + rect.size.width / 2.0,
+        rect.origin.y + rect.size.height / 2.0,
+    );
+    let hit = content
+        .hitTest(point)
+        .map(|view| {
+            objc2::runtime::AnyObject::class(&view)
+                .name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .unwrap_or_else(|| String::from("nil"));
+    format!(
+        "{id}: rect=({:.1},{:.1},{:.1},{:.1}) point=({:.1},{:.1}) hit={hit}",
+        rect.origin.x, rect.origin.y, rect.size.width, rect.size.height, point.x, point.y
+    )
 }
 
 fn qa_click_point(window: &objc2_app_kit::NSWindow, point: NSPoint) -> bool {

@@ -53,7 +53,8 @@ transient had released.
 - The telemetry response compares the **formatted** `MemoryPresentation` (0.1 MB, 0.01 %,
   file count, 0.1 % bar fraction) instead of raw bytes, and updates only the Memory pane. The
   `timerFired:` path no longer re-applies the whole window on every sample.
-- The visible refresh cadence is 15 s (`MEMORY_REFRESH_SECS`). A single displayed label change
+- The visible refresh cadence is **5 s** (`MEMORY_REFRESH_SECS`, #84 latency slice; it was 15 s).
+A single displayed label change
   commits an AppKit window transaction measured at ~1–2 ms even in a minimal window, so a 1 Hz
   live readout costs ~0.7 % of a core before any panel draws. Switching to the Memory pane
   requests a full sample immediately (on the telemetry worker) and keeps the 2.5 s settle
@@ -68,7 +69,8 @@ transient had released.
 | Every post-first-frame `vmmap` sample (pane switches, Memory live, settled, close, warm cycles) | 1.88–49.9 MB | **0.00 MB** |
 | Idle General, 30 s | 0.303–0.322 % | **0.009 %** |
 | Idle Media, 30 s | 0.028–0.042 % | **0.005 %** |
-| Idle Memory, 30 s | 0.918–1.259 % | **0.030 %** |
+| Idle Memory, 30 s (15 s heartbeat) | 0.918–1.259 % | **0.030 %** |
+| Idle Memory, 30 s (5 s heartbeat) | — | **0.060 %** (main 0.043, telemetry 0.012) |
 | — main thread | not measured | 0.021 % |
 | — `glance-telemetry` | not measured | 0.006 % |
 | Settings open, settled | 35.8–36.6 MB | **27.8 MB** |

@@ -84,14 +84,22 @@ fn page_document(
     views::page_document(mtm, stack)
 }
 
-pub fn build_general(
+pub struct GeneralDraft {
+    pub page: Retained<objc2_app_kit::NSStackView>,
+    pub focus_chain: Vec<Retained<NSView>>,
+    pub display_popup: Retained<NSPopUpButton>,
+    pub auto_switch: Retained<views::ToggleView>,
+    pub fullscreen: Retained<NSSegmentedControl>,
+}
+
+pub fn start_general(
     mtm: MainThreadMarker,
     controller: &SettingsWindowController,
     session: &SettingsSession,
-) -> (Retained<NSView>, GeneralPane) {
+) -> GeneralDraft {
     let cfg = session.model().config();
     let display = display_selection(session.model());
-    let motion = motion_presentation(session.model(), controller.reduced_motion());
+    super::gate::trace_mark("gen_begin");
     let page = views::vstack(mtm, 0.0);
     let mut focus_chain: Vec<Retained<NSView>> = Vec::new();
 
@@ -99,6 +107,7 @@ pub fn build_general(
     let header = views::page_header(mtm, title, subtitle);
     page.addArrangedSubview(&header);
     page.setCustomSpacing_afterView(8.0, &header);
+    super::gate::trace_mark("gen_header");
 
     // Display & visibility ----------------------------------------------------------------------
     let section = views::section_header(mtm, "Display & Visibility");
@@ -179,6 +188,32 @@ pub fn build_general(
     )));
     views::add_full(&page, &display_card);
     page.setCustomSpacing_afterView(5.0, &display_card);
+    super::gate::trace_mark("gen_display");
+    GeneralDraft {
+        page,
+        focus_chain,
+        display_popup,
+        auto_switch,
+        fullscreen,
+    }
+}
+
+pub fn finish_general(
+    draft: GeneralDraft,
+    mtm: MainThreadMarker,
+    controller: &SettingsWindowController,
+    session: &SettingsSession,
+) -> (Retained<NSView>, GeneralPane) {
+    let GeneralDraft {
+        page,
+        mut focus_chain,
+        display_popup,
+        auto_switch,
+        fullscreen,
+    } = draft;
+    let cfg = session.model().config();
+    let motion = motion_presentation(session.model(), controller.reduced_motion());
+    super::gate::trace_mark("gen_finish_begin");
 
     // Timing & dormancy -------------------------------------------------------------------------
     let section = views::section_header(mtm, "Timing & Dormancy");
@@ -376,6 +411,7 @@ pub fn build_general(
     ));
     views::add_full(&page, &timing_card);
     page.setCustomSpacing_afterView(5.0, &timing_card);
+    super::gate::trace_mark("gen_timing");
 
     // Privacy -----------------------------------------------------------------------------------
     let section = views::section_header(mtm, "Privacy & System");
@@ -421,6 +457,7 @@ pub fn build_general(
         Retained::into_super(menubar.clone()),
     )));
     views::add_full(&page, &privacy_card);
+    super::gate::trace_mark("gen_privacy");
 
     let view = page_document(mtm, &page);
     (
@@ -442,6 +479,15 @@ pub fn build_general(
             focus_chain,
         },
     )
+}
+
+pub fn build_general(
+    mtm: MainThreadMarker,
+    controller: &SettingsWindowController,
+    session: &SettingsSession,
+) -> (Retained<NSView>, GeneralPane) {
+    let draft = start_general(mtm, controller, session);
+    finish_general(draft, mtm, controller, session)
 }
 
 pub fn build_media(

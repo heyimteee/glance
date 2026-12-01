@@ -18,6 +18,11 @@ if [[ "${1:-}" == "--real-input" ]]; then
     xcrun swiftc -O "${ROOT}/scripts/real_input_gate.swift" -o /tmp/opencode/glance-real-input-gate
     exec /tmp/opencode/glance-real-input-gate "${2:-20}"
 fi
+SHELL_ARG=""
+if [[ "${1:-}" == "--shell" ]]; then
+    SHELL_ARG="--gate-shell=${2:-never}"
+    shift 2
+fi
 APP_NAME="GlanceGate"
 BUNDLE_ID="com.heyimteee.glance.dev.gate"
 APP="${ROOT}/dist/${APP_NAME}.app"
@@ -35,7 +40,7 @@ echo "==> Clearing old gate output and launching the real bundle via LaunchServi
 rm -f "${OUT}" "${OUT}.raw"
 pkill -f "${APP}/Contents/MacOS/${APP_NAME} --glance-harness=gate-settings" 2>/dev/null || true
 open -W -n "${APP}" --stdout "${OUT}.raw" --stderr "${OUT}.raw" \
-    --args --glance-harness=gate-settings --gate-out "${OUT}"
+    --args --glance-harness=gate-settings --gate-out "${OUT}" ${SHELL_ARG}
 
 echo
 cat "${OUT}" 2>/dev/null || true

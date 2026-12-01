@@ -94,6 +94,11 @@ pub fn restyle_registered() {
 
 /// Drops every retained view reference and the controller-backed restyle hook. Called from
 /// `windowWillClose`; the next open rebuilds from scratch.
+/// Drops labels created by the launch-time prewarm (they must not stay in the theme registry).
+pub fn clear_prewarm_labels() {
+    LABELS.with(|labels| labels.borrow_mut().clear());
+}
+
 pub fn clear_theme_registry() {
     LABELS.with(|labels| labels.borrow_mut().clear());
     IMAGE_VIEWS.with(|views| views.borrow_mut().clear());
@@ -421,6 +426,84 @@ fn logo_icon(dark: bool) -> Option<Retained<NSImage>> {
         *slot.borrow_mut() = Some(image.clone());
         Some(image)
     })
+}
+
+/// Loads the Settings assets and text stack on an idle turn after launch, so the first
+/// Settings open does not pay CoreText/CoreUI first-use costs on its critical path.
+pub fn prewarm_text_system() {
+    for dark in [false, true] {
+        if let Some(image) = logo_icon(dark) {
+            let mut rect = NSRect::new(NSPoint::ZERO, NSSize::new(36.0, 36.0));
+            // SAFETY: the image is live; the rect is a local and the hints/context are optional.
+            unsafe {
+                let _ = image.CGImageForProposedRect_context_hints(&mut rect, None, None);
+            }
+        }
+    }
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    for size in [9.5, 10.0, 11.0, 11.5, 12.0, 13.0, 14.0] {
+        for weight in [regular(), medium(), semibold()] {
+            let field = NSTextField::new(mtm);
+            field.setStringValue(&NSString::from_str(
+                "Glance Settings memory footprint and calendar access",
+            ));
+            field.setFont(Some(&font(size, weight)));
+            field.sizeToFit();
+        }
+    }
+    for size in [10.0, 11.0, 12.0] {
+        let field = NSTextField::new(mtm);
+        field.setStringValue(&NSString::from_str("173.0 MB 0.05 % 1,234 files"));
+        field.setFont(Some(&mono_font(size, medium())));
+        field.sizeToFit();
+    }
+    // The Media pane's tile icon comes from CoreUI's symbol catalog; load it once off the
+    // open path.
+    let _ = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str("music.note"),
+        None,
+    );
+    // The first page header's two wrapping labels were a 12 ms first-layout cost inside the
+    // first pane; warm the same construction and wrap path here at the pane's real width.
+    let header = page_header(
+        mtm,
+        "General",
+        "Display, motion, capture, and system behavior",
+    );
+    header.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(450.0, 96.0)));
+    header.layoutSubtreeIfNeeded();
+    // Control cells and a two-label setting row are the expensive part of the first pane's
+    // card construction. Build and lay out one of each, then drop the registered labels so
+    // none of the prewarm survives into Settings memory.
+    let popup = NSPopUpButton::new(mtm);
+    let titles: Vec<Retained<NSString>> = ["15 Seconds", "30 Seconds", "1 Minute"]
+        .iter()
+        .map(|item| NSString::from_str(item))
+        .collect();
+    popup.addItemsWithTitles(&NSArray::from_retained_slice(&titles));
+    popup.setFont(Some(&font(12.0, regular())));
+    popup.sizeToFit();
+    let row = setting_row(mtm, "Prewarm", "Warm the row layout", &popup);
+    row.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(450.0, 44.0)));
+    row.layoutSubtreeIfNeeded();
+    let segmented = NSSegmentedControl::new(mtm);
+    segmented.setSegmentCount(3);
+    segmented.setLabel_forSegment(&NSString::from_str("Calm"), 0);
+    segmented.setLabel_forSegment(&NSString::from_str("Balanced"), 1);
+    segmented.setLabel_forSegment(&NSString::from_str("Snappy"), 2);
+    segmented.setFont(Some(&font(11.5, medium())));
+    segmented.sizeToFit();
+    let slider = NSSlider::new(mtm);
+    slider.setMinValue(0.0);
+    slider.setMaxValue(600.0);
+    slider.sizeToFit();
+    // The first pane scroll view loads overlay-scroller templates; warm and drop one.
+    let scroll = page_scroll_shell(mtm);
+    scroll.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(450.0, 476.0)));
+    scroll.layoutSubtreeIfNeeded();
+    clear_prewarm_labels();
 }
 
 define_class!(

@@ -82,11 +82,11 @@ pub const SETTLE_SAMPLE_SECS: f64 = 2.5;
 pub const FORCE_DORMANT_FOLLOWUP_SECS: f64 = 0.30;
 
 /// Visible Memory refresh cadence. Every displayed value change commits an AppKit window
-/// transaction (~1 ms for one label, measured), so a 1 Hz live readout costs ~0.7 % of a core
-/// before the panel draws anything. The idle-CPU target (<= 0.1 %) is met with a 15 s heartbeat;
-/// switching to the pane or pressing Refresh samples immediately, so the headline number is
-/// fresh whenever the user looks at it.
-pub const MEMORY_REFRESH_SECS: f64 = 15.0;
+/// transaction (~1 ms for one label, measured), so a fast live readout costs CPU before the
+/// panel draws anything. The idle-CPU target (<= 0.1 %) is met at 5 s; switching to the pane or
+/// pressing Refresh samples immediately, so the headline number is fresh whenever the user looks
+/// at it.
+pub const MEMORY_REFRESH_SECS: f64 = 5.0;
 
 /// Neutral placeholder shown as `CURRENT FOOTPRINT` until the settle sample lands.
 pub const MEASURING_FOOTPRINT_LABEL: &str = "Measuring…";

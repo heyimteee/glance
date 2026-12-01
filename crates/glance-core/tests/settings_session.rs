@@ -94,6 +94,48 @@ fn sampled_session() -> (
 }
 
 #[test]
+fn memory_refresh_is_five_seconds_and_entry_and_refresh_are_immediate() {
+    assert!(
+        (MEMORY_REFRESH_SECS - 5.0).abs() < 1e-9,
+        "the visible Memory heartbeat is 5 s, got {MEMORY_REFRESH_SECS}"
+    );
+    let (mut session, samples, _) = sampled_session();
+    session.open_on_tab(SettingsTab::MediaAndCalendar, 0.0);
+    assert_eq!(
+        samples.load(Ordering::Relaxed),
+        0,
+        "a non-Memory pane does not sample"
+    );
+    session.select_tab(SettingsTab::MemoryAndPerformance, 10.0);
+    assert_eq!(
+        samples.load(Ordering::Relaxed),
+        0,
+        "the sample is queued, not taken on the caller thread"
+    );
+    assert_eq!(
+        session.next_deadline(),
+        Some(10.0),
+        "entering Memory arms the sample immediately"
+    );
+    assert!(session.poll(10.0));
+    assert_eq!(samples.load(Ordering::Relaxed), 1);
+    assert!(session.refresh_telemetry());
+    assert_eq!(
+        samples.load(Ordering::Relaxed),
+        2,
+        "Refresh samples immediately"
+    );
+    session.enable_auto_refresh(10.0);
+    assert!(session.has_pending_telemetry_timer());
+    assert!(session.poll(12.5), "the settle sample still fires");
+    let next = session.next_deadline().expect("heartbeat stays armed");
+    assert!(
+        (next - (10.0 + MEMORY_REFRESH_SECS)).abs() < 1e-9,
+        "the heartbeat is 5 s after the pane was enabled, got {next}"
+    );
+}
+
+#[test]
 fn opening_memory_samples_once_settles_once_and_refreshes_on_the_heartbeat() {
     let (mut session, samples, _) = sampled_session();
     assert_eq!(session.next_deadline(), None);

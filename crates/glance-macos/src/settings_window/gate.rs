@@ -7,7 +7,8 @@
 //! mouse is dropped for a non-frontmost window).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
@@ -34,6 +35,9 @@ static TICK_GAPS: AtomicU64 = AtomicU64::new(0);
 static MAX_TICK_GAP_MS: AtomicU64 = AtomicU64::new(0);
 static UP_POST_MS: AtomicU64 = AtomicU64::new(0);
 static BUILD_STAGES: std::sync::Mutex<Vec<(&'static str, u64)>> = std::sync::Mutex::new(Vec::new());
+static TRACE_EPOCH: OnceLock<Instant> = OnceLock::new();
+static TRACE_MARKS: Mutex<Vec<(&'static str, u64)>> = Mutex::new(Vec::new());
+static TICK_EVENTS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 static SEND_START_MS: AtomicU64 = AtomicU64::new(0);
 static SEND_END_MS: AtomicU64 = AtomicU64::new(0);
 static SELECT_MS: AtomicU64 = AtomicU64::new(0);
@@ -86,7 +90,7 @@ pub fn arm() {
     // SAFETY: NSTimer copies the target/selector; both live on the main thread.
     let timer = unsafe {
         NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
-            0.008,
+            0.001,
             &target,
             sel!(gateTick:),
             None,
@@ -308,6 +312,16 @@ pub fn reset_tick_window() {
     TICK_GAPS.store(0, Ordering::Relaxed);
     MAX_TICK_GAP_MS.store(0, Ordering::Relaxed);
     LAST_TICK_MS.store(now_ms(), Ordering::Relaxed);
+    if let Ok(mut events) = TICK_EVENTS.lock() {
+        events.clear();
+    }
+}
+
+pub fn tick_events() -> Vec<(u64, u64)> {
+    TICK_EVENTS
+        .lock()
+        .map(|events| events.clone())
+        .unwrap_or_default()
 }
 
 pub fn active_key() -> (bool, bool) {
@@ -346,6 +360,39 @@ pub fn note_build_stage(name: &'static str, us: u64) {
     if let Ok(mut stages) = BUILD_STAGES.lock() {
         stages.push((name, us));
     }
+}
+
+/// Starts a fresh main-thread trace (open or click attribution). Cheap when the gate is off.
+pub fn trace_reset() {
+    if !armed() {
+        return;
+    }
+    let epoch = TRACE_EPOCH.get_or_init(Instant::now);
+    let _ = epoch;
+    if let Ok(mut marks) = TRACE_MARKS.lock() {
+        marks.clear();
+    }
+}
+
+/// Records one main-thread event on the gate trace. Same microsecond clock as [`stats`].
+pub fn trace_mark(name: &'static str) {
+    if !armed() {
+        return;
+    }
+    let epoch = TRACE_EPOCH.get_or_init(Instant::now);
+    let us = epoch.elapsed().as_micros() as u64;
+    if let Ok(mut marks) = TRACE_MARKS.lock() {
+        if marks.len() < 512 {
+            marks.push((name, us));
+        }
+    }
+}
+
+pub fn trace_marks() -> Vec<(&'static str, u64)> {
+    TRACE_MARKS
+        .lock()
+        .map(|marks| marks.clone())
+        .unwrap_or_default()
 }
 
 pub fn build_stages() -> Vec<(&'static str, u64)> {
@@ -506,14 +553,18 @@ pub fn click_point(point: NSPoint) -> bool {
     // Start the stall window at delivery, not at the harness's scheduling turn.
     reset_tick_window();
     reset_frame_window();
+    trace_mark("click_post");
     SEND_START_MS.store(now_ms(), Ordering::Relaxed);
     app.sendEvent(&down);
+    trace_mark("click_sent");
     SEND_END_MS.store(now_ms(), Ordering::Relaxed);
-    // If the handler selected on mouse-down it did not run a tracking loop, so the mouse-up we
-    // queued is still there; a stale up would poison the next synthetic click.
+    // If the control selected on mouse-down it did not run a tracking loop, so the mouse-up we
+    // queued is still there. Deliver it through the same application path a real mouse-up takes;
+    // dropping it made button actions (Preview) unreachable in the gate.
     let past = objc2_foundation::NSDate::distantPast();
+    let mut ups = Vec::new();
     for _ in 0..2 {
-        let Some(_) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+        let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
             NSEventMask::LeftMouseUp,
             Some(&past),
             // SAFETY: AppKit's default run-loop mode constant.
@@ -522,6 +573,10 @@ pub fn click_point(point: NSPoint) -> bool {
         ) else {
             break;
         };
+        ups.push(event);
+    }
+    for event in ups {
+        app.sendEvent(&event);
     }
     let _ = app;
     true
@@ -553,15 +608,24 @@ define_class!(
             let now = now_ms();
             let last = LAST_TICK_MS.swap(now, Ordering::Relaxed);
             let gap = now.saturating_sub(last);
-            if gap > 9 {
+            if gap > 8 {
                 TICK_GAPS.fetch_add(1, Ordering::Relaxed);
                 MAX_TICK_GAP_MS.fetch_max(gap, Ordering::Relaxed);
+                trace_mark("tick_gap");
+                let epoch = TRACE_EPOCH.get_or_init(Instant::now);
+                let us = epoch.elapsed().as_micros() as u64;
+                if let Ok(mut events) = TICK_EVENTS.lock()
+                    && events.len() < 64
+                {
+                    events.push((gap, us));
+                }
             }
         }
 
         #[unsafe(method(gateFrame:))]
         fn gate_frame(&self, _link: &CADisplayLink) {
             let now = now_ms();
+            trace_mark("frame");
             if SHOW_AT_MS.load(Ordering::Relaxed) != 0
                 && FIRST_FRAME_AT_MS.load(Ordering::Relaxed) == 0
             {
