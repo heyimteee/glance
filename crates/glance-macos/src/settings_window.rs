@@ -487,6 +487,14 @@ struct BuildState {
     footer_dot: Option<Retained<NSBox>>,
 }
 
+/// Live native Settings controllers. The gate asserts this returns to zero after a close.
+static LIVE_CONTROLLERS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of native Settings controllers currently allocated.
+pub fn live_controllers() -> u64 {
+    LIVE_CONTROLLERS.load(Ordering::Relaxed)
+}
+
 struct ControllerIvars {
     id: u64,
     qa_force_active: Cell<bool>,
@@ -521,6 +529,12 @@ struct ControllerIvars {
     observer_count: Cell<usize>,
     stress: RefCell<Option<QaStressState>>,
     stress_timer: RefCell<Option<Retained<NSTimer>>>,
+}
+
+impl Drop for ControllerIvars {
+    fn drop(&mut self) {
+        LIVE_CONTROLLERS.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 define_class!(
@@ -1025,6 +1039,7 @@ impl SettingsWindowController {
     fn new(mtm: MainThreadMarker, request: &SettingsRequest) -> Result<Retained<Self>, String> {
         let status = SettingsWindowStatus::default();
         let id = WINDOW_ID.fetch_add(1, Ordering::Relaxed) + 1;
+        LIVE_CONTROLLERS.fetch_add(1, Ordering::Relaxed);
         let this = mtm.alloc().set_ivars(ControllerIvars {
             id,
             qa_force_active: Cell::new(false),
@@ -2456,6 +2471,11 @@ impl SettingsWindowController {
         if let Some(timer) = self.ivars().stress_timer.borrow_mut().take() {
             views::timer_invalidate(&timer);
         }
+        // Join the telemetry worker and drop the samplers it owned. Both own closures over the
+        // app's state; a closed window must not keep a sampler or a worker alive.
+        self.stop_telemetry_queue();
+        self.ivars().telemetry_samplers.borrow_mut().take();
+        *self.ivars().last_telemetry.borrow_mut() = None;
         views::remove_observers(self);
         self.ivars().observer_count.set(0);
         self.ivars().session.borrow_mut().handle_close();
@@ -2489,9 +2509,21 @@ impl SettingsWindowController {
         let _ = self.ivars().on_recheck_calendar.borrow_mut().take();
 
         let id = self.ivars().id;
+        // The controller itself is retained by CURRENT_CONTROLLER while the telemetry worker
+        // may still post a response. Once the window is closed, clear both: the controller,
+        // its session and its samplers hold the last open's state and must not outlive it.
+        let controller_ptr = std::ptr::from_ref(self) as usize;
         schedule_main(move || {
             WINDOW.with(|slot| {
                 let matches = slot.borrow().as_ref().is_some_and(|open| open.id == id);
+                if matches {
+                    slot.borrow_mut().take();
+                }
+            });
+            CURRENT_CONTROLLER.with(|slot| {
+                let matches = slot.borrow().as_ref().is_some_and(|controller| {
+                    Retained::as_ptr(controller) as usize == controller_ptr
+                });
                 if matches {
                     slot.borrow_mut().take();
                 }
@@ -2883,6 +2915,11 @@ fn schedule_main(work: impl FnOnce() + Send + 'static) {
 /// Last on-screen AppKit origin, reused by the next lazy open.
 pub fn last_position() -> Option<(f64, f64)> {
     LAST_POSITION.with(|position| *position.borrow())
+}
+
+/// Number of live telemetry worker threads (the gate asserts zero after a close).
+pub fn live_telemetry_workers() -> u64 {
+    telemetry::live_workers()
 }
 
 /// Whether a native Settings window currently exists.

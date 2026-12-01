@@ -150,6 +150,9 @@ pub struct NotchMachine {
     pending_gpu_release: Option<Attempt>,
     /// The WarmDormant surface/device was released and the next wake must prewarm it again.
     gpu_released: bool,
+    /// The native Settings window is open. The notch hover wake is suspended and the overlay
+    /// device is released unless a live compact pill is drawing.
+    settings_open: bool,
     calendar: CalendarState,
     media: MediaState,
     battery: BatteryState,
@@ -214,6 +217,7 @@ impl NotchMachine {
             gpu_release_seq: Seq::default(),
             pending_gpu_release: None,
             gpu_released: false,
+            settings_open: false,
             calendar,
             media,
             battery: BatteryState::default(),
@@ -307,6 +311,11 @@ impl NotchMachine {
     /// Actual pointer presence in the notch/pill band, independent of the hover delay.
     pub const fn is_pointer_inside(&self) -> bool {
         self.pointer_inside
+    }
+
+    /// Whether the native Settings window is open (hover wake suspended, device released).
+    pub const fn settings_open(&self) -> bool {
+        self.settings_open
     }
 
     pub const fn is_dragging(&self) -> bool {
@@ -500,6 +509,7 @@ impl NotchMachine {
         self.dismissed = false;
         self.prewarmed_surface = false;
         self.close_fenced = false;
+        self.settings_open = false;
         self.share.set_for_scene(None, None);
         self.display_suspended = false;
         self.fullscreen_states.clear();
@@ -552,6 +562,8 @@ impl NotchMachine {
             PlatformEvent::LowPowerModeChanged { enabled } => self.on_low_power_mode(enabled),
             PlatformEvent::SetCloseFence { fenced } => self.on_close_fence(fenced),
             PlatformEvent::ForceDeepDormant => self.on_force_deep_dormant(),
+            PlatformEvent::SettingsOpened => self.on_settings_opened(),
+            PlatformEvent::SettingsClosed => self.on_settings_closed(),
             PlatformEvent::TimerFired { kind, attempt } => self.on_timer_fired(kind, attempt),
             PlatformEvent::TrayAction(action) => self.on_tray_action(action),
             PlatformEvent::ConfigUpdated(config) => self.on_config_updated(*config),
@@ -948,6 +960,9 @@ impl NotchMachine {
     }
 
     fn on_pointer_entered(&mut self) -> Effects<PlatformCommand> {
+        if self.settings_open {
+            return Effects::none();
+        }
         self.pointer_inside = true;
         let mut effects = self.cancel_synthetic_hover();
         if self.phase == NotchPhase::CompactPill {
@@ -1619,6 +1634,76 @@ impl NotchMachine {
         }
     }
 
+    /// Settings opened: the notch is not in use, so release its Rune device and suspend the
+    /// hover wake. A live compact pill (music/battery) is the app's live activity and keeps
+    /// drawing; only an idle notch gives its GPU back. The next hover or explicit reveal
+    /// recreates the device.
+    fn on_settings_opened(&mut self) -> Effects<PlatformCommand> {
+        if self.settings_open {
+            return Effects::none();
+        }
+        self.settings_open = true;
+        self.hovered = false;
+        self.pointer_inside = false;
+        self.dismissed = false;
+        let active_pill = self.phase == NotchPhase::CompactPill && self.should_show_compact_pill();
+        let mut effects = self.cancel_hover_enter();
+        effects.extend(self.cancel_synthetic_hover());
+        effects.extend(self.cancel_hover_leave());
+        // The active pill stays visible; its device is in use. Settings is frontmost, so no
+        // hover wake may expand the notch over it.
+        effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: false });
+        effects.push(PlatformCommand::SetPassiveEdgeFocus(None));
+        if active_pill {
+            return effects;
+        }
+        // Hiding is order-independent: `ReleaseGpuSurface` hides the panel and drops the
+        // surface, renderer and device (the #63 policy) even if the notch was expanded.
+        self.phase = NotchPhase::WarmDormant;
+        self.prewarmed_surface = false;
+        self.gpu_released = true;
+        effects.extend(self.cancel_all_timers());
+        effects.extend(self.share.cancel_active());
+        self.drop.clear();
+        self.pending_airdrop_drop = None;
+        self.close_fenced = false;
+        let _ = self.shelf.clear_thumbnails();
+        effects.extend(self.unregister_shelf_paste_shortcut());
+        effects.push(PlatformCommand::ReleaseOverlayKeys);
+        effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::None));
+        effects.push(PlatformCommand::ReleaseGpuSurface);
+        effects
+    }
+
+    /// Settings closed: arm the hover wake again. A prewarm left over from before the open is
+    /// parked; the next reveal prewarms a fresh device.
+    fn on_settings_closed(&mut self) -> Effects<PlatformCommand> {
+        if !self.settings_open {
+            return Effects::none();
+        }
+        self.settings_open = false;
+        let mut effects = self.park_prewarmed_surface();
+        if !self.display_suspended {
+            effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: true });
+            if self.phase == NotchPhase::CompactPill {
+                // Restore the wider pill focus the open cleared, so its wings hover again.
+                effects.push(PlatformCommand::SetPassiveEdgeFocus(
+                    self.compact_pill_focus_rect(),
+                ));
+            }
+        }
+        // The open canceled the deep-dormant deadline. Re-arm it from the same quiet state so
+        // the notch keeps its ordinary cache-trimming schedule after Settings closes.
+        if self.phase == NotchPhase::WarmDormant
+            && !self.hovered
+            && !self.drop.is_active()
+            && self.pending_deep_dormant.is_none()
+        {
+            effects.extend(self.arm_deep_dormant());
+        }
+        effects
+    }
+
     fn on_tray_action(&mut self, action: TrayAction) -> Effects<PlatformCommand> {
         match action {
             TrayAction::ToggleGlance => self.on_toggle(),
@@ -2003,6 +2088,11 @@ impl NotchMachine {
     /// visible. `require_hover_delay` is false for the synthetic wake-armed path, whose own
     /// debounce already provides lead time even when the hover delay is zero.
     fn prewarm_for_wake(&mut self, require_hover_delay: bool) -> Effects<PlatformCommand> {
+        // Settings is frontmost: no hover wake is armed, and an in-flight one must not
+        // recreate the device behind it.
+        if self.settings_open {
+            return Effects::none();
+        }
         let released_warm = self.phase == NotchPhase::WarmDormant && self.gpu_released;
         if (self.phase != NotchPhase::DeepDormant && !released_warm)
             || self.prewarmed_surface

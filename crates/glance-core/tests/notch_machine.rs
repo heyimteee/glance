@@ -1100,3 +1100,123 @@ fn compact_pill_armed_with_pointer_inside_arms_hover_and_regions() {
     session.dispatch(fired);
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
 }
+
+#[test]
+fn opening_settings_releases_the_idle_overlay_and_suspends_the_hover_wake() {
+    let mut session = NotchSession::start(
+        NotchConfig::default(),
+        FakePlatform::new(vec![macbook_display()]),
+    );
+    assert!(!session.platform().gpu_parked());
+
+    session.dispatch(PlatformEvent::SettingsOpened);
+
+    assert!(session.machine().settings_open());
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(session.platform().gpu_parked());
+    assert!(!session.platform().overlay_visible());
+    assert!(!session.platform().passive_edge_monitor_enabled());
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::ReleaseGpuSurface),
+        "the idle notch must give its Rune device back while Settings is open"
+    );
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::GpuRelease)
+            .is_none(),
+        "the device is already released; a later release timer would be stale"
+    );
+}
+
+#[test]
+fn opening_settings_while_expanded_hides_the_notch_without_showing_it_again() {
+    let mut session = NotchSession::start(
+        NotchConfig {
+            hover_delay: Duration::ZERO,
+            ..NotchConfig::default()
+        },
+        FakePlatform::new(vec![macbook_display()]),
+    );
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+    assert!(session.platform().overlay_visible());
+    let before = session.platform().commands().len();
+
+    session.dispatch(PlatformEvent::SettingsOpened);
+
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(!session.platform().overlay_visible());
+    assert!(session.platform().gpu_parked());
+    assert!(
+        !session.platform().commands()[before..].contains(&PlatformCommand::ShowOverlay),
+        "Settings must not be covered by a queued reveal"
+    );
+}
+
+#[test]
+fn settings_open_suppresses_hover_prewarm_until_it_closes() {
+    let mut session = NotchSession::start(
+        NotchConfig::default(),
+        FakePlatform::new(vec![macbook_display()]),
+    );
+    session.dispatch(PlatformEvent::SettingsOpened);
+    let before = session.platform().commands().len();
+
+    session.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: true,
+    });
+    assert!(
+        !session.platform().commands()[before..].contains(&PlatformCommand::PrewarmOverlay),
+        "a hover wake must not recreate the device over Settings"
+    );
+    assert!(session.platform().gpu_parked());
+
+    session.dispatch(PlatformEvent::SettingsClosed);
+    assert!(!session.machine().settings_open());
+    assert!(session.platform().passive_edge_monitor_enabled());
+    let before = session.platform().commands().len();
+    session.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: true,
+    });
+    assert!(
+        session.platform().commands()[before..].contains(&PlatformCommand::PrewarmOverlay),
+        "the next hover after Settings closes prewarms the device again"
+    );
+    assert!(!session.platform().gpu_parked());
+}
+
+#[test]
+fn a_live_compact_pill_keeps_its_device_while_settings_is_open() {
+    let mut session = NotchSession::start(
+        NotchConfig::default(),
+        FakePlatform::new(vec![macbook_display()]),
+    );
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(sample_track()));
+    assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
+    let before = session.platform().commands().len();
+
+    session.dispatch(PlatformEvent::SettingsOpened);
+
+    assert_eq!(
+        session.machine().phase(),
+        NotchPhase::CompactPill,
+        "a live pill is app activity, not an idle notch"
+    );
+    assert!(
+        !session.platform().commands()[before..].contains(&PlatformCommand::ReleaseGpuSurface),
+        "the visible live pill owns the device"
+    );
+    assert!(!session.platform().passive_edge_monitor_enabled());
+
+    session.dispatch(PlatformEvent::SettingsClosed);
+    assert!(session.platform().passive_edge_monitor_enabled());
+    assert_eq!(
+        session.platform().passive_edge_focus(),
+        Some(Rect::new(526.0, 0.0, 460.0, 52.0)),
+        "closing Settings restores the wider pill focus the open cleared"
+    );
+}

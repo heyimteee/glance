@@ -5,6 +5,7 @@
 //! visible value changed and drops it if the window is gone.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 
@@ -24,6 +25,14 @@ pub enum Response {
 }
 
 static PENDING: Mutex<Option<Response>> = Mutex::new(None);
+
+/// Live telemetry workers. The gate asserts this is zero after a close (the worker joined).
+static LIVE_WORKERS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of telemetry worker threads currently alive.
+pub fn live_workers() -> u64 {
+    LIVE_WORKERS.load(Ordering::Relaxed)
+}
 
 pub struct TelemetryQueue {
     tx: Sender<Request>,
@@ -58,6 +67,9 @@ impl TelemetryQueue {
                 }
             })
             .ok();
+        if join.is_some() {
+            LIVE_WORKERS.fetch_add(1, Ordering::Relaxed);
+        }
         Self { tx, join }
     }
 
@@ -69,6 +81,7 @@ impl TelemetryQueue {
         self.tx.send(Request::Stop).ok();
         if let Some(join) = self.join.take() {
             join.join().ok();
+            LIVE_WORKERS.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }

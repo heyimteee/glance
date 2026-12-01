@@ -124,9 +124,12 @@ pub enum PlatformEvent {
     SetCloseFence { fenced: bool },
     /// Explicit request to park the Metal surface and trim ephemeral caches immediately.
     ForceDeepDormant,
-    /// The Settings window became visible (`true`) or closed (`false`). While it is open it
-    /// shares the overlay's Rune `Gpu`, so releasing the overlay device cannot free the
-    /// driver pool; the short release waits until Settings closes.
+    /// The native Settings window opened. The notch is not in use while Settings is frontmost:
+    /// its hover wake is suspended and its Rune GPU device is released (a live compact pill
+    /// keeps drawing). The next hover or explicit reveal recreates the device.
+    SettingsOpened,
+    /// The native Settings window closed: the notch wake monitor is armed again.
+    SettingsClosed,
     /// A previously scheduled one-shot timer fired with its fencing [`Attempt`].
     TimerFired { kind: TimerKind, attempt: Attempt },
     /// An action dispatched from the native macOS menu bar status item (or shortcut).
