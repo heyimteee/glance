@@ -1866,6 +1866,10 @@ fn wire_overlay_command_sink(
             sync_open_settings_from_overlay(&cmd_overlay, &cmd_settings);
         }
         PlatformCommand::OpenSettings { tab } => {
+            // The notch is not in use while Settings is open. Releasing its Metal device keeps
+            // ~50 MB of "owned unmapped (graphics)" out of the Settings-open footprint; the
+            // device is recreated lazily on the next notch reveal.
+            cmd_overlay.hide();
             open_or_focus_settings_from_overlay(
                 &cmd_overlay,
                 &cmd_settings,
@@ -5885,6 +5889,8 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 "GATE prebuilds={} move_samples={moves:?}",
                 glance_macos::settings_window::PANE_PREBUILDS.load(Ordering::Relaxed)
             ));
+            let open_first_mb = footprint_mb().unwrap_or(0.0);
+            log(format!("GATE open_first_mb={open_first_mb:.2}"));
             let open_ms = shown.saturating_sub(action_at);
             let first_ms = first.saturating_sub(action_at);
             log(format!(

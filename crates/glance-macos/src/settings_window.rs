@@ -511,6 +511,7 @@ struct ControllerIvars {
     telemetry_samplers: RefCell<Option<(SettingsTelemetrySampler, SettingsLightSampler)>>,
     telemetry_in_flight: Cell<bool>,
     telemetry_seq: Cell<u64>,
+    last_memory_display: Cell<u64>,
     park_before: Cell<Option<u64>>,
     park_feedback_until: Cell<Option<f64>>,
     scroll_edge_pending: Cell<bool>,
@@ -1048,6 +1049,7 @@ impl SettingsWindowController {
             telemetry_samplers: RefCell::new(None),
             telemetry_in_flight: Cell::new(false),
             telemetry_seq: Cell::new(0),
+            last_memory_display: Cell::new(0),
             park_before: Cell::new(None),
             park_feedback_until: Cell::new(None),
             scroll_edge_pending: Cell::new(false),
@@ -1711,11 +1713,31 @@ impl SettingsWindowController {
         if visible_changed {
             *self.ivars().last_telemetry.borrow_mut() = Some(sample);
             self.publish_status();
-            self.apply_snapshot();
-            if let Some(ui) = self.ivars().ui.borrow().as_ref()
-                && let Some(memory) = ui.memory.as_ref()
-            {
-                memory.updated.set_text("Sampled just now");
+            // Update only the Memory pane, and only when a displayed value (rounded to the
+            // precision the UI shows) changed. A 1 Hz whole-window apply redraws every layer.
+            let telemetry = self.ivars().session.borrow().model().telemetry().clone();
+            let fingerprint = (telemetry.footprint_mb().round() as u64)
+                ^ ((telemetry.peak_mb().round() as u64) << 8)
+                ^ (u64::from(telemetry.open_fds) << 16)
+                ^ ((telemetry.cpu_pct.round() as u64) << 24)
+                ^ ((telemetry.heap_live_mb().round() as u64) << 32)
+                ^ ((telemetry.artwork_bytes >> 20) << 40)
+                ^ ((telemetry.unaccounted_non_neg_bytes() >> 20) << 48);
+            if fingerprint != self.ivars().last_memory_display.get() {
+                self.ivars().last_memory_display.set(fingerprint);
+                let narrow = self
+                    .ivars()
+                    .ui
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|ui| ui.window.frame().size.width < 900.0);
+                if let Some(ui) = self.ivars().ui.borrow().as_ref()
+                    && let Some(memory) = ui.memory.as_ref()
+                {
+                    let session = self.ivars().session.borrow();
+                    pages::update_memory(memory, &session, narrow);
+                    memory.updated.set_text("Sampled just now");
+                }
             }
         }
         self.schedule_timer();
