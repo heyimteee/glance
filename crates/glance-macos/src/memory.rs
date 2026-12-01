@@ -44,6 +44,16 @@ pub struct MallocZoneSamples {
     pub all_zones: MallocZoneSample,
 }
 
+/// Per-thread cumulative CPU time, for the Settings idle-CPU attribution.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ThreadCpu {
+    /// Stable kernel thread identifier (`THREAD_IDENTIFIER_INFO.thread_id`).
+    pub id: u64,
+    /// `pthread_getname_np` name, or empty for an unnamed worker.
+    pub name: String,
+    pub cpu_seconds: f64,
+}
+
 /// Snapshot of the current process's physical footprint and cumulative CPU time.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ProcessMetrics {
@@ -152,6 +162,96 @@ mod imp {
         } else {
             f64::from(base.numer) / f64::from(base.denom) / 1e9
         }
+    }
+
+    /// Cumulative CPU seconds for every thread in this task. Used by the gate to prove the
+    /// idle CPU is attributed (main vs telemetry worker), not just a process average.
+    pub fn per_thread_cpu() -> Vec<super::ThreadCpu> {
+        use std::ffi::CStr;
+        use std::mem::{MaybeUninit, size_of};
+
+        let mut threads: libc::thread_act_array_t = std::ptr::null_mut();
+        let mut count: libc::mach_msg_type_number_t = 0;
+        // SAFETY: reading the process's task port is always valid in this process.
+        #[allow(deprecated)]
+        let task = unsafe { libc::mach_task_self_ };
+        // SAFETY: `threads`/`count` are out-params filled by `task_threads`; the array is
+        // deallocated below with `vm_deallocate`.
+        if unsafe { libc::task_threads(task, &mut threads, &mut count) } != 0 || threads.is_null() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(count as usize);
+        for index in 0..count as usize {
+            // SAFETY: `index < count`, so the array entry is initialized.
+            let thread = unsafe { *threads.add(index) };
+            let mut basic = MaybeUninit::<libc::thread_basic_info_data_t>::zeroed();
+            let mut basic_count = libc::THREAD_BASIC_INFO_COUNT;
+            // SAFETY: `basic` is sized for `THREAD_BASIC_INFO_COUNT` integer words.
+            let kr = unsafe {
+                libc::thread_info(
+                    thread,
+                    libc::THREAD_BASIC_INFO as u32,
+                    basic.as_mut_ptr().cast(),
+                    &mut basic_count,
+                )
+            };
+            if kr != 0 {
+                continue;
+            }
+            // SAFETY: `thread_info` succeeded and filled `basic`.
+            let basic = unsafe { basic.assume_init() };
+            let mut ident = MaybeUninit::<libc::thread_identifier_info>::zeroed();
+            let mut ident_count = libc::THREAD_IDENTIFIER_INFO_COUNT;
+            // SAFETY: `ident` is sized for `THREAD_IDENTIFIER_INFO_COUNT` integer words.
+            let id = if unsafe {
+                libc::thread_info(
+                    thread,
+                    libc::THREAD_IDENTIFIER_INFO as u32,
+                    ident.as_mut_ptr().cast(),
+                    &mut ident_count,
+                )
+            } == 0
+            {
+                // SAFETY: the call succeeded and filled `ident`.
+                unsafe { ident.assume_init().thread_id }
+            } else {
+                0
+            };
+            // SAFETY: `thread` is a live thread port returned by `task_threads`; the call only
+            // maps it to its pthread handle (0 when the thread has no pthread).
+            let pthread = unsafe { libc::pthread_from_mach_thread_np(thread) };
+            let mut name_buf = [0 as libc::c_char; 64];
+            // SAFETY: `pthread` is a live handle and `name_buf` is a writable 64-byte buffer.
+            let name = if pthread != 0
+                && unsafe {
+                    libc::pthread_getname_np(pthread, name_buf.as_mut_ptr(), name_buf.len())
+                } == 0
+            {
+                // SAFETY: the name call succeeded and NUL-terminated the buffer.
+                unsafe { CStr::from_ptr(name_buf.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned()
+            } else {
+                String::new()
+            };
+            let seconds = |value: libc::time_value_t| {
+                f64::from(value.seconds) + f64::from(value.microseconds) / 1_000_000.0
+            };
+            out.push(super::ThreadCpu {
+                id,
+                name,
+                cpu_seconds: seconds(basic.user_time) + seconds(basic.system_time),
+            });
+        }
+        // SAFETY: `task_threads` returned this array and its length; ownership transfers here.
+        unsafe {
+            libc::vm_deallocate(
+                task,
+                threads as libc::vm_address_t,
+                count as usize * size_of::<libc::mach_port_t>(),
+            );
+        }
+        out
     }
 
     /// Reads the current process's `ri_phys_footprint`, resident size, and CPU seconds.
@@ -264,9 +364,14 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 pub use imp::{
-    current_process_metrics, malloc_zone_samples, process_metrics_for_pid, request_malloc_trim,
-    trim_malloc_zones,
+    current_process_metrics, malloc_zone_samples, per_thread_cpu, process_metrics_for_pid,
+    request_malloc_trim, trim_malloc_zones,
 };
+
+#[cfg(not(target_os = "macos"))]
+pub fn per_thread_cpu() -> Vec<ThreadCpu> {
+    Vec::new()
+}
 
 #[cfg(not(target_os = "macos"))]
 pub fn current_process_metrics() -> Option<ProcessMetrics> {

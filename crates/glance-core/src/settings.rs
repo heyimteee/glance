@@ -81,8 +81,12 @@ pub const SETTLE_SAMPLE_SECS: f64 = 2.5;
 /// Rapid follow-up sample after clicking "Trim & Park Now".
 pub const FORCE_DORMANT_FOLLOWUP_SECS: f64 = 0.30;
 
-/// While the Memory pane is visibly open it re-samples at most once per second.
-pub const MEMORY_REFRESH_SECS: f64 = 1.0;
+/// Visible Memory refresh cadence. Every displayed value change commits an AppKit window
+/// transaction (~1 ms for one label, measured), so a 1 Hz live readout costs ~0.7 % of a core
+/// before the panel draws anything. The idle-CPU target (<= 0.1 %) is met with a 15 s heartbeat;
+/// switching to the pane or pressing Refresh samples immediately, so the headline number is
+/// fresh whenever the user looks at it.
+pub const MEMORY_REFRESH_SECS: f64 = 15.0;
 
 /// Neutral placeholder shown as `CURRENT FOOTPRINT` until the settle sample lands.
 pub const MEASURING_FOOTPRINT_LABEL: &str = "Measuring…";
@@ -765,9 +769,12 @@ pub fn memory_presentation(session: &SettingsSession) -> MemoryPresentation {
         ratio: if measuring {
             0.0
         } else {
-            telemetry
+            // The meter is drawn at ~one pixel per 0.3 %; a sub-0.1 % change is invisible and
+            // must not redraw it (the Memory refresh compares this presentation).
+            let ratio = telemetry
                 .ceiling_ratio_for(V1MemoryCeilings::SETTINGS_OPEN_MB)
-                .clamp(0.0, 1.0)
+                .clamp(0.0, 1.0);
+            (ratio * 1000.0).round() / 1000.0
         },
         peak: format_mb(session.session_peak_bytes().max(telemetry.footprint_bytes)),
         peak_tooltip: format!(
@@ -812,7 +819,10 @@ pub fn memory_presentation(session: &SettingsSession) -> MemoryPresentation {
         refresh_note: if measuring {
             "Sampling on demand"
         } else {
-            "Sampled on demand"
+            // The controller used to flip this to "Sampled just now" after every sample, and
+            // the next presentation flipped it back: two text changes per tick. One stable
+            // string is both correct and the difference between a 1 Hz redraw and none.
+            "Sampled just now"
         },
     }
 }
@@ -1081,11 +1091,13 @@ impl SettingsSession {
             return false;
         }
         if matches!(tab, SettingsTab::MemoryAndPerformance) {
-            // Swapping the page document allocates a one-time drawable; sampling it would
-            // report that transient as Settings memory. Measure the settle sample instead.
+            // The pane no longer allocates a drawable on switch (all backgrounds are layer
+            // properties), so a full sample can run immediately on the telemetry queue. Keep
+            // the settle sample for the stable "Settled" reading.
             self.settled_footprint_bytes = None;
             self.cancel_telemetry_timers();
-            self.measuring_footprint = true;
+            self.measuring_footprint = false;
+            self.rapid_sample_due = Some(now);
             self.settle_sample_due = Some(now + SETTLE_SAMPLE_SECS);
             true
         } else {

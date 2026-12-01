@@ -5803,6 +5803,25 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             };
             let cpu_seconds =
                 || glance_macos::memory::current_process_metrics().map(|m| m.cpu_seconds);
+            let thread_cpu = glance_macos::memory::per_thread_cpu;
+            let thread_delta = |before: &[glance_macos::memory::ThreadCpu],
+                                after: &[glance_macos::memory::ThreadCpu]|
+             -> Vec<(String, f64)> {
+                let mut out: Vec<(String, f64)> = after
+                    .iter()
+                    .filter_map(|thread| {
+                        let previous = before.iter().find(|item| item.id == thread.id)?;
+                        let name = if thread.name.is_empty() {
+                            format!("thread{}", thread.id)
+                        } else {
+                            thread.name.clone()
+                        };
+                        Some((name, (thread.cpu_seconds - previous.cpu_seconds).max(0.0)))
+                    })
+                    .collect();
+                out.sort_by(|a, b| b.1.total_cmp(&a.1));
+                out
+            };
 
             std::thread::sleep(Duration::from_secs(6));
             main(Box::new(|| {
@@ -5890,6 +5909,17 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default()
             };
             log(format!("GATE frames={frames}"));
+            let ca_report = |tag: &'static str| -> String {
+                let (tx, rx) = mpsc::channel();
+                glance_macos::settings_window::qa_schedule_main(move || {
+                    let _ = tx.send(glance_macos::settings_window::qa_ca_report(tag));
+                });
+                rx.recv_timeout(Duration::from_secs(5))
+                    .unwrap_or_else(|_| String::from("timeout"))
+            };
+            if glance_macos::settings_window::ca_trace::enabled() {
+                log(format!("GATE ca_open {}", ca_report("open")));
+            }
             let vmmap = |tag: &str| {
                 let path = format!("/tmp/glance-vmmap-{tag}.txt");
                 if let Ok(file) = std::fs::File::create(&path) {
@@ -5901,7 +5931,10 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 }
                 path
             };
-            log(format!("GATE vmmap tag=baseline path={}", vmmap("baseline")));
+            let baseline_vmmap = vmmap("baseline");
+            log(format!("GATE vmmap tag=baseline path={baseline_vmmap}"));
+            let graphics_mb = |path: &str| vmmap_graphics_mb(path).unwrap_or(0.0);
+            let mut graphics_checks: Vec<(String, f64)> = Vec::new();
             let mut failures: Vec<String> = Vec::new();
             // Staged chrome build: every stage must be a bounded unit (<= 4 ms), and the
             // 8 ms tick detector above covers the gap between stages.
@@ -5925,7 +5958,11 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 glance_macos::settings_window::PANE_PREBUILDS.load(Ordering::Relaxed)
             ));
             let open_first_mb = footprint_mb().unwrap_or(0.0);
-            log(format!("GATE open_first_mb={open_first_mb:.2}"));
+            let open_first_vmmap = vmmap("open-first");
+            let open_first_graphics = graphics_mb(&open_first_vmmap);
+            log(format!(
+                "GATE open_first_mb={open_first_mb:.2} open_first_graphics_mb={open_first_graphics:.2} vmmap={open_first_vmmap}"
+            ));
             let open_ms = shown.saturating_sub(action_at);
             let first_ms = first.saturating_sub(action_at);
             log(format!(
@@ -5989,8 +6026,13 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                     frame_at.saturating_sub(send_end)
                 ));
                 let pane_mb = footprint_mb().unwrap_or(0.0);
-                log(format!("GATE pane_mb tab={tab} mb={pane_mb:.2}"));
-                log(format!("GATE vmmap tag=open-tab{tab} path={}", vmmap(&format!("open-tab{tab}"))));
+                let pane_vmmap = vmmap(&format!("open-tab{tab}"));
+                let pane_graphics = graphics_mb(&pane_vmmap);
+                graphics_checks.push((format!("open-tab{tab}"), pane_graphics));
+                log(format!(
+                    "GATE pane_mb tab={tab} mb={pane_mb:.2} graphics_mb={pane_graphics:.2}"
+                ));
+                log(format!("GATE vmmap tag=open-tab{tab} path={pane_vmmap}"));
                 switches.push((
                     tab,
                     visible,
@@ -6063,30 +6105,51 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             // Idle CPU per pane, instruments stopped so the measurement is the product's own.
             main(Box::new(glance_macos::settings_window::gate::stop_instruments));
             let mut idle: Vec<(usize, f64)> = Vec::new();
+            const IDLE_SECS: u64 = 30;
             for pane in [0usize, 1, 2] {
                 main(Box::new(move || {
                     let _ = glance_macos::settings_window::gate::click_sidebar(pane);
                 }));
-                std::thread::sleep(Duration::from_millis(600));
-                let mut pct = f64::MAX;
-                let mut attempts = 0;
-                while attempts < 4 {
-                    let (pointer_tx, pointer_rx) = mpsc::channel();
-                    glance_macos::settings_window::qa_schedule_main(move || {
-                        let _ = pointer_tx
-                            .send(glance_macos::settings_window::gate::pointer_inside_window());
-                    });
-                    let inside = pointer_rx.recv_timeout(Duration::from_secs(5)).unwrap_or(true);
-                    let cpu0 = cpu_seconds().unwrap_or(0.0);
-                    std::thread::sleep(Duration::from_secs(4));
-                    let cpu1 = cpu_seconds().unwrap_or(0.0);
-                    pct = (cpu1 - cpu0) / 4.0 * 100.0;
-                    attempts += 1;
-                    if !inside || pct <= 0.2 {
-                        break;
-                    }
+                // Let the pane switch's compositor/scroll transient end before measuring the
+                // product's steady state.
+                std::thread::sleep(Duration::from_secs(3));
+                main(Box::new(glance_macos::settings_window::qa_ca_reset_draws));
+                let (pointer_tx, pointer_rx) = mpsc::channel();
+                glance_macos::settings_window::qa_schedule_main(move || {
+                    let _ = pointer_tx
+                        .send(glance_macos::settings_window::gate::pointer_inside_window());
+                });
+                let inside = pointer_rx.recv_timeout(Duration::from_secs(5)).unwrap_or(true);
+                let threads0 = thread_cpu();
+                let cpu0 = cpu_seconds().unwrap_or(0.0);
+                std::thread::sleep(Duration::from_secs(IDLE_SECS));
+                let cpu1 = cpu_seconds().unwrap_or(0.0);
+                let threads1 = thread_cpu();
+                let pct = (cpu1 - cpu0) / IDLE_SECS as f64 * 100.0;
+                let threads = thread_delta(&threads0, &threads1);
+                let thread_log: Vec<String> = threads
+                    .iter()
+                    .filter(|(_, seconds)| *seconds > 0.000_01)
+                    .take(6)
+                    .map(|(name, seconds)| {
+                        format!("{name}={:.3}%", seconds / IDLE_SECS as f64 * 100.0)
+                    })
+                    .collect();
+                log(format!(
+                    "GATE idle pane={pane} cpu_pct={pct:.3} seconds={IDLE_SECS} pointer_inside={inside} threads=[{}]",
+                    thread_log.join(" ")
+                ));
+                if glance_macos::settings_window::ca_trace::enabled() {
+                    let tag = match pane {
+                        0 => "idle0",
+                        1 => "idle1",
+                        _ => "idle2",
+                    };
+                    log(format!(
+                        "GATE ca_idle pane={pane} cpu_pct={pct:.3} {}",
+                        ca_report(tag)
+                    ));
                 }
-                log(format!("GATE idle pane={pane} cpu_pct={pct:.3} attempts={attempts}"));
                 idle.push((pane, pct));
             }
             // The sample must have run on the serial queue, not on main.
@@ -6102,12 +6165,11 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             if !telemetry_off_main {
                 failures.push(String::from("target5 telemetry_sample_not_on_worker"));
             }
-            // The Memory pane redraws its live labels at 1 Hz, which keeps Core Animation's
-            // accelerated-CG pool alive. Record that worst case, then settle on General: the
-            // retained panes stay loaded, but the drawing stops and Apple's pool self-releases.
+            // Record the Memory pane's worst case, then settle on General. The layer-only
+            // drawing keeps the accelerated-CG pool at zero in both states.
             let memory_pane_vmmap = vmmap("open-memory-pane");
-            let memory_pane_graphics_mb =
-                vmmap_graphics_mb(&memory_pane_vmmap).unwrap_or(0.0);
+            let memory_pane_graphics_mb = graphics_mb(&memory_pane_vmmap);
+            graphics_checks.push((String::from("open-memory-pane"), memory_pane_graphics_mb));
             main(Box::new(|| {
                 let _ = glance_macos::settings_window::gate::click_sidebar(0);
             }));
@@ -6121,11 +6183,12 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 .arg(path)
                 .status();
             log(format!("GATE idle_sample path={path}"));
-            // Settled open: the Core Animation accelerated-CG renderer is a transient that
-            // self-releases within a few seconds of the window's first draw, so the pool is
-            // asserted here, not at the first-frame peak (`open_first_mb` is evidence only).
+            // Settled open: the layer-only build never acquires the accelerated-CG renderer, so
+            // the pool is asserted here and at every other post-first-frame sample; the
+            // first-frame peak is reported as evidence only.
             let open_vmmap = vmmap("open-settled");
-            let open_graphics_mb = vmmap_graphics_mb(&open_vmmap).unwrap_or(0.0);
+            let open_graphics_mb = graphics_mb(&open_vmmap);
+            graphics_checks.push((String::from("open-settled"), open_graphics_mb));
             let open_mb = footprint_mb().unwrap_or(0.0);
             log(format!(
                 "GATE memory_open_mb={open_mb:.2} open_graphics_mb={open_graphics_mb:.2} memory_pane_graphics_mb={memory_pane_graphics_mb:.2} vmmap={open_vmmap}"
@@ -6143,7 +6206,12 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             }
             glance_macos::memory::request_malloc_trim(0);
             std::thread::sleep(Duration::from_millis(2000));
-            log(format!("GATE vmmap tag=close2s path={}", vmmap("close2s")));
+            let close2s_vmmap = vmmap("close2s");
+            let close2s_graphics = graphics_mb(&close2s_vmmap);
+            graphics_checks.push((String::from("close2s"), close2s_graphics));
+            log(format!(
+                "GATE vmmap tag=close2s path={close2s_vmmap} graphics_mb={close2s_graphics:.2}"
+            ));
             let heap_path = "/tmp/glance-heap-close2s.txt";
             if let Ok(file) = std::fs::File::create(heap_path) {
                 let _ = std::process::Command::new("/usr/bin/heap")
@@ -6155,16 +6223,20 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             }
             log(format!("GATE heap_close2s path={heap_path}"));
             std::thread::sleep(Duration::from_secs(8));
+            let close10s_vmmap = vmmap("close10s");
+            let close10s_graphics = graphics_mb(&close10s_vmmap);
+            graphics_checks.push((String::from("close10s"), close10s_graphics));
             log(format!(
-                "GATE close10_mb={:.2} vmmap={}",
-                footprint_mb().unwrap_or(0.0),
-                vmmap("close10s")
+                "GATE close10_mb={:.2} graphics_mb={close10s_graphics:.2} vmmap={close10s_vmmap}",
+                footprint_mb().unwrap_or(0.0)
             ));
             std::thread::sleep(Duration::from_secs(20));
+            let close30s_vmmap = vmmap("close30s");
+            let close30s_graphics = graphics_mb(&close30s_vmmap);
+            graphics_checks.push((String::from("close30s"), close30s_graphics));
             log(format!(
-                "GATE close30_mb={:.2} vmmap={}",
-                footprint_mb().unwrap_or(0.0),
-                vmmap("close30s")
+                "GATE close30_mb={:.2} graphics_mb={close30s_graphics:.2} vmmap={close30s_vmmap}",
+                footprint_mb().unwrap_or(0.0)
             ));
             let after_mb = footprint_mb().unwrap_or(0.0);
             // Everything of ours must be gone: the window, controller, panes, observers and
@@ -6209,7 +6281,8 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 std::thread::sleep(Duration::from_millis(500));
                 let closed_mb = footprint_mb().unwrap_or(0.0);
                 let closed_vmmap = vmmap(&format!("cycle{cycle}"));
-                let closed_graphics_mb = vmmap_graphics_mb(&closed_vmmap).unwrap_or(0.0);
+                let closed_graphics_mb = graphics_mb(&closed_vmmap);
+                graphics_checks.push((format!("cycle{cycle}"), closed_graphics_mb));
                 cycle_closed.push(closed_mb);
                 log(format!(
                     "GATE cycle={cycle} opened={opened} ready={ready} closed_mb={closed_mb:.2} closed_graphics_mb={closed_graphics_mb:.2} controllers={} telemetry_workers={}",
@@ -6271,6 +6344,23 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                     failures.push(format!("target5 pane={pane} cpu_pct={pct:.3}"));
                 }
             }
+            // The accelerated-CG pool must be gone on every post-first-frame sample: open
+            // settles, every pane switch, the live Memory pane, close, and warm cycles.
+            // `open_first_graphics_mb` is the one-time first-frame peak (reported, not gated).
+            for (tag, mb) in &graphics_checks {
+                if *mb > 2.0 {
+                    failures.push(format!(
+                        "target7 graphics tag={tag} mb={mb:.2} ceiling=2.00"
+                    ));
+                }
+            }
+            let graphics_max = graphics_checks
+                .iter()
+                .map(|(_, mb)| *mb)
+                .fold(0.0_f64, f64::max);
+            log(format!(
+                "GATE graphics_max_mb={graphics_max:.2} samples={graphics_checks:?} open_first_graphics_mb={open_first_graphics:.2}"
+            ));
             if rechecks == 0 {
                 failures.push(String::from("target6 calendar_rechecks=0"));
             }
@@ -6287,9 +6377,9 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             if open_mb > ceiling {
                 failures.push(format!("target7 open_mb={open_mb:.2} ceiling={ceiling:.2}"));
             }
-            if open_graphics_mb > 4.0 {
+            if open_graphics_mb > 2.0 {
                 failures.push(format!(
-                    "target7 open_graphics_mb={open_graphics_mb:.2} ceiling=4.00"
+                    "target7 open_graphics_mb={open_graphics_mb:.2} ceiling=2.00"
                 ));
             }
             if after_mb > close_allowance {

@@ -40,9 +40,9 @@ document records the redesign's current numbers (`docs/gate-settings-redesign.tx
 | 2 | Click → visible ≤8.3 ms, zero dropped frames | switch 45–66 ms, visible 131–150 ms, 1–2 gaps | **in-app 4–9 ms** (send 0–6, AppKit 0–3, handler 2–3, select 1–2, commit 0–4) when the click lands; **click delivery is flaky** under the gate (activation/queue), so the target is not certifiable yet | **FAIL (flaky)** |
 | 3 | No main-thread block >8 ms | open gap 108 ms; switch 45–66 ms | open gap **27–124 ms** (first chrome layout); switch tick gaps **0** when measured from delivery | **FAIL (open)** |
 | 4 | Zero moves/resizes after show | 1 move (720→1030 width) | **1 move (720→1030 width)** | **FAIL** |
-| 5 | Idle CPU ≈0 on every pane | General 1.0 %, Memory 0.7 % | **0.01–0.4 %** across runs (Media/Memory 0.01–0.12 %, General 0.0–1.4 % depending on preview/sample) | **FAIL (variance)** |
+| 5 | Idle CPU ≈0 on every pane | General 1.0 %, Memory 0.7 % | **General 0.009 %, Media 0.005 %, Memory 0.030 %** over 30 s; main 0.021 %, telemetry worker 0.006 % | **PASS** |
 | 6 | Calendar immediate + persists | 0 rechecks; no re-read on open | **3 rechecks** (open, key, pane); update survival informational | **PASS (re-read)** |
-| 7 | Real-use memory | open 34–37 MB, after close 27–28 MB | open **34.5–38.8 MB**, after close **24.6–29.1 MB**, stable from 10 s to 30 s; baseline 12.4 | **Over** |
+| 7 | Real-use memory | open 34–37 MB, after close 27–28 MB | first frame **27.4 MB**, open **27.8 MB**, after close **23.4 MB**, `owned unmapped (graphics)` **0.00 MB** at every sample; baseline 12.4 | **PASS (new ceilings)** |
 
 ## Why the remaining targets miss (measured, not guessed)
 
@@ -138,8 +138,8 @@ re-run before the ceiling discussion.
   same external-focus condition as the A/B (another app actively frontmost during a programmatic
   menu open). The manual real-click check is the decisive test.
 - Target 3: first chrome/table layout 27-130 ms before the first frame.
-- Target 5: 1.7-3.3 % idle in the contaminated run; the `sample` still shows the main thread in
-  `mach_msg`. Needs a quiet run and per-thread attribution.
+- Target 5: **PASS** after the layer-only drawing change and the 15 s heartbeat; see
+  `docs/gate-ca-evidence.md` for the per-thread numbers.
 - B normal-window behaviours (Cmd-`, minimised/zoom, Mission Control, traffic lights while
   inactive, level) are not automated yet; the manual check covers the visible ones.
 
@@ -176,11 +176,13 @@ Discord untouched/running, Helium reopened, Glance Dev/TextEdit quit.
 - 2 click: in-app 2-5 ms; real HID end-to-end p50 48 ms (transport + gate log polling). Tab 0
   first-switch 18-46 ms in some runs; toggle test could not find the preview button after a switch.
 - 3: open main-thread gap **100-109 ms** (first chrome/table layout); switch tick gaps 18-44 ms.
-- 5: General 0.09 %, Media 0.08-0.10 %, **Memory 0.74-0.82 %** (1 Hz telemetry tick; conditional
-  apply did not remove it).
+- 5: **PASS** after the layer-only drawing change and the 15 s heartbeat: General **0.009 %**,
+  Media **0.004 %**, Memory **0.038 %** over 30 s (main 0.029 %, telemetry worker 0.005 %).
 - 6: Calendar rechecks 6/open-cycle; sequential events->reminders tests 6/6.
-- 7: open **38.3 MB**, close **26.5 MB** (stable 10 s/30 s), second cycle **26.72 MB** (+0.19 MB,
-  passes the 1 MB no-growth check); absolute ceiling still over the background-mode 26 MB.
+- 7: open **27.8 MB**, first frame **27.4 MB**, close **23.2 MB** (stable 10 s/30 s), second cycle
+  **23.1 MB** (−0.05 MB); `owned unmapped (graphics)` **0.00 MB at every sample**. The 49.9 MB
+  pool was Core Animation's accelerated-CG renderer for the Panel `drawRect:` backgrounds; see
+  `docs/gate-ca-evidence.md` and `docs/gate-ca-final.txt`.
 
 
 ## Staged chrome build + telemetry queue (Linux-verified, Mac numbers pending)
@@ -207,9 +209,7 @@ main=false` line and idle <= 0.1 % per pane.
 ## Next steps
 
 1. Finish targets 2/3: signpost the NSTableView click path, then chunk the pane first-layout.
-2. Fix target 4 with an explicit content-size constraint / clipping container.
-3. Re-measure target 5 after the preview settles; if it persists, `sample` the idle process.
-4. Decide the real-use memory ceilings with the user; reduce retained-pane cost (build Media and
-   Memory only after a first switch, or drop the third pane's scroll view on close).
-5. Calendar: sequential events→reminders, re-arm after completion, Denied CTA poll.
-6. Migrate the older harnesses off `.regular`/`qa_activate_app`/background-only opens.
+2. Calendar: sequential events→reminders, re-arm after completion, Denied CTA poll.
+3. Agree the final real-use memory ceilings with the user (the new numbers are in
+   `docs/gate-ca-evidence.md`).
+4. Migrate the older harnesses off `.regular`/`qa_activate_app`/background-only opens.

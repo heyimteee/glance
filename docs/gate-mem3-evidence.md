@@ -1,5 +1,11 @@
 # Settings memory evidence (#84, ticket/84-settings-redesign)
 
+> **Superseded attribution.** The CA pool described below was traced further in
+> `docs/gate-ca-evidence.md`: it is Core Animation's accelerated-CG renderer for the
+> `GlanceSettingsPanel` `drawRect:` backgrounds, not the 1 Hz Memory labels. Moving every panel
+> to layer properties takes `owned unmapped (graphics)` to 0.00 MB at the first frame and at
+> every later sample. The close/growth numbers here remain valid.
+
 Measured on `com.heyimteee.glance.dev.gate` (release, ad-hoc), opened through the real status
 menu with TextEdit frontmost, all panes visited, idle CPU measured, then 10 s settled on
 General before the open reading. Three open/close cycles, 12 s settle per closed cycle.

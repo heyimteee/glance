@@ -9,9 +9,10 @@ use glance_core::media_adapter::{MediaHelperInfo, MediaHelperStatus};
 use glance_core::motion::MotionSpeedTier;
 use glance_core::platform::SettingsTab;
 use glance_core::settings::{
-    CalendarCallToAction, OVER_BUDGET_LABEL, SettingsAction, SettingsLightUsage, SettingsSession,
-    StatusTone, calendar_presentation, display_selection, media_helper_presentation,
-    memory_presentation, motion_presentation, tab_header, tab_index, unaccounted_delta_text,
+    CalendarCallToAction, MEMORY_REFRESH_SECS, OVER_BUDGET_LABEL, SettingsAction,
+    SettingsLightUsage, SettingsSession, StatusTone, calendar_presentation, display_selection,
+    media_helper_presentation, memory_presentation, motion_presentation, tab_header, tab_index,
+    unaccounted_delta_text,
 };
 use glance_core::telemetry::MemoryTelemetry;
 
@@ -93,7 +94,7 @@ fn sampled_session() -> (
 }
 
 #[test]
-fn opening_memory_samples_once_settles_once_and_refreshes_at_most_once_per_second() {
+fn opening_memory_samples_once_settles_once_and_refreshes_on_the_heartbeat() {
     let (mut session, samples, _) = sampled_session();
     assert_eq!(session.next_deadline(), None);
     assert_eq!(samples.load(Ordering::Relaxed), 0);
@@ -111,22 +112,15 @@ fn opening_memory_samples_once_settles_once_and_refreshes_at_most_once_per_secon
     session.enable_auto_refresh(0.0);
     let first = session.next_deadline().expect("a timer is armed");
     assert!(
-        (first - 1.0).abs() < 1e-9,
-        "the key-window refresh is capped at one second, got {first}"
+        (first - 2.5).abs() < 1e-9,
+        "the settle sample is still the next deadline, got {first}"
     );
 
-    assert!(!session.poll(0.99), "nothing fires before the deadline");
+    assert!(!session.poll(2.49), "nothing fires before the deadline");
     assert_eq!(samples.load(Ordering::Relaxed), 1);
 
-    assert!(session.poll(1.0), "the 1 s refresh samples");
-    assert_eq!(samples.load(Ordering::Relaxed), 2);
-    assert!(
-        session.is_measuring(),
-        "still waiting for the settle sample"
-    );
-
     assert!(session.poll(2.5), "the settle sample fires");
-    assert_eq!(samples.load(Ordering::Relaxed), 3);
+    assert_eq!(samples.load(Ordering::Relaxed), 2);
     assert!(!session.is_measuring());
     assert_eq!(session.displayed_current_mb(), Some(17.0));
     assert!(!session.has_pending_telemetry_timer());
@@ -134,17 +128,17 @@ fn opening_memory_samples_once_settles_once_and_refreshes_at_most_once_per_secon
         .next_deadline()
         .expect("visible refresh stays armed");
     assert!(
-        (next - 3.5).abs() < 1e-9,
-        "next refresh at +1 s, got {next}"
+        (next - MEMORY_REFRESH_SECS).abs() < 1e-9,
+        "the heartbeat is the next deadline, got {next}"
     );
 
-    assert!(session.poll(3.5));
-    assert_eq!(samples.load(Ordering::Relaxed), 4);
+    assert!(session.poll(MEMORY_REFRESH_SECS));
+    assert_eq!(samples.load(Ordering::Relaxed), 3);
 
     session.handle_close();
     assert_eq!(session.next_deadline(), None, "no timer survives close");
     assert!(!session.poll(50.0));
-    assert_eq!(samples.load(Ordering::Relaxed), 4);
+    assert_eq!(samples.load(Ordering::Relaxed), 3);
 }
 
 #[test]
@@ -161,11 +155,19 @@ fn leaving_memory_cancels_every_timer_and_returning_samples_immediately() {
     assert_eq!(samples.load(Ordering::Relaxed), 1, "no hidden sampling");
 
     session.select_tab(SettingsTab::MemoryAndPerformance, 6.0);
-    assert_eq!(samples.load(Ordering::Relaxed), 1, "no first-paint sample");
-    assert!(session.is_measuring());
-    assert_eq!(session.displayed_current_mb(), None);
-    assert!(session.poll(8.5));
+    assert_eq!(
+        samples.load(Ordering::Relaxed),
+        1,
+        "no sync sample on switch"
+    );
+    assert!(
+        !session.is_measuring(),
+        "the switch does not withhold the value"
+    );
+    assert!(session.poll(6.0), "the switch's immediate sample fires");
     assert_eq!(samples.load(Ordering::Relaxed), 2);
+    assert!(session.poll(8.5));
+    assert_eq!(samples.load(Ordering::Relaxed), 3);
     assert!(!session.is_measuring(), "the settle sample is shown");
     assert_eq!(session.displayed_current_mb(), Some(17.0));
 }
@@ -361,8 +363,7 @@ fn peak_since_open_tracks_every_sample_and_settled_is_the_settle_sample() {
     assert_eq!(open.peak, "40.0 MB", "the open-time sample is included");
     assert_eq!(open.settled, "—", "no settle sample yet");
 
-    session.enable_auto_refresh(0.0);
-    session.poll(1.0);
+    session.refresh_telemetry();
     assert_eq!(memory_presentation(&session).peak, "44.0 MB");
 
     session.poll(2.5);
@@ -372,7 +373,7 @@ fn peak_since_open_tracks_every_sample_and_settled_is_the_settle_sample() {
 }
 
 #[test]
-fn pane_switch_counts_the_one_hz_tick_in_peak_since_open() {
+fn pane_switch_samples_immediately_and_keeps_the_settle_sample() {
     let sequence = Arc::new(Mutex::new(vec![44_u64, 41]));
     let mut session = SettingsSession::new(AppConfig::default()).with_telemetry_sampler(Arc::new(
         move |phase, seq| {
@@ -384,15 +385,18 @@ fn pane_switch_counts_the_one_hz_tick_in_peak_since_open() {
     session.select_tab(SettingsTab::MemoryAndPerformance, 1.0);
     session.enable_auto_refresh(1.0);
     assert!(
-        session.is_measuring(),
-        "no first-paint sample on a pane switch"
+        !session.is_measuring(),
+        "a switch no longer withholds the first sample"
     );
     assert_eq!(memory_presentation(&session).peak, "0.0 MB");
 
-    assert!(session.poll(2.0), "the 1 Hz tick samples");
-    let after_tick = memory_presentation(&session);
-    assert_eq!(after_tick.peak, "44.0 MB", "the 1 Hz tick is counted");
-    assert_eq!(after_tick.settled, "—");
+    assert!(session.poll(1.0), "the pane switch samples immediately");
+    let after_switch = memory_presentation(&session);
+    assert_eq!(
+        after_switch.peak, "44.0 MB",
+        "the immediate sample is counted"
+    );
+    assert_eq!(after_switch.settled, "—");
 
     assert!(session.poll(3.5), "the settle sample fires");
     let settled = memory_presentation(&session);
@@ -487,15 +491,15 @@ fn visible_refresh_uses_the_cheap_light_sampler_between_full_samples() {
     assert_eq!(full.load(Ordering::Relaxed), 1, "open takes a full sample");
     assert_eq!(light.load(Ordering::Relaxed), 0);
 
-    assert!(session.poll(1.0));
-    assert_eq!(full.load(Ordering::Relaxed), 1, "the 1 Hz tick is cheap");
-    assert_eq!(light.load(Ordering::Relaxed), 1);
-    assert!(session.is_measuring());
-    assert_eq!(session.model().telemetry().footprint_mb(), 18.0);
-
     assert!(session.poll(2.5));
     assert_eq!(full.load(Ordering::Relaxed), 2, "the settle sample is full");
+    assert_eq!(light.load(Ordering::Relaxed), 0);
     assert!(!session.is_measuring());
+
+    assert!(session.poll(MEMORY_REFRESH_SECS));
+    assert_eq!(full.load(Ordering::Relaxed), 2, "the heartbeat is cheap");
+    assert_eq!(light.load(Ordering::Relaxed), 1);
+    assert_eq!(session.model().telemetry().footprint_mb(), 18.0);
 }
 
 #[test]
@@ -520,8 +524,9 @@ fn an_inactive_window_stops_the_visible_refresh_but_keeps_the_settle_sample() {
     assert_eq!(session.next_deadline(), None);
 
     session.enable_auto_refresh(3.0);
-    assert_eq!(session.next_deadline(), Some(4.0));
-    assert!(session.poll_with_auto(4.0, true));
+    let next = 3.0 + MEMORY_REFRESH_SECS;
+    assert_eq!(session.next_deadline(), Some(next));
+    assert!(session.poll_with_auto(next, true));
     assert_eq!(samples.load(Ordering::Relaxed), 3);
 }
 

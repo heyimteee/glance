@@ -1,5 +1,7 @@
 //! The three Settings panes, built once at open and updated in place from the session.
 
+use std::cell::Cell;
+
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{
@@ -70,6 +72,8 @@ pub struct MemoryPane {
     pub park_button: Retained<NSButton>,
     pub ledger_dots: Vec<Retained<objc2_app_kit::NSBox>>,
     pub ledger_labels: Vec<Retained<views::ThemedLabel>>,
+    pub ledger_active: Cell<usize>,
+    pub ledger_dark: Cell<bool>,
     pub focus_chain: Vec<Retained<NSView>>,
 }
 
@@ -898,6 +902,8 @@ pub fn build_memory(
             park_button,
             ledger_dots: ledger.dots,
             ledger_labels: ledger.labels,
+            ledger_active: Cell::new(active_ledger),
+            ledger_dark: Cell::new(theme::is_dark()),
             focus_chain,
         },
     )
@@ -982,7 +988,8 @@ pub fn update_media(pane: &MediaPane, session: &SettingsSession) {
     pane.calendar_note.set_text(calendar.note);
 }
 
-/// Applies the live Memory snapshot.
+/// Applies the live Memory snapshot. Every setter it calls is a no-op when the formatted value
+/// did not change, so the 15 s heartbeat only touches labels that really moved.
 pub fn update_memory(pane: &MemoryPane, session: &SettingsSession, narrow: bool) {
     let memory = memory_presentation(session);
     let over_budget = memory.health == BudgetHealth::OverBudget;
@@ -993,15 +1000,6 @@ pub fn update_memory(pane: &MemoryPane, session: &SettingsSession, narrow: bool)
         theme::Ink::Primary
     });
     pane.settled_note.set_text(memory.settled_note);
-    views::set_chip(
-        &pane.phase_chip,
-        &memory.phase_label,
-        if over_budget {
-            StatusTone::Clay
-        } else {
-            StatusTone::Accent
-        },
-    );
     pane.ceiling.set_text(if over_budget {
         glance_core::settings::OVER_BUDGET_LABEL
     } else {
@@ -1012,8 +1010,6 @@ pub fn update_memory(pane: &MemoryPane, session: &SettingsSession, narrow: bool)
     } else {
         theme::Ink::Tertiary
     });
-    pane.bar.set_role(if over_budget { 6 } else { 0 });
-    pane.bar.set_fraction(memory.ratio);
     pane.peak.set_text(&memory.peak);
     pane.settled.set_text(&memory.settled);
     views::set_label_tooltip(&pane.peak_label, &memory.peak_tooltip);
@@ -1029,12 +1025,26 @@ pub fn update_memory(pane: &MemoryPane, session: &SettingsSession, narrow: bool)
         }
     }
     pane.updated.set_text(memory.refresh_note);
+    pane.bar.set_role(if over_budget { 6 } else { 0 });
+    pane.bar.set_fraction(memory.ratio);
+    views::set_chip(
+        &pane.phase_chip,
+        &memory.phase_label,
+        if over_budget {
+            StatusTone::Clay
+        } else {
+            StatusTone::Accent
+        },
+    );
     let active = memory
         .ledger
         .iter()
         .position(|item| item.active)
         .unwrap_or(1);
-    views::set_ledger_active(&pane.ledger_dots, &pane.ledger_labels, active);
+    let dark = theme::is_dark();
+    if pane.ledger_active.replace(active) != active || pane.ledger_dark.replace(dark) != dark {
+        views::set_ledger_active(&pane.ledger_dots, &pane.ledger_labels, active);
+    }
     pane.delta
         .set_text(&glance_core::settings::unaccounted_delta_text(
             memory.unaccounted_delta_kb,

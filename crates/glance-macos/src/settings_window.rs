@@ -4,6 +4,7 @@
 //! Metal device and no Rune view), and torn down on close so every view, observer and timer is
 //! released. [`glance_core::settings::SettingsSession`] remains the only state/action bridge.
 
+pub mod ca_trace;
 pub mod gate;
 mod pages;
 pub mod session_log;
@@ -43,8 +44,8 @@ use glance_core::media_adapter::MediaHelperInfo;
 use glance_core::platform::SettingsTab;
 use glance_core::settings::{
     APP_VERSION_LABEL, SettingsActionSink, SettingsLightSampler, SettingsSession,
-    SettingsTelemetrySampler, TelemetryPlan, display_selection, motion_presentation,
-    tab_from_index, tab_index,
+    SettingsTelemetrySampler, TelemetryPlan, display_selection, memory_presentation,
+    motion_presentation, tab_from_index, tab_index,
 };
 use glance_core::telemetry::phase_label;
 
@@ -513,13 +514,12 @@ struct ControllerIvars {
     first_show: Cell<bool>,
     initial_pane: Cell<usize>,
     activation_done: Cell<bool>,
-    last_telemetry: RefCell<Option<glance_core::telemetry::MemoryTelemetry>>,
+    last_memory_presentation: RefCell<Option<glance_core::settings::MemoryPresentation>>,
     build: RefCell<Option<BuildState>>,
     telemetry_queue: RefCell<Option<telemetry::TelemetryQueue>>,
     telemetry_samplers: RefCell<Option<(SettingsTelemetrySampler, SettingsLightSampler)>>,
     telemetry_in_flight: Cell<bool>,
     telemetry_seq: Cell<u64>,
-    last_memory_display: Cell<u64>,
     park_before: Cell<Option<u64>>,
     park_feedback_until: Cell<Option<f64>>,
     scroll_edge_pending: Cell<bool>,
@@ -940,20 +940,9 @@ define_class!(
                 self.request_telemetry(plan);
             }
             self.restore_park_feedback_if_due(now);
-            // Only redraw when a visible value actually changed. `sample_seq` and repeated
-            // identical light samples must not force a 1 Hz whole-pane apply.
-            let sample = self.ivars().session.borrow().model().telemetry().clone();
-            let visible_changed = self
-                .ivars()
-                .last_telemetry
-                .borrow()
-                .as_ref()
-                .is_none_or(|last| !last.same_values(&sample));
-            if visible_changed {
-                *self.ivars().last_telemetry.borrow_mut() = Some(sample);
-                self.publish_status();
-                self.apply_snapshot();
-            }
+            // The telemetry response applies values and updates only the Memory pane, and only
+            // when its formatted presentation changed. This timer must not re-apply the whole
+            // window: an unchanged sample has to cost nothing on the main thread.
             self.schedule_timer();
             });
         }
@@ -1058,13 +1047,12 @@ impl SettingsWindowController {
             first_show: Cell::new(false),
             initial_pane: Cell::new(0),
             activation_done: Cell::new(false),
-            last_telemetry: RefCell::new(None),
+            last_memory_presentation: RefCell::new(None),
             build: RefCell::new(None),
             telemetry_queue: RefCell::new(None),
             telemetry_samplers: RefCell::new(None),
             telemetry_in_flight: Cell::new(false),
             telemetry_seq: Cell::new(0),
-            last_memory_display: Cell::new(0),
             park_before: Cell::new(None),
             park_feedback_until: Cell::new(None),
             scroll_edge_pending: Cell::new(false),
@@ -1273,6 +1261,19 @@ impl SettingsWindowController {
         sidebar.setTranslatesAutoresizingMaskIntoConstraints(true);
         detail.setTranslatesAutoresizingMaskIntoConstraints(true);
         content.addSubview(&sidebar);
+        // The sidebar's 1 pt trailing hairline used to be part of the sidebar panel's drawRect.
+        // It is a separate layer-backed panel now so the sidebar never draws through Core
+        // Graphics (which makes Core Animation acquire its accelerated-CG Metal renderer).
+        let sidebar_edge = views::Panel::new(mtm, views::PanelStyle::Hairline);
+        sidebar_edge.setFrame(NSRect::new(
+            NSPoint::new(SIDEBAR_WIDTH - 1.0, 0.0),
+            NSSize::new(1.0, WINDOW_MIN_H),
+        ));
+        sidebar_edge.setAutoresizingMask(
+            objc2_app_kit::NSAutoresizingMaskOptions::ViewMinXMargin
+                | objc2_app_kit::NSAutoresizingMaskOptions::ViewHeightSizable,
+        );
+        sidebar.addSubview(&sidebar_edge);
         content.addSubview(&detail);
         content.setWantsLayer(false);
         window.setContentView(Some(&content));
@@ -1710,49 +1711,43 @@ impl SettingsWindowController {
         if !self.ivars().status.is_open() || self.ivars().ui.borrow().is_none() {
             return;
         }
-        let changed = {
+        {
             let mut session = self.ivars().session.borrow_mut();
             match response {
-                telemetry::Response::Full(sample) => session.apply_full_sample(sample),
-                telemetry::Response::Light(usage) => session.apply_light_sample(usage),
+                telemetry::Response::Full(sample) => {
+                    session.apply_full_sample(sample);
+                }
+                telemetry::Response::Light(usage) => {
+                    session.apply_light_sample(usage);
+                }
             }
+        }
+        // Compare the *formatted* presentation (0.1 MB, 0.01 %, fds, bar fraction). Raw bytes
+        // change every sample; only a visible text/bar change may touch a view.
+        let presentation = {
+            let session = self.ivars().session.borrow();
+            memory_presentation(&session)
         };
-        let sample = self.ivars().session.borrow().model().telemetry().clone();
-        let visible_changed = changed
-            && self
+        let changed = self
+            .ivars()
+            .last_memory_presentation
+            .borrow()
+            .as_ref()
+            .is_none_or(|last| *last != presentation);
+        if changed {
+            *self.ivars().last_memory_presentation.borrow_mut() = Some(presentation);
+            self.publish_status();
+            let narrow = self
                 .ivars()
-                .last_telemetry
+                .ui
                 .borrow()
                 .as_ref()
-                .is_none_or(|last| !last.same_values(&sample));
-        if visible_changed {
-            *self.ivars().last_telemetry.borrow_mut() = Some(sample);
-            self.publish_status();
-            // Update only the Memory pane, and only when a displayed value (rounded to the
-            // precision the UI shows) changed. A 1 Hz whole-window apply redraws every layer.
-            let telemetry = self.ivars().session.borrow().model().telemetry().clone();
-            let fingerprint = (telemetry.footprint_mb().round() as u64)
-                ^ ((telemetry.peak_mb().round() as u64) << 8)
-                ^ (u64::from(telemetry.open_fds) << 16)
-                ^ ((telemetry.cpu_pct.round() as u64) << 24)
-                ^ ((telemetry.heap_live_mb().round() as u64) << 32)
-                ^ ((telemetry.artwork_bytes >> 20) << 40)
-                ^ ((telemetry.unaccounted_non_neg_bytes() >> 20) << 48);
-            if fingerprint != self.ivars().last_memory_display.get() {
-                self.ivars().last_memory_display.set(fingerprint);
-                let narrow = self
-                    .ivars()
-                    .ui
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|ui| ui.window.frame().size.width < 900.0);
-                if let Some(ui) = self.ivars().ui.borrow().as_ref()
-                    && let Some(memory) = ui.memory.as_ref()
-                {
-                    let session = self.ivars().session.borrow();
-                    pages::update_memory(memory, &session, narrow);
-                    memory.updated.set_text("Sampled just now");
-                }
+                .is_some_and(|ui| ui.window.frame().size.width < 900.0);
+            if let Some(ui) = self.ivars().ui.borrow().as_ref()
+                && let Some(memory) = ui.memory.as_ref()
+            {
+                let session = self.ivars().session.borrow();
+                pages::update_memory(memory, &session, narrow);
             }
         }
         self.schedule_timer();
@@ -2475,7 +2470,7 @@ impl SettingsWindowController {
         // app's state; a closed window must not keep a sampler or a worker alive.
         self.stop_telemetry_queue();
         self.ivars().telemetry_samplers.borrow_mut().take();
-        *self.ivars().last_telemetry.borrow_mut() = None;
+        *self.ivars().last_memory_presentation.borrow_mut() = None;
         views::remove_observers(self);
         self.ivars().observer_count.set(0);
         self.ivars().session.borrow_mut().handle_close();
@@ -3333,6 +3328,32 @@ pub fn qa_sidebar_row_rect(row: usize) -> Option<NSRect> {
 }
 
 /// QA-only: re-apply the live snapshot (used by memory-feedback coverage).
+/// QA-only: dump the Settings view/layer tree and the per-class drawRect counters.
+pub fn qa_ca_report(tag: &str) -> String {
+    let window = WINDOW.with(|slot| {
+        slot.borrow().as_ref().and_then(|open| {
+            open.controller
+                .ivars()
+                .ui
+                .borrow()
+                .as_ref()
+                .map(|ui| ui.window.clone())
+        })
+    });
+    let Some(window) = window else {
+        return String::from("no-window");
+    };
+    let Some(content) = window.contentView() else {
+        return String::from("no-content");
+    };
+    ca_trace::report(&content, tag)
+}
+
+/// QA-only: clear the per-class drawRect counters before a measured interval.
+pub fn qa_ca_reset_draws() {
+    ca_trace::reset_draws();
+}
+
 pub fn qa_apply_snapshot() {
     let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
     if let Some(controller) = controller {

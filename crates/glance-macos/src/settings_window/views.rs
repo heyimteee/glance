@@ -29,7 +29,7 @@ use objc2_foundation::{
     NSArray, NSAttributedString, NSDictionary, NSNotificationCenter, NSNumber, NSPoint, NSRect,
     NSSize, NSString, NSTimer,
 };
-use objc2_quartz_core::{CAMediaTiming, CAShapeLayer, CASpringAnimation, CATransform3D};
+use objc2_quartz_core::{CALayer, CAMediaTiming, CAShapeLayer, CASpringAnimation, CATransform3D};
 
 use glance_core::settings::StatusTone;
 
@@ -198,43 +198,19 @@ define_class!(
     unsafe impl NSObjectProtocol for Panel {}
 
     impl Panel {
-        #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _dirty: objc2_foundation::NSRect) {
-            crate::objc_guard::guarded_void("draw_rect", || {
-            let bounds = self.bounds();
-            let palette = palette();
-            let style = self.ivars().style.get();
-            let (radius, fill, stroke) = match style {
-                PanelStyle::Canvas => (0.0, palette.canvas, None),
-                PanelStyle::Sidebar => (0.0, palette.sidebar, None),
-                PanelStyle::Card => (12.0, palette.card, Some(palette.hairline)),
-                PanelStyle::Pill => (8.0, palette.raised, Some(palette.hairline)),
-                PanelStyle::Tile => (9.0, palette.raised, Some(palette.hairline)),
-                PanelStyle::Accent => (8.0, palette.accent, None),
-                PanelStyle::ChipSage => (6.0, palette.sage.alpha(0.14), None),
-                PanelStyle::ChipSand => (6.0, palette.sand.alpha(0.14), None),
-                PanelStyle::ChipClay => (6.0, palette.clay.alpha(0.14), None),
-                PanelStyle::ChipAccent => (6.0, palette.accent.alpha(0.12), None),
-                PanelStyle::ChipNeutral => (6.0, palette.raised, None),
-                PanelStyle::Hairline => (0.0, palette.hairline, None),
-            };
-            let path =
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius);
-            fill.color().setFill();
-            path.fill();
-            if let Some(stroke) = stroke {
-                stroke.color().setStroke();
-                path.setLineWidth(1.0);
-                path.stroke();
-            }
-            if style == PanelStyle::Sidebar {
-                let line_rect = NSRect::new(
-                    NSPoint::new(bounds.origin.x + bounds.size.width - 1.0, bounds.origin.y),
-                    NSSize::new(1.0, bounds.size.height),
-                );
-                palette.hairline.color().setFill();
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(line_rect, 0.0, 0.0).fill();
-            }
+        /// Panels are filled from their layer, never from `drawRect:`. A large drawing through
+        /// `drawRect:` makes Core Animation acquire its accelerated-CG Metal renderer (~48 MB
+        /// of AGX pages) for the window's layer contents; background colour, corner radius and
+        /// border are plain layer properties and stay on the compositor's vector path.
+        #[unsafe(method(wantsUpdateLayer))]
+        fn wants_update_layer(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(updateLayer))]
+        fn update_layer(&self) {
+            crate::objc_guard::guarded_void("update_layer", || {
+                self.apply_layer_style();
             });
         }
 
@@ -269,12 +245,51 @@ impl Panel {
             style: Cell::new(style),
         });
         // SAFETY: Initializing the allocated subclass with its superclass initializer.
-        unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] }
+        let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+        // Do not call `setWantsLayer(true)`: AppKit's own backing layer keeps the text fields'
+        // subpixel antialiasing path identical to the audited drawRect build. `updateLayer` is
+        // used because the window is layer-backed and `wantsUpdateLayer` returns true.
+        view.apply_layer_style();
+        view
     }
 
     pub fn set_style(&self, style: PanelStyle) {
         if self.ivars().style.replace(style) != style {
             self.setNeedsDisplayInRect(self.bounds());
+            self.apply_layer_style();
+        }
+    }
+
+    fn apply_layer_style(&self) {
+        let Some(layer) = self.layer() else {
+            return;
+        };
+        let palette = palette();
+        let style = self.ivars().style.get();
+        let (radius, fill, stroke) = match style {
+            PanelStyle::Canvas => (0.0, palette.canvas, None),
+            PanelStyle::Sidebar => (0.0, palette.sidebar, None),
+            PanelStyle::Card => (12.0, palette.card, Some(palette.hairline)),
+            PanelStyle::Pill => (8.0, palette.raised, Some(palette.hairline)),
+            PanelStyle::Tile => (9.0, palette.raised, Some(palette.hairline)),
+            PanelStyle::Accent => (8.0, palette.accent, None),
+            PanelStyle::ChipSage => (6.0, palette.sage.alpha(0.14), None),
+            PanelStyle::ChipSand => (6.0, palette.sand.alpha(0.14), None),
+            PanelStyle::ChipClay => (6.0, palette.clay.alpha(0.14), None),
+            PanelStyle::ChipAccent => (6.0, palette.accent.alpha(0.12), None),
+            PanelStyle::ChipNeutral => (6.0, palette.raised, None),
+            PanelStyle::Hairline => (0.0, palette.hairline, None),
+        };
+        layer.setBackgroundColor(Some(&fill.color().CGColor()));
+        layer.setCornerRadius(radius);
+        match stroke {
+            Some(stroke) => {
+                layer.setBorderWidth(1.0);
+                layer.setBorderColor(Some(&stroke.color().CGColor()));
+            }
+            None => {
+                layer.setBorderWidth(0.0);
+            }
         }
     }
 }
@@ -300,6 +315,15 @@ define_class!(
         #[unsafe(method(hitTest:))]
         fn hit_test(&self, _point: NSPoint) -> *mut NSView {
             std::ptr::null_mut()
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, dirty: NSRect) {
+            crate::objc_guard::guarded_void("draw_rect", || {
+                super::ca_trace::count("Label");
+                // SAFETY: Forwarding the same drawRect to NSTextField's implementation.
+                let _: () = unsafe { msg_send![super(self), drawRect: dirty] };
+            });
         }
 
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
@@ -343,11 +367,22 @@ impl ThemedLabel {
     }
 
     pub fn set_ink(&self, ink: Ink) {
-        self.ivars().ink.set(ink);
-        self.apply();
+        if self.ivars().ink.replace(ink) != ink {
+            self.apply();
+        }
     }
 
+    /// Sets the displayed text. An equal string is a no-op: `setStringValue` still invalidates
+    /// the field and commits a window transaction, and the Memory heartbeat must not do that.
     pub fn set_text(&self, value: &str) {
+        // Setting an equal string still invalidates the field and commits a window transaction;
+        // the live Memory refresh must be a no-op when the displayed text did not change.
+        if self.stringValue().to_string() == value {
+            return;
+        }
+        if super::ca_trace::enabled() {
+            super::session_log::log(&format!("ca text changed={value}"));
+        }
         self.setStringValue(&NSString::from_str(value));
     }
 
@@ -520,6 +555,7 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
             crate::objc_guard::guarded_void("draw_rect", || {
+            super::ca_trace::count("Toggle");
             let palette = palette();
             let bounds = self.bounds();
             let on = self.state() == NSControlStateValueOn;
@@ -685,6 +721,7 @@ define_class!(
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, dirty_rect: NSRect) {
             crate::objc_guard::guarded_void("draw_rect", || {
+            super::ca_trace::count("FocusButton");
             // SAFETY: Forwarding the same drawRect to NSButton's implementation.
             let _: () = unsafe { msg_send![super(self), drawRect: dirty_rect] };
             let palette = palette();
@@ -866,6 +903,7 @@ define_class!(
         #[unsafe(method(drawBackgroundInRect:))]
         fn draw_background(&self, _dirty_rect: NSRect) {
             crate::objc_guard::guarded_void("draw_background", || {
+            super::ca_trace::count("SidebarRow");
             let selected = self.isSelected();
             let hovered = self.ivars().hovered.get();
             if !selected && !hovered {
@@ -1057,6 +1095,8 @@ impl NavCell {
 pub struct BarIvars {
     fraction: Cell<f64>,
     role: Cell<u8>,
+    track: Retained<CALayer>,
+    fill: Retained<CALayer>,
 }
 
 define_class!(
@@ -1069,53 +1109,19 @@ define_class!(
     unsafe impl NSObjectProtocol for Bar {}
 
     impl Bar {
-        #[unsafe(method(drawRect:))]
-        fn draw(&self, _dirty: NSRect) {
-            crate::objc_guard::guarded_void("draw", || {
-            let bounds = self.bounds();
-            if bounds.size.width <= 0.0 || bounds.size.height <= 0.0 {
-                return;
-            }
-            let palette = palette();
-            let radius = bounds.size.height / 2.0;
-            let track =
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius);
-            palette.well.color().setFill();
-            track.fill();
-
-            let fraction = self.ivars().fraction.get().clamp(0.0, 1.0);
-            if fraction <= 0.0 {
-                return;
-            }
-            let width = (bounds.size.width * fraction).max(bounds.size.height);
-            let fill_rect = NSRect::new(
-                bounds.origin,
-                NSSize::new(width.min(bounds.size.width), bounds.size.height),
-            );
-            let fill_radius = fill_rect.size.height / 2.0;
-            let fill = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                fill_rect,
-                fill_radius,
-                fill_radius,
-            );
-            let color = match self.ivars().role.get() {
-                1 => palette.accent.alpha(0.85),
-                2 => palette.accent.alpha(0.62),
-                3 => palette.accent.alpha(0.42),
-                4 => palette.ink3,
-                5 => palette.sage,
-                6 => palette.clay,
-                _ => palette.accent,
-            };
-            color.color().setFill();
-            fill.fill();
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, size: NSSize) {
+            crate::objc_guard::guarded_void("set_frame_size", || {
+                // SAFETY: Forwarding the same frame-size change to NSView's implementation.
+                let _: () = unsafe { msg_send![super(self), setFrameSize: size] };
+                self.sync_layers();
             });
         }
 
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn appearance_changed(&self) {
             crate::objc_guard::guarded_void("appearance_changed", || {
-            self.setNeedsDisplayInRect(self.bounds());
+                self.apply_palette();
             });
         }
     }
@@ -1123,27 +1129,82 @@ define_class!(
 
 impl Bar {
     pub fn new(mtm: MainThreadMarker, fraction: f64, role: u8) -> Retained<Self> {
+        let track = CALayer::new();
+        let fill = CALayer::new();
         let this = mtm.alloc().set_ivars(BarIvars {
-            fraction: Cell::new(fraction),
+            fraction: Cell::new(fraction.clamp(0.0, 1.0)),
             role: Cell::new(role),
+            track: track.clone(),
+            fill: fill.clone(),
         });
         // SAFETY: Initializing the allocated subclass with its superclass initializer.
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+        view.setWantsLayer(true);
+        if let Some(layer) = view.layer() {
+            layer.addSublayer(&track);
+            layer.addSublayer(&fill);
+        }
         view.heightAnchor()
             .constraintEqualToConstant(6.0)
             .setActive(true);
+        view.apply_palette();
         view
     }
 
     pub fn set_fraction(&self, fraction: f64) {
-        self.ivars().fraction.set(fraction.clamp(0.0, 1.0));
-        self.setNeedsDisplayInRect(self.bounds());
+        let fraction = fraction.clamp(0.0, 1.0);
+        if self.ivars().fraction.replace(fraction) != fraction {
+            self.sync_layers();
+        }
     }
 
     pub fn set_role(&self, role: u8) {
         if self.ivars().role.replace(role) != role {
-            self.setNeedsDisplayInRect(self.bounds());
+            self.apply_palette();
         }
+    }
+
+    fn apply_palette(&self) {
+        let palette = palette();
+        let ivars = self.ivars();
+        ivars
+            .track
+            .setBackgroundColor(Some(&palette.well.color().CGColor()));
+        let color = match ivars.role.get() {
+            1 => palette.accent.alpha(0.85),
+            2 => palette.accent.alpha(0.62),
+            3 => palette.accent.alpha(0.42),
+            4 => palette.ink3,
+            5 => palette.sage,
+            6 => palette.clay,
+            _ => palette.accent,
+        };
+        ivars
+            .fill
+            .setBackgroundColor(Some(&color.color().CGColor()));
+        self.sync_layers();
+    }
+
+    fn sync_layers(&self) {
+        let bounds = self.bounds();
+        let ivars = self.ivars();
+        let radius = (bounds.size.height / 2.0).max(0.0);
+        ivars.track.setFrame(bounds);
+        ivars.track.setCornerRadius(radius);
+        ivars.fill.setCornerRadius(radius);
+        let fraction = ivars.fraction.get().clamp(0.0, 1.0);
+        let width = if fraction <= 0.0 {
+            0.0
+        } else {
+            (bounds.size.width * fraction)
+                .max(bounds.size.height)
+                .min(bounds.size.width)
+        };
+        ivars.fill.setFrame(NSRect::new(
+            bounds.origin,
+            NSSize::new(width.max(0.0), bounds.size.height),
+        ));
+        ivars.fill.setHidden(width <= 0.0);
     }
 }
 
@@ -1469,6 +1530,8 @@ pub struct Chip {
     pub panel: Retained<Panel>,
     pub dot: Retained<NSBox>,
     pub label: Retained<ThemedLabel>,
+    tone: Cell<Option<StatusTone>>,
+    dark: Cell<bool>,
 }
 
 pub fn chip(mtm: MainThreadMarker, label: &str, ink: Ink) -> Chip {
@@ -1508,11 +1571,20 @@ pub fn chip(mtm: MainThreadMarker, label: &str, ink: Ink) -> Chip {
         panel,
         dot,
         label: text_field,
+        tone: Cell::new(None),
+        dark: Cell::new(super::theme::is_dark()),
     }
 }
 
 /// Applies a semantic status tone (used when the calendar or media state changes live).
 pub fn set_chip(chip: &Chip, label: &str, tone: StatusTone) {
+    let dark = super::theme::is_dark();
+    if chip.tone.get() == Some(tone) && chip.dark.get() == dark {
+        chip.label.set_text(label);
+        return;
+    }
+    chip.tone.set(Some(tone));
+    chip.dark.set(dark);
     let palette = palette();
     let (style, ink) = match tone {
         StatusTone::Neutral => (PanelStyle::ChipNeutral, Ink::Secondary),
