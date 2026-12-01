@@ -2351,7 +2351,9 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                     glance_macos::settings_window::gate::arm();
                     glance_macos::settings_window::gate::install_mouse_monitor();
                     let rect = STATUS_ITEM.with(|slot| {
-                        slot.borrow().as_ref().and_then(|controller| controller.qa_button_rect())
+                        slot.borrow()
+                            .as_ref()
+                            .and_then(|controller| controller.qa_button_rect())
                     });
                     if let Some(rect) = rect
                         && let Some(home) = std::env::var_os("HOME")
@@ -6231,7 +6233,6 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
     }
 }
 
-
 /// Focus A/B harness: 20 cold opens per mode, real status menu, TextEdit frontmost.
 #[cfg(target_os = "macos")]
 #[allow(clippy::let_underscore_must_use)]
@@ -6258,7 +6259,11 @@ fn spawn_focus_ab_harness(settings_slot: SettingsWindowSlot, app: rune::AppHandl
         .unwrap_or(20);
     let path = arg("--ab-out").unwrap_or_else(|| String::from("/tmp/glance-focus-ab.log"));
     if let Ok(mut file) = std::fs::File::create(&path) {
-        let _ = writeln!(file, "AB start mode={mode} runs={runs} pid={}", std::process::id());
+        let _ = writeln!(
+            file,
+            "AB start mode={mode} runs={runs} pid={}",
+            std::process::id()
+        );
     }
     let log = Arc::new(move |line: String| {
         if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&path) {
@@ -6429,6 +6434,10 @@ fn main() {
         spawn_startup_peak_sampler();
     }
     let headless = rune::is_headless();
+    #[cfg(target_os = "macos")]
+    if !headless {
+        glance_macos::settings_window::prewarm_appkit();
+    }
     rune::run_windows_with(RunOptions { accessory: true }, move |_displays| {
         if headless {
             let app = App::new(notch_app_spec())

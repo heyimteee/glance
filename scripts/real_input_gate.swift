@@ -164,7 +164,6 @@ let logPath = "\(home)/Library/Logs/GlanceDev.log"
 let targetsPath = "\(home)/Library/Logs/GlanceDev-targets.log"
 let devApp = "\(home)/Applications/Glance Dev.app"
 let devBundle = "com.heyimteee.glance.dev"
-let userGlancePid: pid_t = 25696
 let scratch = "/tmp/opencode/glance-real-input-scratch.txt"
 let reportPath = "/tmp/opencode/glance-real-input-report.txt"
 let runs = Int(CommandLine.arguments.dropFirst().first ?? "20") ?? 20
@@ -178,7 +177,8 @@ let cursor = CGEvent(source: nil)?.location ?? .zero
 print("REAL preflight post_event_access=true cursor=\(cursor.x),\(cursor.y)")
 
 let texteditWasRunning = running("com.apple.TextEdit") != nil
-let userGlanceWasRunning = kill(userGlancePid, 0) == 0
+let userGlanceWasRunning = running("com.heyimteee.glance") != nil
+let heliumWasRunning = running("net.imput.helium") != nil
 
 func restore() {
     // Only our scratch document, saving nothing.
@@ -199,26 +199,28 @@ func restore() {
     if let dev = running(devBundle) {
         terminate(dev, label: "Glance Dev")
     }
-    if userGlanceWasRunning {
-        let open = Process()
-        open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        open.arguments = ["-a", "/Applications/Glance.app"]
-        try? open.run()
-        open.waitUntilExit()
-        sleepMs(1200)
-    }
-    // Helium was quit for the run; reopen it without scripting it further.
-    if let helium = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "net.imput.helium") {
+    // The user's Glance was not running at the start of this run; leave it not running.
+    if heliumWasRunning,
+       let helium = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "net.imput.helium") {
         let config = NSWorkspace.OpenConfiguration()
         config.activates = false
         NSWorkspace.shared.openApplication(at: helium, configuration: config) { _, _ in }
     }
     CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: cursor, mouseButton: .left)?.post(tap: .cghidEventTap)
     sleepMs(400)
+    // Verify our own processes are really gone; terminate() can wedge an app.
+    if let textedit = running("com.apple.TextEdit") {
+        kill(textedit.processIdentifier, SIGTERM)
+        _ = waitFor(2.0) { running("com.apple.TextEdit") == nil }
+    }
+    if let dev = running(devBundle) {
+        kill(dev.processIdentifier, SIGTERM)
+        _ = waitFor(2.0) { running(devBundle) == nil }
+    }
     let glance = running("com.heyimteee.glance")
     let discord = running("com.hnc.Discord")
     let helium = running("net.imput.helium")
-    print("REAL restored cursor=\(cursor.x),\(cursor.y) glance=\(glance != nil) discord=\(discord != nil) helium=\(helium != nil)")
+    print("REAL restored cursor=\(cursor.x),\(cursor.y) user_glance=\(glance != nil) textedit=\(running("com.apple.TextEdit") != nil) dev=\(running(devBundle) != nil) discord=\(discord != nil) helium=\(helium != nil)")
 }
 
 defer { restore() }
@@ -234,10 +236,11 @@ if running("net.imput.helium") != nil {
 }
 
 // Quit the user's Glance by exact PID.
-if userGlanceWasRunning {
-    kill(userGlancePid, SIGTERM)
-    _ = waitFor(3.0) { kill(userGlancePid, 0) != 0 }
-    print("REAL quit user Glance pid=\(userGlancePid)")
+if userGlanceWasRunning, let glance = running("com.heyimteee.glance") {
+    let pid = glance.processIdentifier
+    terminate(glance, label: "user Glance")
+    _ = waitFor(2.0) { running("com.heyimteee.glance") == nil }
+    print("REAL quit user Glance pid=\(pid)")
 }
 
 func launchDev() -> Bool {
@@ -281,15 +284,16 @@ func lastLevel(in text: String) -> Int? {
 }
 
 func windowRect(of pid: pid_t, minHeight: Double = 80) -> CGRect? {
-    let options: CGWindowListOption = [.optionAll, .excludeDesktopElements]
+    let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
     let info = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []
     var best: CGRect?
     for window in info {
         guard let owner = window[kCGWindowOwnerPID as String] as? pid_t, owner == pid,
+              let onscreen = window[kCGWindowIsOnscreen as String] as? Bool, onscreen,
               let bounds = window[kCGWindowBounds as String] as? [String: Any],
               let x = bounds["X"] as? Double, let y = bounds["Y"] as? Double,
               let w = bounds["Width"] as? Double, let h = bounds["Height"] as? Double,
-              h >= minHeight, w >= 120 else { continue }
+              h >= minHeight, w >= 500 else { continue }
         let rect = CGRect(x: x, y: screenHeight - y - h, width: w, height: h)
         if best == nil || rect.width * rect.height > best!.width * best!.height {
             best = rect
@@ -401,7 +405,13 @@ for run in 0..<runs {
     if keyOK { passKey += 1 }
 
     let targets = parseTargets(read(targetsPath))
-    var frontOK = frontmostBundle() == "com.apple.TextEdit"
+    let frontAtStart = frontmostBundle()
+    if frontAtStart != "com.apple.TextEdit" {
+        report.append("REAL ABORT user_returned front=\(frontAtStart ?? "nil")")
+        print(report.last!)
+        break
+    }
+    var frontOK = true
 
     // Controls first, while the General pane is showing.
     let hashLine = log.split(separator: "\n").last { $0.contains("hash=") }.map(String.init) ?? ""

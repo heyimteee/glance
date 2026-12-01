@@ -230,4 +230,3 @@ fn unchanged_edits_are_no_ops_and_session_lifecycle_edges_are_covered() {
     assert!(!session.set_calendar_enabled(false));
     assert!(!session.set_deep_dormant_secs(60));
 }
-

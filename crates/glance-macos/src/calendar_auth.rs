@@ -218,9 +218,7 @@ impl<B: CalendarBackend> CalendarWorker<B> {
             self.fetch(0);
             return;
         }
-        if status != CalendarAuthStatus::Disabled
-            && !self.reminders_requested
-        {
+        if status != CalendarAuthStatus::Disabled && !self.reminders_requested {
             // Sequential prompts: events first, reminders only after the events completion.
             self.reminders_requested = true;
             if let Some(store) = self.store.as_ref() {

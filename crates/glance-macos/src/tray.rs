@@ -411,7 +411,11 @@ mod imp {
                 if let Some(icon) = menubar_template_image() {
                     button.setImage(Some(&icon));
                 }
-                let tip = if dev_build() { "Glance Dev (test build)" } else { "Glance" };
+                let tip = if dev_build() {
+                    "Glance Dev (test build)"
+                } else {
+                    "Glance"
+                };
                 button.setToolTip(Some(&NSString::from_str(tip)));
             }
             item.setMenu(Some(&self.menu));

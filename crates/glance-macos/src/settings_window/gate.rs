@@ -12,7 +12,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
 use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSWindow};
+use objc2_app_kit::{
+    NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSWindow,
+};
 use objc2_foundation::{
     NSObjectProtocol, NSPoint, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer,
 };
@@ -195,8 +197,12 @@ pub fn traffic_lights() -> bool {
         return false;
     };
     use objc2_app_kit::NSWindowButton;
-    window.standardWindowButton(NSWindowButton::CloseButton).is_some()
-        && window.standardWindowButton(NSWindowButton::MiniaturizeButton).is_some()
+    window
+        .standardWindowButton(NSWindowButton::CloseButton)
+        .is_some()
+        && window
+            .standardWindowButton(NSWindowButton::MiniaturizeButton)
+            .is_some()
 }
 
 pub fn control_enabled(id: &str) -> bool {
@@ -270,7 +276,9 @@ pub fn install_mouse_monitor() {
 /// Float-only-while-focused self-check: floating while key, normal after resign, floating again.
 pub fn level_transition_check() -> Option<(i64, i64, i64)> {
     let window = super::gate_current_window()?;
-    if MainThreadMarker::new().is_none() || !NSApplication::sharedApplication(MainThreadMarker::new()?).isActive() {
+    if MainThreadMarker::new().is_none()
+        || !NSApplication::sharedApplication(MainThreadMarker::new()?).isActive()
+    {
         return None;
     }
     let initial = window.level() as i64;
@@ -341,7 +349,10 @@ pub fn note_build_stage(name: &'static str, us: u64) {
 }
 
 pub fn build_stages() -> Vec<(&'static str, u64)> {
-    BUILD_STAGES.lock().map(|stages| stages.clone()).unwrap_or_default()
+    BUILD_STAGES
+        .lock()
+        .map(|stages| stages.clone())
+        .unwrap_or_default()
 }
 
 pub fn reset_build_stages() {

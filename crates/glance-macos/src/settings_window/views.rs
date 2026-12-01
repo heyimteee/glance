@@ -20,9 +20,9 @@ use objc2_app_kit::{
     NSLayoutConstraintOrientation, NSLayoutPriorityDefaultHigh, NSLayoutPriorityDefaultLow,
     NSLayoutPriorityRequired, NSLineBreakMode, NSPopUpButton, NSScrollView, NSSegmentStyle,
     NSSegmentSwitchTracking, NSSegmentedControl, NSSlider, NSStackView, NSStackViewDistribution,
-    NSTableRowView,
-    NSTableView, NSTextField, NSTitlePosition, NSTrackingArea, NSTrackingAreaOptions,
-    NSUserInterfaceLayoutOrientation, NSView, NSViewBoundsDidChangeNotification, NSWindowStyleMask,
+    NSTableRowView, NSTableView, NSTextField, NSTitlePosition, NSTrackingArea,
+    NSTrackingAreaOptions, NSUserInterfaceLayoutOrientation, NSView,
+    NSViewBoundsDidChangeNotification, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -826,13 +826,18 @@ define_class!(
         fn mouse_down(&self, event: &objc2_app_kit::NSEvent) {
             crate::objc_guard::guarded_void("sidebar_row_mouse_down", || {
                 // SAFETY: the row's superview in a view-based table is the NSTableView.
-                let Some(table) = (unsafe { self.superview() })
-                    .and_then(|view| view.downcast::<NSTableView>().ok())
-                else {
+                let table = (unsafe { self.superview() })
+                    .and_then(|view| view.downcast::<NSTableView>().ok());
+                let Some(table) = table else {
+                    crate::settings_window::session_log::log("row_mouse_down table=missing");
                     return;
                 };
                 let point = table.convertPoint_fromView(event.locationInWindow(), None);
                 let row = table.rowAtPoint(point);
+                crate::settings_window::session_log::log(&format!(
+                    "row_mouse_down row={row} point={:.1},{:.1}",
+                    point.x, point.y
+                ));
                 if row < 0 {
                     return;
                 }

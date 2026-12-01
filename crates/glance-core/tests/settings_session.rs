@@ -628,10 +628,7 @@ fn deferred_open_plans_a_full_sample_without_sampling_on_the_caller() {
     }));
     session.open_on_tab_deferred(SettingsTab::MemoryAndPerformance, 1.0);
     assert_eq!(calls.load(Ordering::Relaxed), 0, "open must not sample");
-    assert_eq!(
-        session.telemetry_due(1.0, true),
-        Some(TelemetryPlan::Full)
-    );
+    assert_eq!(session.telemetry_due(1.0, true), Some(TelemetryPlan::Full));
     assert_eq!(calls.load(Ordering::Relaxed), 0, "planning must not sample");
     let _ = session.apply_full_sample(glance_core::telemetry::MemoryTelemetry {
         footprint_bytes: 1,
