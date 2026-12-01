@@ -51,6 +51,22 @@ So the pool is Apple's transient CA renderer, not a Glance leak. It is kept aliv
 a pane redraws: the Memory pane's 1 Hz live labels keep it at 15–36 MB; switching to General
 releases it to 1.88 MB in ≤ 10 s.
 
+## Retained allocations (MallocStackLogging=lite, close #1 vs #2)
+
+`heap -addresses all -sortBySize` (type names derived from allocation backtraces):
+
+- live malloc at close #1: 17.26 MB; close #2: 17.46 MB (+0.20 MB).
+- top retained, identical set across cycles: `Class.methodCache._buckets` 1.84 MB,
+  `Swift Metadata` 1.64 MB, `MTLArchiveLinkResolverImpl::decodeAIRNTSections` 0.48 MB,
+  `CGGlyphBuilderLockBitmaps` 0.41 MB, `MTLResourceList` 4 × 48 KB,
+  `_CFXNotificationRegistrarAddObserver` 48 KB, `NSBlockOperation` 0.42 MB.
+- No Settings view, controller, pane, timer or telemetry allocation appears in the retained
+  set; `live_controllers()` and `live_telemetry_workers()` are both 0 after the close.
+
+The earlier +2.9 MB between the old gate's cycle 1 and 2 was a settle artifact: it measured
+2.5 s after close, while the Core Animation pool and AppKit's first-window caches need ~10 s.
+Measured after 12 s, cycles 2/3 are flat (-0.01 MB).
+
 ## Why the close is +14 MB over the pre-open baseline
 
 The first native window permanently warms AppKit/SwiftUI/CoreUI caches on macOS 27. Measured
