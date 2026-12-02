@@ -7,7 +7,7 @@ use objc2::rc::Retained;
 use objc2_app_kit::{
     NSButton, NSLayoutAttribute, NSPopUpButton, NSSegmentedControl, NSSlider, NSView,
 };
-use objc2_foundation::{NSEdgeInsets, NSString};
+use objc2_foundation::{NSEdgeInsets, NSPoint, NSRect, NSSize, NSString};
 
 use glance_core::config::FullscreenAutoHide;
 use glance_core::motion::MotionSpeedTier;
@@ -105,6 +105,10 @@ pub fn start_general(
 
     let (title, subtitle) = tab_header(glance_core::platform::SettingsTab::General);
     let header = views::page_header(mtm, title, subtitle);
+    // Lay the wrapping header out once at the pane's real width before attaching it. Left to
+    // the layout queue, its first layout absorbed the whole page-document layout (9-11 ms).
+    header.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(450.0, 96.0)));
+    header.layoutSubtreeIfNeeded();
     page.addArrangedSubview(&header);
     page.setCustomSpacing_afterView(8.0, &header);
     super::gate::trace_mark("gen_header");
@@ -479,15 +483,6 @@ pub fn finish_general(
             focus_chain,
         },
     )
-}
-
-pub fn build_general(
-    mtm: MainThreadMarker,
-    controller: &SettingsWindowController,
-    session: &SettingsSession,
-) -> (Retained<NSView>, GeneralPane) {
-    let draft = start_general(mtm, controller, session);
-    finish_general(draft, mtm, controller, session)
 }
 
 pub fn build_media(

@@ -43,6 +43,7 @@ static SEND_END_MS: AtomicU64 = AtomicU64::new(0);
 static SELECT_MS: AtomicU64 = AtomicU64::new(0);
 static HANDLER_US: AtomicU64 = AtomicU64::new(0);
 static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
+static PREVIEW_AT_MS: AtomicU64 = AtomicU64::new(0);
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -82,6 +83,7 @@ pub fn arm() {
     LAST_FRAME_BITS.store(0, Ordering::Relaxed);
     TICK_GAPS.store(0, Ordering::Relaxed);
     MAX_TICK_GAP_MS.store(0, Ordering::Relaxed);
+    PREVIEW_AT_MS.store(0, Ordering::Relaxed);
     LAST_TICK_MS.store(now_ms(), Ordering::Relaxed);
     let Some(mtm) = MainThreadMarker::new() else {
         return;
@@ -414,6 +416,14 @@ pub fn note_select() {
     }
 }
 
+pub fn note_preview() {
+    PREVIEW_AT_MS.store(now_ms(), Ordering::Relaxed);
+}
+
+pub fn preview_at_ms() -> u64 {
+    PREVIEW_AT_MS.load(Ordering::Relaxed)
+}
+
 pub fn note_handler(us: u64) {
     if armed() {
         HANDLER_US.store(us, Ordering::Relaxed);
@@ -504,6 +514,8 @@ pub fn click_control(id: &str) -> bool {
     let Some(control) = super::qa_find_view(&content, id) else {
         return false;
     };
+    window.displayIfNeeded();
+    content.layoutSubtreeIfNeeded();
     // SAFETY: the control is live in this window's hierarchy.
     let rect: objc2_foundation::NSRect = unsafe {
         msg_send![&*control, convertRect: control.bounds(), toView: std::ptr::null::<objc2_app_kit::NSView>()]
