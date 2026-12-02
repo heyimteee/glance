@@ -48,7 +48,40 @@ Worktree `wt/t84`, branch `ticket/84-settings-redesign`, based on `97e6ae7`. Not
 > process left running.
 
 
-The gate is `scripts/gate-settings.sh` (real `com.heyimteee.glance.dev.gate` bundle via
+> **WIP — paused 2026-12-02 by user request (Mac needed).** Resume at the tip, not at
+> `33e56a6`. The general tab-switch invariant is implemented but not yet fully certified:
+>
+> - `show_pane` no longer applies any snapshot, label, calendar recheck or telemetry work on
+>   the switch turn; it only toggles visibility, sets the pending index, and schedules
+>   `postSwitchApply:` on the next turn (after the switch frame commits). The post-switch turn
+>   finishes any interrupted card pre-display, unhides every card, runs the Media calendar
+>   recheck, and applies only the active pane's current values. `apply_snapshot_for_pane` is the
+>   per-pane apply; the initial pane is marked predisplayed after the first frame.
+> - Pre-display now draws **every card**, not the top two (`PREDISPLAY_CARDS` cap removed), in
+>   input-yielding 2 ms turns; a click pauses it and the post-switch turn finishes it.
+> - The gate metric replaced the 1 ms NSTimer tick detector: the timer is gone; `frame_gaps` /
+>   `max_frame_gap_ms` come from the CADisplayLink, and the switch line reports
+>   `dropped_frames`, `max_drop_ms`, `main_block_ms` from the main-queue round-trip probe.
+> - An experiment keeping predisplayed panes in the compositor at alpha 0 (opacity switch)
+>   reduced some Media commits but raised open memory from ~27.2 to **31.2 MB** and close to
+>   25.2 MB, failing the 28/24.4 ceilings; it was **reverted**.
+>
+> Latest 10 fast-gate runs (5 at 0 ms, 5 at 800 ms after open; invariant build, alpha reverted):
+>
+> | pane | commit_ms distribution | visible_ms distribution |
+> |---|---|---|
+> | Media (tab1) | 3, 18, 13, 10, 3, 8, 2, 3, 3, 10 | 7, 23, 19, 15, 7, 14, 7, 7, 7, 14 |
+> | Memory (tab2) | 3, 10, 7, 4, 1, 9, 4, 1, 3, 0 | 5, 13, 10, 6, 3, 11, 6, 3, 5, 2 |
+> | General (tab0) | 4, 5, 6, 4, 6, 5, 4, 5, 2, 2 | 6, 7, 8, 6, 8, 8, 7, 7, 5, 4 |
+>
+> `main_block_ms` was 0 in all runs (one 1 ms). The Media first switch still exceeds 0-6 ms
+> under load; the sample shows `stepTransactionFlush`/compositor work, not glyph or snapshot
+> work. Remaining before the audit: get Media to 0-6 ms (or establish the compositor floor
+> with evidence), rerun the 10-run per-pane distribution on the final build, one full
+> non-input gate with the new metric, and a 5-run real-input smoke including gear. Cursor was
+> restored to `1667.2,931.4`; no Glance Dev/Gate, driver or TextEdit process was left running.
+>
+> The gate is `scripts/gate-settings.sh` (real `com.heyimteee.glance.dev.gate` bundle via
 LaunchServices, TextEdit frontmost, real status-menu open with no pre-activation, real clicks
 through `NSApplication`). It is red on `97e6ae7` (`docs/gate-settings-red-1.3.2.txt`) and this
 document records the redesign's current numbers (`docs/gate-settings-redesign.txt`).

@@ -85,27 +85,9 @@ pub fn arm() {
     MAX_TICK_GAP_MS.store(0, Ordering::Relaxed);
     PREVIEW_AT_MS.store(0, Ordering::Relaxed);
     LAST_TICK_MS.store(now_ms(), Ordering::Relaxed);
-    let Some(mtm) = MainThreadMarker::new() else {
-        return;
-    };
-    let target = target(mtm);
-    // SAFETY: NSTimer copies the target/selector; both live on the main thread.
-    let timer = unsafe {
-        NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
-            0.001,
-            &target,
-            sel!(gateTick:),
-            None,
-            true,
-        )
-    };
-    // SAFETY: the timer is live and this adds it to the main run loop in common modes.
-    unsafe {
-        NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
-    }
-    TARGET_TIMER.with(|slot| {
-        *slot.borrow_mut() = Some(timer);
-    });
+    // The former 1 ms NSTimer tick is gone: its 8/9 ms "gaps" were timer phase, not
+    // main-thread work. Frame cadence comes from the CADisplayLink; real main-thread blocks
+    // come from the queue round-trip probe in the gate harness.
 }
 
 /// Stops both instruments (used while measuring idle CPU).

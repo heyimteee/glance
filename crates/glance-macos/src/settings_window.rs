@@ -564,6 +564,7 @@ struct ControllerIvars {
     preview_restore_key: Cell<bool>,
     preview_rekey_timer: RefCell<Option<Retained<NSTimer>>>,
     skip_memory_update_once: Cell<bool>,
+    pending_switch: Cell<usize>,
     memory_refresh_timer: RefCell<Option<Retained<NSTimer>>>,
     observer_count: Cell<usize>,
     stress: RefCell<Option<QaStressState>>,
@@ -1307,11 +1308,9 @@ self.schedule_selector_after(sel!(predisplayCard:), 2);
                 if let Some(ui) = self.ivars().ui.borrow_mut().as_mut() {
                     ui.predisplay_cards = cursor + 1;
                 }
-                if cursor + 1 >= PREDISPLAY_CARDS {
-                    self.schedule_selector_after(sel!(predisplayFinish:), 2);
-                } else {
-                    self.schedule_selector_after(sel!(predisplayCard:), 2);
-                }
+                // Draw every card, not just the top two: a switch may show any card and its
+                // glyphs must already be rasterised before the tab changes.
+                self.schedule_selector_after(sel!(predisplayCard:), 2);
             });
         }
 
@@ -1474,6 +1473,55 @@ self.schedule_selector_after(sel!(predisplayNextPane:), 20);
             });
         }
 
+        #[unsafe(method(postSwitchApply:))]
+        fn post_switch_apply(&self, _sender: Option<&AnyObject>) {
+            crate::objc_guard::guarded_void("post_switch_apply", || {
+                let index = self.ivars().pending_switch.get();
+                if index > 2 {
+                    return;
+                }
+                let (pane, predisplayed) = {
+                    let ui = self.ivars().ui.borrow();
+                    let Some(ui) = ui.as_ref() else {
+                        return;
+                    };
+                    (ui.pane, ui.predisplayed[index])
+                };
+                if pane != index {
+                    return;
+                }
+                // Finish the predisplay that the click may have interrupted: every card must
+                // be visible with rasterised glyphs before the next frame.
+                if let Some(ui) = self.ivars().ui.borrow().as_ref()
+                    && let Some(page) = ui.pages[index].as_ref()
+                    && let Some(column) = page.subviews().iter().next()
+                    && let Some(stack) = column.subviews().iter().next()
+                {
+                    for card in stack.subviews().iter() {
+                        card.setHidden(false);
+                        card.setAlphaValue(1.0);
+                    }
+                }
+                if !predisplayed {
+                    session_log::log(&format!("post_switch_predisplay index={index}"));
+                    if let Some(ui) = self.ivars().ui.borrow_mut().as_mut() {
+                        ui.predisplayed[index] = true;
+                    }
+                }
+                let started = Instant::now();
+                if index == 1
+                    && let Some(recheck) = self.ivars().on_recheck_calendar.borrow().as_ref()
+                {
+                    recheck();
+                }
+                self.apply_snapshot_for_pane(index);
+                session_log::log(&format!(
+                    "post_switch_apply index={index} us={}",
+                    started.elapsed().as_micros()
+                ));
+            });
+        }
+
         #[unsafe(method(reduceMotionChanged:))]
         fn reduce_motion_changed(&self, _notification: &NSNotification) {
             crate::objc_guard::guarded_void("reduce_motion_changed", || {
@@ -1573,6 +1621,7 @@ impl SettingsWindowController {
             preview_restore_key: Cell::new(false),
             preview_rekey_timer: RefCell::new(None),
             skip_memory_update_once: Cell::new(false),
+            pending_switch: Cell::new(usize::MAX),
             memory_refresh_timer: RefCell::new(None),
             observer_count: Cell::new(0),
             stress: RefCell::new(None),
@@ -2757,6 +2806,59 @@ impl SettingsWindowController {
         self.maybe_show_park_feedback();
     }
 
+    /// Apply only the active pane's current values. Runs on the turn after the switch frame,
+    /// never on the switch turn itself.
+    fn apply_snapshot_for_pane(&self, index: usize) {
+        let session = self.ivars().session.borrow();
+        let reduced = self.ivars().reduced_motion.get();
+        let motion = motion_presentation(session.model(), reduced);
+        let display = display_selection(session.model());
+        let labels: Vec<String> = display
+            .options
+            .iter()
+            .map(|option| option.label.clone())
+            .collect();
+        let phase = session.model().notch_phase();
+        let palette = theme::palette();
+        if let Some(ui) = self.ivars().ui.borrow().as_ref() {
+            match index {
+                0 => {
+                    if let Some(general) = ui.general.as_ref() {
+                        pages::update_general(
+                            general,
+                            &session,
+                            reduced,
+                            motion,
+                            &labels,
+                            display.selected_index,
+                        );
+                    }
+                }
+                1 => {
+                    if let Some(media) = ui.media.as_ref() {
+                        pages::update_media(media, &session);
+                    }
+                }
+                2 => {
+                    if let Some(memory) = ui.memory.as_ref() {
+                        pages::update_memory(
+                            memory,
+                            &session,
+                            ui.window.frame().size.width < 900.0,
+                        );
+                    }
+                    let presentation = memory_presentation(&session);
+                    *self.ivars().last_memory_presentation.borrow_mut() = Some(presentation);
+                }
+                _ => {}
+            }
+            ui.sidebar_phase.set_text(phase_label(phase));
+            ui.sidebar_phase_dot
+                .setFillColor(&phase_dot_color(palette, phase).color());
+        }
+        drop(session);
+    }
+
     fn appearance_restyle(&self) {
         let palette = theme::palette();
         if let Some(ui) = self.ivars().ui.borrow().as_ref() {
@@ -2920,16 +3022,13 @@ impl SettingsWindowController {
         }
         gate::trace_mark("attach_ensured");
         {
-            // A click can beat the idle layout queue. Finish that pane's layout now so the
-            // first unhide is not a half-laid-out subtree.
-            let mut guard = self.ivars().ui.borrow_mut();
-            if let Some(ui) = guard.as_mut()
+            let ui = self.ivars().ui.borrow();
+            if let Some(ui) = ui.as_ref()
                 && !ui.pane_laid_out[index]
-                && let Some(scroll) = ui.scrolls[index].clone()
             {
-                scroll.layoutSubtreeIfNeeded();
-                ui.pane_laid_out[index] = true;
-                ui.pane_layout.retain(|&queued| queued != index);
+                // The switch turn only toggles visibility. An early click must not force a
+                // layout here; the post-switch turn finishes it after the frame commits.
+                session_log::log(&format!("switch unlaid index={index}"));
             }
         }
         {
@@ -3039,11 +3138,6 @@ impl SettingsWindowController {
         let Some(tab) = tab_from_index(index) else {
             return;
         };
-        if tab == SettingsTab::MediaAndCalendar
-            && let Some(recheck) = self.ivars().on_recheck_calendar.borrow().as_ref()
-        {
-            recheck();
-        }
         let now = self.now();
         let presampled = tab == SettingsTab::MemoryAndPerformance
             && self
@@ -3087,20 +3181,11 @@ impl SettingsWindowController {
         gate::trace_mark("switch_row");
         self.install_focus_chain(index);
         gate::trace_mark("switch_focus");
-        // The prewarm already painted these exact labels while the pane was hidden. Re-applying
-        // the same snapshot on the switch turn rasterised new glyphs inside the first CA commit
-        // (10-17 ms under load). Keep the cached labels for this frame; the settle sample
-        // updates them on its normal deadline.
-        if index == 2 {
-            self.ivars().skip_memory_update_once.set(true);
-        }
-        self.apply_snapshot();
-        self.ivars().skip_memory_update_once.set(false);
-        if index == 2 {
-            // Refresh after the switch frame. The predisplayed labels are shown first, then
-            // the current sample is drawn outside the click-to-frame window.
-            self.schedule_memory_refresh();
-        }
+        // Invariant: the switch turn only toggles visibility of an already laid-out and
+        // pre-displayed pane. No snapshot/label application and no telemetry work here; the
+        // post-switch turn applies the current values after this turn's frame commits.
+        self.ivars().pending_switch.set(index);
+        self.schedule_selector_after(sel!(postSwitchApply:), 1);
         gate::trace_mark("switch_snapshot");
         self.publish_status();
         self.schedule_timer();
@@ -3352,6 +3437,15 @@ impl SettingsWindowController {
         gate::trace_mark("show_ordered");
         window.displayIfNeeded();
         gate::trace_mark("show_displayed");
+        let initial_pane = self.ivars().ui.borrow().as_ref().map(|ui| ui.pane);
+        if let Some(pane) = initial_pane
+            && pane < 3
+            && let Some(ui) = self.ivars().ui.borrow_mut().as_mut()
+        {
+            // The initial pane is visible and drawn by the first frame; mark it so the
+            // predisplay loop does not treat it as unfinished.
+            ui.predisplayed[pane] = true;
+        }
         if focused && !qa {
             // Making the panel key is a WindowServer round-trip (~5 ms measured). Order it
             // front and display first, then key it on the next run-loop turn so the visible

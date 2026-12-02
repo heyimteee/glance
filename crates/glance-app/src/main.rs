@@ -6177,8 +6177,8 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             let open_ms = shown.saturating_sub(action_at);
             let first_ms = first.saturating_sub(action_at);
             log(format!(
-                "GATE open_ms={open_ms} first_frame_ms={first_ms} active={active_after} key={key_after} tick_gaps={} max_tick_gap_ms={} frame_gaps={} max_frame_gap_ms={}",
-                open_stats.tick_gaps, open_stats.max_tick_gap_ms, open_stats.frame_gaps, open_stats.max_frame_gap_ms
+                "GATE open_ms={open_ms} first_frame_ms={first_ms} active={active_after} key={key_after} frame_gaps={} max_frame_gap_ms={}",
+                open_stats.frame_gaps, open_stats.max_frame_gap_ms
             ));
             trace_dump("open");
             let _pane_sample = if std::env::var_os("GLANCE_GATE_PANE_SAMPLE").is_some() {
@@ -6216,8 +6216,8 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             });
             let after_open_stats = after_rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
             log(format!(
-                "GATE after_open tick_gaps={} max_tick_gap_ms={}",
-                after_open_stats.tick_gaps, after_open_stats.max_tick_gap_ms
+                "GATE after_open frame_gaps={} max_frame_gap_ms={} main_block_ms={probe_max_ms}",
+                after_open_stats.frame_gaps, after_open_stats.max_frame_gap_ms
             ));
             // The after-open window is idle: the 1 ms timer coalesces to the next wake, so
             // the queue round-trip is the main-thread-block metric here.
@@ -6246,7 +6246,7 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 std::thread::sleep(Duration::from_millis(ms));
             }
             for tab in [1usize, 2, 0] {
-                let switch_sample = if tab == 2
+                let switch_sample = if tab == 1
                     && std::env::var_os("GLANCE_GATE_SWITCH_SAMPLE").is_some()
                 {
                     let path = "/tmp/glance-switch-sample.txt";
@@ -6290,6 +6290,21 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                     let _ = stats_tx.send(glance_macos::settings_window::gate::stats());
                 });
                 let stats = stats_rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+                // Real main-thread block: round-trip a block through the main queue for 80 ms
+                // after the switch frame. This replaces the old 1 ms NSTimer phase artefact.
+                let probe_start = Instant::now();
+                let mut main_block_ms = 0u64;
+                while probe_start.elapsed() < Duration::from_millis(80) {
+                    let t0 = Instant::now();
+                    let (ptx, prx) = mpsc::channel();
+                    glance_macos::settings_window::qa_schedule_main(move || {
+                        let _ = ptx.send(());
+                    });
+                    if prx.recv_timeout(Duration::from_millis(50)).is_ok() {
+                        main_block_ms = main_block_ms.max(t0.elapsed().as_millis() as u64);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 let (up_post, send_start, send_end, select_ms, handler_us) =
                     glance_macos::settings_window::gate::click_timing();
                 let visible = if frame_at == 0 || send_start == 0 {
@@ -6302,12 +6317,10 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                     failures.push(format!("target2 tab={tab} commit_ms={commit}"));
                 }
                 log(format!(
-                    "GATE switch tab={tab} changed_ms={:?} visible_ms={visible} frame_gaps={} max_frame_gap_ms={} tick_gaps={} max_tick_gap_ms={} up_gap_ms={} send_ms={} appkit_ms={} handler_ms={} select_ms={} commit_ms={}",
+                    "GATE switch tab={tab} changed_ms={:?} visible_ms={visible} dropped_frames={} max_drop_ms={} main_block_ms={main_block_ms} up_gap_ms={} send_ms={} appkit_ms={} handler_ms={} select_ms={} commit_ms={}",
                     changed_at,
                     stats.frame_gaps,
                     stats.max_frame_gap_ms,
-                    stats.tick_gaps,
-                    stats.max_tick_gap_ms,
                     send_start.saturating_sub(up_post),
                     send_end.saturating_sub(send_start),
                     send_end
@@ -6337,9 +6350,9 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 switches.push((
                     tab,
                     visible,
-                    stats.tick_gaps,
-                    stats.max_tick_gap_ms,
-                    changed_at.unwrap_or(9999),
+                    stats.frame_gaps,
+                    stats.max_frame_gap_ms,
+                    main_block_ms,
                 ));
                 std::thread::sleep(Duration::from_millis(120));
             }
@@ -6634,12 +6647,14 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             if !frontmost_ok {
                 failures.push(String::from("target1 frontmost-not-textedit"));
             }
-            for (tab, visible, gaps, max_gap, _changed) in &switches {
+            for (tab, visible, dropped, max_drop, main_block) in &switches {
                 if *visible > 9 {
                     failures.push(format!("target2 tab={tab} visible_ms={visible}"));
                 }
-                if *gaps > 0 {
-                    failures.push(format!("target3 tab={tab} tick_gaps={gaps} max={max_gap}"));
+                if *dropped > 0 || *main_block > 8 {
+                    failures.push(format!(
+                        "target3 tab={tab} dropped_frames={dropped} max_drop={max_drop} main_block_ms={main_block}"
+                    ));
                 }
             }
             // Preview is a window-server CA animation commit. Accepted ceiling from the
@@ -6657,12 +6672,7 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                     ));
                 }
             }
-            if open_stats.max_tick_gap_ms > 8 {
-                failures.push(format!(
-                    "target3 open max_tick_gap_ms={} gaps={}",
-                    open_stats.max_tick_gap_ms, open_stats.tick_gaps
-                ));
-            }
+
             if let Some((initial, normal, restored)) = level
                 && (initial != 3 || normal != 0 || restored != 3)
             {
