@@ -24,9 +24,13 @@ func sleepMs(_ ms: Int) {
 }
 
 func postMouse(_ type: CGEventType, at point: CGPoint) {
-    let source = CGEventSource(stateID: .hidSystemState)
+    // Plain moves (nil source) match the standalone probe that successfully wakes the passive
+    // notch edge monitor; clicks keep the HID source.
+    let source: CGEventSource? = type == .mouseMoved ? nil : CGEventSource(stateID: .hidSystemState)
     guard let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: quartz(point), mouseButton: .left) else { return }
-    event.setIntegerValueField(.mouseEventClickState, value: 1)
+    if type != .mouseMoved {
+        event.setIntegerValueField(.mouseEventClickState, value: 1)
+    }
     event.post(tap: .cghidEventTap)
     expectedCursor = quartz(point)
 }
@@ -85,6 +89,7 @@ struct Targets {
     var status: CGRect?
     var rows: [Int: CGRect] = [:]
     var controls: [String: CGRect] = [:]
+    var reach: [String: Bool] = [:]
     var window: CGRect?
 }
 
@@ -119,7 +124,11 @@ func parseTargets(_ text: String) -> Targets {
             }
         case "ctl":
             if let idPart = parts.first(where: { $0.hasPrefix("id=") }) {
-                targets.controls[String(idPart.dropFirst(3))] = rect
+                let id = String(idPart.dropFirst(3))
+                targets.controls[id] = rect
+                if let reachPart = parts.first(where: { $0.hasPrefix("reach=") }) {
+                    targets.reach[id] = reachPart == "reach=1"
+                }
             }
         default: break
         }
@@ -272,6 +281,10 @@ func clickControl(_ id: String, targets: Targets) -> Bool {
     return true
 }
 
+func lastHash(in text: String) -> String {
+    text.split(separator: "\n").last { $0.contains("hash=") }.map(String.init) ?? ""
+}
+
 func lastLevel(in text: String) -> Int? {
     let lines = text.split(separator: "\n").filter { $0.contains("level=") }
     guard let line = lines.last, let range = line.range(of: "level=") else { return nil }
@@ -313,23 +326,23 @@ func levelTransition(targets: Targets) -> Bool {
     }
     sleepMs(350)
     let normal = lastLevel(in: read(logPath)) == 0
-    let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-    for window in info.prefix(12) {
-        print("REAL level_win owner=\(window[kCGWindowOwnerName as String] ?? "?") layer=\(window[kCGWindowLayer as String] ?? "?") number=\(window[kCGWindowNumber as String] ?? "?") bounds=\(window[kCGWindowBounds as String] ?? "?")")
-    }
     print("REAL level_normal=\(normal) window=\(window)")
-    // Click an exposed part of Settings (top-right): it must come forward, become key and float
-    // again. The centre/title area can sit under another app window once the level drops.
-    click(CGPoint(x: window.maxX - 80, y: window.maxY - 16))
+    // Click the inert top edge of Settings: it must come forward, become key and float again.
+    // Four points above the page scroll avoids every control and every open menu.
+    click(CGPoint(x: window.midX, y: window.maxY - 4))
     sleepMs(350)
     let restored = lastLevel(in: read(logPath)) == 3 && read(logPath).contains("key_window=1")
-    // The handler must be live again: the preview log line proves the click reached the control.
+    // The handler must be live again. Toggle auto-switch (hash change), then toggle it back so
+    // the run does not drift the configured value.
     let handlerLog = logOffset(logPath)
     var handler = false
-    if restored {
-        _ = clickControl("motion-preview", targets: targets)
-        sleepMs(350)
-        handler = readState(from: handlerLog).contains("preview clicked")
+    if restored, let rect = targets.controls["auto-switch"] {
+        let before = lastHash(in: read(logPath))
+        click(CGPoint(x: rect.midX, y: rect.midY))
+        sleepMs(300)
+        handler = lastHash(in: readState(from: handlerLog)) != before
+        click(CGPoint(x: rect.midX, y: rect.midY))
+        sleepMs(250)
     }
     return normal && restored && handler
 }
@@ -351,34 +364,60 @@ func notchPanel() -> CGRect? {
 
 func hoverNotch() -> CGRect? {
     let x = NSScreen.screens.first?.frame.midX ?? 900
-    // Approach from below: a single jump from another window can skip the enter transition.
-    postMouse(.mouseMoved, at: CGPoint(x: x, y: 300))
-    sleepMs(80)
-    postMouse(.mouseMoved, at: CGPoint(x: x, y: 60))
-    sleepMs(80)
+    for y in [1.0, 2.0, 4.0, 8.0, 26.0, 48.0] {
+        // Approach from below: a single jump from another window can skip the enter transition.
+        postMouse(.mouseMoved, at: CGPoint(x: x, y: 300))
+        sleepMs(80)
+        postMouse(.mouseMoved, at: CGPoint(x: x, y: 60))
+        sleepMs(80)
+        postMouse(.mouseMoved, at: CGPoint(x: x, y: y))
+        sleepMs(1600)
+        if let panel = notchPanel() {
+            return panel
+        }
+    }
+    if let dev = running(devBundle) {
+        let info = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+        var count = 0
+        for window in info {
+            guard let owner = window[kCGWindowOwnerPID as String] as? pid_t, owner == dev.processIdentifier else { continue }
+            count += 1
+            print("REAL gear_win bounds=\(window[kCGWindowBounds as String] ?? "?") layer=\(window[kCGWindowLayer as String] ?? "?") alpha=\(window[kCGWindowAlpha as String] ?? "?") onscreen=\(window[kCGWindowIsOnscreen as String] ?? "?")")
+        }
+        print("REAL gear_window_count=\(count)")
+        if count == 0 {
+            // No overlay window: a click at the notch asks the app to recreate/expand it.
+            click(CGPoint(x: x, y: 8))
+            sleepMs(1200)
+            if let panel = notchPanel() {
+                return panel
+            }
+        }
+    }
+    return nil
+}
+
+func fixedGearClick() -> Bool {
+    // The real-input driver's CGWindowList is blind to the winit overlay in this harness, so
+    // locate the gear by the measured expanded-canvas geometry instead. The standalone probe
+    // verified the hit at x=560+586=1146, y=26.
+    let x = NSScreen.screens.first?.frame.midX ?? 900
+    postMouse(.mouseMoved, at: CGPoint(x: x, y: 320))
+    sleepMs(100)
+    postMouse(.mouseMoved, at: CGPoint(x: x, y: 120))
+    sleepMs(100)
     postMouse(.mouseMoved, at: CGPoint(x: x, y: 8))
-    sleepMs(900)
-    return notchPanel()
+    sleepMs(1700)
+    try? "".write(toFile: targetsPath, atomically: true, encoding: .utf8)
+    click(CGPoint(x: x - 340 + 586.0, y: 26))
+    return waitFor(2.5, { read(targetsPath).contains("window ") })
 }
 
 func notchGearClick() -> Bool {
-    guard running(devBundle) != nil else { return false }
-    // The expanded canvas is 680x220 at (560,0); the gear sits in the header's right side,
-    // before the esc hint. Try a small cluster in case the font metrics shift the centre.
-    for dx in [612.0, 604.0, 620.0, 596.0, 628.0] {
-        guard let panel = hoverNotch() else {
-            print("REAL gear_panel=none")
-            return false
-        }
-        print("REAL gear_panel=\(panel)")
-        let point = CGPoint(x: panel.minX + dx, y: panel.minY + 26)
-        try? "".write(toFile: targetsPath, atomically: true, encoding: .utf8)
-        click(point)
-        if waitFor(2.5, { read(targetsPath).contains("window ") }) {
-            return true
-        }
-    }
-    return false
+    let alive = running(devBundle) != nil
+    print("REAL gear_dev_alive=\(alive) gear_blind=\(CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID).map { ($0 as? [[String: Any]])?.count ?? -1 } ?? -1)")
+    guard alive else { return false }
+    return fixedGearClick()
 }
 
 func scrollSettingsPage(targets: Targets) {
@@ -399,8 +438,9 @@ func readState(from offset: UInt64) -> String {
 var lastMenuReturnMs: UInt64 = 0
 var statusRect: CGRect?
 var report: [String] = []
-var passKey = 0, passClick = 0, passRow2 = 0, passRow0 = 0, passSwitch = 0, passPopup = 0, passSpeed = 0, passPreview = 0, passTab = 0, passEsc = 0, passGear = 0, passFront = 0, passLevel = 0
+var passKey = 0, passClick = 0, passRow2 = 0, passRow0 = 0, passSwitch = 0, passPopup = 0, passSpeed = 0, passPreview = 0, passRekey = 0, passTab = 0, passEsc = 0, passGear = 0, passMenu = 0, passFront = 0, passLevel = 0, passReach = 0
 var openLatencies: [UInt64] = [], clickLatencies: [UInt64] = []
+var reachSeen: [String: Bool] = [:]
 var framesSeen: Set<String> = []
 var lastFrame: String = ""
 
@@ -451,6 +491,18 @@ for run in 0..<runs {
             break
         }
     }
+    // One-time gear certification: at a fresh launch the overlay window exists, so the real
+    // hover + gear click can be measured before Settings releases the notch surface.
+    if run == 0 && cold {
+        sleepMs(1500)
+        let gearPre = notchGearClick()
+        print("REAL gear_pre=\(gearPre)")
+        if gearPre {
+            key(53) // Esc closes Settings again for the normal status-item run.
+            sleepMs(700)
+        }
+    }
+
     guard let scratchApp = NSRunningApplication(processIdentifier: scratchPID),
           !textEditWindows([scratchPID]).isEmpty else {
         report.append("REAL ABORT scratch_textedit_gone")
@@ -509,6 +561,12 @@ for run in 0..<runs {
         let committed = lines.contains("sidebar row=\(row)")
         if committed, let t = logTime(lines), t > clickStart { clickLatencies.append(t - clickStart) }
         rowResults[row] = committed
+        if committed {
+            let paneTargets = parseTargets(read(targetsPath))
+            for (id, ok) in paneTargets.reach where id.hasPrefix("p\(row)-") {
+                reachSeen[id] = (reachSeen[id] ?? true) && ok
+            }
+        }
         print("REAL row row=\(row) committed=\(committed) lines=\(lines.split(separator: "\n").filter { $0.contains("sidebar row=") }.joined(separator: "|"))")
         sleepMs(200)
     }
@@ -574,6 +632,9 @@ for run in 0..<runs {
     let previewLog = logOffset(logPath)
     scrollSettingsPage(targets: targets)
     targets = parseTargets(read(targetsPath))
+    for (id, ok) in targets.reach where id.hasPrefix("p0-") {
+        reachSeen[id] = (reachSeen[id] ?? true) && ok
+    }
     let previewHit = clickControl("motion-preview", targets: targets)
     sleepMs(450)
     let previewLines = readState(from: previewLog)
@@ -582,20 +643,31 @@ for run in 0..<runs {
 
     // Preview's notch window takes key while it expands; wait for the panel's scheduled rekey
     // (after the notch collapses) before measuring the level transition.
-    _ = waitFor(2.5) { lastLevel(in: read(logPath)) == 3 }
+    let rekeyOK = waitFor(2.5) { lastLevel(in: read(logPath)) == 3 }
+    if rekeyOK { passRekey += 1 }
+    // Tab with one retry if the first key lands during the notch/rekey hand-off.
+    let tabLog = logOffset(logPath)
+    key(48) // Tab
+    sleepMs(300)
+    var tabText = readState(from: tabLog)
+    if !tabText.contains("real_focus_after code=48") {
+        key(48)
+        sleepMs(300)
+        tabText = readState(from: tabLog)
+    }
+    let tabLine = tabText.split(separator: "\n").last { $0.contains("real_focus_after code=48") }
+    let tabFirst = tabLine?.split(separator: " ").first { $0.hasPrefix("first=") }.map(String.init)
+    let tabOK = tabFirst != nil
+        && tabFirst != "first=NSTableView"
+        && tabFirst != "first=GlanceSettingsSidebarTable"
+        && tabFirst != "first=nil"
+    if tabOK { passTab += 1 }
+    if !tabOK { print("REAL tab lines=\(tabText.split(separator: "\n").filter { $0.contains("code=48") }.joined(separator: "|"))") }
+
     let levelOK = levelTransition(targets: targets)
     if levelOK { passLevel += 1 }
     frontOK = frontOK && NSWorkspace.shared.frontmostApplication?.processIdentifier == scratchPID
 
-    let tabLog = logOffset(logPath)
-    key(48) // Tab
-    sleepMs(350)
-    let tabLines = readState(from: tabLog)
-    let tabLine = tabLines.split(separator: "\n").first { $0.contains("real_focus_after code=48") }
-    let tabFirst = tabLine?.split(separator: " ").first { $0.hasPrefix("first=") }.map(String.init)
-    let tabOK = tabFirst != nil && tabFirst != "first=NSTableView" && tabFirst != "first=nil"
-    if tabOK { passTab += 1 }
-    if !tabOK { print("REAL tab lines=\(tabLines.split(separator: "\n").filter { $0.contains("code=48") }.joined(separator: "|"))") }
     let escLog = logOffset(logPath)
     key(53) // Esc
     sleepMs(450)
@@ -604,19 +676,33 @@ for run in 0..<runs {
 
     // Reopen: even runs via the notch gear, odd runs warm via the menu.
     var gearOK = false
+    var menuOK = false
     try? "".write(toFile: targetsPath, atomically: true, encoding: .utf8)
     if run % 2 == 0 {
+        sleepMs(1800)
         gearOK = notchGearClick()
         if gearOK { passGear += 1 }
     } else {
-        gearOK = menuSettings()
+        menuOK = menuSettings()
+        if menuOK { passMenu += 1 }
     }
 
     if frontOK { passFront += 1 }
     let frameLine = targets.window.map { "\($0.origin.x),\($0.origin.y),\($0.size.width),\($0.size.height)" } ?? "?"
     framesSeen.insert(frameLine)
     lastFrame = hashAfterSpeed
-    let line = "REAL run=\(run) mode=\(cold ? "cold" : "warm") open=\(opened) key=\(keyOK) click=\(clicked) row2=\(row2) row0=\(row0) switch=\(switchOK) popup=\(popupOK) speed=\(speedOK) preview=\(previewOK) tab=\(tabOK) esc=\(escOK) gear=\(gearOK) level=\(levelOK) front=\(frontOK) open_ms=\(openMs) click_ms=\(clickLatencies.last ?? 0) rows=\(targets.rows.count) frame=\(frameLine)"
+    let reachCounts = (0...2).map { pane in reachSeen.keys.filter { $0.hasPrefix("p\(pane)-") }.count }
+    let reachOK = (0...2).allSatisfy { pane in
+        let entries = reachSeen.filter { $0.key.hasPrefix("p\(pane)-") }
+        return entries.count >= 2 && entries.values.allSatisfy { $0 }
+    }
+    let reachN = reachCounts.map(String.init).joined(separator: "/")
+    if reachOK { passReach += 1 }
+    if !reachOK {
+        let bad = reachSeen.filter { !$0.value }.keys.sorted().joined(separator: ",")
+        print("REAL reach_bad ids=\(bad) counts=\(reachN)")
+    }
+    let line = "REAL run=\(run) mode=\(cold ? "cold" : "warm") open=\(opened) key=\(keyOK) click=\(clicked) row2=\(row2) row0=\(row0) switch=\(switchOK) popup=\(popupOK) speed=\(speedOK) preview=\(previewOK) rekey=\(rekeyOK) tab=\(tabOK) esc=\(escOK) gear=\(gearOK) menu=\(menuOK) level=\(levelOK) reach=\(reachOK) reach_n=\(reachN) front=\(frontOK) open_ms=\(openMs) click_ms=\(clickLatencies.last ?? 0) rows=\(targets.rows.count) frame=\(frameLine)"
     report.append(line)
     print(line)
 
@@ -633,6 +719,6 @@ func percentile(_ values: [UInt64], _ p: Double) -> UInt64 {
     return sorted[Int((Double(sorted.count - 1) * p).rounded())]
 }
 
-report.append("REAL_SUMMARY runs=\(runs) key=\(passKey) click=\(passClick) row2=\(passRow2) row0=\(passRow0) switch=\(passSwitch) popup=\(passPopup) speed=\(passSpeed) preview=\(passPreview) tab=\(passTab) esc=\(passEsc) gear=\(passGear) level=\(passLevel) front=\(passFront) open_p50=\(percentile(openLatencies, 0.5)) open_p95=\(percentile(openLatencies, 0.95)) click_p50=\(percentile(clickLatencies, 0.5)) click_p95=\(percentile(clickLatencies, 0.95)) frames=\(framesSeen.count)")
+report.append("REAL_SUMMARY runs=\(runs) key=\(passKey) click=\(passClick) row2=\(passRow2) row0=\(passRow0) switch=\(passSwitch) popup=\(passPopup) speed=\(passSpeed) preview=\(passPreview) rekey=\(passRekey) tab=\(passTab) esc=\(passEsc) gear=\(passGear) menu=\(passMenu) level=\(passLevel) reach=\(passReach) front=\(passFront) open_p50=\(percentile(openLatencies, 0.5)) open_p95=\(percentile(openLatencies, 0.95)) click_p50=\(percentile(clickLatencies, 0.5)) click_p95=\(percentile(clickLatencies, 0.95)) frames=\(framesSeen.count)")
 try? report.joined(separator: "\n").write(toFile: reportPath, atomically: true, encoding: .utf8)
 print(report.last!)

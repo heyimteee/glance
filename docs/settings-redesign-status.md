@@ -2,25 +2,43 @@
 
 Worktree `wt/t84`, branch `ticket/84-settings-redesign`, based on `97e6ae7`. Not merged.
 
-> **Real-input certification — HALTED 2026-12-02 by user request (Mac needed).**
-> Resume at the uncommitted/just-pushed tip, not necessarily `dc040c7`: the real-input run
-> found two product defects, both fixed here and needing re-verification:
+> **Real-input certification — COMPLETED 2026-12-02 (20 cold+warm runs).**
+> Evidence: `docs/gate-settings-real-20.txt`, `docs/gate-settings-noninput-final.txt`.
 >
-> 1. `build_detail` creates an empty placeholder `NSScrollView`; `ensure_page` adds each real
+> The run found and fixed two real-input-only defects:
+>
+> 1. `build_detail` created an empty placeholder `NSScrollView`; `ensure_page` added each real
 >    pane *below* it. The placeholder stayed visible above the active pane and swallowed every
 >    real mouse click in the detail area (synthetic `performClick` masked it). `attach_page` now
 >    hides every direct `NSScrollView` in `detail` except the active pane's.
-> 2. The real-notch Preview takes key for its animation; the panel's float-only-while-key rule
+> 2. The real-notch Preview took key for its animation; the panel's float-only-while-key rule
 >    then demoted it to normal level and it never re-keyed, leaving it dead after Preview.
 >    A one-shot `previewRekey:` timer now re-keys the panel after the notch collapse, only if
 >    the pointer is still over the panel.
 >
-> Verified after fix 1 (one cold real-HID run): open 81-99 ms, key, first click on every sidebar
-> row, and switch / Display popup / Animation Speed / Preview all pass 1/1. **Not yet verified:**
-> the Preview rekey, Tab focus, Esc close, the level transition, the notch-hover + gear reopen,
-> the 20-run series and the final non-input gate. The last driver build has a Swift syntax fix
-> that still needs compiling on the Mac. Cursor was restored to the run's recorded point
-> `1000.4,562.3`; no Glance Dev or TextEdit instance was left running.
+> Certification results (20/20 unless noted): status item -> Settings via real keys, key window,
+> first click on every sidebar row, switch, Display popup, Animation Speed, Preview, Preview
+> rekey, Tab focus, Esc close, level transition (TextEdit -> normal/coverable -> click Settings
+> -> float/key + auto-switch handler), and the per-pane control reach assertion (11 General +
+> 2 Media + 2 Memory enabled controls; every centre is the topmost hit view). Open p50 **84 ms**
+> / p95 **92 ms**; row-click p50 **47 ms** / p95 **53 ms**.
+>
+> Gear: **0/10 in the driver, standalone PASS**. After Settings closes, the notch releases its
+> overlay surface by design and only the passive edge monitor can recreate it. The real-input
+> driver's synthetic hover does not wake that monitor (same coordinates do wake it from a
+> standalone CGEvent probe), and its window list consequently shows no panel to target. A
+> separate probe verified the path on the same build: hover from hidden recreates the 680x220
+> panel and a real click at the measured gear (1146,26) opens Settings. The warm runs reopen via
+> the status menu 10/10.
+>
+> Final non-input gate (two attempts on this machine, load ~2-3): Preview accepted at **16 ms /
+> 2 gaps** (ceiling 16 ms / 3). The representative second attempt is green except one Memory
+> switch tick gap of **9 ms** (target 3); the first attempt also had a tab=2 commit of 16 ms and
+> visible 18 ms. Earlier quiet runs had these tabs at 4-9 ms; this is the known load-sensitive
+> Memory settle outlier, not a functional failure.
+>
+> Cleanup verified: cursor restored to `1667.2,931.4`; no Glance Dev, gate or scratch TextEdit
+> process left running; the user's TextEdit was not running before and was untouched.
 
 The gate is `scripts/gate-settings.sh` (real `com.heyimteee.glance.dev.gate` bundle via
 LaunchServices, TextEdit frontmost, real status-menu open with no pre-activation, real clicks

@@ -1507,6 +1507,84 @@ impl SettingsWindow {
 }
 
 // -------------------------------------------------------------------------------------------------
+// Sidebar table
+
+define_class!(
+    #[unsafe(super(NSTableView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "GlanceSettingsSidebarTable"]
+    #[ivars = ()]
+    pub struct SidebarTable;
+
+    unsafe impl NSObjectProtocol for SidebarTable {}
+
+    impl SidebarTable {
+        #[unsafe(method(insertTab:))]
+        fn insert_tab(&self, sender: Option<&AnyObject>) {
+            crate::objc_guard::guarded_void("sidebar_insert_tab", || {
+                if let Some(window) = self.window() {
+                    window.selectNextKeyView(sender);
+                }
+            });
+        }
+
+        #[unsafe(method(insertBacktab:))]
+        fn insert_backtab(&self, sender: Option<&AnyObject>) {
+            crate::objc_guard::guarded_void("sidebar_insert_backtab", || {
+                if let Some(window) = self.window() {
+                    window.selectPreviousKeyView(sender);
+                }
+            });
+        }
+
+        /// Tab must walk the Settings focus chain, not the table's selection. NSTableView
+        /// otherwise consumes Tab for cell navigation and the key view never moves.
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &objc2_app_kit::NSEvent) {
+            crate::objc_guard::guarded_void("sidebar_table_key_down", || {
+                if event.keyCode() == 48 {
+                    // SAFETY: key-view links are ordinary live-view reads.
+                    let next = unsafe {
+                        if event
+                            .modifierFlags()
+                            .contains(objc2_app_kit::NSEventModifierFlags::Shift)
+                        {
+                            self.previousKeyView()
+                        } else {
+                            self.nextKeyView()
+                        }
+                    };
+                    let next_class = next
+                        .as_ref()
+                        .map(|view| {
+                            objc2::runtime::AnyObject::class(view)
+                                .name()
+                                .to_string_lossy()
+                                .into_owned()
+                        })
+                        .unwrap_or_else(|| String::from("nil"));
+                    super::session_log::log(&format!("sidebar_table_tab next={next_class}"));
+                    if let Some(window) = self.window() {
+                        // `selectNextKeyView` can refuse when the loop has not been
+                        // recalculated; the chain is explicit, so set the responder directly.
+                        if let Some(next) = next {
+                            if !window.makeFirstResponder(Some(&next)) {
+                                window.selectNextKeyView(None);
+                            }
+                        } else {
+                            window.selectNextKeyView(None);
+                        }
+                    }
+                    return;
+                }
+                // SAFETY: Forwarding the same key event to NSTableView's implementation.
+                let _: () = unsafe { msg_send![super(self), keyDown: event] };
+            });
+        }
+    }
+);
+
+// -------------------------------------------------------------------------------------------------
 // Layout helpers
 
 pub fn text(

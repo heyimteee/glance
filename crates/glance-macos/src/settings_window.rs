@@ -23,10 +23,11 @@ use objc2::{
     ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationOptions, NSBox, NSColor, NSControlTextEditingDelegate,
-    NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSLayoutConstraintOrientation, NSMenu,
-    NSRunningApplication, NSScreen, NSScrollView, NSTableView, NSTableViewDataSource,
-    NSTableViewDelegate, NSTableViewSelectionHighlightStyle, NSTableViewStyle,
+    NSApplication, NSApplicationActivationOptions, NSBox, NSButton, NSColor, NSControl,
+    NSControlTextEditingDelegate, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
+    NSImageView, NSLayoutConstraintOrientation, NSMenu, NSPopUpButton, NSRunningApplication,
+    NSScreen, NSScrollView, NSTableView, NSTableViewDataSource, NSTableViewDelegate,
+    NSTableViewSelectionHighlightStyle, NSTableViewStyle, NSTextField,
     NSUserInterfaceItemIdentification, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
     NSWorkspace,
 };
@@ -1930,6 +1931,11 @@ impl SettingsWindowController {
         gate::trace_mark("table_begin");
         let mtm = MainThreadMarker::new().ok_or_else(|| String::from("not main thread"))?;
         let table = NSTableView::new(mtm);
+        // SAFETY: `SidebarTable` is a runtime subclass of NSTableView with no extra ivars, so
+        // swapping the class on the freshly created instance is layout-compatible.
+        unsafe {
+            AnyObject::set_class(&table, views::SidebarTable::class());
+        }
         views::set_identifier(&table, "sidebar");
         table.setStyle(NSTableViewStyle::Plain);
         table.setSelectionHighlightStyle(NSTableViewSelectionHighlightStyle::None);
@@ -4294,6 +4300,33 @@ pub fn write_real_input_targets() -> bool {
                 ));
             }
         }
+        // Permanent real-input assertion: every enabled control in the active pane must be the
+        // view a click at its centre actually reaches. The placeholder-scroll defect made the
+        // whole detail area hit the clip view instead, while synthetic performClick masked it.
+        let active = WINDOW.with(|slot| {
+            let guard = slot.try_borrow().ok()?;
+            let open = guard.as_ref()?;
+            let ui = open.controller.ivars().ui.try_borrow().ok()?;
+            let ui = ui.as_ref()?;
+            let clip = ui.page_scroll.contentView();
+            // SAFETY: the clip view is live; its bounds are ordinary geometry.
+            let visible: NSRect = unsafe {
+                msg_send![&*clip, convertRect: clip.bounds(), toView: std::ptr::null::<NSView>()]
+            };
+            Some((ui.pane, ui.pages[ui.pane].clone(), visible))
+        });
+        if let Some((pane, Some(page), visible)) = active {
+            let mut ordinal = 0;
+            collect_page_controls(
+                &page,
+                &content,
+                &window,
+                visible,
+                pane,
+                &mut ordinal,
+                &mut text,
+            );
+        }
     }
     // The real-input driver polls this file; write+rename so it never reads a truncated or
     /// half-written snapshot.
@@ -4781,6 +4814,79 @@ pub fn qa_capture(path: &str) -> bool {
 pub fn qa_open_display_menu_and_capture(path: &str) -> bool {
     let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
     controller.is_some_and(|controller| controller.qa_open_display_menu_and_capture(path))
+}
+
+fn is_same_or_descendant(view: &NSView, ancestor: &NSView) -> bool {
+    let mut cursor = unsafe { Retained::retain(view as *const NSView as *mut NSView) };
+    while let Some(node) = cursor {
+        if std::ptr::eq(&*node, ancestor) {
+            return true;
+        }
+        cursor = unsafe { node.superview() };
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_page_controls(
+    page: &NSView,
+    content: &NSView,
+    window: &NSWindow,
+    visible: NSRect,
+    pane: usize,
+    ordinal: &mut usize,
+    text: &mut String,
+) {
+    for sub in page.subviews().iter() {
+        // SAFETY: every view is live in this window; class checks are ordinary reads.
+        let is_control: bool = unsafe { msg_send![&*sub, isKindOfClass: NSControl::class()] };
+        let is_text: bool = unsafe { msg_send![&*sub, isKindOfClass: NSTextField::class()] };
+        let is_image: bool = unsafe { msg_send![&*sub, isKindOfClass: NSImageView::class()] };
+        // `isEnabled` is only on NSControl; ask it after the class check.
+        let enabled: bool = is_control && unsafe { msg_send![&*sub, isEnabled] };
+        if is_control && !is_text && !is_image && enabled && !sub.isHiddenOrHasHiddenAncestor() {
+            let bounds = sub.bounds();
+            if bounds.size.width >= 4.0 && bounds.size.height >= 4.0 {
+                // Stable ordinal across scroll positions, so the union of the top and scrolled
+                // snapshots maps each id to the same control.
+                let id = *ordinal;
+                *ordinal += 1;
+                // SAFETY: the control is live; geometry reads only.
+                let rect: NSRect = unsafe {
+                    msg_send![&*sub, convertRect: bounds, toView: std::ptr::null::<NSView>()]
+                };
+                let screen = window.convertRectToScreen(rect);
+                let point = NSPoint::new(
+                    rect.origin.x + rect.size.width / 2.0,
+                    rect.origin.y + rect.size.height / 2.0,
+                );
+                // Off-screen controls cannot be clicked without scrolling; the assertion is
+                // about controls the user can actually reach in the current scroll position.
+                let on_screen = point.x >= visible.origin.x + 2.0
+                    && point.x <= visible.origin.x + visible.size.width - 2.0
+                    && point.y >= visible.origin.y + 2.0
+                    && point.y <= visible.origin.y + visible.size.height - 2.0;
+                if on_screen {
+                    let reach = content
+                        .hitTest(point)
+                        .is_some_and(|hit| is_same_or_descendant(&hit, &sub));
+                    let class = objc2::runtime::AnyObject::class(&sub)
+                        .name()
+                        .to_string_lossy()
+                        .into_owned();
+                    text.push_str(&format!(
+                        "ctl id=p{pane}-c{id} x={:.1} y={:.1} w={:.1} h={:.1} reach={} cls={class}\n",
+                        screen.origin.x,
+                        screen.origin.y,
+                        screen.size.width,
+                        screen.size.height,
+                        u8::from(reach),
+                    ));
+                }
+            }
+        }
+        collect_page_controls(&sub, content, window, visible, pane, ordinal, text);
+    }
 }
 
 fn qa_find_view(view: &NSView, id: &str) -> Option<Retained<NSView>> {
