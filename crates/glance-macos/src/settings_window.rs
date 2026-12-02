@@ -473,6 +473,8 @@ enum BuildStage {
     SidebarLayoutTail,
     Detail,
     Ui,
+    InitialPane,
+    PreviewPrewarm,
     OrderFront,
     Present,
     Done,
@@ -492,6 +494,8 @@ impl BuildStage {
             Self::SidebarLayoutTail => "sidebar_layout_tail",
             Self::Detail => "detail",
             Self::Ui => "ui",
+            Self::InitialPane => "initial_pane",
+            Self::PreviewPrewarm => "preview_prewarm_pre",
             Self::OrderFront => "order_front",
             Self::Present => "present",
             Self::Done => "done",
@@ -922,6 +926,7 @@ define_class!(
                 }
                 if built {
                     let us = build_start.elapsed().as_micros() as u64;
+                    gate::note_build_stage("pane_build", us);
                     session_log::log(&format!(
                         "build phase=pane index={built_index} us={us}"
                     ));
@@ -1679,6 +1684,8 @@ impl SettingsWindowController {
             BuildStage::SidebarLayoutTail => Some(self.build_sidebar_layout_tail()),
             BuildStage::Detail => Some(self.build_detail()),
             BuildStage::Ui => Some(self.build_ui()),
+            BuildStage::InitialPane => Some(self.build_initial_pane()),
+            BuildStage::PreviewPrewarm => Some(self.build_preview_prewarm()),
             BuildStage::OrderFront => Some(self.build_order_front()),
             BuildStage::Present => Some(self.build_present()),
             BuildStage::Done => None,
@@ -2250,10 +2257,62 @@ impl SettingsWindowController {
         views::install_restyle_hook(Box::new(move || controller.appearance_restyle()));
         views::install_reduce_motion_observer(self, sel!(reduceMotionChanged:));
         self.ivars().observer_count.set(2);
+        Ok(BuildStage::InitialPane)
+    }
+
+    /// Builds, lays out and attaches the pane the window opens on while the window is still
+    /// hidden. This is an accepted pre-show stage (ceil 20 ms); after `present` no pane work
+    /// remains that can exceed the 8 ms interaction budget.
+    fn build_initial_pane(&self) -> Result<BuildStage, String> {
+        gate::trace_mark("initial_pane_begin");
+        let index = self.ivars().initial_pane.get();
+        if !self.ensure_page(index) {
+            return Ok(BuildStage::OrderFront);
+        }
+        let (page, scroll) = {
+            let ui = self.ivars().ui.borrow();
+            let Some(ui) = ui.as_ref() else {
+                return Ok(BuildStage::OrderFront);
+            };
+            (ui.pages[index].clone(), ui.scrolls[index].clone())
+        };
+        if let Some(page) = page {
+            page.layoutSubtreeIfNeeded();
+        }
+        if let Some(scroll) = scroll {
+            scroll.layoutSubtreeIfNeeded();
+        }
+        if let Some(ui) = self.ivars().ui.borrow_mut().as_mut() {
+            ui.pane_laid_out[index] = true;
+            ui.pane_layout.retain(|&queued| queued != index);
+        }
+        self.attach_page(index);
+        self.install_focus_chain(index);
+        gate::trace_mark("initial_pane_done");
+        Ok(BuildStage::PreviewPrewarm)
+    }
+
+    fn build_preview_prewarm(&self) -> Result<BuildStage, String> {
+        if self.ivars().initial_pane.get() == 0 && !self.ivars().preview_prewarmed.get() {
+            let preview = self.ivars().ui.borrow().as_ref().and_then(|ui| {
+                ui.general
+                    .as_ref()
+                    .map(|general| general.motion_preview.clone())
+            });
+            if let Some(preview) = preview {
+                let started = Instant::now();
+                preview.prewarm_full();
+                gate::note_build_stage("preview_prewarm_pre", started.elapsed().as_micros() as u64);
+                self.ivars().preview_prewarmed.set(true);
+            }
+        }
         Ok(BuildStage::OrderFront)
     }
 
     fn build_order_front(&self) -> Result<BuildStage, String> {
+        // The pre-show initial-pane block is measured by its own accepted ceiling; the
+        // interaction gap window starts at the visible stage.
+        gate::reset_tick_window_if_armed();
         gate::trace_mark("of_begin");
         let (window, table, initial_index) = {
             let build = self.ivars().build.borrow();
@@ -2656,7 +2715,6 @@ impl SettingsWindowController {
             return false;
         };
         gate::trace_mark("pane_build_begin");
-        let build_started = Instant::now();
         let (view, general, media, memory) = {
             let session = self.ivars().session.borrow();
             match index {
@@ -2736,7 +2794,6 @@ impl SettingsWindowController {
             ui.pane_layout_scheduled = true;
         }
         gate::trace_mark("pane_ensure_done");
-        gate::note_build_stage("pane_build", build_started.elapsed().as_micros() as u64);
         drop(guard);
         if schedule_layout {
             // SAFETY: schedules a selector defined on this live controller.

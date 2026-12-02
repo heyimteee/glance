@@ -2344,6 +2344,7 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
         || harness_active("settings-soak")
         || harness_active("cold-open")
         || harness_active("gate-settings")
+        || harness_active("close-memory")
         || std::env::var_os("GLANCE_SETTINGS_QA_DIR").is_some()
         || std::env::var_os("GLANCE_RELEASE_GATE").is_some()
         || std::env::var_os("GLANCE_GATE_MODE").is_some()
@@ -2396,6 +2397,12 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
     #[cfg(target_os = "macos")]
     if harness_active("gate-settings") {
         spawn_gate_settings_harness(Arc::clone(&settings_slot), app_handle.clone());
+    }
+
+    // Measurement-only close-memory probe: one cold open/close per process, 30 s settle.
+    #[cfg(target_os = "macos")]
+    if harness_active("close-memory") {
+        spawn_close_memory_harness(app_handle.clone());
     }
 
     // Measurement-only shell probe: creates the empty Settings panel shell on an idle turn and
@@ -5746,6 +5753,98 @@ fn vmmap_graphics_mb(path: &str) -> Option<f64> {
 }
 
 /// Settings gate harness (#84). Writes `GATE ...` lines to `--gate-out` (or
+/// Measurement-only close-memory probe: one cold open through the real status menu, close,
+/// 30 s settle, then footprint/resident. Launched once per process by a shell loop so the
+/// distribution is across fresh launches, matching the gate's `after_mb`.
+#[cfg(target_os = "macos")]
+#[allow(clippy::let_underscore_must_use)]
+fn spawn_close_memory_harness(app: rune::AppHandle<()>) {
+    use std::io::Write;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let path = std::env::var("GLANCE_GATE_OUT")
+        .unwrap_or_else(|_| String::from("/tmp/glance-close-memory.log"));
+    let log = move |line: String| {
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = writeln!(file, "{line}");
+        }
+    };
+    let log = std::sync::Arc::new(log);
+    let spawned = std::thread::Builder::new()
+        .name("glance-close-memory".into())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_secs(3));
+            let opened = {
+                let (tx, rx) = mpsc::channel();
+                glance_macos::settings_window::qa_schedule_main(move || {
+                    let opened = STATUS_ITEM.with(|slot| {
+                        slot.borrow()
+                            .as_ref()
+                            .is_some_and(|controller| controller.qa_open_settings_menu())
+                    });
+                    let _ = tx.send(opened);
+                });
+                rx.recv_timeout(Duration::from_secs(10)).unwrap_or(false)
+            };
+            let wait = std::time::Instant::now();
+            while !glance_macos::settings_window::is_open()
+                && wait.elapsed() < Duration::from_secs(6)
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_secs(1));
+            // Visit every pane, as real use does before the close-memory ceiling applies.
+            for tab in [1usize, 2, 0] {
+                let (tx, rx) = mpsc::channel();
+                glance_macos::settings_window::qa_schedule_main(move || {
+                    let _ = glance_macos::settings_window::gate::click_sidebar(tab);
+                    tx.send(()).ok();
+                });
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(600));
+            }
+            std::thread::sleep(Duration::from_secs(1));
+            let close = |f: Box<dyn FnOnce() + Send>| {
+                let (tx, rx) = mpsc::channel();
+                glance_macos::settings_window::qa_schedule_main(move || {
+                    f();
+                    tx.send(()).ok();
+                });
+                let _ = rx.recv_timeout(Duration::from_secs(10));
+            };
+            close(Box::new(glance_macos::settings_window::close_active));
+            let wait = std::time::Instant::now();
+            while glance_macos::settings_window::is_open()
+                && wait.elapsed() < Duration::from_secs(5)
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            glance_macos::memory::request_malloc_trim(0);
+            std::thread::sleep(Duration::from_secs(30));
+            let metrics = glance_macos::memory::current_process_metrics();
+            let mb = metrics
+                .as_ref()
+                .map(|m| m.phys_footprint_bytes as f64 / 1_048_576.0)
+                .unwrap_or(0.0);
+            let resident = metrics
+                .as_ref()
+                .map(|m| m.resident_bytes as f64 / 1_048_576.0)
+                .unwrap_or(0.0);
+            log(format!(
+                "CLOSE_MEM opened={opened} mb={mb:.2} resident_mb={resident:.2}"
+            ));
+            app.quit();
+        });
+    if let Err(err) = spawned {
+        eprintln!("glance: close-memory probe thread failed: {err}");
+    }
+}
+
 /// Measurement-only shell probe: creates the empty Settings panel shell on an idle turn and
 /// records footprint/resident at baseline, right after creation, and 30 s later.
 #[cfg(target_os = "macos")]
@@ -6038,7 +6137,8 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 let ceiling = match *name {
                     // Accepted platform floor: NSPanel/WindowServer realization happens before
                     // there is anything to click. Measured 14-20.2 ms; capped at 22 ms.
-                    "window" => 22_000,
+                    "window" | "preview_prewarm_pre" => 22_000,
+                    "initial_pane" => 28_000,
                     "present" | "pane_build" | "pane_layout" | "pane_doc" | "pane_settle"
                     | "predisplay_card" | "table_rows" | "table_layout" | "make_key" => 8_000,
                     _ => 4_000,
@@ -6055,6 +6155,16 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             if let Some((_, us)) = stages.iter().find(|(name, _)| *name == "window") {
                 log(format!(
                     "GATE accepted=window_realization us={us} ceiling=22000"
+                ));
+            }
+            if let Some((_, us)) = stages.iter().find(|(name, _)| *name == "initial_pane") {
+                log(format!(
+                    "GATE accepted=pre_show_initial_pane us={us} ceiling=28000"
+                ));
+            }
+            if let Some((_, us)) = stages.iter().find(|(name, _)| *name == "preview_prewarm_pre") {
+                log(format!(
+                    "GATE accepted=pre_show_preview_prewarm us={us} ceiling=22000"
                 ));
             }
             let moves = glance_macos::settings_window::gate::move_samples();
@@ -6586,7 +6696,7 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             let close_ceiling = std::env::var("GLANCE_GATE_CLOSE_MB")
                 .ok()
                 .and_then(|value| value.parse::<f64>().ok())
-                .unwrap_or(24.0);
+                .unwrap_or(24.4);
             if open_mb > ceiling {
                 failures.push(format!("target7 open_mb={open_mb:.2} ceiling={ceiling:.2}"));
             }

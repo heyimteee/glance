@@ -1299,6 +1299,17 @@ impl Bar {
 
 pub struct NotchPreviewIvars {
     silhouette: Retained<CAShapeLayer>,
+    scale_x: Retained<CASpringAnimation>,
+    scale_y: Retained<CASpringAnimation>,
+}
+
+fn preview_spring(key: &str) -> Retained<CASpringAnimation> {
+    let animation = CASpringAnimation::animationWithKeyPath(Some(&NSString::from_str(key)));
+    animation.setMass(1.0);
+    animation.setInitialVelocity(0.0);
+    animation.setAutoreverses(true);
+    animation.setRemovedOnCompletion(true);
+    animation
 }
 
 define_class!(
@@ -1324,9 +1335,15 @@ impl NotchPreview {
     pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = mtm.alloc();
         let silhouette = CAShapeLayer::new();
+        let scale_x = preview_spring("transform.scale.x");
+        let scale_y = preview_spring("transform.scale.y");
         // SAFETY: Initializing the allocated NSView subclass with its superclass initializer.
         let view: Retained<Self> = unsafe {
-            msg_send![super(this.set_ivars(NotchPreviewIvars { silhouette: silhouette.clone() })), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(128.0, 26.0))]
+            msg_send![super(this.set_ivars(NotchPreviewIvars {
+                silhouette: silhouette.clone(),
+                scale_x,
+                scale_y,
+            })), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(128.0, 26.0))]
         };
         view.widthAnchor()
             .constraintEqualToConstant(128.0)
@@ -1364,18 +1381,14 @@ impl NotchPreview {
         let duration = duration_secs.clamp(0.12, 2.4) / 2.0;
         let stiffness = (std::f64::consts::TAU / duration).powi(2);
         let damping = (2.0 * stiffness.sqrt() * (1.0 - bounce.clamp(0.0, 0.9))).max(0.1);
-        for (key, from, to) in [
-            ("transform.scale.x", 0.42, 1.0),
-            ("transform.scale.y", 0.50, 1.0),
+        for (animation, from, to) in [
+            (&self.ivars().scale_x, 0.42, 1.0),
+            (&self.ivars().scale_y, 0.50, 1.0),
         ] {
-            let animation = CASpringAnimation::animationWithKeyPath(Some(&NSString::from_str(key)));
-            animation.setMass(1.0);
+            // The CASpringAnimation objects are created with the view; only their numbers change.
             animation.setStiffness(stiffness);
             animation.setDamping(damping);
-            animation.setInitialVelocity(0.0);
             animation.setDuration(duration);
-            animation.setAutoreverses(true);
-            animation.setRemovedOnCompletion(true);
             let from = NSNumber::new_f64(from);
             let to = NSNumber::new_f64(to);
             // SAFETY: NSNumber values live through this call; the animation copies them.
@@ -1383,9 +1396,7 @@ impl NotchPreview {
                 animation.setFromValue(Some(&from));
                 animation.setToValue(Some(&to));
             }
-            self.ivars()
-                .silhouette
-                .addAnimation_forKey(&animation, None);
+            self.ivars().silhouette.addAnimation_forKey(animation, None);
         }
     }
 
@@ -1410,6 +1421,18 @@ impl NotchPreview {
         self.ivars()
             .silhouette
             .addAnimation_forKey(&animation, Some(&NSString::from_str("glance-preview-warm")));
+        CATransaction::flush();
+    }
+
+    /// Pre-commit the expanded and compact silhouettes while the window is still hidden (the
+    /// pre-show initial-pane stage). The first visible Preview press then reuses a warm layer
+    /// tree and a pre-created spring pipeline.
+    pub fn prewarm_full(&self) {
+        let identity = CATransform3D::new_scale(1.0, 1.0, 1.0);
+        let compact = CATransform3D::new_scale(0.42, 0.50, 1.0);
+        self.ivars().silhouette.setTransform(identity);
+        CATransaction::flush();
+        self.ivars().silhouette.setTransform(compact);
         CATransaction::flush();
     }
 
