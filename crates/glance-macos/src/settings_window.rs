@@ -563,6 +563,8 @@ struct ControllerIvars {
     preview_duration: Cell<f64>,
     preview_restore_key: Cell<bool>,
     preview_rekey_timer: RefCell<Option<Retained<NSTimer>>>,
+    skip_memory_update_once: Cell<bool>,
+    memory_refresh_timer: RefCell<Option<Retained<NSTimer>>>,
     observer_count: Cell<usize>,
     stress: RefCell<Option<QaStressState>>,
     stress_timer: RefCell<Option<Retained<NSTimer>>>,
@@ -1410,6 +1412,42 @@ self.schedule_selector_after(sel!(predisplayNextPane:), 20);
             });
         }
 
+        #[unsafe(method(memoryRefresh:))]
+        fn memory_refresh(&self, _timer: &NSTimer) {
+            crate::objc_guard::guarded_void("memory_refresh", || {
+                *self.ivars().memory_refresh_timer.borrow_mut() = None;
+                if !self.ivars().status.is_open() {
+                    return;
+                }
+                let pane = self
+                    .ivars()
+                    .ui
+                    .borrow()
+                    .as_ref()
+                    .map(|ui| ui.pane)
+                    .unwrap_or(0);
+                if pane != 2 {
+                    return;
+                }
+                let session = self.ivars().session.borrow();
+                let narrow = self
+                    .ivars()
+                    .ui
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|ui| ui.window.frame().size.width < 900.0);
+                gate::trace_mark("memory_update_begin");
+                let started = Instant::now();
+                if let Some(ui) = self.ivars().ui.borrow().as_ref()
+                    && let Some(memory) = ui.memory.as_ref()
+                {
+                    pages::update_memory(memory, &session, narrow);
+                }
+                gate::note_build_stage("memory_update", started.elapsed().as_micros() as u64);
+                gate::trace_mark("memory_update_end");
+            });
+        }
+
         #[unsafe(method(previewRekey:))]
         fn preview_rekey(&self, _timer: &NSTimer) {
             crate::objc_guard::guarded_void("preview_rekey", || {
@@ -1534,6 +1572,8 @@ impl SettingsWindowController {
             preview_duration: Cell::new(0.0),
             preview_restore_key: Cell::new(false),
             preview_rekey_timer: RefCell::new(None),
+            skip_memory_update_once: Cell::new(false),
+            memory_refresh_timer: RefCell::new(None),
             observer_count: Cell::new(0),
             stress: RefCell::new(None),
             stress_timer: RefCell::new(None),
@@ -2485,22 +2525,10 @@ impl SettingsWindowController {
         if changed {
             *self.ivars().last_memory_presentation.borrow_mut() = Some(presentation);
             self.publish_status();
-            let narrow = self
-                .ivars()
-                .ui
-                .borrow()
-                .as_ref()
-                .is_some_and(|ui| ui.window.frame().size.width < 900.0);
-            gate::trace_mark("memory_update_begin");
-            let started = Instant::now();
-            if let Some(ui) = self.ivars().ui.borrow().as_ref()
-                && let Some(memory) = ui.memory.as_ref()
-            {
-                let session = self.ivars().session.borrow();
-                pages::update_memory(memory, &session, narrow);
-            }
-            gate::note_build_stage("memory_update", started.elapsed().as_micros() as u64);
-            gate::trace_mark("memory_update_end");
+            // Never draw telemetry text on the sample/click turn: coalesce into the Memory
+            // refresh timer. A 2.5 s settle landing next to a switch was rasterising glyphs on
+            // the main thread and missing the next frame.
+            self.schedule_memory_refresh();
         }
         self.schedule_timer();
     }
@@ -2596,6 +2624,9 @@ impl SettingsWindowController {
                 .is_some_and(|ui| ui.window.isKeyWindow()),
         );
         if let Some(timer) = self.ivars().preview_timer.borrow_mut().take() {
+            views::timer_invalidate(&timer);
+        }
+        if let Some(timer) = self.ivars().memory_refresh_timer.borrow_mut().take() {
             views::timer_invalidate(&timer);
         }
         if let Some(timer) = self.ivars().preview_rekey_timer.borrow_mut().take() {
@@ -2713,7 +2744,9 @@ impl SettingsWindowController {
             if let Some(media) = ui.media.as_ref() {
                 pages::update_media(media, &session);
             }
-            if let Some(memory) = ui.memory.as_ref() {
+            if let Some(memory) = ui.memory.as_ref()
+                && !self.ivars().skip_memory_update_once.get()
+            {
                 pages::update_memory(memory, &session, ui.window.frame().size.width < 900.0);
             }
             ui.sidebar_phase.set_text(phase_label(phase));
@@ -2983,6 +3016,23 @@ impl SettingsWindowController {
         self.ivars().last_memory_prewarm.set(Some(Instant::now()));
     }
 
+    fn schedule_memory_refresh(&self) {
+        if let Some(timer) = self.ivars().memory_refresh_timer.borrow_mut().take() {
+            views::timer_invalidate(&timer);
+        }
+        // SAFETY: The target is this live controller and the selector is an `@objc` method.
+        let timer = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                0.2,
+                self,
+                sel!(memoryRefresh:),
+                None,
+                false,
+            )
+        };
+        *self.ivars().memory_refresh_timer.borrow_mut() = Some(timer);
+    }
+
     fn show_pane(&self, index: usize) {
         gate::trace_mark("switch_begin");
         let started = Instant::now();
@@ -3001,6 +3051,21 @@ impl SettingsWindowController {
                 .last_memory_prewarm
                 .get()
                 .is_some_and(|at| at.elapsed() < Duration::from_secs(10));
+        // Signposts for the first-Memory-switch variance: pre-state at the click and the next
+        // display-link frame after the handler. Attribution only; no behaviour change.
+        let memory_before = if index == 2 && session_log::enabled() {
+            let ui = self.ivars().ui.borrow();
+            ui.as_ref().map(|ui| {
+                (
+                    ui.pane_laid_out[2],
+                    ui.predisplayed[2],
+                    ui.predisplay_in_flight,
+                    gate::stats(),
+                )
+            })
+        } else {
+            None
+        };
         if presampled {
             self.ivars()
                 .session
@@ -3022,12 +3087,50 @@ impl SettingsWindowController {
         gate::trace_mark("switch_row");
         self.install_focus_chain(index);
         gate::trace_mark("switch_focus");
+        // The prewarm already painted these exact labels while the pane was hidden. Re-applying
+        // the same snapshot on the switch turn rasterised new glyphs inside the first CA commit
+        // (10-17 ms under load). Keep the cached labels for this frame; the settle sample
+        // updates them on its normal deadline.
+        if index == 2 {
+            self.ivars().skip_memory_update_once.set(true);
+        }
         self.apply_snapshot();
+        self.ivars().skip_memory_update_once.set(false);
+        if index == 2 {
+            // Refresh after the switch frame. The predisplayed labels are shown first, then
+            // the current sample is drawn outside the click-to-frame window.
+            self.schedule_memory_refresh();
+        }
         gate::trace_mark("switch_snapshot");
         self.publish_status();
         self.schedule_timer();
         gate::trace_mark("switch_end");
         gate::note_handler(started.elapsed().as_micros() as u64);
+        if let Some((laid, predisplayed, inflight, before)) = memory_before {
+            let seq = gate::frame_seq();
+            let handler = started;
+            session_log::log(&format!(
+                "sw index=2 laid={laid} predisplayed={predisplayed} inflight={inflight:?} presampled={presampled}"
+            ));
+            std::thread::Builder::new()
+                .name("glance-sw-frame".into())
+                .spawn(move || {
+                    let deadline = Instant::now() + Duration::from_millis(60);
+                    while gate::frame_seq() == seq && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    let after = gate::stats();
+                    session_log::log(&format!(
+                        "sw_frame index=2 delta_us={} frame_gaps={} max_gap={} tick_gaps={} max_tick={}",
+                        handler.elapsed().as_micros(),
+                        after.frame_gaps.saturating_sub(before.frame_gaps),
+                        after.max_frame_gap_ms.max(before.max_frame_gap_ms),
+                        after.tick_gaps.saturating_sub(before.tick_gaps),
+                        after.max_tick_gap_ms.max(before.max_tick_gap_ms),
+                    ));
+                })
+                .ok();
+        }
     }
 
     fn select_row(&self, index: usize) {

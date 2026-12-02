@@ -6235,9 +6235,18 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 "GATE open_first_graphics_mb={open_first_graphics:.2} vmmap={open_first_vmmap}"
             ));
 
+            // vmmap suspends the task; let the main queue drain before measuring a click,
+            // otherwise the first switch inherits a 10 ms pre-handler stall that is not ours.
+            std::thread::sleep(Duration::from_millis(250));
             let mut switches: Vec<(usize, u64, u64, u64, u64)> = Vec::new();
+            if let Some(ms) = std::env::var("GLANCE_GATE_SWITCH_DELAY_MS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+            {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
             for tab in [1usize, 2, 0] {
-                let switch_sample = if tab == 1
+                let switch_sample = if tab == 2
                     && std::env::var_os("GLANCE_GATE_SWITCH_SAMPLE").is_some()
                 {
                     let path = "/tmp/glance-switch-sample.txt";

@@ -1,0 +1,45 @@
+# Memory first-switch attribution — 10 fast gate runs per configuration
+# Metric: GATE switch tab=2. handler_ms is the in-app switch handler; commit_ms is click-send
+# completion -> next display-link frame (includes CA commit + vsync phase).
+#
+## Before (duplicate Memory snapshot on the switch turn, telemetry applied inline)
+delay=0ms GATE switch tab=2 changed_ms=Some(2) visible_ms=8 frame_gaps=0 max_frame_gap_ms=0 tick_gaps=1 max_tick_gap_ms=9 up_gap_ms=0 send_ms=2 appkit_ms=2 handler_ms=0 select_ms=1 commit_ms=6
+delay=0ms GATE switch tab=2 changed_ms=Some(2) visible_ms=2 frame_gaps=0 max_frame_gap_ms=0 tick_gaps=1 max_tick_gap_ms=9 up_gap_ms=0 send_ms=2 appkit_ms=2 handler_ms=0 select_ms=0 commit_ms=0
+delay=0ms GATE switch tab=2 changed_ms=Some(2) visible_ms=4 frame_gaps=0 max_frame_gap_ms=0 tick_gaps=1 max_tick_gap_ms=9 up_gap_ms=0 send_ms=2 appkit_ms=2 handler_ms=0 select_ms=1 commit_ms=2
+delay=0ms GATE switch tab=2 changed_ms=Some(2) visible_ms=4 frame_gaps=1 max_frame_gap_ms=10 tick_gaps=1 max_tick_gap_ms=10 up_gap_ms=0 send_ms=2 appkit_ms=2 handler_ms=0 select_ms=1 commit_ms=2
+delay=0ms GATE switch tab=2 changed_ms=Some(2) visible_ms=5 frame_gaps=0 max_frame_gap_ms=0 tick_gaps=1 max_tick_gap_ms=9 up_gap_ms=0 send_ms=2 appkit_ms=2 handler_ms=0 select_ms=1 commit_ms=3
+delay=800ms GATE switch tab=2 changed_ms=Some(2) visible_ms=5 frame_gaps=0 max_frame_gap_ms=0 tick_gaps=1 max_tick_gap_ms=10 up_gap_ms=0 send_ms=2 appkit_ms=2 handler_ms=0 select_ms=1 commit_ms=3
+delay=800ms GATE switch tab=2 changed_ms=Some(2) visible_ms=5 frame_gaps=0 max_frame_gap_ms=0 tick_gaps=1 max_tick_gap_ms=9 up_gap_ms=0 send_ms=1 appkit_ms=1 handler_ms=0 select_ms=0 commit_ms=4
+delay=800ms GATE switch tab=2 changed_ms=Some(2) visible_ms=8 frame_gaps=0 max_frame_gap_ms=0 tick_gaps=1 max_tick_gap_ms=9 up_gap_ms=0 send_ms=2 appkit_ms=2 handler_ms=0 select_ms=1 commit_ms=6
+delay=800ms GATE switch tab=2 changed_ms=Some(1) visible_ms=3 frame_gaps=0 max_frame_gap_ms=0 tick_gaps=0 max_tick_gap_ms=0 up_gap_ms=0 send_ms=1 appkit_ms=1 handler_ms=0 select_ms=0 commit_ms=2
+delay=800ms GATE switch tab=2 changed_ms=Some(10) visible_ms=10 frame_gaps=0 max_frame_gap_ms=0 tick_gaps=1 max_tick_gap_ms=10 up_gap_ms=0 send_ms=2 appkit_ms=2 handler_ms=0 select_ms=0 commit_ms=8
+#
+## After (skip the duplicate snapshot; coalesce telemetry into a 0.2 s Memory refresh)
+delay=0ms GATE switch tab=2 changed_ms=Some(2) visible_ms=5 frame_gaps=0 max_frame_gap_ms=0 tick_gaps=1 max_tick_gap_ms=10 up_gap_ms=0 send_ms=2 appkit_ms=2 handler_ms=0 select_ms=0 commit_ms=3
+delay=0ms GATE switch tab=2 changed_ms=Some(2) visible_ms=4 frame_gaps=0 max_frame_gap_ms=0 tick_gaps=1 max_tick_gap_ms=9 up_gap_ms=0 send_ms=2 appkit_ms=2 handler_ms=0 select_ms=0 commit_ms=2
+delay=0ms GATE switch tab=2 changed_ms=Some(2) visible_ms=5 frame_gaps=0 max_frame_gap_ms=0 tick_gaps=1 max_tick_gap_ms=9 up_gap_ms=0 send_ms=2 appkit_ms=2 handler_ms=0 select_ms=1 commit_ms=3
+delay=0ms GATE switch tab=2 changed_ms=Some(2) visible_ms=6 frame_gaps=0 max_frame_gap_ms=0 tick_gaps=1 max_tick_gap_ms=9 up_gap_ms=0 send_ms=2 appkit_ms=2 handler_ms=0 select_ms=1 commit_ms=4
+delay=0ms GATE switch tab=2 changed_ms=Some(2) visible_ms=6 frame_gaps=0 max_frame_gap_ms=0 tick_gaps=1 max_tick_gap_ms=9 up_gap_ms=0 send_ms=2 appkit_ms=2 handler_ms=0 select_ms=1 commit_ms=4
+delay=800ms GATE switch tab=2 changed_ms=Some(10) visible_ms=17 frame_gaps=1 max_frame_gap_ms=16 tick_gaps=1 max_tick_gap_ms=10 up_gap_ms=0 send_ms=1 appkit_ms=1 handler_ms=0 select_ms=0 commit_ms=16
+delay=800ms GATE switch tab=2 changed_ms=Some(1) visible_ms=8 frame_gaps=0 max_frame_gap_ms=0 tick_gaps=0 max_tick_gap_ms=0 up_gap_ms=0 send_ms=2 appkit_ms=2 handler_ms=0 select_ms=0 commit_ms=6
+delay=800ms GATE switch tab=2 changed_ms=Some(2) visible_ms=2 frame_gaps=0 max_frame_gap_ms=0 tick_gaps=1 max_tick_gap_ms=9 up_gap_ms=0 send_ms=2 appkit_ms=2 handler_ms=0 select_ms=1 commit_ms=0
+delay=800ms GATE switch tab=2 changed_ms=Some(2) visible_ms=4 frame_gaps=0 max_frame_gap_ms=0 tick_gaps=1 max_tick_gap_ms=9 up_gap_ms=0 send_ms=2 appkit_ms=2 handler_ms=0 select_ms=0 commit_ms=2
+delay=800ms GATE switch tab=2 changed_ms=Some(1) visible_ms=2 frame_gaps=0 max_frame_gap_ms=0 tick_gaps=0 max_tick_gap_ms=0 up_gap_ms=0 send_ms=1 appkit_ms=1 handler_ms=0 select_ms=0 commit_ms=1
+#
+## Signposts (final build): pre-state is always ready; handler is 0-1 ms
+t=1796210961667ms sw index=2 laid=true predisplayed=true inflight=None presampled=true
+t=1796210961669ms sw_frame index=2 delta_us=2109 frame_gaps=0 max_gap=0 tick_gaps=0 max_tick=0
+t=1796210975402ms sw index=2 laid=true predisplayed=true inflight=None presampled=false
+t=1796210975462ms sw_frame index=2 delta_us=63343 frame_gaps=0 max_gap=0 tick_gaps=0 max_tick=0
+t=1796212502621ms sw index=2 laid=true predisplayed=true inflight=None presampled=true
+t=1796212502625ms sw_frame index=2 delta_us=4736 frame_gaps=0 max_gap=0 tick_gaps=0 max_tick=0
+t=1796212572329ms sw index=2 laid=true predisplayed=true inflight=None presampled=false
+t=1796212572390ms sw_frame index=2 delta_us=63863 frame_gaps=0 max_gap=0 tick_gaps=0 max_tick=0
+#
+## Sample during a failing pre-fix switch: glyph rasterisation inside the CA commit
+    +                             !     : |             4 CA::Transaction::commit()  (in QuartzCore) + 660  [0x1a9fd47dc]
+    +                             !     : |                 4 CA::Layer::display_if_needed(CA::Transaction*)  (in QuartzCore) + 788  [0x1a9ff437c]
+    +                             !     : |                   +   !                   1 CGGlyphBuilderLockBitmaps  (in CoreGraphics) + 3096  [0x19e205320]
+    +                             !     : |                   +   !                     1 CGGlyphBitmapsInfillWithPathAndDilation_8(std::span<CGGlyphIdentifierPathBitmap const, 18446744073709551615ul>, CGFont*, unsigned int, CGSize, CGAffineTransform const*)  (in CoreGraphics) + 1040  [0x19e58098c]
+    +                             !     : |                   +   !                                   1 CGRunner::run<CGGlyphBitmapsInfillWithPathAndDilation_8(std::span<CGGlyphIdentifierPathBitmap const, 18446744073709551615ul>, CGFont*, unsigned int, CGSize, CGAffineTransform const*)::$_0>(unsigned long, std::optional<unsigned long>, CGGlyphBitmapsInfillWithPathAndDilation_8(std::span<CGGlyphIdentifierPathBitmap const, 18446744073709551615ul>, CGFont*, unsigned int, CGSize, CGAffineTransform const*)::$_0&&)::'lambda'(void*, unsigned long, unsigned long)::__invoke(void*, unsigned long, unsigned long)  (in CoreGraphics) + 116  [0x19e581b70]
+    +                             !     : |                   +   !                                     1 CGGlyphBitmapCreateWithPathAndDilation_8(CGPath const*, CGGlyphIdentifier, int, CGFontAutohinter*, unsigned int, CGSize, CGAffineTransform const*, CGRunner*, std::span<clipper_t, 18446744073709551615ul>, std::optional<unsigned long>)  (in CoreGraphics) + 592  [0x19e580dec]

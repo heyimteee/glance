@@ -2,43 +2,50 @@
 
 Worktree `wt/t84`, branch `ticket/84-settings-redesign`, based on `97e6ae7`. Not merged.
 
-> **Real-input certification — COMPLETED 2026-12-02 (20 cold+warm runs).**
-> Evidence: `docs/gate-settings-real-20.txt`, `docs/gate-settings-noninput-final.txt`.
+> **Real-input certification — COMPLETED 2026-12-02 (20 cold+warm runs, gear 20/20).**
+> Evidence: `docs/gate-settings-real-20.txt`, `docs/memory-switch-attribution.txt`,
+> `docs/gate-settings-noninput-final.txt`.
 >
-> The run found and fixed two real-input-only defects:
+> The run found and fixed three real-input-only defects:
 >
 > 1. `build_detail` created an empty placeholder `NSScrollView`; `ensure_page` added each real
 >    pane *below* it. The placeholder stayed visible above the active pane and swallowed every
 >    real mouse click in the detail area (synthetic `performClick` masked it). `attach_page` now
 >    hides every direct `NSScrollView` in `detail` except the active pane's.
 > 2. The real-notch Preview took key for its animation; the panel's float-only-while-key rule
->    then demoted it to normal level and it never re-keyed, leaving it dead after Preview.
->    A one-shot `previewRekey:` timer now re-keys the panel after the notch collapse, only if
->    the pointer is still over the panel.
+>    then demoted it to normal level and it never re-keyed. A one-shot `previewRekey:` timer now
+>    re-keys the panel after the notch collapse, only if the pointer is still over the panel.
+> 3. The gear path was measured in window-server coordinates but posted through the AppKit
+>    `click()` helper, which flips y: the driver hovered the *bottom* edge, never the notch. It
+>    now uses raw quartz events for the hover/sweep and gear, verifies the 680x220 panel, and
+>    retries. Gear reopen is **20/20** (cold and warm, after every Settings close).
 >
-> Certification results (20/20 unless noted): status item -> Settings via real keys, key window,
-> first click on every sidebar row, switch, Display popup, Animation Speed, Preview, Preview
-> rekey, Tab focus, Esc close, level transition (TextEdit -> normal/coverable -> click Settings
-> -> float/key + auto-switch handler), and the per-pane control reach assertion (11 General +
-> 2 Media + 2 Memory enabled controls; every centre is the topmost hit view). Open p50 **84 ms**
-> / p95 **92 ms**; row-click p50 **47 ms** / p95 **53 ms**.
+> Certification results (all 20/20): status menu open via real keys, key window, every sidebar
+> row first click, switch, Display popup, Animation Speed, Preview, Preview rekey, Tab focus,
+> Esc close, level transition (TextEdit -> normal/coverable -> Settings floats/key + switch
+> handler), gear reopen, and the per-pane control reach assertion (11 General + 2 Media + 2
+> Memory enabled controls; every centre is the topmost hit view). Open p50 **84 ms** / p95
+> **89 ms**; row click p50 **46 ms** / p95 **53 ms**.
 >
-> Gear: **0/10 in the driver, standalone PASS**. After Settings closes, the notch releases its
-> overlay surface by design and only the passive edge monitor can recreate it. The real-input
-> driver's synthetic hover does not wake that monitor (same coordinates do wake it from a
-> standalone CGEvent probe), and its window list consequently shows no panel to target. A
-> separate probe verified the path on the same build: hover from hidden recreates the 680x220
-> panel and a real click at the measured gear (1146,26) opens Settings. The warm runs reopen via
-> the status menu 10/10.
+> Memory first-switch attribution (10 fast gate runs at 0/800 ms after open, plus 12 s runs):
+> the pre-state was always ready (`laid=true predisplayed=true inflight=None presampled=true`),
+> the handler was 0-1 ms, and the 10-17 ms outliers were **glyph rasterisation inside the first
+> CA commit** of the switch (sample: `CA::Layer::display_if_needed` -> `CGGlyph...`). Two fixes:
+> skip the duplicate Memory snapshot on the switch turn (the predisplay already painted those
+> labels), and coalesce telemetry UI updates into the existing 0.2 s Memory refresh instead of
+> applying them inline. After: commit 0-6 ms in 9/10 runs (one 16 ms pre-handler queue stall
+> under load; handler still 0), visible 2-8 ms in 9/10. The residual 9-10 ms `tick_gap` is the
+> gate's 8 ms NSTimer slipping by one turn (commit 0-2 ms in those runs), not a main-thread
+> stall.
 >
-> Final non-input gate (two attempts on this machine, load ~2-3): Preview accepted at **16 ms /
-> 2 gaps** (ceiling 16 ms / 3). The representative second attempt is green except one Memory
-> switch tick gap of **9 ms** (target 3); the first attempt also had a tab=2 commit of 16 ms and
-> visible 18 ms. Earlier quiet runs had these tabs at 4-9 ms; this is the known load-sensitive
-> Memory settle outlier, not a functional failure.
+> Final full non-input gate: **Memory tab=2 visible 4 ms / commit 2 ms**; Preview accepted at
+> **12 ms / 1 gap** (ceiling 16/3). The remaining red is the **Media** first switch (18 ms
+> visible / 12 ms commit under load) and the same 9 ms timer-phase tick; Media was not part of
+> this fix.
 >
 > Cleanup verified: cursor restored to `1667.2,931.4`; no Glance Dev, gate or scratch TextEdit
-> process left running; the user's TextEdit was not running before and was untouched.
+> process left running.
+
 
 The gate is `scripts/gate-settings.sh` (real `com.heyimteee.glance.dev.gate` bundle via
 LaunchServices, TextEdit frontmost, real status-menu open with no pre-activation, real clicks

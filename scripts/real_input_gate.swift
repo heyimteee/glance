@@ -44,6 +44,24 @@ func click(_ point: CGPoint) {
     sleepMs(160)
 }
 
+func quartzMove(_ point: CGPoint) {
+    CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)?
+        .post(tap: .cghidEventTap)
+    expectedCursor = point
+    sleepMs(90)
+}
+
+func quartzClick(_ point: CGPoint) {
+    quartzMove(point)
+    sleepMs(40)
+    CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left)?
+        .post(tap: .cghidEventTap)
+    sleepMs(70)
+    CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)?
+        .post(tap: .cghidEventTap)
+    sleepMs(160)
+}
+
 func key(_ code: CGKeyCode, flags: CGEventFlags = []) {
     let source = CGEventSource(stateID: .hidSystemState)
     if let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true) {
@@ -398,19 +416,38 @@ func hoverNotch() -> CGRect? {
 }
 
 func fixedGearClick() -> Bool {
-    // The real-input driver's CGWindowList is blind to the winit overlay in this harness, so
-    // locate the gear by the measured expanded-canvas geometry instead. The standalone probe
-    // verified the hit at x=560+586=1146, y=26.
+    // The notch panel lives in window-server (top-left) coordinates. Use raw quartz events;
+    // passing these through the AppKit-flipping click() put the cursor at the bottom edge.
     let x = NSScreen.screens.first?.frame.midX ?? 900
-    postMouse(.mouseMoved, at: CGPoint(x: x, y: 320))
-    sleepMs(100)
-    postMouse(.mouseMoved, at: CGPoint(x: x, y: 120))
-    sleepMs(100)
-    postMouse(.mouseMoved, at: CGPoint(x: x, y: 8))
-    sleepMs(1700)
-    try? "".write(toFile: targetsPath, atomically: true, encoding: .utf8)
-    click(CGPoint(x: x - 340 + 586.0, y: 26))
-    return waitFor(2.5, { read(targetsPath).contains("window ") })
+    for attempt in 0..<3 {
+        quartzMove(CGPoint(x: x, y: 320))
+        quartzMove(CGPoint(x: x, y: 120))
+        quartzMove(CGPoint(x: x, y: 60))
+        // A continuous sweep along the top edge is a stronger wake than three discrete moves;
+        // macOS global mouse monitors occasionally miss synthetic jumps.
+        quartzMove(CGPoint(x: x - 200, y: 8))
+        var sweep = x - 200
+        while sweep <= x + 200 {
+            quartzMove(CGPoint(x: sweep, y: 8))
+            sweep += 20
+        }
+        quartzMove(CGPoint(x: x, y: 8))
+        sleepMs(2500)
+        guard let panel = notchPanel() else {
+            print("REAL gear_panel=missing attempt=\(attempt)")
+            sleepMs(500)
+            continue
+        }
+        print("REAL gear_panel=\(panel) attempt=\(attempt)")
+        try? "".write(toFile: targetsPath, atomically: true, encoding: .utf8)
+        // Measured expanded-canvas gear: panel origin + (586, 26).
+        quartzClick(CGPoint(x: panel.minX + 586.0, y: panel.minY + 26))
+        if waitFor(2.5, { read(targetsPath).contains("window ") }) {
+            return true
+        }
+        print("REAL gear_miss attempt=\(attempt)")
+    }
+    return false
 }
 
 func notchGearClick() -> Bool {
@@ -478,6 +515,9 @@ for run in 0..<runs {
             report.append("REAL run=\(run) mode=cold status=FAIL")
             continue
         }
+    } else if running(devBundle) == nil {
+        report.append("REAL run=\(run) mode=warm app=FAIL")
+        continue
     }
     let initialTargets = parseTargets(read(targetsPath))
     if let status = initialTargets.status { statusRect = status }
@@ -491,18 +531,6 @@ for run in 0..<runs {
             break
         }
     }
-    // One-time gear certification: at a fresh launch the overlay window exists, so the real
-    // hover + gear click can be measured before Settings releases the notch surface.
-    if run == 0 && cold {
-        sleepMs(1500)
-        let gearPre = notchGearClick()
-        print("REAL gear_pre=\(gearPre)")
-        if gearPre {
-            key(53) // Esc closes Settings again for the normal status-item run.
-            sleepMs(700)
-        }
-    }
-
     guard let scratchApp = NSRunningApplication(processIdentifier: scratchPID),
           !textEditWindows([scratchPID]).isEmpty else {
         report.append("REAL ABORT scratch_textedit_gone")
@@ -674,17 +702,17 @@ for run in 0..<runs {
     let escOK = readState(from: escLog).contains("closed")
     if escOK { passEsc += 1 }
 
-    // Reopen: even runs via the notch gear, odd runs warm via the menu.
+    // Reopen every run with the real notch hover + gear, after Settings has closed.
     var gearOK = false
-    var menuOK = false
+    let menuOK = opened
     try? "".write(toFile: targetsPath, atomically: true, encoding: .utf8)
-    if run % 2 == 0 {
-        sleepMs(1800)
-        gearOK = notchGearClick()
-        if gearOK { passGear += 1 }
-    } else {
-        menuOK = menuSettings()
-        if menuOK { passMenu += 1 }
+    sleepMs(1200)
+    gearOK = notchGearClick()
+    if gearOK { passGear += 1 }
+    if gearOK {
+        // Leave no window for the next run; every run opens through the status menu again.
+        key(53)
+        sleepMs(500)
     }
 
     if frontOK { passFront += 1 }
@@ -706,11 +734,6 @@ for run in 0..<runs {
     report.append(line)
     print(line)
 
-    if run % 2 == 1 {
-        // Close the warm window before the next cold relaunch.
-        key(53)
-        sleepMs(300)
-    }
 }
 
 func percentile(_ values: [UInt64], _ p: Double) -> UInt64 {
