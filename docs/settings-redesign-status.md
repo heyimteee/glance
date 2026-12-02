@@ -34,8 +34,9 @@ Worktree `wt/t84`, branch `ticket/84-settings-redesign`, based on `97e6ae7`. Not
 > skip the duplicate Memory snapshot on the switch turn (the predisplay already painted those
 > labels), and coalesce telemetry UI updates into the existing 0.2 s Memory refresh instead of
 > applying them inline. After: commit 0-6 ms in 9/10 runs (one 16 ms pre-handler queue stall
-> under load; handler still 0), visible 2-8 ms in 9/10. The residual 9-10 ms `tick_gap` is the
-> gate's 8 ms NSTimer slipping by one turn (commit 0-2 ms in those runs), not a main-thread
+> under load; handler still 0), visible 2-8 ms in 9/10; switches 12 s after open (past the 10 s
+> prewarm window) were 3/3/4 ms commit and 5/5/6 ms visible. The residual 9-10 ms `tick_gap` is
+> the gate's 8 ms NSTimer slipping by one turn (commit 0-2 ms in those runs), not a main-thread
 > stall.
 >
 > Final full non-input gate: **Memory tab=2 visible 4 ms / commit 2 ms**; Preview accepted at
