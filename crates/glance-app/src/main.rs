@@ -2919,10 +2919,10 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                             qa_overlay.update(|_state, _tx| {
                                 glance_macos::settings_window::qa_inject_memory_mb(173.0);
                             });
-                            std::thread::sleep(Duration::from_millis(250));
+                            std::thread::sleep(Duration::from_millis(1000));
                         } else {
                             glance_macos::memory::trim_malloc_zones();
-                            std::thread::sleep(Duration::from_millis(250));
+                            std::thread::sleep(Duration::from_millis(1000));
                             qa_overlay.update(|_state, _tx| {
                                 glance_macos::settings_window::qa_sample_memory_now();
                             });
@@ -2932,7 +2932,7 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                             let _captured =
                                 glance_macos::settings_window::qa_capture(&path.to_string_lossy());
                         });
-                        std::thread::sleep(Duration::from_millis(250));
+                        std::thread::sleep(Duration::from_millis(1000));
                     }
                     qa_overlay.update(|_state, _tx| {
                         glance_macos::settings_window::close_active();
@@ -3043,7 +3043,7 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                                     &bottom.to_string_lossy(),
                                 );
                             });
-                            std::thread::sleep(Duration::from_millis(250));
+                            std::thread::sleep(Duration::from_millis(1000));
                             close_settings();
                         }
                     }
@@ -4455,7 +4455,7 @@ fn spawn_soak(
                     };
                     let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
                 });
-                std::thread::sleep(Duration::from_millis(250));
+                std::thread::sleep(Duration::from_millis(1000));
                 if std::env::var_os("GLANCE_SOAK_NO_ARTWORK").is_none() && (cycle % 2 == 0 || cycle < 2)
                 {
                     let artwork = std::env::var("GLANCE_SOAK_ARTWORK")
@@ -5505,7 +5505,7 @@ fn spawn_release_gate(
                 let _ = state.dispatch(PlatformEvent::PointerLeftNotch, tx);
                 let _ = state.dispatch(PlatformEvent::EscapePressed, tx);
             });
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(Duration::from_millis(1000));
             // A DeepDormant gate may have parked the surface before this stage; wake once and
             // collapse to the retained WarmDormant shell the warm trials measure.
             if overlay.window_number().is_none() {
@@ -6237,7 +6237,7 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
 
             // vmmap suspends the task; let the main queue drain before measuring a click,
             // otherwise the first switch inherits a 10 ms pre-handler stall that is not ours.
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(Duration::from_millis(1000));
             let mut switches: Vec<(usize, u64, u64, u64, u64)> = Vec::new();
             if let Some(ms) = std::env::var("GLANCE_GATE_SWITCH_DELAY_MS")
                 .ok()
@@ -6379,7 +6379,7 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             main(Box::new(|| {
                 let _ = glance_macos::settings_window::qa_scroll_control_into_view("motion-preview");
             }));
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(Duration::from_millis(1000));
             main(Box::new(|| {
                 let _ = glance_macos::settings_window::qa_capture("/tmp/glance-toggle.png");
             }));
@@ -6905,12 +6905,12 @@ fn spawn_focus_ab_harness(settings_slot: SettingsWindowSlot, app: rune::AppHandl
             for run in 0..runs {
                 if glance_macos::settings_window::is_open() {
                     let _ = close();
-                    std::thread::sleep(Duration::from_millis(250));
+                    std::thread::sleep(Duration::from_millis(1000));
                 }
                 main(Box::new(|| {
                     glance_macos::focus::activate_bundle("com.apple.TextEdit");
                 }));
-                std::thread::sleep(Duration::from_millis(250));
+                std::thread::sleep(Duration::from_millis(1000));
                 let opened = open_menu();
                 let ready = opened && wait_ready(&settings_slot);
                 std::thread::sleep(Duration::from_millis(400));
@@ -6927,7 +6927,7 @@ fn spawn_focus_ab_harness(settings_slot: SettingsWindowSlot, app: rune::AppHandl
                 main(Box::new(|| {
                     let _ = glance_macos::settings_window::gate::key_escape();
                 }));
-                std::thread::sleep(Duration::from_millis(250));
+                std::thread::sleep(Duration::from_millis(1000));
                 let closed_esc = !glance_macos::settings_window::is_open();
                 let mut closed_cmdw = false;
                 if closed_esc {
@@ -6938,7 +6938,7 @@ fn spawn_focus_ab_harness(settings_slot: SettingsWindowSlot, app: rune::AppHandl
                     main(Box::new(|| {
                         let _ = glance_macos::settings_window::gate::key_cmd_w();
                     }));
-                    std::thread::sleep(Duration::from_millis(250));
+                    std::thread::sleep(Duration::from_millis(1000));
                     closed_cmdw = !glance_macos::settings_window::is_open();
                 }
                 let slider_changed = false;

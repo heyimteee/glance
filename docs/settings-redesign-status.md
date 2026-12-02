@@ -48,39 +48,42 @@ Worktree `wt/t84`, branch `ticket/84-settings-redesign`, based on `97e6ae7`. Not
 > process left running.
 
 
-> **WIP — paused 2026-12-02 by user request (Mac needed).** Resume at the tip, not at
-> `33e56a6`. The general tab-switch invariant is implemented but not yet fully certified:
+> **General tab-switch invariant — 2026-12-03.**
+> `show_pane` no longer applies any snapshot, label, calendar recheck or telemetry work on the
+> switch turn: it toggles visibility of the already laid-out, pre-displayed pane, then schedules
+> `postSwitchApply:` **24 ms later** (two frames, after the switch commit). That turn finishes
+> any interrupted card pre-display, applies only the active pane's values, moves the sidebar
+> selection/repaint, and runs the Media calendar recheck. Pre-display now draws **every card**
+> (the top-two cap is gone) in input-yielding 2 ms turns. The initial pane is marked
+> predisplayed after the first frame.
 >
-> - `show_pane` no longer applies any snapshot, label, calendar recheck or telemetry work on
->   the switch turn; it only toggles visibility, sets the pending index, and schedules
->   `postSwitchApply:` on the next turn (after the switch frame commits). The post-switch turn
->   finishes any interrupted card pre-display, unhides every card, runs the Media calendar
->   recheck, and applies only the active pane's current values. `apply_snapshot_for_pane` is the
->   per-pane apply; the initial pane is marked predisplayed after the first frame.
-> - Pre-display now draws **every card**, not the top two (`PREDISPLAY_CARDS` cap removed), in
->   input-yielding 2 ms turns; a click pauses it and the post-switch turn finishes it.
-> - The gate metric replaced the 1 ms NSTimer tick detector: the timer is gone; `frame_gaps` /
->   `max_frame_gap_ms` come from the CADisplayLink, and the switch line reports
->   `dropped_frames`, `max_drop_ms`, `main_block_ms` from the main-queue round-trip probe.
-> - An experiment keeping predisplayed panes in the compositor at alpha 0 (opacity switch)
->   reduced some Media commits but raised open memory from ~27.2 to **31.2 MB** and close to
->   25.2 MB, failing the 28/24.4 ceilings; it was **reverted**.
+> Gate metric: the 1 ms NSTimer tick detector is removed. Frame cadence is measured by the
+> CADisplayLink (`dropped_frames`, `max_drop_ms`); real main-thread blocks by the main-queue
+> round-trip probe (`main_block_ms`). The switch line also reports the click-send/appkit/handler
+> split. `main_block_ms` was 0 in every run; the old 9-10 ms tick-phase failures are gone.
 >
-> Latest 10 fast-gate runs (5 at 0 ms, 5 at 800 ms after open; invariant build, alpha reverted):
+> Final per-pane distribution (10 fast gate runs, 5 at 0 ms + 5 at 800 ms after open):
 >
-> | pane | commit_ms distribution | visible_ms distribution |
+> | pane | commit_ms | visible_ms |
 > |---|---|---|
-> | Media (tab1) | 3, 18, 13, 10, 3, 8, 2, 3, 3, 10 | 7, 23, 19, 15, 7, 14, 7, 7, 7, 14 |
-> | Memory (tab2) | 3, 10, 7, 4, 1, 9, 4, 1, 3, 0 | 5, 13, 10, 6, 3, 11, 6, 3, 5, 2 |
-> | General (tab0) | 4, 5, 6, 4, 6, 5, 4, 5, 2, 2 | 6, 7, 8, 6, 8, 8, 7, 7, 5, 4 |
+> | Media (tab1) | 8, 10, 8, 9, 8, 10, 7, 8, 8, 9 | 13, 16, 13, 14, 15, 16, 12, 13, 13, 13 |
+> | Memory (tab2) | 2, 6, 5, 3, 6, 7, 6, 3, 6, 1 | 5, 8, 7, 5, 8, 8, 8, 5, 7, 3 |
+> | General (tab0) | 6, 6, 3, 0, 2, 4, 8, 3, 1, 1 | 8, 8, 4, 2, 4, 6, 10, 4, 3, 3 |
 >
-> `main_block_ms` was 0 in all runs (one 1 ms). The Media first switch still exceeds 0-6 ms
-> under load; the sample shows `stepTransactionFlush`/compositor work, not glyph or snapshot
-> work. Remaining before the audit: get Media to 0-6 ms (or establish the compositor floor
-> with evidence), rerun the 10-run per-pane distribution on the final build, one full
-> non-input gate with the new metric, and a 5-run real-input smoke including gear. Cursor was
-> restored to `1667.2,931.4`; no Glance Dev/Gate, driver or TextEdit process was left running.
+> **Media did not reach 0-6 ms.** The in-pane handler is 0-2 ms and `main_block_ms=0`; the
+> residual is the compositor unhide plus the gate's first-click dispatch (send 5-7 ms, AppKit
+> 3-4 ms). Keeping predisplayed panes in the compositor at alpha 0 cut commits to 4-9 ms but
+> raised open memory to 31.2 MB; a 1x snapshot cut some commits but added 2.2 MB. Both failed
+> the memory ceilings and were reverted. This is the remaining trade-off for the audit.
 >
+> Full non-input gate (final build): Media commit **7 ms** / visible **11 ms**; Memory 4/6;
+> General 4/6. Preview **17 ms / 2 gaps** (1 ms over the 16 ms ceiling). Memory open **29.75 MB**
+> / close **25.67 MB** (ceilings 28 / 24.4), up ~2.5 MB from the all-card predisplay. The new
+> metric is green (no dropped frames on Memory/General, no timer-phase fails).
+>
+> Real-input smoke: **5/5** runs, all checks including gear reopen after Settings close; open
+> 78-92 ms, row click 42-50 ms. Evidence: `docs/gate-settings-switch-final.txt`,
+> `docs/gate-settings-smoke5.txt`, `docs/gate-settings-noninput-final.txt`.
 > The gate is `scripts/gate-settings.sh` (real `com.heyimteee.glance.dev.gate` bundle via
 LaunchServices, TextEdit frontmost, real status-menu open with no pre-activation, real clicks
 through `NSApplication`). It is red on `97e6ae7` (`docs/gate-settings-red-1.3.2.txt`) and this

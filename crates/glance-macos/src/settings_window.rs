@@ -1502,6 +1502,7 @@ self.schedule_selector_after(sel!(predisplayNextPane:), 20);
                         card.setAlphaValue(1.0);
                     }
                 }
+                self.select_row(index);
                 if !predisplayed {
                     session_log::log(&format!("post_switch_predisplay index={index}"));
                     if let Some(ui) = self.ivars().ui.borrow_mut().as_mut() {
@@ -3076,7 +3077,6 @@ impl SettingsWindowController {
             ui.pane = index;
         }
         gate::trace_mark("attach_done");
-        self.update_nav_cells();
         self.update_scroll_edge();
         if real_input() {
             write_real_input_targets();
@@ -3177,7 +3177,6 @@ impl SettingsWindowController {
         gate::trace_mark("switch_prepared");
         self.attach_page(index);
         gate::trace_mark("switch_attached");
-        self.select_row(index);
         gate::trace_mark("switch_row");
         self.install_focus_chain(index);
         gate::trace_mark("switch_focus");
@@ -3185,7 +3184,7 @@ impl SettingsWindowController {
         // pre-displayed pane. No snapshot/label application and no telemetry work here; the
         // post-switch turn applies the current values after this turn's frame commits.
         self.ivars().pending_switch.set(index);
-        self.schedule_selector_after(sel!(postSwitchApply:), 1);
+        self.schedule_selector_after(sel!(postSwitchApply:), 24);
         gate::trace_mark("switch_snapshot");
         self.publish_status();
         self.schedule_timer();
