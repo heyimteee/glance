@@ -3,8 +3,10 @@
 // Preconditions (enforced by the caller): the user is away and has allowed real input for this
 // run. This script never touches Discord, never reads the pasteboard, never requests Calendar.
 //
-// It quits Helium (allowed), quits the user's Glance by exact PID, launches the .dev build,
-// opens a scratch TextEdit document, posts real HID events, and restores everything at the end.
+// It NEVER quits or closes the user's TextEdit documents: it launches a separate scratch-only
+// TextEdit instance for its own document, closes/quits only that instance, and leaves the
+// user's TextEdit and its documents untouched. It never touches Helium, Discord or the user's
+// Glance (which must stay not running).
 
 import AppKit
 import ApplicationServices
@@ -26,6 +28,7 @@ func postMouse(_ type: CGEventType, at point: CGPoint) {
     guard let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: quartz(point), mouseButton: .left) else { return }
     event.setIntegerValueField(.mouseEventClickState, value: 1)
     event.post(tap: .cghidEventTap)
+    expectedCursor = quartz(point)
 }
 
 func click(_ point: CGPoint) {
@@ -168,6 +171,11 @@ let scratch = "/tmp/opencode/glance-real-input-scratch.txt"
 let reportPath = "/tmp/opencode/glance-real-input-report.txt"
 let runs = Int(CommandLine.arguments.dropFirst().first ?? "20") ?? 20
 
+var scratchPID: pid_t?
+var userTextEditPIDs: [pid_t] = []
+var userTextEditWindows: [String] = []
+var expectedCursor: CGPoint?
+
 guard CGPreflightPostEventAccess() else {
     print("PREFLIGHT_FAILED post_event_access=false binary=\(CommandLine.arguments[0])")
     print("Grant Accessibility/PostEvent permission to the exact binary above, then re-run.")
@@ -180,68 +188,50 @@ let texteditWasRunning = running("com.apple.TextEdit") != nil
 let userGlanceWasRunning = running("com.heyimteee.glance") != nil
 let heliumWasRunning = running("net.imput.helium") != nil
 
-func restore() {
-    // Only our scratch document, saving nothing.
-    let closeScript = """
-    tell application "TextEdit"
-        try
-            close (every document whose name is "glance-real-input-scratch.txt") saving no
-        end try
-    end tell
-    """
-    if let script = NSAppleScript(source: closeScript) {
-        var error: NSDictionary?
-        script.executeAndReturnError(&error)
+func appRunning(_ pid: pid_t) -> Bool {
+    NSRunningApplication(processIdentifier: pid)?.isTerminated == false
+}
+
+func windowList() -> [[String: Any]] {
+    (CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+}
+
+func textEditWindows(_ pids: [pid_t]) -> [String] {
+    var out: [String] = []
+    for window in windowList() {
+        guard let owner = window[kCGWindowOwnerPID as String] as? pid_t, pids.contains(owner),
+              let on = window[kCGWindowIsOnscreen as String] as? Bool, on,
+              let layer = window[kCGWindowLayer as String] as? Int, layer == 0,
+              let b = window[kCGWindowBounds as String] as? [String: Any],
+              let x = b["X"] as? Double, let y = b["Y"] as? Double,
+              let w = b["Width"] as? Double, let h = b["Height"] as? Double, h > 100 else { continue }
+        out.append("\(x),\(y),\(w),\(h)")
     }
-    if !texteditWasRunning, let textedit = running("com.apple.TextEdit") {
-        terminate(textedit, label: "TextEdit")
+    return out.sorted()
+}
+
+func restore() {
+    // Only our scratch-only TextEdit instance. The user's TextEdit PID(s) and windows are
+    // recorded and verified; they are never touched or quit.
+    if let pid = scratchPID, let app = NSRunningApplication(processIdentifier: pid) {
+        terminate(app, label: "scratch TextEdit")
     }
     if let dev = running(devBundle) {
         terminate(dev, label: "Glance Dev")
     }
-    // The user's Glance was not running at the start of this run; leave it not running.
-    if heliumWasRunning,
-       let helium = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "net.imput.helium") {
-        let config = NSWorkspace.OpenConfiguration()
-        config.activates = false
-        NSWorkspace.shared.openApplication(at: helium, configuration: config) { _, _ in }
-    }
     CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: cursor, mouseButton: .left)?.post(tap: .cghidEventTap)
     sleepMs(400)
-    // Verify our own processes are really gone; terminate() can wedge an app.
-    if let textedit = running("com.apple.TextEdit") {
-        kill(textedit.processIdentifier, SIGTERM)
-        _ = waitFor(2.0) { running("com.apple.TextEdit") == nil }
-    }
-    if let dev = running(devBundle) {
-        kill(dev.processIdentifier, SIGTERM)
-        _ = waitFor(2.0) { running(devBundle) == nil }
-    }
+    let nowCursor = CGEvent(source: nil)?.location ?? .zero
+    let userRunning = userTextEditPIDs.allSatisfy { appRunning($0) }
+    let userWindowsAfter = textEditWindows(userTextEditPIDs)
+    let userOK = userRunning && userWindowsAfter == userTextEditWindows
     let glance = running("com.heyimteee.glance")
     let discord = running("com.hnc.Discord")
     let helium = running("net.imput.helium")
-    print("REAL restored cursor=\(cursor.x),\(cursor.y) user_glance=\(glance != nil) textedit=\(running("com.apple.TextEdit") != nil) dev=\(running(devBundle) != nil) discord=\(discord != nil) helium=\(helium != nil)")
+    print("REAL restored cursor=\(cursor.x),\(cursor.y) cursor_now=\(nowCursor.x),\(nowCursor.y) user_textedit_pids=\(userTextEditPIDs) user_running=\(userRunning) user_windows_unchanged=\(userWindowsAfter == userTextEditWindows) user_ok=\(userOK) textedit_user_running=\(running("com.apple.TextEdit") != nil) dev=\(running(devBundle) != nil) user_glance=\(glance != nil) discord=\(discord != nil) helium=\(helium != nil)")
 }
 
 defer { restore() }
-
-// Quit Helium gracefully (allowed for this run).
-if running("net.imput.helium") != nil {
-    if let script = NSAppleScript(source: "tell application \"Helium\" to quit") {
-        var error: NSDictionary?
-        script.executeAndReturnError(&error)
-    }
-    _ = waitFor(3.0) { running("net.imput.helium") == nil }
-    print("REAL quit Helium")
-}
-
-// Quit the user's Glance by exact PID.
-if userGlanceWasRunning, let glance = running("com.heyimteee.glance") {
-    let pid = glance.processIdentifier
-    terminate(glance, label: "user Glance")
-    _ = waitFor(2.0) { running("com.heyimteee.glance") == nil }
-    print("REAL quit user Glance pid=\(pid)")
-}
 
 func launchDev() -> Bool {
     if let dev = running(devBundle) {
@@ -272,8 +262,13 @@ func menuSettings() -> Bool {
 }
 
 func clickControl(_ id: String, targets: Targets) -> Bool {
-    guard let rect = targets.controls[id] else { return false }
-    click(CGPoint(x: rect.midX, y: rect.midY))
+    guard let rect = targets.controls[id] else {
+        print("REAL click ctl=\(id) missing")
+        return false
+    }
+    let point = CGPoint(x: rect.midX, y: rect.midY)
+    print("REAL click ctl=\(id) rect=\(rect) point=\(point)")
+    click(point)
     return true
 }
 
@@ -303,63 +298,98 @@ func windowRect(of pid: pid_t, minHeight: Double = 30) -> CGRect? {
 }
 
 func levelTransition(targets: Targets) -> Bool {
-    guard let window = targets.window, let textedit = running("com.apple.TextEdit") else { return false }
+    guard let window = targets.window, let scratchPID else {
+        print("REAL level_guard window=\(String(describing: targets.window)) scratch=\(String(describing: scratchPID))")
+        return false
+    }
     let before = lastLevel(in: read(logPath))
+    print("REAL level_before=\(String(describing: before))")
     guard before == 3 else { return false }
-    // Click the TextEdit window: Settings must resign key and drop to normal level.
-    if let te = windowRect(of: textedit.processIdentifier) {
+    // Click OUR scratch-only TextEdit window: Settings must resign key and drop to normal level.
+    if let te = windowRect(of: scratchPID) {
         click(CGPoint(x: te.midX, y: te.midY))
     } else {
         click(CGPoint(x: window.midX + 260, y: window.midY))
     }
     sleepMs(350)
     let normal = lastLevel(in: read(logPath)) == 0
-    // Click the Settings title bar: it must come forward, become key and float again.
-    click(CGPoint(x: window.midX, y: window.maxY - 14))
+    let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    for window in info.prefix(12) {
+        print("REAL level_win owner=\(window[kCGWindowOwnerName as String] ?? "?") layer=\(window[kCGWindowLayer as String] ?? "?") number=\(window[kCGWindowNumber as String] ?? "?") bounds=\(window[kCGWindowBounds as String] ?? "?")")
+    }
+    print("REAL level_normal=\(normal) window=\(window)")
+    // Click an exposed part of Settings (top-right): it must come forward, become key and float
+    // again. The centre/title area can sit under another app window once the level drops.
+    click(CGPoint(x: window.maxX - 80, y: window.maxY - 16))
     sleepMs(350)
     let restored = lastLevel(in: read(logPath)) == 3 && read(logPath).contains("key_window=1")
-    return normal && restored
+    // The handler must be live again: the preview log line proves the click reached the control.
+    let handlerLog = logOffset(logPath)
+    var handler = false
+    if restored {
+        _ = clickControl("motion-preview", targets: targets)
+        sleepMs(350)
+        handler = readState(from: handlerLog).contains("preview clicked")
+    }
+    return normal && restored && handler
+}
+
+func notchPanel() -> CGRect? {
+    guard let dev = running(devBundle) else { return nil }
+    let info = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    for window in info {
+        guard let owner = window[kCGWindowOwnerPID as String] as? pid_t, owner == dev.processIdentifier,
+              let layer = window[kCGWindowLayer as String] as? Int, layer == 27,
+              let bounds = window[kCGWindowBounds as String] as? [String: Any],
+              let x = bounds["X"] as? Double, let y = bounds["Y"] as? Double,
+              let w = bounds["Width"] as? Double, let h = bounds["Height"] as? Double,
+              y <= 40, w >= 600, h >= 100 else { continue }
+        return CGRect(x: x, y: y, width: w, height: h)
+    }
+    return nil
+}
+
+func hoverNotch() -> CGRect? {
+    let x = NSScreen.screens.first?.frame.midX ?? 900
+    // Approach from below: a single jump from another window can skip the enter transition.
+    postMouse(.mouseMoved, at: CGPoint(x: x, y: 300))
+    sleepMs(80)
+    postMouse(.mouseMoved, at: CGPoint(x: x, y: 60))
+    sleepMs(80)
+    postMouse(.mouseMoved, at: CGPoint(x: x, y: 8))
+    sleepMs(900)
+    return notchPanel()
 }
 
 func notchGearClick() -> Bool {
-    // Hover the notch to expand, then click the gear in the header.
-    let notch = CGPoint(x: screenHeight == 1169 ? 900 : (NSScreen.screens.first?.frame.midX ?? 900), y: screenHeight - 8)
-    postMouse(.mouseMoved, at: notch)
-    sleepMs(700)
-    guard let dev = running(devBundle) else { return false }
-    // Dump every window of the app so the notch panel can be identified.
-    let dumpOptions: CGWindowListOption = [.optionAll, .excludeDesktopElements]
-    let dump = CGWindowListCopyWindowInfo(dumpOptions, kCGNullWindowID) as? [[String: Any]] ?? []
-    for window in dump {
-        guard let owner = window[kCGWindowOwnerPID as String] as? pid_t, owner == dev.processIdentifier,
-              let bounds = window[kCGWindowBounds as String] as? [String: Any] else { continue }
-        print("REAL win bounds=\(bounds) layer=\(window[kCGWindowLayer as String] ?? "?") alpha=\(window[kCGWindowAlpha as String] ?? "?") onscreen=\(window[kCGWindowIsOnscreen as String] ?? "?")")
-    }
-    if let frame = windowRect(of: dev.processIdentifier, minHeight: 30) {
-        print("REAL gear_frame=\(frame)")
-    } else {
-        // Try clicking the notch to expand, then look again.
-        click(notch)
-        sleepMs(700)
-    }
-    guard let frame = windowRect(of: dev.processIdentifier, minHeight: 30) else {
-        print("REAL gear_frame=none")
-        return false
-    }
-    var attempts: [CGPoint] = []
-    for dx in [44.0, 56.0, 68.0, 80.0, 92.0] {
-        for dy in [10.0, 18.0, 26.0, 34.0] {
-            attempts.append(CGPoint(x: frame.maxX - dx, y: frame.maxY - dy))
+    guard running(devBundle) != nil else { return false }
+    // The expanded canvas is 680x220 at (560,0); the gear sits in the header's right side,
+    // before the esc hint. Try a small cluster in case the font metrics shift the centre.
+    for dx in [612.0, 604.0, 620.0, 596.0, 628.0] {
+        guard let panel = hoverNotch() else {
+            print("REAL gear_panel=none")
+            return false
         }
-    }
-    for point in attempts {
+        print("REAL gear_panel=\(panel)")
+        let point = CGPoint(x: panel.minX + dx, y: panel.minY + 26)
         try? "".write(toFile: targetsPath, atomically: true, encoding: .utf8)
         click(point)
-        if waitFor(0.9, { read(targetsPath).contains("window ") }) {
+        if waitFor(2.5, { read(targetsPath).contains("window ") }) {
             return true
         }
     }
     return false
+}
+
+func scrollSettingsPage(targets: Targets) {
+    guard let window = targets.window else { return }
+    let point = CGPoint(x: window.midX + 120, y: window.midY)
+    let source = CGEventSource(stateID: .hidSystemState)
+    if let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 1, wheel1: -800, wheel2: 0, wheel3: 0) {
+        event.location = quartz(point)
+        event.post(tap: .cghidEventTap)
+    }
+    sleepMs(300)
 }
 
 func readState(from offset: UInt64) -> String {
@@ -369,10 +399,33 @@ func readState(from offset: UInt64) -> String {
 var lastMenuReturnMs: UInt64 = 0
 var statusRect: CGRect?
 var report: [String] = []
-var passKey = 0, passClick = 0, passRow2 = 0, passRow0 = 0, passSwitch = 0, passPopup = 0, passSpeed = 0, passEsc = 0, passGear = 0, passFront = 0, passLevel = 0
+var passKey = 0, passClick = 0, passRow2 = 0, passRow0 = 0, passSwitch = 0, passPopup = 0, passSpeed = 0, passPreview = 0, passTab = 0, passEsc = 0, passGear = 0, passFront = 0, passLevel = 0
 var openLatencies: [UInt64] = [], clickLatencies: [UInt64] = []
 var framesSeen: Set<String> = []
 var lastFrame: String = ""
+
+// Record the user's TextEdit identity/windows. Never touch them.
+userTextEditPIDs = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.TextEdit").map { $0.processIdentifier }
+userTextEditWindows = textEditWindows(userTextEditPIDs)
+print("REAL user_textedit_pids=\(userTextEditPIDs) windows=\(userTextEditWindows)")
+
+// Launch a SEPARATE scratch-only TextEdit instance. If the user's TextEdit is closed, this is
+// the only TextEdit; if it is running, the user's instance is never touched.
+FileManager.default.createFile(atPath: scratch, contents: Data("Glance real-input scratch. Do not save.\n".utf8))
+let openScratch = Process()
+openScratch.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+openScratch.arguments = ["-n", "-a", "TextEdit", scratch]
+try? openScratch.run()
+openScratch.waitUntilExit()
+sleepMs(1400)
+if let pid = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.TextEdit").map({ $0.processIdentifier }).first(where: { !userTextEditPIDs.contains($0) }) {
+    scratchPID = pid
+}
+guard let scratchPID, !textEditWindows([scratchPID]).isEmpty else {
+    print("REAL ABORT no_scratch_textedit_instance")
+    exit(3)
+}
+print("REAL scratch_textedit_pid=\(scratchPID) windows=\(textEditWindows([scratchPID]))")
 
 for run in 0..<runs {
     let cold = run % 2 == 0
@@ -389,19 +442,34 @@ for run in 0..<runs {
     let initialTargets = parseTargets(read(targetsPath))
     if let status = initialTargets.status { statusRect = status }
 
-    // Scratch TextEdit document frontmost for every run.
-    FileManager.default.createFile(atPath: scratch, contents: Data("Glance real-input scratch. Do not save.\n".utf8))
-    let openText = Process()
-    openText.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-    openText.arguments = ["-a", "TextEdit", scratch]
-    try? openText.run()
-    openText.waitUntilExit()
-    sleepMs(600)
-    running("com.apple.TextEdit")?.activate(options: [])
-    sleepMs(400)
+    // Abort if the cursor moved without us or the scratch instance disappeared.
+    if let expected = expectedCursor, let now = CGEvent(source: nil)?.location {
+        let dx = now.x - expected.x, dy = now.y - expected.y
+        if (dx * dx + dy * dy).squareRoot() > 3 {
+            report.append("REAL ABORT unexpected_cursor expected=\(expected.x),\(expected.y) now=\(now.x),\(now.y)")
+            print(report.last!)
+            break
+        }
+    }
+    guard let scratchApp = NSRunningApplication(processIdentifier: scratchPID),
+          !textEditWindows([scratchPID]).isEmpty else {
+        report.append("REAL ABORT scratch_textedit_gone")
+        print(report.last!)
+        break
+    }
+    scratchApp.activate(options: [.activateAllWindows])
+    sleepMs(350)
+    if NSWorkspace.shared.frontmostApplication?.processIdentifier != scratchPID {
+        report.append("REAL ABORT scratch_not_frontmost front=\(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "nil") pid=\(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)")
+        print(report.last!)
+        break
+    }
 
     let before = logOffset(logPath)
     let opened = menuSettings()
+    // The panel keys itself one run-loop turn after ordering front. Wait for that line so the
+    // key result is the settled state, not the pre-key snapshot.
+    _ = waitFor(1.5) { readState(from: before).contains("key_window=1") }
     let log = readState(from: before)
     let showLine = log.split(separator: "\n").first { $0.contains("show active=") }
     let showTime = showLine.flatMap { logTime(String($0)) }
@@ -411,11 +479,14 @@ for run in 0..<runs {
     openLatencies.append(openMs)
     let keyOK = log.contains("key_window=1") && log.contains("show active=")
     if keyOK { passKey += 1 }
+    if openMs == 0 || !keyOK {
+        print("REAL timing request=\(requestLine ?? "nil") show=\(showLine ?? "nil")")
+    }
 
     var targets = parseTargets(read(targetsPath))
-    let frontAtStart = frontmostBundle()
-    if frontAtStart != "com.apple.TextEdit" {
-        report.append("REAL ABORT user_returned front=\(frontAtStart ?? "nil")")
+    let frontAtStart = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    if frontAtStart != scratchPID {
+        report.append("REAL ABORT user_returned front_pid=\(frontAtStart ?? 0) expected=\(scratchPID)")
         print(report.last!)
         break
     }
@@ -448,11 +519,22 @@ for run in 0..<runs {
     if clicked { passClick += 1 }
     if row2 { passRow2 += 1 }
     if row0 { passRow0 += 1 }
-    frontOK = frontOK && frontmostBundle() == "com.apple.TextEdit"
+    frontOK = frontOK && NSWorkspace.shared.frontmostApplication?.processIdentifier == scratchPID
 
     // Re-read after row 0 attached General: the control rects are written per attach.
-    targets = parseTargets(read(targetsPath))
+    let rawTargets = read(targetsPath)
+    targets = parseTargets(rawTargets)
     print("REAL targets_after_rows ctl=\(targets.controls.keys.sorted())")
+    print("REAL targets_raw=\n\(rawTargets)")
+    if runs == 1, let window = targets.window {
+        let top = screenHeight - (window.origin.y + window.height)
+        let capture = Process()
+        capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        capture.arguments = ["-x", "-R\(window.origin.x),\(top),\(window.width),\(window.height)", "/tmp/opencode/settings-debug.png"]
+        try? capture.run()
+        capture.waitUntilExit()
+        print("REAL capture=/tmp/opencode/settings-debug.png")
+    }
 
     // Controls, back on General (row 0).
     let hashLine = log.split(separator: "\n").last { $0.contains("hash=") }.map(String.init) ?? ""
@@ -488,12 +570,32 @@ for run in 0..<runs {
     let speedOK = !hashAfterSpeed.isEmpty && hashAfterSpeed != hashBefore
     if speedOK { passSpeed += 1 }
 
+    // Preview: scroll the page with real wheel events, re-read targets, click the button.
+    let previewLog = logOffset(logPath)
+    scrollSettingsPage(targets: targets)
+    targets = parseTargets(read(targetsPath))
+    let previewHit = clickControl("motion-preview", targets: targets)
+    sleepMs(450)
+    let previewLines = readState(from: previewLog)
+    let previewOK = previewHit && (previewLines.contains("preview clicked") || previewLines.contains("preview start"))
+    if previewOK { passPreview += 1 }
+
+    // Preview's notch window takes key while it expands; wait for the panel's scheduled rekey
+    // (after the notch collapses) before measuring the level transition.
+    _ = waitFor(2.5) { lastLevel(in: read(logPath)) == 3 }
     let levelOK = levelTransition(targets: targets)
     if levelOK { passLevel += 1 }
-    frontOK = frontOK && frontmostBundle() == "com.apple.TextEdit"
+    frontOK = frontOK && NSWorkspace.shared.frontmostApplication?.processIdentifier == scratchPID
 
+    let tabLog = logOffset(logPath)
     key(48) // Tab
-    sleepMs(120)
+    sleepMs(350)
+    let tabLines = readState(from: tabLog)
+    let tabLine = tabLines.split(separator: "\n").first { $0.contains("real_focus_after code=48") }
+    let tabFirst = tabLine?.split(separator: " ").first { $0.hasPrefix("first=") }.map(String.init)
+    let tabOK = tabFirst != nil && tabFirst != "first=NSTableView" && tabFirst != "first=nil"
+    if tabOK { passTab += 1 }
+    if !tabOK { print("REAL tab lines=\(tabLines.split(separator: "\n").filter { $0.contains("code=48") }.joined(separator: "|"))") }
     let escLog = logOffset(logPath)
     key(53) // Esc
     sleepMs(450)
@@ -514,7 +616,7 @@ for run in 0..<runs {
     let frameLine = targets.window.map { "\($0.origin.x),\($0.origin.y),\($0.size.width),\($0.size.height)" } ?? "?"
     framesSeen.insert(frameLine)
     lastFrame = hashAfterSpeed
-    let line = "REAL run=\(run) mode=\(cold ? "cold" : "warm") open=\(opened) key=\(keyOK) click=\(clicked) row2=\(row2) row0=\(row0) switch=\(switchOK) popup=\(popupOK) speed=\(speedOK) esc=\(escOK) gear=\(gearOK) level=\(levelOK) front=\(frontOK) open_ms=\(openMs) click_ms=\(clickLatencies.last ?? 0) rows=\(targets.rows.count) frame=\(frameLine)"
+    let line = "REAL run=\(run) mode=\(cold ? "cold" : "warm") open=\(opened) key=\(keyOK) click=\(clicked) row2=\(row2) row0=\(row0) switch=\(switchOK) popup=\(popupOK) speed=\(speedOK) preview=\(previewOK) tab=\(tabOK) esc=\(escOK) gear=\(gearOK) level=\(levelOK) front=\(frontOK) open_ms=\(openMs) click_ms=\(clickLatencies.last ?? 0) rows=\(targets.rows.count) frame=\(frameLine)"
     report.append(line)
     print(line)
 
@@ -531,6 +633,6 @@ func percentile(_ values: [UInt64], _ p: Double) -> UInt64 {
     return sorted[Int((Double(sorted.count - 1) * p).rounded())]
 }
 
-report.append("REAL_SUMMARY runs=\(runs) key=\(passKey) click=\(passClick) row2=\(passRow2) row0=\(passRow0) switch=\(passSwitch) popup=\(passPopup) speed=\(passSpeed) esc=\(passEsc) gear=\(passGear) level=\(passLevel) front=\(passFront) open_p50=\(percentile(openLatencies, 0.5)) open_p95=\(percentile(openLatencies, 0.95)) click_p50=\(percentile(clickLatencies, 0.5)) click_p95=\(percentile(clickLatencies, 0.95)) frames=\(framesSeen.count)")
+report.append("REAL_SUMMARY runs=\(runs) key=\(passKey) click=\(passClick) row2=\(passRow2) row0=\(passRow0) switch=\(passSwitch) popup=\(passPopup) speed=\(passSpeed) preview=\(passPreview) tab=\(passTab) esc=\(passEsc) gear=\(passGear) level=\(passLevel) front=\(passFront) open_p50=\(percentile(openLatencies, 0.5)) open_p95=\(percentile(openLatencies, 0.95)) click_p50=\(percentile(clickLatencies, 0.5)) click_p95=\(percentile(clickLatencies, 0.95)) frames=\(framesSeen.count)")
 try? report.joined(separator: "\n").write(toFile: reportPath, atomically: true, encoding: .utf8)
 print(report.last!)

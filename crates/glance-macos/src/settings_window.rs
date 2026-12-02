@@ -560,6 +560,8 @@ struct ControllerIvars {
     last_memory_prewarm: Cell<Option<Instant>>,
     preview_started: Cell<Option<Instant>>,
     preview_duration: Cell<f64>,
+    preview_restore_key: Cell<bool>,
+    preview_rekey_timer: RefCell<Option<Retained<NSTimer>>>,
     observer_count: Cell<usize>,
     stress: RefCell<Option<QaStressState>>,
     stress_timer: RefCell<Option<Retained<NSTimer>>>,
@@ -587,6 +589,17 @@ define_class!(
         fn window_did_become_key(&self, _notification: &NSNotification) {
             crate::objc_guard::guarded_void("window_did_become_key", || {
             session_log::log("key_window=1");
+            if real_input()
+                && let Some(window) = self.ivars().ui.borrow().as_ref().map(|ui| ui.window.clone())
+                && let Some(first) = window.firstResponder()
+            {
+                session_log::log(&format!(
+                    "real_focus first={}",
+                    objc2::runtime::AnyObject::class(&first)
+                        .name()
+                        .to_string_lossy()
+                ));
+            }
             if let Some(window) = self.ivars().ui.borrow().as_ref().map(|ui| ui.window.clone()) {
                 apply_panel_level(&window, true);
             }
@@ -1396,6 +1409,32 @@ self.schedule_selector_after(sel!(predisplayNextPane:), 20);
             });
         }
 
+        #[unsafe(method(previewRekey:))]
+        fn preview_rekey(&self, _timer: &NSTimer) {
+            crate::objc_guard::guarded_void("preview_rekey", || {
+                *self.ivars().preview_rekey_timer.borrow_mut() = None;
+                if !self.ivars().preview_restore_key.replace(false) {
+                    return;
+                }
+                let Some(window) = self.ivars().ui.borrow().as_ref().map(|ui| ui.window.clone())
+                else {
+                    return;
+                };
+                // Re-key only after the notch has collapsed (this timer) and only while the
+                // pointer is still over the panel; a click elsewhere means the user moved on.
+                let pointer = objc2_app_kit::NSEvent::mouseLocation();
+                let frame = window.frame();
+                let over_panel = pointer.x >= frame.origin.x
+                    && pointer.x <= frame.origin.x + frame.size.width
+                    && pointer.y >= frame.origin.y
+                    && pointer.y <= frame.origin.y + frame.size.height;
+                if window.isVisible() && !window.isKeyWindow() && over_panel {
+                    window.makeKeyWindow();
+                    session_log::log("preview rekey");
+                }
+            });
+        }
+
         #[unsafe(method(reduceMotionChanged:))]
         fn reduce_motion_changed(&self, _notification: &NSNotification) {
             crate::objc_guard::guarded_void("reduce_motion_changed", || {
@@ -1431,6 +1470,9 @@ self.schedule_selector_after(sel!(predisplayNextPane:), 20);
             crate::objc_guard::guarded_void("deferred_scroll_edge", || {
                 self.ivars().scroll_edge_pending.set(false);
                 self.update_scroll_edge();
+                if real_input() {
+                    let _ = write_real_input_targets();
+                }
             });
         }
 
@@ -1489,6 +1531,8 @@ impl SettingsWindowController {
             last_memory_prewarm: Cell::new(None),
             preview_started: Cell::new(None),
             preview_duration: Cell::new(0.0),
+            preview_restore_key: Cell::new(false),
+            preview_rekey_timer: RefCell::new(None),
             observer_count: Cell::new(0),
             stress: RefCell::new(None),
             stress_timer: RefCell::new(None),
@@ -1779,6 +1823,7 @@ impl SettingsWindowController {
             let frame = window.frame();
             window.setFrameOrigin(initial_settings_origin(mtm, frame.size));
         }
+
         window.setDelegate(Some(ProtocolObject::from_ref(self)));
         window.setAutorecalculatesKeyViewLoop(false);
         // Initialize the window's constraint engine while the content view is still empty. The
@@ -2537,9 +2582,40 @@ impl SettingsWindowController {
         }
         self.ivars().preview_started.set(Some(Instant::now()));
         self.ivars().preview_duration.set(duration);
+        self.ivars().preview_restore_key.set(
+            self.ivars()
+                .ui
+                .borrow()
+                .as_ref()
+                .is_some_and(|ui| ui.window.isKeyWindow()),
+        );
         if let Some(timer) = self.ivars().preview_timer.borrow_mut().take() {
             views::timer_invalidate(&timer);
         }
+        if let Some(timer) = self.ivars().preview_rekey_timer.borrow_mut().take() {
+            views::timer_invalidate(&timer);
+        }
+        // The real-notch preview takes key while it expands. Re-key the panel only after the
+        // notch has finished collapsing, and only if the pointer is still over the panel.
+        let exit = f64::from(
+            self.ivars()
+                .session
+                .borrow()
+                .motion_spec(false)
+                .notch_exit
+                .duration,
+        );
+        // SAFETY: The target is this live controller and the selector is an `@objc` method.
+        let rekey = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                duration + exit + 0.25,
+                self,
+                sel!(previewRekey:),
+                None,
+                false,
+            )
+        };
+        *self.ivars().preview_rekey_timer.borrow_mut() = Some(rekey);
         // One one-shot timer only, to clear the running flag; the spring itself is animated by
         // Core Animation in the window server.
         // SAFETY: The target is this live controller and the selector is an `@objc` method.
@@ -2836,6 +2912,24 @@ impl SettingsWindowController {
                         other.setHidden(true);
                     }
                 }
+                // The detail panel is created with an empty placeholder page scroll so its
+                // constraints have an anchor. Once real panes exist the placeholder (and any
+                // other orphaned pane scroll left in the hierarchy) must not stay visible: it
+                // sits above the active pane and swallows every real mouse click.
+                let scroll_class = objc2_app_kit::NSScrollView::class();
+                for sub in ui.detail.subviews().iter() {
+                    // SAFETY: `sub` is a live subview of the detail panel.
+                    let is_scroll: bool = unsafe { msg_send![&*sub, isKindOfClass: scroll_class] };
+                    if is_scroll {
+                        let active = ui.scrolls[index].as_ref().is_some_and(|active| {
+                            std::ptr::eq(
+                                Retained::as_ptr(active) as *const (),
+                                Retained::as_ptr(&sub) as *const (),
+                            )
+                        });
+                        sub.setHidden(!active);
+                    }
+                }
                 gate::trace_mark("attach_unhide_begin");
                 scroll.setHidden(false);
                 gate::trace_mark("attach_unhide_done");
@@ -3090,6 +3184,9 @@ impl SettingsWindowController {
             content.layoutSubtreeIfNeeded();
             gate::trace_mark("show_layout_done");
         }
+        // The staged pane/layout work can leave the window at the content view's fitting
+        // height; pin the designed size immediately before ordering front.
+        window.setContentSize(NSSize::new(WINDOW_MIN_W, WINDOW_MIN_H));
         self.ivars().activation_done.set(false);
         if focused {
             let _ = focus::begin_settings_focus();
@@ -4159,6 +4256,12 @@ pub fn write_real_input_targets() -> bool {
     }
     let mut text = String::new();
     let frame = window.frame();
+    session_log::log(&format!(
+        "targets frame={:?} content={:?} screen={:?}",
+        frame,
+        window.contentView().map(|view| view.frame()),
+        window.screen().map(|screen| screen.visibleFrame())
+    ));
     text.push_str(&format!(
         "window x={:.1} y={:.1} w={:.1} h={:.1} number={}\n",
         frame.origin.x,
@@ -4178,7 +4281,7 @@ pub fn write_real_input_targets() -> bool {
         }
     }
     if let Some(content) = window.contentView() {
-        for id in ["auto-switch", "display", "motion-speed"] {
+        for id in ["auto-switch", "display", "motion-speed", "motion-preview"] {
             if let Some(view) = qa_find_view(&content, id) {
                 // SAFETY: the view is live in this window.
                 let rect: NSRect = unsafe {
@@ -4192,7 +4295,14 @@ pub fn write_real_input_targets() -> bool {
             }
         }
     }
-    std::fs::write(path, text).is_ok()
+    // The real-input driver polls this file; write+rename so it never reads a truncated or
+    /// half-written snapshot.
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, text).is_ok() {
+        std::fs::rename(&tmp, &path).is_ok()
+    } else {
+        false
+    }
 }
 
 /// Frames of the window and its layout chain, for the gate's geometry evidence.

@@ -2365,6 +2365,7 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                 glance_macos::settings_window::qa_schedule_main(move || {
                     glance_macos::settings_window::gate::arm();
                     glance_macos::settings_window::gate::install_mouse_monitor();
+                    glance_macos::settings_window::gate::install_key_monitor();
                     let rect = STATUS_ITEM.with(|slot| {
                         slot.borrow()
                             .as_ref()

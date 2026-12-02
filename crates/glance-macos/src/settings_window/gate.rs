@@ -279,6 +279,60 @@ pub fn install_mouse_monitor() {
     });
 }
 
+/// Real-input diagnostic: log every key-down and the window's first responder.
+pub fn install_key_monitor() {
+    let handler = block2::RcBlock::new(|event: *mut NSEvent| -> *mut NSEvent {
+        // SAFETY: AppKit passes a live NSEvent to a local monitor on the main thread.
+        if let Some(event) = unsafe { event.as_ref() } {
+            let window = MainThreadMarker::new().and_then(|mtm| event.window(mtm));
+            let first = window
+                .as_ref()
+                .and_then(|window| window.firstResponder())
+                .map(|responder| {
+                    objc2::runtime::AnyObject::class(&responder)
+                        .name()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .unwrap_or_else(|| String::from("nil"));
+            super::session_log::log(&format!("real_key code={} first={first}", event.keyCode()));
+            let code = event.keyCode();
+            // Local monitors see the event before AppKit dispatches it. Re-read the first
+            // responder on the main queue afterwards so Tab focus moves are observable.
+            std::thread::Builder::new()
+                .name("glance-key-focus".into())
+                .spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    super::qa_schedule_main(move || {
+                        let first = super::gate_current_window()
+                            .and_then(|window| window.firstResponder())
+                            .map(|responder| {
+                                objc2::runtime::AnyObject::class(&responder)
+                                    .name()
+                                    .to_string_lossy()
+                                    .into_owned()
+                            })
+                            .unwrap_or_else(|| String::from("nil"));
+                        super::session_log::log(&format!(
+                            "real_focus_after code={code} first={first}"
+                        ));
+                    });
+                })
+                .ok();
+        }
+        event
+    });
+    // SAFETY: the monitor is installed on the main thread and returns the event.
+    let token: Option<Retained<AnyObject>> = unsafe {
+        msg_send![
+            objc2::class!(NSEvent),
+            addLocalMonitorForEventsMatchingMask: NSEventMask::KeyDown,
+            handler: &*handler
+        ]
+    };
+    TARGET_KEY_MONITOR.with(|slot| *slot.borrow_mut() = token);
+}
+
 /// Float-only-while-focused self-check: floating while key, normal after resign, floating again.
 pub fn level_transition_check() -> Option<(i64, i64, i64)> {
     let window = super::gate_current_window()?;
@@ -600,6 +654,7 @@ use std::cell::RefCell;
 
 thread_local! {
     static TARGET_MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+    static TARGET_KEY_MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
     static TARGET_TIMER: RefCell<Option<Retained<NSTimer>>> = const { RefCell::new(None) };
     static TARGET_LINK: RefCell<Option<Retained<CADisplayLink>>> = const { RefCell::new(None) };
     static TARGET: RefCell<Option<Retained<GateTarget>>> = const { RefCell::new(None) };
