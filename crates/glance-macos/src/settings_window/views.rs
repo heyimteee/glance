@@ -29,10 +29,7 @@ use objc2_foundation::{
     NSArray, NSAttributedString, NSDictionary, NSNotificationCenter, NSNumber, NSPoint, NSRect,
     NSSize, NSString, NSTimer,
 };
-use objc2_quartz_core::{
-    CABasicAnimation, CALayer, CAMediaTiming, CAShapeLayer, CASpringAnimation, CATransaction,
-    CATransform3D,
-};
+use objc2_quartz_core::{CALayer, CAMediaTiming, CAShapeLayer, CASpringAnimation, CATransform3D};
 
 use glance_core::settings::StatusTone;
 
@@ -1398,42 +1395,6 @@ impl NotchPreview {
             }
             self.ivars().silhouette.addAnimation_forKey(animation, None);
         }
-    }
-
-    /// Commit a no-op animation while the pane is visible so the first real Preview press does
-    /// not pay the Core Animation/window-server first-commit cost (measured 25-31 ms).
-    pub fn prewarm(&self) {
-        // A real (but visually imperceptible) CA animation commits through the same
-        // window-server pipeline as Preview. A no-op transform animation was optimized away and
-        // did not move the first-press cost.
-        let animation =
-            CABasicAnimation::animationWithKeyPath(Some(&NSString::from_str("opacity")));
-        animation.setDuration(0.12);
-        animation.setAutoreverses(true);
-        animation.setRemovedOnCompletion(true);
-        let from = NSNumber::new_f64(1.0);
-        let to = NSNumber::new_f64(0.999);
-        // SAFETY: the NSNumbers live through the call; CA copies the values.
-        unsafe {
-            animation.setFromValue(Some(&from));
-            animation.setToValue(Some(&to));
-        }
-        self.ivars()
-            .silhouette
-            .addAnimation_forKey(&animation, Some(&NSString::from_str("glance-preview-warm")));
-        CATransaction::flush();
-    }
-
-    /// Pre-commit the expanded and compact silhouettes while the window is still hidden (the
-    /// pre-show initial-pane stage). The first visible Preview press then reuses a warm layer
-    /// tree and a pre-created spring pipeline.
-    pub fn prewarm_full(&self) {
-        let identity = CATransform3D::new_scale(1.0, 1.0, 1.0);
-        let compact = CATransform3D::new_scale(0.42, 0.50, 1.0);
-        self.ivars().silhouette.setTransform(identity);
-        CATransaction::flush();
-        self.ivars().silhouette.setTransform(compact);
-        CATransaction::flush();
     }
 
     pub fn stop(&self) {

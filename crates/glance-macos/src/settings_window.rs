@@ -474,7 +474,6 @@ enum BuildStage {
     Detail,
     Ui,
     InitialPane,
-    PreviewPrewarm,
     OrderFront,
     Present,
     Done,
@@ -495,7 +494,6 @@ impl BuildStage {
             Self::Detail => "detail",
             Self::Ui => "ui",
             Self::InitialPane => "initial_pane",
-            Self::PreviewPrewarm => "preview_prewarm_pre",
             Self::OrderFront => "order_front",
             Self::Present => "present",
             Self::Done => "done",
@@ -559,7 +557,6 @@ struct ControllerIvars {
     park_feedback_until: Cell<Option<f64>>,
     scroll_edge_pending: Cell<bool>,
     preview_runs: Cell<u64>,
-    preview_prewarmed: Cell<bool>,
     preview_started: Cell<Option<Instant>>,
     preview_duration: Cell<f64>,
     observer_count: Cell<usize>,
@@ -973,34 +970,6 @@ self.schedule_selector_after(sel!(prebuildNextPane:), 20);
         #[unsafe(method(advanceBuild:))]
         fn advance_build_timer(&self, _sender: Option<&AnyObject>) {
             self.advance_build();
-        }
-
-        #[unsafe(method(prewarmPreview:))]
-        fn prewarm_preview(&self, _sender: Option<&AnyObject>) {
-            crate::objc_guard::guarded_void("prewarm_preview", || {
-                if !self.ivars().status.is_open() || self.ivars().preview_prewarmed.get() {
-                    return;
-                }
-                let preview = {
-                    let ui = self.ivars().ui.borrow();
-                    let Some(ui) = ui.as_ref() else {
-                        return;
-                    };
-                    if ui.pane != 0 {
-                        return;
-                    }
-                    ui.general.as_ref().map(|general| general.motion_preview.clone())
-                };
-                let Some(preview) = preview else {
-                    return;
-                };
-                let started = Instant::now();
-                preview.prewarm();
-                let us = started.elapsed().as_micros() as u64;
-                gate::note_build_stage("preview_prewarm", us);
-                session_log::log(&format!("preview prewarm us={us}"));
-                self.ivars().preview_prewarmed.set(true);
-            });
         }
 
         #[unsafe(method(makeKeyDeferred:))]
@@ -1483,7 +1452,6 @@ impl SettingsWindowController {
             park_feedback_until: Cell::new(None),
             scroll_edge_pending: Cell::new(false),
             preview_runs: Cell::new(0),
-            preview_prewarmed: Cell::new(false),
             preview_started: Cell::new(None),
             preview_duration: Cell::new(0.0),
             observer_count: Cell::new(0),
@@ -1685,7 +1653,6 @@ impl SettingsWindowController {
             BuildStage::Detail => Some(self.build_detail()),
             BuildStage::Ui => Some(self.build_ui()),
             BuildStage::InitialPane => Some(self.build_initial_pane()),
-            BuildStage::PreviewPrewarm => Some(self.build_preview_prewarm()),
             BuildStage::OrderFront => Some(self.build_order_front()),
             BuildStage::Present => Some(self.build_present()),
             BuildStage::Done => None,
@@ -2289,23 +2256,6 @@ impl SettingsWindowController {
         self.attach_page(index);
         self.install_focus_chain(index);
         gate::trace_mark("initial_pane_done");
-        Ok(BuildStage::PreviewPrewarm)
-    }
-
-    fn build_preview_prewarm(&self) -> Result<BuildStage, String> {
-        if self.ivars().initial_pane.get() == 0 && !self.ivars().preview_prewarmed.get() {
-            let preview = self.ivars().ui.borrow().as_ref().and_then(|ui| {
-                ui.general
-                    .as_ref()
-                    .map(|general| general.motion_preview.clone())
-            });
-            if let Some(preview) = preview {
-                let started = Instant::now();
-                preview.prewarm_full();
-                gate::note_build_stage("preview_prewarm_pre", started.elapsed().as_micros() as u64);
-                self.ivars().preview_prewarmed.set(true);
-            }
-        }
         Ok(BuildStage::OrderFront)
     }
 
@@ -2855,9 +2805,6 @@ impl SettingsWindowController {
             ui.pane = index;
         }
         gate::trace_mark("attach_done");
-        if index == 0 && !self.ivars().preview_prewarmed.get() {
-            self.schedule_selector_after(sel!(prewarmPreview:), 400);
-        }
         self.update_nav_cells();
         self.update_scroll_edge();
         if real_input() {
