@@ -1085,19 +1085,42 @@ impl SettingsSession {
         self.sample_if_visible(now, true);
     }
 
+    /// Pane switch where the Memory pane already carries a fresh pre-displayed sample: no entry
+    /// sample on the switch turn, the full settle sample and the normal heartbeat still run.
+    pub fn select_tab_presampled(&mut self, tab: SettingsTab, now: f64) -> bool {
+        if !self.model.select_tab(tab) {
+            return false;
+        }
+        if matches!(tab, SettingsTab::MemoryAndPerformance) {
+            self.settled_footprint_bytes = None;
+            self.cancel_telemetry_timers();
+            self.measuring_footprint = false;
+            self.auto_sample_due = Some(now + MEMORY_REFRESH_SECS);
+            self.settle_sample_due = Some(now + SETTLE_SAMPLE_SECS);
+            true
+        } else {
+            self.sample_if_visible(now, false);
+            true
+        }
+    }
+
     /// Switches panes from the sidebar; entering Memory samples immediately and shows the value.
     pub fn select_tab(&mut self, tab: SettingsTab, now: f64) -> bool {
         if !self.model.select_tab(tab) {
             return false;
         }
         if matches!(tab, SettingsTab::MemoryAndPerformance) {
-            // The pane no longer allocates a drawable on switch (all backgrounds are layer
-            // properties), so a full sample can run immediately on the telemetry queue. Keep
-            // the settle sample for the stable "Settled" reading.
+            // Entry uses the cheap gauges so the full procwatch walk does not contend with the
+            // switch frame. The full sample stays on the settle deadline (2.5 s), off the
+            // interaction critical path.
             self.settled_footprint_bytes = None;
             self.cancel_telemetry_timers();
             self.measuring_footprint = false;
-            self.rapid_sample_due = Some(now);
+            if self.light_sampler.is_some() {
+                self.auto_sample_due = Some(now);
+            } else {
+                self.rapid_sample_due = Some(now);
+            }
             self.settle_sample_due = Some(now + SETTLE_SAMPLE_SECS);
             true
         } else {
@@ -1175,7 +1198,10 @@ impl SettingsSession {
     /// Re-arms the 1 Hz refresh when the Memory pane becomes the key window.
     pub fn enable_auto_refresh(&mut self, now: f64) {
         if self.model.should_poll_telemetry() {
-            self.auto_sample_due = Some(now + MEMORY_REFRESH_SECS);
+            // Preserve an earlier entry deadline (the cheap switch sample) instead of pushing
+            // it out by a full heartbeat.
+            let next = now + MEMORY_REFRESH_SECS;
+            self.auto_sample_due = Some(self.auto_sample_due.map_or(next, |due| due.min(next)));
         }
     }
 

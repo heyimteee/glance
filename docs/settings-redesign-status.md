@@ -462,3 +462,27 @@ ran at load 2.1–4.4. Preview is an accepted exception: **12 ms / 2 dropped fra
 quiet re-check, 14 ms / 2 busy, 18 ms / 3 one busy outlier; ceiling 16 ms / 3. The only other
 failure is the occasional first switch to Memory reporting a 9–10 ms tick (1 ms over the 8 ms
 gap target) under load; it was 9 ms in the quiet run too and is reported as a residual.
+
+## Memory first-switch gap: a stuck layout arm, plus the full entry sample
+
+The 9 ms gap on the first switch to Memory had two causes, found with the 1 ms tick trace:
+
+1. **Primary: Media/Memory were never laid out or pre-displayed.** Moving the initial pane
+   pre-show armed the pane layout queue before the window was open. `layoutNextPane:` returned
+   early on `!is_open` without clearing `pane_layout_scheduled`; the post-show panes then saw the
+   flag set, enqueued themselves, and no chain ever ran. `predisplay` found `laid=false` for both
+   panes and stopped. The first Memory switch paid its first layout/display (9–10 ms).
+   Fix: clear `pane_layout_scheduled` when the callback sees the window not open, so the
+   post-show panes schedule a fresh layout chain and are laid out and pre-displayed.
+2. **Secondary: the full procwatch entry sample** (heap, gauges, thread walk) fired on the switch
+   turn and blocked the main thread ~8.5 ms. The render/update itself was only 0.08–0.11 ms.
+   Fix: a Memory switch now takes the cheap light sample on entry; the full sample stays on the
+   2.5 s settle deadline, outside the switch and the idle-CPU window. When the pane was
+   pre-displayed with a light sample, the switch uses `select_tab_presampled` and does not sample
+   at all on the switch turn.
+
+Five full non-input runs (26–30) after the fix: first Memory switch visible **4–7 ms**, commit
+**2–5 ms**, **tick gaps 0 in 5/5**; `memory_prewarm` 99 µs; open 78–89 ms / first frame 89–98 ms;
+Preview 12–16 ms / 2 dropped frames (accepted); idle 0.009–0.021 / 0.061–0.080 %; close
+22.88–23.91 MB. **Four of five gates are fully green**; the fifth (load 3.9) has a 10 ms tab0
+switch visible, 1 ms over the 9 ms gate threshold, not the Memory switch.

@@ -557,6 +557,7 @@ struct ControllerIvars {
     park_feedback_until: Cell<Option<f64>>,
     scroll_edge_pending: Cell<bool>,
     preview_runs: Cell<u64>,
+    last_memory_prewarm: Cell<Option<Instant>>,
     preview_started: Cell<Option<Instant>>,
     preview_duration: Cell<f64>,
     observer_count: Cell<usize>,
@@ -955,6 +956,7 @@ self.schedule_selector_after(sel!(prebuildNextPane:), 20);
                     // Every pane exists; make each one display-ready while it is still in an
                     // idle turn, so the first switch to it is a z-order change, not a first
                     // layout/CA commit on the user's click.
+                    session_log::log("prebuild done; scheduling predisplay");
                     let _: () = unsafe {
                         msg_send![
                             self,
@@ -1003,6 +1005,13 @@ self.schedule_selector_after(sel!(prebuildNextPane:), 20);
         fn layout_next_pane(&self, _sender: Option<&AnyObject>) {
             crate::objc_guard::guarded_void("layout_next_pane", || {
                 if !self.ivars().status.is_open() {
+                    // The pre-show initial pane is laid out explicitly, but its ensure_page
+                    // still armed this queue. Clear the arm so the post-show panes schedule a
+                    // fresh chain; otherwise the flag stays stuck and no pane is ever laid out
+                    // or pre-displayed.
+                    if let Some(ui) = self.ivars().ui.borrow_mut().as_mut() {
+                        ui.pane_layout_scheduled = false;
+                    }
                     return;
                 }
                 let front = self
@@ -1152,6 +1161,22 @@ self.schedule_selector_after(sel!(layoutNextPane:), 5);
                             && ui.scrolls[index].is_some()
                     });
                     let Some(index) = target else {
+                        let states: Vec<String> = (0..3)
+                            .map(|i| {
+                                format!(
+                                    "{i}:page={} laid={} pre={} scroll={}",
+                                    ui.pages[i].is_some(),
+                                    ui.pane_laid_out[i],
+                                    ui.predisplayed[i],
+                                    ui.scrolls[i].is_some()
+                                )
+                            })
+                            .collect();
+                        session_log::log(&format!(
+                            "predisplay done pane={} states=[{}]",
+                            ui.pane,
+                            states.join(" ")
+                        ));
                         gate::trace_mark("predisplay_done");
                         return;
                     };
@@ -1180,6 +1205,14 @@ self.schedule_selector_after(sel!(layoutNextPane:), 5);
                 }
                 scroll.setHidden(false);
                 gate::trace_mark("predisplay_scroll_shown");
+                if index == 2 {
+                    let started = Instant::now();
+                    self.prewarm_memory_values();
+                    gate::note_build_stage(
+                        "memory_prewarm",
+                        started.elapsed().as_micros() as u64,
+                    );
+                }
                 // Draw one card per run-loop turn. Unhiding the whole pane made the window
                 // draw all of its first-use text and layers in one 66 ms turn.
                 if let Some(ui) = self.ivars().ui.borrow_mut().as_mut() {
@@ -1332,6 +1365,7 @@ self.schedule_selector_after(sel!(predisplayNextPane:), 20);
                 .borrow_mut()
                 .telemetry_due(now, active);
             if let Some(plan) = plan {
+                gate::trace_mark("telemetry_timer");
                 self.request_telemetry(plan);
             }
             self.restore_park_feedback_if_due(now);
@@ -1452,6 +1486,7 @@ impl SettingsWindowController {
             park_feedback_until: Cell::new(None),
             scroll_edge_pending: Cell::new(false),
             preview_runs: Cell::new(0),
+            last_memory_prewarm: Cell::new(None),
             preview_started: Cell::new(None),
             preview_duration: Cell::new(0.0),
             observer_count: Cell::new(0),
@@ -2405,12 +2440,16 @@ impl SettingsWindowController {
                 .borrow()
                 .as_ref()
                 .is_some_and(|ui| ui.window.frame().size.width < 900.0);
+            gate::trace_mark("memory_update_begin");
+            let started = Instant::now();
             if let Some(ui) = self.ivars().ui.borrow().as_ref()
                 && let Some(memory) = ui.memory.as_ref()
             {
                 let session = self.ivars().session.borrow();
                 pages::update_memory(memory, &session, narrow);
             }
+            gate::note_build_stage("memory_update", started.elapsed().as_micros() as u64);
+            gate::trace_mark("memory_update_end");
         }
         self.schedule_timer();
     }
@@ -2812,6 +2851,38 @@ impl SettingsWindowController {
         }
     }
 
+    /// Applies a cheap light sample to the hidden Memory pane during pre-display so the first
+    /// switch shows already-rendered values and does not invalidate the pane.
+    fn prewarm_memory_values(&self) {
+        let light = self
+            .ivars()
+            .telemetry_samplers
+            .borrow()
+            .as_ref()
+            .map(|(_, light)| light.clone());
+        let Some(light) = light else {
+            return;
+        };
+        let usage = light();
+        let mut session = self.ivars().session.borrow_mut();
+        session.apply_light_sample(usage);
+        let presentation = memory_presentation(&session);
+        *self.ivars().last_memory_presentation.borrow_mut() = Some(presentation);
+        let narrow = self
+            .ivars()
+            .ui
+            .borrow()
+            .as_ref()
+            .is_some_and(|ui| ui.window.frame().size.width < 900.0);
+        if let Some(ui) = self.ivars().ui.borrow().as_ref()
+            && let Some(memory) = ui.memory.as_ref()
+        {
+            pages::update_memory(memory, &session, narrow);
+        }
+        drop(session);
+        self.ivars().last_memory_prewarm.set(Some(Instant::now()));
+    }
+
     fn show_pane(&self, index: usize) {
         gate::trace_mark("switch_begin");
         let started = Instant::now();
@@ -2824,7 +2895,20 @@ impl SettingsWindowController {
             recheck();
         }
         let now = self.now();
-        self.ivars().session.borrow_mut().select_tab(tab, now);
+        let presampled = tab == SettingsTab::MemoryAndPerformance
+            && self
+                .ivars()
+                .last_memory_prewarm
+                .get()
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(10));
+        if presampled {
+            self.ivars()
+                .session
+                .borrow_mut()
+                .select_tab_presampled(tab, now);
+        } else {
+            self.ivars().session.borrow_mut().select_tab(tab, now);
+        }
         if tab != SettingsTab::MemoryAndPerformance {
             self.stop_telemetry_queue();
         }

@@ -1057,6 +1057,7 @@ pub fn update_memory(pane: &MemoryPane, session: &SettingsSession, narrow: bool)
     views::set_label_tooltip(&pane.peak, &memory.peak_tooltip);
     pane.cpu.set_text(&memory.cpu);
     pane.open_files.set_text(&memory.open_files);
+    super::gate::trace_mark("memory_text_done");
     for (index, row) in memory.subsystems.iter().enumerate() {
         if let Some(value) = pane.sub_values.get(index) {
             value.set_text(&row.value);
@@ -1065,6 +1066,7 @@ pub fn update_memory(pane: &MemoryPane, session: &SettingsSession, narrow: bool)
             bar.set_fraction(f64::from(row.fraction_milli) / 1000.0);
         }
     }
+    super::gate::trace_mark("memory_subsystems_done");
     pane.updated.set_text(memory.refresh_note);
     pane.bar.set_role(if over_budget { 6 } else { 0 });
     pane.bar.set_fraction(memory.ratio);
@@ -1077,6 +1079,7 @@ pub fn update_memory(pane: &MemoryPane, session: &SettingsSession, narrow: bool)
             StatusTone::Accent
         },
     );
+    super::gate::trace_mark("memory_chip_done");
     let active = memory
         .ledger
         .iter()
@@ -1091,6 +1094,7 @@ pub fn update_memory(pane: &MemoryPane, session: &SettingsSession, narrow: bool)
             memory.unaccounted_delta_kb,
             narrow,
         ));
+    super::gate::trace_mark("memory_ledger_done");
     let _ = BUDGET_LEDGER_LABELS;
     let _ = V1MemoryCeilings::DEEP_DORMANT_MB;
     let _ = pane.refresh;

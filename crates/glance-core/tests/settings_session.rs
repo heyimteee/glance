@@ -447,6 +447,63 @@ fn pane_switch_samples_immediately_and_keeps_the_settle_sample() {
 }
 
 #[test]
+fn presampled_switch_skips_the_entry_sample_and_settles() {
+    let (mut session, samples, _) = sampled_session();
+    session.open_on_tab(SettingsTab::General, 0.0);
+    session.select_tab_presampled(SettingsTab::MemoryAndPerformance, 1.0);
+    assert_eq!(
+        samples.load(Ordering::Relaxed),
+        0,
+        "the pre-displayed values already populated the pane"
+    );
+    assert_eq!(
+        session.next_deadline(),
+        Some(3.5),
+        "only the settle sample is armed"
+    );
+    assert!(session.poll(3.5));
+    assert_eq!(samples.load(Ordering::Relaxed), 1);
+    assert!(!session.is_measuring());
+}
+
+#[test]
+fn pane_switch_uses_the_light_entry_sample_and_full_settle() {
+    let full = Arc::new(AtomicU64::new(0));
+    let light = Arc::new(AtomicU64::new(0));
+    let full_counter = Arc::clone(&full);
+    let light_counter = Arc::clone(&light);
+    let mut session = SettingsSession::new(AppConfig::default())
+        .with_telemetry_sampler(Arc::new(move |phase, seq| {
+            full_counter.fetch_add(1, Ordering::Relaxed);
+            telemetry(phase, seq, 17)
+        }))
+        .with_light_sampler(Arc::new(move || {
+            light_counter.fetch_add(1, Ordering::Relaxed);
+            SettingsLightUsage {
+                footprint_bytes: 18 * MIB,
+                footprint_peak_bytes: 42 * MIB,
+                resident_bytes: 52 * MIB,
+                cpu_pct: 0.02,
+                open_fds: 17,
+            }
+        }));
+    session.open_on_tab(SettingsTab::General, 0.0);
+    session.select_tab(SettingsTab::MemoryAndPerformance, 1.0);
+    session.enable_auto_refresh(1.0);
+    assert!(session.poll(1.0), "the switch fires the cheap entry sample");
+    assert_eq!(light.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        full.load(Ordering::Relaxed),
+        0,
+        "no procwatch on the switch"
+    );
+    assert_eq!(session.model().telemetry().footprint_mb(), 18.0);
+    assert!(session.poll(3.5), "the settle sample is full");
+    assert_eq!(full.load(Ordering::Relaxed), 1);
+    assert!(!session.is_measuring());
+}
+
+#[test]
 fn memory_presentation_withholds_the_peak_until_settled_and_separates_the_gpu_pool() {
     let (mut session, _samples, _) = sampled_session();
     session.open_on_tab(SettingsTab::MemoryAndPerformance, 0.0);
