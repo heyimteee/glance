@@ -194,7 +194,17 @@ fn auto_switch_disabled_suspends_overlay_and_passive_hover_on_disconnect_and_res
         assert!(session.platform().gpu_parked());
         assert!(!session.platform().passive_edge_monitor_enabled());
     }
-    assert!(session.platform().commands().is_empty());
+    let actionable: Vec<_> = session
+        .platform()
+        .commands()
+        .iter()
+        .filter(|command| !matches!(command, PlatformCommand::HoverTrace { .. }))
+        .cloned()
+        .collect();
+    assert!(
+        actionable.is_empty(),
+        "only diagnostics may be emitted while suspended: {actionable:?}"
+    );
 
     // 3. Reconnecting Studio (new CGDirectDisplayID 88) restores overlay & live CompactPill.
     session.dispatch(PlatformEvent::DisplaysChanged(vec![

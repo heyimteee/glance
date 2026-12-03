@@ -18,6 +18,8 @@ fn make_runtime() -> (Runtime<NotchShellState>, Arc<Mutex<Vec<PlatformCommand>>>
             hover_delay: Duration::ZERO,
             leave_delay: Duration::ZERO,
             deep_dormant_timeout: Duration::from_secs(60),
+
+            hover_wake_in_fullscreen: true,
         },
         NotchGeometry::macbook_pro_default(),
     )

@@ -124,6 +124,9 @@ impl AppConfig {
             hover_delay: Duration::from_millis(self.hover_delay_ms),
             leave_delay: Duration::from_millis(self.leave_delay_ms),
             deep_dormant_timeout: self.deep_dormant_timeout(),
+            // Product policy: full-screen auto-hide hides the automatic pill only; a deliberate
+            // hover still opens the notch. Flip this one flag to keep a parked cursor quiet.
+            hover_wake_in_fullscreen: true,
         }
     }
 

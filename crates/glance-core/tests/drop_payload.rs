@@ -389,6 +389,8 @@ mod machine {
             hover_delay: Duration::from_millis(200),
             leave_delay: Duration::from_millis(250),
             deep_dormant_timeout: Duration::from_secs(60),
+
+            hover_wake_in_fullscreen: true,
         }
     }
 

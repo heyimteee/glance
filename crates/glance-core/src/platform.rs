@@ -124,11 +124,13 @@ pub enum PlatformEvent {
     SetCloseFence { fenced: bool },
     /// Explicit request to park the Metal surface and trim ephemeral caches immediately.
     ForceDeepDormant,
-    /// The native Settings window opened. The notch is not in use while Settings is frontmost:
+    /// The native Settings window became frontmost-modal (opened, or became key again after
+    /// another app held the foreground). The notch is not in use while Settings is frontmost:
     /// its hover wake is suspended and its Rune GPU device is released (a live compact pill
     /// keeps drawing). The next hover or explicit reveal recreates the device.
     SettingsOpened,
-    /// The native Settings window closed: the notch wake monitor is armed again.
+    /// Settings stopped being frontmost-modal: its window closed, or it lost key to another
+    /// app (the window may still be open behind). The notch wake monitor is armed again.
     SettingsClosed,
     /// A previously scheduled one-shot timer fired with its fencing [`Attempt`].
     TimerFired { kind: TimerKind, attempt: Attempt },
@@ -427,6 +429,18 @@ pub enum PlatformCommand {
     SetUniversalMediaRemote { enabled: bool },
     /// Probe the current system now-playing item (notch opened/woke) without waiting for audio.
     ProbeMediaNowPlaying,
+    /// Low-volume hover-wake diagnostic, never shown to the user. The app appends one line per
+    /// arm, disarm or suppression to `Logs/hover.log` in its data root so a real user's hover
+    /// failure leaves evidence behind.
+    HoverTrace {
+        /// Stable source token: `"pointer"`, `"armed"`, `"synthetic"`, `"settings"`,
+        /// `"prewarm"` or `"monitor"`.
+        source: &'static str,
+        /// Stable decision token: `"arm"`, `"disarm"` or `"suppress"`.
+        decision: &'static str,
+        /// Stable cause token, e.g. `"settings-open"` or `"dismissal-fence"`.
+        reason: &'static str,
+    },
 }
 
 /// Primary OS seam between pure Glance state logic and native macOS platform adapters.
@@ -706,7 +720,8 @@ impl PlatformBridge for FakePlatform {
             | PlatformCommand::CancelShare { .. }
             | PlatformCommand::SendMediaCommand { .. }
             | PlatformCommand::SetUniversalMediaRemote { .. }
-            | PlatformCommand::ProbeMediaNowPlaying => {}
+            | PlatformCommand::ProbeMediaNowPlaying
+            | PlatformCommand::HoverTrace { .. } => {}
         }
         self.commands.push(command);
     }

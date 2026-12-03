@@ -73,6 +73,8 @@ fn compact_battery_alert_wakes_dormant_clears_hardware_notch_and_auto_dismisses_
         hover_delay: Duration::from_millis(200),
         leave_delay: Duration::from_millis(250),
         deep_dormant_timeout: Duration::from_secs(60),
+
+        hover_wake_in_fullscreen: true,
     };
     let (mut rt, commands) = make_runtime(config, NotchGeometry::macbook_pro_default());
 

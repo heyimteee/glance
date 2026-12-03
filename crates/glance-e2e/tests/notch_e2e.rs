@@ -42,6 +42,12 @@ fn just_after(driver: &dyn NotchDriver, _deadline: Duration) -> Duration {
     driver.timing_slack() + Duration::from_millis(1)
 }
 
+/// Synthetic hover debounce plus the normal reveal delay, with the live driver's slack.
+fn synthetic_then_hover(driver: &mut dyn NotchDriver) {
+    let delay = Duration::from_millis(120) + HOVER_DELAY + just_after(driver, Duration::ZERO);
+    advance(driver, delay);
+}
+
 #[test]
 fn startup_rests_warm_dormant_with_no_visible_surface_and_asleep_timers() {
     let driver = open_driver();
@@ -532,6 +538,63 @@ fn fullscreen_suppresses_automatic_live_activity_but_not_manual_hover() {
     assert_eq!(driver.phase(), glance_e2e::NotchPhase::ExpandedNotch);
 }
 
+#[test]
+fn fullscreen_hides_the_pill_but_a_hover_after_settings_still_opens() {
+    let mut driver = open_driver();
+    driver.dispatch(PlatformEvent::MediaPlaybackUpdated(track(
+        PlaybackState::Playing,
+        "Horizon",
+    )));
+    driver.dispatch(PlatformEvent::FullscreenStateChanged(vec![
+        glance_e2e::DisplayFullscreenState {
+            display_uuid: default_display().uuid,
+            is_fullscreen: true,
+            app_bundle_ids: vec!["com.apple.Safari".into()],
+        },
+    ]));
+    assert_eq!(driver.phase(), glance_e2e::NotchPhase::WarmDormant);
+
+    driver.dispatch(PlatformEvent::SettingsOpened);
+    driver.dispatch(PlatformEvent::SettingsClosed);
+    // Closing Settings released the device; the cursor is parked in the band.
+    driver.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: true,
+    });
+    synthetic_then_hover(driver.as_mut());
+    assert_eq!(
+        driver.phase(),
+        glance_e2e::NotchPhase::ExpandedNotch,
+        "full-screen auto-hide hides the pill, never the deliberate hover"
+    );
+}
+
+#[test]
+fn fullscreen_never_wedges_hover_after_the_idle_gpu_release() {
+    let mut driver = open_driver();
+    driver.dispatch(PlatformEvent::FullscreenStateChanged(vec![
+        glance_e2e::DisplayFullscreenState {
+            display_uuid: default_display().uuid,
+            is_fullscreen: true,
+            app_bundle_ids: vec!["com.apple.Safari".into()],
+        },
+    ]));
+    advance(driver.as_mut(), GPU_RELEASE);
+    assert!(content(driver.as_ref()).gpu_parked);
+    driver.take_actions();
+
+    driver.dispatch(PlatformEvent::PointerEnteredNotch);
+    assert!(
+        driver
+            .take_actions()
+            .iter()
+            .any(|action| matches!(action, glance_e2e::PlatformCommand::PrewarmOverlay)),
+        "a released shell must prewarm on hover even in full screen"
+    );
+    advance(driver.as_mut(), HOVER_DELAY);
+    assert_eq!(driver.phase(), glance_e2e::NotchPhase::ExpandedNotch);
+    assert!(!content(driver.as_ref()).gpu_parked);
+}
+
 // ---------------------------------------------------------------------------
 // Timers, prewarm and teardown
 // ---------------------------------------------------------------------------
@@ -634,6 +697,108 @@ fn settings_and_capture_toggles_dispatch_the_expected_actions() {
         actions
             .iter()
             .any(|action| matches!(action, glance_e2e::PlatformCommand::SaveConfig(_)))
+    );
+}
+
+#[test]
+fn settings_suspends_hover_and_every_close_rearms_it() {
+    let mut driver = open_driver();
+    for cycle in 0..3 {
+        driver.dispatch(PlatformEvent::SettingsOpened);
+        assert!(
+            !content(driver.as_ref()).passive_monitor,
+            "cycle {cycle}: Settings must disarm the hover wake"
+        );
+        driver.dispatch(PlatformEvent::PointerEnteredNotch);
+        advance(driver.as_mut(), HOVER_DELAY * 2);
+        assert_ne!(
+            driver.phase(),
+            glance_e2e::NotchPhase::ExpandedNotch,
+            "cycle {cycle}: hover must never open the notch over Settings"
+        );
+
+        driver.dispatch(PlatformEvent::SettingsClosed);
+        assert!(
+            content(driver.as_ref()).passive_monitor,
+            "cycle {cycle}: closing Settings must arm the hover wake again"
+        );
+        driver.dispatch(PlatformEvent::PointerEnteredNotch);
+        advance(driver.as_mut(), HOVER_DELAY);
+        assert_eq!(
+            driver.phase(),
+            glance_e2e::NotchPhase::ExpandedNotch,
+            "cycle {cycle}: the first hover after Settings closes must open"
+        );
+        driver.dispatch(PlatformEvent::PointerLeftNotch);
+        advance(driver.as_mut(), LEAVE_GRACE);
+        assert_eq!(driver.phase(), glance_e2e::NotchPhase::WarmDormant);
+    }
+}
+
+#[test]
+fn closing_settings_with_the_cursor_parked_in_the_band_still_opens_on_hover() {
+    let mut driver = open_driver();
+    driver.dispatch(PlatformEvent::SettingsOpened);
+    driver.dispatch(PlatformEvent::SettingsClosed);
+    // The native monitor announces its re-arm while the cursor is already in the band.
+    driver.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: true,
+    });
+    synthetic_then_hover(driver.as_mut());
+    assert_eq!(driver.phase(), glance_e2e::NotchPhase::ExpandedNotch);
+}
+
+#[test]
+fn a_preview_dismissal_inside_settings_does_not_fence_the_next_hover() {
+    let mut driver = open_driver();
+    driver.dispatch(PlatformEvent::SettingsOpened);
+    driver.dispatch(PlatformEvent::ToggleNotch);
+    assert_eq!(driver.phase(), glance_e2e::NotchPhase::ExpandedNotch);
+    driver.dispatch(PlatformEvent::ToggleNotch);
+    assert_eq!(driver.phase(), glance_e2e::NotchPhase::WarmDormant);
+
+    driver.dispatch(PlatformEvent::SettingsClosed);
+    driver.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: true,
+    });
+    synthetic_then_hover(driver.as_mut());
+    assert_eq!(
+        driver.phase(),
+        glance_e2e::NotchPhase::ExpandedNotch,
+        "a Preview collapse must not swallow the next hover"
+    );
+}
+
+#[test]
+fn a_menu_toggle_dismissal_with_the_pointer_outside_does_not_fence_hover() {
+    let mut driver = open_driver();
+    driver.dispatch(PlatformEvent::ToggleNotch);
+    assert_eq!(driver.phase(), glance_e2e::NotchPhase::ExpandedNotch);
+    // The tray item toggled the notch; the pointer was never inside the band.
+    driver.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: false,
+    });
+    driver.dispatch(PlatformEvent::ToggleNotch);
+    assert_eq!(driver.phase(), glance_e2e::NotchPhase::WarmDormant);
+
+    driver.dispatch(PlatformEvent::PointerEnteredNotch);
+    advance(driver.as_mut(), HOVER_DELAY);
+    assert_eq!(driver.phase(), glance_e2e::NotchPhase::ExpandedNotch);
+}
+
+#[test]
+fn parking_the_notch_twice_does_not_fence_hover() {
+    let mut driver = open_driver();
+    driver.dispatch(PlatformEvent::ForceDeepDormant);
+    driver.dispatch(PlatformEvent::ForceDeepDormant);
+    assert_eq!(driver.phase(), glance_e2e::NotchPhase::DeepDormant);
+
+    driver.dispatch(PlatformEvent::PointerEnteredNotch);
+    advance(driver.as_mut(), HOVER_DELAY);
+    assert_eq!(
+        driver.phase(),
+        glance_e2e::NotchPhase::ExpandedNotch,
+        "Settings > Park now must not leave a dismissal fence behind"
     );
 }
 

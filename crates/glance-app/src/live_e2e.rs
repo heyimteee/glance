@@ -235,6 +235,8 @@ enum LiveCommand {
     },
     Click,
     ToggleNotch,
+    SettingsOpened,
+    SettingsClosed,
     Media {
         title: String,
         artist: String,
@@ -1215,6 +1217,12 @@ fn execute(
         }
         LiveCommand::ForceDeepDormant => {
             dispatch(state, tx, PlatformEvent::ForceDeepDormant);
+        }
+        LiveCommand::SettingsOpened => {
+            dispatch(state, tx, PlatformEvent::SettingsOpened);
+        }
+        LiveCommand::SettingsClosed => {
+            dispatch(state, tx, PlatformEvent::SettingsClosed);
         }
         LiveCommand::ShareCompleted { id } => {
             dispatch(state, tx, PlatformEvent::ShareCompleted { session_id: id });

@@ -184,6 +184,10 @@ pub struct SettingsRequest {
     pub telemetry_sampler: SettingsTelemetrySampler,
     pub light_sampler: glance_core::settings::SettingsLightSampler,
     pub on_close: Arc<dyn Fn() + Send + Sync>,
+    /// Reports whether the Settings window currently holds key/frontmost status. The machine
+    /// suspends hover only while Settings is frontmost-modal; switching to another app re-arms
+    /// it even though the window stays open.
+    pub on_focus_change: Arc<dyn Fn(bool) + Send + Sync>,
     /// Re-reads Calendar authorization. Called on open, when the window becomes key, and when
     /// the Media & Calendar pane appears.
     pub on_recheck_calendar: Arc<dyn Fn() + Send + Sync>,
@@ -539,6 +543,7 @@ struct ControllerIvars {
     session: RefCell<SettingsSession>,
     ui: RefCell<Option<Ui>>,
     on_close: RefCell<Option<CloseHandler>>,
+    on_focus_change: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     on_recheck_calendar: RefCell<Option<Arc<dyn Fn() + Send + Sync>>>,
     timer: RefCell<Option<Retained<NSTimer>>>,
     preview_timer: RefCell<Option<Retained<NSTimer>>>,
@@ -593,6 +598,11 @@ define_class!(
         fn window_did_become_key(&self, _notification: &NSNotification) {
             crate::objc_guard::guarded_void("window_did_become_key", || {
             session_log::log("key_window=1");
+            // Settings is frontmost-modal again: hover must yield behind it. The machine treats
+            // this exactly like the initial open (idempotent while already suspended).
+            if let Some(on_focus_change) = self.ivars().on_focus_change.as_ref() {
+                on_focus_change(true);
+            }
             if real_input()
                 && let Some(window) = self.ivars().ui.borrow().as_ref().map(|ui| ui.window.clone())
                 && let Some(first) = window.firstResponder()
@@ -615,8 +625,20 @@ define_class!(
         fn window_did_resign_key(&self, _notification: &NSNotification) {
             crate::objc_guard::guarded_void("window_did_resign_key", || {
                 session_log::log("key_window=0");
-                if let Some(window) = self.ivars().ui.borrow().as_ref().map(|ui| ui.window.clone()) {
-                    apply_panel_level(&window, false);
+                let window = self.ivars().ui.borrow().as_ref().map(|ui| ui.window.clone());
+                if let Some(window) = window.as_ref() {
+                    apply_panel_level(window, false);
+                }
+                // Another app (or a sheet inside Settings) owns the foreground now. Settings is
+                // no longer frontmost-modal, so the notch hover wake comes back even though the
+                // window stays open. A sheet keeps the window modal; hover stays suspended.
+                let has_attached_sheet = window
+                    .as_ref()
+                    .is_some_and(|window| window.attachedSheet().is_some());
+                if !has_attached_sheet
+                    && let Some(on_focus_change) = self.ivars().on_focus_change.as_ref()
+                {
+                    on_focus_change(false);
                 }
                 self.clear_sidebar_hover();
                 self.invalidate_sidebar_rows();
@@ -1602,6 +1624,7 @@ impl SettingsWindowController {
             session: RefCell::new(SettingsSession::new(request.config.clone())),
             ui: RefCell::new(None),
             on_close: RefCell::new(Some(request.on_close.clone())),
+            on_focus_change: Some(request.on_focus_change.clone()),
             on_recheck_calendar: RefCell::new(Some(request.on_recheck_calendar.clone())),
             timer: RefCell::new(None),
             preview_timer: RefCell::new(None),
@@ -1745,8 +1768,12 @@ impl SettingsWindowController {
                     if let Some(controller) = controller {
                         // SAFETY: the controller is live on the main thread and the selector is
                         // defined on it; invoking it directly keeps the wake free of timer
-                        // coalescing with the 1 ms gate tick.
-                        let _: () = unsafe { msg_send![&*controller, performSelector: selector] };
+                        // coalescing with the 1 ms gate tick. `performSelector:` is declared to
+                        // return `id`, so the send must be typed that way even though these
+                        // selectors return void and the value is discarded (debug builds verify
+                        // the send's declared return type against the selector signature).
+                        let _: *mut AnyObject =
+                            unsafe { msg_send![&*controller, performSelector: selector] };
                     }
                 });
             })
@@ -3550,17 +3577,20 @@ impl SettingsWindowController {
 
     fn close(&self) {
         self.ivars().status.set_pending_open(false);
-        let Some(window) = self
+        let window = self
             .ivars()
             .ui
             .borrow()
             .as_ref()
-            .map(|ui| ui.window.clone())
-        else {
-            return;
-        };
-        if window.isVisible() {
-            window.performClose(None);
+            .map(|ui| ui.window.clone());
+        match window {
+            Some(window) if window.isVisible() => window.performClose(None),
+            // AppKit posts `windowWillClose:` only for a window it actually closes. A close
+            // requested while the staged build has not ordered the panel front (or before the
+            // first window exists) would otherwise never run the close callback, leaving the
+            // machine's Settings suspension latched and hover dead until a later open/close.
+            // Tear down directly; this is the same path `windowWillClose:` takes.
+            _ => self.teardown_and_close(),
         }
     }
 
