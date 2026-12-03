@@ -2,6 +2,41 @@
 
 Worktree `wt/t84`, branch `ticket/84-settings-redesign`, based on `97e6ae7`. Not merged.
 
+## v1.3.3 certification — 2026-12-03 (branch `0b76ab8`, version 1.3.3)
+
+Mac on AC, Low Power Mode 0, load 1.6–2.7; every run under `caffeinate -dimsu`; every build/test
+used a fresh temp `GLANCE_DATA_DIR` and `.dev`/`.dev.gate` bundle ids. Results:
+
+- `cargo fmt --all --check` pass; `cargo clippy --locked --workspace --all-targets -- -D warnings`
+  pass; workspace tests 88/88 test binaries green; `glance-macos --lib` 18/18.
+- Every macOS integration binary passed (`pasteboard_live` included: 27-char round-trip, exact
+  65536 B cap, PNG/TIFF ordering, image staging; private pasteboard for images plus the one
+  guarded general entry; focus/cursor unchanged, clipboard restored). Live: notch E2E **45/45**,
+  mouse events 1/1, live window 1/1, hour media 3/3; settings hover protocol PASS, settings
+  interaction `scenario=all` PASS, Quick Look PASS, media supervisor 14/14, AirDrop PASS.
+- **`cold_open_live` is RED** in both background and active modes: active+key true, the Media row
+  click commits, but the General auto-switch control click never toggles (`clicks=(true,false)`).
+  It fails identically at `b07086b`, so it is inherited, not a media/version regression. REG-065,
+  REG-069 and REG-077 remain partly open.
+- **Real-input certification was not run.** `~/Applications/Glance Dev.app` is the stale 1.3.2
+  build (Dec 3 03:43), the driver's window record is centred (540,315), and the user's production
+  Glance (pid 58948) has a visible 680×52 notch window at (560,0); real notch hover/gear clicks
+  would hit the user's app. No real-input result is claimed.
+- `gate-settings.sh`: **FAIL 2**, both the first Media switch — commit 12 ms / visible 18 ms
+  (ceilings 10/17), 1 dropped frame, max drop 13 ms. Trace: `switch_begin`→`switch_end` 2.2 ms,
+  handler 1 ms, select 4, send 6, AppKit 5; the first frame is 11.8 ms after `click_sent`, so
+  this is the first non-General pane unhide CA commit, not main-thread work (`main_block_ms=0`).
+  Everything else green: target1 open 79 / first frame 91 ms, active+key; target3 stages max
+  initial_pane 24.0 / pane_build 6.8 / make_key 5.0 ms; target4 zero moves; target5 idle <0.1 %;
+  target6 rechecks 3; target7 open 26.56 / close 24.08 MB, all ten graphics samples 0.00,
+  cycles 23.70/23.91 MB; target8 layout 0 failures at open, scrolled, 860×620 and back.
+- `verify-release-gate.sh --final`: **PASS** (dev bundle). warm 15.44, compact 22.44, expanded
+  34.09, Settings open 26.63, Settings closed 23.27, post-churn 22.16 MB, peak 109.27 MB; 47
+  focus stages / 0 failures, cursor unchanged at (1405.1,814.3); churn malloc 12.00 MB flat,
+  0.00 delta. Baseline only — the parallel review-fix branch will re-run it.
+
+Evidence: Mac `~/dev/glance-v13/cert-logs/`, `cert-gate-out.log`, `cert-final.log`.
+
 > **Real-input certification — COMPLETED 2026-12-02 (20 cold+warm runs, gear 20/20).**
 > Evidence: `docs/gate-settings-real-20.txt`, `docs/memory-switch-attribution.txt`,
 > `docs/gate-settings-noninput-final.txt`.
