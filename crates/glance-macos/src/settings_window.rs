@@ -4451,13 +4451,11 @@ pub fn write_real_input_targets() -> bool {
     let Some(window) = gate_current_window() else {
         return false;
     };
-    let Some(home) = std::env::var_os("HOME") else {
+    let Ok(root) = glance_core::data_root::DataRoot::resolve() else {
         return false;
     };
-    let mut path = std::path::PathBuf::from(home);
-    path.push("Library/Logs");
-    std::fs::create_dir_all(&path).ok();
-    path.push("GlanceDev-targets.log");
+    std::fs::create_dir_all(root.logs_dir()).ok();
+    let path = root.log_file("GlanceDev-targets.log");
     if let Some(content) = window.contentView() {
         content.layoutSubtreeIfNeeded();
     }

@@ -8,6 +8,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
@@ -40,10 +41,27 @@ impl Drop for TempDir {
     }
 }
 
+fn isolated_data_root() -> PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let path =
+            std::env::temp_dir().join(format!("glance-headless-e2e-data-{}", std::process::id()));
+        fs::create_dir_all(&path).expect("create headless e2e data root");
+        assert!(
+            !glance_core::data_root::is_production_data_dir(&path),
+            "headless e2e data root must not be the production directory: {}",
+            path.display()
+        );
+        path
+    })
+    .clone()
+}
+
 fn run_glance(args: &[&str]) {
     let bin = env!("CARGO_BIN_EXE_glance-app");
     let output = Command::new(bin)
         .args(args)
+        .env(glance_core::data_root::DATA_DIR_ENV, isolated_data_root())
         .output()
         .expect("spawn glance-app binary");
     assert!(

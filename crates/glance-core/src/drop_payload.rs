@@ -13,6 +13,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::data_root::DataRoot;
 use crate::shelf::{format_byte_size, normalize_path};
 
 static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -753,9 +754,12 @@ pub fn drop_cache_path_for_home(home: &Path) -> PathBuf {
         .join("Drop Cache")
 }
 
-/// Resolves the default user drop cache path (`~/Library/Application Support/Glance/Drop Cache`).
+/// Resolves the Drop Cache directory for the running identity.
+///
+/// The production bundle keeps `~/Library/Application Support/Glance/Drop Cache`; dev bundles
+/// and harnesses resolve through [`DataRoot`]. `None` only when the data root is unavailable.
 pub fn default_drop_cache_path() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| drop_cache_path_for_home(Path::new(&home)))
+    DataRoot::resolve().ok().map(|root| root.drop_cache_dir())
 }
 
 /// Makes a pasteboard-provided name safe for a top-level cache file.

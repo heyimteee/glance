@@ -161,11 +161,25 @@ fn live_wake_trials_report_p50_and_p95_from_deep_dormant() {
     // copy this worktree's unit artifact to a private path first.
     let bin = std::env::var("GLANCE_LIVE_BIN")
         .unwrap_or_else(|_| env!("CARGO_BIN_EXE_glance-app").to_string());
+    let data_root = std::env::temp_dir().join(format!(
+        "glance-wake-live-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&data_root).expect("create wake live temp data root");
+    assert!(
+        !glance_core::data_root::is_production_data_dir(&data_root),
+        "wake-live data root must not be the production directory: {}",
+        data_root.display()
+    );
     let child = Command::new(&bin)
         // #48: the wake harness itself must not request keys or activate Glance. Its child
         // exercises the real notch stages in the same background policy as the gate.
         .env("GLANCE_BACKGROUND", "1")
         .env("GLANCE_WAKE_TRACE", "1")
+        .env(glance_core::data_root::DATA_DIR_ENV, &data_root)
         .env("GLANCE_HOVER_DELAY_MS", "100")
         .env("GLANCE_DEEP_DORMANT_MS", "250")
         .stdout(Stdio::null())

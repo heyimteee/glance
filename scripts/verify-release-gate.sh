@@ -18,6 +18,9 @@ set -euo pipefail
 # zero forwarded hover-paste shortcut registrations, and background show-only Settings.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/data-root.sh
+source "${ROOT_DIR}/scripts/data-root.sh"
+glance_data_root_init glance-release-gate
 APP_BIN="${GLANCE_APP_BIN:-${ROOT_DIR}/dist/Glance.app/Contents/MacOS/Glance}"
 VERBOSE=0
 REBUILD=0
@@ -159,7 +162,9 @@ run_malloc_soak() {
 
 if [[ "${MODE}" == "soak" ]]; then
   run_malloc_soak "${SOAK_MINUTES}"
-  exit $?
+  soak_status=$?
+  glance_data_root_cleanup
+  exit "${soak_status}"
 fi
 
 prune_rust_artifacts() {
@@ -171,7 +176,7 @@ prune_rust_artifacts() {
 
 LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/glance-release-gate.XXXXXX.log")"
 FP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/glance-footprint.XXXXXX")"
-trap 'rm -f "${LOG_FILE}"; rm -rf "${FP_DIR}"; prune_rust_artifacts' EXIT
+trap 'rm -f "${LOG_FILE}"; rm -rf "${FP_DIR}"; prune_rust_artifacts; glance_data_root_cleanup' EXIT
 
 echo "==> Running Apple M4 v1.3.2 memory release gate (${MODE}) against ${APP_BIN}..."
 
@@ -182,7 +187,7 @@ if command -v caffeinate >/dev/null 2>&1; then
   caffeinate -di &
   CAFFEINATE_PID=$!
 fi
-trap '[[ -n "${CAFFEINATE_PID}" ]] && kill "${CAFFEINATE_PID}" 2>/dev/null || true; rm -f "${LOG_FILE}"; rm -rf "${FP_DIR}"; prune_rust_artifacts' EXIT
+trap '[[ -n "${CAFFEINATE_PID}" ]] && kill "${CAFFEINATE_PID}" 2>/dev/null || true; rm -f "${LOG_FILE}"; rm -rf "${FP_DIR}"; prune_rust_artifacts; glance_data_root_cleanup' EXIT
 
 # Run Glance.app in automated gate mode, reading checkpoints live to run `/usr/bin/footprint`.
 # Background mode is explicit and also implied by GLANCE_RELEASE_GATE; `GLANCE_GATE_MODE`
