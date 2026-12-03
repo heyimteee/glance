@@ -63,11 +63,16 @@ int vp_lowest_wallpaper_layer(void) {
 }
 
 vp_mouse_mode vp_window_mouse_mode(NSWindow *window) {
-    // Raw SLSGetWindowTags bits proved ambiguous on macOS 27 (0x200 appears on windows that
-    // accept the mouse; 0x400 comes and goes with hover state), so they are diagnostic only.
-    // An opaque window's AppKit ignore switch is authoritative. A non-opaque window (the notch
-    // and its wings) uses the rendered pixel: the app toggles ignoresMouseEvents for WindowServer
-    // pass-through regions, but an in-process routed event must still reach a drawn pixel.
+    // WindowServer's own answer for this window. The prototype's 2,624/2,624 oracle established
+    // 0x200 = ignore and 0x400 = accept; the app toggles the Rune panel's ignoresMouseEvents while
+    // the pointer crosses the expanded header, so AppKit's property is not the WS truth.
+    if (gSky.get_tags && gSky.main_cid) {
+        uint64_t tags[2] = { 0, 0 };
+        gSky.get_tags(gSky.main_cid(), (uint32_t)window.windowNumber, tags, 64);
+        if (tags[0] & 0x200) return VP_WS_MOUSE_IGNORE;
+        if (tags[0] & 0x400) return VP_WS_MOUSE_ACCEPT;
+        return VP_WS_MOUSE_PER_PIXEL;
+    }
     if (window.ignoresMouseEvents) return VP_WS_MOUSE_IGNORE;
     if (window.isOpaque) return VP_WS_MOUSE_ACCEPT;
     return VP_WS_MOUSE_PER_PIXEL;
@@ -139,10 +144,13 @@ static size_t vp_collect_candidates(vp_candidate **outCandidates, uint32_t **out
     for (NSWindow *w in ordered) {
         if (!w.isVisible) continue;
         // WindowServer's on-screen list does not include a below-wallpaper window of a background
-        // app (measured with a hidden probe: every level below the wallpaper is absent). In hidden
-        // mode all of our visible windows are candidates; preflight separately proves that
-        // WindowServer itself never routes a point to them. Visible mode keeps the on-screen filter.
-        if (!gVP.hidden && ![onscreen containsObject:@(w.windowNumber)]) continue;
+        // app (measured with a hidden probe). Hidden mode keeps opaque normal windows (Settings)
+        // even when the list omits them, but still requires the on-screen list for non-opaque
+        // helper windows (WinitWindow): routing those without WS visibility changes Rune's
+        // tracking/regions. Visible mode keeps the strict on-screen filter.
+        BOOL onScreen = [onscreen containsObject:@(w.windowNumber)];
+        if (!gVP.hidden && !onScreen) continue;
+        if (gVP.hidden && !onScreen && !w.isOpaque) continue;
         NSRect frame = w.frame;
         vp_candidate *c = &candidates[count];
         c->wid = (uint32_t)w.windowNumber;
@@ -195,6 +203,26 @@ NSWindow *vp_route_at(NSPoint appKitPoint, NSString **reason) {
                                              vp_route_reason_name(decision.reason), ws.wid, ws.pid,
                                              ws.level, decision.candidate_index, count];
     }
+    NSMutableArray *detail = [NSMutableArray array];
+    for (size_t i = 0; i < count; i++) {
+        [detail addObject:@{
+            @"wid": @(candidates[i].wid),
+            @"x": @(candidates[i].frame.x),
+            @"y": @(candidates[i].frame.y),
+            @"w": @(candidates[i].frame.width),
+            @"h": @(candidates[i].frame.height),
+            @"level": @(candidates[i].intended_level),
+            @"mode": @(candidates[i].mouse_mode),
+            @"contains": @(vp_route_contains(&candidates[i], (vp_point){point.x, point.y})),
+            @"onscreen": @(candidates[i].onscreen),
+            @"pixel": @(candidates[i].pixel_alpha_hit),
+            @"tags": @(({
+                uint64_t t[2] = {0, 0};
+                if (gSky.get_tags) gSky.get_tags(gSky.main_cid(), candidates[i].wid, t, 64);
+                t[0];
+            })),
+        }];
+    }
     vp_log_event(@"route", @{
         @"x": @(point.x),
         @"y": @(point.y),
@@ -207,6 +235,7 @@ NSWindow *vp_route_at(NSPoint appKitPoint, NSString **reason) {
         @"ws_level": @(ws.level),
         @"other_front": @(gVP.other_front),
         @"candidates": @(count),
+        @"candidate_detail": detail,
     });
     if (getenv("GLANCE_VORACLE")) {
         BOOL wsOurs = ws.pid == getpid();

@@ -8,6 +8,19 @@
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 VS="$ROOT/tools/vsession"
+# REG-155 path guard: the four user-path scenarios must not fall back to a direct menu action.
+python3 - "$VS/scenario/Sources/Scenarios.swift" <<'PY'
+import re, sys
+source = open(sys.argv[1]).read()
+for name in ["scenarioHiddenFlow", "scenarioReg027", "scenarioReg076", "scenarioMenuSettings"]:
+    match = re.search(r"func " + name + r"\(.*?\n}\n", source, re.S)
+    if not match:
+        raise SystemExit(f"missing {name}")
+    body = match.group(0)
+    if "menuAction(" in body or "axPressMenuItem(" in body:
+        raise SystemExit(f"{name} uses a direct action for a declared user path")
+PY
+
 FIXED=${VSESSION_FIXED:-"$HOME/dev/glance-v13/t84/dist/Glance.app"}
 CANARY027=${VSESSION_CANARY027:-"$HOME/dev/glance-v13/canary027/dist/GlanceCanary027.app"}
 PRE076=${VSESSION_PRE076:-"$HOME/dev/glance-v13/e2e-pre076/dist/GlanceE2EPre076.app"}

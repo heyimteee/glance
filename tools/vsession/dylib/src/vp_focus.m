@@ -44,12 +44,7 @@ static void vp_clear_key(void) {
     vp_notify_window(key.delegate, @selector(windowDidResignKey:), NSWindowDidResignKeyNotification,
                      key);
     vp_post(NSWindowDidResignKeyNotification, key);
-    if (gMainWindow == key) {
-        gMainWindow = nil;
-        vp_notify_window(key.delegate, @selector(windowDidResignMain:),
-                         NSWindowDidResignMainNotification, key);
-        vp_post(NSWindowDidResignMainNotification, key);
-    }
+
 }
 
 void vp_focus_set_active(BOOL active) {
@@ -119,7 +114,7 @@ static BOOL vp_make_key(NSWindow *window) {
 }
 
 static void vp_make_main(NSWindow *window) {
-    if (!gVP.active || !window.canBecomeMainWindow) return;
+    if (!window.canBecomeMainWindow) return;
     if (gMainWindow == window) return;
     if (gMainWindow) vp_post(NSWindowDidResignMainNotification, gMainWindow);
     gMainWindow = window;
@@ -169,11 +164,11 @@ static id vp_key_window_imp(id self, SEL cmd) {
     if (!gKeyWindow) return nil;
     return (gVP.active || vp_is_nonactivating_panel(gKeyWindow)) ? gKeyWindow : nil;
 }
-static id vp_main_window_imp(id self, SEL cmd) { return gVP.active ? gMainWindow : nil; }
+static id vp_main_window_imp(id self, SEL cmd) { return gMainWindow; }
 static BOOL vp_window_is_key(id self, SEL cmd) {
     return self == gKeyWindow && (gVP.active || vp_is_nonactivating_panel(self));
 }
-static BOOL vp_window_is_main(id self, SEL cmd) { return gVP.active && self == gMainWindow; }
+static BOOL vp_window_is_main(id self, SEL cmd) { return self == gMainWindow; }
 static void vp_make_key_imp(id self, SEL cmd) { vp_make_key(self); }
 static void vp_make_main_imp(id self, SEL cmd) { vp_make_main(self); }
 
@@ -181,6 +176,7 @@ static IMP gOrigOrderFront;
 static void vp_make_key_and_order_front_imp(id self, SEL cmd, id sender) {
     ((void (*)(id, SEL, id))gOrigOrderFront)(self, @selector(orderFront:), sender);
     vp_make_key(self);
+    vp_make_main(self);   // prototype: main window even when the panel cannot become key
 }
 
 static IMP gOrigOrderOut;
@@ -322,6 +318,11 @@ void vp_focus_install(void) {
     });
     dispatch_resume(activateSource);
 
+    if (getenv("GLANCE_VSTART_ACTIVE")) {
+        // Prototype parity: winit's startup activation posted the AppKit notifications before
+        // the first UI frame. Post them here rather than only flipping the boolean.
+        vp_focus_set_active(YES);
+    }
     vp_log_event(@"focus_installed", @{
         @"active": @(gVP.active),
         @"other_front": @(gVP.other_front),

@@ -35,10 +35,46 @@ func scenarioCLI() throws {
     }
     guard let session else { throw fail("no session") }
 
+    if name == "chain" {
+        let order = ["hidden-flow", "reg027", "reg076", "menu-settings"]
+        var summaries: [[String: Any]] = []
+        var totalPass = 0, totalFail = 0
+        for scenario in order {
+            let runner = VSRunner(session: session)
+            // Close Settings and park the virtual pointer before the next real-path scenario.
+            _ = try? runner.driver.key(53, flags: [])
+            _ = try? runner.driver.move(to: CGPoint(x: 900, y: 600), steps: 8)
+            runner.sleep(0.35)
+            _ = scenarioNamed(scenario, runner)
+            let required = scenarioPaths[scenario] ?? []
+            let missing = required.subtracting(runner.paths)
+            runner.check("declared_paths_exercised", missing.isEmpty,
+                         ["missing": missing.map { $0.rawValue },
+                          "exercised": runner.paths.map { $0.rawValue }.sorted()])
+            let pass = runner.checks.filter { $0.ok }.count
+            let failCount = runner.checks.count - pass
+            totalPass += pass
+            totalFail += failCount
+            summaries.append(["scenario": scenario, "pass": pass, "fail": failCount,
+                              "checks": runner.checks.map { $0.object }])
+        }
+        printJSON(["ok": totalFail == 0, "scenario": "chain", "session": session.runDir,
+                   "pass": totalPass, "fail": totalFail, "scenarios": summaries,
+                   "setup_direct": scenarioSetupDirect])
+        if started { try? stopSession(session, quiet: true) }
+        if expectFail { exit(totalFail == 0 ? 1 : 0) }
+        exit(totalFail == 0 ? 0 : 1)
+    }
+
     let runner = VSRunner(session: session)
     let known = scenarioNamed(name, runner)
     if !known { throw fail("unknown scenario: \(name)") }
 
+    let required = scenarioPaths[name] ?? []
+    let missing = required.subtracting(runner.paths)
+    runner.check("declared_paths_exercised", missing.isEmpty,
+                 ["missing": missing.map { $0.rawValue },
+                  "exercised": runner.paths.map { $0.rawValue }.sorted()])
     let pass = runner.checks.filter { $0.ok }.count
     let failCount = runner.checks.count - pass
     let ok = failCount == 0 && !runner.checks.isEmpty
@@ -50,6 +86,7 @@ func scenarioCLI() throws {
         "pass": pass,
         "fail": failCount,
         "checks": runner.checks.map { $0.object },
+        "setup_direct": scenarioSetupDirect[name] ?? [],
     ]
     printJSON(summary)
     if started { try? stopSession(session, quiet: true) }

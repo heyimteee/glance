@@ -126,7 +126,7 @@ BOOL vp_manifest_check(void) {
     add_entry(@"rule", @"mouseAcceptance", @"appkit+alpha", @"documented measurement", YES);
     add_entry(@"rule", @"resizeBand", @"4pt", @"documented measurement", YES);
     add_entry(@"rule", @"containment", @"half-open top-left", @"documented measurement", YES);
-    add_entry(@"rule", @"hiddenLevel", @"base+8+rank", @"reserved low band; 8 ranks below wallpaper", YES);
+    add_entry(@"rule", @"hiddenLevel", @"base+rank", @"prototype semantics; below wallpaper", YES);
 
     BOOL skyOK = vp_sky_load();
     BOOL cgOK = vp_cg_load();

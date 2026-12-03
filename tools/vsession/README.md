@@ -17,7 +17,7 @@ either the recorded measurement or a new measurement noted in `docs/`/the sessio
 | `dylib/tests/test_route.c` | Fixtures for every measured routing rule |
 | `dylib/include/vp_*.h` | Module headers; `vp_route.h` is the pure contract |
 | `ctl/` | `vsessionctl` Swift CLI: start/stop/input/route/cmd/capture/menu/observers |
-| `scenario/` | Typed scenario runner: hidden-flow, reg027, reg076, menu-settings, activation, preflight |
+| `scenario/` | Typed scenario runner: hidden-flow, reg027, reg076, menu-settings, activation, preflight, chain |
 | `canaries/activation/` | REG-155 scratch canary builder (old cooperative activation pattern) |
 | `docs/PRIVATE_APIS.md` | Every SkyLight symbol, private selector, measured encoding, ivar, tag note, wallpaper assumption |
 | `docs/ACTIVATION.md` | macOS 14+ cooperative activation sources and the exact virtual-focus model |
@@ -25,8 +25,7 @@ either the recorded measurement or a new measurement noted in `docs/`/the sessio
 The dylib modules: `vp_events` (filter/dequeue incl. the private `_nextEventMatchingEventMask:`
 twin), `vp_route_ws` (real-system adapters), `vp_focus` (virtual focus + activation model),
 `vp_tracking` (tracking-area emulation), `vp_hidden` (AppKit-level funnels + enforcer),
-`vp_monitors` (global-monitor capture/feeding), `vp_status` (status-menu action without a visible
-menu), `vp_ax` (in-process accessibility observer), `vp_capture`, `vp_commands` (FIFO + preflight),
+`vp_monitors` (global-monitor capture/feeding), `vp_status` (status-item capture and diagnostic menu action), `vp_ax` (in-process accessibility observer), `vp_capture`, `vp_commands` (FIFO + preflight),
 `vp_manifest`, `vp_log` (structured JSON-lines), `vp_sky` (private symbols), `vp_install`.
 
 ## Build
@@ -71,15 +70,17 @@ class). Without it the current nonactivating-panel design is exercised; the menu
 
 ## Safety invariants
 
-- Hidden mode from the first instruction: windows live at `base + 8 + rank` (below every wallpaper
+- Hidden mode from the first instruction: windows live at `base + rank` (below every wallpaper
   layer); preflight proves every visible window is strictly below the lowest full-screen wallpaper
   layer and that WindowServer hands no sampled point over a test window to the test process.
 - No display configuration, no real cursor warps, no real key/HID input, no production data, no
   production bundle id, no `/Applications`.
 - Event isolation: untagged (real) mouse/key events are dropped; only the driver's tags are
   accepted. WindowServer focus never moves; `focusprobe` stays on Discord.
-- The status menu is never popped up (system-hosted menus are not test windows). `menu-action`
-  invokes the same `NSMenuItem` action in-process; AX is not required for the hidden window.
+- Settings opens through the real status-item path: AX-press the app-owned system menu extra (the
+  icon is system-hosted; allowed), then inject a routed click on the `Settings…` menu item. The
+  menu is visible only briefly and is not a test window. `vp_status`/`menu-action` remains a
+  diagnostic command and is never used by a declared user path.
 - `stop` only exact own PIDs, after identity checks. Scenarios stop the app even on a failed check.
 
 ## Measured deviations from the first prototype (re-measured, not guessed)
@@ -97,11 +98,22 @@ class). Without it the current nonactivating-panel design is exercised; the menu
 - The Settings window opened by the old Immediate path is `isVisible` and key in-process but not
   in WindowServer's on-screen list; in-process frames/state are the observer for it.
 
+## Path guard
+
+Every scenario declares the primitives it must exercise (`notch-hover`, `status-item-press`,
+`routed-menu-item-click`, `routed-settings-click`, `keyboard`, `activation-request`). The runner
+fails with `declared_paths_exercised` if a required primitive was not actually used, so a direct
+`menu-action`/AXPress cannot silently replace a real path. Direct actions are allowed only as an
+explicitly labelled `setup_` step; the activation scenario uses `setup_direct_menu_action` because
+its bug class is the activation request, not the menu path.
+
 ## Known gap / deferred to an away window
 
-The current t84 build's notch hover standby collapses ~150 ms after the pointer stops, before the
-gear has rendered an opaque pixel; a synthetic gear click therefore cannot be certified as a
-user-path click in hidden mode. The hidden-flow and REG-027/REG-076 scenarios use the status-menu
-`Settings…` action (invoked in-process, no visible menu) and exercise the notch hover separately.
-Roadmap: calibrate the gear click against a real cursor, plus visible-mode oracle, drag & drop,
-global hotkeys, 100-run soak, hidden-mode perf/memory, and gate wiring. See the ticket.
+The t84 build's expanded Rune input regions stay at the compact band in the rebuild (trace:
+`regions=[[214.9,0,465,43]]`) while the same app under the prototype publishes the expanded
+`[[20,0,660,190]]`; the visual window is 680x220 but the gear at local x≈586 is outside the
+rebuild's stale hit region. The same binary passes under the prototype, so this is a rebuild-side
+regression in the expanded-region/event path, not a proven Glance bug. Scenarios use the real
+status-item → routed menu-item click path. Roadmap: fix the region regression and calibrate the
+gear click against a real cursor, plus visible-mode oracle, drag & drop, global hotkeys, 100-run
+soak, hidden-mode perf/memory, and gate wiring.

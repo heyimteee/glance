@@ -99,11 +99,11 @@ int vp_route_in_hidden_band(int level, int hidden_base) {
 
 int vp_route_hidden_base(void) { return VP_MEASURED_MIN_WINDOW_LEVEL; }
 
-// Measured 2026-12-04: windows near kCGMinimumWindowLevel can be absent from
-// CGWindowList .optionOnScreenOnly (so they cannot be routed). The reserved low band is left
-// empty and hidden windows start at base + 8; with at most 8 ranks the top is base + 15, still
-// strictly below the lowest wallpaper layer (base + 17).
-int vp_route_hidden_level(int hidden_base, int rank) { return hidden_base + 8 + rank; }
+// Prototype semantics: hidden level = kCGMinimumWindowLevel + rank. Windows in this band are
+// absent from CGWindowList .optionOnScreenOnly for a background app, which is why hidden-mode
+// candidate collection uses the app's visible windows instead of that list. With at most 8
+// ranks the top is base + 7, strictly below the lowest wallpaper layer (base + 17).
+int vp_route_hidden_level(int hidden_base, int rank) { return hidden_base + rank; }
 
 int vp_route_intended_level(int appkit_level, int hidden_base, int has_recorded, int recorded) {
     if (!vp_route_in_hidden_band(appkit_level, hidden_base)) return appkit_level;

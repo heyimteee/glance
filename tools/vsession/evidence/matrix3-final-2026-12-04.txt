@@ -1,0 +1,3835 @@
+--- hidden-flow 1
+PASS hover_expands_notch {"windows":[{"alpha":1,"h":220,"id":111085,"layer":-2147483642,"name":"","onscreen":true,"owner":"Glance","pid":52356,"w":680,"x":560,"y":0},{"alpha":1,"h":220,"id":111084,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":52356,"w":680,"x":560,"y":39}]}
+PASS expanded_notch_unroutable {"leaks":[],"samples":18}
+PASS expanded_notch_below_wallpaper {"bad":[],"lowest":-2147483626,"windows":2}
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1}
+PASS status_menu_opens_settings {"windows":[{"alpha":1,"h":115,"id":111093,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":52356,"w":720,"x":540,"y":354}]}
+PASS settings_unroutable {"leaks":[],"samples":9}
+PASS settings_below_wallpaper {"bad":[],"lowest":-2147483626,"windows":1}
+PASS toggle_click_persisted {"after":"0","before":"1","config_after":"false","config_before":"true"}
+PASS sidebar_hover_tracked {"tracks":["GlanceSettingsSidebarRow"]}
+PASS tab_moves_focus {"first_responder":"NSPopUpButton"}
+PASS hidden_settings_captured {"captures":12,"settings_window":111093}
+PASS esc_closes_settings {"windows":[]}
+PASS hover_works_after_escape {"windows":[{"alpha":1,"h":220,"id":111096,"layer":-2147483642,"name":"","onscreen":true,"owner":"Glance","pid":52356,"w":680,"x":560,"y":0},{"alpha":1,"h":220,"id":111095,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":52356,"w":680,"x":560,"y":39}]}
+PASS declared_paths_exercised {"exercised":["keyboard","notch-hover","routed-menu-item-click","routed-settings-click","status-item-press"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+        "windows" : [
+          {
+            "alpha" : 1,
+            "h" : 220,
+            "id" : 111085,
+            "layer" : -2147483642,
+            "name" : "",
+            "onscreen" : true,
+            "owner" : "Glance",
+            "pid" : 52356,
+            "w" : 680,
+            "x" : 560,
+            "y" : 0
+          },
+          {
+            "alpha" : 1,
+            "h" : 220,
+            "id" : 111084,
+            "layer" : -2147483643,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "Glance",
+            "pid" : 52356,
+            "w" : 680,
+            "x" : 560,
+            "y" : 39
+          }
+        ]
+      },
+      "id" : "hover_expands_notch",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "leaks" : [
+
+        ],
+        "samples" : 18
+      },
+      "id" : "expanded_notch_unroutable",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "bad" : [
+
+        ],
+        "lowest" : -2147483626,
+        "windows" : 2
+      },
+      "id" : "expanded_notch_below_wallpaper",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "ax_result" : -25204,
+        "bar_children" : 1
+      },
+      "id" : "setup_status_menu_opened",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "windows" : [
+          {
+            "alpha" : 1,
+            "h" : 115,
+            "id" : 111093,
+            "layer" : -2147483643,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "Glance",
+            "pid" : 52356,
+            "w" : 720,
+            "x" : 540,
+            "y" : 354
+          }
+        ]
+      },
+      "id" : "status_menu_opens_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "leaks" : [
+
+        ],
+        "samples" : 9
+      },
+      "id" : "settings_unroutable",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "bad" : [
+
+        ],
+        "lowest" : -2147483626,
+        "windows" : 1
+      },
+      "id" : "settings_below_wallpaper",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : "0",
+        "before" : "1",
+        "config_after" : "false",
+        "config_before" : "true"
+      },
+      "id" : "toggle_click_persisted",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "tracks" : [
+          "GlanceSettingsSidebarRow"
+        ]
+      },
+      "id" : "sidebar_hover_tracked",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "first_responder" : "NSPopUpButton"
+      },
+      "id" : "tab_moves_focus",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "captures" : 12,
+        "settings_window" : 111093
+      },
+      "id" : "hidden_settings_captured",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "windows" : [
+
+        ]
+      },
+      "id" : "esc_closes_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "windows" : [
+          {
+            "alpha" : 1,
+            "h" : 220,
+            "id" : 111096,
+            "layer" : -2147483642,
+            "name" : "",
+            "onscreen" : true,
+            "owner" : "Glance",
+            "pid" : 52356,
+            "w" : 680,
+            "x" : 560,
+            "y" : 0
+          },
+          {
+            "alpha" : 1,
+            "h" : 220,
+            "id" : 111095,
+            "layer" : -2147483643,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "Glance",
+            "pid" : 52356,
+            "w" : 680,
+            "x" : 560,
+            "y" : 39
+          }
+        ]
+      },
+      "id" : "hover_works_after_escape",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "keyboard",
+          "notch-hover",
+          "routed-menu-item-click",
+          "routed-settings-click",
+          "status-item-press"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 0,
+  "ok" : true,
+  "pass" : 14,
+  "pid" : 52356,
+  "scenario" : "hidden-flow",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-03T20-51-57Z-hidden-flow-1"
+}
+exit=0
+--- reg027 1
+PASS setup_hover_expands {}
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1}
+PASS setup_status_menu_settings {}
+PASS setup_settings_key {}
+PASS setup_notch_collapsed_after_resign {}
+PASS hover_opens_with_settings_behind_another_app {"windows":[{"alpha":1,"h":220,"id":111114,"layer":-2147483641,"name":"","onscreen":true,"owner":"Glance","pid":52396,"w":680,"x":560,"y":0},{"alpha":1,"h":220,"id":111113,"layer":-2147483642,"name":"","onscreen":false,"owner":"Glance","pid":52396,"w":680,"x":560,"y":39},{"alpha":1,"h":500,"id":111111,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":52396,"w":720,"x":0,"y":669}]}
+PASS declared_paths_exercised {"exercised":["notch-hover","routed-menu-item-click","status-item-press"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_hover_expands",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "ax_result" : -25204,
+        "bar_children" : 1
+      },
+      "id" : "setup_status_menu_opened",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_status_menu_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_settings_key",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_notch_collapsed_after_resign",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "windows" : [
+          {
+            "alpha" : 1,
+            "h" : 220,
+            "id" : 111114,
+            "layer" : -2147483641,
+            "name" : "",
+            "onscreen" : true,
+            "owner" : "Glance",
+            "pid" : 52396,
+            "w" : 680,
+            "x" : 560,
+            "y" : 0
+          },
+          {
+            "alpha" : 1,
+            "h" : 220,
+            "id" : 111113,
+            "layer" : -2147483642,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "Glance",
+            "pid" : 52396,
+            "w" : 680,
+            "x" : 560,
+            "y" : 39
+          },
+          {
+            "alpha" : 1,
+            "h" : 500,
+            "id" : 111111,
+            "layer" : -2147483643,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "Glance",
+            "pid" : 52396,
+            "w" : 720,
+            "x" : 0,
+            "y" : 669
+          }
+        ]
+      },
+      "id" : "hover_opens_with_settings_behind_another_app",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "notch-hover",
+          "routed-menu-item-click",
+          "status-item-press"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 0,
+  "ok" : true,
+  "pass" : 7,
+  "pid" : 52396,
+  "scenario" : "reg027",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-03T20-52-06Z-reg027-1"
+}
+exit=0
+--- reg076 1
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1}
+PASS setup_status_menu_settings {}
+PASS setup_settings_open {}
+PASS routed_click_changes_toggle {"after":"0","before":"1"}
+PASS declared_paths_exercised {"exercised":["routed-menu-item-click","routed-settings-click","status-item-press"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+        "ax_result" : -25204,
+        "bar_children" : 1
+      },
+      "id" : "setup_status_menu_opened",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_status_menu_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_settings_open",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : "0",
+        "before" : "1"
+      },
+      "id" : "routed_click_changes_toggle",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "routed-menu-item-click",
+          "routed-settings-click",
+          "status-item-press"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 0,
+  "ok" : true,
+  "pass" : 5,
+  "pid" : 52429,
+  "scenario" : "reg076",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-03T20-52-11Z-reg076-1"
+}
+exit=0
+--- menu-settings 1
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1}
+PASS status_menu_opens_settings {}
+PASS menu_opens_settings {"windows":[{"alpha":1,"h":274,"id":111139,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":52453,"w":720,"x":540,"y":354}]}
+PASS menu_settings_is_key {"active":true,"key_window":111139}
+PASS menu_settings_esc_closes {}
+PASS declared_paths_exercised {"exercised":["routed-menu-item-click","status-item-press"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+        "ax_result" : -25204,
+        "bar_children" : 1
+      },
+      "id" : "setup_status_menu_opened",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "status_menu_opens_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "windows" : [
+          {
+            "alpha" : 1,
+            "h" : 274,
+            "id" : 111139,
+            "layer" : -2147483643,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "Glance",
+            "pid" : 52453,
+            "w" : 720,
+            "x" : 540,
+            "y" : 354
+          }
+        ]
+      },
+      "id" : "menu_opens_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "active" : true,
+        "key_window" : 111139
+      },
+      "id" : "menu_settings_is_key",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "menu_settings_esc_closes",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "routed-menu-item-click",
+          "status-item-press"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 0,
+  "ok" : true,
+  "pass" : 6,
+  "pid" : 52453,
+  "scenario" : "menu-settings",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-03T20-52-17Z-menu-settings-1"
+}
+exit=0
+--- hidden-flow 2
+PASS hover_expands_notch {"windows":[{"alpha":1,"h":220,"id":111141,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":52473,"w":680,"x":560,"y":39},{"alpha":1,"h":220,"id":111142,"layer":-2147483642,"name":"","onscreen":true,"owner":"Glance","pid":52473,"w":680,"x":560,"y":0}]}
+PASS expanded_notch_unroutable {"leaks":[],"samples":18}
+PASS expanded_notch_below_wallpaper {"bad":[],"lowest":-2147483626,"windows":2}
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1}
+PASS status_menu_opens_settings {"windows":[{"alpha":1,"h":274,"id":111150,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":52473,"w":720,"x":540,"y":354}]}
+PASS settings_unroutable {"leaks":[],"samples":9}
+PASS settings_below_wallpaper {"bad":[],"lowest":-2147483626,"windows":1}
+PASS toggle_click_persisted {"after":"0","before":"1","config_after":"false","config_before":"true"}
+PASS sidebar_hover_tracked {"tracks":["GlanceSettingsSidebarRow"]}
+PASS tab_moves_focus {"first_responder":"NSPopUpButton"}
+PASS hidden_settings_captured {"captures":12,"settings_window":111150}
+PASS esc_closes_settings {"windows":[]}
+PASS hover_works_after_escape {"windows":[{"alpha":1,"h":220,"id":111153,"layer":-2147483642,"name":"","onscreen":true,"owner":"Glance","pid":52473,"w":680,"x":560,"y":0},{"alpha":1,"h":220,"id":111152,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":52473,"w":680,"x":560,"y":39}]}
+PASS declared_paths_exercised {"exercised":["keyboard","notch-hover","routed-menu-item-click","routed-settings-click","status-item-press"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+        "windows" : [
+          {
+            "alpha" : 1,
+            "h" : 220,
+            "id" : 111141,
+            "layer" : -2147483643,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "Glance",
+            "pid" : 52473,
+            "w" : 680,
+            "x" : 560,
+            "y" : 39
+          },
+          {
+            "alpha" : 1,
+            "h" : 220,
+            "id" : 111142,
+            "layer" : -2147483642,
+            "name" : "",
+            "onscreen" : true,
+            "owner" : "Glance",
+            "pid" : 52473,
+            "w" : 680,
+            "x" : 560,
+            "y" : 0
+          }
+        ]
+      },
+      "id" : "hover_expands_notch",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "leaks" : [
+
+        ],
+        "samples" : 18
+      },
+      "id" : "expanded_notch_unroutable",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "bad" : [
+
+        ],
+        "lowest" : -2147483626,
+        "windows" : 2
+      },
+      "id" : "expanded_notch_below_wallpaper",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "ax_result" : -25204,
+        "bar_children" : 1
+      },
+      "id" : "setup_status_menu_opened",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "windows" : [
+          {
+            "alpha" : 1,
+            "h" : 274,
+            "id" : 111150,
+            "layer" : -2147483643,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "Glance",
+            "pid" : 52473,
+            "w" : 720,
+            "x" : 540,
+            "y" : 354
+          }
+        ]
+      },
+      "id" : "status_menu_opens_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "leaks" : [
+
+        ],
+        "samples" : 9
+      },
+      "id" : "settings_unroutable",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "bad" : [
+
+        ],
+        "lowest" : -2147483626,
+        "windows" : 1
+      },
+      "id" : "settings_below_wallpaper",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : "0",
+        "before" : "1",
+        "config_after" : "false",
+        "config_before" : "true"
+      },
+      "id" : "toggle_click_persisted",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "tracks" : [
+          "GlanceSettingsSidebarRow"
+        ]
+      },
+      "id" : "sidebar_hover_tracked",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "first_responder" : "NSPopUpButton"
+      },
+      "id" : "tab_moves_focus",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "captures" : 12,
+        "settings_window" : 111150
+      },
+      "id" : "hidden_settings_captured",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "windows" : [
+
+        ]
+      },
+      "id" : "esc_closes_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "windows" : [
+          {
+            "alpha" : 1,
+            "h" : 220,
+            "id" : 111153,
+            "layer" : -2147483642,
+            "name" : "",
+            "onscreen" : true,
+            "owner" : "Glance",
+            "pid" : 52473,
+            "w" : 680,
+            "x" : 560,
+            "y" : 0
+          },
+          {
+            "alpha" : 1,
+            "h" : 220,
+            "id" : 111152,
+            "layer" : -2147483643,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "Glance",
+            "pid" : 52473,
+            "w" : 680,
+            "x" : 560,
+            "y" : 39
+          }
+        ]
+      },
+      "id" : "hover_works_after_escape",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "keyboard",
+          "notch-hover",
+          "routed-menu-item-click",
+          "routed-settings-click",
+          "status-item-press"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 0,
+  "ok" : true,
+  "pass" : 14,
+  "pid" : 52473,
+  "scenario" : "hidden-flow",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-03T20-52-20Z-hidden-flow-2"
+}
+exit=0
+--- reg027 2
+PASS setup_hover_expands {}
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1}
+PASS setup_status_menu_settings {}
+PASS setup_settings_key {}
+PASS setup_notch_collapsed_after_resign {}
+PASS hover_opens_with_settings_behind_another_app {"windows":[{"alpha":1,"h":220,"id":111171,"layer":-2147483641,"name":"","onscreen":true,"owner":"Glance","pid":52512,"w":680,"x":560,"y":0},{"alpha":1,"h":220,"id":111170,"layer":-2147483642,"name":"","onscreen":false,"owner":"Glance","pid":52512,"w":680,"x":560,"y":39},{"alpha":1,"h":500,"id":111168,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":52512,"w":720,"x":0,"y":669}]}
+PASS declared_paths_exercised {"exercised":["notch-hover","routed-menu-item-click","status-item-press"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_hover_expands",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "ax_result" : -25204,
+        "bar_children" : 1
+      },
+      "id" : "setup_status_menu_opened",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_status_menu_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_settings_key",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_notch_collapsed_after_resign",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "windows" : [
+          {
+            "alpha" : 1,
+            "h" : 220,
+            "id" : 111171,
+            "layer" : -2147483641,
+            "name" : "",
+            "onscreen" : true,
+            "owner" : "Glance",
+            "pid" : 52512,
+            "w" : 680,
+            "x" : 560,
+            "y" : 0
+          },
+          {
+            "alpha" : 1,
+            "h" : 220,
+            "id" : 111170,
+            "layer" : -2147483642,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "Glance",
+            "pid" : 52512,
+            "w" : 680,
+            "x" : 560,
+            "y" : 39
+          },
+          {
+            "alpha" : 1,
+            "h" : 500,
+            "id" : 111168,
+            "layer" : -2147483643,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "Glance",
+            "pid" : 52512,
+            "w" : 720,
+            "x" : 0,
+            "y" : 669
+          }
+        ]
+      },
+      "id" : "hover_opens_with_settings_behind_another_app",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "notch-hover",
+          "routed-menu-item-click",
+          "status-item-press"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 0,
+  "ok" : true,
+  "pass" : 7,
+  "pid" : 52512,
+  "scenario" : "reg027",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-03T20-52-29Z-reg027-2"
+}
+exit=0
+--- reg076 2
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1}
+PASS setup_status_menu_settings {}
+PASS setup_settings_open {}
+PASS routed_click_changes_toggle {"after":"0","before":"1"}
+PASS declared_paths_exercised {"exercised":["routed-menu-item-click","routed-settings-click","status-item-press"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+        "ax_result" : -25204,
+        "bar_children" : 1
+      },
+      "id" : "setup_status_menu_opened",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_status_menu_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_settings_open",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : "0",
+        "before" : "1"
+      },
+      "id" : "routed_click_changes_toggle",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "routed-menu-item-click",
+          "routed-settings-click",
+          "status-item-press"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 0,
+  "ok" : true,
+  "pass" : 5,
+  "pid" : 52544,
+  "scenario" : "reg076",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-03T20-52-34Z-reg076-2"
+}
+exit=0
+--- menu-settings 2
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1}
+PASS status_menu_opens_settings {}
+PASS menu_opens_settings {"windows":[{"alpha":1,"h":115,"id":111196,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":52569,"w":720,"x":540,"y":354}]}
+PASS menu_settings_is_key {"active":true,"key_window":111196}
+PASS menu_settings_esc_closes {}
+PASS declared_paths_exercised {"exercised":["routed-menu-item-click","status-item-press"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+        "ax_result" : -25204,
+        "bar_children" : 1
+      },
+      "id" : "setup_status_menu_opened",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "status_menu_opens_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "windows" : [
+          {
+            "alpha" : 1,
+            "h" : 115,
+            "id" : 111196,
+            "layer" : -2147483643,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "Glance",
+            "pid" : 52569,
+            "w" : 720,
+            "x" : 540,
+            "y" : 354
+          }
+        ]
+      },
+      "id" : "menu_opens_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "active" : true,
+        "key_window" : 111196
+      },
+      "id" : "menu_settings_is_key",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "menu_settings_esc_closes",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "routed-menu-item-click",
+          "status-item-press"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 0,
+  "ok" : true,
+  "pass" : 6,
+  "pid" : 52569,
+  "scenario" : "menu-settings",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-03T20-52-40Z-menu-settings-2"
+}
+exit=0
+--- hidden-flow 3
+PASS hover_expands_notch {"windows":[{"alpha":1,"h":220,"id":111199,"layer":-2147483642,"name":"","onscreen":true,"owner":"Glance","pid":52590,"w":680,"x":560,"y":0},{"alpha":1,"h":220,"id":111198,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":52590,"w":680,"x":560,"y":39}]}
+PASS expanded_notch_unroutable {"leaks":[],"samples":18}
+PASS expanded_notch_below_wallpaper {"bad":[],"lowest":-2147483626,"windows":2}
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1}
+PASS status_menu_opens_settings {"windows":[{"alpha":1,"h":274,"id":111207,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":52590,"w":720,"x":540,"y":354}]}
+PASS settings_unroutable {"leaks":[],"samples":9}
+PASS settings_below_wallpaper {"bad":[],"lowest":-2147483626,"windows":1}
+PASS toggle_click_persisted {"after":"0","before":"1","config_after":"false","config_before":"true"}
+PASS sidebar_hover_tracked {"tracks":["GlanceSettingsSidebarRow"]}
+PASS tab_moves_focus {"first_responder":"NSPopUpButton"}
+PASS hidden_settings_captured {"captures":12,"settings_window":111207}
+PASS esc_closes_settings {"windows":[]}
+PASS hover_works_after_escape {"windows":[{"alpha":1,"h":220,"id":111210,"layer":-2147483642,"name":"","onscreen":true,"owner":"Glance","pid":52590,"w":680,"x":560,"y":0},{"alpha":1,"h":220,"id":111209,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":52590,"w":680,"x":560,"y":39}]}
+PASS declared_paths_exercised {"exercised":["keyboard","notch-hover","routed-menu-item-click","routed-settings-click","status-item-press"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+        "windows" : [
+          {
+            "alpha" : 1,
+            "h" : 220,
+            "id" : 111199,
+            "layer" : -2147483642,
+            "name" : "",
+            "onscreen" : true,
+            "owner" : "Glance",
+            "pid" : 52590,
+            "w" : 680,
+            "x" : 560,
+            "y" : 0
+          },
+          {
+            "alpha" : 1,
+            "h" : 220,
+            "id" : 111198,
+            "layer" : -2147483643,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "Glance",
+            "pid" : 52590,
+            "w" : 680,
+            "x" : 560,
+            "y" : 39
+          }
+        ]
+      },
+      "id" : "hover_expands_notch",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "leaks" : [
+
+        ],
+        "samples" : 18
+      },
+      "id" : "expanded_notch_unroutable",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "bad" : [
+
+        ],
+        "lowest" : -2147483626,
+        "windows" : 2
+      },
+      "id" : "expanded_notch_below_wallpaper",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "ax_result" : -25204,
+        "bar_children" : 1
+      },
+      "id" : "setup_status_menu_opened",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "windows" : [
+          {
+            "alpha" : 1,
+            "h" : 274,
+            "id" : 111207,
+            "layer" : -2147483643,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "Glance",
+            "pid" : 52590,
+            "w" : 720,
+            "x" : 540,
+            "y" : 354
+          }
+        ]
+      },
+      "id" : "status_menu_opens_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "leaks" : [
+
+        ],
+        "samples" : 9
+      },
+      "id" : "settings_unroutable",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "bad" : [
+
+        ],
+        "lowest" : -2147483626,
+        "windows" : 1
+      },
+      "id" : "settings_below_wallpaper",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : "0",
+        "before" : "1",
+        "config_after" : "false",
+        "config_before" : "true"
+      },
+      "id" : "toggle_click_persisted",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "tracks" : [
+          "GlanceSettingsSidebarRow"
+        ]
+      },
+      "id" : "sidebar_hover_tracked",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "first_responder" : "NSPopUpButton"
+      },
+      "id" : "tab_moves_focus",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "captures" : 12,
+        "settings_window" : 111207
+      },
+      "id" : "hidden_settings_captured",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "windows" : [
+
+        ]
+      },
+      "id" : "esc_closes_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "windows" : [
+          {
+            "alpha" : 1,
+            "h" : 220,
+            "id" : 111210,
+            "layer" : -2147483642,
+            "name" : "",
+            "onscreen" : true,
+            "owner" : "Glance",
+            "pid" : 52590,
+            "w" : 680,
+            "x" : 560,
+            "y" : 0
+          },
+          {
+            "alpha" : 1,
+            "h" : 220,
+            "id" : 111209,
+            "layer" : -2147483643,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "Glance",
+            "pid" : 52590,
+            "w" : 680,
+            "x" : 560,
+            "y" : 39
+          }
+        ]
+      },
+      "id" : "hover_works_after_escape",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "keyboard",
+          "notch-hover",
+          "routed-menu-item-click",
+          "routed-settings-click",
+          "status-item-press"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 0,
+  "ok" : true,
+  "pass" : 14,
+  "pid" : 52590,
+  "scenario" : "hidden-flow",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-03T20-52-43Z-hidden-flow-3"
+}
+exit=0
+--- reg027 3
+PASS setup_hover_expands {}
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1}
+PASS setup_status_menu_settings {}
+PASS setup_settings_key {}
+PASS setup_notch_collapsed_after_resign {}
+PASS hover_opens_with_settings_behind_another_app {"windows":[{"alpha":1,"h":220,"id":111228,"layer":-2147483641,"name":"","onscreen":true,"owner":"Glance","pid":52629,"w":680,"x":560,"y":0},{"alpha":1,"h":220,"id":111227,"layer":-2147483642,"name":"","onscreen":false,"owner":"Glance","pid":52629,"w":680,"x":560,"y":39},{"alpha":1,"h":500,"id":111225,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":52629,"w":720,"x":0,"y":669}]}
+PASS declared_paths_exercised {"exercised":["notch-hover","routed-menu-item-click","status-item-press"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_hover_expands",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "ax_result" : -25204,
+        "bar_children" : 1
+      },
+      "id" : "setup_status_menu_opened",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_status_menu_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_settings_key",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_notch_collapsed_after_resign",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "windows" : [
+          {
+            "alpha" : 1,
+            "h" : 220,
+            "id" : 111228,
+            "layer" : -2147483641,
+            "name" : "",
+            "onscreen" : true,
+            "owner" : "Glance",
+            "pid" : 52629,
+            "w" : 680,
+            "x" : 560,
+            "y" : 0
+          },
+          {
+            "alpha" : 1,
+            "h" : 220,
+            "id" : 111227,
+            "layer" : -2147483642,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "Glance",
+            "pid" : 52629,
+            "w" : 680,
+            "x" : 560,
+            "y" : 39
+          },
+          {
+            "alpha" : 1,
+            "h" : 500,
+            "id" : 111225,
+            "layer" : -2147483643,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "Glance",
+            "pid" : 52629,
+            "w" : 720,
+            "x" : 0,
+            "y" : 669
+          }
+        ]
+      },
+      "id" : "hover_opens_with_settings_behind_another_app",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "notch-hover",
+          "routed-menu-item-click",
+          "status-item-press"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 0,
+  "ok" : true,
+  "pass" : 7,
+  "pid" : 52629,
+  "scenario" : "reg027",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-03T20-52-52Z-reg027-3"
+}
+exit=0
+--- reg076 3
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1}
+PASS setup_status_menu_settings {}
+PASS setup_settings_open {}
+PASS routed_click_changes_toggle {"after":"0","before":"1"}
+PASS declared_paths_exercised {"exercised":["routed-menu-item-click","routed-settings-click","status-item-press"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+        "ax_result" : -25204,
+        "bar_children" : 1
+      },
+      "id" : "setup_status_menu_opened",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_status_menu_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_settings_open",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : "0",
+        "before" : "1"
+      },
+      "id" : "routed_click_changes_toggle",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "routed-menu-item-click",
+          "routed-settings-click",
+          "status-item-press"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 0,
+  "ok" : true,
+  "pass" : 5,
+  "pid" : 52662,
+  "scenario" : "reg076",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-03T20-52-58Z-reg076-3"
+}
+exit=0
+--- menu-settings 3
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1}
+PASS status_menu_opens_settings {}
+PASS menu_opens_settings {"windows":[{"alpha":1,"h":274,"id":111253,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":52687,"w":720,"x":540,"y":354}]}
+PASS menu_settings_is_key {"active":true,"key_window":111253}
+PASS menu_settings_esc_closes {}
+PASS declared_paths_exercised {"exercised":["routed-menu-item-click","status-item-press"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+        "ax_result" : -25204,
+        "bar_children" : 1
+      },
+      "id" : "setup_status_menu_opened",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "status_menu_opens_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "windows" : [
+          {
+            "alpha" : 1,
+            "h" : 274,
+            "id" : 111253,
+            "layer" : -2147483643,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "Glance",
+            "pid" : 52687,
+            "w" : 720,
+            "x" : 540,
+            "y" : 354
+          }
+        ]
+      },
+      "id" : "menu_opens_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "active" : true,
+        "key_window" : 111253
+      },
+      "id" : "menu_settings_is_key",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "menu_settings_esc_closes",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "routed-menu-item-click",
+          "status-item-press"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 0,
+  "ok" : true,
+  "pass" : 6,
+  "pid" : 52687,
+  "scenario" : "menu-settings",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-03T20-53-03Z-menu-settings-3"
+}
+exit=0
+--- chain 1
+PASS hover_expands_notch {"windows":[{"alpha":1,"h":220,"id":111255,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":52707,"w":680,"x":560,"y":39},{"alpha":1,"h":220,"id":111256,"layer":-2147483642,"name":"","onscreen":true,"owner":"Glance","pid":52707,"w":680,"x":560,"y":0}]}
+PASS expanded_notch_unroutable {"leaks":[],"samples":18}
+PASS expanded_notch_below_wallpaper {"bad":[],"lowest":-2147483626,"windows":2}
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1}
+PASS status_menu_opens_settings {"windows":[{"alpha":1,"h":115,"id":111264,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":52707,"w":720,"x":540,"y":354}]}
+PASS settings_unroutable {"leaks":[],"samples":9}
+PASS settings_below_wallpaper {"bad":[],"lowest":-2147483626,"windows":1}
+PASS toggle_click_persisted {"after":"0","before":"1","config_after":"false","config_before":"true"}
+PASS sidebar_hover_tracked {"tracks":["GlanceSettingsSidebarRow"]}
+PASS tab_moves_focus {"first_responder":"NSPopUpButton"}
+PASS hidden_settings_captured {"captures":12,"settings_window":111264}
+PASS esc_closes_settings {"windows":[]}
+PASS hover_works_after_escape {"windows":[{"alpha":1,"h":220,"id":111267,"layer":-2147483642,"name":"","onscreen":true,"owner":"Glance","pid":52707,"w":680,"x":560,"y":0},{"alpha":1,"h":220,"id":111266,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":52707,"w":680,"x":560,"y":39}]}
+PASS declared_paths_exercised {"exercised":["keyboard","notch-hover","routed-menu-item-click","routed-settings-click","status-item-press"],"missing":[]}
+PASS setup_hover_expands {}
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1}
+PASS setup_status_menu_settings {}
+PASS setup_settings_key {}
+PASS setup_notch_collapsed_after_resign {}
+PASS hover_opens_with_settings_behind_another_app {"windows":[{"alpha":1,"h":220,"id":111278,"layer":-2147483641,"name":"","onscreen":true,"owner":"Glance","pid":52707,"w":680,"x":560,"y":0},{"alpha":1,"h":220,"id":111277,"layer":-2147483642,"name":"","onscreen":false,"owner":"Glance","pid":52707,"w":680,"x":560,"y":39},{"alpha":1,"h":500,"id":111275,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":52707,"w":720,"x":0,"y":669}]}
+PASS declared_paths_exercised {"exercised":["notch-hover","routed-menu-item-click","status-item-press"],"missing":[]}
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1}
+PASS setup_status_menu_settings {}
+PASS setup_settings_open {}
+PASS routed_click_changes_toggle {"after":"1","before":"0"}
+PASS declared_paths_exercised {"exercised":["routed-menu-item-click","routed-settings-click","status-item-press"],"missing":[]}
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1}
+PASS status_menu_opens_settings {}
+PASS menu_opens_settings {"windows":[{"alpha":1,"h":274,"id":111292,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":52707,"w":720,"x":0,"y":669}]}
+PASS menu_settings_is_key {"active":true,"key_window":111292}
+PASS menu_settings_esc_closes {}
+PASS declared_paths_exercised {"exercised":["routed-menu-item-click","status-item-press"],"missing":[]}
+{
+  "fail" : 0,
+  "ok" : true,
+  "pass" : 32,
+  "scenario" : "chain",
+  "scenarios" : [
+    {
+      "checks" : [
+        {
+          "detail" : {
+            "windows" : [
+              {
+                "alpha" : 1,
+                "h" : 220,
+                "id" : 111255,
+                "layer" : -2147483643,
+                "name" : "",
+                "onscreen" : false,
+                "owner" : "Glance",
+                "pid" : 52707,
+                "w" : 680,
+                "x" : 560,
+                "y" : 39
+              },
+              {
+                "alpha" : 1,
+                "h" : 220,
+                "id" : 111256,
+                "layer" : -2147483642,
+                "name" : "",
+                "onscreen" : true,
+                "owner" : "Glance",
+                "pid" : 52707,
+                "w" : 680,
+                "x" : 560,
+                "y" : 0
+              }
+            ]
+          },
+          "id" : "hover_expands_notch",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "leaks" : [
+
+            ],
+            "samples" : 18
+          },
+          "id" : "expanded_notch_unroutable",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "bad" : [
+
+            ],
+            "lowest" : -2147483626,
+            "windows" : 2
+          },
+          "id" : "expanded_notch_below_wallpaper",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "ax_result" : -25204,
+            "bar_children" : 1
+          },
+          "id" : "setup_status_menu_opened",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "windows" : [
+              {
+                "alpha" : 1,
+                "h" : 115,
+                "id" : 111264,
+                "layer" : -2147483643,
+                "name" : "",
+                "onscreen" : false,
+                "owner" : "Glance",
+                "pid" : 52707,
+                "w" : 720,
+                "x" : 540,
+                "y" : 354
+              }
+            ]
+          },
+          "id" : "status_menu_opens_settings",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "leaks" : [
+
+            ],
+            "samples" : 9
+          },
+          "id" : "settings_unroutable",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "bad" : [
+
+            ],
+            "lowest" : -2147483626,
+            "windows" : 1
+          },
+          "id" : "settings_below_wallpaper",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "after" : "0",
+            "before" : "1",
+            "config_after" : "false",
+            "config_before" : "true"
+          },
+          "id" : "toggle_click_persisted",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "tracks" : [
+              "GlanceSettingsSidebarRow"
+            ]
+          },
+          "id" : "sidebar_hover_tracked",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "first_responder" : "NSPopUpButton"
+          },
+          "id" : "tab_moves_focus",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "captures" : 12,
+            "settings_window" : 111264
+          },
+          "id" : "hidden_settings_captured",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "windows" : [
+
+            ]
+          },
+          "id" : "esc_closes_settings",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "windows" : [
+              {
+                "alpha" : 1,
+                "h" : 220,
+                "id" : 111267,
+                "layer" : -2147483642,
+                "name" : "",
+                "onscreen" : true,
+                "owner" : "Glance",
+                "pid" : 52707,
+                "w" : 680,
+                "x" : 560,
+                "y" : 0
+              },
+              {
+                "alpha" : 1,
+                "h" : 220,
+                "id" : 111266,
+                "layer" : -2147483643,
+                "name" : "",
+                "onscreen" : false,
+                "owner" : "Glance",
+                "pid" : 52707,
+                "w" : 680,
+                "x" : 560,
+                "y" : 39
+              }
+            ]
+          },
+          "id" : "hover_works_after_escape",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "exercised" : [
+              "keyboard",
+              "notch-hover",
+              "routed-menu-item-click",
+              "routed-settings-click",
+              "status-item-press"
+            ],
+            "missing" : [
+
+            ]
+          },
+          "id" : "declared_paths_exercised",
+          "ok" : true
+        }
+      ],
+      "fail" : 0,
+      "pass" : 14,
+      "scenario" : "hidden-flow"
+    },
+    {
+      "checks" : [
+        {
+          "detail" : {
+
+          },
+          "id" : "setup_hover_expands",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "ax_result" : -25204,
+            "bar_children" : 1
+          },
+          "id" : "setup_status_menu_opened",
+          "ok" : true
+        },
+        {
+          "detail" : {
+
+          },
+          "id" : "setup_status_menu_settings",
+          "ok" : true
+        },
+        {
+          "detail" : {
+
+          },
+          "id" : "setup_settings_key",
+          "ok" : true
+        },
+        {
+          "detail" : {
+
+          },
+          "id" : "setup_notch_collapsed_after_resign",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "windows" : [
+              {
+                "alpha" : 1,
+                "h" : 220,
+                "id" : 111278,
+                "layer" : -2147483641,
+                "name" : "",
+                "onscreen" : true,
+                "owner" : "Glance",
+                "pid" : 52707,
+                "w" : 680,
+                "x" : 560,
+                "y" : 0
+              },
+              {
+                "alpha" : 1,
+                "h" : 220,
+                "id" : 111277,
+                "layer" : -2147483642,
+                "name" : "",
+                "onscreen" : false,
+                "owner" : "Glance",
+                "pid" : 52707,
+                "w" : 680,
+                "x" : 560,
+                "y" : 39
+              },
+              {
+                "alpha" : 1,
+                "h" : 500,
+                "id" : 111275,
+                "layer" : -2147483643,
+                "name" : "",
+                "onscreen" : false,
+                "owner" : "Glance",
+                "pid" : 52707,
+                "w" : 720,
+                "x" : 0,
+                "y" : 669
+              }
+            ]
+          },
+          "id" : "hover_opens_with_settings_behind_another_app",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "exercised" : [
+              "notch-hover",
+              "routed-menu-item-click",
+              "status-item-press"
+            ],
+            "missing" : [
+
+            ]
+          },
+          "id" : "declared_paths_exercised",
+          "ok" : true
+        }
+      ],
+      "fail" : 0,
+      "pass" : 7,
+      "scenario" : "reg027"
+    },
+    {
+      "checks" : [
+        {
+          "detail" : {
+            "ax_result" : -25204,
+            "bar_children" : 1
+          },
+          "id" : "setup_status_menu_opened",
+          "ok" : true
+        },
+        {
+          "detail" : {
+
+          },
+          "id" : "setup_status_menu_settings",
+          "ok" : true
+        },
+        {
+          "detail" : {
+
+          },
+          "id" : "setup_settings_open",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "after" : "1",
+            "before" : "0"
+          },
+          "id" : "routed_click_changes_toggle",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "exercised" : [
+              "routed-menu-item-click",
+              "routed-settings-click",
+              "status-item-press"
+            ],
+            "missing" : [
+
+            ]
+          },
+          "id" : "declared_paths_exercised",
+          "ok" : true
+        }
+      ],
+      "fail" : 0,
+      "pass" : 5,
+      "scenario" : "reg076"
+    },
+    {
+      "checks" : [
+        {
+          "detail" : {
+            "ax_result" : -25204,
+            "bar_children" : 1
+          },
+          "id" : "setup_status_menu_opened",
+          "ok" : true
+        },
+        {
+          "detail" : {
+
+          },
+          "id" : "status_menu_opens_settings",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "windows" : [
+              {
+                "alpha" : 1,
+                "h" : 274,
+                "id" : 111292,
+                "layer" : -2147483643,
+                "name" : "",
+                "onscreen" : false,
+                "owner" : "Glance",
+                "pid" : 52707,
+                "w" : 720,
+                "x" : 0,
+                "y" : 669
+              }
+            ]
+          },
+          "id" : "menu_opens_settings",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "active" : true,
+            "key_window" : 111292
+          },
+          "id" : "menu_settings_is_key",
+          "ok" : true
+        },
+        {
+          "detail" : {
+
+          },
+          "id" : "menu_settings_esc_closes",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "exercised" : [
+              "routed-menu-item-click",
+              "status-item-press"
+            ],
+            "missing" : [
+
+            ]
+          },
+          "id" : "declared_paths_exercised",
+          "ok" : true
+        }
+      ],
+      "fail" : 0,
+      "pass" : 6,
+      "scenario" : "menu-settings"
+    }
+  ],
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-03T20-53-06Z-chain-1"
+}
+exit=0
+--- chain 2
+PASS hover_expands_notch {"windows":[{"alpha":1,"h":220,"id":111295,"layer":-2147483642,"name":"","onscreen":true,"owner":"Glance","pid":52795,"w":680,"x":560,"y":0},{"alpha":1,"h":220,"id":111294,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":52795,"w":680,"x":560,"y":39}]}
+PASS expanded_notch_unroutable {"leaks":[],"samples":18}
+PASS expanded_notch_below_wallpaper {"bad":[],"lowest":-2147483626,"windows":2}
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1}
+PASS status_menu_opens_settings {"windows":[{"alpha":1,"h":500,"id":111303,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":52795,"w":720,"x":0,"y":669}]}
+PASS settings_unroutable {"leaks":[],"samples":9}
+PASS settings_below_wallpaper {"bad":[],"lowest":-2147483626,"windows":1}
+PASS toggle_click_persisted {"after":"0","before":"1","config_after":"false","config_before":"true"}
+PASS sidebar_hover_tracked {"tracks":["GlanceSettingsSidebarRow"]}
+PASS tab_moves_focus {"first_responder":"NSPopUpButton"}
+PASS hidden_settings_captured {"captures":12,"settings_window":111303}
+PASS esc_closes_settings {"windows":[]}
+PASS hover_works_after_escape {"windows":[{"alpha":1,"h":220,"id":111306,"layer":-2147483642,"name":"","onscreen":true,"owner":"Glance","pid":52795,"w":680,"x":560,"y":0},{"alpha":1,"h":220,"id":111305,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":52795,"w":680,"x":560,"y":39}]}
+PASS declared_paths_exercised {"exercised":["keyboard","notch-hover","routed-menu-item-click","routed-settings-click","status-item-press"],"missing":[]}
+PASS setup_hover_expands {}
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1}
+PASS setup_status_menu_settings {}
+PASS setup_settings_key {}
+PASS setup_notch_collapsed_after_resign {}
+PASS hover_opens_with_settings_behind_another_app {"windows":[{"alpha":1,"h":220,"id":111317,"layer":-2147483641,"name":"","onscreen":true,"owner":"Glance","pid":52795,"w":680,"x":560,"y":0},{"alpha":1,"h":220,"id":111316,"layer":-2147483642,"name":"","onscreen":false,"owner":"Glance","pid":52795,"w":680,"x":560,"y":39},{"alpha":1,"h":500,"id":111314,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":52795,"w":720,"x":0,"y":669}]}
+PASS declared_paths_exercised {"exercised":["notch-hover","routed-menu-item-click","status-item-press"],"missing":[]}
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1}
+PASS setup_status_menu_settings {}
+PASS setup_settings_open {}
+PASS routed_click_changes_toggle {"after":"1","before":"0"}
+PASS declared_paths_exercised {"exercised":["routed-menu-item-click","routed-settings-click","status-item-press"],"missing":[]}
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1}
+PASS status_menu_opens_settings {}
+PASS menu_opens_settings {"windows":[{"alpha":1,"h":274,"id":111331,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":52795,"w":720,"x":0,"y":669}]}
+PASS menu_settings_is_key {"active":true,"key_window":111331}
+PASS menu_settings_esc_closes {}
+PASS declared_paths_exercised {"exercised":["routed-menu-item-click","status-item-press"],"missing":[]}
+{
+  "fail" : 0,
+  "ok" : true,
+  "pass" : 32,
+  "scenario" : "chain",
+  "scenarios" : [
+    {
+      "checks" : [
+        {
+          "detail" : {
+            "windows" : [
+              {
+                "alpha" : 1,
+                "h" : 220,
+                "id" : 111295,
+                "layer" : -2147483642,
+                "name" : "",
+                "onscreen" : true,
+                "owner" : "Glance",
+                "pid" : 52795,
+                "w" : 680,
+                "x" : 560,
+                "y" : 0
+              },
+              {
+                "alpha" : 1,
+                "h" : 220,
+                "id" : 111294,
+                "layer" : -2147483643,
+                "name" : "",
+                "onscreen" : false,
+                "owner" : "Glance",
+                "pid" : 52795,
+                "w" : 680,
+                "x" : 560,
+                "y" : 39
+              }
+            ]
+          },
+          "id" : "hover_expands_notch",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "leaks" : [
+
+            ],
+            "samples" : 18
+          },
+          "id" : "expanded_notch_unroutable",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "bad" : [
+
+            ],
+            "lowest" : -2147483626,
+            "windows" : 2
+          },
+          "id" : "expanded_notch_below_wallpaper",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "ax_result" : -25204,
+            "bar_children" : 1
+          },
+          "id" : "setup_status_menu_opened",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "windows" : [
+              {
+                "alpha" : 1,
+                "h" : 500,
+                "id" : 111303,
+                "layer" : -2147483643,
+                "name" : "",
+                "onscreen" : false,
+                "owner" : "Glance",
+                "pid" : 52795,
+                "w" : 720,
+                "x" : 0,
+                "y" : 669
+              }
+            ]
+          },
+          "id" : "status_menu_opens_settings",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "leaks" : [
+
+            ],
+            "samples" : 9
+          },
+          "id" : "settings_unroutable",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "bad" : [
+
+            ],
+            "lowest" : -2147483626,
+            "windows" : 1
+          },
+          "id" : "settings_below_wallpaper",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "after" : "0",
+            "before" : "1",
+            "config_after" : "false",
+            "config_before" : "true"
+          },
+          "id" : "toggle_click_persisted",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "tracks" : [
+              "GlanceSettingsSidebarRow"
+            ]
+          },
+          "id" : "sidebar_hover_tracked",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "first_responder" : "NSPopUpButton"
+          },
+          "id" : "tab_moves_focus",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "captures" : 12,
+            "settings_window" : 111303
+          },
+          "id" : "hidden_settings_captured",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "windows" : [
+
+            ]
+          },
+          "id" : "esc_closes_settings",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "windows" : [
+              {
+                "alpha" : 1,
+                "h" : 220,
+                "id" : 111306,
+                "layer" : -2147483642,
+                "name" : "",
+                "onscreen" : true,
+                "owner" : "Glance",
+                "pid" : 52795,
+                "w" : 680,
+                "x" : 560,
+                "y" : 0
+              },
+              {
+                "alpha" : 1,
+                "h" : 220,
+                "id" : 111305,
+                "layer" : -2147483643,
+                "name" : "",
+                "onscreen" : false,
+                "owner" : "Glance",
+                "pid" : 52795,
+                "w" : 680,
+                "x" : 560,
+                "y" : 39
+              }
+            ]
+          },
+          "id" : "hover_works_after_escape",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "exercised" : [
+              "keyboard",
+              "notch-hover",
+              "routed-menu-item-click",
+              "routed-settings-click",
+              "status-item-press"
+            ],
+            "missing" : [
+
+            ]
+          },
+          "id" : "declared_paths_exercised",
+          "ok" : true
+        }
+      ],
+      "fail" : 0,
+      "pass" : 14,
+      "scenario" : "hidden-flow"
+    },
+    {
+      "checks" : [
+        {
+          "detail" : {
+
+          },
+          "id" : "setup_hover_expands",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "ax_result" : -25204,
+            "bar_children" : 1
+          },
+          "id" : "setup_status_menu_opened",
+          "ok" : true
+        },
+        {
+          "detail" : {
+
+          },
+          "id" : "setup_status_menu_settings",
+          "ok" : true
+        },
+        {
+          "detail" : {
+
+          },
+          "id" : "setup_settings_key",
+          "ok" : true
+        },
+        {
+          "detail" : {
+
+          },
+          "id" : "setup_notch_collapsed_after_resign",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "windows" : [
+              {
+                "alpha" : 1,
+                "h" : 220,
+                "id" : 111317,
+                "layer" : -2147483641,
+                "name" : "",
+                "onscreen" : true,
+                "owner" : "Glance",
+                "pid" : 52795,
+                "w" : 680,
+                "x" : 560,
+                "y" : 0
+              },
+              {
+                "alpha" : 1,
+                "h" : 220,
+                "id" : 111316,
+                "layer" : -2147483642,
+                "name" : "",
+                "onscreen" : false,
+                "owner" : "Glance",
+                "pid" : 52795,
+                "w" : 680,
+                "x" : 560,
+                "y" : 39
+              },
+              {
+                "alpha" : 1,
+                "h" : 500,
+                "id" : 111314,
+                "layer" : -2147483643,
+                "name" : "",
+                "onscreen" : false,
+                "owner" : "Glance",
+                "pid" : 52795,
+                "w" : 720,
+                "x" : 0,
+                "y" : 669
+              }
+            ]
+          },
+          "id" : "hover_opens_with_settings_behind_another_app",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "exercised" : [
+              "notch-hover",
+              "routed-menu-item-click",
+              "status-item-press"
+            ],
+            "missing" : [
+
+            ]
+          },
+          "id" : "declared_paths_exercised",
+          "ok" : true
+        }
+      ],
+      "fail" : 0,
+      "pass" : 7,
+      "scenario" : "reg027"
+    },
+    {
+      "checks" : [
+        {
+          "detail" : {
+            "ax_result" : -25204,
+            "bar_children" : 1
+          },
+          "id" : "setup_status_menu_opened",
+          "ok" : true
+        },
+        {
+          "detail" : {
+
+          },
+          "id" : "setup_status_menu_settings",
+          "ok" : true
+        },
+        {
+          "detail" : {
+
+          },
+          "id" : "setup_settings_open",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "after" : "1",
+            "before" : "0"
+          },
+          "id" : "routed_click_changes_toggle",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "exercised" : [
+              "routed-menu-item-click",
+              "routed-settings-click",
+              "status-item-press"
+            ],
+            "missing" : [
+
+            ]
+          },
+          "id" : "declared_paths_exercised",
+          "ok" : true
+        }
+      ],
+      "fail" : 0,
+      "pass" : 5,
+      "scenario" : "reg076"
+    },
+    {
+      "checks" : [
+        {
+          "detail" : {
+            "ax_result" : -25204,
+            "bar_children" : 1
+          },
+          "id" : "setup_status_menu_opened",
+          "ok" : true
+        },
+        {
+          "detail" : {
+
+          },
+          "id" : "status_menu_opens_settings",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "windows" : [
+              {
+                "alpha" : 1,
+                "h" : 274,
+                "id" : 111331,
+                "layer" : -2147483643,
+                "name" : "",
+                "onscreen" : false,
+                "owner" : "Glance",
+                "pid" : 52795,
+                "w" : 720,
+                "x" : 0,
+                "y" : 669
+              }
+            ]
+          },
+          "id" : "menu_opens_settings",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "active" : true,
+            "key_window" : 111331
+          },
+          "id" : "menu_settings_is_key",
+          "ok" : true
+        },
+        {
+          "detail" : {
+
+          },
+          "id" : "menu_settings_esc_closes",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "exercised" : [
+              "routed-menu-item-click",
+              "status-item-press"
+            ],
+            "missing" : [
+
+            ]
+          },
+          "id" : "declared_paths_exercised",
+          "ok" : true
+        }
+      ],
+      "fail" : 0,
+      "pass" : 6,
+      "scenario" : "menu-settings"
+    }
+  ],
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-03T20-53-31Z-chain-2"
+}
+exit=0
+--- chain 3
+PASS hover_expands_notch {"windows":[{"alpha":1,"h":220,"id":111334,"layer":-2147483642,"name":"","onscreen":true,"owner":"Glance","pid":52888,"w":680,"x":560,"y":0},{"alpha":1,"h":220,"id":111333,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":52888,"w":680,"x":560,"y":39}]}
+PASS expanded_notch_unroutable {"leaks":[],"samples":18}
+PASS expanded_notch_below_wallpaper {"bad":[],"lowest":-2147483626,"windows":2}
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1}
+PASS status_menu_opens_settings {"windows":[{"alpha":1,"h":274,"id":111342,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":52888,"w":720,"x":540,"y":354}]}
+PASS settings_unroutable {"leaks":[],"samples":9}
+PASS settings_below_wallpaper {"bad":[],"lowest":-2147483626,"windows":1}
+PASS toggle_click_persisted {"after":"0","before":"1","config_after":"false","config_before":"true"}
+PASS sidebar_hover_tracked {"tracks":["GlanceSettingsSidebarRow"]}
+PASS tab_moves_focus {"first_responder":"NSPopUpButton"}
+PASS hidden_settings_captured {"captures":12,"settings_window":111342}
+PASS esc_closes_settings {"windows":[]}
+PASS hover_works_after_escape {"windows":[{"alpha":1,"h":220,"id":111345,"layer":-2147483642,"name":"","onscreen":true,"owner":"Glance","pid":52888,"w":680,"x":560,"y":0},{"alpha":1,"h":220,"id":111344,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":52888,"w":680,"x":560,"y":39}]}
+PASS declared_paths_exercised {"exercised":["keyboard","notch-hover","routed-menu-item-click","routed-settings-click","status-item-press"],"missing":[]}
+PASS setup_hover_expands {}
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1}
+PASS setup_status_menu_settings {}
+PASS setup_settings_key {}
+PASS setup_notch_collapsed_after_resign {}
+PASS hover_opens_with_settings_behind_another_app {"windows":[{"alpha":1,"h":220,"id":111356,"layer":-2147483641,"name":"","onscreen":true,"owner":"Glance","pid":52888,"w":680,"x":560,"y":0},{"alpha":1,"h":220,"id":111355,"layer":-2147483642,"name":"","onscreen":false,"owner":"Glance","pid":52888,"w":680,"x":560,"y":39},{"alpha":1,"h":500,"id":111353,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":52888,"w":720,"x":0,"y":669}]}
+PASS declared_paths_exercised {"exercised":["notch-hover","routed-menu-item-click","status-item-press"],"missing":[]}
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1}
+PASS setup_status_menu_settings {}
+PASS setup_settings_open {}
+PASS routed_click_changes_toggle {"after":"1","before":"0"}
+PASS declared_paths_exercised {"exercised":["routed-menu-item-click","routed-settings-click","status-item-press"],"missing":[]}
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1}
+PASS status_menu_opens_settings {}
+PASS menu_opens_settings {"windows":[{"alpha":1,"h":274,"id":111370,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":52888,"w":720,"x":0,"y":669}]}
+PASS menu_settings_is_key {"active":true,"key_window":111370}
+PASS menu_settings_esc_closes {}
+PASS declared_paths_exercised {"exercised":["routed-menu-item-click","status-item-press"],"missing":[]}
+{
+  "fail" : 0,
+  "ok" : true,
+  "pass" : 32,
+  "scenario" : "chain",
+  "scenarios" : [
+    {
+      "checks" : [
+        {
+          "detail" : {
+            "windows" : [
+              {
+                "alpha" : 1,
+                "h" : 220,
+                "id" : 111334,
+                "layer" : -2147483642,
+                "name" : "",
+                "onscreen" : true,
+                "owner" : "Glance",
+                "pid" : 52888,
+                "w" : 680,
+                "x" : 560,
+                "y" : 0
+              },
+              {
+                "alpha" : 1,
+                "h" : 220,
+                "id" : 111333,
+                "layer" : -2147483643,
+                "name" : "",
+                "onscreen" : false,
+                "owner" : "Glance",
+                "pid" : 52888,
+                "w" : 680,
+                "x" : 560,
+                "y" : 39
+              }
+            ]
+          },
+          "id" : "hover_expands_notch",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "leaks" : [
+
+            ],
+            "samples" : 18
+          },
+          "id" : "expanded_notch_unroutable",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "bad" : [
+
+            ],
+            "lowest" : -2147483626,
+            "windows" : 2
+          },
+          "id" : "expanded_notch_below_wallpaper",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "ax_result" : -25204,
+            "bar_children" : 1
+          },
+          "id" : "setup_status_menu_opened",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "windows" : [
+              {
+                "alpha" : 1,
+                "h" : 274,
+                "id" : 111342,
+                "layer" : -2147483643,
+                "name" : "",
+                "onscreen" : false,
+                "owner" : "Glance",
+                "pid" : 52888,
+                "w" : 720,
+                "x" : 540,
+                "y" : 354
+              }
+            ]
+          },
+          "id" : "status_menu_opens_settings",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "leaks" : [
+
+            ],
+            "samples" : 9
+          },
+          "id" : "settings_unroutable",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "bad" : [
+
+            ],
+            "lowest" : -2147483626,
+            "windows" : 1
+          },
+          "id" : "settings_below_wallpaper",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "after" : "0",
+            "before" : "1",
+            "config_after" : "false",
+            "config_before" : "true"
+          },
+          "id" : "toggle_click_persisted",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "tracks" : [
+              "GlanceSettingsSidebarRow"
+            ]
+          },
+          "id" : "sidebar_hover_tracked",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "first_responder" : "NSPopUpButton"
+          },
+          "id" : "tab_moves_focus",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "captures" : 12,
+            "settings_window" : 111342
+          },
+          "id" : "hidden_settings_captured",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "windows" : [
+
+            ]
+          },
+          "id" : "esc_closes_settings",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "windows" : [
+              {
+                "alpha" : 1,
+                "h" : 220,
+                "id" : 111345,
+                "layer" : -2147483642,
+                "name" : "",
+                "onscreen" : true,
+                "owner" : "Glance",
+                "pid" : 52888,
+                "w" : 680,
+                "x" : 560,
+                "y" : 0
+              },
+              {
+                "alpha" : 1,
+                "h" : 220,
+                "id" : 111344,
+                "layer" : -2147483643,
+                "name" : "",
+                "onscreen" : false,
+                "owner" : "Glance",
+                "pid" : 52888,
+                "w" : 680,
+                "x" : 560,
+                "y" : 39
+              }
+            ]
+          },
+          "id" : "hover_works_after_escape",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "exercised" : [
+              "keyboard",
+              "notch-hover",
+              "routed-menu-item-click",
+              "routed-settings-click",
+              "status-item-press"
+            ],
+            "missing" : [
+
+            ]
+          },
+          "id" : "declared_paths_exercised",
+          "ok" : true
+        }
+      ],
+      "fail" : 0,
+      "pass" : 14,
+      "scenario" : "hidden-flow"
+    },
+    {
+      "checks" : [
+        {
+          "detail" : {
+
+          },
+          "id" : "setup_hover_expands",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "ax_result" : -25204,
+            "bar_children" : 1
+          },
+          "id" : "setup_status_menu_opened",
+          "ok" : true
+        },
+        {
+          "detail" : {
+
+          },
+          "id" : "setup_status_menu_settings",
+          "ok" : true
+        },
+        {
+          "detail" : {
+
+          },
+          "id" : "setup_settings_key",
+          "ok" : true
+        },
+        {
+          "detail" : {
+
+          },
+          "id" : "setup_notch_collapsed_after_resign",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "windows" : [
+              {
+                "alpha" : 1,
+                "h" : 220,
+                "id" : 111356,
+                "layer" : -2147483641,
+                "name" : "",
+                "onscreen" : true,
+                "owner" : "Glance",
+                "pid" : 52888,
+                "w" : 680,
+                "x" : 560,
+                "y" : 0
+              },
+              {
+                "alpha" : 1,
+                "h" : 220,
+                "id" : 111355,
+                "layer" : -2147483642,
+                "name" : "",
+                "onscreen" : false,
+                "owner" : "Glance",
+                "pid" : 52888,
+                "w" : 680,
+                "x" : 560,
+                "y" : 39
+              },
+              {
+                "alpha" : 1,
+                "h" : 500,
+                "id" : 111353,
+                "layer" : -2147483643,
+                "name" : "",
+                "onscreen" : false,
+                "owner" : "Glance",
+                "pid" : 52888,
+                "w" : 720,
+                "x" : 0,
+                "y" : 669
+              }
+            ]
+          },
+          "id" : "hover_opens_with_settings_behind_another_app",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "exercised" : [
+              "notch-hover",
+              "routed-menu-item-click",
+              "status-item-press"
+            ],
+            "missing" : [
+
+            ]
+          },
+          "id" : "declared_paths_exercised",
+          "ok" : true
+        }
+      ],
+      "fail" : 0,
+      "pass" : 7,
+      "scenario" : "reg027"
+    },
+    {
+      "checks" : [
+        {
+          "detail" : {
+            "ax_result" : -25204,
+            "bar_children" : 1
+          },
+          "id" : "setup_status_menu_opened",
+          "ok" : true
+        },
+        {
+          "detail" : {
+
+          },
+          "id" : "setup_status_menu_settings",
+          "ok" : true
+        },
+        {
+          "detail" : {
+
+          },
+          "id" : "setup_settings_open",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "after" : "1",
+            "before" : "0"
+          },
+          "id" : "routed_click_changes_toggle",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "exercised" : [
+              "routed-menu-item-click",
+              "routed-settings-click",
+              "status-item-press"
+            ],
+            "missing" : [
+
+            ]
+          },
+          "id" : "declared_paths_exercised",
+          "ok" : true
+        }
+      ],
+      "fail" : 0,
+      "pass" : 5,
+      "scenario" : "reg076"
+    },
+    {
+      "checks" : [
+        {
+          "detail" : {
+            "ax_result" : -25204,
+            "bar_children" : 1
+          },
+          "id" : "setup_status_menu_opened",
+          "ok" : true
+        },
+        {
+          "detail" : {
+
+          },
+          "id" : "status_menu_opens_settings",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "windows" : [
+              {
+                "alpha" : 1,
+                "h" : 274,
+                "id" : 111370,
+                "layer" : -2147483643,
+                "name" : "",
+                "onscreen" : false,
+                "owner" : "Glance",
+                "pid" : 52888,
+                "w" : 720,
+                "x" : 0,
+                "y" : 669
+              }
+            ]
+          },
+          "id" : "menu_opens_settings",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "active" : true,
+            "key_window" : 111370
+          },
+          "id" : "menu_settings_is_key",
+          "ok" : true
+        },
+        {
+          "detail" : {
+
+          },
+          "id" : "menu_settings_esc_closes",
+          "ok" : true
+        },
+        {
+          "detail" : {
+            "exercised" : [
+              "routed-menu-item-click",
+              "status-item-press"
+            ],
+            "missing" : [
+
+            ]
+          },
+          "id" : "declared_paths_exercised",
+          "ok" : true
+        }
+      ],
+      "fail" : 0,
+      "pass" : 6,
+      "scenario" : "menu-settings"
+    }
+  ],
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-03T20-53-56Z-chain-3"
+}
+exit=0
+--- reg027-canary 1
+PASS setup_hover_expands {}
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1}
+PASS setup_status_menu_settings {}
+PASS setup_settings_key {}
+PASS setup_notch_collapsed_after_resign {}
+FAIL hover_opens_with_settings_behind_another_app {"windows":[{"alpha":1,"h":44,"id":111384,"layer":-2147483641,"name":"","onscreen":true,"owner":"GlanceCanary027","pid":52975,"w":680,"x":560,"y":0},{"alpha":1,"h":44,"id":111383,"layer":-2147483642,"name":"","onscreen":false,"owner":"GlanceCanary027","pid":52975,"w":680,"x":560,"y":39},{"alpha":1,"h":500,"id":111381,"layer":-2147483643,"name":"","onscreen":false,"owner":"GlanceCanary027","pid":52975,"w":720,"x":0,"y":669}]}
+PASS declared_paths_exercised {"exercised":["notch-hover","routed-menu-item-click","status-item-press"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_hover_expands",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "ax_result" : -25204,
+        "bar_children" : 1
+      },
+      "id" : "setup_status_menu_opened",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_status_menu_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_settings_key",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_notch_collapsed_after_resign",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "windows" : [
+          {
+            "alpha" : 1,
+            "h" : 44,
+            "id" : 111384,
+            "layer" : -2147483641,
+            "name" : "",
+            "onscreen" : true,
+            "owner" : "GlanceCanary027",
+            "pid" : 52975,
+            "w" : 680,
+            "x" : 560,
+            "y" : 0
+          },
+          {
+            "alpha" : 1,
+            "h" : 44,
+            "id" : 111383,
+            "layer" : -2147483642,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "GlanceCanary027",
+            "pid" : 52975,
+            "w" : 680,
+            "x" : 560,
+            "y" : 39
+          },
+          {
+            "alpha" : 1,
+            "h" : 500,
+            "id" : 111381,
+            "layer" : -2147483643,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "GlanceCanary027",
+            "pid" : 52975,
+            "w" : 720,
+            "x" : 0,
+            "y" : 669
+          }
+        ]
+      },
+      "id" : "hover_opens_with_settings_behind_another_app",
+      "ok" : false
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "notch-hover",
+          "routed-menu-item-click",
+          "status-item-press"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 1,
+  "ok" : false,
+  "pass" : 6,
+  "pid" : 52975,
+  "scenario" : "reg027",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-03T20-54-21Z-r27c-1"
+}
+exit=0
+--- reg076-canary 1
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1}
+PASS setup_status_menu_settings {}
+PASS setup_settings_open {}
+FAIL routed_click_changes_toggle {"after":"1","before":"1"}
+PASS declared_paths_exercised {"exercised":["routed-menu-item-click","routed-settings-click","status-item-press"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+        "ax_result" : -25204,
+        "bar_children" : 1
+      },
+      "id" : "setup_status_menu_opened",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_status_menu_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_settings_open",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : "1",
+        "before" : "1"
+      },
+      "id" : "routed_click_changes_toggle",
+      "ok" : false
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "routed-menu-item-click",
+          "routed-settings-click",
+          "status-item-press"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 1,
+  "ok" : false,
+  "pass" : 4,
+  "pid" : 53005,
+  "scenario" : "reg076",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-03T20-54-28Z-r76c-1"
+}
+exit=0
+--- activation-canary 1
+PASS setup_hover_expands {}
+PASS setup_direct_menu_action {"ok":true,"result":{"invoked":true,"item":"Settings"}}
+PASS setup_settings_open {}
+FAIL settings_activation_grants_active {"active":false,"key_window":0,"policy":true}
+FAIL settings_becomes_key {"key_window":0}
+PASS declared_paths_exercised {"exercised":["activation-request","notch-hover"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_hover_expands",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "ok" : true,
+        "result" : {
+          "invoked" : true,
+          "item" : "Settings"
+        }
+      },
+      "id" : "setup_direct_menu_action",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_settings_open",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "active" : false,
+        "key_window" : 0,
+        "policy" : true
+      },
+      "id" : "settings_activation_grants_active",
+      "ok" : false
+    },
+    {
+      "detail" : {
+        "key_window" : 0
+      },
+      "id" : "settings_becomes_key",
+      "ok" : false
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "activation-request",
+          "notch-hover"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 2,
+  "ok" : false,
+  "pass" : 4,
+  "pid" : 53030,
+  "scenario" : "activation",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-03T20-54-33Z-actc-1"
+}
+exit=0
+--- activation-fixed 1
+PASS setup_hover_expands {}
+PASS setup_direct_menu_action {"ok":true,"result":{"invoked":true,"item":"Settings"}}
+PASS setup_settings_open {}
+PASS settings_activation_grants_active {"active":true,"key_window":111416,"policy":false}
+PASS settings_becomes_key {"key_window":111416}
+PASS declared_paths_exercised {"exercised":["activation-request","notch-hover"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_hover_expands",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "ok" : true,
+        "result" : {
+          "invoked" : true,
+          "item" : "Settings"
+        }
+      },
+      "id" : "setup_direct_menu_action",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_settings_open",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "active" : true,
+        "key_window" : 111416,
+        "policy" : false
+      },
+      "id" : "settings_activation_grants_active",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "key_window" : 111416
+      },
+      "id" : "settings_becomes_key",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "activation-request",
+          "notch-hover"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 0,
+  "ok" : true,
+  "pass" : 6,
+  "pid" : 53052,
+  "scenario" : "activation",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-03T20-54-37Z-actf-1"
+}
+exit=0
+--- reg027-canary 2
+PASS setup_hover_expands {}
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1}
+PASS setup_status_menu_settings {}
+PASS setup_settings_key {}
+PASS setup_notch_collapsed_after_resign {}
+FAIL hover_opens_with_settings_behind_another_app {"windows":[{"alpha":1,"h":44,"id":111429,"layer":-2147483641,"name":"","onscreen":true,"owner":"GlanceCanary027","pid":53071,"w":680,"x":560,"y":0},{"alpha":1,"h":44,"id":111428,"layer":-2147483642,"name":"","onscreen":false,"owner":"GlanceCanary027","pid":53071,"w":680,"x":560,"y":39},{"alpha":1,"h":500,"id":111427,"layer":-2147483643,"name":"","onscreen":false,"owner":"GlanceCanary027","pid":53071,"w":720,"x":0,"y":669}]}
+PASS declared_paths_exercised {"exercised":["notch-hover","routed-menu-item-click","status-item-press"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_hover_expands",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "ax_result" : -25204,
+        "bar_children" : 1
+      },
+      "id" : "setup_status_menu_opened",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_status_menu_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_settings_key",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_notch_collapsed_after_resign",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "windows" : [
+          {
+            "alpha" : 1,
+            "h" : 44,
+            "id" : 111429,
+            "layer" : -2147483641,
+            "name" : "",
+            "onscreen" : true,
+            "owner" : "GlanceCanary027",
+            "pid" : 53071,
+            "w" : 680,
+            "x" : 560,
+            "y" : 0
+          },
+          {
+            "alpha" : 1,
+            "h" : 44,
+            "id" : 111428,
+            "layer" : -2147483642,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "GlanceCanary027",
+            "pid" : 53071,
+            "w" : 680,
+            "x" : 560,
+            "y" : 39
+          },
+          {
+            "alpha" : 1,
+            "h" : 500,
+            "id" : 111427,
+            "layer" : -2147483643,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "GlanceCanary027",
+            "pid" : 53071,
+            "w" : 720,
+            "x" : 0,
+            "y" : 669
+          }
+        ]
+      },
+      "id" : "hover_opens_with_settings_behind_another_app",
+      "ok" : false
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "notch-hover",
+          "routed-menu-item-click",
+          "status-item-press"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 1,
+  "ok" : false,
+  "pass" : 6,
+  "pid" : 53071,
+  "scenario" : "reg027",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-03T20-54-39Z-r27c-2"
+}
+exit=0
+--- reg076-canary 2
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1}
+PASS setup_status_menu_settings {}
+PASS setup_settings_open {}
+FAIL routed_click_changes_toggle {"after":"1","before":"1"}
+PASS declared_paths_exercised {"exercised":["routed-menu-item-click","routed-settings-click","status-item-press"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+        "ax_result" : -25204,
+        "bar_children" : 1
+      },
+      "id" : "setup_status_menu_opened",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_status_menu_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_settings_open",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : "1",
+        "before" : "1"
+      },
+      "id" : "routed_click_changes_toggle",
+      "ok" : false
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "routed-menu-item-click",
+          "routed-settings-click",
+          "status-item-press"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 1,
+  "ok" : false,
+  "pass" : 4,
+  "pid" : 53103,
+  "scenario" : "reg076",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-03T20-54-46Z-r76c-2"
+}
+exit=0
+--- activation-canary 2
+PASS setup_hover_expands {}
+PASS setup_direct_menu_action {"ok":true,"result":{"invoked":true,"item":"Settings"}}
+PASS setup_settings_open {}
+FAIL settings_activation_grants_active {"active":false,"key_window":0,"policy":true}
+FAIL settings_becomes_key {"key_window":0}
+PASS declared_paths_exercised {"exercised":["activation-request","notch-hover"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_hover_expands",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "ok" : true,
+        "result" : {
+          "invoked" : true,
+          "item" : "Settings"
+        }
+      },
+      "id" : "setup_direct_menu_action",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_settings_open",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "active" : false,
+        "key_window" : 0,
+        "policy" : true
+      },
+      "id" : "settings_activation_grants_active",
+      "ok" : false
+    },
+    {
+      "detail" : {
+        "key_window" : 0
+      },
+      "id" : "settings_becomes_key",
+      "ok" : false
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "activation-request",
+          "notch-hover"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 2,
+  "ok" : false,
+  "pass" : 4,
+  "pid" : 53128,
+  "scenario" : "activation",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-03T20-54-51Z-actc-2"
+}
+exit=0
+--- activation-fixed 2
+PASS setup_hover_expands {}
+PASS setup_direct_menu_action {"ok":true,"result":{"invoked":true,"item":"Settings"}}
+PASS setup_settings_open {}
+PASS settings_activation_grants_active {"active":true,"key_window":111462,"policy":false}
+PASS settings_becomes_key {"key_window":111462}
+PASS declared_paths_exercised {"exercised":["activation-request","notch-hover"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_hover_expands",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "ok" : true,
+        "result" : {
+          "invoked" : true,
+          "item" : "Settings"
+        }
+      },
+      "id" : "setup_direct_menu_action",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_settings_open",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "active" : true,
+        "key_window" : 111462,
+        "policy" : false
+      },
+      "id" : "settings_activation_grants_active",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "key_window" : 111462
+      },
+      "id" : "settings_becomes_key",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "activation-request",
+          "notch-hover"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 0,
+  "ok" : true,
+  "pass" : 6,
+  "pid" : 53151,
+  "scenario" : "activation",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-03T20-54-55Z-actf-2"
+}
+exit=0
+--- reg027-canary 3
+PASS setup_hover_expands {}
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1}
+PASS setup_status_menu_settings {}
+PASS setup_settings_key {}
+PASS setup_notch_collapsed_after_resign {}
+FAIL hover_opens_with_settings_behind_another_app {"windows":[{"alpha":1,"h":44,"id":111475,"layer":-2147483641,"name":"","onscreen":true,"owner":"GlanceCanary027","pid":53171,"w":680,"x":560,"y":0},{"alpha":1,"h":44,"id":111474,"layer":-2147483642,"name":"","onscreen":false,"owner":"GlanceCanary027","pid":53171,"w":680,"x":560,"y":39},{"alpha":1,"h":500,"id":111473,"layer":-2147483643,"name":"","onscreen":false,"owner":"GlanceCanary027","pid":53171,"w":720,"x":0,"y":669}]}
+PASS declared_paths_exercised {"exercised":["notch-hover","routed-menu-item-click","status-item-press"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_hover_expands",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "ax_result" : -25204,
+        "bar_children" : 1
+      },
+      "id" : "setup_status_menu_opened",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_status_menu_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_settings_key",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_notch_collapsed_after_resign",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "windows" : [
+          {
+            "alpha" : 1,
+            "h" : 44,
+            "id" : 111475,
+            "layer" : -2147483641,
+            "name" : "",
+            "onscreen" : true,
+            "owner" : "GlanceCanary027",
+            "pid" : 53171,
+            "w" : 680,
+            "x" : 560,
+            "y" : 0
+          },
+          {
+            "alpha" : 1,
+            "h" : 44,
+            "id" : 111474,
+            "layer" : -2147483642,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "GlanceCanary027",
+            "pid" : 53171,
+            "w" : 680,
+            "x" : 560,
+            "y" : 39
+          },
+          {
+            "alpha" : 1,
+            "h" : 500,
+            "id" : 111473,
+            "layer" : -2147483643,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "GlanceCanary027",
+            "pid" : 53171,
+            "w" : 720,
+            "x" : 0,
+            "y" : 669
+          }
+        ]
+      },
+      "id" : "hover_opens_with_settings_behind_another_app",
+      "ok" : false
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "notch-hover",
+          "routed-menu-item-click",
+          "status-item-press"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 1,
+  "ok" : false,
+  "pass" : 6,
+  "pid" : 53171,
+  "scenario" : "reg027",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-03T20-54-57Z-r27c-3"
+}
+exit=0
+--- reg076-canary 3
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1}
+PASS setup_status_menu_settings {}
+PASS setup_settings_open {}
+FAIL routed_click_changes_toggle {"after":"1","before":"1"}
+PASS declared_paths_exercised {"exercised":["routed-menu-item-click","routed-settings-click","status-item-press"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+        "ax_result" : -25204,
+        "bar_children" : 1
+      },
+      "id" : "setup_status_menu_opened",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_status_menu_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_settings_open",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : "1",
+        "before" : "1"
+      },
+      "id" : "routed_click_changes_toggle",
+      "ok" : false
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "routed-menu-item-click",
+          "routed-settings-click",
+          "status-item-press"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 1,
+  "ok" : false,
+  "pass" : 4,
+  "pid" : 53202,
+  "scenario" : "reg076",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-03T20-55-04Z-r76c-3"
+}
+exit=0
+--- activation-canary 3
+PASS setup_hover_expands {}
+PASS setup_direct_menu_action {"ok":true,"result":{"invoked":true,"item":"Settings"}}
+PASS setup_settings_open {}
+FAIL settings_activation_grants_active {"active":false,"key_window":0,"policy":true}
+FAIL settings_becomes_key {"key_window":0}
+PASS declared_paths_exercised {"exercised":["activation-request","notch-hover"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_hover_expands",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "ok" : true,
+        "result" : {
+          "invoked" : true,
+          "item" : "Settings"
+        }
+      },
+      "id" : "setup_direct_menu_action",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_settings_open",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "active" : false,
+        "key_window" : 0,
+        "policy" : true
+      },
+      "id" : "settings_activation_grants_active",
+      "ok" : false
+    },
+    {
+      "detail" : {
+        "key_window" : 0
+      },
+      "id" : "settings_becomes_key",
+      "ok" : false
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "activation-request",
+          "notch-hover"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 2,
+  "ok" : false,
+  "pass" : 4,
+  "pid" : 53228,
+  "scenario" : "activation",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-03T20-55-09Z-actc-3"
+}
+exit=0
+--- activation-fixed 3
+PASS setup_hover_expands {}
+PASS setup_direct_menu_action {"ok":true,"result":{"invoked":true,"item":"Settings"}}
+PASS setup_settings_open {}
+PASS settings_activation_grants_active {"active":true,"key_window":111508,"policy":false}
+PASS settings_becomes_key {"key_window":111508}
+PASS declared_paths_exercised {"exercised":["activation-request","notch-hover"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_hover_expands",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "ok" : true,
+        "result" : {
+          "invoked" : true,
+          "item" : "Settings"
+        }
+      },
+      "id" : "setup_direct_menu_action",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_settings_open",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "active" : true,
+        "key_window" : 111508,
+        "policy" : false
+      },
+      "id" : "settings_activation_grants_active",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "key_window" : 111508
+      },
+      "id" : "settings_becomes_key",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "activation-request",
+          "notch-hover"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 0,
+  "ok" : true,
+  "pass" : 6,
+  "pid" : 53250,
+  "scenario" : "activation",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-03T20-55-13Z-actf-3"
+}
+exit=0
+FOCUS front=Discord(7015) keyboard=?

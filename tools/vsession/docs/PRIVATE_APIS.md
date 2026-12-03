@@ -72,12 +72,13 @@ Recorded stack (`dylib/tests/fixtures/windowserver-stack-2026-12-04.json`):
 | `kCGDesktopWindowLevelKey` | -2147483623 |
 | `kCGMinimumWindowLevelKey` (base) | -2147483643 |
 
-Hidden level = `base + 8 + rank`. The low band is left empty: a hidden probe at every level
-from `base` through `base+17` was absent from `CGWindowListCopyWindowInfo(.optionOnScreenOnly)`
-for a background app, so the WindowServer on-screen list is not usable for hidden candidates.
-Every rank used by the session (0…7) is strictly below the lowest wallpaper layer. Preflight re-measures the live stack and fails if:
+Hidden level = `base + rank` (prototype semantics). A hidden probe at every level from `base`
+through `base+17` is absent from `CGWindowListCopyWindowInfo(.optionOnScreenOnly)` for a background
+app, so the WindowServer on-screen list is not usable for hidden candidates; hidden mode keeps
+opaque Settings windows and the on-screen Rune panel instead. Every rank used by the session
+(0…7) is strictly below the lowest wallpaper layer. Preflight re-measures the live stack and fails if:
 
-- the lowest full-screen wallpaper layer is missing or not above `base+8+rank`;
+- the lowest full-screen wallpaper layer is missing or not above `base+rank`;
 - any visible test window is at/above that layer;
 - no hidden level collides with the wallpaper/backdrop stack;
 - WindowServer hands any sampled point over a test window to the test process (hidden leak);

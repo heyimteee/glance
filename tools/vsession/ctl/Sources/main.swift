@@ -208,6 +208,19 @@ func runCLI() throws {
             printJSON(axPressExtras(session.pid))
         case "menu":
             printJSON(["ok": true, "item": axExtrasItem(session.pid).map { axDescribe($0) } ?? [:]])
+        case "menutree":
+            guard let bar = axExtrasMenuBar(session.pid) else {
+                printJSON(["ok": false, "error": "no extras bar"])
+                return
+            }
+            var elements: [[String: Any]] = []
+            _ = axWalk(bar) { element, depth in
+                var object = axDescribe(element)
+                object["depth"] = depth
+                elements.append(object)
+                return false
+            }
+            printJSON(["ok": true, "elements": elements])
         case "pressmenu":
             printJSON(axPressMenuItem(session.pid, item: rest.dropFirst().joined(separator: " ")))
         case "focused":

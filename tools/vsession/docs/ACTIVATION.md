@@ -63,8 +63,11 @@ activation path.
 ## Canary (REG-155)
 
 `canaries/activation/build-activation-canary.sh` copies the fixed build and replaces the
-`activateIgnoringOtherApps:` selector string with `activate` (the old cooperative pattern),
-re-signs ad-hoc and changes the bundle id. Run:
+Objective-C selector string `activateIgnoringOtherApps:` with `activate` (the old cooperative
+pattern) **in the copied binary**, re-signs ad-hoc and changes the bundle id. No product code is
+skipped by a runtime patch; the app calls `activate` exactly as the old build did. The activation
+scenario opens Settings via an explicitly labelled direct-menu setup because the status-item click
+would itself activate the app and mask the refusal. Run:
 
 ```
 vsession-scenario activation --app <fixed.app> --activation-debug immediate

@@ -15,7 +15,10 @@ func axString(_ element: AXUIElement, _ name: String) -> String? {
 }
 
 func axChildren(_ element: AXUIElement) -> [AXUIElement] {
-    (axAttribute(element, "AXChildren") as? [AXUIElement]) ?? []
+    if let children = axAttribute(element, "AXChildren") as? [AXUIElement], !children.isEmpty {
+        return children
+    }
+    return (axAttribute(element, "AXChildrenInNavigationOrder") as? [AXUIElement]) ?? []
 }
 
 func axFrame(_ element: AXUIElement) -> CGRect? {

@@ -166,7 +166,7 @@ static void test_hidden_band(void) {
     CHECK(vp_route_in_hidden_band(base + 3, base), "rank inside");
     CHECK(!vp_route_in_hidden_band(base + VP_HIDDEN_BAND, base), "band end exclusive");
     CHECK(!vp_route_in_hidden_band(base - 1, base), "below band");
-    CHECK(vp_route_hidden_level(base, 3) == base + 11, "hidden level = base + 8 + rank");
+    CHECK(vp_route_hidden_level(base, 3) == base + 3, "hidden level = base + rank");
 
     // While a window's AppKit level reads inside the band (a menu window reports WindowServer's
     // level), the side table's recorded intended level is authoritative.
@@ -182,12 +182,12 @@ static void test_wallpaper_stack_fixture(void) {
     const int base = vp_route_hidden_base();
     // The app has at most a handful of distinct levels; every hidden rank must stay strictly below
     // the lowest wallpaper window. Preflight checks this against the live stack.
-    for (int rank = 0; rank < 8; rank++) {
+    for (int rank = 0; rank < 16; rank++) {
         CHECK(vp_route_hidden_level(base, rank) < lowest_fullscreen_wallpaper,
               "hidden rank %d (%d) below wallpaper %d", rank, vp_route_hidden_level(base, rank),
               lowest_fullscreen_wallpaper);
     }
-    CHECK(!(vp_route_hidden_level(base, 9) < lowest_fullscreen_wallpaper),
+    CHECK(!(vp_route_hidden_level(base, 17) < lowest_fullscreen_wallpaper),
           "rank 15 would collide with the wallpaper stack: the band must be re-measured");
 }
 

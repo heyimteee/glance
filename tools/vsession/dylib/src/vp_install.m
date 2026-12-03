@@ -23,9 +23,10 @@ __attribute__((constructor)) static void vp_install_constructor(void) {
     BOOL manifest = vp_manifest_check();
     vp_log_event(@"manifest_checked", @{ @"ok": @(manifest) });
 
+    // Prototype order: virtual focus first, then hidden support and the event filter.
+    if (getenv("GLANCE_VFOCUS")) vp_focus_install();
     vp_hidden_install();
     vp_events_install();
-    if (getenv("GLANCE_VFOCUS")) vp_focus_install();
     vp_monitors_install();
     if (getenv("GLANCE_VTRACK")) vp_tracking_install();
     vp_status_install();

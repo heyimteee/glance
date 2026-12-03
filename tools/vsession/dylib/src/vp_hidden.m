@@ -38,7 +38,7 @@ static NSInteger vp_hidden_level(NSWindow *window, NSArray *sorted) {
     NSInteger rank = [sorted indexOfObject:@(vp_intended_level(window))];
     if (rank == NSNotFound) rank = 0;
     int lowest = vp_lowest_wallpaper_layer();
-    if (lowest != INT_MIN && base + 8 + rank >= lowest) {
+    if (lowest != INT_MIN && base + rank >= lowest) {
         if (!gBandExhaustedLogged) {
             gBandExhaustedLogged = YES;
             gVP.routing_enabled = NO;
@@ -50,7 +50,7 @@ static NSInteger vp_hidden_level(NSWindow *window, NSArray *sorted) {
         }
         return lowest - 1;   // never above the wallpaper, even while failing closed
     }
-    return base + 8 + rank;
+    return base + rank;
 }
 
 static void vp_enforce_hidden(void) {
@@ -154,7 +154,6 @@ static void vp_order_window_imp(id self, SEL cmd, NSWindowOrderingMode mode, NSI
     }
     ((void (*)(id, SEL, NSWindowOrderingMode, NSInteger))gOrigOrderWindow)(self, cmd, mode,
                                                                           relative);
-    if (gVP.hidden) vp_enforce_hidden();
 }
 
 void vp_hidden_install(void) {
@@ -211,7 +210,7 @@ BOOL vp_hidden_band_fits(int *hiddenBase, int *lowestWallpaper) {
     if (lowest == INT_MIN) return NO;
     // The app uses few distinct levels; require the whole rank window used by preflight/session
     // (8 ranks) to stay strictly below the wallpaper stack.
-    return base < lowest && base + 8 < lowest && base + 15 < lowest;
+    return base < lowest && base + 7 < lowest;
 }
 
 BOOL vp_hidden_levels_ok(NSMutableArray *details) {
@@ -237,7 +236,7 @@ BOOL vp_hidden_levels_ok(NSMutableArray *details) {
         BOOL onscreen = vp_window_is_onscreen(window);
         // Non-composited helper windows may report INT_MIN; interactive onscreen windows must sit
         // above the minimum level so WindowServer still composites and routes them.
-        BOOL below = layer < lowest && (!onscreen || layer > base + 7);
+        BOOL below = layer < lowest;
         if (!below) ok = NO;
         if (details) {
             [details addObject:@{

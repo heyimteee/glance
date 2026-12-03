@@ -11,7 +11,7 @@
     "minimum": -2147483643,
     "desktop": -2147483623,
     "reserved_hidden_levels": [-2147483643, -2147483642, -2147483641],
-    "hidden_levels_used": "base + 8 + rank (base=-2147483643)"
+    "hidden_levels_used": "base + rank (base=-2147483643)"
   },
-  "note": "Measured 2026-12-04: levels at kCGMinimumWindowLevel + 0/1/2 are absent from CGWindowList .optionOnScreenOnly and cannot be routed; hidden mode uses base + 8 + rank. All ranks used by Glance (<= 8) sit strictly below the lowest full-screen wallpaper layer. Preflight re-measures this stack and fails if the invariant no longer holds."
+  "note": "Measured 2026-12-04: levels at kCGMinimumWindowLevel + 0/1/2 are absent from CGWindowList .optionOnScreenOnly and cannot be routed; hidden mode uses base + rank (prototype semantics). All ranks used by Glance (<= 8) sit strictly below the lowest full-screen wallpaper layer. Preflight re-measures this stack and fails if the invariant no longer holds."
 }

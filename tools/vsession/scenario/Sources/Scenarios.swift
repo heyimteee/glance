@@ -14,11 +14,36 @@ struct VSCheck {
     }
 }
 
+enum ScenarioPath: String {
+    case notchHover = "notch-hover"
+    case statusItemPress = "status-item-press"
+    case routedMenuItemClick = "routed-menu-item-click"
+    case routedSettingsClick = "routed-settings-click"
+    case keyboard = "keyboard"
+    case activationRequest = "activation-request"
+}
+
+let scenarioSetupDirect: [String: [String]] = [
+    "activation": ["menu-action Settings (setup only; bug class is the activation request)"],
+]
+
+let scenarioPaths: [String: Set<ScenarioPath>] = [
+    "hidden-flow": [.notchHover, .statusItemPress, .routedMenuItemClick, .routedSettingsClick, .keyboard],
+    "reg027": [.notchHover, .statusItemPress, .routedMenuItemClick],
+    "reg076": [.statusItemPress, .routedMenuItemClick, .routedSettingsClick],
+    "menu-settings": [.statusItemPress, .routedMenuItemClick],
+    "activation": [.notchHover, .activationRequest],
+    "preflight": [],
+]
+
 final class VSRunner {
     let session: VSSession
     let driver: VSDriver
     var checks: [VSCheck] = []
     var logOffset: UInt64 = 0
+    var paths: Set<ScenarioPath> = []
+
+    func record(_ path: ScenarioPath) { paths.insert(path) }
 
     init(session: VSSession) {
         self.session = session
@@ -103,8 +128,9 @@ final class VSRunner {
     }
 
     func notchHover() {
+        record(.notchHover)
         _ = try? driver.move(to: CGPoint(x: 900, y: 600), steps: 4)
-        _ = try? driver.move(to: CGPoint(x: 900, y: 8), steps: 12)
+        _ = try? driver.move(to: CGPoint(x: 900, y: 8), steps: 20)
     }
 
     func hoverUntilExpanded() -> Bool {
@@ -116,6 +142,37 @@ final class VSRunner {
             _ = attempt
         }
         return false
+    }
+
+    func statusMenuSettingsFrame() -> CGRect? {
+        guard let bar = axExtrasMenuBar(session.pid) else { return nil }
+        var found: CGRect?
+        _ = axWalk(bar) { element, _ in
+            if axString(element, "AXRole") == "AXMenuItem" &&
+                axLabel(element).localizedCaseInsensitiveContains("Settings") {
+                found = axFrame(element)
+                return true
+            }
+            return false
+        }
+        return found
+    }
+
+    func openSettingsViaStatusMenu() -> Bool {
+        // Real user path: activate the menu-bar app (setup), AX-press its own system-hosted
+        // menu extra, then inject a routed click on the Settings… item. No direct menu action.
+        _ = command("activate")
+        let pressed = axPressExtras(session.pid)
+        let bar = axExtrasMenuBar(session.pid)
+        let frameReady = waitFor(1.5, { self.statusMenuSettingsFrame() != nil })
+        check("setup_status_menu_opened", frameReady,
+              ["ax_result": pressed["result"] ?? "?", "bar_children": bar.map { axChildren($0).count } ?? -1])
+        guard frameReady, let frame = statusMenuSettingsFrame() else { return false }
+        record(.statusItemPress)
+        record(.routedMenuItemClick)
+        _ = try? driver.click(CGPoint(x: frame.midX, y: frame.midY), steps: 1,
+                              right: false, clicks: 1)
+        return waitFor(3.0) { self.settingsOpen() }
     }
 
     func state() -> [String: Any] {
@@ -162,6 +219,7 @@ final class VSRunner {
     }
 
     func clickToggle() -> Bool {
+        record(.routedSettingsClick)
         let info = toggleInfo()
         guard let frame = info["frame"] as? [NSNumber], frame.count == 4 else { return false }
         let x = frame[0].doubleValue + frame[2].doubleValue / 2
@@ -183,10 +241,9 @@ func scenarioHiddenFlow(_ runner: VSRunner) {
     let (expandedBelow, expandedBelowDetail) = runner.belowWallpaper()
     runner.check("expanded_notch_below_wallpaper", expandedBelow, expandedBelowDetail)
 
-    let menu = runner.menuAction("Settings")
-    runner.check("menu_settings_invoked", (menu["ok"] as? Bool) == true, menu)
-    let settings = runner.waitFor(3.0) { runner.settingsOpen() }
-    runner.check("settings_open", settings, ["windows": runner.windows().map { $0.object }])
+    let settings = runner.openSettingsViaStatusMenu()
+    runner.check("status_menu_opens_settings", settings,
+                 ["windows": runner.windows().map { $0.object }])
 
     if settings {
         let (settingsUnroutable, settingsDetail) = runner.unroutable()
@@ -224,6 +281,7 @@ func scenarioHiddenFlow(_ runner: VSRunner) {
         runner.check("sidebar_hover_tracked", !tracks.isEmpty,
                      ["tracks": tracks.map { $0["owner"] ?? "?" }])
 
+        runner.record(.keyboard)
         _ = try? runner.driver.key(48, flags: [])
         runner.sleep(0.35)
         let first = runner.state()["first_responder"] as? String ?? ""
@@ -264,10 +322,8 @@ func scenarioHiddenFlow(_ runner: VSRunner) {
 func scenarioReg027(_ runner: VSRunner) {
     let firstExpand = runner.hoverUntilExpanded()
     runner.check("setup_hover_expands", firstExpand, [:])
-    let menu = runner.menuAction("Settings")
-    runner.check("setup_menu_settings", (menu["ok"] as? Bool) == true, menu)
-    let settings = runner.waitFor(3.0) { runner.settingsOpen() }
-    runner.check("setup_settings_open", settings, [:])
+    let settings = runner.openSettingsViaStatusMenu()
+    runner.check("setup_status_menu_settings", settings, [:])
     let keyed = runner.waitFor(2.0) {
         let state = runner.state()
         return ((state["key_window"] as? NSNumber)?.intValue ?? 0) != 0
@@ -290,9 +346,9 @@ func scenarioReg027(_ runner: VSRunner) {
 }
 
 func scenarioReg076(_ runner: VSRunner) {
-    let opened = runner.menuAction("Settings")
-    runner.check("setup_menu_settings", (opened["ok"] as? Bool) == true, opened)
-    let settings = runner.waitFor(3.0) { runner.settingsOpen() }
+    let settingsOk = runner.openSettingsViaStatusMenu()
+    runner.check("setup_status_menu_settings", settingsOk, [:])
+    let settings = settingsOk
     runner.check("setup_settings_open", settings, [:])
     guard settings else {
         runner.check("routed_click_changes_toggle", false, ["reason": "setup"])
@@ -308,9 +364,8 @@ func scenarioReg076(_ runner: VSRunner) {
 }
 
 func scenarioMenuSettings(_ runner: VSRunner) {
-    let opened = runner.menuAction("Settings")
-    runner.check("menu_settings_invoked", (opened["ok"] as? Bool) == true, opened)
-    let settings = runner.waitFor(3.0) { runner.settingsOpen() }
+    let settings = runner.openSettingsViaStatusMenu()
+    runner.check("status_menu_opens_settings", settings, [:])
     runner.check("menu_opens_settings", settings, ["windows": runner.windows().map { $0.object }])
     if settings {
         _ = runner.waitFor(2.5) {
@@ -333,8 +388,11 @@ func scenarioMenuSettings(_ runner: VSRunner) {
 func scenarioActivation(_ runner: VSRunner) {
     let expanded = runner.hoverUntilExpanded()
     runner.check("setup_hover_expands", expanded, [:])
+    // Direct menu action is an explicitly labelled SETUP: the bug class here is the product's
+    // activation request, not the menu path. A status-item click would itself activate the app
+    // and hide a refused cooperative activation.
     let menu = runner.menuAction("Settings")
-    runner.check("setup_menu_settings", (menu["ok"] as? Bool) == true, menu)
+    runner.check("setup_direct_menu_action", (menu["ok"] as? Bool) == true, menu)
     let settings = runner.waitFor(3.0) { runner.settingsOpen() }
     runner.check("setup_settings_open", settings, [:])
     // Activation is scheduled after menu tracking ends (or the 300 ms fallback). Give the
@@ -342,6 +400,7 @@ func scenarioActivation(_ runner: VSRunner) {
     _ = runner.waitFor(2.5) {
         ((runner.state()["key_window"] as? NSNumber)?.intValue ?? 0) != 0
     }
+    runner.record(.activationRequest)
     let state = runner.state()
     let active = (state["active"] as? Bool) ?? false
     let key = (state["key_window"] as? NSNumber)?.intValue ?? 0
@@ -349,6 +408,7 @@ func scenarioActivation(_ runner: VSRunner) {
                  ["active": active, "key_window": key, "policy": state["other_front"] ?? "?"])
     runner.check("settings_becomes_key", key != 0, ["key_window": key])
 }
+
 
 
 func scenarioPreflight(_ runner: VSRunner) {
