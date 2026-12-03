@@ -145,9 +145,17 @@ EOF
 
 plutil -lint "${APP_DIR}/Contents/Info.plist"
 
-echo "==> Ad-hoc code signing ${APP_DIR}..."
-codesign --force --sign - "${ADAPTER_DEST}/MediaRemoteAdapter.framework"
-codesign --force --deep --sign - "${APP_DIR}"
+# TCC stores the designated requirement. An ad-hoc signature's requirement is the cdhash, which
+# changes on every build, so a Calendar grant would not survive an app update. Dev/test bundles
+# keep ad-hoc signing; a release sets GLANCE_CODESIGN_IDENTITY to a stable self-signed identity.
+SIGN_IDENTITY="${GLANCE_CODESIGN_IDENTITY:--}"
+if [[ "${SIGN_IDENTITY}" == "-" ]]; then
+  echo "==> Ad-hoc code signing ${APP_DIR} (dev build; TCC grants will not survive updates)"
+else
+  echo "==> Code signing ${APP_DIR} with stable identity: ${SIGN_IDENTITY}"
+fi
+codesign --force --sign "${SIGN_IDENTITY}" "${ADAPTER_DEST}/MediaRemoteAdapter.framework"
+codesign --force --deep --sign "${SIGN_IDENTITY}" "${APP_DIR}"
 codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
 
 BIN_SIZE="$(ls -lh "${APP_DIR}/Contents/MacOS/${APP_NAME}" | awk '{print $5}')"
