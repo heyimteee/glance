@@ -123,8 +123,9 @@ the footprint/peak difference but still samples CPU/open-files live.
 # gate numbers (release .dev.gate bundle, no real input)
 ./scripts/gate-settings.sh
 
-# layer/draw report in the gate log
-open -W -n dist/GlanceGate.app --args --glance-harness=gate-settings \
+# layer/draw report in the gate log (harnesses must use an isolated data root)
+open -W -n --env "GLANCE_DATA_DIR=$(mktemp -d)" dist/GlanceGate.app \
+  --args --glance-harness=gate-settings \
   --gate-out /tmp/glance-gate-settings.log --ca-trace
 ```
 
