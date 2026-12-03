@@ -20,8 +20,25 @@ trap 'glance_data_root_cleanup' EXIT
 # The user must have explicitly allowed this run. Preflight is inside the driver.
 if [[ "${1:-}" == "--real-input" ]]; then
     mkdir -p /tmp/opencode
+    # Build and exercise the exact bundle this run will drive. The driver asserts the running
+    # executable's SHA-256 against the binary just built, so a stale ~/Applications copy can
+    # never certify a different binary.
+    export GLANCE_BUNDLE_ID="com.heyimteee.glance.dev"
+    export GLANCE_APP_NAME="Glance Dev"
+    "${ROOT}/scripts/bundle-macos.sh"
+    REAL_APP="${ROOT}/dist/${GLANCE_APP_NAME}.app"
+    REAL_BIN="${REAL_APP}/Contents/MacOS/${GLANCE_APP_NAME}"
+    BUILD_ID="$(shasum -a 256 "${REAL_BIN}" | awk '{print $1}')"
+    if [[ -z "${BUILD_ID}" ]]; then
+        echo "error: could not hash ${REAL_BIN}" >&2
+        exit 1
+    fi
     xcrun swiftc -O "${ROOT}/scripts/real_input_gate.swift" -o /tmp/opencode/glance-real-input-gate
-    exec /tmp/opencode/glance-real-input-gate "${2:-20}"
+    exec env \
+        GLANCE_REAL_INPUT_APP="${REAL_APP}" \
+        GLANCE_REAL_INPUT_BUNDLE_ID="${GLANCE_BUNDLE_ID}" \
+        GLANCE_REAL_INPUT_BUILD_ID="${BUILD_ID}" \
+        /tmp/opencode/glance-real-input-gate "${2:-20}"
 fi
 SHELL_ARG=""
 if [[ "${1:-}" == "--shell" ]]; then

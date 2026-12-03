@@ -1308,18 +1308,12 @@ fn open_or_focus_settings_from_overlay(
                     });
                 }
                 SettingsAction::PreviewNotch { duration_ms } => {
-                    let preview = sink_overlay.clone();
-                    preview.update(|state, tx| {
-                        let _ = state.dispatch(PlatformEvent::ToggleNotch, tx);
-                    });
-                    let preview = sink_overlay.clone();
-                    std::thread::spawn(move || {
-                        std::thread::sleep(std::time::Duration::from_secs_f64(
-                            (duration_ms as f64 / 1000.0).clamp(0.2, 3.0),
-                        ));
-                        preview.update(|state, tx| {
-                            let _ = state.dispatch(PlatformEvent::ToggleNotch, tx);
-                        });
+                    // The machine owns the reveal and its one-shot collapse, so a hover/toggle
+                    // or Settings close cancels the timer; never a sleeping thread holding the
+                    // app alive and toggling it later.
+                    let duration_ms = u32::try_from(duration_ms).unwrap_or(u32::MAX);
+                    sink_overlay.update(move |state, tx| {
+                        let _ = state.dispatch(PlatformEvent::PreviewNotch { duration_ms }, tx);
                     });
                 }
             });
@@ -6141,7 +6135,14 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 active_after = a;
                 key_after = k;
             }
-            let action_at = glance_macos::settings_window::SETTINGS_WORK_MS.load(Ordering::Relaxed);
+            // Target 1 starts at the user's request, not at the first build stage. Measuring
+            // from `SETTINGS_WORK_MS` excluded the queued-open latency before the staged build
+            // began, which is exactly the part the user waits through.
+            let latency_origin = if request_at != 0 {
+                request_at
+            } else {
+                glance_macos::settings_window::SETTINGS_WORK_MS.load(Ordering::Relaxed)
+            };
             let frames = {
                 let (tx, rx) = mpsc::channel();
                 glance_macos::settings_window::qa_schedule_main(move || {
@@ -6273,10 +6274,10 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 "GATE open_first_mb={open_first_mb:.2} open_first_resident_mb={:.2}",
                 resident_mb().unwrap_or(0.0)
             ));
-            let open_ms = shown.saturating_sub(action_at);
-            let first_ms = first.saturating_sub(action_at);
+            let open_ms = shown.saturating_sub(latency_origin);
+            let first_ms = first.saturating_sub(latency_origin);
             log(format!(
-                "GATE open_ms={open_ms} first_frame_ms={first_ms} active={active_after} key={key_after} frame_gaps={} max_frame_gap_ms={}",
+                "GATE open_ms={open_ms} first_frame_ms={first_ms} latency_origin=request active={active_after} key={key_after} frame_gaps={} max_frame_gap_ms={}",
                 open_stats.frame_gaps, open_stats.max_frame_gap_ms
             ));
             trace_dump("open");
@@ -6412,14 +6413,22 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                     frame_at.saturating_sub(send_start)
                 };
                 let commit = frame_at.saturating_sub(send_end);
-                // Accepted measured exceptions: the first Media switch is the window's first
-                // non-General unhide (compositor + first-click dispatch). Everything else keeps
-                // the 9 ms ceilings.
+                // USER-ACCEPTED EXCEPTION (v1.3.3 review P2-6): the first Media switch is the
+                // window's first non-General unhide (compositor + first-click dispatch), ~1-2
+                // frames. The user accepted 17 ms / 1 dropped frame for tab 1; do not tighten
+                // that ceiling. Everything else keeps the 9 ms ceilings.
+                // REG-147: see docs/regressions.md
                 let (commit_limit, _visible_limit, _dropped_limit) = if tab == 1 {
                     (10u64, 17u64, 1u64)
                 } else {
                     (9u64, 9u64, 0u64)
                 };
+                if tab == 1 {
+                    log(format!(
+                        "GATE accepted=target2_media_first_switch visible_ms={visible} commit_ms={commit} dropped_frames={} ceilings=17/1",
+                        stats.frame_gaps
+                    ));
+                }
                 if commit > commit_limit {
                     failures.push(format!(
                         "target2 tab={tab} commit_ms={commit} ceiling={commit_limit}"

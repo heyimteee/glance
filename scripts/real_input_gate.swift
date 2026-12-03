@@ -188,6 +188,31 @@ func nowMs() -> UInt64 {
     UInt64(Date().timeIntervalSince1970 * 1000)
 }
 
+func sha256(_ path: String) -> String? {
+    let hash = Process()
+    hash.executableURL = URL(fileURLWithPath: "/usr/bin/shasum")
+    hash.arguments = ["-a", "256", path]
+    let out = Pipe()
+    hash.standardOutput = out
+    do {
+        try hash.run()
+    } catch {
+        return nil
+    }
+    hash.waitUntilExit()
+    guard hash.terminationStatus == 0 else { return nil }
+    let data = out.fileHandleForReading.readDataToEndOfFile()
+    return String(data: data, encoding: .utf8)?
+        .split(separator: " ").first.map(String.init)
+}
+
+/// Settings must open at the bottom-left of the screen's visible frame (user rule).
+func isBottomLeft(_ rect: CGRect) -> Bool {
+    let screen = NSScreen.screens.first { $0.visibleFrame.intersects(rect) } ?? NSScreen.main
+    guard let visible = screen?.visibleFrame else { return false }
+    return abs(rect.minX - visible.minX) <= 2 && abs(rect.minY - visible.minY) <= 2
+}
+
 // ---------------------------------------------------------------------------------------------
 
 let home = NSHomeDirectory()
@@ -215,11 +240,23 @@ try? FileManager.default.createDirectory(
 print("REAL data_root=\(dataRootEnv) production=\(productionDataDir) isolated=true")
 let logPath = "\(dataRootEnv)/Logs/GlanceDev.log"
 let targetsPath = "\(dataRootEnv)/Logs/GlanceDev-targets.log"
-let devApp = "\(home)/Applications/Glance Dev.app"
-let devBundle = "com.heyimteee.glance.dev"
+let env = ProcessInfo.processInfo.environment
+let devApp = env["GLANCE_REAL_INPUT_APP"] ?? "\(home)/Applications/Glance Dev.app"
+let devBundle = env["GLANCE_REAL_INPUT_BUNDLE_ID"] ?? "com.heyimteee.glance.dev"
+let expectedBuildId = env["GLANCE_REAL_INPUT_BUILD_ID"] ?? ""
 let scratch = "/tmp/opencode/glance-real-input-scratch.txt"
 let reportPath = "/tmp/opencode/glance-real-input-report.txt"
 let runs = Int(CommandLine.arguments.dropFirst().first ?? "20") ?? 20
+
+if expectedBuildId.isEmpty {
+    print("PREFLIGHT_FAILED build_id=missing; run scripts/gate-settings.sh --real-input so the driver certifies the binary just built")
+    exit(64)
+}
+if !FileManager.default.fileExists(atPath: devApp) {
+    print("PREFLIGHT_FAILED app=missing path=\(devApp)")
+    exit(64)
+}
+print("REAL build app=\(devApp) bundle=\(devBundle) expected_build_id=\(expectedBuildId)")
 
 var scratchPID: pid_t?
 var userTextEditPIDs: [pid_t] = []
@@ -299,6 +336,15 @@ func launchDev() -> Bool {
     try? open.run()
     open.waitUntilExit()
     let launched = waitFor(6.0) { running(devBundle) != nil }
+    if launched {
+        let executable = running(devBundle)?.executableURL?.path
+        let actual = executable.flatMap(sha256)
+        if actual != expectedBuildId {
+            print("REAL build_id=FAIL expected=\(expectedBuildId) actual=\(actual ?? "nil") path=\(executable ?? "nil")")
+            return false
+        }
+        print("REAL build_id=OK id=\(expectedBuildId) path=\(executable ?? "nil")")
+    }
     let status = waitFor(8.0) { read(targetsPath).contains("status ") }
     return launched && status
 }
@@ -503,7 +549,7 @@ func readState(from offset: UInt64) -> String {
 var lastMenuReturnMs: UInt64 = 0
 var statusRect: CGRect?
 var report: [String] = []
-var passKey = 0, passClick = 0, passRow2 = 0, passRow0 = 0, passSwitch = 0, passPopup = 0, passSpeed = 0, passPreview = 0, passRekey = 0, passTab = 0, passEsc = 0, passGear = 0, passMenu = 0, passFront = 0, passLevel = 0, passReach = 0
+var passKey = 0, passClick = 0, passRow2 = 0, passRow0 = 0, passSwitch = 0, passPopup = 0, passSpeed = 0, passPreview = 0, passRekey = 0, passTab = 0, passEsc = 0, passGear = 0, passMenu = 0, passFront = 0, passLevel = 0, passReach = 0, passBottomLeft = 0
 var openLatencies: [UInt64] = [], clickLatencies: [UInt64] = []
 var reachSeen: [String: Bool] = [:]
 var framesSeen: Set<String> = []
@@ -592,6 +638,11 @@ for run in 0..<runs {
     }
 
     var targets = parseTargets(read(targetsPath))
+    let bottomLeft = targets.window.map(isBottomLeft) ?? false
+    if bottomLeft { passBottomLeft += 1 } else {
+        report.append("REAL run=\(run) bottom_left=FAIL window=\(String(describing: targets.window))")
+        print(report.last!)
+    }
     let frontAtStart = NSWorkspace.shared.frontmostApplication?.processIdentifier
     if frontAtStart != scratchPID {
         report.append("REAL ABORT user_returned front_pid=\(frontAtStart ?? 0) expected=\(scratchPID)")
@@ -758,7 +809,7 @@ for run in 0..<runs {
         let bad = reachSeen.filter { !$0.value }.keys.sorted().joined(separator: ",")
         print("REAL reach_bad ids=\(bad) counts=\(reachN)")
     }
-    let line = "REAL run=\(run) mode=\(cold ? "cold" : "warm") open=\(opened) key=\(keyOK) click=\(clicked) row2=\(row2) row0=\(row0) switch=\(switchOK) popup=\(popupOK) speed=\(speedOK) preview=\(previewOK) rekey=\(rekeyOK) tab=\(tabOK) esc=\(escOK) gear=\(gearOK) menu=\(menuOK) level=\(levelOK) reach=\(reachOK) reach_n=\(reachN) front=\(frontOK) open_ms=\(openMs) click_ms=\(clickLatencies.last ?? 0) rows=\(targets.rows.count) frame=\(frameLine)"
+    let line = "REAL run=\(run) mode=\(cold ? "cold" : "warm") open=\(opened) key=\(keyOK) click=\(clicked) row2=\(row2) row0=\(row0) switch=\(switchOK) popup=\(popupOK) speed=\(speedOK) preview=\(previewOK) rekey=\(rekeyOK) tab=\(tabOK) esc=\(escOK) gear=\(gearOK) menu=\(menuOK) level=\(levelOK) reach=\(reachOK) reach_n=\(reachN) front=\(frontOK) bottom_left=\(bottomLeft) open_ms=\(openMs) click_ms=\(clickLatencies.last ?? 0) rows=\(targets.rows.count) frame=\(frameLine)"
     report.append(line)
     print(line)
 
@@ -770,6 +821,6 @@ func percentile(_ values: [UInt64], _ p: Double) -> UInt64 {
     return sorted[Int((Double(sorted.count - 1) * p).rounded())]
 }
 
-report.append("REAL_SUMMARY runs=\(runs) key=\(passKey) click=\(passClick) row2=\(passRow2) row0=\(passRow0) switch=\(passSwitch) popup=\(passPopup) speed=\(passSpeed) preview=\(passPreview) rekey=\(passRekey) tab=\(passTab) esc=\(passEsc) gear=\(passGear) menu=\(passMenu) level=\(passLevel) reach=\(passReach) front=\(passFront) open_p50=\(percentile(openLatencies, 0.5)) open_p95=\(percentile(openLatencies, 0.95)) click_p50=\(percentile(clickLatencies, 0.5)) click_p95=\(percentile(clickLatencies, 0.95)) frames=\(framesSeen.count)")
+report.append("REAL_SUMMARY runs=\(runs) key=\(passKey) click=\(passClick) row2=\(passRow2) row0=\(passRow0) switch=\(passSwitch) popup=\(passPopup) speed=\(passSpeed) preview=\(passPreview) rekey=\(passRekey) tab=\(passTab) esc=\(passEsc) gear=\(passGear) menu=\(passMenu) level=\(passLevel) reach=\(passReach) front=\(passFront) bottom_left=\(passBottomLeft) open_p50=\(percentile(openLatencies, 0.5)) open_p95=\(percentile(openLatencies, 0.95)) click_p50=\(percentile(clickLatencies, 0.5)) click_p95=\(percentile(clickLatencies, 0.95)) frames=\(framesSeen.count)")
 try? report.joined(separator: "\n").write(toFile: reportPath, atomically: true, encoding: .utf8)
 print(report.last!)
