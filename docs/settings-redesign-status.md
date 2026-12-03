@@ -2,7 +2,39 @@
 
 Worktree `wt/t84`, branch `ticket/84-settings-redesign`, based on `97e6ae7`. Not merged.
 
-## v1.3.3 certification — 2026-12-03 (branch `0b76ab8`, version 1.3.3)
+## v1.3.3 final certification — 2026-12-03 (branch `df93f59`, version 1.3.3)
+
+Mac on AC, Low Power Mode 0, `caffeinate -dimsu`, fresh temp `GLANCE_DATA_DIR`, `.dev` ids.
+`panic = "unwind"` release; the shipped 1.3.2 DMG binary is 22,287,856 B; the unwound 1.3.3
+release is **26,234,320 B**: +3,946,464 B (+3.76 MiB, +17.71 %).
+
+- fmt and `clippy --workspace --all-targets -- -D warnings` pass. Workspace **89/89 test
+  binaries, 753 tests, 0 failed**; `glance-macos --lib` 18/18; every macOS integration binary
+  passed including `pasteboard_live` (private-pasteboard images + one guarded general entry;
+  clipboard restored, focus/cursor unchanged); `settings_interaction --scenario all` and
+  `first-open` pass; hover protocol PASS; Quick Look PASS; hover_log 2/2. Live: notch E2E
+  **45/45**, mouse 1/1, window 1/1, hour media 3/3. `cold_open_live` **PASS in both modes**
+  (`COLD_OPEN_PASS true`; REG-154 forwarders verified).
+- **Real input (20 runs):** build hash `7b2f1f0d…c06427f4` matched the just-built bundle;
+  bottom-left 20/20; key/click/sidebar/switch/Display/Preview/rekey/Tab/gear/level/reach/front
+  all **20/20**; cursor restored to (1405.09,354.67); dev app quit. **speed 18/20 and Esc 18/20**
+  in cold runs 2 and 8; the app log shows the speed click hit `NSSegmentedControl` and the Esc
+  produced `closed`, so the driver's hash/close read raced the cold path. The user's TextEdit
+  window check reported `user_ok=false` (window list changed; no document was closed or edited).
+  The user's Glance was quit only for this run and relaunched (pid 70548, running).
+- **`gate-settings.sh`: FAIL 4.** target1 first frame **346 ms** from the corrected request
+  origin (ceiling 150); Media first switch commit **14 ms** / visible **19 ms** (ceilings 10/17),
+  0 drops; Memory switch 1 dropped frame / 17 ms (ceiling 0). Trace: handler 2.0 ms, first frame
+  13.6 ms after `click_sent`; `main_block_ms=0`. target7 open **26.97** / close **24.16 MB**, all
+  graphics samples 0.00, cycles 24.11/24.08; target8 layout 0 failures at all four geometries.
+- **`verify-release-gate.sh --final`: PASS.** warm 15.56, compact 22.52, expanded 34.16,
+  Settings open 26.61 / closed 23.27, post-churn 22.34 MB, peak 109.70 MB; 47 focus stages,
+  0 failures; cursor unchanged; churn malloc 13.00 MB flat, 0.00 delta.
+- 20-minute soak (REG-091): **PASS/advisory clean** — 50 cycles, 1220.4 s; settled 21.02 MB,
+  drift −3.33 MB, max 47.88 MB; malloc small 14→11 MB, owned graphics ≤3.86 MB. No crash or
+  process leak; the app was still running at the end.
+
+## v1.3.3 baseline — 2026-12-03 (branch `0b76ab8`, version 1.3.3)
 
 Mac on AC, Low Power Mode 0, load 1.6–2.7; every run under `caffeinate -dimsu`; every build/test
 used a fresh temp `GLANCE_DATA_DIR` and `.dev`/`.dev.gate` bundle ids. Results:
