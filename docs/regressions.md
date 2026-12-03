@@ -14,7 +14,7 @@ structural test on the harness/source itself.
 
 **Coverage:** 107 entries, 75 verified-red (fix-commit evidence or a guard run against a
 simulated pre-fix pattern), 32 live/AppKit/gate/structural rows not re-run on Linux. Every
-entry has at least one tagged test or gate check; 65 files carry `REG-` markers.
+entry has at least one tagged test or gate check; 66 files carry `REG-` markers.
 
 | ID | Bug | Root cause | Test(s) | Seam | Verified red |
 |---|---|---|---|---|---|
