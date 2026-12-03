@@ -667,11 +667,30 @@ impl NotchMachine {
             PlatformEvent::ConfigUpdated(config) => self.on_config_updated(*config),
             PlatformEvent::SetCalendarEnabled(enabled) => {
                 self.app_config.calendar_enabled = enabled;
-                self.calendar.set_enabled(enabled, self.is_expanded())
+                crate::diag::log(
+                    "calendar",
+                    format!("persist calendar_enabled={enabled} (notch enable)"),
+                );
+                let mut effects = self.calendar.set_enabled(enabled, self.is_expanded());
+                // Persist at the moment the user enables it, exactly like the Settings
+                // window's ConfigChanged path. Without this a quit/relaunch (or a config
+                // rewrite by another build) loses calendar_enabled and the notch asks to
+                // "Enable Calendar" again even though TCC already granted access.
+                effects.push(PlatformCommand::SaveConfig(Box::new(
+                    self.app_config.clone(),
+                )));
+                effects
             }
             PlatformEvent::CalendarAccessRequested => {
                 self.app_config.calendar_enabled = true;
-                self.calendar.on_access_requested()
+                crate::diag::log("calendar", "persist calendar_enabled=true (notch grant)");
+                let mut effects = self.calendar.on_access_requested();
+                // Granting is an explicit enable intent; heal a config that was rewritten
+                // externally while the app was running.
+                effects.push(PlatformCommand::SaveConfig(Box::new(
+                    self.app_config.clone(),
+                )));
+                effects
             }
             PlatformEvent::CalendarAuthChanged(status) => self.calendar.on_auth_changed(status),
             PlatformEvent::CalendarUpdated {
@@ -1932,6 +1951,10 @@ impl NotchMachine {
             effects.push(PlatformCommand::SetMenuBarIconVisible { visible });
         }
         if calendar_changed {
+            crate::diag::log(
+                "calendar",
+                format!("config calendar_enabled={calendar_enabled} (settings)"),
+            );
             effects.extend(
                 self.calendar
                     .set_enabled(calendar_enabled, self.is_expanded()),

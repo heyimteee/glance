@@ -935,7 +935,38 @@ impl NotchShellState {
             _ => None,
         };
 
+        let calendar_trace = match &event {
+            PlatformEvent::SetCalendarEnabled(enabled) => Some(format!("ui.enable={enabled}")),
+            PlatformEvent::CalendarAccessRequested => Some(String::from("ui.access_requested")),
+            PlatformEvent::CalendarAuthChanged(status) => Some(format!("ui.auth={status:?}")),
+            PlatformEvent::CalendarUpdated { .. } => Some(String::from("ui.week_updated")),
+            PlatformEvent::CalendarStoreChanged => Some(String::from("ui.store_changed")),
+            _ => None,
+        };
         let effects = self.machine.handle(event);
+        if let Some(trace) = calendar_trace {
+            let calendar = self.machine.calendar();
+            let items = calendar
+                .snapshot()
+                .map(|snapshot| {
+                    snapshot
+                        .days()
+                        .iter()
+                        .map(glance_core::calendar::CalendarDayBucket::item_count)
+                        .sum::<usize>()
+                })
+                .unwrap_or(0);
+            glance_core::diag::log(
+                "calendar",
+                format!(
+                    "{trace} -> enabled={} auth={:?} initialized={} week={} items={items}",
+                    calendar.is_enabled(),
+                    calendar.auth_status(),
+                    calendar.is_initialized(),
+                    calendar.snapshot().is_some(),
+                ),
+            );
+        }
         let defer_collapse = self.sync_shell_presentation(prev_phase, prev_dims, tx);
 
         if self.machine.shelf().revision() != prev_shelf_rev {
