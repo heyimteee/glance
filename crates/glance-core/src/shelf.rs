@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rune_core::machine::Effects;
 use serde::{Deserialize, Serialize};
 
+use crate::data_root::{DataRoot, DataRootError};
 use crate::platform::PlatformCommand;
 
 static SHELF_ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -641,6 +642,7 @@ fn display_name_for_path(path: &Path) -> String {
 #[derive(Debug)]
 pub enum ShelfError {
     MissingHomeDir,
+    DataRoot(DataRootError),
     Io { path: PathBuf, source: io::Error },
     Json(serde_json::Error),
 }
@@ -654,6 +656,7 @@ impl fmt::Display for ShelfError {
                     "HOME environment variable is unset; cannot locate shelf.json"
                 )
             }
+            Self::DataRoot(err) => write!(f, "cannot locate Glance shelf: {err}"),
             Self::Io { path, source } => {
                 write!(f, "shelf I/O error at {}: {source}", path.display())
             }
@@ -666,6 +669,7 @@ impl std::error::Error for ShelfError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::MissingHomeDir => None,
+            Self::DataRoot(err) => Some(err),
             Self::Io { source, .. } => Some(source),
             Self::Json(err) => Some(err),
         }
@@ -681,10 +685,14 @@ pub fn shelf_path_for_home(home: &Path) -> PathBuf {
         .join("shelf.json")
 }
 
-/// Resolves the default user shelf path (`~/Library/Application Support/Glance/shelf.json`).
+/// Resolves the shelf path for the running identity.
+///
+/// The production bundle keeps `~/Library/Application Support/Glance/shelf.json`; dev bundles
+/// and harnesses resolve through [`DataRoot`].
 pub fn default_shelf_path() -> Result<PathBuf, ShelfError> {
-    let home = std::env::var_os("HOME").ok_or(ShelfError::MissingHomeDir)?;
-    Ok(shelf_path_for_home(Path::new(&home)))
+    DataRoot::resolve()
+        .map(|root| root.shelf_path())
+        .map_err(ShelfError::DataRoot)
 }
 
 /// Outcome of loading `shelf.json` from disk.
@@ -825,7 +833,7 @@ impl ShelfStore {
         Self { path: path.into() }
     }
 
-    /// Opens a store pointing at `~/Library/Application Support/Glance/shelf.json`.
+    /// Opens a store at the running identity's [`DataRoot`] shelf path.
     pub fn default_location() -> Result<Self, ShelfError> {
         default_shelf_path().map(Self::new)
     }
