@@ -14,7 +14,7 @@ Seams: **headless core/UI** runs on Linux and macOS without a window; **live/App
 needs a macOS host and is opt-in; **gate** is the real release harness; **guard** is a
 structural test on the harness/source itself.
 
-**Coverage:** 120 entries, 86 verified-red (fix-commit evidence or a guard run against a
+**Coverage:** 121 entries, 87 verified-red (fix-commit evidence or a guard run against a
 simulated pre-fix pattern), 34 live/AppKit/gate/structural rows that Linux cannot run. All 34
 re-ran on the 2026-12-03 v1.3.3 Mac certification (REG-147 is the documented gate-citation row
 and stays N/A): cold_open passed in both modes after REG-154, the 20-minute soak is clean, and
@@ -144,6 +144,7 @@ and the close). The separate gate target1/2/3 residuals are recorded in
 | REG-151 | A `GLANCE_DATA_DIR` with a nonexistent leaf under a symlinked production ancestor was accepted (v1.3.3 review P3-10). | `path_is_within` canonicalized both paths only when both existed; a missing leaf made `fs::canonicalize(override)` fail and the symlinked ancestor was never resolved. | `crates/glance-core/tests/data_root_isolation.rs::a_nonexistent_leaf_under_a_symlinked_production_ancestor_is_refused`, `crates/glance-core/tests/regression_guards.rs::reg_151_missing_override_leaf_under_a_symlinked_production_ancestor_is_refused` | headless core + source guard | yes (the old code allows the symlinked override) |
 | REG-152 | `bundle-macos.sh` defaulted to the production bundle id, so any gate/CI bundle could inherit the user's TCC identity (v1.3.3 review P3-11). | The bundle id defaulted to `com.heyimteee.glance`; only callers that remembered to export a dev id were safe. | `crates/glance-core/tests/regression_guards.rs::reg_152_bundle_defaults_to_dev_and_production_needs_an_explicit_flag` | source guard | yes (the old default line is the shipped id) |
 | REG-153 | Every hover decision wrote `hover.log` synchronously on the main thread, creating the directory and opening/closing the file per line (v1.3.3 review P3-12). | `hover_log::trace` called `create_dir_all`, `metadata`, `OpenOptions` and `writeln!` inline from the hover dispatch. | `crates/glance-app/src/hover_log.rs::appends_one_line_per_decision_and_rotates_a_large_file_once`, `::a_full_queue_drops_the_entry_instead_of_blocking_the_main_thread`, `crates/glance-core/tests/regression_guards.rs::reg_153_hover_log_writes_off_the_main_thread_with_a_bounded_queue` | unit (app) + source guard | yes (the guard fails on the synchronous trace body) |
+| REG-155 | The virtual input session could not distinguish a declined cooperative activation from a successful one, so a REG-069-class bug would pass hidden-mode certification. | The prototype's virtual focus treated every `activate` request as success; there was no model of macOS 14+ cooperative refusal and no canary for it. | `scripts/vsession-mac-gate.sh` (activation scenario: fixed PASS, selector-patched canary FAIL), `tools/vsession/scenario/Sources/Scenarios.swift` activation scenario | virtual session (Mac) | yes (fixed PASS / canary FAIL 2026-12-04) |
 | REG-154 | The first cold-open click on Auto-Switch Display (and the Preview button) was dead after the #84 native Settings redesign. | `ToggleView`/`FocusButtonView` are `NSButton` subclasses; the redesign dropped the explicit `mouseDown:` override that v1.3.0 added to forward to NSButton's tracking. Without it a click delivered through `-[NSWindow sendEvent:]` never reaches `NSButtonCell` tracking, so the button's action is silently dropped. | `crates/glance-app/tests/cold_open_live.rs` (control probe), `crates/glance-macos/tests/settings_interaction_live.rs` (first-open) | live app | yes (probe 3/3 red at 453e07b with the override removed, green after; cold_open_live both modes PASS on Mac 2026-12-03) |
 
 ## Verification notes
@@ -155,6 +156,7 @@ and the close). The separate gate target1/2/3 residuals are recorded in
 - `REG-142`…`REG-153` are the v1.3.3 release code-review findings (P1-1…P3-12); REG-147 is the
   user-accepted Media first-switch exception and is deliberately not a failing ceiling.
 - `REG-154` is the cold-open dead-click regression found by the v1.3.3 Mac certification.
+- `REG-155` is the #85 virtual-session blind spot: cooperative activation refusal now has a model, a scenario and a scratch canary; the gate is `scripts/vsession-mac-gate.sh`.
 - "yes (added with fix)" means the fix commit introduced the test and reported it red; it was
   not necessarily re-run against that old commit in this pass.
 - "yes (guard)" means the guard was run against a simulated pre-fix pattern in this pass.

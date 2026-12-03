@@ -1,0 +1,54 @@
+#!/bin/sh
+# Virtual-session Mac gate (#85). Hidden mode only; test builds only.
+#
+# REG-155: cooperative activation refusal was a blind spot of the first virtual-session evidence.
+# This gate runs the activation scenario against a scratch copy of the fixed build whose
+# activateIgnoringOtherApps: selector is patched to the old cooperative activate; the scenario
+# must FAIL on the canary and PASS on the fixed build.
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+VS="$ROOT/tools/vsession"
+FIXED=${VSESSION_FIXED:-"$HOME/dev/glance-v13/t84/dist/Glance.app"}
+CANARY027=${VSESSION_CANARY027:-"$HOME/dev/glance-v13/canary027/dist/GlanceCanary027.app"}
+PRE076=${VSESSION_PRE076:-"$HOME/dev/glance-v13/e2e-pre076/dist/GlanceE2EPre076.app"}
+CANARY_ACT=${VSESSION_CANARY_ACT:-"$HOME/dev/glance-v13/t85-canary-activation/GlanceActivationCanary.app"}
+
+case "$FIXED" in /Applications/*) echo "refusing production app path" >&2; exit 64;; esac
+for app in "$FIXED" "$CANARY027" "$PRE076" "$CANARY_ACT"; do
+    [ -d "$app" ] || { echo "missing app: $app" >&2; exit 1; }
+done
+BID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$FIXED/Contents/Info.plist")
+[ "$BID" != "com.heyimteee.glance" ] || { echo "refusing production bundle id" >&2; exit 64; }
+
+# Rebuild from this checkout; the dylib is copied fresh into every run directory by vsessionctl.
+"$VS/dylib/build.sh" >/dev/null
+"$VS/dylib/build.sh" test
+"$VS/ctl/build.sh" >/dev/null
+"$VS/scenario/build.sh" >/dev/null
+S="$VS/build/vsession-scenario"
+
+if [ -x "$HOME/dev/glance-v13/focusprobe" ]; then
+    "$HOME/dev/glance-v13/focusprobe"
+fi
+
+run() {
+    name=$1
+    shift
+    echo "--- $name"
+    "$@"
+}
+
+run "hidden-flow fixed" "$S" hidden-flow --app "$FIXED" --activation-debug immediate --id gate-hidden-flow
+run "reg027 fixed" "$S" reg027 --app "$FIXED" --activation-debug immediate --id gate-reg027-fixed
+run "reg027 canary" "$S" reg027 --app "$CANARY027" --activation-debug immediate --id gate-reg027-canary --expect-fail
+run "reg076 fixed" "$S" reg076 --app "$FIXED" --activation-debug immediate --id gate-reg076-fixed
+run "reg076 canary" "$S" reg076 --app "$PRE076" --activation-debug immediate --id gate-reg076-canary --expect-fail
+run "menu to Settings" "$S" menu-settings --app "$FIXED" --activation-debug immediate --id gate-menu
+run "activation fixed" "$S" activation --app "$FIXED" --activation-debug immediate --id gate-act-fixed
+run "activation canary" "$S" activation --app "$CANARY_ACT" --activation-debug immediate --id gate-act-canary --expect-fail
+run "preflight" "$S" preflight --app "$FIXED" --activation-debug immediate --id gate-preflight
+
+if [ -x "$HOME/dev/glance-v13/focusprobe" ]; then
+    "$HOME/dev/glance-v13/focusprobe"
+fi
+echo "vsession gate: PASS"
