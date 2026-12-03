@@ -408,6 +408,40 @@ fn reg_129_watchdog_failure_fails_the_helper_start() {
     );
 }
 
+/// Store changes must coalesce at the worker and re-arm; a one-shot latch in the notification
+/// block silently drops every `EKEventStoreChangedNotification` after the first one.
+// REG-142: see docs/regressions.md
+#[test]
+fn reg_142_store_change_notifications_are_coalesced_and_never_one_shot() {
+    let calendar = read("crates/glance-macos/src/calendar.rs");
+    let start = calendar
+        .find("fn install_store_change_observer")
+        .expect("the EventKit store observer must exist");
+    let tail = &calendar[start..];
+    let end = tail
+        .find("StoreObserver { token }")
+        .expect("the observer body end");
+    let body = &tail[..end];
+    assert!(
+        !body.contains("swap(true") && !body.contains("AtomicBool"),
+        "the notification block must not latch the first store change forever: {body}"
+    );
+    assert!(
+        body.contains("CalendarWorkerMessage::StoreChanged"),
+        "every notification must be forwarded to the worker"
+    );
+
+    let worker = read("crates/glance-core/src/calendar_worker.rs");
+    assert!(
+        worker.contains("STORE_CHANGE_COALESCE_DELAY"),
+        "the worker must coalesce a notification burst"
+    );
+    assert!(
+        worker.contains("CalendarWorkerMessage::StoreChanged => {}"),
+        "the coalescer must drain duplicate notifications into one reconcile"
+    );
+}
+
 /// Release signing must use a stable identity; ad-hoc cdhash identity breaks TCC on update.
 #[test]
 fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
