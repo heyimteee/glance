@@ -333,7 +333,7 @@ fn fullscreen_released_warm_shell_prewarms_on_hover() {
     let fired = session
         .platform_mut()
         .fire_timer(TimerKind::GpuRelease)
-        .unwrap();
+        .expect("the GPU release timer is armed after collapse");
     session.dispatch(fired);
     assert!(session.platform().gpu_parked());
     session.platform_mut().clear_commands();
