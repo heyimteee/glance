@@ -127,6 +127,8 @@ struct AuthModel {
     /// Automatically grant both prompts when the fake backend is asked.
     auto_grant_events: bool,
     auto_grant_reminders: bool,
+    /// What the completion block's `granted` argument says (the user's choice is in `events`).
+    completion_reports_granted: bool,
 }
 
 impl Default for AuthModel {
@@ -142,6 +144,7 @@ impl Default for AuthModel {
             drop_completions: false,
             auto_grant_events: true,
             auto_grant_reminders: true,
+            completion_reports_granted: true,
         }
     }
 }
@@ -211,7 +214,9 @@ impl FakeBackend {
     fn complete_on_thread(&self, kind: GrantKind, granted: bool, delay: Duration) {
         let tx = self.tx.clone();
         let auth = Arc::clone(&self.auth);
-        let drop = auth.lock().is_ok_and(|model| model.drop_completions);
+        let (drop, report_granted) = auth.lock().map_or((false, granted), |model| {
+            (model.drop_completions, model.completion_reports_granted)
+        });
         if drop {
             return;
         }
@@ -251,8 +256,11 @@ impl FakeBackend {
                     }
                 }
             }
-            tx.send(CalendarWorkerMessage::GrantCompleted { kind, granted })
-                .ok();
+            tx.send(CalendarWorkerMessage::GrantCompleted {
+                kind,
+                granted: report_granted,
+            })
+            .ok();
         });
     }
 }
@@ -622,6 +630,10 @@ fn user_sequence_enable_grant_shows_the_week_without_a_relaunch() {
         sink_threads.iter().all(|name| name != "main"),
         "completions/fetches are delivered off the UI thread: {sink_threads:?}"
     );
+    assert!(
+        harness.log().scheduled_rechecks >= 1,
+        "a trusted grant whose status read is stale must schedule one recheck"
+    );
 }
 
 #[test]
@@ -684,6 +696,44 @@ fn a_grant_whose_completion_precedes_the_status_write_is_applied() {
         "a settlement re-read must apply the grant: auth={:?} week={}",
         harness.calendar_auth(),
         harness.has_week()
+    );
+}
+
+#[test]
+fn a_completion_that_reports_no_grant_is_recovered_by_the_settled_status_read() {
+    // Reverse race: the completion block reports not-granted (write-only choice or a stale
+    // result) while TCC actually committed full access. The bounded settle read must recover.
+    let auth = AuthModel {
+        settle_on_read: true,
+        completion_reports_granted: false,
+        auto_grant_reminders: false,
+        reminders: GrantTruth::Denied,
+        reminders_status: CalendarAuthStatus::Denied,
+        ..AuthModel::default()
+    };
+    let mut harness = FlowHarness::new(auth);
+    open_notch(&mut harness);
+    harness.dispatch(PlatformEvent::SetCalendarEnabled(true));
+    harness.pump();
+    harness.dispatch(PlatformEvent::CalendarAccessRequested);
+    harness.pump();
+
+    let recovered = harness.wait_for(Duration::from_secs(2), |harness| {
+        harness.calendar_auth() == CalendarAuthStatus::Authorized && harness.has_week()
+    });
+    assert!(
+        recovered,
+        "settle recover: auth={:?} week={} published={:?} fetched={:?} settles={} created={:?}",
+        harness.calendar_auth(),
+        harness.has_week(),
+        harness.log().published,
+        harness.log().fetched,
+        harness.log().settle_waits,
+        harness.log().created,
+    );
+    assert!(
+        harness.log().settle_waits >= 1,
+        "the not-granted completion must re-read after a bounded settle"
     );
 }
 
