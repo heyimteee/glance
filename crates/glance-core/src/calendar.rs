@@ -686,15 +686,14 @@ impl CalendarState {
             return Effects::one(PlatformCommand::InitCalendar);
         }
         if self.auth_status == CalendarAuthStatus::Authorized {
-            // A grant is applied but the week is missing (the first fetch was lost, or the
-            // app quit before EventKit delivered it). Re-hovering must refetch instead of
-            // leaving the expanded notch on "Loading week..." forever.
-            if self.snapshot.is_none() {
-                return Effects::one(self.refresh_command());
-            }
-            return Effects::none();
+            // A store change can arrive while the notch is collapsed, and a notification can
+            // be missed across sleep/wake. Every expand re-queries the week, not only the
+            // first one or a missing snapshot: the store-change path coalesces bursts, but a
+            // loaded week must never pin a stale schedule.
+            Effects::one(self.refresh_command())
+        } else {
+            Effects::one(PlatformCommand::RecheckCalendarAuth)
         }
-        Effects::one(PlatformCommand::RecheckCalendarAuth)
     }
 
     pub(crate) fn set_enabled(

@@ -17,7 +17,6 @@
 #[cfg(target_os = "macos")]
 mod imp {
     use std::ptr::NonNull;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Condvar, Mutex, mpsc};
     use std::thread;
     use std::time::Duration;
@@ -198,14 +197,14 @@ mod imp {
     fn install_store_change_observer(
         store: &EKEventStore,
         tx: mpsc::Sender<CalendarWorkerMessage>,
-        change_pending: Arc<AtomicBool>,
     ) -> StoreObserver {
         let center = NSNotificationCenter::defaultCenter();
         let block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if !change_pending.swap(true, Ordering::AcqRel)
-                    && tx.send(CalendarWorkerMessage::StoreChanged).is_err()
-                {
+                // Every notification is forwarded. `run_calendar_worker` coalesces a burst
+                // within its 50 ms window into one reconcile/fetch, then re-arms for the next
+                // burst; a one-shot latch here would silently drop every later store change.
+                if tx.send(CalendarWorkerMessage::StoreChanged).is_err() {
                     // Worker shutting down.
                 }
             }))
@@ -249,16 +248,11 @@ mod imp {
     struct EventKitBackend {
         tx: mpsc::Sender<CalendarWorkerMessage>,
         sink: EventSink,
-        change_pending: Arc<AtomicBool>,
     }
 
     impl EventKitBackend {
         fn new(tx: mpsc::Sender<CalendarWorkerMessage>, sink: EventSink) -> Self {
-            Self {
-                tx,
-                sink,
-                change_pending: Arc::new(AtomicBool::new(false)),
-            }
+            Self { tx, sink }
         }
 
         fn raw_entity_status(kind: GrantKind) -> EKAuthorizationStatus {
@@ -282,11 +276,7 @@ mod imp {
             // SAFETY: Instantiating `EKEventStore::new()` on the dedicated worker thread is
             // safe and keeps EventKit XPC off the UI main thread.
             let store = unsafe { EKEventStore::new() };
-            let observer = install_store_change_observer(
-                &store,
-                self.tx.clone(),
-                Arc::clone(&self.change_pending),
-            );
+            let observer = install_store_change_observer(&store, self.tx.clone());
             EventKitStore {
                 _observer: observer,
                 store,

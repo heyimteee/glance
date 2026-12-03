@@ -221,6 +221,7 @@ pub fn qa_set_bottom_left(enabled: bool) {
 /// the same rule: product runs match neither.
 fn harness_bottom_left() -> bool {
     BOTTOM_LEFT.load(Ordering::Relaxed)
+        || real_input()
         || std::env::var_os("GLANCE_BACKGROUND").is_some()
         || std::env::var_os("GLANCE_LIVE_E2E").is_some()
         || std::env::var_os("GLANCE_SETTINGS_QA_DIR").is_some()
@@ -1013,7 +1014,19 @@ self.schedule_selector_after(sel!(prebuildNextPane:), 20);
 
         #[unsafe(method(advanceBuild:))]
         fn advance_build_timer(&self, _sender: Option<&AnyObject>) {
-            self.advance_build();
+            // Runs from an AppKit performSelector timer: a panic here must never unwind across
+            // the Objective-C frame. A contained panic still fails the build and tears the
+            // half-built window down through the same close path as an ordinary error.
+            let completed = crate::objc_guard::guarded("advance_build", false, || {
+                self.advance_build();
+                true
+            });
+            if !completed {
+                // Teardown itself must not unwind across the AppKit frame either.
+                crate::objc_guard::guarded_void("fail_build_after_panic", || {
+                    self.fail_build("build stage panicked");
+                });
+            }
         }
 
         #[unsafe(method(makeKeyDeferred:))]
@@ -1831,17 +1844,25 @@ impl SettingsWindowController {
                 }
             }
             Some(Err(err)) => {
-                eprintln!("glance: Settings build failed: {err}");
-                self.ivars().status.set_pending_open(false);
-                *self.ivars().build.borrow_mut() = None;
+                self.fail_build(&err);
             }
             None => {
                 // Stage panicked and was contained; stop the build instead of leaving half a
-                // window. The controller stays alive for teardown.
-                self.ivars().status.set_pending_open(false);
-                *self.ivars().build.borrow_mut() = None;
+                // window behind. The controller stays alive through teardown so the close
+                // callback can release hover, the restyle hook and the controller slot.
+                self.fail_build("build stage panicked");
             }
         }
+    }
+
+    /// Aborts a staged build and closes whatever exists: the machine must receive
+    /// `SettingsClosed`, `RESTYLE_HOOK` must be released and the controller must not stay
+    /// retained forever after a failed or panicking stage.
+    fn fail_build(&self, reason: &str) {
+        eprintln!("glance: Settings build failed: {reason}");
+        self.ivars().status.set_pending_open(false);
+        *self.ivars().build.borrow_mut() = None;
+        self.teardown_and_close();
     }
 
     fn run_build_stage(&self, stage: BuildStage) -> Option<Result<BuildStage, String>> {
@@ -3412,8 +3433,11 @@ impl SettingsWindowController {
             gate::trace_mark("show_layout_done");
         }
         // The staged pane/layout work can leave the window at the content view's fitting
-        // height; pin the designed size immediately before ordering front.
-        window.setContentSize(NSSize::new(WINDOW_MIN_W, WINDOW_MIN_H));
+        // height; pin the designed size immediately before ordering front. Only the first
+        // show does this: `reopen` must preserve a size the user chose by dragging the edge.
+        if !self.ivars().first_show.get() {
+            window.setContentSize(NSSize::new(WINDOW_MIN_W, WINDOW_MIN_H));
+        }
         self.ivars().activation_done.set(false);
         if focused {
             let _ = focus::begin_settings_focus();
@@ -4138,8 +4162,9 @@ pub fn open_or_focus(
     let builder = controller.clone();
     schedule_main_unsend(move || {
         if let Err(err) = builder.configure_and_show(request, focused) {
-            eprintln!("glance: failed to configure native Settings window: {err}");
-            builder.ivars().status.set_pending_open(false);
+            crate::objc_guard::guarded_void("configure_and_show_failure", || {
+                builder.fail_build(&err);
+            });
         }
     });
     Ok(status)

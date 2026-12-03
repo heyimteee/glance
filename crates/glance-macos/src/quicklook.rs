@@ -236,28 +236,36 @@ mod imp {
         impl GlanceShelfQuickLookController {
             #[unsafe(method(numberOfPreviewItemsInPreviewPanel:))]
             fn number_of_preview_items(&self, _panel: &AnyObject) -> isize {
-                self.ivars()
-                    .session
-                    .borrow()
-                    .as_ref()
-                    .map_or(0, |session| session.items.len() as isize)
+                crate::objc_guard::guarded("ql_number_of_preview_items", 0, || {
+                    self.ivars()
+                        .session
+                        .borrow()
+                        .as_ref()
+                        .map_or(0, |session| session.items.len() as isize)
+                })
             }
 
             #[unsafe(method(previewPanel:previewItemAtIndex:))]
             fn preview_item_at(&self, _panel: &AnyObject, index: isize) -> *mut AnyObject {
-                let Ok(index) = usize::try_from(index) else {
-                    return std::ptr::null_mut();
-                };
-                let session = self.ivars().session.borrow();
-                let Some(item) = session
-                    .as_ref()
-                    .and_then(|session| session.items.get(index))
-                else {
-                    return std::ptr::null_mut();
-                };
-                // The data source returns an autoreleased `id`; the controller owns every URL
-                // for the whole panel lifetime.
-                Retained::as_ptr(&item.url) as *const AnyObject as *mut AnyObject
+                crate::objc_guard::guarded(
+                    "ql_preview_item_at",
+                    std::ptr::null_mut(),
+                    || {
+                        let Ok(index) = usize::try_from(index) else {
+                            return std::ptr::null_mut();
+                        };
+                        let session = self.ivars().session.borrow();
+                        let Some(item) = session
+                            .as_ref()
+                            .and_then(|session| session.items.get(index))
+                        else {
+                            return std::ptr::null_mut();
+                        };
+                        // The data source returns an autoreleased `id`; the controller owns
+                        // every URL for the whole panel lifetime.
+                        Retained::as_ptr(&item.url) as *const AnyObject as *mut AnyObject
+                    },
+                )
             }
 
             /// Quick Look invokes this delegate hook for events it does not consume. Space and
@@ -265,32 +273,36 @@ mod imp {
             /// resign-key notification perform the actual resource cleanup outside this method.
             #[unsafe(method(previewPanel:handleEvent:))]
             fn handle_event(&self, panel: &AnyObject, event: &NSEvent) -> Bool {
-                // Keep the controller alive even if the resign-key notification is delivered
-                // synchronously by `orderOut` below.
-                let _keep_alive = Message::retain(self);
-                if event.r#type() == NSEventType::KeyDown
-                    && matches!(event.keyCode(), 49 | 53)
-                {
-                    // SAFETY: `panel` is the live QLPreviewPanel passed by Quick Look.
-                    unsafe {
-                        let _: () = msg_send![panel, orderOut: Option::<&AnyObject>::None];
+                crate::objc_guard::guarded("ql_handle_event", Bool::NO, || {
+                    // Keep the controller alive even if the resign-key notification is
+                    // delivered synchronously by `orderOut` below.
+                    let _keep_alive = Message::retain(self);
+                    if event.r#type() == NSEventType::KeyDown
+                        && matches!(event.keyCode(), 49 | 53)
+                    {
+                        // SAFETY: `panel` is the live QLPreviewPanel passed by Quick Look.
+                        unsafe {
+                            let _: () = msg_send![panel, orderOut: Option::<&AnyObject>::None];
+                        }
+                        Bool::YES
+                    } else {
+                        Bool::NO
                     }
-                    Bool::YES
-                } else {
-                    Bool::NO
-                }
+                })
             }
 
             #[unsafe(method(windowWillClose:))]
             fn window_will_close(&self, _notification: &NSNotification) {
-                let _keep_alive = Message::retain(self);
-                let panel = shared_panel();
-                if let Some(panel) = panel {
-                    // SAFETY: the shared panel is live on the main thread.
-                    unsafe {
-                        let _: () = msg_send![&*panel, orderOut: Option::<&AnyObject>::None];
+                crate::objc_guard::guarded_void("ql_window_will_close", || {
+                    let _keep_alive = Message::retain(self);
+                    let panel = shared_panel();
+                    if let Some(panel) = panel {
+                        // SAFETY: the shared panel is live on the main thread.
+                        unsafe {
+                            let _: () = msg_send![&*panel, orderOut: Option::<&AnyObject>::None];
+                        }
                     }
-                }
+                });
             }
         }
     );

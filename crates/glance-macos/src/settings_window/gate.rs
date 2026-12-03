@@ -654,59 +654,63 @@ define_class!(
     impl GateTarget {
         #[unsafe(method(gateTick:))]
         fn gate_tick(&self, _timer: &NSTimer) {
-            let now = now_ms();
-            let last = LAST_TICK_MS.swap(now, Ordering::Relaxed);
-            let gap = now.saturating_sub(last);
-            if gap > 8 {
-                TICK_GAPS.fetch_add(1, Ordering::Relaxed);
-                MAX_TICK_GAP_MS.fetch_max(gap, Ordering::Relaxed);
-                trace_mark("tick_gap");
-                let epoch = TRACE_EPOCH.get_or_init(Instant::now);
-                let us = epoch.elapsed().as_micros() as u64;
-                if let Ok(mut events) = TICK_EVENTS.lock()
-                    && events.len() < 64
-                {
-                    events.push((gap, us));
+            crate::objc_guard::guarded_void("gate_tick", || {
+                let now = now_ms();
+                let last = LAST_TICK_MS.swap(now, Ordering::Relaxed);
+                let gap = now.saturating_sub(last);
+                if gap > 8 {
+                    TICK_GAPS.fetch_add(1, Ordering::Relaxed);
+                    MAX_TICK_GAP_MS.fetch_max(gap, Ordering::Relaxed);
+                    trace_mark("tick_gap");
+                    let epoch = TRACE_EPOCH.get_or_init(Instant::now);
+                    let us = epoch.elapsed().as_micros() as u64;
+                    if let Ok(mut events) = TICK_EVENTS.lock()
+                        && events.len() < 64
+                    {
+                        events.push((gap, us));
+                    }
                 }
-            }
+            });
         }
 
         #[unsafe(method(gateFrame:))]
         fn gate_frame(&self, _link: &CADisplayLink) {
-            let now = now_ms();
-            trace_mark("frame");
-            if SHOW_AT_MS.load(Ordering::Relaxed) != 0
-                && FIRST_FRAME_AT_MS.load(Ordering::Relaxed) == 0
-            {
-                FIRST_FRAME_AT_MS.store(now, Ordering::Relaxed);
-            }
-            let seq = FRAME_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-            let last = LAST_FRAME_AT_MS.swap(now, Ordering::Relaxed);
-            let _ = seq;
-            if last != 0 {
-                let gap = now.saturating_sub(last);
-                if gap > 9 {
-                    FRAME_GAPS.fetch_add(1, Ordering::Relaxed);
-                    MAX_FRAME_GAP_MS.fetch_max(gap, Ordering::Relaxed);
+            crate::objc_guard::guarded_void("gate_frame", || {
+                let now = now_ms();
+                trace_mark("frame");
+                if SHOW_AT_MS.load(Ordering::Relaxed) != 0
+                    && FIRST_FRAME_AT_MS.load(Ordering::Relaxed) == 0
+                {
+                    FIRST_FRAME_AT_MS.store(now, Ordering::Relaxed);
                 }
-            }
-            if let Some(window) = super::gate_current_window() {
-                let frame = window.frame();
-                let bits = format!(
-                    "{:.1},{:.1},{:.1},{:.1}",
-                    frame.origin.x, frame.origin.y, frame.size.width, frame.size.height
-                );
-                let hash = fnv(&bits);
-                let previous = LAST_FRAME_BITS.swap(hash, Ordering::Relaxed);
-                if previous != 0 && previous != hash {
-                    WINDOW_MOVES.fetch_add(1, Ordering::Relaxed);
-                    if let Ok(mut samples) = MOVE_SAMPLES.lock()
-                        && samples.len() < 8
-                    {
-                        samples.push(bits);
+                let seq = FRAME_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+                let last = LAST_FRAME_AT_MS.swap(now, Ordering::Relaxed);
+                let _ = seq;
+                if last != 0 {
+                    let gap = now.saturating_sub(last);
+                    if gap > 9 {
+                        FRAME_GAPS.fetch_add(1, Ordering::Relaxed);
+                        MAX_FRAME_GAP_MS.fetch_max(gap, Ordering::Relaxed);
                     }
                 }
-            }
+                if let Some(window) = super::gate_current_window() {
+                    let frame = window.frame();
+                    let bits = format!(
+                        "{:.1},{:.1},{:.1},{:.1}",
+                        frame.origin.x, frame.origin.y, frame.size.width, frame.size.height
+                    );
+                    let hash = fnv(&bits);
+                    let previous = LAST_FRAME_BITS.swap(hash, Ordering::Relaxed);
+                    if previous != 0 && previous != hash {
+                        WINDOW_MOVES.fetch_add(1, Ordering::Relaxed);
+                        if let Ok(mut samples) = MOVE_SAMPLES.lock()
+                            && samples.len() < 8
+                        {
+                            samples.push(bits);
+                        }
+                    }
+                }
+            });
         }
     }
 );

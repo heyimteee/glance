@@ -266,6 +266,29 @@ fn application_support(home: &Path) -> PathBuf {
     home.join("Library").join("Application Support")
 }
 
+/// Canonicalizes the nearest existing ancestor and re-appends the missing suffix.
+///
+/// `fs::canonicalize` fails when the leaf does not exist yet, which let a nonexistent path
+/// under a symlinked production ancestor slip past the containment check. Walking up to the
+/// first real directory resolves the symlink while preserving the not-yet-created tail.
+fn canonicalize_nearest_existing(path: &Path) -> Option<PathBuf> {
+    let normalized = normalize_lexical(path);
+    let mut missing = Vec::new();
+    let mut cursor = normalized.as_path();
+    loop {
+        if let Ok(canonical) = fs::canonicalize(cursor) {
+            let mut resolved = canonical;
+            for component in missing.iter().rev() {
+                resolved.push(component);
+            }
+            return Some(resolved);
+        }
+        let name = cursor.file_name()?.to_os_string();
+        missing.push(name);
+        cursor = cursor.parent()?;
+    }
+}
+
 /// Lexical containment, plus a canonical check when both paths exist (symlink-safe).
 fn path_is_within(path: &Path, parent: &Path) -> bool {
     let path = normalize_lexical(path);
@@ -273,8 +296,11 @@ fn path_is_within(path: &Path, parent: &Path) -> bool {
     if path == parent || path.starts_with(&parent) {
         return true;
     }
-    match (fs::canonicalize(&path), fs::canonicalize(&parent)) {
-        (Ok(path), Ok(parent)) => path == parent || path.starts_with(&parent),
+    match (
+        canonicalize_nearest_existing(&path),
+        canonicalize_nearest_existing(&parent),
+    ) {
+        (Some(path), Some(parent)) => path == parent || path.starts_with(&parent),
         _ => false,
     }
 }

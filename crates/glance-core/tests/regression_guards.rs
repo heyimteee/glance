@@ -408,6 +408,384 @@ fn reg_129_watchdog_failure_fails_the_helper_start() {
     );
 }
 
+/// Store changes must coalesce at the worker and re-arm; a one-shot latch in the notification
+/// block silently drops every `EKEventStoreChangedNotification` after the first one.
+// REG-142: see docs/regressions.md
+#[test]
+fn reg_142_store_change_notifications_are_coalesced_and_never_one_shot() {
+    let calendar = read("crates/glance-macos/src/calendar.rs");
+    let start = calendar
+        .find("fn install_store_change_observer")
+        .expect("the EventKit store observer must exist");
+    let tail = &calendar[start..];
+    let end = tail
+        .find("StoreObserver { token }")
+        .expect("the observer body end");
+    let body = &tail[..end];
+    assert!(
+        !body.contains("swap(true") && !body.contains("AtomicBool"),
+        "the notification block must not latch the first store change forever: {body}"
+    );
+    assert!(
+        body.contains("CalendarWorkerMessage::StoreChanged"),
+        "every notification must be forwarded to the worker"
+    );
+
+    let worker = read("crates/glance-core/src/calendar_worker.rs");
+    assert!(
+        worker.contains("STORE_CHANGE_COALESCE_DELAY"),
+        "the worker must coalesce a notification burst"
+    );
+    assert!(
+        worker.contains("CalendarWorkerMessage::StoreChanged => {}"),
+        "the coalescer must drain duplicate notifications into one reconcile"
+    );
+}
+
+/// The release profile must unwind so `objc_guard` can contain a panic, and every AppKit
+/// callback must actually run inside a guard (or be a documented pure leaf getter).
+// REG-143: see docs/regressions.md
+#[test]
+fn reg_143_release_unwinds_and_every_appkit_callback_is_guarded() {
+    let cargo = read("Cargo.toml");
+    let release = cargo
+        .split("[profile.release]")
+        .nth(1)
+        .and_then(|tail| tail.split("\n[").next())
+        .expect("[profile.release]");
+    // Ignore comments: the profile's own comment names the setting it forbids.
+    let keys: String = release
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !keys.contains("panic = \"abort\""),
+        "panic=abort makes every catch_unwind guard inert in the shipped build"
+    );
+    assert!(
+        keys.contains("panic = \"unwind\""),
+        "the release profile must unwind for the AppKit guards to contain a panic"
+    );
+
+    // Pure leaf getters: no Rust state, no borrow, no allocation, no panic path.
+    const PURE_SELECTORS: &[&str] = &[
+        "wantsPeriodicDraggingUpdates",
+        "isFlipped",
+        "hitTest:",
+        "isOpaque",
+        "sharingService:willShareItems:",
+        "sharingServicePicker:delegateForSharingService:",
+        "validateMenuItem:",
+        "wantsUpdateLayer",
+        "acceptsFirstMouse:",
+        "canBecomeKeyWindow",
+        "canBecomeMainWindow",
+    ];
+
+    let mut files = Vec::new();
+    walk(
+        &workspace_root().join("crates/glance-macos/src"),
+        &["rs"],
+        &mut files,
+    );
+    let mut unguarded = Vec::new();
+    for file in files {
+        let source = std::fs::read_to_string(&file).unwrap_or_default();
+        let lines: Vec<&str> = source.lines().collect();
+        for (index, line) in lines.iter().enumerate() {
+            let Some(method_at) = line.find("#[unsafe(method") else {
+                continue;
+            };
+            let attr = &line[method_at..];
+            let selector_start = attr
+                .find("method_id(")
+                .map(|index| index + "method_id(".len())
+                .or_else(|| attr.find("method(").map(|index| index + "method(".len()));
+            let Some(selector_start) = selector_start else {
+                continue;
+            };
+            let after = &attr[selector_start..];
+            let Some(selector_end) = after.find(')') else {
+                continue;
+            };
+            let selector = after[..selector_end].to_string();
+            let body_start = lines[index..(index + 30).min(lines.len())]
+                .iter()
+                .position(|candidate| candidate.contains("fn "));
+            let Some(relative) = body_start else {
+                continue;
+            };
+            let mut body = String::new();
+            for candidate in &lines[index + relative..] {
+                body.push_str(candidate);
+                body.push('\n');
+                if candidate.trim_start().starts_with('}') {
+                    break;
+                }
+            }
+            let guarded = body.contains("guarded") || body.contains("catch_unwind");
+            if !guarded && !PURE_SELECTORS.contains(&selector.as_str()) {
+                unguarded.push(format!(
+                    "{}:{} {selector}",
+                    file.file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("?"),
+                    index + 1
+                ));
+            }
+        }
+    }
+    assert!(
+        unguarded.is_empty(),
+        "AppKit callbacks without a catch_unwind guard: {unguarded:?}"
+    );
+}
+
+/// A failed or panicking staged build must take the normal close path: `SettingsClosed` is
+/// delivered, the restyle hook is released and no controller is retained.
+// REG-144: see docs/regressions.md
+#[test]
+fn reg_144_failed_or_panicking_build_tears_down_and_closes() {
+    let window = read("crates/glance-macos/src/settings_window.rs");
+    let fail = window
+        .split("fn fail_build(")
+        .nth(1)
+        .and_then(|tail| tail.split("fn run_build_stage").next())
+        .expect("fail_build helper");
+    assert!(
+        fail.contains("self.teardown_and_close()"),
+        "a failed build must close through teardown_and_close: {fail}"
+    );
+    let advance = window
+        .split("fn advance_build_timer(")
+        .nth(1)
+        .and_then(|tail| tail.split("#[unsafe(method(makeKeyDeferred").next())
+        .expect("advanceBuild callback");
+    assert!(
+        advance.contains("guarded(") && advance.contains("self.fail_build("),
+        "advanceBuild: must be guarded and fail the build on a contained panic: {advance}"
+    );
+    assert!(
+        window.contains("Some(Err(err)) => {\n                self.fail_build(&err);"),
+        "an ordinary build-stage error must fail through fail_build"
+    );
+    assert!(
+        window.contains("self.fail_build(\"build stage panicked\")"),
+        "a contained build-stage panic must fail through fail_build"
+    );
+
+    let teardown = window
+        .split("fn teardown_and_close(")
+        .nth(1)
+        .and_then(|tail| tail.split("fn refresh_session").next())
+        .expect("teardown body");
+    assert!(teardown.contains("on_close"), "on_close must run");
+    assert!(
+        teardown.contains("clear_theme_registry"),
+        "the RESTYLE_HOOK must be released"
+    );
+    assert!(
+        teardown.contains("handle_close()"),
+        "the Settings session must close (hover re-arms)"
+    );
+    assert!(
+        teardown.contains("CURRENT_CONTROLLER") && teardown.contains("slot.borrow_mut().take()"),
+        "the controller slot must be cleared so the controller drops"
+    );
+    let app = read("crates/glance-app/src/main.rs");
+    assert!(
+        app.contains("state.dispatch(PlatformEvent::SettingsClosed, tx)"),
+        "the close handler must dispatch SettingsClosed"
+    );
+}
+
+/// Reopening Settings must keep a size the user chose; only the first show pins the design size.
+// REG-145: see docs/regressions.md
+#[test]
+fn reg_145_reopen_never_resets_a_user_resized_settings_window() {
+    let window = read("crates/glance-macos/src/settings_window.rs");
+    let show = window
+        .split("fn show(&self, focused: bool)")
+        .nth(1)
+        .and_then(|tail| tail.split("fn reopen(").next())
+        .expect("show body");
+    assert!(
+        show.contains("if !self.ivars().first_show.get()")
+            && show.contains("window.setContentSize(NSSize::new(WINDOW_MIN_W, WINDOW_MIN_H))"),
+        "show must pin the designed size only on the first show: {show}"
+    );
+    let reopen = window
+        .split("fn reopen(")
+        .nth(1)
+        .and_then(|tail| tail.split("fn sync(").next())
+        .expect("reopen body");
+    assert!(
+        !reopen.contains("setContentSize") && !reopen.contains("setFrame"),
+        "reopen must not resize the window: {reopen}"
+    );
+}
+
+/// Target 1 must measure from the click/request, not from the start of the staged build.
+// REG-146: see docs/regressions.md
+#[test]
+fn reg_146_target1_measures_from_the_user_request() {
+    let app = read("crates/glance-app/src/main.rs");
+    assert!(
+        app.contains("let latency_origin = if request_at != 0"),
+        "target 1 must use the request timestamp as its origin"
+    );
+    assert!(
+        app.contains("first.saturating_sub(latency_origin)")
+            && app.contains("shown.saturating_sub(latency_origin)"),
+        "open/first-frame latency must be measured from the request origin"
+    );
+    assert!(
+        !app.contains("first.saturating_sub(action_at)"),
+        "the old build-stage origin excluded pre-build latency"
+    );
+    assert!(
+        app.contains("latency_origin=request"),
+        "the gate log must state which origin it used"
+    );
+}
+
+/// The Media first-switch ceiling is a user-accepted exception and must stay documented.
+// REG-147: see docs/regressions.md
+#[test]
+fn reg_147_media_first_switch_ceiling_is_the_documented_accepted_exception() {
+    let app = read("crates/glance-app/src/main.rs");
+    assert!(
+        app.contains("USER-ACCEPTED EXCEPTION")
+            && app.contains("user accepted 17 ms / 1 dropped frame"),
+        "the gate comment must cite the accepted Media first-switch exception"
+    );
+    assert!(
+        app.contains("(10u64, 17u64, 1u64)"),
+        "the accepted Media first-switch ceiling must not change"
+    );
+    assert!(
+        app.contains("target2_media_first_switch"),
+        "the accepted exception must be logged as evidence"
+    );
+    let ledger = read("docs/regressions.md");
+    assert!(
+        ledger.contains("REG-147") && ledger.contains("user-accepted"),
+        "the ledger must record the accepted exception"
+    );
+}
+
+/// Real-input certification must drive the binary just built and park Settings bottom-left.
+// REG-148: see docs/regressions.md
+#[test]
+fn reg_148_real_input_certifies_the_built_binary_and_places_settings_bottom_left() {
+    let script = read("scripts/gate-settings.sh");
+    let real = script
+        .split("if [[ \"${1:-}\" == \"--real-input\" ]]")
+        .nth(1)
+        .and_then(|tail| tail.split("SHELL_ARG=").next())
+        .expect("real-input branch");
+    assert!(
+        real.contains("bundle-macos.sh"),
+        "the real-input path must build the bundle it certifies"
+    );
+    assert!(
+        real.contains("GLANCE_REAL_INPUT_BUILD_ID") && real.contains("shasum -a 256"),
+        "the driver must receive the freshly built binary's build id"
+    );
+
+    let driver = read("scripts/real_input_gate.swift");
+    assert!(
+        driver.contains("expected_build_id") && driver.contains("func sha256("),
+        "the driver must assert the running executable matches the built binary"
+    );
+    assert!(
+        driver.contains("func isBottomLeft(") && driver.contains("bottom_left="),
+        "the driver must assert Settings is bottom-left"
+    );
+
+    let window = read("crates/glance-macos/src/settings_window.rs");
+    let placement = window
+        .split("fn harness_bottom_left()")
+        .nth(1)
+        .and_then(|tail| tail.split("fn place_bottom_left").next())
+        .expect("harness placement");
+    assert!(
+        placement.contains("|| real_input()"),
+        "the real-input harness must place Settings bottom-left"
+    );
+}
+
+/// A non-production override must not slip under a symlinked production ancestor just because
+/// the override leaf does not exist yet.
+// REG-151: see docs/regressions.md
+#[test]
+fn reg_151_missing_override_leaf_under_a_symlinked_production_ancestor_is_refused() {
+    let data_root = read("crates/glance-core/src/data_root.rs");
+    assert!(
+        data_root.contains("fn canonicalize_nearest_existing"),
+        "the containment check must canonicalize the nearest existing ancestor"
+    );
+    assert!(
+        !data_root.contains("match (fs::canonicalize(&path), fs::canonicalize(&parent))"),
+        "the old both-paths-exist check let a missing leaf escape"
+    );
+}
+
+/// `bundle-macos.sh` must default to the dev identity; production needs an explicit flag.
+// REG-152: see docs/regressions.md
+#[test]
+fn reg_152_bundle_defaults_to_dev_and_production_needs_an_explicit_flag() {
+    let bundle = read("scripts/bundle-macos.sh");
+    assert!(
+        bundle.contains("BUNDLE_ID=\"${GLANCE_BUNDLE_ID:-com.heyimteee.glance.dev}\""),
+        "the default bundle id must be the dev id"
+    );
+    assert!(
+        bundle.contains("--production") && bundle.contains("PRODUCTION=1"),
+        "production must require an explicit flag"
+    );
+    assert!(
+        bundle.contains("the production bundle id requires --production"),
+        "setting the production id without --production must fail"
+    );
+    let dmg = read("scripts/package-dmg.sh");
+    assert!(
+        dmg.contains("bundle-macos.sh\" --production"),
+        "package-dmg must request the production identity explicitly"
+    );
+    assert!(
+        dmg.contains("CFBundleIdentifier") && dmg.contains("com.heyimteee.glance"),
+        "package-dmg must verify the packaged identity"
+    );
+}
+
+/// Hover logging must not perform synchronous file I/O on the main thread.
+// REG-153: see docs/regressions.md
+#[test]
+fn reg_153_hover_log_writes_off_the_main_thread_with_a_bounded_queue() {
+    let source = read("crates/glance-app/src/hover_log.rs");
+    let trace = source
+        .split("pub fn trace(")
+        .nth(1)
+        .and_then(|tail| tail.split("fn writer()").next())
+        .expect("trace body");
+    assert!(
+        !trace.contains("create_dir_all")
+            && !trace.contains("OpenOptions")
+            && !trace.contains("writeln!"),
+        "trace() must not touch the filesystem: {trace}"
+    );
+    assert!(
+        source.contains("sync_channel(QUEUE_DEPTH)") && source.contains("try_send"),
+        "the writer queue must be bounded and drop on full"
+    );
+    assert!(
+        source.contains("\"glance-hover-log\".into()"),
+        "a single background writer thread owns the file"
+    );
+}
+
 /// Release signing must use a stable identity; ad-hoc cdhash identity breaks TCC on update.
 #[test]
 fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {

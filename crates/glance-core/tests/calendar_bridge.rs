@@ -582,6 +582,54 @@ fn a_stale_not_determined_read_never_downgrades_a_granted_calendar() {
     );
 }
 
+// REG-142: see docs/regressions.md
+#[test]
+fn every_store_change_and_expand_refetches_even_with_a_loaded_week() {
+    let mut session = authorized_session();
+    let now = DAY_START_UTC + 10 * HOUR;
+    session.dispatch(PlatformEvent::CalendarUpdated {
+        snapshot: sample_snapshot(now),
+        now_epoch_secs: now,
+    });
+    session.platform_mut().clear_commands();
+
+    // A stored week must not swallow a store change: both notifications refetch, and the
+    // worker coalesces bursts rather than latching the first one forever.
+    session.dispatch(PlatformEvent::CalendarStoreChanged);
+    session.dispatch(PlatformEvent::CalendarStoreChanged);
+    let refreshes = session
+        .platform()
+        .commands()
+        .iter()
+        .filter(|cmd| {
+            **cmd
+                == PlatformCommand::RefreshCalendar {
+                    week_offset_weeks: 0,
+                }
+        })
+        .count();
+    assert_eq!(
+        refreshes, 2,
+        "every store change must refetch the loaded week"
+    );
+
+    // The expand path must not wait for a missing snapshot either: a notification missed
+    // while collapsed is recovered on the next hover.
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::EscapePressed);
+    session.dispatch(PlatformEvent::NotchClicked);
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::RefreshCalendar {
+                week_offset_weeks: 0,
+            }),
+        "expanding with a loaded week must re-query the store: {:?}",
+        session.platform().commands()
+    );
+}
+
 #[test]
 fn store_change_notification_triggers_one_refresh_only_when_enabled_and_authorized() {
     let mut session = NotchSession::start(

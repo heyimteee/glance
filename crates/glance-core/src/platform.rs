@@ -35,6 +35,8 @@ pub enum TimerKind {
     MediaPauseIdleGrace,
     /// One-shot auto-dismiss timer for transient compact battery alert pills.
     BatteryAlertDismiss,
+    /// One-shot auto-collapse at the end of a Settings "Preview" reveal.
+    PreviewToggle,
 }
 
 /// Overlay pointer hit-testing policy emitted across the `PlatformBridge` seam.
@@ -110,6 +112,9 @@ pub enum PlatformEvent {
     NotchClicked,
     /// Explicit open/collapse toggle (e.g., menu bar item or global shortcut).
     ToggleNotch,
+    /// Settings "Preview" button: reveal the notch now and auto-collapse after the requested
+    /// duration. The scheduled collapse is cancellable by a user hover/toggle or Settings close.
+    PreviewNotch { duration_ms: u32 },
     /// Escape key pressed while the notch is expanded.
     EscapePressed,
     /// Music live activity became active (`true`) or returned to idle (`false`).

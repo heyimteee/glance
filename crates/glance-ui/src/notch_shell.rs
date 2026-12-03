@@ -81,6 +81,7 @@ pub struct NotchShellState {
     calendar_midnight: Option<PendingTimer>,
     media_pause_grace: Option<PendingTimer>,
     battery_alert_dismiss: Option<PendingTimer>,
+    preview_toggle: Option<PendingTimer>,
     calendar_now_epoch_secs: i64,
     /// Bounded GPU `Pixels` handles mirrored 1-to-1 with `machine.shelf().thumbnails`
     /// (`<= 16` entries, flushed 100% on `TrimEphemeralCaches` / `DeepDormant`).
@@ -133,6 +134,7 @@ impl NotchShellState {
             calendar_midnight: None,
             media_pause_grace: None,
             battery_alert_dismiss: None,
+            preview_toggle: None,
             calendar_now_epoch_secs: current_unix_epoch_secs(),
             shelf_pixels: HashMap::new(),
             shelf_pixel_pool: Vec::new(),
@@ -174,6 +176,7 @@ impl NotchShellState {
             calendar_midnight: None,
             media_pause_grace: None,
             battery_alert_dismiss: None,
+            preview_toggle: None,
             calendar_now_epoch_secs: current_unix_epoch_secs(),
             shelf_pixels: HashMap::new(),
             shelf_pixel_pool: Vec::new(),
@@ -1266,6 +1269,7 @@ impl NotchShellState {
             TimerKind::CalendarMidnightRollover => &mut self.calendar_midnight,
             TimerKind::MediaPauseIdleGrace => &mut self.media_pause_grace,
             TimerKind::BatteryAlertDismiss => &mut self.battery_alert_dismiss,
+            TimerKind::PreviewToggle => &mut self.preview_toggle,
         }
     }
 
@@ -1337,6 +1341,7 @@ impl NotchShellState {
             TimerKind::CalendarMidnightRollover,
             TimerKind::MediaPauseIdleGrace,
             TimerKind::BatteryAlertDismiss,
+            TimerKind::PreviewToggle,
         ] {
             let slot = *self.timer_slot_mut(kind);
             if let Some(timer) = slot {
@@ -1446,6 +1451,7 @@ impl NotchShellState {
             TimerKind::CalendarMidnightRollover,
             TimerKind::MediaPauseIdleGrace,
             TimerKind::BatteryAlertDismiss,
+            TimerKind::PreviewToggle,
         ] {
             if let Some(timer) = *self.timer_slot(kind) {
                 let remaining_ms = ((timer.due - now).max(0.0) * 1000.0).round() as u64;
@@ -1465,6 +1471,7 @@ impl NotchShellState {
             TimerKind::CalendarMidnightRollover => &self.calendar_midnight,
             TimerKind::MediaPauseIdleGrace => &self.media_pause_grace,
             TimerKind::BatteryAlertDismiss => &self.battery_alert_dismiss,
+            TimerKind::PreviewToggle => &self.preview_toggle,
         }
     }
 
