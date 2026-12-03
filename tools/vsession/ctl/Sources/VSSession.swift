@@ -1,0 +1,193 @@
+import Foundation
+import Darwin
+import AppKit
+
+func appIdentity(_ appPath: String) throws -> (app: String, bin: String, bundleID: String) {
+    let app = URL(fileURLWithPath: appPath).resolvingSymlinksInPath().path
+    if app == "/Applications/Glance.app" || app.hasPrefix("/Applications/") {
+        throw fail("refusing production app path: \(app)")
+    }
+    guard let bundle = Bundle(path: app), let executable = bundle.executableURL else {
+        throw fail("not an app bundle: \(app)")
+    }
+    let bundleID = bundle.bundleIdentifier ?? ""
+    if bundleID == "com.heyimteee.glance" {
+        throw fail("refusing production bundle id: \(bundleID)")
+    }
+    guard FileManager.default.isExecutableFile(atPath: executable.path) else {
+        throw fail("app executable missing: \(executable.path)")
+    }
+    return (app, executable.path, bundleID)
+}
+
+func sendCommand(_ session: VSSession, _ line: String, timeout: Double = 8.0) throws -> [String: Any] {
+    let seqURL = URL(fileURLWithPath: session.runDir).appendingPathComponent("cmd.seq")
+    let old = (try? String(contentsOf: seqURL, encoding: .utf8)).flatMap { UInt64($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
+    let id = old + 1
+    try "\(id)".write(to: seqURL, atomically: true, encoding: .utf8)
+    let offset = ((try? FileManager.default.attributesOfItem(atPath: session.logPath))?[.size] as? NSNumber)?.uint64Value ?? 0
+    let payload = "\(id) \(line)\n"
+    let fd = open(session.fifoPath, O_WRONLY | O_NONBLOCK)
+    guard fd >= 0 else {
+        throw fail("cannot open command FIFO \(session.fifoPath): no reader (app not running?)")
+    }
+    payload.withCString { pointer in
+        _ = write(fd, pointer, strlen(pointer))
+    }
+    close(fd)
+    var found: [String: Any]?
+    let ok = waitUntil(timeout: timeout) {
+        let (lines, _) = logLines(session.logPath, from: offset)
+        for object in lines where (object["event"] as? String) == "cmd_done" &&
+            (object["id"] as? NSNumber)?.uint64Value == id {
+            found = object
+            return true
+        }
+        return false
+    }
+    guard ok, let object = found else { throw fail("command timed out: \(line)") }
+    if (object["ok"] as? Bool) == false {
+        throw fail("command failed: \(line): \(jsonString(object))")
+    }
+    return object
+}
+
+func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
+                  activationDebug: String? = nil, tracking: Bool = true,
+                  pixelRule: Bool = true) throws -> VSSession {
+    let identity = try appIdentity(appPath)
+    let dylibURL = URL(fileURLWithPath: dylib).resolvingSymlinksInPath()
+    guard FileManager.default.fileExists(atPath: dylibURL.path) else {
+        throw fail("dylib missing: \(dylibURL.path)")
+    }
+    if !hidden {
+        let idle = hidIdleSeconds()
+        if idle < 600 {
+            throw fail("visible mode requires HIDIdleTime > 600 s (now \(Int(idle)) s); hidden mode is safe while the user is present")
+        }
+    }
+    let stamp = ISO8601DateFormatter().string(from: Date())
+    let runDir = cacheRoot()
+        .appendingPathComponent("runs", isDirectory: true)
+        .appendingPathComponent("\(stamp.replacingOccurrences(of: ":", with: "-"))-\(id)",
+                                isDirectory: true)
+    let home = runDir.appendingPathComponent("home", isDirectory: true)
+    let dataDir = runDir.appendingPathComponent("data", isDirectory: true)
+    let qaDir = runDir.appendingPathComponent("qa", isDirectory: true)
+    for directory in [runDir, home, dataDir, qaDir] {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+    let logPath = runDir.appendingPathComponent("vp.jsonl").path
+    let fifoPath = runDir.appendingPathComponent("vp.cmd").path
+    let appLog = runDir.appendingPathComponent("app.log")
+    // A fresh inode per run avoids a stale dyld/AMFI path cache after a rebuild.
+    let runDylib = runDir.appendingPathComponent("vpointer.dylib")
+    try? FileManager.default.removeItem(at: runDylib)
+    try FileManager.default.copyItem(at: dylibURL, to: runDylib)
+
+    var environment = ProcessInfo.processInfo.environment
+    for key in environment.keys where key.hasPrefix("GLANCE_") || key.hasPrefix("DYLD_") ||
+        key == "HOME" || key == "VSESSION_DIR" {
+        environment.removeValue(forKey: key)
+    }
+    environment["HOME"] = home.path
+    environment["GLANCE_DATA_DIR"] = dataDir.path
+    // Harness placement: QA_DIR also keeps the overlay's QA lifecycle (the prototype's working
+    // setup). The activation scenario opts into the old activation path explicitly.
+    environment["GLANCE_SETTINGS_QA_DIR"] = qaDir.path
+    if let activationDebug {
+        environment["GLANCE_SETTINGS_ACTIVATION_DEBUG"] = activationDebug
+    }
+    environment["GLANCE_VPOINTER_LOG"] = logPath
+    environment["GLANCE_VPOINTER_CMD"] = fifoPath
+    environment["DYLD_INSERT_LIBRARIES"] = runDylib.path
+    environment["GLANCE_VHIDDEN"] = hidden ? "1" : "0"
+    environment["GLANCE_VFOCUS"] = "1"
+    if tracking { environment["GLANCE_VTRACK"] = "1" }
+    if !pixelRule { environment["GLANCE_VNOPIXEL"] = "1" }
+
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: identity.bin)
+    process.currentDirectoryURL = runDir
+    process.environment = environment
+    FileManager.default.createFile(atPath: appLog.path, contents: nil)
+    let logHandle = try FileHandle(forWritingTo: appLog)
+    process.standardOutput = logHandle
+    process.standardError = logHandle
+    setpriority(PRIO_PROCESS, 0, 10)   // the test app inherits nice 10; no wrapper strips DYLD_*
+    try process.run()
+    let pid = process.processIdentifier
+    let session = VSSession(
+        pid: pid, app: identity.app, bin: identity.bin, bundleID: identity.bundleID,
+        runDir: runDir.path, home: home.path, dataDir: dataDir.path, qaDir: qaDir.path,
+        logPath: logPath, fifoPath: fifoPath, hidden: hidden, startedAt: stamp,
+        startStamp: processStartStamp(pid), id: id)
+    try saveSession(session)
+
+    let installed = waitUntil(timeout: 15) {
+        let (lines, _) = logLines(logPath, from: 0)
+        return lines.contains { ($0["event"] as? String) == "installed" ||
+                                ($0["event"] as? String) == "install_abort" }
+    }
+    let (installLines, _) = logLines(logPath, from: 0)
+    if installLines.contains(where: { ($0["event"] as? String) == "install_abort" }) {
+        let abort = installLines.last { ($0["event"] as? String) == "install_abort" }!
+        throw fail("dylib refused to install: \(jsonString(abort))")
+    }
+    guard installed else {
+        try? stopSession(session, quiet: true)
+        throw fail("dylib did not install within 15 s; app log: \(tail(appLog.path))")
+    }
+
+    // Wait for the app's first window before preflight (a transient empty app must not fail the
+    // session closed).
+    var sawWindow = false
+    _ = waitUntil(timeout: 12) {
+        if let state = try? sendCommand(session, "state", timeout: 2),
+           let result = state["result"] as? [String: Any],
+           let windows = result["windows"] as? [[String: Any]], !windows.isEmpty {
+            sawWindow = true
+            return true
+        }
+        return false
+    }
+    guard sawWindow else {
+        try? stopSession(session, quiet: true)
+        throw fail("app has no window after 12 s")
+    }
+    let preflight = try sendCommand(session, "preflight", timeout: 10)
+    guard let result = preflight["result"] as? [String: Any],
+          (result["ok"] as? Bool) == true else {
+        try? stopSession(session, quiet: true)
+        throw fail("preflight failed: \(jsonString(preflight))")
+    }
+    return session
+}
+
+func stopSession(_ session: VSSession, quiet: Bool = false) throws {
+    if processAlive(session.pid) {
+        let path = processPath(session.pid)
+        let stamp = processStartStamp(session.pid)
+        guard path == session.bin && stamp == session.startStamp else {
+            throw fail("refusing to stop pid \(session.pid): identity changed (path=\(path), stamp=\(stamp))")
+        }
+        kill(session.pid, SIGTERM)
+        let exited = waitUntil(timeout: 5) { !processAlive(session.pid) }
+        if !exited {
+            kill(session.pid, SIGKILL)
+            _ = waitUntil(timeout: 2) { !processAlive(session.pid) }
+        }
+    }
+    let stopped = URL(fileURLWithPath: session.runDir).appendingPathComponent("stopped")
+    try? "\(Date())\n".write(to: stopped, atomically: true, encoding: .utf8)
+    if let current = try? String(contentsOf: currentFile(), encoding: .utf8),
+       current.trimmingCharacters(in: .whitespacesAndNewlines) == session.runDir {
+        try? FileManager.default.removeItem(at: currentFile())
+    }
+    if !quiet { printJSON(["ok": true, "stopped": session.pid, "run_dir": session.runDir]) }
+}
+
+func tail(_ path: String, lines: Int = 20) -> String {
+    guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return "(no log)" }
+    return text.split(separator: "\n").suffix(lines).joined(separator: "\n")
+}

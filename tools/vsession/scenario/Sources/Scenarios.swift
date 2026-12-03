@@ -1,0 +1,374 @@
+import Foundation
+import AppKit
+import CoreGraphics
+
+struct VSCheck {
+    let id: String
+    let ok: Bool
+    let detail: [String: Any]
+
+    var object: [String: Any] {
+        var value: [String: Any] = ["id": id, "ok": ok]
+        value["detail"] = detail
+        return value
+    }
+}
+
+final class VSRunner {
+    let session: VSSession
+    let driver: VSDriver
+    var checks: [VSCheck] = []
+    var logOffset: UInt64 = 0
+
+    init(session: VSSession) {
+        self.session = session
+        self.driver = VSDriver(session: session)
+        logOffset = ((try? FileManager.default.attributesOfItem(atPath: session.logPath))?[.size] as? NSNumber)?.uint64Value ?? 0
+    }
+
+    func check(_ id: String, _ ok: Bool, _ detail: [String: Any] = [:]) {
+        checks.append(VSCheck(id: id, ok: ok, detail: detail))
+        print("\(ok ? "PASS" : "FAIL") \(id) \(jsonString(detail))")
+    }
+
+    func sleep(_ seconds: Double) { Thread.sleep(forTimeInterval: seconds) }
+
+    func windows() -> [VSWindow] { windowList(pid: session.pid, onscreenOnly: false) }
+
+    func stateWindows() -> [[String: Any]] {
+        (state()["windows"] as? [[String: Any]]) ?? []
+    }
+
+    func expanded() -> Bool {
+        stateWindows().contains { entry in
+            guard let frame = entry["frame"] as? String else { return false }
+            return frame.contains("680, 220")
+        }
+    }
+
+    func settingsOpen() -> Bool {
+        stateWindows().contains { ($0["class"] as? String) == "GlanceSettingsWindow" }
+    }
+
+    func waitFor(_ timeout: Double = 1.5, _ predicate: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if predicate() { return true }
+            Thread.sleep(forTimeInterval: 0.025)
+        }
+        return predicate()
+    }
+
+    func belowWallpaper() -> (Bool, [String: Any]) {
+        guard let lowest = lowestWallpaperLayer() else {
+            return (false, ["reason": "no_wallpaper"])
+        }
+        var bad: [[String: Any]] = []
+        let testWindows = windows().filter { $0.number > 0 && $0.number < Int(UInt32.max) }
+        for window in testWindows {
+            if window.layer >= lowest {
+                bad.append(["id": window.number, "layer": window.layer, "lowest": lowest])
+            }
+        }
+        return (bad.isEmpty && !testWindows.isEmpty,
+                ["lowest": lowest, "windows": testWindows.count, "bad": bad])
+    }
+
+    func unroutable() -> (Bool, [String: Any]) {
+        var leaks: [[String: Any]] = []
+        var samples = 0
+        // Use the app's in-process frames: hidden windows are absent from the WindowServer
+        // on-screen list by construction.
+        for entry in stateWindows() {
+            guard let windowNumber = (entry["window"] as? NSNumber)?.intValue,
+                  windowNumber > 0, windowNumber < Int(UInt32.max),
+                  let frameText = entry["frame"] as? String else { continue }
+            let numbers = frameText.split(whereSeparator: { !"0123456789.-".contains($0) })
+                .compactMap { Double($0) }
+            guard numbers.count >= 4 else { continue }
+            let x = numbers[0], y = numbers[1], w = numbers[2], h = numbers[3]
+            // AppKit frame -> WindowServer top-left.
+            let top = screenPointSize().height - (y + h)
+            for fx in [0.1, 0.5, 0.9] {
+                for fy in [0.1, 0.5, 0.9] {
+                    let point = CGPoint(x: x + w * fx, y: top + h * fy)
+                    samples += 1
+                    if let route = driver.route(point), route.pid == session.pid {
+                        leaks.append(["window": windowNumber, "x": point.x, "y": point.y])
+                    }
+                }
+            }
+        }
+        return (leaks.isEmpty && samples > 0, ["samples": samples, "leaks": leaks])
+    }
+
+    func notchHover() {
+        _ = try? driver.move(to: CGPoint(x: 900, y: 600), steps: 4)
+        _ = try? driver.move(to: CGPoint(x: 900, y: 8), steps: 12)
+    }
+
+    func hoverUntilExpanded() -> Bool {
+        for attempt in 0..<3 {
+            notchHover()
+            if waitFor(0.6, { self.expanded() }) { return true }
+            _ = try? driver.move(to: CGPoint(x: 900, y: 600), steps: 6)
+            Thread.sleep(forTimeInterval: 0.25)
+            _ = attempt
+        }
+        return false
+    }
+
+    func state() -> [String: Any] {
+        (try? sendCommand(session, "state", timeout: 5))?["result"] as? [String: Any] ?? [:]
+    }
+
+    func command(_ line: String) -> [String: Any] {
+        (try? sendCommand(session, line, timeout: 5)) ?? [:]
+    }
+
+    func menuAction(_ item: String) -> [String: Any] {
+        let reply = command("menu-action \(item)")
+        let result = reply["result"] as? [String: Any] ?? [:]
+        return ["ok": (result["invoked"] as? NSNumber)?.boolValue ?? false,
+                "result": result]
+    }
+
+    func events(after offset: UInt64) -> [[String: Any]] {
+        logLines(session.logPath, from: offset).lines
+    }
+
+    func markLog() { logOffset = logLines(session.logPath, from: 0).next }
+
+    func configValue(_ key: String) -> String? {
+        let path = URL(fileURLWithPath: session.dataDir).appendingPathComponent("config.toml").path
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+        for line in text.split(separator: "\n") where line.hasPrefix(key) {
+            let parts = line.split(separator: "=", maxSplits: 1)
+            if parts.count == 2 {
+                return parts[1].trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return nil
+    }
+
+    func toggleInfo() -> [String: Any] {
+        (command("ax-find auto-switch")["result"] as? [String: Any]) ?? [:]
+    }
+
+    func toggleValue() -> String? {
+        let info = toggleInfo()
+        if let value = info["value"] as? String, !value.isEmpty { return value }
+        return (info["control_value"] as? NSNumber)?.stringValue
+    }
+
+    func clickToggle() -> Bool {
+        let info = toggleInfo()
+        guard let frame = info["frame"] as? [NSNumber], frame.count == 4 else { return false }
+        let x = frame[0].doubleValue + frame[2].doubleValue / 2
+        let y = frame[1].doubleValue + frame[3].doubleValue / 2
+        _ = try? driver.click(CGPoint(x: x, y: y), steps: 4, right: false, clicks: 1)
+        return true
+    }
+}
+
+func scenarioHiddenFlow(_ runner: VSRunner) {
+    if ProcessInfo.processInfo.environment["VSESSION_PREACTIVATE"] == "1" {
+        _ = runner.command("activate")
+    }
+    let expanded = runner.hoverUntilExpanded()
+    runner.check("hover_expands_notch", expanded, ["windows": runner.windows().map { $0.object }])
+
+    let (expandedUnroutable, expandedDetail) = runner.unroutable()
+    runner.check("expanded_notch_unroutable", expandedUnroutable, expandedDetail)
+    let (expandedBelow, expandedBelowDetail) = runner.belowWallpaper()
+    runner.check("expanded_notch_below_wallpaper", expandedBelow, expandedBelowDetail)
+
+    let menu = runner.menuAction("Settings")
+    runner.check("menu_settings_invoked", (menu["ok"] as? Bool) == true, menu)
+    let settings = runner.waitFor(3.0) { runner.settingsOpen() }
+    runner.check("settings_open", settings, ["windows": runner.windows().map { $0.object }])
+
+    if settings {
+        let (settingsUnroutable, settingsDetail) = runner.unroutable()
+        runner.check("settings_unroutable", settingsUnroutable, settingsDetail)
+        let (settingsBelow, settingsBelowDetail) = runner.belowWallpaper()
+        runner.check("settings_below_wallpaper", settingsBelow, settingsBelowDetail)
+
+        // The Settings window is built in stages; wait until the toggle exists and the window is
+        // key before reading or clicking it.
+        _ = runner.waitFor(2.0) {
+            let info = runner.toggleInfo()
+            let frame = info["frame"] as? [NSNumber] ?? []
+            return (info["found"] as? NSNumber)?.boolValue == true && frame.count == 4 &&
+                   frame[2].doubleValue > 0 &&
+                   ((runner.state()["key_window"] as? NSNumber)?.intValue ?? 0) != 0
+        }
+        let before = runner.toggleValue()
+        let beforeConfig = runner.configValue("auto_switch_display") ?? "true"
+        let clicked = runner.clickToggle()
+        runner.sleep(0.6)
+        let after = runner.toggleValue()
+        let afterConfig = runner.configValue("auto_switch_display")
+        runner.check("toggle_click_persisted", clicked && before != nil && after != before &&
+                     afterConfig != nil && afterConfig != beforeConfig,
+                     ["before": before ?? "?", "after": after ?? "?", "config_before": beforeConfig,
+                      "config_after": afterConfig ?? "?"])
+
+        runner.markLog()
+        _ = try? runner.driver.move(to: CGPoint(x: 100, y: 796), steps: 6)
+        runner.sleep(0.25)
+        let tracks = runner.events(after: runner.logOffset).filter {
+            ($0["event"] as? String) == "track_enter" &&
+            (($0["owner"] as? String)?.contains("GlanceSettingsSidebarRow") ?? false)
+        }
+        runner.check("sidebar_hover_tracked", !tracks.isEmpty,
+                     ["tracks": tracks.map { $0["owner"] ?? "?" }])
+
+        _ = try? runner.driver.key(48, flags: [])
+        runner.sleep(0.35)
+        let first = runner.state()["first_responder"] as? String ?? ""
+        runner.check("tab_moves_focus", first == "NSPopUpButton", ["first_responder": first])
+
+        let captureDir = URL(fileURLWithPath: runner.session.runDir)
+            .appendingPathComponent("capture-hidden").path
+        let capture = (try? runner.driver.capture(captureDir)) ?? [:]
+        let captures = capture["captures"] as? [[String: Any]] ?? []
+        let settingsWindow = runner.stateWindows().first {
+            ($0["class"] as? String) == "GlanceSettingsWindow"
+        }.flatMap { ($0["window"] as? NSNumber)?.intValue } ?? 0
+        let settingsCapture = captures.first {
+            (($0["window"] as? NSNumber)?.intValue ?? 0) == settingsWindow &&
+            (($0["ok"] as? NSNumber)?.boolValue ?? false) &&
+            (($0["coverage"] as? NSNumber)?.doubleValue ?? 0) >= 0.99
+        }
+        runner.check("hidden_settings_captured", settingsCapture != nil,
+                     ["captures": captures.count, "settings_window": settingsWindow])
+
+        _ = try? runner.driver.key(53, flags: [])
+        let closed = runner.waitFor(2.0) { !runner.settingsOpen() }
+        runner.check("esc_closes_settings", closed, ["windows": runner.windows().map { $0.object }])
+
+        let rehover = runner.hoverUntilExpanded()
+        runner.check("hover_works_after_escape", rehover,
+                     ["windows": runner.windows().map { $0.object }])
+    } else {
+        for id in ["settings_unroutable", "settings_below_wallpaper", "toggle_click_persisted",
+                   "sidebar_hover_tracked", "tab_moves_focus", "hidden_settings_captured",
+                   "esc_closes_settings", "hover_works_after_escape"] {
+            runner.check(id, false, ["reason": "settings_not_open"])
+        }
+    }
+    _ = try? runner.driver.move(to: CGPoint(x: 900, y: 600), steps: 4)
+}
+
+func scenarioReg027(_ runner: VSRunner) {
+    let firstExpand = runner.hoverUntilExpanded()
+    runner.check("setup_hover_expands", firstExpand, [:])
+    let menu = runner.menuAction("Settings")
+    runner.check("setup_menu_settings", (menu["ok"] as? Bool) == true, menu)
+    let settings = runner.waitFor(3.0) { runner.settingsOpen() }
+    runner.check("setup_settings_open", settings, [:])
+    let keyed = runner.waitFor(2.0) {
+        let state = runner.state()
+        return ((state["key_window"] as? NSNumber)?.intValue ?? 0) != 0
+    }
+    runner.check("setup_settings_key", keyed, [:])
+    guard settings && keyed else {
+        runner.check("hover_opens_with_settings_behind_another_app", false, ["reason": "setup"])
+        return
+    }
+    _ = runner.command("resign")
+    runner.sleep(0.25)
+    _ = try? runner.driver.move(to: CGPoint(x: 900, y: 600), steps: 8)
+    let collapsed = runner.waitFor(2.0) { !runner.expanded() }
+    runner.check("setup_notch_collapsed_after_resign", collapsed, [:])
+    runner.notchHover()
+    let reopened = runner.waitFor(1.5) { runner.expanded() }
+    runner.check("hover_opens_with_settings_behind_another_app", reopened,
+                 ["windows": runner.windows().map { $0.object }])
+    _ = try? runner.driver.move(to: CGPoint(x: 900, y: 600), steps: 4)
+}
+
+func scenarioReg076(_ runner: VSRunner) {
+    let opened = runner.menuAction("Settings")
+    runner.check("setup_menu_settings", (opened["ok"] as? Bool) == true, opened)
+    let settings = runner.waitFor(3.0) { runner.settingsOpen() }
+    runner.check("setup_settings_open", settings, [:])
+    guard settings else {
+        runner.check("routed_click_changes_toggle", false, ["reason": "setup"])
+        return
+    }
+    runner.sleep(0.4)
+    let before = runner.toggleValue()
+    let clicked = runner.clickToggle()
+    runner.sleep(0.8)
+    let after = runner.toggleValue()
+    runner.check("routed_click_changes_toggle", clicked && before != nil && after != before,
+                 ["before": before ?? "?", "after": after ?? "?"])
+}
+
+func scenarioMenuSettings(_ runner: VSRunner) {
+    let opened = runner.menuAction("Settings")
+    runner.check("menu_settings_invoked", (opened["ok"] as? Bool) == true, opened)
+    let settings = runner.waitFor(3.0) { runner.settingsOpen() }
+    runner.check("menu_opens_settings", settings, ["windows": runner.windows().map { $0.object }])
+    if settings {
+        _ = runner.waitFor(2.5) {
+            ((runner.state()["key_window"] as? NSNumber)?.intValue ?? 0) != 0
+        }
+        let state = runner.state()
+        let key = (state["key_window"] as? NSNumber)?.intValue ?? 0
+        runner.check("menu_settings_is_key", key != 0,
+                     ["key_window": key, "active": state["active"] ?? false])
+        runner.markLog()
+        _ = try? runner.driver.key(53, flags: [])
+        let closed = runner.waitFor(2.0) { !runner.settingsOpen() }
+        runner.check("menu_settings_esc_closes", closed, [:])
+    } else {
+        runner.check("menu_settings_is_key", false, ["reason": "not_open"])
+        runner.check("menu_settings_esc_closes", false, ["reason": "not_open"])
+    }
+}
+
+func scenarioActivation(_ runner: VSRunner) {
+    let expanded = runner.hoverUntilExpanded()
+    runner.check("setup_hover_expands", expanded, [:])
+    let menu = runner.menuAction("Settings")
+    runner.check("setup_menu_settings", (menu["ok"] as? Bool) == true, menu)
+    let settings = runner.waitFor(3.0) { runner.settingsOpen() }
+    runner.check("setup_settings_open", settings, [:])
+    // Activation is scheduled after menu tracking ends (or the 300 ms fallback). Give the
+    // product's activation path its full window before judging it.
+    _ = runner.waitFor(2.5) {
+        ((runner.state()["key_window"] as? NSNumber)?.intValue ?? 0) != 0
+    }
+    let state = runner.state()
+    let active = (state["active"] as? Bool) ?? false
+    let key = (state["key_window"] as? NSNumber)?.intValue ?? 0
+    runner.check("settings_activation_grants_active", active,
+                 ["active": active, "key_window": key, "policy": state["other_front"] ?? "?"])
+    runner.check("settings_becomes_key", key != 0, ["key_window": key])
+}
+
+
+func scenarioPreflight(_ runner: VSRunner) {
+    let result = runner.command("preflight")
+    let inner = result["result"] as? [String: Any] ?? [:]
+    let ok = (inner["ok"] as? Bool) ?? false
+    runner.check("preflight_ok", ok, ["checks": inner["checks"] ?? []])
+    let hidden = inner["hidden"] as? [String: Any] ?? [:]
+    runner.check("preflight_hidden", (hidden["enabled"] as? Bool) ?? false, hidden)
+}
+
+func scenarioNamed(_ name: String, _ runner: VSRunner) -> Bool {
+    switch name {
+    case "hidden-flow": scenarioHiddenFlow(runner)
+    case "reg027": scenarioReg027(runner)
+    case "reg076": scenarioReg076(runner)
+    case "menu-settings": scenarioMenuSettings(runner)
+    case "activation": scenarioActivation(runner)
+    case "preflight": scenarioPreflight(runner)
+    default: return false
+    }
+    return true
+}
