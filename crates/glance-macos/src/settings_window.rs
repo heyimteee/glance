@@ -25,9 +25,9 @@ use objc2::{
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions, NSBox, NSButton, NSColor, NSControl,
     NSControlTextEditingDelegate, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
-    NSImageView, NSLayoutConstraintOrientation, NSMenu, NSPopUpButton, NSRunningApplication,
-    NSScreen, NSScrollView, NSTableView, NSTableViewDataSource, NSTableViewDelegate,
-    NSTableViewSelectionHighlightStyle, NSTableViewStyle, NSTextField,
+    NSImageView, NSLayoutConstraintOrientation, NSLayoutYAxisAnchor, NSMenu, NSPopUpButton,
+    NSRunningApplication, NSScreen, NSScrollView, NSTableView, NSTableViewDataSource,
+    NSTableViewDelegate, NSTableViewSelectionHighlightStyle, NSTableViewStyle, NSTextField,
     NSUserInterfaceItemIdentification, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
     NSWorkspace,
 };
@@ -1938,7 +1938,7 @@ impl SettingsWindowController {
     fn build_sidebar_header(&self) -> Result<BuildStage, String> {
         gate::trace_mark("header_begin");
         let mtm = MainThreadMarker::new().ok_or_else(|| String::from("not main thread"))?;
-        let (sidebar, content) = {
+        let (sidebar, window) = {
             let build = self.ivars().build.borrow();
             let build = build.as_ref().ok_or_else(|| String::from("no build"))?;
             (
@@ -1947,12 +1947,12 @@ impl SettingsWindowController {
                     .clone()
                     .ok_or_else(|| String::from("no sidebar"))?,
                 build
-                    .content
+                    .window
                     .clone()
-                    .ok_or_else(|| String::from("no content"))?,
+                    .ok_or_else(|| String::from("no window"))?,
             )
         };
-        let content_top = content.topAnchor();
+        let (content_top, _content_bottom) = content_layout_anchors(&window)?;
         let sidebar_stack = views::vstack(mtm, 0.0);
         sidebar.addSubview(&sidebar_stack);
         sidebar_stack.setTranslatesAutoresizingMaskIntoConstraints(false);
@@ -2176,17 +2176,9 @@ impl SettingsWindowController {
             theme::medium(),
             theme::Ink::Secondary,
         );
-        let footer_native = views::text(
-            mtm,
-            "Native Metal",
-            10.0,
-            theme::regular(),
-            theme::Ink::Tertiary,
-        );
         footer_status.addArrangedSubview(&footer_dot);
         footer_status.addArrangedSubview(&footer_phase);
         footer.addArrangedSubview(&footer_status);
-        footer.addArrangedSubview(&footer_native);
         footer.setContentHuggingPriority_forOrientation(
             objc2_app_kit::NSLayoutPriorityDefaultHigh,
             NSLayoutConstraintOrientation::Vertical,
@@ -2257,7 +2249,7 @@ impl SettingsWindowController {
     fn build_detail(&self) -> Result<BuildStage, String> {
         gate::trace_mark("detail_begin");
         let mtm = MainThreadMarker::new().ok_or_else(|| String::from("not main thread"))?;
-        let (detail, content, sidebar) = {
+        let (detail, content, sidebar, window) = {
             let build = self.ivars().build.borrow();
             let build = build.as_ref().ok_or_else(|| String::from("no build"))?;
             (
@@ -2273,10 +2265,17 @@ impl SettingsWindowController {
                     .sidebar
                     .clone()
                     .ok_or_else(|| String::from("no sidebar"))?,
+                build
+                    .window
+                    .clone()
+                    .ok_or_else(|| String::from("no window"))?,
             )
         };
-        let content_top = content.topAnchor();
-        let content_bottom = content.bottomAnchor();
+        // The titlebar band is part of the panel, not of the content view: `FullSizeContentView`
+        // lets the content view cover the traffic lights, while `contentLayoutGuide` is the
+        // contentLayoutRect below them. All band-relative geometry follows the guide, so a
+        // resize or a titlebar change re-solves it without a titlebar-height constant.
+        let (content_top, content_bottom) = content_layout_anchors(&window)?;
         let bar_separator = views::Panel::new(mtm, views::PanelStyle::Hairline);
         detail.addSubview(&bar_separator);
         bar_separator.setTranslatesAutoresizingMaskIntoConstraints(false);
@@ -3923,6 +3922,28 @@ fn open_calendar_privacy_settings() {
     let _ = workspace.openURL(&url);
 }
 
+/// Auto Layout anchors for the panel's content band, below the titlebar.
+///
+/// The Settings panel is `FullSizeContentView`, so its content view spans the whole frame and the
+/// content view's own top anchor sits under the traffic lights. `contentLayoutGuide` mirrors
+/// `contentLayoutRect` (the titlebar band) and is updated by AppKit on resize/titlebar changes,
+/// so it is the only correct top anchor for band-relative views. There is deliberately no
+/// titlebar-height constant here.
+fn content_layout_anchors(
+    window: &NSWindow,
+) -> Result<(Retained<NSLayoutYAxisAnchor>, Retained<NSLayoutYAxisAnchor>), String> {
+    let guide = window
+        .contentLayoutGuide()
+        .ok_or_else(|| String::from("contentLayoutGuide missing"))?;
+    // SAFETY: `contentLayoutGuide` is documented as an NSLayoutGuide; topAnchor/bottomAnchor are
+    // its anchor properties.
+    unsafe {
+        let top: Retained<NSLayoutYAxisAnchor> = msg_send![&*guide, topAnchor];
+        let bottom: Retained<NSLayoutYAxisAnchor> = msg_send![&*guide, bottomAnchor];
+        Ok((top, bottom))
+    }
+}
+
 /// Opens (or refocuses) the native Settings window on the main thread.
 /// Builds the Settings panel shell with every static property applied but no content. Shared by
 /// the real open path and the measurement-only pre-created shell.
@@ -4574,6 +4595,278 @@ pub fn gate_frame_report() -> String {
         report.push_str(&page);
     }
     report
+}
+
+/// Result of one live layout audit of the Settings panel (#84 follow-up).
+#[derive(Debug)]
+pub struct GateLayoutAudit {
+    pub failures: Vec<String>,
+    pub report: String,
+}
+
+fn rects_intersect(a: NSRect, b: NSRect) -> bool {
+    let left = a.origin.x.max(b.origin.x);
+    let right = (a.origin.x + a.size.width).min(b.origin.x + b.size.width);
+    let bottom = a.origin.y.max(b.origin.y);
+    let top = (a.origin.y + a.size.height).min(b.origin.y + b.size.height);
+    right - left > 0.5 && top - bottom > 0.5
+}
+
+/// Views that carry user-visible content (text, logo, controls). Background panels and layout
+/// containers are deliberately excluded: the traffic lights are allowed to sit over the sidebar
+/// canvas, not over anything the user reads or clicks.
+fn layout_content_class(class: &str) -> bool {
+    matches!(
+        class,
+        "GlanceSettingsLabel"
+            | "GlanceSettingsLogoView"
+            | "GlanceSettingsImage"
+            | "GlanceSettingsToggle"
+            | "GlanceSettingsFocusButton"
+            | "GlanceSettingsBar"
+            | "GlanceSettingsNotchPreview"
+            | "GlanceSettingsNavCell"
+            | "GlanceSettingsSidebarRow"
+            | "NSButton"
+            | "NSPopUpButton"
+            | "NSSegmentedControl"
+            | "NSSlider"
+            | "NSTextField"
+            | "NSBox"
+    )
+}
+
+fn collect_layout_views(view: &NSView, content: &NSView, out: &mut Vec<(String, NSRect)>) {
+    for sub in view.subviews().iter() {
+        if sub.isHiddenOrHasHiddenAncestor() {
+            continue;
+        }
+        let class = objc2::runtime::AnyObject::class(&sub)
+            .name()
+            .to_string_lossy()
+            .into_owned();
+        if layout_content_class(&class) {
+            let rect = sub.convertRect_toView(sub.bounds(), Some(content));
+            if rect.size.width > 0.5 && rect.size.height > 0.5 {
+                out.push((class, rect));
+            }
+        }
+        collect_layout_views(&sub, content, out);
+    }
+}
+
+fn collect_page_title(
+    view: &NSView,
+    content: &NSView,
+    expected: &str,
+    best: &mut Option<(f64, NSRect)>,
+) {
+    for sub in view.subviews().iter() {
+        if sub.isHiddenOrHasHiddenAncestor() {
+            continue;
+        }
+        let class = objc2::runtime::AnyObject::class(&sub)
+            .name()
+            .to_string_lossy()
+            .into_owned();
+        if class == "GlanceSettingsLabel" {
+            // SAFETY: every GlanceSettingsLabel is an NSTextField; stringValue is its property.
+            let value: Retained<NSString> = unsafe { msg_send![&*sub, stringValue] };
+            if value.to_string() == expected {
+                let rect = sub.convertRect_toView(sub.bounds(), Some(content));
+                let replace = match best {
+                    Some((height, _)) => rect.size.height > *height,
+                    None => true,
+                };
+                if replace {
+                    *best = Some((rect.size.height, rect));
+                }
+            }
+        }
+        collect_page_title(&sub, content, expected, best);
+    }
+}
+
+/// Audits the live panel against the audited v1.3.2 titlebar-band layout:
+/// - the band comes from `contentLayoutRect`, never a constant;
+/// - no traffic-light rect intersects a content view;
+/// - the page title and sidebar first item stay below the band;
+/// - the page keeps 24 pt horizontal padding;
+/// - when scrolled, the scroll view clips content at band + 8.
+///
+/// Runs on the main thread against the real window; the optional capture uses the window's own
+/// theme frame (the same pixels the user sees, including the traffic lights).
+pub fn gate_layout_audit(tag: &str, capture_path: Option<&str>) -> GateLayoutAudit {
+    let mut failures = Vec::new();
+    let mut report = format!("tag={tag}");
+    let Some(window) = gate_current_window() else {
+        failures.push(format!("target8 layout={tag} no-window"));
+        return GateLayoutAudit { failures, report };
+    };
+    let Some(content) = window.contentView() else {
+        failures.push(format!("target8 layout={tag} no-content"));
+        return GateLayoutAudit { failures, report };
+    };
+    window.displayIfNeeded();
+    content.layoutSubtreeIfNeeded();
+    let Some((page_scroll, bar_separator, detail, table)) = WINDOW.with(|slot| {
+        let slot = slot.try_borrow().ok()?;
+        let open = slot.as_ref()?;
+        let ui = open.controller.ivars().ui.try_borrow().ok()?;
+        let ui = ui.as_ref()?;
+        Some((
+            ui.page_scroll.clone(),
+            ui.bar_separator.clone(),
+            ui.detail.clone(),
+            ui.table.clone(),
+        ))
+    }) else {
+        failures.push(format!("target8 layout={tag} no-ui"));
+        return GateLayoutAudit { failures, report };
+    };
+
+    let content_bounds = content.bounds();
+    let content_w = content_bounds.size.width;
+    let content_h = content_bounds.size.height;
+    let layout_rect = window.contentLayoutRect();
+    let band = content.convertRect_fromView(layout_rect, None);
+    let band_top = band.origin.y + band.size.height;
+    let band_height = (content_h - band.size.height).max(0.0);
+    let page_rect = page_scroll.convertRect_toView(page_scroll.bounds(), Some(&content));
+    let clip = page_scroll.contentView();
+    let clip_rect = clip.convertRect_toView(clip.bounds(), Some(&content));
+    let detail_rect = detail.convertRect_toView(detail.bounds(), Some(&content));
+    let scrolled = clip.bounds().origin.y > 0.5;
+    let page_gap = band_top - page_rect.origin.y - page_rect.size.height;
+    let pad_left = page_rect.origin.x - detail_rect.origin.x;
+    let pad_right =
+        detail_rect.origin.x + detail_rect.size.width - (page_rect.origin.x + page_rect.size.width);
+    report.push_str(&format!(
+        " content={content_w:.1}x{content_h:.1} band_top={band_top:.1} band_height={band_height:.1} page_top_gap={page_gap:.1} pad_left={pad_left:.1} pad_right={pad_right:.1} scrolled={scrolled}"
+    ));
+
+    // The titlebar band exists and sits at the top of the full-size content view.
+    if band_height < 20.0 {
+        failures.push(format!(
+            "target8 layout={tag} band_height={band_height:.1} (contentLayoutRect not a titlebar band)"
+        ));
+    }
+    if (content_h - (band_top + band_height)).abs() > 1.0 {
+        failures.push(format!(
+            "target8 layout={tag} band_top={band_top:.1} band_height={band_height:.1} content_h={content_h:.1} (band must occupy the top of the content)"
+        ));
+    }
+
+    // The page stays 8 pt below the band and keeps 24 pt on both sides at every size.
+    if page_gap < 7.5 {
+        failures.push(format!(
+            "target8 layout={tag} page_top_gap={page_gap:.1} (need >= 8 below the band)"
+        ));
+    }
+    if pad_left < 23.5 || pad_right < 23.5 {
+        failures.push(format!(
+            "target8 layout={tag} pad_left={pad_left:.1} pad_right={pad_right:.1} (need 24)"
+        ));
+    }
+
+    // No user-visible content may sit under the traffic lights.
+    use objc2_app_kit::NSWindowButton;
+    let mut lights = Vec::new();
+    for kind in [
+        NSWindowButton::CloseButton,
+        NSWindowButton::MiniaturizeButton,
+        NSWindowButton::ZoomButton,
+    ] {
+        if let Some(button) = window.standardWindowButton(kind) {
+            let rect = button.convertRect_toView(button.bounds(), Some(&content));
+            report.push_str(&format!(" light={rect:?}"));
+            lights.push(rect);
+        }
+    }
+    if lights.len() != 3 {
+        failures.push(format!(
+            "target8 layout={tag} traffic_lights={} (need 3)",
+            lights.len()
+        ));
+    }
+    let mut views = Vec::new();
+    collect_layout_views(&content, &content, &mut views);
+    report.push_str(&format!(" content_views={}", views.len()));
+    for (class, rect) in &views {
+        for light in &lights {
+            if rects_intersect(*light, *rect) {
+                failures.push(format!(
+                    "target8 layout={tag} traffic_light_intersects={class} rect={rect:?} light={light:?}"
+                ));
+                break;
+            }
+        }
+    }
+
+    // Sidebar: the first row must clear the traffic-light band by >= 52 pt (audited: 111 pt).
+    let row = table.rectOfRow(0);
+    let row_rect = table.convertRect_toView(row, Some(&content));
+    let row_top_from_top = content_h - (row_rect.origin.y + row_rect.size.height);
+    report.push_str(&format!(" first_row_top={row_top_from_top:.1}"));
+    if row_top_from_top < 51.5 {
+        failures.push(format!(
+            "target8 layout={tag} first_row_top={row_top_from_top:.1} (need >= 52)"
+        ));
+    }
+
+    if scrolled {
+        // The clip is fixed below the band; scrolled document content cannot draw over it.
+        if clip_rect.origin.y + clip_rect.size.height > band_top - 7.5 {
+            failures.push(format!(
+                "target8 layout={tag} scrolled clip_top={:.1} band_top={band_top:.1}",
+                clip_rect.origin.y + clip_rect.size.height
+            ));
+        }
+        if bar_separator.isHidden() {
+            failures.push(format!("target8 layout={tag} scrolled bar_hairline=hidden"));
+        }
+        if let Some(document) = page_scroll.documentView() {
+            let doc_height = document.bounds().size.height;
+            let clip_height = clip.bounds().size.height;
+            report.push_str(&format!(
+                " doc_height={doc_height:.1} clip_height={clip_height:.1}"
+            ));
+            if doc_height <= clip_height + 1.0 {
+                failures.push(format!(
+                    "target8 layout={tag} scrolled document_not_taller doc={doc_height:.1} clip={clip_height:.1}"
+                ));
+            }
+        }
+    } else {
+        // At the top the pane title is the first content in the page, exactly band + 8 down.
+        let mut title = None;
+        if let Some(document) = page_scroll.documentView() {
+            collect_page_title(&document, &content, "General", &mut title);
+        }
+        match title {
+            Some((_, rect)) => {
+                let title_gap = band_top - (rect.origin.y + rect.size.height);
+                report.push_str(&format!(" title_top_gap={title_gap:.1} title={rect:?}"));
+                if title_gap < 7.5 {
+                    failures.push(format!(
+                        "target8 layout={tag} title_top_gap={title_gap:.1} (need >= 8 below the band)"
+                    ));
+                }
+            }
+            None => failures.push(format!("target8 layout={tag} page_title=missing")),
+        }
+    }
+
+    if let Some(path) = capture_path {
+        let captured = views::capture_window_png(&window, path);
+        report.push_str(&format!(" capture={path} captured={captured}"));
+        if !captured {
+            failures.push(format!("target8 layout={tag} capture_failed={path}"));
+        }
+    }
+
+    report.push_str(&format!(" failures={}", failures.len()));
+    GateLayoutAudit { failures, report }
 }
 
 /// The open Settings window, for the gate module.

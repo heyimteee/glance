@@ -6167,6 +6167,31 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             let graphics_mb = |path: &str| vmmap_graphics_mb(path).unwrap_or(0.0);
             let mut graphics_checks: Vec<(String, f64)> = Vec::new();
             let mut failures: Vec<String> = Vec::new();
+            // Live layout audit against the audited v1.3.2 titlebar band. Runs on the real panel
+            // after it has been displayed; the capture is the window's own theme frame with the
+            // traffic lights, no other app's pixels.
+            let layout_audit = |tag: &'static str,
+                                capture: Option<&'static str>|
+             -> glance_macos::settings_window::GateLayoutAudit {
+                let (layout_tx, layout_rx) = mpsc::channel();
+                glance_macos::settings_window::qa_schedule_main(move || {
+                    let _ = layout_tx.send(glance_macos::settings_window::gate_layout_audit(
+                        tag, capture,
+                    ));
+                });
+                layout_rx
+                    .recv_timeout(Duration::from_secs(20))
+                    .unwrap_or_else(|_| glance_macos::settings_window::GateLayoutAudit {
+                        failures: vec![format!("target8 layout={tag} audit_timeout")],
+                        report: format!("tag={tag} audit_timeout"),
+                    })
+            };
+            let audit = layout_audit(
+                "open",
+                Some("/tmp/glance-settings-layout-open.png"),
+            );
+            log(format!("GATE layout {}", audit.report));
+            failures.extend(audit.failures);
             // Staged chrome build: every stage must be a bounded unit (<= 4 ms), and the
             // 8 ms tick detector above covers the gap between stages.
             let (stages_tx, stages_rx) = mpsc::channel();
@@ -6430,6 +6455,9 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 glance_macos::settings_window::qa_scroll(true);
             }));
             std::thread::sleep(Duration::from_millis(120));
+            let audit = layout_audit("scrolled", None);
+            log(format!("GATE layout {}", audit.report));
+            failures.extend(audit.failures);
             main(Box::new(|| {
                 let _ = glance_macos::settings_window::qa_scroll_control_into_view("motion-preview");
             }));
@@ -6584,6 +6612,29 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 "GATE memory_open_mb={open_mb:.2} memory_open_resident_mb={:.2} open_graphics_mb={open_graphics_mb:.2} memory_pane_graphics_mb={memory_pane_graphics_mb:.2} vmmap={open_vmmap}",
                 resident_mb().unwrap_or(0.0)
             ));
+
+            // Resize proof: the band is re-read from contentLayoutRect, not cached at build.
+            main(Box::new(|| {
+                glance_macos::settings_window::qa_scroll(false);
+            }));
+            std::thread::sleep(Duration::from_millis(120));
+            main(Box::new(|| {
+                glance_macos::settings_window::qa_resize(860.0, 620.0);
+            }));
+            std::thread::sleep(Duration::from_millis(400));
+            let audit = layout_audit(
+                "resized-860x620",
+                Some("/tmp/glance-settings-layout-resized.png"),
+            );
+            log(format!("GATE layout {}", audit.report));
+            failures.extend(audit.failures);
+            main(Box::new(|| {
+                glance_macos::settings_window::qa_resize(720.0, 500.0);
+            }));
+            std::thread::sleep(Duration::from_millis(400));
+            let audit = layout_audit("resized-back-720x500", None);
+            log(format!("GATE layout {}", audit.report));
+            failures.extend(audit.failures);
 
             let close_at = Instant::now();
             main(Box::new(glance_macos::settings_window::close_active));
