@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use glance_core::contrast::{Srgba, TEXT_MIN, contrast_ratio};
 use image::RgbaImage;
@@ -41,6 +42,18 @@ impl Drop for TempDir {
 }
 
 fn render(scene: &str, dir: &Path) -> (Value, RgbaImage) {
+    static DATA_ROOT: OnceLock<PathBuf> = OnceLock::new();
+    let data_root = DATA_ROOT.get_or_init(|| {
+        let path =
+            std::env::temp_dir().join(format!("glance-contrast-data-{}", std::process::id()));
+        fs::create_dir_all(&path).expect("create contrast data root");
+        assert!(
+            !glance_core::data_root::is_production_data_dir(&path),
+            "contrast data root must not be the production directory: {}",
+            path.display()
+        );
+        path
+    });
     let bin = env!("CARGO_BIN_EXE_glance-app");
     let snap = dir.join(format!("{scene}.png"));
     let tree = dir.join(format!("{scene}.json"));
@@ -53,6 +66,7 @@ fn render(scene: &str, dir: &Path) -> (Value, RgbaImage) {
             "--tree",
             tree.to_str().expect("utf8"),
         ])
+        .env(glance_core::data_root::DATA_DIR_ENV, data_root)
         .output()
         .expect("spawn glance-app scene renderer");
     assert!(
