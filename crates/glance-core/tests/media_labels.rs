@@ -68,6 +68,7 @@ fn oklch_accent_is_clamped_linear_srgb_with_a_readable_neutral() {
     assert_eq!(OklchAccent::default(), OklchAccent::DEFAULT_NEUTRAL);
 }
 
+// REG-006: see docs/regressions.md
 #[test]
 fn elapsed_math_freezes_paused_tracks_and_never_fabricates_a_position() {
     assert_eq!(
@@ -220,6 +221,7 @@ fn artwork_errors_have_bounded_human_messages() {
     }
 }
 
+// REG-010: see docs/regressions.md
 #[test]
 fn hour_long_labels_size_their_boxes_for_the_longest_format_in_play() {
     // The short-track layout is unchanged: 30 pt still fits `4:03` and `–:––`.

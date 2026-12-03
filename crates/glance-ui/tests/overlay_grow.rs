@@ -105,6 +105,7 @@ fn assert_grows_without_sliding(
     );
 }
 
+// REG-020: see docs/regressions.md
 #[test]
 fn warm_dormant_hover_grows_from_the_notch_without_moving_the_panel_origin() {
     let warm = NotchDimensions::warm_dormant_canvas_size();
@@ -145,6 +146,7 @@ fn warm_dormant_hover_grows_from_the_notch_without_moving_the_panel_origin() {
     );
 }
 
+// REG-020: see docs/regressions.md
 #[test]
 fn deep_dormant_hover_grows_from_the_notch_without_moving_the_panel_origin() {
     let warm = NotchDimensions::warm_dormant_canvas_size();
@@ -186,6 +188,7 @@ fn deep_dormant_hover_grows_from_the_notch_without_moving_the_panel_origin() {
     );
 }
 
+// REG-020: see docs/regressions.md
 #[test]
 fn compact_music_hover_grows_from_the_notch_without_moving_the_panel_origin() {
     let warm = NotchDimensions::warm_dormant_canvas_size();

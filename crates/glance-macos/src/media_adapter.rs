@@ -12,6 +12,7 @@
 //! watchdog re-parents to launchd when Glance exits abruptly and terminates the adapter,
 //! so no `/usr/bin/perl` helper survives a crash or SIGTERM.
 
+// REG-129: see docs/regressions.md
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};

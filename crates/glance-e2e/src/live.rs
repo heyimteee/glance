@@ -7,6 +7,7 @@
 //! model, logical/forwarded key state, armed timers, fired-timer count, focus evidence and
 //! process footprint.
 
+// REG-105: see docs/regressions.md
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};

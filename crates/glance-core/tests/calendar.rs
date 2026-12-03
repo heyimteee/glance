@@ -513,6 +513,7 @@ fn midnight_rollover_helper_still_handles_offsets_and_exact_midnight() {
     );
 }
 
+// REG-134: see docs/regressions.md
 #[test]
 fn truncation_is_attributed_to_the_day_it_affects_and_complete_days_stay_zero() {
     let now = WEEK_START_UTC + 10 * HOUR;

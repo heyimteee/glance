@@ -103,6 +103,7 @@ fn empty_or_corrupt_artwork_returns_clean_error_without_panicking() {
     ));
 }
 
+// REG-123: see docs/regressions.md
 #[test]
 fn oversized_encoded_input_and_decompression_bomb_headers_are_rejected_before_decode() {
     let huge = vec![0u8; ARTWORK_MAX_ENCODED_BYTES + 1];

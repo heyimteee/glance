@@ -1,4 +1,5 @@
 #!/bin/bash
+# REG-071, REG-073, REG-074, REG-079, REG-081, REG-090, REG-095: see docs/regressions.md
 # Settings gate (#84): builds a real .dev bundle, puts TextEdit in front, opens Settings through
 # the real status menu with no pre-activation, and asserts every target the app measured.
 #

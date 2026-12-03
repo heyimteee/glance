@@ -52,6 +52,7 @@ fn traces(session: &NotchSession<FakePlatform>) -> Vec<(&'static str, &'static s
         .collect()
 }
 
+// REG-026: see docs/regressions.md
 #[test]
 fn every_close_path_leaves_hover_ready_for_the_very_next_entry() {
     for path in ["close", "lost-key", "preview-then-close", "park-then-close"] {
@@ -76,6 +77,7 @@ fn every_close_path_leaves_hover_ready_for_the_very_next_entry() {
     }
 }
 
+// REG-027, REG-029: see docs/regressions.md
 #[test]
 fn settings_open_forces_every_monitor_arm_to_stay_disarmed() {
     // A media pill starting while Settings is open naturally asks for a hover monitor; the
@@ -94,6 +96,7 @@ fn settings_open_forces_every_monitor_arm_to_stay_disarmed() {
     assert!(!session.platform().passive_edge_monitor_enabled());
 }
 
+// REG-027: see docs/regressions.md
 #[test]
 fn hover_events_during_settings_never_expand_and_leave_evidence() {
     let mut session = session();
@@ -171,6 +174,7 @@ fn settings_close_clears_a_preview_fence_and_logs_the_rearm() {
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
 }
 
+// REG-029: see docs/regressions.md
 #[test]
 fn settings_rearm_keeps_the_deep_dormant_schedule() {
     let mut session = session();

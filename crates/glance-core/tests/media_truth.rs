@@ -244,6 +244,7 @@ fn metadata_only_position_updates_do_not_rewind_the_clock_or_clear_the_track() {
     );
 }
 
+// REG-002: see docs/regressions.md
 #[test]
 fn a_failed_native_position_read_never_resets_the_running_clock() {
     let mut session =
@@ -269,6 +270,7 @@ fn a_failed_native_position_read_never_resets_the_running_clock() {
     );
 }
 
+// REG-002: see docs/regressions.md
 #[test]
 fn the_same_song_switching_from_native_to_system_keeps_the_running_clock() {
     let mut session =
@@ -411,6 +413,7 @@ fn a_source_with_a_different_album_is_a_new_song() {
     assert!((session.machine().media().playback_position_at(111.0) - 11.0).abs() < 1e-9);
 }
 
+// REG-002: see docs/regressions.md
 #[test]
 fn a_new_song_without_a_position_waits_for_its_first_real_measurement() {
     let mut session =
@@ -443,6 +446,7 @@ fn a_new_song_without_a_position_waits_for_its_first_real_measurement() {
     assert!((session.machine().media().playback_position_at(132.0) - 14.0).abs() < 1e-9);
 }
 
+// REG-125: see docs/regressions.md
 #[test]
 fn position_only_snapshots_do_not_bump_the_media_revision() {
     let mut session =
@@ -486,6 +490,7 @@ fn position_only_snapshots_do_not_bump_the_media_revision() {
     assert_ne!(session.machine().media().revision(), revision);
 }
 
+// REG-128: see docs/regressions.md
 #[test]
 fn disabling_browser_and_system_media_clears_the_selected_media_remote_card() {
     let mut session =
@@ -612,6 +617,7 @@ fn captured_snapshots_are_advanced_to_the_receipt_instant_never_anchored_on_adap
     assert_eq!(unknown.position_secs, 0.0);
 }
 
+// REG-003: see docs/regressions.md
 #[test]
 fn receipt_at_advances_by_a_measurement_age_over_a_minute() {
     let mut track = track("Long Video", 500.0, 0.0, PlaybackState::Playing, None);

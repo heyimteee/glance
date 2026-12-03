@@ -23,6 +23,7 @@ fn geometry_of(presentation: &ShellPresentation) -> Rect {
         .expect("visible presentation must expose shell geometry")
 }
 
+// REG-020: see docs/regressions.md
 #[test]
 fn first_expanded_frame_keeps_previous_geometry_centered_in_the_new_canvas() {
     let mut presentation = ShellPresentation::default();
@@ -77,6 +78,7 @@ fn previous_compact_geometry_is_centered_and_both_growth_axes_share_one_center()
     }
 }
 
+// REG-116: see docs/regressions.md
 #[test]
 fn content_is_present_on_the_first_visible_grow_frame() {
     let mut presentation = ShellPresentation::default();
@@ -106,6 +108,7 @@ fn content_is_present_on_the_first_visible_grow_frame() {
     assert!(presentation.shows_content(false));
 }
 
+// REG-127: see docs/regressions.md
 #[test]
 fn reduced_motion_skips_the_priming_frame_and_shows_content_immediately() {
     let mut presentation = ShellPresentation::default();

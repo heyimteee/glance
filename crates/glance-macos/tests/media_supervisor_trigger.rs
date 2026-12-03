@@ -136,6 +136,7 @@ fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {
     predicate()
 }
 
+// REG-117: see docs/regressions.md
 #[test]
 fn an_artwork_sized_get_payload_is_drained_within_the_probe_budget() {
     // Both pipes exceed the OS pipe buffer. The old probe read them only after exit, so
@@ -447,6 +448,7 @@ fn artwork_count(updates: &Arc<Mutex<Vec<MediaUpdate>>>) -> usize {
 const ONE_PIXEL_PNG_B64: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
+// REG-120: see docs/regressions.md
 #[test]
 fn a_same_cover_track_change_and_a_replay_after_clear_both_deliver_artwork() {
     let script = format!(
@@ -510,6 +512,7 @@ exit 0;
     supervisor.shutdown();
 }
 
+// REG-126: see docs/regressions.md
 #[test]
 fn an_unreachable_artwork_url_never_delays_playback_metadata() {
     const URL_STREAM: &str = r#"#!/usr/bin/perl
@@ -868,6 +871,7 @@ fn orphan_child_harness() {
     std::thread::sleep(Duration::from_secs(120));
 }
 
+// REG-115: see docs/regressions.md
 #[test]
 fn abrupt_exit_leaves_no_orphan_adapter_process() {
     let adapter = StubAdapter::new("orphan");
@@ -905,6 +909,7 @@ fn abrupt_exit_leaves_no_orphan_adapter_process() {
     );
 }
 
+// REG-115: see docs/regressions.md
 #[test]
 fn sigterm_exit_leaves_no_orphan_adapter_process() {
     let adapter = StubAdapter::new("sigterm");

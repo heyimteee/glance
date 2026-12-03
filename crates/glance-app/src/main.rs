@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+// REG-070, REG-072, REG-078, REG-079, REG-095, REG-136, REG-138: see docs/regressions.md
 #[global_allocator]
 static ALLOC: procwatch::alloc::Counting = procwatch::alloc::Counting::system();
 

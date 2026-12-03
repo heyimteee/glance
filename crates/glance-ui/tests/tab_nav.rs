@@ -238,6 +238,7 @@ fn the_active_underline_flies_to_the_destination_plain_label() {
     assert_eq!(count_key(&els, "tab-active-capsule"), 0);
 }
 
+// REG-132: see docs/regressions.md
 #[test]
 fn only_the_active_tab_draws_the_underline_and_slots_stay_plain() {
     let (mut rt, _) = make_runtime(NotchTab::Home);
@@ -325,6 +326,7 @@ fn switching_tabs_after_the_grow_entrance_still_carries_the_underline() {
     rect_approx(silhouette, [20.0, 0.0, 640.0, 190.0], 0.6);
 }
 
+// REG-132: see docs/regressions.md
 #[test]
 fn rapid_tab_switching_always_keeps_exactly_one_underline_and_label() {
     let (mut rt, _) = make_runtime(NotchTab::Home);

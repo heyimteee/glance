@@ -243,6 +243,7 @@ fn a_stale_backward_sample_never_rewinds_the_clock() {
     assert!((clock.elapsed_at(111.0) - 71.0).abs() < 1e-9);
 }
 
+// REG-005: see docs/regressions.md
 #[test]
 fn a_real_backward_seek_reanchors_the_clock() {
     let mut clock = PlaybackClock::new();
@@ -322,6 +323,7 @@ fn a_stale_measurement_keeps_ticking_with_repeated_identical_samples() {
     }
 }
 
+// REG-004: see docs/regressions.md
 #[test]
 fn a_resume_sample_carrying_the_pause_timestamp_does_not_add_the_pause() {
     let mut clock = PlaybackClock::new();
@@ -348,6 +350,7 @@ fn a_resume_sample_carrying_the_pause_timestamp_does_not_add_the_pause() {
     assert!((clock.elapsed_at(113.0) - 41.1).abs() < 1e-9);
 }
 
+// REG-004: see docs/regressions.md
 #[test]
 fn a_resume_after_a_long_pause_never_adds_the_pause_interval() {
     let mut clock = PlaybackClock::new();
@@ -372,6 +375,7 @@ fn a_resume_after_a_long_pause_never_adds_the_pause_interval() {
     assert!((clock.elapsed_at(141.0) - 41.1).abs() < 1e-9);
 }
 
+// REG-005: see docs/regressions.md
 #[test]
 fn an_authoritative_measured_sample_reanchors_a_clock_that_is_ahead() {
     let mut clock = PlaybackClock::new();

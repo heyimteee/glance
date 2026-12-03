@@ -151,6 +151,7 @@ fn a_future_adapter_timestamp_is_ignored_instead_of_advancing_playback() {
     );
 }
 
+// REG-003: see docs/regressions.md
 #[test]
 fn a_minutes_old_adapter_timestamp_is_a_usable_measurement_age() {
     // Helium/Chromium publishes elapsedTime only on play/seek/pause, stamped with that

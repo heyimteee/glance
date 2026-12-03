@@ -494,6 +494,7 @@ fn media_time_style_matches_the_rune_fallback_font_and_accent() {
     assert_eq!(style.corner_radius, 1.0);
 }
 
+// REG-008: see docs/regressions.md
 #[test]
 fn compact_media_time_style_uses_the_shared_spectrum_height_and_paused_ink() {
     let style = theme::compact_media_time_style();

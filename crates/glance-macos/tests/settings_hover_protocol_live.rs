@@ -12,6 +12,7 @@
 //! The window is placed at the screen's bottom-left before ordering front, per the harness
 //! rules, and the process never activates another app.
 
+// REG-026: see docs/regressions.md
 #[cfg(target_os = "macos")]
 fn main() {
     use std::sync::atomic::{AtomicU64, Ordering};

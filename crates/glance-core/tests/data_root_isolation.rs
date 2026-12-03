@@ -60,6 +60,7 @@ fn the_production_bundle_keeps_every_existing_path() {
     assert_eq!(root.drop_cache_dir(), drop_cache_path_for_home(home));
 }
 
+// REG-101: see docs/regressions.md
 #[test]
 fn every_non_production_identity_resolves_somewhere_else() {
     let home = Path::new("/Users/example");
@@ -131,6 +132,7 @@ fn a_hostile_bundle_id_cannot_escape_application_support() {
     );
 }
 
+// REG-100: see docs/regressions.md
 #[test]
 fn an_explicit_data_dir_wins_for_harnesses() {
     let home = Path::new("/Users/example");
@@ -181,6 +183,7 @@ fn the_data_dir_environment_variable_is_the_documented_override() {
     assert_eq!(DATA_DIR_ENV, "GLANCE_DATA_DIR");
 }
 
+// REG-100: see docs/regressions.md
 #[test]
 fn a_dev_build_writing_config_never_touches_the_production_file() {
     let home = TempDir::new("headless-home");
@@ -214,6 +217,7 @@ fn a_dev_build_writing_config_never_touches_the_production_file() {
     assert_ne!(dev_store.path(), production_path.as_path());
 }
 
+// REG-100: see docs/regressions.md
 #[test]
 fn a_dev_build_never_creates_the_production_data_directory() {
     let home = TempDir::new("headless-absent");

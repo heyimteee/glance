@@ -4,6 +4,7 @@
 //! Metal device and no Rune view), and torn down on close so every view, observer and timer is
 //! released. [`glance_core::settings::SettingsSession`] remains the only state/action bridge.
 
+// REG-072, REG-076: see docs/regressions.md
 pub mod ca_trace;
 pub mod gate;
 mod pages;

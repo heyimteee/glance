@@ -66,6 +66,7 @@ fn v1_memory_ceilings_match_spec_and_classify_budget_health() {
     assert_eq!(over.budget_health(), BudgetHealth::OverBudget);
 }
 
+// REG-124: see docs/regressions.md
 #[test]
 fn settings_open_budget_rates_a_deep_dormant_settings_footprint_healthy() {
     let settings = MemoryTelemetry {
@@ -384,6 +385,7 @@ fn settled_gate_stage_rejects_early_short_and_moving_readings() {
     assert_eq!(missing.transient_release_mb(), 0.0);
 }
 
+// REG-092: see docs/regressions.md
 #[test]
 fn release_gate_distinguishes_a_transient_settings_spike_from_a_stable_overage() {
     let passing = ReleaseGateMetrics {
@@ -510,6 +512,7 @@ fn release_gate_distinguishes_a_transient_settings_spike_from_a_stable_overage()
     );
 }
 
+// REG-094: see docs/regressions.md
 #[test]
 fn expanded_stage_uses_the_late_plateau_and_keeps_the_46_mb_ceiling() {
     // Fresh host evidence: the 9.4 s expanded sample reads 56.17 MB while the first-surface
@@ -598,6 +601,7 @@ fn expanded_stage_uses_the_late_plateau_and_keeps_the_46_mb_ceiling() {
     );
 }
 
+// REG-094: see docs/regressions.md
 #[test]
 fn stage_peak_tracks_peak_time_transient_area_and_time_above_settled() {
     let samples = [
