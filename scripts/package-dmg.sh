@@ -3,11 +3,11 @@
 set -euo pipefail
 
 # Packages dist/Glance.app into a compressed, read-only macOS installer disk image
-# (`dist/Glance-v1.3.2-arm64.dmg`) with an Applications symlink and custom volume icon,
+# (`dist/Glance-v1.3.3-arm64.dmg`) with an Applications symlink and custom volume icon,
 # verifies integrity + mounted code signature, and copies to ~/Downloads/.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="1.3.2"
+VERSION="1.3.3"
 APP_NAME="Glance"
 VOL_NAME="${APP_NAME} ${VERSION}"
 DIST_DIR="${ROOT_DIR}/dist"

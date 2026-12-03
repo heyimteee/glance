@@ -108,7 +108,7 @@ pub fn unaccounted_delta_text(kb: i64, narrow: bool) -> String {
 }
 
 /// Displayed application version; the release bump and this label move together.
-pub const APP_VERSION_LABEL: &str = "1.3.2";
+pub const APP_VERSION_LABEL: &str = "1.3.3";
 
 /// Callback type for the host bridge that applies [`SettingsAction`]s.
 pub type SettingsActionSink = Arc<dyn Fn(SettingsAction) + Send + Sync>;

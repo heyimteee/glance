@@ -6,7 +6,7 @@ set -euo pipefail
 # required macOS 14+ TCC usage descriptions.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="1.3.2"
+VERSION="1.3.3"
 APP_NAME="${GLANCE_APP_NAME:-Glance}"
 BUNDLE_ID="${GLANCE_BUNDLE_ID:-com.heyimteee.glance}"
 DIST_DIR="${ROOT_DIR}/dist"
