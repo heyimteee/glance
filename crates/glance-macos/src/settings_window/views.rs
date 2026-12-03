@@ -16,14 +16,14 @@ use objc2::{
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSBezierPath, NSBitmapImageFileType, NSBitmapImageRep,
     NSBox, NSBoxType, NSButton, NSButtonType, NSColor, NSControlStateValueOff,
-    NSControlStateValueOn, NSFocusRingType, NSFontAttributeName, NSForegroundColorAttributeName,
-    NSImage, NSImageScaling, NSImageView, NSKernAttributeName, NSLayoutAttribute,
-    NSLayoutConstraintOrientation, NSLayoutPriorityDefaultHigh, NSLayoutPriorityDefaultLow,
-    NSLayoutPriorityRequired, NSLineBreakMode, NSPopUpButton, NSScrollView, NSSegmentStyle,
-    NSSegmentSwitchTracking, NSSegmentedControl, NSSlider, NSStackView, NSStackViewDistribution,
-    NSTableRowView, NSTableView, NSTextField, NSTitlePosition, NSTrackingArea,
-    NSTrackingAreaOptions, NSUserInterfaceLayoutOrientation, NSView,
-    NSViewBoundsDidChangeNotification, NSWindowStyleMask,
+    NSControlStateValueOn, NSEvent, NSFocusRingType, NSFontAttributeName,
+    NSForegroundColorAttributeName, NSImage, NSImageScaling, NSImageView, NSKernAttributeName,
+    NSLayoutAttribute, NSLayoutConstraintOrientation, NSLayoutPriorityDefaultHigh,
+    NSLayoutPriorityDefaultLow, NSLayoutPriorityRequired, NSLineBreakMode, NSPopUpButton,
+    NSScrollView, NSSegmentStyle, NSSegmentSwitchTracking, NSSegmentedControl, NSSlider,
+    NSStackView, NSStackViewDistribution, NSTableRowView, NSTableView, NSTextField,
+    NSTitlePosition, NSTrackingArea, NSTrackingAreaOptions, NSUserInterfaceLayoutOrientation,
+    NSView, NSViewBoundsDidChangeNotification, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
@@ -719,6 +719,17 @@ define_class!(
             crate::objc_guard::guarded("accepts_first_responder", false, || true)
         }
 
+        #[unsafe(method(mouseDown:))]
+        fn toggle_mouse_down(&self, event: &NSEvent) {
+            crate::objc_guard::guarded_void("toggle_mouse_down", || {
+                // SAFETY: Forwarding the same event to NSButton's tracking path. Without this
+                // override, a first-open click delivered through -[NSWindow sendEvent:] never
+                // reaches NSButton's cell tracking and the action is silently dropped
+                // (REG-154; the #84 native redesign dropped the v1.3.0 REG-065 fix).
+                let _: () = unsafe { msg_send![super(self), mouseDown: event] };
+            });
+        }
+
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn appearance_changed(&self) {
             crate::objc_guard::guarded_void("appearance_changed", || {
@@ -797,6 +808,15 @@ define_class!(
     unsafe impl NSObjectProtocol for FocusButtonView {}
 
     impl FocusButtonView {
+        #[unsafe(method(mouseDown:))]
+        fn focus_button_mouse_down(&self, event: &NSEvent) {
+            crate::objc_guard::guarded_void("focus_button_mouse_down", || {
+                // SAFETY: Forwarding the same event to NSButton's tracking path; see the
+                // ToggleView override for why the first-open click needs it (REG-154).
+                let _: () = unsafe { msg_send![super(self), mouseDown: event] };
+            });
+        }
+
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
             crate::objc_guard::guarded("accepts_first_responder", false, || true)

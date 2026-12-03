@@ -4,7 +4,10 @@
 //! the actual "Settings…" menu item while menu tracking is active, then clicks a sidebar row and
 //! a control with synthesized events. Set `GLANCE_COLD_ACTIVE=1` to exercise the active-app path.
 
-// REG-065, REG-069, REG-077: see docs/regressions.md
+// REG-065, REG-069, REG-077, REG-154: see docs/regressions.md
+// REG-154: the #84 native redesign dropped the NSButton `mouseDown:` forwarding that the
+// v1.3.0 cold-open fix added, so the first click on Auto-Switch Display was dead. This test's
+// control probe is the regression: it must toggle through the real window event path.
 #[cfg(target_os = "macos")]
 fn main() {
     use std::path::PathBuf;
