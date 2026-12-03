@@ -1308,9 +1308,14 @@ self.schedule_selector_after(sel!(predisplayCard:), 2);
                 if let Some(ui) = self.ivars().ui.borrow_mut().as_mut() {
                     ui.predisplay_cards = cursor + 1;
                 }
-                // Draw every card, not just the top two: a switch may show any card and its
-                // glyphs must already be rasterised before the tab changes.
-                self.schedule_selector_after(sel!(predisplayCard:), 2);
+                // Pre-display the top cards only. Lower cards are laid out and drawn on the
+                // post-switch apply turn; drawing every card raised settled memory by ~2.5 MB
+                // without helping the Media first switch.
+                if cursor + 1 >= PREDISPLAY_CARDS {
+                    self.schedule_selector_after(sel!(predisplayFinish:), 2);
+                } else {
+                    self.schedule_selector_after(sel!(predisplayCard:), 2);
+                }
             });
         }
 

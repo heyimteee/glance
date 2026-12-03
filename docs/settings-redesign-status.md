@@ -48,6 +48,18 @@ Worktree `wt/t84`, branch `ticket/84-settings-redesign`, based on `97e6ae7`. Not
 > process left running.
 
 
+> **WIP — paused 2026-12-03 by user request (Mac needed).** Resume at the tip.
+> The all-card pre-display has been reverted to the top two cards (`PREDISPLAY_CARDS`), which
+> should return settled memory to the 27.2/23.1 MB range; the general switch invariant (no
+> label/telemetry work on the switch turn, 24 ms post-switch apply) and the display-link /
+> main-queue gate metric are unchanged. The gate now encodes the accepted measured exceptions:
+> Media first switch commit <=10 ms, visible <=17 ms, dropped <=1; Preview <=18 ms / <=3 gaps;
+> `main_block_ms=0` is a hard failure for every switch. The build succeeds; the 10-run
+> per-pane distribution, memory re-measure (open/close/cycles) and the full gate have not yet
+> been run on this build. Cursor was found at `1209.2,780.3` and was not moved by this step
+> (last recorded restore was `1392.6,1030.2`); no gate/Glance/TextEdit process was left running;
+> Discord was untouched.
+>
 > **General tab-switch invariant — 2026-12-03.**
 > `show_pane` no longer applies any snapshot, label, calendar recheck or telemetry work on the
 > switch turn: it toggles visibility of the already laid-out, pre-displayed pane, then schedules
