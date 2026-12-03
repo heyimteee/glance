@@ -737,6 +737,8 @@ impl NotchDriver for LiveAppDriver {
                 serde_json::json!({ "cmd": "share-cancelled", "id": session_id })
             }
             PlatformEvent::ForceDeepDormant => serde_json::json!({ "cmd": "force-deep-dormant" }),
+            PlatformEvent::SettingsOpened => serde_json::json!({ "cmd": "settings-opened" }),
+            PlatformEvent::SettingsClosed => serde_json::json!({ "cmd": "settings-closed" }),
             PlatformEvent::TimerFired { .. } => return,
             _ => return,
         };

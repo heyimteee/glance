@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod hover_log;
 mod live_e2e;
 
 static RELEASE_GATE_FAILED: AtomicBool = AtomicBool::new(false);
@@ -1274,6 +1275,8 @@ fn open_or_focus_settings_from_overlay(
     let phase_atomic = Arc::clone(live_phase);
     let action_overlay = overlay.clone();
     let close_overlay: OverlayHandle<NotchShellState> = overlay.clone();
+    let focus_overlay: OverlayHandle<NotchShellState> = overlay.clone();
+    let open_fail_overlay: OverlayHandle<NotchShellState> = overlay.clone();
     let open_mode = settings_open_mode();
     overlay.update(move |state, _tx| {
         SETTINGS_REQUEST_MS.store(unix_ms_now(), Ordering::Relaxed);
@@ -1385,6 +1388,20 @@ fn open_or_focus_settings_from_overlay(
             glance_macos::memory::request_malloc_trim(200);
         });
 
+        let focus_handler: Arc<dyn Fn(bool) + Send + Sync> = Arc::new(move |frontmost: bool| {
+            // Frontmost-modal is the hover invariant: keyed Settings suspends the notch wake;
+            // losing key (another app, the menu bar, a sheet closing) re-arms it without
+            // waiting for the window to close.
+            focus_overlay.update(move |state, tx| {
+                let event = if frontmost {
+                    PlatformEvent::SettingsOpened
+                } else {
+                    PlatformEvent::SettingsClosed
+                };
+                let _ = state.dispatch(event, tx);
+            });
+        });
+
         let is_new_window = settings_status(&slot).is_none();
         if is_new_window {
             SETTINGS_WINDOW_GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -1401,6 +1418,7 @@ fn open_or_focus_settings_from_overlay(
             telemetry_sampler,
             light_sampler,
             on_close: close_handler,
+            on_focus_change: focus_handler,
             on_recheck_calendar: Arc::clone(&on_recheck_calendar),
         };
         match glance_macos::settings_window::open_or_focus(
@@ -1420,6 +1438,12 @@ fn open_or_focus_settings_from_overlay(
                 if let Ok(mut guard) = slot.lock() {
                     *guard = None;
                 }
+                // The machine was told Settings opened before the window existed. A failed open
+                // has no window and therefore no close notification: release the suspension now
+                // so hover is not stranded behind a Settings window that never appeared.
+                open_fail_overlay.update(|state, tx| {
+                    let _ = state.dispatch(PlatformEvent::SettingsClosed, tx);
+                });
             }
         }
     });
@@ -1976,6 +2000,11 @@ fn wire_overlay_command_sink(
                 }
             });
         }
+        PlatformCommand::HoverTrace {
+            source,
+            decision,
+            reason,
+        } => hover_log::trace(source, decision, reason),
         PlatformCommand::ScheduleTimer { .. } | PlatformCommand::CancelTimer { .. } => {}
     });
 

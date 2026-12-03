@@ -67,6 +67,8 @@ fn default_config_uses_safe_low_memory_defaults() {
             hover_delay: Duration::from_millis(100),
             leave_delay: Duration::from_millis(300),
             deep_dormant_timeout: Duration::from_secs(60),
+
+            hover_wake_in_fullscreen: true,
         }
     );
     assert_eq!(cfg.deep_dormant_timeout(), Duration::from_secs(60));

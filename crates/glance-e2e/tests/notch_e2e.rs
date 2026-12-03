@@ -42,6 +42,12 @@ fn just_after(driver: &dyn NotchDriver, _deadline: Duration) -> Duration {
     driver.timing_slack() + Duration::from_millis(1)
 }
 
+/// Synthetic hover debounce plus the normal reveal delay, with the live driver's slack.
+fn synthetic_then_hover(driver: &mut dyn NotchDriver) {
+    let delay = Duration::from_millis(120) + HOVER_DELAY + just_after(driver, Duration::ZERO);
+    advance(driver, delay);
+}
+
 #[test]
 fn startup_rests_warm_dormant_with_no_visible_surface_and_asleep_timers() {
     let driver = open_driver();
@@ -554,7 +560,7 @@ fn fullscreen_hides_the_pill_but_a_hover_after_settings_still_opens() {
     driver.dispatch(PlatformEvent::PointerWakeArmed {
         pointer_inside: true,
     });
-    advance(driver.as_mut(), Duration::from_millis(120) + HOVER_DELAY);
+    synthetic_then_hover(driver.as_mut());
     assert_eq!(
         driver.phase(),
         glance_e2e::NotchPhase::ExpandedNotch,
@@ -738,7 +744,7 @@ fn closing_settings_with_the_cursor_parked_in_the_band_still_opens_on_hover() {
     driver.dispatch(PlatformEvent::PointerWakeArmed {
         pointer_inside: true,
     });
-    advance(driver.as_mut(), Duration::from_millis(120) + HOVER_DELAY);
+    synthetic_then_hover(driver.as_mut());
     assert_eq!(driver.phase(), glance_e2e::NotchPhase::ExpandedNotch);
 }
 
@@ -755,7 +761,7 @@ fn a_preview_dismissal_inside_settings_does_not_fence_the_next_hover() {
     driver.dispatch(PlatformEvent::PointerWakeArmed {
         pointer_inside: true,
     });
-    advance(driver.as_mut(), Duration::from_millis(120) + HOVER_DELAY);
+    synthetic_then_hover(driver.as_mut());
     assert_eq!(
         driver.phase(),
         glance_e2e::NotchPhase::ExpandedNotch,

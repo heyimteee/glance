@@ -1216,7 +1216,8 @@ impl NotchShellState {
             | PlatformCommand::QuitApp
             | PlatformCommand::SendMediaCommand { .. }
             | PlatformCommand::SetUniversalMediaRemote { .. }
-            | PlatformCommand::ProbeMediaNowPlaying) => {
+            | PlatformCommand::ProbeMediaNowPlaying
+            | PlatformCommand::HoverTrace { .. }) => {
                 if let Some(sink) = &self.command_sink {
                     sink(other);
                 }

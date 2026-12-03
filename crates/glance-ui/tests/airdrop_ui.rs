@@ -89,6 +89,8 @@ fn airdrop_zone_drop_starts_a_fenced_share_without_staging() {
         hover_delay: Duration::from_millis(100),
         leave_delay: Duration::from_millis(120),
         deep_dormant_timeout: Duration::from_secs(60),
+
+        hover_wake_in_fullscreen: true,
     };
     let (mut rt, commands) = make_runtime(config);
 
@@ -266,6 +268,8 @@ fn airdrop_drop_while_warm_expands_then_shares_through_the_ui_layer() {
             hover_delay: Duration::from_millis(100),
             leave_delay: Duration::from_millis(120),
             deep_dormant_timeout: Duration::from_secs(60),
+
+            hover_wake_in_fullscreen: true,
         },
         NotchGeometry::macbook_pro_default(),
     )
@@ -334,6 +338,8 @@ fn shelf_context_menu_and_quick_actions_invoke_airdrop_and_system_share_with_boo
         hover_delay: Duration::from_millis(100),
         leave_delay: Duration::from_millis(120),
         deep_dormant_timeout: Duration::from_secs(60),
+
+        hover_wake_in_fullscreen: true,
     };
     let (mut rt, commands) = make_runtime(config);
 

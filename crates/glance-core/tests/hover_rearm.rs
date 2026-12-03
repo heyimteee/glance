@@ -1,6 +1,5 @@
 use std::time::Duration;
 
-use glance_core::config::{AppConfig, FullscreenAutoHide};
 use glance_core::display::{DisplayFullscreenState, DisplayGeometry, Rect};
 use glance_core::machine::{NotchConfig, NotchPhase, NotchSession, SYNTHETIC_HOVER_DEBOUNCE};
 use glance_core::platform::{FakePlatform, PlatformCommand, PlatformEvent, TimerKind};
@@ -103,6 +102,10 @@ fn synthetic_entry_is_cancelled_when_the_pointer_leaves_before_the_debounce() {
 #[test]
 fn deliberate_escape_dismissal_requires_a_leave_before_reopening() {
     let mut session = session();
+    // The cursor is parked on the notch when the user opens and dismisses it.
+    session.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: true,
+    });
     session.dispatch(PlatformEvent::ToggleNotch);
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
 
@@ -242,13 +245,16 @@ fn expanding_clears_the_dismissal_fence_and_synthetic_timer() {
 }
 
 #[test]
-fn fullscreen_auto_hide_does_not_synthesize_an_entry_under_a_parked_cursor() {
-    let config = AppConfig {
-        fullscreen_auto_hide: FullscreenAutoHide::AnyApp,
-        ..AppConfig::default()
-    };
-    let mut session =
-        NotchSession::start_with_config(config, FakePlatform::new(vec![macbook_display()]));
+fn fullscreen_policy_can_keep_a_parked_cursor_quiet() {
+    // Opt-out policy: auto-hide keeps the notch quiet under a stationary cursor. A real move
+    // into the band still opens, because that is a deliberate gesture.
+    let mut session = NotchSession::start(
+        NotchConfig {
+            hover_wake_in_fullscreen: false,
+            ..NotchConfig::default()
+        },
+        FakePlatform::new(vec![macbook_display()]),
+    );
     session.dispatch(PlatformEvent::MediaActivityChanged { active: true });
     assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
 
@@ -289,12 +295,68 @@ fn fullscreen_auto_hide_does_not_synthesize_an_entry_under_a_parked_cursor() {
 }
 
 #[test]
+fn fullscreen_default_still_opens_under_a_parked_cursor() {
+    // Shipped policy: full-screen auto-hide hides the automatic pill only. A deliberate hover,
+    // including a parked-cursor re-arm, opens the notch.
+    let mut session = session();
+    session.dispatch(PlatformEvent::FullscreenStateChanged(vec![
+        DisplayFullscreenState {
+            display_uuid: "MACBOOK-UUID".into(),
+            is_fullscreen: true,
+            app_bundle_ids: vec!["com.apple.Safari".into()],
+        },
+    ]));
+    assert!(session.machine().is_fullscreen_auto_hidden());
+
+    session.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: true,
+    });
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::SyntheticHoverEnter)
+            .is_some(),
+        "the default policy synthesizes the parked-cursor hover"
+    );
+}
+
+#[test]
+fn fullscreen_released_warm_shell_prewarms_on_hover() {
+    let mut session = session();
+    session.dispatch(PlatformEvent::FullscreenStateChanged(vec![
+        DisplayFullscreenState {
+            display_uuid: "MACBOOK-UUID".into(),
+            is_fullscreen: true,
+            app_bundle_ids: vec!["com.apple.Safari".into()],
+        },
+    ]));
+    let fired = session
+        .platform_mut()
+        .fire_timer(TimerKind::GpuRelease)
+        .unwrap();
+    session.dispatch(fired);
+    assert!(session.platform().gpu_parked());
+    session.platform_mut().clear_commands();
+
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::PrewarmOverlay),
+        "a deliberate hover must warm the released shell in full screen"
+    );
+}
+
+#[test]
 fn one_hundred_hover_cycles_all_open_and_return_to_dormant_without_stale_state() {
     let mut session = NotchSession::start(
         NotchConfig {
             hover_delay: Duration::from_millis(100),
             leave_delay: Duration::ZERO,
             deep_dormant_timeout: Duration::from_secs(60),
+
+            hover_wake_in_fullscreen: true,
         },
         FakePlatform::new(vec![macbook_display()]),
     );
@@ -338,6 +400,10 @@ fn one_hundred_hover_cycles_all_open_and_return_to_dormant_without_stale_state()
 #[test]
 fn force_deep_dormant_does_not_synthesize_under_a_parked_cursor() {
     let mut session = session();
+    // Model the cursor already parked in the band when the park is requested.
+    session.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: true,
+    });
     session.dispatch(PlatformEvent::ForceDeepDormant);
     assert_eq!(session.machine().phase(), NotchPhase::DeepDormant);
 
@@ -404,6 +470,10 @@ fn compact_outside_rearm_cancels_a_pending_hover_reveal() {
 fn compact_rearm_inside_respects_the_dismissal_fence_until_a_real_leave() {
     let mut session = session();
     session.dispatch(PlatformEvent::MediaActivityChanged { active: true });
+    // The user is hovering the pill when they open and dismiss it.
+    session.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: true,
+    });
     session.dispatch(PlatformEvent::ToggleNotch);
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
 

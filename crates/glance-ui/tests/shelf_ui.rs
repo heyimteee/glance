@@ -189,6 +189,8 @@ fn dropping_files_stages_cards_mounts_pixels_and_deep_dormant_releases_100_perce
         hover_delay: Duration::from_millis(200),
         leave_delay: Duration::from_millis(250),
         deep_dormant_timeout: Duration::from_secs(1),
+
+        hover_wake_in_fullscreen: true,
     };
     let (mut rt, commands) = make_runtime(config);
 
@@ -263,6 +265,8 @@ fn right_click_context_menu_fences_collapse_and_handles_reveal_cancel_and_remove
         hover_delay: Duration::from_millis(100),
         leave_delay: Duration::from_millis(120),
         deep_dormant_timeout: Duration::from_secs(60),
+
+        hover_wake_in_fullscreen: true,
     };
     let (mut rt, commands) = make_runtime(config);
 
@@ -439,6 +443,8 @@ fn staged_shelf_cards_enable_native_drag_out_and_stale_thumbnails_never_allocate
         hover_delay: Duration::from_millis(100),
         leave_delay: Duration::from_millis(120),
         deep_dormant_timeout: Duration::from_secs(60),
+
+        hover_wake_in_fullscreen: true,
     };
     let (mut rt, _) = make_runtime(config);
 

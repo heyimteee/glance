@@ -65,6 +65,11 @@ pub struct NotchConfig {
     pub leave_delay: Duration,
     /// Quiet period in `WarmDormant` before parking the Metal surface in `DeepDormant`.
     pub deep_dormant_timeout: Duration,
+    /// Whether a passive-monitor re-arm may synthesize a hover while any app is full screen on
+    /// the active display. Full-screen auto-hide always hides the *automatic* compact pill; this
+    /// switch only governs the parked-cursor convenience wake. A real pointer crossing opens the
+    /// notch in either policy, because that is a deliberate user gesture, not automatic noise.
+    pub hover_wake_in_fullscreen: bool,
 }
 
 impl Default for NotchConfig {
@@ -73,6 +78,7 @@ impl Default for NotchConfig {
             hover_delay: Duration::from_millis(100),
             leave_delay: Duration::from_millis(300),
             deep_dormant_timeout: Duration::from_secs(60),
+            hover_wake_in_fullscreen: true,
         }
     }
 }
@@ -88,6 +94,19 @@ pub const SYNTHETIC_HOVER_DEBOUNCE: Duration = Duration::from_millis(120);
 /// existing hover delay. The event loop owns the deadline (a Rune timer): no thread or polling
 /// timer is added.
 pub const GPU_RELEASE_DELAY: Duration = Duration::from_secs(3);
+
+/// One hover-wake diagnostic line. Stable tokens only; the app formats and appends the line.
+fn hover_trace(
+    source: &'static str,
+    decision: &'static str,
+    reason: &'static str,
+) -> PlatformCommand {
+    PlatformCommand::HoverTrace {
+        source,
+        decision,
+        reason,
+    }
+}
 
 /// How a Shelf row click changes the ephemeral multi-selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -448,6 +467,35 @@ impl NotchMachine {
         )
     }
 
+    /// One invariant: a user hover may reveal the notch exactly while Settings is not
+    /// frontmost-modal and the active display is available.
+    ///
+    /// Full-screen auto-hide is deliberately not part of this predicate: it suppresses only the
+    /// *automatic* live-activity pill ([`Self::should_show_compact_pill`]). A deliberate hover is
+    /// always a user gesture and must still open.
+    pub fn hover_wake_allowed(&self) -> bool {
+        !self.settings_open && !self.display_suspended
+    }
+
+    /// Why [`Self::hover_wake_allowed`] is false, as a stable token for the hover trace.
+    pub fn hover_wake_block_reason(&self) -> Option<&'static str> {
+        if self.settings_open {
+            Some("settings-open")
+        } else if self.display_suspended {
+            Some("display-suspended")
+        } else {
+            None
+        }
+    }
+
+    /// Whether a parked-cursor monitor re-arm may synthesize a hover. Full-screen auto-hide
+    /// keeps the notch quiet under a stationary cursor unless the policy opts back in; a real
+    /// pointer crossing is unaffected and always opens.
+    fn synthetic_hover_allowed(&self) -> bool {
+        self.hover_wake_allowed()
+            && (self.config.hover_wake_in_fullscreen || !self.is_fullscreen_auto_hidden())
+    }
+
     fn now_playing_bundle_id(&self) -> Option<&str> {
         if !self.media_active {
             return None;
@@ -529,7 +577,57 @@ impl NotchMachine {
     }
 
     /// Applies one [`PlatformEvent`] and returns the ordered inline [`Effects`] to execute.
+    ///
+    /// Every path goes through [`Self::enforce_hover_wake`] so the one hover invariant cannot be
+    /// bypassed by an individual transition.
     pub fn handle(&mut self, event: PlatformEvent) -> Effects<PlatformCommand> {
+        let effects = self.dispatch_event(event);
+        self.enforce_hover_wake(effects)
+    }
+
+    /// One invariant: while Settings is frontmost-modal or the display is suspended, no command
+    /// path may arm the passive hover wake. Paths that legitimately want it (deep park, media
+    /// entering the pill, a display reconnect) still express intent; this gate makes the
+    /// suspension structural instead of relying on each transition remembering it.
+    fn enforce_hover_wake(&self, effects: Effects<PlatformCommand>) -> Effects<PlatformCommand> {
+        let mut normalized = Effects::none();
+        for effect in effects {
+            match effect {
+                PlatformCommand::SetPassiveEdgeMonitor { enabled } => {
+                    let enabled = enabled && self.hover_wake_allowed();
+                    let decision = if enabled { "arm" } else { "disarm" };
+                    normalized.push(hover_trace(
+                        "monitor",
+                        decision,
+                        self.monitor_reason(enabled),
+                    ));
+                    normalized.push(PlatformCommand::SetPassiveEdgeMonitor { enabled });
+                }
+                other => normalized.push(other),
+            }
+        }
+        normalized
+    }
+
+    /// Why the passive monitor is being armed or disarmed, as a stable trace token.
+    fn monitor_reason(&self, enabled: bool) -> &'static str {
+        if self.settings_open {
+            "settings-open"
+        } else if self.display_suspended {
+            "display-suspended"
+        } else if enabled {
+            match self.phase {
+                NotchPhase::WarmDormant => "warm-dormant",
+                NotchPhase::DeepDormant => "deep-dormant",
+                NotchPhase::CompactPill => "compact-pill",
+                NotchPhase::ExpandedNotch => "expanded",
+            }
+        } else {
+            "expanded"
+        }
+    }
+
+    fn dispatch_event(&mut self, event: PlatformEvent) -> Effects<PlatformCommand> {
         match event {
             PlatformEvent::DisplaysChanged(displays) => self.on_displays_changed(displays),
             PlatformEvent::ActiveDisplayChanged { display_uuid } => {
@@ -896,6 +994,15 @@ impl NotchMachine {
     }
 
     fn on_pointer_wake_armed(&mut self, pointer_inside: bool) -> Effects<PlatformCommand> {
+        // A monitor re-arm while Settings is frontmost-modal or the display is gone is stale:
+        // the native monitor is not armed in that state, and no hover may start behind Settings.
+        if !self.hover_wake_allowed() {
+            return Effects::one(hover_trace(
+                "armed",
+                "suppress",
+                self.hover_wake_block_reason().unwrap_or("hover-suspended"),
+            ));
+        }
         self.pointer_inside = pointer_inside;
         let mut effects = self.cancel_synthetic_hover();
         if pointer_inside && self.phase == NotchPhase::CompactPill && !self.dismissed {
@@ -905,6 +1012,7 @@ impl NotchMachine {
             // deliberate dismissal fences this synthetic entry exactly like a real entry; the
             // outside branch below clears the fence once the cursor has genuinely left.
             self.hovered = true;
+            effects.push(hover_trace("armed", "arm", "compact-pill-parked"));
             if self.config.hover_delay.is_zero() {
                 effects.extend(self.expand());
             } else {
@@ -917,6 +1025,7 @@ impl NotchMachine {
             // normal collapse grace. Otherwise the chord would outlive real pointer presence.
             if self.phase == NotchPhase::ExpandedNotch {
                 self.hovered = false;
+                effects.push(hover_trace("armed", "disarm", "pointer-outside"));
                 effects.extend(self.sync_shelf_paste_shortcut());
                 effects.extend(self.maybe_schedule_collapse());
                 return effects;
@@ -933,20 +1042,34 @@ impl NotchMachine {
             // The cursor was outside when tracking resumed, so there is nothing to leave; a
             // surface warmed for an entry the monitor missed must not stay hidden-but-live.
             self.dismissed = false;
+            effects.push(hover_trace("armed", "disarm", "pointer-outside"));
             effects.extend(self.park_prewarmed_surface());
             effects.extend(self.sync_shelf_paste_shortcut());
             return effects;
         }
-        if self.dismissed
-            || self.hovered
-            || self.drop.is_active()
-            || self.display_suspended
-            || self.is_fullscreen_auto_hidden()
-            || !self.phase.is_dormant()
-        {
+        if self.dismissed || self.hovered || self.drop.is_active() || !self.phase.is_dormant() {
+            effects.push(hover_trace(
+                "armed",
+                "suppress",
+                if self.dismissed {
+                    "dismissal-fence"
+                } else if self.hovered {
+                    "already-hovered"
+                } else if self.drop.is_active() {
+                    "drop-active"
+                } else {
+                    "not-dormant"
+                },
+            ));
             effects.extend(self.sync_shelf_paste_shortcut());
             return effects;
         }
+        if !self.synthetic_hover_allowed() {
+            effects.push(hover_trace("armed", "suppress", "fullscreen-auto-hide"));
+            effects.extend(self.sync_shelf_paste_shortcut());
+            return effects;
+        }
+        effects.push(hover_trace("armed", "arm", "parked-cursor"));
         // A parked cursor synthesizes an entry after a short debounce; warm the surface now so
         // that debounce overlaps surface creation rather than following it.
         effects.extend(self.cancel_gpu_release());
@@ -961,7 +1084,7 @@ impl NotchMachine {
 
     fn on_pointer_entered(&mut self) -> Effects<PlatformCommand> {
         if self.settings_open {
-            return Effects::none();
+            return Effects::one(hover_trace("pointer", "suppress", "settings-open"));
         }
         self.pointer_inside = true;
         let mut effects = self.cancel_synthetic_hover();
@@ -969,10 +1092,31 @@ impl NotchMachine {
             effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::Regions));
         }
         if self.display_suspended || self.dismissed || self.hovered {
+            effects.push(hover_trace(
+                "pointer",
+                "suppress",
+                if self.display_suspended {
+                    "display-suspended"
+                } else if self.dismissed {
+                    "dismissal-fence"
+                } else {
+                    "already-hovered"
+                },
+            ));
             effects.extend(self.sync_shelf_paste_shortcut());
             return effects;
         }
         self.hovered = true;
+        effects.push(hover_trace(
+            "pointer",
+            "arm",
+            match self.phase {
+                NotchPhase::WarmDormant => "warm-dormant",
+                NotchPhase::DeepDormant => "deep-dormant",
+                NotchPhase::CompactPill => "compact-pill",
+                NotchPhase::ExpandedNotch => "expanded",
+            },
+        ));
         effects.extend(match self.phase {
             NotchPhase::WarmDormant => {
                 let mut e = self.cancel_deep_dormant();
@@ -1031,6 +1175,7 @@ impl NotchMachine {
             return effects;
         }
         self.hovered = false;
+        effects.push(hover_trace("pointer", "disarm", "pointer-left"));
         effects.extend(match self.phase {
             NotchPhase::WarmDormant => {
                 let mut e = self.cancel_hover_enter();
@@ -1221,7 +1366,11 @@ impl NotchMachine {
             NotchPhase::ExpandedNotch => {
                 self.hovered = false;
                 self.drop.clear();
-                self.dismissed = true;
+                // The dismissal fence exists to stop a cursor that is still parked on the
+                // notch from reopening it. A dismiss from the menu bar or a keyboard shortcut
+                // with the pointer elsewhere is followed by a deliberate move into the band,
+                // so it must not set a fence the machine cannot observe leaving.
+                self.dismissed = self.pointer_inside;
                 let mut effects = self.share.cancel_active();
                 effects.extend(self.collapse_from_expanded());
                 effects
@@ -1234,7 +1383,7 @@ impl NotchMachine {
             NotchPhase::ExpandedNotch => {
                 self.hovered = false;
                 self.drop.clear();
-                self.dismissed = true;
+                self.dismissed = self.pointer_inside;
                 let mut effects = self.share.cancel_active();
                 effects.extend(self.collapse_from_expanded());
                 effects
@@ -1614,7 +1763,9 @@ impl NotchMachine {
 
     fn on_force_deep_dormant(&mut self) -> Effects<PlatformCommand> {
         self.hovered = false;
-        self.dismissed = true;
+        // Same rule as an explicit dismiss: only a pointer that is still on the notch needs a
+        // fence. "Park now" runs from Settings, where the cursor is over the Settings window.
+        self.dismissed = self.pointer_inside;
         self.drop.clear();
         self.pending_airdrop_drop = None;
         self.close_fenced = false;
@@ -1682,6 +1833,9 @@ impl NotchMachine {
             return Effects::none();
         }
         self.settings_open = false;
+        // The notch could not be interacted with while Settings was frontmost, so a fence set
+        // by Preview or "Park now" inside Settings is stale: the next deliberate hover opens.
+        self.dismissed = false;
         let mut effects = self.park_prewarmed_surface();
         if !self.display_suspended {
             effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: true });
@@ -1832,7 +1986,16 @@ impl NotchMachine {
                     self.pending_synthetic_hover = None;
                     self.on_pointer_entered()
                 } else {
-                    Effects::none()
+                    let reason = if self.dismissed {
+                        "dismissal-fence"
+                    } else if self.hovered {
+                        "already-hovered"
+                    } else if self.phase.is_expanded() {
+                        "expanded"
+                    } else {
+                        "stale"
+                    };
+                    Effects::one(hover_trace("synthetic", "suppress", reason))
                 }
             }
             TimerKind::HoverLeave => {
@@ -2089,15 +2252,18 @@ impl NotchMachine {
     /// debounce already provides lead time even when the hover delay is zero.
     fn prewarm_for_wake(&mut self, require_hover_delay: bool) -> Effects<PlatformCommand> {
         // Settings is frontmost: no hover wake is armed, and an in-flight one must not
-        // recreate the device behind it.
-        if self.settings_open {
-            return Effects::none();
-        }
+        // recreate the device behind it. Full-screen auto-hide is not consulted: it suppresses
+        // only the automatic pill, while a deliberate hover must still get a live surface.
+        let Some(block_reason) = self.hover_wake_block_reason() else {
+            return self.prewarm_for_wake_surface(require_hover_delay);
+        };
+        Effects::one(hover_trace("prewarm", "suppress", block_reason))
+    }
+
+    fn prewarm_for_wake_surface(&mut self, require_hover_delay: bool) -> Effects<PlatformCommand> {
         let released_warm = self.phase == NotchPhase::WarmDormant && self.gpu_released;
         if (self.phase != NotchPhase::DeepDormant && !released_warm)
             || self.prewarmed_surface
-            || self.display_suspended
-            || self.is_fullscreen_auto_hidden()
             || (require_hover_delay && self.config.hover_delay.is_zero())
         {
             return Effects::none();
@@ -2105,6 +2271,7 @@ impl NotchMachine {
         self.prewarmed_surface = true;
         self.gpu_released = false;
         let mut effects = self.cancel_gpu_release();
+        effects.push(hover_trace("prewarm", "arm", "reveal"));
         if released_warm {
             // A released warm shell has no surface. Create it at the expanded canvas during
             // the hover delay so the grow's first frame does not also have to reconfigure a

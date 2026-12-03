@@ -463,6 +463,8 @@ fn hovering_from_warm_dormant_cancels_deep_dormant_fences_stale_attempts_and_rea
         hover_delay: Duration::from_millis(220),
         leave_delay: Duration::from_millis(300),
         deep_dormant_timeout: Duration::from_secs(60),
+
+        hover_wake_in_fullscreen: true,
     };
     let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
     let (stale_deep_attempt, _) = session
@@ -549,6 +551,8 @@ fn clicking_the_shelf_tab_is_the_only_notch_key_request() {
         hover_delay: Duration::ZERO,
         leave_delay: Duration::from_millis(300),
         deep_dormant_timeout: Duration::from_secs(60),
+
+        hover_wake_in_fullscreen: true,
     };
     let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
     session.dispatch(PlatformEvent::PointerEnteredNotch);
@@ -596,6 +600,8 @@ fn collapsing_the_notch_releases_the_keys() {
         hover_delay: Duration::ZERO,
         leave_delay: Duration::ZERO,
         deep_dormant_timeout: Duration::from_secs(60),
+
+        hover_wake_in_fullscreen: true,
     };
     let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
     session.dispatch(PlatformEvent::PointerEnteredNotch);
@@ -635,6 +641,8 @@ fn collapsing_to_the_compact_pill_releases_the_keys() {
         hover_delay: Duration::ZERO,
         leave_delay: Duration::ZERO,
         deep_dormant_timeout: Duration::from_secs(60),
+
+        hover_wake_in_fullscreen: true,
     };
     let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
     session.dispatch(PlatformEvent::PointerEnteredNotch);
@@ -659,6 +667,8 @@ fn hovering_from_deep_dormant_prewarms_then_parks_on_brief_brush_and_wakes_after
         hover_delay: Duration::from_millis(200),
         leave_delay: Duration::from_millis(250),
         deep_dormant_timeout: Duration::from_secs(30),
+
+        hover_wake_in_fullscreen: true,
     };
     let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
     let deep = session
@@ -712,6 +722,8 @@ fn file_drag_entry_wakes_immediately_onto_shelf_from_warm_or_deep_dormant_and_bl
         hover_delay: Duration::from_millis(250),
         leave_delay: Duration::from_millis(300),
         deep_dormant_timeout: Duration::from_secs(60),
+
+        hover_wake_in_fullscreen: true,
     };
     let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
     let deep = session
@@ -759,6 +771,8 @@ fn media_and_battery_live_activities_wake_to_compact_pill_and_return_to_warm_dor
             hover_delay: Duration::ZERO,
             leave_delay: Duration::ZERO,
             deep_dormant_timeout: Duration::from_secs(60),
+
+            hover_wake_in_fullscreen: true,
         },
         FakePlatform::new(vec![macbook_display()]),
     );
@@ -812,6 +826,8 @@ fn close_fence_blocks_auto_collapse_until_released_and_escape_or_toggle_still_di
             hover_delay: Duration::ZERO,
             leave_delay: Duration::from_millis(300),
             deep_dormant_timeout: Duration::from_secs(60),
+
+            hover_wake_in_fullscreen: true,
         },
         FakePlatform::new(vec![macbook_display()]),
     );
@@ -858,6 +874,8 @@ fn force_deep_dormant_immediately_parks_gpu_trims_caches_and_zero_timeout_skips_
             hover_delay: Duration::ZERO,
             leave_delay: Duration::ZERO,
             deep_dormant_timeout: Duration::ZERO,
+
+            hover_wake_in_fullscreen: true,
         },
         FakePlatform::new(vec![macbook_display()]),
     );
@@ -952,6 +970,8 @@ fn exhaustive_event_walk_maintains_zero_illegal_states_and_strict_platform_invar
             hover_delay: Duration::from_millis(200),
             leave_delay: Duration::from_millis(250),
             deep_dormant_timeout: Duration::from_secs(60),
+
+            hover_wake_in_fullscreen: true,
         },
         FakePlatform::new(vec![macbook_display()]),
     );

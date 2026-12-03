@@ -30,6 +30,8 @@ fn make_runtime(
             hover_delay: Duration::ZERO,
             leave_delay: Duration::ZERO,
             deep_dormant_timeout: Duration::from_secs(60),
+
+            hover_wake_in_fullscreen: true,
         },
         NotchGeometry::macbook_pro_default(),
     )
