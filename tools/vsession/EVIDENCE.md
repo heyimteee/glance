@@ -93,3 +93,51 @@ fidelity fix, not a product change; v1.3.3 is not blocked.
 
 Activation canary: copied app binary selector string `activateIgnoringOtherApps:` → `activate`
 (2 references), bundle id changed, re-signed; fixed PASS, canary FAIL. REG-155/REG-156 remain.
+
+## (A) Fidelity guard redesign — visible reference (2026-12-04)
+
+The old guard compared hidden-full vs hidden-minimal; both shared the hidden level, so it passed
+while the spring was frozen. New guard: `scripts/vsession-fidelity.sh` (visible minimal reference
+vs hidden full candidate) compares decisions, regions, geometry and timing. It refuses to run
+unless `HIDIdleTime > 600 s`; the away bundle invokes it. Hidden all-vs-minimal is now
+`scripts/vsession-hidden-consistency.sh` and is explicitly **not** called fidelity. The gate
+reports `PASS (hidden tier; visible fidelity pending an away window)`.
+
+Hidden timing with the override (wake trace + pacing, 3 trials): first frame/content 106–109 ms,
+shell settle 476–481 ms, ~96–103 fps presents (p50 ~9 ms); the earlier 1.47 s was full-region
+polling, not first content. The visible reference must confirm the spring/region timing. If it is
+materially faster, timing-sensitive assertions are declared hidden-out-of-scope and remain in the
+visible/real tier; hidden keeps functional parity. Raw: `evidence/hidden-timing-2026-12-04.txt`.
+
+## (B) Phase B hidden-safe coverage / tier map
+
+- **Scroll:** `settings-scroll` is implemented as a probe (gear path, routed scroll, in-process
+  `NSScrollView` state). It is not in the gate: the Memory page has only ~4 pt of overflow and the
+  hidden gear-path page offset stayed 0 despite the scroll events routing to the Settings window
+  (`raw_to_local` type 22). Real-tier-only; reason in `TIERS.md`.
+- **Right-click/context menu:** a seeded Shelf text item, right-click at its tile: the right
+  button reaches the panel (`buttons=2` in the Rune trace), but no popup window/menu appears and
+  the item is unchanged. Real-tier-only (Rune `PopupMenu`/AppKit menu tracking). Evidence in
+  `TIERS.md`.
+- **Text input/IME:** the notch and Settings have no editable text surface (labels are
+  `NSTextField` labels); the only text path is the system `Cmd+V` Shelf paste. Not applicable.
+- **Drag/drop:** in-app drag starts an `NSDraggingSession`; Finder→Shelf belongs to Finder's
+  process. Both are real-tier-only (`crates/glance-macos/src/drop.rs` is the receiver).
+- **Global hotkey:** Carbon `RegisterEventHotKey` (`crates/glance-ui/src/hotkey.rs`); system-owned
+  dispatch, invisible to the hidden virtual-focus model. Real-tier-only.
+
+## (C) 100-run hidden soak
+
+`scripts/vsession-soak.sh` alternates 50 fresh matrices (four separate sessions) and 50 chained
+matrices (one session), 30 checks each, 100 runs total. It stops every session, keeps Discord
+front, and reports flake runs/check ids. Result: **100 runs (50 fresh matrices + 50 chained), 3,000 checks, 0 flakes**. Raw:
+`tools/vsession/evidence/soak-100-2026-12-04.txt`. Hidden gate PASS:
+`tools/vsession/evidence/gate-hidden-tier-2026-12-04.txt`.
+
+## (D) Away-window bundle
+
+`scripts/vsession-away-bundle.sh` (one command, target <=25 min): visible oracle sweep, visible
+vs hidden fidelity, hidden chained reference, real-cursor current build (10 runs), REG-154 on
+453e07b (clone/build or `GLANCE_453E07B_APP`), and the hidden-vs-visible timing/RSS table. It
+enforces idle >600 s, Discord front, no current session, test bundle id, and aborts on returning
+input. Not run while the user is present.

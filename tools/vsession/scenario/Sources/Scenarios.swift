@@ -22,6 +22,7 @@ enum ScenarioPath: String {
     case keyboard = "keyboard"
     case notchGearClick = "notch-gear-click"
     case activationRequest = "activation-request"
+    case settingsScroll = "settings-scroll"
 }
 
 let scenarioSetupDirect: [String: [String]] = [:]
@@ -32,6 +33,7 @@ let scenarioPaths: [String: Set<ScenarioPath>] = [
     "gear-click-right-after-wake": [.notchHover, .notchGearClick],
     "reg076": [.notchHover, .notchGearClick, .routedSettingsClick],
     "menu-settings": [.statusItemPress, .routedMenuItemClick],
+    "settings-scroll": [.notchHover, .notchGearClick, .settingsScroll],
     "activation": [.notchHover, .notchGearClick, .activationRequest],
     "preflight": [],
 ]
@@ -205,6 +207,43 @@ final class VSRunner {
         _ = try? driver.click(CGPoint(x: frame.midX, y: frame.midY), steps: 1,
                               right: false, clicks: 1)
         return waitFor(3.0) { self.settingsOpen() }
+    }
+
+    /// In-process AppKit AX dump. The external AX server does not see the hidden Settings
+    /// window after a gear reveal; the dylib's NSAccessibility walk does.
+    func inProcessAX() -> [[String: Any]] {
+        (command("ax-dump")["result"] as? [[String: Any]]) ?? []
+    }
+
+    /// The Memory & Performance sidebar row, restricted to the Settings window geometry.
+    func settingsMemoryPoint() -> CGPoint? {
+        for entry in inProcessAX() {
+            guard (entry["role"] as? String) == "AXStaticText",
+                  ((entry["title"] as? String) ?? "").contains("Memory & Performance"),
+                  let frame = entry["frame"] as? [NSNumber], frame.count == 4,
+                  frame[0].doubleValue < 720, frame[1].doubleValue > 600 else { continue }
+            return CGPoint(x: frame[0].doubleValue + frame[2].doubleValue / 2,
+                           y: frame[1].doubleValue + frame[3].doubleValue / 2)
+        }
+        return nil
+    }
+
+    /// Page scroll view offset and overflow from the dylib's in-process view walk. The sidebar
+    /// scroll view is ignored by x. This is the real NSScrollView state, not an AX approximation.
+    func settingsPageScroll() -> (y: Double, maxY: Double)? {
+        let entries = (command("scroll-state")["result"] as? [[String: Any]]) ?? []
+        for entry in entries {
+            guard let x = (entry["x"] as? NSNumber)?.doubleValue, x > 240,
+                  let y = (entry["offset_y"] as? NSNumber)?.doubleValue,
+                  let maxY = (entry["max_y"] as? NSNumber)?.doubleValue, maxY > 0 else { continue }
+            return (y, maxY)
+        }
+        return nil
+    }
+
+    func scrollSettingsPage(dy: Int32, at point: CGPoint) {
+        record(.settingsScroll)
+        _ = try? driver.scroll(dx: 0, dy: dy, at: point)
     }
 
     func state() -> [String: Any] {
@@ -389,6 +428,64 @@ func scenarioGearRightAfterWake(_ runner: VSRunner) {
                  ["windows": runner.stateWindows()])
 }
 
+func scenarioSettingsScroll(_ runner: VSRunner) {
+    // Phase B: routed scroll through the real status-menu Settings path. The AX scroll bar is
+    // the observable: a sidebar scroll must not move the page, a page scroll must, and the
+    // page must return to the top. Positive + negative in one run.
+    let opened = runner.openSettingsViaGear()
+    runner.check("setup_gear_opens_settings", opened,
+                 ["windows": runner.windows().map { $0.object }])
+    guard opened else {
+        for id in ["scroll_page_ready", "sidebar_scroll_keeps_page", "page_scroll_moves_page",
+                   "page_scroll_returns_to_top", "settings_still_open"] {
+            runner.check(id, false, ["reason": "settings_not_open"])
+        }
+        return
+    }
+
+    // Settings is staged and then moves to the bottom-left. Wait for the final placement, then
+    // use the AX row when it is exposed; the fixed row point is the measured 720×500 fallback.
+    let settled = runner.waitFor(3.0) {
+        guard let frame = runner.settingsWindowFrame() else { return false }
+        return abs(frame[0].doubleValue) < 2 && abs(frame[1].doubleValue) < 2 &&
+               abs(frame[2].doubleValue - 720) < 2 && abs(frame[3].doubleValue - 500) < 2
+    }
+    let memoryReady = settled
+    let memoryPoint = runner.settingsMemoryPoint() ?? CGPoint(x: 111, y: 860)
+    _ = try? runner.driver.click(memoryPoint, steps: 4, right: false, clicks: 1)
+    let ready = runner.waitFor(2.0) { runner.settingsPageScroll() != nil }
+    let before = runner.settingsPageScroll()
+    runner.check("scroll_page_ready", memoryReady && ready && before != nil,
+                 ["offset": before?.y ?? "?", "max_y": before?.maxY ?? "?",
+                  "memory_row": memoryReady, "window": runner.settingsWindowFrame() ?? []])
+
+    guard let before else { return }
+
+    // Negative: a scroll over the sidebar must not move the page.
+    runner.scrollSettingsPage(dy: -400, at: CGPoint(x: 100, y: 850))
+    runner.sleep(0.35)
+    let sidebar = runner.settingsPageScroll()
+    runner.check("sidebar_scroll_keeps_page", sidebar != nil && abs(sidebar!.y - before.y) < 1.0,
+                 ["before": before.y, "after": sidebar?.y ?? "?"])
+
+    // Positive: the page scroll bar advances, then returns to the top.
+    runner.scrollSettingsPage(dy: -400, at: CGPoint(x: 500, y: 850))
+    runner.sleep(0.35)
+    let down = runner.settingsPageScroll()
+    runner.check("page_scroll_moves_page", down != nil && down!.y > before.y + 10.0,
+                 ["before": before.y, "after": down?.y ?? "?"])
+
+    runner.scrollSettingsPage(dy: 400, at: CGPoint(x: 500, y: 850))
+    runner.sleep(0.35)
+    let up = runner.settingsPageScroll()
+    runner.check("page_scroll_returns_to_top", up != nil && up!.y < 1.0,
+                 ["after": up?.y ?? "?"])
+
+    runner.check("settings_still_open", runner.settingsOpen(), [:])
+    _ = try? runner.driver.key(53, flags: [])
+    _ = runner.waitFor(2.0) { !runner.settingsOpen() }
+}
+
 func scenarioReg027(_ runner: VSRunner) {
     let firstExpand = runner.hoverUntilExpanded()
     runner.check("setup_hover_expands", firstExpand, [:])
@@ -492,6 +589,7 @@ func scenarioNamed(_ name: String, _ runner: VSRunner) -> Bool {
     case "reg027": scenarioReg027(runner)
     case "reg076": scenarioReg076(runner)
     case "menu-settings": scenarioMenuSettings(runner)
+    case "settings-scroll": scenarioSettingsScroll(runner)
     case "activation": scenarioActivation(runner)
     case "preflight": scenarioPreflight(runner)
     default: return false

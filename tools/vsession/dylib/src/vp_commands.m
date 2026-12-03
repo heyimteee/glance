@@ -125,6 +125,8 @@ static BOOL vp_command(NSString *line, NSDictionary **result) {
         out[@"result"] = @{ @"level": @([tokens[1] integerValue]) };
     } else if ([verb isEqualToString:@"ax-dump"]) {
         out[@"result"] = vp_ax_dump();
+    } else if ([verb isEqualToString:@"scroll-state"]) {
+        out[@"result"] = vp_scroll_state();
     } else if ([verb isEqualToString:@"ax-find"] && tokens.count >= 2) {
         NSString *needle = [[tokens subarrayWithRange:NSMakeRange(1, tokens.count - 1)]
             componentsJoinedByString:@" "];

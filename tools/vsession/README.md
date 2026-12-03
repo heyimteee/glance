@@ -17,10 +17,11 @@ either the recorded measurement or a new measurement noted in `docs/`/the sessio
 | `dylib/tests/test_route.c` | Fixtures for every measured routing rule |
 | `dylib/include/vp_*.h` | Module headers; `vp_route.h` is the pure contract |
 | `ctl/` | `vsessionctl` Swift CLI: start/stop/input/route/cmd/capture/menu/observers |
-| `scenario/` | Typed scenario runner: hidden-flow, reg027, reg076, menu-settings, activation, preflight, chain |
+| `scenario/` | Typed scenario runner: hidden-flow, reg027, reg076, menu-settings, activation, preflight, chain; `settings-scroll` is a probe (real-tier) |
 | `canaries/activation/` | REG-155 scratch canary builder (old cooperative activation pattern) |
 | `docs/PRIVATE_APIS.md` | Every SkyLight symbol, private selector, measured encoding, ivar, tag note, wallpaper assumption |
 | `docs/ACTIVATION.md` | macOS 14+ cooperative activation sources and the exact virtual-focus model |
+| `TIERS.md` | hidden / visible / real tier map and why drag/drop, global hotkeys, context menus and text stay real-tier |
 
 The dylib modules: `vp_events` (filter/dequeue incl. the private `_nextEventMatchingEventMask:`
 twin), `vp_route_ws` (real-system adapters), `vp_focus` (virtual focus + activation model),
@@ -125,15 +126,29 @@ comparing against the prototype on the same t84 binary:
 2. **Tracking on button events:** enter/exit on mouseDown/Up flipped Rune's `ignore` and dropped the
    Settings click. Tracking now updates on cursor motion only. Hover→gear opens Settings.
 
-`scripts/vsession-fidelity.sh` (REG-156) runs the same hidden hover with all features and with a
-minimal-hook mode and fails if Rune regions, the hover decision sequence or window geometry differ.
-It runs in `scripts/vsession-mac-gate.sh`; preflight also fails closed on any private-API mismatch.
+`scripts/vsession-hidden-consistency.sh` is the hidden all-vs-minimal self-check. It is **not**
+fidelity: both runs share the hidden level. It runs in `scripts/vsession-mac-gate.sh`; preflight
+also fails closed on any private-API mismatch.
+
+`scripts/vsession-fidelity.sh` is the fidelity guard: a VISIBLE minimal-hook reference (real
+levels/occlusion) versus a HIDDEN full candidate. It requires `HIDIdleTime > 600 s` and compares
+decisions, Rune regions, geometry and timing (wake first-frame/content/settle, first expanded
+region, present cadence, RSS). Hidden timing is reported and, if it differs, declared out of scope
+for hidden and left to the visible/real tier; it is never silently accepted.
+
+Hidden timing measured 2026-12-04 (override on): first frame/content ~106–109 ms, shell settle
+~476–481 ms, ~96–103 fps presents (p50 ~9 ms); the earlier 1.47 s figure was full-region polling,
+not first content. The visible reference must confirm the spring/region timing. Raw:
+`evidence/hidden-timing-2026-12-04.txt`.
+
 `gear-click-right-after-wake` (REG-157) is the cold-first-hover guard: 4/4 with the override,
 2/4 with `GLANCE_VOCCLUSION=0`. The chain runner resets between scenarios; it catches state bleed
-(the prototype's reg027-after-hidden-flow failure).
+(the prototype's reg027-after-hidden-flow failure). `scripts/vsession-soak.sh` runs the 100-run
+hidden soak (fresh matrices + chained). The away bundle is `scripts/vsession-away-bundle.sh`.
 
 ## Deferred to an away window
 
-Visible-mode oracle, real-cursor calibration, 100-run soak, drag/drop, global hotkeys and
-hidden-mode perf/memory. The gear click is now certified in hidden mode; the real-cursor
-calibration is still required before the visible tier is trusted.
+Visible-mode oracle, real-cursor calibration, drag/drop, global hotkeys, context menus, text
+input/IME and hidden-vs-visible perf/memory are routed to the away bundle (`TIERS.md`). The
+100-run hidden soak is `scripts/vsession-soak.sh`; the gear click remains certified in hidden
+mode, and the visible reference is required before the visible tier is trusted.

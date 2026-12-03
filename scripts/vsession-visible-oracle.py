@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Visible routing-oracle sweep (away window only).
+
+Runs the test app VISIBLE with GLANCE_VORACLE=1, drives the virtual cursor over the notch,
+expanded panel, gear/Settings and dormant edges, and asserts the in-process routing model
+agreed with WindowServer on every decision. No real cursor, no real click on Discord.
+
+Requires HIDIdleTime > 600 s. Exits 3 if the tier is not allowed, 1 on any mismatch.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+V = Path(os.environ.get("VSESSION_CTL", ROOT / "tools/vsession/build/vsessionctl"))
+APP = Path(os.environ.get("VSESSION_FIXED", Path.home() / "dev/glance-v13/t84/dist/Glance.app"))
+IDLE_MIN = 600.0
+
+
+def idle():
+    text = subprocess.run(["/usr/sbin/ioreg", "-c", "IOHIDSystem"],
+                          capture_output=True, text=True).stdout
+    match = re.search(r'"HIDIdleTime"=(\d+)', text)
+    return int(match.group(1)) / 1_000_000_000.0 if match else 0.0
+
+
+def ctl(*args, timeout=25):
+    result = subprocess.run([str(V), *map(str, args)], capture_output=True, text=True,
+                            timeout=timeout)
+    return result
+
+
+def move(x, y, steps=4):
+    ctl("move", x, y, steps)
+
+
+def main():
+    if idle() < IDLE_MIN:
+        print(f"ORACLE REFUSED: HIDIdleTime {idle():.0f}s < {IDLE_MIN:.0f}s", file=sys.stderr)
+        return 3
+    print(f"ORACLE tier=visible idle={idle():.0f}s app={APP}")
+    start = ctl("start", "--app", str(APP), "--visible", "--id", "visible-oracle",
+                "--env", "GLANCE_VORACLE=1", "--env", "RUNE_OVERLAY_TRACE_INPUT=1")
+    if start.returncode != 0:
+        print(start.stdout + start.stderr, file=sys.stderr)
+        return 1
+    try:
+        move(900, 600, 1)
+        move(900, 8, 20)
+        time.sleep(1.5)
+        for y in [0, 1, 2, 4, 10, 24, 40, 80, 150, 210, 260]:
+            for x in [0, 300, 500, 560, 680, 900, 1146, 1244, 1400, 1799]:
+                move(x, y)
+        # Real gear path, then the Settings window's own region.
+        ctl("click", 1146, 26, 10)
+        time.sleep(2.0)
+        for y in [670, 672, 680, 720, 800, 860, 950, 1050, 1150, 1166]:
+            for x in [0, 100, 240, 500, 760, 1000, 1500, 1799]:
+                move(x, y)
+        ctl("key", 53)
+        time.sleep(0.4)
+        for y in [0, 2, 4, 20, 220, 600]:
+            for x in [0, 560, 900, 1244, 1799]:
+                move(x, y)
+        stats = json.loads(ctl("stats").stdout.strip()).get("result", {})
+        ok, bad = stats.get("oracle_ok", 0), stats.get("oracle_bad", 0)
+        print(f"ORACLE decisions={ok + bad} ok={ok} bad={bad}")
+        if bad:
+            print("ORACLE FAIL: WindowServer/model mismatches", file=sys.stderr)
+            return 1
+        if idle() < IDLE_MIN:
+            print("ORACLE ABORT: user input returned during the run", file=sys.stderr)
+            return 3
+        print("ORACLE PASS")
+        return 0
+    finally:
+        ctl("stop")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

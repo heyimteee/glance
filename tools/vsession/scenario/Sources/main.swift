@@ -4,7 +4,7 @@ import AppKit
 func scenarioCLI() throws {
     var arguments = Array(CommandLine.arguments.dropFirst())
     guard let name = arguments.first else {
-        throw fail("usage: vsession-scenario <hidden-flow|reg027|reg076|menu-settings|activation|preflight> [--app path] [--session dir] [--activation-debug immediate] [--expect-fail]")
+        throw fail("usage: vsession-scenario <hidden-flow|reg027|reg076|menu-settings|settings-scroll|activation|preflight> [--app path] [--session dir] [--activation-debug immediate] [--expect-fail]")
     }
     arguments.removeFirst()
     func option(_ key: String) -> String? {
@@ -36,11 +36,14 @@ func scenarioCLI() throws {
             }
             index += 1
         }
-        session = try startSession(appPath: app, id: id, hidden: true, dylib: dylib,
+        session = try startSession(appPath: app, id: id,
+                                   hidden: !arguments.contains("--visible"),
+                                   dylib: dylib,
                                    activationDebug: activationDebug,
                                    tracking: !arguments.contains("--no-track"),
                                    pixelRule: !arguments.contains("--no-pixel"),
-                                   extraEnv: extraEnv)
+                                   extraEnv: extraEnv,
+                                   shelfText: option("--shelf-text"))
         started = true
     } else {
         throw fail("scenario needs --app or --session")

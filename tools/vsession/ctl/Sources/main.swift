@@ -89,9 +89,20 @@ func runCLI() throws {
             }
             index += 1
         }
+        var appArgs: [String] = []
+        index = 0
+        while index + 1 < rest.count {
+            if rest[index] == "--arg" {
+                appArgs.append(rest[index + 1])
+                index += 2
+                continue
+            }
+            index += 1
+        }
+        let shelfText = option(rest, "--shelf-text")
         let session = try startSession(appPath: app, id: id, hidden: hidden, dylib: dylib,
                                       activationDebug: activationDebug, extraEnv: extraEnv,
-                                      config: config)
+                                      config: config, appArgs: appArgs, shelfText: shelfText)
         let preflight = try sendCommand(session, "preflight", timeout: 10)
         printJSON(["ok": true, "session": sessionObject(session), "preflight": preflight])
 

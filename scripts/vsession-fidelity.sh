@@ -1,69 +1,12 @@
 #!/bin/sh
-# REG-156 fidelity guard: the injected dylib must not change product-visible notch behaviour.
+# Visible-reference fidelity guard (REG-156/REG-157).
 #
-# Runs the same hidden hover sequence with all features and with a minimal-hook mode, then
-# compares the Rune input regions, the hover decision sequence and the visible window geometry.
-# The regression this catches: hover-before-release and tracking-on-button changed the expanded
-# input regions / delivered click (gear dead). Hidden mode only; test builds only.
+# Reference: VISIBLE minimal-hook run (real window levels, real occlusion).
+# Candidate: HIDDEN full-hook run (below-wallpaper levels + occlusion override).
+# Compares decisions, Rune regions, geometry and timing (first frame, settle, region publish,
+# present cadence, RSS). Requires HIDIdleTime > 600 s: the visible reference runs only in an
+# away window, never while the user is present. Use scripts/vsession-hidden-consistency.sh
+# for the hidden all-vs-minimal self-check.
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-V=${VSESSION_CTL:-"$ROOT/tools/vsession/build/vsessionctl"}
-APP=${VSESSION_FIXED:-"$HOME/dev/glance-v13/t84/dist/Glance.app"}
-case "$APP" in /Applications/*) echo "refusing production app path" >&2; exit 64;; esac
-BID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")
-[ "$BID" != "com.heyimteee.glance" ] || { echo "refusing production bundle id" >&2; exit 64; }
-[ -x "$V" ] || { echo "missing $V" >&2; exit 1; }
-TMP=$(mktemp -d /tmp/vsession-fidelity.XXXXXX)
-PIDFILE="$TMP/pid"
-cleanup() {
-    if [ -s "$PIDFILE" ]; then
-        "$V" stop >/dev/null 2>&1 || true
-    fi
-}
-trap cleanup EXIT INT TERM
-
-capture() {
-    name=$1
-    shift
-    "$V" start --app "$APP" --id "fidelity-$name" --env RUNE_OVERLAY_TRACE_INPUT=1 "$@" \
-        >/dev/null 2>&1 || { echo "fidelity $name start failed" >&2; exit 1; }
-    D=$(cat "$HOME/Library/Caches/glance-vsession/current")
-    PID=$(python3 -c "import json;print(json.load(open('$D/session.json'))['pid'])")
-    printf '%s\n' "$D" > "$PIDFILE"
-    sleep 5
-    "$V" move 900 600 1 >/dev/null
-    "$V" move 900 8 20 >/dev/null
-    sleep 1.5
-    grep 'source=regions' "$D/app.log" | tail -1 |
-        sed -E 's/.*(frame=.*regions=\[\[[^]]*\]\]).*/\1/' > "$TMP/$name.regions"
-    sed -E 's/^t=[0-9]+ms //' "$D/data/Logs/hover.log" > "$TMP/$name.hover"
-    "$V" state > "$TMP/$name.state.json"
-    python3 - "$TMP/$name.state.json" > "$TMP/$name.geometry" <<'PY'
-import json, sys
-r = json.load(open(sys.argv[1]))["result"]
-for w in r["windows"]:
-    if w["window"] >= 2**32:
-        continue
-    print(w["class"], w["frame"], "visible", w["visible"], "alpha", w["alpha"])
-PY
-    "$V" stop >/dev/null 2>&1
-    : > "$PIDFILE"
-}
-
-capture all
-capture minimal --env GLANCE_VFOCUS=0 --env GLANCE_VTRACK=0 --env GLANCE_VSTATUS=0 --env GLANCE_VCAPTURE=0 \
-    --env GLANCE_VLOG=0 --env GLANCE_VROUTE=0
-
-fail=0
-for kind in regions hover geometry; do
-    if ! diff -u "$TMP/all.$kind" "$TMP/minimal.$kind"; then
-        echo "FIDELITY FAIL: $kind differs between all and minimal hooks" >&2
-        fail=1
-    fi
-done
-if [ "$fail" -ne 0 ]; then
-    echo "fidelity artifacts: $TMP" >&2
-    exit 1
-fi
-rm -rf "$TMP"
-echo "vsession fidelity: PASS (regions, hover sequence, geometry identical)"
+exec python3 "$ROOT/scripts/vsession-fidelity.py"

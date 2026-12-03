@@ -55,7 +55,8 @@ func sendCommand(_ session: VSSession, _ line: String, timeout: Double = 8.0) th
 func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
                   activationDebug: String? = nil, tracking: Bool = true,
                   pixelRule: Bool = true, extraEnv: [String: String] = [:],
-                  config: [String: String] = [:]) throws -> VSSession {
+                  config: [String: String] = [:], appArgs: [String] = [],
+                  shelfText: String? = nil) throws -> VSSession {
     let identity = try appIdentity(appPath)
     let dylibURL = URL(fileURLWithPath: dylib).resolvingSymlinksInPath()
     guard FileManager.default.fileExists(atPath: dylibURL.path) else {
@@ -82,6 +83,19 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
         let lines = config.map { "\($0.key) = \($0.value)" }.joined(separator: "\n") + "\n"
         try lines.write(to: dataDir.appendingPathComponent("config.toml"), atomically: true,
                         encoding: .utf8)
+    }
+    if let shelfText {
+        let item: [String: Any] = [
+            "id": "0123456789abcdef",
+            "display_name": shelfText.split(separator: "\n").first.map(String.init) ?? shelfText,
+            "text": shelfText,
+            "char_count": shelfText.count,
+            "added_epoch_secs": 0,
+        ]
+        let document: [String: Any] = ["version": 1, "items": [item]]
+        let data = try JSONSerialization.data(withJSONObject: document,
+                                              options: [.prettyPrinted, .sortedKeys])
+        try data.write(to: dataDir.appendingPathComponent("shelf.json"))
     }
     let logPath = runDir.appendingPathComponent("vp.jsonl").path
     let fifoPath = runDir.appendingPathComponent("vp.cmd").path
@@ -125,6 +139,7 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
 
     let process = Process()
     process.executableURL = URL(fileURLWithPath: identity.bin)
+    process.arguments = appArgs
     process.currentDirectoryURL = runDir
     process.environment = environment
     FileManager.default.createFile(atPath: appLog.path, contents: nil)

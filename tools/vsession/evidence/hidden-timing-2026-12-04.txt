@@ -1,0 +1,48 @@
+# Hidden rendering timing (2026-12-04)
+
+Hidden, t84 fixed app, Discord frontmost. `GLANCE_WAKE_TRACE=1` for the wake stages, and
+`GLANCE_PACING_PROBE=1 --glance-harness=pacing` (3 trials) for Rune present cadence. The
+occlusion override (`GLANCE_VOCCLUSION=1`, default hidden) vs real occlusion (`=0`).
+
+## Wake trace (3 trials each, ms relative to `enter`)
+
+| stage | override on | override off |
+|---|---|---|
+| first_frame | 106 / 107 / 109 | 106 / 102 / 106 |
+| content | 106 / 107 / 109 | 106 / 102 / 106 |
+| settled | 476 / 481 / 480 | 904 / 899 / 900 (animation clock only; no full region) |
+| last Rune region | `[[20,0,660,190]]` | `[[220.06,0,459.94,39.46]]` |
+
+The first visible grow frame is ~110 ms in both; the override is what lets the frames after the
+first one continue. Without it the panel freezes after the first draw (compact region) and the
+wake's animation clock still reaches its deadline, but no expanded region is published.
+
+## Present cadence (Rune `surface_stats`, synthetic grow probe)
+
+| mode | warm presents | p50 interval | p95 | long gaps (>12 ms) |
+|---|---|---|---|---|
+| override on | 78 / 82 / 76 | 8.97 / 8.90 / 9.22 ms | 15.54 ms | 14–17 |
+| override off | 3, then none | 20.01 ms | 20.01 ms | 2 |
+
+Override-on presents at ~96–103 fps with a 9 ms p50; the hidden panel is **not** throttled at the
+present/display-link level once it is allowed to draw. Override-off stops after the first frames.
+
+## Hypothesis
+
+The earlier 1.47 s "expanded regions" figure was the full-region polling deadline after the grow
+spring, not the first content: content is at ~110 ms and the shell settles at ~480 ms. There is no
+evidence of WindowServer/display-link throttling with the override on; the cause-level fix is the
+occlusion override. The visible reference must confirm: (a) first_frame/content/settled and the
+first full-region publish, (b) present p50/p95/fps, (c) whether the visible spring is ~480 ms or
+the prototype's ~100 ms. If the visible reference is materially faster, timing-sensitive
+assertions are declared out of scope for hidden mode and stay in the visible/real tier; hidden
+retains functional parity (decisions, regions, geometry, gear path).
+
+## Commands
+
+```
+GLANCE_WAKE_TRACE=1 RUNE_OVERLAY_TRACE_INPUT=1 GLANCE_VOCCLUSION={0,1} vsessionctl start ...
+# hover 900,8 in 20 steps; read app.log GLANCE_WAKE_TRACE
+GLANCE_PACING_PROBE=1 GLANCE_PACING_PROBE_TRIALS=3 GLANCE_VOCCLUSION={0,1} \
+  vsessionctl start ... --arg --glance-harness=pacing
+```

@@ -7,6 +7,7 @@
 #import <Foundation/Foundation.h>
 
 NSArray<NSDictionary *> *vp_ax_dump(void);
+NSArray<NSDictionary *> *vp_scroll_state(void);
 NSDictionary *vp_ax_find(NSString *needle);
 BOOL vp_ax_press(NSString *needle);
 NSDictionary *vp_ax_hit(double x, double y);

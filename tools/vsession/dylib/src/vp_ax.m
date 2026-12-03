@@ -55,6 +55,41 @@ NSArray<NSDictionary *> *vp_ax_dump(void) {
     return out;
 }
 
+static void vp_scroll_walk(NSView *view, NSWindow *window, NSMutableArray *out) {
+    if (!view) return;
+    if ([view isKindOfClass:[NSScrollView class]]) {
+        NSScrollView *scroll = (NSScrollView *)view;
+        NSView *document = scroll.documentView;
+        if (document) {
+            NSRect inWindow = [view convertRect:view.bounds toView:nil];
+            NSRect screen = [window convertRectToScreen:inWindow];
+            double height = NSScreen.screens.firstObject.frame.size.height;
+            NSRect doc = document.bounds;
+            NSRect clip = scroll.contentView.bounds;
+            [out addObject:@{
+                @"x": @(screen.origin.x),
+                @"y": @(height - (screen.origin.y + screen.size.height)),
+                @"w": @(screen.size.width),
+                @"h": @(screen.size.height),
+                @"offset_y": @(clip.origin.y),
+                @"max_y": @(MAX(0.0, doc.size.height - clip.size.height)),
+                @"doc_h": @(doc.size.height),
+                @"clip_h": @(clip.size.height),
+            }];
+        }
+    }
+    for (NSView *child in view.subviews) vp_scroll_walk(child, window, out);
+}
+
+NSArray<NSDictionary *> *vp_scroll_state(void) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSWindow *window in NSApp.windows) {
+        if (!window.isVisible || !window.contentView) continue;
+        vp_scroll_walk(window.contentView, window, out);
+    }
+    return out;
+}
+
 static NSView *vp_ax_find_exact(NSView *view, NSString *needle) {
     if (!view) return nil;
     if ([view.identifier isEqualToString:needle]) return view;

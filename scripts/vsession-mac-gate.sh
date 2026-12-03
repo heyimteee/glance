@@ -51,7 +51,7 @@ run() {
     "$@"
 }
 
-"$ROOT/scripts/vsession-fidelity.sh"
+"$ROOT/scripts/vsession-hidden-consistency.sh"
 run "hidden-flow fixed" "$S" hidden-flow --app "$FIXED" --activation-debug immediate --id gate-hidden-flow
 run "reg027 fixed" "$S" reg027 --app "$FIXED" --activation-debug immediate --id gate-reg027-fixed
 run "reg027 canary" "$S" reg027 --app "$CANARY027" --activation-debug immediate --id gate-reg027-canary --expect-fail
@@ -72,4 +72,4 @@ run "REG-157 cold first hover gear" "$S" gear-click-right-after-wake --app "$FIX
 if [ -x "$HOME/dev/glance-v13/focusprobe" ]; then
     "$HOME/dev/glance-v13/focusprobe"
 fi
-echo "vsession gate: PASS"
+echo "vsession gate: PASS (hidden tier; visible fidelity pending an away window)"
