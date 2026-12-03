@@ -1,7 +1,10 @@
 # v1.3.3 Settings top padding regression (#84)
 
-Status: fixed on `fix/v133-padding`, live-verified on the isolated-data Mac gate (2026-12-03);
-one unrelated pre-existing target2 performance miss under load (commit 11 ms vs 10 ms ceiling).
+Status: fixed on `fix/v133-padding`, live-verified on the isolated-data Mac gate (2026-12-03).
+Target8 (band geometry) passed in all four audit points on the certification run. The gate still
+failed unrelated performance ceilings on a loaded Mac (Discord renderer + analytics active, load
+3.2-4.6): target2 commit 11-13 ms vs 10, target3 sidebar_header 4088 us vs 4000, target5 General
+0.50 % vs 0.1 %. Those are pre-existing/interaction measurements, not layout.
 
 ## Symptom (user screenshot, preview `21cc51b`)
 
@@ -94,5 +97,7 @@ tag=resized-back content=720x500 band_top=468 band_height=32 page_top_gap=8.0
 
 No traffic-light/content intersection, and the window capture shows the logo 40 pt down, the
 page title 40 pt down, 24 pt page padding and only the phase label in the sidebar footer.
-The same run measured one unrelated pre-existing miss: `target2 tab=1 commit_ms=11 ceiling=10`
-under load average 2.6; the layout target8 assertions pass.
+The audit reported `failures=0` at all four points on the certification run. A second run under
+load 3.2-4.6 also reported `failures=0` for target8 and failed only unrelated interaction
+ceilings (target2 commit 13 ms / visible 18 ms, target3 sidebar_header 4088 us, target5 General
+0.50 %).
