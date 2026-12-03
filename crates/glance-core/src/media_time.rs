@@ -354,7 +354,7 @@ impl MediaTimeGeometry {
     }
 }
 
-/// The label shown when a position is unknown; never a fabricated `0:00`.
+/// The label shown when a position or duration is unknown; never a fabricated `0:00`.
 pub const UNKNOWN_MEDIA_TIME_TEXT: &str = "–:––";
 
 /// Font size of the expanded seek row's time labels.
@@ -446,6 +446,11 @@ pub struct MediaTimeFrame {
     /// label must read [`UNKNOWN_MEDIA_TIME_TEXT`] and the seek fill must stay empty instead
     /// of rendering a fabricated `0:00`.
     pub elapsed_known: bool,
+    /// Whether the provider supplied a real, positive duration.
+    ///
+    /// Live streams, podcast feeds and browser items can omit it; the duration label must
+    /// read [`UNKNOWN_MEDIA_TIME_TEXT`] rather than a fabricated `0:00`.
+    pub duration_known: bool,
     pub elapsed_text: String,
     pub duration_text: String,
     pub playing: bool,
@@ -472,11 +477,15 @@ impl MediaTimeFrame {
         } else {
             (0.0, false)
         };
+        let clock_duration = clock.duration_secs();
         let duration = if track.duration_secs.is_finite() && track.duration_secs > 0.0 {
             track.duration_secs
+        } else if clock_duration.is_finite() && clock_duration > 0.0 {
+            clock_duration
         } else {
-            clock.duration_secs()
+            0.0
         };
+        let duration_known = duration > 0.0;
         Self {
             elapsed_secs: elapsed,
             duration_secs: duration,
@@ -486,12 +495,17 @@ impl MediaTimeFrame {
                 0.0
             },
             elapsed_known,
+            duration_known,
             elapsed_text: if elapsed_known {
                 format_media_time(elapsed)
             } else {
                 String::from(UNKNOWN_MEDIA_TIME_TEXT)
             },
-            duration_text: format_media_time(duration),
+            duration_text: if duration_known {
+                format_media_time(duration)
+            } else {
+                String::from(UNKNOWN_MEDIA_TIME_TEXT)
+            },
             playing: track.playback_state == PlaybackState::Playing,
             playback_rate: track.playback_rate,
         }

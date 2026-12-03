@@ -960,6 +960,89 @@ fn compact_and_expanded_music_use_real_source_labels() {
 }
 
 #[test]
+fn a_no_artist_browser_video_shows_its_source_instead_of_an_empty_line() {
+    let (mut rt, log) = make_runtime_with_native(true);
+    let video = MediaTrack {
+        provider: MediaProvider::MediaRemote,
+        source_bundle_id: Some("com.google.Chrome".into()),
+        source_label: "Google Chrome".into(),
+        track_id: "sys:com.google.Chrome:Netflix|".into(),
+        title: "Netflix".into(),
+        artist: String::new(),
+        album: String::new(),
+        duration_secs: 8_683.966_958,
+        position_secs: 1_470.18,
+        position_timestamp_secs: 0.0,
+        position_known: true,
+        playback_state: PlaybackState::Playing,
+        playback_rate: 1.0,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        artwork_key: None,
+    };
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(video), tx);
+    });
+    step_seconds(&mut rt, 0.4);
+
+    assert_eq!(rt.state.machine().phase(), NotchPhase::CompactPill);
+    assert_eq!(element_text(&rt, KEY_COMPACT_TITLE), "Netflix");
+    assert_eq!(
+        element_text(&rt, KEY_COMPACT_ARTIST),
+        "Google Chrome",
+        "a track without an artist must show its source, not an empty line"
+    );
+    let compact = native_updates(&log)
+        .into_iter()
+        .rev()
+        .find_map(|update| match update {
+            MediaTimeUpdate::ShowCompact { frame, .. } => Some(frame),
+            _ => None,
+        })
+        .expect("compact native frame");
+    assert_eq!(compact.elapsed_text, "24:30");
+    assert_eq!(compact.duration_text, "2:24:43");
+
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::NotchClicked, tx);
+    });
+    step_seconds(&mut rt, 0.9);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::ExpandedNotch);
+    assert_eq!(element_text(&rt, KEY_MUSIC_META_SUBTITLE), "Google Chrome");
+    assert_eq!(element_text(&rt, KEY_MUSIC_SOURCE_LABEL), "Google Chrome");
+    let (_, frame) = last_native_show(&log).expect("expanded native frame");
+    assert_eq!(frame.elapsed_text, "24:31");
+    assert!(frame.duration_known);
+    assert_eq!(frame.duration_text, "2:24:43");
+}
+
+#[test]
+fn a_live_stream_without_a_duration_never_shows_a_fabricated_zero() {
+    let (mut rt, log) = make_runtime_with_native(true);
+    let mut live = sample_track(PlaybackState::Playing);
+    live.track_id = "twitch-live".into();
+    live.title = "Live from the studio".into();
+    live.duration_secs = 0.0;
+    live.position_secs = 1_470.0;
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(live), tx);
+        let _ = state.dispatch(PlatformEvent::NotchClicked, tx);
+    });
+    step_seconds(&mut rt, 0.9);
+
+    let (_, frame) = last_native_show(&log).expect("expanded native frame");
+    assert!(
+        !frame.duration_known,
+        "a live stream has no duration; the frame must report it unknown"
+    );
+    assert_eq!(
+        frame.duration_text,
+        glance_core::media_time::UNKNOWN_MEDIA_TIME_TEXT,
+        "a live stream has no duration; the seek row must not read 0:00"
+    );
+}
+
+#[test]
 fn unknown_system_source_falls_back_to_now_playing_in_both_views() {
     let (mut rt, _commands) = make_runtime();
     rt.update(|state, tx| {

@@ -1646,6 +1646,7 @@ impl NotchMachine {
             self.media.on_playback_updated(track, self.media_active);
         self.media_active = desired_active;
         effects.extend(self.reconcile_live_activity(prev_alert));
+        self.log_media_selection("updated");
         effects
     }
 
@@ -1664,6 +1665,7 @@ impl NotchMachine {
         );
         self.media_active = desired_active;
         effects.extend(self.reconcile_live_activity(prev_alert));
+        self.log_media_selection("observed");
         effects
     }
 
@@ -1672,6 +1674,7 @@ impl NotchMachine {
         let mut effects = self.media.on_playback_cleared();
         self.media_active = false;
         effects.extend(self.reconcile_live_activity(prev_alert));
+        self.log_media_selection("cleared");
         effects
     }
 
@@ -1681,7 +1684,40 @@ impl NotchMachine {
             self.media.on_source_cleared(provider, self.media_active);
         self.media_active = desired_active;
         effects.extend(self.reconcile_live_activity(prev_alert));
+        self.log_media_selection("source-cleared");
         effects
+    }
+
+    /// One low-volume line per media transition: what was selected and, if the automatic pill
+    /// stayed hidden, exactly which gate did it. Media bugs are otherwise invisible in the field
+    /// (`Netflix` parsed, active, but suppressed by full-screen auto-hide looked like a drop).
+    fn log_media_selection(&self, origin: &str) {
+        let Some(track) = self.media.track() else {
+            crate::diag::log(
+                "media",
+                format!(
+                    "{origin} title=<none> active={} phase={:?} pill={} fullscreen_hidden={}",
+                    self.media_active,
+                    self.phase,
+                    self.should_show_compact_pill(),
+                    self.is_fullscreen_auto_hidden(),
+                ),
+            );
+            return;
+        };
+        crate::diag::log(
+            "media",
+            format!(
+                "{origin} title={:?} source={:?} state={:?} active={} phase={:?} pill={} fullscreen_hidden={}",
+                track.title,
+                track.resolved_source_label(),
+                track.playback_state,
+                self.media_active,
+                self.phase,
+                self.should_show_compact_pill(),
+                self.is_fullscreen_auto_hidden(),
+            ),
+        );
     }
 
     fn on_media_artwork_updated(&mut self, artwork: DecodedArtwork) {
