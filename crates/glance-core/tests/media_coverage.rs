@@ -610,6 +610,7 @@ fn media_coverage_cases() -> Vec<Case> {
     ]
 }
 
+// REG-011: every real-world payload shape (incl. the exact Netflix/Chrome one) is shown.
 #[test]
 fn every_real_world_payload_is_shown_with_a_truthful_clock() {
     for case in media_coverage_cases() {
@@ -660,6 +661,7 @@ fn display() -> DisplayGeometry {
     }
 }
 
+// REG-011: the exact captured payload reaches CompactPill with a live clock.
 #[test]
 fn the_exact_netflix_payload_reaches_the_notch_and_starts_the_media_clock() {
     let case = media_coverage_cases()

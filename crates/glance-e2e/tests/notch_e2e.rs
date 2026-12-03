@@ -539,9 +539,10 @@ fn fullscreen_suppresses_automatic_live_activity_but_not_manual_hover() {
     assert_eq!(driver.phase(), glance_e2e::NotchPhase::ExpandedNotch);
 }
 
+// REG-011
 #[test]
 fn a_no_artist_browser_video_survives_fullscreen_auto_hide_and_hover() {
-    // REG-011: Chrome publishes `title: "Netflix", artist: ""` and elapsed 0 with a real
+    // Chrome publishes `title: "Netflix", artist: ""` and elapsed 0 with a real
     // measurement age. The compact pill is suppressed while Chrome owns a full-screen Space
     // (the user's Full-Screen Auto-Hide policy is Any App), but the media must not be dropped:
     // a deliberate hover opens the expanded player with the film, play state and clock intact.
