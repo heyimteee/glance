@@ -5,9 +5,16 @@ fail if it came back, the test seam, and whether the test was verified red again
 pre-fix commit. Tests carry a `// REG-xxx` marker (or a `# REG-xxx` marker in a gate
 script) so `crates/glance-core/tests/regression_guards.rs` can prove coverage.
 
+`REG-011` (Netflix in Chrome present in MediaRemote but not shown) is intentionally absent:
+it is owned by the parallel `fix/v133-media-coverage` work and is not part of this branch.
+
 Seams: **headless core/UI** runs on Linux and macOS without a window; **live/AppKit**
 needs a macOS host and is opt-in; **gate** is the real release harness; **guard** is a
 structural test on the harness/source itself.
+
+**Coverage:** 107 entries, 75 verified-red (fix-commit evidence or a guard run against a
+simulated pre-fix pattern), 32 live/AppKit/gate/structural rows not re-run on Linux. Every
+entry has at least one tagged test or gate check; 65 files carry `REG-` markers.
 
 | ID | Bug | Root cause | Test(s) | Seam | Verified red |
 |---|---|---|---|---|---|
