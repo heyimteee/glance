@@ -14,9 +14,9 @@ Seams: **headless core/UI** runs on Linux and macOS without a window; **live/App
 needs a macOS host and is opt-in; **gate** is the real release harness; **guard** is a
 structural test on the harness/source itself.
 
-**Coverage:** 107 entries, 74 verified-red (fix-commit evidence or a guard run against a
-simulated pre-fix pattern), 32 live/AppKit/gate/structural rows not re-run on Linux. Every
-entry has at least one tagged test or gate check; 66 files carry `REG-` markers.
+**Coverage:** 119 entries, 85 verified-red (fix-commit evidence or a guard run against a
+simulated pre-fix pattern), 34 live/AppKit/gate/structural rows not re-run on Linux. Every
+entry has at least one tagged test or gate check; 70 files carry `REG-` markers.
 
 | ID | Bug | Root cause | Test(s) | Seam | Verified red |
 |---|---|---|---|---|---|

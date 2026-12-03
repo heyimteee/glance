@@ -1022,7 +1022,10 @@ self.schedule_selector_after(sel!(prebuildNextPane:), 20);
                 true
             });
             if !completed {
-                self.fail_build("build stage panicked");
+                // Teardown itself must not unwind across the AppKit frame either.
+                crate::objc_guard::guarded_void("fail_build_after_panic", || {
+                    self.fail_build("build stage panicked");
+                });
             }
         }
 
@@ -4159,7 +4162,9 @@ pub fn open_or_focus(
     let builder = controller.clone();
     schedule_main_unsend(move || {
         if let Err(err) = builder.configure_and_show(request, focused) {
-            builder.fail_build(&err);
+            crate::objc_guard::guarded_void("configure_and_show_failure", || {
+                builder.fail_build(&err);
+            });
         }
     });
     Ok(status)
