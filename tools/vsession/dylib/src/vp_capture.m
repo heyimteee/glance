@@ -1,4 +1,5 @@
 #import "vp_capture.h"
+#import "vp_features.h"
 #import "vp_log.h"
 #import "vp_state.h"
 
@@ -30,6 +31,7 @@ static void vp_capture_stats(NSBitmapImageRep *rep, double *coverage, double *lu
 }
 
 void vp_capture_windows(NSString *which, NSString *dir) {
+    if (!vp_feature_enabled("VCAPTURE")) return;
     if (!dir) return;
     [[NSFileManager defaultManager] createDirectoryAtPath:dir
                               withIntermediateDirectories:YES

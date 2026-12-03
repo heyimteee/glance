@@ -66,8 +66,19 @@ func runCLI() throws {
             .deletingLastPathComponent().appendingPathComponent("vpointer.dylib").path
         let dylib = option(rest, "--dylib") ?? ProcessInfo.processInfo.environment["VSESSION_DYLIB"] ?? defaultDylib
         let activationDebug = option(rest, "--activation-debug")
+        var extraEnv: [String: String] = [:]
+        var index = 0
+        while index + 1 < rest.count {
+            if rest[index] == "--env", let split = rest[index + 1].split(separator: "=", maxSplits: 1).first {
+                let value = rest[index + 1].dropFirst(split.count + 1)
+                extraEnv[String(split)] = String(value)
+                index += 2
+                continue
+            }
+            index += 1
+        }
         let session = try startSession(appPath: app, id: id, hidden: hidden, dylib: dylib,
-                                      activationDebug: activationDebug)
+                                      activationDebug: activationDebug, extraEnv: extraEnv)
         let preflight = try sendCommand(session, "preflight", timeout: 10)
         printJSON(["ok": true, "session": sessionObject(session), "preflight": preflight])
 

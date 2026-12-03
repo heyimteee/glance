@@ -1,4 +1,5 @@
 #import "vp_manifest.h"
+#import "vp_features.h"
 #import "vp_log.h"
 #import "vp_sky.h"
 #import "vp_state.h"
@@ -92,6 +93,13 @@ NSArray<NSDictionary *> *vp_manifest_entries(void) {
 }
 
 BOOL vp_manifest_check(void) {
+    if (!vp_feature_enabled("VMANIFEST")) {
+        gEntries = [NSMutableArray array];
+        gStaticOK = YES;
+        gVP.manifest_ok = YES;
+        vp_log_event(@"manifest_skipped", @{});
+        return YES;
+    }
     gEntries = [NSMutableArray array];
     gStaticOK = YES;
 

@@ -186,7 +186,7 @@ final class VSDriver {
         let nsDown: NSEvent.EventType = right ? .rightMouseDown : .leftMouseDown
         let nsUp: NSEvent.EventType = right ? .rightMouseUp : .leftMouseUp
         for _ in 0..<max(clicks, 1) {
-            Thread.sleep(forTimeInterval: 0.005)
+            Thread.sleep(forTimeInterval: 0.06)
             postMouse(type: down, nsType: nsDown, point: point, button: button, clicks: Int64(clicks))
             Thread.sleep(forTimeInterval: 0.06)
             postMouse(type: up, nsType: nsUp, point: point, button: button, clicks: Int64(clicks))

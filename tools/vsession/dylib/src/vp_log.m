@@ -25,6 +25,14 @@ void vp_log_close(void) {
 
 void vp_log_event(NSString *event, NSDictionary *fields) {
     if (!gVP.log) return;
+    const char *level = getenv("GLANCE_VLOG");
+    if (level && strcmp(level, "0") == 0) {
+        // Quiet mode for fidelity bisects: keep only lifecycle/command evidence.
+        BOOL keep = [event hasPrefix:@"install"] || [event hasPrefix:@"preflight"] ||
+                    [event hasPrefix:@"cmd_"] || [event hasPrefix:@"manifest_fail"] ||
+                    [event isEqualToString:@"installed"];
+        if (!keep) return;
+    }
     NSMutableDictionary *object = [NSMutableDictionary dictionary];
     object[@"ts"] = @([NSDate timeIntervalSinceReferenceDate]);
     object[@"seq"] = @(++gVP.seq);

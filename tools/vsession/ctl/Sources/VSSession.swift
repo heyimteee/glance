@@ -54,7 +54,7 @@ func sendCommand(_ session: VSSession, _ line: String, timeout: Double = 8.0) th
 
 func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
                   activationDebug: String? = nil, tracking: Bool = true,
-                  pixelRule: Bool = true) throws -> VSSession {
+                  pixelRule: Bool = true, extraEnv: [String: String] = [:]) throws -> VSSession {
     let identity = try appIdentity(appPath)
     let dylibURL = URL(fileURLWithPath: dylib).resolvingSymlinksInPath()
     guard FileManager.default.fileExists(atPath: dylibURL.path) else {
@@ -105,6 +105,12 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
     environment["GLANCE_VFOCUS"] = "1"
     if tracking { environment["GLANCE_VTRACK"] = "1" }
     if !pixelRule { environment["GLANCE_VNOPIXEL"] = "1" }
+    for (key, value) in extraEnv {
+        let allowed = key.hasPrefix("GLANCE_") || key == "RUNE_OVERLAY_TRACE_INPUT"
+        let reserved = ["HOME", "DYLD_INSERT_LIBRARIES", "GLANCE_DATA_DIR",
+                        "GLANCE_VPOINTER_LOG", "GLANCE_VPOINTER_CMD"].contains(key)
+        if allowed && !reserved { environment[key] = value }
+    }
 
     let process = Process()
     process.executableURL = URL(fileURLWithPath: identity.bin)

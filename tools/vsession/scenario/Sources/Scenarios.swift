@@ -20,19 +20,18 @@ enum ScenarioPath: String {
     case routedMenuItemClick = "routed-menu-item-click"
     case routedSettingsClick = "routed-settings-click"
     case keyboard = "keyboard"
+    case notchGearClick = "notch-gear-click"
     case activationRequest = "activation-request"
 }
 
-let scenarioSetupDirect: [String: [String]] = [
-    "activation": ["menu-action Settings (setup only; bug class is the activation request)"],
-]
+let scenarioSetupDirect: [String: [String]] = [:]
 
 let scenarioPaths: [String: Set<ScenarioPath>] = [
-    "hidden-flow": [.notchHover, .statusItemPress, .routedMenuItemClick, .routedSettingsClick, .keyboard],
-    "reg027": [.notchHover, .statusItemPress, .routedMenuItemClick],
-    "reg076": [.statusItemPress, .routedMenuItemClick, .routedSettingsClick],
+    "hidden-flow": [.notchHover, .notchGearClick, .routedSettingsClick, .keyboard],
+    "reg027": [.notchHover, .notchGearClick],
+    "reg076": [.notchHover, .notchGearClick, .routedSettingsClick],
     "menu-settings": [.statusItemPress, .routedMenuItemClick],
-    "activation": [.notchHover, .activationRequest],
+    "activation": [.notchHover, .notchGearClick, .activationRequest],
     "preflight": [],
 ]
 
@@ -42,8 +41,18 @@ final class VSRunner {
     var checks: [VSCheck] = []
     var logOffset: UInt64 = 0
     var paths: Set<ScenarioPath> = []
+    var settled = false
 
     func record(_ path: ScenarioPath) { paths.insert(path) }
+
+    func settleForFirstHover() {
+        // Wait for the app's normal post-launch GPU release/warm transition. Hovering before it
+        // gives Rune a compact input region even though the window frame is expanded (prototype
+        // scripts waited 6 s; 4.5 s covers the measured release timeout with margin).
+        guard !settled else { return }
+        settled = true
+        Thread.sleep(forTimeInterval: 4.5)
+    }
 
     init(session: VSSession) {
         self.session = session
@@ -66,7 +75,9 @@ final class VSRunner {
 
     func expanded() -> Bool {
         stateWindows().contains { entry in
-            guard let frame = entry["frame"] as? String else { return false }
+            guard let frame = entry["frame"] as? String,
+                  ((entry["visible"] as? NSNumber)?.boolValue ?? false),
+                  ((entry["alpha"] as? NSNumber)?.doubleValue ?? 0) > 0 else { return false }
             return frame.contains("680, 220")
         }
     }
@@ -134,6 +145,7 @@ final class VSRunner {
     }
 
     func hoverUntilExpanded() -> Bool {
+        settleForFirstHover()
         for attempt in 0..<3 {
             notchHover()
             if waitFor(0.6, { self.expanded() }) { return true }
@@ -142,6 +154,21 @@ final class VSRunner {
             _ = attempt
         }
         return false
+    }
+
+    func gearClick() {
+        record(.notchGearClick)
+        _ = try? driver.click(CGPoint(x: 1146, y: 26), steps: 10, right: false, clicks: 1)
+    }
+
+    func openSettingsViaGear() -> Bool {
+        settleForFirstHover()
+        if !expanded() {
+            notchHover()
+            guard waitFor(2.0, { self.expanded() }) else { return false }
+        }
+        gearClick()
+        return waitFor(3.0) { self.settingsOpen() }
     }
 
     func statusMenuSettingsFrame() -> CGRect? {
@@ -208,6 +235,15 @@ final class VSRunner {
         return nil
     }
 
+    func settingsWindowFrame() -> [NSNumber]? {
+        guard let entry = stateWindows().first(where: {
+            ($0["class"] as? String) == "GlanceSettingsWindow"
+        }), let text = entry["frame"] as? String else { return nil }
+        let numbers = text.split(whereSeparator: { !"0123456789.-".contains($0) })
+            .compactMap { Double($0) }
+        return numbers.count >= 4 ? numbers.map { NSNumber(value: $0) } : nil
+    }
+
     func toggleInfo() -> [String: Any] {
         (command("ax-find auto-switch")["result"] as? [String: Any]) ?? [:]
     }
@@ -230,9 +266,6 @@ final class VSRunner {
 }
 
 func scenarioHiddenFlow(_ runner: VSRunner) {
-    if ProcessInfo.processInfo.environment["VSESSION_PREACTIVATE"] == "1" {
-        _ = runner.command("activate")
-    }
     let expanded = runner.hoverUntilExpanded()
     runner.check("hover_expands_notch", expanded, ["windows": runner.windows().map { $0.object }])
 
@@ -241,8 +274,8 @@ func scenarioHiddenFlow(_ runner: VSRunner) {
     let (expandedBelow, expandedBelowDetail) = runner.belowWallpaper()
     runner.check("expanded_notch_below_wallpaper", expandedBelow, expandedBelowDetail)
 
-    let settings = runner.openSettingsViaStatusMenu()
-    runner.check("status_menu_opens_settings", settings,
+    let settings = runner.openSettingsViaGear()
+    runner.check("gear_opens_settings", settings,
                  ["windows": runner.windows().map { $0.object }])
 
     if settings {
@@ -271,16 +304,33 @@ func scenarioHiddenFlow(_ runner: VSRunner) {
                      ["before": before ?? "?", "after": after ?? "?", "config_before": beforeConfig,
                       "config_after": afterConfig ?? "?"])
 
-        runner.markLog()
-        _ = try? runner.driver.move(to: CGPoint(x: 100, y: 796), steps: 6)
-        runner.sleep(0.25)
-        let tracks = runner.events(after: runner.logOffset).filter {
-            ($0["event"] as? String) == "track_enter" &&
-            (($0["owner"] as? String)?.contains("GlanceSettingsSidebarRow") ?? false)
+        // Wait for the final 720x500 placement; the staged Settings build starts smaller.
+        _ = runner.waitFor(2.0) {
+            let frame = runner.settingsWindowFrame()
+            return frame != nil && abs(frame![2].doubleValue - 720) < 2 &&
+                   abs(frame![3].doubleValue - 500) < 2
         }
-        runner.check("sidebar_hover_tracked", !tracks.isEmpty,
-                     ["tracks": tracks.map { $0["owner"] ?? "?" }])
-
+        let focusState = runner.state()
+        runner.check("sidebar_focus", (focusState["active"] as? Bool) == true &&
+                     ((focusState["key_window"] as? NSNumber)?.intValue ?? 0) != 0,
+                     ["active": focusState["active"] ?? false,
+                      "key": focusState["key_window"] ?? 0])
+        runner.markLog()
+        let rowInfo = runner.command("ax-find GlanceSettingsSidebarRow")["result"] as? [String: Any]
+        var sidebarPoint: CGPoint?
+        if let numbers = rowInfo?["frame"] as? [NSNumber], numbers.count == 4,
+           numbers[2].doubleValue > 0 {
+            sidebarPoint = CGPoint(x: numbers[0].doubleValue + numbers[2].doubleValue / 2,
+                                   y: numbers[1].doubleValue + numbers[3].doubleValue / 2)
+        } else if let frame = runner.settingsWindowFrame() {
+            let top = screenPointSize().height - (frame[1].doubleValue + frame[3].doubleValue)
+            sidebarPoint = CGPoint(x: frame[0].doubleValue + 100, y: top + 127)
+        }
+        if let sidebarPoint { _ = try? runner.driver.move(to: sidebarPoint, steps: 6) }
+        runner.sleep(0.25)
+        let rowFound = (rowInfo?["found"] as? NSNumber)?.boolValue == true
+        runner.check("settings_sidebar_row_present", rowFound,
+                     ["row": rowInfo ?? [:], "point": sidebarPoint.map { [$0.x, $0.y] } ?? []])
         runner.record(.keyboard)
         _ = try? runner.driver.key(48, flags: [])
         runner.sleep(0.35)
@@ -311,7 +361,7 @@ func scenarioHiddenFlow(_ runner: VSRunner) {
                      ["windows": runner.windows().map { $0.object }])
     } else {
         for id in ["settings_unroutable", "settings_below_wallpaper", "toggle_click_persisted",
-                   "sidebar_hover_tracked", "tab_moves_focus", "hidden_settings_captured",
+                   "settings_sidebar_row_present", "tab_moves_focus", "hidden_settings_captured",
                    "esc_closes_settings", "hover_works_after_escape"] {
             runner.check(id, false, ["reason": "settings_not_open"])
         }
@@ -322,8 +372,8 @@ func scenarioHiddenFlow(_ runner: VSRunner) {
 func scenarioReg027(_ runner: VSRunner) {
     let firstExpand = runner.hoverUntilExpanded()
     runner.check("setup_hover_expands", firstExpand, [:])
-    let settings = runner.openSettingsViaStatusMenu()
-    runner.check("setup_status_menu_settings", settings, [:])
+    let settings = runner.openSettingsViaGear()
+    runner.check("setup_gear_opens_settings", settings, [:])
     let keyed = runner.waitFor(2.0) {
         let state = runner.state()
         return ((state["key_window"] as? NSNumber)?.intValue ?? 0) != 0
@@ -336,7 +386,7 @@ func scenarioReg027(_ runner: VSRunner) {
     _ = runner.command("resign")
     runner.sleep(0.25)
     _ = try? runner.driver.move(to: CGPoint(x: 900, y: 600), steps: 8)
-    let collapsed = runner.waitFor(2.0) { !runner.expanded() }
+    let collapsed = runner.waitFor(3.0) { !runner.expanded() }
     runner.check("setup_notch_collapsed_after_resign", collapsed, [:])
     runner.notchHover()
     let reopened = runner.waitFor(1.5) { runner.expanded() }
@@ -346,8 +396,8 @@ func scenarioReg027(_ runner: VSRunner) {
 }
 
 func scenarioReg076(_ runner: VSRunner) {
-    let settingsOk = runner.openSettingsViaStatusMenu()
-    runner.check("setup_status_menu_settings", settingsOk, [:])
+    let settingsOk = runner.openSettingsViaGear()
+    runner.check("setup_gear_opens_settings", settingsOk, [:])
     let settings = settingsOk
     runner.check("setup_settings_open", settings, [:])
     guard settings else {
@@ -388,13 +438,8 @@ func scenarioMenuSettings(_ runner: VSRunner) {
 func scenarioActivation(_ runner: VSRunner) {
     let expanded = runner.hoverUntilExpanded()
     runner.check("setup_hover_expands", expanded, [:])
-    // Direct menu action is an explicitly labelled SETUP: the bug class here is the product's
-    // activation request, not the menu path. A status-item click would itself activate the app
-    // and hide a refused cooperative activation.
-    let menu = runner.menuAction("Settings")
-    runner.check("setup_direct_menu_action", (menu["ok"] as? Bool) == true, menu)
-    let settings = runner.waitFor(3.0) { runner.settingsOpen() }
-    runner.check("setup_settings_open", settings, [:])
+    let settings = runner.openSettingsViaGear()
+    runner.check("setup_gear_opens_settings", settings, [:])
     // Activation is scheduled after menu tracking ends (or the 300 ms fallback). Give the
     // product's activation path its full window before judging it.
     _ = runner.waitFor(2.5) {

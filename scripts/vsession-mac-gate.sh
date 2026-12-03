@@ -51,6 +51,7 @@ run() {
     "$@"
 }
 
+"$ROOT/scripts/vsession-fidelity.sh"
 run "hidden-flow fixed" "$S" hidden-flow --app "$FIXED" --activation-debug immediate --id gate-hidden-flow
 run "reg027 fixed" "$S" reg027 --app "$FIXED" --activation-debug immediate --id gate-reg027-fixed
 run "reg027 canary" "$S" reg027 --app "$CANARY027" --activation-debug immediate --id gate-reg027-canary --expect-fail

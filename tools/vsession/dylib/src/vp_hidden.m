@@ -1,4 +1,5 @@
 #import "vp_hidden.h"
+#import "vp_features.h"
 #import "vp_log.h"
 #import "vp_route.h"
 #import "vp_route_ws.h"
@@ -154,6 +155,7 @@ static void vp_order_window_imp(id self, SEL cmd, NSWindowOrderingMode mode, NSI
     }
     ((void (*)(id, SEL, NSWindowOrderingMode, NSInteger))gOrigOrderWindow)(self, cmd, mode,
                                                                           relative);
+    if (gVP.hidden) vp_enforce_hidden();
 }
 
 void vp_hidden_install(void) {
@@ -196,10 +198,12 @@ void vp_hidden_install(void) {
         vp_hidden_set_enabled(YES);
     }
     // Enforce at the end of every run-loop pass, in the same turn AppKit sent its change.
-    CFRunLoopObserverRef observer = CFRunLoopObserverCreateWithHandler(
-        NULL, kCFRunLoopBeforeWaiting | kCFRunLoopBeforeTimers, true, INT_MAX,
-        ^(CFRunLoopObserverRef o, CFRunLoopActivity activity) { vp_enforce_hidden(); });
-    CFRunLoopAddObserver(CFRunLoopGetMain(), observer, kCFRunLoopCommonModes);
+    if (vp_feature_enabled("VENFORCE")) {
+        CFRunLoopObserverRef observer = CFRunLoopObserverCreateWithHandler(
+            NULL, kCFRunLoopBeforeWaiting | kCFRunLoopBeforeTimers, true, INT_MAX,
+            ^(CFRunLoopObserverRef o, CFRunLoopActivity activity) { vp_enforce_hidden(); });
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, kCFRunLoopCommonModes);
+    }
 }
 
 BOOL vp_hidden_band_fits(int *hiddenBase, int *lowestWallpaper) {

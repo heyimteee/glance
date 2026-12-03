@@ -1,4 +1,5 @@
 #import "vp_tracking.h"
+#import "vp_features.h"
 #import "vp_log.h"
 #import "vp_state.h"
 
@@ -42,9 +43,13 @@ void vp_tracking_install(void) {
 }
 
 void vp_tracking_update(NSInteger routedWindow, NSEvent *source) {
+    if (!vp_feature_enabled("VTRACK")) return;
     if (!gInside) gInside = [NSMapTable weakToStrongObjectsMapTable];
     for (NSWindow *window in NSApp.windows) {
-        if (!window.isVisible || !window.contentView) continue;
+        if (!window.contentView) continue;
+        // The routed window may be mid-order during the staged Settings build; process it even
+        // if AppKit has not flipped isVisible yet.
+        if (!window.isVisible && window.windowNumber != routedWindow) continue;
         NSMutableArray *areas = [NSMutableArray array];
         NSView *root = window.contentView.superview ?: window.contentView;
         if (window.windowNumber == routedWindow) vp_tracking_refresh(root);

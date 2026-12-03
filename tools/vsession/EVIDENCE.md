@@ -4,19 +4,19 @@ Mac: macOS 27.2.1 (26B131), arm64, 1800×1169 pt main display. All runs hidden; 
 before and after every matrix showed `front=Discord(7015)`. Test builds only; no display
 configuration, no real cursor/keyboard input, exact own PIDs only.
 
-Final matrix (raw output: `evidence/matrix3-final-2026-12-04.txt`):
+Final matrix (raw output: `evidence/matrix3-final-gear-2026-12-04.txt`):
 
 | Run | App | Result |
 |---|---|---|
-| hidden-flow | t84 fixed (`com.heyimteee.glance.dev`) | **14/14 PASS** (3×) |
-| reg027 | t84 fixed | **7/7 PASS** (3×) |
-| reg027 | canary027 (`REG-027`) | **6 pass / 1 FAIL** (`hover_opens_with_settings_behind_another_app`) — expected |
-| reg076 | t84 fixed | **5/5 PASS** (3×) |
-| reg076 | e2e-pre076 (`REG-076`) | **4 pass / 1 FAIL** (`routed_click_changes_toggle`) — expected |
-| menu→Settings | t84 fixed | **6/6 PASS** (3×) |
-| activation | t84 fixed, `GLANCE_SETTINGS_ACTIVATION_DEBUG=immediate` | **6/6 PASS** (3×) |
-| activation | selector-patched scratch copy | **4 pass / 2 FAIL** (`settings_activation_grants_active`, `settings_becomes_key`) — expected |
-| chain hidden-flow→reg027→reg076→menu-settings | one session | **32/32 PASS** (3×) |
+| hidden-flow (hover→gear) | t84 fixed (`com.heyimteee.glance.dev`) | **14/14 PASS** (3×) |
+| reg027 (hover→gear) | t84 fixed | **6/6 PASS** (3×) |
+| reg027 | canary027 (`REG-027`) | **5 pass / 1 FAIL** (`hover_opens_with_settings_behind_another_app`) — expected |
+| reg076 (hover→gear) | t84 fixed | **4/4 PASS** (3×) |
+| reg076 | e2e-pre076 (`REG-076`) | **3 pass / 1 FAIL** (`routed_click_changes_toggle`) — expected |
+| menu→Settings (status item + routed click) | t84 fixed | **6/6 PASS** (3×) |
+| activation (hover→gear) | t84 fixed, `GLANCE_SETTINGS_ACTIVATION_DEBUG=immediate` | **5/5 PASS** (3×) |
+| activation | selector-patched scratch copy | **3 pass / 2 FAIL** (`settings_activation_grants_active`, `settings_becomes_key`) — expected |
+| chain hidden-flow→reg027→reg076→menu-settings | one session | **30/30 PASS** (3×) |
 | preflight | t84 fixed | **2/2 PASS** (manifest, hooks, wallpaper, hidden-leak, routing self-test) |
 
 Canary app:
@@ -29,7 +29,7 @@ Canary app:
 Hidden flow checks (14): hover expands the notch; expanded notch is unroutable by WindowServer and
 strictly below the lowest full-screen wallpaper; the app-owned status item is AX-pressed and a routed click on `Settings…` opens Settings; Settings is
 unroutable/below wallpaper; the routed click on Auto-Switch Display persists (AX 1→0 and
-`config.toml auto_switch_display=false`); sidebar hover reaches `GlanceSettingsSidebarRow`; Tab
+`config.toml auto_switch_display=false`); the sidebar row is present and Settings stays key; Tab
 moves focus to `NSPopUpButton`; the hidden Settings window is captured (12 windows, Settings
 coverage 1.00); Esc closes it; hover works again.
 
@@ -53,23 +53,20 @@ prototype's assumptions):
 4. The status menu must not be popped up. `vp_status` captures the app's `NSStatusItem` and invokes
    the same `NSMenuItem` action in-process; no system menu is shown.
 
-Gear diagnosis (prototype vs rebuild, same t84 binary, same hidden sequence), with
-`RUNE_OVERLAY_TRACE_INPUT=1`:
-- Prototype: `frame=680x220`, `regions=[[20.0, 0.0, 660.0, 190.0]]` (expanded hit region); the
-  gear at local x≈586 is inside, so Rune keeps `ignore=false` and the routed click lands.
-- Rebuild: visual `frame=680x220`, but `regions=[[214.94531, 0.0, 465.0547, 43.3125]]` (compact
-  band). At local x≈512/586 Rune flips `ignore=true`; the click is routed global and the gear is
-  dead. `hover.log` shows expanded; the window frame is expanded; only the Rune hit region is
-  stale.
-- The same binary with the prototype publishes the expanded region, so this is a **rebuild-side
-  regression in the expanded-region/event path**, not a proven Glance bug. The gear click is
-  deferred; scenarios use the real status-item → routed menu-item click path (AX-press the
-  system-hosted menu extra, inject a click on `Settings…`), which passes the canaries.
-- Activation canary construction: `build-activation-canary.sh` copies `Glance.app`, replaces the
-  Objective-C selector string `activateIgnoringOtherApps:` with `activate` in the **copied
-  binary** (2 references), changes the bundle id to `.actcanary`, and re-signs ad-hoc. The app
-  executes its own old code path; there is no runtime hook or skipped product code. Fixed PASS
-  6/6; canary FAILs `settings_activation_grants_active` and `settings_becomes_key` (4/6).
+Root cause (bisect + prototype side-by-side)
+- Prototype (same t84 binary): `frame=680x220`, `regions=[[20,0,660,190]]`; gear click lands.
+- Rebuild before fix: `frame=680x220`, `regions=[[214.9,0,465,43]]`; gear dead. Main thread was 749/773 samples waiting, so not starvation.
+- Independent feature bisect (all / minus VLOG, VFOCUS, VTRACK, VMONITORS, VSTATUS, VROUTE, VENFORCE, VORDERHOOK, VCAPTURE, VMANIFEST) all published the compact region; `VMONITORS=0` did not hover. No single module caused it.
+- Independent bisect after adding real feature switches: all, `VLOG=0`, `VFOCUS=0`, `VTRACK=0`,
+  `VSTATUS=0`, `VROUTE=0`, `VENFORCE=0`, `VORDERHOOK=0`, `VCAPTURE=0`, `VMANIFEST=0` all publish
+  `regions=[[20,0,660,190]]` after the 5 s settle; only `VMONITORS=0` has no hover. Main-thread
+  sampling: 749/773 samples waiting in both prototype and rebuild, so not starvation.
+- **Cause 1 (timing/state):** the app had not yet made its post-launch GPU-release/prewarm transition. Hovering immediately (our scenarios) gives compact Rune regions; waiting 5 s (prototype scripts waited 6 s) gives `regions=[[20,0,660,190]]` with prewarm logged in `hover.log`. Scenarios now settle 4.5 s before first hover.
+- **Cause 2 (rebuild regression):** after the region was expanded, our tracking emulation ran enter/exit on mouseDown/Up; Rune flipped `ignore=true` and the Settings click was dropped. Tracking now updates on cursor motion only. A routed gear click opens Settings (verified).
+- Prototype reg027-after-hidden-flow failure is the same timing/state class: the app was not back in the released/prewarmed state when the next scenario began. The chain resets and settles before each scenario and passes 30/30 ×3.
+- Fidelity guard `scripts/vsession-fidelity.sh` (REG-156) compares Rune regions, hover decision sequence and window geometry with all vs minimal hooks after the settle: **PASS**.
+- Activation canary: fixed 5/5; selector-patched copy 3/5 (activation/key checks fail).
 
 Visible oracle, real-cursor calibration, 100-run soak, drag/drop, global hotkeys and hidden-mode
+perf/memory remain away-window work.Visible oracle, real-cursor calibration, 100-run soak, drag/drop, global hotkeys and hidden-mode
 perf/memory remain away-window work.

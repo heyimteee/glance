@@ -66,8 +66,8 @@ activation path.
 Objective-C selector string `activateIgnoringOtherApps:` with `activate` (the old cooperative
 pattern) **in the copied binary**, re-signs ad-hoc and changes the bundle id. No product code is
 skipped by a runtime patch; the app calls `activate` exactly as the old build did. The activation
-scenario opens Settings via an explicitly labelled direct-menu setup because the status-item click
-would itself activate the app and mask the refusal. Run:
+scenario opens Settings through the same hover→gear path as the notch scenarios, so the only
+activation request under test is the product's own. Run:
 
 ```
 vsession-scenario activation --app <fixed.app> --activation-debug immediate

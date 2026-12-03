@@ -1,4 +1,5 @@
 #import "vp_monitors.h"
+#import "vp_features.h"
 #import "vp_log.h"
 #import "vp_state.h"
 #import "vp_swizzle.h"
@@ -36,6 +37,7 @@ static void vp_remove_monitor(id self, SEL cmd, id token) {
 
 void vp_monitors_install(void) {
     gMonitors = [NSMutableArray array];
+    if (!vp_feature_enabled("VMONITORS")) return;
     vp_swizzle_class([NSEvent class], @selector(addGlobalMonitorForEventsMatchingMask:handler:),
                      (IMP)vp_add_monitor, &gOrigAddMonitor, "@32@0:8Q16@?24",
                      @"addGlobalMonitor");
@@ -47,6 +49,7 @@ void vp_monitors_install(void) {
 NSUInteger vp_monitors_count(void) { return gMonitors.count; }
 
 void vp_monitors_feed(NSEvent *event) {
+    if (!vp_feature_enabled("VMONITORS")) return;
     NSEventMask bit = NSEventMaskFromType(event.type);
     NSUInteger fed = 0;
     for (NSArray *pair in [gMonitors copy]) {

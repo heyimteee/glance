@@ -1,6 +1,7 @@
 #import "vp_install.h"
 #import "vp_commands.h"
 #import "vp_events.h"
+#import "vp_features.h"
 #import "vp_focus.h"
 #import "vp_hidden.h"
 #import "vp_log.h"
@@ -24,12 +25,12 @@ __attribute__((constructor)) static void vp_install_constructor(void) {
     vp_log_event(@"manifest_checked", @{ @"ok": @(manifest) });
 
     // Prototype order: virtual focus first, then hidden support and the event filter.
-    if (getenv("GLANCE_VFOCUS")) vp_focus_install();
+    if (vp_feature_enabled("VFOCUS")) vp_focus_install();
     vp_hidden_install();
     vp_events_install();
-    vp_monitors_install();
-    if (getenv("GLANCE_VTRACK")) vp_tracking_install();
-    vp_status_install();
+    if (vp_feature_enabled("VMONITORS")) vp_monitors_install();
+    if (vp_feature_enabled("VTRACK")) vp_tracking_install();
+    if (vp_feature_enabled("VSTATUS")) vp_status_install();
     vp_commands_install();
 
     gVP.installed = YES;

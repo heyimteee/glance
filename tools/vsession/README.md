@@ -77,9 +77,10 @@ class). Without it the current nonactivating-panel design is exercised; the menu
   production bundle id, no `/Applications`.
 - Event isolation: untagged (real) mouse/key events are dropped; only the driver's tags are
   accepted. WindowServer focus never moves; `focusprobe` stays on Discord.
-- Settings opens through the real status-item path: AX-press the app-owned system menu extra (the
-  icon is system-hosted; allowed), then inject a routed click on the `Settings…` menu item. The
-  menu is visible only briefly and is not a test window. `vp_status`/`menu-action` remains a
+- Notch scenarios open Settings through hover→gear (a routed click on the expanded notch gear);
+  `menu-settings` opens it through the real status-item path: AX-press the app-owned system menu
+  extra, then inject a routed click on `Settings…`. The menu is visible only briefly and is not a
+  test window. `vp_status`/`menu-action` remains a
   diagnostic command and is never used by a declared user path.
 - `stop` only exact own PIDs, after identity checks. Scenarios stop the app even on a failed check.
 
@@ -100,20 +101,33 @@ class). Without it the current nonactivating-panel design is exercised; the menu
 
 ## Path guard
 
-Every scenario declares the primitives it must exercise (`notch-hover`, `status-item-press`,
-`routed-menu-item-click`, `routed-settings-click`, `keyboard`, `activation-request`). The runner
+Every scenario declares the primitives it must exercise (`notch-hover`, `notch-gear-click`,
+`status-item-press`, `routed-menu-item-click`, `routed-settings-click`, `keyboard`,
+`activation-request`). The runner
 fails with `declared_paths_exercised` if a required primitive was not actually used, so a direct
 `menu-action`/AXPress cannot silently replace a real path. Direct actions are allowed only as an
 explicitly labelled `setup_` step; the activation scenario uses `setup_direct_menu_action` because
 its bug class is the activation request, not the menu path.
 
-## Known gap / deferred to an away window
+## Measured harness-fidelity rule
 
-The t84 build's expanded Rune input regions stay at the compact band in the rebuild (trace:
-`regions=[[214.9,0,465,43]]`) while the same app under the prototype publishes the expanded
-`[[20,0,660,190]]`; the visual window is 680x220 but the gear at local x≈586 is outside the
-rebuild's stale hit region. The same binary passes under the prototype, so this is a rebuild-side
-regression in the expanded-region/event path, not a proven Glance bug. Scenarios use the real
-status-item → routed menu-item click path. Roadmap: fix the region regression and calibrate the
-gear click against a real cursor, plus visible-mode oracle, drag & drop, global hotkeys, 100-run
-soak, hidden-mode perf/memory, and gate wiring.
+The dylib must not change product-visible notch behaviour. Two rebuild regressions were found by
+comparing against the prototype on the same t84 binary:
+1. Hovering before the app's post-launch GPU-release/prewarm transition publishes compact Rune
+   regions (`[[214.9,0,465,43]]`) even though the window frame is 680x220. Scenarios settle 4.5 s
+   before the first hover (prototype scripts waited 6 s); `prewarm` then logs and the expanded
+   region `[[20,0,660,190]]` is published.
+2. Tracking enter/exit on mouseDown/Up flipped Rune's `ignore` and dropped the Settings click.
+   Tracking now updates on cursor motion only. Hover→gear opens Settings.
+
+`scripts/vsession-fidelity.sh` (REG-156) runs the same hidden hover with all features and with a
+minimal-hook mode and fails if Rune regions, the hover decision sequence or window geometry differ.
+It runs in `scripts/vsession-mac-gate.sh`; preflight also fails closed on any private-API mismatch.
+The chain runner settles/resets between scenarios; it catches state bleed (the prototype's
+reg027-after-hidden-flow failure).
+
+## Deferred to an away window
+
+Visible-mode oracle, real-cursor calibration, 100-run soak, drag/drop, global hotkeys and
+hidden-mode perf/memory. The gear click is now certified in hidden mode; the real-cursor
+calibration is still required before the visible tier is trusted.

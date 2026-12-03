@@ -1,4 +1,5 @@
 #import "vp_events.h"
+#import "vp_features.h"
 #import "vp_focus.h"
 #import "vp_monitors.h"
 #import "vp_log.h"
@@ -153,6 +154,9 @@ static NSEvent *vp_filter(IMP original, id self, SEL cmd, NSEventMask mask, NSDa
                                             @"tag": @(tag), @"type": @(type) });
         }
 
+        if (tag == VP_TAG_RAW && !vp_feature_enabled("VROUTE")) {
+            tag = VP_TAG_GLOBAL;
+        }
         if (tag == VP_TAG_RAW) {
             NSString *why = nil;
             NSWindow *target = vp_route_at(gVP.location, &why);
@@ -180,13 +184,23 @@ static NSEvent *vp_filter(IMP original, id self, SEL cmd, NSEventMask mask, NSDa
 
         if (tag == VP_TAG_LOCAL) {
             gVP.local++;
-            if (getenv("GLANCE_VTRACK")) vp_tracking_update(event.windowNumber, event);
+            // Tracking enter/exit is cursor-motion driven; updating it on a button event can
+            // re-enter the app's hover state before -sendEvent: dispatches the same click.
+            if (vp_feature_enabled("VTRACK") &&
+                (type == NSEventTypeMouseMoved || type == NSEventTypeLeftMouseDragged ||
+                 type == NSEventTypeRightMouseDragged)) {
+                vp_tracking_update(event.windowNumber, event);
+            }
             return event;
         }
 
         gVP.global_fed++;
         vp_monitors_feed(event);
-        if (getenv("GLANCE_VTRACK")) vp_tracking_update(-1, event);
+        if (vp_feature_enabled("VTRACK") &&
+            (type == NSEventTypeMouseMoved || type == NSEventTypeLeftMouseDragged ||
+             type == NSEventTypeRightMouseDragged)) {
+            vp_tracking_update(-1, event);
+        }
         vp_log_event(@"global_fed", @{
             @"type": @(type),
             @"x": @(gVP.location.x),

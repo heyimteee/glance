@@ -203,7 +203,9 @@ NSWindow *vp_route_at(NSPoint appKitPoint, NSString **reason) {
                                              vp_route_reason_name(decision.reason), ws.wid, ws.pid,
                                              ws.level, decision.candidate_index, count];
     }
-    NSMutableArray *detail = [NSMutableArray array];
+    NSMutableArray *detail = nil;
+    if (getenv("GLANCE_VROUTE_DEBUG")) {
+    detail = [NSMutableArray array];
     for (size_t i = 0; i < count; i++) {
         [detail addObject:@{
             @"wid": @(candidates[i].wid),
@@ -223,6 +225,7 @@ NSWindow *vp_route_at(NSPoint appKitPoint, NSString **reason) {
             })),
         }];
     }
+    }
     vp_log_event(@"route", @{
         @"x": @(point.x),
         @"y": @(point.y),
@@ -235,7 +238,7 @@ NSWindow *vp_route_at(NSPoint appKitPoint, NSString **reason) {
         @"ws_level": @(ws.level),
         @"other_front": @(gVP.other_front),
         @"candidates": @(count),
-        @"candidate_detail": detail,
+        @"candidate_detail": detail ?: @[],
     });
     if (getenv("GLANCE_VORACLE")) {
         BOOL wsOurs = ws.pid == getpid();
