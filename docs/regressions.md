@@ -86,7 +86,7 @@ structural test on the harness/source itself.
 | REG-107 | `pasteboard_live` ran against the user's general pasteboard during use. | The live harness wrote/read `generalPasteboard` instead of a private uniquely named board. | `crates/glance-core/tests/regression_guards.rs::reg_107_live_pasteboard_harnesses_never_use_the_general_board`, `crates/glance-macos/tests/pasteboard_live.rs` (private board) | source guard + live pasteboard | yes (guard) |
 | REG-108 | `package-dmg.sh` copied to `~/Downloads` by version name and overwrote a user file. | The script used `cp -f` with no existence check. | `crates/glance-core/tests/regression_guards.rs::reg_108_package_dmg_refuses_to_overwrite_an_existing_download`, `scripts/package-dmg.sh` | source guard + script | yes (guard fails on unconditional `cp -f`) |
 | REG-109 | Bundled/tested builds shipped with a version label that was not bumped. | The version was hard-coded in several places and nothing compared them. | `crates/glance-core/tests/regression_guards.rs::reg_109_version_labels_match_the_workspace_version` | source guard | yes (guard fails on a stale constant) |
-| REG-110 | A warm duplicate show of Settings took a second immediate sample and re-armed the settle, flashing `Measuring…` (#42). | `handle_visibility(true)` re-ran the open path for an already-visible window instead of arming exactly one sample per open. | `crates/glance-core/tests/settings_session.rs::reg_110_warm_duplicate_show_does_not_resample_or_rearm` | headless core | yes (new test, proven red on the parent of c65445f) |
+| REG-110 | A warm duplicate show of Settings took a second immediate sample and re-armed the settle, flashing `Measuring…` (#42). | `handle_visibility(true)` re-ran the open path for an already-visible window instead of arming exactly one sample per open. | `crates/glance-core/tests/settings_session.rs::reg_110_warm_duplicate_show_does_not_resample_or_rearm` | headless core | yes (new test; proven red by removing the duplicate-show guard in current `handle_visibility`) |
 | REG-111 | The Settings Memory tab displayed the 130–200 MB first-paint compositor peak as `CURRENT FOOTPRINT` (#36). | The immediate sample was published while the settle sample was still pending. | `crates/glance-core/tests/settings_session.rs::memory_presentation_withholds_the_peak_until_settled_and_separates_the_gpu_pool` | headless core | yes (added with fix) |
 | REG-112 | Keeping the full live expanded body mounted through collapse retained text/layout caches, so post-churn sat at 40.1 MB vs the 30 MB ceiling (#38). | The live expanded subtree stayed resident after park; only the snapshot should survive. | `scripts/verify-release-gate.sh` post-churn stage + soak | gate | no (renderer/Mac gate) |
 | REG-113 | The borderless Settings window could not be dragged (#29). | Window movement was not explicitly enabled and the drag header/control exclusion was missing. | `crates/glance-macos/tests/settings_window_live.rs` (movable + background-movable + real move) | live AppKit | no (Mac live not re-run) |
@@ -126,5 +126,10 @@ structural test on the harness/source itself.
 - `REG-110`…`REG-141` are the additional v1.0–v1.3.3 bugs mined from the closed GitHub issues
   (#17, #18, #24, #25, #28, #29, #31, #33, #36, #37, #38, #42, #84), the PR bodies
   (#12, #23, #35, #66, #81, #83), the v1.3.1–v1.3.3 audit notes, and git fix/revert history.
-- Live/AppKit rows are intentionally not re-run by the Linux gate; their markers still
-  prove the test exists and the release checklist runs them on the Mac.
+- "yes (added with fix)" means the fix commit introduced the test and reported it red; it was
+  not necessarily re-run against that old commit in this pass.
+- "yes (guard)" means the guard was run against a simulated pre-fix pattern in this pass.
+- The new infrastructure guards (REG-080/090/093/102/104/107/108/109/137) and REG-110 were
+  verified red by reintroducing the forbidden pattern and observing the guard fail.
+- Live/AppKit rows are intentionally not re-run by the Linux gate; their markers still prove
+  the test exists and the release checklist runs them on the Mac.
