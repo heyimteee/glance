@@ -17,8 +17,9 @@
 //! - Sequential prompts: events first, reminders only from the events completion. A completion
 //!   always clears its own in-flight latch, and a later explicit request re-arms.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::calendar::CalendarAuthStatus;
 use crate::diag;
@@ -489,6 +490,7 @@ pub struct CalendarService<B: CalendarBackend + Send + 'static> {
 struct WorkerHandle {
     tx: mpsc::Sender<CalendarWorkerMessage>,
     join: Option<std::thread::JoinHandle<()>>,
+    exited: Arc<AtomicBool>,
 }
 
 impl<B: CalendarBackend + Send + 'static> CalendarService<B> {
@@ -593,13 +595,29 @@ impl<B: CalendarBackend + Send + 'static> CalendarService<B> {
     }
 
     /// Tears down the worker, notification observer, and EventKit store.
+    ///
+    /// The join is bounded: an in-flight EventKit XPC fetch can take seconds, and quit runs on
+    /// the AppKit main thread. Once the shutdown message is queued the worker owns no
+    /// main-thread state, so a worker that does not exit within a few milliseconds is detached
+    /// (its store and observer drop when the fetch returns) instead of blocking quit.
     pub fn shutdown(&mut self) {
-        if let Some(mut handle) = self.worker.take() {
-            handle.tx.send(CalendarWorkerMessage::Shutdown).ok();
-            if let Some(join) = handle.join.take() {
-                join.join().ok();
-            }
+        const SHUTDOWN_GRACE: Duration = Duration::from_millis(10);
+        let Some(mut handle) = self.worker.take() else {
+            return;
+        };
+        handle.tx.send(CalendarWorkerMessage::Shutdown).ok();
+        let Some(join) = handle.join.take() else {
+            return;
+        };
+        let deadline = Instant::now() + SHUTDOWN_GRACE;
+        while !handle.exited.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_micros(250));
         }
+        if handle.exited.load(Ordering::Acquire) {
+            join.join().ok();
+        }
+        // Not exited: dropping `join` detaches the worker. It cannot touch the UI, and its
+        // store/observer are released on the worker thread when the in-flight call returns.
     }
 
     fn send(&self, message: CalendarWorkerMessage) {
@@ -620,15 +638,18 @@ impl<B: CalendarBackend + Send + 'static> CalendarService<B> {
         let backend = factory(tx.clone());
         let published = self.published.clone();
         let sink = Arc::clone(&self.sink);
+        let exited = Arc::new(AtomicBool::new(false));
+        let exited_worker = Arc::clone(&exited);
         let join = std::thread::Builder::new()
             .name("glance-eventkit".into())
             .spawn(move || {
                 let worker = CalendarWorker::new(backend, published, sink);
                 run_calendar_worker(rx, worker);
+                exited_worker.store(true, Ordering::Release);
             })
             .ok();
         if join.is_some() {
-            self.worker = Some(WorkerHandle { tx, join });
+            self.worker = Some(WorkerHandle { tx, join, exited });
             diag::log("calendar", "worker_started");
         }
     }

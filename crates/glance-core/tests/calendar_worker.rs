@@ -4,14 +4,15 @@
 //! burst into one reconcile/fetch and then re-arm for the next burst: a one-shot latch would
 //! drop every notification after the first one and leave the loaded week stale forever.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use glance_core::calendar::CalendarAuthStatus;
 use glance_core::calendar_worker::{
-    CalendarBackend, CalendarWorker, CalendarWorkerMessage, PublishedAuth, run_calendar_worker,
+    CalendarBackend, CalendarService, CalendarWorker, CalendarWorkerMessage, EventSink,
+    PublishedAuth, StatusProbe, run_calendar_worker,
 };
 use glance_core::platform::PlatformEvent;
 
@@ -85,4 +86,64 @@ fn two_store_change_bursts_each_refetch_the_authorized_week() {
 
     tx.send(CalendarWorkerMessage::Shutdown).expect("shutdown");
     handle.join().expect("worker exits");
+}
+
+/// A backend whose EventKit fetch blocks like a slow XPC round-trip.
+struct SlowBackend {
+    started: Arc<AtomicBool>,
+    delay: Duration,
+}
+
+impl CalendarBackend for SlowBackend {
+    type Store = ();
+
+    fn authorization_status(&self) -> CalendarAuthStatus {
+        CalendarAuthStatus::Authorized
+    }
+
+    fn create_store(&mut self) {}
+
+    fn request_events_access(&mut self, _store: &()) {}
+
+    fn request_reminders_access(&mut self, _store: &()) {}
+
+    fn fetch_week(&mut self, _store: &(), _week_offset_weeks: i32) {
+        self.started.store(true, Ordering::SeqCst);
+        thread::sleep(self.delay);
+    }
+
+    fn set_reminder_completed(&mut self, _store: &(), _id: &str, _completed: bool) -> bool {
+        true
+    }
+}
+
+// REG-149: see docs/regressions.md
+#[test]
+fn shutdown_never_blocks_the_caller_on_an_in_flight_eventkit_fetch() {
+    let started = Arc::new(AtomicBool::new(false));
+    let started_backend = Arc::clone(&started);
+    let sink: EventSink = Arc::new(|_event: PlatformEvent| {});
+    let probe: StatusProbe = Arc::new(|| CalendarAuthStatus::Authorized);
+    let mut service = CalendarService::new(sink, probe, true, move |_tx| SlowBackend {
+        started: started_backend,
+        delay: Duration::from_millis(400),
+    });
+    service.init();
+    service.refresh(0);
+    let wait = Instant::now();
+    while !started.load(Ordering::SeqCst) && wait.elapsed() < Duration::from_secs(2) {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        started.load(Ordering::SeqCst),
+        "the slow fetch must be in flight before shutdown"
+    );
+
+    let shutdown_started = Instant::now();
+    service.shutdown();
+    let elapsed = shutdown_started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "quit must not join a blocked EventKit worker (waited {elapsed:?})"
+    );
 }

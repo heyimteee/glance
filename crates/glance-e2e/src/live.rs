@@ -564,6 +564,7 @@ fn timer_kind(value: &str) -> Option<TimerKind> {
         "CalendarMidnightRollover" => TimerKind::CalendarMidnightRollover,
         "MediaPauseIdleGrace" => TimerKind::MediaPauseIdleGrace,
         "BatteryAlertDismiss" => TimerKind::BatteryAlertDismiss,
+        "PreviewToggle" => TimerKind::PreviewToggle,
         _ => return None,
     })
 }

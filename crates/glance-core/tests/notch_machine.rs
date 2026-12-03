@@ -1247,3 +1247,65 @@ fn a_live_compact_pill_keeps_its_device_while_settings_is_open() {
         "closing Settings restores the wider pill focus the open cleared"
     );
 }
+
+// REG-150: see docs/regressions.md
+#[test]
+fn preview_reveals_then_collapses_on_its_timer_and_every_user_action_cancels_it() {
+    let platform = FakePlatform::new(vec![macbook_display()]);
+    let mut session = NotchSession::start(NotchConfig::default(), platform);
+
+    session.dispatch(PlatformEvent::PreviewNotch { duration_ms: 1000 });
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+    let (_, delay) = session
+        .platform()
+        .pending_timer(TimerKind::PreviewToggle)
+        .expect("preview must arm one auto-collapse timer");
+    assert_eq!(delay, Duration::from_secs(1));
+    let fired = session
+        .platform_mut()
+        .fire_timer(TimerKind::PreviewToggle)
+        .expect("preview timer");
+    session.dispatch(fired);
+    assert_eq!(
+        session.machine().phase(),
+        NotchPhase::WarmDormant,
+        "the preview timer collapses the notch"
+    );
+
+    // A user hover takes over: the pending auto-collapse is cancelled and the notch stays.
+    session.dispatch(PlatformEvent::PreviewNotch { duration_ms: 1000 });
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::PreviewToggle)
+            .is_none(),
+        "hover must cancel the preview auto-collapse"
+    );
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+
+    // A user toggle collapses immediately; the cancelled timer can never fire afterwards.
+    session.dispatch(PlatformEvent::PreviewNotch { duration_ms: 1000 });
+    session.dispatch(PlatformEvent::ToggleNotch);
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(
+        session
+            .platform_mut()
+            .fire_timer(TimerKind::PreviewToggle)
+            .is_none(),
+        "a cancelled preview timer must not survive a user toggle"
+    );
+
+    // Closing Settings cancels the auto-collapse as well.
+    session.dispatch(PlatformEvent::SettingsOpened);
+    session.dispatch(PlatformEvent::PreviewNotch { duration_ms: 1000 });
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+    session.dispatch(PlatformEvent::SettingsClosed);
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::PreviewToggle)
+            .is_none(),
+        "closing Settings must cancel the preview auto-collapse"
+    );
+}

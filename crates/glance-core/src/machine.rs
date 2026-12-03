@@ -167,6 +167,8 @@ pub struct NotchMachine {
     pending_deep_dormant: Option<Attempt>,
     gpu_release_seq: Seq,
     pending_gpu_release: Option<Attempt>,
+    preview_seq: Seq,
+    pending_preview: Option<Attempt>,
     /// The WarmDormant surface/device was released and the next wake must prewarm it again.
     gpu_released: bool,
     /// The native Settings window is open. The notch hover wake is suspended and the overlay
@@ -235,6 +237,8 @@ impl NotchMachine {
             pending_deep_dormant: None,
             gpu_release_seq: Seq::default(),
             pending_gpu_release: None,
+            preview_seq: Seq::default(),
+            pending_preview: None,
             gpu_released: false,
             settings_open: false,
             calendar,
@@ -653,6 +657,7 @@ impl NotchMachine {
                 self.on_drop_payload_rejected(zone, message)
             }
             PlatformEvent::NotchClicked | PlatformEvent::ToggleNotch => self.on_toggle(),
+            PlatformEvent::PreviewNotch { duration_ms } => self.on_preview(duration_ms),
             PlatformEvent::EscapePressed => self.on_escape(),
             PlatformEvent::MediaActivityChanged { active } => self.on_media_activity(active),
             PlatformEvent::BatteryAlertChanged { active } => self.on_battery_alert(active),
@@ -1102,11 +1107,13 @@ impl NotchMachine {
     }
 
     fn on_pointer_entered(&mut self) -> Effects<PlatformCommand> {
+        let mut effects = self.cancel_preview();
         if self.settings_open {
-            return Effects::one(hover_trace("pointer", "suppress", "settings-open"));
+            effects.push(hover_trace("pointer", "suppress", "settings-open"));
+            return effects;
         }
         self.pointer_inside = true;
-        let mut effects = self.cancel_synthetic_hover();
+        effects.extend(self.cancel_synthetic_hover());
         if self.phase == NotchPhase::CompactPill {
             effects.push(PlatformCommand::SetOverlayInput(OverlayInputMode::Regions));
         }
@@ -1378,9 +1385,10 @@ impl NotchMachine {
         if self.display_suspended {
             return Effects::none();
         }
+        let mut effects = self.cancel_preview();
         match self.phase {
             NotchPhase::WarmDormant | NotchPhase::DeepDormant | NotchPhase::CompactPill => {
-                self.expand()
+                effects.extend(self.expand());
             }
             NotchPhase::ExpandedNotch => {
                 self.hovered = false;
@@ -1390,25 +1398,48 @@ impl NotchMachine {
                 // with the pointer elsewhere is followed by a deliberate move into the band,
                 // so it must not set a fence the machine cannot observe leaving.
                 self.dismissed = self.pointer_inside;
-                let mut effects = self.share.cancel_active();
+                effects.extend(self.share.cancel_active());
                 effects.extend(self.collapse_from_expanded());
-                effects
             }
         }
+        effects
+    }
+
+    /// Settings "Preview": reveal the notch now, then collapse from a one-shot timer. A user
+    /// hover/toggle or Settings close cancels the timer, so a preview can never collapse a
+    /// notch the user has taken over.
+    fn on_preview(&mut self, duration_ms: u32) -> Effects<PlatformCommand> {
+        if self.display_suspended {
+            return Effects::none();
+        }
+        let mut effects = self.cancel_preview();
+        if self.phase != NotchPhase::ExpandedNotch {
+            effects.extend(self.expand());
+        }
+        let attempt = self.preview_seq.next();
+        self.pending_preview = Some(attempt);
+        let delay = Duration::from_secs_f64((f64::from(duration_ms) / 1000.0).clamp(0.2, 3.0));
+        effects.push(PlatformCommand::ScheduleTimer {
+            kind: TimerKind::PreviewToggle,
+            attempt,
+            delay,
+        });
+        effects
     }
 
     fn on_escape(&mut self) -> Effects<PlatformCommand> {
+        let mut cancel_preview = self.cancel_preview();
         match self.phase {
             NotchPhase::ExpandedNotch => {
                 self.hovered = false;
                 self.drop.clear();
                 self.dismissed = self.pointer_inside;
-                let mut effects = self.share.cancel_active();
-                effects.extend(self.collapse_from_expanded());
-                effects
+                cancel_preview.extend(self.share.cancel_active());
+                cancel_preview.extend(self.collapse_from_expanded());
+                cancel_preview
             }
             NotchPhase::WarmDormant | NotchPhase::DeepDormant | NotchPhase::CompactPill => {
-                Effects::none()
+                cancel_preview
             }
         }
     }
@@ -1891,7 +1922,8 @@ impl NotchMachine {
         // The notch could not be interacted with while Settings was frontmost, so a fence set
         // by Preview or "Park now" inside Settings is stale: the next deliberate hover opens.
         self.dismissed = false;
-        let mut effects = self.park_prewarmed_surface();
+        let mut effects = self.cancel_preview();
+        effects.extend(self.park_prewarmed_surface());
         if !self.display_suspended {
             effects.push(PlatformCommand::SetPassiveEdgeMonitor { enabled: true });
             if self.phase == NotchPhase::CompactPill {
@@ -2119,6 +2151,18 @@ impl NotchMachine {
                 } else {
                     Effects::none()
                 }
+            }
+            TimerKind::PreviewToggle => {
+                if self.phase != NotchPhase::ExpandedNotch || self.pending_preview != Some(attempt)
+                {
+                    return Effects::none();
+                }
+                self.pending_preview = None;
+                self.hovered = false;
+                self.dismissed = self.pointer_inside;
+                let mut effects = self.share.cancel_active();
+                effects.extend(self.collapse_from_expanded());
+                effects
             }
         }
     }
@@ -2400,7 +2444,19 @@ impl NotchMachine {
         effects.extend(self.cancel_hover_leave());
         effects.extend(self.cancel_deep_dormant());
         effects.extend(self.cancel_gpu_release());
+        effects.extend(self.cancel_preview());
         effects
+    }
+
+    fn cancel_preview(&mut self) -> Effects<PlatformCommand> {
+        if self.pending_preview.take().is_some() {
+            let _ = self.preview_seq.next();
+            Effects::one(PlatformCommand::CancelTimer {
+                kind: TimerKind::PreviewToggle,
+            })
+        } else {
+            Effects::none()
+        }
     }
 
     fn cancel_hover_enter(&mut self) -> Effects<PlatformCommand> {
