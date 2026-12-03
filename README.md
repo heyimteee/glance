@@ -184,7 +184,8 @@ cargo run -p glance-app --features dev-tooling -- \
   --snap target/snaps/expanded-home.png \
   --tree target/snaps/expanded-home.json
 
-# Build optimized release binary & package Glance.app
+# Build optimized release binary & package Glance.app. The default bundle id is the dev id;
+# only an explicit `--production` (as package-dmg.sh uses) produces the shipped identity.
 cargo build --release -p glance-app
 ./scripts/bundle-macos.sh
 

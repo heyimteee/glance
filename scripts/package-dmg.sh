@@ -36,11 +36,18 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
 fi
 
 if [[ "${SKIP_BUILD}" -eq 0 ]]; then
-  "${ROOT_DIR}/scripts/bundle-macos.sh"
+  "${ROOT_DIR}/scripts/bundle-macos.sh" --production
 fi
 
 if [[ ! -d "${APP_DIR}" ]]; then
-  echo "error: missing ${APP_DIR}; run scripts/bundle-macos.sh first" >&2
+  echo "error: missing ${APP_DIR}; run scripts/bundle-macos.sh --production first" >&2
+  exit 1
+fi
+
+# Never ship a dev/test identity in the release DMG (REG-152).
+ACTUAL_BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${APP_DIR}/Contents/Info.plist" 2>/dev/null || true)"
+if [[ "${ACTUAL_BUNDLE_ID}" != "com.heyimteee.glance" ]]; then
+  echo "error: ${APP_DIR} has bundle id '${ACTUAL_BUNDLE_ID}', expected com.heyimteee.glance; build with scripts/bundle-macos.sh --production" >&2
   exit 1
 fi
 

@@ -178,6 +178,28 @@ fn a_dev_identity_cannot_be_pointed_at_the_production_root() {
     assert!(matches!(err, DataRootError::ProductionOverride { .. }));
 }
 
+// REG-151: see docs/regressions.md
+#[test]
+fn a_nonexistent_leaf_under_a_symlinked_production_ancestor_is_refused() {
+    let home = TempDir::new("symlink-home");
+    let production = DataRoot::production_dir(home.path());
+    fs::create_dir_all(&production).expect("production dir");
+    let link = application_support(home.path()).join("GlanceLink");
+    std::os::unix::fs::symlink(&production, &link).expect("production symlink");
+
+    // The leaf does not exist yet, so canonicalize(override) fails. The nearest existing
+    // ancestor is the symlink; resolving it must still see the production directory.
+    let override_path = link.join("NewLeaf");
+    assert!(!override_path.exists());
+    let err = DataRoot::resolve_from(
+        home.path(),
+        Some("com.heyimteee.glance.dev"),
+        Some(&override_path),
+    )
+    .expect_err("a missing leaf under a symlinked production ancestor must be refused");
+    assert!(matches!(err, DataRootError::ProductionOverride { .. }));
+}
+
 #[test]
 fn the_data_dir_environment_variable_is_the_documented_override() {
     assert_eq!(DATA_DIR_ENV, "GLANCE_DATA_DIR");
