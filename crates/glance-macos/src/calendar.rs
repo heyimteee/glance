@@ -336,6 +336,20 @@ mod imp {
             }
             status
         }
+
+        fn schedule_recheck(&self, delay: Duration) {
+            // One short-lived thread per trusted grant: EventKit's daemon can expose the
+            // granted calendars a moment after the prompt completes, and the notch should
+            // fill in without another hover or relaunch.
+            let tx = self.tx.clone();
+            thread::Builder::new()
+                .name("glance-eventkit-recheck".into())
+                .spawn(move || {
+                    thread::sleep(delay);
+                    tx.send(CalendarWorkerMessage::Recheck).ok();
+                })
+                .ok();
+        }
     }
 
     /// Starts one non-blocking Calendar full-access request; the completion reports back.

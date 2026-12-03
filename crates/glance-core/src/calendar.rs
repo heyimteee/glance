@@ -685,10 +685,16 @@ impl CalendarState {
             self.initialized = true;
             return Effects::one(PlatformCommand::InitCalendar);
         }
-        if self.auth_status != CalendarAuthStatus::Authorized {
-            return Effects::one(PlatformCommand::RecheckCalendarAuth);
+        if self.auth_status == CalendarAuthStatus::Authorized {
+            // A grant is applied but the week is missing (the first fetch was lost, or the
+            // app quit before EventKit delivered it). Re-hovering must refetch instead of
+            // leaving the expanded notch on "Loading week..." forever.
+            if self.snapshot.is_none() {
+                return Effects::one(self.refresh_command());
+            }
+            return Effects::none();
         }
-        Effects::none()
+        Effects::one(PlatformCommand::RecheckCalendarAuth)
     }
 
     pub(crate) fn set_enabled(

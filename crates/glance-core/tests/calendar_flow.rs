@@ -251,7 +251,7 @@ impl FakeBackend {
                     }
                 }
             }
-            let _ = tx.send(CalendarWorkerMessage::GrantCompleted { kind, granted });
+            tx.send(CalendarWorkerMessage::GrantCompleted { kind, granted }).ok();
         });
     }
 }

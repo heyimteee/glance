@@ -169,6 +169,10 @@ pub struct CalendarWorker<B: CalendarBackend> {
     events_requested: bool,
     reminders_requested: bool,
     store_generation: u64,
+    /// A prompt completion reported the user allowed even though a later passive TCC read
+    /// still says NotDetermined (the per-process cache/identity case). Keep loading the week;
+    /// a Denied read or an explicit revoke clears it.
+    auth_trusted: bool,
 }
 
 impl<B: CalendarBackend> CalendarWorker<B> {
@@ -182,6 +186,7 @@ impl<B: CalendarBackend> CalendarWorker<B> {
             events_requested: false,
             reminders_requested: false,
             store_generation: 0,
+            auth_trusted: false,
         }
     }
 
@@ -246,81 +251,176 @@ impl<B: CalendarBackend> CalendarWorker<B> {
     /// Re-reads TCC (and the current week when authorized) after init, a recheck or a change.
     fn reconcile(&mut self) {
         let status = self.backend.authorization_status();
-        diag::log("calendar", format!("recheck status={status:?}"));
-        self.published.publish(&self.sink, status);
+        diag::log(
+            "calendar",
+            format!(
+                "recheck status={status:?} trusted={} store_gen={}",
+                self.auth_trusted, self.store_generation
+            ),
+        );
         if status == CalendarAuthStatus::Authorized {
+            self.auth_trusted = true;
+        } else if status == CalendarAuthStatus::Denied || status == CalendarAuthStatus::Disabled {
+            self.auth_trusted = false;
+        }
+        // Never publish a passive downgrade of a grant this run already applied.
+        if !(self.auth_trusted && status == CalendarAuthStatus::NotDetermined) {
+            self.published.publish(&self.sink, status);
+        }
+        if status == CalendarAuthStatus::Authorized || self.auth_trusted {
             self.ensure_authorized_store();
             self.fetch(0);
         }
     }
 
-    /// Reads TCC on an explicit request and prompts only when undecided.
+    /// Explicit user request: always report status, then fetch (already granted), prompt,
+    /// or leave the denied state for the UI to explain. Never a silent no-op.
     fn request_access(&mut self) {
         let status = self.backend.authorization_status();
         diag::log(
             "calendar",
             format!(
-                "access_requested status={status:?} events_latched={} reminders_latched={}",
-                self.events_requested, self.reminders_requested
+                "access_requested status={status:?} trusted={} events_latched={} reminders_latched={}",
+                self.auth_trusted, self.events_requested, self.reminders_requested
             ),
         );
-        self.published.publish(&self.sink, status);
+        // Force the transition even when the status is unchanged: the machine may have missed
+        // the last event, and a silent click is the stuck-CTA bug.
+        self.published.publish_force(&self.sink, status);
         match status {
             CalendarAuthStatus::Authorized => {
+                self.auth_trusted = true;
+                self.events_requested = false;
+                self.reminders_requested = false;
                 self.ensure_authorized_store();
+                self.fetch(0);
             }
             CalendarAuthStatus::NotDetermined => {
+                if self.auth_trusted {
+                    // The user already allowed; this click asks for data, not another prompt.
+                    self.ensure_authorized_store();
+                    self.fetch(0);
+                    return;
+                }
                 self.ensure_store();
-                if let Some(store) = self.store.as_ref()
-                    && !self.events_requested
+                // A click re-arms even a latched prompt: macOS coalesces a request while the
+                // system dialog is still open, and re-shows it if it was dismissed. If events
+                // were already decided, ask the still-undecided Reminders prompt instead.
+                if self.backend.entity_status(GrantKind::Events)
+                    == CalendarAuthStatus::NotDetermined
                 {
-                    self.events_requested = true;
-                    self.backend.request_events_access(store);
+                    self.issue_prompt(GrantKind::Events, true);
+                } else {
+                    self.issue_prompt(GrantKind::Reminders, true);
                 }
             }
-            CalendarAuthStatus::Denied | CalendarAuthStatus::Disabled => {}
+            CalendarAuthStatus::Denied | CalendarAuthStatus::Disabled => {
+                self.auth_trusted = false;
+            }
         }
     }
 
-    fn on_grant_completed(&mut self, _kind: GrantKind, granted: bool) {
-        let status = self.backend.authorization_status();
+    /// Issues the next unanswered prompt for `kind`, if EventKit still reports it undecided.
+    ///
+    /// `user_initiated` requests ignore the in-flight latch (no dead button); completion-driven
+    /// reminders requests keep it (never double-prompt).
+    fn issue_prompt(&mut self, kind: GrantKind, user_initiated: bool) {
+        if self.backend.entity_status(kind) != CalendarAuthStatus::NotDetermined {
+            diag::log(
+                "calendar",
+                format!("prompt skip kind={kind:?} (already decided)"),
+            );
+            return;
+        }
+        let latched = match kind {
+            GrantKind::Events => self.events_requested,
+            GrantKind::Reminders => self.reminders_requested,
+        };
+        if latched && !user_initiated {
+            return;
+        }
+        match kind {
+            GrantKind::Events => self.events_requested = true,
+            GrantKind::Reminders => self.reminders_requested = true,
+        }
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
         diag::log(
             "calendar",
-            format!("grant granted={granted} observed={status:?}"),
+            format!(
+                "prompt kind={kind:?} store_gen={} user={user_initiated}",
+                self.store_generation
+            ),
+        );
+        match kind {
+            GrantKind::Events => self.backend.request_events_access(store),
+            GrantKind::Reminders => self.backend.request_reminders_access(store),
+        }
+    }
+
+    fn on_grant_completed(&mut self, kind: GrantKind, granted: bool) {
+        let observed = self.backend.authorization_status();
+        // `granted` is the direct answer to the system prompt. TCC can keep reporting
+        // NotDetermined for this process after an allow (cache/identity), so a granted
+        // completion authorizes the week even when a re-read disagrees. A not-granted
+        // completion still gets a bounded settle read for the reverse race.
+        let status = if granted {
+            CalendarAuthStatus::Authorized
+        } else if observed == CalendarAuthStatus::Authorized {
+            observed
+        } else {
+            self.backend.wait_for_settled_status()
+        };
+        self.auth_trusted = status == CalendarAuthStatus::Authorized;
+        diag::log(
+            "calendar",
+            format!(
+                "grant kind={kind:?} granted={granted} observed={observed:?} applied={status:?}"
+            ),
         );
         self.published.publish(&self.sink, status);
+        match kind {
+            GrantKind::Events => self.events_requested = false,
+            GrantKind::Reminders => self.reminders_requested = false,
+        }
+
+        // A store that existed before the prompt does not see the granted data.
         if status == CalendarAuthStatus::Authorized {
-            // A store that existed before the prompt does not see the granted data.
             self.recreate_store();
             self.fetch(0);
-            return;
-        }
-        if status != CalendarAuthStatus::Disabled && !self.reminders_requested {
-            // Sequential prompts: events first, reminders only after the events completion.
-            self.reminders_requested = true;
-            if let Some(store) = self.store.as_ref() {
-                self.backend.request_reminders_access(store);
+            if granted && observed != CalendarAuthStatus::Authorized {
+                // The daemon may commit the store's data a moment later; re-read and refetch
+                // without another click. This is cheap and one-shot per grant.
+                self.backend.schedule_recheck(Duration::from_secs(1));
             }
-            return;
-        }
-        if !granted && status == CalendarAuthStatus::Denied {
+        } else if status == CalendarAuthStatus::Denied
+            && self.backend.entity_status(GrantKind::Events) != CalendarAuthStatus::NotDetermined
+            && self.backend.entity_status(GrantKind::Reminders) != CalendarAuthStatus::NotDetermined
+        {
             // Both prompts are resolved without access: the prompting store is not needed.
             self.store = None;
             self.pre_grant_store = false;
             self.store_generation = 0;
         }
-        // Both completions are in; a later click may ask again if TCC is still undecided.
-        self.events_requested = false;
-        self.reminders_requested = false;
+
+        // Sequential prompts: events first, reminders only after the events completion. Even
+        // when events alone authorize the week, ask for reminders if they are still undecided
+        // so "Calendar & Reminders" is not silently half-granted.
+        if kind == GrantKind::Events && !self.reminders_requested {
+            self.issue_prompt(GrantKind::Reminders, false);
+        }
     }
 
     fn refresh(&mut self, week_offset_weeks: i32) {
         let status = self.backend.authorization_status();
-        if status != CalendarAuthStatus::Authorized {
+        if status == CalendarAuthStatus::Authorized {
+            self.auth_trusted = true;
+            self.published.publish(&self.sink, status);
+        } else if !self.auth_trusted {
             // Never publish a downgrade from a passive refresh.
             return;
         }
-        self.published.publish(&self.sink, status);
         self.ensure_authorized_store();
         self.fetch(week_offset_weeks);
     }
@@ -439,22 +539,30 @@ impl<B: CalendarBackend + Send + 'static> CalendarService<B> {
         self.published.publish(&self.sink, status);
     }
 
-    /// Handles the permission CTA, guarding macOS 14+ TCC `SIGABRT` when privacy keys are absent.
+    /// Handles the permission CTA. It can never be a dead press:
+    /// - authorized: force-report and fetch the week now;
+    /// - denied/unsupported: force-report Denied so the UI offers System Settings;
+    /// - not determined: read TCC, then prompt (or fetch, if the grant just landed).
     pub fn request_access(&mut self) {
         let status = (self.probe)();
         diag::log("calendar", format!("request_access status={status:?}"));
         if status == CalendarAuthStatus::Authorized {
             self.ensure_worker_started();
-            self.published.publish(&self.sink, status);
+            self.published.publish_force(&self.sink, status);
+            self.send(CalendarWorkerMessage::Refresh {
+                week_offset_weeks: 0,
+            });
             return;
         }
-        if status == CalendarAuthStatus::Denied {
-            self.published.publish(&self.sink, status);
-            return;
-        }
-        if !self.supported {
-            self.published
-                .publish(&self.sink, CalendarAuthStatus::Denied);
+        if status == CalendarAuthStatus::Denied || !self.supported {
+            self.published.publish_force(
+                &self.sink,
+                if self.supported {
+                    status
+                } else {
+                    CalendarAuthStatus::Denied
+                },
+            );
             return;
         }
         self.ensure_worker_started();
@@ -487,9 +595,9 @@ impl<B: CalendarBackend + Send + 'static> CalendarService<B> {
     /// Tears down the worker, notification observer, and EventKit store.
     pub fn shutdown(&mut self) {
         if let Some(mut handle) = self.worker.take() {
-            let _ = handle.tx.send(CalendarWorkerMessage::Shutdown);
+            handle.tx.send(CalendarWorkerMessage::Shutdown).ok();
             if let Some(join) = handle.join.take() {
-                let _ = join.join();
+                join.join().ok();
             }
         }
     }
@@ -497,7 +605,7 @@ impl<B: CalendarBackend + Send + 'static> CalendarService<B> {
     fn send(&self, message: CalendarWorkerMessage) {
         diag::log("calendar", format!("send {message:?}"));
         if let Some(worker) = &self.worker {
-            let _ = worker.tx.send(message);
+            worker.tx.send(message).ok();
         }
     }
 

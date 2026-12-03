@@ -191,9 +191,11 @@ fn enabling_calendar_while_already_expanded_initializes_immediately() {
     session.platform_mut().clear_commands();
 
     session.dispatch(PlatformEvent::SetCalendarEnabled(true));
-    assert_eq!(
-        session.platform().commands(),
-        &[PlatformCommand::InitCalendar]
+    let commands = session.platform().commands();
+    assert_eq!(commands[0], PlatformCommand::InitCalendar);
+    assert!(
+        matches!(&commands[1], PlatformCommand::SaveConfig(cfg) if cfg.calendar_enabled),
+        "enabling Calendar must persist immediately: {commands:?}"
     );
 }
 
@@ -219,9 +221,11 @@ fn permission_flow_transitions_to_authorized_and_loads_one_current_week() {
     assert!(session.platform().pending_timers().is_empty());
 
     session.dispatch(PlatformEvent::CalendarAccessRequested);
-    assert_eq!(
-        session.platform().commands(),
-        &[PlatformCommand::RequestCalendarAccess]
+    let commands = session.platform().commands();
+    assert_eq!(commands[0], PlatformCommand::RequestCalendarAccess);
+    assert!(
+        matches!(&commands[1], PlatformCommand::SaveConfig(cfg) if cfg.calendar_enabled),
+        "granting is an enable intent and must persist: {commands:?}"
     );
     session.platform_mut().clear_commands();
 
