@@ -721,15 +721,20 @@ fn a_completion_that_reports_no_grant_is_recovered_by_the_settled_status_read() 
     let recovered = harness.wait_for(Duration::from_secs(2), |harness| {
         harness.calendar_auth() == CalendarAuthStatus::Authorized && harness.has_week()
     });
+    let (auth, week, published, fetched, settles, created) = {
+        let log = harness.log();
+        (
+            harness.calendar_auth(),
+            harness.has_week(),
+            log.published.clone(),
+            log.fetched.clone(),
+            log.settle_waits,
+            log.created.clone(),
+        )
+    };
     assert!(
         recovered,
-        "settle recover: auth={:?} week={} published={:?} fetched={:?} settles={} created={:?}",
-        harness.calendar_auth(),
-        harness.has_week(),
-        harness.log().published,
-        harness.log().fetched,
-        harness.log().settle_waits,
-        harness.log().created,
+        "settle recover: auth={auth:?} week={week} published={published:?} fetched={fetched:?} settles={settles} created={created:?}"
     );
     assert!(
         harness.log().settle_waits >= 1,
