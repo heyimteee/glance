@@ -7044,6 +7044,11 @@ fn main() {
     if let Some(name) = harness_name() {
         enforce_harness_data_isolation(&name);
     }
+    // The app's own low-volume log (Calendar/TCC is the first producer). It lives under the
+    // resolved data root, so harnesses and dev bundles can never write into the user's log.
+    if let Ok(root) = glance_core::data_root::DataRoot::resolve() {
+        glance_core::diag::init(root.log_file("Glance.log"));
+    }
     if harness_active("release-gate") && std::env::var_os("GLANCE_RELEASE_GATE").is_some() {
         spawn_startup_peak_sampler();
     }

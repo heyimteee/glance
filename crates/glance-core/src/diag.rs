@@ -35,7 +35,7 @@ pub fn init(path: impl Into<PathBuf>) {
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
     {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent).ok();
     }
     drop_oversized_log(&path);
     *guard = Some(path);
@@ -43,7 +43,7 @@ pub fn init(path: impl Into<PathBuf>) {
 
 fn drop_oversized_log(path: &Path) {
     if fs::metadata(path).is_ok_and(|meta| meta.len() > MAX_LOG_BYTES) {
-        let _ = fs::write(path, b"");
+        fs::write(path, b"").ok();
     }
 }
 
@@ -62,7 +62,7 @@ pub fn log(scope: &str, message: impl AsRef<str>) {
     line.push('\n');
     let _guard = WRITE_LOCK.lock();
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = file.write_all(line.as_bytes());
+        file.write_all(line.as_bytes()).ok();
     }
 }
 
