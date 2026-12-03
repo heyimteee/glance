@@ -55,7 +55,11 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
-panic = "abort"
+# AppKit/Objective-C callbacks are wrapped in `catch_unwind` (`objc_guard`). `panic = "abort"`
+# would make every guard inert in the shipped build and turn a contained Rust panic into an
+# app abort, so the release profile must unwind. The size cost is measured in
+# docs/regressions.md (REG-143).
+panic = "unwind"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

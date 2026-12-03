@@ -329,11 +329,13 @@ mod imp {
         impl CompactTickTarget {
             #[unsafe(method(compactTick:))]
             fn compact_tick(&self, timer: &NSTimer) {
-                let Some(view) = self.ivars().view.load() else {
-                    timer.invalidate();
-                    return;
-                };
-                view.compact_tick();
+                crate::objc_guard::guarded_void("compact_tick", || {
+                    let Some(view) = self.ivars().view.load() else {
+                        timer.invalidate();
+                        return;
+                    };
+                    view.compact_tick();
+                });
             }
         }
     );

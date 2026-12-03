@@ -165,18 +165,20 @@ mod imp {
         impl QaMenuTarget {
             #[unsafe(method(qaFire:))]
             fn qa_fire(&self, _timer: &NSTimer) {
-                let menu = &self.ivars().menu;
-                let title = NSString::from_str("Settings…");
-                let index = menu.indexOfItemWithTitle(&title);
-                if index >= 0
-                    && let Some(item) = menu.itemAtIndex(index)
-                    && let Some(target) = item.target()
-                {
-                    // SAFETY: The target is the live GlanceStatusMenuTarget stored in the menu
-                    // controller; this is the same action AppKit sends while tracking.
-                    let _: () = unsafe { msg_send![&*target, onMenuAction: &*item] };
-                }
-                menu.cancelTracking();
+                crate::objc_guard::guarded_void("qa_fire_menu", || {
+                    let menu = &self.ivars().menu;
+                    let title = NSString::from_str("Settings…");
+                    let index = menu.indexOfItemWithTitle(&title);
+                    if index >= 0
+                        && let Some(item) = menu.itemAtIndex(index)
+                        && let Some(target) = item.target()
+                    {
+                        // SAFETY: The target is the live GlanceStatusMenuTarget stored in the
+                        // menu controller; this is the same action AppKit sends while tracking.
+                        let _: () = unsafe { msg_send![&*target, onMenuAction: &*item] };
+                    }
+                    menu.cancelTracking();
+                });
             }
         }
     );

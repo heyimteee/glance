@@ -1,10 +1,10 @@
 //! Panic containment for Objective-C callbacks.
 //!
 //! AppKit invokes our `define_class!` methods and block observers through an `extern "C"`
-//! boundary. A Rust panic that unwinds out of that boundary aborts the process (`panic=abort`
-//! in release, and an unwind across FFI is undefined otherwise). Every callback that can touch
-//! Rust state therefore runs inside [`guarded`], which catches the panic, logs it once with the
-//! callback label, and returns the callback's neutral fallback value.
+//! boundary. A Rust panic that unwinds out of that boundary is undefined behaviour (and would
+//! abort the process), so the release profile unwinds and every callback that can touch Rust
+//! state runs inside [`guarded`], which catches the panic, logs it once with the callback
+//! label, and returns the callback's neutral fallback value.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
