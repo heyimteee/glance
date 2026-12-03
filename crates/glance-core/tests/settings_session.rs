@@ -93,6 +93,45 @@ fn sampled_session() -> (
     (session, samples, actions)
 }
 
+// REG-110: a warm duplicate show must not take a second immediate sample or re-arm the settle.
+#[test]
+fn reg_110_warm_duplicate_show_does_not_resample_or_rearm() {
+    let (mut session, samples, _) = sampled_session();
+    session.open_on_tab(SettingsTab::MemoryAndPerformance, 0.0);
+    assert_eq!(
+        samples.load(Ordering::Relaxed),
+        1,
+        "the open takes exactly one immediate sample"
+    );
+    assert!(session.is_measuring(), "the open withholds the first paint");
+    assert_eq!(
+        session.next_deadline(),
+        Some(2.5),
+        "the settle is armed at 2.5 s"
+    );
+
+    // A warm show of an already-visible window is the #42 path: `on_visibility(true)` used to
+    // call the open sampler again, producing a second immediate sample, a new settle deadline
+    // and a Measuring flash.
+    session.handle_visibility(true, 1.0);
+    assert_eq!(
+        samples.load(Ordering::Relaxed),
+        1,
+        "a duplicate warm show must not sample again"
+    );
+    assert_eq!(
+        session.next_deadline(),
+        Some(2.5),
+        "a duplicate warm show must not move the settle deadline"
+    );
+    assert!(session.is_measuring(), "the first paint stays withheld");
+
+    assert!(session.poll(2.5), "the single settle sample lands");
+    let settled = session.displayed_current_mb().expect("settled footprint");
+    assert!((settled - 17.0).abs() < 0.01);
+    assert_eq!(samples.load(Ordering::Relaxed), 2);
+}
+
 #[test]
 fn memory_refresh_is_five_seconds_and_entry_and_refresh_are_immediate() {
     assert!(
@@ -414,6 +453,7 @@ fn peak_since_open_tracks_every_sample_and_settled_is_the_settle_sample() {
     assert_eq!(settled.settled, "41.0 MB", "settled is the 2.5 s sample");
 }
 
+// REG-078: see docs/regressions.md
 #[test]
 fn pane_switch_samples_immediately_and_keeps_the_settle_sample() {
     let sequence = Arc::new(Mutex::new(vec![44_u64, 41]));
@@ -446,6 +486,7 @@ fn pane_switch_samples_immediately_and_keeps_the_settle_sample() {
     assert_eq!(settled.settled, "41.0 MB");
 }
 
+// REG-071: see docs/regressions.md
 #[test]
 fn presampled_switch_skips_the_entry_sample_and_settles() {
     let (mut session, samples, _) = sampled_session();
@@ -466,6 +507,7 @@ fn presampled_switch_skips_the_entry_sample_and_settles() {
     assert!(!session.is_measuring());
 }
 
+// REG-071, REG-078: see docs/regressions.md
 #[test]
 fn pane_switch_uses_the_light_entry_sample_and_full_settle() {
     let full = Arc::new(AtomicU64::new(0));
@@ -503,6 +545,7 @@ fn pane_switch_uses_the_light_entry_sample_and_full_settle() {
     assert!(!session.is_measuring());
 }
 
+// REG-111: see docs/regressions.md
 #[test]
 fn memory_presentation_withholds_the_peak_until_settled_and_separates_the_gpu_pool() {
     let (mut session, _samples, _) = sampled_session();
@@ -564,6 +607,7 @@ fn tab_headers_and_motion_labels_match_the_native_design() {
     assert_eq!(reduced.caption, "Reduce Motion is on");
 }
 
+// REG-075: see docs/regressions.md
 #[test]
 fn visible_refresh_uses_the_cheap_light_sampler_between_full_samples() {
     let full = Arc::new(AtomicU64::new(0));
@@ -671,6 +715,7 @@ fn preview_motion_uses_the_shared_motion_spec_at_the_selected_speed() {
     assert!((session.preview_motion_duration(false) - 0.30).abs() < 1e-6);
 }
 
+// REG-067: see docs/regressions.md
 #[test]
 fn a_preview_collapse_and_a_stale_sample_keep_the_live_phase_label() {
     let mut session = SettingsSession::new(AppConfig::default());
@@ -710,6 +755,7 @@ fn a_preview_collapse_and_a_stale_sample_keep_the_live_phase_label() {
     );
 }
 
+// REG-070, REG-081: see docs/regressions.md
 #[test]
 fn deferred_open_plans_a_full_sample_without_sampling_on_the_caller() {
     use glance_core::settings::TelemetryPlan;
