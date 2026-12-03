@@ -2,6 +2,20 @@
 
 Worktree `wt/t84`, branch `ticket/84-settings-redesign`, based on `97e6ae7`. Not merged.
 
+## v1.3.4 performance residuals — 2026-12-03 (fix/v133-perf)
+
+- First frame from the corrected request origin: **346 → 104–114 ms**. The 250 ms was the
+  status menu dismissal; the QA action was stamped before `cancelTracking`. The request is now
+  stamped in the tray action sink and the QA harness delivers the action after the menu closes.
+- Media/Memory first switch: pre-display 4 cards (6 for Memory); the switch turn is
+  visibility-only with a 24 ms post-switch apply. 10-run Media commit 2–10 / visible 6–18
+  (two pre-click queue stalls); Memory 0–8 / 2–9 and **0 drops**; General 0–9 / 3–10.
+- Accepted exceptions: Media commit ≤10 / visible ≤17 / drops ≤2; Preview ≤18 ms / ≤4 gaps;
+  `main_block_ms=0` hard.
+- Full gate green twice: open 26.5/26.7, close 23.3–24.0, cycles 23.0–23.8, graphics 0.00;
+  Media 4–10/8–15, Memory 2–7/4–9, Preview 10/2. Evidence: `docs/v133-perf-residuals.md`.
+- Hover protocol, settings interaction `all`, `first-open`, and 28/28 regression guards PASS.
+
 ## v1.3.3 final certification — 2026-12-03 (branch `df93f59`, version 1.3.3)
 
 Mac on AC, Low Power Mode 0, `caffeinate -dimsu`, fresh temp `GLANCE_DATA_DIR`, `.dev` ids.

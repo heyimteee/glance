@@ -166,18 +166,12 @@ mod imp {
             #[unsafe(method(qaFire:))]
             fn qa_fire(&self, _timer: &NSTimer) {
                 crate::objc_guard::guarded_void("qa_fire_menu", || {
-                    let menu = &self.ivars().menu;
-                    let title = NSString::from_str("Settings…");
-                    let index = menu.indexOfItemWithTitle(&title);
-                    if index >= 0
-                        && let Some(item) = menu.itemAtIndex(index)
-                        && let Some(target) = item.target()
-                    {
-                        // SAFETY: The target is the live GlanceStatusMenuTarget stored in the
-                        // menu controller; this is the same action AppKit sends while tracking.
-                        let _: () = unsafe { msg_send![&*target, onMenuAction: &*item] };
-                    }
-                    menu.cancelTracking();
+                    crate::settings_window::session_log::log("qa_menu_fire begin");
+                    // Mimic AppKit's real selection order: dismiss the menu first, deliver the
+                    // action after tracking ends. Sending the action before cancelTracking
+                    // stamped the request ~240 ms before the menu closed, inflating target 1.
+                    self.ivars().menu.cancelTracking();
+                    crate::settings_window::session_log::log("qa_menu_fire cancel returned");
                 });
             }
         }
@@ -238,6 +232,18 @@ mod imp {
                 NSPoint::ZERO,
                 Some(&button),
             );
+            crate::settings_window::session_log::log("qa_menu_popup returned");
+            // Real AppKit sends the item action after the menu tracking loop ends.
+            let title = NSString::from_str("Settings…");
+            let index = self.menu.indexOfItemWithTitle(&title);
+            if index >= 0
+                && let Some(item) = self.menu.itemAtIndex(index)
+                && let Some(target) = item.target()
+            {
+                crate::settings_window::session_log::log("qa_menu_action deferred");
+                // SAFETY: the item target is the live status-menu target.
+                let _: () = unsafe { msg_send![&*target, onMenuAction: &*item] };
+            }
             true
         }
 

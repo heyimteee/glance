@@ -14,7 +14,19 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=scripts/data-root.sh
 source "${ROOT}/scripts/data-root.sh"
 glance_data_root_init glance-gate-settings
-trap 'glance_data_root_cleanup' EXIT
+SCRATCH_DIR="${GLANCE_DATA_DIR}/gate-textedit"
+mkdir -p "${SCRATCH_DIR}"
+SCRATCH_DOC="${SCRATCH_DIR}/gate-scratch.txt"
+printf 'Glance gate scratch. Do not save.\n' > "${SCRATCH_DOC}"
+BEFORE_TEXTEDIT_FILE="${SCRATCH_DIR}/textedit-before.txt"
+pgrep -x TextEdit > "${BEFORE_TEXTEDIT_FILE}" || true
+cleanup() {
+    if [[ -n "${SCRATCH_PID:-}" ]]; then
+        kill "${SCRATCH_PID}" 2>/dev/null || true
+    fi
+    glance_data_root_cleanup
+}
+trap cleanup EXIT
 
 # Real-input certification: opt-in, moves the real cursor, quits Helium and the user's Glance.
 # The user must have explicitly allowed this run. Preflight is inside the driver.
@@ -54,9 +66,21 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/target}"
 echo "==> Building ${BUNDLE_ID}"
 GLANCE_BUNDLE_ID="${BUNDLE_ID}" GLANCE_APP_NAME="${APP_NAME}" "${ROOT}/scripts/bundle-macos.sh"
 
-echo "==> Bringing TextEdit to the front (the gate measures against a real frontmost app)"
-open -a TextEdit
+echo "==> Launching a scratch-only TextEdit instance (never the user's)"
+open -n -a TextEdit "${SCRATCH_DOC}"
 sleep 1.5
+SCRATCH_PID=""
+while read -r pid; do
+    if ! grep -qx "${pid}" "${BEFORE_TEXTEDIT_FILE}"; then
+        SCRATCH_PID="${pid}"
+        break
+    fi
+done < <(pgrep -x TextEdit || true)
+if [[ -z "${SCRATCH_PID}" ]]; then
+    echo "error: scratch TextEdit did not start" >&2
+    exit 1
+fi
+echo "==> Scratch TextEdit pid ${SCRATCH_PID}"
 
 echo "==> Clearing old gate output and launching the real bundle via LaunchServices"
 rm -f "${OUT}" "${OUT}.raw"
