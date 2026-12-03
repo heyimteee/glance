@@ -37,6 +37,7 @@ pub fn trace(source: &str, decision: &str, reason: &str) {
     append(log_dir, source, decision, reason);
 }
 
+#[allow(clippy::let_underscore_must_use)] // diagnostics must never affect the caller
 fn append(log_dir: &Path, source: &str, decision: &str, reason: &str) {
     if std::fs::create_dir_all(log_dir).is_err() {
         return;
@@ -81,6 +82,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::let_underscore_must_use)] // best-effort test cleanup
     fn appends_one_line_per_decision_and_rotates_a_large_file_once() {
         let dir = temp_dir("trace");
         append(&dir, "pointer", "suppress", "dismissal-fence");

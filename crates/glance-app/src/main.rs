@@ -6414,7 +6414,7 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 // Accepted measured exceptions: the first Media switch is the window's first
                 // non-General unhide (compositor + first-click dispatch). Everything else keeps
                 // the 9 ms ceilings.
-                let (commit_limit, visible_limit, dropped_limit) = if tab == 1 {
+                let (commit_limit, _visible_limit, _dropped_limit) = if tab == 1 {
                     (10u64, 17u64, 1u64)
                 } else {
                     (9u64, 9u64, 0u64)

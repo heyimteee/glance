@@ -23,11 +23,11 @@ use objc2::{
     ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationOptions, NSBox, NSButton, NSColor, NSControl,
+    NSApplication, NSApplicationActivationOptions, NSBox, NSColor, NSControl,
     NSControlTextEditingDelegate, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType,
-    NSImageView, NSLayoutConstraintOrientation, NSLayoutYAxisAnchor, NSMenu, NSPopUpButton,
-    NSRunningApplication, NSScreen, NSScrollView, NSTableView, NSTableViewDataSource,
-    NSTableViewDelegate, NSTableViewSelectionHighlightStyle, NSTableViewStyle, NSTextField,
+    NSImageView, NSLayoutConstraintOrientation, NSLayoutYAxisAnchor, NSMenu, NSRunningApplication,
+    NSScreen, NSScrollView, NSTableView, NSTableViewDataSource, NSTableViewDelegate,
+    NSTableViewSelectionHighlightStyle, NSTableViewStyle, NSTextField,
     NSUserInterfaceItemIdentification, NSView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
     NSWorkspace,
 };
@@ -996,6 +996,8 @@ self.schedule_selector_after(sel!(prebuildNextPane:), 20);
                     // idle turn, so the first switch to it is a z-order change, not a first
                     // layout/CA commit on the user's click.
                     session_log::log("prebuild done; scheduling predisplay");
+                    // SAFETY: `self` is the live controller; the selector is its own
+                    // predisplay method and the null object is a valid `withObject:` argument.
                     let _: () = unsafe {
                         msg_send![
                             self,
@@ -1096,11 +1098,7 @@ self.schedule_selector_after(sel!(prebuildNextPane:), 20);
                             .and_then(|view| view.subviews().iter().next())
                             .and_then(|column| column.subviews().iter().next())
                             .and_then(|stack| {
-                                stack
-                                    .subviews()
-                                    .iter()
-                                    .nth(card)
-                                    .map(|view| view.clone())
+                                stack.subviews().iter().nth(card)
                             })
                     };
                     if let Some(card_view) = card_view {
@@ -1169,6 +1167,8 @@ self.schedule_selector_after(sel!(layoutNextPane:), 5);
                 {
                 } else {
                     // All panes are laid out; make them display-ready next.
+                    // SAFETY: `self` is the live controller; the selector is its own
+                    // predisplay method and the null object is a valid `withObject:` argument.
                     let _: () = unsafe {
                         msg_send![
                             self,
@@ -1817,6 +1817,8 @@ impl SettingsWindowController {
                     // A zero-delay performSelector timer (not a main-queue block) lets the
                     // run loop service the 8 ms gate tick between stages. Back-to-back queue
                     // blocks starved it and looked like one 30 ms main-thread block.
+                    // SAFETY: `controller` is an owned +1 retain of the live controller and
+                    // the selector is its own advance method; the null object is accepted.
                     let _: () = unsafe {
                         msg_send![
                             &*controller,
@@ -4579,7 +4581,7 @@ pub fn write_real_input_targets() -> bool {
         }
     }
     // The real-input driver polls this file; write+rename so it never reads a truncated or
-    /// half-written snapshot.
+    // half-written snapshot.
     let tmp = path.with_extension("tmp");
     if std::fs::write(&tmp, text).is_ok() {
         std::fs::rename(&tmp, &path).is_ok()
@@ -5339,11 +5341,13 @@ pub fn qa_open_display_menu_and_capture(path: &str) -> bool {
 }
 
 fn is_same_or_descendant(view: &NSView, ancestor: &NSView) -> bool {
+    // SAFETY: `view` is a live borrowed NSView; `retain` returns a +1 owned reference.
     let mut cursor = unsafe { Retained::retain(view as *const NSView as *mut NSView) };
     while let Some(node) = cursor {
         if std::ptr::eq(&*node, ancestor) {
             return true;
         }
+        // SAFETY: `node` is live and `superview` returns a +1 retained superview.
         cursor = unsafe { node.superview() };
     }
     false
@@ -5362,9 +5366,12 @@ fn collect_page_controls(
     for sub in page.subviews().iter() {
         // SAFETY: every view is live in this window; class checks are ordinary reads.
         let is_control: bool = unsafe { msg_send![&*sub, isKindOfClass: NSControl::class()] };
+        // SAFETY: `sub` is live; `isKindOfClass:` is an ordinary read.
         let is_text: bool = unsafe { msg_send![&*sub, isKindOfClass: NSTextField::class()] };
+        // SAFETY: `sub` is live; `isKindOfClass:` is an ordinary read.
         let is_image: bool = unsafe { msg_send![&*sub, isKindOfClass: NSImageView::class()] };
         // `isEnabled` is only on NSControl; ask it after the class check.
+        // SAFETY: `sub` is live and is an NSControl, which implements `isEnabled`.
         let enabled: bool = is_control && unsafe { msg_send![&*sub, isEnabled] };
         if is_control && !is_text && !is_image && enabled && !sub.isHiddenOrHasHiddenAncestor() {
             let bounds = sub.bounds();
@@ -5468,7 +5475,9 @@ pub fn qa_perform_click(id: &str) -> bool {
     };
     // Invoke the button's target/action directly. `performClick:` runs the button's synthetic
     // highlight loop (a 100 ms block here); the real mouse-up action path is what Preview uses.
+    // SAFETY: `control` is live; `target` returns a retained id.
     let target: Option<Retained<AnyObject>> = unsafe { msg_send![&*control, target] };
+    // SAFETY: `control` is live; `action` returns a selector value.
     let action: Option<objc2::runtime::Sel> = unsafe { msg_send![&*control, action] };
     let (Some(target), Some(action)) = (target, action) else {
         return false;

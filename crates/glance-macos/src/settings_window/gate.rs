@@ -419,10 +419,10 @@ pub fn trace_mark(name: &'static str) {
     }
     let epoch = TRACE_EPOCH.get_or_init(Instant::now);
     let us = epoch.elapsed().as_micros() as u64;
-    if let Ok(mut marks) = TRACE_MARKS.lock() {
-        if marks.len() < 512 {
-            marks.push((name, us));
-        }
+    if let Ok(mut marks) = TRACE_MARKS.lock()
+        && marks.len() < 512
+    {
+        marks.push((name, us));
     }
 }
 
