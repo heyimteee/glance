@@ -8,11 +8,15 @@ script) so `crates/glance-core/tests/regression_guards.rs` can prove coverage.
 `REG-011` (Netflix in Chrome present in MediaRemote but not shown) is intentionally absent:
 it is owned by the parallel `fix/v133-media-coverage` work and is not part of this branch.
 
+Ad-hoc signing/TCC survival (#84) is a user-accepted limitation: signing stays ad-hoc and a
+re-grant after an update is release-note information, not a failing regression. It is not an
+entry here.
+
 Seams: **headless core/UI** runs on Linux and macOS without a window; **live/AppKit**
 needs a macOS host and is opt-in; **gate** is the real release harness; **guard** is a
 structural test on the harness/source itself.
 
-**Coverage:** 107 entries, 75 verified-red (fix-commit evidence or a guard run against a
+**Coverage:** 106 entries, 74 verified-red (fix-commit evidence or a guard run against a
 simulated pre-fix pattern), 32 live/AppKit/gate/structural rows not re-run on Linux. Every
 entry has at least one tagged test or gate check; 66 files carry `REG-` markers.
 
@@ -120,7 +124,6 @@ entry has at least one tagged test or gate check; 66 files carry `REG-` markers.
 | REG-134 | A truncated week was reported on a complete day instead of the affected day (#33). | The truncation badge was derived from the week total rather than the per-day truncation flags. | `crates/glance-core/tests/calendar.rs::truncation_is_attributed_to_the_day_it_affects_and_complete_days_stay_zero`, `crates/glance-ui/tests/calendar_strip.rs::truncation_badge_is_attributed_to_the_selected_day_only` | headless core/UI | yes (added with fix) |
 | REG-135 | The Settings Memory tab sampled and repainted at 1 Hz even with no changed values (#29, v1.1). | On-demand sampling was replaced by a periodic full repaint to keep the readout live. | `crates/glance-core/tests/settings.rs::settings_model_only_polls_telemetry_when_visible_and_on_memory_tab` | headless core | yes (added with fix) |
 | REG-136 | The visible Settings window paid a 96–102 MB compositor/shadow graphics pool (143–173 MB footprint) (#25). | The Rune Settings window's shadow/backing store was charged to the process; minimizing released it. | `crates/glance-app/src/main.rs` gate-settings `memory_open_mb`/`graphics_max_mb=0` `// REG-136` | gate | no (gate-only) |
-| REG-137 | Ad-hoc signing made the designated requirement a per-build cdhash, so TCC grants could not survive a Glance update (#84 identity). | Every release was signed ad-hoc (`codesign -s -`); TCC stored the cdhash, which changed on every build. | `crates/glance-core/tests/regression_guards.rs::reg_137_release_signing_requires_a_stable_identity` | release guard | yes (guard fails on hard-coded ad-hoc signing) |
 | REG-138 | Settings memory was certified in background mode (25.56 MB) while real use measured 33–35 MB (#84 F2/7). | The gate opened Settings show-only with the overlay unparsed, removing the production activation/prewarm cost. | `crates/glance-app/src/main.rs` gate-settings real-use memory evidence (`memory_open_mb` with TextEdit frontmost) | gate | no (gate-only) |
 
 | REG-139 | A metadata-only media snapshot erased the current cover (#28). | The snapshot had no artwork key, and the delivery path treated a missing key as an explicit clear instead of "keep the last good cover". | `crates/glance-core/tests/media_artwork.rs::metadata_only_snapshots_never_clear_the_current_cover`, `crates/glance-core/tests/media_truth.rs::metadata_only_snapshots_and_artwork_key_churn_never_erase_the_current_cover` | headless core | yes (added with fix) |
@@ -136,7 +139,7 @@ entry has at least one tagged test or gate check; 66 files carry `REG-` markers.
 - "yes (added with fix)" means the fix commit introduced the test and reported it red; it was
   not necessarily re-run against that old commit in this pass.
 - "yes (guard)" means the guard was run against a simulated pre-fix pattern in this pass.
-- The new infrastructure guards (REG-080/090/093/102/104/107/108/109/137) and REG-110 were
+- The new infrastructure guards (REG-080/090/093/102/104/107/108/109) and REG-110 were
   verified red by reintroducing the forbidden pattern and observing the guard fail.
 - Live/AppKit rows are intentionally not re-run by the Linux gate; their markers still prove
   the test exists and the release checklist runs them on the Mac.
