@@ -96,6 +96,10 @@ pub trait CalendarBackend {
     fn wait_for_settled_status(&self) -> CalendarAuthStatus {
         self.authorization_status()
     }
+
+    /// Schedules one `Recheck` after a grant so data that appears a moment after the prompt
+    /// (TCC/EventKit daemon commit) is fetched without another user action. Fakes record it.
+    fn schedule_recheck(&self, _delay: Duration) {}
 }
 
 /// Monotonic "last published status" shared by the main-thread service and its worker.
