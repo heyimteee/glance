@@ -20,6 +20,7 @@
 //! `harness = false`, main thread, no Glance window is created. The snapshot restore runs on
 //! unwind too, so a failed assertion does not leave the user's clipboard replaced.
 
+// REG-042, REG-043, REG-107: see docs/regressions.md
 #[cfg(target_os = "macos")]
 fn main() {
     use std::path::Path;

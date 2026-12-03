@@ -4,6 +4,7 @@
 //! the actual "Settings…" menu item while menu tracking is active, then clicks a sidebar row and
 //! a control with synthesized events. Set `GLANCE_COLD_ACTIVE=1` to exercise the active-app path.
 
+// REG-065, REG-069, REG-077: see docs/regressions.md
 #[cfg(target_os = "macos")]
 fn main() {
     use std::path::PathBuf;

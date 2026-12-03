@@ -917,6 +917,7 @@ fn midnight_rollover_schedules_single_wake_and_refreshes_the_loaded_week() {
     );
 }
 
+// REG-134: see docs/regressions.md
 #[test]
 fn truncation_badge_is_attributed_to_the_selected_day_only() {
     let (mut rt, _commands) = make_runtime();

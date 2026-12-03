@@ -341,6 +341,7 @@ fn arbitrary_audio_without_a_track_stops_after_the_confirmation_window() {
     assert!(loaded.phase().is_active());
 }
 
+// REG-119: see docs/regressions.md
 #[test]
 fn pause_grace_expiry_clears_the_loaded_track_for_the_next_audio_helper() {
     let mut session = active_session();
@@ -373,6 +374,7 @@ fn pause_grace_expiry_clears_the_loaded_track_for_the_next_audio_helper() {
     assert_eq!(session.phase(), MediaSessionPhase::Idle);
 }
 
+// REG-119: see docs/regressions.md
 #[test]
 fn a_crashed_paused_helper_cannot_leave_a_retry_helper_running_without_a_track() {
     let mut session = active_session();
@@ -403,6 +405,7 @@ fn a_crashed_paused_helper_cannot_leave_a_retry_helper_running_without_a_track()
     assert_eq!(session.phase(), MediaSessionPhase::Idle);
 }
 
+// REG-119: see docs/regressions.md
 #[test]
 fn a_probe_miss_clears_any_stale_loaded_state() {
     let mut session = active_session();

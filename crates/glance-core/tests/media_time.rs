@@ -112,6 +112,7 @@ fn one_hz_cadence_lands_whole_second_boundaries_only() {
     assert!(due - 100.0 <= 1.01);
 }
 
+// REG-122: see docs/regressions.md
 #[test]
 fn double_speed_arms_half_second_ticks_and_never_skips_a_media_second() {
     let mut clock = PlaybackClock::new();
@@ -150,6 +151,7 @@ fn double_speed_arms_half_second_ticks_and_never_skips_a_media_second() {
     );
 }
 
+// REG-122: see docs/regressions.md
 #[test]
 fn half_speed_arms_two_second_ticks_without_double_waking_a_second() {
     let mut clock = PlaybackClock::new();
@@ -314,6 +316,7 @@ fn compact_synth_keyframe_times_span_the_loop_evenly() {
     );
 }
 
+// REG-006: see docs/regressions.md
 #[test]
 fn an_unknown_position_without_a_clock_anchor_renders_an_unknown_elapsed_state() {
     // A metadata-only snapshot has no trustworthy origin. Showing 0:00 would be a fabricated
@@ -429,6 +432,7 @@ fn compact_geometry_spans_the_bars_and_both_time_labels() {
     assert!(frame.height >= 0.0);
 }
 
+// REG-001: see docs/regressions.md
 #[test]
 fn compact_synth_rhythm_is_seeded_by_the_track_and_stops_when_paused() {
     let playing = CompactSynth::for_track("am-42", true, false);
@@ -492,6 +496,7 @@ fn compact_style_defaults_match_the_rune_left_wing() {
     assert!(style.elapsed_color.a >= style.duration_color.a);
 }
 
+// REG-009: see docs/regressions.md
 #[test]
 fn compact_tick_targets_the_next_displayed_second_across_rates_seeks_and_rollovers() {
     let one = |elapsed: f64| next_compact_tick(elapsed, true, true, 1.0).expect("1x tick");

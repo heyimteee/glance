@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# REG-091, REG-092, REG-096, REG-112: see docs/regressions.md
 set -euo pipefail
 
 # Automated Apple M4 v1.3.2 memory footprint, idle CPU, Settings GPU release, and 10-cycle
@@ -46,6 +47,9 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "error: scripts/verify-release-gate.sh must run on macOS" >&2
   exit 1
 fi
+
+echo "==> Regression ledger coverage"
+"${ROOT_DIR}/scripts/check-regressions.sh"
 
 if [[ "${MODE}" == "soak" ]]; then
   echo "==> SOAK mode: ${SOAK_MINUTES} min long-session malloc soak (advisory evidence only)."

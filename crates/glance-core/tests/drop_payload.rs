@@ -533,6 +533,7 @@ fn cache_file_names_are_sanitized_and_never_escape_the_cache_root() {
     assert!(path.exists());
 }
 
+// REG-041, REG-042: see docs/regressions.md
 #[test]
 fn screenshot_clipboards_are_told_apart_from_ordinary_image_copies() {
     let types = |values: &[&str]| {

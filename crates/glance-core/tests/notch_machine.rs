@@ -58,6 +58,7 @@ fn external_display() -> DisplayGeometry {
     }
 }
 
+// REG-021: see docs/regressions.md
 #[test]
 fn startup_enters_warm_dormant_with_passive_edge_monitor_and_deep_dormant_timer() {
     let platform = FakePlatform::new(vec![macbook_display()]);
@@ -187,6 +188,7 @@ fn the_gpu_release_releases_the_device_but_stays_warm_dormant() {
     assert!(session.platform().commands().is_empty());
 }
 
+// REG-023: see docs/regressions.md
 #[test]
 fn a_pending_reveal_cancels_the_release_and_an_early_leave_rewarms_it() {
     let mut session = NotchSession::start(
@@ -245,6 +247,7 @@ fn a_pending_reveal_cancels_the_release_and_an_early_leave_rewarms_it() {
     assert!(!session.platform().gpu_parked());
 }
 
+// REG-023: see docs/regressions.md
 #[test]
 fn a_released_warm_reveal_primes_the_expanded_canvas_before_the_prewarm() {
     let mut session = NotchSession::start(
@@ -364,6 +367,7 @@ fn drag_in_and_compact_media_cancel_the_release() {
     );
 }
 
+// REG-021, REG-022: see docs/regressions.md
 #[test]
 fn compact_pill_pointer_entry_arms_regions_and_wing_click_expands() {
     let mut session = NotchSession::start(
@@ -594,6 +598,7 @@ fn clicking_the_shelf_tab_is_the_only_notch_key_request() {
     );
 }
 
+// REG-047: see docs/regressions.md
 #[test]
 fn collapsing_the_notch_releases_the_keys() {
     let config = NotchConfig {
@@ -635,6 +640,7 @@ fn collapsing_the_notch_releases_the_keys() {
     );
 }
 
+// REG-047: see docs/regressions.md
 #[test]
 fn collapsing_to_the_compact_pill_releases_the_keys() {
     let config = NotchConfig {
@@ -1088,6 +1094,7 @@ fn exhaustive_event_walk_maintains_zero_illegal_states_and_strict_platform_invar
     }
 }
 
+// REG-022: see docs/regressions.md
 #[test]
 fn compact_pill_armed_with_pointer_inside_arms_hover_and_regions() {
     let mut session = NotchSession::start(

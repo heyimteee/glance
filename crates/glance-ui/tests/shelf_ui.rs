@@ -388,6 +388,7 @@ fn tab_switching_and_shelf_pagination_work_cleanly_within_bounds() {
     assert!(rt.presented(KEY_SHELF_SLOT).is_some());
 }
 
+// REG-040: see docs/regressions.md
 #[test]
 fn four_tiles_per_page_keep_all_sixteen_items_reachable() {
     let (mut rt, _) = make_runtime(NotchConfig::default());
@@ -1244,6 +1245,7 @@ fn tray_tiles_render_from_the_same_metrics_the_press_hit_test_uses() {
     );
 }
 
+// REG-045: see docs/regressions.md
 #[test]
 fn releasing_a_plain_press_on_a_selected_tile_collapses_the_selection_but_dragging_keeps_it() {
     let (mut rt, _) = make_runtime(NotchConfig::default());

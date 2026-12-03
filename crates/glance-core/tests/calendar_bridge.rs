@@ -548,6 +548,7 @@ fn store_change_while_not_determined_rechecks_and_then_loads_the_granted_week() 
     );
 }
 
+// REG-051: see docs/regressions.md
 #[test]
 fn a_stale_not_determined_read_never_downgrades_a_granted_calendar() {
     let mut session = authorized_session();

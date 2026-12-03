@@ -55,6 +55,7 @@ fn external_dell(display_id: u32, x: f32) -> DisplayGeometry {
     }
 }
 
+// REG-140: see docs/regressions.md
 #[test]
 fn preferred_display_uuid_pins_glance_falls_back_on_disconnect_and_restores_on_reconnect() {
     let config = AppConfig {
@@ -125,6 +126,7 @@ fn preferred_display_uuid_pins_glance_falls_back_on_disconnect_and_restores_on_r
     );
 }
 
+// REG-140: see docs/regressions.md
 #[test]
 fn auto_switch_disabled_suspends_overlay_and_passive_hover_on_disconnect_and_restores_on_reconnect()
 {
@@ -311,6 +313,7 @@ fn auto_switch_enabled_follows_active_display_hint_when_preferred_disconnected_a
     );
 }
 
+// REG-140: see docs/regressions.md
 #[test]
 fn arrangement_and_resolution_change_on_same_display_recalculates_notch_geometry_and_repositions_overlay()
  {

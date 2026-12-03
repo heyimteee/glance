@@ -6,6 +6,7 @@
 //! that a flipped content view (winit's `WinitView`) places the row at `row.y` while an
 //! unflipped parent keeps the bottom-up conversion.
 
+// REG-007, REG-008: see docs/regressions.md
 #[cfg(target_os = "macos")]
 mod flipped_parent {
     use objc2::rc::Retained;

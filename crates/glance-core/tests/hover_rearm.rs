@@ -26,6 +26,7 @@ fn session() -> NotchSession<FakePlatform> {
     )
 }
 
+// REG-133: see docs/regressions.md
 #[test]
 fn default_edge_hover_delay_is_100_ms() {
     assert_eq!(
@@ -35,6 +36,7 @@ fn default_edge_hover_delay_is_100_ms() {
     assert_eq!(SYNTHETIC_HOVER_DEBOUNCE, Duration::from_millis(120));
 }
 
+// REG-133: see docs/regressions.md
 #[test]
 fn armed_with_pointer_inside_synthesizes_entry_after_debounce_then_hover_delay_opens() {
     let mut session = session();
@@ -145,6 +147,7 @@ fn deliberate_escape_dismissal_requires_a_leave_before_reopening() {
     );
 }
 
+// REG-025: see docs/regressions.md
 #[test]
 fn arming_outside_clears_the_dismissal_fence() {
     let mut session = session();
@@ -320,6 +323,7 @@ fn fullscreen_default_still_opens_under_a_parked_cursor() {
     );
 }
 
+// REG-028: see docs/regressions.md
 #[test]
 fn fullscreen_released_warm_shell_prewarms_on_hover() {
     let mut session = session();
@@ -348,6 +352,7 @@ fn fullscreen_released_warm_shell_prewarms_on_hover() {
     );
 }
 
+// REG-024, REG-133: see docs/regressions.md
 #[test]
 fn one_hundred_hover_cycles_all_open_and_return_to_dormant_without_stale_state() {
     let mut session = NotchSession::start(
@@ -431,6 +436,7 @@ fn force_deep_dormant_does_not_synthesize_under_a_parked_cursor() {
     );
 }
 
+// REG-025: see docs/regressions.md
 #[test]
 fn compact_outside_rearm_cancels_a_pending_hover_reveal() {
     let mut session = session();

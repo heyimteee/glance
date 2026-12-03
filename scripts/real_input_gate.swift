@@ -1,3 +1,4 @@
+// REG-076, REG-104, REG-106, REG-130: see docs/regressions.md
 // Real-input certification for the #84 Settings panel (opt-in; moves the real cursor).
 //
 // Preconditions (enforced by the caller): the user is away and has allowed real input for this

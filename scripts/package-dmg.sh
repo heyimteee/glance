@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# REG-108: see docs/regressions.md
 set -euo pipefail
 
 # Packages dist/Glance.app into a compressed, read-only macOS installer disk image
@@ -111,7 +112,14 @@ hdiutil detach "${VERIFY_MOUNT}" -quiet
 
 if [[ "${COPY_TO_DOWNLOADS}" -eq 1 ]]; then
   mkdir -p "${HOME}/Downloads"
-  cp -f "${DMG_PATH}" "${DOWNLOADS_PATH}"
+  # Never overwrite a file the user already has in Downloads. A repeated copy of the same
+  # release needs an explicit opt-in (`GLANCE_DMG_OVERWRITE=1`) from the release operator.
+  if [[ -e "${DOWNLOADS_PATH}" && "${GLANCE_DMG_OVERWRITE:-0}" != "1" ]]; then
+    echo "error: ${DOWNLOADS_PATH} already exists; refusing to overwrite it" >&2
+    echo "       move/rename it, or set GLANCE_DMG_OVERWRITE=1 for this release copy" >&2
+    exit 1
+  fi
+  cp "${DMG_PATH}" "${DOWNLOADS_PATH}"
   echo "==> Copied installer to ${DOWNLOADS_PATH}"
 fi
 

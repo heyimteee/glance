@@ -560,6 +560,7 @@ fn open_notch(harness: &mut FlowHarness) {
     assert!(harness.is_expanded(), "the notch must be open for the flow");
 }
 
+// REG-050: see docs/regressions.md
 #[test]
 fn user_sequence_enable_grant_shows_the_week_without_a_relaunch() {
     // The user allows the Calendar prompt, but this process keeps reading NotDetermined and
@@ -636,6 +637,7 @@ fn user_sequence_enable_grant_shows_the_week_without_a_relaunch() {
     );
 }
 
+// REG-052: see docs/regressions.md
 #[test]
 fn second_cta_press_after_a_lost_completion_reissues_the_prompt() {
     let auth = AuthModel {
@@ -671,6 +673,7 @@ fn second_cta_press_after_a_lost_completion_reissues_the_prompt() {
     );
 }
 
+// REG-051: see docs/regressions.md
 #[test]
 fn a_grant_whose_completion_precedes_the_status_write_is_applied() {
     // The completion fires before TCC's write is visible: the product must give the daemon a
@@ -742,6 +745,7 @@ fn a_completion_that_reports_no_grant_is_recovered_by_the_settled_status_read() 
     );
 }
 
+// REG-055: see docs/regressions.md
 #[test]
 fn events_grant_still_asks_for_reminders_sequentially() {
     let auth = AuthModel {
@@ -776,6 +780,7 @@ fn events_grant_still_asks_for_reminders_sequentially() {
     );
 }
 
+// REG-053: see docs/regressions.md
 #[test]
 fn enabling_and_granting_persist_calendar_enabled_and_a_restart_shows_the_week() {
     let mut harness = FlowHarness::new(AuthModel::default());
@@ -834,6 +839,7 @@ fn enabling_and_granting_persist_calendar_enabled_and_a_restart_shows_the_week()
     );
 }
 
+// REG-054: see docs/regressions.md
 #[test]
 fn authorized_expand_refetches_a_missing_week() {
     // The grant happened, but the first fetch was lost (worker restart, dropped event). A new

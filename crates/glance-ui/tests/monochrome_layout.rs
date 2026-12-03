@@ -276,6 +276,7 @@ fn empty_media_state_is_centered_on_the_player_axis() {
     assert_contained(subtitle, media, "empty-state subtitle");
 }
 
+// REG-040: see docs/regressions.md
 #[test]
 fn shelf_airdrop_left_column_and_four_tile_tray_fit_the_expanded_core() {
     let (mut rt, _) = make_runtime(NotchTab::Shelf);

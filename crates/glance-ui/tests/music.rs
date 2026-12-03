@@ -248,6 +248,7 @@ fn compact_music_pill_renders_bounded_art_and_3bar_live_spectrum_inside_concave_
     );
 }
 
+// REG-006: see docs/regressions.md
 #[test]
 fn compact_time_omits_duration_when_the_track_duration_is_unknown() {
     let (mut rt, _commands) = make_runtime();
@@ -442,6 +443,7 @@ fn paused_player_has_zero_timers_and_deep_dormant_trims_reused_artwork_slot() {
     );
 }
 
+// REG-001: see docs/regressions.md
 #[test]
 fn compact_native_labels_tick_once_per_displayed_second_without_a_rune_burst() {
     let (mut rt, log) = make_runtime_with_native(true);
@@ -562,6 +564,7 @@ fn compact_native_paused_freezes_time_and_stops_the_synth() {
     assert_eq!(rt.state.next_media_time_deadline(), None);
 }
 
+// REG-009: see docs/regressions.md
 #[test]
 fn compact_native_late_wake_shows_the_current_clock() {
     let (mut rt, log) = make_runtime_with_native(true);
@@ -630,6 +633,7 @@ fn compact_native_double_speed_ticks_twice_per_second() {
     );
 }
 
+// REG-009: see docs/regressions.md
 #[test]
 fn compact_native_synth_stays_static_under_reduce_motion() {
     let (mut rt, log) = make_runtime_with_native(true);
@@ -664,6 +668,7 @@ fn compact_native_synth_stays_static_under_reduce_motion() {
     assert!(playing && animate);
 }
 
+// REG-131: see docs/regressions.md
 #[test]
 fn compact_native_layers_detach_on_expand_and_dormant_and_reattach_on_collapse() {
     let (mut rt, log) = make_runtime_with_native(true);
@@ -836,6 +841,7 @@ fn reduce_motion_turned_on_mid_burst_shortens_the_running_spectrum_next_frame() 
     );
 }
 
+// REG-127: see docs/regressions.md
 #[test]
 fn reduce_motion_does_not_arm_the_full_spectrum_burst() {
     let (mut rt, _commands) = make_runtime();
@@ -1121,6 +1127,7 @@ fn native_show_count(log: &NativeLog) -> usize {
         .count()
 }
 
+// REG-010: see docs/regressions.md
 #[test]
 fn hour_long_track_grows_labels_and_shrinks_the_seek_track_without_overlap() {
     let (mut rt, log) = make_runtime_with_native(true);
@@ -1439,6 +1446,7 @@ fn native_layer_waits_for_the_grow_to_settle_then_hides_immediately_on_collapse(
     ));
 }
 
+// REG-131: see docs/regressions.md
 #[test]
 fn native_layer_hides_on_compact_tab_collapse_and_during_drag_then_resyncs() {
     let (mut rt, log) = make_runtime_with_native(true);

@@ -469,6 +469,7 @@ fn escape_dismissal_survives_shell_pruning_and_a_parked_cursor_rearm() {
     );
 }
 
+// REG-025: see docs/regressions.md
 #[test]
 fn a_parked_cursor_synthesizes_an_open_after_an_automatic_collapse() {
     let (mut rt, _) = make_runtime();

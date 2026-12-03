@@ -107,6 +107,7 @@ fn entering_deep_dormant_warms_the_surface_during_the_hover_delay_without_conten
     );
 }
 
+// REG-116: see docs/regressions.md
 #[test]
 fn a_deep_wake_shows_content_on_the_first_visible_frame_and_traces_every_stage() {
     let (mut rt, commands) = make_runtime(NotchConfig {

@@ -200,6 +200,7 @@ fn playback_appears_as_a_compact_pill_and_pause_returns_to_dormant() {
     assert!(!content(driver.as_ref()).media_active);
 }
 
+// REG-024: see docs/regressions.md
 #[test]
 fn hour_long_media_still_shows_the_pill_and_opens_on_hover() {
     let mut driver = open_driver();
@@ -568,6 +569,7 @@ fn fullscreen_hides_the_pill_but_a_hover_after_settings_still_opens() {
     );
 }
 
+// REG-028: see docs/regressions.md
 #[test]
 fn fullscreen_never_wedges_hover_after_the_idle_gpu_release() {
     let mut driver = open_driver();
@@ -653,6 +655,7 @@ fn a_wake_armed_inside_the_band_synthesizes_a_hover_after_the_debounce() {
     assert_eq!(driver.phase(), glance_e2e::NotchPhase::ExpandedNotch);
 }
 
+// REG-105: see docs/regressions.md
 #[test]
 fn quitting_tears_down_timers_share_and_the_paste_hotkey() {
     let mut driver = open_driver();
@@ -700,6 +703,7 @@ fn settings_and_capture_toggles_dispatch_the_expected_actions() {
     );
 }
 
+// REG-027: see docs/regressions.md
 #[test]
 fn settings_suspends_hover_and_every_close_rearms_it() {
     let mut driver = open_driver();
@@ -735,6 +739,7 @@ fn settings_suspends_hover_and_every_close_rearms_it() {
     }
 }
 
+// REG-026: see docs/regressions.md
 #[test]
 fn closing_settings_with_the_cursor_parked_in_the_band_still_opens_on_hover() {
     let mut driver = open_driver();
@@ -786,6 +791,7 @@ fn a_menu_toggle_dismissal_with_the_pointer_outside_does_not_fence_hover() {
     assert_eq!(driver.phase(), glance_e2e::NotchPhase::ExpandedNotch);
 }
 
+// REG-025: see docs/regressions.md
 #[test]
 fn parking_the_notch_twice_does_not_fence_hover() {
     let mut driver = open_driver();
@@ -1093,6 +1099,7 @@ fn cmd_c_writes_files_and_texts_in_visual_order() {
     std::fs::remove_dir_all(dir).expect("clean temp drop dir");
 }
 
+// REG-047: see docs/regressions.md
 #[test]
 fn a_tracker_rearm_with_the_pointer_outside_the_expanded_notch_releases_the_hotkey() {
     let mut driver = open_driver();

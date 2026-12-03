@@ -6,6 +6,7 @@
 
 use glance_core::contrast::{Appearance, Element, contrast_failures, settings_pairings};
 
+// REG-064: see docs/regressions.md
 #[test]
 fn every_settings_pairing_meets_wcag_in_both_appearances() {
     let pairings = settings_pairings();

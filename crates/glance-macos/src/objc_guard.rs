@@ -51,6 +51,7 @@ mod tests {
         assert_eq!(calls.get(), 1);
     }
 
+    // REG-060: see docs/regressions.md
     #[test]
     fn guarded_contains_a_panic_and_returns_the_fallback() {
         let value = guarded("test.panic", 7, || -> i32 {
@@ -59,11 +60,13 @@ mod tests {
         assert_eq!(value, 7);
     }
 
+    // REG-061, REG-062: see docs/regressions.md
     #[test]
     fn guarded_void_contains_a_panic() {
         guarded_void("test.void", || panic!("deliberate test panic"));
     }
 
+    // REG-060, REG-062: see docs/regressions.md
     /// The containment contract at the actual seam: a panic raised inside a callback body never
     /// escapes the guarded closure, which is what keeps it from crossing the AppKit boundary.
     #[test]

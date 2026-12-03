@@ -1301,6 +1301,7 @@ mod tests {
         }
     }
 
+    // REG-121: see docs/regressions.md
     #[test]
     fn a_notification_without_a_position_is_not_known_and_never_anchors_zero() {
         let track = parse_notification_fields(MediaProvider::AppleMusic, &fields(None))
@@ -1319,6 +1320,7 @@ mod tests {
         assert_eq!(track.position_timestamp_secs, 100.0);
     }
 
+    // REG-121: see docs/regressions.md
     #[test]
     fn an_explicit_zero_position_is_known() {
         let track = parse_notification_fields(MediaProvider::Spotify, &fields(Some(0.0)))
@@ -1327,6 +1329,7 @@ mod tests {
         assert_eq!(track.position_secs, 0.0);
     }
 
+    // REG-121: see docs/regressions.md
     #[test]
     fn a_negative_or_non_finite_position_is_unknown() {
         for invalid in [Some(-1.0), Some(f64::NAN), Some(f64::INFINITY)] {

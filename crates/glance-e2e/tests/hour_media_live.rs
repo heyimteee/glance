@@ -6,6 +6,7 @@
 
 #![cfg(target_os = "macos")]
 
+// REG-010: see docs/regressions.md
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -377,6 +378,7 @@ fn hour_media_labels_and_hover_work_on_the_real_screen() {
     eprintln!("HOUR_MEDIA_PIXELS dir={}", dir.display());
 }
 
+// REG-024: see docs/regressions.md
 #[test]
 fn deep_park_then_hour_media_still_opens_on_hover() {
     if std::env::var("GLANCE_E2E_DRIVER").as_deref() != Ok("live") {

@@ -3,6 +3,7 @@
 //! Everything is draw-rect based: no layer-backed cards, no visual-effect views, no blur and no
 //! per-card `CALayer`. That is the measured-cheap variant from the audited prototype.
 
+// REG-073: see docs/regressions.md
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 
