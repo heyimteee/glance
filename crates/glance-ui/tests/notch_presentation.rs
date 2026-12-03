@@ -436,6 +436,11 @@ fn escape_dismissal_survives_shell_pruning_and_a_parked_cursor_rearm() {
     expand_from_compact(&mut rt);
     step_seconds(&mut rt, 0.4);
 
+    // Model the parked cursor: Escape only fences a dismissal when the machine knows the
+    // pointer was on the notch (#84).
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::PointerEnteredNotch, tx);
+    });
     rt.update(|state, tx| {
         let _ = state.dispatch(PlatformEvent::MediaActivityChanged { active: false }, tx);
     });
@@ -643,6 +648,11 @@ fn an_explicit_park_stays_parked_when_the_monitor_rearms_inside() {
     expand_from_compact(&mut rt);
     step_seconds(&mut rt, 0.4);
 
+    // Model the parked cursor: an explicit park only fences when the machine knows the
+    // pointer was on the notch (#84).
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::PointerEnteredNotch, tx);
+    });
     rt.update(|state, tx| {
         let _ = state.dispatch(PlatformEvent::MediaActivityChanged { active: false }, tx);
         let _ = state.dispatch(PlatformEvent::ForceDeepDormant, tx);
