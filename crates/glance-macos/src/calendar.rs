@@ -19,7 +19,7 @@ mod imp {
     use std::ptr::NonNull;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Condvar, Mutex, mpsc};
-    use std::thread::{self, JoinHandle};
+    use std::thread;
     use std::time::Duration;
 
     use block2::RcBlock;
@@ -42,11 +42,14 @@ mod imp {
     };
 
     use crate::calendar_auth::{
-        CalendarBackend, CalendarWorker, CalendarWorkerMessage, EventSink, GrantKind, PublishedAuth,
+        CalendarBackend, CalendarService, CalendarWorkerMessage, EventSink, GrantKind, StatusProbe,
     };
 
     const REMINDER_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
-    const STORE_CHANGE_COALESCE_DELAY: Duration = Duration::from_millis(50);
+    /// TCC can report `NotDetermined` for a moment after a grant completion fires. Poll this
+    /// many times (100 ms apart) before concluding the grant did not land.
+    const GRANT_SETTLE_POLLS: usize = 10;
+    const GRANT_SETTLE_INTERVAL: Duration = Duration::from_millis(100);
 
     /// Combines EventKit's event and reminder authorization statuses into Glance's
     /// unified [`CalendarAuthStatus`].
@@ -105,95 +108,51 @@ mod imp {
             .is_some_and(|s| !s.to_string().trim().is_empty())
     }
 
-    enum WorkerMsg {
-        RequestAccess,
-        Refresh { week_offset_weeks: i32 },
-        Recheck,
-        StoreChanged,
-        GrantCompleted { kind: GrantKind, granted: bool },
-        SetReminderCompleted { id: String, completed: bool },
-        Shutdown,
-    }
-
-    struct WorkerHandle {
-        tx: mpsc::Sender<WorkerMsg>,
-        join: Option<JoinHandle<()>>,
-    }
-
     /// Strictly lazy EventKit controller.
     ///
     /// Spawns zero background threads, zero `EKEventStore` instances, and zero notification
     /// observers until Calendar is both enabled and either already authorized or explicitly
-    /// requested inside a bundle with valid privacy usage descriptions.
+    /// requested inside a bundle with valid privacy usage descriptions. All authorization,
+    /// prompt and store-reset policy lives in the driver-agnostic
+    /// [`crate::calendar_auth::CalendarService`].
     pub struct LazyEventKitAdapter {
-        sink: EventSink,
-        published: PublishedAuth,
-        worker: Option<WorkerHandle>,
+        service: CalendarService<EventKitBackend>,
     }
 
     impl LazyEventKitAdapter {
         pub fn new(sink: EventSink) -> Self {
+            let probe: StatusProbe = Arc::new(current_authorization_status);
+            let supported = has_calendar_usage_description() || has_reminders_usage_description();
+            let backend_sink = Arc::clone(&sink);
             Self {
-                sink,
-                published: PublishedAuth::new(),
-                worker: None,
+                service: CalendarService::new(sink, probe, supported, move |tx| {
+                    EventKitBackend::new(tx, backend_sink)
+                }),
             }
         }
 
         /// Returns `true` only after the lazy background worker has been started.
         pub fn is_store_initialized(&self) -> bool {
-            self.worker.is_some()
+            self.service.is_worker_started()
         }
 
         /// Handles `PlatformCommand::InitCalendar` lazily without instantiating `EKEventStore`
         /// unless access is already granted.
         pub fn init(&mut self) {
-            let status = current_authorization_status();
-            if status == CalendarAuthStatus::Authorized {
-                self.ensure_worker_started();
-            }
-            self.published.publish(&self.sink, status);
+            self.service.init();
         }
 
         /// Lightweight TCC re-read issued when the notch expands without access, so a grant
         /// made in System Settings is picked up without a relaunch. Never touches a store
         /// unless access was just granted.
         pub fn recheck_auth(&mut self) {
-            if self.worker.is_some() {
-                self.send(WorkerMsg::Recheck);
-                return;
-            }
-            let status = current_authorization_status();
-            if status == CalendarAuthStatus::Authorized {
-                self.ensure_worker_started();
-                self.send(WorkerMsg::Recheck);
-                return;
-            }
-            self.published.publish(&self.sink, status);
+            self.service.recheck_auth();
         }
 
         /// Handles `PlatformCommand::RequestCalendarAccess` safely, guarding against
         /// macOS 14+ TCC `SIGABRT` when `Info.plist` privacy keys are absent.
         pub fn request_access(&mut self) {
-            let status = current_authorization_status();
-            if status == CalendarAuthStatus::Authorized {
-                self.ensure_worker_started();
-                self.published.publish(&self.sink, status);
-                return;
-            }
-            if status == CalendarAuthStatus::Denied {
-                self.published.publish(&self.sink, status);
-                return;
-            }
-            if !has_calendar_usage_description() && !has_reminders_usage_description() {
-                // Never invoke `requestFullAccess*` without Info.plist privacy strings;
-                // macOS 14+ TCC aborts the process immediately with SIGABRT.
-                self.published
-                    .publish(&self.sink, CalendarAuthStatus::Denied);
-                return;
-            }
-            self.ensure_worker_started();
-            self.send(WorkerMsg::RequestAccess);
+            self.service.request_access();
         }
 
         /// Handles `PlatformCommand::RefreshCalendar` for the requested week.
@@ -201,71 +160,17 @@ mod imp {
         /// A refresh is passive: it can discover an upgrade, but it never publishes a
         /// downgrade, so a grant can never fall back to "grant access" mid-prompt.
         pub fn refresh(&mut self, week_offset_weeks: i32) {
-            if self.worker.is_none() {
-                if current_authorization_status() == CalendarAuthStatus::Authorized {
-                    self.ensure_worker_started();
-                    self.send(WorkerMsg::Refresh { week_offset_weeks });
-                }
-                return;
-            }
-            self.send(WorkerMsg::Refresh { week_offset_weeks });
+            self.service.refresh(week_offset_weeks);
         }
 
         /// Handles `PlatformCommand::SetReminderCompleted`.
         pub fn set_reminder_completed(&mut self, id: String, completed: bool) {
-            if self.worker.is_none() {
-                (self.sink)(PlatformEvent::CalendarReminderSaveFailed {
-                    id,
-                    reverted_completed: !completed,
-                });
-                return;
-            }
-            self.send(WorkerMsg::SetReminderCompleted { id, completed });
+            self.service.set_reminder_completed(id, completed);
         }
 
         /// Tears down the background EventKit worker, notification observer, and `EKEventStore`.
         pub fn shutdown(&mut self) {
-            if let Some(mut handle) = self.worker.take() {
-                if handle.tx.send(WorkerMsg::Shutdown).is_err() {
-                    // Worker already exited.
-                }
-                if let Some(join) = handle.join.take()
-                    && join.join().is_err()
-                {
-                    // Worker exited abnormally; nothing to propagate on teardown.
-                }
-            }
-        }
-
-        fn send(&self, msg: WorkerMsg) {
-            if let Some(worker) = &self.worker
-                && worker.tx.send(msg).is_err()
-            {
-                // Worker exited before receiving message.
-            }
-        }
-
-        fn ensure_worker_started(&mut self) {
-            if self.worker.is_some() {
-                return;
-            }
-            let (tx, rx) = mpsc::channel::<WorkerMsg>();
-            let observer_tx = tx.clone();
-            let sink = Arc::clone(&self.sink);
-            let published = self.published.clone();
-            let change_pending = Arc::new(AtomicBool::new(false));
-            let worker_change_pending = Arc::clone(&change_pending);
-
-            let join = thread::Builder::new()
-                .name("glance-eventkit".into())
-                .spawn(move || {
-                    run_eventkit_worker(rx, observer_tx, sink, published, worker_change_pending)
-                })
-                .ok();
-
-            if join.is_some() {
-                self.worker = Some(WorkerHandle { tx, join });
-            }
+            self.service.shutdown();
         }
     }
 
@@ -292,14 +197,14 @@ mod imp {
 
     fn install_store_change_observer(
         store: &EKEventStore,
-        tx: mpsc::Sender<WorkerMsg>,
+        tx: mpsc::Sender<CalendarWorkerMessage>,
         change_pending: Arc<AtomicBool>,
     ) -> StoreObserver {
         let center = NSNotificationCenter::defaultCenter();
         let block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if !change_pending.swap(true, Ordering::AcqRel)
-                    && tx.send(WorkerMsg::StoreChanged).is_err()
+                    && tx.send(CalendarWorkerMessage::StoreChanged).is_err()
                 {
                     // Worker shutting down.
                 }
@@ -342,9 +247,28 @@ mod imp {
 
     /// Production [`CalendarBackend`] over a real `EKEventStore`.
     struct EventKitBackend {
-        tx: mpsc::Sender<WorkerMsg>,
+        tx: mpsc::Sender<CalendarWorkerMessage>,
         sink: EventSink,
         change_pending: Arc<AtomicBool>,
+    }
+
+    impl EventKitBackend {
+        fn new(tx: mpsc::Sender<CalendarWorkerMessage>, sink: EventSink) -> Self {
+            Self {
+                tx,
+                sink,
+                change_pending: Arc::new(AtomicBool::new(false)),
+            }
+        }
+
+        fn raw_entity_status(kind: GrantKind) -> EKAuthorizationStatus {
+            let entity = match kind {
+                GrantKind::Events => EKEntityType::Event,
+                GrantKind::Reminders => EKEntityType::Reminder,
+            };
+            // SAFETY: `authorizationStatusForEntityType:` is a thread-safe static TCC read.
+            unsafe { EKEventStore::authorizationStatusForEntityType(entity) }
+        }
     }
 
     impl CalendarBackend for EventKitBackend {
@@ -389,87 +313,33 @@ mod imp {
         ) -> bool {
             save_reminder_completed(store.store(), id, completed)
         }
-    }
 
-    fn run_eventkit_worker(
-        rx: mpsc::Receiver<WorkerMsg>,
-        observer_tx: mpsc::Sender<WorkerMsg>,
-        sink: EventSink,
-        published: PublishedAuth,
-        change_pending: Arc<AtomicBool>,
-    ) {
-        let backend = EventKitBackend {
-            tx: observer_tx,
-            sink: Arc::clone(&sink),
-            change_pending: Arc::clone(&change_pending),
-        };
-        let mut worker = CalendarWorker::new(backend, published, Arc::clone(&sink));
-
-        while let Ok(msg) = rx.recv() {
-            match msg {
-                WorkerMsg::StoreChanged => {
-                    // Coalesce bursts of back-to-back EventKit change notifications cleanly.
-                    thread::sleep(STORE_CHANGE_COALESCE_DELAY);
-                    change_pending.store(false, Ordering::Release);
-                    let mut deferred = Vec::new();
-                    while let Ok(next) = rx.try_recv() {
-                        match next {
-                            WorkerMsg::Shutdown => return,
-                            WorkerMsg::StoreChanged => {}
-                            other => deferred.push(other),
-                        }
-                    }
-                    if !dispatch_calendar_message(&mut worker, &sink, WorkerMsg::StoreChanged) {
-                        return;
-                    }
-                    for msg in deferred {
-                        if !dispatch_calendar_message(&mut worker, &sink, msg) {
-                            return;
-                        }
-                    }
-                }
-                other => {
-                    if !dispatch_calendar_message(&mut worker, &sink, other) {
-                        return;
-                    }
-                }
+        fn entity_status(&self, kind: GrantKind) -> CalendarAuthStatus {
+            match Self::raw_entity_status(kind) {
+                EKAuthorizationStatus::FullAccess => CalendarAuthStatus::Authorized,
+                EKAuthorizationStatus::NotDetermined => CalendarAuthStatus::NotDetermined,
+                _ => CalendarAuthStatus::Denied,
             }
         }
-    }
 
-    fn dispatch_calendar_message(
-        worker: &mut CalendarWorker<EventKitBackend>,
-        sink: &EventSink,
-        msg: WorkerMsg,
-    ) -> bool {
-        match msg {
-            WorkerMsg::Shutdown => {
-                worker.handle(CalendarWorkerMessage::Shutdown);
-                false
-            }
-            WorkerMsg::RequestAccess => worker.handle(CalendarWorkerMessage::RequestAccess),
-            WorkerMsg::Refresh { week_offset_weeks } => {
-                worker.handle(CalendarWorkerMessage::Refresh { week_offset_weeks })
-            }
-            WorkerMsg::Recheck => worker.handle(CalendarWorkerMessage::Recheck),
-            WorkerMsg::StoreChanged => worker.handle(CalendarWorkerMessage::StoreChanged),
-            WorkerMsg::GrantCompleted { kind, granted } => {
-                worker.handle(CalendarWorkerMessage::GrantCompleted { kind, granted })
-            }
-            WorkerMsg::SetReminderCompleted { id, completed } => {
-                if !worker.set_reminder_completed(&id, completed) {
-                    sink(PlatformEvent::CalendarReminderSaveFailed {
-                        id,
-                        reverted_completed: !completed,
-                    });
+        fn wait_for_settled_status(&self) -> CalendarAuthStatus {
+            // The user already allowed access; TCC may still be committing the row. Poll the
+            // static status briefly so the completion can recreate the store and fetch the
+            // week in the same click instead of waiting for a relaunch.
+            let mut status = self.authorization_status();
+            for _ in 0..GRANT_SETTLE_POLLS {
+                if status != CalendarAuthStatus::NotDetermined {
+                    break;
                 }
-                true
+                thread::sleep(GRANT_SETTLE_INTERVAL);
+                status = self.authorization_status();
             }
+            status
         }
     }
 
     /// Starts one non-blocking Calendar full-access request; the completion reports back.
-    fn request_events_access(store: &EKEventStore, tx: mpsc::Sender<WorkerMsg>) {
+    fn request_events_access(store: &EKEventStore, tx: mpsc::Sender<CalendarWorkerMessage>) {
         if !has_calendar_usage_description() {
             return;
         }
@@ -482,7 +352,7 @@ mod imp {
         let block = RcBlock::new(move |granted: Bool, _err: *mut NSError| {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if tx
-                    .send(WorkerMsg::GrantCompleted {
+                    .send(CalendarWorkerMessage::GrantCompleted {
                         kind: GrantKind::Events,
                         granted: granted.as_bool(),
                     })
@@ -504,7 +374,7 @@ mod imp {
     }
 
     /// Starts one non-blocking Reminders full-access request; the completion reports back.
-    fn request_reminders_access(store: &EKEventStore, tx: mpsc::Sender<WorkerMsg>) {
+    fn request_reminders_access(store: &EKEventStore, tx: mpsc::Sender<CalendarWorkerMessage>) {
         if !has_reminders_usage_description() {
             return;
         }
@@ -518,7 +388,7 @@ mod imp {
         let block = RcBlock::new(move |granted: Bool, _err: *mut NSError| {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if tx
-                    .send(WorkerMsg::GrantCompleted {
+                    .send(CalendarWorkerMessage::GrantCompleted {
                         kind: GrantKind::Reminders,
                         granted: granted.as_bool(),
                     })
