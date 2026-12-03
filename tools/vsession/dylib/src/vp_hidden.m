@@ -13,6 +13,15 @@ static NSMapTable *gIntendedLevels;   // NSWindow (weak) -> NSNumber: intended A
 static ptrdiff_t gLevelOffset = -1;
 static BOOL gBandExhaustedLogged;
 
+// Hidden-mode fidelity override: hidden windows sit below the wallpaper, so AppKit reports them
+// occluded and Rune's draw gate stops mid-spring. Reporting the panel visible lets the hidden
+// session follow the same draw path as a visible one without showing it to the user.
+static IMP gOrigOcclusionState;
+static NSUInteger vp_occlusion_state_imp(id self, SEL cmd) {
+    if (vp_feature_enabled("VOCCLUSION")) return NSWindowOcclusionStateVisible;
+    return ((NSUInteger (*)(id, SEL))gOrigOcclusionState)(self, cmd);
+}
+
 static BOOL vp_in_hidden_band(NSInteger level) {
     return vp_route_in_hidden_band((int)level, vp_route_hidden_base());
 }
@@ -194,8 +203,21 @@ void vp_hidden_install(void) {
         @"level_offset": @(gLevelOffset),
         @"hidden_base": @(vp_route_hidden_base()),
     });
-    if (getenv("GLANCE_VHIDDEN")) {
+    const char *hiddenEnv = getenv("GLANCE_VHIDDEN");
+    BOOL hiddenOn = hiddenEnv != NULL && strcmp(hiddenEnv, "0") != 0;
+    if (hiddenOn) {
         vp_hidden_set_enabled(YES);
+    }
+    // Hidden windows sit below the wallpaper, so AppKit reports them occluded and Rune's draw
+    // gate stops mid-spring. The hidden session must follow the same draw path as a visible one;
+    // report the panel visible without moving it above the wallpaper. `GLANCE_VOCCLUSION=0`
+    // reproduces the frozen spring for the REG-157 guard.
+    if (hiddenOn && vp_feature_enabled("VOCCLUSION")) {
+        hooks = vp_swizzle_instance([NSWindow class], @selector(occlusionState),
+                        (IMP)vp_occlusion_state_imp, &gOrigOcclusionState, "Q16@0:8",
+                        @"occlusionState") && hooks;
+        gVP.hidden_hooks_ok = hooks;
+        vp_log_event(@"occlusion_override", @{ @"enabled": @(hooks) });
     }
     // Enforce at the end of every run-loop pass, in the same turn AppKit sent its change.
     if (vp_feature_enabled("VENFORCE")) {

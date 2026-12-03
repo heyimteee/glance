@@ -1,72 +1,95 @@
-# Virtual input session — rebuilt evidence (2026-12-04)
+# Virtual input session — REG-157 hidden-mode occlusion (2026-12-04)
 
-Mac: macOS 27.2.1 (26B131), arm64, 1800×1169 pt main display. All runs hidden; `focusprobe`
-before and after every matrix showed `front=Discord(7015)`. Test builds only; no display
-configuration, no real cursor/keyboard input, exact own PIDs only.
+Mac: macOS 27.2.1 (26B131), 1800×1169 pt. Hidden only; all runs with the t84 fixed binary and all
+session features on (REG-156 fidelity guard PASS). Discord remained frontmost; no real input.
 
-Final matrix (raw output: `evidence/matrix3-final-gear-2026-12-04.txt`):
+## Finding
 
-| Run | App | Result |
-|---|---|---|
-| hidden-flow (hover→gear) | t84 fixed (`com.heyimteee.glance.dev`) | **14/14 PASS** (3×) |
-| reg027 (hover→gear) | t84 fixed | **6/6 PASS** (3×) |
-| reg027 | canary027 (`REG-027`) | **5 pass / 1 FAIL** (`hover_opens_with_settings_behind_another_app`) — expected |
-| reg076 (hover→gear) | t84 fixed | **4/4 PASS** (3×) |
-| reg076 | e2e-pre076 (`REG-076`) | **3 pass / 1 FAIL** (`routed_click_changes_toggle`) — expected |
-| menu→Settings (status item + routed click) | t84 fixed | **6/6 PASS** (3×) |
-| activation (hover→gear) | t84 fixed, `GLANCE_SETTINGS_ACTIVATION_DEBUG=immediate` | **5/5 PASS** (3×) |
-| activation | selector-patched scratch copy | **3 pass / 2 FAIL** (`settings_activation_grants_active`, `settings_becomes_key`) — expected |
-| chain hidden-flow→reg027→reg076→menu-settings | one session | **30/30 PASS** (3×) |
-| preflight | t84 fixed | **2/2 PASS** (manifest, hooks, wallpaper, hidden-leak, routing self-test) |
+The cold first-hover stall is a **hidden-mode harness artifact, not a Glance product bug**.
 
-Canary app:
+Hidden mode lowers the Rune panel below the wallpaper (`layer -2147483642`, wallpaper
+`-2147483626`). AppKit therefore answers `occlusionState=0` (not visible). Rune's draw gate stops
+after the show fade, so the grow spring freezes: the window frame is 680×220 while the regions stay
+compact/early-spring, the panel is blank, and a click at the gear falls through. A visible session
+has the panel above the wallpaper, so it is not occluded and the same spring completes.
 
-- `GlanceActivationCanary.app`, bundle id `com.heyimteee.glance.dev.actcanary`
-- binary selector patch: `activateIgnoringOtherApps:` → `activate` (2 references)
-- binary sha256 `02237474cdb55c8a575542265badf46c22febb505f4311f314b9f1377e0a22ed`
-- Info.plist sha256 `f63a1b350cb568b58f2107ac1c52eb44f406daec9905aa347c09f6ea58affd26`
+## Decisive experiment (no product change)
 
-Hidden flow checks (14): hover expands the notch; expanded notch is unroutable by WindowServer and
-strictly below the lowest full-screen wallpaper; the app-owned status item is AX-pressed and a routed click on `Settings…` opens Settings; Settings is
-unroutable/below wallpaper; the routed click on Auto-Switch Display persists (AX 1→0 and
-`config.toml auto_switch_display=false`); the sidebar row is present and Settings stays key; Tab
-moves focus to `NSPopUpButton`; the hidden Settings window is captured (12 windows, Settings
-coverage 1.00); Esc closes it; hover works again.
+- `GLANCE_VOCCLUSION=0` (real AppKit state): `occlusion=0`; regions freeze at
+  `[[220.06,0,459.94,39.46]]` / `[[145.98,0,534.02,95.20]]`; `gear-click-right-after-wake`
+  **2/4, 2/4, 2/4** (fails `rune_regions_expanded_after_wake` and
+  `gear_opens_settings_right_after_wake`).
+- `GLANCE_VOCCLUSION=1` (override only the reported state): `occlusion=1`; the spring runs
+  `[[145.98,...]]` at 570 ms → `[[20.0,0,660.0,190.0]]` at 1.47 s; the gear is drawn by 1000 ms;
+  `gear-click-right-after-wake` **4/4 ×3**, Settings opens 3/3.
+- Same binary, same hidden level, same virtual cursor; only the AppKit occlusion answer changes.
+  Minimal-hook mode (`VFOCUS/VTRACK/VSTATUS/VCAPTURE/VLOG/VROUTE=0`) with the real occlusion
+  (`GLANCE_VOCCLUSION=0`) still shows the compact stall (5/5), so the other dylib hooks are not
+  the cause; the REG-156 fidelity guard with the override on passes all-vs-minimal.
 
-Input smoke (same build, hidden): `rightclick` at the Settings content, `scroll` at the sidebar,
-`type abc` and `key 48` all posted with `real_cursor_moved=false`; Settings stayed open and key;
-12 own-window captures were written; session stopped; `focusprobe` still Discord.
+## (1) Trigger windows (override off; 10 trials per trigger)
 
-Measurements that changed the rebuild semantics (recorded because they contradicted the first
-prototype's assumptions):
+- First hover immediately after launch: frame reaches 680×220 at **585 / 600 / 616 ms**
+  (min/median/max); regions never reach the expanded band within **3.2 s** in 10/10; an 8 s probe
+  was still compact. The vulnerable window is the first hover before the startup prewarm (~4 s);
+  hover at 0/0.5/1/1.5/2 s → compact; 2.5/3/3.5 s → intermediate; 4/5 s → full.
+- First hover at 2 s: frame 598–612 ms, regions never full within 2.5 s (10/10).
+- First hover at 6 s (deep-dormant timeout 1 s): full at 598–615 ms; frame-to-expanded-region
+  window **0.12–0.19 ms** (10/10).
+- Warm expand → Settings close / Esc / pointer-leave / deep-dormant re-hover: **0 ms** (10/10
+  each; regions stay expanded).
+- The trigger is the first hover before the launch prewarm, not deep dormant or Settings.
 
-1. A hidden probe at every level `kCGMinimumWindowLevel + 0…17` is absent from
-   `CGWindowListCopyWindowInfo(.optionOnScreenOnly)` for a background app. Hidden candidates
-   therefore come from the app's visible windows, not the WS on-screen list; preflight's
-   hidden-leak check proves WindowServer cannot route to them. Hidden level = `base + rank`.
-2. `SLSGetWindowTags` 0x200/0x400 are diagnostic only: 0x200 appears on accepting windows and
-   0x400 changes with hover/animation. Acceptance uses AppKit `ignoresMouseEvents` (opaque) and
-   rendered pixel alpha (non-opaque).
-3. The AX server returns no windows for a below-wallpaper Settings window of a background app; the
-   scenario runner observes accessibility values through the app's own view tree (`vp_ax`) and
-   the config file.
-4. The status menu must not be popped up. `vp_status` captures the app's `NSStatusItem` and invokes
-   the same `NSMenuItem` action in-process; no system menu is shown.
+## (2) Is the gear visible?
 
-Root cause (bisect + prototype side-by-side)
-- Prototype (same t84 binary): `frame=680x220`, `regions=[[20,0,660,190]]`; gear click lands.
-- Rebuild before fix: `frame=680x220`, `regions=[[214.9,0,465,43]]`; gear dead. Main thread was 749/773 samples waiting, so not starvation.
-- Independent feature bisect (all / minus VLOG, VFOCUS, VTRACK, VMONITORS, VSTATUS, VROUTE, VENFORCE, VORDERHOOK, VCAPTURE, VMANIFEST) all published the compact region; `VMONITORS=0` did not hover. No single module caused it.
-- Independent bisect after adding real feature switches: all, `VLOG=0`, `VFOCUS=0`, `VTRACK=0`,
-  `VSTATUS=0`, `VROUTE=0`, `VENFORCE=0`, `VORDERHOOK=0`, `VCAPTURE=0`, `VMANIFEST=0` all publish
-  `regions=[[20,0,660,190]]` after the 5 s settle; only `VMONITORS=0` has no hover. Main-thread
-  sampling: 749/773 samples waiting in both prototype and rebuild, so not starvation.
-- **Cause 1 (timing/state):** the app had not yet made its post-launch GPU-release/prewarm transition. Hovering immediately (our scenarios) gives compact Rune regions; waiting 5 s (prototype scripts waited 6 s) gives `regions=[[20,0,660,190]]` with prewarm logged in `hover.log`. Scenarios now settle 4.5 s before first hover.
-- **Cause 2 (rebuild regression):** after the region was expanded, our tracking emulation ran enter/exit on mouseDown/Up; Rune flipped `ignore=true` and the Settings click was dropped. Tracking now updates on cursor motion only. A routed gear click opens Settings (verified).
-- Prototype reg027-after-hidden-flow failure is the same timing/state class: the app was not back in the released/prewarmed state when the next scenario began. The chain resets and settles before each scenario and passes 30/30 ×3.
-- Fidelity guard `scripts/vsession-fidelity.sh` (REG-156) compares Rune regions, hover decision sequence and window geometry with all vs minimal hooks after the settle: **PASS**.
-- Activation canary: fixed 5/5; selector-patched copy 3/5 (activation/key checks fail).
+Own-window captures (window 114591):
+- Override off: `evidence/reg157/panel-100ms.png`, `panel-500ms.png`, `panel-1000ms.png`,
+  `panel-3000ms.png` — the same empty 680×220 black panel; coverage **0.0576 / 0.0586**, luminance
+  **0.007 / 0.002** (64×64 sample). No header, gear or body drawn.
+- Override on: `evidence/reg157/occl-on-100ms.png`, `occl-on-500ms.png`, `occl-on-1000ms.png`,
+  `occl-on-3000ms.png` — the growing panel; **1000 ms and 3000 ms show the full header, gear,
+  battery, Now Playing and Up Next**. (The override run captures via `view_cache`; the stalled run
+  via `windowserver`.)
 
-Visible oracle, real-cursor calibration, 100-run soak, drag/drop, global hotkeys and hidden-mode
-perf/memory remain away-window work.Visible oracle, real-cursor calibration, 100-run soak, drag/drop, global hotkeys and hidden-mode
-perf/memory remain away-window work.
+## (3) Routing
+
+At `(1146,26)` during the stall: WindowServer answer wid 107238, pid 7015 (**Discord**), layer 24;
+the compact region ends at x=459.94, so a real click at the expected gear falls through. With the
+override the gear is drawn and the injected routed click opens Settings (scenario PASS). The
+hidden panel remains below the wallpaper, so the WindowServer-level target is not the product
+target; a product-visible panel sits above the app underneath.
+
+## (4) Virtual session or real cursor?
+
+The cursor source is irrelevant. Rune publishes regions only from the draw path:
+`overlay/draw.rs:424` "Publish the geometry just rendered, never a layout cached from the preceding
+frame" → `publish_regions`; `overlay/input.rs:370-388` → `panel.set_regions(rt.hit_regions())`;
+`platform/macos/pointer.rs:248-250` sets the regions and `observe()` flips
+`ignoresMouseEvents` from `hit(x,y)`. The draw gate reads the panel's `occlusionState`
+(`platform/macos/surface.rs:170,268-270`; `presence.rs` `draws_occluded`; `draw.rs:107`). Glance
+`machine.rs` `expand()` (~2188-2200) sends `ResizeOverlay`, `SetOverlayInput(Regions)` and
+`ShowOverlay`; `main.rs:1552` applies the resize. Only `notch_shell.rs:1558-1562` marks the
+silhouette `.hit()`. A real cursor would hit the same stale regions because the publish is tied to
+the draw, not the cursor.
+
+## (5) Seam / test status
+
+No failing Glance-core/Rune headless test exists because the product renderer is correct:
+`crates/glance-ui/tests/notch_shell.rs:225-226` expands and asserts the full `[20,0,660,190]` region
+after the spring and passes. The failing seam is the harness window level/occlusion; the guard is
+`gear-click-right-after-wake` (4/4 default; 2/4 with `GLANCE_VOCCLUSION=0`).
+
+## Fix / guard
+
+`vp_hidden.m` now overrides `occlusionState` for hidden sessions (`GLANCE_VOCCLUSION=0` reproduces).
+The blanket 4.5 s settle is removed; scenarios wait only for the grow spring a real user sees
+(≤2 s) before the gear click. With the override: hidden-flow **14/14**, reg027 **6/6**, reg076
+**4/4**, menu-settings **6/6**, activation **5/5**; the chain hidden→reg027→reg076→menu
+**30/30**; REG-157 **4/4 ×3**. `scripts/vsession-mac-gate.sh` PASS; raw gate log
+`evidence/gate-reg157-2026-12-04.txt`, chain `evidence/chain-30-2026-12-04.txt`. This is a harness
+fidelity fix, not a product change; v1.3.3 is not blocked.
+
+## Earlier accepted evidence
+
+Activation canary: copied app binary selector string `activateIgnoringOtherApps:` → `activate`
+(2 references), bundle id changed, re-signed; fixed PASS, canary FAIL. REG-155/REG-156 remain.

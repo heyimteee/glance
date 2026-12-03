@@ -62,6 +62,13 @@ run "activation fixed" "$S" activation --app "$FIXED" --activation-debug immedia
 run "activation canary" "$S" activation --app "$CANARY_ACT" --activation-debug immediate --id gate-act-canary --expect-fail
 run "preflight" "$S" preflight --app "$FIXED" --activation-debug immediate --id gate-preflight
 
+# REG-157 harness guard: hidden windows sit below the wallpaper, so AppKit reports the Rune
+# panel occluded and Rune's draw gate freezes the grow spring. The hidden-mode occlusion
+# override keeps the draw path identical to a visible session; `GLANCE_VOCCLUSION=0` reproduces
+# the frozen spring, where this scenario fails 3/3.
+run "REG-157 cold first hover gear" "$S" gear-click-right-after-wake --app "$FIXED" \
+    --activation-debug immediate --id gate-reg157-cold-first-hover
+
 if [ -x "$HOME/dev/glance-v13/focusprobe" ]; then
     "$HOME/dev/glance-v13/focusprobe"
 fi

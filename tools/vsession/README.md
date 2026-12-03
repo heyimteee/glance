@@ -24,7 +24,8 @@ either the recorded measurement or a new measurement noted in `docs/`/the sessio
 
 The dylib modules: `vp_events` (filter/dequeue incl. the private `_nextEventMatchingEventMask:`
 twin), `vp_route_ws` (real-system adapters), `vp_focus` (virtual focus + activation model),
-`vp_tracking` (tracking-area emulation), `vp_hidden` (AppKit-level funnels + enforcer),
+`vp_tracking` (tracking-area emulation), `vp_hidden` (AppKit-level funnels, hidden enforcer and
+hidden-mode `occlusionState` fidelity for REG-157),
 `vp_monitors` (global-monitor capture/feeding), `vp_status` (status-item capture and diagnostic menu action), `vp_ax` (in-process accessibility observer), `vp_capture`, `vp_commands` (FIFO + preflight),
 `vp_manifest`, `vp_log` (structured JSON-lines), `vp_sky` (private symbols), `vp_install`.
 
@@ -113,18 +114,23 @@ its bug class is the activation request, not the menu path.
 
 The dylib must not change product-visible notch behaviour. Two rebuild regressions were found by
 comparing against the prototype on the same t84 binary:
-1. Hovering before the app's post-launch GPU-release/prewarm transition publishes compact Rune
-   regions (`[[214.9,0,465,43]]`) even though the window frame is 680x220. Scenarios settle 4.5 s
-   before the first hover (prototype scripts waited 6 s); `prewarm` then logs and the expanded
-   region `[[20,0,660,190]]` is published.
-2. Tracking enter/exit on mouseDown/Up flipped Rune's `ignore` and dropped the Settings click.
-   Tracking now updates on cursor motion only. Hover→gear opens Settings.
+1. **REG-157 (hidden-level occlusion):** hidden mode puts the panel below the wallpaper, so AppKit
+   reports it occluded (`occlusionState` without `NSWindowOcclusionStateVisible`). Rune's draw gate
+   stops after the show fade: the window frame grows to 680x220 while the regions freeze at the
+   compact/early-spring band (`[[214.9,0,465,43]]` or `[[146,0,534,95]]`), the panel is blank and a
+   click at the gear falls through. This is harness-only; a visible panel is not occluded.
+   `vp_hidden` now overrides `occlusionState` for hidden sessions (`GLANCE_VOCCLUSION=0` reproduces
+   the frozen spring). Scenarios wait only for the grow spring a real user sees, never 4.5 s for
+   the product to become correct.
+2. **Tracking on button events:** enter/exit on mouseDown/Up flipped Rune's `ignore` and dropped the
+   Settings click. Tracking now updates on cursor motion only. Hover→gear opens Settings.
 
 `scripts/vsession-fidelity.sh` (REG-156) runs the same hidden hover with all features and with a
 minimal-hook mode and fails if Rune regions, the hover decision sequence or window geometry differ.
 It runs in `scripts/vsession-mac-gate.sh`; preflight also fails closed on any private-API mismatch.
-The chain runner settles/resets between scenarios; it catches state bleed (the prototype's
-reg027-after-hidden-flow failure).
+`gear-click-right-after-wake` (REG-157) is the cold-first-hover guard: 4/4 with the override,
+2/4 with `GLANCE_VOCCLUSION=0`. The chain runner resets between scenarios; it catches state bleed
+(the prototype's reg027-after-hidden-flow failure).
 
 ## Deferred to an away window
 

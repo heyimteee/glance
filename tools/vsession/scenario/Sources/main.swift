@@ -25,10 +25,22 @@ func scenarioCLI() throws {
         let defaultDylib = URL(fileURLWithPath: CommandLine.arguments[0])
             .deletingLastPathComponent().appendingPathComponent("vpointer.dylib").path
         let dylib = option("--dylib") ?? ProcessInfo.processInfo.environment["VSESSION_DYLIB"] ?? defaultDylib
+        var extraEnv: [String: String] = [:]
+        var index = 0
+        while index + 1 < arguments.count {
+            if arguments[index] == "--env",
+               let split = arguments[index + 1].split(separator: "=", maxSplits: 1).first {
+                extraEnv[String(split)] = String(arguments[index + 1].dropFirst(split.count + 1))
+                index += 2
+                continue
+            }
+            index += 1
+        }
         session = try startSession(appPath: app, id: id, hidden: true, dylib: dylib,
                                    activationDebug: activationDebug,
                                    tracking: !arguments.contains("--no-track"),
-                                   pixelRule: !arguments.contains("--no-pixel"))
+                                   pixelRule: !arguments.contains("--no-pixel"),
+                                   extraEnv: extraEnv)
         started = true
     } else {
         throw fail("scenario needs --app or --session")

@@ -77,8 +77,21 @@ func runCLI() throws {
             }
             index += 1
         }
+        var config: [String: String] = [:]
+        index = 0
+        while index + 1 < rest.count {
+            if rest[index] == "--config",
+               let split = rest[index + 1].split(separator: "=", maxSplits: 1).first {
+                let value = rest[index + 1].dropFirst(split.count + 1)
+                config[String(split)] = String(value)
+                index += 2
+                continue
+            }
+            index += 1
+        }
         let session = try startSession(appPath: app, id: id, hidden: hidden, dylib: dylib,
-                                      activationDebug: activationDebug, extraEnv: extraEnv)
+                                      activationDebug: activationDebug, extraEnv: extraEnv,
+                                      config: config)
         let preflight = try sendCommand(session, "preflight", timeout: 10)
         printJSON(["ok": true, "session": sessionObject(session), "preflight": preflight])
 

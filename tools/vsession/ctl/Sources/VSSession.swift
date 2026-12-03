@@ -54,7 +54,8 @@ func sendCommand(_ session: VSSession, _ line: String, timeout: Double = 8.0) th
 
 func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
                   activationDebug: String? = nil, tracking: Bool = true,
-                  pixelRule: Bool = true, extraEnv: [String: String] = [:]) throws -> VSSession {
+                  pixelRule: Bool = true, extraEnv: [String: String] = [:],
+                  config: [String: String] = [:]) throws -> VSSession {
     let identity = try appIdentity(appPath)
     let dylibURL = URL(fileURLWithPath: dylib).resolvingSymlinksInPath()
     guard FileManager.default.fileExists(atPath: dylibURL.path) else {
@@ -76,6 +77,11 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
     let qaDir = runDir.appendingPathComponent("qa", isDirectory: true)
     for directory in [runDir, home, dataDir, qaDir] {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+    if !config.isEmpty {
+        let lines = config.map { "\($0.key) = \($0.value)" }.joined(separator: "\n") + "\n"
+        try lines.write(to: dataDir.appendingPathComponent("config.toml"), atomically: true,
+                        encoding: .utf8)
     }
     let logPath = runDir.appendingPathComponent("vp.jsonl").path
     let fifoPath = runDir.appendingPathComponent("vp.cmd").path
@@ -105,6 +111,11 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
     environment["GLANCE_VFOCUS"] = "1"
     if tracking { environment["GLANCE_VTRACK"] = "1" }
     if !pixelRule { environment["GLANCE_VNOPIXEL"] = "1" }
+    // The scenario's gear-path guard reads Rune's region trace; a caller may still pass
+    // `--env RUNE_OVERLAY_TRACE_INPUT=0` to silence it.
+    if environment["RUNE_OVERLAY_TRACE_INPUT"] == nil {
+        environment["RUNE_OVERLAY_TRACE_INPUT"] = "1"
+    }
     for (key, value) in extraEnv {
         let allowed = key.hasPrefix("GLANCE_") || key == "RUNE_OVERLAY_TRACE_INPUT"
         let reserved = ["HOME", "DYLD_INSERT_LIBRARIES", "GLANCE_DATA_DIR",

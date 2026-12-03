@@ -29,6 +29,7 @@ let scenarioSetupDirect: [String: [String]] = [:]
 let scenarioPaths: [String: Set<ScenarioPath>] = [
     "hidden-flow": [.notchHover, .notchGearClick, .routedSettingsClick, .keyboard],
     "reg027": [.notchHover, .notchGearClick],
+    "gear-click-right-after-wake": [.notchHover, .notchGearClick],
     "reg076": [.notchHover, .notchGearClick, .routedSettingsClick],
     "menu-settings": [.statusItemPress, .routedMenuItemClick],
     "activation": [.notchHover, .notchGearClick, .activationRequest],
@@ -41,18 +42,8 @@ final class VSRunner {
     var checks: [VSCheck] = []
     var logOffset: UInt64 = 0
     var paths: Set<ScenarioPath> = []
-    var settled = false
 
     func record(_ path: ScenarioPath) { paths.insert(path) }
-
-    func settleForFirstHover() {
-        // Wait for the app's normal post-launch GPU release/warm transition. Hovering before it
-        // gives Rune a compact input region even though the window frame is expanded (prototype
-        // scripts waited 6 s; 4.5 s covers the measured release timeout with margin).
-        guard !settled else { return }
-        settled = true
-        Thread.sleep(forTimeInterval: 4.5)
-    }
 
     init(session: VSSession) {
         self.session = session
@@ -145,7 +136,6 @@ final class VSRunner {
     }
 
     func hoverUntilExpanded() -> Bool {
-        settleForFirstHover()
         for attempt in 0..<3 {
             notchHover()
             if waitFor(0.6, { self.expanded() }) { return true }
@@ -161,12 +151,27 @@ final class VSRunner {
         _ = try? driver.click(CGPoint(x: 1146, y: 26), steps: 10, right: false, clicks: 1)
     }
 
+    /// The last Rune region trace. The expanded band is published from Rune's draw path, so this
+    /// is the same signal a visible user gets when the gear has been drawn.
+    func lastRegionsLine() -> String {
+        guard let text = try? String(contentsOfFile: session.runDir + "/app.log",
+                                     encoding: .utf8) else { return "" }
+        return text.split(separator: "\n")
+            .filter { $0.contains("source=regions") }
+            .last.map(String.init) ?? ""
+    }
+
+    /// Wait for the grow spring a real user sees, not for the product to become correct.
+    func waitForExpandedRegions(_ timeout: TimeInterval = 2.0) -> Bool {
+        waitFor(timeout) { self.lastRegionsLine().contains("regions=[[20.0") }
+    }
+
     func openSettingsViaGear() -> Bool {
-        settleForFirstHover()
         if !expanded() {
             notchHover()
             guard waitFor(2.0, { self.expanded() }) else { return false }
         }
+        guard waitForExpandedRegions() else { return false }
         gearClick()
         return waitFor(3.0) { self.settingsOpen() }
     }
@@ -369,6 +374,21 @@ func scenarioHiddenFlow(_ runner: VSRunner) {
     _ = try? runner.driver.move(to: CGPoint(x: 900, y: 600), steps: 4)
 }
 
+func scenarioGearRightAfterWake(_ runner: VSRunner) {
+    // REG-157 harness guard: hover immediately after launch, then wait only for the grow spring
+    // a real user sees. With the hidden-mode occlusion override the spring completes and the
+    // gear opens; with `GLANCE_VOCCLUSION=0` the regions stay compact and this fails.
+    let expanded = runner.hoverUntilExpanded()
+    runner.check("frame_expands", expanded, ["windows": runner.stateWindows()])
+    let regionsExpanded = runner.waitForExpandedRegions()
+    runner.check("rune_regions_expanded_after_wake", regionsExpanded,
+                 ["last_regions": runner.lastRegionsLine()])
+    runner.gearClick()
+    let settings = runner.waitFor(3.0) { runner.settingsOpen() }
+    runner.check("gear_opens_settings_right_after_wake", settings,
+                 ["windows": runner.stateWindows()])
+}
+
 func scenarioReg027(_ runner: VSRunner) {
     let firstExpand = runner.hoverUntilExpanded()
     runner.check("setup_hover_expands", firstExpand, [:])
@@ -468,6 +488,7 @@ func scenarioPreflight(_ runner: VSRunner) {
 func scenarioNamed(_ name: String, _ runner: VSRunner) -> Bool {
     switch name {
     case "hidden-flow": scenarioHiddenFlow(runner)
+    case "gear-click-right-after-wake": scenarioGearRightAfterWake(runner)
     case "reg027": scenarioReg027(runner)
     case "reg076": scenarioReg076(runner)
     case "menu-settings": scenarioMenuSettings(runner)
