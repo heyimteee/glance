@@ -194,7 +194,14 @@ fn non_hotkey_commands(commands: &Arc<Mutex<Vec<PlatformCommand>>>) -> Vec<Platf
         .lock()
         .expect("commands lock")
         .iter()
-        .filter(|command| !matches!(command, PlatformCommand::SetShelfPasteShortcut { .. }))
+        .filter(|command| {
+            // Neither is an EventKit command: the paste shortcut is a registration, and
+            // HoverTrace is the #84 hover diagnostic written to the app's data root.
+            !matches!(
+                command,
+                PlatformCommand::SetShelfPasteShortcut { .. } | PlatformCommand::HoverTrace { .. }
+            )
+        })
         .cloned()
         .collect()
 }
