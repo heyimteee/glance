@@ -25,13 +25,18 @@ fn main() {
         return;
     }
     let home = std::env::temp_dir().join(format!("glance-cold-live-{}", std::process::id()));
-    drop(std::fs::create_dir_all(
-        home.join("Library/Application Support/Glance"),
-    ));
+    let data_root = home.join("data");
+    drop(std::fs::create_dir_all(&data_root));
+    assert!(
+        !glance_core::data_root::is_production_data_dir(&data_root),
+        "cold-open data root must not be the production directory: {}",
+        data_root.display()
+    );
     let mut command = Command::new(&app);
     command
         .arg("--glance-harness=cold-open")
         .env("HOME", &home)
+        .env(glance_core::data_root::DATA_DIR_ENV, &data_root)
         .env("MallocSpaceEfficient", "1")
         .env("GLANCE_BACKGROUND", "1");
     if std::env::var_os("GLANCE_COLD_ACTIVE").is_some() {

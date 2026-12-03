@@ -190,8 +190,30 @@ func nowMs() -> UInt64 {
 // ---------------------------------------------------------------------------------------------
 
 let home = NSHomeDirectory()
-let logPath = "\(home)/Library/Logs/GlanceDev.log"
-let targetsPath = "\(home)/Library/Logs/GlanceDev-targets.log"
+let productionDataDir = "\(home)/Library/Application Support/Glance"
+let dataRootEnv = ProcessInfo.processInfo.environment["GLANCE_DATA_DIR"] ?? ""
+if dataRootEnv.isEmpty {
+    print("PREFLIGHT_FAILED data_root=missing; set GLANCE_DATA_DIR to a fresh temporary directory")
+    exit(64)
+}
+if !dataRootEnv.hasPrefix("/") {
+    print("PREFLIGHT_FAILED data_root=relative value=\(dataRootEnv)")
+    exit(64)
+}
+let dataRootURL = URL(fileURLWithPath: dataRootEnv)
+let resolvedDataRoot = dataRootURL.resolvingSymlinksInPath().path
+let resolvedProduction = URL(fileURLWithPath: productionDataDir).resolvingSymlinksInPath().path
+if resolvedDataRoot == resolvedProduction || resolvedDataRoot.hasPrefix(resolvedProduction + "/") {
+    print("PREFLIGHT_FAILED data_root=production value=\(dataRootEnv)")
+    exit(64)
+}
+try? FileManager.default.createDirectory(
+    atPath: "\(dataRootEnv)/Logs",
+    withIntermediateDirectories: true
+)
+print("REAL data_root=\(dataRootEnv) production=\(productionDataDir) isolated=true")
+let logPath = "\(dataRootEnv)/Logs/GlanceDev.log"
+let targetsPath = "\(dataRootEnv)/Logs/GlanceDev-targets.log"
 let devApp = "\(home)/Applications/Glance Dev.app"
 let devBundle = "com.heyimteee.glance.dev"
 let scratch = "/tmp/opencode/glance-real-input-scratch.txt"
@@ -267,7 +289,12 @@ func launchDev() -> Bool {
     try? "".write(toFile: targetsPath, atomically: true, encoding: .utf8)
     let open = Process()
     open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-    open.arguments = ["-n", devApp, "--args", "--glance-harness=real-input"]
+    open.arguments = [
+        "-n",
+        "--env", "GLANCE_DATA_DIR=\(dataRootEnv)",
+        devApp,
+        "--args", "--glance-harness=real-input",
+    ]
     try? open.run()
     open.waitUntilExit()
     let launched = waitFor(6.0) { running(devBundle) != nil }

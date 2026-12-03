@@ -1161,6 +1161,52 @@ fn harness_active(name: &str) -> bool {
     std::env::args().any(|arg| arg == format!("--glance-harness={name}"))
 }
 
+/// The requested harness name, if this process was launched as one.
+fn harness_name() -> Option<String> {
+    std::env::args().find_map(|arg| {
+        arg.strip_prefix("--glance-harness=")
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+    })
+}
+
+/// Harnesses, gates and live tests must run against a fresh temporary data root.
+///
+/// This is the last-line process guard: if the launcher forgot `GLANCE_DATA_DIR`, or pointed it
+/// at the user's production directory, the run refuses to start instead of reading or writing
+/// the real config/shelf/cache. The shell harnesses assert the same contract before launching.
+fn enforce_harness_data_isolation(name: &str) {
+    let configured =
+        std::env::var_os(glance_core::data_root::DATA_DIR_ENV).filter(|value| !value.is_empty());
+    if configured.is_none() {
+        eprintln!(
+            "glance: refusing to run harness {name}: {} is unset; harnesses need a fresh \
+             temporary data root",
+            glance_core::data_root::DATA_DIR_ENV
+        );
+        std::process::exit(64);
+    }
+    match glance_core::data_root::DataRoot::resolve() {
+        Ok(root) if !root.is_production() => {
+            eprintln!(
+                "glance: harness {name} data_root={} isolated=true",
+                root.root().display()
+            );
+        }
+        Ok(root) => {
+            eprintln!(
+                "glance: refusing to run harness {name} against the production data root {}",
+                root.root().display()
+            );
+            std::process::exit(64);
+        }
+        Err(err) => {
+            eprintln!("glance: refusing to run harness {name}: {err}");
+            std::process::exit(64);
+        }
+    }
+}
+
 /// The process-wide background/gate policy (#48).
 ///
 /// `GLANCE_BACKGROUND` covers live harnesses. The release gate implies background mode too, so
@@ -2372,12 +2418,10 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                             .and_then(|controller| controller.qa_button_rect())
                     });
                     if let Some(rect) = rect
-                        && let Some(home) = std::env::var_os("HOME")
+                        && let Ok(root) = glance_core::data_root::DataRoot::resolve()
                     {
-                        let mut path = std::path::PathBuf::from(home);
-                        path.push("Library/Logs");
-                        std::fs::create_dir_all(&path).ok();
-                        path.push("GlanceDev-targets.log");
+                        std::fs::create_dir_all(root.logs_dir()).ok();
+                        let path = root.log_file("GlanceDev-targets.log");
                         let text = format!(
                             "status x={:.1} y={:.1} w={:.1} h={:.1}\n",
                             rect.origin.x, rect.origin.y, rect.size.width, rect.size.height
@@ -6500,11 +6544,10 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 idle.push((pane, pct));
             }
             // The sample must have run on the serial queue, not on main.
-            let telemetry_log = std::fs::read_to_string(format!(
-                "{}/Library/Logs/GlanceDev.log",
-                std::env::var("HOME").unwrap_or_default()
-            ))
-            .unwrap_or_default();
+            let telemetry_log = glance_core::data_root::DataRoot::resolve()
+                .ok()
+                .and_then(|root| std::fs::read_to_string(root.log_file("GlanceDev.log")).ok())
+                .unwrap_or_default();
             let telemetry_off_main = telemetry_log
                 .lines()
                 .any(|line| line.contains("telemetry thread=") && line.contains("main=false"));
@@ -6994,6 +7037,13 @@ fn settings_bundle_id() -> &'static str {
 }
 
 fn main() {
+    // Identity first: every data path (config, shelf, Drop Cache, logs) keys off it.
+    if let Some(bundle_id) = glance_macos::app_identity::bundle_identifier() {
+        let _ = glance_core::data_root::DataRoot::set_process_bundle_id(bundle_id);
+    }
+    if let Some(name) = harness_name() {
+        enforce_harness_data_isolation(&name);
+    }
     if harness_active("release-gate") && std::env::var_os("GLANCE_RELEASE_GATE").is_some() {
         spawn_startup_peak_sampler();
     }

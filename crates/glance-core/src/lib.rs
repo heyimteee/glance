@@ -6,6 +6,7 @@ pub mod calendar;
 pub mod calendar_worker;
 pub mod config;
 pub mod contrast;
+pub mod data_root;
 pub mod diag;
 pub mod display;
 pub mod drop;
