@@ -477,9 +477,17 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
             assert!(path.is_file(), "{id} references missing file {file}");
             let source = std::fs::read_to_string(&path).unwrap_or_default();
             if let Some(test) = test {
+                let needle = format!("fn {test}");
+                let index = source
+                    .find(&needle)
+                    .unwrap_or_else(|| panic!("{id} references missing test {file}::{test}"));
+                let line = source[..index].lines().count();
+                let lines: Vec<&str> = source.lines().collect();
+                let start = line.saturating_sub(8);
+                let window = lines[start..line].join("\n");
                 assert!(
-                    source.contains(&format!("fn {test}")),
-                    "{id} references missing test {file}::{test}"
+                    window.contains(id),
+                    "{id} cites {file}::{test} but the REG marker is not attached to that test"
                 );
             }
             refs_checked += 1;

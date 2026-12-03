@@ -109,6 +109,7 @@ fn the_notch_clock_is_the_single_source_of_elapsed_time_through_pause_resume_and
     assert!((session.machine().media().playback_position_at(512.0) - 92.0).abs() < 1e-9);
 }
 
+// REG-139: see docs/regressions.md
 #[test]
 fn metadata_only_snapshots_and_artwork_key_churn_never_erase_the_current_cover() {
     let mut session =
