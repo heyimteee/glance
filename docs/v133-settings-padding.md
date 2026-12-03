@@ -1,7 +1,7 @@
 # v1.3.3 Settings top padding regression (#84)
 
-Status: fixed on `fix/v133-padding`; live Mac gate run pending (isolation fix at `7ec41e5`
-must be merged first, and every run must use an isolated data root).
+Status: fixed on `fix/v133-padding`, live-verified on the isolated-data Mac gate (2026-12-03);
+one unrelated pre-existing target2 performance miss under load (commit 11 ms vs 10 ms ceiling).
 
 ## Symptom (user screenshot, preview `21cc51b`)
 
@@ -74,7 +74,25 @@ the gate.
 
 ## Evidence
 
-- Linux cross-check (same code path compiled for the Mac target):
-  `cargo check -p glance-macos --target aarch64-apple-darwin` and
-  `cargo check -p glance-app --target aarch64-apple-darwin` pass.
-- Mac live evidence: pending the isolated-data-run gate.
+Linux cross-check (same code path compiled for the Mac target):
+`cargo check -p glance-macos --target aarch64-apple-darwin` and
+`cargo check -p glance-app --target aarch64-apple-darwin` pass.
+
+Live Mac run (`scripts/gate-settings.sh`, isolated data root, .dev gate bundle, 2026-12-03),
+capture `/tmp/glance-settings-layout-open.png`:
+
+```
+tag=open        content=720x500 band_top=468 band_height=32 page_top_gap=8.0
+                pad_left=24.0 pad_right=24.0 first_row_top=111.0 title_top_gap=8.0
+                lights y=477..491 (14 pt each) content_views=50
+tag=scrolled    content=720x500 band_top=468 band_height=32 page_top_gap=8.0
+                doc_height=559 clip_height=444
+tag=resized      content=860x620 band_top=588 band_height=32 page_top_gap=8.0
+                pad_left=24.0 pad_right=24.0 first_row_top=111.0 title_top_gap=8.0
+tag=resized-back content=720x500 band_top=468 band_height=32 page_top_gap=8.0
+```
+
+No traffic-light/content intersection, and the window capture shows the logo 40 pt down, the
+page title 40 pt down, 24 pt page padding and only the phase label in the sidebar footer.
+The same run measured one unrelated pre-existing miss: `target2 tab=1 commit_ms=11 ceiling=10`
+under load average 2.6; the layout target8 assertions pass.

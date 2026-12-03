@@ -4751,9 +4751,9 @@ pub fn gate_layout_audit(tag: &str, capture_path: Option<&str>) -> GateLayoutAud
             "target8 layout={tag} band_height={band_height:.1} (contentLayoutRect not a titlebar band)"
         ));
     }
-    if (content_h - band_top).abs() > 1.0 {
+    if (content_h - (band_top + band_height)).abs() > 1.0 {
         failures.push(format!(
-            "target8 layout={tag} band_top={band_top:.1} content_h={content_h:.1}"
+            "target8 layout={tag} band_top={band_top:.1} band_height={band_height:.1} content_h={content_h:.1} (band must occupy the top of the content)"
         ));
     }
 
