@@ -539,6 +539,57 @@ fn fullscreen_suppresses_automatic_live_activity_but_not_manual_hover() {
 }
 
 #[test]
+fn a_no_artist_browser_video_survives_fullscreen_auto_hide_and_hover() {
+    // REG-011: Chrome publishes `title: "Netflix", artist: ""` and elapsed 0 with a real
+    // measurement age. The compact pill is suppressed while Chrome owns a full-screen Space
+    // (the user's Full-Screen Auto-Hide policy is Any App), but the media must not be dropped:
+    // a deliberate hover opens the expanded player with the film, play state and clock intact.
+    let mut driver = open_driver();
+    let mut video = track(PlaybackState::Playing, "Netflix");
+    video.provider = MediaProvider::MediaRemote;
+    video.source_bundle_id = Some("com.google.Chrome".into());
+    video.source_label = "Google Chrome".into();
+    video.artist.clear();
+    video.album.clear();
+    video.duration_secs = 8_683.966_958;
+    video.position_secs = 1_470.18;
+    driver.dispatch(PlatformEvent::MediaPlaybackUpdated(video));
+
+    assert_eq!(driver.phase(), glance_e2e::NotchPhase::CompactPill);
+    let compact = content(driver.as_ref());
+    let media = compact.media.expect("compact pill carries the video");
+    assert_eq!(media.title, "Netflix");
+    assert_eq!(media.artist, "");
+    assert!(media.playing);
+
+    driver.dispatch(PlatformEvent::FullscreenStateChanged(vec![
+        glance_e2e::DisplayFullscreenState {
+            display_uuid: default_display().uuid,
+            is_fullscreen: true,
+            app_bundle_ids: vec!["com.google.Chrome".into()],
+        },
+    ]));
+    assert_eq!(
+        driver.phase(),
+        glance_e2e::NotchPhase::WarmDormant,
+        "full-screen auto-hide suppresses the automatic pill"
+    );
+    assert!(content(driver.as_ref()).media_active);
+
+    driver.dispatch(PlatformEvent::PointerEnteredNotch);
+    advance(driver.as_mut(), HOVER_DELAY);
+    assert_eq!(driver.phase(), glance_e2e::NotchPhase::ExpandedNotch);
+    let expanded = content(driver.as_ref());
+    let media = expanded
+        .media
+        .expect("a deliberate hover must still show the browser video");
+    assert_eq!(media.title, "Netflix");
+    assert_eq!(media.artist, "");
+    assert!(media.playing);
+    assert!((media.duration_secs - 8_683.966_958).abs() < 1e-6);
+}
+
+#[test]
 fn fullscreen_hides_the_pill_but_a_hover_after_settings_still_opens() {
     let mut driver = open_driver();
     driver.dispatch(PlatformEvent::MediaPlaybackUpdated(track(

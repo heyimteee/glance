@@ -92,6 +92,35 @@ fn elapsed_tracks_real_playback_within_a_quarter_second() {
 }
 
 #[test]
+fn an_unknown_live_duration_is_never_a_fabricated_zero() {
+    // Twitch/podcast/browser live items publish no duration. The expanded seek row must read
+    // the unknown marker, not a fabricated `0:00`.
+    let live = MediaTrack {
+        duration_secs: 0.0,
+        ..track(PlaybackState::Playing, 12.0)
+    };
+    let frame = MediaTimeFrame::at(&live, &PlaybackClock::new(), 0.0);
+    assert_eq!(frame.elapsed_text, "0:12");
+    assert_eq!(
+        frame.duration_text,
+        glance_core::media_time::UNKNOWN_MEDIA_TIME_TEXT
+    );
+    assert!(!frame.duration_known);
+    assert!((frame.progress - 0.0).abs() < 1e-9);
+
+    // A negative/garbage duration is unknown too, never a zero-length track.
+    let negative = MediaTrack {
+        duration_secs: -5.0,
+        ..track(PlaybackState::Playing, 12.0)
+    };
+    let frame = MediaTimeFrame::at(&negative, &PlaybackClock::new(), 0.0);
+    assert_eq!(
+        frame.duration_text,
+        glance_core::media_time::UNKNOWN_MEDIA_TIME_TEXT
+    );
+}
+
+#[test]
 fn one_hz_cadence_lands_whole_second_boundaries_only() {
     // At 9.0 s the next label change is 10.0 s: one full second away plus the guard.
     let due = next_update_due(100.0, 9.0, true, false, 1.0).expect("playing arms a tick");

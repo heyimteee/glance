@@ -295,6 +295,64 @@ impl MediaTrack {
     }
 }
 
+/// Display-ready text for the compact pill and expanded player.
+///
+/// Browser/app media frequently publishes a title with no artist (Netflix reports the site
+/// name, YouTube Music omits it on some sessions). The subtitle therefore falls back to the
+/// reporting source ("Google Chrome") instead of rendering a blank second line; the source
+/// label itself is always non-empty via [`MediaTrack::resolved_source_label`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaLabels {
+    /// Trimmed track title; empty when the provider supplied none.
+    pub title: String,
+    /// Compact first line: the title, or "Now Playing" for a metadata-free item.
+    pub compact_title: String,
+    /// Expanded first line: the title, or "Unknown Track".
+    pub expanded_title: String,
+    /// Second line: the artist when present, otherwise the reporting source.
+    pub subtitle: String,
+    /// Reporting app/site label ("Google Chrome", "Spotify", "Now Playing").
+    pub source_label: String,
+    /// Expanded status row: the source while playing, otherwise "Paused".
+    pub status: String,
+}
+
+impl MediaLabels {
+    pub fn from_track(track: &MediaTrack) -> Self {
+        let title = track.title.trim().to_string();
+        let compact_title = if title.is_empty() {
+            "Now Playing".to_string()
+        } else {
+            title.clone()
+        };
+        let expanded_title = if title.is_empty() {
+            "Unknown Track".to_string()
+        } else {
+            title.clone()
+        };
+        let source_label = track.resolved_source_label().to_string();
+        let artist = track.artist.trim();
+        let subtitle = if artist.is_empty() {
+            source_label.clone()
+        } else {
+            artist.to_string()
+        };
+        let status = if track.playback_state == PlaybackState::Playing {
+            source_label.clone()
+        } else {
+            "Paused".to_string()
+        };
+        Self {
+            title,
+            compact_title,
+            expanded_title,
+            subtitle,
+            source_label,
+            status,
+        }
+    }
+}
+
 /// Errors produced by Glance's bounded artwork decode pipeline.
 #[derive(Debug)]
 pub enum ArtworkError {
