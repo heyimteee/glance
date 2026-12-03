@@ -10,6 +10,10 @@
 # Activation itself is asserted separately (active + key before the click).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/data-root.sh
+source "${ROOT}/scripts/data-root.sh"
+glance_data_root_init glance-gate-settings
+trap 'glance_data_root_cleanup' EXIT
 
 # Real-input certification: opt-in, moves the real cursor, quits Helium and the user's Glance.
 # The user must have explicitly allowed this run. Preflight is inside the driver.
@@ -39,7 +43,8 @@ sleep 1.5
 echo "==> Clearing old gate output and launching the real bundle via LaunchServices"
 rm -f "${OUT}" "${OUT}.raw"
 pkill -f "${APP}/Contents/MacOS/${APP_NAME} --glance-harness=gate-settings" 2>/dev/null || true
-open -W -n "${APP}" --stdout "${OUT}.raw" --stderr "${OUT}.raw" \
+open -W -n --env "GLANCE_DATA_DIR=${GLANCE_DATA_DIR}" \
+    --stdout "${OUT}.raw" --stderr "${OUT}.raw" "${APP}" \
     --args --glance-harness=gate-settings --gate-out "${OUT}" ${SHELL_ARG}
 
 echo
