@@ -23,7 +23,7 @@ use glance_core::calendar::{
 use glance_core::calendar_worker::{
     CalendarBackend, CalendarService, CalendarWorkerMessage, EventSink, GrantKind, StatusProbe,
 };
-use glance_core::config::AppConfig;
+use glance_core::config::{AppConfig, ConfigStore};
 use glance_core::display::{DisplayGeometry, Rect};
 use glance_core::machine::{NotchConfig, NotchSession};
 use glance_core::platform::{FakePlatform, PlatformCommand, PlatformEvent};
@@ -251,7 +251,8 @@ impl FakeBackend {
                     }
                 }
             }
-            tx.send(CalendarWorkerMessage::GrantCompleted { kind, granted }).ok();
+            tx.send(CalendarWorkerMessage::GrantCompleted { kind, granted })
+                .ok();
         });
     }
 }
@@ -739,11 +740,21 @@ fn enabling_and_granting_persist_calendar_enabled_and_a_restart_shows_the_week()
         .expect("enabling Calendar must persist config immediately");
     assert!(saved.calendar_enabled);
 
-    // Restart-equivalent: serialize exactly what the app writes, reload it, start a new
-    // session. Calendar must be enabled without a second user click.
-    let toml = saved.to_toml_string().expect("serialize config");
-    let reloaded = AppConfig::from_toml_str(&toml).expect("reload config");
+    // Restart-equivalent: write through the same ConfigStore the app's SaveConfig command
+    // uses, reload it, start a new session. Calendar must be enabled without another click.
+    let dir = std::env::temp_dir().join(format!(
+        "glance-calendar-restart-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0)
+    ));
+    let store = ConfigStore::new(dir.join("config.toml"));
+    store.save(&saved).expect("write config");
+    let reloaded = store.load().expect("reload config");
     assert!(reloaded.calendar_enabled);
+    std::fs::remove_dir_all(&dir).ok();
     let mut restarted =
         NotchSession::start_with_config(reloaded, FakePlatform::new(vec![macbook_display()]));
     assert!(restarted.machine().calendar().is_enabled());
