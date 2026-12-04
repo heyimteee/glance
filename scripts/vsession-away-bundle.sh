@@ -16,14 +16,23 @@
 #   GLANCE_AWAY_REG154_RUNS  old-build runs (default 6)
 set -eu
 APPROVAL=""
+IDLE_FLOOR_SEC=${GLANCE_AWAY_IDLE_FLOOR_SEC:-600}
 while [ $# -gt 0 ]; do
     case "$1" in
         --user-approved-away)
             [ $# -ge 2 ] || { echo "missing --user-approved-away token" >&2; exit 64; }
             APPROVAL=$2; shift 2 ;;
-        *) echo "usage: $0 --user-approved-away <token>" >&2; exit 64 ;;
+        --idle-floor)
+            [ $# -ge 2 ] || { echo "missing --idle-floor seconds" >&2; exit 64; }
+            IDLE_FLOOR_SEC=$2; shift 2 ;;
+        *) echo "usage: $0 --user-approved-away <token> [--idle-floor <seconds>]" >&2; exit 64 ;;
     esac
 done
+case "$IDLE_FLOOR_SEC" in
+    ''|*[!0-9]*) echo "invalid --idle-floor" >&2; exit 64 ;;
+esac
+[ "$IDLE_FLOOR_SEC" -ge 180 ] || { echo "idle floor below the approved 180 s" >&2; exit 64; }
+IDLE_FLOOR_NS=$((IDLE_FLOOR_SEC * 1000000000))
 [ -n "$APPROVAL" ] || {
     echo "ABORT: visible/real away runs require --user-approved-away <token>; never auto-start them" >&2
     exit 64
@@ -53,7 +62,11 @@ START_IDLE=$(idle)
 START_FOCUS=$("$V" focus 2>/dev/null || true)
 START_FRONT_PID=$(printf '%s' "$START_FOCUS" | python3 -c 'import json,sys; print(json.load(sys.stdin)["front_pid"])' 2>/dev/null || echo 0)
 START_FRONT_BUNDLE=$(printf '%s' "$START_FOCUS" | python3 -c 'import json,sys; print(json.load(sys.stdin)["front_bundle"])' 2>/dev/null || echo "?")
-echo "away approved token=$APPROVAL start_idle_ns=$START_IDLE front=$START_FRONT_PID/$START_FRONT_BUNDLE" | tee -a "$LOG"
+echo "away approved token=$APPROVAL start_idle_ns=$START_IDLE idle_floor_ns=$IDLE_FLOOR_NS idle_floor_override=$([ "$IDLE_FLOOR_SEC" -lt 600 ] && echo true || echo false) front=$START_FRONT_PID/$START_FRONT_BUNDLE" | tee -a "$LOG"
+[ "$START_IDLE" -ge "$IDLE_FLOOR_NS" ] || {
+    echo "WAIT: HIDIdleTime $START_IDLE < $IDLE_FLOOR_NS (idle floor)" | tee -a "$LOG"
+    exit 3
+}
 if [ -s "$HOME/Library/Caches/glance-vsession/current" ]; then
     echo "ABORT: a current virtual session exists" | tee -a "$LOG"
     exit 1
@@ -268,7 +281,7 @@ grep -q "REAL_SUMMARY" "$OUT/real-current.txt" && grep -q "front=" "$OUT/real-cu
 stamp "bundle done elapsed_ms=$(( $(now_ms) - START_MS ))"
 "$HOME/dev/glance-v13/focusprobe" | tee -a "$LOG"
 [ "$CURRENT_OK" = "1" ] || { echo "current real gate missing summary" | tee -a "$LOG"; exit 1; }
-if [ "$(idle)" -lt 600000000000 ]; then
+if [ "$(idle)" -lt "$IDLE_FLOOR_NS" ]; then
     echo "ABORT: user input returned during the away bundle" | tee -a "$LOG"; exit 3
 fi
 END_FOCUS=$("$V" focus 2>/dev/null || true)
