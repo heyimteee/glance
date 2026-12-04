@@ -4087,6 +4087,9 @@ fn make_settings_window(mtm: MainThreadMarker) -> Retained<views::SettingsWindow
         window.setLevel(level);
     }
     window.setTitle(&NSString::from_str("Glance Settings"));
+    if std::env::var_os("GLANCE_SETTINGS_ABOVE_DISCORD").is_some() {
+        window.setLevel(objc2_app_kit::NSFloatingWindowLevel + 1);
+    }
     window.setTitleVisibility(objc2_app_kit::NSWindowTitleVisibility::Hidden);
     window.setTitlebarAppearsTransparent(true);
     window.setTitlebarSeparatorStyle(objc2_app_kit::NSTitlebarSeparatorStyle::None);
