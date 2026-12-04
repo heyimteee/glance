@@ -148,7 +148,8 @@ not first content. The visible reference must confirm the spring/region timing. 
 the dedicated override-off negative fails both target checks 3/3. The chain runner resets between scenarios; it catches state bleed
 (the prototype's reg027-after-hidden-flow failure). `scripts/vsession-soak.sh` runs the 100-run
 hidden soak (fresh matrices + chained) and, with `VSESSION_SOAK_MODE=chained`, the release-gate
-10-chain soak-lite. The away bundle is `scripts/vsession-away-bundle.sh`. The soak never activates or
+10-chain soak-lite. The away bundle is `scripts/vsession-away-bundle.sh`; visible/real work is manual and requires
+`--user-approved-away <token>` (HIDIdleTime is only an extra abort). The soak never activates or
 focuses another app: it records the front app at the start as the baseline and compares
 pid+bundle (not display strings). A change with HID input is user-attributed and recorded; a
 change without HID input, or any test-build/peer activation, fails. Visible/real runs are manual: they require `--user-approved-away <token>` and are never

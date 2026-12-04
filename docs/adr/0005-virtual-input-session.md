@@ -58,7 +58,8 @@ approved away window.
 - The notch→gear click is certified in hidden mode (REG-157 occlusion override); Settings also
   opens through the real status-menu path. The hidden tier includes the scroll, Shelf ⌘V
   emulation, 100-run soak and release gate; visible fidelity and real-cursor calibration are
-  mandatory in the away bundle for a final release, not claimed by this hidden-mode ADR.
+  mandatory in the away bundle for a final release and require an explicit user-approved
+`--user-approved-away` token; they are never auto-started, not claimed by this hidden-mode ADR.
 - No harness script launches, activates or focuses a user app. A run records the front app that
   is already present as its baseline and per-scenario checks fail if it changes; the old idle
   loop that activated Discord is forbidden and guarded by REG-170. The only permitted launch is

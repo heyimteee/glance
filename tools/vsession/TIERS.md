@@ -5,8 +5,8 @@ Three tiers, deliberately not interchangeable:
 | Tier | Input | Window/occlusion | Use |
 |---|---|---|---|
 | **hidden** | tagged events to the test pid, virtual cursor | below wallpaper, `occlusionState` override | default certification while the user is present |
-| **visible** | same virtual cursor, real window levels/occlusion | test app above the wallpaper | fidelity reference and visible oracle, only in an away window (`HIDIdleTime > 600 s`) |
-| **real** | real HID cursor/keys, Accessibility permission | real | calibration, REG-154, OS-owned paths, only in an away window; the repo-owned peer (`com.heyimteee.glance.dev.peer`) is the only other app activated |
+| **visible** | same virtual cursor, real window levels/occlusion | test app above the wallpaper | fidelity reference and visible oracle; manual and user-approved (`--user-approved-away <token>`, `HIDIdleTime > 600 s`) |
+| **real** | real HID cursor/keys, Accessibility permission | real | calibration, REG-154, OS-owned paths; manual/user-approved, never auto-started; the repo-owned peer (`com.heyimteee.glance.dev.peer`) is the only other app activated |
 
 ## Phase B primitives
 
