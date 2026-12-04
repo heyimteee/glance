@@ -12,6 +12,8 @@ typedef struct {
     BOOL active;             // virtual NSApp.isActive
     BOOL other_front;        // another app is virtually frontmost (after a resign)
     BOOL hidden;             // hidden mode: windows live below the wallpaper
+    BOOL raised;             // visible calibration: our windows are mapped above user windows
+    int raised_base;         // first WindowServer level for intended rank 0
     BOOL pixel_rule;         // per-pixel alpha participates in routing (GLANCE_VNOPIXEL disables)
     BOOL installed;
     BOOL manifest_ok;        // every private API matched its measured signature

@@ -14,6 +14,7 @@ static ptrdiff_t gLevelOffset = -1;
 static BOOL gBandExhaustedLogged;
 static BOOL gEnforceDirty = YES;
 static CFAbsoluteTime gLastEnforce;
+static void vp_enforce_hidden(void);
 
 // Hidden-mode fidelity override: hidden windows sit below the wallpaper, so AppKit reports them
 // occluded and Rune's draw gate stops mid-spring. Reporting the panel visible lets the hidden
@@ -45,6 +46,44 @@ static NSArray *vp_sorted_levels(void) {
     return [levels.array sortedArrayUsingSelector:@selector(compare:)];
 }
 
+static int vp_system_cap(void) {
+    return (int)CGWindowLevelForKey(kCGStatusWindowLevelKey) - 1;
+}
+
+static int vp_highest_user_layer(void) {
+    int highest = 0;
+    NSArray *list = (__bridge_transfer NSArray *)CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly, kCGNullWindowID);
+    for (NSDictionary *d in list) {
+        pid_t pid = [d[(id)kCGWindowOwnerPID] intValue];
+        if (pid == getpid()) continue;
+        int layer = [d[(id)kCGWindowLayer] intValue];
+        if (layer > highest) highest = layer;
+    }
+    return highest;
+}
+
+static void vp_raised_enable(void) {
+    gVP.raised = YES;
+    int cap = vp_system_cap();
+    int base = vp_highest_user_layer() + 2;
+    if (base < 5) base = 5;
+    if (base + 7 >= cap) base = cap - 8;   // ranks 0..7 stay below menu-bar/system UI
+    if (base < 1) base = 1;
+    gVP.raised_base = base;
+    vp_log_event(@"raised_mode", @{ @"base": @(base), @"highest_user": @(vp_highest_user_layer()),
+                                    @"system_cap": @(cap) });
+    gEnforceDirty = YES;
+    vp_enforce_hidden();
+}
+
+static NSInteger vp_raised_level(NSWindow *window, NSArray *sorted) {
+    NSInteger rank = [sorted indexOfObject:@(vp_intended_level(window))];
+    if (rank == NSNotFound) rank = 0;
+    int level = vp_route_raised_level(gVP.raised_base, (int)rank, vp_system_cap());
+    return level > 0 ? level : vp_system_cap() - 1;
+}
+
 static NSInteger vp_hidden_level(NSWindow *window, NSArray *sorted) {
     NSInteger base = vp_route_hidden_base();
     NSInteger rank = [sorted indexOfObject:@(vp_intended_level(window))];
@@ -66,7 +105,7 @@ static NSInteger vp_hidden_level(NSWindow *window, NSArray *sorted) {
 }
 
 static void vp_enforce_hidden(void) {
-    if (!gVP.hidden || !gSky.set_level || !gSky.get_level) return;
+    if ((!gVP.hidden && !gVP.raised) || !gSky.set_level || !gSky.get_level) return;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     if (!gEnforceDirty && now - gLastEnforce < 0.25) return;
     gEnforceDirty = NO;
@@ -76,7 +115,8 @@ static void vp_enforce_hidden(void) {
         if (window.windowNumber <= 0 || window.windowNumber > UINT32_MAX) continue;
         int32_t current = 0;
         gSky.get_level(gSky.main_cid(), (uint32_t)window.windowNumber, &current);
-        int32_t want = (int32_t)vp_hidden_level(window, sorted);
+        int32_t want = gVP.raised ? (int32_t)vp_raised_level(window, sorted)
+                                  : (int32_t)vp_hidden_level(window, sorted);
         if (current == want) continue;
         int32_t err = gSky.set_level(gSky.main_cid(), (uint32_t)window.windowNumber, want);
         gVP.hide_fixes++;
@@ -131,7 +171,7 @@ void vp_hidden_set_enabled(BOOL enabled) {
         NSWindow *_w = (target);                                                              \
         int *_p = NULL;                                                                       \
         int _saved = 0;                                                                       \
-        if (gVP.hidden && gLevelOffset >= 0 && _w.windowNumber > 0 &&                         \
+        if ((gVP.hidden || gVP.raised) && gLevelOffset >= 0 && _w.windowNumber > 0 &&          \
             _w.windowNumber <= UINT32_MAX) {                                                  \
             _p = (int *)((char *)(__bridge void *)_w + gLevelOffset);                         \
             _saved = *_p;                                                                     \
@@ -139,7 +179,7 @@ void vp_hidden_set_enabled(BOOL enabled) {
                 if (!gIntendedLevels) gIntendedLevels = [NSMapTable weakToStrongObjectsMapTable]; \
                 [gIntendedLevels setObject:@(_saved) forKey:_w];                              \
             }                                                                                 \
-            *_p = (int)vp_hidden_level(_w, vp_sorted_levels());                               \
+            *_p = (int)(gVP.raised ? vp_raised_level(_w, vp_sorted_levels()) : vp_hidden_level(_w, vp_sorted_levels())); \
         }                                                                                     \
         body;                                                                                 \
         if (_p) *_p = _saved;                                                                 \
@@ -166,9 +206,10 @@ static void vp_do_order_imp(id self, SEL cmd, id arg) {
 static IMP gOrigOrderWindow;
 static void vp_order_window_imp(id self, SEL cmd, NSWindowOrderingMode mode, NSInteger relative) {
     NSWindow *window = self;
-    if (gVP.hidden && mode != NSWindowOut && window.windowNumber > 0 && gSky.set_level) {
-        gSky.set_level(gSky.main_cid(), (uint32_t)window.windowNumber,
-                       (int32_t)vp_hidden_level(window, vp_sorted_levels()));
+    if ((gVP.hidden || gVP.raised) && mode != NSWindowOut && window.windowNumber > 0 && gSky.set_level) {
+        int32_t want = gVP.raised ? (int32_t)vp_raised_level(window, vp_sorted_levels())
+                                  : (int32_t)vp_hidden_level(window, vp_sorted_levels());
+        gSky.set_level(gSky.main_cid(), (uint32_t)window.windowNumber, want);
     }
     ((void (*)(id, SEL, NSWindowOrderingMode, NSInteger))gOrigOrderWindow)(self, cmd, mode,
                                                                           relative);
@@ -218,6 +259,10 @@ void vp_hidden_install(void) {
     BOOL hiddenOn = hiddenEnv != NULL && strcmp(hiddenEnv, "0") != 0;
     if (hiddenOn) {
         vp_hidden_set_enabled(YES);
+    }
+    const char *raisedEnv = getenv("GLANCE_RAISED");
+    if (raisedEnv && strcmp(raisedEnv, "0") != 0) {
+        vp_raised_enable();
     }
     // Hidden windows sit below the wallpaper, so AppKit reports them occluded and Rune's draw
     // gate stops mid-spring. The hidden session must follow the same draw path as a visible one;

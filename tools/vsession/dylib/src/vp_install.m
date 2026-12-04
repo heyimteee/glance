@@ -26,6 +26,14 @@ __attribute__((constructor)) static void vp_install_constructor(void) {
     BOOL manifest = vp_manifest_check();
     vp_log_event(@"manifest_checked", @{ @"ok": @(manifest) });
 
+    if (getenv("GLANCE_VLEVELONLY")) {
+        // Calibration-only injection: level funnels only, no virtual focus/event/filter hooks.
+        vp_hidden_install();
+        gVP.installed = YES;
+        vp_log_event(@"installed_level_only", @{ @"raised": @(gVP.raised) });
+        return;
+    }
+
     // Prototype order: virtual focus first, then hidden support and the event filter.
     vp_hotkey_install();
     vp_pasteboard_install();

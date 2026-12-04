@@ -42,6 +42,7 @@ export GLANCE_SETTINGS_ABOVE_DISCORD=1
 export GLANCE_PEER_LEVEL=4
 export GLANCE_PEER_ORIGIN=40,40
 export GLANCE_REAL_INPUT_ABOVE_USER=1
+export GLANCE_REAL_INPUT_DYLIB="$ROOT/tools/vsession/build/vpointer.dylib"
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 V=${VSESSION_CTL:-"$ROOT/tools/vsession/build/vsessionctl"}
 S=${VSESSION_SCENARIO:-"$ROOT/tools/vsession/build/vsession-scenario"}

@@ -116,6 +116,11 @@ static void test_levels_and_ties(void) {
     vp_focus_state other = {1, 0};
     vp_point p = {150, 150};
 
+    // Raised calibration mapping preserves relative order and stays below system UI.
+    CHECK(vp_route_raised_level(5, 0, 24) == 5, "raised rank 0");
+    CHECK(vp_route_raised_level(5, 3, 24) == 8, "raised rank 3");
+    CHECK(vp_route_raised_level(5, 3, 8) == -1, "raised mapping refuses system-cap collision");
+
     // Candidate above the WindowServer answer wins regardless of virtual focus.
     vp_candidate high = cand(100, 100, 200, 100, 25);
     vp_ws_answer low_ws = ws(77, 999, 0);

@@ -61,6 +61,23 @@ func wsAllows(_ topLeft: CGPoint, click: Bool) -> Bool {
     return false
 }
 
+func raisedBase() -> Int {
+    if let text = ProcessInfo.processInfo.environment["GLANCE_REAL_INPUT_RAISED_BASE"],
+       let value = Int(text), value > 0 {
+        return value
+    }
+    let list = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                           kCGNullWindowID) as? [[String: Any]]) ?? []
+    var highest = 0
+    for window in list {
+        if let layer = window[kCGWindowLayer as String] as? Int, layer > highest {
+            highest = layer
+        }
+    }
+    let cap = 23
+    return max(5, min(highest + 2, cap - 7))
+}
+
 /// Pure free-region search in WindowServer top-left coordinates: slide a rectangle over the
 /// screen, reject any overlap with a user window or the other harness window, and return the
 /// first clear origin. Everything is read-only; no user window is moved.
@@ -576,6 +593,14 @@ func launchDev() -> Bool {
     if ProcessInfo.processInfo.environment["GLANCE_REAL_INPUT_ABOVE_USER"] == "1" {
         environment["GLANCE_SETTINGS_ABOVE_DISCORD"] = "1"
     }
+    if let dylib = ProcessInfo.processInfo.environment["GLANCE_REAL_INPUT_DYLIB"], !dylib.isEmpty {
+        environment["DYLD_INSERT_LIBRARIES"] = dylib
+        environment["GLANCE_RAISED"] = "1"
+        environment["GLANCE_VLEVELONLY"] = "1"
+        environment["GLANCE_VFOCUS"] = "0"
+        environment["GLANCE_VTRACK"] = "0"
+        environment["GLANCE_VMONITORS"] = "0"
+    }
     open.environment = environment
     try? open.run()
     let launched = waitFor(6.0) { running(devBundle) != nil }
@@ -823,7 +848,9 @@ var peerArgs = ["-n", peerApp, "--args", "--peer-out", peerOut]
 if let peerOrigin {
     peerArgs += ["--peer-origin", "\(peerOrigin.x),\(peerOrigin.y)"]
 }
-if ProcessInfo.processInfo.environment["GLANCE_REAL_INPUT_ABOVE_USER"] == "1" {
+if ProcessInfo.processInfo.environment["GLANCE_REAL_INPUT_DYLIB"] != nil {
+    peerArgs += ["--peer-level", "\(raisedBase())"]
+} else if ProcessInfo.processInfo.environment["GLANCE_REAL_INPUT_ABOVE_USER"] == "1" {
     peerArgs += ["--peer-level", "4"]
 }
 peerOpen.arguments = peerArgs
