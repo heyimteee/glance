@@ -68,6 +68,20 @@ func freeOrigin(size: CGSize, avoid: [CGRect] = [], margin: Double = 20,
                 step: Double = 20) -> CGPoint? {
     guard size.width + 2 * margin <= screenWidth,
           size.height + 2 * margin <= screenHeight else { return nil }
+    if ProcessInfo.processInfo.environment["GLANCE_REAL_INPUT_ABOVE_USER"] == "1" {
+        // Approved calibration override: the test window is raised above Discord; the WS owner
+        // is re-verified immediately before every real event. No user window is moved.
+        var x = margin
+        let y = screenHeight - size.height - margin
+        while x + size.width + margin <= screenWidth {
+            let candidate = CGRect(x: x, y: y, width: size.width, height: size.height)
+            if !avoid.contains(where: { $0.intersects(candidate.insetBy(dx: -margin, dy: -margin)) }) {
+                return candidate.origin
+            }
+            x += size.width + margin
+        }
+        return nil
+    }
     var y = margin
     while y + size.height + margin <= screenHeight {
         var x = margin
@@ -508,7 +522,11 @@ func restore() {
     if let dev = running(devBundle) {
         terminate(dev, label: "Glance Dev")
     }
-    CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: cursor, mouseButton: .left)?.post(tap: .cghidEventTap)
+    if ProcessInfo.processInfo.environment["GLANCE_REAL_INPUT_ABOVE_USER"] == "1" {
+        CGWarpMouseCursorPosition(cursor)
+    } else {
+        CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: cursor, mouseButton: .left)?.post(tap: .cghidEventTap)
+    }
     sleepMs(400)
     let nowCursor = CGEvent(source: nil)?.location ?? .zero
     let userRunning = userTextEditPIDs.allSatisfy { appRunning($0) }
@@ -550,6 +568,9 @@ func launchDev() -> Bool {
     ]
     if let settingsOrigin {
         launchArgs += ["--env", "GLANCE_SETTINGS_ORIGIN=\(settingsOrigin.x),\(settingsOrigin.y)"]
+    }
+    if ProcessInfo.processInfo.environment["GLANCE_REAL_INPUT_ABOVE_USER"] == "1" {
+        launchArgs += ["--env", "GLANCE_SETTINGS_ABOVE_DISCORD=1"]
     }
     launchArgs += [
         devApp,
@@ -802,6 +823,9 @@ peerOpen.executableURL = URL(fileURLWithPath: "/usr/bin/open")
 var peerArgs = ["-n", peerApp, "--args", "--peer-out", peerOut]
 if let peerOrigin {
     peerArgs += ["--peer-origin", "\(peerOrigin.x),\(peerOrigin.y)"]
+}
+if ProcessInfo.processInfo.environment["GLANCE_REAL_INPUT_ABOVE_USER"] == "1" {
+    peerArgs += ["--peer-level", "4"]
 }
 peerOpen.arguments = peerArgs
 try? peerOpen.run()

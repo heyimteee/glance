@@ -38,6 +38,10 @@ IDLE_FLOOR_NS=$((IDLE_FLOOR_SEC * 1000000000))
     exit 64
 }
 export GLANCE_USER_APPROVED_AWAY="$APPROVAL"
+export GLANCE_SETTINGS_ABOVE_DISCORD=1
+export GLANCE_PEER_LEVEL=4
+export GLANCE_PEER_ORIGIN=40,40
+export GLANCE_REAL_INPUT_ABOVE_USER=1
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 V=${VSESSION_CTL:-"$ROOT/tools/vsession/build/vsessionctl"}
 S=${VSESSION_SCENARIO:-"$ROOT/tools/vsession/build/vsession-scenario"}

@@ -327,7 +327,11 @@ fn apply_panel_level(window: &NSWindow, key: bool) {
         return;
     }
     let level = if key {
-        objc2_app_kit::NSFloatingWindowLevel
+        if qa_harness_enabled() && std::env::var_os("GLANCE_SETTINGS_ABOVE_DISCORD").is_some() {
+            objc2_app_kit::NSFloatingWindowLevel + 1
+        } else {
+            objc2_app_kit::NSFloatingWindowLevel
+        }
     } else {
         objc2_app_kit::NSNormalWindowLevel
     };
@@ -4069,7 +4073,14 @@ fn make_settings_window(mtm: MainThreadMarker) -> Retained<views::SettingsWindow
         window.setFloatingPanel(false);
         window.setHidesOnDeactivate(false);
         window.setWorksWhenModal(true);
-        window.setLevel(objc2_app_kit::NSFloatingWindowLevel);
+        let level = if qa_harness_enabled()
+            && std::env::var_os("GLANCE_SETTINGS_ABOVE_DISCORD").is_some()
+        {
+            objc2_app_kit::NSFloatingWindowLevel + 1
+        } else {
+            objc2_app_kit::NSFloatingWindowLevel
+        };
+        window.setLevel(level);
     }
     window.setTitle(&NSString::from_str("Glance Settings"));
     window.setTitleVisibility(objc2_app_kit::NSWindowTitleVisibility::Hidden);

@@ -92,8 +92,13 @@ def launch_peer():
     ctl("peer-stop")
     time.sleep(0.2)
     OUT.unlink(missing_ok=True)
-    result = subprocess.run(["/usr/bin/open", "-n", str(peer_path), "--args",
-                             "--peer-out", str(OUT)], capture_output=True, text=True)
+    peer_args = ["--peer-out", str(OUT)]
+    if os.environ.get("GLANCE_PEER_ORIGIN"):
+        peer_args += ["--peer-origin", os.environ["GLANCE_PEER_ORIGIN"]]
+    if os.environ.get("GLANCE_PEER_LEVEL"):
+        peer_args += ["--peer-level", os.environ["GLANCE_PEER_LEVEL"]]
+    result = subprocess.run(["/usr/bin/open", "-n", str(peer_path), "--args", *peer_args],
+                            capture_output=True, text=True)
     if result.returncode != 0:
         raise RuntimeError(f"peer launch failed: {result.stdout}{result.stderr}")
     info = wait_json(OUT)
@@ -115,6 +120,9 @@ def main():
                       "--env", "GLANCE_VORACLE=1"]
         if not hidden:
             start_args[3:3] = ["--visible", "--user-approved-away", approval]
+            os.environ["GLANCE_USER_APPROVED_AWAY"] = approval
+        if os.environ.get("GLANCE_SETTINGS_ABOVE_DISCORD"):
+            start_args += ["--env", "GLANCE_SETTINGS_ABOVE_DISCORD=1"]
         ctl(*start_args)
         start_events = real_input_events()
         ctl("move", 900, 8, 20, "--raw")

@@ -7,6 +7,7 @@ import Foundation
 
 let args = CommandLine.arguments
 let peerHidden = args.contains("--peer-hidden")
+let peerLevel = Int(arg("--peer-level") ?? ProcessInfo.processInfo.environment["GLANCE_PEER_LEVEL"] ?? "0") ?? 0
 func arg(_ key: String) -> String? {
     guard let index = args.firstIndex(of: key), index + 1 < args.count else { return nil }
     return args[index + 1]
@@ -86,7 +87,7 @@ final class PeerDelegate: NSObject, NSApplicationDelegate {
         window.title = "Glance Peer"
         // Hidden peer: the normal window sits in the same below-wallpaper band as the
         // virtual-session windows, so it can be the virtual front without touching the user.
-        window.level = NSWindow.Level(rawValue: peerHidden ? -2_147_483_643 : 0)
+        window.level = NSWindow.Level(rawValue: peerHidden ? -2_147_483_643 : peerLevel)
         window.isReleasedWhenClosed = false
         if peerHidden {
             window.orderFrontRegardless()
@@ -108,6 +109,7 @@ final class PeerDelegate: NSObject, NSApplicationDelegate {
             "screen_height": screen.height,
             "discord_windows": discord.count,
             "hidden": peerHidden,
+            "level": window.level.rawValue,
         ])
     }
 

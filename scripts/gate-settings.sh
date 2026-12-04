@@ -200,7 +200,9 @@ if [[ ! -x "${PEER_BIN}" ]]; then
     "${ROOT}/tools/vsession/peer/build.sh" >/dev/null
 fi
 PEER_OUT="${GLANCE_DATA_DIR}/gate-peer.json"
-"${PEER_BIN}" --peer-out "${PEER_OUT}" &
+PEER_LEVEL_ARGS=()
+if [[ -n "${GLANCE_PEER_LEVEL:-}" ]]; then PEER_LEVEL_ARGS=(--peer-level "${GLANCE_PEER_LEVEL}"); fi
+"${PEER_BIN}" --peer-out "${PEER_OUT}" ${PEER_LEVEL_ARGS[@]+"${PEER_LEVEL_ARGS[@]}"} &
 PEER_PID=$!
 for _ in $(seq 1 50); do
     [[ -s "${PEER_OUT}" ]] && break
@@ -217,8 +219,10 @@ echo "==> Repo peer pid ${PEER_PID} bundle ${PEER_BUNDLE}"
 echo "==> Clearing old gate output and launching the real bundle via LaunchServices"
 rm -f "${OUT}" "${OUT}.raw"
 pkill -f "${APP}/Contents/MacOS/${APP_NAME} --glance-harness=gate-settings" 2>/dev/null || true
+ABOVE_ENV=()
+if [[ "${GLANCE_SETTINGS_ABOVE_DISCORD:-0}" == "1" ]]; then ABOVE_ENV=(--env GLANCE_SETTINGS_ABOVE_DISCORD=1); fi
 open -W -n --env "GLANCE_DATA_DIR=${GLANCE_DATA_DIR}" \
-    --env "GLANCE_GATE_PEER_BUNDLE=${PEER_BUNDLE}" \
+    --env "GLANCE_GATE_PEER_BUNDLE=${PEER_BUNDLE}" ${ABOVE_ENV[@]+"${ABOVE_ENV[@]}"} \
     --stdout "${OUT}.raw" --stderr "${OUT}.raw" "${APP}" \
     --args --glance-harness=gate-settings --gate-out "${OUT}" ${SHELL_ARG}
 
