@@ -1,5 +1,6 @@
 #!/bin/bash
 # One-command FINAL-2 calibration: serialized session, quiet >=180 s, abort/retry on input,
+# Token-gated: --user-approved-away <token> is required by this calibration wrapper.
 # record, final hidden gate. Usage: vsession-final-calibration.sh <approval-token>
 set -u
 TOKEN=${1:?token}

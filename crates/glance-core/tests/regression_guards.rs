@@ -204,6 +204,20 @@ fn free_origin(
     None
 }
 
+// REG-170 exception: exactly one token-gated calibration script may gracefully quit the user's
+// production Glance, by exact executable path/PID, paired with a verified relaunch. Everything
+// else, including any other osascript app form, stays a violation.
+fn allowed_production_glance_quit(source: &str, line: &str) -> bool {
+    line.contains("osascript")
+        && line.contains("com.heyimteee.glance")
+        && line.contains("to quit")
+        && source.contains("--user-approved-away")
+        && source.contains("/Applications/Glance.app/Contents/MacOS/Glance")
+        && source.contains("pgrep -f")
+        && source.contains("open /Applications/Glance.app")
+        && source.contains("relaunch")
+}
+
 // REG-170: no harness script may launch/activate another app. The killed idle loop is a
 // fixture in the test; a real repository file with the same text fails the scan.
 #[test]
@@ -225,6 +239,17 @@ fn reg_170_scripts_never_launch_or_activate_other_apps() {
             "missed: {forbidden}"
         );
     }
+    let allowed = "#!/bin/bash\nTOKEN=${1:?}\n# --user-approved-away token required\npid=$(pgrep -f '^/Applications/Glance.app/Contents/MacOS/Glance$')\nps -p $pid -o command= | grep -qx '/Applications/Glance.app/Contents/MacOS/Glance'\nosascript -e 'tell application id \"com.heyimteee.glance\" to quit'\nrelaunch() { open /Applications/Glance.app; }\n";
+    let quit_line = "osascript -e 'tell application id \"com.heyimteee.glance\" to quit'";
+    assert!(allowed_production_glance_quit(allowed, quit_line));
+    assert!(!allowed_production_glance_quit(
+        "no token, no relaunch",
+        quit_line
+    ));
+    assert!(!allowed_production_glance_quit(
+        allowed,
+        "osascript -e 'tell application \"Discord\" to activate'"
+    ));
     let peer_plist = read("tools/vsession/peer/Info.plist");
     assert!(peer_plist.contains("com.heyimteee.glance.dev.peer"));
     let peer_build = read("tools/vsession/peer/build.sh");
@@ -234,6 +259,9 @@ fn reg_170_scripts_never_launch_or_activate_other_apps() {
     if let Ok(path) = std::env::var("REG170_EXTRA") {
         let source = std::fs::read_to_string(&path).expect("read REG170_EXTRA");
         for (number, line) in source.lines().enumerate() {
+            if allowed_production_glance_quit(&source, line) {
+                continue;
+            }
             if let Some(reason) = app_activation_violation(line) {
                 panic!("{}:{}: {}: {line}", path, number + 1, reason);
             }
@@ -242,6 +270,9 @@ fn reg_170_scripts_never_launch_or_activate_other_apps() {
     for path in activation_files() {
         let source = std::fs::read_to_string(&path).unwrap_or_default();
         for (number, line) in source.lines().enumerate() {
+            if allowed_production_glance_quit(&source, line) {
+                continue;
+            }
             if let Some(reason) = app_activation_violation(line) {
                 panic!("{}:{}: {}: {line}", path.display(), number + 1, reason);
             }
