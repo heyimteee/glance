@@ -16,7 +16,7 @@ and live/AppKit gate; **real-cursor** is real HID input; **real-display-perf** i
 release gate's real-display memory/present evidence. Every entry declares one or more tiers;
 `regression_guards.rs` enforces the vocabulary and the release-gate step for each tier.
 
-**Coverage:** 144 entries, 110 verified-red (fix-commit evidence or a guard run against a
+**Coverage:** 146 entries, 112 verified-red (fix-commit evidence or a guard run against a
 simulated pre-fix pattern), 34 live/AppKit/gate/structural rows that Linux cannot run. All 34
 re-ran on the 2026-12-03 v1.3.3 Mac certification (REG-147 is the documented gate-citation row
 and stays N/A): cold_open passed in both modes after REG-154, the 20-minute soak is clean, and
@@ -171,6 +171,9 @@ and the close). The separate gate target1/2/3 residuals are recorded in
 | REG-156 | The rebuilt virtual-session dylib changed Glance's expanded Rune input regions and click delivery, so a hover→gear click was dead while the same app under the prototype worked. | The rebuilt dylib's tracking emulation updated enter/exit on mouseDown/Up, flipping Rune's `ignore` and dropping the Settings click; the hidden-level occlusion is REG-157. | `scripts/vsession-hidden-consistency.sh` (hidden all-vs-minimal self-check), `scripts/vsession-fidelity.sh` (visible minimal reference vs hidden full; away window), `scripts/vsession-mac-gate.sh` (hover→gear hidden-flow/reg027/reg076) | hidden, visible | yes (regressed rebuild: compact regions + gear dead; fixed 2026-12-04) |
 | REG-155 | The virtual input session could not distinguish a declined cooperative activation from a successful one, so a REG-069-class bug would pass hidden-mode certification. | The prototype's virtual focus treated every `activate` request as success; there was no model of macOS 14+ cooperative refusal and no canary for it. | `scripts/vsession-mac-gate.sh` (activation scenario: fixed PASS, selector-patched canary FAIL), `tools/vsession/scenario/Sources/Scenarios.swift` activation scenario | hidden | yes (fixed PASS / canary FAIL 2026-12-04) |
 | REG-154 | The first cold-open click on Auto-Switch Display (and the Preview button) was dead after the #84 native Settings redesign. | `ToggleView`/`FocusButtonView` are `NSButton` subclasses; the redesign dropped the explicit `mouseDown:` override that v1.3.0 added to forward to NSButton's tracking. Without it a click delivered through `-[NSWindow sendEvent:]` never reaches `NSButtonCell` tracking, so the button's action is silently dropped. | `crates/glance-app/tests/cold_open_live.rs` (control probe), `crates/glance-macos/tests/settings_interaction_live.rs` (first-open) | real-cursor | yes (probe 3/3 red at 453e07b with the override removed, green after; cold_open_live both modes PASS on Mac 2026-12-03) |
+
+| REG-179 | The perf branch loosened the user-approved gate ceilings: Media first-switch drops 1→2 and Preview drops 3→4, without a user decision. | The gate exception tuple and Preview assertion were edited directly; the existing REG-147 guard only checked one of the two Media tuples. | `crates/glance-core/tests/regression_guards.rs::reg_179_switch_and_preview_ceilings_stay_user_approved` | headless | yes (Linux; ceilings restored to Media 17/1 and Preview 18/3) |
+| REG-180 | The non-input Settings gate launched and activated TextEdit by name, which is forbidden under the new never-launch-user-apps rule. | `scripts/gate-settings.sh` opened a scratch TextEdit instance and the gate app called `activate_bundle("com.apple.TextEdit")`. | `crates/glance-core/tests/regression_guards.rs::reg_180_gate_uses_repo_peer_not_textedit` | headless | yes (merged peer-only gate; TextEdit strings absent) |
 
 ## Verification notes
 

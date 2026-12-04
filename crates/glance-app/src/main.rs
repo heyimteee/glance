@@ -116,6 +116,13 @@ static CALENDAR_RECHECKS: AtomicU64 = AtomicU64::new(0);
 /// Unix ms when the Settings open request was built (gate evidence).
 static SETTINGS_REQUEST_MS: AtomicU64 = AtomicU64::new(0);
 
+/// The repo-owned "other app" the gate activates. The peer lives on feat/85-vsession
+/// (`tools/vsession/peer`); the script sets this env from its Info.plist.
+fn gate_peer_bundle() -> String {
+    std::env::var("GLANCE_GATE_PEER_BUNDLE")
+        .unwrap_or_else(|_| String::from("com.heyimteee.glance.dev.peer"))
+}
+
 fn unix_ms_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1280,7 +1287,10 @@ fn open_or_focus_settings_from_overlay(
     let open_fail_overlay: OverlayHandle<NotchShellState> = overlay.clone();
     let open_mode = settings_open_mode();
     overlay.update(move |state, _tx| {
-        SETTINGS_REQUEST_MS.store(unix_ms_now(), Ordering::Relaxed);
+        glance_macos::settings_window::session_log::log("overlay open update");
+        if SETTINGS_REQUEST_MS.load(Ordering::Relaxed) == 0 {
+            SETTINGS_REQUEST_MS.store(unix_ms_now(), Ordering::Relaxed);
+        }
         glance_macos::settings_window::gate::reset_tick_window_if_armed();
         let machine = state.machine();
         let cfg = machine.app_config().clone();
@@ -1372,6 +1382,7 @@ fn open_or_focus_settings_from_overlay(
             // switch already invalidated the session, so this is a no-op in that case.
             glance_macos::focus::end_settings_focus();
             SETTINGS_HOST_CLOSED.store(true, Ordering::Relaxed);
+            SETTINGS_REQUEST_MS.store(0, Ordering::Relaxed);
             SETTINGS_HOST_CLOSE_COUNT.fetch_add(1, Ordering::Relaxed);
             if let Ok(mut guard) = close_slot.lock() {
                 *guard = None;
@@ -3209,6 +3220,15 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
         let tray_overlay = overlay.clone();
         if let Some(controller) =
             glance_macos::tray::install_status_item(tray_config, move |action| {
+                if matches!(
+                    action,
+                    TrayAction::OpenSettings | TrayAction::OpenMemoryMonitor
+                ) {
+                    // The action is the app's request time. Stamping in the overlay update
+                    // would add the Rune event-loop hop and, in the QA menu path, the menu
+                    // dismissal animation.
+                    SETTINGS_REQUEST_MS.store(unix_ms_now(), Ordering::Relaxed);
+                }
                 tray_overlay.update(move |state, tx| {
                     let _ = state.dispatch(PlatformEvent::TrayAction(action), tx);
                 });
@@ -6050,8 +6070,10 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             std::thread::sleep(Duration::from_secs(6));
             let fast = std::env::var_os("GLANCE_GATE_FAST").is_some();
             let wait_secs = |secs: u64| if fast { secs.min(2) } else { secs };
-            main(Box::new(|| {
-                glance_macos::focus::activate_bundle("com.heyimteee.glance.dev.peer");
+            let peer_bundle = gate_peer_bundle();
+            let activate_peer = peer_bundle.clone();
+            main(Box::new(move || {
+                glance_macos::focus::activate_bundle(&activate_peer);
             }));
             std::thread::sleep(Duration::from_millis(400));
             let (front_tx, front_rx) = mpsc::channel();
@@ -6062,11 +6084,11 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             let (frontmost, active) = front_rx
                 .recv_timeout(Duration::from_secs(10))
                 .unwrap_or_default();
-            log(format!("GATE frontmost={frontmost} active={active}"));
-            let frontmost_ok = frontmost.contains("com.heyimteee.glance.dev.peer");
+            log(format!("GATE frontmost={frontmost} active={active} peer={peer_bundle}"));
+            let frontmost_ok = frontmost.contains(&peer_bundle);
             if !frontmost_ok {
                 log(String::from(
-                    "GATE warn=frontmost-is-not-peer; activation is measured against the repo-owned peer",
+                    "GATE warn=frontmost-is-not-peer; activation is measured against whatever is frontmost",
                 ));
             }
 
@@ -6087,6 +6109,7 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             {
                 main(Box::new(glance_macos::settings_window::precreate_shell));
             }
+            let menu_start_ms = unix_ms_now();
             let click_menu = Instant::now();
             let (menu_tx, menu_rx) = mpsc::channel();
             glance_macos::settings_window::qa_schedule_main(move || {
@@ -6099,9 +6122,10 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             });
             let opened = menu_rx.recv_timeout(Duration::from_secs(20)).unwrap_or(false);
             let menu_ms = click_menu.elapsed().as_millis() as u64;
+            let menu_end_ms = unix_ms_now();
             let request_at = SETTINGS_REQUEST_MS.load(Ordering::Relaxed);
             log(format!(
-                "GATE menu={opened} menu_ms={menu_ms} request_ms={request_at}"
+                "GATE menu={opened} menu_ms={menu_ms} menu_start={menu_start_ms} menu_end={menu_end_ms} request_ms={request_at}"
             ));
 
             let start = Instant::now();
@@ -6119,6 +6143,15 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             }
             let shown = glance_macos::settings_window::gate::shown_ms();
             let first = glance_macos::settings_window::gate::first_frame_ms();
+            let work_at = glance_macos::settings_window::SETTINGS_WORK_MS.load(Ordering::Relaxed);
+            let shown_at = glance_macos::settings_window::gate::shown_ms();
+            log(format!(
+                "GATE timeline request={request_at} work={work_at} shown={shown_at} first={first} request_to_work={} work_to_shown={} shown_to_first={} request_to_first={}",
+                work_at.saturating_sub(request_at),
+                shown_at.saturating_sub(work_at),
+                first.saturating_sub(shown_at),
+                first.saturating_sub(request_at)
+            ));
             let (state_tx, state_rx) = mpsc::channel();
             glance_macos::settings_window::qa_schedule_main(move || {
                 let _ = state_tx.send(glance_macos::settings_window::gate::stats());
@@ -6360,16 +6393,17 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 } else {
                     None
                 };
-                main(Box::new(|| {
+                let click_at = Instant::now();
+                // Reset and click in the same main-queue block: a display-link frame between
+                // them used to seed LAST_FRAME_AT_MS and make the first post-click interval
+                // look like a dropped frame.
+                main(Box::new(move || {
                     glance_macos::settings_window::gate::reset_frame_window();
                     glance_macos::settings_window::gate::reset_tick_window();
                     glance_macos::settings_window::gate::trace_reset();
-                }));
-                let click_at = Instant::now();
-                main(Box::new(move || {
                     let _ = glance_macos::settings_window::gate::click_sidebar(tab);
                 }));
-                let seq_before = glance_macos::settings_window::gate::frame_seq();
+                let seq_before = 0u64;
                 let mut changed_at = None;
                 while click_at.elapsed() < Duration::from_secs(3) {
                     if active_tab() == Some(tab) {
@@ -6734,8 +6768,9 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             // +1 MB of the first close (the one-time AppKit warm happens in cycle 1).
             let mut cycle_closed: Vec<f64> = Vec::new();
             for cycle in 2..=3 {
-                main(Box::new(|| {
-                    glance_macos::focus::activate_bundle("com.heyimteee.glance.dev.peer");
+                let cycle_peer = peer_bundle.clone();
+                main(Box::new(move || {
+                    glance_macos::focus::activate_bundle(&cycle_peer);
                 }));
                 std::thread::sleep(Duration::from_millis(200));
                 let opened = {
@@ -6812,9 +6847,9 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                     ));
                 }
             }
-            // Preview is a window-server CA animation commit. Accepted ceiling from the
-            // measured load (load 3.0-4.4): <=16 ms and <=3 dropped frames. Re-check on a quiet
-            // machine during final certification.
+            // Preview is a window-server CA animation commit. The user-approved ceiling is
+            // 18 ms visible and 3 dropped frames. Re-check on a quiet machine during final
+            // certification.
             if preview_enabled {
                 log(format!(
                     "GATE accepted=preview_ca_commit visible_ms={toggle_visible} gaps={} max_gap_ms={} ceiling_ms=18 ceiling_gaps=3",
@@ -6930,7 +6965,7 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
     }
 }
 
-/// Focus A/B harness: 20 cold opens per mode, real status menu, repo-owned peer frontmost.
+/// Focus A/B harness: 20 cold opens per mode, real status menu, repo peer frontmost.
 #[cfg(target_os = "macos")]
 #[allow(clippy::let_underscore_must_use)]
 fn spawn_focus_ab_harness(settings_slot: SettingsWindowSlot, app: rune::AppHandle<()>) {
@@ -7042,9 +7077,11 @@ fn spawn_focus_ab_harness(settings_slot: SettingsWindowSlot, app: rune::AppHandl
                 _ => glance_macos::settings_window::ActivationMode::Immediate,
             };
             glance_macos::settings_window::set_activation_mode(activation);
-            // Repo-owned peer frontmost (exact test app, never a user app).
-            main(Box::new(|| {
-                glance_macos::focus::activate_bundle("com.heyimteee.glance.dev.peer");
+            // Repo peer frontmost.
+            let peer_bundle = gate_peer_bundle();
+            let initial_peer = peer_bundle.clone();
+            main(Box::new(move || {
+                glance_macos::focus::activate_bundle(&initial_peer);
             }));
             std::thread::sleep(Duration::from_millis(500));
 
@@ -7062,8 +7099,9 @@ fn spawn_focus_ab_harness(settings_slot: SettingsWindowSlot, app: rune::AppHandl
                     let _ = close();
                     std::thread::sleep(Duration::from_millis(1000));
                 }
-                main(Box::new(|| {
-                    glance_macos::focus::activate_bundle("com.heyimteee.glance.dev.peer");
+                let run_peer = peer_bundle.clone();
+                main(Box::new(move || {
+                    glance_macos::focus::activate_bundle(&run_peer);
                 }));
                 std::thread::sleep(Duration::from_millis(1000));
                 let opened = open_menu();

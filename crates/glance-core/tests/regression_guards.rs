@@ -12,21 +12,29 @@ use std::path::{Path, PathBuf};
 /// WindowServer-based no-go: the topmost WS owner decides. Finder desktop permits hover but
 /// never a click; any other non-test owner (Dock/menu bar/user window) is blocked.
 fn ws_point_allowed(ws_pid: i32, ws_level: i32, ours: bool, click: bool) -> bool {
-    if ours { return true; }
+    if ours {
+        return true;
+    }
     !click && ws_pid == 658 && ws_level < -1_000_000
 }
 
 /// Any on-screen window, regardless of level, blocks a real-cursor point. Chrome rectangles
 /// (menu bar/Dock) are included by the caller.
 fn point_blocked(point: (f64, f64), windows: &[(f64, f64, f64, f64)]) -> bool {
-    windows.iter().any(|w| point.0 >= w.0 && point.0 < w.0 + w.2 &&
-                            point.1 >= w.1 && point.1 < w.1 + w.3)
+    windows
+        .iter()
+        .any(|w| point.0 >= w.0 && point.0 < w.0 + w.2 && point.1 >= w.1 && point.1 < w.1 + w.3)
 }
 
 /// Teardown must not read the final focus state until peer/test pids are gone and the user's
 /// baseline front app is back. Timeout is reported as not settled.
-fn teardown_settled(front_pid: i32, baseline_pid: i32, peer_running: bool, dev_running: bool,
-                    timeout: bool) -> bool {
+fn teardown_settled(
+    front_pid: i32,
+    baseline_pid: i32,
+    peer_running: bool,
+    dev_running: bool,
+    timeout: bool,
+) -> bool {
     !timeout && !peer_running && !dev_running && front_pid == baseline_pid
 }
 
@@ -54,18 +62,24 @@ fn app_activation_violation(line: &str) -> Option<&'static str> {
     if line.contains("open -a") || line.contains("open -b") {
         return Some("open -a/-b");
     }
-    if line.contains("osascript") &&
-        (line.contains("activate") || line.contains("tell application")) {
+    if line.contains("osascript")
+        && (line.contains("activate") || line.contains("tell application"))
+    {
         return Some("osascript app activation");
     }
-    if line.contains("NSWorkspace") &&
-        (line.contains(".open") || line.contains(".launch") ||
-         line.contains("openApplication") || line.contains("launchApplication")) {
+    if line.contains("NSWorkspace")
+        && (line.contains(".open")
+            || line.contains(".launch")
+            || line.contains("openApplication")
+            || line.contains("launchApplication"))
+    {
         return Some("NSWorkspace open/launch");
     }
-    if line.contains(".activate(") &&
-        !line.contains("NSApp.") && !line.contains("NSApplication.shared") &&
-        !repo_peer_target(line) {
+    if line.contains(".activate(")
+        && !line.contains("NSApp.")
+        && !line.contains("NSApplication.shared")
+        && !repo_peer_target(line)
+    {
         return Some("activate non-test app");
     }
     None
@@ -75,7 +89,11 @@ fn activation_files() -> Vec<PathBuf> {
     let root = workspace_root();
     let mut files = Vec::new();
     walk(&root.join("scripts"), &["sh", "swift", "py"], &mut files);
-    walk(&root.join("tools/vsession"), &["sh", "swift", "m", "c", "py"], &mut files);
+    walk(
+        &root.join("tools/vsession"),
+        &["sh", "swift", "m", "c", "py"],
+        &mut files,
+    );
     files
 }
 
@@ -115,7 +133,11 @@ fn source_corpus() -> String {
     let mut files = Vec::new();
     walk(&root.join("crates"), &["rs"], &mut files);
     walk(&root.join("scripts"), &["sh", "swift", "py"], &mut files);
-    walk(&root.join("tools/vsession"), &["sh", "swift", "m", "c", "py"], &mut files);
+    walk(
+        &root.join("tools/vsession"),
+        &["sh", "swift", "m", "c", "py"],
+        &mut files,
+    );
     let mut corpus = String::new();
     for file in files {
         corpus.push_str(&std::fs::read_to_string(file).unwrap_or_default());
@@ -128,14 +150,18 @@ fn source_corpus() -> String {
 fn wait_loop_polls_hidle(source: &str) -> bool {
     let lines: Vec<&str> = source.lines().collect();
     for (index, line) in lines.iter().enumerate() {
-        if !line.trim_start().starts_with("while") { continue; }
+        if !line.trim_start().starts_with("while") {
+            continue;
+        }
         for candidate in lines.iter().skip(index + 1).take(10) {
             if candidate.contains("HIDIdleTime") && candidate.contains("sleep") {
                 return true;
             }
             if candidate.contains("HIDIdleTime") {
                 for tail in lines.iter().skip(index + 1).take(10) {
-                    if tail.contains("sleep") || tail.contains("sleepMs") { return true; }
+                    if tail.contains("sleep") || tail.contains("sleepMs") {
+                        return true;
+                    }
                 }
             }
         }
@@ -145,16 +171,28 @@ fn wait_loop_polls_hidle(source: &str) -> bool {
 
 /// Free-region placement in top-left screen coordinates. Returns the first origin whose
 /// margin-expanded rectangle clears every obstacle and the other harness window.
-fn free_origin(screen: (f64, f64), size: (f64, f64), obstacles: &[(f64, f64, f64, f64)],
-               avoid: &[(f64, f64, f64, f64)], margin: f64) -> Option<(f64, f64)> {
+fn free_origin(
+    screen: (f64, f64),
+    size: (f64, f64),
+    obstacles: &[(f64, f64, f64, f64)],
+    avoid: &[(f64, f64, f64, f64)],
+    margin: f64,
+) -> Option<(f64, f64)> {
     let mut y = margin;
     while y + size.1 + margin <= screen.1 {
         let mut x = margin;
         while x + size.0 + margin <= screen.0 {
-            let rect = (x - margin, y - margin, size.0 + 2.0 * margin, size.1 + 2.0 * margin);
+            let rect = (
+                x - margin,
+                y - margin,
+                size.0 + 2.0 * margin,
+                size.1 + 2.0 * margin,
+            );
             let hit = |o: &(f64, f64, f64, f64)| {
-                rect.0 < o.0 + o.2 && o.0 < rect.0 + rect.2 &&
-                rect.1 < o.1 + o.3 && o.1 < rect.1 + rect.3
+                rect.0 < o.0 + o.2
+                    && o.0 < rect.0 + rect.2
+                    && rect.1 < o.1 + o.3
+                    && o.1 < rect.1 + rect.3
             };
             if !obstacles.iter().any(hit) && !avoid.iter().any(hit) {
                 return Some((x, y));
@@ -171,7 +209,10 @@ fn free_origin(screen: (f64, f64), size: (f64, f64), obstacles: &[(f64, f64, f64
 #[test]
 fn reg_170_scripts_never_launch_or_activate_other_apps() {
     let killed = "while :; do\n  open -a Discord\n  sleep 30\ndone";
-    let detected: Vec<_> = killed.lines().filter_map(app_activation_violation).collect();
+    let detected: Vec<_> = killed
+        .lines()
+        .filter_map(app_activation_violation)
+        .collect();
     assert_eq!(detected.len(), 1, "the killed idle loop must be rejected");
     for forbidden in [
         "open -b com.apple.Safari",
@@ -179,7 +220,10 @@ fn reg_170_scripts_never_launch_or_activate_other_apps() {
         "NSWorkspace.shared.open(url)",
         "otherApp.activate(options: [])",
     ] {
-        assert!(app_activation_violation(forbidden).is_some(), "missed: {forbidden}");
+        assert!(
+            app_activation_violation(forbidden).is_some(),
+            "missed: {forbidden}"
+        );
     }
     let peer_plist = read("tools/vsession/peer/Info.plist");
     assert!(peer_plist.contains("com.heyimteee.glance.dev.peer"));
@@ -215,7 +259,10 @@ fn reg_172_away_tier_requires_explicit_approval() {
     assert!(!wait_loop_polls_hidle(&away));
     assert!(!std::path::Path::new("scripts/vsession-wait-away.sh").exists());
     let killed = "while :; do\n  ns=$(ioreg HIDIdleTime)\n  sleep 30\ndone";
-    assert!(wait_loop_polls_hidle(killed), "the killed idle loop must be rejected");
+    assert!(
+        wait_loop_polls_hidle(killed),
+        "the killed idle loop must be rejected"
+    );
     for file in [
         "scripts/vsession-visible-oracle.py",
         "scripts/vsession-fidelity.py",
@@ -227,9 +274,14 @@ fn reg_172_away_tier_requires_explicit_approval() {
         "scripts/verify-release-gate.sh",
     ] {
         let source = read(file);
-        assert!(source.contains("--user-approved-away") ||
-                source.contains("GLANCE_USER_APPROVED_AWAY"), "{file} lacks approval gate");
-        assert!(!wait_loop_polls_hidle(&source), "{file} waits on HIDIdleTime");
+        assert!(
+            source.contains("--user-approved-away") || source.contains("GLANCE_USER_APPROVED_AWAY"),
+            "{file} lacks approval gate"
+        );
+        assert!(
+            !wait_loop_polls_hidle(&source),
+            "{file} waits on HIDIdleTime"
+        );
     }
 }
 
@@ -238,14 +290,30 @@ fn reg_172_away_tier_requires_explicit_approval() {
 #[test]
 fn reg_174_dynamic_placement_finds_only_free_regions() {
     let full = [(0.0, 39.0, 1800.0, 1130.0)];
-    assert_eq!(free_origin((1800.0, 1169.0), (720.0, 500.0), &full, &[], 20.0), None);
+    assert_eq!(
+        free_origin((1800.0, 1169.0), (720.0, 500.0), &full, &[], 20.0),
+        None
+    );
     let user_glance = [(820.0, 557.0, 720.0, 500.0)];
     let origin = free_origin((1800.0, 1169.0), (720.0, 500.0), &user_glance, &[], 20.0).unwrap();
-    assert!(origin.0 + 720.0 <= 820.0 || origin.0 >= 1540.0 ||
-            origin.1 + 500.0 <= 557.0 || origin.1 >= 1057.0);
+    assert!(
+        origin.0 + 720.0 <= 820.0
+            || origin.0 >= 1540.0
+            || origin.1 + 500.0 <= 557.0
+            || origin.1 >= 1057.0
+    );
     let settings = (origin.0, origin.1, 720.0, 500.0);
     // With this obstacle pair no peer region remains; the real tier must abort, not overlap.
-    assert!(free_origin((1800.0, 1169.0), (800.0, 560.0), &user_glance, &[settings], 20.0).is_none());
+    assert!(
+        free_origin(
+            (1800.0, 1169.0),
+            (800.0, 560.0),
+            &user_glance,
+            &[settings],
+            20.0
+        )
+        .is_none()
+    );
 }
 
 // REG-175: teardown waits for peer/test pids to disappear and for the baseline front app to
@@ -276,21 +344,52 @@ fn reg_178_ws_no_go_fixtures() {
     let finder_desktop = (658, -2_147_483_603);
     let dock_or_menu = (411, 24);
     let user_window = (15502, 0);
-    assert!(ws_point_allowed(finder_desktop.0, finder_desktop.1, false, false));
-    assert!(!ws_point_allowed(finder_desktop.0, finder_desktop.1, false, true));
-    assert!(!ws_point_allowed(dock_or_menu.0, dock_or_menu.1, false, false));
-    assert!(!ws_point_allowed(user_window.0, user_window.1, false, false));
+    assert!(ws_point_allowed(
+        finder_desktop.0,
+        finder_desktop.1,
+        false,
+        false
+    ));
+    assert!(!ws_point_allowed(
+        finder_desktop.0,
+        finder_desktop.1,
+        false,
+        true
+    ));
+    assert!(!ws_point_allowed(
+        dock_or_menu.0,
+        dock_or_menu.1,
+        false,
+        false
+    ));
+    assert!(!ws_point_allowed(
+        user_window.0,
+        user_window.1,
+        false,
+        false
+    ));
     assert!(ws_point_allowed(user_window.0, user_window.1, true, true));
 }
 
 // REG-158: the tier map must be enforced by executable gate steps, not comments.
 #[test]
 fn reg_158_gate_tier_steps_are_executable_not_comments() {
-    assert!(!active_line("# vsession-away-bundle.sh", "vsession-away-bundle.sh"));
-    assert!(active_line("\"$ROOT/scripts/vsession-away-bundle.sh\"", "vsession-away-bundle.sh"));
-    assert!(!active_line("# real_input_gate.swift", "real_input_gate.swift"));
-    assert!(active_line("xcrun swiftc -O \"$ROOT/scripts/real_input_gate.swift\"",
-                         "real_input_gate.swift"));
+    assert!(!active_line(
+        "# vsession-away-bundle.sh",
+        "vsession-away-bundle.sh"
+    ));
+    assert!(active_line(
+        "\"$ROOT/scripts/vsession-away-bundle.sh\"",
+        "vsession-away-bundle.sh"
+    ));
+    assert!(!active_line(
+        "# real_input_gate.swift",
+        "real_input_gate.swift"
+    ));
+    assert!(active_line(
+        "xcrun swiftc -O \"$ROOT/scripts/real_input_gate.swift\"",
+        "real_input_gate.swift"
+    ));
 }
 
 /// The v1.2 Settings bug: open/focus/pane appearance did not re-read Calendar authorization.
@@ -1034,9 +1133,15 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
     let root = workspace_root();
     let mut ids = BTreeSet::new();
     let mut tiers_seen = BTreeSet::new();
-    let allowed_tiers: BTreeSet<&str> = ["headless", "hidden", "visible", "real-cursor", "real-display-perf"]
-        .into_iter()
-        .collect();
+    let allowed_tiers: BTreeSet<&str> = [
+        "headless",
+        "hidden",
+        "visible",
+        "real-cursor",
+        "real-display-perf",
+    ]
+    .into_iter()
+    .collect();
     let mut refs_checked = 0usize;
     for line in ledger.lines().filter(|line| line.starts_with("| REG-")) {
         let cells: Vec<&str> = line.trim_matches('|').split('|').collect();
@@ -1086,8 +1191,11 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
                 .split_once("::")
                 .map(|(_, test)| test)
                 .filter(|_| !reference.starts_with("::") || last_file.is_some());
-            if !file.ends_with(".rs") && !file.ends_with(".sh") &&
-                !file.ends_with(".swift") && !file.ends_with(".c") {
+            if !file.ends_with(".rs")
+                && !file.ends_with(".sh")
+                && !file.ends_with(".swift")
+                && !file.ends_with(".c")
+            {
                 continue;
             }
             last_file = Some(file.clone());
@@ -1169,5 +1277,78 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
     assert!(
         orphans.is_empty(),
         "source markers without a ledger entry: {orphans:?}"
+    );
+}
+
+/// The user-approved Media first-switch and Preview dropped-frame ceilings must not be
+/// loosened. A new user decision must update this guard and the ledger together.
+// REG-179: see docs/regressions.md
+#[test]
+fn reg_179_switch_and_preview_ceilings_stay_user_approved() {
+    let app = read("crates/glance-app/src/main.rs");
+    assert_eq!(
+        app.matches("(10u64, 17u64, 1u64)").count(),
+        2,
+        "Media first-switch ceilings must stay 10/17/1 in both the click and verdict paths"
+    );
+    assert!(
+        !app.contains("(10u64, 17u64, 2u64)"),
+        "Media dropped-frame ceiling was loosened to 2 without a user decision"
+    );
+    assert!(
+        app.contains("ceiling_ms=18 ceiling_gaps=3") && app.contains("ceilings=18/3"),
+        "Preview ceiling must stay 18 ms / 3 dropped frames"
+    );
+    assert!(
+        app.contains("toggle_visible > 18"),
+        "Preview visible ceiling was loosened above 18 ms"
+    );
+    assert!(
+        app.contains("toggle_stats.frame_gaps > 3"),
+        "Preview dropped-frame check was loosened above 3"
+    );
+    assert!(
+        !app.contains("ceiling_gaps=4"),
+        "Preview dropped-frame ceiling was loosened to 4 without a user decision"
+    );
+    assert!(
+        app.contains("USER-ACCEPTED EXCEPTION")
+            && app.contains("user accepted 17 ms / 1 dropped frame")
+            && app.contains("target2_media_first_switch"),
+        "the user-accepted Media exception and its evidence log must stay documented"
+    );
+    let ledger = read("docs/regressions.md");
+    assert!(
+        ledger.contains("REG-147") && ledger.contains("user-accepted"),
+        "the ledger must record the user-accepted exception"
+    );
+}
+
+/// Non-input certifying gates must use the repo-owned peer, never launch/activate TextEdit.
+// REG-180: see docs/regressions.md
+#[test]
+fn reg_180_gate_uses_repo_peer_not_textedit() {
+    let script = read("scripts/gate-settings.sh");
+    assert!(
+        script.contains("tools/vsession/peer")
+            && script.contains("GlancePeer")
+            && script.contains("GLANCE_GATE_PEER_BUNDLE"),
+        "the gate must launch the repo-owned peer and pass its bundle id"
+    );
+    assert!(
+        !script.contains("com.apple.TextEdit")
+            && !script.contains("open -a TextEdit")
+            && !script.contains("open -n -a TextEdit"),
+        "the gate must never launch or activate TextEdit"
+    );
+    let app = read("crates/glance-app/src/main.rs");
+    assert!(
+        app.contains("GLANCE_GATE_PEER_BUNDLE"),
+        "the gate app must activate the peer bundle from the script"
+    );
+    assert!(
+        !app.contains("activate_bundle(\"com.apple.TextEdit\")")
+            && !app.contains("frontmost-not-textedit"),
+        "the gate app must not activate or require TextEdit"
     );
 }

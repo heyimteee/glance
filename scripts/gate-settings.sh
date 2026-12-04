@@ -1,8 +1,8 @@
 #!/bin/bash
 # REG-071, REG-073, REG-074, REG-079, REG-081, REG-090, REG-095: see docs/regressions.md
-# Settings gate (#84): builds a real .dev bundle and the repo-owned peer, puts the peer in front
-# (never a user app), opens Settings through the real status menu with no pre-activation, and
-# asserts every target the app measured.
+# Settings gate (#84): builds a real .dev bundle, puts the repo-owned peer app (feat/85-vsession)
+# in front, opens Settings through the real status menu with no pre-activation, and asserts every
+# target the app measured. It never launches or activates a user app.
 #
 # Why not a real window-server click: CGEvent.post(pid:) delivers keyboard events to our own
 # process but drops synthetic mouse events for a non-frontmost window (tested on macOS 27), and
@@ -38,7 +38,13 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=scripts/data-root.sh
 source "${ROOT}/scripts/data-root.sh"
 glance_data_root_init glance-gate-settings
-trap 'glance_data_root_cleanup' EXIT
+cleanup() {
+    if [[ -n "${PEER_PID:-}" ]]; then
+        kill "${PEER_PID}" 2>/dev/null || true
+    fi
+    glance_data_root_cleanup
+}
+trap cleanup EXIT
 
 # Real-input certification: opt-in, moves the real cursor, quits Helium and the user's Glance.
 # The user must have explicitly allowed this run. Preflight is inside the driver.
@@ -81,27 +87,33 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/target}"
 echo "==> Building ${BUNDLE_ID}"
 GLANCE_BUNDLE_ID="${BUNDLE_ID}" GLANCE_APP_NAME="${APP_NAME}" "${ROOT}/scripts/bundle-macos.sh"
 
+echo "==> Building and launching the repo-owned peer (other app)"
 PEER_APP="${ROOT}/tools/vsession/peer/dist/GlancePeer.app"
-PEER_OUT="/tmp/opencode/glance-peer-gate-$(date +%Y%m%dT%H%M%S).json"
-PEER_PID=0
-"${ROOT}/tools/vsession/peer/build.sh" >/dev/null
-rm -f "$PEER_OUT"
-pkill -f "$PEER_APP/Contents/MacOS/GlancePeer" 2>/dev/null || true
-open -n "$PEER_APP" --args --peer-out "$PEER_OUT"
+case "$PEER_APP" in "$ROOT/tools/vsession/peer/dist/GlancePeer.app") ;; *) echo "refusing peer path" >&2; exit 64;; esac
+PEER_BIN="${PEER_APP}/Contents/MacOS/GlancePeer"
+if [[ ! -x "${PEER_BIN}" ]]; then
+    "${ROOT}/tools/vsession/peer/build.sh" >/dev/null
+fi
+PEER_OUT="${GLANCE_DATA_DIR}/gate-peer.json"
+"${PEER_BIN}" --peer-out "${PEER_OUT}" &
+PEER_PID=$!
 for _ in $(seq 1 50); do
-    [ -s "$PEER_OUT" ] && break
+    [[ -s "${PEER_OUT}" ]] && break
     sleep 0.1
 done
-[ -s "$PEER_OUT" ] || { echo "peer did not start" >&2; exit 1; }
-PEER_PID=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["pid"])' "$PEER_OUT")
-python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get("ok") and d.get("bundle")=="com.heyimteee.glance.dev.peer" else 1)' "$PEER_OUT" || {
-    echo "peer identity/frame failed" >&2; cat "$PEER_OUT" >&2; exit 1; }
-trap '[ "$PEER_PID" -gt 0 ] && kill "$PEER_PID" 2>/dev/null || true' EXIT INT TERM
+if [[ ! -s "${PEER_OUT}" ]] || ! python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("ok") else 1)' "${PEER_OUT}"; then
+    echo "error: repo peer did not start (see ${PEER_OUT})" >&2
+    exit 1
+fi
+PEER_PID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["pid"])' "${PEER_OUT}")"
+PEER_BUNDLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${PEER_APP}/Contents/Info.plist")"
+echo "==> Repo peer pid ${PEER_PID} bundle ${PEER_BUNDLE}"
 
 echo "==> Clearing old gate output and launching the real bundle via LaunchServices"
 rm -f "${OUT}" "${OUT}.raw"
 pkill -f "${APP}/Contents/MacOS/${APP_NAME} --glance-harness=gate-settings" 2>/dev/null || true
 open -W -n --env "GLANCE_DATA_DIR=${GLANCE_DATA_DIR}" \
+    --env "GLANCE_GATE_PEER_BUNDLE=${PEER_BUNDLE}" \
     --stdout "${OUT}.raw" --stderr "${OUT}.raw" "${APP}" \
     --args --glance-harness=gate-settings --gate-out "${OUT}" ${SHELL_ARG}
 

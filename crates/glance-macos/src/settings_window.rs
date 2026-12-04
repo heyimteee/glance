@@ -62,7 +62,8 @@ const WINDOW_MAX: f64 = 2000.0;
 
 /// Cards above the fold made display-ready before a switch. Lower cards are unhidden after the
 /// pre-display scroll is hidden and draw lazily when scrolled into view.
-const PREDISPLAY_CARDS: usize = 2;
+const PREDISPLAY_CARDS: usize = 4;
+const PREDISPLAY_MEMORY_CARDS: usize = 6;
 
 /// Sentinel for "no settled current footprint" in [`StatusInner::displayed_bits`].
 const DISPLAYED_MEASURING: u64 = u64::MAX;
@@ -248,7 +249,10 @@ fn place_bottom_left(window: &NSWindow) -> bool {
 fn initial_settings_origin(mtm: MainThreadMarker, size: NSSize) -> NSPoint {
     // Harness-only placement: dynamic away-tier free-region selection. Never used by product.
     if let Ok(value) = std::env::var("GLANCE_SETTINGS_ORIGIN") {
-        let parts: Vec<f64> = value.split(',').filter_map(|part| part.trim().parse().ok()).collect();
+        let parts: Vec<f64> = value
+            .split(',')
+            .filter_map(|part| part.trim().parse().ok())
+            .collect();
         if parts.len() == 2 {
             return NSPoint::new(parts[0], parts[1]);
         }
@@ -1354,7 +1358,12 @@ self.schedule_selector_after(sel!(predisplayCard:), 2);
                 // Pre-display the top cards only. Lower cards are laid out and drawn on the
                 // post-switch apply turn; drawing every card raised settled memory by ~2.5 MB
                 // without helping the Media first switch.
-                if cursor + 1 >= PREDISPLAY_CARDS {
+                let limit = if index == 2 {
+                    PREDISPLAY_MEMORY_CARDS
+                } else {
+                    PREDISPLAY_CARDS
+                };
+                if cursor + 1 >= limit {
                     self.schedule_selector_after(sel!(predisplayFinish:), 2);
                 } else {
                     self.schedule_selector_after(sel!(predisplayCard:), 2);
@@ -1557,6 +1566,7 @@ self.schedule_selector_after(sel!(predisplayNextPane:), 20);
                         ui.predisplayed[index] = true;
                     }
                 }
+                gate::trace_mark("post_switch_apply");
                 let started = Instant::now();
                 if index == 1
                     && let Some(recheck) = self.ivars().on_recheck_calendar.borrow().as_ref()
@@ -1686,6 +1696,7 @@ impl SettingsWindowController {
     /// built in bounded stages on successive main-queue turns; the initial pane follows the
     /// first frame. Returns without doing anything when the request was cancelled while pending.
     fn configure_and_show(&self, request: SettingsRequest, focused: bool) -> Result<(), String> {
+        session_log::log("work start");
         crate::settings_window::SETTINGS_WORK_MS.store(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -4154,6 +4165,7 @@ pub fn open_or_focus(
         WINDOW.with(|slot| *slot.borrow_mut() = None);
     }
     let controller = SettingsWindowController::new(mtm, &request)?;
+    session_log::log("open controller created");
     CURRENT_CONTROLLER.with(|slot| *slot.borrow_mut() = Some(controller.clone()));
     let status = controller.ivars().status.clone();
     status.set_pending_open(true);
