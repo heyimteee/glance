@@ -751,10 +751,18 @@ func scenarioSettingsScroll(_ runner: VSRunner) {
     // use the AX row when it is exposed; the fixed row point is the measured 720×500 fallback.
     let settings = runner.settingsWindowFrame()
     let top = settings.map { screenPointSize().height - ($0[1].doubleValue + $0[3].doubleValue) } ?? 669
-    let memoryPoint = runner.settingsMemoryPoint() ?? CGPoint(x: 111, y: top + 191)
-    _ = try? runner.driver.click(memoryPoint, steps: 4, right: false, clicks: 1)
-    let ready = runner.waitFor(3.0) { runner.settingsPageScroll() != nil }
-    let before = runner.settingsPageScroll()
+    let memoryPoint = runner.settingsMemoryPoint() ?? CGPoint(x: 111, y: top + 63)
+    var before = runner.settingsPageScroll()
+    var ready = false
+    for _ in 0..<4 {
+        _ = try? runner.driver.click(memoryPoint, steps: 4, right: false, clicks: 1)
+        ready = runner.waitFor(1.5) {
+            runner.settingsPageScroll().map { $0.maxY > 50 } == true
+        }
+        before = runner.settingsPageScroll()
+        if ready, before != nil { break }
+        runner.sleep(0.25)
+    }
     runner.check("scroll_page_ready", ready && before != nil,
                  ["offset": before?.y ?? "?", "max_y": before?.maxY ?? "?",
                   "memory_row": runner.settingsMemoryPoint() != nil,
