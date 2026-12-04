@@ -1,0 +1,58 @@
+==> Isolated data root: /var/folders/q6/k2sv7v511f92r963k_9jfbcc0000gn/T//glance-release-gate-data.Podo9d (production: /Users/tristan/Library/Application Support/Glance)
+==> Regression ledger coverage
+   Compiling glance-core v1.3.3 (/Users/tristan/dev/glance-v13/t84/crates/glance-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.24s
+     Running tests/regression_guards.rs (target/debug/build/glance-core/eccac34e44852017/out/regression_guards-eccac34e44852017)
+
+running 46 tests
+test reg_000_every_ledger_entry_has_a_resolvable_tagged_test ... ok
+test reg_056_settings_recheck_calendar_on_open_focus_and_pane ... ok
+test reg_072_settings_geometry_is_fixed_before_show ... ok
+test reg_073_settings_pages_are_layer_backed_not_cg_drawn ... ok
+test reg_074_settings_releases_controller_and_telemetry_worker ... ok
+test reg_079_settings_keeps_the_titlebar_band ... ok
+test reg_080_settings_never_advertises_a_native_metal_renderer ... ok
+test reg_090_settings_has_no_rune_or_metal_dependency ... ok
+test reg_093_app_never_reexecs_itself_to_inject_environment ... ok
+test reg_095_gate_reports_display_link_gaps ... ok
+test reg_101_test_bundles_use_a_dev_identity_with_an_isolated_root ... ok
+test reg_102_certifying_harnesses_do_not_pre_activate_or_force_regular ... ok
+test reg_103_live_pixel_checks_capture_the_screen_without_forced_redraw ... ok
+test reg_104_live_click_harnesses_hit_test_before_clicking ... ok
+test reg_107_live_pasteboard_harnesses_never_use_the_general_board ... ok
+test reg_108_package_dmg_refuses_to_overwrite_an_existing_download ... ok
+test reg_109_version_labels_match_the_workspace_version ... ok
+test reg_129_watchdog_failure_fails_the_helper_start ... ok
+test reg_142_store_change_notifications_are_coalesced_and_never_one_shot ... ok
+test reg_143_release_unwinds_and_every_appkit_callback_is_guarded ... ok
+test reg_144_failed_or_panicking_build_tears_down_and_closes ... ok
+test reg_145_reopen_never_resets_a_user_resized_settings_window ... ok
+test reg_146_target1_measures_from_the_user_request ... ok
+test reg_147_media_first_switch_ceiling_is_the_documented_accepted_exception ... ok
+test reg_148_real_input_certifies_the_built_binary_and_places_settings_bottom_left ... ok
+test reg_151_missing_override_leaf_under_a_symlinked_production_ancestor_is_refused ... ok
+test reg_152_bundle_defaults_to_dev_and_production_needs_an_explicit_flag ... ok
+test reg_153_hover_log_writes_off_the_main_thread_with_a_bounded_queue ... ok
+test reg_158_gate_tier_steps_are_executable_not_comments ... ok
+test reg_170_scripts_never_launch_or_activate_other_apps ... ok
+test reg_172_away_tier_requires_explicit_approval ... ok
+test reg_174_dynamic_placement_finds_only_free_regions ... ok
+test reg_175_teardown_waits_for_focus_settle ... ok
+test reg_176_no_go_covers_dock_and_floating_windows ... ok
+test reg_178_ws_no_go_fixtures ... ok
+test reg_179_switch_and_preview_ceilings_stay_user_approved ... ok
+test reg_180_gate_uses_repo_peer_not_textedit ... ok
+test reg_181_real_gate_aborts_restore_before_exit ... ok
+test reg_182_final_requires_matching_calibration ... ok
+test reg_183_hidden_gate_flags_load ... ok
+test reg_184_hidden_audit_uses_own_window_capture ... ok
+test reg_185_calibration_is_evidence_bound ... ok
+test reg_186_load_is_inconclusive_not_pass ... ok
+test reg_187_hidden_memory_deferred_to_visible ... ok
+test reg_188_final_requires_production_code_identity ... ok
+test reg_189_review_followups ... ok
+
+test result: ok. 46 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+
+calibration required: no record tools/vsession/calibration/26B131-548f0c7b0b1d3979.json
+ABORT: calibration required (real-cursor calibration record missing or stale)
