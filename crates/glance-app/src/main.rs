@@ -2476,7 +2476,11 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
     // `scripts/gate-settings.sh`; measurement only, no behaviour changes.
     #[cfg(target_os = "macos")]
     if harness_active("gate-settings") {
-        spawn_gate_settings_harness(Arc::clone(&settings_slot), app_handle.clone());
+        spawn_gate_settings_harness(
+            Arc::clone(&settings_slot),
+            app_handle.clone(),
+            overlay.clone(),
+        );
     }
 
     // Measurement-only close-memory probe: one cold open/close per process, 30 s settle.
@@ -5989,7 +5993,11 @@ fn spawn_shell_probe(app: rune::AppHandle<()>) {
 /// `/tmp/glance-gate-settings.log`) and exits the app when done.
 #[cfg(target_os = "macos")]
 #[allow(clippy::let_underscore_must_use)]
-fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::AppHandle<()>) {
+fn spawn_gate_settings_harness(
+    settings_slot: SettingsWindowSlot,
+    app: rune::AppHandle<()>,
+    overlay: rune::OverlayHandle<NotchShellState>,
+) {
     use std::io::Write;
     use std::sync::mpsc;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -6122,6 +6130,25 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             log(format!(
                 "GATE baseline_mb={baseline:.2} baseline_resident_mb={baseline_resident:.2}"
             ));
+
+            // Manual idle-CPU harness: with a synthetic track playing, the app enters its
+            // compact pill; SettingsOpened then keeps that pill and its render surface alive.
+            let keep_media = std::env::var("GLANCE_GATE_MEDIA").unwrap_or_default();
+            if keep_media == "playing" || keep_media == "paused" {
+                let keep_media_update = keep_media.clone();
+                overlay.update(move |state, tx| {
+                    let now = tx.clock();
+                    let mut track = sample_playing_track();
+                    if keep_media_update == "paused" {
+                        track.playback_state = PlaybackState::Paused;
+                        track.playback_rate = 0.0;
+                    }
+                    track.receipt_at(now, 0.0);
+                    let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
+                });
+                std::thread::sleep(Duration::from_millis(900));
+                log(format!("GATE media_kept={keep_media}"));
+            }
 
             main(Box::new(|| {
                 glance_macos::settings_window::gate::reset_build_stages();

@@ -99,9 +99,16 @@ if [[ "$HIDDEN" -eq 1 ]]; then
     if [[ "${GLANCE_HIDDEN_NO_DIAG:-0}" == "1" ]]; then
         QA_ENV+=(--env GLANCE_VSTATUS=0 --env GLANCE_VMONITORS=0 --env GLANCE_VCAPTURE=0)
     fi
+    if [[ "${GLANCE_HIDDEN_MINIMAL:-0}" == "1" ]]; then
+        QA_ENV+=(--env GLANCE_VLOG=0 --env GLANCE_VROUTE=0 --env GLANCE_SETTINGS_QA_DIR=)
+    fi
+    MEDIA_ENV=(
+        --env "GLANCE_GATE_MEDIA=${GLANCE_GATE_MEDIA:-}"
+    )
     START=$("$V" start --app "$APP" --id gate-settings-hidden \
         --env "GLANCE_GATE_PEER_BUNDLE=$PEER_BUNDLE" \
         --env GLANCE_GATE_HIDDEN=1 ${FAST_ENV[@]+"${FAST_ENV[@]}"} ${QA_ENV[@]+"${QA_ENV[@]}"} \
+        ${MEDIA_ENV[@]+"${MEDIA_ENV[@]}"} \
         --arg --glance-harness=gate-settings --arg --gate-out --arg "$OUT") || {
         echo "error: hidden session failed to start" >&2; exit 1; }
     APP_PID=$(printf '%s' "$START" | python3 -c 'import json,sys; print(json.load(sys.stdin)["session"]["pid"])')
