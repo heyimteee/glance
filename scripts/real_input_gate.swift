@@ -560,25 +560,24 @@ func launchDev() -> Bool {
         terminate(dev, label: "Glance Dev (stale)")
     }
     try? "".write(toFile: targetsPath, atomically: true, encoding: .utf8)
+    guard let bundle = Bundle(path: devApp), let executable = bundle.executableURL else {
+        print("REAL ABORT dev_bundle_unreadable \(devApp)")
+        return false
+    }
     let open = Process()
-    open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-    var launchArgs = [
-        "-n",
-        "--env", "GLANCE_DATA_DIR=\(dataRootEnv)",
-    ]
+    open.executableURL = executable
+    open.arguments = ["--glance-harness=real-input"]
+    var environment = ProcessInfo.processInfo.environment
+    environment["GLANCE_DATA_DIR"] = dataRootEnv
     if let settingsOrigin {
-        launchArgs += ["--env", "GLANCE_SETTINGS_ORIGIN=\(settingsOrigin.x),\(settingsOrigin.y)"]
+        environment["GLANCE_SETTINGS_ORIGIN"] =
+            "\(settingsOrigin.x),\(settingsOrigin.y)"
     }
     if ProcessInfo.processInfo.environment["GLANCE_REAL_INPUT_ABOVE_USER"] == "1" {
-        launchArgs += ["--env", "GLANCE_SETTINGS_ABOVE_DISCORD=1"]
+        environment["GLANCE_SETTINGS_ABOVE_DISCORD"] = "1"
     }
-    launchArgs += [
-        devApp,
-        "--args", "--glance-harness=real-input",
-    ]
-    open.arguments = launchArgs
+    open.environment = environment
     try? open.run()
-    open.waitUntilExit()
     let launched = waitFor(6.0) { running(devBundle) != nil }
     if launched {
         let executable = running(devBundle)?.executableURL?.path
