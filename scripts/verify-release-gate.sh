@@ -247,7 +247,9 @@ if command -v caffeinate >/dev/null 2>&1; then
 fi
 HIDDEN_V=""
 HIDDEN_SESSION=0
-trap '[[ -n "${CAFFEINATE_PID}" ]] && kill "${CAFFEINATE_PID}" 2>/dev/null || true; [[ -n "${HIDDEN_V}" ]] && "${HIDDEN_V}" stop >/dev/null 2>&1 || true; [[ "${HIDDEN_SESSION}" -eq 0 ]] && rm -f "${LOG_FILE}"; rm -rf "${FP_DIR}"; prune_rust_artifacts; glance_data_root_cleanup' EXIT
+LOAD_PID=""
+LOAD_LOG=""
+trap '[[ -n "${CAFFEINATE_PID}" ]] && kill "${CAFFEINATE_PID}" 2>/dev/null || true; [[ -n "${LOAD_PID}" ]] && kill "${LOAD_PID}" 2>/dev/null || true; [[ -n "${HIDDEN_V}" ]] && "${HIDDEN_V}" stop >/dev/null 2>&1 || true; [[ "${HIDDEN_SESSION}" -eq 0 ]] && rm -f "${LOG_FILE}"; rm -rf "${FP_DIR}"; prune_rust_artifacts; glance_data_root_cleanup' EXIT
 
 # Run Glance.app in automated gate mode, reading checkpoints live to run `/usr/bin/footprint`.
 # Background mode is explicit and also implied by GLANCE_RELEASE_GATE; `GLANCE_GATE_MODE`
@@ -272,6 +274,11 @@ if [[ "${HIDDEN}" -eq 1 ]]; then
   RUN_DIR=$(printf '%s' "${START}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["session"]["runDir"])')
   LOG_FILE="${RUN_DIR}/app.log"
   HIDDEN_SESSION=1
+  LOAD_LOG="${FP_DIR}/hidden-load.log"
+  STOP_LOAD="${FP_DIR}/stop-load"
+  python3 "${ROOT_DIR}/scripts/vsession-load.py" --pid "${APP_PID}" --out "${LOAD_LOG}" \
+    --stop-file "${STOP_LOAD}" &
+  LOAD_PID=$!
   echo "==> Hidden release-gate pid ${APP_PID} run=${RUN_DIR}"
 else
   MallocSpaceEfficient="${MallocSpaceEfficient:-1}" \
@@ -349,6 +356,10 @@ if [[ "${HIDDEN_SESSION}" -eq 1 ]]; then
   sleep 0.5
   "${HIDDEN_V}" stop >/dev/null 2>&1 || true
   HIDDEN_V=""
+  if [[ -n "${LOAD_PID:-}" ]]; then
+    touch "${STOP_LOAD}" 2>/dev/null || true
+    wait "${LOAD_PID}" 2>/dev/null || true
+  fi
   if grep -q '^GATE_SUMMARY passed=true ' "${LOG_FILE}" 2>/dev/null; then
     GATE_EXIT=0
   else
@@ -773,6 +784,15 @@ if ! grep -q "settings_host_released=true" "${LOG_FILE}"; then
   echo ""
   echo "RELEASE GATE FAILED: GATE_SUMMARY reports a retained Settings host after close" >&2
   exit 1
+fi
+
+if [[ "${HIDDEN_SESSION}" -eq 1 && -n "${LOAD_LOG}" && -f "${LOAD_LOG}" ]]; then
+  grep -E "^GATE_LOAD_SUMMARY " "${LOAD_LOG}" || true
+  if [[ "${MODE}" == "final" ]] && grep -q "busy=true" "${LOAD_LOG}" 2>/dev/null; then
+    echo ""
+    echo "RELEASE GATE LOAD-FLAGGED: host was busy; measurements are not certified (quiet host required)"
+    exit 75
+  fi
 fi
 
 if [[ "${MODE}" == "final" ]]; then
