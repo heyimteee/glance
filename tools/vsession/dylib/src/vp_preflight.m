@@ -120,27 +120,38 @@ NSDictionary *vp_preflight_run(void) {
     ok = ok && hooks;
 
     int base = 0, lowest = 0;
-    BOOL band = vp_hidden_band_fits(&base, &lowest);
-    add_check(checks, @"hidden_band_fits", band,
-              @{ @"base": @(base), @"lowest_wallpaper": @(lowest) });
-    ok = ok && band;
-    BOOL baseMatches = vp_route_hidden_base() == (int)CGWindowLevelForKey(kCGMinimumWindowLevelKey);
-    add_check(checks, @"hidden_base_constant", baseMatches,
-              @{ @"pure": @(vp_route_hidden_base()),
-                 @"appkit": @(CGWindowLevelForKey(kCGMinimumWindowLevelKey)) });
-    ok = ok && baseMatches;
-
-    NSMutableArray *hiddenDetails = [NSMutableArray array];
-    BOOL levels = vp_hidden_levels_ok(hiddenDetails);
-    add_check(checks, @"windows_below_wallpaper", levels, @{ @"details": hiddenDetails });
-    ok = ok && levels;
-
     if (gVP.hidden) {
+        BOOL band = vp_hidden_band_fits(&base, &lowest);
+        add_check(checks, @"hidden_band_fits", band,
+                  @{ @"base": @(base), @"lowest_wallpaper": @(lowest) });
+        ok = ok && band;
+        BOOL baseMatches = vp_route_hidden_base() == (int)CGWindowLevelForKey(kCGMinimumWindowLevelKey);
+        add_check(checks, @"hidden_base_constant", baseMatches,
+                  @{ @"pure": @(vp_route_hidden_base()),
+                     @"appkit": @(CGWindowLevelForKey(kCGMinimumWindowLevelKey)) });
+        ok = ok && baseMatches;
+
+        NSMutableArray *hiddenDetails = [NSMutableArray array];
+        BOOL levels = vp_hidden_levels_ok(hiddenDetails);
+        add_check(checks, @"windows_below_wallpaper", levels, @{ @"details": hiddenDetails });
+        ok = ok && levels;
+
         BOOL notRoutable = hidden_not_routable(checks);
         ok = ok && notRoutable;
     } else {
-        add_check(checks, @"hidden_mode_required", NO, @{ @"reason": @"preflight requires hidden" });
-        ok = NO;
+        // Visible tier: real levels and real WindowServer routing. Hidden-only checks must not
+        // run; the app's windows must exist and be on screen.
+        NSUInteger visible = 0, onscreen = 0;
+        for (NSWindow *window in NSApp.windows) {
+            if (!window.isVisible || window.windowNumber <= 0 ||
+                window.windowNumber > UINT32_MAX) continue;
+            visible++;
+            if (vp_window_is_onscreen(window)) onscreen++;
+        }
+        BOOL visibleOK = visible > 0 && onscreen > 0;
+        add_check(checks, @"visible_window_present", visibleOK,
+                  @{ @"windows": @(visible), @"onscreen": @(onscreen) });
+        ok = ok && visibleOK;
     }
 
     BOOL sanity = routing_sanity(checks);

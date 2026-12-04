@@ -8,6 +8,6 @@
 --- run 8-chain
 --- run 9-chain
 --- run 10-chain
-SOAK runs=10 fresh_matrices=0 chained=10 checks=300 flake_runs=0
-soak artifacts: /tmp/opencode/soak-lite-10
+SOAK runs=10 fresh_matrices=0 chained=10 checks=400 flake_runs=0
+soak artifacts: /tmp/opencode/soak-lite-final
 exit=0

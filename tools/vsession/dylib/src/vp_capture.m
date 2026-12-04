@@ -12,9 +12,11 @@ static void vp_capture_stats(NSBitmapImageRep *rep, double *coverage, double *lu
     size_t sampleWidth = 64, sampleHeight = 64;
     uint8_t *buffer = calloc(sampleWidth * sampleHeight * 4, 1);
     if (!buffer) return;
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
     CGContextRef context = CGBitmapContextCreate(
-        buffer, sampleWidth, sampleHeight, 8, sampleWidth * 4, CGColorSpaceCreateDeviceRGB(),
+        buffer, sampleWidth, sampleHeight, 8, sampleWidth * 4, space,
         (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(space);
     if (context) {
         CGContextDrawImage(context, CGRectMake(0, 0, sampleWidth, sampleHeight), rep.CGImage);
         size_t opaque = 0;

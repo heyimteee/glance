@@ -2,7 +2,7 @@
 
 Measured on the MacBook Pro (macOS 27.2.1, 26B131) with a fresh
 `com.heyimteee.glance.dev.gate` release bundle opened through the real status menu with
-TextEdit frontmost. Gate: `scripts/gate-settings.sh` (plus `--ca-trace` for the layer/draw
+Repo-owned peer frontmost. Gate: `scripts/gate-settings.sh` (plus `--ca-trace` for the layer/draw
 report). Pixel captures: `settings-qa` one process per state, `capture_window_png`.
 
 ## What the 49.9 MB pool was

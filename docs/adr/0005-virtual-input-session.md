@@ -51,11 +51,17 @@ approved away window.
 - REG-027 and REG-076 can be discriminated against their buggy canaries in hidden mode; the
   REG-069 activation class is discriminated with a binary-mutated scratch copy that uses the old
   cooperative `activate` selector.
-- The harness records measured deviations from the prototype (ambiguous tag bits, below-wallpaper
-  windows absent from the on-screen list, hidden Settings not exposed by the AX server) rather than
-  preserving assumptions that no longer hold.
-- The notch→gear click is not yet certified in hidden mode because the current build's hover
-  standby collapses before the gear becomes clickable; Settings is opened through the real
-  status-menu action. Real-cursor calibration for the gear is part of the away-window roadmap.
-- Gate wiring, a 100-run soak, drag/drop, global hotkeys and hidden-mode perf/memory are follow-up
-  work in #85, not claimed by this ADR.
+- Mouse acceptance is measured, not assumed: WindowServer tags `0x200` ignore / `0x400` accept /
+  neither per-pixel; the per-pixel sample falls back to the app's own view cache when the
+  WindowServer image is nil for a below-wallpaper window, and fails the route if neither source is
+  measurable. The old "ambiguous tag bits" note is superseded.
+- The notch→gear click is certified in hidden mode (REG-157 occlusion override); Settings also
+  opens through the real status-menu path. The hidden tier includes the scroll, Shelf ⌘V
+  emulation, 100-run soak and release gate; visible fidelity and real-cursor calibration are
+  mandatory in the away bundle for a final release, not claimed by this hidden-mode ADR.
+- No harness script launches, activates or focuses a user app. A run records the front app that
+  is already present as its baseline and per-scenario checks fail if it changes; the old idle
+  loop that activated Discord is forbidden and guarded by REG-170. The only permitted launch is
+  the exact .dev test build under test.
+- Drag/drop and the real Carbon registration remain real-tier-only; hidden mode exercises the
+  in-process interpose but must not claim the user's real chord.

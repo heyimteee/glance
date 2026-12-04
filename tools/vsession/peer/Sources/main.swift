@@ -1,0 +1,101 @@
+import AppKit
+import Foundation
+
+// A repo-owned "other app" for the real-tier Settings activation/level tests. It is launched
+// only by exact path from the harness, activates itself, owns one normal-level window, writes
+// its pid/frame to --peer-out, and is terminated by exact pid by the caller.
+
+let args = CommandLine.arguments
+func arg(_ key: String) -> String? {
+    guard let index = args.firstIndex(of: key), index + 1 < args.count else { return nil }
+    return args[index + 1]
+}
+
+func writeInfo(_ info: [String: Any]) {
+    let path = arg("--peer-out") ?? ProcessInfo.processInfo.environment["GLANCE_PEER_OUT"]
+    guard let path, let data = try? JSONSerialization.data(withJSONObject: info,
+                                                          options: [.prettyPrinted, .sortedKeys]) else {
+        return
+    }
+    try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
+}
+
+func discordFrames() -> [CGRect] {
+    let pids = Set(NSRunningApplication.runningApplications(withBundleIdentifier: "com.hnc.Discord")
+        .map { $0.processIdentifier })
+    guard !pids.isEmpty else { return [] }
+    let list = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                           kCGNullWindowID) as? [[String: Any]]) ?? []
+    var frames: [CGRect] = []
+    for window in list {
+        guard let pid = window[kCGWindowOwnerPID as String] as? pid_t, pids.contains(pid),
+              let layer = window[kCGWindowLayer as String] as? Int, layer == 0,
+              let bounds = window[kCGWindowBounds as String] as? [String: Any],
+              let x = bounds["X"] as? Double, let y = bounds["Y"] as? Double,
+              let w = bounds["Width"] as? Double, let h = bounds["Height"] as? Double else {
+            continue
+        }
+        frames.append(CGRect(x: x, y: y, width: w, height: h))
+    }
+    return frames
+}
+
+final class PeerDelegate: NSObject, NSApplicationDelegate {
+    var window: NSWindow?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let screen = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1800, height: 1169)
+        let size = CGSize(width: 800, height: 560)
+        let discord = discordFrames()
+        var origin: CGPoint?
+        // Bottom row first, then shift right; never cover a Discord window.
+        let maxX = screen.maxX - size.width - 40
+        var x = screen.minX + 40
+        while x <= maxX {
+            let candidate = CGRect(x: x, y: screen.minY + 40, width: size.width, height: size.height)
+            let topLeft = CGRect(x: candidate.minX,
+                                 y: screen.maxY - candidate.maxY,
+                                 width: candidate.width, height: candidate.height)
+            if !discord.contains(where: { $0.intersects(topLeft) }) {
+                origin = candidate.origin
+                break
+            }
+            x += 20
+        }
+        guard let origin else {
+            writeInfo(["ok": false, "pid": getpid(), "error": "no free bottom-left space away from Discord"])
+            NSApp.terminate(nil)
+            return
+        }
+        let window = NSWindow(contentRect: CGRect(origin: origin, size: size),
+                              styleMask: [.titled, .closable],
+                              backing: .buffered, defer: false)
+        window.title = "Glance Peer"
+        window.level = .normal
+        window.isReleasedWhenClosed = false
+        window.makeKeyAndOrderFront(nil)
+        self.window = window
+        NSApp.activate(ignoringOtherApps: true)
+        writeInfo([
+            "ok": true,
+            "pid": getpid(),
+            "bundle": Bundle.main.bundleIdentifier ?? "",
+            "window": window.windowNumber,
+            "frame": [origin.x, origin.y, size.width, size.height],
+            "frame_top": [origin.x, screen.maxY - (origin.y + size.height),
+                          size.width, size.height],
+            "screen_height": screen.height,
+            "discord_windows": discord.count,
+        ])
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+}
+
+let app = NSApplication.shared
+let delegate = PeerDelegate()
+app.delegate = delegate
+app.setActivationPolicy(.regular)
+app.run()

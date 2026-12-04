@@ -36,6 +36,10 @@ typedef enum {
     VP_WS_MOUSE_PER_PIXEL = 2,
 } vp_mouse_mode;
 
+// Per-pixel decision for the routing adapter: 1 = opaque/accepted, 0 = transparent, -1 =
+// no trustworthy own-window capture (the route must fail loudly rather than assume accepted).
+int vp_pixel_route_decision(int measured, unsigned char alpha);
+
 typedef struct {
     uint32_t wid;
     vp_rect frame;        // WindowServer top-left global coordinates (pixels: points here)

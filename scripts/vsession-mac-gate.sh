@@ -27,9 +27,17 @@ PRE076=${VSESSION_PRE076:-"$HOME/dev/glance-v13/e2e-pre076/dist/GlanceE2EPre076.
 CANARY_ACT=${VSESSION_CANARY_ACT:-"$HOME/dev/glance-v13/t85-canary-activation/GlanceActivationCanary.app"}
 
 case "$FIXED" in /Applications/*) echo "refusing production app path" >&2; exit 64;; esac
-for app in "$FIXED" "$CANARY027" "$PRE076" "$CANARY_ACT"; do
-    [ -d "$app" ] || { echo "missing app: $app" >&2; exit 1; }
-done
+[ -d "$FIXED" ] || { echo "missing app: $FIXED" >&2; exit 1; }
+IDENTITY="$VS/canaries/identity.json"
+canary_identity() {
+    app=$1; key=$2
+    expected_bid=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))[sys.argv[2]]["bundle_id"])' "$IDENTITY" "$key")
+    expected_hash=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))[sys.argv[2]]["sha256"])' "$IDENTITY" "$key")
+    "$ROOT/scripts/vsession-canary-identity.sh" "$app" "$expected_bid" "$expected_hash"
+}
+canary_identity "$CANARY027" canary027
+canary_identity "$PRE076" e2e_pre076
+canary_identity "$CANARY_ACT" activation
 BID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$FIXED/Contents/Info.plist")
 [ "$BID" != "com.heyimteee.glance" ] || { echo "refusing production bundle id" >&2; exit 64; }
 
@@ -54,12 +62,12 @@ run() {
 "$ROOT/scripts/vsession-hidden-consistency.sh"
 run "hidden-flow fixed" "$S" hidden-flow --app "$FIXED" --activation-debug immediate --id gate-hidden-flow
 run "reg027 fixed" "$S" reg027 --app "$FIXED" --activation-debug immediate --id gate-reg027-fixed
-run "reg027 canary" "$S" reg027 --app "$CANARY027" --activation-debug immediate --id gate-reg027-canary --expect-fail
+run "reg027 canary" "$S" reg027 --app "$CANARY027" --activation-debug immediate --id gate-reg027-canary --expect-fail=hover_opens_with_settings_behind_another_app
 run "reg076 fixed" "$S" reg076 --app "$FIXED" --activation-debug immediate --id gate-reg076-fixed
-run "reg076 canary" "$S" reg076 --app "$PRE076" --activation-debug immediate --id gate-reg076-canary --expect-fail
+run "reg076 canary" "$S" reg076 --app "$PRE076" --activation-debug immediate --id gate-reg076-canary --expect-fail=routed_click_changes_toggle
 run "menu to Settings" "$S" menu-settings --app "$FIXED" --activation-debug immediate --id gate-menu
 run "activation fixed" "$S" activation --app "$FIXED" --activation-debug immediate --id gate-act-fixed
-run "activation canary" "$S" activation --app "$CANARY_ACT" --activation-debug immediate --id gate-act-canary --expect-fail
+run "activation canary" "$S" activation --app "$CANARY_ACT" --activation-debug immediate --id gate-act-canary --expect-fail=settings_activation_grants_active,settings_becomes_key
 run "preflight" "$S" preflight --app "$FIXED" --activation-debug immediate --id gate-preflight
 
 
@@ -69,7 +77,7 @@ for i in 1 2 3; do
     run "Settings scroll fixed $i" "$S" settings-scroll --app "$FIXED" \
         --activation-debug immediate --id "gate-scroll-fixed-$i"
     run "Settings scroll canary $i" "$S" settings-scroll --app "$PRE076" \
-        --activation-debug immediate --id "gate-scroll-canary-$i" --expect-fail
+        --activation-debug immediate --id "gate-scroll-canary-$i" --expect-fail=page_scroll_moves_page
 done
 
 # Phase B: in-process Carbon Cmd+V. The dylib interposes RegisterEventHotKey, never claims the
@@ -81,10 +89,19 @@ for i in 1 2 3; do
         --activation-debug immediate --id "gate-hotkey-fixed-$i"
     run "Shelf hotkey leak canary $i" "$S" shelf-hotkey --app "$FIXED" \
         --activation-debug immediate --id "gate-hotkey-leak-$i" \
-        --env GLANCE_VHOTKEYLEAK=1 --expect-fail
+        --env GLANCE_VHOTKEYLEAK=1 --expect-fail=hotkey_released_after_reset
     run "Shelf hotkey off canary $i" "$S" shelf-hotkey --app "$FIXED" \
         --activation-debug immediate --id "gate-hotkey-off-$i" \
-        --env GLANCE_VHOTKEY=0 --expect-fail
+        --env GLANCE_VHOTKEY=0 --expect-fail=hotkey_registered_when_expanded,shelf_cmd_v_stages_private_item
+done
+
+# REG-157 negative control: one cold hover, no retry; the override-off build must fail both
+# target checks 3/3. The positive guard above and this negative are one pair.
+for i in 1 2 3; do
+    run "REG-157 override-off negative $i" "$S" gear-click-right-after-wake-negative \
+        --app "$FIXED" --activation-debug immediate --env GLANCE_VOCCLUSION=0 \
+        --expect-fail=occlusion_override_on_regions_expanded,occlusion_override_on_gear_opens \
+        --id "gate-reg157-negative-$i"
 done
 
 # REG-157 harness guard: hidden windows sit below the wallpaper, so AppKit reports the Rune

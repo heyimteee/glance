@@ -36,7 +36,7 @@ def ctl(*args, timeout=25):
 
 
 def move(x, y, steps=4):
-    ctl("move", x, y, steps)
+    ctl("move", x, y, steps, "--raw")
 
 
 def main():
@@ -44,34 +44,59 @@ def main():
         print(f"ORACLE REFUSED: HIDIdleTime {idle():.0f}s < {IDLE_MIN:.0f}s", file=sys.stderr)
         return 3
     print(f"ORACLE tier=visible idle={idle():.0f}s app={APP}")
+    def counters():
+        result = json.loads(ctl("stats").stdout.strip()).get("result", {})
+        return int(result.get("oracle_ok", 0)), int(result.get("oracle_bad", 0))
+    def phase(name, before, minimum):
+        time.sleep(0.3)
+        now = counters()
+        decisions = (now[0] + now[1]) - (before[0] + before[1])
+        print(f"ORACLE phase={name} decisions={decisions} ok={now[0]} bad={now[1]}")
+        if decisions < minimum:
+            raise SystemExit(f"ORACLE FAIL: {name} decisions {decisions} < {minimum}")
+        if now[1] != before[1]:
+            raise SystemExit(f"ORACLE FAIL: {name} added {now[1] - before[1]} mismatches")
+        return now
     start = ctl("start", "--app", str(APP), "--visible", "--id", "visible-oracle",
                 "--env", "GLANCE_VORACLE=1", "--env", "RUNE_OVERLAY_TRACE_INPUT=1")
     if start.returncode != 0:
         print(start.stdout + start.stderr, file=sys.stderr)
         return 1
     try:
-        move(900, 600, 1)
+        before = counters()
+        for x in [900, 1000, 1100, 1200, 1300]:
+            move(x, 600, 1)
+        phase("dormant", before, 5)
         move(900, 8, 20)
         time.sleep(1.5)
+        before = counters()
         for y in [0, 1, 2, 4, 10, 24, 40, 80, 150, 210, 260]:
             for x in [0, 300, 500, 560, 680, 900, 1146, 1244, 1400, 1799]:
                 move(x, y)
+        phase("hover", before, 30)
         # Real gear path, then the Settings window's own region.
-        ctl("click", 1146, 26, 10)
+        before = counters()
+        ctl("click", 1146, 26, 10, "--raw")
         time.sleep(2.0)
         for y in [670, 672, 680, 720, 800, 860, 950, 1050, 1150, 1166]:
             for x in [0, 100, 240, 500, 760, 1000, 1500, 1799]:
                 move(x, y)
+        phase("settings", before, 20)
+        before = counters()
         ctl("key", 53)
         time.sleep(0.4)
         for y in [0, 2, 4, 20, 220, 600]:
             for x in [0, 560, 900, 1244, 1799]:
                 move(x, y)
+        phase("resigned", before, 20)
         stats = json.loads(ctl("stats").stdout.strip()).get("result", {})
         ok, bad = stats.get("oracle_ok", 0), stats.get("oracle_bad", 0)
         print(f"ORACLE decisions={ok + bad} ok={ok} bad={bad}")
         if bad:
             print("ORACLE FAIL: WindowServer/model mismatches", file=sys.stderr)
+            return 1
+        if ok + bad == 0:
+            print("ORACLE FAIL: zero routing decisions", file=sys.stderr)
             return 1
         if idle() < IDLE_MIN:
             print("ORACLE ABORT: user input returned during the run", file=sys.stderr)

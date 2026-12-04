@@ -58,6 +58,18 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
                   config: [String: String] = [:], appArgs: [String] = [],
                   shelfText: String? = nil) throws -> VSSession {
     let identity = try appIdentity(appPath)
+    let allowedRoot = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("dev/glance-v13", isDirectory: true)
+        .resolvingSymlinksInPath().standardizedFileURL
+    let resolvedApp = URL(fileURLWithPath: appPath).resolvingSymlinksInPath().standardizedFileURL
+    let underAllowedRoot = resolvedApp.path == allowedRoot.path ||
+        resolvedApp.path.hasPrefix(allowedRoot.path + "/")
+    guard underAllowedRoot else {
+        throw fail("refusing app outside ~/dev/glance-v13: \(resolvedApp.path)")
+    }
+    guard identity.bundleID.hasPrefix("com.heyimteee.glance.dev") else {
+        throw fail("refusing non-dev bundle id: \(identity.bundleID)")
+    }
     let dylibURL = URL(fileURLWithPath: dylib).resolvingSymlinksInPath()
     guard FileManager.default.fileExists(atPath: dylibURL.path) else {
         throw fail("dylib missing: \(dylibURL.path)")
@@ -130,11 +142,17 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
     if environment["RUNE_OVERLAY_TRACE_INPUT"] == nil {
         environment["RUNE_OVERLAY_TRACE_INPUT"] = "1"
     }
+    // Safety switches are harness-owned: a scenario may not turn off virtual focus, the
+    // hidden window level, tracking, monitors, enforcement or the pixel rule. They can only
+    // change non-safety diagnostics (VSTATUS/VCAPTURE/VLOG/VROUTE, and explicit canaries).
+    let safetyReserved: Set<String> = [
+        "HOME", "DYLD_INSERT_LIBRARIES", "GLANCE_DATA_DIR", "GLANCE_VPOINTER_LOG",
+        "GLANCE_VPOINTER_CMD", "GLANCE_VHIDDEN", "GLANCE_VFOCUS", "GLANCE_VTRACK",
+        "GLANCE_VMONITORS", "GLANCE_VENFORCE", "GLANCE_VNOPIXEL",
+    ]
     for (key, value) in extraEnv {
         let allowed = key.hasPrefix("GLANCE_") || key == "RUNE_OVERLAY_TRACE_INPUT"
-        let reserved = ["HOME", "DYLD_INSERT_LIBRARIES", "GLANCE_DATA_DIR",
-                        "GLANCE_VPOINTER_LOG", "GLANCE_VPOINTER_CMD"].contains(key)
-        if allowed && !reserved { environment[key] = value }
+        if allowed && !safetyReserved.contains(key) { environment[key] = value }
     }
 
     let process = Process()

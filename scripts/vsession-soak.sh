@@ -1,7 +1,8 @@
 #!/bin/sh
 # Hidden-tier 100-run soak: alternate a fresh matrix (four separate sessions) with a chained
 # matrix (one session). Every run starts a fresh test app; no canaries. Hidden only, test build
-# only. Stops each session, keeps Discord front, and writes per-run JSON plus a summary.
+# only. Stops each session, keeps the front app that was present at the start, and writes
+# per-run JSON plus a summary. It never launches or activates any user app.
 #
 # Usage: scripts/vsession-soak.sh [runs]   (default 100; even runs are fresh, odd chained)
 set -eu
@@ -26,21 +27,35 @@ cleanup() {
     "$V" stop >/dev/null 2>&1 || true
 }
 trap cleanup EXIT INT TERM
+RUN_FAILURES=0
 
 focus() {
     "$HOME/dev/glance-v13/focusprobe" 2>/dev/null | tee -a "$OUT/focus.log"
 }
 
-focus >/dev/null
+START_FRONT=$("$HOME/dev/glance-v13/focusprobe" 2>/dev/null | sed -n 's/.*front=\([^ ]*\).*/\1/p' | tail -1)
+[ -n "$START_FRONT" ] || { echo "could not read the front app baseline" >&2; exit 1; }
+echo "soak front baseline=$START_FRONT" | tee -a "$OUT/progress.log"
+export VSESSION_BASELINE_FRONT="$START_FRONT"
 run_one() {
     tag=$1
     shift
     echo "--- run $tag" | tee -a "$OUT/progress.log"
-    if ! "$@" > "$OUT/$tag.txt" 2>&1; then
-        :
+    set +e
+    "$@" > "$OUT/$tag.txt" 2>&1
+    rc=$?
+    set -e
+    if [ "$rc" -ne 0 ]; then
+        RUN_FAILURES=$((RUN_FAILURES + 1))
+        echo "run $tag failed rc=$rc" | tee -a "$OUT/progress.log"
+    fi
+    if [ ! -s "$OUT/$tag.txt" ]; then
+        RUN_FAILURES=$((RUN_FAILURES + 1))
+        echo "run $tag produced empty output" | tee -a "$OUT/progress.log"
     fi
     "$V" stop >/dev/null 2>&1 || true
     if [ -s "$HOME/Library/Caches/glance-vsession/current" ]; then
+        RUN_FAILURES=$((RUN_FAILURES + 1))
         echo "run $tag left a current session" | tee -a "$OUT/progress.log"
         "$V" stop >/dev/null 2>&1 || true
     fi
@@ -61,13 +76,18 @@ for i in $(seq 1 "$RUNS"); do
     fi
     if [ $((i % 10)) -eq 0 ]; then
         focus >/dev/null
-        if ! "$HOME/dev/glance-v13/focusprobe" | grep -q "front=Discord"; then
-            echo "focus changed at run $i" | tee -a "$OUT/progress.log"
+        if ! "$HOME/dev/glance-v13/focusprobe" | grep -q "front=$START_FRONT"; then
+            echo "focus changed at run $i (baseline $START_FRONT)" | tee -a "$OUT/progress.log"
             exit 4
         fi
     fi
 done
-python3 - "$OUT" "$RUNS" <<'PY'
+focus >/dev/null
+if [ "$RUN_FAILURES" -ne 0 ]; then
+    echo "soak failed: $RUN_FAILURES run/start/output failure(s)" >&2
+    exit 1
+fi
+summary=$(python3 - "$OUT" "$RUNS" <<'PY'
 import json, sys
 from pathlib import Path
 out = Path(sys.argv[1]); runs = int(sys.argv[2])
@@ -76,6 +96,8 @@ fresh = chain = 0
 for i in range(1, runs + 1):
     files = sorted(out.glob(f"{i}-*.txt"))
     checks = 0; fails = 0; ids = []
+    if not files:
+        fails += 1; ids.append(f"{i}:no-run-files")
     for path in files:
         text = path.read_text(errors="ignore")
         at = text.find("\n{\n")
@@ -86,6 +108,8 @@ for i in range(1, runs + 1):
         except Exception as error:
             fails += 1; ids.append(f"{path.name}:unparsable:{error}"); continue
         scenarios = data.get("scenarios", [data])
+        if not scenarios:
+            fails += 1; ids.append(f"{path.name}:empty-run")
         for scenario in scenarios:
             checks += int(scenario.get("pass", 0)) + int(scenario.get("fail", 0))
             for check in scenario.get("checks", []):
@@ -107,5 +131,10 @@ print(f"SOAK runs={runs} fresh_matrices={fresh} chained={chain} checks={total_ch
 for ident, count in sorted(failed.items()):
     print(f"FLAKE_ID count={count} id={ident}")
 PY
-focus >/dev/null
+)
+echo "$summary"
+case "$summary" in
+    *"flake_runs=0"*) ;;
+    *) exit 1 ;;
+esac
 echo "soak artifacts: $OUT"

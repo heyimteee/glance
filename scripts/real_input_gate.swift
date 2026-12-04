@@ -4,10 +4,9 @@
 // Preconditions (enforced by the caller): the user is away and has allowed real input for this
 // run. This script never touches Discord, never reads the pasteboard, never requests Calendar.
 //
-// It NEVER quits or closes the user's TextEdit documents: it launches a separate scratch-only
-// TextEdit instance for its own document, closes/quits only that instance, and leaves the
-// user's TextEdit and its documents untouched. It never touches Helium, Discord or the user's
-// Glance (which must stay not running).
+// It NEVER launches or activates a user app (including TextEdit, Discord, Helium or the user's
+// Glance). It launches only the exact .dev test build and the repo-owned peer; the user's
+// TextEdit PIDs/windows are recorded read-only and verified untouched.
 
 import AppKit
 import ApplicationServices
@@ -243,8 +242,10 @@ let targetsPath = "\(dataRootEnv)/Logs/GlanceDev-targets.log"
 let env = ProcessInfo.processInfo.environment
 let devApp = env["GLANCE_REAL_INPUT_APP"] ?? "\(home)/Applications/Glance Dev.app"
 let devBundle = env["GLANCE_REAL_INPUT_BUNDLE_ID"] ?? "com.heyimteee.glance.dev"
+let peerApp = env["GLANCE_REAL_INPUT_PEER_APP"] ?? "\(home)/dev/glance-v13/t85/tools/vsession/peer/dist/GlancePeer.app"
+let peerBundle = "com.heyimteee.glance.dev.peer"
+let peerOut = "/tmp/opencode/glance-real-input-peer.json"
 let expectedBuildId = env["GLANCE_REAL_INPUT_BUILD_ID"] ?? ""
-let scratch = "/tmp/opencode/glance-real-input-scratch.txt"
 let reportPath = "/tmp/opencode/glance-real-input-report.txt"
 let runs = Int(CommandLine.arguments.dropFirst().first ?? "20") ?? 20
 
@@ -258,7 +259,8 @@ if !FileManager.default.fileExists(atPath: devApp) {
 }
 print("REAL build app=\(devApp) bundle=\(devBundle) expected_build_id=\(expectedBuildId)")
 
-var scratchPID: pid_t?
+var baselineFrontPID: pid_t?
+var peerPID: pid_t?
 var userTextEditPIDs: [pid_t] = []
 var userTextEditWindows: [String] = []
 var expectedCursor: CGPoint?
@@ -271,7 +273,6 @@ guard CGPreflightPostEventAccess() else {
 let cursor = CGEvent(source: nil)?.location ?? .zero
 print("REAL preflight post_event_access=true cursor=\(cursor.x),\(cursor.y)")
 
-let texteditWasRunning = running("com.apple.TextEdit") != nil
 let userGlanceWasRunning = running("com.heyimteee.glance") != nil
 let heliumWasRunning = running("net.imput.helium") != nil
 
@@ -298,10 +299,8 @@ func textEditWindows(_ pids: [pid_t]) -> [String] {
 }
 
 func restore() {
-    // Only our scratch-only TextEdit instance. The user's TextEdit PID(s) and windows are
-    // recorded and verified; they are never touched or quit.
-    if let pid = scratchPID, let app = NSRunningApplication(processIdentifier: pid) {
-        terminate(app, label: "scratch TextEdit")
+    if let pid = peerPID, let app = NSRunningApplication(processIdentifier: pid) {
+        terminate(app, label: "Glance peer")
     }
     if let dev = running(devBundle) {
         terminate(dev, label: "Glance Dev")
@@ -311,11 +310,13 @@ func restore() {
     let nowCursor = CGEvent(source: nil)?.location ?? .zero
     let userRunning = userTextEditPIDs.allSatisfy { appRunning($0) }
     let userWindowsAfter = textEditWindows(userTextEditPIDs)
-    let userOK = userRunning && userWindowsAfter == userTextEditWindows
+    let baselineNow = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    let baselineOK = baselineFrontPID == nil || baselineNow == baselineFrontPID
+    let userOK = userRunning && userWindowsAfter == userTextEditWindows && baselineOK
     let glance = running("com.heyimteee.glance")
     let discord = running("com.hnc.Discord")
     let helium = running("net.imput.helium")
-    print("REAL restored cursor=\(cursor.x),\(cursor.y) cursor_now=\(nowCursor.x),\(nowCursor.y) user_textedit_pids=\(userTextEditPIDs) user_running=\(userRunning) user_windows_unchanged=\(userWindowsAfter == userTextEditWindows) user_ok=\(userOK) textedit_user_running=\(running("com.apple.TextEdit") != nil) dev=\(running(devBundle) != nil) user_glance=\(glance != nil) discord=\(discord != nil) helium=\(helium != nil)")
+    print("REAL restored cursor=\(cursor.x),\(cursor.y) cursor_now=\(nowCursor.x),\(nowCursor.y) user_textedit_pids=\(userTextEditPIDs) user_running=\(userRunning) user_windows_unchanged=\(userWindowsAfter == userTextEditWindows) baseline_front_pid=\(baselineFrontPID ?? 0) baseline_now=\(baselineNow ?? 0) user_ok=\(userOK) textedit_user_running=\(running("com.apple.TextEdit") != nil) dev=\(running(devBundle) != nil) user_glance=\(glance != nil) discord=\(discord != nil) helium=\(helium != nil)")
 }
 
 defer { restore() }
@@ -403,16 +404,17 @@ func windowRect(of pid: pid_t, minHeight: Double = 30) -> CGRect? {
 }
 
 func levelTransition(targets: Targets) -> Bool {
-    guard let window = targets.window, let scratchPID else {
-        print("REAL level_guard window=\(String(describing: targets.window)) scratch=\(String(describing: scratchPID))")
+    guard let window = targets.window, let peerPID else {
+        print("REAL level_guard window=\(String(describing: targets.window)) peer=\(String(describing: peerPID))")
         return false
     }
     let before = lastLevel(in: read(logPath))
     print("REAL level_before=\(String(describing: before))")
     guard before == 3 else { return false }
-    // Click OUR scratch-only TextEdit window: Settings must resign key and drop to normal level.
-    if let te = windowRect(of: scratchPID) {
-        click(CGPoint(x: te.midX, y: te.midY))
+    // Click OUR repo-owned peer window: Settings must resign key and drop to normal level.
+    if let peer = windowRect(of: peerPID) {
+        // Click a peer area outside the bottom-left Settings panel (Settings floats at level 3).
+        click(CGPoint(x: peer.maxX - 20, y: peer.maxY - 20))
     } else {
         click(CGPoint(x: window.midX + 260, y: window.midY))
     }
@@ -420,12 +422,9 @@ func levelTransition(targets: Targets) -> Bool {
     let normal = lastLevel(in: read(logPath)) == 0
     print("REAL level_normal=\(normal) window=\(window)")
     // Click the inert top edge of Settings: it must come forward, become key and float again.
-    // Four points above the page scroll avoids every control and every open menu.
     click(CGPoint(x: window.midX, y: window.maxY - 4))
     sleepMs(350)
     let restored = lastLevel(in: read(logPath)) == 3 && read(logPath).contains("key_window=1")
-    // The handler must be live again. Toggle auto-switch (hash change), then toggle it back so
-    // the run does not drift the configured value.
     let handlerLog = logOffset(logPath)
     var handler = false
     if restored, let rect = targets.controls["auto-switch"] {
@@ -560,23 +559,35 @@ userTextEditPIDs = NSRunningApplication.runningApplications(withBundleIdentifier
 userTextEditWindows = textEditWindows(userTextEditPIDs)
 print("REAL user_textedit_pids=\(userTextEditPIDs) windows=\(userTextEditWindows)")
 
-// Launch a SEPARATE scratch-only TextEdit instance. If the user's TextEdit is closed, this is
-// the only TextEdit; if it is running, the user's instance is never touched.
-FileManager.default.createFile(atPath: scratch, contents: Data("Glance real-input scratch. Do not save.\n".utf8))
-let openScratch = Process()
-openScratch.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-openScratch.arguments = ["-n", "-a", "TextEdit", scratch]
-try? openScratch.run()
-openScratch.waitUntilExit()
-sleepMs(1400)
-if let pid = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.TextEdit").map({ $0.processIdentifier }).first(where: { !userTextEditPIDs.contains($0) }) {
-    scratchPID = pid
+baselineFrontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+print("REAL baseline_front_pid=\(baselineFrontPID ?? 0)")
+for stale in NSRunningApplication.runningApplications(withBundleIdentifier: peerBundle) {
+    terminate(stale, label: "stale peer")
 }
-guard let scratchPID, !textEditWindows([scratchPID]).isEmpty else {
-    print("REAL ABORT no_scratch_textedit_instance")
-    exit(3)
+try? FileManager.default.removeItem(atPath: peerOut)
+let peerOpen = Process()
+peerOpen.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+peerOpen.arguments = ["-n", peerApp, "--args", "--peer-out", peerOut]
+try? peerOpen.run()
+peerOpen.waitUntilExit()
+guard waitFor(6.0, { FileManager.default.fileExists(atPath: peerOut) }),
+      let peerData = try? Data(contentsOf: URL(fileURLWithPath: peerOut)),
+      let peerJSON = (try? JSONSerialization.jsonObject(with: peerData)) as? [String: Any],
+      let pidNumber = peerJSON["pid"] as? NSNumber,
+      let pid = pid_t(exactly: pidNumber.intValue), pid > 0,
+      let peerRunning = NSRunningApplication(processIdentifier: pid),
+      peerRunning.bundleIdentifier == peerBundle else {
+    print("REAL ABORT peer_launch_failed app=\(peerApp) out=\(peerOut)")
+    exit(4)
 }
-print("REAL scratch_textedit_pid=\(scratchPID) windows=\(textEditWindows([scratchPID]))")
+peerPID = pid
+peerRunning.activate(options: [.activateAllWindows])
+guard waitFor(2.0, { NSWorkspace.shared.frontmostApplication?.processIdentifier == pid &&
+                    windowRect(of: pid) != nil }) else {
+    print("REAL ABORT peer_not_frontmost pid=\(pid)")
+    exit(4)
+}
+print("REAL peer pid=\(pid) window=\(String(describing: windowRect(of: pid)))")
 
 for run in 0..<runs {
     let cold = run % 2 == 0
@@ -596,7 +607,7 @@ for run in 0..<runs {
     let initialTargets = parseTargets(read(targetsPath))
     if let status = initialTargets.status { statusRect = status }
 
-    // Abort if the cursor moved without us or the scratch instance disappeared.
+    // Abort if the cursor moved without us or the test build is no longer front.
     if let expected = expectedCursor, let now = CGEvent(source: nil)?.location {
         let dx = now.x - expected.x, dy = now.y - expected.y
         if (dx * dx + dy * dy).squareRoot() > 3 {
@@ -605,19 +616,20 @@ for run in 0..<runs {
             break
         }
     }
-    guard let scratchApp = NSRunningApplication(processIdentifier: scratchPID),
-          !textEditWindows([scratchPID]).isEmpty else {
-        report.append("REAL ABORT scratch_textedit_gone")
+    guard let peerPID, let peerRunning = NSRunningApplication(processIdentifier: peerPID),
+          let peerWindow = windowRect(of: peerPID) else {
+        report.append("REAL ABORT peer_gone")
         print(report.last!)
         break
     }
-    scratchApp.activate(options: [.activateAllWindows])
+    peerRunning.activate(options: [.activateAllWindows])
     sleepMs(350)
-    if NSWorkspace.shared.frontmostApplication?.processIdentifier != scratchPID {
-        report.append("REAL ABORT scratch_not_frontmost front=\(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "nil") pid=\(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)")
+    if NSWorkspace.shared.frontmostApplication?.processIdentifier != peerPID {
+        report.append("REAL ABORT peer_not_frontmost front_pid=\(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0) expected=\(peerPID)")
         print(report.last!)
         break
     }
+    _ = peerWindow
 
     let before = logOffset(logPath)
     let opened = menuSettings()
@@ -644,8 +656,8 @@ for run in 0..<runs {
         print(report.last!)
     }
     let frontAtStart = NSWorkspace.shared.frontmostApplication?.processIdentifier
-    if frontAtStart != scratchPID {
-        report.append("REAL ABORT user_returned front_pid=\(frontAtStart ?? 0) expected=\(scratchPID)")
+    if frontAtStart != peerPID {
+        report.append("REAL ABORT user_returned front_pid=\(frontAtStart ?? 0) expected_peer=\(peerPID)")
         print(report.last!)
         break
     }
@@ -684,7 +696,7 @@ for run in 0..<runs {
     if clicked { passClick += 1 }
     if row2 { passRow2 += 1 }
     if row0 { passRow0 += 1 }
-    frontOK = frontOK && NSWorkspace.shared.frontmostApplication?.processIdentifier == scratchPID
+    frontOK = frontOK && NSWorkspace.shared.frontmostApplication?.processIdentifier == peerPID
 
     // Re-read after row 0 attached General: the control rects are written per attach.
     let rawTargets = read(targetsPath)
@@ -773,7 +785,7 @@ for run in 0..<runs {
 
     let levelOK = levelTransition(targets: targets)
     if levelOK { passLevel += 1 }
-    frontOK = frontOK && NSWorkspace.shared.frontmostApplication?.processIdentifier == scratchPID
+    frontOK = frontOK && NSWorkspace.shared.frontmostApplication?.processIdentifier == peerPID
 
     let escLog = logOffset(logPath)
     key(53) // Esc

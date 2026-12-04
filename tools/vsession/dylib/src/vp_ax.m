@@ -41,6 +41,10 @@ static void vp_ax_walk(NSView *view, NSWindow *window, NSMutableArray *out, NSIn
             entry[@"enabled"] = @(control.isEnabled);
             entry[@"control_value"] = @(control.intValue);
         }
+        if ([view respondsToSelector:@selector(isHovered)]) {
+            BOOL hovered = ((BOOL (*)(id, SEL))objc_msgSend)(view, @selector(isHovered));
+            entry[@"hovered"] = @(hovered);
+        }
         [out addObject:entry];
     }
     for (NSView *child in view.subviews) vp_ax_walk(child, window, out, depth + 1);
@@ -163,6 +167,10 @@ NSDictionary *vp_ax_find(NSString *needle) {
     if ([view isKindOfClass:[NSControl class]]) {
         result[@"control_value"] = @(((NSControl *)view).intValue);
         result[@"enabled"] = @(((NSControl *)view).isEnabled);
+    }
+    if ([view respondsToSelector:@selector(isHovered)]) {
+        BOOL hovered = ((BOOL (*)(id, SEL))objc_msgSend)(view, @selector(isHovered));
+        result[@"hovered"] = @(hovered);
     }
     return result;
 }

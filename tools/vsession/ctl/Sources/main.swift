@@ -115,6 +115,7 @@ func runCLI() throws {
         let driver = VSDriver(session: session)
         let point = try parsePoint(rest, 0)
         let steps = rest.count > 2 ? Int(rest[2]) ?? 1 : 1
+        if flag(rest, "--raw") { driver.routeMode = .raw }
         printJSON(try driver.move(to: point, steps: steps))
 
     case "click", "rightclick":
@@ -123,6 +124,7 @@ func runCLI() throws {
         let point = try parsePoint(rest, 0)
         let steps = rest.count > 2 && Int(rest[2]) != nil ? Int(rest[2])! : 1
         let clicks = flag(rest, "--double") ? 2 : 1
+        if flag(rest, "--raw") { driver.routeMode = .raw }
         printJSON(try driver.click(point, steps: steps, right: command == "rightclick",
                                    clicks: clicks, skipMove: flag(rest, "--still")))
 
@@ -148,6 +150,7 @@ func runCLI() throws {
         guard rest.count >= 2, let dx = Int32(rest[0]), let dy = Int32(rest[1]) else {
             throw fail("scroll needs dx dy")
         }
+        if flag(rest, "--raw") { driver.routeMode = .raw }
         var point: CGPoint?
         if let at = option(rest, "--at") {
             let parts = at.split(separator: ",").compactMap { Double($0) }

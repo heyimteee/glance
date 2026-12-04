@@ -242,7 +242,7 @@ final class VSDriver {
                                   units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx,
                                   wheel3: 0) else { return ["ok": false] }
         event.location = target
-        if session.hidden {
+        if session.hidden || routeMode == .raw {
             event.setIntegerValueField(.eventSourceUserData, value: VSEventTag.raw)
             event.postToPid(session.pid)
         } else if let route = route(target), route.pid == session.pid {

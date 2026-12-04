@@ -164,7 +164,7 @@ Evidence: Mac `~/dev/glance-v13/cert-logs/`, `cert-gate-out.log`, `cert-final.lo
 > 78-92 ms, row click 42-50 ms. Evidence: `docs/gate-settings-switch-final.txt`,
 > `docs/gate-settings-smoke5.txt`, `docs/gate-settings-noninput-final.txt`.
 > The gate is `scripts/gate-settings.sh` (real `com.heyimteee.glance.dev.gate` bundle via
-LaunchServices, TextEdit frontmost, real status-menu open with no pre-activation, real clicks
+LaunchServices, repo-owned peer frontmost, real status-menu open with no pre-activation, real clicks
 through `NSApplication`). It is red on `97e6ae7` (`docs/gate-settings-red-1.3.2.txt`) and this
 document records the redesign's current numbers (`docs/gate-settings-redesign.txt`).
 
@@ -380,7 +380,7 @@ main=false` line and idle <= 0.1 % per pane.
 
 ## Latency slice — targets 2/3 (signpost attribution, shell measurement)
 
-Measured on the release `.dev.gate` bundle with TextEdit frontmost, real status-menu open and
+Measured on the release `.dev.gate` bundle with the repo-owned peer frontmost, real status-menu open and
 real NSEvent delivery. The gate's main-thread tick is now **1 ms** (was 8 ms) and every stage /
 sub-span records a `GATE trace` mark, so a gap >8 ms is a real block rather than timer
 coalescing. Raw evidence: `docs/gate-latency-final.txt` (never), `docs/gate-shell.txt` (launch) and

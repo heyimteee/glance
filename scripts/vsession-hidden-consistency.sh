@@ -55,7 +55,7 @@ PY
 }
 
 capture all
-capture minimal --env GLANCE_VFOCUS=0 --env GLANCE_VTRACK=0 --env GLANCE_VSTATUS=0 --env GLANCE_VCAPTURE=0 \
+capture minimal --env GLANCE_VSTATUS=0 --env GLANCE_VCAPTURE=0 \
     --env GLANCE_VLOG=0 --env GLANCE_VROUTE=0
 
 fail=0

@@ -1,0 +1,21 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.10s
+     Running tests/regression_guards.rs (/home/tristan/dev/glance-target-v13-t85/debug/build/glance-core/c1b446aa95e94e55/out/regression_guards-c1b446aa95e94e55)
+
+running 1 test
+test reg_170_scripts_never_launch_or_activate_other_apps ... FAILED
+
+failures:
+
+---- reg_170_scripts_never_launch_or_activate_other_apps stdout ----
+
+thread 'reg_170_scripts_never_launch_or_activate_other_apps' (2990993) panicked at crates/glance-core/tests/regression_guards.rs:126:17:
+/tmp/opencode/killed-idle-loop.sh:5: open -a/-b:     open -a Discord
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    reg_170_scripts_never_launch_or_activate_other_apps
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 29 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p glance-core --test regression_guards`

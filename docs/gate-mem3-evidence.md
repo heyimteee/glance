@@ -7,7 +7,7 @@
 > every later sample. The close/growth numbers here remain valid.
 
 Measured on `com.heyimteee.glance.dev.gate` (release, ad-hoc), opened through the real status
-menu with TextEdit frontmost, all panes visited, idle CPU measured, then 10 s settled on
+menu with the repo-owned peer frontmost, all panes visited, idle CPU measured, then 10 s settled on
 General before the open reading. Three open/close cycles, 12 s settle per closed cycle.
 Host: MacBook Pro (macOS 27.2.1, 26B131). Gate: `scripts/gate-settings.sh`.
 

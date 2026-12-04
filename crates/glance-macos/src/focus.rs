@@ -122,8 +122,8 @@ mod imp {
         true
     }
 
-    /// Activates another app by bundle id from the main thread (gate setup: put TextEdit in
-    /// front before opening Settings). Never used by product code.
+    /// Activates the repo-owned peer by bundle id from the main thread (gate setup: put the
+    /// test peer in front before opening Settings). Never used by product code.
     pub fn activate_bundle(bundle_id: &str) -> bool {
         let Some(mtm) = MainThreadMarker::new() else {
             return false;

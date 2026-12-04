@@ -78,24 +78,58 @@ vp_mouse_mode vp_window_mouse_mode(NSWindow *window) {
     return VP_WS_MOUSE_PER_PIXEL;
 }
 
-BOOL vp_pixel_takes_mouse(NSWindow *window, CGPoint topLeftPoint) {
-    if (window.isOpaque) return YES;
+static int vp_view_cache_alpha(NSWindow *window, CGPoint topLeftPoint) {
+    NSView *view = window.contentView;
+    if (!view) return -1;
+    CGFloat height = NSScreen.screens.firstObject.frame.size.height;
+    NSPoint screen = NSMakePoint(topLeftPoint.x, height - topLeftPoint.y);
+    NSPoint local = [view convertPoint:screen fromView:nil];
+    if (!NSPointInRect(local, view.bounds)) return -1;
+    NSBitmapImageRep *rep = [view bitmapImageRepForCachingDisplayInRect:view.bounds];
+    if (!rep) return -1;
+    [view cacheDisplayInRect:view.bounds toBitmapImageRep:rep];
+    CGFloat sx = rep.pixelsWide / MAX(view.bounds.size.width, 1.0);
+    CGFloat sy = rep.pixelsHigh / MAX(view.bounds.size.height, 1.0);
+    CGFloat localY = view.isFlipped ? local.y : view.bounds.size.height - local.y;
+    NSInteger px = (NSInteger)floor(local.x * sx);
+    NSInteger py = (NSInteger)floor(localY * sy);
+    if (px < 0 || py < 0 || px >= rep.pixelsWide || py >= rep.pixelsHigh) return -1;
+    NSColor *color = [rep colorAtX:px y:py];
+    if (!color) return -1;
+    NSColor *rgb = [color colorUsingColorSpace:[NSColorSpace deviceRGBColorSpace]];
+    if (!rgb) return -1;
+    return vp_pixel_route_decision(1, (unsigned char)(rgb.alphaComponent * 255.0));
+}
+
+int vp_pixel_takes_mouse(NSWindow *window, CGPoint topLeftPoint) {
+    if (window.isOpaque) return 1;
     CGImageRef image = CGWindowListCreateImage(
         CGRectMake(floor(topLeftPoint.x), floor(topLeftPoint.y), 1, 1),
         kCGWindowListOptionIncludingWindow, (CGWindowID)window.windowNumber,
         kCGWindowImageBoundsIgnoreFraming);
-    if (!image) return YES;
+    if (!image) {
+        // Hidden windows below the wallpaper are absent from the WindowServer image API. The
+        // app's own view cache still has the pixels (the Settings capture proved it); if even
+        // that is unavailable, the route must fail, not assume the pixel is opaque.
+        int cached = vp_view_cache_alpha(window, topLeftPoint);
+        vp_log_event(@"pixel_route_source", @{ @"source": @"view_cache", @"decision": @(cached) });
+        return cached;
+    }
     uint8_t pixel[4] = { 0 };
-    CGContextRef context = CGBitmapContextCreate(pixel, 1, 1, 8, 4, CGColorSpaceCreateDeviceRGB(),
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGContextRef context = CGBitmapContextCreate(pixel, 1, 1, 8, 4, space,
                                                   (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
     if (!context) {
+        CGColorSpaceRelease(space);
         CGImageRelease(image);
-        return YES;
+        vp_log_event(@"pixel_route_unavailable", @{ @"reason": @"context" });
+        return -1;
     }
     CGContextDrawImage(context, CGRectMake(0, 0, 1, 1), image);
     CGContextRelease(context);
+    CGColorSpaceRelease(space);
     CGImageRelease(image);
-    return pixel[3] != 0;
+    return vp_pixel_route_decision(1, pixel[3]);
 }
 
 BOOL vp_window_is_onscreen(NSWindow *window) {
@@ -182,18 +216,33 @@ NSWindow *vp_route_at(NSPoint appKitPoint, NSString **reason) {
     vp_ws_answer_at(point, &ws);
     vp_candidate *candidates = NULL;
     uint32_t *wids = NULL;
+    BOOL pixelUnavailable = NO;
     size_t count = vp_collect_candidates(&candidates, &wids);
     for (size_t i = 0; i < count; i++) {
-        if (candidates[i].mouse_mode == VP_WS_MOUSE_PER_PIXEL && gVP.pixel_rule) {
+        // Pixel alpha only matters for a candidate that contains the point; measuring every
+        // per-pixel window would turn an unrelated below-wallpaper window with no capture into
+        // a false route failure.
+        if (candidates[i].mouse_mode == VP_WS_MOUSE_PER_PIXEL && gVP.pixel_rule &&
+            vp_route_contains(&candidates[i], (vp_point){ point.x, point.y })) {
             NSWindow *window = [NSApp windowWithWindowNumber:wids[i]];
-            candidates[i].pixel_alpha_hit =
-                window && vp_pixel_takes_mouse(window, point) ? 1 : 0;
+            int decision = window ? vp_pixel_takes_mouse(window, point) : -1;
+            if (decision < 0) {
+                pixelUnavailable = YES;
+                candidates[i].pixel_alpha_hit = 0;
+                vp_log_event(@"pixel_route_unavailable", @{ @"window": @(wids[i]) });
+            } else {
+                candidates[i].pixel_alpha_hit = decision ? 1 : 0;
+            }
         }
     }
     vp_focus_state focus = { gVP.other_front };
     vp_route_decision decision =
         vp_route_decide(candidates, count, (vp_point){ point.x, point.y }, gVP.pixel_rule, &ws,
                         focus, getpid());
+    if (pixelUnavailable) {
+        if (reason) *reason = @"pixel_unavailable";
+        return nil;
+    }
     NSWindow *target = nil;
     if (decision.kind == VP_ROUTE_OURS && decision.candidate_index >= 0) {
         target = [NSApp windowWithWindowNumber:wids[decision.candidate_index]];

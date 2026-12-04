@@ -25,8 +25,7 @@ V = Path(os.environ.get("VSESSION_CTL", ROOT / "tools/vsession/build/vsessionctl
 APP = Path(os.environ.get("VSESSION_FIXED", Path.home() / "dev/glance-v13/t84/dist/Glance.app"))
 CURRENT = Path.home() / "Library/Caches/glance-vsession/current"
 MIN_ENV = [
-    "GLANCE_VFOCUS=0", "GLANCE_VTRACK=0", "GLANCE_VSTATUS=0",
-    "GLANCE_VCAPTURE=0", "GLANCE_VLOG=0", "GLANCE_VROUTE=0",
+    "GLANCE_VSTATUS=0", "GLANCE_VCAPTURE=0", "GLANCE_VLOG=0", "GLANCE_VROUTE=0",
 ]
 TRACE_ENV = ["RUNE_OVERLAY_TRACE_INPUT=1", "GLANCE_WAKE_TRACE=1"]
 IDLE_MIN = 600.0

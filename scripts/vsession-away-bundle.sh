@@ -2,8 +2,9 @@
 # Away-window bundle (one command, <=25 min): visible oracle, visible-vs-hidden fidelity,
 # real-cursor calibration of core paths, REG-154 on 453e07b, and hidden-vs-visible perf/memory.
 #
-# Preconditions enforced below: HIDIdleTime > 600 s, Discord frontmost, no current session,
-# test app only, no production bundle. The visible and real runs are AWAY ONLY.
+# Preconditions enforced below: HIDIdleTime > 600 s, no current session, test app only, no
+# production bundle. The visible and real runs are AWAY ONLY. The front app is recorded, never
+# steered; only the repo test build and repo peer are activated.
 #
 # Env overrides:
 #   VSESSION_FIXED       fixed test app (default ~/dev/glance-v13/t84/dist/Glance.app)
@@ -17,6 +18,7 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 V=${VSESSION_CTL:-"$ROOT/tools/vsession/build/vsessionctl"}
 S=${VSESSION_SCENARIO:-"$ROOT/tools/vsession/build/vsession-scenario"}
 FIXED=${VSESSION_FIXED:-"$HOME/dev/glance-v13/t84/dist/Glance.app"}
+PEER=${GLANCE_PEER_APP:-"$ROOT/tools/vsession/peer/dist/GlancePeer.app"}
 RUNS=${GLANCE_AWAY_RUNS:-10}
 REG154_RUNS=${GLANCE_AWAY_REG154_RUNS:-6}
 STAMP=$(date +%Y%m%dT%H%M%S)
@@ -46,37 +48,63 @@ if pgrep -f "/Applications/Glance.app/Contents/MacOS/Glance" >/dev/null 2>&1; th
     echo "ABORT: the user's production Glance is running" | tee -a "$LOG"; exit 1
 fi
 "$HOME/dev/glance-v13/focusprobe" | tee -a "$LOG"
-"$HOME/dev/glance-v13/focusprobe" | grep -q "front=Discord" || {
-    echo "ABORT: Discord is not frontmost" | tee -a "$LOG"; exit 1; }
 
-stamp "1/6 visible routing oracle"
+stamp "1/7 visible routing oracle"
 python3 "$ROOT/scripts/vsession-visible-oracle.py" > "$OUT/oracle.txt" 2>&1 || {
     cat "$OUT/oracle.txt" | tee -a "$LOG"; exit 1; }
 tail -2 "$OUT/oracle.txt" | tee -a "$LOG"
 
-stamp "2/6 visible reference vs hidden fidelity"
+stamp "2/7 peer otherFront tie model"
+"$ROOT/tools/vsession/peer/build.sh" >/dev/null
+GLANCE_PEER_APP="$PEER" VSESSION_CTL="$V" VSESSION_FIXED="$FIXED" \
+    python3 "$ROOT/scripts/vsession-peer-tie.py" > "$OUT/peer-tie.txt" 2>&1 || {
+    cat "$OUT/peer-tie.txt" | tee -a "$LOG"; exit 1; }
+tail -2 "$OUT/peer-tie.txt" | tee -a "$LOG"
+
+stamp "3/7 visible reference vs hidden fidelity"
 "$ROOT/scripts/vsession-fidelity.sh" > "$OUT/fidelity.txt" 2>&1 || {
     cat "$OUT/fidelity.txt" | tee -a "$LOG"; exit 1; }
 tail -12 "$OUT/fidelity.txt" | tee -a "$LOG"
 
-stamp "3/6 hidden chained matrix (functional reference for the real runs)"
+stamp "4/7 hidden chained matrix (functional reference for the real runs)"
 "$S" chain --app "$FIXED" --activation-debug immediate --id "away-hidden-chain" \
     > "$OUT/hidden-chain.json" 2>&1 || true
 grep -E '"pass" :|"fail" :' "$OUT/hidden-chain.json" | tail -4 | tee -a "$LOG"
 
-stamp "4/6 real-cursor current build ($RUNS runs)"
+stamp "5/7 real-cursor current build ($RUNS runs)"
 GATE="$OUT/real-input-gate"
 xcrun swiftc -O "$ROOT/scripts/real_input_gate.swift" -o "$GATE" 2>"$OUT/swiftc.log"
 DATA="$OUT/current-data"; mkdir -p "$DATA"
 BIN="$FIXED/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$FIXED/Contents/Info.plist")"
 BUILD_ID=$(shasum -a 256 "$BIN" | awk '{print $1}')
 env GLANCE_DATA_DIR="$DATA" GLANCE_REAL_INPUT_APP="$FIXED" \
+    GLANCE_REAL_INPUT_PEER_APP="$PEER" \
     GLANCE_REAL_INPUT_BUNDLE_ID="$BID" GLANCE_REAL_INPUT_BUILD_ID="$BUILD_ID" \
     "$GATE" "$RUNS" > "$OUT/real-current.txt" 2>&1 || CURRENT_RC=$?
 cp /tmp/opencode/glance-real-input-report.txt "$OUT/real-current-report.txt" 2>/dev/null || true
 grep "REAL_SUMMARY" "$OUT/real-current.txt" | tee -a "$LOG" || true
+if [ "$CURRENT_RC" -ne 0 ]; then
+    echo "ABORT: current real-cursor gate exited $CURRENT_RC" | tee -a "$LOG"
+    exit 1
+fi
+python3 - "$OUT/real-current-report.txt" <<'PY'
+import re, sys
+text = open(sys.argv[1], errors="ignore").read()
+match = re.search(r"REAL restored cursor=([-\d.]+),([-\d.]+) cursor_now=([-\d.]+),([-\d.]+).*?"
+                  r"user_windows_unchanged=(true|false) user_ok=(true|false)", text)
+if not match:
+    print("ABORT: current real-cursor report lacks cursor/user check", file=sys.stderr)
+    raise SystemExit(1)
+if match.group(1, 2) != match.group(3, 4):
+    print("ABORT: real cursor was not restored", file=sys.stderr)
+    raise SystemExit(1)
+if match.group(5) != "true" or match.group(6) != "true":
+    print("ABORT: user windows changed or user_ok=false", file=sys.stderr)
+    raise SystemExit(1)
+print("CURRENT real-cursor cursor/user checks PASS")
+PY
 
-stamp "5/6 REG-154 real cold-open click on 453e07b"
+stamp "6/7 REG-154 real cold-open click on 453e07b"
 OLD_APP=${GLANCE_453E07B_APP:-}
 OLD_BID=${GLANCE_453E07B_BID:-com.heyimteee.glance.dev}
 if [ -z "$OLD_APP" ]; then
@@ -94,6 +122,7 @@ if [ -d "$OLD_APP" ]; then
     OLD_ID=$(shasum -a 256 "$OLD_BIN" | awk '{print $1}')
     OLD_DATA="$OUT/reg154-data"; mkdir -p "$OLD_DATA"
     env GLANCE_DATA_DIR="$OLD_DATA" GLANCE_REAL_INPUT_APP="$OLD_APP" \
+        GLANCE_REAL_INPUT_PEER_APP="$PEER" \
         GLANCE_REAL_INPUT_BUNDLE_ID="$OLD_BID" GLANCE_REAL_INPUT_BUILD_ID="$OLD_ID" \
         "$GATE" "$REG154_RUNS" > "$OUT/real-reg154.txt" 2>&1 || REG154_RC=$?
     cp /tmp/opencode/glance-real-input-report.txt "$OUT/real-reg154-report.txt" 2>/dev/null || true
@@ -118,7 +147,7 @@ else
     exit 1
 fi
 
-stamp "6/6 real-vs-virtual step comparison + perf/memory"
+stamp "7/7 real-vs-virtual step comparison + perf/memory"
 python3 - "$OUT" <<'PY'
 import json, re, sys
 from pathlib import Path

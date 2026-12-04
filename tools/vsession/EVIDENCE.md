@@ -21,9 +21,9 @@ has the panel above the wallpaper, so it is not occluded and the same spring com
   `gear_opens_settings_right_after_wake`).
 - `GLANCE_VOCCLUSION=1` (override only the reported state): `occlusion=1`; the spring runs
   `[[145.98,...]]` at 570 ms → `[[20.0,0,660.0,190.0]]` at 1.47 s; the gear is drawn by 1000 ms;
-  `gear-click-right-after-wake` **4/4 ×3**, Settings opens 3/3.
+  `gear-click-right-after-wake` **6/6**, Settings opens 3/3.
 - Same binary, same hidden level, same virtual cursor; only the AppKit occlusion answer changes.
-  Minimal-hook mode (`VFOCUS/VTRACK/VSTATUS/VCAPTURE/VLOG/VROUTE=0`) with the real occlusion
+  Minimal-hook mode (`VSTATUS/VCAPTURE/VLOG/VROUTE=0`; focus/tracking stay on) with the real occlusion
   (`GLANCE_VOCCLUSION=0`) still shows the compact stall (5/5), so the other dylib hooks are not
   the cause; the REG-156 fidelity guard with the override on passes all-vs-minimal.
 
@@ -77,15 +77,15 @@ the draw, not the cursor.
 No failing Glance-core/Rune headless test exists because the product renderer is correct:
 `crates/glance-ui/tests/notch_shell.rs:225-226` expands and asserts the full `[20,0,660,190]` region
 after the spring and passes. The failing seam is the harness window level/occlusion; the guard is
-`gear-click-right-after-wake` (4/4 default; 2/4 with `GLANCE_VOCCLUSION=0`).
+`gear-click-right-after-wake` (6/6 default; the override-off negative fails both target checks 3/3).
 
 ## Fix / guard
 
 `vp_hidden.m` now overrides `occlusionState` for hidden sessions (`GLANCE_VOCCLUSION=0` reproduces).
 The blanket 4.5 s settle is removed; scenarios wait only for the grow spring a real user sees
-(≤2 s) before the gear click. With the override: hidden-flow **14/14**, reg027 **6/6**, reg076
-**4/4**, menu-settings **6/6**, activation **5/5**; the chain hidden→reg027→reg076→menu
-**30/30**; REG-157 **4/4 ×3**. `scripts/vsession-mac-gate.sh` PASS; raw gate log
+(≤2 s) before the gear click. With the override: hidden-flow **17/17**, reg027 **8/8**, reg076
+**6/6**, menu-settings **9/9**, activation **7/7**; the chain hidden→reg027→reg076→menu
+**40/40**; REG-157 positive **6/6** and override-off negative **3/3 ×3**. `scripts/vsession-mac-gate.sh` PASS; raw gate log
 `evidence/gate-reg157-2026-12-04.txt`, chain `evidence/chain-30-2026-12-04.txt`. This is a harness
 fidelity fix, not a product change; v1.3.3 is not blocked.
 
@@ -113,9 +113,9 @@ visible/real tier; hidden keeps functional parity. Raw: `evidence/hidden-timing-
 
 - **Scroll:** `settings-scroll` is in the gate. The Memory pane overflows **115 pt** at the
   default 720×500 window; the routed wheel event hits the page shell and its clip offset changes
-  **0→4 pt**. Fixed **7/7 ×3**; the REG-076 placeholder-canary fails `page_scroll_moves_page`
-  **4 checks ×3**. The could-not-move result is gone (the `NSEvent` is delivered to the routed
-  window; postToPid lost the scroll window number).
+  **0→4 pt**. Fixed **9/9 ×3** (7 checks + 2 safety); the REG-076 placeholder-canary fails
+  `page_scroll_moves_page` **8/9 ×3**. The could-not-move result is gone (the `NSEvent` is
+  delivered to the routed window; postToPid lost the scroll window number).
 - **Right-click/context menu:** Settings and the notch have no right-click handler; the Shelf
   tile has a Rune `PopupMenu` on secondary press. A seeded Shelf item's right-click reaches the
   panel (`buttons=2`) but does not open the popup or change the item. Real-tier-only; the nuance
@@ -127,8 +127,9 @@ visible/real tier; hidden keeps functional parity. Raw: `evidence/hidden-timing-
 - **Global hotkey:** faithful hidden emulation. `vp_hotkey.m` interposes
   `RegisterEventHotKey`/`UnregisterEventHotKey` (never calls real Carbon), records target/id, and
   delivers `kEventHotKeyPressed/Released` for a tagged matching key; a private pasteboard stages
-  the Shelf item. Fixed **6/6 ×3**; leak canary **5/6 ×3** (`hotkey_released_after_reset` fails,
-  REG-047 class); not-registered canary **4/6 ×3**. Real Carbon registration remains real-tier.
+  the Shelf item. Fixed **8/8 ×3** (6 checks + 2 safety); leak canary **7/8 ×3**
+  (`hotkey_released_after_reset` fails, REG-047 class); not-registered canary **6/8 ×3**. Real
+  Carbon registration remains real-tier.
 
 ## (C) 100-run hidden soak
 
@@ -136,11 +137,28 @@ visible/real tier; hidden keeps functional parity. Raw: `evidence/hidden-timing-
 matrices (one session), 30 checks each. Result: **100 runs (50 fresh + 50 chained), 3,000
 checks, 0 flakes**. Raw: `tools/vsession/evidence/soak-100-2026-12-04.txt`.
 
-Release-gate soak-lite (`VSESSION_SOAK_MODE=chained`, 10 chained): **300 checks, 0 flakes**;
-raw `tools/vsession/evidence/soak-lite-10-2026-12-04.txt`. The hidden gate now includes the
-scroll/hotkey 3× fixed + canaries and PASSes (14/14, 6/6, 4/4, 6/6, 5/5, scroll 7/7 ×3, hotkey
-6/6 ×3, canaries expected-fail, preflight, REG-157 4/4); raw
-`tools/vsession/evidence/gate-hidden-tier-2026-12-04.txt`.
+Release-gate soak-lite (`VSESSION_SOAK_MODE=chained`, 10 chained): **400 checks, 0 flakes**;
+raw `tools/vsession/evidence/soak-lite-10-2026-12-04.txt`. The independent-review hidden gate
+(adds sidebar hover, status semantics, settings identity and per-scenario safety) PASSes:
+hidden-flow **17/17**, reg027 **8/8** (+canary 7/8), reg076 **6/6** (+5/6), menu **9/9**,
+activation **7/7** (+canary 5/7), preflight **5/5**, scroll **9/9 ×3** (+canary 8/9 ×3),
+hotkey **8/8 ×3** (+leak 7/8, off 6/8 ×3), REG-157 positive **6/6** and override-off negative
+**3/3**, canary identity 3/3; raw `tools/vsession/evidence/gate-review-2026-12-04.txt`.
+
+## (F) Independent-review P1 fixes (REG-158…170)
+
+The review suite is `tools/vsession/tests/run-harness-tests.sh`: **12 Mac tests** (safety env/app,
+visible tier, soak exit, expect-fail targets, canary identity, REG-157 negative, pixel route,
+monitor wrapper, scenario paths/safety, canary builder, away bundle, CF/ADR) plus the
+`reg_158`/`reg_170` Rust guards. They were **red 13/13** on 32c1ea0 (12 Mac tests plus the tier guard) and are **green
+12/12** on the Mac checkout; `cargo test -p glance-core --test regression_guards` is **30/30**
+including `reg_158` and `reg_170` in the full tree.
+`docs/regressions.md` now has **136** entries (REG-158…170), each with a tier and an executable
+release-gate step. `reg_170` scans `scripts` and `tools/vsession` and rejects any harness
+launch/activation of another app; the killed idle loop is the red fixture (raw
+`tools/vsession/evidence/reg170-killed-loop-red.txt`). The away bundle
+now refuses a nonzero current real-cursor gate and parses the cursor/user-window report; the
+canary gate verifies bundle id + binary hash.
 
 ## (E) Release-gate tiers
 
@@ -148,7 +166,7 @@ scroll/hotkey 3× fixed + canaries and PASSes (14/14, 6/6, 4/4, 6/6, 5/5, scroll
 `--final` additionally runs the away bundle (visible oracle/fidelity, real cursor, REG-154,
 perf/RSS). Every `docs/regressions.md` row has a Tier (`headless`, `hidden`, `visible`,
 `real-cursor`, `real-display-perf`); `regression_guards.rs` rejects unknown/empty tiers and
-requires each tier to have a named release-gate step. 123 rows updated; reg_000 PASS.
+requires each tier to have a named release-gate step. 135 rows updated; reg_000 PASS.
 
 ## (D) Away-window bundle
 

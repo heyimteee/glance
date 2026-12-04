@@ -19,7 +19,7 @@ int vp_lowest_wallpaper_layer(void);
 vp_mouse_mode vp_window_mouse_mode(NSWindow *window);
 
 // Per-pixel alpha at a top-left point from the app's own capture (no permission needed).
-BOOL vp_pixel_takes_mouse(NSWindow *window, CGPoint topLeftPoint);
+int vp_pixel_takes_mouse(NSWindow *window, CGPoint topLeftPoint);
 
 // Decide where an event at an AppKit screen point goes. Returns the target window or nil.
 NSWindow *vp_route_at(NSPoint appKitPoint, NSString **reason);

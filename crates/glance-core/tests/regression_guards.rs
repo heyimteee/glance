@@ -9,6 +9,55 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+/// True when a line is an actual shell step, not a comment. The tier map must be enforced by
+/// executable gate code, not by prose that a reviewer can satisfy by editing a comment.
+fn active_line(source: &str, needle: &str) -> bool {
+    source
+        .lines()
+        .any(|line| !line.trim_start().starts_with('#') && line.contains(needle))
+}
+
+/// The absolute safety rule: harness code may launch/activate only our repo-owned test peer.
+/// `open -W <test build>` is allowed because it launches the exact app path, but `open -a/-b`
+/// is never allowed (it selects an app by name, including Discord). Self-activation via NSApp
+/// and activation of the repo-owned peer variable are the only `.activate(` exceptions.
+fn repo_peer_target(line: &str) -> bool {
+    line.contains("peerRunning") || line.contains("peerApp")
+}
+
+fn app_activation_violation(line: &str) -> Option<&'static str> {
+    let line = line.trim_start();
+    if line.starts_with('#') || line.starts_with("//") {
+        return None;
+    }
+    if line.contains("open -a") || line.contains("open -b") {
+        return Some("open -a/-b");
+    }
+    if line.contains("osascript") &&
+        (line.contains("activate") || line.contains("tell application")) {
+        return Some("osascript app activation");
+    }
+    if line.contains("NSWorkspace") &&
+        (line.contains(".open") || line.contains(".launch") ||
+         line.contains("openApplication") || line.contains("launchApplication")) {
+        return Some("NSWorkspace open/launch");
+    }
+    if line.contains(".activate(") &&
+        !line.contains("NSApp.") && !line.contains("NSApplication.shared") &&
+        !repo_peer_target(line) {
+        return Some("activate non-test app");
+    }
+    None
+}
+
+fn activation_files() -> Vec<PathBuf> {
+    let root = workspace_root();
+    let mut files = Vec::new();
+    walk(&root.join("scripts"), &["sh", "swift", "py"], &mut files);
+    walk(&root.join("tools/vsession"), &["sh", "swift", "m", "c", "py"], &mut files);
+    files
+}
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .ancestors()
@@ -44,13 +93,63 @@ fn source_corpus() -> String {
     let root = workspace_root();
     let mut files = Vec::new();
     walk(&root.join("crates"), &["rs"], &mut files);
-    walk(&root.join("scripts"), &["sh", "swift"], &mut files);
+    walk(&root.join("scripts"), &["sh", "swift", "py"], &mut files);
+    walk(&root.join("tools/vsession"), &["sh", "swift", "m", "c", "py"], &mut files);
     let mut corpus = String::new();
     for file in files {
         corpus.push_str(&std::fs::read_to_string(file).unwrap_or_default());
         corpus.push('\n');
     }
     corpus
+}
+
+// REG-170: no harness script may launch/activate another app. The killed idle loop is a
+// fixture in the test; a real repository file with the same text fails the scan.
+#[test]
+fn reg_170_scripts_never_launch_or_activate_other_apps() {
+    let killed = "while :; do\n  open -a Discord\n  sleep 30\ndone";
+    let detected: Vec<_> = killed.lines().filter_map(app_activation_violation).collect();
+    assert_eq!(detected.len(), 1, "the killed idle loop must be rejected");
+    for forbidden in [
+        "open -b com.apple.Safari",
+        "osascript -e 'tell application \"Discord\" to activate'",
+        "NSWorkspace.shared.open(url)",
+        "otherApp.activate(options: [])",
+    ] {
+        assert!(app_activation_violation(forbidden).is_some(), "missed: {forbidden}");
+    }
+    let peer_plist = read("tools/vsession/peer/Info.plist");
+    assert!(peer_plist.contains("com.heyimteee.glance.dev.peer"));
+    let peer_build = read("tools/vsession/peer/build.sh");
+    assert!(peer_build.contains("dist/GlancePeer.app"));
+    assert!(peer_build.contains("codesign --force --sign -"));
+
+    if let Ok(path) = std::env::var("REG170_EXTRA") {
+        let source = std::fs::read_to_string(&path).expect("read REG170_EXTRA");
+        for (number, line) in source.lines().enumerate() {
+            if let Some(reason) = app_activation_violation(line) {
+                panic!("{}:{}: {}: {line}", path, number + 1, reason);
+            }
+        }
+    }
+    for path in activation_files() {
+        let source = std::fs::read_to_string(&path).unwrap_or_default();
+        for (number, line) in source.lines().enumerate() {
+            if let Some(reason) = app_activation_violation(line) {
+                panic!("{}:{}: {}: {line}", path.display(), number + 1, reason);
+            }
+        }
+    }
+}
+
+// REG-158: the tier map must be enforced by executable gate steps, not comments.
+#[test]
+fn reg_158_gate_tier_steps_are_executable_not_comments() {
+    assert!(!active_line("# vsession-away-bundle.sh", "vsession-away-bundle.sh"));
+    assert!(active_line("\"$ROOT/scripts/vsession-away-bundle.sh\"", "vsession-away-bundle.sh"));
+    assert!(!active_line("# real_input_gate.swift", "real_input_gate.swift"));
+    assert!(active_line("xcrun swiftc -O \"$ROOT/scripts/real_input_gate.swift\"",
+                         "real_input_gate.swift"));
 }
 
 /// The v1.2 Settings bug: open/focus/pane appearance did not re-read Calendar authorization.
@@ -846,7 +945,8 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
                 .split_once("::")
                 .map(|(_, test)| test)
                 .filter(|_| !reference.starts_with("::") || last_file.is_some());
-            if !file.ends_with(".rs") && !file.ends_with(".sh") && !file.ends_with(".swift") {
+            if !file.ends_with(".rs") && !file.ends_with(".sh") &&
+                !file.ends_with(".swift") && !file.ends_with(".c") {
                 continue;
             }
             last_file = Some(file.clone());
@@ -881,28 +981,34 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
         "every entry needs at least one concrete test reference"
     );
 
-    // Every tier used by the ledger must be exercised by a named release-gate step. The
-    // release gate is the single place that composes headless, hidden, visible, real-cursor
-    // and real-display-perf evidence.
+    // Every tier used by the ledger must be exercised by executable release-gate code. The
+    // away bundle owns visible/real-cursor; comments do not satisfy this.
     let gate = read("scripts/verify-release-gate.sh");
-    let tier_steps: [(&str, &str); 6] = [
-        ("headless", "check-regressions.sh"),
-        ("hidden", "vsession-mac-gate.sh"),
-        ("hidden", "VSESSION_SOAK_MODE=chained"),
-        ("visible", "vsession-away-bundle.sh"),
-        ("real-cursor", "real_input_gate"),
-        ("real-display-perf", "footprint"),
+    let away = read("scripts/vsession-away-bundle.sh");
+    let tier_steps: [(&str, &str, &str); 8] = [
+        ("headless", &gate, "check-regressions.sh"),
+        ("hidden", &gate, "vsession-mac-gate.sh"),
+        ("hidden", &gate, "VSESSION_SOAK_MODE=chained"),
+        ("visible", &away, "vsession-visible-oracle.py"),
+        ("visible", &away, "vsession-fidelity.sh"),
+        ("real-cursor", &away, "real_input_gate.swift"),
+        ("real-cursor", &away, "GLANCE_REAL_INPUT_APP"),
+        ("real-display-perf", &gate, "/usr/bin/footprint"),
     ];
-    for (tier, step) in tier_steps {
+    for (tier, source, step) in tier_steps {
         assert!(
             tiers_seen.contains(tier),
             "no ledger entry exercises the {tier} tier"
         );
         assert!(
-            gate.contains(tier) && gate.contains(step),
-            "release gate has no {tier} step ({step})"
+            active_line(source, step),
+            "release gate has no executable {tier} step ({step})"
         );
     }
+    assert!(
+        active_line(&gate, "vsession-away-bundle.sh"),
+        "release gate must invoke the away bundle for visible/real-cursor"
+    );
 
     // Orphan markers: a REG id in source that the ledger dropped.
     let mut marker_ids = BTreeSet::new();

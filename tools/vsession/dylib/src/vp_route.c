@@ -5,6 +5,11 @@
 // CGWindowLevelForKey(kCGMinimumWindowLevelKey) in preflight and fails loudly on a mismatch.
 #define VP_MEASURED_MIN_WINDOW_LEVEL (-2147483643)
 
+int vp_pixel_route_decision(int measured, unsigned char alpha) {
+    if (!measured) return -1;
+    return alpha != 0 ? 1 : 0;
+}
+
 int vp_route_contains(const vp_candidate *c, vp_point p) {
     const double band = c->resizable ? 4.0 : 0.0;  // measured: 4 pt on every edge, resizable only
     const double min_x = c->frame.x - band;

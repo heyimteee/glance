@@ -12,12 +12,12 @@ Three tiers, deliberately not interchangeable:
 
 | Primitive | Hidden tier | Visible/real tier | Reason |
 |---|---|---|---|
-| Settings page scroll | **hidden** (fixed 7/7 ×3; REG-076 canary 4 fail ×3) | visible + real | The Memory pane overflows 115 pt at the default 720×500 window; the routed wheel event hits the page shell, whose clip offset changes 0→4 pt, while the REG-076 canary's placeholder above the active pane fails `page_scroll_moves_page` the same 3×. Negative is the canary, not the offset size. |
+| Settings page scroll | **hidden** (fixed 9/9 ×3; REG-076 canary 8/9 ×3) | visible + real | The Memory pane overflows 115 pt at the default 720×500 window; the routed wheel event hits the page shell, whose clip offset changes 0→4 pt, while the REG-076 canary's placeholder above the active pane fails `page_scroll_moves_page` the same 3×. Negative is the canary, not the offset size. |
 | Right-click / context menus | **real only** | visible + real | The Settings window and notch have no right-click handler. The Shelf tile does have a Rune `PopupMenu` on secondary press (`crates/glance-ui/src/shelf.rs` `on_secondary_press`), but hidden injection reaches the panel (`buttons=2`) without opening the popup or changing the item; AppKit menu tracking stays in the real tier. |
 | Text input / IME | **not applicable** | not applicable | Glance has no editable text surface in the notch or Settings; the fields are `NSTextField` labels (`crates/glance-macos/src/settings_window/views.rs`). The only text path is the `Cmd+V` Shelf paste; IME composition is not exercised by the product. |
 | In-app drag (Shelf tile out) | **real only** | visible + real | Starts a native `NSDraggingSession` owned by the source; injected mouse events cannot own the session or supply a real drop target. |
 | Finder → Shelf file drag | **real only** | real | The drag session belongs to Finder (another process); the hidden dylib has no source session and must not synthesize another app's `NSDraggingInfo`. `drop.rs` is the receiver. |
-| Global hotkey (`Cmd+V` Shelf paste) | **hidden emulation** (fixed 6/6 ×3; leak 5/6, not-registered 4/6 ×3) | real Carbon tier | The dylib interposes `RegisterEventHotKey`/`UnregisterEventHotKey`, never calls the real Carbon registration, records the target/id, and delivers `kEventHotKeyPressed/Released` for a tagged matching key. A private pasteboard stages the Shelf item. The leak canary (`GLANCE_VHOTKEYLEAK=1`, REG-047 class) and the not-registered canary (`GLANCE_VHOTKEY=0`) fail. The real tier must still verify the OS registration itself. |
+| Global hotkey (`Cmd+V` Shelf paste) | **hidden emulation** (fixed 8/8 ×3; leak 7/8, not-registered 6/8 ×3) | real Carbon tier | The dylib interposes `RegisterEventHotKey`/`UnregisterEventHotKey`, never calls the real Carbon registration, records the target/id, and delivers `kEventHotKeyPressed/Released` for a tagged matching key. A private pasteboard stages the Shelf item. The leak canary (`GLANCE_VHOTKEYLEAK=1`, REG-047 class) and the not-registered canary (`GLANCE_VHOTKEY=0`) fail. The real tier must still verify the OS registration itself. |
 
 ## Covered in hidden + visible + real
 
@@ -25,7 +25,8 @@ Hover→gear, menu→Settings, Tab/Esc, sidebar hover, Settings toggle/persisten
 Settings scroll and the Shelf ⌘V hotkey are covered in hidden. Visible uses the same scenarios
 with `--visible` and `scripts/vsession-fidelity.sh`; real uses
 `scripts/gate-settings.sh --real-input` (real cursor + Accessibility), REG-154 on `453e07b`.
-Every ledger row declares a tier; `scripts/verify-release-gate.sh` runs the hidden gate +
+Every run records the front app that is already present as its baseline; no harness script
+launches, activates or steers a user app. `scripts/verify-release-gate.sh` runs the hidden gate +
 10-chain soak-lite always, and the away bundle (visible + real-cursor) for `--final`.
 
 ## Not silently accepted

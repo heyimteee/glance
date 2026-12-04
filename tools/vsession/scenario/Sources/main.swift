@@ -4,14 +4,36 @@ import AppKit
 func scenarioCLI() throws {
     var arguments = Array(CommandLine.arguments.dropFirst())
     guard let name = arguments.first else {
-        throw fail("usage: vsession-scenario <hidden-flow|reg027|reg076|menu-settings|settings-scroll|shelf-hotkey|activation|preflight> [--app path] [--session dir] [--activation-debug immediate] [--expect-fail]")
+        throw fail("usage: vsession-scenario <hidden-flow|reg027|reg076|menu-settings|settings-scroll|shelf-hotkey|activation|preflight|gear-click-right-after-wake-negative> [--app path] [--session dir] [--activation-debug immediate] [--expect-fail=check[,check]]")
     }
     arguments.removeFirst()
     func option(_ key: String) -> String? {
         guard let index = arguments.firstIndex(of: key), arguments.count > index + 1 else { return nil }
         return arguments[index + 1]
     }
-    let expectFail = arguments.contains("--expect-fail")
+    var expectFailTargets: [String] = []
+    var argIndex = 0
+    while argIndex < arguments.count {
+        let argument = arguments[argIndex]
+        if argument.hasPrefix("--expect-fail") {
+            let value: String
+            if let equals = argument.firstIndex(of: "=") {
+                value = String(argument[argument.index(after: equals)...])
+            } else if argIndex + 1 < arguments.count && !arguments[argIndex + 1].hasPrefix("--") {
+                value = arguments[argIndex + 1]
+            } else {
+                throw fail("--expect-fail needs target check id(s): --expect-fail=check[,check]")
+            }
+            expectFailTargets = value.split(separator: ",").map {
+                $0.trimmingCharacters(in: .whitespaces)
+            }.filter { !$0.isEmpty }
+            if expectFailTargets.isEmpty {
+                throw fail("--expect-fail needs at least one target check id")
+            }
+        }
+        argIndex += 1
+    }
+    let expectFail = !expectFailTargets.isEmpty
     let app = option("--app")
     let sessionPath = option("--session")
     let activationDebug = option("--activation-debug")
@@ -106,7 +128,17 @@ func scenarioCLI() throws {
     printJSON(summary)
     if started { try? stopSession(session, quiet: true) }
     if expectFail {
-        exit(ok ? 1 : 0)
+        let failed = runner.checks.filter { !$0.ok }.map { $0.id }
+        let missing = expectFailTargets.filter { !failed.contains($0) }
+        let unexpected = failed.filter { !expectFailTargets.contains($0) }
+        if !missing.isEmpty || !unexpected.isEmpty {
+            printJSON(["ok": false, "error": "expect-fail mismatch",
+                       "targets": expectFailTargets, "failed": failed,
+                       "missing": missing, "unexpected": unexpected,
+                       "session": session.runDir])
+            exit(2)
+        }
+        exit(0)
     }
     exit(ok ? 0 : 1)
 }

@@ -60,12 +60,12 @@ Every run has `vp.jsonl` (structured JSON lines), `app.log`, `session.json`, `vp
 S=tools/vsession/build/vsession-scenario
 $S hidden-flow --app <Glance.app> --activation-debug immediate
 $S reg027 --app <fixed.app> --activation-debug immediate
-$S reg027 --app <canary027.app> --activation-debug immediate --expect-fail
+$S reg027 --app <canary027.app> --activation-debug immediate --expect-fail=<target-check>
 $S reg076 --app <fixed.app> --activation-debug immediate
-$S reg076 --app <pre076.app> --activation-debug immediate --expect-fail
+$S reg076 --app <pre076.app> --activation-debug immediate --expect-fail=<target-check>
 $S menu-settings --app <fixed.app> --activation-debug immediate
 $S activation --app <fixed.app> --activation-debug immediate
-$S activation --app <canary.app> --activation-debug immediate --expect-fail
+$S activation --app <canary.app> --activation-debug immediate --expect-fail=<target-check>
 ```
 
 `--activation-debug immediate` selects the product's old Immediate activation path (the REG-069
@@ -89,10 +89,12 @@ class). Without it the current nonactivating-panel design is exercised; the menu
 
 ## Measured deviations from the first prototype (re-measured, not guessed)
 
-- `SLSGetWindowTags` 0x200/0x400 are **not** a stable ignore switch on macOS 27: 0x200 appears on
-  windows that accept the mouse; 0x400 changes with hover/animation. The adapter uses AppKit's
-  `ignoresMouseEvents` and, for non-opaque windows, the rendered pixel alpha. Tag bits stay in the
-  manifest as diagnostics.
+- **Mouse acceptance (measured):** SLSGetWindowTags `0x200` = ignore, `0x400` = accept, neither =
+  per-pixel alpha (prototype 2,624/2,624 oracle). AppKit's `ignoresMouseEvents` is only the fallback
+  when the tags are unavailable. For a per-pixel window, a WindowServer 1×1 capture is used; when
+  the window is hidden below the wallpaper and that capture is nil, the app's own view cache is
+  sampled (it works for Settings and the Rune panel). If neither source is measurable the route
+  fails loudly (`pixel_unavailable`, no default-accept); it never assumes an opaque pixel.
 - A below-wallpaper window is absent from `CGWindowListCopyWindowInfo(.optionOnScreenOnly)` in a
   background app (measured with a hidden probe at every level). Hidden-mode candidate collection
   therefore uses the app's visible windows, not the WindowServer on-screen list; preflight's
@@ -142,15 +144,18 @@ Hidden timing measured 2026-12-04 (override on): first frame/content ~106–109 
 not first content. The visible reference must confirm the spring/region timing. Raw:
 `evidence/hidden-timing-2026-12-04.txt`.
 
-`gear-click-right-after-wake` (REG-157) is the cold-first-hover guard: 4/4 with the override,
-2/4 with `GLANCE_VOCCLUSION=0`. The chain runner resets between scenarios; it catches state bleed
+`gear-click-right-after-wake` (REG-157) is the cold-first-hover guard: 6/6 with the override;
+the dedicated override-off negative fails both target checks 3/3. The chain runner resets between scenarios; it catches state bleed
 (the prototype's reg027-after-hidden-flow failure). `scripts/vsession-soak.sh` runs the 100-run
 hidden soak (fresh matrices + chained) and, with `VSESSION_SOAK_MODE=chained`, the release-gate
-10-chain soak-lite. The away bundle is `scripts/vsession-away-bundle.sh`.
+10-chain soak-lite. The away bundle is `scripts/vsession-away-bundle.sh`. The soak never activates or
+focuses another app: it records the front app at the start as the baseline and every scenario
+fails if the real front app or cursor differs. `scripts/vsession-wait-away.sh` only waits for
+`HIDIdleTime >= 600 s` and prints that baseline; it does not alter the desktop.
 
-Phase B: `settings-scroll` (fixed 7/7 ×3; REG-076 canary 4 fail ×3) routes a wheel to the page
-shell and reads the real `NSScrollView` offset; `shelf-hotkey` (fixed 6/6 ×3; leak 5/6,
-not-registered 4/6 ×3) interposes Carbon `RegisterEventHotKey` and stages a private pasteboard
+Phase B: `settings-scroll` (fixed 9/9 ×3; REG-076 canary 8/9 ×3) routes a wheel to the page
+shell and reads the real `NSScrollView` offset; `shelf-hotkey` (fixed 8/8 ×3; leak 7/8,
+not-registered 6/8 ×3) interposes Carbon `RegisterEventHotKey` and stages a private pasteboard
 item, never sending a real ⌘V. The release gate always runs the hidden gate + 10-chain soak-lite;
 `--final` also runs the away bundle (visible + real-cursor). Every ledger row carries a Tier;
 `regression_guards.rs` enforces the vocabulary and the gate step.

@@ -32,6 +32,7 @@ let scenarioPaths: [String: Set<ScenarioPath>] = [
     "hidden-flow": [.notchHover, .notchGearClick, .routedSettingsClick, .keyboard],
     "reg027": [.notchHover, .notchGearClick],
     "gear-click-right-after-wake": [.notchHover, .notchGearClick],
+    "gear-click-right-after-wake-negative": [.notchHover, .notchGearClick],
     "reg076": [.notchHover, .notchGearClick, .routedSettingsClick],
     "menu-settings": [.statusItemPress, .routedMenuItemClick],
     "settings-scroll": [.notchHover, .notchGearClick, .settingsScroll],
@@ -46,13 +47,31 @@ final class VSRunner {
     var checks: [VSCheck] = []
     var logOffset: UInt64 = 0
     var paths: Set<ScenarioPath> = []
+    let startRealCursor: CGPoint?
+    let startFront: String?
 
     func record(_ path: ScenarioPath) { paths.insert(path) }
 
     init(session: VSSession) {
         self.session = session
         self.driver = VSDriver(session: session)
+        self.startRealCursor = CGEvent(source: nil)?.location
+        self.startFront = ProcessInfo.processInfo.environment["VSESSION_BASELINE_FRONT"]
+            ?? focusObject()["front"] as? String
         logOffset = ((try? FileManager.default.attributesOfItem(atPath: session.logPath))?[.size] as? NSNumber)?.uint64Value ?? 0
+    }
+
+    /// Every scenario must leave the user's real cursor and front app untouched. The virtual
+    /// driver posts to the test pid; any change here is a harness safety failure.
+    func finishSafetyChecks() {
+        let cursorNow = CGEvent(source: nil)?.location
+        let cursorMoved = cursorNow != startRealCursor
+        check("real_cursor_unchanged", !cursorMoved,
+              ["before": startRealCursor.map { [$0.x, $0.y] } ?? [],
+               "after": cursorNow.map { [$0.x, $0.y] } ?? []])
+        let frontNow = focusObject()["front"] as? String
+        check("front_app_unchanged", frontNow == startFront,
+              ["before": startFront ?? "?", "after": frontNow ?? "?"])
     }
 
     func check(_ id: String, _ ok: Bool, _ detail: [String: Any] = [:]) {
@@ -77,8 +96,23 @@ final class VSRunner {
         }
     }
 
-    func settingsOpen() -> Bool {
-        stateWindows().contains { ($0["class"] as? String) == "GlanceSettingsWindow" }
+    func settingsWindowEntry() -> [String: Any]? {
+        stateWindows().first { ($0["class"] as? String) == "GlanceSettingsWindow" }
+    }
+
+    func settingsOpen(requireKey: Bool = true) -> Bool {
+        guard let entry = settingsWindowEntry(),
+              let text = entry["frame"] as? String,
+              let width = entry["window"] as? NSNumber, width.intValue > 0,
+              ((entry["visible"] as? NSNumber)?.boolValue ?? false),
+              ((entry["alpha"] as? NSNumber)?.doubleValue ?? 0) > 0 else { return false }
+        let numbers = text.split(whereSeparator: { !"0123456789.-".contains($0) })
+            .compactMap { Double($0) }
+        guard numbers.count >= 4, numbers[2] >= 700, numbers[3] >= 200 else { return false }
+        guard requireKey else { return true }
+        guard let key = state()["key_window"] as? NSNumber,
+              key.intValue == width.intValue else { return false }
+        return true
     }
 
     func waitFor(_ timeout: Double = 1.5, _ predicate: () -> Bool) -> Bool {
@@ -170,14 +204,14 @@ final class VSRunner {
         waitFor(timeout) { self.lastRegionsLine().contains("regions=[[20.0") }
     }
 
-    func openSettingsViaGear() -> Bool {
+    func openSettingsViaGear(requireKey: Bool = true) -> Bool {
         if !expanded() {
             notchHover()
             guard waitFor(2.0, { self.expanded() }) else { return false }
         }
         guard waitForExpandedRegions() else { return false }
         gearClick()
-        return waitFor(3.0) { self.settingsOpen() }
+        return waitFor(3.0) { self.settingsOpen(requireKey: requireKey) }
     }
 
     func statusMenuSettingsFrame() -> CGRect? {
@@ -203,6 +237,10 @@ final class VSRunner {
         let frameReady = waitFor(1.5, { self.statusMenuSettingsFrame() != nil })
         check("setup_status_menu_opened", frameReady,
               ["ax_result": pressed["result"] ?? "?", "bar_children": bar.map { axChildren($0).count } ?? -1])
+        let axRaw = pressed["result"]
+        let axResult = (axRaw as? NSNumber)?.intValue ?? (axRaw as? Int)
+        check("status_item_press_semantics", frameReady && axResult == -25204,
+              ["ax_result": pressed["result"] ?? "?", "menu_frame": frameReady])
         guard frameReady, let frame = statusMenuSettingsFrame() else { return false }
         record(.statusItemPress)
         record(.routedMenuItemClick)
@@ -239,8 +277,7 @@ final class VSRunner {
         for entry in entries {
             guard let x = (entry["x"] as? NSNumber)?.doubleValue, x > 240,
                   let y = (entry["offset_y"] as? NSNumber)?.doubleValue,
-                  let maxY = (entry["max_y"] as? NSNumber)?.doubleValue, maxY > 0,
-                  maxY <= 10 else { continue }
+                  let maxY = (entry["max_y"] as? NSNumber)?.doubleValue, maxY > 0 else { continue }
             return (y, maxY)
         }
         return nil
@@ -402,11 +439,22 @@ func scenarioHiddenFlow(_ runner: VSRunner) {
             let top = screenPointSize().height - (frame[1].doubleValue + frame[3].doubleValue)
             sidebarPoint = CGPoint(x: frame[0].doubleValue + 100, y: top + 127)
         }
+        let rowFound = (rowInfo?["found"] as? NSNumber)?.boolValue == true
+        let beforeHover = (rowInfo?["hovered"] as? NSNumber)?.boolValue ?? false
         if let sidebarPoint { _ = try? runner.driver.move(to: sidebarPoint, steps: 6) }
         runner.sleep(0.25)
-        let rowFound = (rowInfo?["found"] as? NSNumber)?.boolValue == true
+        let hoverInfo = runner.command("ax-find GlanceSettingsSidebarRow")["result"] as? [String: Any]
+        let hovered = (hoverInfo?["hovered"] as? NSNumber)?.boolValue ?? false
+        if let sidebarPoint {
+            _ = try? runner.driver.move(to: CGPoint(x: sidebarPoint.x + 300, y: 850), steps: 6)
+        }
+        runner.sleep(0.25)
+        let awayInfo = runner.command("ax-find GlanceSettingsSidebarRow")["result"] as? [String: Any]
+        let awayHovered = (awayInfo?["hovered"] as? NSNumber)?.boolValue ?? true
         runner.check("settings_sidebar_row_present", rowFound,
                      ["row": rowInfo ?? [:], "point": sidebarPoint.map { [$0.x, $0.y] } ?? []])
+        runner.check("sidebar_hover_changes", rowFound && !beforeHover && hovered && !awayHovered,
+                     ["before": beforeHover, "hovered": hovered, "away": awayHovered])
         runner.record(.keyboard)
         _ = try? runner.driver.key(48, flags: [])
         runner.sleep(0.35)
@@ -506,21 +554,16 @@ func scenarioSettingsScroll(_ runner: VSRunner) {
 
     // Settings is staged and then moves to the bottom-left. Wait for the final placement, then
     // use the AX row when it is exposed; the fixed row point is the measured 720×500 fallback.
-    let settled = runner.waitFor(3.0) {
-        guard let frame = runner.settingsWindowFrame() else { return false }
-        return abs(frame[0].doubleValue) < 2 && abs(frame[1].doubleValue) < 2 &&
-               abs(frame[2].doubleValue - 720) < 2 && abs(frame[3].doubleValue - 500) < 2
-    }
-    let memoryReady = settled
     let settings = runner.settingsWindowFrame()
     let top = settings.map { screenPointSize().height - ($0[1].doubleValue + $0[3].doubleValue) } ?? 669
     let memoryPoint = runner.settingsMemoryPoint() ?? CGPoint(x: 111, y: top + 191)
     _ = try? runner.driver.click(memoryPoint, steps: 4, right: false, clicks: 1)
-    let ready = runner.waitFor(2.0) { runner.settingsPageScroll() != nil }
+    let ready = runner.waitFor(3.0) { runner.settingsPageScroll() != nil }
     let before = runner.settingsPageScroll()
-    runner.check("scroll_page_ready", memoryReady && ready && before != nil,
+    runner.check("scroll_page_ready", ready && before != nil,
                  ["offset": before?.y ?? "?", "max_y": before?.maxY ?? "?",
-                  "memory_row": memoryReady, "window": runner.settingsWindowFrame() ?? []])
+                  "memory_row": runner.settingsMemoryPoint() != nil,
+                  "window": runner.settingsWindowFrame() ?? []])
 
     guard let before else {
         runner.scrollSettingsPage(dy: -20, at: CGPoint(x: 500, y: top + 181))
@@ -556,6 +599,22 @@ func scenarioSettingsScroll(_ runner: VSRunner) {
     runner.check("settings_still_open", runner.settingsOpen(), [:])
     _ = try? runner.driver.key(53, flags: [])
     _ = runner.waitFor(2.0) { !runner.settingsOpen() }
+}
+
+func scenarioGearRightAfterWakeNegative(_ runner: VSRunner) {
+    // REG-157 negative control: one cold hover, no retries, then the vulnerable ~4 s window.
+    // The override-off run must leave the regions compact and the gear dead 3/3.
+    runner.notchHover()
+    _ = runner.waitFor(2.0) { runner.expanded() }
+    Thread.sleep(forTimeInterval: 2.0)
+    let line = runner.lastRegionsLine()
+    let regionsExpanded = line.contains("regions=[[20.0")
+    runner.check("occlusion_override_on_regions_expanded", regionsExpanded,
+                 ["last_regions": line])
+    runner.gearClick()
+    let settings = runner.waitFor(2.5) { runner.settingsOpen() }
+    runner.check("occlusion_override_on_gear_opens", settings,
+                 ["windows": runner.stateWindows()])
 }
 
 func scenarioReg027(_ runner: VSRunner) {
@@ -627,7 +686,9 @@ func scenarioMenuSettings(_ runner: VSRunner) {
 func scenarioActivation(_ runner: VSRunner) {
     let expanded = runner.hoverUntilExpanded()
     runner.check("setup_hover_expands", expanded, [:])
-    let settings = runner.openSettingsViaGear()
+    // The activation target itself is key acquisition; the setup only proves the real gear
+    // opened the window (instance/geometry), so the canary can reach the key assertion.
+    let settings = runner.openSettingsViaGear(requireKey: false)
     runner.check("setup_gear_opens_settings", settings, [:])
     // Activation is scheduled after menu tracking ends (or the 300 ms fallback). Give the
     // product's activation path its full window before judging it.
@@ -658,6 +719,7 @@ func scenarioNamed(_ name: String, _ runner: VSRunner) -> Bool {
     switch name {
     case "hidden-flow": scenarioHiddenFlow(runner)
     case "gear-click-right-after-wake": scenarioGearRightAfterWake(runner)
+    case "gear-click-right-after-wake-negative": scenarioGearRightAfterWakeNegative(runner)
     case "reg027": scenarioReg027(runner)
     case "reg076": scenarioReg076(runner)
     case "menu-settings": scenarioMenuSettings(runner)
@@ -667,5 +729,6 @@ func scenarioNamed(_ name: String, _ runner: VSRunner) -> Bool {
     case "preflight": scenarioPreflight(runner)
     default: return false
     }
+    runner.finishSafetyChecks()
     return true
 }

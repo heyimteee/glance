@@ -9,18 +9,42 @@
 set -eu
 SRC=${1:-}
 DEST=${2:-}
+CANARY_ROOT=${GLANCE_CANARY_ROOT:-$HOME/dev/glance-v13}
+SOURCE_ROOT=${GLANCE_CANARY_SOURCE_ROOT:-$HOME/dev/glance-v13}
 if [ -z "$SRC" ] || [ -z "$DEST" ]; then
     echo "usage: $0 <fixed.app> <destination.app>" >&2
     exit 2
 fi
 case "$SRC" in
     /Applications/*) echo "refusing production app path" >&2; exit 64 ;;
+    *"/../"*|*"/..") echo "refusing source with .. path component" >&2; exit 64 ;;
+    "$SOURCE_ROOT"/*) ;;
+    *) echo "refusing source outside $SOURCE_ROOT" >&2; exit 64 ;;
 esac
+case "$DEST" in
+    /Applications/*) echo "refusing /Applications canary destination" >&2; exit 64 ;;
+    *"/../"*|*"/..") echo "refusing destination with .. path component" >&2; exit 64 ;;
+    "$CANARY_ROOT"|"$CANARY_ROOT/") echo "refusing canary root as destination" >&2; exit 64 ;;
+    "$CANARY_ROOT"/*) ;;
+    *) echo "refusing destination outside $CANARY_ROOT" >&2; exit 64 ;;
+esac
+case "$DEST" in
+    *.app) ;;
+    *) echo "canary destination must end in .app" >&2; exit 64 ;;
+esac
+[ -d "$SRC" ] || { echo "missing source app: $SRC" >&2; exit 1; }
+[ "$SRC" != "$DEST" ] || { echo "source and destination are the same" >&2; exit 64; }
 SRC_BID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$SRC/Contents/Info.plist")
-if [ "$SRC_BID" = "com.heyimteee.glance" ]; then
-    echo "refusing production bundle id" >&2
-    exit 64
-fi
+case "$SRC_BID" in
+    com.heyimteee.glance.dev*) ;;
+    *) echo "refusing non-dev source bundle id: $SRC_BID" >&2; exit 64 ;;
+esac
+# The destination id is source.actcanary (still .dev); check it before touching DEST.
+DEST_BID="${SRC_BID}.actcanary"
+case "$DEST_BID" in
+    com.heyimteee.glance.dev*) ;;
+    *) echo "refusing non-dev canary id: $DEST_BID" >&2; exit 64 ;;
+esac
 rm -rf "$DEST"
 mkdir -p "$(dirname "$DEST")"
 cp -R "$SRC" "$DEST"
@@ -40,7 +64,7 @@ with open(path, "wb") as handle:
     handle.write(patched)
 print(f"patched {count} selector reference(s)")
 PY
-/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier ${SRC_BID}.actcanary" "$DEST/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier ${DEST_BID}" "$DEST/Contents/Info.plist"
 # Ad-hoc signing keeps the scratch copy runnable with DYLD_INSERT_LIBRARIES.
 codesign --force --sign - "$DEST" >/dev/null
 codesign --verify --deep --strict "$DEST"

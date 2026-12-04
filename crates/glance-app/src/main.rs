@@ -6051,7 +6051,7 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             let fast = std::env::var_os("GLANCE_GATE_FAST").is_some();
             let wait_secs = |secs: u64| if fast { secs.min(2) } else { secs };
             main(Box::new(|| {
-                glance_macos::focus::activate_bundle("com.apple.TextEdit");
+                glance_macos::focus::activate_bundle("com.heyimteee.glance.dev.peer");
             }));
             std::thread::sleep(Duration::from_millis(400));
             let (front_tx, front_rx) = mpsc::channel();
@@ -6063,10 +6063,10 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 .recv_timeout(Duration::from_secs(10))
                 .unwrap_or_default();
             log(format!("GATE frontmost={frontmost} active={active}"));
-            let frontmost_ok = frontmost.contains("com.apple.TextEdit");
+            let frontmost_ok = frontmost.contains("com.heyimteee.glance.dev.peer");
             if !frontmost_ok {
                 log(String::from(
-                    "GATE warn=frontmost-is-not-textedit; activation is measured against whatever is frontmost",
+                    "GATE warn=frontmost-is-not-peer; activation is measured against the repo-owned peer",
                 ));
             }
 
@@ -6735,7 +6735,7 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             let mut cycle_closed: Vec<f64> = Vec::new();
             for cycle in 2..=3 {
                 main(Box::new(|| {
-                    glance_macos::focus::activate_bundle("com.apple.TextEdit");
+                    glance_macos::focus::activate_bundle("com.heyimteee.glance.dev.peer");
                 }));
                 std::thread::sleep(Duration::from_millis(200));
                 let opened = {
@@ -6788,7 +6788,7 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 failures.push(format!("target1 key={key_after} active={active_after}"));
             }
             if !frontmost_ok {
-                failures.push(String::from("target1 frontmost-not-textedit"));
+                failures.push(String::from("target1 frontmost-not-peer"));
             }
             for (tab, visible, dropped, max_drop, main_block) in &switches {
                 let (_, visible_limit, dropped_limit) = if *tab == 1 {
@@ -6930,7 +6930,7 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
     }
 }
 
-/// Focus A/B harness: 20 cold opens per mode, real status menu, TextEdit frontmost.
+/// Focus A/B harness: 20 cold opens per mode, real status menu, repo-owned peer frontmost.
 #[cfg(target_os = "macos")]
 #[allow(clippy::let_underscore_must_use)]
 fn spawn_focus_ab_harness(settings_slot: SettingsWindowSlot, app: rune::AppHandle<()>) {
@@ -7042,9 +7042,9 @@ fn spawn_focus_ab_harness(settings_slot: SettingsWindowSlot, app: rune::AppHandl
                 _ => glance_macos::settings_window::ActivationMode::Immediate,
             };
             glance_macos::settings_window::set_activation_mode(activation);
-            // TextEdit frontmost.
+            // Repo-owned peer frontmost (exact test app, never a user app).
             main(Box::new(|| {
-                glance_macos::focus::activate_bundle("com.apple.TextEdit");
+                glance_macos::focus::activate_bundle("com.heyimteee.glance.dev.peer");
             }));
             std::thread::sleep(Duration::from_millis(500));
 
@@ -7063,7 +7063,7 @@ fn spawn_focus_ab_harness(settings_slot: SettingsWindowSlot, app: rune::AppHandl
                     std::thread::sleep(Duration::from_millis(1000));
                 }
                 main(Box::new(|| {
-                    glance_macos::focus::activate_bundle("com.apple.TextEdit");
+                    glance_macos::focus::activate_bundle("com.heyimteee.glance.dev.peer");
                 }));
                 std::thread::sleep(Duration::from_millis(1000));
                 let opened = open_menu();
