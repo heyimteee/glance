@@ -30,7 +30,9 @@ use objc2_foundation::{
     NSArray, NSAttributedString, NSDictionary, NSNotificationCenter, NSNumber, NSPoint, NSRect,
     NSSize, NSString, NSTimer,
 };
-use objc2_quartz_core::{CALayer, CAMediaTiming, CAShapeLayer, CASpringAnimation, CATransform3D};
+use objc2_quartz_core::{
+    CALayer, CAMediaTiming, CAShapeLayer, CASpringAnimation, CATransaction, CATransform3D,
+};
 
 use glance_core::settings::StatusTone;
 
@@ -611,18 +613,6 @@ impl ThemedImageView {
 // -------------------------------------------------------------------------------------------------
 // Focus helpers
 
-pub fn is_first_responder(view: &NSView) -> bool {
-    let Some(window) = view.window() else {
-        return false;
-    };
-    let Some(responder) = window.firstResponder() else {
-        return false;
-    };
-    let responder_ptr = Retained::as_ptr(&responder) as *const c_void;
-    let view_ptr = view as *const NSView as *const c_void;
-    responder_ptr == view_ptr
-}
-
 /// Focus ring inside the view's own bounds.
 ///
 /// AppKit clips `drawRect:` to the dirty rect, and this QA path invalidates only `bounds`.
@@ -649,14 +639,58 @@ fn focus_ring_width(normal: f64) -> f64 {
     if increased { normal + 1.0 } else { normal }
 }
 
+/// Dedicated focus-ring layer. Independent of `drawRect:` and cheap (one CAShapeLayer per
+/// control), so it survives layer-backed views and the own-window QA capture.
+fn update_focus_layer(
+    view: &NSView,
+    slot: &RefCell<Option<Retained<CAShapeLayer>>>,
+    visible: bool,
+    inset: f64,
+    corner: f64,
+    normal_width: f64,
+    ink: super::theme::Rgb,
+) {
+    let layer = if let Some(layer) = slot.borrow().as_ref() {
+        layer.clone()
+    } else {
+        if view.layer().is_none() {
+            view.setWantsLayer(true);
+        }
+        let Some(parent) = view.layer() else {
+            return;
+        };
+        let layer = CAShapeLayer::new();
+        layer.setFillColor(None);
+        layer.setZPosition(1000.0);
+        parent.addSublayer(&layer);
+        *slot.borrow_mut() = Some(layer.clone());
+        layer
+    };
+    CATransaction::begin();
+    CATransaction::setDisableActions(true);
+    let ring_rect = focus_ring_rect(view.bounds(), inset);
+    layer.setFrame(ring_rect);
+    let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(ring_rect, corner, corner);
+    layer.setPath(Some(&path.CGPath()));
+    layer.setStrokeColor(Some(&ink.color().CGColor()));
+    layer.setLineWidth(focus_ring_width(normal_width));
+    layer.setHidden(!visible);
+    CATransaction::commit();
+}
+
 // -------------------------------------------------------------------------------------------------
 // Toggle
+
+pub struct ToggleIvars {
+    focused: Cell<bool>,
+    ring: RefCell<Option<Retained<CAShapeLayer>>>,
+}
 
 define_class!(
     #[unsafe(super(NSButton))]
     #[thread_kind = MainThreadOnly]
     #[name = "GlanceSettingsToggle"]
-    #[ivars = ()]
+    #[ivars = ToggleIvars]
     pub struct ToggleView;
 
     unsafe impl NSObjectProtocol for ToggleView {}
@@ -726,14 +760,6 @@ define_class!(
                     .setFill();
                 path.fill();
             }
-            if is_first_responder(self) {
-                let ring_rect = focus_ring_rect(bounds, 2.0);
-                let ring =
-                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(ring_rect, 7.0, 7.0);
-                palette.focus.color().setStroke();
-                ring.setLineWidth(focus_ring_width(1.5));
-                ring.stroke();
-            }
             });
         }
 
@@ -748,7 +774,8 @@ define_class!(
                 // SAFETY: This is NSResponder's own focus transition on the live view.
                 let accepted: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
                 if accepted {
-                    self.setNeedsDisplayInRect(self.bounds());
+                    self.ivars().focused.set(true);
+                    self.refresh_focus_ring();
                 }
                 accepted
             })
@@ -760,7 +787,8 @@ define_class!(
                 // SAFETY: This is NSResponder's own focus transition on the live view.
                 let resigned: bool = unsafe { msg_send![super(self), resignFirstResponder] };
                 if resigned {
-                    self.setNeedsDisplayInRect(self.bounds());
+                    self.ivars().focused.set(false);
+                    self.refresh_focus_ring();
                 }
                 resigned
             })
@@ -781,6 +809,16 @@ define_class!(
         fn appearance_changed(&self) {
             crate::objc_guard::guarded_void("appearance_changed", || {
             self.setNeedsDisplayInRect(self.bounds());
+            self.refresh_focus_ring();
+            });
+        }
+
+        #[unsafe(method(layout))]
+        fn layout(&self) {
+            crate::objc_guard::guarded_void("layout", || {
+                // SAFETY: NSView's own layout pass on the live view.
+                let _: () = unsafe { msg_send![super(self), layout] };
+                self.refresh_focus_ring();
             });
         }
     }
@@ -795,7 +833,10 @@ impl ToggleView {
         target: &AnyObject,
         action: objc2::runtime::Sel,
     ) -> Retained<Self> {
-        let this = mtm.alloc().set_ivars(());
+        let this = mtm.alloc().set_ivars(ToggleIvars {
+            focused: Cell::new(false),
+            ring: RefCell::new(None),
+        });
         // SAFETY: Initializing the allocated subclass with its superclass initializer.
         let button: Retained<Self> = unsafe {
             msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(38.0, 22.0))]
@@ -829,6 +870,18 @@ impl ToggleView {
         button
     }
 
+    fn refresh_focus_ring(&self) {
+        update_focus_layer(
+            self,
+            &self.ivars().ring,
+            self.ivars().focused.get(),
+            2.0,
+            7.0,
+            1.5,
+            palette().focus,
+        );
+    }
+
     pub fn set_state_value(&self, on: bool) {
         self.setState(if on {
             NSControlStateValueOn
@@ -843,6 +896,8 @@ impl ToggleView {
 
 pub struct FocusButtonIvars {
     on_accent: Cell<bool>,
+    focused: Cell<bool>,
+    ring: RefCell<Option<Retained<CAShapeLayer>>>,
 }
 
 define_class!(
@@ -869,13 +924,31 @@ define_class!(
             crate::objc_guard::guarded("accepts_first_responder", false, || true)
         }
 
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn appearance_changed(&self) {
+            crate::objc_guard::guarded_void("appearance_changed", || {
+                self.setNeedsDisplayInRect(self.bounds());
+                self.refresh_focus_ring();
+            });
+        }
+
+        #[unsafe(method(layout))]
+        fn layout(&self) {
+            crate::objc_guard::guarded_void("layout", || {
+                // SAFETY: NSView's own layout pass on the live view.
+                let _: () = unsafe { msg_send![super(self), layout] };
+                self.refresh_focus_ring();
+            });
+        }
+
         #[unsafe(method(becomeFirstResponder))]
         fn become_first_responder(&self) -> bool {
             crate::objc_guard::guarded("become_first_responder", false, || {
                 // SAFETY: This is NSResponder's own focus transition on the live view.
                 let accepted: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
                 if accepted {
-                    self.setNeedsDisplayInRect(self.bounds());
+                    self.ivars().focused.set(true);
+                    self.refresh_focus_ring();
                 }
                 accepted
             })
@@ -887,7 +960,8 @@ define_class!(
                 // SAFETY: This is NSResponder's own focus transition on the live view.
                 let resigned: bool = unsafe { msg_send![super(self), resignFirstResponder] };
                 if resigned {
-                    self.setNeedsDisplayInRect(self.bounds());
+                    self.ivars().focused.set(false);
+                    self.refresh_focus_ring();
                 }
                 resigned
             })
@@ -909,25 +983,29 @@ define_class!(
                     .setFill();
                 path.fill();
             }
-            if is_first_responder(self) {
-                let ring_rect = focus_ring_rect(bounds, 2.5);
-                let ring =
-                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(ring_rect, 7.0, 7.0);
-                let ring_ink = if self.ivars().on_accent.get() {
-                    palette.focus_on_accent
-                } else {
-                    palette.focus
-                };
-                ring_ink.color().setStroke();
-                ring.setLineWidth(focus_ring_width(2.0));
-                ring.stroke();
-            }
             });
         }
     }
 );
 
 impl FocusButtonView {
+    fn refresh_focus_ring(&self) {
+        let palette = palette();
+        update_focus_layer(
+            self,
+            &self.ivars().ring,
+            self.ivars().focused.get(),
+            2.5,
+            7.0,
+            2.0,
+            if self.ivars().on_accent.get() {
+                palette.focus_on_accent
+            } else {
+                palette.focus
+            },
+        );
+    }
+
     pub fn new(
         mtm: MainThreadMarker,
         target: &AnyObject,
@@ -953,6 +1031,8 @@ impl FocusButtonView {
     ) -> Retained<Self> {
         let this = mtm.alloc().set_ivars(FocusButtonIvars {
             on_accent: Cell::new(on_accent),
+            focused: Cell::new(false),
+            ring: RefCell::new(None),
         });
         // SAFETY: Initializing the allocated subclass with its superclass initializer.
         let button: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
