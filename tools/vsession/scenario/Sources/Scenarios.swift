@@ -723,7 +723,7 @@ func scenarioSettingsScroll(_ runner: VSRunner) {
                   "window": runner.settingsWindowFrame() ?? []])
 
     guard let before else {
-        runner.scrollSettingsPage(dy: -20, at: CGPoint(x: 500, y: top + 181))
+        runner.scrollSettingsPage(dy: -20, at: CGPoint(x: 250, y: top + 181))
         runner.check("sidebar_scroll_keeps_page", false, ["reason": "no page scroll view"])
         runner.check("page_scroll_moves_page", false, ["reason": "no page scroll view"])
         runner.check("page_scroll_returns_to_top", false, ["reason": "no page scroll view"])
@@ -741,13 +741,13 @@ func scenarioSettingsScroll(_ runner: VSRunner) {
                  ["before": before.y, "after": sidebar?.y ?? "?"])
 
     // Positive: the page scroll bar advances, then returns to the top.
-    runner.scrollSettingsPage(dy: -20, at: CGPoint(x: 500, y: top + 181))
+    runner.scrollSettingsPage(dy: -20, at: CGPoint(x: 250, y: top + 181))
     runner.sleep(0.35)
     let down = runner.settingsPageScroll()
     runner.check("page_scroll_moves_page", down != nil && down!.y > before.y + 0.5,
                  ["before": before.y, "after": down?.y ?? "?"])
 
-    runner.scrollSettingsPage(dy: 20, at: CGPoint(x: 500, y: top + 181))
+    runner.scrollSettingsPage(dy: 20, at: CGPoint(x: 250, y: top + 181))
     runner.sleep(0.35)
     let up = runner.settingsPageScroll()
     runner.check("page_scroll_returns_to_top", up != nil && up!.y < 1.0,

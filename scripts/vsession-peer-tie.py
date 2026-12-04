@@ -97,11 +97,12 @@ def launch_peer():
         peer_args += ["--peer-origin", os.environ["GLANCE_PEER_ORIGIN"]]
     if os.environ.get("GLANCE_PEER_LEVEL"):
         peer_args += ["--peer-level", os.environ["GLANCE_PEER_LEVEL"]]
-    result = subprocess.run(["/usr/bin/open", "-n", str(peer_path), "--args", *peer_args],
-                            capture_output=True, text=True)
-    if result.returncode != 0:
-        raise RuntimeError(f"peer launch failed: {result.stdout}{result.stderr}")
+    peer_bin = peer_path / "Contents/MacOS" / plistlib.loads(plist.read_bytes())["CFBundleExecutable"]
+    print("PEER_ARGS", peer_args, flush=True)
+    subprocess.Popen([str(peer_bin), *peer_args],
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     info = wait_json(OUT)
+    print("PEER_INFO", info, flush=True)
     if not info.get("ok") or info.get("bundle") != "com.heyimteee.glance.dev.peer":
         raise RuntimeError(f"peer identity/frame failed: {info}")
     return info

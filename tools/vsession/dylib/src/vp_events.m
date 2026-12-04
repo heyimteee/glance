@@ -202,6 +202,13 @@ static NSEvent *vp_filter(IMP original, id self, SEL cmd, NSEventMask mask, NSDa
         if (tag == VP_TAG_RAW) {
             NSString *why = nil;
             NSWindow *target = vp_route_at(gVP.location, &why);
+            if (!target && type == NSEventTypeScrollWheel && gVP.hidden && NSApp.keyWindow) {
+                // Hidden windows sit below user windows. Clicks reach the virtual key window via
+                // AppKit even when the WS answer is a user overlay; scroll has no such fallback,
+                // so route it to the key window explicitly (never to the user window).
+                target = NSApp.keyWindow;
+                why = @"hidden_key_window";
+            }
             if (target) {
                 if (type == NSEventTypeScrollWheel) {
                     vp_repost_scroll(event, topLeft, target);

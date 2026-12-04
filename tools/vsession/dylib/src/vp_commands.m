@@ -117,7 +117,9 @@ static BOOL vp_command(NSString *line, NSDictionary **result) {
                         backing:NSBackingStoreBuffered
                           defer:NO];
         window.title = @"Glance Normal Window";
-        window.level = NSNormalWindowLevel;
+        window.level = (getenv("GLANCE_SETTINGS_ABOVE_DISCORD") || getenv("GLANCE_REAL_INPUT_ABOVE_USER"))
+                           ? NSFloatingWindowLevel + 1
+                           : NSNormalWindowLevel;
         window.opaque = YES;
         window.ignoresMouseEvents = NO;
         [window orderFrontRegardless];
