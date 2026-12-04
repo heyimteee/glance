@@ -1,3 +1,4 @@
+soak front baseline=Rex(15502) pid=15502 bundle=com.superlogical.rex
 --- run 1-chain
 --- run 2-fresh-hidden-flow
 --- run 2-fresh-reg027
@@ -248,6 +249,6 @@
 --- run 100-fresh-reg027
 --- run 100-fresh-reg076
 --- run 100-fresh-menu-settings
-SOAK runs=100 fresh_matrices=50 chained=50 checks=3000 flake_runs=0
-soak artifacts: /tmp/opencode/vsession-soak-20261204T060606
+SOAK runs=100 fresh_matrices=50 chained=50 checks=4000 flake_runs=0
+soak artifacts: /tmp/opencode/soak-authority-100
 exit=0

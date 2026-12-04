@@ -134,8 +134,11 @@ visible/real tier; hidden keeps functional parity. Raw: `evidence/hidden-timing-
 ## (C) 100-run hidden soak
 
 `scripts/vsession-soak.sh` alternates 50 fresh matrices (four separate sessions) and 50 chained
-matrices (one session), 30 checks each. Result: **100 runs (50 fresh + 50 chained), 3,000
-checks, 0 flakes**. Raw: `tools/vsession/evidence/soak-100-2026-12-04.txt`.
+matrices (one session), 40 checks each. Final driver-authoritative run: **100 runs (50 fresh +
+50 chained), 4,000 checks, 0 flakes, 0 user-attributed events** while the user was active. The
+pre-fix no-retry run was 100 runs / 4,017 checks / 17 user-attributed events / 3 failing runs
+(10 failed checks): two lost-final-hover coalescing cases (REG-173) and one shared-menu-bar
+case (REG-172 quiet press). Raw: `tools/vsession/evidence/soak-100-2026-12-04.txt`.
 
 Release-gate soak-lite (`VSESSION_SOAK_MODE=chained`, 10 chained): **400 checks, 0 flakes**;
 raw `tools/vsession/evidence/soak-lite-10-2026-12-04.txt`. The independent-review hidden gate
@@ -143,7 +146,7 @@ raw `tools/vsession/evidence/soak-lite-10-2026-12-04.txt`. The independent-revie
 hidden-flow **17/17**, reg027 **8/8** (+canary 7/8), reg076 **6/6** (+5/6), menu **9/9**,
 activation **7/7** (+canary 5/7), preflight **5/5**, scroll **9/9 ×3** (+canary 8/9 ×3),
 hotkey **8/8 ×3** (+leak 7/8, off 6/8 ×3), REG-157 positive **6/6** and override-off negative
-**3/3**, canary identity 3/3; raw `tools/vsession/evidence/gate-review-2026-12-04.txt`.
+**3/3**, canary identity 3/3; final gate **220/220**; raw `tools/vsession/evidence/gate-review-2026-12-04.txt`.
 
 ## (F) Independent-review P1 fixes (REG-158…173)
 
