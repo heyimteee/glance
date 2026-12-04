@@ -216,6 +216,11 @@ rm -f "${OUT}" "${OUT}.raw"
 pkill -f "${APP}/Contents/MacOS/${APP_NAME} --glance-harness=gate-settings" 2>/dev/null || true
 open -W -n --env "GLANCE_DATA_DIR=${GLANCE_DATA_DIR}" \
     --env "GLANCE_GATE_PEER_BUNDLE=${PEER_BUNDLE}" \
+    --env "GLANCE_DEV_DIAG=${GLANCE_DEV_DIAG:-0}" \
+    --env "GLANCE_PERF_PREDISPLAY_YIELD=${GLANCE_PERF_PREDISPLAY_YIELD:-1}" \
+    --env "GLANCE_PERF_VISIBLE_CLIP=${GLANCE_PERF_VISIBLE_CLIP:-1}" \
+    --env "GLANCE_PERF_DEFER_MEMORY6=${GLANCE_PERF_DEFER_MEMORY6:-1}" \
+    --env "GLANCE_PERF_MEDIA_RECHECK=${GLANCE_PERF_MEDIA_RECHECK:-1}" \
     --stdout "${OUT}.raw" --stderr "${OUT}.raw" "${APP}" \
     --args --glance-harness=gate-settings --gate-out "${OUT}" ${SHELL_ARG}
 

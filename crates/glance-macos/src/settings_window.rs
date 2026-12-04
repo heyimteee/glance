@@ -219,6 +219,14 @@ pub fn qa_set_bottom_left(enabled: bool) {
 ///
 /// Every harness path parks Settings at the screen's bottom-left so the user's desktop is never
 /// covered. The explicit [`qa_set_bottom_left`] switch and the harness environment variables are
+/// Opt-out performance switches used by the Mac A/B gate runs. Unset/1 = the measured fix;
+/// 0 restores the pre-fix path for one run.
+fn perf_flag(name: &str) -> bool {
+    std::env::var(name)
+        .map(|value| value != "0")
+        .unwrap_or(true)
+}
+
 /// the same rule: product runs match neither.
 fn harness_bottom_left() -> bool {
     BOTTOM_LEFT.load(Ordering::Relaxed)
@@ -583,6 +591,10 @@ struct ControllerIvars {
     preview_rekey_timer: RefCell<Option<Retained<NSTimer>>>,
     skip_memory_update_once: Cell<bool>,
     pending_switch: Cell<usize>,
+    first_switch_done: Cell<bool>,
+    memory_sixth_pending: Cell<bool>,
+    memory_sixth_done: Cell<bool>,
+    deferred_media_recheck_pending: Cell<bool>,
     memory_refresh_timer: RefCell<Option<Retained<NSTimer>>>,
     observer_count: Cell<usize>,
     stress: RefCell<Option<QaStressState>>,
@@ -1212,6 +1224,10 @@ self.schedule_selector_after(sel!(layoutNextPane:), 5);
                 if !self.ivars().status.is_open() {
                     return;
                 }
+                if perf_flag("GLANCE_PERF_PREDISPLAY_YIELD") && PREDISPLAY_INPUT.replace(false) {
+                    self.schedule_selector_after(sel!(predisplayNextPane:), 32);
+                    return;
+                }
                 gate::trace_mark("predisplay_begin");
                 let (index, scroll, current) = {
                     let ui = self.ivars().ui.borrow();
@@ -1309,7 +1325,7 @@ self.schedule_selector_after(sel!(predisplayCard:), 2);
                     self.schedule_selector_after(sel!(predisplayCard:), 250);
                     return;
                 }
-                let (index, cursor, card, window) = {
+                let (index, cursor, card, window, clip) = {
                     let ui = self.ivars().ui.borrow();
                     let Some(ui) = ui.as_ref() else {
                         return;
@@ -1322,7 +1338,15 @@ self.schedule_selector_after(sel!(predisplayCard:), 2);
                         .and_then(|page| page.subviews().iter().next())
                         .and_then(|column| column.subviews().iter().next())
                         .and_then(|stack| stack.subviews().iter().nth(ui.predisplay_cards));
-                    (index, ui.predisplay_cards, card, ui.window.clone())
+                    (
+                        index,
+                        ui.predisplay_cards,
+                        card,
+                        ui.window.clone(),
+                        ui.scrolls[index]
+                            .as_ref()
+                            .map(|scroll| scroll.contentView()),
+                    )
                 };
                 let Some(card) = card else {
                     // No card left; finish through the selector so the timer path is identical.
@@ -1337,10 +1361,53 @@ self.schedule_selector_after(sel!(predisplayCard:), 2);
                     };
                     return;
                 };
+                if perf_flag("GLANCE_PERF_VISIBLE_CLIP")
+                    && let Some(clip) = clip.as_ref()
+                {
+                    // SAFETY: the card and clip are live views in this window.
+                    let rect: NSRect = unsafe {
+                        msg_send![
+                            &*card,
+                            convertRect: card.bounds(),
+                            toView: &**clip
+                        ]
+                    };
+                    let visible = clip.bounds();
+                    let intersects = rect.origin.x < visible.origin.x + visible.size.width
+                        && rect.origin.x + rect.size.width > visible.origin.x
+                        && rect.origin.y < visible.origin.y + visible.size.height
+                        && rect.origin.y + rect.size.height > visible.origin.y;
+                    if !intersects {
+                        // Offscreen cards are drawn when the scroll first shows them; do not
+                        // spend a pre-display turn or retain their layer now.
+                        if let Some(ui) = self.ivars().ui.borrow_mut().as_mut() {
+                            ui.predisplay_cards = cursor + 1;
+                        }
+                        let limit = if index == 2 {
+                            PREDISPLAY_MEMORY_CARDS
+                        } else {
+                            PREDISPLAY_CARDS
+                        };
+                        if cursor + 1 >= limit {
+                            self.schedule_selector_after(sel!(predisplayFinish:), 2);
+                        } else {
+                            self.schedule_selector_after(sel!(predisplayCard:), 2);
+                        }
+                        return;
+                    }
+                }
                 let start = Instant::now();
                 card.setHidden(false);
                 card.setAlphaValue(1.0);
                 card.displayIfNeeded();
+                if perf_flag("GLANCE_PERF_PREDISPLAY_YIELD") && PREDISPLAY_INPUT.replace(false) {
+                    // The click is already queued; skip the window commit and retry this card
+                    // after the interaction has been handled.
+                    card.setAlphaValue(0.0);
+                    card.setHidden(true);
+                    self.schedule_selector_after(sel!(predisplayCard:), 32);
+                    return;
+                }
                 // Consume the window's display pass per card, then commit its layers. Leaving
                 // the pass to one final window flush made that turn 37-39 ms.
                 window.displayIfNeeded();
@@ -1358,12 +1425,22 @@ self.schedule_selector_after(sel!(predisplayCard:), 2);
                 // Pre-display the top cards only. Lower cards are laid out and drawn on the
                 // post-switch apply turn; drawing every card raised settled memory by ~2.5 MB
                 // without helping the Media first switch.
+                let defer_memory = perf_flag("GLANCE_PERF_DEFER_MEMORY6")
+                    && index == 2
+                    && !self.ivars().first_switch_done.get();
                 let limit = if index == 2 {
-                    PREDISPLAY_MEMORY_CARDS
+                    if defer_memory {
+                        PREDISPLAY_MEMORY_CARDS.saturating_sub(1)
+                    } else {
+                        PREDISPLAY_MEMORY_CARDS
+                    }
                 } else {
                     PREDISPLAY_CARDS
                 };
                 if cursor + 1 >= limit {
+                    if defer_memory {
+                        self.ivars().memory_sixth_pending.set(true);
+                    }
                     self.schedule_selector_after(sel!(predisplayFinish:), 2);
                 } else {
                     self.schedule_selector_after(sel!(predisplayCard:), 2);
@@ -1415,6 +1492,119 @@ self.schedule_selector_after(sel!(predisplayCard:), 2);
                     self.remove_predisplay_monitor();
 self.schedule_selector_after(sel!(predisplayNextPane:), 20);
                 }
+            });
+        }
+
+        #[unsafe(method(deferredMediaRecheck:))]
+        fn deferred_media_recheck(&self, _sender: Option<&AnyObject>) {
+            crate::objc_guard::guarded_void("deferred_media_recheck", || {
+                if !self.ivars().deferred_media_recheck_pending.replace(false) {
+                    return;
+                }
+                if !self.ivars().status.is_open() {
+                    return;
+                }
+                let pane = self
+                    .ivars()
+                    .ui
+                    .borrow()
+                    .as_ref()
+                    .map(|ui| ui.pane)
+                    .unwrap_or(0);
+                if pane != 1 {
+                    return;
+                }
+                if let Some(recheck) = self.ivars().on_recheck_calendar.borrow().as_ref() {
+                    recheck();
+                }
+            });
+        }
+
+        #[unsafe(method(predisplayMemorySixth:))]
+        fn predisplay_memory_sixth(&self, _sender: Option<&AnyObject>) {
+            crate::objc_guard::guarded_void("predisplay_memory_sixth", || {
+                if !self.ivars().status.is_open()
+                    || self.ivars().memory_sixth_done.get()
+                    || !self.ivars().first_switch_done.get()
+                {
+                    return;
+                }
+                if perf_flag("GLANCE_PERF_PREDISPLAY_YIELD") && PREDISPLAY_INPUT.replace(false) {
+                    self.schedule_selector_after(sel!(predisplayMemorySixth:), 120);
+                    return;
+                }
+                let (active, scroll, card, window, clip) = {
+                    let ui = self.ivars().ui.borrow();
+                    let Some(ui) = ui.as_ref() else {
+                        return;
+                    };
+                    let Some(page) = ui.pages[2].as_ref() else {
+                        return;
+                    };
+                    let card = page
+                        .subviews()
+                        .iter()
+                        .next()
+                        .and_then(|column| column.subviews().iter().next())
+                        .and_then(|stack| stack.subviews().iter().nth(PREDISPLAY_MEMORY_CARDS - 1));
+                    let scroll = ui.scrolls[2].clone();
+                    (
+                        ui.pane == 2,
+                        scroll.clone(),
+                        card,
+                        ui.window.clone(),
+                        scroll.as_ref().map(|scroll| scroll.contentView()),
+                    )
+                };
+                let Some(card) = card else {
+                    self.ivars().memory_sixth_done.set(true);
+                    self.ivars().memory_sixth_pending.set(false);
+                    return;
+                };
+                if perf_flag("GLANCE_PERF_VISIBLE_CLIP")
+                    && let Some(clip) = clip.as_ref()
+                {
+                    // SAFETY: the card and clip are live views in this window.
+                    let rect: NSRect = unsafe {
+                        msg_send![
+                            &*card,
+                            convertRect: card.bounds(),
+                            toView: &**clip
+                        ]
+                    };
+                    let visible = clip.bounds();
+                    let intersects = rect.origin.x < visible.origin.x + visible.size.width
+                        && rect.origin.x + rect.size.width > visible.origin.x
+                        && rect.origin.y < visible.origin.y + visible.size.height
+                        && rect.origin.y + rect.size.height > visible.origin.y;
+                    if !intersects {
+                        self.ivars().memory_sixth_done.set(true);
+                        self.ivars().memory_sixth_pending.set(false);
+                        return;
+                    }
+                }
+                if let Some(scroll) = scroll.as_ref()
+                    && !active
+                {
+                    scroll.setHidden(false);
+                }
+                let started = Instant::now();
+                card.setHidden(false);
+                card.setAlphaValue(1.0);
+                card.displayIfNeeded();
+                window.displayIfNeeded();
+                CATransaction::flush();
+                if let Some(scroll) = scroll.as_ref()
+                    && !active
+                {
+                    scroll.setHidden(true);
+                }
+                self.ivars().memory_sixth_done.set(true);
+                self.ivars().memory_sixth_pending.set(false);
+                session_log::log(&format!(
+                    "predisplay_memory_sixth active={active} us={}",
+                    started.elapsed().as_micros()
+                ));
             });
         }
 
@@ -1497,7 +1687,7 @@ self.schedule_selector_after(sel!(predisplayNextPane:), 20);
                 if let Some(ui) = self.ivars().ui.borrow().as_ref()
                     && let Some(memory) = ui.memory.as_ref()
                 {
-                    pages::update_memory(memory, &session, narrow);
+                    pages::update_memory(memory, &session, narrow, "refresh");
                 }
                 gate::note_build_stage("memory_update", started.elapsed().as_micros() as u64);
                 gate::trace_mark("memory_update_end");
@@ -1568,10 +1758,15 @@ self.schedule_selector_after(sel!(predisplayNextPane:), 20);
                 }
                 gate::trace_mark("post_switch_apply");
                 let started = Instant::now();
-                if index == 1
-                    && let Some(recheck) = self.ivars().on_recheck_calendar.borrow().as_ref()
-                {
-                    recheck();
+                if index == 1 {
+                    if perf_flag("GLANCE_PERF_MEDIA_RECHECK") {
+                        self.ivars().deferred_media_recheck_pending.set(true);
+                        self.schedule_selector_after(sel!(deferredMediaRecheck:), 120);
+                    } else if let Some(recheck) =
+                        self.ivars().on_recheck_calendar.borrow().as_ref()
+                    {
+                        recheck();
+                    }
                 }
                 self.apply_snapshot_for_pane(index);
                 session_log::log(&format!(
@@ -1682,6 +1877,10 @@ impl SettingsWindowController {
             preview_rekey_timer: RefCell::new(None),
             skip_memory_update_once: Cell::new(false),
             pending_switch: Cell::new(usize::MAX),
+            first_switch_done: Cell::new(false),
+            memory_sixth_pending: Cell::new(false),
+            memory_sixth_done: Cell::new(false),
+            deferred_media_recheck_pending: Cell::new(false),
             memory_refresh_timer: RefCell::new(None),
             observer_count: Cell::new(0),
             stress: RefCell::new(None),
@@ -2870,7 +3069,12 @@ impl SettingsWindowController {
             if let Some(memory) = ui.memory.as_ref()
                 && !self.ivars().skip_memory_update_once.get()
             {
-                pages::update_memory(memory, &session, ui.window.frame().size.width < 900.0);
+                pages::update_memory(
+                    memory,
+                    &session,
+                    ui.window.frame().size.width < 900.0,
+                    "snapshot",
+                );
             }
             ui.sidebar_phase.set_text(phase_label(phase));
             ui.sidebar_phase_dot
@@ -2919,6 +3123,7 @@ impl SettingsWindowController {
                             memory,
                             &session,
                             ui.window.frame().size.width < 900.0,
+                            "pane",
                         );
                     }
                     let presentation = memory_presentation(&session);
@@ -3182,7 +3387,7 @@ impl SettingsWindowController {
         if let Some(ui) = self.ivars().ui.borrow().as_ref()
             && let Some(memory) = ui.memory.as_ref()
         {
-            pages::update_memory(memory, &session, narrow);
+            pages::update_memory(memory, &session, narrow, "prewarm");
         }
         drop(session);
         self.ivars().last_memory_prewarm.set(Some(Instant::now()));
@@ -3208,6 +3413,12 @@ impl SettingsWindowController {
     fn show_pane(&self, index: usize) {
         gate::trace_mark("switch_begin");
         let started = Instant::now();
+        // The initial table selection also calls show_pane; it is not the user's first switch.
+        let first_switch =
+            !self.ivars().first_switch_done.get() && index != 0 && self.ivars().status.is_ready();
+        if first_switch {
+            self.ivars().first_switch_done.set(true);
+        }
         let Some(tab) = tab_from_index(index) else {
             return;
         };
@@ -3258,6 +3469,11 @@ impl SettingsWindowController {
         // post-switch turn applies the current values after this turn's frame commits.
         self.ivars().pending_switch.set(index);
         self.schedule_selector_after(sel!(postSwitchApply:), 24);
+        if first_switch && self.ivars().memory_sixth_pending.get() {
+            // The first non-General switch has committed by now; draw the deferred sixth
+            // Memory card behind it, well outside the switch's 80 ms drop window.
+            self.schedule_selector_after(sel!(predisplayMemorySixth:), 120);
+        }
         gate::trace_mark("switch_snapshot");
         self.publish_status();
         self.schedule_timer();
