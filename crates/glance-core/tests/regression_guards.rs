@@ -1353,3 +1353,36 @@ fn reg_180_gate_uses_repo_peer_not_textedit() {
         "the gate app must not activate or require TextEdit"
     );
 }
+
+/// `exit()` bypasses Swift's top-level `defer`, so every post-launch abort path must restore
+/// cursor/focus explicitly; an unknown-pid peer must also be terminated by bundle id.
+// REG-181: see docs/regressions.md
+#[test]
+fn reg_181_real_gate_aborts_restore_before_exit() {
+    let source = read("scripts/real_input_gate.swift");
+    assert!(
+        source.contains("defer { restore() }"),
+        "the normal-exit restore path must stay"
+    );
+    let lines: Vec<&str> = source.lines().collect();
+    for (index, line) in lines.iter().enumerate() {
+        if !["exit(1)", "exit(4)", "exit(5)", "exit(6)"]
+            .iter()
+            .any(|needle| line.trim() == *needle)
+        {
+            continue;
+        }
+        let start = index.saturating_sub(4);
+        assert!(
+            lines[start..index]
+                .iter()
+                .any(|prior| prior.trim() == "restore()"),
+            "post-launch exit at line {} must call restore() first",
+            index + 1
+        );
+    }
+    assert!(
+        source.contains("runningApplications(withBundleIdentifier: peerBundle)"),
+        "restore must find a peer whose pid was never recorded"
+    );
+}

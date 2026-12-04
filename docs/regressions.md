@@ -16,7 +16,7 @@ and live/AppKit gate; **real-cursor** is real HID input; **real-display-perf** i
 release gate's real-display memory/present evidence. Every entry declares one or more tiers;
 `regression_guards.rs` enforces the vocabulary and the release-gate step for each tier.
 
-**Coverage:** 146 entries, 112 verified-red (fix-commit evidence or a guard run against a
+**Coverage:** 147 entries, 113 verified-red (fix-commit evidence or a guard run against a
 simulated pre-fix pattern), 34 live/AppKit/gate/structural rows that Linux cannot run. All 34
 re-ran on the 2026-12-03 v1.3.3 Mac certification (REG-147 is the documented gate-citation row
 and stays N/A): cold_open passed in both modes after REG-154, the 20-minute soak is clean, and
@@ -174,6 +174,7 @@ and the close). The separate gate target1/2/3 residuals are recorded in
 
 | REG-179 | The perf branch loosened the user-approved gate ceilings: Media first-switch drops 1→2 and Preview drops 3→4, without a user decision. | The gate exception tuple and Preview assertion were edited directly; the existing REG-147 guard only checked one of the two Media tuples. | `crates/glance-core/tests/regression_guards.rs::reg_179_switch_and_preview_ceilings_stay_user_approved` | headless | yes (Linux; ceilings restored to Media 17/1 and Preview 18/3) |
 | REG-180 | The non-input Settings gate launched and activated TextEdit by name, which is forbidden under the new never-launch-user-apps rule. | `scripts/gate-settings.sh` opened a scratch TextEdit instance and the gate app called `activate_bundle("com.apple.TextEdit")`. | `crates/glance-core/tests/regression_guards.rs::reg_180_gate_uses_repo_peer_not_textedit` | headless | yes (merged peer-only gate; TextEdit strings absent) |
+| REG-181 | Real-input gate early exits skipped cleanup: Swift `exit()` does not run the top-level `defer`, so `no_free_region` and peer-launch aborts could leave cursor/peer state unrestored. | The restore block was only wired through `defer` plus the user-window abort; other exits called `exit()` directly. | `crates/glance-core/tests/regression_guards.rs::reg_181_real_gate_aborts_restore_before_exit`, `scripts/real_input_gate.swift` | real-cursor | yes (source guard: every post-launch exit calls `restore()`; peer looked up by bundle id) |
 
 ## Verification notes
 

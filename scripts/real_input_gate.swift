@@ -496,6 +496,12 @@ func allUserWindowMap() -> [Int: UserWindow] {
 func restore() {
     if didRestore { return }
     didRestore = true
+    // Exit paths bypass Swift's top-level `defer`, so every post-launch abort calls restore
+    // explicitly. Terminate by bundle id as well: a peer whose pid was never recorded must not
+    // survive a failed launch handshake.
+    for peer in NSRunningApplication.runningApplications(withBundleIdentifier: peerBundle) {
+        terminate(peer, label: "Glance peer")
+    }
     if let pid = peerPID, let app = NSRunningApplication(processIdentifier: pid) {
         terminate(app, label: "Glance peer")
     }
@@ -781,6 +787,7 @@ guard let settingsTop = freeOrigin(size: CGSize(width: 720, height: 500)),
       let peerTop = freeOrigin(size: CGSize(width: 800, height: 560),
                                avoid: [CGRect(origin: settingsTop, size: CGSize(width: 720, height: 500))]) else {
     print("REAL ABORT no_free_region ws_grid")
+    restore()
     exit(6)
 }
 settingsOrigin = CGPoint(x: settingsTop.x, y: screenHeight - (settingsTop.y + 500))
@@ -807,6 +814,7 @@ guard waitFor(6.0, { FileManager.default.fileExists(atPath: peerOut) }),
       let peerRunning = NSRunningApplication(processIdentifier: pid),
       peerRunning.bundleIdentifier == peerBundle else {
     print("REAL ABORT peer_launch_failed app=\(peerApp) out=\(peerOut)")
+    restore()
     exit(4)
 }
 peerPID = pid
@@ -814,6 +822,7 @@ peerRunning.activate(options: [.activateAllWindows])
 guard waitFor(2.0, { NSWorkspace.shared.frontmostApplication?.processIdentifier == pid &&
                     windowRect(of: pid) != nil }) else {
     print("REAL ABORT peer_not_frontmost pid=\(pid)")
+    restore()
     exit(4)
 }
 print("REAL peer pid=\(pid) window=\(String(describing: windowRect(of: pid)))")
