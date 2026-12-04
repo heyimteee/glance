@@ -55,6 +55,7 @@ def main() -> int:
     parser.add_argument("--visible-load", default=None)
     parser.add_argument("--hidden-load", default=None)
     parser.add_argument("--hidden-summary", default=None)
+    parser.add_argument("--ab-evidence", default=None)
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
 
@@ -106,9 +107,22 @@ def main() -> int:
             if hidden[key] > visible[key] + 10.0:
                 failures.append(key)
 
+    ab = _ab_evidence(args.ab_evidence)
+    sustained = bool(load and load.get("sustained_busy"))
+    if sustained and not (ab and ab.get("passed")):
+        _write(args.out, {
+            "passed": False, "inconclusive": True, "load_flagged": True,
+            "failures": failures, "rows": [], "load": load,
+        })
+        print(
+            f"SETTINGS_COMPARE INCONCLUSIVE sustained_load=true failures={len(failures)}"
+        )
+        return 75
     verdict = {
         "passed": not failures,
         "load_flagged": flagged,
+        "inconclusive": False,
+        "ab_evidence": ab,
         "failures": failures,
         "visible": visible,
         "hidden": hidden,
@@ -132,6 +146,22 @@ def main() -> int:
     return 0 if not failures or flagged else 1
 
 
+def _ab_evidence(path):
+    if not path:
+        return None
+    try:
+        data = json.loads(_read(path))
+    except ValueError:
+        return {"passed": False}
+    interleaved = [str(item) for item in data.get("interleaved") or []]
+    return {
+        "passed": data.get("method") == "relative-ab"
+        and data.get("passed") is True
+        and {"a", "b", "c"}.issubset(set(interleaved))
+        and bool(data.get("ci")),
+    }
+
+
 def _load_summary(path):
     if not path:
         return None
@@ -152,7 +182,10 @@ def _load_summary(path):
                 values[key] = value
     values.setdefault("max_other_cpu_pct", 0.0)
     values.setdefault("max_load1", 0.0)
-    values.setdefault("busy", False)
+    samples = int(values.get("samples", 0))
+    busy_samples = int(values.get("busy_samples", 0))
+    values["sustained_busy"] = samples > 0 and busy_samples / samples >= 0.5
+    values.setdefault("busy", values["sustained_busy"])
     return values
 
 

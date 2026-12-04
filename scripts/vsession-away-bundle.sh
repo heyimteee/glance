@@ -216,6 +216,7 @@ mkdir -p "$OUT/settings-hidden"
 HIDDEN_GATE_RC=0; VISIBLE_GATE_RC=0
 env GLANCE_GATE_APP="$FIXED" GLANCE_HIDDEN_APP="$FIXED" \
     GLANCE_GATE_ARTIFACTS="$OUT/settings-hidden" \
+    ${GLANCE_AB_EVIDENCE:+GLANCE_AB_EVIDENCE="$GLANCE_AB_EVIDENCE"} \
     GLANCE_GATE_OUT="$OUT/settings-hidden/gate.log" \
     "$ROOT/scripts/gate-settings.sh" --hidden > "$OUT/settings-hidden.txt" 2>&1 || HIDDEN_GATE_RC=$?
 if [ "$HIDDEN_GATE_RC" -ne 0 ]; then
@@ -237,6 +238,7 @@ python3 "$ROOT/scripts/vsession-settings-compare.py" \
     --hidden "$OUT/settings-hidden/gate.log" \
     --hidden-load "$OUT/settings-hidden/load.log" \
     --hidden-summary "$OUT/settings-hidden/summary.json" \
+    ${GLANCE_AB_EVIDENCE:+--ab-evidence "$GLANCE_AB_EVIDENCE"} \
     --out "$OUT/settings-compare.json" | tee -a "$LOG" || {
     echo "ABORT: visible-vs-hidden Settings comparison failed" | tee -a "$LOG"
     exit 1
@@ -299,7 +301,9 @@ evidence = {
 print("CALIBRATION evidence " + " ".join(f"{k}={v}" for k, v in flags.items()))
 raise SystemExit(0 if all(flags.values()) else 1)
 PY
+APP_COMMIT=$(cat "$FIXED/Contents/Resources/GlanceCommit" 2>/dev/null || echo unknown)
 python3 "$ROOT/scripts/vsession-calibration.py" write --root "$ROOT" \
-    --app-build "$BUILD_ID" --evidence "$OUT/calibration-evidence.json" | tee -a "$LOG"
+    --run-dir "$OUT" --app-commit "$APP_COMMIT" --app-code-sha256 "$BUILD_ID" \
+    | tee -a "$LOG"
 
 echo "away bundle artifacts: $OUT"

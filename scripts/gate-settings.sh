@@ -118,7 +118,10 @@ if [[ "$HIDDEN" -eq 1 ]]; then
     cleanup_hidden
     [[ -f "$OUT" ]] || { echo "error: hidden gate wrote no log" >&2; exit 1; }
     RC=0
-    python3 "$ROOT/scripts/vsession-gate-classify.py" --gate "$OUT" --load "$LOAD" --out "$TMP/summary.json" || RC=$?
+    AB_ARG=()
+    if [[ -n "${GLANCE_AB_EVIDENCE:-}" ]]; then AB_ARG=(--ab-evidence "$GLANCE_AB_EVIDENCE"); fi
+    python3 "$ROOT/scripts/vsession-gate-classify.py" --gate "$OUT" --load "$LOAD" \
+        --out "$TMP/summary.json" ${AB_ARG[@]+"${AB_ARG[@]}"} || RC=$?
     if [[ -n "${GLANCE_GATE_ARTIFACTS:-}" ]]; then
         mkdir -p "$GLANCE_GATE_ARTIFACTS"
         cp "$OUT" "$LOAD" "$TMP/summary.json" "$GLANCE_GATE_ARTIFACTS/" 2>/dev/null || true

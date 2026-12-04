@@ -22,29 +22,19 @@ static void vp_post(NSNotificationName name, id object) {
     [NSNotificationCenter.defaultCenter postNotificationName:name object:object];
 }
 
-static void vp_notify_window(id delegate, SEL selector, NSNotificationName name, NSWindow *window) {
-    if (delegate && [delegate respondsToSelector:selector]) {
-        NSNotification *notification = [NSNotification notificationWithName:name object:window];
-        ((void (*)(id, SEL, id))objc_msgSend)(delegate, selector, notification);
-    }
-}
 
 static void vp_clear_key(void) {
     if (!gKeyWindow) return;
     NSWindow *key = gKeyWindow;
     gKeyWindow = nil;
     [key resignKeyWindow];
-    // AppKit invokes the delegate method as part of resigning key; the virtual focus path must
-    // do the same, because the Settings controller re-arms notch hover there (REG-027).
+    // `resignKeyWindow` already posts NSWindowDidResignKeyNotification and invokes the delegate
+    // through AppKit. Posting/calling it again duplicated the delegate and observers (REG-027).
     vp_log_event(@"focus_resign_key", @{
         @"window": @(key.windowNumber),
         @"delegate": key.delegate ? NSStringFromClass([key.delegate class]) : @"nil",
         @"responds": @([key.delegate respondsToSelector:@selector(windowDidResignKey:)]),
     });
-    vp_notify_window(key.delegate, @selector(windowDidResignKey:), NSWindowDidResignKeyNotification,
-                     key);
-    vp_post(NSWindowDidResignKeyNotification, key);
-
 }
 
 void vp_focus_set_active(BOOL active) {
@@ -94,13 +84,10 @@ static BOOL vp_make_key(NSWindow *window) {
     if (old) {
         gKeyWindow = nil;
         [old resignKeyWindow];
-        vp_post(NSWindowDidResignKeyNotification, old);
     }
     gKeyWindow = window;
+    // `becomeKeyWindow` posts the notification and calls the delegate exactly once.
     [window becomeKeyWindow];
-    vp_notify_window(window.delegate, @selector(windowDidBecomeKey:),
-                     NSWindowDidBecomeKeyNotification, window);
-    vp_post(NSWindowDidBecomeKeyNotification, window);
     if (window.canBecomeMainWindow) {
         gMainWindow = window;
         vp_post(NSWindowDidBecomeMainNotification, window);
@@ -119,7 +106,6 @@ static void vp_make_main(NSWindow *window) {
     if (gMainWindow) vp_post(NSWindowDidResignMainNotification, gMainWindow);
     gMainWindow = window;
     [window becomeMainWindow];
-    vp_post(NSWindowDidBecomeMainNotification, window);
 }
 
 static BOOL vp_request_cooperative(void) {

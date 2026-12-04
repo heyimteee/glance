@@ -127,9 +127,11 @@ BOOL vp_manifest_check(void) {
               @(desktop).stringValue, levelsOK);
     if (!levelsOK) gStaticOK = NO;
 
-    // SLSGetWindowTags is routing input, not a diagnostic: 0x200 = ignore, 0x400 = accept,
-    // neither = per-pixel alpha. The manifest check enforces that measured semantic.
-    add_entry(@"tag", @"SLSGetWindowTags", @"routing", @"0x200 ignore / 0x400 accept", YES);
+    // SLSGetWindowTags is measured as an input mode: 0x200 ignore, 0x400 accept when present;
+    // the adapter falls back to AppKit ignoresMouseEvents / rendered alpha because the bits are
+    // not stable across all windows (PRIVATE_APIS.md tag note).
+    add_entry(@"tag", @"SLSGetWindowTags", @"input-mode",
+              @"0x200 ignore / 0x400 accept; appkit+alpha fallback", YES);
     add_entry(@"rule", @"mouseAcceptance", @"appkit+alpha", @"documented measurement", YES);
     add_entry(@"rule", @"resizeBand", @"4pt", @"documented measurement", YES);
     add_entry(@"rule", @"containment", @"half-open top-left", @"documented measurement", YES);

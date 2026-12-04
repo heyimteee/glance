@@ -63,9 +63,9 @@ int vp_lowest_wallpaper_layer(void) {
 }
 
 vp_mouse_mode vp_window_mouse_mode(NSWindow *window) {
-    // WindowServer's own answer for this window. The prototype's 2,624/2,624 oracle established
-    // 0x200 = ignore and 0x400 = accept; the app toggles the Rune panel's ignoresMouseEvents while
-    // the pointer crosses the expanded header, so AppKit's property is not the WS truth.
+    // WindowServer tags are an input mode, not a stable switch: 0x200 ignore / 0x400 accept when
+    // present. The adapter falls back to AppKit's ignoresMouseEvents and rendered alpha because
+    // the bits change with hover/animation on some windows (PRIVATE_APIS.md tag note).
     if (gSky.get_tags && gSky.main_cid) {
         uint64_t tags[2] = { 0, 0 };
         gSky.get_tags(gSky.main_cid(), (uint32_t)window.windowNumber, tags, 64);

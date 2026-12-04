@@ -335,6 +335,10 @@ final class VSRunner {
         return found
     }
 
+    func statusMenuWindows() -> Int {
+        windows().filter { $0.onscreen && $0.layer > 50 }.count
+    }
+
     func openSettingsViaStatusMenu() -> Bool {
         // Real user path: activate the menu-bar app (setup), AX-press its own system-hosted
         // menu extra, then inject a routed click on the Settings… item. No direct menu action.
@@ -343,6 +347,7 @@ final class VSRunner {
         var pressed: [String: Any] = [:]
         var barChildren = -1
         var frameReady = false
+        var menuWindows = 0
         var axResult = 0
         for _ in 0..<3 {
             _ = waitForUserQuiet()
@@ -351,18 +356,22 @@ final class VSRunner {
             let bar = axExtrasMenuBar(session.pid)
             barChildren = bar.map { axChildren($0).count } ?? -1
             frameReady = waitFor(2.0, { self.statusMenuSettingsFrame() != nil })
+            menuWindows = self.statusMenuWindows()
             let raw = pressed["result"]
             axResult = (raw as? NSNumber)?.intValue ?? (raw as? Int) ?? 0
-            if frameReady, (axResult == -25204 || axResult == 0),
+            if frameReady, menuWindows > 0, (axResult == -25204 || axResult == 0),
                self.statusMenuSettingsFrame() != nil {
                 break
             }
             Thread.sleep(forTimeInterval: 0.5)
         }
-        check("setup_status_menu_opened", frameReady,
-              ["ax_result": pressed["result"] ?? "?", "bar_children": barChildren])
-        check("status_item_press_semantics", frameReady && (axResult == -25204 || axResult == 0),
-              ["ax_result": pressed["result"] ?? "?", "menu_frame": frameReady])
+        check("setup_status_menu_opened", frameReady && menuWindows > 0,
+              ["ax_result": pressed["result"] ?? "?", "bar_children": barChildren,
+               "menu_windows": menuWindows])
+        check("status_item_press_semantics",
+              frameReady && menuWindows > 0 && (axResult == -25204 || axResult == 0),
+              ["ax_result": pressed["result"] ?? "?", "menu_frame": frameReady,
+               "menu_windows": menuWindows])
         guard frameReady, let frame = statusMenuSettingsFrame() else { return false }
         record(.statusItemPress)
         record(.routedMenuItemClick)

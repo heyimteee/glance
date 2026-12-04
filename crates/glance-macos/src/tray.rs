@@ -206,6 +206,9 @@ mod imp {
     impl StatusItemController {
         /// QA-only: open the status menu and choose "Settings…" while menu tracking is active.
         pub fn qa_open_settings_menu(&self) -> bool {
+            if !crate::settings_window::qa_harness_enabled() {
+                return false;
+            }
             let Some(status_item) = self.status_item.as_ref() else {
                 return false;
             };

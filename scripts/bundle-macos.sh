@@ -165,6 +165,8 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
 EOF
 
 plutil -lint "${APP_DIR}/Contents/Info.plist"
+APP_COMMIT="${GLANCE_APP_COMMIT:-$(git -C "${ROOT_DIR}" rev-parse HEAD 2>/dev/null || echo unknown)}"
+printf '%s\n' "${APP_COMMIT}" > "${APP_DIR}/Contents/Resources/GlanceCommit"
 
 echo "==> Ad-hoc code signing ${APP_DIR}..."
 codesign --force --sign - "${ADAPTER_DEST}/MediaRemoteAdapter.framework"

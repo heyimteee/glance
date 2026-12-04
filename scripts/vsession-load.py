@@ -85,8 +85,10 @@ def main() -> int:
 
         mean_cpu = sum_cpu / samples if samples else 0.0
         busy = busy_samples > 0
+        sustained = samples > 0 and busy_samples / samples >= 0.5
         handle.write(
             f"GATE_LOAD_SUMMARY samples={samples} busy_samples={busy_samples} "
+            f"sustained_busy={str(sustained).lower()} "
             f"max_other_cpu_pct={max_cpu:.2f} mean_other_cpu_pct={mean_cpu:.2f} "
             f"max_load1={max_load:.2f} busy={str(busy).lower()} "
             f"cpu_threshold={args.busy_cpu:.1f} load_threshold={busy_load:.2f}\n"

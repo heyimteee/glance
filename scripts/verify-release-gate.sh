@@ -76,9 +76,24 @@ echo "==> Regression ledger coverage"
 # A final release needs the one-time real-cursor calibration for this macOS build and tool
 # version. The record is written only by the away bundle; hidden runs cannot create it.
 if [[ "${MODE}" == "final" ]]; then
-  if ! python3 "${ROOT_DIR}/scripts/vsession-calibration.py" check --root "${ROOT_DIR}"; then
+  if [[ ! -x "${APP_BIN}" ]]; then
+    GLANCE_BUNDLE_ID="com.heyimteee.glance.dev" GLANCE_APP_NAME="Glance" \
+      "${ROOT_DIR}/scripts/bundle-macos.sh" >/dev/null
+  fi
+  APP_DIR="$(cd "$(dirname "${APP_BIN}")/../.." && pwd)"
+  APP_COMMIT=$(cat "${APP_DIR}/Contents/Resources/GlanceCommit" 2>/dev/null || echo unknown)
+  APP_CODE_SHA=$(shasum -a 256 "${APP_BIN}" | awk '{print $1}')
+  if ! python3 "${ROOT_DIR}/scripts/vsession-calibration.py" check --root "${ROOT_DIR}" \
+      --app-commit "${APP_COMMIT}" --app-code-sha256 "${APP_CODE_SHA}"; then
     echo "ABORT: calibration required (real-cursor calibration record missing or stale)" >&2
     exit 65
+  fi
+  PROD_APP="${GLANCE_PRODUCTION_APP:-${ROOT_DIR}/dist/GlanceProduction.app}"
+  if ! python3 "${ROOT_DIR}/scripts/vsession-app-identity.py" \
+      --dev-app "${APP_DIR}" --prod-app "${PROD_APP}" \
+      --out "/tmp/opencode/glance-app-identity.json"; then
+    echo "ABORT: production app identity required (same code after removing signatures)" >&2
+    exit 66
   fi
 fi
 
@@ -267,7 +282,7 @@ if [[ "${HIDDEN}" -eq 1 ]]; then
   START=$(MallocSpaceEfficient="${MallocSpaceEfficient:-1}" "${HIDDEN_V}" start \
     --app "${ROOT_DIR}/dist/Glance.app" --id release-gate-hidden \
     --env GLANCE_BACKGROUND=1 --env GLANCE_RELEASE_GATE=1 \
-    --env "GLANCE_GATE_MODE=${MODE}" --env GLANCE_GATE_HOLD_MS=1200 \
+    --env "GLANCE_GATE_MODE=functional" --env GLANCE_GATE_HOLD_MS=1200 \
     --arg --glance-harness=release-gate) || {
     echo "error: hidden release-gate session failed to start" >&2; exit 1; }
   APP_PID=$(printf '%s' "${START}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["session"]["pid"])')
@@ -473,14 +488,17 @@ for stage in warm_dormant deep_dormant compact_music compact_playing compact_mus
     esac
     # Functional mode reports all memory readings but does not certify any ceiling; only the
     # quiet-host --final run may fail them.
-    if [[ "${MODE}" != "final" ]]; then
+    if [[ "${MODE}" != "final" || "${HIDDEN}" -eq 1 ]]; then
       ceiling=""
+    fi
+    if [[ "${HIDDEN}" -eq 1 ]]; then
+      echo "GATE_MEMORY deferred=visible stage=${stage} (hidden numbers are evidence only)"
     fi
     if [[ -n "${ceiling}" && -n "${fp_mb}" ]] && (( fp_mb > ceiling )); then
       echo "  CROSS-CHECK FAILED: ${stage} /usr/bin/footprint ${fp_mb} MB exceeds ${ceiling} MB" >&2
       CROSSCHECK_FAILED=1
     fi
-    if [[ "${MODE}" == "final" && ( "${stage}" == "settings_open" || "${stage}" == "settings_open_warm" ) ]]; then
+    if [[ "${MODE}" == "final" && "${HIDDEN}" -eq 0 && ( "${stage}" == "settings_open" || "${stage}" == "settings_open_warm" ) ]]; then
       # The visible Settings window's driver pages are dormant/reclaimable once the on-demand
       # sample settles. Fail only on dirty graphics pages; reclaimable ones are not a leak.
       gfx_mb="$(awk '$NF == "(graphics)" && /Owned physical footprint/ { v=$1; if ($2=="KB") v/=1024; else if ($2=="GB") v*=1024; if (v>max) max=v } END { printf "%.0f", max }' "${FP_DIR}/${stage}.txt")"
@@ -489,7 +507,7 @@ for stage in warm_dormant deep_dormant compact_music compact_playing compact_mus
         CROSSCHECK_FAILED=1
       fi
     fi
-    if [[ "${MODE}" == "final" && ( "${stage}" == "deep_dormant" || "${stage}" == "settings_closed" || "${stage}" == "post_churn_deep_dormant" ) ]]; then
+    if [[ "${MODE}" == "final" && "${HIDDEN}" -eq 0 && ( "${stage}" == "deep_dormant" || "${stage}" == "settings_closed" || "${stage}" == "post_churn_deep_dormant" ) ]]; then
       # A hidden native window keeps a sub-megabyte backing surface; a live Metal drawable is
       # megabytes, so fail only when dirty IOSurface pages reach 1 MB.
       io_kb="$(awk '$NF == "IOSurface" { if ($2 == "MB") kb += $1 * 1024; else if ($2 == "KB") kb += $1; else kb += 0 } END { printf "%.0f", kb }' "${FP_DIR}/${stage}.txt")"
@@ -571,6 +589,10 @@ echo "GATE_CHURN_FAST_ADVISORY baseline_malloc_small_mb=${FAST_BASE_MALLOC} rest
 # above is printed even when a known post-churn ceiling failure aborts the run (#43).
 SETTLE_CONTRACT_FAILED=0
 for stage in compact_music expanded settings_open settings_open_warm; do
+  if [[ "${HIDDEN}" -eq 1 ]]; then
+    echo "GATE_MEMORY deferred=visible settle_stage=${stage}"
+    continue
+  fi
   if ! grep -q "^GATE_SETTLE stage=${stage} .* settled=true" "${LOG_FILE}"; then
     if [[ "${MODE}" == "final" ]]; then
       echo "  CROSS-CHECK FAILED: ${stage} never reached a settled plateau (>= 14 s, two readings within 1 MB)" >&2
@@ -733,7 +755,14 @@ if [[ "${COMPACT_TIMER_FAILED}" -ne 0 ]]; then
   exit 1
 fi
 
-if [[ "${MODE}" == "final" ]]; then
+if [[ "${MODE}" == "final" && "${HIDDEN}" -eq 1 ]]; then
+  if ! grep -q "^GATE_SUMMARY passed=true certified=false mode=functional " "${LOG_FILE}"; then
+    echo ""
+    echo "RELEASE GATE FAILED: missing hidden functional GATE_SUMMARY passed=true" >&2
+    exit 1
+  fi
+  echo "GATE_MEMORY certified=visible-calibration (hidden run is functional evidence)"
+elif [[ "${MODE}" == "final" ]]; then
   if ! grep -q "^GATE_SUMMARY passed=true certified=true mode=final " "${LOG_FILE}"; then
     echo ""
     echo "RELEASE GATE FAILED: missing final GATE_SUMMARY passed=true certified=true" >&2
@@ -759,7 +788,7 @@ if ! grep -q "GATE_SETTINGS_DISPLAY displayed_mb=" "${LOG_FILE}"; then
   exit 1
 fi
 
-if [[ "${MODE}" == "final" ]] && grep -q "GATE_SETTINGS_DISPLAY displayed_mb=measuring" "${LOG_FILE}"; then
+if [[ "${MODE}" == "final" && "${HIDDEN}" -eq 0 ]] && grep -q "GATE_SETTINGS_DISPLAY displayed_mb=measuring" "${LOG_FILE}"; then
   echo ""
   echo "RELEASE GATE FAILED: Settings Memory tab was still measuring at the gate sample" >&2
   exit 1

@@ -1403,11 +1403,11 @@ fn reg_182_final_requires_matching_calibration() {
     );
     let calibration = read("scripts/vsession-calibration.py");
     assert!(
-        calibration.contains("REQUIRED_CALIBRATION")
-            && calibration.contains("macos_build")
+        calibration.contains("macos_build")
             && calibration.contains("tool_hash")
-            && calibration.contains("no record"),
-        "the calibration record must bind macOS build and tool hash"
+            && calibration.contains("no record")
+            && calibration.contains("run-dir"),
+        "the calibration record must bind macOS build, tool hash and this run's evidence"
     );
     assert!(
         workspace_root()
@@ -1438,8 +1438,8 @@ fn reg_183_hidden_gate_flags_load() {
     );
     let classify = read("scripts/vsession-gate-classify.py");
     assert!(
-        classify.contains("load_flagged") && classify.contains("structural"),
-        "the classifier must separate load-flagged numeric failures from structural failures"
+        classify.contains("INCONCLUSIVE") && classify.contains("structural"),
+        "the classifier must make timing inconclusive and keep structural failures separate"
     );
 }
 
@@ -1472,5 +1472,125 @@ fn reg_184_hidden_audit_uses_own_window_capture() {
     assert!(
         peer.contains("--peer-hidden") && peer.contains("-2_147_483_643"),
         "the hidden peer must sit in the below-wallpaper band"
+    );
+}
+
+/// Calibration records are evidence-bound: every required file is hashed and parsed, the app
+/// commit/code hash is stored, and check re-verifies files and results.
+// REG-185: see docs/regressions.md
+#[test]
+fn reg_185_calibration_is_evidence_bound() {
+    let calibration = read("scripts/vsession-calibration.py");
+    assert!(
+        calibration.contains("EVIDENCE = (")
+            && calibration.contains("_sha256(")
+            && calibration.contains("executable_sha256")
+            && calibration.contains("apply_ab")
+            && calibration.contains("failed evidence"),
+        "write/check must hash and parse evidence and bind the app code hash"
+    );
+    assert!(
+        !calibration.contains("calibration = {key: True"),
+        "there must be no default-pass flag set"
+    );
+    assert!(
+        workspace_root()
+            .join("tools/vsession/tests/test_calibration.py")
+            .is_file(),
+        "behavioural calibration tests are required"
+    );
+}
+
+/// Sustained load makes timing INCONCLUSIVE (nonzero), never a pass; memory/structural are
+/// never load-classified, and relative A/B is the only load-time certification path.
+// REG-186: see docs/regressions.md
+#[test]
+fn reg_186_load_is_inconclusive_not_pass() {
+    let classify = read("scripts/vsession-gate-classify.py");
+    assert!(
+        classify.contains("INCONCLUSIVE")
+            && classify.contains("sustained_busy")
+            && classify.contains("--ab-evidence")
+            && classify.contains("return 75"),
+        "sustained load must exit nonzero and expose the A/B path"
+    );
+    let load = read("scripts/vsession-load.py");
+    assert!(
+        load.contains("sustained_busy") && load.contains(">= 0.5"),
+        "busy must require sustained samples"
+    );
+    let compare = read("scripts/vsession-settings-compare.py");
+    assert!(
+        compare.contains("SETTINGS_COMPARE INCONCLUSIVE") && compare.contains("--ab-evidence"),
+        "the Settings comparison must also be inconclusive under load"
+    );
+}
+
+/// Hidden memory is evidence only; final certification requires the visible memory result from
+/// the calibration record for the same app build.
+// REG-187: see docs/regressions.md
+#[test]
+fn reg_187_hidden_memory_deferred_to_visible() {
+    let gate = read("scripts/verify-release-gate.sh");
+    assert!(
+        gate.contains("GATE_MEMORY deferred=visible") && gate.contains("--app-code-sha256"),
+        "hidden memory must be deferred and bound to the visible calibration app"
+    );
+    let calibration = read("scripts/vsession-calibration.py");
+    assert!(
+        calibration.contains("visible_memory") && calibration.contains("settings-visible.log"),
+        "the calibration record must carry the visible Settings memory result"
+    );
+}
+
+/// The final gate certifies the .dev build but proves code identity with the production bundle
+/// after removing signatures; bundle id/name plist keys are the only allowed difference.
+// REG-188: see docs/regressions.md
+#[test]
+fn reg_188_final_requires_production_code_identity() {
+    let identity = read("scripts/vsession-app-identity.py");
+    assert!(
+        identity.contains("--remove-signature")
+            && identity.contains("executable_sha256")
+            && identity.contains("ALLOWED_PLIST_DIFF"),
+        "the identity proof must compare unsigned executables and allowed plist keys"
+    );
+    let gate = read("scripts/verify-release-gate.sh");
+    assert!(
+        gate.contains("vsession-app-identity.py") && gate.contains("production app identity"),
+        "final must refuse a production identity mismatch"
+    );
+}
+
+/// Review follow-ups: -25204 needs a real menu window; key notifications are posted once; QA
+/// hooks are inert outside a harness; tag docs/manifest agree on input-mode semantics.
+// REG-189: see docs/regressions.md
+#[test]
+fn reg_189_review_followups() {
+    let scenario = read("tools/vsession/scenario/Sources/Scenarios.swift");
+    assert!(
+        scenario.contains("statusMenuWindows()") && scenario.contains("menu_windows"),
+        "the -25204 status press must assert a menu window exists"
+    );
+    let focus = read("tools/vsession/dylib/src/vp_focus.m");
+    assert!(
+        !focus.contains("vp_notify_window")
+            && !focus.contains("vp_post(NSWindowDidBecomeKeyNotification")
+            && !focus.contains("vp_post(NSWindowDidResignKeyNotification"),
+        "key notifications must not be posted twice"
+    );
+    let settings = read("crates/glance-macos/src/settings_window.rs");
+    let tray = read("crates/glance-macos/src/tray.rs");
+    assert!(
+        settings.contains("fn qa_harness_enabled")
+            && settings.contains("if qa_harness_enabled()")
+            && tray.contains("qa_harness_enabled()"),
+        "placement and tray QA hooks must be inert without a harness"
+    );
+    let manifest = read("tools/vsession/dylib/src/vp_manifest.m");
+    let private = read("tools/vsession/docs/PRIVATE_APIS.md");
+    assert!(
+        manifest.contains("input-mode") && private.contains("0x200") && private.contains("0x400"),
+        "manifest and PRIVATE_APIS must agree on tag semantics"
     );
 }

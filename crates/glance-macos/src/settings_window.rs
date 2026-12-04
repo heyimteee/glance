@@ -244,11 +244,20 @@ fn place_bottom_left(window: &NSWindow) -> bool {
     true
 }
 
+/// True only when a QA harness launched this process. Product launches must ignore every
+/// placement/capture hook even if one of their environment variables leaks in.
+pub fn qa_harness_enabled() -> bool {
+    std::env::args().any(|argument| argument.starts_with("--glance-harness="))
+        || std::env::var_os("GLANCE_SETTINGS_QA_DIR").is_some()
+}
+
 /// The frame origin Settings uses when it opens. Computed once, before the window is ordered
 /// front: no `center()`, no autosave, no post-show `setFrame`.
 fn initial_settings_origin(mtm: MainThreadMarker, size: NSSize) -> NSPoint {
     // Harness-only placement: dynamic away-tier free-region selection. Never used by product.
-    if let Ok(value) = std::env::var("GLANCE_SETTINGS_ORIGIN") {
+    if qa_harness_enabled()
+        && let Ok(value) = std::env::var("GLANCE_SETTINGS_ORIGIN")
+    {
         let parts: Vec<f64> = value
             .split(',')
             .filter_map(|part| part.trim().parse().ok())

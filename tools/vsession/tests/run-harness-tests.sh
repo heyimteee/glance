@@ -31,6 +31,8 @@ run away_approval sh "$ROOT/tools/vsession/tests/test_away_approval.sh"
 run cursor_authority sh "$ROOT/tools/vsession/tests/test_cursor_authority.sh"
 run hidden_top_strip sh "$ROOT/tools/vsession/tests/test_hidden_top_strip.sh"
 run calibration python3 "$ROOT/tools/vsession/tests/test_calibration.py"
+run app_identity python3 "$ROOT/tools/vsession/tests/test_app_identity.py"
+run load_classify python3 "$ROOT/tools/vsession/tests/test_load_classify.py"
 run pixel_route sh -c 'cc -std=c11 -Wall -Wextra -Werror -O2 -I"$ROOT/tools/vsession/dylib/include" -o "$TMP/test_pixel_route" "$ROOT/tools/vsession/dylib/src/vp_route.c" "$ROOT/tools/vsession/tests/test_pixel_route.c" && "$TMP/test_pixel_route"'
 run monitor_wrapper sh "$ROOT/tools/vsession/tests/test_monitor_wrapper.sh"
 run scenario_paths sh "$ROOT/tools/vsession/tests/test_scenario_paths.sh"
