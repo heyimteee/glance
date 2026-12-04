@@ -30,6 +30,7 @@ run safety_attribution sh "$ROOT/tools/vsession/tests/test_safety_attribution.sh
 run away_approval sh "$ROOT/tools/vsession/tests/test_away_approval.sh"
 run cursor_authority sh "$ROOT/tools/vsession/tests/test_cursor_authority.sh"
 run hidden_top_strip sh "$ROOT/tools/vsession/tests/test_hidden_top_strip.sh"
+run session_lock sh "$ROOT/tools/vsession/tests/test_session_lock.sh"
 run calibration python3 "$ROOT/tools/vsession/tests/test_calibration.py"
 run app_identity python3 "$ROOT/tools/vsession/tests/test_app_identity.py"
 run load_classify python3 "$ROOT/tools/vsession/tests/test_load_classify.py"

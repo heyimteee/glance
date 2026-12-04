@@ -112,9 +112,13 @@ fi
 #   real-cursor         vsession-away-bundle.sh (real_input_gate.swift: 10 current + 6 REG-154)
 #   real-display-perf   this script's /usr/bin/footprint + GATE_ memory stages
 echo "==> Hidden tier: current dev test bundle, hidden gate and 10-run chained soak"
-GLANCE_BUNDLE_ID="com.heyimteee.glance.dev" GLANCE_APP_NAME="Glance Dev" \
-  "${ROOT_DIR}/scripts/bundle-macos.sh"
-export VSESSION_FIXED="${ROOT_DIR}/dist/Glance Dev.app"
+if [[ -n "${GLANCE_HIDDEN_DEV_APP:-}" ]]; then
+  export VSESSION_FIXED="${GLANCE_HIDDEN_DEV_APP}"
+else
+  GLANCE_BUNDLE_ID="com.heyimteee.glance.dev" GLANCE_APP_NAME="Glance Dev" \
+    "${ROOT_DIR}/scripts/bundle-macos.sh"
+  export VSESSION_FIXED="${ROOT_DIR}/dist/Glance Dev.app"
+fi
 "${ROOT_DIR}/scripts/vsession-mac-gate.sh"
 VSESSION_SOAK_MODE=chained "${ROOT_DIR}/scripts/vsession-soak.sh" 10
 if [[ "${MODE}" == "final" ]]; then

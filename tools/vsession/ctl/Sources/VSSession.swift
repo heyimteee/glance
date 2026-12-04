@@ -80,6 +80,17 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
             throw fail("visible mode requires --user-approved-away <token>; idle time never authorizes")
         }
     }
+    let lockDir = cacheRoot().appendingPathComponent("lock", isDirectory: true)
+    do {
+        try FileManager.default.createDirectory(at: lockDir, withIntermediateDirectories: false)
+    } catch {
+        let owner = (try? String(contentsOf: lockDir.appendingPathComponent("id"), encoding: .utf8)) ?? "?"
+        throw fail("session \(id) refused: another session is active (\(owner.trimmingCharacters(in: .whitespacesAndNewlines)))")
+    }
+    let lockID = lockDir.appendingPathComponent("id")
+    try? id.write(to: lockID, atomically: true, encoding: .utf8)
+    var keepLock = false
+    defer { if !keepLock { try? FileManager.default.removeItem(at: lockDir) } }
     let stamp = ISO8601DateFormatter().string(from: Date())
     let runDir = cacheRoot()
         .appendingPathComponent("runs", isDirectory: true)
@@ -174,6 +185,7 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
         logPath: logPath, fifoPath: fifoPath, hidden: hidden, startedAt: stamp,
         startStamp: processStartStamp(pid), id: id)
     try saveSession(session)
+    keepLock = true
 
     let installed = waitUntil(timeout: 15) {
         let (lines, _) = logLines(logPath, from: 0)
@@ -234,6 +246,12 @@ func stopSession(_ session: VSSession, quiet: Bool = false) throws {
     if let current = try? String(contentsOf: currentFile(), encoding: .utf8),
        current.trimmingCharacters(in: .whitespacesAndNewlines) == session.runDir {
         try? FileManager.default.removeItem(at: currentFile())
+    }
+    try? FileManager.default.removeItem(at: currentFile(for: session.id))
+    let lockDir = cacheRoot().appendingPathComponent("lock", isDirectory: true)
+    if let owner = try? String(contentsOf: lockDir.appendingPathComponent("id"), encoding: .utf8),
+       owner.trimmingCharacters(in: .whitespacesAndNewlines) == session.id {
+        try? FileManager.default.removeItem(at: lockDir)
     }
     if !quiet { printJSON(["ok": true, "stopped": session.pid, "run_dir": session.runDir]) }
 }

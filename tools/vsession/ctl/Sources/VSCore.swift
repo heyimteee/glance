@@ -35,13 +35,32 @@ func cacheRoot() -> URL {
 
 func currentFile() -> URL { cacheRoot().appendingPathComponent("current") }
 
+func currentFile(for id: String) -> URL {
+    let safe = id.map { character in
+        character.isLetter || character.isNumber || character == "-" || character == "_"
+            ? String(character) : "_"
+    }.joined()
+    return cacheRoot().appendingPathComponent("current-\(safe)")
+}
+
+func activeSessionFiles() -> [URL] {
+    let entries = (try? FileManager.default.contentsOfDirectory(
+        at: cacheRoot(), includingPropertiesForKeys: nil)) ?? []
+    return entries.filter { $0.lastPathComponent.hasPrefix("current-") }
+}
+
 func loadSession(_ explicit: String? = nil) throws -> VSSession {
     let path: URL
     if let explicit { path = URL(fileURLWithPath: explicit) }
     else if let env = ProcessInfo.processInfo.environment["VSESSION_DIR"] {
         path = URL(fileURLWithPath: env)
     } else {
-        let text = try? String(contentsOf: currentFile(), encoding: .utf8)
+        let active = activeSessionFiles()
+        if active.count > 1 {
+            throw fail("multiple active sessions; pass --session <run-dir>")
+        }
+        let pointer = active.first ?? currentFile()
+        let text = try? String(contentsOf: pointer, encoding: .utf8)
         guard let text, !text.isEmpty else { throw fail("no current session") }
         path = URL(fileURLWithPath: text.trimmingCharacters(in: .whitespacesAndNewlines))
     }
@@ -55,6 +74,7 @@ func saveSession(_ session: VSSession) throws {
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     let data = try JSONEncoder().encode(session)
     try data.write(to: dir.appendingPathComponent("session.json"))
+    try session.runDir.write(to: currentFile(for: session.id), atomically: true, encoding: .utf8)
     try session.runDir.write(to: currentFile(), atomically: true, encoding: .utf8)
 }
 
