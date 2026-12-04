@@ -36,6 +36,7 @@ let scenarioPaths: [String: Set<ScenarioPath>] = [
     "reg076": [.notchHover, .notchGearClick, .routedSettingsClick],
     "menu-settings": [.statusItemPress, .routedMenuItemClick],
     "settings-scroll": [.notchHover, .notchGearClick, .settingsScroll],
+    "cursor-authority": [],
     "shelf-hotkey": [.notchHover, .shelfPasteHotkey],
     "activation": [.notchHover, .notchGearClick, .activationRequest],
     "preflight": [],
@@ -290,13 +291,6 @@ final class VSRunner {
         record(.notchHover)
         _ = try? driver.move(to: CGPoint(x: 900, y: 600), steps: 4)
         _ = try? driver.move(to: CGPoint(x: 900, y: 8), steps: 20)
-        // postToPid can coalesce the last mouseMoved under user load. A short dwell with
-        // repeated stationary moves guarantees the notch receives the final point.
-        Thread.sleep(forTimeInterval: 0.12)
-        for _ in 0..<3 {
-            _ = try? driver.move(to: CGPoint(x: 900, y: 8), steps: 1)
-            Thread.sleep(forTimeInterval: 0.08)
-        }
     }
 
     func waitForUserQuiet(_ seconds: Double = 0.35, timeout: Double = 3.0) -> Bool {
@@ -851,6 +845,23 @@ func scenarioActivation(_ runner: VSRunner) {
 
 
 
+func scenarioCursorAuthority(_ runner: VSRunner) {
+    // Reproduce AppKit coalescing: the driver publishes the final cursor state, then an older
+    // mouseMoved is dequeued. mouseLocation/pressedMouseButtons must use the driver snapshot.
+    let height = screenPointSize().height
+    let finalTopLeft = CGPoint(x: 900, y: 8)
+    runner.driver.setStateForTest(finalTopLeft, buttons: 1)
+    _ = try? runner.driver.nudgeWithoutStateForTest(CGPoint(x: 900, y: 156))
+    runner.sleep(0.25)
+    let state = runner.state()
+    let cursor = NSPointFromString(state["cursor"] as? String ?? "?")
+    let buttons = (state["buttons"] as? NSNumber)?.uintValue ?? 0
+    runner.check("coalesced_cursor_authority",
+                 abs(cursor.x - 900) < 0.5 && abs(cursor.y - (height - 8)) < 0.5 && buttons == 1,
+                 ["state_cursor": state["cursor"] ?? "?", "buttons": buttons,
+                  "expected_cursor": [900, height - 8], "posted_event": [900, 156]])
+}
+
 func scenarioPreflight(_ runner: VSRunner) {
     let result = runner.command("preflight")
     let inner = result["result"] as? [String: Any] ?? [:]
@@ -872,6 +883,7 @@ func scenarioNamed(_ name: String, _ runner: VSRunner) -> Bool {
     case "shelf-hotkey": scenarioShelfHotkey(runner)
     case "activation": scenarioActivation(runner)
     case "preflight": scenarioPreflight(runner)
+    case "cursor-authority": scenarioCursorAuthority(runner)
     default: return false
     }
     runner.finishSafetyChecks()

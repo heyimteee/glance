@@ -132,6 +132,7 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
     }
     environment["GLANCE_VPOINTER_LOG"] = logPath
     environment["GLANCE_VPOINTER_CMD"] = fifoPath
+    environment["GLANCE_VPOINTER_STATE"] = runDir.appendingPathComponent("vp.state").path
     environment["DYLD_INSERT_LIBRARIES"] = runDylib.path
     environment["GLANCE_VHIDDEN"] = hidden ? "1" : "0"
     environment["GLANCE_VFOCUS"] = "1"

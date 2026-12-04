@@ -12,12 +12,32 @@
 #import "vp_tracking.h"
 
 #import <CoreGraphics/CoreGraphics.h>
+#import <limits.h>
+#import <stdio.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 
 static IMP gOrigNext;
 static IMP gOrigPrivateNext;
 static IMP gOrigMouseLocation;
+static char gDriverStatePath[PATH_MAX];
+
+// The driver writes its authoritative virtual cursor before posting an event. AppKit may
+// coalesce mouseMoved notifications, so the last dequeued event is not a reliable cursor
+// position; NSEvent.mouseLocation/pressedMouseButtons must read this snapshot instead.
+static BOOL vp_sync_driver_state(void) {
+    if (!gDriverStatePath[0]) return NO;
+    FILE *file = fopen(gDriverStatePath, "r");
+    if (!file) return NO;
+    double x = 0, y = 0;
+    unsigned long long buttons = 0;
+    int fields = fscanf(file, "%lf %lf %llu", &x, &y, &buttons);
+    fclose(file);
+    if (fields != 3) return NO;
+    gVP.location = NSMakePoint(x, y);
+    gVP.buttons = (NSUInteger)buttons;
+    return YES;
+}
 static IMP gOrigPressedButtons;
 
 static BOOL vp_is_mouse(NSEventType type) {
@@ -164,8 +184,12 @@ static NSEvent *vp_filter(IMP original, id self, SEL cmd, NSEventMask mask, NSDa
         NSPoint appKit = vp_event_screen_point(event);
         CGFloat height = NSScreen.screens.firstObject.frame.size.height;
         CGPoint topLeft = CGPointMake(appKit.x, height - appKit.y);
-        gVP.location = appKit;
-        vp_update_cursor(event);
+        if (!vp_sync_driver_state()) {
+            gVP.location = appKit;
+            vp_update_cursor(event);
+        }
+        appKit = gVP.location;
+        topLeft = CGPointMake(appKit.x, height - appKit.y);
 
         if (type == NSEventTypeLeftMouseDown || type == NSEventTypeRightMouseDown) {
             vp_log_event(@"button_down", @{ @"x": @(gVP.location.x), @"y": @(gVP.location.y),
@@ -237,15 +261,29 @@ static NSEvent *vp_private_next(id self, SEL cmd, NSEventMask mask, NSDate *unti
     return vp_filter(gOrigPrivateNext, self, cmd, mask, until, mode, dequeue);
 }
 
-static NSPoint vp_mouse_location(id self, SEL cmd) { return gVP.location; }
-static NSUInteger vp_pressed_buttons(id self, SEL cmd) { return gVP.buttons; }
+static NSPoint vp_mouse_location(id self, SEL cmd) {
+    vp_sync_driver_state();
+    return gVP.location;
+}
+static NSUInteger vp_pressed_buttons(id self, SEL cmd) {
+    vp_sync_driver_state();
+    return gVP.buttons;
+}
 
-NSPoint vp_virtual_location(void) { return gVP.location; }
-NSUInteger vp_virtual_buttons(void) { return gVP.buttons; }
+NSPoint vp_virtual_location(void) {
+    vp_sync_driver_state();
+    return gVP.location;
+}
+NSUInteger vp_virtual_buttons(void) {
+    vp_sync_driver_state();
+    return gVP.buttons;
+}
 
 BOOL vp_events_install(void) {
     gVP.location = NSMakePoint(-10000, -10000);   // parked far from every window
     gVP.buttons = 0;
+    const char *state = getenv("GLANCE_VPOINTER_STATE");
+    if (state) snprintf(gDriverStatePath, sizeof gDriverStatePath, "%s", state);
     gVP.pixel_rule = getenv("GLANCE_VNOPIXEL") == NULL;
     vp_swizzle_instance([NSApplication class],
                         @selector(nextEventMatchingMask:untilDate:inMode:dequeue:), (IMP)vp_next,

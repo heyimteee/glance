@@ -33,6 +33,8 @@ final class VSDriver {
     private let connPID: VSConnPID?
     private let setWindowLocation: VSSetWindowLocation?
     private var cursor: CGPoint
+    private var virtualButtons: UInt = 0
+    private let statePath: String
 
     init(session: VSSession) {
         self.session = session
@@ -42,10 +44,24 @@ final class VSDriver {
         connPID = Self.symbol(sky, "SLSConnectionGetPID", VSConnPID.self)
         let cg = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_NOW)
         setWindowLocation = Self.symbol(cg, "CGEventSetWindowLocation", VSSetWindowLocation.self)
+        statePath = URL(fileURLWithPath: session.runDir)
+            .appendingPathComponent("vp.state").path
         let cursorFile = URL(fileURLWithPath: session.runDir).appendingPathComponent("cursor")
         let text = (try? String(contentsOf: cursorFile, encoding: .utf8)) ?? ""
         let parts = text.split(separator: " ").compactMap { Double($0) }
         cursor = parts.count == 2 ? CGPoint(x: parts[0], y: parts[1]) : CGPoint(x: 900, y: 600)
+        writeState(cursor)
+    }
+
+    private func writeState(_ topLeft: CGPoint) {
+        let appKit = appKitPoint(topLeft)
+        let text = "\(appKit.x) \(appKit.y) \(virtualButtons)"
+        try? text.write(toFile: statePath, atomically: true, encoding: .utf8)
+    }
+
+    func setStateForTest(_ topLeft: CGPoint, buttons: UInt = 0) {
+        virtualButtons = buttons
+        writeState(topLeft)
     }
 
     private static func symbol<T>(_ handle: UnsafeMutableRawPointer?, _ name: String, _ type: T.Type) -> T? {
@@ -115,7 +131,9 @@ final class VSDriver {
         return copy
     }
 
-    private func post(_ event: CGEvent, tag: Int64, route: VSRoute?, point: CGPoint) {
+    private func post(_ event: CGEvent, tag: Int64, route: VSRoute?, point: CGPoint,
+                      updateState: Bool = true) {
+        if updateState { writeState(point) }
         event.setIntegerValueField(.eventSourceUserData, value: tag)
         if tag == VSEventTag.local, let route {
             event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(route.wid))
@@ -135,6 +153,13 @@ final class VSDriver {
     private func postMouse(type: CGEventType, nsType: NSEvent.EventType, point: CGPoint,
                            button: CGMouseButton, clicks: Int64) {
         guard let source = mouseEvent(type: type, point: point, button: button, clicks: clicks) else { return }
+        switch type {
+        case .leftMouseDown, .leftMouseDragged: virtualButtons |= 1
+        case .leftMouseUp: virtualButtons &= ~1
+        case .rightMouseDown, .rightMouseDragged: virtualButtons |= 2
+        case .rightMouseUp: virtualButtons &= ~2
+        default: break
+        }
         source.setIntegerValueField(.mouseEventClickState, value: clicks)
         if session.hidden || routeMode == .raw {
             post(source, tag: VSEventTag.raw, route: nil, point: point)
@@ -242,6 +267,7 @@ final class VSDriver {
                                   units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx,
                                   wheel3: 0) else { return ["ok": false] }
         event.location = target
+        writeState(target)
         if session.hidden || routeMode == .raw {
             event.setIntegerValueField(.eventSourceUserData, value: VSEventTag.raw)
             event.postToPid(session.pid)
@@ -261,6 +287,14 @@ final class VSDriver {
         Thread.sleep(forTimeInterval: 0.15)
         return ["ok": true, "action": "scroll", "dx": dx, "dy": dy,
                 "point": [target.x, target.y]]
+    }
+
+    func nudgeWithoutStateForTest(_ point: CGPoint) throws -> [String: Any] {
+        guard let event = mouseEvent(type: .mouseMoved, point: point, button: .left, clicks: 0) else {
+            return ["ok": false]
+        }
+        post(event, tag: VSEventTag.raw, route: nil, point: point, updateState: false)
+        return ["ok": true, "action": "nudge_without_state", "point": [point.x, point.y]]
     }
 
     func nudgeLocal(_ point: CGPoint) throws -> [String: Any] {
