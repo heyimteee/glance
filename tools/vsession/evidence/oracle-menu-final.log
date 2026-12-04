@@ -1,0 +1,7 @@
+ORACLE tier=visible idle=87s approval=yes app=/Users/tristan/dev/glance-v13/t84/dist/Glance.app
+ORACLE phase=dormant decisions=5 ok=5 bad=0
+ORACLE phase=hover decisions=435 ok=460 bad=0
+ORACLE phase=settings decisions=332 ok=792 bad=0
+ORACLE phase=resigned decisions=119 ok=911 bad=0
+ORACLE decisions=911 ok=911 bad=0
+ORACLE PASS

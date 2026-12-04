@@ -198,6 +198,22 @@ real gate would abort with `no_free_region` rather than cover a user window. No 
 was moved, activated, or quit. Pure placement/teardown fixtures are REG-174/175; Rust guards
 **33/33**.
 
+## (I) Menu-bar oracle fix and latest away stop
+
+Dense top-strip measurement at the failing point: point (1219.5,0) is inside the panel frame
+(560..1240, top 220), WS tag mode `0x400` accept, pixel alpha true at y=0/0.5 and false for
+x>=1220; stable WindowServer answer is the panel, while the mismatch was Finder’s menu bar
+(level 24) at the top row during collapse/transition. Added the menu-bar priority rule
+(`ws.level >= 24 && point.y < 25 && ws.pid != self` → other); route unit test **65 checks**;
+visible oracle **911/911, 0 mismatches** with the dense sweep.
+
+Latest approved away attempt: oracle PASS 911/911; peer tie PASS; fidelity visible/hidden first
+frame 103/104 ms, settle 481/477 ms, first region 1183.5/1166.3 ms, p50 8.27/8.64 ms,
+RSS 92.4/92.4 MB. The real gate aborted `exit 6 no_free_region`: current user/chrome windows
+include WindowServer menu bar and a full-screen `Screenshot` window at layer 24, plus Dock/
+Notification Center; no free Settings+peer region exists. No user app was touched; front Finder.
+Raw: `tools/vsession/evidence/away-final-2029c.log`.
+
 ## (E) Release-gate tiers
 
 `scripts/verify-release-gate.sh` now always runs the hidden gate and the 10-chain soak-lite;
