@@ -21,4 +21,10 @@ check_refuses oracle python3 "$ROOT/scripts/vsession-visible-oracle.py"
 check_refuses fidelity python3 "$ROOT/scripts/vsession-fidelity.py"
 check_refuses peer-tie python3 "$ROOT/scripts/vsession-peer-tie.py"
 check_refuses final "$ROOT/scripts/verify-release-gate.sh" --final
+set +e
+"$ROOT/tools/vsession/build/vsessionctl" start --app "$HOME/dev/glance-v13/t84/dist/Glance.app" --visible >"$TMP/ctl.log" 2>&1
+rc=$?
+set -e
+[ "$rc" -ne 0 ]
+grep -q -- "user-approved-away" "$TMP/ctl.log"
 echo "away approval PASS"
