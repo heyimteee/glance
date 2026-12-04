@@ -321,6 +321,45 @@ final class VSRunner {
         return waitFor(3.0) { self.settingsOpen(requireKey: requireKey) }
     }
 
+    /// Capture the notch only after two consecutive own-window captures are byte-identical,
+    /// so a mid-animation frame can never enter the audit set.
+    func captureSettledNotch(_ finalDir: String) -> [[String: Any]] {
+        for attempt in 0..<6 {
+            let aDir = finalDir + "-a\(attempt)"
+            let bDir = finalDir + "-b\(attempt)"
+            let a = (try? driver.capture(aDir)) ?? [:]
+            sleep(0.35)
+            let b = (try? driver.capture(bDir)) ?? [:]
+            let aCaps = a["captures"] as? [[String: Any]] ?? []
+            let bCaps = b["captures"] as? [[String: Any]] ?? []
+            guard let aPanel = aCaps.first(where: {
+                (($0["width"] as? NSNumber)?.intValue ?? 0) >= 1000 &&
+                (($0["ok"] as? NSNumber)?.boolValue ?? false)
+            }), let aPath = aPanel["path"] as? String,
+               let wid = (aPanel["window"] as? NSNumber)?.intValue,
+               let bPanel = bCaps.first(where: {
+                   (($0["window"] as? NSNumber)?.intValue ?? -1) == wid &&
+                   (($0["ok"] as? NSNumber)?.boolValue ?? false)
+               }), let bPath = bPanel["path"] as? String,
+               let aData = try? Data(contentsOf: URL(fileURLWithPath: aPath)),
+               let bData = try? Data(contentsOf: URL(fileURLWithPath: bPath)),
+               aData == bData else {
+                sleep(0.5)
+                continue
+            }
+            let dest = URL(fileURLWithPath: finalDir)
+            try? FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
+            let name = URL(fileURLWithPath: bPath).lastPathComponent
+            let finalPath = dest.appendingPathComponent(name).path
+            try? FileManager.default.removeItem(atPath: finalPath)
+            try? FileManager.default.copyItem(atPath: bPath, toPath: finalPath)
+            var entry = bPanel
+            entry["path"] = finalPath
+            return [entry]
+        }
+        return []
+    }
+
     func statusMenuSettingsFrame() -> CGRect? {
         guard let bar = axExtrasMenuBar(session.pid) else { return nil }
         var found: CGRect?
@@ -519,16 +558,16 @@ func scenarioHiddenFlow(_ runner: VSRunner) {
     let (expandedBelow, expandedBelowDetail) = runner.belowWallpaper()
     runner.check("expanded_notch_below_wallpaper", expandedBelow, expandedBelowDetail)
 
-    // Hidden interaction-audit capture: the expanded notch is captured by its own window id,
-    // never from screen pixels. The same capture runs again on the compact state after the
-    // pointer leaves at the end of this scenario.
+    // Capture only after the grow spring, expanded frame and published regions have settled;
+    // the helper additionally requires two consecutive captures to be byte-identical.
+    _ = runner.waitForExpandedRegions(2.0)
+    runner.sleep(1.5)
     let notchExpandedDir = URL(fileURLWithPath: runner.session.runDir)
         .appendingPathComponent("capture-hidden/notch-expanded").path
-    let notchExpanded = (try? runner.driver.capture(notchExpandedDir)) ?? [:]
-    let notchExpandedCaptures = notchExpanded["captures"] as? [[String: Any]] ?? []
+    let notchExpandedCaptures = runner.captureSettledNotch(notchExpandedDir)
     let notchExpandedOk = notchExpandedCaptures.contains {
         (($0["ok"] as? NSNumber)?.boolValue ?? false) &&
-        (($0["width"] as? NSNumber)?.intValue ?? 0) > 0
+        (($0["width"] as? NSNumber)?.intValue ?? 0) >= 1000
     }
     runner.check("hidden_notch_expanded_captured", notchExpandedOk,
                  ["captures": notchExpandedCaptures.count])
@@ -637,14 +676,13 @@ func scenarioHiddenFlow(_ runner: VSRunner) {
         }
     }
     _ = try? runner.driver.move(to: CGPoint(x: 900, y: 600), steps: 4)
-    runner.sleep(0.5)
+    runner.sleep(1.0)
     let notchCollapsedDir = URL(fileURLWithPath: runner.session.runDir)
         .appendingPathComponent("capture-hidden/notch-collapsed").path
-    let notchCollapsed = (try? runner.driver.capture(notchCollapsedDir)) ?? [:]
-    let notchCollapsedCaptures = notchCollapsed["captures"] as? [[String: Any]] ?? []
+    let notchCollapsedCaptures = runner.captureSettledNotch(notchCollapsedDir)
     let notchCollapsedOk = notchCollapsedCaptures.contains {
         (($0["ok"] as? NSNumber)?.boolValue ?? false) &&
-        (($0["width"] as? NSNumber)?.intValue ?? 0) > 0
+        (($0["width"] as? NSNumber)?.intValue ?? 0) >= 1000
     }
     runner.check("hidden_notch_collapsed_captured", notchCollapsedOk,
                  ["captures": notchCollapsedCaptures.count])
