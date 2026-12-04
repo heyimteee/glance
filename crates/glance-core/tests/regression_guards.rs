@@ -886,3 +886,76 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
         "source markers without a ledger entry: {orphans:?}"
     );
 }
+
+/// The user-approved Media first-switch and Preview dropped-frame ceilings must not be
+/// loosened. A new user decision must update this guard and the ledger together.
+// REG-155: see docs/regressions.md
+#[test]
+fn reg_155_switch_and_preview_ceilings_stay_user_approved() {
+    let app = read("crates/glance-app/src/main.rs");
+    assert_eq!(
+        app.matches("(10u64, 17u64, 1u64)").count(),
+        2,
+        "Media first-switch ceilings must stay 10/17/1 in both the click and verdict paths"
+    );
+    assert!(
+        !app.contains("(10u64, 17u64, 2u64)"),
+        "Media dropped-frame ceiling was loosened to 2 without a user decision"
+    );
+    assert!(
+        app.contains("ceiling_ms=18 ceiling_gaps=3") && app.contains("ceilings=18/3"),
+        "Preview ceiling must stay 18 ms / 3 dropped frames"
+    );
+    assert!(
+        app.contains("toggle_visible > 18"),
+        "Preview visible ceiling was loosened above 18 ms"
+    );
+    assert!(
+        app.contains("toggle_stats.frame_gaps > 3"),
+        "Preview dropped-frame check was loosened above 3"
+    );
+    assert!(
+        !app.contains("ceiling_gaps=4"),
+        "Preview dropped-frame ceiling was loosened to 4 without a user decision"
+    );
+    assert!(
+        app.contains("USER-ACCEPTED EXCEPTION")
+            && app.contains("user accepted 17 ms / 1 dropped frame")
+            && app.contains("target2_media_first_switch"),
+        "the user-accepted Media exception and its evidence log must stay documented"
+    );
+    let ledger = read("docs/regressions.md");
+    assert!(
+        ledger.contains("REG-147") && ledger.contains("user-accepted"),
+        "the ledger must record the user-accepted exception"
+    );
+}
+
+/// Non-input certifying gates must use the repo-owned peer, never launch/activate TextEdit.
+// REG-156: see docs/regressions.md
+#[test]
+fn reg_156_gate_uses_repo_peer_not_textedit() {
+    let script = read("scripts/gate-settings.sh");
+    assert!(
+        script.contains("tools/vsession/peer")
+            && script.contains("GlancePeer")
+            && script.contains("GLANCE_GATE_PEER_BUNDLE"),
+        "the gate must launch the repo-owned peer and pass its bundle id"
+    );
+    assert!(
+        !script.contains("com.apple.TextEdit")
+            && !script.contains("open -a TextEdit")
+            && !script.contains("open -n -a TextEdit"),
+        "the gate must never launch or activate TextEdit"
+    );
+    let app = read("crates/glance-app/src/main.rs");
+    assert!(
+        app.contains("GLANCE_GATE_PEER_BUNDLE"),
+        "the gate app must activate the peer bundle from the script"
+    );
+    assert!(
+        !app.contains("activate_bundle(\"com.apple.TextEdit\")")
+            && !app.contains("frontmost-not-textedit"),
+        "the gate app must not activate or require TextEdit"
+    );
+}

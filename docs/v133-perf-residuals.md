@@ -35,9 +35,10 @@ removed its first-switch drop without the all-card memory regression.
 | General | 5,3,5,9,4,6,2,0,4,1 | 7,5,6,10,6,4,4,10,5,3 | 0×9,1 |
 
 Two Media runs had a 16/24 ms pre-click main-queue stall (`send_ms`); the
-in-pane handler was 0–1 ms and `main_block_ms=0` throughout. Accepted measured
-exceptions: **Media first switch commit ≤10 / visible ≤17 / drops ≤2**;
-**Preview ≤18 ms / ≤4 dropped frames**; `main_block_ms=0` hard for every switch.
+in-pane handler was 0–1 ms and `main_block_ms=0` throughout. Those two runs are
+the target of the follow-up plan below, not an accepted ceiling. Accepted measured
+exceptions: **Media first switch commit ≤10 / visible ≤17 / drops ≤1**;
+**Preview ≤18 ms / ≤3 dropped frames**; `main_block_ms=0` hard for every switch.
 
 ## Full gate
 
@@ -53,3 +54,49 @@ idle CPU 0.945/0.668 % (media polling), both environment/load, not the fix.
 
 `settings_hover_protocol_live` PASS; `settings_interaction_live --scenario all`
 PASS; `--scenario first-open` PASS; `scripts/check-regressions.sh` 28/28 PASS.
+
+## Plan for the Mac follow-up (no implementation here)
+
+The gate now launches the repo-owned peer from `feat/85-vsession`; merge that branch before
+the Mac run. It never launches or activates TextEdit.
+
+### Media ≤17 ms / ≤1 drop
+
+Attribution from the 10-run data: the 2-drop runs had `send_ms=16/24`, `handler 0–1`,
+`commit=2`, `main_block=0`. The stall is **before the click handler**, so it is not the
+Media unhide or CA commit; it is main-queue work queued ahead of the synthetic click. The
+prime candidate is the Memory 6-card pre-display (or a telemetry/apply turn) still running
+when the gate clicks; `predisplayCard` logs 0.4–2.8 ms per card and the input monitor only
+stops *between* cards.
+
+Proposed changes:
+1. Gate: run a concurrent main-queue round-trip probe from 50 ms before the click to
+   `frame_at`, and log `send_ms`, `pre_click_block_ms`, and the last `predisplay wall/card`;
+   this distinguishes predisplay from telemetry/nav.
+2. Product: check `PREDISPLAY_INPUT` before each card and before the CA flush; split any
+   card whose draw exceeds 4 ms; pre-display only cards intersecting the visible clip;
+   defer the Memory 6th card until after the first switch; make `postSwitchApply` skip
+   unchanged formatted values and run after the second frame; move the Media calendar
+   recheck past the 80 ms gate window. Then measure the Media 10-run again.
+
+### Preview ≤3 drops
+
+Add `CATransaction` signposts around `preview_motion` (begin/commit/completion), prewarm the
+notch preview's layer tree in an idle turn after open (offscreen, no retained bitmap), and
+start the animation in one transaction after the first frame. Re-run 10 previews and
+report dropped frames/max gap.
+
+### Idle CPU 0.67–0.95 % with media playing
+
+Periodic sources in the app: `timer_fired`/`schedule_timer` (Memory telemetry 5 s settle,
+light samples), `memoryRefresh` 0.2 s one-shot, preview/rekey timers, pre-display 2/20 ms
+turns (open only), deferred scroll-edge turns, the gate CADisplayLink (harness), the Rune
+notch overlay's frame/media clock (120 Hz while now-playing), `glance-media-adapter`, and
+the hover-log worker. A hidden notch overlay still running its 120 Hz media timeline would
+explain ~0.8 % main-thread CPU in the Settings process; the adapter thread itself was only
+0.009 %.
+
+Measurement: `sample <pid> 10 1` plus per-thread CPU during a 30 s idle with (a) media
+paused and (b) media playing, logging `GATE idle media=<now-playing>` and the overlay frame
+sequence; if confirmed, stop the media clock/display link on `SettingsOpened` (the notch is
+already hidden) and re-measure. This separates the Settings pane cost from the hidden notch.

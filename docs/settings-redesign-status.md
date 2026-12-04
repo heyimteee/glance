@@ -10,7 +10,7 @@ Worktree `wt/t84`, branch `ticket/84-settings-redesign`, based on `97e6ae7`. Not
 - Media/Memory first switch: pre-display 4 cards (6 for Memory); the switch turn is
   visibility-only with a 24 ms post-switch apply. 10-run Media commit 2–10 / visible 6–18
   (two pre-click queue stalls); Memory 0–8 / 2–9 and **0 drops**; General 0–9 / 3–10.
-- Accepted exceptions: Media commit ≤10 / visible ≤17 / drops ≤2; Preview ≤18 ms / ≤4 gaps;
+- Accepted exceptions: Media commit ≤10 / visible ≤17 / drops ≤1; Preview ≤18 ms / ≤3 gaps;
   `main_block_ms=0` hard.
 - Full gate green twice: open 26.5/26.7, close 23.3–24.0, cycles 23.0–23.8, graphics 0.00;
   Media 4–10/8–15, Memory 2–7/4–9, Preview 10/2. Evidence: `docs/v133-perf-residuals.md`.

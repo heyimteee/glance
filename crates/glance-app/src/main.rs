@@ -116,6 +116,13 @@ static CALENDAR_RECHECKS: AtomicU64 = AtomicU64::new(0);
 /// Unix ms when the Settings open request was built (gate evidence).
 static SETTINGS_REQUEST_MS: AtomicU64 = AtomicU64::new(0);
 
+/// The repo-owned "other app" the gate activates. The peer lives on feat/85-vsession
+/// (`tools/vsession/peer`); the script sets this env from its Info.plist.
+fn gate_peer_bundle() -> String {
+    std::env::var("GLANCE_GATE_PEER_BUNDLE")
+        .unwrap_or_else(|_| String::from("com.heyimteee.glance.dev.peer"))
+}
+
 fn unix_ms_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -6063,8 +6070,10 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             std::thread::sleep(Duration::from_secs(6));
             let fast = std::env::var_os("GLANCE_GATE_FAST").is_some();
             let wait_secs = |secs: u64| if fast { secs.min(2) } else { secs };
-            main(Box::new(|| {
-                glance_macos::focus::activate_bundle("com.apple.TextEdit");
+            let peer_bundle = gate_peer_bundle();
+            let activate_peer = peer_bundle.clone();
+            main(Box::new(move || {
+                glance_macos::focus::activate_bundle(&activate_peer);
             }));
             std::thread::sleep(Duration::from_millis(400));
             let (front_tx, front_rx) = mpsc::channel();
@@ -6075,11 +6084,11 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             let (frontmost, active) = front_rx
                 .recv_timeout(Duration::from_secs(10))
                 .unwrap_or_default();
-            log(format!("GATE frontmost={frontmost} active={active}"));
-            let frontmost_ok = frontmost.contains("com.apple.TextEdit");
+            log(format!("GATE frontmost={frontmost} active={active} peer={peer_bundle}"));
+            let frontmost_ok = frontmost.contains(&peer_bundle);
             if !frontmost_ok {
                 log(String::from(
-                    "GATE warn=frontmost-is-not-textedit; activation is measured against whatever is frontmost",
+                    "GATE warn=frontmost-is-not-peer; activation is measured against whatever is frontmost",
                 ));
             }
 
@@ -6759,8 +6768,9 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             // +1 MB of the first close (the one-time AppKit warm happens in cycle 1).
             let mut cycle_closed: Vec<f64> = Vec::new();
             for cycle in 2..=3 {
-                main(Box::new(|| {
-                    glance_macos::focus::activate_bundle("com.apple.TextEdit");
+                let cycle_peer = peer_bundle.clone();
+                main(Box::new(move || {
+                    glance_macos::focus::activate_bundle(&cycle_peer);
                 }));
                 std::thread::sleep(Duration::from_millis(200));
                 let opened = {
@@ -6813,11 +6823,11 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 failures.push(format!("target1 key={key_after} active={active_after}"));
             }
             if !frontmost_ok {
-                failures.push(String::from("target1 frontmost-not-textedit"));
+                failures.push(String::from("target1 frontmost-not-peer"));
             }
             for (tab, visible, dropped, max_drop, main_block) in &switches {
                 let (_, visible_limit, dropped_limit) = if *tab == 1 {
-                    (10u64, 17u64, 2u64)
+                    (10u64, 17u64, 1u64)
                 } else {
                     (9u64, 9u64, 0u64)
                 };
@@ -6837,17 +6847,17 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                     ));
                 }
             }
-            // Preview is a window-server CA animation commit. Accepted ceiling from the
-            // measured load (load 3.0-4.4): <=16 ms and <=3 dropped frames. Re-check on a quiet
-            // machine during final certification.
+            // Preview is a window-server CA animation commit. The user-approved ceiling is
+            // 18 ms visible and 3 dropped frames. Re-check on a quiet machine during final
+            // certification.
             if preview_enabled {
                 log(format!(
-                    "GATE accepted=preview_ca_commit visible_ms={toggle_visible} gaps={} max_gap_ms={} ceiling_ms=18 ceiling_gaps=4",
+                    "GATE accepted=preview_ca_commit visible_ms={toggle_visible} gaps={} max_gap_ms={} ceiling_ms=18 ceiling_gaps=3",
                     toggle_stats.frame_gaps, toggle_stats.max_frame_gap_ms
                 ));
-                if toggle_visible > 18 || toggle_stats.frame_gaps > 4 {
+                if toggle_visible > 18 || toggle_stats.frame_gaps > 3 {
                     failures.push(format!(
-                        "target2 preview visible_ms={toggle_visible} gaps={} ceilings=18/4",
+                        "target2 preview visible_ms={toggle_visible} gaps={} ceilings=18/3",
                         toggle_stats.frame_gaps
                     ));
                 }
@@ -6955,7 +6965,7 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
     }
 }
 
-/// Focus A/B harness: 20 cold opens per mode, real status menu, TextEdit frontmost.
+/// Focus A/B harness: 20 cold opens per mode, real status menu, repo peer frontmost.
 #[cfg(target_os = "macos")]
 #[allow(clippy::let_underscore_must_use)]
 fn spawn_focus_ab_harness(settings_slot: SettingsWindowSlot, app: rune::AppHandle<()>) {
@@ -7067,9 +7077,11 @@ fn spawn_focus_ab_harness(settings_slot: SettingsWindowSlot, app: rune::AppHandl
                 _ => glance_macos::settings_window::ActivationMode::Immediate,
             };
             glance_macos::settings_window::set_activation_mode(activation);
-            // TextEdit frontmost.
-            main(Box::new(|| {
-                glance_macos::focus::activate_bundle("com.apple.TextEdit");
+            // Repo peer frontmost.
+            let peer_bundle = gate_peer_bundle();
+            let initial_peer = peer_bundle.clone();
+            main(Box::new(move || {
+                glance_macos::focus::activate_bundle(&initial_peer);
             }));
             std::thread::sleep(Duration::from_millis(500));
 
@@ -7087,8 +7099,9 @@ fn spawn_focus_ab_harness(settings_slot: SettingsWindowSlot, app: rune::AppHandl
                     let _ = close();
                     std::thread::sleep(Duration::from_millis(1000));
                 }
-                main(Box::new(|| {
-                    glance_macos::focus::activate_bundle("com.apple.TextEdit");
+                let run_peer = peer_bundle.clone();
+                main(Box::new(move || {
+                    glance_macos::focus::activate_bundle(&run_peer);
                 }));
                 std::thread::sleep(Duration::from_millis(1000));
                 let opened = open_menu();

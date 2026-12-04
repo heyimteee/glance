@@ -1,7 +1,8 @@
 #!/bin/bash
 # REG-071, REG-073, REG-074, REG-079, REG-081, REG-090, REG-095: see docs/regressions.md
-# Settings gate (#84): builds a real .dev bundle, puts TextEdit in front, opens Settings through
-# the real status menu with no pre-activation, and asserts every target the app measured.
+# Settings gate (#84): builds a real .dev bundle, puts the repo-owned peer app (feat/85-vsession)
+# in front, opens Settings through the real status menu with no pre-activation, and asserts every
+# target the app measured. It never launches or activates a user app.
 #
 # Why not a real window-server click: CGEvent.post(pid:) delivers keyboard events to our own
 # process but drops synthetic mouse events for a non-frontmost window (tested on macOS 27), and
@@ -14,15 +15,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=scripts/data-root.sh
 source "${ROOT}/scripts/data-root.sh"
 glance_data_root_init glance-gate-settings
-SCRATCH_DIR="${GLANCE_DATA_DIR}/gate-textedit"
-mkdir -p "${SCRATCH_DIR}"
-SCRATCH_DOC="${SCRATCH_DIR}/gate-scratch.txt"
-printf 'Glance gate scratch. Do not save.\n' > "${SCRATCH_DOC}"
-BEFORE_TEXTEDIT_FILE="${SCRATCH_DIR}/textedit-before.txt"
-pgrep -x TextEdit > "${BEFORE_TEXTEDIT_FILE}" || true
 cleanup() {
-    if [[ -n "${SCRATCH_PID:-}" ]]; then
-        kill "${SCRATCH_PID}" 2>/dev/null || true
+    if [[ -n "${PEER_PID:-}" ]]; then
+        kill "${PEER_PID}" 2>/dev/null || true
     fi
     glance_data_root_cleanup
 }
@@ -66,26 +61,32 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/target}"
 echo "==> Building ${BUNDLE_ID}"
 GLANCE_BUNDLE_ID="${BUNDLE_ID}" GLANCE_APP_NAME="${APP_NAME}" "${ROOT}/scripts/bundle-macos.sh"
 
-echo "==> Launching a scratch-only TextEdit instance (never the user's)"
-open -n -a TextEdit "${SCRATCH_DOC}"
-sleep 1.5
-SCRATCH_PID=""
-while read -r pid; do
-    if ! grep -qx "${pid}" "${BEFORE_TEXTEDIT_FILE}"; then
-        SCRATCH_PID="${pid}"
-        break
-    fi
-done < <(pgrep -x TextEdit || true)
-if [[ -z "${SCRATCH_PID}" ]]; then
-    echo "error: scratch TextEdit did not start" >&2
+echo "==> Building and launching the repo-owned peer (other app)"
+PEER_APP="${ROOT}/tools/vsession/peer/dist/GlancePeer.app"
+PEER_BIN="${PEER_APP}/Contents/MacOS/GlancePeer"
+if [[ ! -x "${PEER_BIN}" ]]; then
+    "${ROOT}/tools/vsession/peer/build.sh" >/dev/null
+fi
+PEER_OUT="${GLANCE_DATA_DIR}/gate-peer.json"
+"${PEER_BIN}" --peer-out "${PEER_OUT}" &
+PEER_PID=$!
+for _ in $(seq 1 50); do
+    [[ -s "${PEER_OUT}" ]] && break
+    sleep 0.1
+done
+if [[ ! -s "${PEER_OUT}" ]] || ! python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).get("ok") else 1)' "${PEER_OUT}"; then
+    echo "error: repo peer did not start (see ${PEER_OUT})" >&2
     exit 1
 fi
-echo "==> Scratch TextEdit pid ${SCRATCH_PID}"
+PEER_PID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["pid"])' "${PEER_OUT}")"
+PEER_BUNDLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${PEER_APP}/Contents/Info.plist")"
+echo "==> Repo peer pid ${PEER_PID} bundle ${PEER_BUNDLE}"
 
 echo "==> Clearing old gate output and launching the real bundle via LaunchServices"
 rm -f "${OUT}" "${OUT}.raw"
 pkill -f "${APP}/Contents/MacOS/${APP_NAME} --glance-harness=gate-settings" 2>/dev/null || true
 open -W -n --env "GLANCE_DATA_DIR=${GLANCE_DATA_DIR}" \
+    --env "GLANCE_GATE_PEER_BUNDLE=${PEER_BUNDLE}" \
     --stdout "${OUT}.raw" --stderr "${OUT}.raw" "${APP}" \
     --args --glance-harness=gate-settings --gate-out "${OUT}" ${SHELL_ARG}
 
