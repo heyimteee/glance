@@ -58,6 +58,11 @@ for arg in "$@"; do
   esac
 done
 
+if [[ "${MODE}" == "final" && -z "${APPROVAL}" ]]; then
+  echo "ABORT: --final requires --user-approved-away <token> (manual away tier)" >&2
+  exit 64
+fi
+
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "error: scripts/verify-release-gate.sh must run on macOS" >&2
   exit 1

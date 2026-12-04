@@ -20,4 +20,5 @@ check_refuses focus "$ROOT/scripts/focus-ab.sh"
 check_refuses oracle python3 "$ROOT/scripts/vsession-visible-oracle.py"
 check_refuses fidelity python3 "$ROOT/scripts/vsession-fidelity.py"
 check_refuses peer-tie python3 "$ROOT/scripts/vsession-peer-tie.py"
+check_refuses final "$ROOT/scripts/verify-release-gate.sh" --final
 echo "away approval PASS"
