@@ -327,7 +327,7 @@ fn apply_panel_level(window: &NSWindow, key: bool) {
         return;
     }
     let level = if key {
-        if qa_harness_enabled() && std::env::var_os("GLANCE_SETTINGS_ABOVE_DISCORD").is_some() {
+        if std::env::var_os("GLANCE_SETTINGS_ABOVE_DISCORD").is_some() {
             objc2_app_kit::NSFloatingWindowLevel + 1
         } else {
             objc2_app_kit::NSFloatingWindowLevel
@@ -4079,9 +4079,7 @@ fn make_settings_window(mtm: MainThreadMarker) -> Retained<views::SettingsWindow
         window.setFloatingPanel(false);
         window.setHidesOnDeactivate(false);
         window.setWorksWhenModal(true);
-        let level = if qa_harness_enabled()
-            && std::env::var_os("GLANCE_SETTINGS_ABOVE_DISCORD").is_some()
-        {
+        let level = if std::env::var_os("GLANCE_SETTINGS_ABOVE_DISCORD").is_some() {
             objc2_app_kit::NSFloatingWindowLevel + 1
         } else {
             objc2_app_kit::NSFloatingWindowLevel
