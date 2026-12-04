@@ -8,5 +8,9 @@
 # away window, never while the user is present. Use scripts/vsession-hidden-consistency.sh
 # for the hidden all-vs-minimal self-check.
 set -eu
+case " $* " in
+    *" --user-approved-away "*) ;;
+    *) echo "ABORT: visible/real runs require --user-approved-away <token>" >&2; exit 64 ;;
+esac
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 exec python3 "$ROOT/scripts/vsession-fidelity.py" "$@"

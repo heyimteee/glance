@@ -175,6 +175,7 @@ fn reg_172_away_tier_requires_explicit_approval() {
     for file in [
         "scripts/vsession-visible-oracle.py",
         "scripts/vsession-fidelity.py",
+        "scripts/vsession-fidelity.sh",
         "scripts/vsession-peer-tie.py",
         "scripts/gate-settings.sh",
         "scripts/focus-ab.sh",
