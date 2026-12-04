@@ -9,6 +9,16 @@ APP=${VSESSION_TEST_APP:-"$HOME/dev/glance-v13/t84/dist/Glance.app"}
 [ -x /usr/bin/true ] || { echo "missing /usr/bin/true" >&2; exit 1; }
 [ -d "$APP" ] || { echo "missing test app: $APP" >&2; exit 1; }
 
+FAKE_CTL="$TMP/fake-ctl.sh"
+cat > "$FAKE_CTL" <<'SH'
+#!/bin/sh
+if [ "${1:-}" = focus ]; then
+    printf '{"front":"Fake(1)","front_pid":1,"front_bundle":"com.example.fake"}\n'
+fi
+exit 0
+SH
+chmod +x "$FAKE_CTL"
+
 H="$TMP/soak-home"
 mkdir -p "$H/dev/glance-v13" "$H/Library/Caches/glance-vsession"
 cat > "$H/dev/glance-v13/focusprobe" <<'SH'
@@ -20,7 +30,7 @@ chmod +x "$H/dev/glance-v13/focusprobe"
 run_soak() {
     tag=$1
     scenario=$2
-    ctl=${3:-/usr/bin/true}
+    ctl=${3:-$FAKE_CTL}
     out="$TMP/soak-$tag"
     chmod +x "$scenario"
     if HOME="$H" VSESSION_CTL="$ctl" VSESSION_SCENARIO="$scenario" \
@@ -52,6 +62,9 @@ SH
 LEAK_CTL="$TMP/leakctl.sh"
 cat > "$LEAK_CTL" <<'SH'
 #!/bin/sh
+if [ "${1:-}" = focus ]; then
+    printf '{"front":"Fake(1)","front_pid":1,"front_bundle":"com.example.fake"}\n'
+fi
 if [ "${1:-}" = stop ]; then
     mkdir -p "$HOME/Library/Caches/glance-vsession"
     printf x > "$HOME/Library/Caches/glance-vsession/current"
