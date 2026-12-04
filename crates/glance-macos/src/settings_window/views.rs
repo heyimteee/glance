@@ -879,6 +879,12 @@ impl ToggleView {
     }
 
     fn refresh_focus_ring(&self) {
+        let palette = palette();
+        let ink = if self.state() == NSControlStateValueOn {
+            palette.focus_on_track
+        } else {
+            palette.focus
+        };
         update_focus_layer(
             self,
             &self.ivars().ring,
@@ -886,7 +892,7 @@ impl ToggleView {
             2.0,
             7.0,
             1.5,
-            palette().focus,
+            ink,
         );
     }
 
@@ -896,6 +902,7 @@ impl ToggleView {
         } else {
             NSControlStateValueOff
         });
+        self.refresh_focus_ring();
     }
 }
 
