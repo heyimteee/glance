@@ -62,6 +62,31 @@ run "activation fixed" "$S" activation --app "$FIXED" --activation-debug immedia
 run "activation canary" "$S" activation --app "$CANARY_ACT" --activation-debug immediate --id gate-act-canary --expect-fail
 run "preflight" "$S" preflight --app "$FIXED" --activation-debug immediate --id gate-preflight
 
+
+# Phase B: routed Settings scroll, fixed 3× and the REG-076 placeholder canary 3×. The page
+# shell must move; the canary's placeholder above the active pane must not.
+for i in 1 2 3; do
+    run "Settings scroll fixed $i" "$S" settings-scroll --app "$FIXED" \
+        --activation-debug immediate --id "gate-scroll-fixed-$i"
+    run "Settings scroll canary $i" "$S" settings-scroll --app "$PRE076" \
+        --activation-debug immediate --id "gate-scroll-canary-$i" --expect-fail
+done
+
+# Phase B: in-process Carbon Cmd+V. The dylib interposes RegisterEventHotKey, never claims the
+# user's chord, and delivers the pressed/released event for a tagged matching key. The fixed
+# must stage a private pasteboard item and release after pointer-leave; the leak and
+# not-registered canaries must fail the same scenario.
+for i in 1 2 3; do
+    run "Shelf hotkey fixed $i" "$S" shelf-hotkey --app "$FIXED" \
+        --activation-debug immediate --id "gate-hotkey-fixed-$i"
+    run "Shelf hotkey leak canary $i" "$S" shelf-hotkey --app "$FIXED" \
+        --activation-debug immediate --id "gate-hotkey-leak-$i" \
+        --env GLANCE_VHOTKEYLEAK=1 --expect-fail
+    run "Shelf hotkey off canary $i" "$S" shelf-hotkey --app "$FIXED" \
+        --activation-debug immediate --id "gate-hotkey-off-$i" \
+        --env GLANCE_VHOTKEY=0 --expect-fail
+done
+
 # REG-157 harness guard: hidden windows sit below the wallpaper, so AppKit reports the Rune
 # panel occluded and Rune's draw gate freezes the grow spring. The hidden-mode occlusion
 # override keeps the draw path identical to a visible session; `GLANCE_VOCCLUSION=0` reproduces

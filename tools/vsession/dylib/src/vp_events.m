@@ -5,6 +5,7 @@
 #import "vp_log.h"
 #import "vp_route_ws.h"
 #import "vp_sky.h"
+#import "vp_hotkey.h"
 #import "vp_state.h"
 #import "vp_swizzle.h"
 #import "vp_tags.h"
@@ -105,12 +106,22 @@ static void vp_repost_mouse(NSEventType type, CGPoint topLeftPoint, NSWindow *wi
     CFRelease(out);
 }
 
-static void vp_repost_scroll(CGEventRef source, CGPoint topLeftPoint, NSWindow *window) {
+static void vp_repost_scroll(NSEvent *event, CGPoint topLeftPoint, NSWindow *window) {
+    CGEventRef source = event.CGEvent;
+    if (!source) return;
     CGEventRef out = CGEventCreateCopy(source);
     if (!out) return;
     vp_set_window_fields(out, window, topLeftPoint);
     CGEventSetIntegerValueField(out, kCGEventSourceUserData, VP_TAG_LOCAL);
-    CGEventPostToPid(getpid(), out);
+    // AppKit's window dispatch is the real hit test (including any overlay placeholder). Sending
+    // through the app's queue loses the scroll's window number; deliver the same NSEvent to the
+    // routed window instead, then consume the raw event.
+    NSEvent *local = [NSEvent eventWithCGEvent:out];
+    if (local) {
+        [window sendEvent:local];
+    } else {
+        CGEventPostToPid(getpid(), out);
+    }
     CFRelease(out);
 }
 
@@ -127,6 +138,13 @@ static NSEvent *vp_filter(IMP original, id self, SEL cmd, NSEventMask mask, NSDa
             if (tag != VP_TAG_LOCAL) {
                 gVP.dropped++;
                 vp_log_event(@"drop_real_key", @{ @"type": @(type), @"tag": @(tag) });
+                continue;
+            }
+            if (vp_hotkey_handle_key(event)) {
+                vp_log_event(@"hotkey_consumed", @{
+                    @"type": @(type),
+                    @"keycode": @(event.keyCode),
+                });
                 continue;
             }
             vp_log_event(@"key_received", @{
@@ -162,7 +180,7 @@ static NSEvent *vp_filter(IMP original, id self, SEL cmd, NSEventMask mask, NSDa
             NSWindow *target = vp_route_at(gVP.location, &why);
             if (target) {
                 if (type == NSEventTypeScrollWheel) {
-                    vp_repost_scroll(event.CGEvent, topLeft, target);
+                    vp_repost_scroll(event, topLeft, target);
                 } else {
                     vp_repost_mouse(type, topLeft, target, event);
                 }

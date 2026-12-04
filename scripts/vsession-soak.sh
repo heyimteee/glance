@@ -10,6 +10,7 @@ V=${VSESSION_CTL:-"$ROOT/tools/vsession/build/vsessionctl"}
 S=${VSESSION_SCENARIO:-"$ROOT/tools/vsession/build/vsession-scenario"}
 APP=${VSESSION_FIXED:-"$HOME/dev/glance-v13/t84/dist/Glance.app"}
 RUNS=${1:-100}
+MODE=${VSESSION_SOAK_MODE:-alternate}
 OUT=${VSESSION_SOAK_OUT:-"/tmp/opencode/vsession-soak-$(date +%Y%m%dT%H%M%S)"}
 mkdir -p "$OUT"
 BID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")
@@ -46,7 +47,10 @@ run_one() {
 }
 
 for i in $(seq 1 "$RUNS"); do
-    if [ $((i % 2)) -eq 0 ]; then
+    if [ "$MODE" = "chained" ]; then
+        run_one "$i-chain" "$S" chain --app "$APP" --activation-debug immediate \
+            --id "soak-$i-chain"
+    elif [ $((i % 2)) -eq 0 ]; then
         for sc in hidden-flow reg027 reg076 menu-settings; do
             run_one "$i-fresh-$sc" "$S" "$sc" --app "$APP" --activation-debug immediate \
                 --id "soak-$i-fresh-$sc"
@@ -88,8 +92,10 @@ for i in range(1, runs + 1):
                 if not check.get("ok"):
                     fails += 1
                     ids.append(f"{scenario.get('scenario', '?')}:{check.get('id')}")
-    if i % 2 == 0: fresh += 1
-    else: chain += 1
+    if any(out.glob(f"{i}-fresh-*")):
+        fresh += 1
+    if (out / f"{i}-chain.txt").exists():
+        chain += 1
     total_checks += checks
     if fails:
         flake_runs += 1

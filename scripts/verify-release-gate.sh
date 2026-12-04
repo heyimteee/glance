@@ -51,6 +51,25 @@ fi
 echo "==> Regression ledger coverage"
 "${ROOT_DIR}/scripts/check-regressions.sh"
 
+# Tier steps (enforced by regression_guards.rs):
+#   headless            check-regressions.sh (cargo regression_guards)
+#   hidden              vsession-mac-gate.sh; VSESSION_SOAK_MODE=chained vsession-soak.sh 10
+#   visible             vsession-away-bundle.sh (visible oracle + visible-vs-hidden fidelity)
+#   real-cursor         vsession-away-bundle.sh (real_input_gate.swift: 10 current + 6 REG-154)
+#   real-display-perf   this script's /usr/bin/footprint + GATE_ memory stages
+echo "==> Hidden tier: current dev test bundle, hidden gate and 10-run chained soak"
+GLANCE_BUNDLE_ID="com.heyimteee.glance.dev" GLANCE_APP_NAME="Glance Dev" \
+  "${ROOT_DIR}/scripts/bundle-macos.sh"
+export VSESSION_FIXED="${ROOT_DIR}/dist/Glance Dev.app"
+"${ROOT_DIR}/scripts/vsession-mac-gate.sh"
+VSESSION_SOAK_MODE=chained "${ROOT_DIR}/scripts/vsession-soak.sh" 10
+if [[ "${MODE}" == "final" ]]; then
+  echo "==> Visible/real away tier (mandatory for final release certification)"
+  "${ROOT_DIR}/scripts/vsession-away-bundle.sh"
+elif [[ "${MODE}" == "functional" ]]; then
+  echo "AWAY PENDING: visible/real tier is mandatory before a --final release certification"
+fi
+
 if [[ "${MODE}" == "soak" ]]; then
   echo "==> SOAK mode: ${SOAK_MINUTES} min long-session malloc soak (advisory evidence only)."
 else

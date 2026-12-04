@@ -12,19 +12,21 @@ Three tiers, deliberately not interchangeable:
 
 | Primitive | Hidden tier | Visible/real tier | Reason |
 |---|---|---|---|
-| Settings page scroll | **not certified** | visible + real | Routed scroll events reach the Settings window (`raw_to_local` type 22), but the Memory page has only ~4 pt of overflow and the hidden gear-path page offset stayed 0; direct-menu capture changes were not a stable observable. Keep the `settings-scroll` scenario as a probe, not a gate. |
-| Right-click / context menus | **not certified** | visible + real | A right-click reaches the Rune panel (`buttons=2` in the trace), but no popup window or menu appears and the Shelf item is unchanged. Rune's `PopupMenu` / AppKit menu tracking needs the active/key menu session; hidden virtual focus is not enough. |
-| Text input / IME | **not applicable** | not applicable | Glance has no editable text surface in the notch or Settings (labels are `NSTextField` labels); the only text path is the system `Cmd+V` Shelf paste. IME composition is not exercised by the product. |
+| Settings page scroll | **hidden** (fixed 7/7 ×3; REG-076 canary 4 fail ×3) | visible + real | The Memory pane overflows 115 pt at the default 720×500 window; the routed wheel event hits the page shell, whose clip offset changes 0→4 pt, while the REG-076 canary's placeholder above the active pane fails `page_scroll_moves_page` the same 3×. Negative is the canary, not the offset size. |
+| Right-click / context menus | **real only** | visible + real | The Settings window and notch have no right-click handler. The Shelf tile does have a Rune `PopupMenu` on secondary press (`crates/glance-ui/src/shelf.rs` `on_secondary_press`), but hidden injection reaches the panel (`buttons=2`) without opening the popup or changing the item; AppKit menu tracking stays in the real tier. |
+| Text input / IME | **not applicable** | not applicable | Glance has no editable text surface in the notch or Settings; the fields are `NSTextField` labels (`crates/glance-macos/src/settings_window/views.rs`). The only text path is the `Cmd+V` Shelf paste; IME composition is not exercised by the product. |
 | In-app drag (Shelf tile out) | **real only** | visible + real | Starts a native `NSDraggingSession` owned by the source; injected mouse events cannot own the session or supply a real drop target. |
 | Finder → Shelf file drag | **real only** | real | The drag session belongs to Finder (another process); the hidden dylib has no source session and must not synthesize another app's `NSDraggingInfo`. `drop.rs` is the receiver. |
-| Global hotkey (`Cmd+V` Shelf paste) | **real only** | real | Registered with Carbon `RegisterEventHotKey` through `RuneShelfPasteShortcut` (`crates/glance-ui/src/hotkey.rs`); the system owns dispatch and the hidden virtual-focus model never sees it. |
+| Global hotkey (`Cmd+V` Shelf paste) | **hidden emulation** (fixed 6/6 ×3; leak 5/6, not-registered 4/6 ×3) | real Carbon tier | The dylib interposes `RegisterEventHotKey`/`UnregisterEventHotKey`, never calls the real Carbon registration, records the target/id, and delivers `kEventHotKeyPressed/Released` for a tagged matching key. A private pasteboard stages the Shelf item. The leak canary (`GLANCE_VHOTKEYLEAK=1`, REG-047 class) and the not-registered canary (`GLANCE_VHOTKEY=0`) fail. The real tier must still verify the OS registration itself. |
 
 ## Covered in hidden + visible + real
 
 Hover→gear, menu→Settings, Tab/Esc, sidebar hover, Settings toggle/persistence, activation,
-and the REG-154 cold-open click. Hidden runs use the typed scenarios; visible uses the same
-scenarios with `--visible` and `scripts/vsession-fidelity.sh`; real uses
+Settings scroll and the Shelf ⌘V hotkey are covered in hidden. Visible uses the same scenarios
+with `--visible` and `scripts/vsession-fidelity.sh`; real uses
 `scripts/gate-settings.sh --real-input` (real cursor + Accessibility), REG-154 on `453e07b`.
+Every ledger row declares a tier; `scripts/verify-release-gate.sh` runs the hidden gate +
+10-chain soak-lite always, and the away bundle (visible + real-cursor) for `--final`.
 
 ## Not silently accepted
 

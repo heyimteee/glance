@@ -1,0 +1,13 @@
+--- run 1-chain
+--- run 2-chain
+--- run 3-chain
+--- run 4-chain
+--- run 5-chain
+--- run 6-chain
+--- run 7-chain
+--- run 8-chain
+--- run 9-chain
+--- run 10-chain
+SOAK runs=10 fresh_matrices=0 chained=10 checks=300 flake_runs=0
+soak artifacts: /tmp/opencode/soak-lite-10
+exit=0

@@ -4,7 +4,7 @@ import AppKit
 func scenarioCLI() throws {
     var arguments = Array(CommandLine.arguments.dropFirst())
     guard let name = arguments.first else {
-        throw fail("usage: vsession-scenario <hidden-flow|reg027|reg076|menu-settings|settings-scroll|activation|preflight> [--app path] [--session dir] [--activation-debug immediate] [--expect-fail]")
+        throw fail("usage: vsession-scenario <hidden-flow|reg027|reg076|menu-settings|settings-scroll|shelf-hotkey|activation|preflight> [--app path] [--session dir] [--activation-debug immediate] [--expect-fail]")
     }
     arguments.removeFirst()
     func option(_ key: String) -> String? {

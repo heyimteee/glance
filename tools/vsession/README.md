@@ -17,7 +17,7 @@ either the recorded measurement or a new measurement noted in `docs/`/the sessio
 | `dylib/tests/test_route.c` | Fixtures for every measured routing rule |
 | `dylib/include/vp_*.h` | Module headers; `vp_route.h` is the pure contract |
 | `ctl/` | `vsessionctl` Swift CLI: start/stop/input/route/cmd/capture/menu/observers |
-| `scenario/` | Typed scenario runner: hidden-flow, reg027, reg076, menu-settings, activation, preflight, chain; `settings-scroll` is a probe (real-tier) |
+| `scenario/` | Typed scenario runner: hidden-flow, reg027, reg076, menu-settings, settings-scroll, shelf-hotkey, activation, preflight, chain |
 | `canaries/activation/` | REG-155 scratch canary builder (old cooperative activation pattern) |
 | `docs/PRIVATE_APIS.md` | Every SkyLight symbol, private selector, measured encoding, ivar, tag note, wallpaper assumption |
 | `docs/ACTIVATION.md` | macOS 14+ cooperative activation sources and the exact virtual-focus model |
@@ -26,7 +26,8 @@ either the recorded measurement or a new measurement noted in `docs/`/the sessio
 The dylib modules: `vp_events` (filter/dequeue incl. the private `_nextEventMatchingEventMask:`
 twin), `vp_route_ws` (real-system adapters), `vp_focus` (virtual focus + activation model),
 `vp_tracking` (tracking-area emulation), `vp_hidden` (AppKit-level funnels, hidden enforcer and
-hidden-mode `occlusionState` fidelity for REG-157),
+hidden-mode `occlusionState` fidelity for REG-157), `vp_hotkey` (Carbon interpose + tagged hotkey
+delivery, never claims the real chord), `vp_pasteboard` (private test pasteboard),
 `vp_monitors` (global-monitor capture/feeding), `vp_status` (status-item capture and diagnostic menu action), `vp_ax` (in-process accessibility observer), `vp_capture`, `vp_commands` (FIFO + preflight),
 `vp_manifest`, `vp_log` (structured JSON-lines), `vp_sky` (private symbols), `vp_install`.
 
@@ -144,11 +145,21 @@ not first content. The visible reference must confirm the spring/region timing. 
 `gear-click-right-after-wake` (REG-157) is the cold-first-hover guard: 4/4 with the override,
 2/4 with `GLANCE_VOCCLUSION=0`. The chain runner resets between scenarios; it catches state bleed
 (the prototype's reg027-after-hidden-flow failure). `scripts/vsession-soak.sh` runs the 100-run
-hidden soak (fresh matrices + chained). The away bundle is `scripts/vsession-away-bundle.sh`.
+hidden soak (fresh matrices + chained) and, with `VSESSION_SOAK_MODE=chained`, the release-gate
+10-chain soak-lite. The away bundle is `scripts/vsession-away-bundle.sh`.
+
+Phase B: `settings-scroll` (fixed 7/7 ×3; REG-076 canary 4 fail ×3) routes a wheel to the page
+shell and reads the real `NSScrollView` offset; `shelf-hotkey` (fixed 6/6 ×3; leak 5/6,
+not-registered 4/6 ×3) interposes Carbon `RegisterEventHotKey` and stages a private pasteboard
+item, never sending a real ⌘V. The release gate always runs the hidden gate + 10-chain soak-lite;
+`--final` also runs the away bundle (visible + real-cursor). Every ledger row carries a Tier;
+`regression_guards.rs` enforces the vocabulary and the gate step.
 
 ## Deferred to an away window
 
-Visible-mode oracle, real-cursor calibration, drag/drop, global hotkeys, context menus, text
-input/IME and hidden-vs-visible perf/memory are routed to the away bundle (`TIERS.md`). The
-100-run hidden soak is `scripts/vsession-soak.sh`; the gear click remains certified in hidden
-mode, and the visible reference is required before the visible tier is trusted.
+Right-click/context menus (Settings/notch have no handler; the Shelf popup is real-tier), text
+input/IME (no editable surface), and drag/drop are routed to the real tier (`TIERS.md`). The
+visible oracle, real-cursor calibration and hidden-vs-visible perf/memory run only in the away
+bundle; `--final` release certification requires it. The hidden gate, scroll, Shelf ⌘V and
+100-run/10-chain soaks are certified now; the visible reference remains required before the
+visible tier is trusted.

@@ -3,6 +3,8 @@
 #import "vp_capture.h"
 #import "vp_events.h"
 #import "vp_focus.h"
+#import "vp_hotkey.h"
+#import "vp_pasteboard.h"
 #import "vp_hidden.h"
 #import "vp_log.h"
 #import "vp_manifest.h"
@@ -127,6 +129,13 @@ static BOOL vp_command(NSString *line, NSDictionary **result) {
         out[@"result"] = vp_ax_dump();
     } else if ([verb isEqualToString:@"scroll-state"]) {
         out[@"result"] = vp_scroll_state();
+    } else if ([verb isEqualToString:@"hotkey-state"]) {
+        out[@"result"] = vp_hotkey_state();
+    } else if ([verb isEqualToString:@"private-paste"] && tokens.count >= 2) {
+        NSString *text = [[tokens subarrayWithRange:NSMakeRange(1, tokens.count - 1)]
+            componentsJoinedByString:@" "];
+        vp_pasteboard_set_text(text);
+        out[@"result"] = @{ @"length": @(text.length) };
     } else if ([verb isEqualToString:@"ax-find"] && tokens.count >= 2) {
         NSString *needle = [[tokens subarrayWithRange:NSMakeRange(1, tokens.count - 1)]
             componentsJoinedByString:@" "];

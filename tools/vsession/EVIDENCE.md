@@ -111,28 +111,44 @@ visible/real tier; hidden keeps functional parity. Raw: `evidence/hidden-timing-
 
 ## (B) Phase B hidden-safe coverage / tier map
 
-- **Scroll:** `settings-scroll` is implemented as a probe (gear path, routed scroll, in-process
-  `NSScrollView` state). It is not in the gate: the Memory page has only ~4 pt of overflow and the
-  hidden gear-path page offset stayed 0 despite the scroll events routing to the Settings window
-  (`raw_to_local` type 22). Real-tier-only; reason in `TIERS.md`.
-- **Right-click/context menu:** a seeded Shelf text item, right-click at its tile: the right
-  button reaches the panel (`buttons=2` in the Rune trace), but no popup window/menu appears and
-  the item is unchanged. Real-tier-only (Rune `PopupMenu`/AppKit menu tracking). Evidence in
-  `TIERS.md`.
-- **Text input/IME:** the notch and Settings have no editable text surface (labels are
-  `NSTextField` labels); the only text path is the system `Cmd+V` Shelf paste. Not applicable.
+- **Scroll:** `settings-scroll` is in the gate. The Memory pane overflows **115 pt** at the
+  default 720×500 window; the routed wheel event hits the page shell and its clip offset changes
+  **0→4 pt**. Fixed **7/7 ×3**; the REG-076 placeholder-canary fails `page_scroll_moves_page`
+  **4 checks ×3**. The could-not-move result is gone (the `NSEvent` is delivered to the routed
+  window; postToPid lost the scroll window number).
+- **Right-click/context menu:** Settings and the notch have no right-click handler; the Shelf
+  tile has a Rune `PopupMenu` on secondary press. A seeded Shelf item's right-click reaches the
+  panel (`buttons=2`) but does not open the popup or change the item. Real-tier-only; the nuance
+  and citations are in `TIERS.md`.
+- **Text input/IME:** no editable surface in the notch or Settings (labels are `NSTextField`
+  labels); the only text path is the `Cmd+V` Shelf paste. Not applicable.
 - **Drag/drop:** in-app drag starts an `NSDraggingSession`; Finder→Shelf belongs to Finder's
   process. Both are real-tier-only (`crates/glance-macos/src/drop.rs` is the receiver).
-- **Global hotkey:** Carbon `RegisterEventHotKey` (`crates/glance-ui/src/hotkey.rs`); system-owned
-  dispatch, invisible to the hidden virtual-focus model. Real-tier-only.
+- **Global hotkey:** faithful hidden emulation. `vp_hotkey.m` interposes
+  `RegisterEventHotKey`/`UnregisterEventHotKey` (never calls real Carbon), records target/id, and
+  delivers `kEventHotKeyPressed/Released` for a tagged matching key; a private pasteboard stages
+  the Shelf item. Fixed **6/6 ×3**; leak canary **5/6 ×3** (`hotkey_released_after_reset` fails,
+  REG-047 class); not-registered canary **4/6 ×3**. Real Carbon registration remains real-tier.
 
 ## (C) 100-run hidden soak
 
 `scripts/vsession-soak.sh` alternates 50 fresh matrices (four separate sessions) and 50 chained
-matrices (one session), 30 checks each, 100 runs total. It stops every session, keeps Discord
-front, and reports flake runs/check ids. Result: **100 runs (50 fresh matrices + 50 chained), 3,000 checks, 0 flakes**. Raw:
-`tools/vsession/evidence/soak-100-2026-12-04.txt`. Hidden gate PASS:
+matrices (one session), 30 checks each. Result: **100 runs (50 fresh + 50 chained), 3,000
+checks, 0 flakes**. Raw: `tools/vsession/evidence/soak-100-2026-12-04.txt`.
+
+Release-gate soak-lite (`VSESSION_SOAK_MODE=chained`, 10 chained): **300 checks, 0 flakes**;
+raw `tools/vsession/evidence/soak-lite-10-2026-12-04.txt`. The hidden gate now includes the
+scroll/hotkey 3× fixed + canaries and PASSes (14/14, 6/6, 4/4, 6/6, 5/5, scroll 7/7 ×3, hotkey
+6/6 ×3, canaries expected-fail, preflight, REG-157 4/4); raw
 `tools/vsession/evidence/gate-hidden-tier-2026-12-04.txt`.
+
+## (E) Release-gate tiers
+
+`scripts/verify-release-gate.sh` now always runs the hidden gate and the 10-chain soak-lite;
+`--final` additionally runs the away bundle (visible oracle/fidelity, real cursor, REG-154,
+perf/RSS). Every `docs/regressions.md` row has a Tier (`headless`, `hidden`, `visible`,
+`real-cursor`, `real-display-perf`); `regression_guards.rs` rejects unknown/empty tiers and
+requires each tier to have a named release-gate step. 123 rows updated; reg_000 PASS.
 
 ## (D) Away-window bundle
 

@@ -33,7 +33,7 @@ clang -dynamiclib -fobjc-arc -fblocks -fobjc-exceptions \
     -arch "$ARCHS" -mmacosx-version-min=14.0 -O2 \
     -I"$ROOT/include" \
     -Wno-deprecated-declarations -Wno-unused-parameter \
-    -framework AppKit -framework Foundation -framework CoreGraphics \
+    -framework AppKit -framework Foundation -framework CoreGraphics -framework Carbon \
     -o "$OUT/vpointer.dylib" \
     $SOURCES
 

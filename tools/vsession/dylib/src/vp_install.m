@@ -4,6 +4,8 @@
 #import "vp_features.h"
 #import "vp_focus.h"
 #import "vp_hidden.h"
+#import "vp_hotkey.h"
+#import "vp_pasteboard.h"
 #import "vp_log.h"
 #import "vp_manifest.h"
 #import "vp_monitors.h"
@@ -25,6 +27,8 @@ __attribute__((constructor)) static void vp_install_constructor(void) {
     vp_log_event(@"manifest_checked", @{ @"ok": @(manifest) });
 
     // Prototype order: virtual focus first, then hidden support and the event filter.
+    vp_hotkey_install();
+    vp_pasteboard_install();
     if (vp_feature_enabled("VFOCUS")) vp_focus_install();
     vp_hidden_install();
     vp_events_install();

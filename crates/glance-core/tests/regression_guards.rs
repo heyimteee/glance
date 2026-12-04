@@ -793,6 +793,10 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
     let corpus = source_corpus();
     let root = workspace_root();
     let mut ids = BTreeSet::new();
+    let mut tiers_seen = BTreeSet::new();
+    let allowed_tiers: BTreeSet<&str> = ["headless", "hidden", "visible", "real-cursor", "real-display-perf"]
+        .into_iter()
+        .collect();
     let mut refs_checked = 0usize;
     for line in ledger.lines().filter(|line| line.starts_with("| REG-")) {
         let cells: Vec<&str> = line.trim_matches('|').split('|').collect();
@@ -807,6 +811,17 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
             corpus.contains(id),
             "{id} has no tagged test or guard outside docs/regressions.md"
         );
+
+        let tier_cell = cells[4].trim();
+        assert!(!tier_cell.is_empty(), "{id} has an empty tier");
+        for tier in tier_cell.split(',') {
+            let tier = tier.trim();
+            assert!(
+                allowed_tiers.contains(tier),
+                "{id} has unknown tier {tier:?}; allowed: {allowed_tiers:?}"
+            );
+            tiers_seen.insert(tier.to_string());
+        }
 
         let tests = cells[3];
         let mut last_file: Option<String> = None;
@@ -865,6 +880,29 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
         refs_checked >= ids.len(),
         "every entry needs at least one concrete test reference"
     );
+
+    // Every tier used by the ledger must be exercised by a named release-gate step. The
+    // release gate is the single place that composes headless, hidden, visible, real-cursor
+    // and real-display-perf evidence.
+    let gate = read("scripts/verify-release-gate.sh");
+    let tier_steps: [(&str, &str); 6] = [
+        ("headless", "check-regressions.sh"),
+        ("hidden", "vsession-mac-gate.sh"),
+        ("hidden", "VSESSION_SOAK_MODE=chained"),
+        ("visible", "vsession-away-bundle.sh"),
+        ("real-cursor", "real_input_gate"),
+        ("real-display-perf", "footprint"),
+    ];
+    for (tier, step) in tier_steps {
+        assert!(
+            tiers_seen.contains(tier),
+            "no ledger entry exercises the {tier} tier"
+        );
+        assert!(
+            gate.contains(tier) && gate.contains(step),
+            "release gate has no {tier} step ({step})"
+        );
+    }
 
     // Orphan markers: a REG id in source that the ledger dropped.
     let mut marker_ids = BTreeSet::new();

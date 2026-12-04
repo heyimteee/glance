@@ -23,6 +23,7 @@ enum ScenarioPath: String {
     case notchGearClick = "notch-gear-click"
     case activationRequest = "activation-request"
     case settingsScroll = "settings-scroll"
+    case shelfPasteHotkey = "shelf-paste-hotkey"
 }
 
 let scenarioSetupDirect: [String: [String]] = [:]
@@ -34,6 +35,7 @@ let scenarioPaths: [String: Set<ScenarioPath>] = [
     "reg076": [.notchHover, .notchGearClick, .routedSettingsClick],
     "menu-settings": [.statusItemPress, .routedMenuItemClick],
     "settings-scroll": [.notchHover, .notchGearClick, .settingsScroll],
+    "shelf-hotkey": [.notchHover, .shelfPasteHotkey],
     "activation": [.notchHover, .notchGearClick, .activationRequest],
     "preflight": [],
 ]
@@ -215,7 +217,8 @@ final class VSRunner {
         (command("ax-dump")["result"] as? [[String: Any]]) ?? []
     }
 
-    /// The Memory & Performance sidebar row, restricted to the Settings window geometry.
+    /// The Memory & Performance sidebar row, restricted to the Settings window geometry. The
+    /// Memory pane overflows at the default 720×500 size; the page shell receives the wheel.
     func settingsMemoryPoint() -> CGPoint? {
         for entry in inProcessAX() {
             guard (entry["role"] as? String) == "AXStaticText",
@@ -228,17 +231,46 @@ final class VSRunner {
         return nil
     }
 
-    /// Page scroll view offset and overflow from the dylib's in-process view walk. The sidebar
-    /// scroll view is ignored by x. This is the real NSScrollView state, not an AX approximation.
+    /// The page-shell scroll view that receives the routed wheel event, from the dylib's
+    /// in-process view walk. It is the first page scroll with overflow; the sidebar and the
+    /// larger cached content pane are not the routed target.
     func settingsPageScroll() -> (y: Double, maxY: Double)? {
         let entries = (command("scroll-state")["result"] as? [[String: Any]]) ?? []
         for entry in entries {
             guard let x = (entry["x"] as? NSNumber)?.doubleValue, x > 240,
                   let y = (entry["offset_y"] as? NSNumber)?.doubleValue,
-                  let maxY = (entry["max_y"] as? NSNumber)?.doubleValue, maxY > 0 else { continue }
+                  let maxY = (entry["max_y"] as? NSNumber)?.doubleValue, maxY > 0,
+                  maxY <= 10 else { continue }
             return (y, maxY)
         }
         return nil
+    }
+
+    func privatePaste(_ text: String) -> [String: Any] {
+        command("private-paste \(text)")
+    }
+
+    func hotkeyRecords() -> [[String: Any]] {
+        (command("hotkey-state")["result"] as? [[String: Any]]) ?? []
+    }
+
+    func hotkeyActiveCount() -> Int {
+        hotkeyRecords().filter {
+            ($0["active"] as? NSNumber)?.boolValue == true
+        }.count
+    }
+
+    func hotkeyPaste() {
+        record(.shelfPasteHotkey)
+        _ = try? driver.key(9, flags: [.maskCommand])
+    }
+
+    func shelfTextStaged(_ text: String) -> Bool {
+        let path = session.dataDir + "/shelf.json"
+        guard let data = FileManager.default.contents(atPath: path),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let items = object["items"] as? [[String: Any]] else { return false }
+        return items.contains { ($0["text"] as? String) == text }
     }
 
     func scrollSettingsPage(dy: Int32, at point: CGPoint) {
@@ -428,6 +460,35 @@ func scenarioGearRightAfterWake(_ runner: VSRunner) {
                  ["windows": runner.stateWindows()])
 }
 
+func scenarioShelfHotkey(_ runner: VSRunner) {
+    // Phase B: emulated Carbon Cmd+V into the Shelf through a private pasteboard. The dylib
+    // interposes RegisterEventHotKey (never claims the user's chord), records the
+    // registration, and delivers kEventHotKeyPressed/Released for a tagged matching key.
+    // Reset via pointer-leave; a leaked registration (REG-047 canary) fails.
+    let text = "vsession-hotkey-\(Int(Date().timeIntervalSince1970))"
+    let pasted = runner.privatePaste(text)
+    let privateLength = (pasted["result"] as? [String: Any])?["length"] as? NSNumber
+    runner.check("setup_private_pasteboard", privateLength != nil,
+                 ["text": text, "reply": pasted])
+
+    let expanded = runner.hoverUntilExpanded()
+    runner.check("setup_hover_expands", expanded,
+                 ["windows": runner.windows().map { $0.object }])
+    let registered = runner.waitFor(2.0) { runner.hotkeyActiveCount() > 0 }
+    runner.check("hotkey_registered_when_expanded", registered,
+                 ["records": runner.hotkeyRecords()])
+
+    runner.hotkeyPaste()
+    let staged = runner.waitFor(3.0) { runner.shelfTextStaged(text) }
+    runner.check("shelf_cmd_v_stages_private_item", staged, ["text": text])
+
+    _ = try? runner.driver.move(to: CGPoint(x: 900, y: 600), steps: 8)
+    let released = runner.waitFor(2.0) { runner.hotkeyActiveCount() == 0 }
+    runner.check("hotkey_released_after_reset", released,
+                 ["records": runner.hotkeyRecords()])
+    _ = runner.waitFor(1.0) { !runner.expanded() }
+}
+
 func scenarioSettingsScroll(_ runner: VSRunner) {
     // Phase B: routed scroll through the real status-menu Settings path. The AX scroll bar is
     // the observable: a sidebar scroll must not move the page, a page scroll must, and the
@@ -451,7 +512,9 @@ func scenarioSettingsScroll(_ runner: VSRunner) {
                abs(frame[2].doubleValue - 720) < 2 && abs(frame[3].doubleValue - 500) < 2
     }
     let memoryReady = settled
-    let memoryPoint = runner.settingsMemoryPoint() ?? CGPoint(x: 111, y: 860)
+    let settings = runner.settingsWindowFrame()
+    let top = settings.map { screenPointSize().height - ($0[1].doubleValue + $0[3].doubleValue) } ?? 669
+    let memoryPoint = runner.settingsMemoryPoint() ?? CGPoint(x: 111, y: top + 191)
     _ = try? runner.driver.click(memoryPoint, steps: 4, right: false, clicks: 1)
     let ready = runner.waitFor(2.0) { runner.settingsPageScroll() != nil }
     let before = runner.settingsPageScroll()
@@ -459,23 +522,32 @@ func scenarioSettingsScroll(_ runner: VSRunner) {
                  ["offset": before?.y ?? "?", "max_y": before?.maxY ?? "?",
                   "memory_row": memoryReady, "window": runner.settingsWindowFrame() ?? []])
 
-    guard let before else { return }
+    guard let before else {
+        runner.scrollSettingsPage(dy: -20, at: CGPoint(x: 500, y: top + 181))
+        runner.check("sidebar_scroll_keeps_page", false, ["reason": "no page scroll view"])
+        runner.check("page_scroll_moves_page", false, ["reason": "no page scroll view"])
+        runner.check("page_scroll_returns_to_top", false, ["reason": "no page scroll view"])
+        runner.check("settings_still_open", runner.settingsOpen(), [:])
+        _ = try? runner.driver.key(53, flags: [])
+        _ = runner.waitFor(2.0) { !runner.settingsOpen() }
+        return
+    }
 
     // Negative: a scroll over the sidebar must not move the page.
-    runner.scrollSettingsPage(dy: -400, at: CGPoint(x: 100, y: 850))
+    runner.scrollSettingsPage(dy: -20, at: CGPoint(x: 100, y: top + 181))
     runner.sleep(0.35)
     let sidebar = runner.settingsPageScroll()
     runner.check("sidebar_scroll_keeps_page", sidebar != nil && abs(sidebar!.y - before.y) < 1.0,
                  ["before": before.y, "after": sidebar?.y ?? "?"])
 
     // Positive: the page scroll bar advances, then returns to the top.
-    runner.scrollSettingsPage(dy: -400, at: CGPoint(x: 500, y: 850))
+    runner.scrollSettingsPage(dy: -20, at: CGPoint(x: 500, y: top + 181))
     runner.sleep(0.35)
     let down = runner.settingsPageScroll()
-    runner.check("page_scroll_moves_page", down != nil && down!.y > before.y + 10.0,
+    runner.check("page_scroll_moves_page", down != nil && down!.y > before.y + 0.5,
                  ["before": before.y, "after": down?.y ?? "?"])
 
-    runner.scrollSettingsPage(dy: 400, at: CGPoint(x: 500, y: 850))
+    runner.scrollSettingsPage(dy: 20, at: CGPoint(x: 500, y: top + 181))
     runner.sleep(0.35)
     let up = runner.settingsPageScroll()
     runner.check("page_scroll_returns_to_top", up != nil && up!.y < 1.0,
@@ -590,6 +662,7 @@ func scenarioNamed(_ name: String, _ runner: VSRunner) -> Bool {
     case "reg076": scenarioReg076(runner)
     case "menu-settings": scenarioMenuSettings(runner)
     case "settings-scroll": scenarioSettingsScroll(runner)
+    case "shelf-hotkey": scenarioShelfHotkey(runner)
     case "activation": scenarioActivation(runner)
     case "preflight": scenarioPreflight(runner)
     default: return false
