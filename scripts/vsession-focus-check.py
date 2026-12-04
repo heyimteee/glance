@@ -47,13 +47,17 @@ def main() -> int:
             print(f"FAIL {kind}: capture sizes differ")
             failed = True
             continue
+        try:
+            responder = open(f"{args.dir}/focus-{kind}.ok", encoding="ascii").read().strip()
+        except OSError:
+            responder = "missing"
         diff = ImageChops.difference(focused.crop(region), before.crop(region))
         changed = sum(1 for pixel in diff.getdata() if max(pixel) > 3)
         ratio = TOKEN_RATIOS[kind]
-        ok = changed >= args.min_diff and ratio >= 3.0
+        ok = changed >= args.min_diff and ratio >= 3.0 and responder == "1"
         print(
             f"{'PASS' if ok else 'FAIL'} {kind} changed={changed} "
-            f"min={args.min_diff} ring_contrast={ratio:.2f}:1"
+            f"min={args.min_diff} ring_contrast={ratio:.2f}:1 responder={responder}"
         )
         failed |= not ok
     return 1 if failed else 0

@@ -4587,7 +4587,7 @@ fn spawn_soak(
                         }
                         std::thread::sleep(Duration::from_millis(15));
                     }
-                    std::thread::sleep(Duration::from_millis(350));
+                    std::thread::sleep(Duration::from_millis(900));
                     for pane in 0..3usize {
                         overlay.update(move |_state, _tx| {
                             glance_macos::settings_window::qa_select_pane(pane);
@@ -6181,18 +6181,27 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 for (kind, pane) in [("switch", 0usize), ("preview", 0), ("primary", 2)] {
                     main(Box::new(move || {
                         glance_macos::settings_window::qa_select_pane(pane);
+                        glance_macos::settings_window::qa_scroll(false);
                     }));
-                    std::thread::sleep(Duration::from_millis(250));
+                    std::thread::sleep(Duration::from_millis(500));
                     if let Some(dir) = dir.as_ref() {
                         let path = format!("{dir}/hidden-{kind}-before.png");
                         main(Box::new(move || {
                             let _ = glance_macos::settings_window::qa_capture(&path);
                         }));
                     }
+                    let (focus_tx, focus_rx) = mpsc::channel();
                     main(Box::new(move || {
-                        glance_macos::settings_window::qa_focus(kind);
+                        let _ = focus_tx.send(glance_macos::settings_window::qa_focus(kind));
                     }));
-                    std::thread::sleep(Duration::from_millis(350));
+                    let focused = focus_rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false);
+                    if let Some(dir) = dir.as_ref() {
+                        let _ = std::fs::write(
+                            format!("{dir}/focus-{kind}.ok"),
+                            if focused { "1" } else { "0" },
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(900));
                     if let Some(dir) = dir.as_ref() {
                         let path = format!("{dir}/hidden-{kind}.png");
                         main(Box::new(move || {

@@ -768,6 +768,14 @@ define_class!(
             crate::objc_guard::guarded("accepts_first_responder", false, || true)
         }
 
+        #[unsafe(method(setGlanceFocusVisible:))]
+        fn set_glance_focus_visible(&self, visible: bool) {
+            crate::objc_guard::guarded_void("set_glance_focus_visible", || {
+                self.ivars().focused.set(visible);
+                self.refresh_focus_ring();
+            });
+        }
+
         #[unsafe(method(becomeFirstResponder))]
         fn become_first_responder(&self) -> bool {
             crate::objc_guard::guarded("become_first_responder", false, || {
@@ -922,6 +930,14 @@ define_class!(
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
             crate::objc_guard::guarded("accepts_first_responder", false, || true)
+        }
+
+        #[unsafe(method(setGlanceFocusVisible:))]
+        fn set_glance_focus_visible(&self, visible: bool) {
+            crate::objc_guard::guarded_void("set_glance_focus_visible", || {
+                self.ivars().focused.set(visible);
+                self.refresh_focus_ring();
+            });
         }
 
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
