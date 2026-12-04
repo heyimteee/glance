@@ -60,7 +60,7 @@ NSArray<NSDictionary *> *vp_ax_dump(void) {
 }
 
 static void vp_scroll_walk(NSView *view, NSWindow *window, NSMutableArray *out) {
-    if (!view) return;
+    if (!view || view.isHiddenOrHasHiddenAncestor) return;
     if ([view isKindOfClass:[NSScrollView class]]) {
         NSScrollView *scroll = (NSScrollView *)view;
         NSView *document = scroll.documentView;

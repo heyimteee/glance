@@ -18,6 +18,34 @@
 #import <objc/runtime.h>
 
 static IMP gOrigNext;
+static IMP gOrigScrollWheel;
+
+static void vp_scroll_wheel_imp(id self, SEL cmd, NSEvent *event) {
+    NSScrollView *scroll = (NSScrollView *)self;
+    NSPoint before = scroll.contentView.bounds.origin;
+    vp_log_event(@"scroll_chain", @{
+        @"view": NSStringFromClass([scroll class]) ?: @"?",
+        @"document": scroll.documentView ? NSStringFromClass([scroll.documentView class]) : @"nil",
+        @"hidden": @(scroll.isHidden),
+        @"alpha": @(scroll.alphaValue),
+        @"frame": NSStringFromRect(scroll.frame),
+        @"before": NSStringFromPoint(before),
+        @"phase": @(event.phase),
+        @"momentum": @(event.momentumPhase),
+        @"precise": @(event.hasPreciseScrollingDeltas),
+        @"delta_y": @(event.scrollingDeltaY),
+        @"delta_x": @(event.scrollingDeltaX),
+    });
+    ((void (*)(id, SEL, id))gOrigScrollWheel)(self, cmd, event);
+    NSPoint after = scroll.contentView.bounds.origin;
+    if (!NSEqualPoints(before, after)) {
+        vp_log_event(@"scroll_chain_after", @{
+            @"view": NSStringFromClass([scroll class]) ?: @"?",
+            @"after": NSStringFromPoint(after),
+            @"delta_y": @(after.y - before.y),
+        });
+    }
+}
 static IMP gOrigPrivateNext;
 static IMP gOrigMouseLocation;
 static char gDriverStatePath[PATH_MAX];
@@ -304,6 +332,10 @@ BOOL vp_events_install(void) {
                      &gOrigMouseLocation, "{CGPoint=dd}16@0:8", @"mouseLocation");
     vp_swizzle_class([NSEvent class], @selector(pressedMouseButtons), (IMP)vp_pressed_buttons,
                      &gOrigPressedButtons, "Q16@0:8", @"pressedMouseButtons");
-    vp_log_event(@"events_installed", @{ @"private_twin": @(gOrigPrivateNext != NULL) });
+    vp_swizzle_instance([NSScrollView class], @selector(scrollWheel:),
+                        (IMP)vp_scroll_wheel_imp, &gOrigScrollWheel, "v24@0:8@16",
+                        @"scrollWheel");
+    vp_log_event(@"events_installed", @{ @"private_twin": @(gOrigPrivateNext != NULL),
+                                         @"scroll_probe": @(gOrigScrollWheel != NULL) });
     return gOrigNext && gOrigPrivateNext && gOrigMouseLocation && gOrigPressedButtons;
 }

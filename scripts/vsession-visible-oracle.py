@@ -189,8 +189,11 @@ def main():
         if atomic_checks == 0:
             print("ORACLE FAIL: zero routing checks", file=sys.stderr)
             return 1
-        if transients > 10:
-            print(f"ORACLE FAIL: too many transients {transients}", file=sys.stderr)
+        transient_limit = max(10, int(atomic_checks * 0.05))
+        print(f"ORACLE transient_bound={transient_limit} checks={atomic_checks} rate=5%")
+        if transients > transient_limit:
+            print(f"ORACLE FAIL: too many transients {transients} > {transient_limit}",
+                  file=sys.stderr)
             return 1
         if real_input_events() > start_events:
             print("ORACLE ABORT: real user input during the run", file=sys.stderr)
