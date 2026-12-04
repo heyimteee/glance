@@ -623,6 +623,32 @@ pub fn is_first_responder(view: &NSView) -> bool {
     responder_ptr == view_ptr
 }
 
+/// Focus ring inside the view's own bounds.
+///
+/// AppKit clips `drawRect:` to the dirty rect, and this QA path invalidates only `bounds`.
+/// The old rings were drawn at negative origins, outside the bounds, so they were never
+/// visible (and `cacheDisplayInRect` reproduced that). Keeping the ring inset guarantees it
+/// is painted for both on-screen focus and the own-window capture.
+pub fn focus_ring_rect(bounds: NSRect, inset: f64) -> NSRect {
+    let (x, y, width, height) = glance_core::focus::inset_focus_ring(
+        bounds.origin.x,
+        bounds.origin.y,
+        bounds.size.width,
+        bounds.size.height,
+        inset,
+    );
+    NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
+}
+
+/// Increase Contrast thickens the focus ring; Reduce Motion does not apply to this static ring.
+fn focus_ring_width(normal: f64) -> f64 {
+    let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
+    // SAFETY: `NSWorkspace` is a live shared object and this is a read-only accessibility query.
+    let increased: bool =
+        unsafe { msg_send![&*workspace, accessibilityDisplayShouldIncreaseContrast] };
+    if increased { normal + 1.0 } else { normal }
+}
+
 // -------------------------------------------------------------------------------------------------
 // Toggle
 
@@ -701,14 +727,11 @@ define_class!(
                 path.fill();
             }
             if is_first_responder(self) {
-                let ring_rect = NSRect::new(
-                    NSPoint::new(bounds.origin.x - 2.0, bounds.origin.y - 2.0),
-                    NSSize::new(bounds.size.width + 4.0, bounds.size.height + 4.0),
-                );
+                let ring_rect = focus_ring_rect(bounds, 2.0);
                 let ring =
-                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(ring_rect, 9.0, 9.0);
+                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(ring_rect, 7.0, 7.0);
                 palette.focus.color().setStroke();
-                ring.setLineWidth(1.5);
+                ring.setLineWidth(focus_ring_width(1.5));
                 ring.stroke();
             }
             });
@@ -717,6 +740,30 @@ define_class!(
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
             crate::objc_guard::guarded("accepts_first_responder", false, || true)
+        }
+
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            crate::objc_guard::guarded("become_first_responder", false, || {
+                // SAFETY: This is NSResponder's own focus transition on the live view.
+                let accepted: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+                if accepted {
+                    self.setNeedsDisplayInRect(self.bounds());
+                }
+                accepted
+            })
+        }
+
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            crate::objc_guard::guarded("resign_first_responder", false, || {
+                // SAFETY: This is NSResponder's own focus transition on the live view.
+                let resigned: bool = unsafe { msg_send![super(self), resignFirstResponder] };
+                if resigned {
+                    self.setNeedsDisplayInRect(self.bounds());
+                }
+                resigned
+            })
         }
 
         #[unsafe(method(mouseDown:))]
@@ -822,6 +869,30 @@ define_class!(
             crate::objc_guard::guarded("accepts_first_responder", false, || true)
         }
 
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            crate::objc_guard::guarded("become_first_responder", false, || {
+                // SAFETY: This is NSResponder's own focus transition on the live view.
+                let accepted: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+                if accepted {
+                    self.setNeedsDisplayInRect(self.bounds());
+                }
+                accepted
+            })
+        }
+
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            crate::objc_guard::guarded("resign_first_responder", false, || {
+                // SAFETY: This is NSResponder's own focus transition on the live view.
+                let resigned: bool = unsafe { msg_send![super(self), resignFirstResponder] };
+                if resigned {
+                    self.setNeedsDisplayInRect(self.bounds());
+                }
+                resigned
+            })
+        }
+
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, dirty_rect: NSRect) {
             crate::objc_guard::guarded_void("draw_rect", || {
@@ -839,19 +910,16 @@ define_class!(
                 path.fill();
             }
             if is_first_responder(self) {
-                let ring_rect = NSRect::new(
-                    NSPoint::new(bounds.origin.x - 3.0, bounds.origin.y - 3.0),
-                    NSSize::new(bounds.size.width + 6.0, bounds.size.height + 6.0),
-                );
+                let ring_rect = focus_ring_rect(bounds, 2.5);
                 let ring =
-                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(ring_rect, 10.0, 10.0);
+                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(ring_rect, 7.0, 7.0);
                 let ring_ink = if self.ivars().on_accent.get() {
                     palette.focus_on_accent
                 } else {
                     palette.focus
                 };
                 ring_ink.color().setStroke();
-                ring.setLineWidth(2.0);
+                ring.setLineWidth(focus_ring_width(2.0));
                 ring.stroke();
             }
             });

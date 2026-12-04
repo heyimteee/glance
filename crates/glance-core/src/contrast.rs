@@ -234,7 +234,9 @@ impl Palette {
             accent: Rgb::new(63, 116, 146),
             accent_hover: Rgb::new(72, 124, 155),
             accent_ink: Rgb::new(55, 108, 138),
-            sage: Rgb::new(59, 116, 81),
+            // Audited light chip text was 4.4955:1 on the rendered #E5EBE7 wash; keep a
+            // capture/P3 margin over the 4.5 text floor (source pair is 5.13:1).
+            sage: Rgb::new(52, 107, 74),
             sand: Rgb::new(128, 92, 36),
             clay: Rgb::new(156, 79, 69),
             hairline: Rgb::new(226, 226, 226),
@@ -650,5 +652,31 @@ mod settings_audit_tests {
         let translucent = Rgb::new(0, 0, 0).alpha(0.5);
         let composited = translucent.over(Rgb::new(255, 255, 255));
         assert!((composited.r - 0.5).abs() < 1e-9);
+    }
+
+    // REG-064 class: source tokens must clear the 4.5 text floor with a small margin because
+    // the audited ScreenCaptureKit pixels are Display-P3 encoded and anti-aliased (the light
+    // sage pair measured 4.4955 there while the source pair was 4.59).
+    #[test]
+    fn tinted_chip_text_clears_the_text_floor_with_capture_margin() {
+        for appearance in Appearance::ALL {
+            let p = appearance.palette();
+            for (tone, ink) in [
+                ("sage", p.sage),
+                ("sand", p.sand),
+                ("clay", p.clay),
+                ("accent", p.accent_ink),
+            ] {
+                let bg = chip_background(p, if tone == "accent" { p.accent } else { ink });
+                let ratio = rgb_contrast_ratio(ink, bg);
+                assert!(
+                    ratio >= 4.6,
+                    "{} chip {tone} is {ratio:.3}:1 (fg {:?} bg {:?})",
+                    appearance.label(),
+                    ink,
+                    bg
+                );
+            }
+        }
     }
 }
