@@ -1,0 +1,17 @@
+{
+  "recorded_at": "2026-12-04T01:44:00+07:00",
+  "host": "macOS 27.2.1 (26B131), 1800x1169 pt main display",
+  "source": "read-only CGWindowListCopyWindowInfo(.optionOnScreenOnly)",
+  "windows": [
+    {"owner": "WindowManager", "name": "Wallpaper", "layer": -2147483624, "bounds": [0, 0, 1800, 1169], "alpha": 1},
+    {"owner": "Wallpaper", "name": "", "layer": -2147483625, "bounds": [0, 0, 1800, 1169], "alpha": 1},
+    {"owner": "Window Server", "name": "", "layer": -2147483626, "bounds": [0, 0, 1800, 1169], "alpha": 1}
+  ],
+  "levels": {
+    "minimum": -2147483643,
+    "desktop": -2147483623,
+    "reserved_hidden_levels": [-2147483643, -2147483642, -2147483641],
+    "hidden_levels_used": "base + rank (base=-2147483643)"
+  },
+  "note": "Measured 2026-12-04: levels at kCGMinimumWindowLevel + 0/1/2 are absent from CGWindowList .optionOnScreenOnly and cannot be routed; hidden mode uses base + rank (prototype semantics). All ranks used by Glance (<= 8) sit strictly below the lowest full-screen wallpaper layer. Preflight re-measures this stack and fails if the invariant no longer holds."
+}

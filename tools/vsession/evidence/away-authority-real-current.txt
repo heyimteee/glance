@@ -1,0 +1,73 @@
+REAL data_root=/tmp/opencode/vsession-away-20261204T163910/current-data production=/Users/tristan/Library/Application Support/Glance isolated=true
+REAL build app=/Users/tristan/dev/glance-v13/t84/dist/Glance.app bundle=com.heyimteee.glance.dev expected_build_id=144b436053c4ef639f7b35cd7d3e76e2ad82c09df030c68b9901535805512dbc
+REAL preflight post_event_access=true cursor=567.890625,396.9453125
+REAL user_textedit_pids=[] windows=[]
+REAL baseline_front_pid=15502
+REAL peer pid=3242 window=Optional((40.0, 40.0, 800.0, 592.0))
+REAL build_id=OK id=144b436053c4ef639f7b35cd7d3e76e2ad82c09df030c68b9901535805512dbc path=/Users/tristan/dev/glance-v13/t84/dist/Glance.app/Contents/MacOS/Glance
+REAL row row=1 committed=true lines=t=1796377283401ms sidebar row=1 suppress=false key=true
+REAL row row=2 committed=true lines=t=1796377284207ms sidebar row=2 suppress=false key=true
+REAL row row=0 committed=true lines=t=1796377285015ms sidebar row=0 suppress=false key=true
+REAL targets rows=3 ctl=["auto-switch", "display", "motion-preview", "motion-speed", "p0-c0", "p0-c1", "p0-c2", "p0-c3", "p0-c4", "p0-c5", "p0-c6", "p0-c7", "p0-c8"]
+REAL targets_after_rows ctl=["auto-switch", "display", "motion-preview", "motion-speed", "p0-c0", "p0-c1", "p0-c2", "p0-c3", "p0-c4", "p0-c5", "p0-c6", "p0-c7", "p0-c8"]
+REAL targets_raw=
+window x=0.0 y=0.0 w=720.0 h=500.0 number=144271
+row index=0 x=16.0 y=357.0 w=190.0 h=32.0
+row index=1 x=16.0 y=325.0 w=190.0 h=32.0
+row index=2 x=16.0 y=293.0 w=190.0 h=32.0
+ctl id=auto-switch x=642.0 y=295.0 w=38.0 h=22.0
+ctl id=display x=470.0 y=343.0 w=210.0 h=28.0
+ctl id=motion-speed x=446.0 y=66.0 w=194.0 h=28.0
+ctl id=motion-preview x=619.5 y=42.0 w=60.5 h=14.0
+ctl id=p0-c0 x=470.0 y=343.0 w=210.0 h=28.0 reach=1 cls=NSPopUpButton
+ctl id=p0-c1 x=642.0 y=295.0 w=38.0 h=22.0 reach=1 cls=GlanceSettingsToggle
+ctl id=p0-c2 x=460.0 y=241.0 w=220.0 h=28.0 reach=1 cls=NSKVONotifying_NSSegmentedControl
+ctl id=p0-c3 x=436.0 y=168.0 w=24.0 h=24.0 reach=1 cls=GlanceSettingsFocusButton
+ctl id=p0-c4 x=466.0 y=170.0 w=130.0 h=20.0 reach=1 cls=NSSlider
+ctl id=p0-c5 x=602.0 y=168.0 w=24.0 h=24.0 reach=1 cls=GlanceSettingsFocusButton
+ctl id=p0-c6 x=510.0 y=115.0 w=170.0 h=28.0 reach=1 cls=NSPopUpButton
+ctl id=p0-c7 x=446.0 y=66.0 w=194.0 h=28.0 reach=1 cls=NSKVONotifying_NSSegmentedControl
+ctl id=p0-c8 x=619.5 y=42.0 w=60.5 h=14.0 reach=1 cls=GlanceSettingsFocusButton
+
+REAL click ctl=auto-switch rect=(642.0, 295.0, 38.0, 22.0) point=(661.0, 306.0)
+REAL click ctl=display rect=(470.0, 343.0, 210.0, 28.0) point=(575.0, 357.0)
+REAL click ctl=motion-preview rect=(619.5, 157.0, 60.5, 14.0) point=(649.75, 164.0)
+REAL level_before=Optional(3)
+REAL level_normal=true window=(0.0, 0.0, 720.0, 500.0)
+REAL gear_dev_alive=true gear_blind=96
+REAL gear_panel=(560.0, 0.0, 680.0, 220.0) attempt=0
+REAL gear_miss attempt=0
+REAL gear_panel=(560.0, 0.0, 680.0, 220.0) attempt=1
+REAL run=0 mode=cold open=true key=true click=true row2=true row0=true switch=true popup=true speed=true preview=true rekey=true tab=true esc=false gear=true menu=true level=false reach=true reach_n=11/2/2 front=true bottom_left=true open_ms=79 click_ms=62 rows=3 frame=0.0,0.0,720.0,500.0
+REAL row row=1 committed=true lines=t=1796377307860ms sidebar row=1 suppress=false key=true
+REAL row row=2 committed=true lines=t=1796377308654ms sidebar row=2 suppress=false key=true
+REAL row row=0 committed=true lines=t=1796377309453ms sidebar row=0 suppress=false key=true
+REAL targets rows=3 ctl=["auto-switch", "display", "motion-preview", "motion-speed", "p0-c0", "p0-c1", "p0-c2", "p0-c3", "p0-c4", "p0-c5", "p0-c6", "p0-c7", "p0-c8"]
+REAL targets_after_rows ctl=["auto-switch", "display", "motion-preview", "motion-speed", "p0-c0", "p0-c1", "p0-c2", "p0-c3", "p0-c4", "p0-c5", "p0-c6", "p0-c7", "p0-c8"]
+REAL targets_raw=
+window x=0.0 y=0.0 w=720.0 h=500.0 number=144301
+row index=0 x=16.0 y=357.0 w=190.0 h=32.0
+row index=1 x=16.0 y=325.0 w=190.0 h=32.0
+row index=2 x=16.0 y=293.0 w=190.0 h=32.0
+ctl id=auto-switch x=642.0 y=295.0 w=38.0 h=22.0
+ctl id=display x=470.0 y=343.0 w=210.0 h=28.0
+ctl id=motion-speed x=446.0 y=66.0 w=194.0 h=28.0
+ctl id=motion-preview x=619.5 y=42.0 w=60.5 h=14.0
+ctl id=p0-c0 x=470.0 y=343.0 w=210.0 h=28.0 reach=1 cls=NSPopUpButton
+ctl id=p0-c1 x=642.0 y=295.0 w=38.0 h=22.0 reach=1 cls=GlanceSettingsToggle
+ctl id=p0-c2 x=460.0 y=241.0 w=220.0 h=28.0 reach=1 cls=NSKVONotifying_NSSegmentedControl
+ctl id=p0-c3 x=436.0 y=168.0 w=24.0 h=24.0 reach=1 cls=GlanceSettingsFocusButton
+ctl id=p0-c4 x=466.0 y=170.0 w=130.0 h=20.0 reach=1 cls=NSSlider
+ctl id=p0-c5 x=602.0 y=168.0 w=24.0 h=24.0 reach=1 cls=GlanceSettingsFocusButton
+ctl id=p0-c6 x=510.0 y=115.0 w=170.0 h=28.0 reach=1 cls=NSPopUpButton
+ctl id=p0-c7 x=446.0 y=66.0 w=194.0 h=28.0 reach=1 cls=NSKVONotifying_NSSegmentedControl
+ctl id=p0-c8 x=619.5 y=42.0 w=60.5 h=14.0 reach=1 cls=GlanceSettingsFocusButton
+
+REAL click ctl=auto-switch rect=(642.0, 295.0, 38.0, 22.0) point=(661.0, 306.0)
+REAL click ctl=display rect=(470.0, 343.0, 210.0, 28.0) point=(575.0, 357.0)
+REAL click ctl=motion-preview rect=(619.5, 157.0, 60.5, 14.0) point=(649.75, 164.0)
+REAL level_before=Optional(3)
+REAL ABORT no_go where=postMouse point=820.0,557.0 owner=Glance(70548)
+REAL quit Glance peer pid=3242
+REAL quit Glance Dev pid=3245
+REAL restored cursor=567.890625,396.9453125 cursor_now=567.890625,396.9453125 user_textedit_pids=[] user_running=true user_windows_unchanged=true baseline_front_pid=15502 baseline_now=3242 user_ok=false textedit_user_running=false dev=false user_glance=true discord=false helium=true

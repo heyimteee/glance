@@ -27,6 +27,21 @@ VERBOSE=0
 REBUILD=0
 MODE=functional
 SOAK_MINUTES="${GLANCE_SOAK_MINUTES:-20}"
+APPROVAL=""
+ARGS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --user-approved-away)
+      [[ $# -ge 2 ]] || { echo "missing --user-approved-away token" >&2; exit 64; }
+      APPROVAL="$2"; shift 2 ;;
+    *) ARGS+=("$1"); shift ;;
+  esac
+done
+if [[ ${#ARGS[@]} -gt 0 ]]; then
+    set -- "${ARGS[@]}"
+else
+    set --
+fi
 
 for arg in "$@"; do
   case "${arg}" in
@@ -43,6 +58,11 @@ for arg in "$@"; do
   esac
 done
 
+if [[ "${MODE}" == "final" && -z "${APPROVAL}" ]]; then
+  echo "ABORT: --final requires --user-approved-away <token> (manual away tier)" >&2
+  exit 64
+fi
+
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "error: scripts/verify-release-gate.sh must run on macOS" >&2
   exit 1
@@ -50,6 +70,29 @@ fi
 
 echo "==> Regression ledger coverage"
 "${ROOT_DIR}/scripts/check-regressions.sh"
+
+# Tier steps (enforced by regression_guards.rs):
+#   headless            check-regressions.sh (cargo regression_guards)
+#   hidden              vsession-mac-gate.sh; VSESSION_SOAK_MODE=chained vsession-soak.sh 10
+#   visible             vsession-away-bundle.sh (visible oracle + visible-vs-hidden fidelity)
+#   real-cursor         vsession-away-bundle.sh (real_input_gate.swift: 10 current + 6 REG-154)
+#   real-display-perf   this script's /usr/bin/footprint + GATE_ memory stages
+echo "==> Hidden tier: current dev test bundle, hidden gate and 10-run chained soak"
+GLANCE_BUNDLE_ID="com.heyimteee.glance.dev" GLANCE_APP_NAME="Glance Dev" \
+  "${ROOT_DIR}/scripts/bundle-macos.sh"
+export VSESSION_FIXED="${ROOT_DIR}/dist/Glance Dev.app"
+"${ROOT_DIR}/scripts/vsession-mac-gate.sh"
+VSESSION_SOAK_MODE=chained "${ROOT_DIR}/scripts/vsession-soak.sh" 10
+if [[ "${MODE}" == "final" ]]; then
+  [[ -n "${APPROVAL}" ]] || {
+    echo "ABORT: --final requires --user-approved-away <token> (manual away tier)" >&2
+    exit 64
+  }
+  echo "==> Visible/real away tier (manual, user-approved)"
+  "${ROOT_DIR}/scripts/vsession-away-bundle.sh" --user-approved-away "${APPROVAL}"
+elif [[ "${MODE}" == "functional" ]]; then
+  echo "AWAY PENDING: visible/real tier is mandatory before a --final release certification"
+fi
 
 if [[ "${MODE}" == "soak" ]]; then
   echo "==> SOAK mode: ${SOAK_MINUTES} min long-session malloc soak (advisory evidence only)."

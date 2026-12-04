@@ -1,0 +1,117 @@
+#!/bin/sh
+# Virtual-session Mac gate (#85). Hidden mode only; test builds only.
+#
+# REG-155: cooperative activation refusal was a blind spot of the first virtual-session evidence.
+# This gate runs the activation scenario against a scratch copy of the fixed build whose
+# activateIgnoringOtherApps: selector is patched to the old cooperative activate; the scenario
+# must FAIL on the canary and PASS on the fixed build.
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+VS="$ROOT/tools/vsession"
+# REG-155 path guard: the four user-path scenarios must not fall back to a direct menu action.
+python3 - "$VS/scenario/Sources/Scenarios.swift" <<'PY'
+import re, sys
+source = open(sys.argv[1]).read()
+for name in ["scenarioHiddenFlow", "scenarioReg027", "scenarioReg076", "scenarioMenuSettings"]:
+    match = re.search(r"func " + name + r"\(.*?\n}\n", source, re.S)
+    if not match:
+        raise SystemExit(f"missing {name}")
+    body = match.group(0)
+    if "menuAction(" in body or "axPressMenuItem(" in body:
+        raise SystemExit(f"{name} uses a direct action for a declared user path")
+PY
+
+FIXED=${VSESSION_FIXED:-"$HOME/dev/glance-v13/t84/dist/Glance.app"}
+CANARY027=${VSESSION_CANARY027:-"$HOME/dev/glance-v13/canary027/dist/GlanceCanary027.app"}
+PRE076=${VSESSION_PRE076:-"$HOME/dev/glance-v13/e2e-pre076/dist/GlanceE2EPre076.app"}
+CANARY_ACT=${VSESSION_CANARY_ACT:-"$HOME/dev/glance-v13/t85-canary-activation/GlanceActivationCanary.app"}
+
+case "$FIXED" in /Applications/*) echo "refusing production app path" >&2; exit 64;; esac
+[ -d "$FIXED" ] || { echo "missing app: $FIXED" >&2; exit 1; }
+IDENTITY="$VS/canaries/identity.json"
+canary_identity() {
+    app=$1; key=$2
+    expected_bid=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))[sys.argv[2]]["bundle_id"])' "$IDENTITY" "$key")
+    expected_hash=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))[sys.argv[2]]["sha256"])' "$IDENTITY" "$key")
+    "$ROOT/scripts/vsession-canary-identity.sh" "$app" "$expected_bid" "$expected_hash"
+}
+canary_identity "$CANARY027" canary027
+canary_identity "$PRE076" e2e_pre076
+canary_identity "$CANARY_ACT" activation
+BID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$FIXED/Contents/Info.plist")
+[ "$BID" != "com.heyimteee.glance" ] || { echo "refusing production bundle id" >&2; exit 64; }
+
+# Rebuild from this checkout; the dylib is copied fresh into every run directory by vsessionctl.
+"$VS/dylib/build.sh" >/dev/null
+"$VS/dylib/build.sh" test
+"$VS/ctl/build.sh" >/dev/null
+"$VS/scenario/build.sh" >/dev/null
+S="$VS/build/vsession-scenario"
+
+if [ -x "$HOME/dev/glance-v13/focusprobe" ]; then
+    "$HOME/dev/glance-v13/focusprobe"
+fi
+
+run() {
+    name=$1
+    shift
+    echo "--- $name"
+    "$@"
+}
+
+"$ROOT/scripts/vsession-hidden-consistency.sh"
+run "hidden-flow fixed" "$S" hidden-flow --app "$FIXED" --activation-debug immediate --id gate-hidden-flow
+run "reg027 fixed" "$S" reg027 --app "$FIXED" --activation-debug immediate --id gate-reg027-fixed
+run "reg027 canary" "$S" reg027 --app "$CANARY027" --activation-debug immediate --id gate-reg027-canary --expect-fail=hover_opens_with_settings_behind_another_app
+run "reg076 fixed" "$S" reg076 --app "$FIXED" --activation-debug immediate --id gate-reg076-fixed
+run "reg076 canary" "$S" reg076 --app "$PRE076" --activation-debug immediate --id gate-reg076-canary --expect-fail=routed_click_changes_toggle
+run "menu to Settings" "$S" menu-settings --app "$FIXED" --activation-debug immediate --id gate-menu
+run "activation fixed" "$S" activation --app "$FIXED" --activation-debug immediate --id gate-act-fixed
+run "activation canary" "$S" activation --app "$CANARY_ACT" --activation-debug immediate --id gate-act-canary --expect-fail=settings_activation_grants_active,settings_becomes_key
+run "preflight" "$S" preflight --app "$FIXED" --activation-debug immediate --id gate-preflight
+
+
+# Phase B: routed Settings scroll, fixed 3× and the REG-076 placeholder canary 3×. The page
+# shell must move; the canary's placeholder above the active pane must not.
+for i in 1 2 3; do
+    run "Settings scroll fixed $i" "$S" settings-scroll --app "$FIXED" \
+        --activation-debug immediate --id "gate-scroll-fixed-$i"
+    run "Settings scroll canary $i" "$S" settings-scroll --app "$PRE076" \
+        --activation-debug immediate --id "gate-scroll-canary-$i" --expect-fail=page_scroll_moves_page
+done
+
+# Phase B: in-process Carbon Cmd+V. The dylib interposes RegisterEventHotKey, never claims the
+# user's chord, and delivers the pressed/released event for a tagged matching key. The fixed
+# must stage a private pasteboard item and release after pointer-leave; the leak and
+# not-registered canaries must fail the same scenario.
+for i in 1 2 3; do
+    run "Shelf hotkey fixed $i" "$S" shelf-hotkey --app "$FIXED" \
+        --activation-debug immediate --id "gate-hotkey-fixed-$i"
+    run "Shelf hotkey leak canary $i" "$S" shelf-hotkey --app "$FIXED" \
+        --activation-debug immediate --id "gate-hotkey-leak-$i" \
+        --env GLANCE_VHOTKEYLEAK=1 --expect-fail=hotkey_released_after_reset
+    run "Shelf hotkey off canary $i" "$S" shelf-hotkey --app "$FIXED" \
+        --activation-debug immediate --id "gate-hotkey-off-$i" \
+        --env GLANCE_VHOTKEY=0 --expect-fail=hotkey_registered_when_expanded,shelf_cmd_v_stages_private_item
+done
+
+# REG-157 negative control: one cold hover, no retry; the override-off build must fail both
+# target checks 3/3. The positive guard above and this negative are one pair.
+for i in 1 2 3; do
+    run "REG-157 override-off negative $i" "$S" gear-click-right-after-wake-negative \
+        --app "$FIXED" --activation-debug immediate --env GLANCE_VOCCLUSION=0 \
+        --expect-fail=occlusion_override_on_regions_expanded,occlusion_override_on_gear_opens \
+        --id "gate-reg157-negative-$i"
+done
+
+# REG-157 harness guard: hidden windows sit below the wallpaper, so AppKit reports the Rune
+# panel occluded and Rune's draw gate freezes the grow spring. The hidden-mode occlusion
+# override keeps the draw path identical to a visible session; `GLANCE_VOCCLUSION=0` reproduces
+# the frozen spring, where this scenario fails 3/3.
+run "REG-157 cold first hover gear" "$S" gear-click-right-after-wake --app "$FIXED" \
+    --activation-debug immediate --id gate-reg157-cold-first-hover
+
+if [ -x "$HOME/dev/glance-v13/focusprobe" ]; then
+    "$HOME/dev/glance-v13/focusprobe"
+fi
+echo "vsession gate: PASS (hidden tier; visible fidelity pending an away window)"

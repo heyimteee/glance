@@ -1,0 +1,17 @@
+focus before=Rex(15502) idle=5s
+reference: VISIBLE minimal-hook run (real occlusion/levels)
+candidate: HIDDEN full-hook run (occlusion override)
+focus after=Rex(15502) idle=43s
+
+TIMING (visible reference is the authority)
+stage                       visible     hidden      delta
+first_frame                   104.0      103.0       -1.0
+content                       104.0      103.0       -1.0
+settled                       472.0      478.0        6.0
+first_expanded_region        1172.3     1175.7        3.4
+pacing_p50_ms                  8.39       8.60
+pacing_fps                    119.2      116.3
+rss_mb                         92.0       92.5        0.5
+FIDELITY: functional parity PASS (decisions, regions, geometry)
+TIMING: hidden matches the visible reference within tolerance
+raw visible=/Users/tristan/Library/Caches/glance-vsession/runs/2026-12-04T09-40-04Z-fidelity-visible-minimal hidden=/Users/tristan/Library/Caches/glance-vsession/runs/2026-12-04T09-40-06Z-fidelity-hidden-full
