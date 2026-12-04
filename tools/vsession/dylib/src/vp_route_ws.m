@@ -242,7 +242,7 @@ NSWindow *vp_route_at(NSPoint appKitPoint, NSString **reason) {
         }
     }
     // The same validated otherFront model covers hidden, visible and real tiers.
-    vp_focus_state focus = { gVP.other_front };
+    vp_focus_state focus = { gVP.other_front, gVP.hidden };
     vp_route_decision decision =
         vp_route_decide(candidates, count, (vp_point){ point.x, point.y }, gVP.pixel_rule, &ws,
                         focus, getpid());

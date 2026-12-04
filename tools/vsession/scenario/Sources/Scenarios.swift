@@ -336,7 +336,8 @@ final class VSRunner {
     }
 
     func statusMenuWindows() -> Int {
-        windows().filter { $0.onscreen && $0.layer > 50 }.count
+        // The status menu is a system-owned layer above 50, not an app-owned window.
+        windowList(pid: nil, onscreenOnly: false).filter { $0.layer > 50 && $0.onscreen }.count
     }
 
     func openSettingsViaStatusMenu() -> Bool {

@@ -58,6 +58,7 @@ typedef struct {
 
 typedef struct {
     int other_front;      // another application is virtually frontmost (after a resign)
+    int hidden;           // hidden-tier routing: our windows are intentionally below user windows
 } vp_focus_state;
 
 typedef enum {
@@ -73,6 +74,7 @@ typedef enum {
     VP_REASON_ABOVE_WS,
     VP_REASON_EQUAL_LEVEL_FRONT,
     VP_REASON_EQUAL_LEVEL_BEHIND,
+    VP_REASON_HIDDEN_FRONT,
     VP_REASON_BELOW_WS,
     // Candidate rejection diagnostics (filled by vp_route_pick when nothing is deliverable).
     VP_REASON_CANDIDATE_OFFSCREEN,

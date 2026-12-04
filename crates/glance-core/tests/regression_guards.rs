@@ -1594,3 +1594,42 @@ fn reg_189_review_followups() {
         "manifest and PRIVATE_APIS must agree on tag semantics"
     );
 }
+
+/// Hidden windows intentionally sit below user windows; when the virtual focus is ours, the
+/// routed click must still be ours even if a user window (Discord video) is the real WS front.
+// REG-190: see docs/regressions.md
+#[test]
+fn reg_190_hidden_front_wins_below_user_window() {
+    let route = read("tools/vsession/dylib/src/vp_route.c");
+    assert!(
+        route.contains("VP_REASON_HIDDEN_FRONT")
+            && route.contains("focus.hidden && !focus.other_front"),
+        "the pure route model must prefer our hidden window when virtual focus is ours"
+    );
+    let adapter = read("tools/vsession/dylib/src/vp_route_ws.m");
+    assert!(
+        adapter.contains("{ gVP.other_front, gVP.hidden }"),
+        "the adapter must pass the hidden flag into the route model"
+    );
+    let fixture = read("tools/vsession/dylib/tests/test_route.c");
+    assert!(
+        fixture.contains("hidden virtual front wins"),
+        "the hidden-front rule needs a pure route fixture"
+    );
+}
+
+/// The hidden enforcer is event-driven/throttled: it still runs in the ordering turn (no
+/// flash) but does not enumerate windows on every run-loop pass.
+// REG-191: see docs/regressions.md
+#[test]
+fn reg_191_hidden_enforcer_is_throttled() {
+    let hidden = read("tools/vsession/dylib/src/vp_hidden.m");
+    assert!(
+        hidden.contains("gEnforceDirty") && hidden.contains("gEnforceDirty = YES"),
+        "window ordering must mark the enforcer dirty"
+    );
+    assert!(
+        hidden.contains("now - gLastEnforce < 0.25"),
+        "the run-loop observer must throttle idle enforcement"
+    );
+}

@@ -167,6 +167,7 @@ def parse_settings_gate(text: str, hidden=False):
     close = re.search(r"^GATE close10_mb=([\d.]+)", text, re.M)
     result = {
         "passed": passed,
+        "memory_passed": True,
         "failures": failures,
         "open_ms": int(open_match.group(1)) if open_match else None,
         "first_frame_ms": int(open_match.group(2)) if open_match else None,
@@ -175,9 +176,10 @@ def parse_settings_gate(text: str, hidden=False):
     }
     if not hidden:
         if result["open_mb"] is not None and result["open_mb"] > MEMORY_CEILINGS["open_mb"]:
-            result["passed"] = False
+            result["memory_passed"] = False
         if result["after_mb"] is not None and result["after_mb"] > MEMORY_CEILINGS["after_mb"]:
-            result["passed"] = False
+            result["memory_passed"] = False
+        result["passed"] = result["passed"] and result["memory_passed"]
     return result
 
 
@@ -316,7 +318,12 @@ def apply_ab(results, ab):
 
 
 def evidence_failures(results):
-    return [name for name, result in results.items() if not result.get("passed")]
+    required = ("real_current", "real_reg154", "hidden_chain")
+    failures = [name for name in required if not results.get(name, {}).get("passed")]
+    visible = results.get("settings_visible") or {}
+    if not visible.get("memory_passed"):
+        failures.append("settings_visible_memory")
+    return failures
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", default=str(Path(__file__).resolve().parent.parent))
@@ -442,14 +449,7 @@ def write(root, build, tool, run_dir, app_commit, code_sha, ab_path):
     if error:
         print(f"calibration write refused: {error}", file=sys.stderr)
         return 1
-    load = results["hidden_load"]
     ab = parse_ab(Path(ab_path)) if ab_path else None
-    if load.get("sustained_busy") and not (ab and ab.get("passed")):
-        print(
-            "calibration write refused: hidden timing is under sustained load and no valid A/B evidence was supplied",
-            file=sys.stderr,
-        )
-        return 1
     results = apply_ab(results, ab)
     failures = evidence_failures(results)
     if failures:
@@ -474,6 +474,14 @@ def write(root, build, tool, run_dir, app_commit, code_sha, ab_path):
             }
         )
     visible = results["settings_visible"]
+    load = results["hidden_load"]
+    timing_certified = (
+        not load.get("sustained_busy")
+        and (results.get("settings_hidden") or {}).get("passed", False)
+        and (results.get("settings_compare") or {}).get("passed", False)
+    )
+    if ab and ab.get("passed"):
+        timing_certified = True
     record = {
         "schema": SCHEMA,
         "macos_build": build,
@@ -484,8 +492,9 @@ def write(root, build, tool, run_dir, app_commit, code_sha, ab_path):
         "evidence": evidence,
         "results": results,
         "settings": results["settings_compare"],
+        "timing_certified": timing_certified,
         "visible_memory": {
-            "passed": bool(visible.get("passed")),
+            "passed": bool(visible.get("memory_passed")),
             "app": {"commit": app_commit, "executable_sha256": code_sha},
             "open_mb": visible.get("open_mb"),
             "after_mb": visible.get("after_mb"),

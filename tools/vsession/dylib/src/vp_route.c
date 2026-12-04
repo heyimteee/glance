@@ -82,6 +82,15 @@ vp_route_decision vp_route_decide(const vp_candidate *candidates, size_t count, 
         d.reason = VP_REASON_ABOVE_WS;
         return d;
     }
+    if (focus.hidden && !focus.other_front && best_level < ws->level) {
+        // Hidden windows intentionally sit below the user's windows. When the virtual focus is
+        // ours, the routed click belongs to our window even though WindowServer's real front is
+        // above it (the Discord-call case).
+        d.kind = VP_ROUTE_OURS;
+        d.candidate_index = best;
+        d.reason = VP_REASON_HIDDEN_FRONT;
+        return d;
+    }
     if (best_level == ws->level) {
         if (!focus.other_front) {
             d.kind = VP_ROUTE_OURS;
@@ -122,6 +131,7 @@ const char *vp_route_reason_name(vp_route_reason reason) {
         case VP_REASON_ABOVE_WS: return "above_ws";
         case VP_REASON_EQUAL_LEVEL_FRONT: return "equal_level_front";
         case VP_REASON_EQUAL_LEVEL_BEHIND: return "equal_level_behind";
+        case VP_REASON_HIDDEN_FRONT: return "hidden_front";
         case VP_REASON_BELOW_WS: return "below_ws";
         case VP_REASON_CANDIDATE_OFFSCREEN: return "candidate_offscreen";
         case VP_REASON_CANDIDATE_OUTSIDE: return "candidate_outside";

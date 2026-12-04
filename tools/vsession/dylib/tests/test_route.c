@@ -75,7 +75,7 @@ static void test_containment(void) {
 static void test_filters(void) {
     vp_candidate c = cand(100, 100, 200, 100, 0);
     vp_ws_answer none = ws(0, 0, 0);
-    vp_focus_state front = {0};
+    vp_focus_state front = {0, 0};
 
     c.onscreen = 0;
     vp_route_decision d = vp_route_decide(&c, 1, (vp_point){150, 150}, 1, &none, front, 4242);
@@ -112,8 +112,8 @@ static void test_filters(void) {
 }
 
 static void test_levels_and_ties(void) {
-    vp_focus_state front = {0};
-    vp_focus_state other = {1};
+    vp_focus_state front = {0, 0};
+    vp_focus_state other = {1, 0};
     vp_point p = {150, 150};
 
     // Candidate above the WindowServer answer wins regardless of virtual focus.
@@ -124,6 +124,10 @@ static void test_levels_and_ties(void) {
     vp_candidate below = cand(100, 100, 200, 100, -1);
     d = vp_route_decide(&below, 1, p, 1, &low_ws, front, 4242);
     CHECK(d.kind == VP_ROUTE_OTHER && d.reason == VP_REASON_BELOW_WS, "lower level loses");
+    vp_focus_state hiddenFront = {0, 1};
+    d = vp_route_decide(&below, 1, p, 1, &low_ws, hiddenFront, 4242);
+    CHECK(d.kind == VP_ROUTE_OURS && d.reason == VP_REASON_HIDDEN_FRONT,
+          "hidden virtual front wins below a user window");
 
     // Same level: the virtually frontmost app wins; when another app is front, it loses.
     vp_candidate same = cand(100, 100, 200, 100, 0);

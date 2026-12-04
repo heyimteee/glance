@@ -23,6 +23,7 @@ static void vp_post(NSNotificationName name, id object) {
 }
 
 
+
 static void vp_clear_key(void) {
     if (!gKeyWindow) return;
     NSWindow *key = gKeyWindow;
@@ -35,6 +36,12 @@ static void vp_clear_key(void) {
         @"delegate": key.delegate ? NSStringFromClass([key.delegate class]) : @"nil",
         @"responds": @([key.delegate respondsToSelector:@selector(windowDidResignKey:)]),
     });
+    if (key.delegate && [key.delegate respondsToSelector:@selector(windowDidResignKey:)]) {
+        NSNotification *notification =
+            [NSNotification notificationWithName:NSWindowDidResignKeyNotification object:key];
+        ((void (*)(id, SEL, id))objc_msgSend)(key.delegate, @selector(windowDidResignKey:),
+                                              notification);
+    }
 }
 
 void vp_focus_set_active(BOOL active) {
@@ -84,10 +91,21 @@ static BOOL vp_make_key(NSWindow *window) {
     if (old) {
         gKeyWindow = nil;
         [old resignKeyWindow];
+        if (old.delegate && [old.delegate respondsToSelector:@selector(windowDidResignKey:)]) {
+            NSNotification *notification =
+                [NSNotification notificationWithName:NSWindowDidResignKeyNotification object:old];
+            ((void (*)(id, SEL, id))objc_msgSend)(old.delegate, @selector(windowDidResignKey:),
+                                                  notification);
+        }
     }
     gKeyWindow = window;
-    // `becomeKeyWindow` posts the notification and calls the delegate exactly once.
     [window becomeKeyWindow];
+    if (window.delegate && [window.delegate respondsToSelector:@selector(windowDidBecomeKey:)]) {
+        NSNotification *notification =
+            [NSNotification notificationWithName:NSWindowDidBecomeKeyNotification object:window];
+        ((void (*)(id, SEL, id))objc_msgSend)(window.delegate, @selector(windowDidBecomeKey:),
+                                              notification);
+    }
     if (window.canBecomeMainWindow) {
         gMainWindow = window;
         vp_post(NSWindowDidBecomeMainNotification, window);
@@ -106,6 +124,7 @@ static void vp_make_main(NSWindow *window) {
     if (gMainWindow) vp_post(NSWindowDidResignMainNotification, gMainWindow);
     gMainWindow = window;
     [window becomeMainWindow];
+    vp_post(NSWindowDidBecomeMainNotification, window);
 }
 
 static BOOL vp_request_cooperative(void) {

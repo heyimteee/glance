@@ -29,8 +29,8 @@ static BOOL routing_sanity(NSMutableArray *checks) {
     notch.onscreen = 1;
     notch.pixel_alpha_hit = 1;
     vp_ws_answer other = { 99, 999, 0 };
-    vp_focus_state front = { 0 };
-    vp_focus_state otherFront = { 1 };
+    vp_focus_state front = { 0, 0 };
+    vp_focus_state otherFront = { 1, 0 };
     vp_point topRow = { width / 2, 0 };
 
     vp_route_decision above = vp_route_decide(&notch, 1, topRow, 1, &other, otherFront, getpid());

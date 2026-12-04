@@ -12,6 +12,8 @@
 static NSMapTable *gIntendedLevels;   // NSWindow (weak) -> NSNumber: intended AppKit level
 static ptrdiff_t gLevelOffset = -1;
 static BOOL gBandExhaustedLogged;
+static BOOL gEnforceDirty = YES;
+static CFAbsoluteTime gLastEnforce;
 
 // Hidden-mode fidelity override: hidden windows sit below the wallpaper, so AppKit reports them
 // occluded and Rune's draw gate stops mid-spring. Reporting the panel visible lets the hidden
@@ -65,6 +67,10 @@ static NSInteger vp_hidden_level(NSWindow *window, NSArray *sorted) {
 
 static void vp_enforce_hidden(void) {
     if (!gVP.hidden || !gSky.set_level || !gSky.get_level) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (!gEnforceDirty && now - gLastEnforce < 0.25) return;
+    gEnforceDirty = NO;
+    gLastEnforce = now;
     NSArray *sorted = vp_sorted_levels();
     for (NSWindow *window in NSApp.windows) {
         if (window.windowNumber <= 0 || window.windowNumber > UINT32_MAX) continue;
@@ -98,12 +104,14 @@ static void vp_enforce_hidden(void) {
 }
 
 void vp_hidden_enforce(void) { vp_enforce_hidden(); }
+void vp_hidden_mark_dirty(void) { gEnforceDirty = YES; }
 BOOL vp_hidden_enabled(void) { return gVP.hidden; }
 
 void vp_hidden_set_enabled(BOOL enabled) {
     gVP.hidden = enabled;
     vp_log_event(@"hidden_mode", @{ @"enabled": @(enabled) });
     if (enabled) {
+        gEnforceDirty = YES;
         vp_enforce_hidden();
     } else if (gSky.set_level) {
         for (NSWindow *window in NSApp.windows) {
@@ -164,7 +172,10 @@ static void vp_order_window_imp(id self, SEL cmd, NSWindowOrderingMode mode, NSI
     }
     ((void (*)(id, SEL, NSWindowOrderingMode, NSInteger))gOrigOrderWindow)(self, cmd, mode,
                                                                           relative);
-    if (gVP.hidden) vp_enforce_hidden();
+    if (gVP.hidden) {
+        gEnforceDirty = YES;
+        vp_enforce_hidden();
+    }
 }
 
 void vp_hidden_install(void) {
