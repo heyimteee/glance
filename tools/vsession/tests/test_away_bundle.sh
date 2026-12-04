@@ -4,6 +4,9 @@ set -eu
 ROOT=${ROOT:?}
 FILE="$ROOT/scripts/vsession-away-bundle.sh"
 grep -q 'CURRENT_RC' "$FILE"
+grep -q 'closed=' "$ROOT/scripts/real_input_gate.swift"
+grep -q 'moved=' "$ROOT/scripts/real_input_gate.swift"
+grep -q 'added=' "$ROOT/scripts/real_input_gate.swift"
 grep -q 'user_windows_unchanged' "$FILE"
 grep -q 'cursor_now' "$FILE"
 grep -q 'user_ok' "$FILE"

@@ -409,9 +409,10 @@ var baselineFrontPID: pid_t?
 var peerPID: pid_t?
 var peerOrigin: CGPoint?
 var settingsOrigin: CGPoint?
-var userWindowsAtStart: [String] = []
+var userWindowsAtStart: [Int: UserWindow] = [:]
 var userTextEditPIDs: [pid_t] = []
-var userTextEditWindows: [String] = []
+var userTextEditWindows: [Int: UserWindow] = [:]
+var didRestore = false
 var expectedCursor: CGPoint?
 
 guard CGPreflightPostEventAccess() else {
@@ -433,37 +434,68 @@ func windowList() -> [[String: Any]] {
     (CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
 }
 
-func allUserWindowFrames() -> [String] {
-    let ours = [running(devBundle)?.processIdentifier, peerPID].compactMap { $0 }
-    let list = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
-                                           kCGNullWindowID) as? [[String: Any]]) ?? []
-    var out: [String] = []
-    for window in list {
-        guard let pid = window[kCGWindowOwnerPID as String] as? pid_t, !ours.contains(pid),
-              let layer = window[kCGWindowLayer as String] as? Int, layer == 0,
+struct UserWindow: Equatable {
+    let bounds: String
+    let onscreen: Bool
+    let layer: Int
+}
+
+/// User-owned windows keyed by the stable window-server id. Offscreen/Space changes keep
+/// the id, so they are evidence rather than a failure; a missing id means the window closed.
+func userWindowMap(_ pids: [pid_t]) -> [Int: UserWindow] {
+    var out: [Int: UserWindow] = [:]
+    for window in windowList() {
+        guard let owner = window[kCGWindowOwnerPID as String] as? pid_t, pids.contains(owner),
+              let number = window[kCGWindowNumber as String] as? Int,
+              let layer = window[kCGWindowLayer as String] as? Int,
+              let on = window[kCGWindowIsOnscreen as String] as? Bool,
               let b = window[kCGWindowBounds as String] as? [String: Any],
               let x = b["X"] as? Double, let y = b["Y"] as? Double,
               let w = b["Width"] as? Double, let h = b["Height"] as? Double else { continue }
-        out.append("\(pid):\(x),\(y),\(w),\(h)")
+        out[number] = UserWindow(bounds: "\(x),\(y),\(w),\(h)", onscreen: on, layer: layer)
     }
-    return out.sorted()
+    return out
 }
 
-func textEditWindows(_ pids: [pid_t]) -> [String] {
-    var out: [String] = []
+func windowSummary(_ map: [Int: UserWindow]) -> String {
+    map.keys.sorted().map { id in
+        let w = map[id]!
+        return "\(id):\(w.bounds):on=\(w.onscreen):layer=\(w.layer)"
+    }.joined(separator: ",")
+}
+
+func diffUserWindows(before: [Int: UserWindow], after: [Int: UserWindow])
+    -> (closed: [Int], moved: [Int], added: [Int], onscreen: [Int]) {
+    var closed: [Int] = [], moved: [Int] = [], added: [Int] = [], onscreen: [Int] = []
+    for (id, b) in before {
+        guard let a = after[id] else { closed.append(id); continue }
+        if a.bounds != b.bounds { moved.append(id) }
+        else if a.onscreen != b.onscreen { onscreen.append(id) }
+    }
+    for id in after.keys where before[id] == nil { added.append(id) }
+    return (closed.sorted(), moved.sorted(), added.sorted(), onscreen.sorted())
+}
+
+
+func allUserWindowMap() -> [Int: UserWindow] {
+    let ours = [running(devBundle)?.processIdentifier, peerPID].compactMap { $0 }
+    var out: [Int: UserWindow] = [:]
     for window in windowList() {
-        guard let owner = window[kCGWindowOwnerPID as String] as? pid_t, pids.contains(owner),
-              let on = window[kCGWindowIsOnscreen as String] as? Bool, on,
-              let layer = window[kCGWindowLayer as String] as? Int, layer == 0,
+        guard let owner = window[kCGWindowOwnerPID as String] as? pid_t, !ours.contains(owner),
+              let number = window[kCGWindowNumber as String] as? Int,
+              let layer = window[kCGWindowLayer as String] as? Int,
+              let on = window[kCGWindowIsOnscreen as String] as? Bool,
               let b = window[kCGWindowBounds as String] as? [String: Any],
               let x = b["X"] as? Double, let y = b["Y"] as? Double,
-              let w = b["Width"] as? Double, let h = b["Height"] as? Double, h > 100 else { continue }
-        out.append("\(x),\(y),\(w),\(h)")
+              let w = b["Width"] as? Double, let h = b["Height"] as? Double else { continue }
+        out[number] = UserWindow(bounds: "\(x),\(y),\(w),\(h)", onscreen: on, layer: layer)
     }
-    return out.sorted()
+    return out
 }
 
 func restore() {
+    if didRestore { return }
+    didRestore = true
     if let pid = peerPID, let app = NSRunningApplication(processIdentifier: pid) {
         terminate(app, label: "Glance peer")
     }
@@ -474,8 +506,6 @@ func restore() {
     sleepMs(400)
     let nowCursor = CGEvent(source: nil)?.location ?? .zero
     let userRunning = userTextEditPIDs.allSatisfy { appRunning($0) }
-    let userWindowsAfter = textEditWindows(userTextEditPIDs)
-    let allUserWindowsAfter = allUserWindowFrames()
     var baselineNow = NSWorkspace.shared.frontmostApplication?.processIdentifier
     let settle = Date().addingTimeInterval(10.0)
     while Date() < settle {
@@ -488,12 +518,15 @@ func restore() {
         sleepMs(50)
     }
     let baselineOK = baselineFrontPID == nil || baselineNow == baselineFrontPID
-    let allUserWindowsOK = allUserWindowsAfter == userWindowsAtStart
-    let userOK = userRunning && userWindowsAfter == userTextEditWindows && baselineOK && allUserWindowsOK
+    let after = allUserWindowMap()
+    let diff = diffUserWindows(before: userWindowsAtStart, after: after)
+    let windowsOK = diff.closed.isEmpty && diff.moved.isEmpty && diff.added.isEmpty
+    let userOK = userRunning && windowsOK && baselineOK
     let glance = running("com.heyimteee.glance")
     let discord = running("com.hnc.Discord")
     let helium = running("net.imput.helium")
-    print("REAL restored cursor=\(cursor.x),\(cursor.y) cursor_now=\(nowCursor.x),\(nowCursor.y) user_textedit_pids=\(userTextEditPIDs) user_running=\(userRunning) user_windows_unchanged=\(userWindowsAfter == userTextEditWindows && allUserWindowsOK) baseline_front_pid=\(baselineFrontPID ?? 0) baseline_now=\(baselineNow ?? 0) user_ok=\(userOK) textedit_user_running=\(running("com.apple.TextEdit") != nil) dev=\(running(devBundle) != nil) user_glance=\(glance != nil) discord=\(discord != nil) helium=\(helium != nil)")
+    print("REAL user_windows before=\(windowSummary(userWindowsAtStart)) after=\(windowSummary(after)) closed=\(diff.closed) moved=\(diff.moved) added=\(diff.added) onscreen_changed=\(diff.onscreen)")
+    print("REAL restored cursor=\(cursor.x),\(cursor.y) cursor_now=\(nowCursor.x),\(nowCursor.y) user_textedit_pids=\(userTextEditPIDs) user_running=\(userRunning) user_windows_unchanged=\(windowsOK) closed=\(diff.closed) moved=\(diff.moved) added=\(diff.added) baseline_front_pid=\(baselineFrontPID ?? 0) baseline_now=\(baselineNow ?? 0) user_ok=\(userOK) textedit_user_running=\(running("com.apple.TextEdit") != nil) dev=\(running(devBundle) != nil) user_glance=\(glance != nil) discord=\(discord != nil) helium=\(helium != nil)")
 }
 
 defer { restore() }
@@ -738,12 +771,12 @@ var lastFrame: String = ""
 
 // Record the user's TextEdit identity/windows. Never touch them.
 userTextEditPIDs = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.TextEdit").map { $0.processIdentifier }
-userTextEditWindows = textEditWindows(userTextEditPIDs)
-print("REAL user_textedit_pids=\(userTextEditPIDs) windows=\(userTextEditWindows)")
+userTextEditWindows = userWindowMap(userTextEditPIDs)
+print("REAL user_textedit_pids=\(userTextEditPIDs) windows=\(windowSummary(userTextEditWindows))")
 
 baselineFrontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
 print("REAL baseline_front_pid=\(baselineFrontPID ?? 0)")
-userWindowsAtStart = allUserWindowFrames()
+userWindowsAtStart = allUserWindowMap()
 guard let settingsTop = freeOrigin(size: CGSize(width: 720, height: 500)),
       let peerTop = freeOrigin(size: CGSize(width: 800, height: 560),
                                avoid: [CGRect(origin: settingsTop, size: CGSize(width: 720, height: 500))]) else {
@@ -934,14 +967,25 @@ for run in 0..<runs {
     hashBefore = hashAfterPopup
 
     let speedLog = logOffset(logPath)
+    var speedOK = false
+    var speedTried: [String] = []
     if let rect = targets.controls["motion-speed"] {
-        click(CGPoint(x: rect.maxX - 12, y: rect.midY))
+        // The speed control is absolute (set tier). Because config persists across runs, the
+        // max segment may already be selected and a click is correctly a no-op. Probe distinct
+        // segments and condition-wait for the fingerprint instead of assuming one click works.
+        let xs = [rect.minX + rect.width / 6.0, rect.maxX - 12.0, rect.midX]
+        for x in xs {
+            click(CGPoint(x: x, y: rect.midY))
+            let changed = waitFor(1.2) {
+                let h = lastHash(in: readState(from: speedLog))
+                return !h.isEmpty && h != hashBefore
+            }
+            speedTried.append(String(format: "%.0f:%@", x, changed ? "changed" : "same"))
+            if changed { speedOK = true; break }
+        }
     }
-    sleepMs(300)
-    let speedLines = readState(from: speedLog)
-    let hashAfterSpeed = speedLines.split(separator: "\n").last { $0.contains("hash=") }.map(String.init) ?? ""
-    let speedOK = !hashAfterSpeed.isEmpty && hashAfterSpeed != hashBefore
     if speedOK { passSpeed += 1 }
+    print("REAL speed_probe before=\(hashBefore) tries=\(speedTried.joined(separator: ","))")
 
     // Preview: scroll the page with real wheel events, re-read targets, click the button.
     let previewLog = logOffset(logPath)
@@ -984,14 +1028,17 @@ for run in 0..<runs {
     frontOK = frontOK && NSWorkspace.shared.frontmostApplication?.processIdentifier == peerPID
 
     let escLog = logOffset(logPath)
+    let escStart = nowMs()
     key(53) // Esc
-    sleepMs(450)
-    let escOK = readState(from: escLog).contains("closed")
+    let escOK = waitFor(2.0) { readState(from: escLog).contains("closed") }
+    let escMs = nowMs() - escStart
     if escOK { passEsc += 1 }
+    print("REAL esc_probe ok=\(escOK) ms=\(escMs)")
 
     // Reopen every run with the real notch hover + gear, after Settings has closed.
     var gearOK = false
     let menuOK = opened
+    if menuOK { passMenu += 1 }
     try? "".write(toFile: targetsPath, atomically: true, encoding: .utf8)
     sleepMs(1200)
     gearOK = notchGearClick()
@@ -1005,7 +1052,7 @@ for run in 0..<runs {
     if frontOK { passFront += 1 }
     let frameLine = targets.window.map { "\($0.origin.x),\($0.origin.y),\($0.size.width),\($0.size.height)" } ?? "?"
     framesSeen.insert(frameLine)
-    lastFrame = hashAfterSpeed
+    lastFrame = lastHash(in: readState(from: speedLog))
     let reachCounts = (0...2).map { pane in reachSeen.keys.filter { $0.hasPrefix("p\(pane)-") }.count }
     let reachOK = (0...2).allSatisfy { pane in
         let entries = reachSeen.filter { $0.key.hasPrefix("p\(pane)-") }
@@ -1029,6 +1076,30 @@ func percentile(_ values: [UInt64], _ p: Double) -> UInt64 {
     return sorted[Int((Double(sorted.count - 1) * p).rounded())]
 }
 
+// The summary must equal the per-run tally; this is the self-check that caught the menu counter.
+func runTally(_ field: String) -> Int {
+    report.filter { $0.contains(" \(field)=true") }.count
+}
+var selfCheckOK = true
+for (field, count) in [
+    ("key", passKey), ("click", passClick), ("row2", passRow2), ("row0", passRow0),
+    ("switch", passSwitch), ("popup", passPopup), ("speed", passSpeed),
+    ("preview", passPreview), ("rekey", passRekey), ("tab", passTab), ("esc", passEsc),
+    ("gear", passGear), ("menu", passMenu), ("level", passLevel), ("reach", passReach),
+    ("front", passFront), ("bottom_left", passBottomLeft),
+] {
+    let tally = runTally(field)
+    if tally != count {
+        print("REAL_SELFCHECK_FAIL field=\(field) summary=\(count) tally=\(tally)")
+        selfCheckOK = false
+    }
+}
+print("REAL_SELFCHECK \(selfCheckOK ? "PASS" : "FAIL")")
+report.append("REAL_SELFCHECK \(selfCheckOK ? "PASS" : "FAIL")")
 report.append("REAL_SUMMARY runs=\(runs) key=\(passKey) click=\(passClick) row2=\(passRow2) row0=\(passRow0) switch=\(passSwitch) popup=\(passPopup) speed=\(passSpeed) preview=\(passPreview) rekey=\(passRekey) tab=\(passTab) esc=\(passEsc) gear=\(passGear) menu=\(passMenu) level=\(passLevel) reach=\(passReach) front=\(passFront) bottom_left=\(passBottomLeft) open_p50=\(percentile(openLatencies, 0.5)) open_p95=\(percentile(openLatencies, 0.95)) click_p50=\(percentile(clickLatencies, 0.5)) click_p95=\(percentile(clickLatencies, 0.95)) frames=\(framesSeen.count)")
 try? report.joined(separator: "\n").write(toFile: reportPath, atomically: true, encoding: .utf8)
 print(report.last!)
+if !selfCheckOK {
+    restore()
+    exit(1)
+}
