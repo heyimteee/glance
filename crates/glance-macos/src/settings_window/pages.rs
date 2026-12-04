@@ -1031,8 +1031,7 @@ pub fn update_media(pane: &MediaPane, session: &SettingsSession) {
 
 /// Applies the live Memory snapshot. Every setter it calls is a no-op when the formatted value
 /// did not change, so the 15 s heartbeat only touches labels that really moved.
-pub fn update_memory(pane: &MemoryPane, session: &SettingsSession, narrow: bool, tag: &str) {
-    super::session_log::log(&format!("memory_update tag={tag}"));
+pub fn update_memory(pane: &MemoryPane, session: &SettingsSession, narrow: bool) {
     let memory = memory_presentation(session);
     let over_budget = memory.health == BudgetHealth::OverBudget;
     pane.footprint.set_text(&memory.footprint_label);
