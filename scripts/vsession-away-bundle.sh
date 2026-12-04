@@ -1,9 +1,10 @@
 #!/bin/sh
-# Away-window bundle (one command, <=25 min): visible oracle, visible-vs-hidden fidelity,
-# real-cursor calibration of core paths, REG-154 on 453e07b, and hidden-vs-visible perf/memory.
+# Away-window bundle (manual only; <=25 min): visible oracle, peer otherFront tie,
+# visible-vs-hidden fidelity, real-cursor calibration, REG-154 on 453e07b, and perf/memory.
+# Usage: scripts/vsession-away-bundle.sh --user-approved-away <token>
 #
-# Preconditions enforced below: HIDIdleTime > 600 s, no current session, test app only, no
-# production bundle. The visible and real runs are AWAY ONLY. The front app is recorded, never
+# Preconditions: explicit leader/user approval token, HIDIdleTime > 600 s (extra abort only),
+# no current session, test app only, no production bundle. Never auto-start, queue or schedule. The visible and real runs are AWAY ONLY. The front app is recorded, never
 # steered; only the repo test build and repo peer are activated.
 #
 # Env overrides:
