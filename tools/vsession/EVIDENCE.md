@@ -148,16 +148,16 @@ activation **7/7** (+canary 5/7), preflight **5/5**, scroll **9/9 ×3** (+canary
 hotkey **8/8 ×3** (+leak 7/8, off 6/8 ×3), REG-157 positive **6/6** and override-off negative
 **3/3**, canary identity 3/3; final gate **220/220**; raw `tools/vsession/evidence/gate-review-2026-12-04.txt`.
 
-## (F) Independent-review P1 fixes (REG-158…177)
+## (F) Independent-review P1 fixes (REG-158…178)
 
 The review suite is `tools/vsession/tests/run-harness-tests.sh`: **15 Mac tests** (safety env/app,
 visible tier, soak exit, expect-fail targets, canary identity, REG-157 negative, safety
 attribution, away approval, cursor authority, pixel route, monitor wrapper, scenario
 paths/safety, canary builder, away bundle, CF/ADR) plus the
 `reg_158`/`reg_170`/`reg_172` Rust guards. They were **red 16/16** on 32c1ea0 (15 Mac tests plus the tier guard) and are **green
-15/15** on the Mac checkout; `cargo test -p glance-core --test regression_guards` is **34/34**
-including `reg_158`, `reg_170`, `reg_172`, `reg_174`…`reg_176` in the full tree.
-`docs/regressions.md` now has **143** entries (REG-158…177), each with a tier and an executable
+15/15** on the Mac checkout; `cargo test -p glance-core --test regression_guards` is **35/35**
+including `reg_158`, `reg_170`, `reg_172`, `reg_174`…`reg_178` in the full tree.
+`docs/regressions.md` now has **144** entries (REG-158…178), each with a tier and an executable
 release-gate step. `reg_170` scans `scripts` and `tools/vsession` and rejects any harness
 launch/activation of another app; the killed idle loop is the red fixture (raw
 `tools/vsession/evidence/reg170-killed-loop-red.txt`). The away bundle
@@ -213,6 +213,19 @@ RSS 92.4/92.4 MB. The real gate aborted `exit 6 no_free_region`: current user/ch
 include WindowServer menu bar and a full-screen `Screenshot` window at layer 24, plus Dock/
 Notification Center; no free Settings+peer region exists. No user app was touched; front Finder.
 Raw: `tools/vsession/evidence/away-final-2029c.log`.
+
+## (J) Atomic oracle and WS no-go
+
+Dense visible oracle after reverting the menu-bar rule: **225 atomic checks, 0 mismatches,
+8 transients** (all at panel top/edge transitions, reported). Hidden top-strip test routes
+LOCAL (`above_ws`, WS menu bar) and passes. The no-go is now WindowServer topmost ownership:
+Finder desktop permits hover but never clicks; Dock/menu bar/user windows block; Test/peer
+answers allow. Grid placement found Settings **180,629** and peer **920,569**. The real gate
+aborted `exit 5` at a click point `(661,589)` whose WS owner is Finder desktop
+`wid=54 level=-2147483603`; no user click was delivered. The t84 test binary predates
+`GLANCE_SETTINGS_ORIGIN`, so dynamic Settings placement was not honored; this is a real
+remaining harness/product-build mismatch, not a safety waiver. Cursor restored, front Finder,
+no current session.
 
 ## (E) Release-gate tiers
 

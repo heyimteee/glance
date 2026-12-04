@@ -1,0 +1,16 @@
+ORACLE tier=visible idle=8s approval=yes app=/Users/tristan/dev/glance-v13/t84/dist/Glance.app
+ORACLE transient x=1200 y=600 route={'app': 'Finder', 'layer': -2147483603, 'model': {'target': 0, 'why': 'none_of_ours ws=54(658 lv=-2147483603) best=-1/0', 'ws_level': -2147483603, 'ws_pid': 658, 'ws_wid': 54}, 'pid': 658, 'point': [1200, 600], 'wid': 54}
+ORACLE phase=dormant decisions=15 ok=15 bad=0
+ORACLE transient x=560 y=1 route={'app': 'Finder', 'layer': 24, 'model': {'target': 0, 'why': 'none_of_ours ws=107260(658 lv=24) best=-1/0', 'ws_level': 24, 'ws_pid': 658, 'ws_wid': 107260}, 'pid': 658, 'point': [560, 1], 'wid': 107260}
+ORACLE transient x=900 y=1 route={'app': 'Glance', 'layer': 27, 'model': {'target': 145182, 'why': 'ws_is_self ws=145182(29935 lv=27) best=0/1', 'ws_level': 27, 'ws_pid': 29935, 'ws_wid': 145182}, 'pid': 29935, 'point': [900, 1], 'wid': 145182}
+ORACLE transient x=560 y=2 route={'app': 'Finder', 'layer': 24, 'model': {'target': 0, 'why': 'none_of_ours ws=107260(658 lv=24) best=-1/0', 'ws_level': 24, 'ws_pid': 658, 'ws_wid': 107260}, 'pid': 658, 'point': [560, 2], 'wid': 107260}
+ORACLE transient x=560 y=4 route={'app': 'Finder', 'layer': 24, 'model': {'target': 0, 'why': 'none_of_ours ws=107260(658 lv=24) best=-1/0', 'ws_level': 24, 'ws_pid': 658, 'ws_wid': 107260}, 'pid': 658, 'point': [560, 4], 'wid': 107260}
+ORACLE transient x=560 y=10 route={'app': 'Finder', 'layer': 24, 'model': {'target': 0, 'why': 'none_of_ours ws=107260(658 lv=24) best=-1/0', 'ws_level': 24, 'ws_pid': 658, 'ws_wid': 107260}, 'pid': 658, 'point': [560, 10], 'wid': 107260}
+ORACLE transient x=560 y=24 route={'app': 'Finder', 'layer': 24, 'model': {'target': 0, 'why': 'candidate_ignores_mouse ws=107260(658 lv=24) best=-1/1', 'ws_level': 24, 'ws_pid': 658, 'ws_wid': 107260}, 'pid': 658, 'point': [560, 24], 'wid': 107260}
+ORACLE transient x=560 y=40 route={'app': 'Finder', 'layer': -2147483603, 'model': {'target': 0, 'why': 'none_of_ours ws=54(658 lv=-2147483603) best=-1/0', 'ws_level': -2147483603, 'ws_pid': 658, 'ws_wid': 54}, 'pid': 658, 'point': [560, 40], 'wid': 54}
+ORACLE phase=hover decisions=659 ok=694 bad=0
+ORACLE phase=settings decisions=492 ok=1186 bad=0
+ORACLE transient x=900 y=0 route={'app': 'Glance', 'layer': 27, 'model': {'target': 145224, 'why': 'ws_is_self ws=145224(29935 lv=27) best=0/1', 'ws_level': 27, 'ws_pid': 29935, 'ws_wid': 145224}, 'pid': 29935, 'point': [900, 0], 'wid': 145224}
+ORACLE phase=resigned decisions=179 ok=1365 bad=0
+ORACLE atomic checks=225 bad=0 transients=9
+ORACLE PASS

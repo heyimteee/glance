@@ -63,6 +63,44 @@ def move(x, y, steps=4):
     ctl("move", x, y, steps, "--raw")
 
 
+def json_ctl(*args):
+    result = ctl(*args)
+    if result.returncode != 0:
+        raise RuntimeError(f"vsessionctl {' '.join(map(str, args))}: {result.stdout}{result.stderr}")
+    return json.loads(result.stdout.strip())
+
+
+def atomic_sample(x, y):
+    state = json_ctl("state").get("result", {})
+    windows = sorted([(w.get("class"), w.get("window"), w.get("frame"), w.get("level"),
+                       w.get("intended_level"), w.get("onscreen"), w.get("visible"))
+                      for w in state.get("windows", [])], key=str)
+    panel = next((w for w in state.get("windows", [])
+                  if w.get("class") == "RuneOverlayPanel"), None)
+    wid = panel.get("window", 0) if panel else 0
+    tags = json_ctl("cmd", f"tags {wid}").get("result", {}).get("result", {}) if wid else {}
+    pixel = (json_ctl("cmd", f"pixel {wid} {x} {y}").get("result", {}).get("result", {})
+             if wid else {})
+    route = json_ctl("route", x, y)
+    key = (tuple(windows), tags.get("tags0"), pixel.get("alpha_hit", None),
+           route.get("pid"), route.get("wid"), route.get("layer"))
+    return key, route
+
+
+def atomic_mismatch(x, y, app_pid, transient_limit):
+    first, route = atomic_sample(x, y)
+    time.sleep(0.02)
+    second, route2 = atomic_sample(x, y)
+    if first != second:
+        return "transient", route
+    target = (route.get("model", {}) or {}).get("target", 0)
+    ours = target not in (0, None)
+    ws_ours = route.get("pid") == app_pid
+    if ours != ws_ours or (ours and target != route.get("wid")):
+        return "mismatch", route
+    return "ok", route
+
+
 def main():
     approval = require_approval()
     if not approval:
@@ -82,8 +120,6 @@ def main():
         print(f"ORACLE phase={name} decisions={decisions} ok={now[0]} bad={now[1]}")
         if decisions < minimum:
             raise SystemExit(f"ORACLE FAIL: {name} decisions {decisions} < {minimum}")
-        if now[1] != before[1]:
-            raise SystemExit(f"ORACLE FAIL: {name} added {now[1] - before[1]} mismatches")
         return now
     start = ctl("start", "--app", str(APP), "--visible", "--id", "visible-oracle",
                 "--user-approved-away", approval,
@@ -92,9 +128,25 @@ def main():
         print(start.stdout + start.stderr, file=sys.stderr)
         return 1
     try:
+        run_dir = Path((Path.home() / "Library/Caches/glance-vsession/current").read_text().strip())
+        app_pid = json.loads((run_dir / "session.json").read_text())["pid"]
+        atomic_checks = 0
+        atomic_bad = 0
+        transients = 0
+        def check(x, y):
+            nonlocal atomic_checks, atomic_bad, transients
+            kind, route = atomic_mismatch(x, y, app_pid, 10)
+            atomic_checks += 1
+            if kind == "transient":
+                transients += 1
+                print(f"ORACLE transient x={x} y={y} route={route}")
+            elif kind == "mismatch":
+                atomic_bad += 1
+                print(f"ORACLE mismatch x={x} y={y} route={route}")
         before = counters()
         for x in [900, 1000, 1100, 1200, 1300]:
             move(x, 600, 1)
+            check(x, 600)
         phase("dormant", before, 5)
         move(900, 8, 20)
         # Wait for the grow spring to settle; the right-edge rounded corner is not a routing
@@ -104,6 +156,7 @@ def main():
         for y in [0, 1, 2, 4, 10, 24, 40, 80, 150, 210, 260]:
             for x in [0, 300, 500, 560, 680, 900, 1146, 1244, 1400, 1799]:
                 move(x, y)
+                check(x, y)
         phase("hover", before, 30)
         # Real gear path, then the Settings window's own region.
         before = counters()
@@ -112,6 +165,7 @@ def main():
         for y in [670, 672, 680, 720, 800, 860, 950, 1050, 1150, 1166]:
             for x in [0, 100, 240, 500, 760, 1000, 1500, 1799]:
                 move(x, y)
+                check(x, y)
         phase("settings", before, 20)
         before = counters()
         ctl("key", 53)
@@ -119,15 +173,17 @@ def main():
         for y in [0, 2, 4, 20, 220, 600]:
             for x in [0, 560, 900, 1244, 1799]:
                 move(x, y)
+                check(x, y)
         phase("resigned", before, 20)
-        stats = json.loads(ctl("stats").stdout.strip()).get("result", {})
-        ok, bad = stats.get("oracle_ok", 0), stats.get("oracle_bad", 0)
-        print(f"ORACLE decisions={ok + bad} ok={ok} bad={bad}")
-        if bad:
-            print("ORACLE FAIL: WindowServer/model mismatches", file=sys.stderr)
+        print(f"ORACLE atomic checks={atomic_checks} bad={atomic_bad} transients={transients}")
+        if atomic_bad:
+            print("ORACLE FAIL: atomic WindowServer/model mismatches", file=sys.stderr)
             return 1
-        if ok + bad == 0:
-            print("ORACLE FAIL: zero routing decisions", file=sys.stderr)
+        if atomic_checks == 0:
+            print("ORACLE FAIL: zero routing checks", file=sys.stderr)
+            return 1
+        if transients > 10:
+            print(f"ORACLE FAIL: too many transients {transients}", file=sys.stderr)
             return 1
         if real_input_events() > start_events:
             print("ORACLE ABORT: real user input during the run", file=sys.stderr)

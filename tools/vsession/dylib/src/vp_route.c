@@ -76,14 +76,6 @@ vp_route_decision vp_route_decide(const vp_candidate *candidates, size_t count, 
         d.reason = VP_REASON_WS_EMPTY;
         return d;
     }
-    // The Finder menu bar/status region is a user surface even when a test panel's frame and
-    // tag say accept. WindowServer reports the menu bar at level 24 on the top rows; do not
-    // let a higher intended level claim it.
-    if (ws->pid != self_pid && ws->level >= 24 && point.y < 25) {
-        d.kind = VP_ROUTE_OTHER;
-        d.reason = VP_REASON_MENU_BAR;
-        return d;
-    }
     if (best_level > ws->level) {
         d.kind = VP_ROUTE_OURS;
         d.candidate_index = best;
@@ -131,7 +123,6 @@ const char *vp_route_reason_name(vp_route_reason reason) {
         case VP_REASON_EQUAL_LEVEL_FRONT: return "equal_level_front";
         case VP_REASON_EQUAL_LEVEL_BEHIND: return "equal_level_behind";
         case VP_REASON_BELOW_WS: return "below_ws";
-        case VP_REASON_MENU_BAR: return "menu_bar";
         case VP_REASON_CANDIDATE_OFFSCREEN: return "candidate_offscreen";
         case VP_REASON_CANDIDATE_OUTSIDE: return "candidate_outside";
         case VP_REASON_CANDIDATE_IGNORES_MOUSE: return "candidate_ignores_mouse";

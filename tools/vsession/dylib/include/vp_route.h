@@ -74,7 +74,6 @@ typedef enum {
     VP_REASON_EQUAL_LEVEL_FRONT,
     VP_REASON_EQUAL_LEVEL_BEHIND,
     VP_REASON_BELOW_WS,
-    VP_REASON_MENU_BAR,
     // Candidate rejection diagnostics (filled by vp_route_pick when nothing is deliverable).
     VP_REASON_CANDIDATE_OFFSCREEN,
     VP_REASON_CANDIDATE_OUTSIDE,

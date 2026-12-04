@@ -9,6 +9,13 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+/// WindowServer-based no-go: the topmost WS owner decides. Finder desktop permits hover but
+/// never a click; any other non-test owner (Dock/menu bar/user window) is blocked.
+fn ws_point_allowed(ws_pid: i32, ws_level: i32, ours: bool, click: bool) -> bool {
+    if ours { return true; }
+    !click && ws_pid == 658 && ws_level < -1_000_000
+}
+
 /// Any on-screen window, regardless of level, blocks a real-cursor point. Chrome rectangles
 /// (menu bar/Dock) are included by the caller.
 fn point_blocked(point: (f64, f64), windows: &[(f64, f64, f64, f64)]) -> bool {
@@ -260,6 +267,20 @@ fn reg_176_no_go_covers_dock_and_floating_windows() {
     assert!(point_blocked((900.0, 1130.0), &[dock]));
     assert!(point_blocked((150.0, 150.0), &[floating]));
     assert!(!point_blocked((900.0, 600.0), &[dock, floating]));
+}
+
+// REG-178: WS-based no-go fixtures: invisible Screenshot overlay over Finder desktop is
+// hover-safe; Dock/menu bar and a real user window are blocked; clicks are test-only.
+#[test]
+fn reg_178_ws_no_go_fixtures() {
+    let finder_desktop = (658, -2_147_483_603);
+    let dock_or_menu = (411, 24);
+    let user_window = (15502, 0);
+    assert!(ws_point_allowed(finder_desktop.0, finder_desktop.1, false, false));
+    assert!(!ws_point_allowed(finder_desktop.0, finder_desktop.1, false, true));
+    assert!(!ws_point_allowed(dock_or_menu.0, dock_or_menu.1, false, false));
+    assert!(!ws_point_allowed(user_window.0, user_window.1, false, false));
+    assert!(ws_point_allowed(user_window.0, user_window.1, true, true));
 }
 
 // REG-158: the tier map must be enforced by executable gate steps, not comments.

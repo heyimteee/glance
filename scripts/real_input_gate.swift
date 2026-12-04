@@ -16,11 +16,56 @@ import Foundation
 let screenHeight = NSScreen.screens.first?.frame.height ?? 1169
 let screenWidth = NSScreen.screens.first?.frame.width ?? 1800
 
+typealias SkyMainCID = @convention(c) () -> Int32
+typealias SkyFindWindow = @convention(c) (Int32, Int32, Int32, Int32,
+                                          UnsafeMutablePointer<CGPoint>,
+                                          UnsafeMutablePointer<CGPoint>,
+                                          UnsafeMutablePointer<UInt32>,
+                                          UnsafeMutablePointer<Int32>) -> Int32
+typealias SkyConnPID = @convention(c) (Int32, UnsafeMutablePointer<pid_t>) -> Int32
+let skyHandle = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_NOW)
+let skyMainCID = skyHandle.flatMap { dlsym($0, "SLSMainConnectionID") }
+    .map { unsafeBitCast($0, to: SkyMainCID.self) }
+let skyFindWindow = skyHandle.flatMap { dlsym($0, "SLSFindWindowAndOwner") }
+    .map { unsafeBitCast($0, to: SkyFindWindow.self) }
+let skyConnPID = skyHandle.flatMap { dlsym($0, "SLSConnectionGetPID") }
+    .map { unsafeBitCast($0, to: SkyConnPID.self) }
+
+func wsAnswer(_ topLeft: CGPoint) -> (pid: pid_t, wid: UInt32, level: Int) {
+    guard let skyMainCID, let skyFindWindow, let skyConnPID else {
+        return (0, 0, Int.min)
+    }
+    var screen = topLeft
+    var local = CGPoint.zero
+    var wid: UInt32 = 0
+    var owner: Int32 = 0
+    var pid: pid_t = 0
+    _ = skyFindWindow(skyMainCID(), 0, 1, 0, &screen, &local, &wid, &owner)
+    if wid != 0 { _ = skyConnPID(owner, &pid) }
+    var level = Int.min
+    if wid != 0,
+       let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(wid)) as? [[String: Any]],
+       let first = info.first,
+       let number = first[kCGWindowLayer as String] as? NSNumber {
+        level = number.intValue
+    }
+    return (pid, wid, level)
+}
+
+func wsAllows(_ topLeft: CGPoint, click: Bool) -> Bool {
+    let answer = wsAnswer(topLeft)
+    if answer.wid == 0 { return true }
+    let ours = [running(devBundle)?.processIdentifier, peerPID].compactMap { $0 }
+    if ours.contains(answer.pid) { return true }
+    if !click && answer.pid == 658 && answer.level < -1_000_000 { return true }
+    return false
+}
+
 /// Pure free-region search in WindowServer top-left coordinates: slide a rectangle over the
 /// screen, reject any overlap with a user window or the other harness window, and return the
 /// first clear origin. Everything is read-only; no user window is moved.
-func freeOrigin(size: CGSize, obstacles: [CGRect], avoid: [CGRect] = [],
-                margin: Double = 20, step: Double = 20) -> CGPoint? {
+func freeOrigin(size: CGSize, avoid: [CGRect] = [], margin: Double = 20,
+                step: Double = 20) -> CGPoint? {
     guard size.width + 2 * margin <= screenWidth,
           size.height + 2 * margin <= screenHeight else { return nil }
     var y = margin
@@ -29,10 +74,18 @@ func freeOrigin(size: CGSize, obstacles: [CGRect], avoid: [CGRect] = [],
         while x + size.width + margin <= screenWidth {
             let candidate = CGRect(x: x, y: y, width: size.width, height: size.height)
             let expanded = candidate.insetBy(dx: -margin, dy: -margin)
-            if !obstacles.contains(where: { $0.intersects(expanded) }) &&
-               !avoid.contains(where: { $0.intersects(expanded) }) {
-                return candidate.origin
+            if avoid.contains(where: { $0.intersects(expanded) }) { x += step; continue }
+            var clear = true
+            var sx = candidate.minX
+            while sx <= candidate.maxX && clear {
+                var sy = candidate.minY
+                while sy <= candidate.maxY && clear {
+                    if !wsAllows(CGPoint(x: sx, y: sy), click: false) { clear = false }
+                    sy += max(step, 40)
+                }
+                sx += max(step, 40)
             }
+            if clear { return candidate.origin }
             x += step
         }
         y += step
@@ -85,39 +138,16 @@ func sleepMs(_ ms: Int) {
     usleep(useconds_t(ms * 1000))
 }
 
-func userWindowAt(_ topLeft: CGPoint) -> String? {
-    let ours = [running(devBundle)?.processIdentifier, peerPID].compactMap { $0 }
-    let list = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
-                                           kCGNullWindowID) as? [[String: Any]]) ?? []
-    for window in list {
-        guard let pid = window[kCGWindowOwnerPID as String] as? pid_t,
-              let bounds = window[kCGWindowBounds as String] as? [String: Any],
-              let x = bounds["X"] as? Double, let y = bounds["Y"] as? Double,
-              let w = bounds["Width"] as? Double, let h = bounds["Height"] as? Double else {
-            continue
-        }
-        guard topLeft.x >= x && topLeft.x < x + w &&
-              topLeft.y >= y && topLeft.y < y + h else { continue }
-        // The list is front-to-back. If our window is topmost, the point is safe even if a
-        // user window sits behind it; otherwise any normal-level user window is a no-go.
-        if ours.contains(pid) { return nil }
-        return "\(window[kCGWindowOwnerName as String] as? String ?? "?")(\(pid))"
-    }
-    for chrome in screenChromeObstacles() where chrome.contains(topLeft) {
-        return "screen-chrome"
-    }
-    return nil
-}
-
-func abortIfUserWindow(_ topLeft: CGPoint, _ where_: String) {
-    guard let owner = userWindowAt(topLeft) else { return }
-    print("REAL ABORT no_go where=\(where_) point=\(topLeft.x),\(topLeft.y) owner=\(owner)")
+func abortIfUserWindow(_ topLeft: CGPoint, _ where_: String, click: Bool) {
+    let answer = wsAnswer(topLeft)
+    guard !wsAllows(topLeft, click: click) else { return }
+    print("REAL ABORT no_go where=\(where_) point=\(topLeft.x),\(topLeft.y) pid=\(answer.pid) wid=\(answer.wid) level=\(answer.level)")
     restore()
     exit(5)
 }
 
 func postMouse(_ type: CGEventType, at point: CGPoint) {
-    abortIfUserWindow(quartz(point), "postMouse")
+    abortIfUserWindow(quartz(point), "postMouse", click: type != .mouseMoved)
     // Plain moves (nil source) match the standalone probe that successfully wakes the passive
     // notch edge monitor; clicks keep the HID source.
     let source: CGEventSource? = type == .mouseMoved ? nil : CGEventSource(stateID: .hidSystemState)
@@ -139,7 +169,7 @@ func click(_ point: CGPoint) {
 }
 
 func quartzMove(_ point: CGPoint) {
-    abortIfUserWindow(point, "quartzMove")
+    abortIfUserWindow(point, "quartzMove", click: false)
     CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)?
         .post(tap: .cghidEventTap)
     expectedCursor = point
@@ -684,7 +714,7 @@ func notchGearClick() -> Bool {
 func scrollSettingsPage(targets: Targets) {
     guard let window = targets.window else { return }
     let point = CGPoint(x: window.midX + 120, y: window.midY)
-    abortIfUserWindow(quartz(point), "scroll")
+    abortIfUserWindow(quartz(point), "scroll", click: false)
     let source = CGEventSource(stateID: .hidSystemState)
     if let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 1, wheel1: -800, wheel2: 0, wheel3: 0) {
         event.location = quartz(point)
@@ -714,11 +744,10 @@ print("REAL user_textedit_pids=\(userTextEditPIDs) windows=\(userTextEditWindows
 baselineFrontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
 print("REAL baseline_front_pid=\(baselineFrontPID ?? 0)")
 userWindowsAtStart = allUserWindowFrames()
-let obstacles = screenObstacles()
-guard let settingsTop = freeOrigin(size: CGSize(width: 720, height: 500), obstacles: obstacles),
-      let peerTop = freeOrigin(size: CGSize(width: 800, height: 560), obstacles: obstacles,
+guard let settingsTop = freeOrigin(size: CGSize(width: 720, height: 500)),
+      let peerTop = freeOrigin(size: CGSize(width: 800, height: 560),
                                avoid: [CGRect(origin: settingsTop, size: CGSize(width: 720, height: 500))]) else {
-    print("REAL ABORT no_free_region obstacles=\(obstacles)")
+    print("REAL ABORT no_free_region ws_grid")
     exit(6)
 }
 settingsOrigin = CGPoint(x: settingsTop.x, y: screenHeight - (settingsTop.y + 500))
