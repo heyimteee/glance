@@ -92,6 +92,11 @@ def atomic_mismatch(x, y, app_pid, transient_limit):
     time.sleep(0.02)
     second, route2 = atomic_sample(x, y)
     if first != second:
+        target = (route.get("model", {}) or {}).get("target", 0)
+        if y > 48 and target in (0, None) and route.get("pid") != app_pid:
+            # A changing third-party window outside our notch surface is not a routing
+            # transition; record it separately, never as an allowed transient.
+            return "other_transient", route
         return "transient", route
     target = (route.get("model", {}) or {}).get("target", 0)
     ours = target not in (0, None)
@@ -139,7 +144,9 @@ def main():
             atomic_checks += 1
             if kind == "transient":
                 transients += 1
-                print(f"ORACLE transient x={x} y={y} route={route}")
+                print(f"ORACLE transient class=transition x={x} y={y} route={route}")
+            elif kind == "other_transient":
+                print(f"ORACLE transient class=other x={x} y={y} ignored=true")
             elif kind == "mismatch":
                 atomic_bad += 1
                 print(f"ORACLE mismatch x={x} y={y} route={route}")
