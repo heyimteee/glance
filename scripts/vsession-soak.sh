@@ -28,7 +28,6 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 RUN_FAILURES=0
-RUN_RETRIES=0
 
 focus() {
     "$V" focus 2>/dev/null | tee -a "$OUT/focus.log"
@@ -43,28 +42,15 @@ echo "soak front baseline=$START_FRONT pid=$START_FRONT_PID bundle=$START_FRONT_
 run_one() {
     tag=$1
     shift
+    RUN_FOCUS=$(focus)
+    export VSESSION_BASELINE_FRONT_PID=$(printf '%s' "$RUN_FOCUS" | python3 -c 'import json,sys; print(json.load(sys.stdin)["front_pid"])')
+    export VSESSION_BASELINE_FRONT_BUNDLE=$(printf '%s' "$RUN_FOCUS" | python3 -c 'import json,sys; print(json.load(sys.stdin)["front_bundle"])')
+    export VSESSION_BASELINE_FRONT=$(printf '%s' "$RUN_FOCUS" | python3 -c 'import json,sys; print(json.load(sys.stdin)["front"])')
     echo "--- run $tag" | tee -a "$OUT/progress.log"
-    attempt=1
-    while :; do
-        RUN_FOCUS=$(focus)
-        export VSESSION_BASELINE_FRONT_PID=$(printf '%s' "$RUN_FOCUS" | python3 -c 'import json,sys; print(json.load(sys.stdin)["front_pid"])')
-        export VSESSION_BASELINE_FRONT_BUNDLE=$(printf '%s' "$RUN_FOCUS" | python3 -c 'import json,sys; print(json.load(sys.stdin)["front_bundle"])')
-        export VSESSION_BASELINE_FRONT=$(printf '%s' "$RUN_FOCUS" | python3 -c 'import json,sys; print(json.load(sys.stdin)["front"])')
-        set +e
-        "$@" > "$OUT/$tag.txt" 2>&1
-        rc=$?
-        set -e
-        if [ "$rc" -ne 0 ] && [ "$attempt" -lt 2 ] &&
-            grep -q "user_activity_attributed" "$OUT/$tag.txt"; then
-            cp "$OUT/$tag.txt" "$OUT/retry-$tag-$attempt.txt"
-            RUN_RETRIES=$((RUN_RETRIES + 1))
-            echo "run $tag user-interrupted; retrying once" | tee -a "$OUT/progress.log"
-            "$V" stop >/dev/null 2>&1 || true
-            attempt=$((attempt + 1))
-            continue
-        fi
-        break
-    done
+    set +e
+    "$@" > "$OUT/$tag.txt" 2>&1
+    rc=$?
+    set -e
     if [ "$rc" -ne 0 ]; then
         RUN_FAILURES=$((RUN_FAILURES + 1))
         echo "run $tag failed rc=$rc" | tee -a "$OUT/progress.log"
@@ -149,7 +135,6 @@ for ident, count in sorted(failed.items()):
 PY
 )
 echo "$summary"
-echo "SOAK_RETRIES user_interrupted=$RUN_RETRIES"
 case "$summary" in
     *"flake_runs=0"*) ;;
     *) exit 1 ;;

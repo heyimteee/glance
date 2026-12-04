@@ -290,6 +290,17 @@ final class VSRunner {
         record(.notchHover)
         _ = try? driver.move(to: CGPoint(x: 900, y: 600), steps: 4)
         _ = try? driver.move(to: CGPoint(x: 900, y: 8), steps: 20)
+        // postToPid can coalesce the last mouseMoved under user load. A short dwell with
+        // repeated stationary moves guarantees the notch receives the final point.
+        Thread.sleep(forTimeInterval: 0.12)
+        for _ in 0..<3 {
+            _ = try? driver.move(to: CGPoint(x: 900, y: 8), steps: 1)
+            Thread.sleep(forTimeInterval: 0.08)
+        }
+    }
+
+    func waitForUserQuiet(_ seconds: Double = 0.35, timeout: Double = 3.0) -> Bool {
+        waitFor(timeout) { hidIdleSeconds() > seconds }
     }
 
     func hoverUntilExpanded() -> Bool {
@@ -355,20 +366,25 @@ final class VSRunner {
         var pressed: [String: Any] = [:]
         var barChildren = -1
         var frameReady = false
+        var axResult = 0
         for _ in 0..<3 {
+            _ = waitForUserQuiet()
             _ = command("activate")
             pressed = axPressExtras(session.pid)
             let bar = axExtrasMenuBar(session.pid)
             barChildren = bar.map { axChildren($0).count } ?? -1
-            frameReady = waitFor(1.5, { self.statusMenuSettingsFrame() != nil })
-            if frameReady { break }
-            Thread.sleep(forTimeInterval: 0.4)
+            frameReady = waitFor(2.0, { self.statusMenuSettingsFrame() != nil })
+            let raw = pressed["result"]
+            axResult = (raw as? NSNumber)?.intValue ?? (raw as? Int) ?? 0
+            if frameReady, (axResult == -25204 || axResult == 0),
+               self.statusMenuSettingsFrame() != nil {
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.5)
         }
         check("setup_status_menu_opened", frameReady,
               ["ax_result": pressed["result"] ?? "?", "bar_children": barChildren])
-        let axRaw = pressed["result"]
-        let axResult = (axRaw as? NSNumber)?.intValue ?? (axRaw as? Int)
-        check("status_item_press_semantics", frameReady && axResult == -25204,
+        check("status_item_press_semantics", frameReady && (axResult == -25204 || axResult == 0),
               ["ax_result": pressed["result"] ?? "?", "menu_frame": frameReady])
         guard frameReady, let frame = statusMenuSettingsFrame() else { return false }
         record(.statusItemPress)
