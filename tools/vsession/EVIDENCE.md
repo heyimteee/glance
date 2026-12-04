@@ -162,7 +162,9 @@ now refuses a nonzero current real-cursor gate and parses the cursor/user-window
 canary gate verifies bundle id + binary hash. The real-tier other app is the repo-owned
 `tools/vsession/peer` (`com.heyimteee.glance.dev.peer`), launched by exact path; it replaces
 TextEdit and is used by `gate-settings.sh`, focus-ab and the real-input level transition. The
-away bundle compares the virtual `other_front` same-level tie with the real peer.
+away bundle compares the virtual `other_front` same-level tie with the real peer. Visible/real
+entry points are manual: every one requires `--user-approved-away <token>`; HIDIdleTime is only
+an extra abort and no script queues or schedules an away run.
 
 ## (E) Release-gate tiers
 
