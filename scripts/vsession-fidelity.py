@@ -58,7 +58,7 @@ def hid_idle():
     try:
         text = subprocess.run(["/usr/sbin/ioreg", "-c", "IOHIDSystem"],
                               capture_output=True, text=True, check=False).stdout
-        match = re.search(r'"HIDIdleTime"=(\d+)', text)
+        match = re.search(r'"HIDIdleTime"\s*=\s*(\d+)', text)
         return int(match.group(1)) / 1_000_000_000.0 if match else 0.0
     except Exception:
         return 0.0

@@ -43,7 +43,7 @@ CURRENT_RC=0; REG154_RC=0
 START_MS=$(python3 -c 'import time;print(int(time.time()*1000))')
 trap '"$V" stop >/dev/null 2>&1 || true' EXIT INT TERM
 
-idle() { /usr/sbin/ioreg -c IOHIDSystem | sed -n 's/.*"HIDIdleTime"=\([0-9]*\).*/\1/p' | head -1; }
+idle() { /usr/sbin/ioreg -c IOHIDSystem | sed -n 's/.*"HIDIdleTime" *= *\([0-9]*\).*/\1/p' | head -1; }
 now_ms() { python3 -c 'import time;print(int(time.time()*1000))'; }
 stamp() { echo "== $*" | tee -a "$LOG"; }
 

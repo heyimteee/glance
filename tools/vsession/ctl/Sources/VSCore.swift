@@ -117,8 +117,8 @@ func hidIdleSeconds() -> Double {
     let data = pipe.fileHandleForReading.readDataToEndOfFile()
     task.waitUntilExit()
     let text = String(data: data, encoding: .utf8) ?? ""
-    guard let range = text.range(of: "\"HIDIdleTime\"=") else { return 0 }
-    let rest = text[range.upperBound...]
+    guard let range = text.range(of: "\"HIDIdleTime\"") else { return 0 }
+    let rest = text[range.upperBound...].drop { !$0.isNumber }
     let digits = rest.prefix { $0.isNumber }
     guard let ns = Double(digits) else { return 0 }
     return ns / 1_000_000_000.0
