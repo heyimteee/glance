@@ -97,7 +97,9 @@ def main():
             move(x, 600, 1)
         phase("dormant", before, 5)
         move(900, 8, 20)
-        time.sleep(1.5)
+        # Wait for the grow spring to settle; the right-edge rounded corner is not a routing
+        # surface until the panel has reached its final shape.
+        time.sleep(2.5)
         before = counters()
         for y in [0, 1, 2, 4, 10, 24, 40, 80, 150, 210, 260]:
             for x in [0, 300, 500, 560, 680, 900, 1146, 1244, 1400, 1799]:

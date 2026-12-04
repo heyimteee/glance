@@ -148,7 +148,7 @@ activation **7/7** (+canary 5/7), preflight **5/5**, scroll **9/9 ×3** (+canary
 hotkey **8/8 ×3** (+leak 7/8, off 6/8 ×3), REG-157 positive **6/6** and override-off negative
 **3/3**, canary identity 3/3; final gate **220/220**; raw `tools/vsession/evidence/gate-review-2026-12-04.txt`.
 
-## (F) Independent-review P1 fixes (REG-158…176)
+## (F) Independent-review P1 fixes (REG-158…177)
 
 The review suite is `tools/vsession/tests/run-harness-tests.sh`: **15 Mac tests** (safety env/app,
 visible tier, soak exit, expect-fail targets, canary identity, REG-157 negative, safety
@@ -157,7 +157,7 @@ paths/safety, canary builder, away bundle, CF/ADR) plus the
 `reg_158`/`reg_170`/`reg_172` Rust guards. They were **red 16/16** on 32c1ea0 (15 Mac tests plus the tier guard) and are **green
 15/15** on the Mac checkout; `cargo test -p glance-core --test regression_guards` is **34/34**
 including `reg_158`, `reg_170`, `reg_172`, `reg_174`…`reg_176` in the full tree.
-`docs/regressions.md` now has **142** entries (REG-158…176), each with a tier and an executable
+`docs/regressions.md` now has **143** entries (REG-158…177), each with a tier and an executable
 release-gate step. `reg_170` scans `scripts` and `tools/vsession` and rejects any harness
 launch/activation of another app; the killed idle loop is the red fixture (raw
 `tools/vsession/evidence/reg170-killed-loop-red.txt`). The away bundle

@@ -198,5 +198,21 @@ int main(void) {
     test_hidden_band();
     test_wallpaper_stack_fixture();
     printf("route tests: %d checks, %d failures\n", checks, failures);
+    // REG-177: a test panel at level 27 must not claim the Finder menu-bar row.
+    {
+        vp_candidate menu = { .wid = 9, .frame = { 560, 0, 680, 220 },
+                              .intended_level = 27, .mouse_mode = VP_WS_MOUSE_ACCEPT,
+                              .onscreen = 1, .pixel_alpha_hit = 1 };
+        vp_ws_answer finder = { 107260, 658, 24 };
+        vp_route_decision d = vp_route_decide(&menu, 1, (vp_point){ 986, 0 }, 1,
+                                              &finder, (vp_focus_state){ 1 }, 100);
+        CHECK(d.kind == VP_ROUTE_OTHER && d.reason == VP_REASON_MENU_BAR,
+              "menu-bar row must route to Finder");
+        vp_ws_answer self = { 144915, 100, 27 };
+        d = vp_route_decide(&menu, 1, (vp_point){ 986, 8 }, 1, &self,
+                            (vp_focus_state){ 1 }, 100);
+        CHECK(d.kind == VP_ROUTE_OURS, "panel row below the menu bar remains ours");
+    }
+
     return failures == 0 ? 0 : 1;
 }
