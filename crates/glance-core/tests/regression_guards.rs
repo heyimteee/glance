@@ -9,6 +9,13 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+/// Any on-screen window, regardless of level, blocks a real-cursor point. Chrome rectangles
+/// (menu bar/Dock) are included by the caller.
+fn point_blocked(point: (f64, f64), windows: &[(f64, f64, f64, f64)]) -> bool {
+    windows.iter().any(|w| point.0 >= w.0 && point.0 < w.0 + w.2 &&
+                            point.1 >= w.1 && point.1 < w.1 + w.3)
+}
+
 /// Teardown must not read the final focus state until peer/test pids are gone and the user's
 /// baseline front app is back. Timeout is reported as not settled.
 fn teardown_settled(front_pid: i32, baseline_pid: i32, peer_running: bool, dev_running: bool,
@@ -242,6 +249,17 @@ fn reg_175_teardown_waits_for_focus_settle() {
     assert!(!teardown_settled(3242, 15502, false, false, false));
     assert!(teardown_settled(15502, 15502, false, false, false));
     assert!(!teardown_settled(3242, 15502, false, false, true));
+}
+
+// REG-176: no-go covers non-layer-0 user surfaces (Dock, floating panels); only topmost test
+// windows are safe.
+#[test]
+fn reg_176_no_go_covers_dock_and_floating_windows() {
+    let dock = (0.0, 1100.0, 1800.0, 69.0);
+    let floating = (100.0, 100.0, 200.0, 200.0);
+    assert!(point_blocked((900.0, 1130.0), &[dock]));
+    assert!(point_blocked((150.0, 150.0), &[floating]));
+    assert!(!point_blocked((900.0, 600.0), &[dock, floating]));
 }
 
 // REG-158: the tier map must be enforced by executable gate steps, not comments.

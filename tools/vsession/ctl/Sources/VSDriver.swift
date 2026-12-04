@@ -97,10 +97,10 @@ final class VSDriver {
     }
 
     private func guardVisible() throws {
-        if !session.hidden && ProcessInfo.processInfo.environment["GLANCE_USER_APPROVED_AWAY"] == nil {
-            let idle = hidIdleSeconds()
-            if idle < 600 {
-                throw fail("visible-mode input aborted: HIDIdleTime \(Int(idle)) s < 600 s")
+        if !session.hidden {
+            let approval = ProcessInfo.processInfo.environment["GLANCE_USER_APPROVED_AWAY"] ?? ""
+            guard !approval.isEmpty else {
+                throw fail("visible-mode input requires --user-approved-away <token>")
             }
         }
     }

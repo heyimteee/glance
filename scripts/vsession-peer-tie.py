@@ -8,6 +8,7 @@ is launched, activated or focused.
 
 import json
 import os
+import plistlib
 import re
 import subprocess
 import sys
@@ -79,11 +80,19 @@ def rect(frame):
 
 
 def launch_peer():
-    subprocess.run(["pkill", "-f", str(PEER) + "/Contents/MacOS/GlancePeer"],
-                   capture_output=True)
+    peer_path = PEER.resolve()
+    root = (Path.home() / "dev/glance-v13").resolve()
+    if root not in peer_path.parents or peer_path.suffix != ".app":
+        raise RuntimeError(f"peer path outside approved root: {peer_path}")
+    plist = peer_path / "Contents/Info.plist"
+    with plist.open("rb") as handle:
+        bundle = plistlib.load(handle).get("CFBundleIdentifier", "")
+    if bundle != "com.heyimteee.glance.dev.peer":
+        raise RuntimeError(f"peer bundle mismatch: {bundle}")
+    ctl("peer-stop")
     time.sleep(0.2)
     OUT.unlink(missing_ok=True)
-    result = subprocess.run(["/usr/bin/open", "-n", str(PEER), "--args",
+    result = subprocess.run(["/usr/bin/open", "-n", str(peer_path), "--args",
                              "--peer-out", str(OUT)], capture_output=True, text=True)
     if result.returncode != 0:
         raise RuntimeError(f"peer launch failed: {result.stdout}{result.stderr}")
@@ -97,12 +106,16 @@ def main():
     approval = require_approval()
     if not approval:
         return 64
+    hidden = os.environ.get("PEER_TIE_HIDDEN") == "1"
     start_idle = hid_idle()
     start_events = 0
     peer = None
     try:
-        ctl("start", "--app", str(APP), "--visible", "--id", "peer-tie",
-            "--user-approved-away", approval, "--env", "GLANCE_VORACLE=1")
+        start_args = ["start", "--app", str(APP), "--id", "peer-tie",
+                      "--env", "GLANCE_VORACLE=1"]
+        if not hidden:
+            start_args[3:3] = ["--visible", "--user-approved-away", approval]
+        ctl(*start_args)
         start_events = real_input_events()
         ctl("move", 900, 8, 20, "--raw")
         time.sleep(1.8)

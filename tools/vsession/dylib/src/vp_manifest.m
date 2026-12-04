@@ -127,10 +127,9 @@ BOOL vp_manifest_check(void) {
               @(desktop).stringValue, levelsOK);
     if (!levelsOK) gStaticOK = NO;
 
-    // Raw SLSGetWindowTags bits are diagnostic only: repeated hidden-window measurements on
-    // macOS 27 show 0x200 and 0x400 changing with hover/animation state, not with the AppKit
-    // ignore switch. Acceptance = AppKit ignore (opaque) + rendered pixel alpha (non-opaque).
-    add_entry(@"tag", @"SLSGetWindowTags", @"diagnostic", @"0x200/0x400 ambiguous", YES);
+    // SLSGetWindowTags is routing input, not a diagnostic: 0x200 = ignore, 0x400 = accept,
+    // neither = per-pixel alpha. The manifest check enforces that measured semantic.
+    add_entry(@"tag", @"SLSGetWindowTags", @"routing", @"0x200 ignore / 0x400 accept", YES);
     add_entry(@"rule", @"mouseAcceptance", @"appkit+alpha", @"documented measurement", YES);
     add_entry(@"rule", @"resizeBand", @"4pt", @"documented measurement", YES);
     add_entry(@"rule", @"containment", @"half-open top-left", @"documented measurement", YES);

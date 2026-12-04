@@ -108,7 +108,7 @@ if [ "$CURRENT_RC" -ne 0 ]; then
     echo "ABORT: current real-cursor gate exited $CURRENT_RC" | tee -a "$LOG"
     exit 1
 fi
-python3 - "$OUT/real-current-report.txt" <<'PY'
+python3 - "$OUT/real-current.txt" <<'PY'
 import re, sys
 text = open(sys.argv[1], errors="ignore").read()
 match = re.search(r"REAL restored cursor=([-\d.]+),([-\d.]+) cursor_now=([-\d.]+),([-\d.]+).*?"
@@ -167,6 +167,10 @@ else
     echo "ABORT: no 453e07b app (set GLANCE_453E07B_APP or allow the clone/build)" | tee -a "$LOG"
     exit 1
 fi
+if [ "$REG154_RC" -ne 0 ]; then
+    echo "ABORT: REG-154 real-cursor gate exited $REG154_RC" | tee -a "$LOG"
+    exit 1
+fi
 
 stamp "7/7 real-vs-virtual step comparison + perf/memory"
 python3 - "$OUT" <<'PY'
@@ -191,7 +195,7 @@ rows = [
     ("menu→Settings", checks.get("menu_opens_settings"), menu, runs),
     ("Tab", checks.get("tab_moves_focus"), tab, runs),
     ("Esc", checks.get("esc_closes_settings"), esc, runs),
-    ("sidebar hover", checks.get("settings_sidebar_row_present"), row2, runs),
+    ("sidebar hover", checks.get("sidebar_hover_changes"), row2, runs),
 ]
 print(f"{'step':16} {'hidden':>7} {'real':>12}")
 fail = 0

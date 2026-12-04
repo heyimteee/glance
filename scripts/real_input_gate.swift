@@ -40,14 +40,33 @@ func freeOrigin(size: CGSize, obstacles: [CGRect], avoid: [CGRect] = [],
     return nil
 }
 
+func screenChromeObstacles() -> [CGRect] {
+    let frame = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: screenWidth,
+                                               height: screenHeight)
+    let visible = NSScreen.main?.visibleFrame ?? frame
+    var result: [CGRect] = []
+    let top = screenHeight - visible.maxY
+    let bottom = visible.minY
+    let left = visible.minX
+    let right = screenWidth - visible.maxX
+    if top > 0 { result.append(CGRect(x: 0, y: 0, width: screenWidth, height: top)) }
+    if bottom > 0 { result.append(CGRect(x: 0, y: screenHeight - bottom,
+                                         width: screenWidth, height: bottom)) }
+    if left > 0 { result.append(CGRect(x: 0, y: 0, width: left, height: screenHeight)) }
+    if right > 0 { result.append(CGRect(x: screenWidth - right, y: 0,
+                                        width: right, height: screenHeight)) }
+    return result
+}
+
+/// Every on-screen window owned by another process, on any level, plus the menu bar/Dock
+/// chrome. The only safe real-cursor surface is a point whose topmost window is ours.
 func screenObstacles() -> [CGRect] {
     let ours = [running(devBundle)?.processIdentifier, peerPID].compactMap { $0 }
     let list = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                            kCGNullWindowID) as? [[String: Any]]) ?? []
-    var result: [CGRect] = []
+    var result = screenChromeObstacles()
     for window in list {
         guard let pid = window[kCGWindowOwnerPID as String] as? pid_t, !ours.contains(pid),
-              let layer = window[kCGWindowLayer as String] as? Int, layer == 0,
               let bounds = window[kCGWindowBounds as String] as? [String: Any],
               let x = bounds["X"] as? Double, let y = bounds["Y"] as? Double,
               let w = bounds["Width"] as? Double, let h = bounds["Height"] as? Double else {
@@ -82,10 +101,10 @@ func userWindowAt(_ topLeft: CGPoint) -> String? {
         // The list is front-to-back. If our window is topmost, the point is safe even if a
         // user window sits behind it; otherwise any normal-level user window is a no-go.
         if ours.contains(pid) { return nil }
-        let layer = window[kCGWindowLayer as String] as? Int ?? 0
-        if layer == 0 {
-            return "\(window[kCGWindowOwnerName as String] as? String ?? "?")(\(pid))"
-        }
+        return "\(window[kCGWindowOwnerName as String] as? String ?? "?")(\(pid))"
+    }
+    for chrome in screenChromeObstacles() where chrome.contains(topLeft) {
+        return "screen-chrome"
     }
     return nil
 }
@@ -360,6 +379,7 @@ var baselineFrontPID: pid_t?
 var peerPID: pid_t?
 var peerOrigin: CGPoint?
 var settingsOrigin: CGPoint?
+var userWindowsAtStart: [String] = []
 var userTextEditPIDs: [pid_t] = []
 var userTextEditWindows: [String] = []
 var expectedCursor: CGPoint?
@@ -381,6 +401,22 @@ func appRunning(_ pid: pid_t) -> Bool {
 
 func windowList() -> [[String: Any]] {
     (CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
+}
+
+func allUserWindowFrames() -> [String] {
+    let ours = [running(devBundle)?.processIdentifier, peerPID].compactMap { $0 }
+    let list = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                           kCGNullWindowID) as? [[String: Any]]) ?? []
+    var out: [String] = []
+    for window in list {
+        guard let pid = window[kCGWindowOwnerPID as String] as? pid_t, !ours.contains(pid),
+              let layer = window[kCGWindowLayer as String] as? Int, layer == 0,
+              let b = window[kCGWindowBounds as String] as? [String: Any],
+              let x = b["X"] as? Double, let y = b["Y"] as? Double,
+              let w = b["Width"] as? Double, let h = b["Height"] as? Double else { continue }
+        out.append("\(pid):\(x),\(y),\(w),\(h)")
+    }
+    return out.sorted()
 }
 
 func textEditWindows(_ pids: [pid_t]) -> [String] {
@@ -409,8 +445,9 @@ func restore() {
     let nowCursor = CGEvent(source: nil)?.location ?? .zero
     let userRunning = userTextEditPIDs.allSatisfy { appRunning($0) }
     let userWindowsAfter = textEditWindows(userTextEditPIDs)
+    let allUserWindowsAfter = allUserWindowFrames()
     var baselineNow = NSWorkspace.shared.frontmostApplication?.processIdentifier
-    let settle = Date().addingTimeInterval(2.0)
+    let settle = Date().addingTimeInterval(10.0)
     while Date() < settle {
         let peerGone = peerPID.map { NSRunningApplication(processIdentifier: $0)?.isTerminated != false } ?? true
         let devGone = running(devBundle) == nil
@@ -421,11 +458,12 @@ func restore() {
         sleepMs(50)
     }
     let baselineOK = baselineFrontPID == nil || baselineNow == baselineFrontPID
-    let userOK = userRunning && userWindowsAfter == userTextEditWindows && baselineOK
+    let allUserWindowsOK = allUserWindowsAfter == userWindowsAtStart
+    let userOK = userRunning && userWindowsAfter == userTextEditWindows && baselineOK && allUserWindowsOK
     let glance = running("com.heyimteee.glance")
     let discord = running("com.hnc.Discord")
     let helium = running("net.imput.helium")
-    print("REAL restored cursor=\(cursor.x),\(cursor.y) cursor_now=\(nowCursor.x),\(nowCursor.y) user_textedit_pids=\(userTextEditPIDs) user_running=\(userRunning) user_windows_unchanged=\(userWindowsAfter == userTextEditWindows) baseline_front_pid=\(baselineFrontPID ?? 0) baseline_now=\(baselineNow ?? 0) user_ok=\(userOK) textedit_user_running=\(running("com.apple.TextEdit") != nil) dev=\(running(devBundle) != nil) user_glance=\(glance != nil) discord=\(discord != nil) helium=\(helium != nil)")
+    print("REAL restored cursor=\(cursor.x),\(cursor.y) cursor_now=\(nowCursor.x),\(nowCursor.y) user_textedit_pids=\(userTextEditPIDs) user_running=\(userRunning) user_windows_unchanged=\(userWindowsAfter == userTextEditWindows && allUserWindowsOK) baseline_front_pid=\(baselineFrontPID ?? 0) baseline_now=\(baselineNow ?? 0) user_ok=\(userOK) textedit_user_running=\(running("com.apple.TextEdit") != nil) dev=\(running(devBundle) != nil) user_glance=\(glance != nil) discord=\(discord != nil) helium=\(helium != nil)")
 }
 
 defer { restore() }
@@ -675,6 +713,7 @@ print("REAL user_textedit_pids=\(userTextEditPIDs) windows=\(userTextEditWindows
 
 baselineFrontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
 print("REAL baseline_front_pid=\(baselineFrontPID ?? 0)")
+userWindowsAtStart = allUserWindowFrames()
 let obstacles = screenObstacles()
 guard let settingsTop = freeOrigin(size: CGSize(width: 720, height: 500), obstacles: obstacles),
       let peerTop = freeOrigin(size: CGSize(width: 800, height: 560), obstacles: obstacles,

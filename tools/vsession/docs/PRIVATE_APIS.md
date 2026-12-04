@@ -12,7 +12,7 @@ is changed.
 | `SLSMainConnectionID` | `int32_t(void)` | connection id for the calls below |
 | `SLSFindWindowAndOwner` | `int32_t(int32 cid, int32, int32, int32, CGPoint *in, CGPoint *out, uint32_t *wid, int32 *owner)` | WindowServer hit test for the point (z-order, shape, ignores) |
 | `SLSConnectionGetPID` | `int32_t(int32 owner, pid_t *pid)` | owner process of the WS answer |
-| `SLSGetWindowTags` | `int32_t(int32 cid, uint32 wid, uint64_t tags[2], int32 count)` | diagnostics only (see tag note) |
+| `SLSGetWindowTags` | `int32_t(int32 cid, uint32 wid, uint64_t tags[2], int32 count)` | routing: 0x200 ignore / 0x400 accept; neither = per-pixel (see tag note) |
 | `SLSSetWindowLevel` | `int32_t(int32 cid, uint32 wid, int32 level)` | hidden level, also via AppKit funnels |
 | `SLSGetWindowLevel` | `int32_t(int32 cid, uint32 wid, int32 *level)` | verify hidden level |
 

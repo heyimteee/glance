@@ -278,25 +278,19 @@ func runCLI() throws {
         let session = try loadSession(explicitSession)
         printJSON(try sendCommand(session, "preflight", timeout: 10))
 
+    case "peer-stop":
+        let peers = NSRunningApplication.runningApplications(
+            withBundleIdentifier: "com.heyimteee.glance.dev.peer")
+        let pids = peers.map { $0.processIdentifier }
+        for peer in peers { peer.terminate() }
+        printJSON(["ok": true, "pids": pids])
+
     case "peer-activate":
         let peerRunning = NSRunningApplication.runningApplications(
             withBundleIdentifier: "com.heyimteee.glance.dev.peer").first
         let ok = peerRunning?.activate(options: [.activateAllWindows]) ?? false
         printJSON(["ok": ok, "pid": peerRunning?.processIdentifier ?? 0])
 
-    case "real-click":
-        let point = try parsePoint(rest, 0)
-        let cursor = CGEvent(source: nil)?.location ?? .zero
-        for down in [true, false] {
-            let type: CGEventType = down ? .leftMouseDown : .leftMouseUp
-            guard let event = CGEvent(mouseEventSource: nil, mouseType: type,
-                                      mouseCursorPosition: point, mouseButton: .left) else { continue }
-            event.post(tap: .cghidEventTap)
-            Thread.sleep(forTimeInterval: 0.06)
-        }
-        CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
-                mouseCursorPosition: cursor, mouseButton: .left)?.post(tap: .cghidEventTap)
-        printJSON(["ok": true, "point": [point.x, point.y], "restored": [cursor.x, cursor.y]])
 
     case "state":
         let session = try loadSession(explicitSession)

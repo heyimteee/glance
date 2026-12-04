@@ -130,7 +130,7 @@ def regions_line(run_dir):
         return None
     last = None
     for line in path.read_text(errors="ignore").splitlines():
-        if "source=regions" in line:
+        if "source=regions" in line and "regions=[[" in line:
             last = line
     return last
 

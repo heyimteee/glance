@@ -40,6 +40,14 @@ func scenarioCLI() throws {
     let app = option("--app")
     let sessionPath = option("--session")
     let activationDebug = option("--activation-debug")
+    let visible = arguments.contains("--visible")
+    if visible {
+        guard let approval = option("--user-approved-away"), !approval.isEmpty,
+              !approval.hasPrefix("--") else {
+            throw fail("visible mode requires --user-approved-away <token>; idle time never authorizes")
+        }
+        setenv("GLANCE_USER_APPROVED_AWAY", approval, 1)
+    }
 
     var session: VSSession?
     var started = false
@@ -62,7 +70,7 @@ func scenarioCLI() throws {
             index += 1
         }
         session = try startSession(appPath: app, id: id,
-                                   hidden: !arguments.contains("--visible"),
+                                   hidden: !visible,
                                    dylib: dylib,
                                    activationDebug: activationDebug,
                                    tracking: !arguments.contains("--no-track"),

@@ -214,6 +214,12 @@ NSWindow *vp_route_at(NSPoint appKitPoint, NSString **reason) {
     CGPoint point = CGPointMake(appKitPoint.x, height - appKitPoint.y);
     vp_ws_answer ws;
     vp_ws_answer_at(point, &ws);
+    if (ws.wid != 0 && ws.level == INT_MIN) {
+        if (reason) *reason = @"unknown_ws_level";
+        vp_log_event(@"route_unknown_ws_level", @{ @"x": @(point.x), @"y": @(point.y),
+                                                    @"wid": @(ws.wid), @"pid": @(ws.pid) });
+        return nil;
+    }
     vp_candidate *candidates = NULL;
     uint32_t *wids = NULL;
     BOOL pixelUnavailable = NO;
@@ -235,14 +241,13 @@ NSWindow *vp_route_at(NSPoint appKitPoint, NSString **reason) {
             }
         }
     }
-    // Hidden windows are below the wallpaper and cannot receive real events; a user's front
-    // app must not steal virtual events posted to this test pid. The visible/real tiers still
-    // use the measured otherFront tie model (and the away peer comparison).
-    vp_focus_state focus = { gVP.hidden ? 0 : gVP.other_front };
+    // The same validated otherFront model covers hidden, visible and real tiers.
+    vp_focus_state focus = { gVP.other_front };
     vp_route_decision decision =
         vp_route_decide(candidates, count, (vp_point){ point.x, point.y }, gVP.pixel_rule, &ws,
                         focus, getpid());
-    if (pixelUnavailable) {
+    if (pixelUnavailable && decision.kind != VP_ROUTE_OURS) {
+        // A lower per-pixel candidate with no capture must not veto a valid higher-level route.
         if (reason) *reason = @"pixel_unavailable";
         return nil;
     }

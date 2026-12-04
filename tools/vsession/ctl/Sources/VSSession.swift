@@ -74,10 +74,10 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
     guard FileManager.default.fileExists(atPath: dylibURL.path) else {
         throw fail("dylib missing: \(dylibURL.path)")
     }
-    if !hidden && ProcessInfo.processInfo.environment["GLANCE_USER_APPROVED_AWAY"] == nil {
-        let idle = hidIdleSeconds()
-        if idle < 600 {
-            throw fail("visible mode requires --user-approved-away or HIDIdleTime > 600 s (now \(Int(idle)) s)")
+    if !hidden {
+        let approval = ProcessInfo.processInfo.environment["GLANCE_USER_APPROVED_AWAY"] ?? ""
+        guard !approval.isEmpty else {
+            throw fail("visible mode requires --user-approved-away <token>; idle time never authorizes")
         }
     }
     let stamp = ISO8601DateFormatter().string(from: Date())
