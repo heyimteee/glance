@@ -295,7 +295,8 @@ fn reg_174_dynamic_placement_finds_only_free_regions() {
         None
     );
     let user_glance = [(820.0, 557.0, 720.0, 500.0)];
-    let origin = free_origin((1800.0, 1169.0), (720.0, 500.0), &user_glance, &[], 20.0).unwrap();
+    let origin = free_origin((1800.0, 1169.0), (720.0, 500.0), &user_glance, &[], 20.0)
+        .expect("a free region exists for Settings");
     assert!(
         origin.0 + 720.0 <= 820.0
             || origin.0 >= 1540.0
