@@ -89,6 +89,10 @@ if [[ "${MODE}" == "final" ]]; then
     exit 65
   fi
   PROD_APP="${GLANCE_PRODUCTION_APP:-${ROOT_DIR}/dist/GlanceProduction.app}"
+  if ! strings "${APP_BIN}" | grep -q "CAShapeLayer"; then
+    echo "ABORT: focus-ring code missing from the certified binary (stale build)" >&2
+    exit 66
+  fi
   if ! python3 "${ROOT_DIR}/scripts/vsession-app-identity.py" \
       --dev-app "${APP_DIR}" --prod-app "${PROD_APP}" \
       --out "/tmp/opencode/glance-app-identity.json"; then
