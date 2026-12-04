@@ -2409,7 +2409,7 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                         ))
                     );
                     open_overlay.update(move |_state, _tx| {
-                        let _captured = glance_macos::settings_window::qa_capture(&path);
+                        let _captured = glance_macos::settings_window::qa_capture_own(&path);
                     });
                 }
             })
@@ -2835,7 +2835,10 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                     Duration::from_millis(1500)
                 };
                 std::thread::sleep(opening_delay);
-                if qa_state.is_none() && !measure_settings {
+                if qa_state.is_none()
+                    && !measure_settings
+                    && std::env::var_os("GLANCE_SETTINGS_QA_INPROCESS").is_none()
+                {
                     // One fresh process per state: repeated in-process captures retain
                     // WindowServer/bitmap caches and make the process look like a leak. The
                     // parent only drives the audited, real-app child launches.
@@ -3009,7 +3012,7 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                         }
                         qa_overlay.update(move |_state, _tx| {
                             let _captured =
-                                glance_macos::settings_window::qa_capture(&path.to_string_lossy());
+                                glance_macos::settings_window::qa_capture_own(&path.to_string_lossy());
                         });
                         std::thread::sleep(Duration::from_millis(1000));
                     }
@@ -3024,7 +3027,7 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                 if let Ok(once_path) = std::env::var("GLANCE_SETTINGS_CAPTURE_ONCE") {
                     std::thread::sleep(Duration::from_secs(8));
                     println!("GLANCE_CAPTURE_ONCE before");
-                    let _ = glance_macos::settings_window::qa_capture(&once_path);
+                    let _ = glance_macos::settings_window::qa_capture_own(&once_path);
                     println!("GLANCE_CAPTURE_ONCE after");
                     std::thread::sleep(Duration::from_secs(10));
                     return;
@@ -3110,7 +3113,7 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                             std::thread::sleep(Duration::from_millis(4600));
                             let top = root.join(format!("{name}-top.png"));
                             qa_overlay.update(move |_state, _tx| {
-                                let _captured = glance_macos::settings_window::qa_capture(
+                                let _captured = glance_macos::settings_window::qa_capture_own(
                                     &top.to_string_lossy(),
                                 );
                                 glance_macos::settings_window::qa_scroll(true);
@@ -3118,7 +3121,7 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                             std::thread::sleep(Duration::from_millis(4600));
                             let bottom = root.join(format!("{name}-bottom.png"));
                             qa_overlay.update(move |_state, _tx| {
-                                let _captured = glance_macos::settings_window::qa_capture(
+                                let _captured = glance_macos::settings_window::qa_capture_own(
                                     &bottom.to_string_lossy(),
                                 );
                             });
@@ -3141,7 +3144,7 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                 let over_path = root.join("evidence-memory-overbudget-720.png");
                 qa_overlay.update(move |_state, _tx| {
                     let _captured =
-                        glance_macos::settings_window::qa_capture(&over_path.to_string_lossy());
+                        glance_macos::settings_window::qa_capture_own(&over_path.to_string_lossy());
                 });
                 close_settings();
 
@@ -3152,12 +3155,20 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                         glance_macos::settings_window::qa_set_appearance(dark);
                         glance_macos::settings_window::qa_select_pane(0);
                         glance_macos::settings_window::qa_resize(720.0, 500.0);
+                        glance_macos::settings_window::qa_scroll(false);
+                    });
+                    std::thread::sleep(Duration::from_millis(500));
+                    let unfocused_path = root.join(format!("{appearance}-focus-unfocused-720.png"));
+                    qa_overlay.update(move |_state, _tx| {
+                        let _captured = glance_macos::settings_window::qa_capture_own(
+                            &unfocused_path.to_string_lossy(),
+                        );
                         glance_macos::settings_window::qa_focus("switch");
                     });
                     std::thread::sleep(Duration::from_millis(500));
                     let switch_path = root.join(format!("{appearance}-focus-switch-720.png"));
                     qa_overlay.update(move |_state, _tx| {
-                        let _captured = glance_macos::settings_window::qa_capture(
+                        let _captured = glance_macos::settings_window::qa_capture_own(
                             &switch_path.to_string_lossy(),
                         );
                         glance_macos::settings_window::qa_focus("preview");
@@ -3165,17 +3176,26 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                     std::thread::sleep(Duration::from_millis(400));
                     let preview_path = root.join(format!("{appearance}-focus-preview-720.png"));
                     qa_overlay.update(move |_state, _tx| {
-                        let _captured = glance_macos::settings_window::qa_capture(
+                        let _captured = glance_macos::settings_window::qa_capture_own(
                             &preview_path.to_string_lossy(),
                         );
                         glance_macos::settings_window::qa_select_pane(2);
+                        glance_macos::settings_window::qa_scroll(false);
+                    });
+                    std::thread::sleep(Duration::from_millis(500));
+                    let primary_before =
+                        root.join(format!("{appearance}-focus-primary-unfocused-720.png"));
+                    qa_overlay.update(move |_state, _tx| {
+                        let _captured = glance_macos::settings_window::qa_capture_own(
+                            &primary_before.to_string_lossy(),
+                        );
                         glance_macos::settings_window::qa_focus("primary");
                     });
                     std::thread::sleep(Duration::from_millis(400));
                     let primary_path =
                         root.join(format!("{appearance}-focus-primary-memory-720.png"));
                     qa_overlay.update(move |_state, _tx| {
-                        let _captured = glance_macos::settings_window::qa_capture(
+                        let _captured = glance_macos::settings_window::qa_capture_own(
                             &primary_path.to_string_lossy(),
                         );
                     });
@@ -6563,7 +6583,7 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 let _ = if hidden {
                     glance_macos::settings_window::qa_capture_own("/tmp/glance-toggle.png")
                 } else {
-                    glance_macos::settings_window::qa_capture("/tmp/glance-toggle.png")
+                    glance_macos::settings_window::qa_capture_own("/tmp/glance-toggle.png")
                 };
             }));
             let (hit_tx, hit_rx) = mpsc::channel();

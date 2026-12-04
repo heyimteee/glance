@@ -4005,6 +4005,15 @@ impl SettingsWindowController {
         let is_target = responder
             .as_ref()
             .is_some_and(|responder| Retained::as_ptr(responder) as *const () == target_ptr);
+        let responder_class = responder.as_ref().map(|responder| {
+            objc2::runtime::AnyObject::class(responder)
+                .name()
+                .to_string_lossy()
+                .into_owned()
+        });
+        session_log::log(&format!(
+            "qa_focus kind={kind} accepted={accepted} target_is_responder={is_target} responder={responder_class:?}"
+        ));
         target.setNeedsDisplayInRect(target.bounds());
         window.displayIfNeeded();
         accepted && is_target
