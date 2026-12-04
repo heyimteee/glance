@@ -4587,7 +4587,7 @@ fn spawn_soak(
                         }
                         std::thread::sleep(Duration::from_millis(15));
                     }
-                    std::thread::sleep(Duration::from_millis(350));
+                    std::thread::sleep(Duration::from_millis(900));
                     for pane in 0..3usize {
                         overlay.update(move |_state, _tx| {
                             glance_macos::settings_window::qa_select_pane(pane);
@@ -6176,31 +6176,6 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 first.saturating_sub(shown_at),
                 first.saturating_sub(request_at)
             ));
-            if std::env::var_os("GLANCE_FOCUS_PROBE").is_some() {
-                let dir = std::env::var("GLANCE_FOCUS_CAPTURE_DIR").ok();
-                for (kind, pane) in [("switch", 0usize), ("preview", 0), ("primary", 2)] {
-                    main(Box::new(move || {
-                        glance_macos::settings_window::qa_select_pane(pane);
-                    }));
-                    std::thread::sleep(Duration::from_millis(250));
-                    if let Some(dir) = dir.as_ref() {
-                        let path = format!("{dir}/hidden-{kind}-before.png");
-                        main(Box::new(move || {
-                            let _ = glance_macos::settings_window::qa_capture(&path);
-                        }));
-                    }
-                    main(Box::new(move || {
-                        glance_macos::settings_window::qa_focus(kind);
-                    }));
-                    std::thread::sleep(Duration::from_millis(350));
-                    if let Some(dir) = dir.as_ref() {
-                        let path = format!("{dir}/hidden-{kind}.png");
-                        main(Box::new(move || {
-                            let _ = glance_macos::settings_window::qa_capture(&path);
-                        }));
-                    }
-                }
-            }
             let (state_tx, state_rx) = mpsc::channel();
             glance_macos::settings_window::qa_schedule_main(move || {
                 let _ = state_tx.send(glance_macos::settings_window::gate::stats());

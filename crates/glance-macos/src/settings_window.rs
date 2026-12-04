@@ -3974,10 +3974,10 @@ impl SettingsWindowController {
         self.update_scroll_edge();
     }
 
-    fn qa_focus(&self, kind: &str) {
+    fn qa_focus(&self, kind: &str) -> bool {
         let guard = self.ivars().ui.borrow();
         let Some(ui) = guard.as_ref() else {
-            return;
+            return false;
         };
         let target = match kind {
             "switch" => ui.general.as_ref().map(|general| {
@@ -3995,13 +3995,19 @@ impl SettingsWindowController {
             _ => None,
         };
         let Some(target) = target else {
-            return;
+            return false;
         };
         let window = ui.window.clone();
         drop(guard);
-        let _ = window.makeFirstResponder(Some(&target));
+        let accepted = window.makeFirstResponder(Some(&target));
+        let responder = window.firstResponder();
+        let target_ptr = Retained::as_ptr(&target) as *const ();
+        let is_target = responder
+            .as_ref()
+            .is_some_and(|responder| Retained::as_ptr(responder) as *const () == target_ptr);
         target.setNeedsDisplayInRect(target.bounds());
         window.displayIfNeeded();
+        accepted && is_target
     }
 }
 
@@ -4497,11 +4503,9 @@ pub fn qa_scroll(bottom: bool) {
     }
 }
 
-pub fn qa_focus(kind: &str) {
+pub fn qa_focus(kind: &str) -> bool {
     let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
-    if let Some(controller) = controller {
-        controller.qa_focus(kind);
-    }
+    controller.is_some_and(|controller| controller.qa_focus(kind))
 }
 
 /// QA-only: the realized sidebar rows as `(selected, hovered)` in row order.
