@@ -10,7 +10,7 @@
     <img src="https://img.shields.io/badge/Rust-1.100%20%7C%20Edition%202024-0A0B0F?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.100" />
     <img src="https://img.shields.io/badge/UI%20Engine-Rune%20%28Native%20Metal%29-0A0B0F?style=flat-square" alt="Rune Native Metal" />
     <img src="https://img.shields.io/badge/Measured%20Idle%20RAM-16%E2%80%9322%20MB-0EA5E9?style=flat-square" alt="Measured Idle RAM 16-22 MB" />
-    <img src="https://img.shields.io/badge/Status-Active%20Development%20%28v1.3.2%29-4F46E5?style=flat-square" alt="Status Active Development" />
+    <img src="https://img.shields.io/badge/Status-Active%20Development%20%28v1.3.3%29-4F46E5?style=flat-square" alt="Status Active Development" />
   </p>
 
   <p>
@@ -19,7 +19,8 @@
     <a href="#memory-architecture">Memory Architecture</a> &bull;
     <a href="#building-from-source">Building</a> &bull;
     <a href="#roadmap">Roadmap</a> &bull;
-    <a href="./implementation_plan.md">Architecture Plan</a>
+    <a href="./implementation_plan.md">Architecture Plan</a> &bull;
+    <a href="./CHANGELOG.md">Changelog</a>
   </p>
 </div>
 
@@ -34,7 +35,7 @@ Notch utilities stay resident for days at a time. Traditional SwiftUI notch apps
 - **Native Metal, Single Draw Call:** Powered by [Rune](https://github.com/anomalyco/rune)'s native `metal-backend` with precompiled shaders (`uber_native.metallib`), submitting **1 `MTLCommandBuffer`** and **1 instanced uber-quad draw call** per frame — zero offscreen blur passes and zero SwiftUI/CoreAnimation graph churn.
 - **Two-Stage Tier 0 Dormant Mode:** When closed with no active media or alert, Glance hides its overlay (`0` wakes/s, `~0.002%` CPU) with **~0.4 ms** warm reveal, then parks its Metal drawables after 60 seconds of quiet to sit at **~16–18 MB** cold. Once the notch has painted text and media, Rune keeps a lazy 256 KiB glyph atlas plus a bounded image atlas warm, so the honest steady state is **~22 MB**, and the settled post-churn gate keeps the parked process **≤30 MB**.
 - **Bounded Image & Cache Budgets:** Album artwork is decoded off-thread and downscaled to `≤ 176×176 px` (`121 KB` max) with `16×16` OKLCH color extraction (`1 KB`, no `CIContext`); Shelf thumbnails live in a strict **16-item LRU cache** (`≤ 576 KB`).
-- **Zero Eager Bloat, No Idle Helper Processes:** Settings is a lazily created native AppKit window with no Rune/Metal host and no GPU device at all (v1.3 replaced the Rune host: ~114 MB → ~38–39 MB settled); its panes are built on demand and released on close. Calendar (`EventKit`) and AirDrop (`NSSharingService`) initialize strictly on demand; Apple Music, Spotify, and IOKit Battery run in-process. Browser & System Media is the one opt-out-able exception: a bundled BSD-3 MediaRemote helper runs **only while non-system browser/system audio is actually playing**, stops after an 8 s idle grace, and never exists at launch or at idle.
+- **Zero Eager Bloat, No Idle Helper Processes:** Settings is a lazily created native AppKit window with no Rune/Metal host and no GPU device at all (v1.3 replaced the Rune host; v1.3.3’s redesign measures ~27 MB open / ~23 MB closed with 0 MB graphics); its panes are built on demand and released on close. Calendar (`EventKit`) and AirDrop (`NSSharingService`) initialize strictly on demand; Apple Music, Spotify, and IOKit Battery run in-process. Browser & System Media is the one opt-out-able exception: a bundled BSD-3 MediaRemote helper runs **only while non-system browser/system audio is actually playing**, stops after an 8 s idle grace, and never exists at launch or at idle.
 - **Built-In On-Demand Memory Telemetry:** Ships with an integrated [`procwatch`](https://github.com/anomalyco/rune) monitor inside Settings displaying `ri_phys_footprint`, peak memory, resident size, CPU %, open FDs, and unaccounted-byte leak checks. An open shows a neutral `Measuring…` current footprint until one one-shot 2.5 s settle sample publishes the settled value, so the first-paint compositor peak is never displayed; the immediate sample still feeds the lifetime peak and subsystem gauges. The cockpit rates that footprint against the 55 MB Settings-open budget (the window is part of the measurement) while the notch phase stays a separate badge. Refresh and Trim & Park re-sample immediately, and there is no periodic repaint loop.
 
 ### Memory Footprint Target
@@ -60,6 +61,8 @@ Notch utilities stay resident for days at a time. Traditional SwiftUI notch apps
 >
 > **v1.3.2 final gate — certified at `3167698` (ticket/82-release-v1.3.2).** The quiet-host certification ran on the reference Apple M4 (macOS 27.2.1, real 220 pt notch): deep dormant **11.91 MB**, warm dormant **11.91 MB**, compact **18.72 MB**, expanded **28.24 MB**, Settings open **26.33 MB** / warm **24.84 MB**, post-churn **21.27 MB** (churn delta **-0.30 MB**, FD **0**), compact-playing presents/wakes/idle CPU **0 / 0 / 0.0242%** (three synth bars attached). Advisory evidence: startup high-water **66.58 MB** (settles to 12.16 MB), per-stage lifetime peaks compact **75.05 MB**, hover **84.55 MB**, expanded **85.92 MB**, Settings open **26.81 MB** / warm **25.34 MB**, churn max **113.44 MB**, and reveal latency warm p50 **103.81 ms** / p95 **106.77 ms**, release p50 **114.96 ms** / p95 **117.01 ms** (extra p95 **10.23 ms**, release parked 5/5). `Glance-v1.3.2-arm64.dmg` is **11 MB** (11,712,856 bytes), SHA-256 `e58787c4b5be11793eec0348ec636cd47a8791f0f1c72f244259ffd52319e955`. Ceilings are unchanged from v1.3.1, and the 43-stage focus/cursor/key evidence remained unchanged.
 >
+> **v1.3.3 final gate — <<GATE NUMBERS>>.** The quiet-host certification on the reference Apple M4 records the final memory and focus evidence for the Settings redesign. `Glance-v1.3.3-arm64.dmg` SHA-256 `<<DMG SHA256>>`. Ceilings are unchanged from v1.3.2, and the 43-stage focus/cursor/key evidence must remain unchanged.
+>
 > **v1.3 fixed canvas:** the overlay canvas is now **680 pt wide in every phase** (warm `680×44`, compact `680×52`, expanded `680×220`), so the panel origin never moves and the shell always grows from the hardware notch instead of sliding. The compact pill keeps its `460×38 pt` silhouette. The two extra 2× BGRA drawables cost about **+0.9 MiB warm** and **+0.4 MiB compact**; Deep Dormant is unchanged because its surface is released.
 >
 > **v1.3 memory work (development measurements, not final certification):** the Settings rebuild is a native AppKit window with no Metal host, measured at **~38–39 MB** peak/settled versus **~114 MB** with the Rune host; #63 releases the Rune overlay GPU device **3 s after collapse** and prewarms during the hover delay, returning the **~26 MB** AGX pool (idle footprint 18.7 → 14.8 MB) and pacing released grows at **~118 fps** (p50 8.34 ms, p95 9.42 ms). Album artwork is decoded **at the display size with ImageIO** (176 px result, no full-frame RGBA intermediate), and Rune's layer/atlas budgets cap isolated-group targets at two window layers (32 MiB) while glyph atlas pages grow on demand. The gate now samples a **40 ms per-stage peak** (advisory, with `/usr/bin/footprint` category evidence) and the #64 20-minute soak records the allocator floor: Malloc Small grows **33 → 39 MB** in 20 minutes and the process settles at **50.05 MB** with **77.7%** DefaultMallocZone fragmentation. No allocator change was kept. The certified final-gate figures are recorded above.
@@ -71,6 +74,14 @@ Notch utilities stay resident for days at a time. Traditional SwiftUI notch apps
 ---
 
 ## Features
+
+### v1.3.3 Scope
+- **Native Settings Redesign (#84)** — Settings opens fast and no longer freezes. The window is built in stages, draws with layers only, and releases the notch GPU while it is open: about **27 MB open / 23 MB closed** with **0 MB graphics**. First clicks work on the first open, Preview plays the real notch reliably and returns focus, the titlebar band and padding are restored, and AppKit callback panics are contained in release builds.
+- **Hover Reliability** — Five independent causes are fixed: a dismissal fence that latched with the pointer away, closing Settings mid-build without notifying the notch, Settings left open behind another app, full-screen auto-hide blocking the prewarm a deliberate hover needs, and transitions re-arming the monitor while Settings was frontmost. Full-screen "Any App" still hides the automatic pill, but a deliberate hover opens the expanded player.
+- **Calendar Grant Flow** — Granting access shows the week immediately and saves the setting; Reminders are requested separately after Events; Settings re-checks access on open/activation; every calendar edit refreshes the notch without a relaunch.
+- **Media Truth** — Artist-less items show their source instead of a blank line, unknown/zero/live durations show `–:––`, and a media log records each transition. Netflix in full-screen Chrome is hidden by Full-Screen Auto-Hide "Any App" by design; set it to "Never" to keep the pill.
+- **Reliability & Diagnostics** — Dev builds use an isolated data root and cannot touch your real config, Shelf or Drop Cache. Logs live in `~/Library/Application Support/Glance/Logs/` (`hover.log`, `Glance.log`), and a **120-entry regression ledger** maps every known bug to a test that fails if it returns.
+- **Known** — Glance is ad-hoc signed; after updating, macOS may ask for Calendar access once more.
 
 ### v1.3.2 Scope
 - **Hour-Long Media (#82)** — The expanded time labels could be the stale compact glyph clock after the notch hid: `hide()` left the compact glyph layers visible, and the next expanded `apply()` returned early because its mode flag was already false. `hide()` now clears every glyph and restores the shared text layer, `enter_mode(false)` enforces the expanded layers, and `apply()` always rewrites both text layers so a same-frame update cannot leave elapsed blank. Expanded label boxes measure the longest format in play (`h:mm:ss` up to `10:00:00`, 43.92 pt at 9.5 pt) and the seek track shrinks by exactly the same width on both sides; compact slots grow from 5 to 8 glyph cells and shrink 9→7 pt only when needed. Tabular (`tnum`) digits keep `1:28:36 / 22:15` and `10:00:00` aligned with no clipping or overlap.
@@ -93,7 +104,7 @@ Notch utilities stay resident for days at a time. Traditional SwiftUI notch apps
 - **Image & Screenshot Paste** — Shelf paste reads file URLs, then image data (PNG preferred, then TIFF), then text. Images are size-checked before copying, materialised off the main thread through the bounded drop cache, stored content-addressed so a repeat paste does not duplicate, and staged as highlighted Shelf files; oversized or invalid images surface the existing rejection badge.
 - **Multi-Selection & Delete** — Shelf selection is an ordered set with an anchor and lead item: plain click replaces, `Cmd`-click toggles, `Shift`-click extends. Dragging a selected tile carries the whole selection, `Cmd+C` copies every selected file and text in one pasteboard write, and `Space` Quick Looks the selected set. `⌫`/`⌦` removes the selection in one pass with a single save, ignores key repeat, selects a neighbour, and never touches the original files on disk.
 - **Hover-Scoped `Cmd+V`** — While the notch is hover-expanded, one temporary Carbon `Cmd+V` hotkey (no Accessibility permission) pastes the clipboard into the Shelf and switches to the Shelf tab. It is released on pointer leave before the collapse delay and again on collapse/dormant/suspend/quit, is never registered in background or gate runs, never requests overlay keys, and yields to secure input (ADR 0003).
-- **Native AppKit Settings** — The Rune/Metal Settings host is gone. A lazily created, drawn-rect AppKit window owns the sidebar, three panes, focus chain, Cmd-W/Esc close, appearance restyle and teardown; panes are built on demand and released on close. The Memory pane keeps the settled `Measuring…` sample, per-session peak, resident/CPU/FD telemetry and the separate GPU-driver-pool row, with no periodic repaint. Measured **~38–39 MB** open/settled (warm ~38 MB) versus **~114 MB** with the Rune host; focus handoff/restore and the 55 MB ceiling are unchanged.
+- **Native AppKit Settings** — The Rune/Metal Settings host is gone. A lazily created, drawn-rect AppKit window owns the sidebar, three panes, focus chain, Cmd-W/Esc close, appearance restyle and teardown; panes are built on demand and released on close. The Memory pane keeps the settled `Measuring…` sample, per-session peak, resident/CPU/FD telemetry and the separate GPU-driver-pool row, with no periodic repaint. Measured **~38–39 MB** open/settled versus **~114 MB** with the Rune host; v1.3.3’s redesign further reduces this to **~27 MB open / ~23 MB closed** with **0 MB graphics**, with focus handoff/restore and the 55 MB ceiling unchanged.
 - **GPU Release & Prewarm** — Three seconds after the shell settles into Warm Dormant (and no reveal is pending), Glance drops the Rune surface, renderer and Metal device, returning the ~26 MB AGX graphics pool; the next hover prewarms during the existing hover delay so the grow still paces at **~118 fps**. The release is cancelled by hover, compact media, drag-in, Settings, display suspend and force-Deep-Dormant.
 - **Bounded Memory Evidence** — The release gate samples stage-local peaks every 40 ms (peak, time-to-peak, settled, transient, time above settled, area) with `/usr/bin/footprint` category evidence, records the one-time startup high-water separately, and runs a 10-cycle fast churn. ImageIO decodes artwork directly to its 176 px display size instead of materialising a full-resolution RGBA frame, malloc-zone relief runs on a short-lived worker off the main thread, and Rune budgets isolated-group targets to two window layers (32 MiB cap) while growing glyph atlas pages on demand. A separate opt-in 20-minute `GLANCE_SOAK` / `--soak` stage replays the real hover/tab/calendar/media/Settings pattern for allocator evidence only; it asserts no ceiling (#64).
 - **Unchanged Focus, Permission & Memory Contract** — Hover still never takes keyboard focus, v1.3 adds no permissions and no idle thread, and the deep/warm/compact/expanded/Settings ceilings and post-churn budget are unchanged. The gate gains a compact-playing stage that proves zero left-wing presents and at most one wake per displayed second.
@@ -196,7 +207,7 @@ cargo build --release -p glance-app
 # Quiet-host release acceptance with every v1 ceiling
 ./scripts/verify-release-gate.sh --final
 
-# Build the signed app and Glance-v1.3.2-arm64.dmg installer
+# Build the signed app and Glance-v1.3.3-arm64.dmg installer
 ./scripts/package-dmg.sh
 ```
 
@@ -204,7 +215,17 @@ cargo build --release -p glance-app
 
 ## Roadmap
 
-### v1.3.2 (Current Release)
+### v1.3.3 (Current Release)
+- [x] Native Settings redesign (#84): staged open, layer-only drawing, ~27 MB open / ~23 MB closed, 0 MB graphics, first clicks, reliable Preview, restored padding, release crash containment
+- [x] Hover reliability (#84): five wedges fixed, one Settings-modal invariant, deliberate hover in full-screen
+- [x] Calendar grant flow (#84): immediate week, saved setting, sequential Reminders, recheck on open/activate, live refresh on every edit
+- [x] Media truth (#84): source fallback for artist-less items, `–:––` for unknown/live durations, media transition log, full-screen policy documented
+- [x] Data isolation (#84): dev/harness data root separated by bundle identity; no production config/Shelf writes
+- [x] Diagnostics + regression ledger (#84): `Logs/hover.log`, `Logs/Glance.log`, 120 entries with tagged tests
+- [ ] Quiet-host final gate — `<<GATE NUMBERS>>`
+- [ ] `Glance-v1.3.3-arm64.dmg` — SHA-256 `<<DMG SHA256>>`
+
+### v1.3.2 (Shipped)
 - [x] Hour-long media (#82): expanded labels own the clock again after hide, `h:mm:ss` widths grow to 10 h on both sides of the seek track, compact slots 5→8 glyphs with tnum digits
 - [x] Hover re-arm fence (#82): outside focus re-arm emits `Armed { pointer_inside }`, clears the dismissal fence and pending reveal, restores click-through and frees the compact GPU pool
 - [x] Cold first Settings open (#82): nav cells/labels forward `mouseDown` to the table, custom buttons forward to `NSButton`; real status-menu `⌘,` and gear paths respond inactive/active (⌘, remains a status-menu equivalent, not a global hotkey)
@@ -236,14 +257,14 @@ cargo build --release -p glance-app
 - [x] Quiet-host final gate — certified at `00cb027`: deep **12.05 MB**, warm **12.05 MB**, compact **18.99 MB**, expanded **30.63 MB**, Settings open **26.24 MB** / warm **24.78 MB**, post-churn **21.25 MB** (churn delta **-0.38 MB**, FD **0**), compact-playing **0 presents / 0 wakes / 0.0314% idle CPU**; ceilings unchanged (deep 18 / warm 22 / compact 30 / expanded 46 / Settings 55 MB, post-churn ≤30, churn <2, FD 0, idle CPU <0.05%)
 - [x] `Glance-v1.3.0-arm64.dmg` — 11 MB, SHA-256 `7273c8ef2530684aaa063b8fdd0610142abd56d575b50ca6ba61617685c84bc4`
 
-### Known Issues (v1.3.2)
+### Known Issues (v1.3.3)
 
 - **Startup GPU high-water 71–95 MB.** One-time Metal/AGX shader, archive and drawable pools are paid at launch; the process settles to the measured dormant footprint. Recorded by `GATE_STARTUP_PEAK`, not a ceiling.
-- **~0.7 s Settings pane-switch transient ~100 MB.** The native pane document swap plus WindowServer/AppKit caches briefly spike while switching panes; it settles immediately and does not accumulate.
 - **Hover GPU-driver pool ~55 MB while the Rune notch draws.** `Owned physical footprint (unmapped) (graphics)` while the Metal overlay is live; reclaimable after idle and freed when #63 drops the device.
 - **Malloc fragmentation floor ~50 MB with Metal.** DefaultMallocZone reserves ~60 MB while only ~17 MB is live (77.7% fragmented in the 20-minute soak); the Metal binary-archive re-parse after a GPU release seeds the small-allocation churn. No allocator experiment beat this floor (mimalloc, GPU retention, extra pressure relief).
-- **Fix planned for v1.4.0.** The native Core Animation notch removes the Metal device, drawable and AGX pool (prototype measured 16.44 MB settled / 16.61 MB lifetime peak at 120 fps); the v1.3.2 certified numbers above (gate `3167698`) are the shipped baseline for this release.
+- **Fix planned for v1.4.0.** The native Core Animation notch removes the Metal device, drawable and AGX pool (prototype measured 16.44 MB settled / 16.61 MB lifetime peak at 120 fps); the v1.3.2 certified numbers above (gate `3167698`) are the previous baseline; v1.3.3 certified numbers are `<<GATE NUMBERS>>`.
 - **⌘, is not a global hotkey.** It works only as the status menu's key equivalent (or the gear button); with the menu closed no global shortcut is registered.
+- **Ad-hoc signing.** Glance is not notarised; after updating, macOS may ask for Calendar access once more.
 
 ### v1.2.0 (Shipped)
 - [x] Monochrome Studio notch: black-dominant, cardless 54/46 media-calendar split, centered player/empty state, plain underline tabs, system SF Pro Text/tabular figures, one glacier accent
