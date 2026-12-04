@@ -103,6 +103,25 @@ fn source_corpus() -> String {
     corpus
 }
 
+/// A loop whose body polls HIDIdleTime is an auto-start gate, not a manual away tier.
+fn wait_loop_polls_hidle(source: &str) -> bool {
+    let lines: Vec<&str> = source.lines().collect();
+    for (index, line) in lines.iter().enumerate() {
+        if !line.trim_start().starts_with("while") { continue; }
+        for candidate in lines.iter().skip(index + 1).take(10) {
+            if candidate.contains("HIDIdleTime") && candidate.contains("sleep") {
+                return true;
+            }
+            if candidate.contains("HIDIdleTime") {
+                for tail in lines.iter().skip(index + 1).take(10) {
+                    if tail.contains("sleep") || tail.contains("sleepMs") { return true; }
+                }
+            }
+        }
+    }
+    false
+}
+
 // REG-170: no harness script may launch/activate another app. The killed idle loop is a
 // fixture in the test; a real repository file with the same text fails the scan.
 #[test]
@@ -139,6 +158,33 @@ fn reg_170_scripts_never_launch_or_activate_other_apps() {
                 panic!("{}:{}: {}: {line}", path.display(), number + 1, reason);
             }
         }
+    }
+}
+
+// REG-172: the visible/real away tier is manual; no script may wait on HIDIdleTime to start it,
+// and the away bundle must refuse without an explicit --user-approved-away token.
+#[test]
+fn reg_172_away_tier_requires_explicit_approval() {
+    let away = read("scripts/vsession-away-bundle.sh");
+    assert!(away.contains("--user-approved-away"));
+    assert!(away.contains("APPROVAL"));
+    assert!(!wait_loop_polls_hidle(&away));
+    assert!(!std::path::Path::new("scripts/vsession-wait-away.sh").exists());
+    let killed = "while :; do\n  ns=$(ioreg HIDIdleTime)\n  sleep 30\ndone";
+    assert!(wait_loop_polls_hidle(killed), "the killed idle loop must be rejected");
+    for file in [
+        "scripts/vsession-visible-oracle.py",
+        "scripts/vsession-fidelity.py",
+        "scripts/vsession-peer-tie.py",
+        "scripts/gate-settings.sh",
+        "scripts/focus-ab.sh",
+        "scripts/real_input_gate.swift",
+        "scripts/verify-release-gate.sh",
+    ] {
+        let source = read(file);
+        assert!(source.contains("--user-approved-away") ||
+                source.contains("GLANCE_USER_APPROVED_AWAY"), "{file} lacks approval gate");
+        assert!(!wait_loop_polls_hidle(&source), "{file} waits on HIDIdleTime");
     }
 }
 

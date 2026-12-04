@@ -149,15 +149,17 @@ the dedicated override-off negative fails both target checks 3/3. The chain runn
 (the prototype's reg027-after-hidden-flow failure). `scripts/vsession-soak.sh` runs the 100-run
 hidden soak (fresh matrices + chained) and, with `VSESSION_SOAK_MODE=chained`, the release-gate
 10-chain soak-lite. The away bundle is `scripts/vsession-away-bundle.sh`. The soak never activates or
-focuses another app: it records the front app at the start as the baseline and every scenario
-fails if the real front app or cursor differs. `scripts/vsession-wait-away.sh` only waits for
-`HIDIdleTime >= 600 s` and prints that baseline; it does not alter the desktop.
+focuses another app: it records the front app at the start as the baseline and compares
+pid+bundle (not display strings). A change with HID input is user-attributed and recorded; a
+change without HID input, or any test-build/peer activation, fails. Visible/real runs are manual: they require `--user-approved-away <token>` and are never
+auto-started or queued on HIDIdleTime.
 
 Phase B: `settings-scroll` (fixed 9/9 ×3; REG-076 canary 8/9 ×3) routes a wheel to the page
 shell and reads the real `NSScrollView` offset; `shelf-hotkey` (fixed 8/8 ×3; leak 7/8,
 not-registered 6/8 ×3) interposes Carbon `RegisterEventHotKey` and stages a private pasteboard
 item, never sending a real ⌘V. The release gate always runs the hidden gate + 10-chain soak-lite;
-`--final` also runs the away bundle (visible + real-cursor). Every ledger row carries a Tier;
+`--final` also runs the away bundle (visible + real-cursor), including the repo-owned peer
+other-app activation and `other_front` tie comparison. Every ledger row carries a Tier;
 `regression_guards.rs` enforces the vocabulary and the gate step.
 
 ## Deferred to an away window

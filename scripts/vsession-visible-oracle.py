@@ -16,6 +16,19 @@ import sys
 import time
 from pathlib import Path
 
+def require_approval():
+    args = sys.argv[1:]
+    if "--user-approved-away" not in args:
+        print("ABORT: visible/real runs require --user-approved-away <token>", file=sys.stderr)
+        return None
+    index = args.index("--user-approved-away")
+    token = args[index + 1] if index + 1 < len(args) else ""
+    if not token or token.startswith("--"):
+        print("ABORT: missing --user-approved-away token", file=sys.stderr)
+        return None
+    return token
+
+
 ROOT = Path(__file__).resolve().parent.parent
 V = Path(os.environ.get("VSESSION_CTL", ROOT / "tools/vsession/build/vsessionctl"))
 APP = Path(os.environ.get("VSESSION_FIXED", Path.home() / "dev/glance-v13/t84/dist/Glance.app"))
@@ -40,6 +53,9 @@ def move(x, y, steps=4):
 
 
 def main():
+    approval = require_approval()
+    if not approval:
+        return 64
     if idle() < IDLE_MIN:
         print(f"ORACLE REFUSED: HIDIdleTime {idle():.0f}s < {IDLE_MIN:.0f}s", file=sys.stderr)
         return 3
@@ -58,6 +74,7 @@ def main():
             raise SystemExit(f"ORACLE FAIL: {name} added {now[1] - before[1]} mismatches")
         return now
     start = ctl("start", "--app", str(APP), "--visible", "--id", "visible-oracle",
+                "--user-approved-away", approval,
                 "--env", "GLANCE_VORACLE=1", "--env", "RUNE_OVERLAY_TRACE_INPUT=1")
     if start.returncode != 0:
         print(start.stdout + start.stderr, file=sys.stderr)

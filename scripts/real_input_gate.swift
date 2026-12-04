@@ -247,7 +247,28 @@ let peerBundle = "com.heyimteee.glance.dev.peer"
 let peerOut = "/tmp/opencode/glance-real-input-peer.json"
 let expectedBuildId = env["GLANCE_REAL_INPUT_BUILD_ID"] ?? ""
 let reportPath = "/tmp/opencode/glance-real-input-report.txt"
-let runs = Int(CommandLine.arguments.dropFirst().first ?? "20") ?? 20
+var approval = ""
+var runsArg = "20"
+var argumentIndex = 1
+while argumentIndex < CommandLine.arguments.count {
+    let argument = CommandLine.arguments[argumentIndex]
+    if argument == "--user-approved-away" {
+        guard argumentIndex + 1 < CommandLine.arguments.count else {
+            print("PREFLIGHT_FAILED approval=missing-token")
+            exit(64)
+        }
+        approval = CommandLine.arguments[argumentIndex + 1]
+        argumentIndex += 2
+        continue
+    }
+    runsArg = argument
+    argumentIndex += 1
+}
+guard !approval.isEmpty, !approval.hasPrefix("--") else {
+    print("PREFLIGHT_FAILED approval=missing; real input requires --user-approved-away <token>")
+    exit(64)
+}
+let runs = Int(runsArg) ?? 20
 
 if expectedBuildId.isEmpty {
     print("PREFLIGHT_FAILED build_id=missing; run scripts/gate-settings.sh --real-input so the driver certifies the binary just built")

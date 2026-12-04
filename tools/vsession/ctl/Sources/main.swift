@@ -62,6 +62,12 @@ func runCLI() throws {
         }
         let id = option(rest, "--id") ?? "run"
         let hidden = !flag(rest, "--visible")
+        if !hidden {
+            guard let approval = option(rest, "--user-approved-away"), !approval.isEmpty,
+                  !approval.hasPrefix("--") else {
+                throw fail("visible mode requires --user-approved-away <token>")
+            }
+        }
         let defaultDylib = URL(fileURLWithPath: CommandLine.arguments[0])
             .deletingLastPathComponent().appendingPathComponent("vpointer.dylib").path
         let dylib = option(rest, "--dylib") ?? ProcessInfo.processInfo.environment["VSESSION_DYLIB"] ?? defaultDylib

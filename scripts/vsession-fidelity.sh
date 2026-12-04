@@ -9,4 +9,4 @@
 # for the hidden all-vs-minimal self-check.
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-exec python3 "$ROOT/scripts/vsession-fidelity.py"
+exec python3 "$ROOT/scripts/vsession-fidelity.py" "$@"

@@ -11,6 +11,29 @@
 # NSApplication.sendEvent -> NSWindow.sendEvent -> hit test -> acceptsFirstMouse -> control.
 # Activation itself is asserted separately (active + key before the click).
 set -euo pipefail
+APPROVAL=""
+ARGS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --user-approved-away)
+            [[ $# -ge 2 ]] || { echo "missing --user-approved-away token" >&2; exit 64; }
+            APPROVAL="$2"; shift 2 ;;
+        *) ARGS+=("$1"); shift ;;
+    esac
+done
+if [[ ${#ARGS[@]} -gt 0 ]]; then
+    set -- "${ARGS[@]}"
+else
+    set --
+fi
+[[ -n "$APPROVAL" ]] || {
+    echo "ABORT: gate-settings is visible/real and requires --user-approved-away <token>" >&2
+    exit 64
+}
+export GLANCE_USER_APPROVED_AWAY="$APPROVAL"
+idle_ns=$(/usr/sbin/ioreg -c IOHIDSystem | sed -n 's/.*"HIDIdleTime" = \([0-9]*\).*/\1/p' | head -1)
+[[ -n "$idle_ns" && "$idle_ns" -ge 600000000000 ]] || {
+    echo "ABORT: HIDIdleTime < 600 s (visible/real tier)" >&2; exit 3; }
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=scripts/data-root.sh
 source "${ROOT}/scripts/data-root.sh"
@@ -42,7 +65,7 @@ if [[ "${1:-}" == "--real-input" ]]; then
         GLANCE_REAL_INPUT_PEER_APP="${PEER_APP}" \
         GLANCE_REAL_INPUT_BUNDLE_ID="${GLANCE_BUNDLE_ID}" \
         GLANCE_REAL_INPUT_BUILD_ID="${BUILD_ID}" \
-        /tmp/opencode/glance-real-input-gate "${2:-20}"
+        /tmp/opencode/glance-real-input-gate --user-approved-away "$APPROVAL" "${2:-20}"
 fi
 SHELL_ARG=""
 if [[ "${1:-}" == "--shell" ]]; then

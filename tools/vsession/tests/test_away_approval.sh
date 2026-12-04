@@ -1,0 +1,23 @@
+#!/bin/sh
+# REG-172: visible/real entry points require an explicit --user-approved-away token and never
+# auto-start on HIDIdleTime. Every refusal here happens before any app/session work.
+set -eu
+ROOT=${ROOT:?}
+TMP=${TMP:?}
+check_refuses() {
+    name=$1
+    shift
+    set +e
+    "$@" >"$TMP/$name.log" 2>&1
+    rc=$?
+    set -e
+    [ "$rc" -eq 64 ] || { echo "$name exited $rc, expected 64"; cat "$TMP/$name.log"; exit 1; }
+    grep -q -- "user-approved-away" "$TMP/$name.log"
+}
+check_refuses away "$ROOT/scripts/vsession-away-bundle.sh"
+check_refuses gate "$ROOT/scripts/gate-settings.sh"
+check_refuses focus "$ROOT/scripts/focus-ab.sh"
+check_refuses oracle python3 "$ROOT/scripts/vsession-visible-oracle.py"
+check_refuses fidelity python3 "$ROOT/scripts/vsession-fidelity.py"
+check_refuses peer-tie python3 "$ROOT/scripts/vsession-peer-tie.py"
+echo "away approval PASS"

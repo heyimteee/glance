@@ -14,6 +14,19 @@ import sys
 import time
 from pathlib import Path
 
+def require_approval():
+    args = sys.argv[1:]
+    if "--user-approved-away" not in args:
+        print("ABORT: visible/real runs require --user-approved-away <token>", file=sys.stderr)
+        return None
+    index = args.index("--user-approved-away")
+    token = args[index + 1] if index + 1 < len(args) else ""
+    if not token or token.startswith("--"):
+        print("ABORT: missing --user-approved-away token", file=sys.stderr)
+        return None
+    return token
+
+
 ROOT = Path(__file__).resolve().parent.parent
 CTL = Path(os.environ.get("VSESSION_CTL", ROOT / "tools/vsession/build/vsessionctl"))
 APP = Path(os.environ.get("VSESSION_FIXED", Path.home() / "dev/glance-v13/t84/dist/Glance.app"))
@@ -60,10 +73,13 @@ def launch_peer():
 
 
 def main():
+    approval = require_approval()
+    if not approval:
+        return 64
     peer = None
     try:
         ctl("start", "--app", str(APP), "--visible", "--id", "peer-tie",
-            "--env", "GLANCE_VORACLE=1")
+            "--user-approved-away", approval, "--env", "GLANCE_VORACLE=1")
         ctl("move", 900, 8, 20, "--raw")
         time.sleep(1.8)
         ctl("click", 1146, 26, 10, "--raw")

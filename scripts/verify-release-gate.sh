@@ -27,6 +27,21 @@ VERBOSE=0
 REBUILD=0
 MODE=functional
 SOAK_MINUTES="${GLANCE_SOAK_MINUTES:-20}"
+APPROVAL=""
+ARGS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --user-approved-away)
+      [[ $# -ge 2 ]] || { echo "missing --user-approved-away token" >&2; exit 64; }
+      APPROVAL="$2"; shift 2 ;;
+    *) ARGS+=("$1"); shift ;;
+  esac
+done
+if [[ ${#ARGS[@]} -gt 0 ]]; then
+    set -- "${ARGS[@]}"
+else
+    set --
+fi
 
 for arg in "$@"; do
   case "${arg}" in
@@ -64,8 +79,12 @@ export VSESSION_FIXED="${ROOT_DIR}/dist/Glance Dev.app"
 "${ROOT_DIR}/scripts/vsession-mac-gate.sh"
 VSESSION_SOAK_MODE=chained "${ROOT_DIR}/scripts/vsession-soak.sh" 10
 if [[ "${MODE}" == "final" ]]; then
-  echo "==> Visible/real away tier (mandatory for final release certification)"
-  "${ROOT_DIR}/scripts/vsession-away-bundle.sh"
+  [[ -n "${APPROVAL}" ]] || {
+    echo "ABORT: --final requires --user-approved-away <token> (manual away tier)" >&2
+    exit 64
+  }
+  echo "==> Visible/real away tier (manual, user-approved)"
+  "${ROOT_DIR}/scripts/vsession-away-bundle.sh" --user-approved-away "${APPROVAL}"
 elif [[ "${MODE}" == "functional" ]]; then
   echo "AWAY PENDING: visible/real tier is mandatory before a --final release certification"
 fi

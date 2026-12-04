@@ -2,6 +2,29 @@
 # Focus A/B: N cold opens through the real status menu for one activation mode.
 # Usage: scripts/focus-ab.sh a|b [runs]
 set -euo pipefail
+APPROVAL=""
+ARGS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --user-approved-away)
+            [[ $# -ge 2 ]] || { echo "missing --user-approved-away token" >&2; exit 64; }
+            APPROVAL="$2"; shift 2 ;;
+        *) ARGS+=("$1"); shift ;;
+    esac
+done
+if [[ ${#ARGS[@]} -gt 0 ]]; then
+    set -- "${ARGS[@]}"
+else
+    set --
+fi
+[[ -n "$APPROVAL" ]] || {
+    echo "ABORT: focus-ab is visible/real and requires --user-approved-away <token>" >&2
+    exit 64
+}
+export GLANCE_USER_APPROVED_AWAY="$APPROVAL"
+idle_ns=$(/usr/sbin/ioreg -c IOHIDSystem | sed -n 's/.*"HIDIdleTime" = \([0-9]*\).*/\1/p' | head -1)
+[[ -n "$idle_ns" && "$idle_ns" -ge 600000000000 ]] || {
+    echo "ABORT: HIDIdleTime < 600 s (visible/real tier)" >&2; exit 3; }
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=scripts/data-root.sh
 source "${ROOT}/scripts/data-root.sh"

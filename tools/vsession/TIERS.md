@@ -6,7 +6,7 @@ Three tiers, deliberately not interchangeable:
 |---|---|---|---|
 | **hidden** | tagged events to the test pid, virtual cursor | below wallpaper, `occlusionState` override | default certification while the user is present |
 | **visible** | same virtual cursor, real window levels/occlusion | test app above the wallpaper | fidelity reference and visible oracle, only in an away window (`HIDIdleTime > 600 s`) |
-| **real** | real HID cursor/keys, Accessibility permission | real | calibration, REG-154, OS-owned paths, only in an away window |
+| **real** | real HID cursor/keys, Accessibility permission | real | calibration, REG-154, OS-owned paths, only in an away window; the repo-owned peer (`com.heyimteee.glance.dev.peer`) is the only other app activated |
 
 ## Phase B primitives
 
@@ -24,9 +24,13 @@ Three tiers, deliberately not interchangeable:
 Hover→gear, menu→Settings, Tab/Esc, sidebar hover, Settings toggle/persistence, activation,
 Settings scroll and the Shelf ⌘V hotkey are covered in hidden. Visible uses the same scenarios
 with `--visible` and `scripts/vsession-fidelity.sh`; real uses
-`scripts/gate-settings.sh --real-input` (real cursor + Accessibility), REG-154 on `453e07b`.
+`scripts/gate-settings.sh --real-input` (real cursor + Accessibility) using the repo-owned
+peer as the other app, REG-154 on `453e07b`. The away bundle also validates the virtual
+`other_front` same-level tie against the real peer.
 Every run records the front app that is already present as its baseline; no harness script
-launches, activates or steers a user app. `scripts/verify-release-gate.sh` runs the hidden gate +
+launches, activates or steers a user app. Front identity is compared by pid+bundle, not by a
+formatted display string. User-caused changes (HID input reset) are recorded; harness-caused
+changes, or any activation of the test build/peer, fail. `scripts/verify-release-gate.sh` runs the hidden gate +
 10-chain soak-lite always, and the away bundle (visible + real-cursor) for `--final`.
 
 ## Not silently accepted

@@ -14,6 +14,20 @@
 #   GLANCE_AWAY_RUNS     current real-cursor runs (default 10)
 #   GLANCE_AWAY_REG154_RUNS  old-build runs (default 6)
 set -eu
+APPROVAL=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --user-approved-away)
+            [ $# -ge 2 ] || { echo "missing --user-approved-away token" >&2; exit 64; }
+            APPROVAL=$2; shift 2 ;;
+        *) echo "usage: $0 --user-approved-away <token>" >&2; exit 64 ;;
+    esac
+done
+[ -n "$APPROVAL" ] || {
+    echo "ABORT: visible/real away runs require --user-approved-away <token>; never auto-start them" >&2
+    exit 64
+}
+export GLANCE_USER_APPROVED_AWAY="$APPROVAL"
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 V=${VSESSION_CTL:-"$ROOT/tools/vsession/build/vsessionctl"}
 S=${VSESSION_SCENARIO:-"$ROOT/tools/vsession/build/vsession-scenario"}
@@ -50,19 +64,19 @@ fi
 "$HOME/dev/glance-v13/focusprobe" | tee -a "$LOG"
 
 stamp "1/7 visible routing oracle"
-python3 "$ROOT/scripts/vsession-visible-oracle.py" > "$OUT/oracle.txt" 2>&1 || {
+python3 "$ROOT/scripts/vsession-visible-oracle.py" --user-approved-away "$APPROVAL" > "$OUT/oracle.txt" 2>&1 || {
     cat "$OUT/oracle.txt" | tee -a "$LOG"; exit 1; }
 tail -2 "$OUT/oracle.txt" | tee -a "$LOG"
 
 stamp "2/7 peer otherFront tie model"
 "$ROOT/tools/vsession/peer/build.sh" >/dev/null
 GLANCE_PEER_APP="$PEER" VSESSION_CTL="$V" VSESSION_FIXED="$FIXED" \
-    python3 "$ROOT/scripts/vsession-peer-tie.py" > "$OUT/peer-tie.txt" 2>&1 || {
+    python3 "$ROOT/scripts/vsession-peer-tie.py" --user-approved-away "$APPROVAL" > "$OUT/peer-tie.txt" 2>&1 || {
     cat "$OUT/peer-tie.txt" | tee -a "$LOG"; exit 1; }
 tail -2 "$OUT/peer-tie.txt" | tee -a "$LOG"
 
 stamp "3/7 visible reference vs hidden fidelity"
-"$ROOT/scripts/vsession-fidelity.sh" > "$OUT/fidelity.txt" 2>&1 || {
+"$ROOT/scripts/vsession-fidelity.sh" --user-approved-away "$APPROVAL" > "$OUT/fidelity.txt" 2>&1 || {
     cat "$OUT/fidelity.txt" | tee -a "$LOG"; exit 1; }
 tail -12 "$OUT/fidelity.txt" | tee -a "$LOG"
 
@@ -80,7 +94,7 @@ BUILD_ID=$(shasum -a 256 "$BIN" | awk '{print $1}')
 env GLANCE_DATA_DIR="$DATA" GLANCE_REAL_INPUT_APP="$FIXED" \
     GLANCE_REAL_INPUT_PEER_APP="$PEER" \
     GLANCE_REAL_INPUT_BUNDLE_ID="$BID" GLANCE_REAL_INPUT_BUILD_ID="$BUILD_ID" \
-    "$GATE" "$RUNS" > "$OUT/real-current.txt" 2>&1 || CURRENT_RC=$?
+    "$GATE" --user-approved-away "$APPROVAL" "$RUNS" > "$OUT/real-current.txt" 2>&1 || CURRENT_RC=$?
 cp /tmp/opencode/glance-real-input-report.txt "$OUT/real-current-report.txt" 2>/dev/null || true
 grep "REAL_SUMMARY" "$OUT/real-current.txt" | tee -a "$LOG" || true
 if [ "$CURRENT_RC" -ne 0 ]; then
@@ -124,7 +138,7 @@ if [ -d "$OLD_APP" ]; then
     env GLANCE_DATA_DIR="$OLD_DATA" GLANCE_REAL_INPUT_APP="$OLD_APP" \
         GLANCE_REAL_INPUT_PEER_APP="$PEER" \
         GLANCE_REAL_INPUT_BUNDLE_ID="$OLD_BID" GLANCE_REAL_INPUT_BUILD_ID="$OLD_ID" \
-        "$GATE" "$REG154_RUNS" > "$OUT/real-reg154.txt" 2>&1 || REG154_RC=$?
+        "$GATE" --user-approved-away "$APPROVAL" "$REG154_RUNS" > "$OUT/real-reg154.txt" 2>&1 || REG154_RC=$?
     cp /tmp/opencode/glance-real-input-report.txt "$OUT/real-reg154-report.txt" 2>/dev/null || true
     grep "REAL_SUMMARY" "$OUT/real-reg154.txt" | tee -a "$LOG" || true
     python3 - "$OUT" "$REG154_RUNS" <<'PY'

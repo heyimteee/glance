@@ -20,6 +20,19 @@ import sys
 import time
 from pathlib import Path
 
+def require_approval():
+    args = sys.argv[1:]
+    if "--user-approved-away" not in args:
+        print("ABORT: visible/real runs require --user-approved-away <token>", file=sys.stderr)
+        return None
+    index = args.index("--user-approved-away")
+    token = args[index + 1] if index + 1 < len(args) else ""
+    if not token or token.startswith("--"):
+        print("ABORT: missing --user-approved-away token", file=sys.stderr)
+        return None
+    return token
+
+
 ROOT = Path(__file__).resolve().parent.parent
 V = Path(os.environ.get("VSESSION_CTL", ROOT / "tools/vsession/build/vsessionctl"))
 APP = Path(os.environ.get("VSESSION_FIXED", Path.home() / "dev/glance-v13/t84/dist/Glance.app"))
@@ -29,6 +42,7 @@ MIN_ENV = [
 ]
 TRACE_ENV = ["RUNE_OVERLAY_TRACE_INPUT=1", "GLANCE_WAKE_TRACE=1"]
 IDLE_MIN = 600.0
+APPROVAL = ""
 
 
 def fail(message):
@@ -74,7 +88,7 @@ def start(hidden, ident, extra_env=(), app_args=()):
     check_away("start")
     args = [str(V), "start", "--app", str(APP), "--id", ident]
     if not hidden:
-        args.append("--visible")
+        args.extend(["--visible", "--user-approved-away", APPROVAL])
     for item in [*TRACE_ENV, *extra_env]:
         args += ["--env", item]
     for item in app_args:
@@ -214,7 +228,7 @@ def run_pacing(hidden):
     extra = [*MIN_ENV] if not hidden else []
     args = [str(V), "start", "--app", str(APP), "--id", ident]
     if not hidden:
-        args.append("--visible")
+        args.extend(["--visible", "--user-approved-away", APPROVAL])
     for item in [*TRACE_ENV, *extra,
                  "GLANCE_PACING_PROBE=1", "GLANCE_PACING_PROBE_TRIALS=3"]:
         args += ["--env", item]
@@ -254,6 +268,10 @@ def fmt(value):
 
 
 def main():
+    global APPROVAL
+    APPROVAL = require_approval()
+    if not APPROVAL:
+        return 64
     check_away("preflight")
     if not V.exists():
         fail(f"missing {V}")
