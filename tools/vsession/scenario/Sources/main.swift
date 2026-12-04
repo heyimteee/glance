@@ -7,6 +7,9 @@ func scenarioCLI() throws {
         throw fail("usage: vsession-scenario <hidden-flow|reg027|reg076|menu-settings|settings-scroll|shelf-hotkey|activation|preflight|gear-click-right-after-wake-negative> [--app path] [--session dir] [--activation-debug immediate] [--expect-fail=check[,check]]")
     }
     arguments.removeFirst()
+    if name == "safety-self-test" {
+        exit(safetySelfTest() ? 0 : 1)
+    }
     func option(_ key: String) -> String? {
         guard let index = arguments.firstIndex(of: key), arguments.count > index + 1 else { return nil }
         return arguments[index + 1]

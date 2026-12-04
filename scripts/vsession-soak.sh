@@ -30,14 +30,20 @@ trap cleanup EXIT INT TERM
 RUN_FAILURES=0
 
 focus() {
-    "$HOME/dev/glance-v13/focusprobe" 2>/dev/null | tee -a "$OUT/focus.log"
+    "$V" focus 2>/dev/null | tee -a "$OUT/focus.log"
 }
 
-START_FRONT=$("$HOME/dev/glance-v13/focusprobe" 2>/dev/null | sed -n 's/.*front=\([^ ]*\).*/\1/p' | tail -1)
-[ -n "$START_FRONT" ] || { echo "could not read the front app baseline" >&2; exit 1; }
-echo "soak front baseline=$START_FRONT" | tee -a "$OUT/progress.log"
-export VSESSION_BASELINE_FRONT="$START_FRONT"
+START_FOCUS=$(focus)
+START_FRONT_PID=$(printf '%s' "$START_FOCUS" | python3 -c 'import json,sys; print(json.load(sys.stdin)["front_pid"])')
+START_FRONT_BUNDLE=$(printf '%s' "$START_FOCUS" | python3 -c 'import json,sys; print(json.load(sys.stdin)["front_bundle"])')
+START_FRONT=$(printf '%s' "$START_FOCUS" | python3 -c 'import json,sys; print(json.load(sys.stdin)["front"])')
+[ -n "$START_FRONT_PID" ] || { echo "could not read the front app baseline" >&2; exit 1; }
+echo "soak front baseline=$START_FRONT pid=$START_FRONT_PID bundle=$START_FRONT_BUNDLE" | tee -a "$OUT/progress.log"
 run_one() {
+    RUN_FOCUS=$(focus)
+    export VSESSION_BASELINE_FRONT_PID=$(printf '%s' "$RUN_FOCUS" | python3 -c 'import json,sys; print(json.load(sys.stdin)["front_pid"])')
+    export VSESSION_BASELINE_FRONT_BUNDLE=$(printf '%s' "$RUN_FOCUS" | python3 -c 'import json,sys; print(json.load(sys.stdin)["front_bundle"])')
+    export VSESSION_BASELINE_FRONT=$(printf '%s' "$RUN_FOCUS" | python3 -c 'import json,sys; print(json.load(sys.stdin)["front"])')
     tag=$1
     shift
     echo "--- run $tag" | tee -a "$OUT/progress.log"
@@ -76,10 +82,6 @@ for i in $(seq 1 "$RUNS"); do
     fi
     if [ $((i % 10)) -eq 0 ]; then
         focus >/dev/null
-        if ! "$HOME/dev/glance-v13/focusprobe" | grep -q "front=$START_FRONT"; then
-            echo "focus changed at run $i (baseline $START_FRONT)" | tee -a "$OUT/progress.log"
-            exit 4
-        fi
     fi
 done
 focus >/dev/null

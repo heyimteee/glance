@@ -26,6 +26,7 @@ run soak_exit sh "$ROOT/tools/vsession/tests/test_soak_exit.sh"
 run expect_fail sh "$ROOT/tools/vsession/tests/test_expect_fail.sh"
 run canary_identity sh "$ROOT/tools/vsession/tests/test_canary_identity.sh"
 run reg157_negative sh "$ROOT/tools/vsession/tests/test_reg157_negative.sh"
+run safety_attribution sh "$ROOT/tools/vsession/tests/test_safety_attribution.sh"
 run pixel_route sh -c 'cc -std=c11 -Wall -Wextra -Werror -O2 -I"$ROOT/tools/vsession/dylib/include" -o "$TMP/test_pixel_route" "$ROOT/tools/vsession/dylib/src/vp_route.c" "$ROOT/tools/vsession/tests/test_pixel_route.c" && "$TMP/test_pixel_route"'
 run monitor_wrapper sh "$ROOT/tools/vsession/tests/test_monitor_wrapper.sh"
 run scenario_paths sh "$ROOT/tools/vsession/tests/test_scenario_paths.sh"

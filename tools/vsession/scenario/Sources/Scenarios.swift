@@ -41,6 +41,89 @@ let scenarioPaths: [String: Set<ScenarioPath>] = [
     "preflight": [],
 ]
 
+enum SafetyChange: String {
+    case none, user, harness
+}
+
+/// Pure attribution: a front-app change to the test build/peer is always a harness violation.
+/// A change to any other app is user-caused only when HID input reset during the step; with no
+/// HID input it is a harness violation. A real-cursor move follows the same HID rule.
+func attributeFrontChange(beforePID: Int32, beforeBundle: String,
+                          afterPID: Int32, afterBundle: String,
+                          testPIDs: Set<Int32>, idleReset: Bool) -> SafetyChange {
+    if beforePID == afterPID && beforeBundle == afterBundle { return .none }
+    if testPIDs.contains(afterPID) || afterBundle.hasPrefix("com.heyimteee.glance.dev") {
+        return .harness
+    }
+    return idleReset ? .user : .harness
+}
+
+func attributeCursorChange(moved: Bool, idleReset: Bool) -> SafetyChange {
+    if !moved { return .none }
+    return idleReset ? .user : .harness
+}
+
+func safetySelfTest() -> Bool {
+    let testPID: Int32 = 42
+    let cases: [(String, SafetyChange)] = [
+        ("none", attributeFrontChange(beforePID: 1, beforeBundle: "com.apple.finder",
+                                      afterPID: 1, afterBundle: "com.apple.finder",
+                                      testPIDs: [testPID], idleReset: false)),
+        ("test-build", attributeFrontChange(beforePID: 1, beforeBundle: "com.apple.finder",
+                                            afterPID: testPID, afterBundle: "com.heyimteee.glance.dev",
+                                            testPIDs: [testPID], idleReset: true)),
+        ("peer", attributeFrontChange(beforePID: 1, beforeBundle: "com.apple.finder",
+                                      afterPID: 7, afterBundle: "com.heyimteee.glance.dev.peer",
+                                      testPIDs: [testPID], idleReset: true)),
+        ("user-front", attributeFrontChange(beforePID: 1, beforeBundle: "com.apple.finder",
+                                            afterPID: 2, afterBundle: "com.hnc.Discord",
+                                            testPIDs: [testPID], idleReset: true)),
+        ("harness-front", attributeFrontChange(beforePID: 1, beforeBundle: "com.apple.finder",
+                                               afterPID: 2, afterBundle: "com.hnc.Discord",
+                                               testPIDs: [testPID], idleReset: false)),
+        ("user-cursor", attributeCursorChange(moved: true, idleReset: true)),
+        ("harness-cursor", attributeCursorChange(moved: true, idleReset: false)),
+    ]
+    let expected: [SafetyChange] = [.none, .harness, .harness, .user, .harness, .user, .harness]
+    for (index, item) in cases.enumerated() where item.1 != expected[index] {
+        print("FAIL safety_self_test case=\(item.0) got=\(item.1.rawValue)")
+        return false
+    }
+    print("PASS safety_self_test cases=\(cases.count)")
+    return true
+}
+
+final class UserInputProbe {
+    private let lock = NSLock()
+    private var last: Double = 0
+    private var stopped = false
+    private var seen = false
+
+    func start() {
+        last = hidIdleSeconds()
+        Thread.detachNewThread { [weak self] in
+            while true {
+                guard let self else { return }
+                self.lock.lock()
+                if self.stopped { self.lock.unlock(); return }
+                let now = hidIdleSeconds()
+                if now + 0.05 < self.last { self.seen = true }
+                self.last = now
+                self.lock.unlock()
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+        }
+    }
+
+    func stop() -> Bool {
+        lock.lock()
+        stopped = true
+        let result = seen
+        lock.unlock()
+        return result
+    }
+}
+
 final class VSRunner {
     let session: VSSession
     let driver: VSDriver
@@ -49,29 +132,65 @@ final class VSRunner {
     var paths: Set<ScenarioPath> = []
     let startRealCursor: CGPoint?
     let startFront: String?
+    let startFrontPID: Int32
+    let startFrontBundle: String
+    let startHIDIdle: Double
+    let inputProbe = UserInputProbe()
 
     func record(_ path: ScenarioPath) { paths.insert(path) }
 
     init(session: VSSession) {
         self.session = session
         self.driver = VSDriver(session: session)
+        let focus = focusObject()
+        let environment = ProcessInfo.processInfo.environment
         self.startRealCursor = CGEvent(source: nil)?.location
-        self.startFront = ProcessInfo.processInfo.environment["VSESSION_BASELINE_FRONT"]
-            ?? focusObject()["front"] as? String
+        self.startFront = environment["VSESSION_BASELINE_FRONT"] ?? focus["front"] as? String
+        self.startFrontPID = environment["VSESSION_BASELINE_FRONT_PID"].flatMap(Int32.init)
+            ?? (focus["front_pid"] as? NSNumber)?.int32Value ?? 0
+        self.startFrontBundle = environment["VSESSION_BASELINE_FRONT_BUNDLE"]
+            ?? focus["front_bundle"] as? String ?? "?"
+        self.startHIDIdle = (focus["hid_idle_seconds"] as? NSNumber)?.doubleValue ?? 0
+        inputProbe.start()
         logOffset = ((try? FileManager.default.attributesOfItem(atPath: session.logPath))?[.size] as? NSNumber)?.uint64Value ?? 0
     }
 
-    /// Every scenario must leave the user's real cursor and front app untouched. The virtual
-    /// driver posts to the test pid; any change here is a harness safety failure.
+    /// Attribute changes inside this scenario to the user or the harness. A real cursor/front
+    /// change with a HID input reset is user activity (record it, do not fail); without HID
+    /// input it is a harness violation. Any activation of the test build/peer is always a
+    /// harness violation, even if the user also moved.
     func finishSafetyChecks() {
+        let focus = focusObject()
+        let idleNow = (focus["hid_idle_seconds"] as? NSNumber)?.doubleValue ?? 0
+        let idleReset = inputProbe.stop() || idleNow < 1.0 || idleNow + 0.5 < startHIDIdle
         let cursorNow = CGEvent(source: nil)?.location
         let cursorMoved = cursorNow != startRealCursor
-        check("real_cursor_unchanged", !cursorMoved,
+        let cursorChange = attributeCursorChange(moved: cursorMoved, idleReset: idleReset)
+        check("real_cursor_unchanged", cursorChange != .harness,
               ["before": startRealCursor.map { [$0.x, $0.y] } ?? [],
-               "after": cursorNow.map { [$0.x, $0.y] } ?? []])
-        let frontNow = focusObject()["front"] as? String
-        check("front_app_unchanged", frontNow == startFront,
-              ["before": startFront ?? "?", "after": frontNow ?? "?"])
+               "after": cursorNow.map { [$0.x, $0.y] } ?? [],
+               "attribution": cursorChange.rawValue, "hid_idle": idleNow])
+        if cursorChange == .user {
+            check("user_activity_attributed", true,
+                  ["kind": "real_cursor", "before": startRealCursor.map { [$0.x, $0.y] } ?? [],
+                   "after": cursorNow.map { [$0.x, $0.y] } ?? [], "hid_idle": idleNow])
+        }
+        let frontPID = (focus["front_pid"] as? NSNumber)?.int32Value ?? 0
+        let frontBundle = focus["front_bundle"] as? String ?? "?"
+        let frontChange = attributeFrontChange(beforePID: startFrontPID,
+                                               beforeBundle: startFrontBundle,
+                                               afterPID: frontPID, afterBundle: frontBundle,
+                                               testPIDs: [session.pid], idleReset: idleReset)
+        check("front_app_unchanged", frontChange != .harness,
+              ["before": startFront ?? "?", "after": focus["front"] as? String ?? "?",
+               "before_pid": startFrontPID, "after_pid": frontPID,
+               "before_bundle": startFrontBundle, "after_bundle": frontBundle,
+               "attribution": frontChange.rawValue, "hid_idle": idleNow])
+        if frontChange == .user {
+            check("user_activity_attributed", true,
+                  ["kind": "front_app", "before": startFrontBundle,
+                   "after": frontBundle, "hid_idle": idleNow])
+        }
     }
 
     func check(_ id: String, _ ok: Bool, _ detail: [String: Any] = [:]) {

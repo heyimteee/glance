@@ -82,10 +82,11 @@ func stackObject() -> [String: Any] {
 
 func focusObject() -> [String: Any] {
     let front = NSWorkspace.shared.frontmostApplication
-    let frontString = front.map { "\($0.localizedName ?? "?")\($0.processIdentifier)" } ?? "?"
+    let frontString = front.map { "\($0.localizedName ?? "?")(\($0.processIdentifier))" } ?? "?"
     return [
         "front": frontString,
         "front_pid": front?.processIdentifier ?? 0,
+        "front_bundle": front?.bundleIdentifier ?? "?",
         "keyboard": axSystemFocusedApplication(),
         "hid_idle_seconds": hidIdleSeconds(),
     ]
