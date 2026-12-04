@@ -350,12 +350,22 @@ final class VSRunner {
     func openSettingsViaStatusMenu() -> Bool {
         // Real user path: activate the menu-bar app (setup), AX-press its own system-hosted
         // menu extra, then inject a routed click on the Settings… item. No direct menu action.
-        _ = command("activate")
-        let pressed = axPressExtras(session.pid)
-        let bar = axExtrasMenuBar(session.pid)
-        let frameReady = waitFor(1.5, { self.statusMenuSettingsFrame() != nil })
+        // A user working in another menu bar can transiently dismiss the extra's menu; retry
+        // the same real path instead of turning that into a harness flake.
+        var pressed: [String: Any] = [:]
+        var barChildren = -1
+        var frameReady = false
+        for _ in 0..<3 {
+            _ = command("activate")
+            pressed = axPressExtras(session.pid)
+            let bar = axExtrasMenuBar(session.pid)
+            barChildren = bar.map { axChildren($0).count } ?? -1
+            frameReady = waitFor(1.5, { self.statusMenuSettingsFrame() != nil })
+            if frameReady { break }
+            Thread.sleep(forTimeInterval: 0.4)
+        }
         check("setup_status_menu_opened", frameReady,
-              ["ax_result": pressed["result"] ?? "?", "bar_children": bar.map { axChildren($0).count } ?? -1])
+              ["ax_result": pressed["result"] ?? "?", "bar_children": barChildren])
         let axRaw = pressed["result"]
         let axResult = (axRaw as? NSNumber)?.intValue ?? (axRaw as? Int)
         check("status_item_press_semantics", frameReady && axResult == -25204,

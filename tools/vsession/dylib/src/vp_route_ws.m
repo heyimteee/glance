@@ -235,7 +235,10 @@ NSWindow *vp_route_at(NSPoint appKitPoint, NSString **reason) {
             }
         }
     }
-    vp_focus_state focus = { gVP.other_front };
+    // Hidden windows are below the wallpaper and cannot receive real events; a user's front
+    // app must not steal virtual events posted to this test pid. The visible/real tiers still
+    // use the measured otherFront tie model (and the away peer comparison).
+    vp_focus_state focus = { gVP.hidden ? 0 : gVP.other_front };
     vp_route_decision decision =
         vp_route_decide(candidates, count, (vp_point){ point.x, point.y }, gVP.pixel_rule, &ws,
                         focus, getpid());
