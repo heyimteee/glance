@@ -20,8 +20,8 @@ use objc2_app_kit::{
     NSForegroundColorAttributeName, NSImage, NSImageScaling, NSImageView, NSKernAttributeName,
     NSLayoutAttribute, NSLayoutConstraintOrientation, NSLayoutPriorityDefaultHigh,
     NSLayoutPriorityDefaultLow, NSLayoutPriorityRequired, NSLineBreakMode, NSPopUpButton,
-    NSScrollView, NSSegmentStyle, NSSegmentSwitchTracking, NSSegmentedControl, NSSlider,
-    NSStackView, NSStackViewDistribution, NSTableRowView, NSTableView, NSTextField,
+    NSResponder, NSScrollView, NSSegmentStyle, NSSegmentSwitchTracking, NSSegmentedControl,
+    NSSlider, NSStackView, NSStackViewDistribution, NSTableRowView, NSTableView, NSTextField,
     NSTitlePosition, NSTrackingArea, NSTrackingAreaOptions, NSUserInterfaceLayoutOrientation,
     NSView, NSViewBoundsDidChangeNotification, NSWindowStyleMask,
 };
@@ -1611,6 +1611,19 @@ fn silhouette_path() -> Retained<objc2_core_graphics::CGPath> {
 // -------------------------------------------------------------------------------------------------
 // Settings window (Cmd-W / Escape close)
 
+fn set_responder_focus_visible(responder: Option<&NSResponder>, visible: bool) {
+    let Some(responder) = responder else {
+        return;
+    };
+    // SAFETY: Only the two custom focusable classes implement this method; the selector check
+    // keeps every other responder (table, field editor, window) untouched.
+    let responds: bool =
+        unsafe { msg_send![responder, respondsToSelector: sel!(setGlanceFocusVisible:)] };
+    if responds {
+        let _: () = unsafe { msg_send![responder, setGlanceFocusVisible: visible] };
+    }
+}
+
 define_class!(
     #[unsafe(super(objc2_app_kit::NSPanel))]
     #[thread_kind = MainThreadOnly]
@@ -1629,6 +1642,24 @@ define_class!(
         #[unsafe(method(canBecomeMainWindow))]
         fn can_become_main(&self) -> bool {
             true
+        }
+
+        #[unsafe(method(makeFirstResponder:))]
+        fn make_first_responder(&self, responder: Option<&NSResponder>) -> bool {
+            crate::objc_guard::guarded("make_first_responder", false, || {
+                let previous = self.firstResponder();
+                // SAFETY: NSWindow's own responder transition on the live window.
+                let accepted: bool =
+                    unsafe { msg_send![super(self), makeFirstResponder: responder] };
+                if accepted {
+                    // The product focus ring follows AppKit's real responder transition, not
+                    // each control's becomeFirstResponder dispatch (which AppKit may skip for
+                    // NSButton subclasses).
+                    set_responder_focus_visible(previous.as_deref(), false);
+                    set_responder_focus_visible(responder, true);
+                }
+                accepted
+            })
         }
 
         #[unsafe(method(performKeyEquivalent:))]

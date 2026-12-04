@@ -4005,11 +4005,6 @@ impl SettingsWindowController {
         let is_target = responder
             .as_ref()
             .is_some_and(|responder| Retained::as_ptr(responder) as *const () == target_ptr);
-        if accepted && is_target {
-            // Make the QA path independent of AppKit's becomeFirstResponder dispatch: the
-            // layer exists exactly when the responder identity was proven.
-            let _: () = unsafe { msg_send![&*target, setGlanceFocusVisible: true] };
-        }
         target.setNeedsDisplayInRect(target.bounds());
         window.displayIfNeeded();
         accepted && is_target
