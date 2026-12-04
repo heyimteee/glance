@@ -214,6 +214,8 @@ pub struct Palette {
     /// Switch thumb on top of the accent track.
     pub knob_on: Rgb,
     pub focus: Rgb,
+    /// Focus ring drawn over a switch track (accent when on, well when off).
+    pub focus_on_track: Rgb,
     /// Focus ring drawn on top of the accent fill.
     pub focus_on_accent: Rgb,
 }
@@ -243,6 +245,7 @@ impl Palette {
             knob: Rgb::new(255, 255, 255),
             knob_on: Rgb::new(255, 255, 255),
             focus: Rgb::new(22, 22, 22),
+            focus_on_track: Rgb::new(22, 22, 22),
             focus_on_accent: Rgb::new(255, 255, 255),
         }
     }
@@ -269,6 +272,9 @@ impl Palette {
             knob: Rgb::new(242, 242, 242),
             knob_on: Rgb::new(10, 10, 10),
             focus: Rgb::new(242, 242, 242),
+            // Mid-grey deliberately clears 3:1 against the pale accent track, the
+            // near-black well/card and the raised surface (WCAG 2.4.11).
+            focus_on_track: Rgb::new(104, 104, 104),
             focus_on_accent: Rgb::new(10, 10, 10),
         }
     }
@@ -559,6 +565,27 @@ pub fn settings_pairings() -> Vec<Pairing> {
             p.focus,
             p.card,
         );
+        row(
+            "switch focus ring on",
+            "focused",
+            Element::NonText,
+            p.focus_on_track,
+            p.accent,
+        );
+        row(
+            "switch focus ring on raised",
+            "focused",
+            Element::NonText,
+            p.focus_on_track,
+            p.raised,
+        );
+        row(
+            "switch focus ring off",
+            "focused",
+            Element::NonText,
+            p.focus,
+            p.well,
+        );
 
         // Slider, steppers.
         row("slider fill", "normal", Element::NonText, p.accent, p.well);
@@ -658,6 +685,25 @@ mod settings_audit_tests {
     // the audited ScreenCaptureKit pixels are Display-P3 encoded and anti-aliased (the light
     // sage pair measured 4.4955 there while the source pair was 4.59).
     #[test]
+    fn switch_focus_ring_contrasts_with_track_and_panel() {
+        for appearance in Appearance::ALL {
+            let p = appearance.palette();
+            for (name, fg, bg) in [
+                ("on/track", p.focus_on_track, p.accent),
+                ("on/raised", p.focus_on_track, p.raised),
+                ("off/track", p.focus, p.well),
+                ("off/card", p.focus, p.card),
+            ] {
+                let ratio = rgb_contrast_ratio(fg, bg);
+                assert!(
+                    ratio >= 3.0,
+                    "{} switch focus {name} is {ratio:.2}:1",
+                    appearance.label()
+                );
+            }
+        }
+    }
+
     fn tinted_chip_text_clears_the_text_floor_with_capture_margin() {
         for appearance in Appearance::ALL {
             let p = appearance.palette();
