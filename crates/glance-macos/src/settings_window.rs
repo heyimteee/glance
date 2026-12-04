@@ -326,12 +326,12 @@ fn apply_panel_level(window: &NSWindow, key: bool) {
     if activation_mode() != ActivationMode::NonactivatingPanel {
         return;
     }
-    let level = if key {
-        if std::env::var_os("GLANCE_SETTINGS_ABOVE_DISCORD").is_some() {
-            objc2_app_kit::NSFloatingWindowLevel + 1
-        } else {
-            objc2_app_kit::NSFloatingWindowLevel
-        }
+    let level = if std::env::var_os("GLANCE_SETTINGS_ABOVE_DISCORD").is_some() {
+        // Harness calibration: keep the test window above a full-screen user call window even
+        // while it is not key. The WS owner is still re-verified before every real event.
+        objc2_app_kit::NSFloatingWindowLevel + 1
+    } else if key {
+        objc2_app_kit::NSFloatingWindowLevel
     } else {
         objc2_app_kit::NSNormalWindowLevel
     };
