@@ -19,6 +19,8 @@
 #import <sys/stat.h>
 #import <unistd.h>
 
+static NSMutableArray *gTestWindows;
+
 static NSString *vp_window_state(NSWindow *window) {
     return [NSString stringWithFormat:@"%@", @{
         @"window": @(window.windowNumber),
@@ -108,6 +110,22 @@ static BOOL vp_command(NSString *line, NSDictionary **result) {
 
     if ([verb isEqualToString:@"preflight"]) {
         out[@"result"] = vp_preflight_run();
+    } else if ([verb isEqualToString:@"normal-window"]) {
+        NSWindow *window = [[NSWindow alloc]
+            initWithContentRect:NSMakeRect(40, 40, 800, 560)
+                      styleMask:NSWindowStyleMaskTitled
+                        backing:NSBackingStoreBuffered
+                          defer:NO];
+        window.title = @"Glance Normal Window";
+        window.level = NSNormalWindowLevel;
+        window.opaque = YES;
+        window.ignoresMouseEvents = NO;
+        [window orderFrontRegardless];
+        if (!gTestWindows) gTestWindows = [NSMutableArray array];
+        [gTestWindows addObject:window];
+        out[@"result"] = @{ @"window": @(window.windowNumber),
+                            @"frame": NSStringFromRect(window.frame),
+                            @"level": @(window.level) };
     } else if ([verb isEqualToString:@"state"]) {
         out[@"result"] = vp_state_snapshot();
     } else if ([verb isEqualToString:@"stats"]) {

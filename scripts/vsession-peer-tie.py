@@ -14,6 +14,12 @@ import sys
 import time
 from pathlib import Path
 
+def hid_idle():
+    text = subprocess.run(["/usr/sbin/ioreg", "-c", "IOHIDSystem"],
+                          capture_output=True, text=True).stdout
+    match = re.search(r'"HIDIdleTime"\s*=\s*(\d+)', text)
+    return int(match.group(1)) / 1_000_000_000.0 if match else 0.0
+
 def require_approval():
     args = sys.argv[1:]
     if "--user-approved-away" not in args:
@@ -35,12 +41,24 @@ PEER = Path(os.environ.get("GLANCE_PEER_APP",
 OUT = Path("/tmp/opencode/glance-peer-tie.json")
 
 
+
+def real_input_events():
+    try:
+        run = Path((Path.home() / "Library/Caches/glance-vsession/current").read_text().strip())
+        text = (run / "vp.jsonl").read_text(errors="ignore")
+    except Exception:
+        return 0
+    return sum(1 for line in text.splitlines()
+               if '"event":"global_monitor_dropped_untagged"' in line
+               or '"event":"drop_real' in line)
+
 def ctl(*args, timeout=25):
     result = subprocess.run([str(CTL), *map(str, args)], capture_output=True, text=True,
                             timeout=timeout)
     if result.returncode != 0:
         raise RuntimeError(f"vsessionctl {' '.join(map(str, args))}: {result.stdout}{result.stderr}")
-    return json.loads(result.stdout.strip()).get("result", {})
+    data = json.loads(result.stdout.strip())
+    return data.get("result", data)
 
 
 def wait_json(path, timeout=8.0):
@@ -61,6 +79,9 @@ def rect(frame):
 
 
 def launch_peer():
+    subprocess.run(["pkill", "-f", str(PEER) + "/Contents/MacOS/GlancePeer"],
+                   capture_output=True)
+    time.sleep(0.2)
     OUT.unlink(missing_ok=True)
     result = subprocess.run(["/usr/bin/open", "-n", str(PEER), "--args",
                              "--peer-out", str(OUT)], capture_output=True, text=True)
@@ -76,10 +97,13 @@ def main():
     approval = require_approval()
     if not approval:
         return 64
+    start_idle = hid_idle()
+    start_events = 0
     peer = None
     try:
         ctl("start", "--app", str(APP), "--visible", "--id", "peer-tie",
             "--user-approved-away", approval, "--env", "GLANCE_VORACLE=1")
+        start_events = real_input_events()
         ctl("move", 900, 8, 20, "--raw")
         time.sleep(1.8)
         ctl("click", 1146, 26, 10, "--raw")
@@ -90,10 +114,21 @@ def main():
         if not settings:
             raise RuntimeError("Settings did not open")
         sx, sy, sw, sh = rect(settings[0]["frame"])
+        normal = ctl("cmd", "normal-window")
+        time.sleep(0.2)
 
         peer = launch_peer()
+        activation = ctl("peer-activate")
         time.sleep(0.7)
+        front = ctl("focus")
+        print(f"PEER_TIE activation={activation} front={front} peer={peer['pid']}")
+        if front.get("front_pid") != peer["pid"]:
+            raise RuntimeError(f"peer did not become front: {front}")
         px, py, pw, ph = peer["frame"]
+        # The harness normal-level window and peer overlap outside the bottom-left Settings.
+        click_appkit = (px + pw - 20, py + ph - 20)
+        click_top = (click_appkit[0], peer["screen_height"] - click_appkit[1])
+        start_events = real_input_events()
         # AppKit frames are bottom-left; state's frame is also AppKit.
         left, right = max(sx, px), min(sx + sw, px + pw)
         top, bottom = max(sy, py), min(sy + sh, py + ph)
@@ -101,19 +136,23 @@ def main():
             raise RuntimeError(f"peer/Settings do not overlap peer={px},{py},{pw},{ph} "
                                f"settings={sx},{sy},{sw},{sh}")
         state = ctl("state")
+        print(f"PEER_TIE state={state}")
         if not state.get("other_front"):
             raise RuntimeError(f"virtual other_front is false with peer front: {state}")
         # `route` takes WindowServer top-left coordinates.
-        point_appkit = (left + (right - left) / 2, top + (bottom - top) / 2)
+        point_appkit = click_appkit  # peer/normal overlap outside Settings
         point = (point_appkit[0], peer["screen_height"] - point_appkit[1])
         route = ctl("route", point[0], point[1])
-        if route.get("ws_pid") != peer["pid"]:
+        model = route.get("model", {})
+        if model.get("ws_pid") != peer["pid"]:
             raise RuntimeError(f"WindowServer answer is not the peer: {route}")
-        if route.get("target") not in (0, None):
+        if model.get("target") not in (0, None):
             raise RuntimeError(f"same-level tie routed to our window: {route}")
-        why = str(route.get("why", ""))
+        why = str(model.get("why", ""))
         if "behind" not in why and "equal" not in why:
             raise RuntimeError(f"route did not report the same-level tie: {route}")
+        if real_input_events() > start_events:
+            raise RuntimeError("real user input during peer tie")
         print(f"PEER_TIE PASS peer={peer['pid']} point={point} route={route}")
         return 0
     finally:

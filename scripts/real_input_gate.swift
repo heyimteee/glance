@@ -23,7 +23,39 @@ func sleepMs(_ ms: Int) {
     usleep(useconds_t(ms * 1000))
 }
 
+func userWindowAt(_ topLeft: CGPoint) -> String? {
+    let ours = [running(devBundle)?.processIdentifier, peerPID].compactMap { $0 }
+    let list = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                           kCGNullWindowID) as? [[String: Any]]) ?? []
+    for window in list {
+        guard let pid = window[kCGWindowOwnerPID as String] as? pid_t,
+              let bounds = window[kCGWindowBounds as String] as? [String: Any],
+              let x = bounds["X"] as? Double, let y = bounds["Y"] as? Double,
+              let w = bounds["Width"] as? Double, let h = bounds["Height"] as? Double else {
+            continue
+        }
+        guard topLeft.x >= x && topLeft.x < x + w &&
+              topLeft.y >= y && topLeft.y < y + h else { continue }
+        // The list is front-to-back. If our window is topmost, the point is safe even if a
+        // user window sits behind it; otherwise any normal-level user window is a no-go.
+        if ours.contains(pid) { return nil }
+        let layer = window[kCGWindowLayer as String] as? Int ?? 0
+        if layer == 0 {
+            return "\(window[kCGWindowOwnerName as String] as? String ?? "?")(\(pid))"
+        }
+    }
+    return nil
+}
+
+func abortIfUserWindow(_ topLeft: CGPoint, _ where_: String) {
+    guard let owner = userWindowAt(topLeft) else { return }
+    print("REAL ABORT no_go where=\(where_) point=\(topLeft.x),\(topLeft.y) owner=\(owner)")
+    restore()
+    exit(5)
+}
+
 func postMouse(_ type: CGEventType, at point: CGPoint) {
+    abortIfUserWindow(quartz(point), "postMouse")
     // Plain moves (nil source) match the standalone probe that successfully wakes the passive
     // notch edge monitor; clicks keep the HID source.
     let source: CGEventSource? = type == .mouseMoved ? nil : CGEventSource(stateID: .hidSystemState)
@@ -45,6 +77,7 @@ func click(_ point: CGPoint) {
 }
 
 func quartzMove(_ point: CGPoint) {
+    abortIfUserWindow(point, "quartzMove")
     CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)?
         .post(tap: .cghidEventTap)
     expectedCursor = point
@@ -514,9 +547,7 @@ func fixedGearClick() -> Bool {
     // passing these through the AppKit-flipping click() put the cursor at the bottom edge.
     let x = NSScreen.screens.first?.frame.midX ?? 900
     for attempt in 0..<3 {
-        quartzMove(CGPoint(x: x, y: 320))
-        quartzMove(CGPoint(x: x, y: 120))
-        quartzMove(CGPoint(x: x, y: 60))
+        // Stay on the test build's top-edge/notch surface; never sweep over a user window.
         // A continuous sweep along the top edge is a stronger wake than three discrete moves;
         // macOS global mouse monitors occasionally miss synthetic jumps.
         quartzMove(CGPoint(x: x - 200, y: 8))
@@ -554,6 +585,7 @@ func notchGearClick() -> Bool {
 func scrollSettingsPage(targets: Targets) {
     guard let window = targets.window else { return }
     let point = CGPoint(x: window.midX + 120, y: window.midY)
+    abortIfUserWindow(quartz(point), "scroll")
     let source = CGEventSource(stateID: .hidSystemState)
     if let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 1, wheel1: -800, wheel2: 0, wheel3: 0) {
         event.location = quartz(point)

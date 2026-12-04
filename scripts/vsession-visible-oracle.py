@@ -32,7 +32,7 @@ def require_approval():
 ROOT = Path(__file__).resolve().parent.parent
 V = Path(os.environ.get("VSESSION_CTL", ROOT / "tools/vsession/build/vsessionctl"))
 APP = Path(os.environ.get("VSESSION_FIXED", Path.home() / "dev/glance-v13/t84/dist/Glance.app"))
-IDLE_MIN = 600.0
+IDLE_MIN = 0.0
 
 
 def idle():
@@ -41,6 +41,17 @@ def idle():
     match = re.search(r'"HIDIdleTime"\s*=\s*(\d+)', text)
     return int(match.group(1)) / 1_000_000_000.0 if match else 0.0
 
+
+
+def real_input_events():
+    try:
+        run = Path((Path.home() / "Library/Caches/glance-vsession/current").read_text().strip())
+        text = (run / "vp.jsonl").read_text(errors="ignore")
+    except Exception:
+        return 0
+    return sum(1 for line in text.splitlines()
+               if '"event":"global_monitor_dropped_untagged"' in line
+               or '"event":"drop_real' in line)
 
 def ctl(*args, timeout=25):
     result = subprocess.run([str(V), *map(str, args)], capture_output=True, text=True,
@@ -56,15 +67,16 @@ def main():
     approval = require_approval()
     if not approval:
         return 64
-    if idle() < IDLE_MIN:
-        print(f"ORACLE REFUSED: HIDIdleTime {idle():.0f}s < {IDLE_MIN:.0f}s", file=sys.stderr)
-        return 3
-    print(f"ORACLE tier=visible idle={idle():.0f}s app={APP}")
+    start_idle = idle()
+    start_events = real_input_events()
+    print(f"ORACLE tier=visible idle={start_idle:.0f}s approval=yes app={APP}")
     def counters():
         result = json.loads(ctl("stats").stdout.strip()).get("result", {})
         return int(result.get("oracle_ok", 0)), int(result.get("oracle_bad", 0))
     def phase(name, before, minimum):
         time.sleep(0.3)
+        if real_input_events() > start_events:
+            raise SystemExit("ORACLE ABORT: real user input during visible run")
         now = counters()
         decisions = (now[0] + now[1]) - (before[0] + before[1])
         print(f"ORACLE phase={name} decisions={decisions} ok={now[0]} bad={now[1]}")
@@ -115,8 +127,8 @@ def main():
         if ok + bad == 0:
             print("ORACLE FAIL: zero routing decisions", file=sys.stderr)
             return 1
-        if idle() < IDLE_MIN:
-            print("ORACLE ABORT: user input returned during the run", file=sys.stderr)
+        if real_input_events() > start_events:
+            print("ORACLE ABORT: real user input during the run", file=sys.stderr)
             return 3
         print("ORACLE PASS")
         return 0

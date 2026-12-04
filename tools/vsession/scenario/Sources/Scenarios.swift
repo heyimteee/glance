@@ -94,37 +94,6 @@ func safetySelfTest() -> Bool {
     return true
 }
 
-final class UserInputProbe {
-    private let lock = NSLock()
-    private var last: Double = 0
-    private var stopped = false
-    private var seen = false
-
-    func start() {
-        last = hidIdleSeconds()
-        Thread.detachNewThread { [weak self] in
-            while true {
-                guard let self else { return }
-                self.lock.lock()
-                if self.stopped { self.lock.unlock(); return }
-                let now = hidIdleSeconds()
-                if now + 0.05 < self.last { self.seen = true }
-                self.last = now
-                self.lock.unlock()
-                Thread.sleep(forTimeInterval: 0.05)
-            }
-        }
-    }
-
-    func stop() -> Bool {
-        lock.lock()
-        stopped = true
-        let result = seen
-        lock.unlock()
-        return result
-    }
-}
-
 final class VSRunner {
     let session: VSSession
     let driver: VSDriver
@@ -136,7 +105,7 @@ final class VSRunner {
     let startFrontPID: Int32
     let startFrontBundle: String
     let startHIDIdle: Double
-    let inputProbe = UserInputProbe()
+    let safetyLogOffset: UInt64
 
     func record(_ path: ScenarioPath) { paths.insert(path) }
 
@@ -152,7 +121,7 @@ final class VSRunner {
         self.startFrontBundle = environment["VSESSION_BASELINE_FRONT_BUNDLE"]
             ?? focus["front_bundle"] as? String ?? "?"
         self.startHIDIdle = (focus["hid_idle_seconds"] as? NSNumber)?.doubleValue ?? 0
-        inputProbe.start()
+        self.safetyLogOffset = ((try? FileManager.default.attributesOfItem(atPath: session.logPath))?[.size] as? NSNumber)?.uint64Value ?? 0
         logOffset = ((try? FileManager.default.attributesOfItem(atPath: session.logPath))?[.size] as? NSNumber)?.uint64Value ?? 0
     }
 
@@ -163,18 +132,23 @@ final class VSRunner {
     func finishSafetyChecks() {
         let focus = focusObject()
         let idleNow = (focus["hid_idle_seconds"] as? NSNumber)?.doubleValue ?? 0
-        let idleReset = inputProbe.stop() || idleNow < 1.0 || idleNow + 0.5 < startHIDIdle
+        // Synthetic postToPid events also reset HIDIdleTime. Real user input is the untagged
+        // event log (the dylib drops and logs it); that is the authoritative signal.
+        let realEvents = userInputCountSinceStart()
+        let idleReset = realEvents > 0
         let cursorNow = CGEvent(source: nil)?.location
         let cursorMoved = cursorNow != startRealCursor
         let cursorChange = attributeCursorChange(moved: cursorMoved, idleReset: idleReset)
         check("real_cursor_unchanged", cursorChange != .harness,
               ["before": startRealCursor.map { [$0.x, $0.y] } ?? [],
                "after": cursorNow.map { [$0.x, $0.y] } ?? [],
-               "attribution": cursorChange.rawValue, "hid_idle": idleNow])
+               "attribution": cursorChange.rawValue, "hid_idle": idleNow,
+               "real_events": realEvents])
         if cursorChange == .user {
             check("user_activity_attributed", true,
                   ["kind": "real_cursor", "before": startRealCursor.map { [$0.x, $0.y] } ?? [],
-                   "after": cursorNow.map { [$0.x, $0.y] } ?? [], "hid_idle": idleNow])
+                   "after": cursorNow.map { [$0.x, $0.y] } ?? [], "hid_idle": idleNow,
+                   "real_events": realEvents])
         }
         let frontPID = (focus["front_pid"] as? NSNumber)?.int32Value ?? 0
         let frontBundle = focus["front_bundle"] as? String ?? "?"
@@ -186,11 +160,12 @@ final class VSRunner {
               ["before": startFront ?? "?", "after": focus["front"] as? String ?? "?",
                "before_pid": startFrontPID, "after_pid": frontPID,
                "before_bundle": startFrontBundle, "after_bundle": frontBundle,
-               "attribution": frontChange.rawValue, "hid_idle": idleNow])
+               "attribution": frontChange.rawValue, "hid_idle": idleNow,
+               "real_events": realEvents])
         if frontChange == .user {
             check("user_activity_attributed", true,
                   ["kind": "front_app", "before": startFrontBundle,
-                   "after": frontBundle, "hid_idle": idleNow])
+                   "after": frontBundle, "hid_idle": idleNow, "real_events": realEvents])
         }
     }
 
@@ -200,6 +175,14 @@ final class VSRunner {
     }
 
     func sleep(_ seconds: Double) { Thread.sleep(forTimeInterval: seconds) }
+
+    func userInputCountSinceStart() -> Int {
+        let (lines, _) = logLines(session.logPath, from: safetyLogOffset)
+        return lines.filter {
+            let event = $0["event"] as? String ?? ""
+            return event == "global_monitor_dropped_untagged" || event.hasPrefix("drop_real")
+        }.count
+    }
 
     func windows() -> [VSWindow] { windowList(pid: session.pid, onscreenOnly: false) }
 

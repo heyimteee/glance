@@ -67,6 +67,7 @@ func runCLI() throws {
                   !approval.hasPrefix("--") else {
                 throw fail("visible mode requires --user-approved-away <token>")
             }
+            setenv("GLANCE_USER_APPROVED_AWAY", approval, 1)
         }
         let defaultDylib = URL(fileURLWithPath: CommandLine.arguments[0])
             .deletingLastPathComponent().appendingPathComponent("vpointer.dylib").path
@@ -276,6 +277,26 @@ func runCLI() throws {
     case "preflight":
         let session = try loadSession(explicitSession)
         printJSON(try sendCommand(session, "preflight", timeout: 10))
+
+    case "peer-activate":
+        let peerRunning = NSRunningApplication.runningApplications(
+            withBundleIdentifier: "com.heyimteee.glance.dev.peer").first
+        let ok = peerRunning?.activate(options: [.activateAllWindows]) ?? false
+        printJSON(["ok": ok, "pid": peerRunning?.processIdentifier ?? 0])
+
+    case "real-click":
+        let point = try parsePoint(rest, 0)
+        let cursor = CGEvent(source: nil)?.location ?? .zero
+        for down in [true, false] {
+            let type: CGEventType = down ? .leftMouseDown : .leftMouseUp
+            guard let event = CGEvent(mouseEventSource: nil, mouseType: type,
+                                      mouseCursorPosition: point, mouseButton: .left) else { continue }
+            event.post(tap: .cghidEventTap)
+            Thread.sleep(forTimeInterval: 0.06)
+        }
+        CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+                mouseCursorPosition: cursor, mouseButton: .left)?.post(tap: .cghidEventTap)
+        printJSON(["ok": true, "point": [point.x, point.y], "restored": [cursor.x, cursor.y]])
 
     case "state":
         let session = try loadSession(explicitSession)

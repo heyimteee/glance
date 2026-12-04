@@ -86,6 +86,7 @@ PEER_OUT="/tmp/opencode/glance-peer-gate-$(date +%Y%m%dT%H%M%S).json"
 PEER_PID=0
 "${ROOT}/tools/vsession/peer/build.sh" >/dev/null
 rm -f "$PEER_OUT"
+pkill -f "$PEER_APP/Contents/MacOS/GlancePeer" 2>/dev/null || true
 open -n "$PEER_APP" --args --peer-out "$PEER_OUT"
 for _ in $(seq 1 50); do
     [ -s "$PEER_OUT" ] && break

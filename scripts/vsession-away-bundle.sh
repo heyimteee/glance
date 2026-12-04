@@ -48,10 +48,12 @@ idle() { /usr/sbin/ioreg -c IOHIDSystem | sed -n 's/.*"HIDIdleTime" *= *\([0-9]*
 now_ms() { python3 -c 'import time;print(int(time.time()*1000))'; }
 stamp() { echo "== $*" | tee -a "$LOG"; }
 
-if [ "$(idle)" -lt 600000000000 ]; then
-    echo "ABORT: HIDIdleTime < 600 s; visible/real tiers need an away window" | tee -a "$LOG"
-    exit 3
-fi
+START_IDLE=$(idle)
+[ -n "$START_IDLE" ] || { echo "ABORT: cannot read HIDIdleTime" | tee -a "$LOG"; exit 3; }
+START_FOCUS=$("$V" focus 2>/dev/null || true)
+START_FRONT_PID=$(printf '%s' "$START_FOCUS" | python3 -c 'import json,sys; print(json.load(sys.stdin)["front_pid"])' 2>/dev/null || echo 0)
+START_FRONT_BUNDLE=$(printf '%s' "$START_FOCUS" | python3 -c 'import json,sys; print(json.load(sys.stdin)["front_bundle"])' 2>/dev/null || echo "?")
+echo "away approved token=$APPROVAL start_idle_ns=$START_IDLE front=$START_FRONT_PID/$START_FRONT_BUNDLE" | tee -a "$LOG"
 if [ -s "$HOME/Library/Caches/glance-vsession/current" ]; then
     echo "ABORT: a current virtual session exists" | tee -a "$LOG"
     exit 1
@@ -60,7 +62,11 @@ BID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$FIXED/Contents/In
 [ "$BID" != "com.heyimteee.glance" ] || { echo "ABORT: production bundle id" | tee -a "$LOG"; exit 64; }
 case "$FIXED" in /Applications/*) echo "ABORT: production path" | tee -a "$LOG"; exit 64;; esac
 if pgrep -f "/Applications/Glance.app/Contents/MacOS/Glance" >/dev/null 2>&1; then
-    echo "ABORT: the user's production Glance is running" | tee -a "$LOG"; exit 1
+    if [ "${GLANCE_AWAY_ALLOW_PRODUCTION_GLANCE:-0}" = "1" ]; then
+        echo "NOTE: production Glance is running; approved away run leaves it untouched" | tee -a "$LOG"
+    else
+        echo "ABORT: the user's production Glance is running" | tee -a "$LOG"; exit 1
+    fi
 fi
 "$HOME/dev/glance-v13/focusprobe" | tee -a "$LOG"
 
@@ -209,4 +215,12 @@ stamp "bundle done elapsed_ms=$(( $(now_ms) - START_MS ))"
 if [ "$(idle)" -lt 600000000000 ]; then
     echo "ABORT: user input returned during the away bundle" | tee -a "$LOG"; exit 3
 fi
+END_FOCUS=$("$V" focus 2>/dev/null || true)
+END_FRONT_PID=$(printf '%s' "$END_FOCUS" | python3 -c 'import json,sys; print(json.load(sys.stdin)["front_pid"])' 2>/dev/null || echo 0)
+END_FRONT_BUNDLE=$(printf '%s' "$END_FOCUS" | python3 -c 'import json,sys; print(json.load(sys.stdin)["front_bundle"])' 2>/dev/null || echo "?")
+"$HOME/dev/glance-v13/focusprobe" | tee -a "$LOG"
+[ "$END_FRONT_PID" = "$START_FRONT_PID" ] && [ "$END_FRONT_BUNDLE" = "$START_FRONT_BUNDLE" ] || {
+    echo "ABORT: front baseline not restored: $START_FRONT_PID/$START_FRONT_BUNDLE -> $END_FRONT_PID/$END_FRONT_BUNDLE" | tee -a "$LOG"
+    exit 1
+}
 echo "away bundle artifacts: $OUT"

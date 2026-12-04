@@ -169,6 +169,20 @@ away bundle compares the virtual `other_front` same-level tie with the real peer
 entry points are manual: every one requires `--user-approved-away <token>`; HIDIdleTime is only
 an extra abort and no script queues or schedules an away run.
 
+## (G) Authorized away attempt (2026-12-04 16:19, token user-approved-2026-12-04-1619)
+
+Started with Rex (15502) front, production Glance 70548 running untouched, AC power.
+Visible oracle: **905/905** decisions, 0 mismatches. Peer tie: **PASS** (peer 2987,
+`equal_level_behind`, target 0). Fidelity: first frame 104/103 ms, settle 472/478 ms,
+first expanded region 1172.3/1175.7 ms, p50 8.39/8.60 ms, RSS 92.0/92.5 MB. Real run 0
+passed key/click/rows/tab/gear/menu/reach/bottom-left but reported `esc=false` and `level=false`;
+the run then aborted at `postMouse point=820,557 owner=Glance(70548)` — the user's production
+Glance window occupies the peer/Settings outside-Settings point. No real click was delivered to
+a user window; cursor restored to 567.890625,396.9453125, front returned to Rex (15502) after
+the peer quit. The immediate real-gate `user_ok=false` read saw peer 3242 during teardown.
+The away bundle cannot complete until the user closes/repositions production Glance; no user
+app was activated or quit by the harness. Raw: `tools/vsession/evidence/away-authority-*`.
+
 ## (E) Release-gate tiers
 
 `scripts/verify-release-gate.sh` now always runs the hidden gate and the 10-chain soak-lite;

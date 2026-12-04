@@ -41,7 +41,7 @@ MIN_ENV = [
     "GLANCE_VSTATUS=0", "GLANCE_VCAPTURE=0", "GLANCE_VLOG=0", "GLANCE_VROUTE=0",
 ]
 TRACE_ENV = ["RUNE_OVERLAY_TRACE_INPUT=1", "GLANCE_WAKE_TRACE=1"]
-IDLE_MIN = 600.0
+IDLE_MIN = 0.0
 APPROVAL = ""
 
 
@@ -65,11 +65,20 @@ def hid_idle():
 
 
 def check_away(where):
-    idle = hid_idle()
-    if idle < IDLE_MIN:
-        fail(f"{where}: HIDIdleTime {idle:.0f}s < {IDLE_MIN:.0f}s; visible reference requires an away window")
-    return idle
+    # Explicit approval is the gate; HIDIdleTime is only an input-reset abort baseline.
+    return hid_idle()
 
+
+
+def real_input_events():
+    try:
+        run = Path((Path.home() / "Library/Caches/glance-vsession/current").read_text().strip())
+        text = (run / "vp.jsonl").read_text(errors="ignore")
+    except Exception:
+        return 0
+    return sum(1 for line in text.splitlines()
+               if '"event":"global_monitor_dropped_untagged"' in line
+               or '"event":"drop_real' in line)
 
 def ctl(*args, timeout=30):
     result = subprocess.run([str(V), *map(str, args)], capture_output=True, text=True,
@@ -272,7 +281,8 @@ def main():
     APPROVAL = require_approval()
     if not APPROVAL:
         return 64
-    check_away("preflight")
+    start_idle = check_away("preflight")
+    start_events = real_input_events()
     if not V.exists():
         fail(f"missing {V}")
     if not (APP / "Contents/Info.plist").exists():
@@ -366,6 +376,8 @@ def main():
     else:
         note("TIMING: hidden differs; timing-sensitive assertions are OUT OF SCOPE for hidden "
              "mode and stay in the visible/real tier (never silently accepted)")
+    if real_input_events() > start_events:
+        fail("real user input during the visible reference")
     note(f"raw visible={ref_dir} hidden={cnd_dir}")
     return 0
 
