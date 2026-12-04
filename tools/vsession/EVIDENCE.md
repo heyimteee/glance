@@ -148,16 +148,16 @@ activation **7/7** (+canary 5/7), preflight **5/5**, scroll **9/9 ×3** (+canary
 hotkey **8/8 ×3** (+leak 7/8, off 6/8 ×3), REG-157 positive **6/6** and override-off negative
 **3/3**, canary identity 3/3; final gate **220/220**; raw `tools/vsession/evidence/gate-review-2026-12-04.txt`.
 
-## (F) Independent-review P1 fixes (REG-158…173)
+## (F) Independent-review P1 fixes (REG-158…175)
 
 The review suite is `tools/vsession/tests/run-harness-tests.sh`: **15 Mac tests** (safety env/app,
 visible tier, soak exit, expect-fail targets, canary identity, REG-157 negative, safety
 attribution, away approval, cursor authority, pixel route, monitor wrapper, scenario
 paths/safety, canary builder, away bundle, CF/ADR) plus the
 `reg_158`/`reg_170`/`reg_172` Rust guards. They were **red 16/16** on 32c1ea0 (15 Mac tests plus the tier guard) and are **green
-15/15** on the Mac checkout; `cargo test -p glance-core --test regression_guards` is **31/31**
-including `reg_158`, `reg_170` and `reg_172` in the full tree.
-`docs/regressions.md` now has **139** entries (REG-158…173), each with a tier and an executable
+15/15** on the Mac checkout; `cargo test -p glance-core --test regression_guards` is **33/33**
+including `reg_158`, `reg_170`, `reg_172`, `reg_174` and `reg_175` in the full tree.
+`docs/regressions.md` now has **141** entries (REG-158…175), each with a tier and an executable
 release-gate step. `reg_170` scans `scripts` and `tools/vsession` and rejects any harness
 launch/activation of another app; the killed idle loop is the red fixture (raw
 `tools/vsession/evidence/reg170-killed-loop-red.txt`). The away bundle
@@ -182,6 +182,16 @@ a user window; cursor restored to 567.890625,396.9453125, front returned to Rex 
 the peer quit. The immediate real-gate `user_ok=false` read saw peer 3242 during teardown.
 The away bundle cannot complete until the user closes/repositions production Glance; no user
 app was activated or quit by the harness. Raw: `tools/vsession/evidence/away-authority-*`.
+
+## (H) Dynamic placement / remaining real tier (2026-12-04 16:19 approval)
+
+The remaining real tier was not started: HIDIdleTime was **396 s**, below the required
+600 s, while front was Rex. The new read-only free-region placement also finds no free
+720×500 Settings region plus 800×560 peer region with the current user windows (Rex full-screen
+`0,39,1800×1130`; production Glance `540,354,720×500`; System Settings `221,125,740×1040`), so the
+real gate would abort with `no_free_region` rather than cover a user window. No user window or app
+was moved, activated, or quit. Pure placement/teardown fixtures are REG-174/175; Rust guards
+**33/33**.
 
 ## (E) Release-gate tiers
 

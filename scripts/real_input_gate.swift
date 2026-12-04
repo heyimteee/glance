@@ -14,6 +14,49 @@ import CoreGraphics
 import Foundation
 
 let screenHeight = NSScreen.screens.first?.frame.height ?? 1169
+let screenWidth = NSScreen.screens.first?.frame.width ?? 1800
+
+/// Pure free-region search in WindowServer top-left coordinates: slide a rectangle over the
+/// screen, reject any overlap with a user window or the other harness window, and return the
+/// first clear origin. Everything is read-only; no user window is moved.
+func freeOrigin(size: CGSize, obstacles: [CGRect], avoid: [CGRect] = [],
+                margin: Double = 20, step: Double = 20) -> CGPoint? {
+    guard size.width + 2 * margin <= screenWidth,
+          size.height + 2 * margin <= screenHeight else { return nil }
+    var y = margin
+    while y + size.height + margin <= screenHeight {
+        var x = margin
+        while x + size.width + margin <= screenWidth {
+            let candidate = CGRect(x: x, y: y, width: size.width, height: size.height)
+            let expanded = candidate.insetBy(dx: -margin, dy: -margin)
+            if !obstacles.contains(where: { $0.intersects(expanded) }) &&
+               !avoid.contains(where: { $0.intersects(expanded) }) {
+                return candidate.origin
+            }
+            x += step
+        }
+        y += step
+    }
+    return nil
+}
+
+func screenObstacles() -> [CGRect] {
+    let ours = [running(devBundle)?.processIdentifier, peerPID].compactMap { $0 }
+    let list = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                           kCGNullWindowID) as? [[String: Any]]) ?? []
+    var result: [CGRect] = []
+    for window in list {
+        guard let pid = window[kCGWindowOwnerPID as String] as? pid_t, !ours.contains(pid),
+              let layer = window[kCGWindowLayer as String] as? Int, layer == 0,
+              let bounds = window[kCGWindowBounds as String] as? [String: Any],
+              let x = bounds["X"] as? Double, let y = bounds["Y"] as? Double,
+              let w = bounds["Width"] as? Double, let h = bounds["Height"] as? Double else {
+            continue
+        }
+        result.append(CGRect(x: x, y: y, width: w, height: h))
+    }
+    return result
+}
 
 func quartz(_ point: CGPoint) -> CGPoint {
     CGPoint(x: point.x, y: screenHeight - point.y)
@@ -315,6 +358,8 @@ print("REAL build app=\(devApp) bundle=\(devBundle) expected_build_id=\(expected
 
 var baselineFrontPID: pid_t?
 var peerPID: pid_t?
+var peerOrigin: CGPoint?
+var settingsOrigin: CGPoint?
 var userTextEditPIDs: [pid_t] = []
 var userTextEditWindows: [String] = []
 var expectedCursor: CGPoint?
@@ -364,7 +409,17 @@ func restore() {
     let nowCursor = CGEvent(source: nil)?.location ?? .zero
     let userRunning = userTextEditPIDs.allSatisfy { appRunning($0) }
     let userWindowsAfter = textEditWindows(userTextEditPIDs)
-    let baselineNow = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    var baselineNow = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    let settle = Date().addingTimeInterval(2.0)
+    while Date() < settle {
+        let peerGone = peerPID.map { NSRunningApplication(processIdentifier: $0)?.isTerminated != false } ?? true
+        let devGone = running(devBundle) == nil
+        baselineNow = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        if peerGone && devGone && (baselineFrontPID == nil || baselineNow == baselineFrontPID) {
+            break
+        }
+        sleepMs(50)
+    }
     let baselineOK = baselineFrontPID == nil || baselineNow == baselineFrontPID
     let userOK = userRunning && userWindowsAfter == userTextEditWindows && baselineOK
     let glance = running("com.heyimteee.glance")
@@ -382,12 +437,18 @@ func launchDev() -> Bool {
     try? "".write(toFile: targetsPath, atomically: true, encoding: .utf8)
     let open = Process()
     open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-    open.arguments = [
+    var launchArgs = [
         "-n",
         "--env", "GLANCE_DATA_DIR=\(dataRootEnv)",
+    ]
+    if let settingsOrigin {
+        launchArgs += ["--env", "GLANCE_SETTINGS_ORIGIN=\(settingsOrigin.x),\(settingsOrigin.y)"]
+    }
+    launchArgs += [
         devApp,
         "--args", "--glance-harness=real-input",
     ]
+    open.arguments = launchArgs
     try? open.run()
     open.waitUntilExit()
     let launched = waitFor(6.0) { running(devBundle) != nil }
@@ -614,13 +675,27 @@ print("REAL user_textedit_pids=\(userTextEditPIDs) windows=\(userTextEditWindows
 
 baselineFrontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
 print("REAL baseline_front_pid=\(baselineFrontPID ?? 0)")
+let obstacles = screenObstacles()
+guard let settingsTop = freeOrigin(size: CGSize(width: 720, height: 500), obstacles: obstacles),
+      let peerTop = freeOrigin(size: CGSize(width: 800, height: 560), obstacles: obstacles,
+                               avoid: [CGRect(origin: settingsTop, size: CGSize(width: 720, height: 500))]) else {
+    print("REAL ABORT no_free_region obstacles=\(obstacles)")
+    exit(6)
+}
+settingsOrigin = CGPoint(x: settingsTop.x, y: screenHeight - (settingsTop.y + 500))
+peerOrigin = CGPoint(x: peerTop.x, y: screenHeight - (peerTop.y + 560))
+print("REAL placement settings=\(settingsOrigin!) peer=\(peerOrigin!)")
 for stale in NSRunningApplication.runningApplications(withBundleIdentifier: peerBundle) {
     terminate(stale, label: "stale peer")
 }
 try? FileManager.default.removeItem(atPath: peerOut)
 let peerOpen = Process()
 peerOpen.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-peerOpen.arguments = ["-n", peerApp, "--args", "--peer-out", peerOut]
+var peerArgs = ["-n", peerApp, "--args", "--peer-out", peerOut]
+if let peerOrigin {
+    peerArgs += ["--peer-origin", "\(peerOrigin.x),\(peerOrigin.y)"]
+}
+peerOpen.arguments = peerArgs
 try? peerOpen.run()
 peerOpen.waitUntilExit()
 guard waitFor(6.0, { FileManager.default.fileExists(atPath: peerOut) }),

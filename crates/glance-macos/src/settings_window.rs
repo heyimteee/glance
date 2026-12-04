@@ -246,6 +246,13 @@ fn place_bottom_left(window: &NSWindow) -> bool {
 /// The frame origin Settings uses when it opens. Computed once, before the window is ordered
 /// front: no `center()`, no autosave, no post-show `setFrame`.
 fn initial_settings_origin(mtm: MainThreadMarker, size: NSSize) -> NSPoint {
+    // Harness-only placement: dynamic away-tier free-region selection. Never used by product.
+    if let Ok(value) = std::env::var("GLANCE_SETTINGS_ORIGIN") {
+        let parts: Vec<f64> = value.split(',').filter_map(|part| part.trim().parse().ok()).collect();
+        if parts.len() == 2 {
+            return NSPoint::new(parts[0], parts[1]);
+        }
+    }
     let remembered = LAST_POSITION.with(|position| *position.borrow());
     let screens = NSScreen::screens(mtm);
     let mut chosen = NSScreen::mainScreen(mtm);

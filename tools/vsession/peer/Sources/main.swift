@@ -48,19 +48,26 @@ final class PeerDelegate: NSObject, NSApplicationDelegate {
         let size = CGSize(width: 800, height: 560)
         let discord = discordFrames()
         var origin: CGPoint?
-        // Bottom row first, then shift right; never cover a Discord window.
-        let maxX = screen.maxX - size.width - 40
-        var x = screen.minX + 40
-        while x <= maxX {
-            let candidate = CGRect(x: x, y: screen.minY + 40, width: size.width, height: size.height)
-            let topLeft = CGRect(x: candidate.minX,
-                                 y: screen.maxY - candidate.maxY,
-                                 width: candidate.width, height: candidate.height)
-            if !discord.contains(where: { $0.intersects(topLeft) }) {
-                origin = candidate.origin
-                break
+        if let requested = arg("--peer-origin") {
+            let parts = requested.split(separator: ",").compactMap { Double($0) }
+            if parts.count == 2 { origin = CGPoint(x: parts[0], y: parts[1]) }
+        }
+        if origin == nil {
+            // The no-argument fallback keeps the old bottom-row Discord-safe placement.
+            let maxX = screen.maxX - size.width - 40
+            var x = screen.minX + 40
+            while x <= maxX {
+                let candidate = CGRect(x: x, y: screen.minY + 40,
+                                       width: size.width, height: size.height)
+                let topLeft = CGRect(x: candidate.minX,
+                                     y: screen.maxY - candidate.maxY,
+                                     width: candidate.width, height: candidate.height)
+                if !discord.contains(where: { $0.intersects(topLeft) }) {
+                    origin = candidate.origin
+                    break
+                }
+                x += 20
             }
-            x += 20
         }
         guard let origin else {
             writeInfo(["ok": false, "pid": getpid(), "error": "no free bottom-left space away from Discord"])

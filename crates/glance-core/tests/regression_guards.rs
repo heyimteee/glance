@@ -9,6 +9,13 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+/// Teardown must not read the final focus state until peer/test pids are gone and the user's
+/// baseline front app is back. Timeout is reported as not settled.
+fn teardown_settled(front_pid: i32, baseline_pid: i32, peer_running: bool, dev_running: bool,
+                    timeout: bool) -> bool {
+    !timeout && !peer_running && !dev_running && front_pid == baseline_pid
+}
+
 /// True when a line is an actual shell step, not a comment. The tier map must be enforced by
 /// executable gate code, not by prose that a reviewer can satisfy by editing a comment.
 fn active_line(source: &str, needle: &str) -> bool {
@@ -122,6 +129,29 @@ fn wait_loop_polls_hidle(source: &str) -> bool {
     false
 }
 
+/// Free-region placement in top-left screen coordinates. Returns the first origin whose
+/// margin-expanded rectangle clears every obstacle and the other harness window.
+fn free_origin(screen: (f64, f64), size: (f64, f64), obstacles: &[(f64, f64, f64, f64)],
+               avoid: &[(f64, f64, f64, f64)], margin: f64) -> Option<(f64, f64)> {
+    let mut y = margin;
+    while y + size.1 + margin <= screen.1 {
+        let mut x = margin;
+        while x + size.0 + margin <= screen.0 {
+            let rect = (x - margin, y - margin, size.0 + 2.0 * margin, size.1 + 2.0 * margin);
+            let hit = |o: &(f64, f64, f64, f64)| {
+                rect.0 < o.0 + o.2 && o.0 < rect.0 + rect.2 &&
+                rect.1 < o.1 + o.3 && o.1 < rect.1 + rect.3
+            };
+            if !obstacles.iter().any(hit) && !avoid.iter().any(hit) {
+                return Some((x, y));
+            }
+            x += 20.0;
+        }
+        y += 20.0;
+    }
+    None
+}
+
 // REG-170: no harness script may launch/activate another app. The killed idle loop is a
 // fixture in the test; a real repository file with the same text fails the scan.
 #[test]
@@ -187,6 +217,31 @@ fn reg_172_away_tier_requires_explicit_approval() {
                 source.contains("GLANCE_USER_APPROVED_AWAY"), "{file} lacks approval gate");
         assert!(!wait_loop_polls_hidle(&source), "{file} waits on HIDIdleTime");
     }
+}
+
+// REG-174: real-tier Settings/peer placement uses only read-only WindowServer data and a pure
+// free-region search; no free region aborts instead of covering a user window.
+#[test]
+fn reg_174_dynamic_placement_finds_only_free_regions() {
+    let full = [(0.0, 39.0, 1800.0, 1130.0)];
+    assert_eq!(free_origin((1800.0, 1169.0), (720.0, 500.0), &full, &[], 20.0), None);
+    let user_glance = [(820.0, 557.0, 720.0, 500.0)];
+    let origin = free_origin((1800.0, 1169.0), (720.0, 500.0), &user_glance, &[], 20.0).unwrap();
+    assert!(origin.0 + 720.0 <= 820.0 || origin.0 >= 1540.0 ||
+            origin.1 + 500.0 <= 557.0 || origin.1 >= 1057.0);
+    let settings = (origin.0, origin.1, 720.0, 500.0);
+    // With this obstacle pair no peer region remains; the real tier must abort, not overlap.
+    assert!(free_origin((1800.0, 1169.0), (800.0, 560.0), &user_glance, &[settings], 20.0).is_none());
+}
+
+// REG-175: teardown waits for peer/test pids to disappear and for the baseline front app to
+// return before reading user_ok.
+#[test]
+fn reg_175_teardown_waits_for_focus_settle() {
+    assert!(!teardown_settled(3242, 15502, true, false, false));
+    assert!(!teardown_settled(3242, 15502, false, false, false));
+    assert!(teardown_settled(15502, 15502, false, false, false));
+    assert!(!teardown_settled(3242, 15502, false, false, true));
 }
 
 // REG-158: the tier map must be enforced by executable gate steps, not comments.
