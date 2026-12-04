@@ -70,29 +70,29 @@ if pgrep -f "/Applications/Glance.app/Contents/MacOS/Glance" >/dev/null 2>&1; th
 fi
 "$HOME/dev/glance-v13/focusprobe" | tee -a "$LOG"
 
-stamp "1/7 visible routing oracle"
+stamp "1/9 visible routing oracle"
 python3 "$ROOT/scripts/vsession-visible-oracle.py" --user-approved-away "$APPROVAL" > "$OUT/oracle.txt" 2>&1 || {
     cat "$OUT/oracle.txt" | tee -a "$LOG"; exit 1; }
 tail -2 "$OUT/oracle.txt" | tee -a "$LOG"
 
-stamp "2/7 peer otherFront tie model"
+stamp "2/9 peer otherFront tie model"
 "$ROOT/tools/vsession/peer/build.sh" >/dev/null
 GLANCE_PEER_APP="$PEER" VSESSION_CTL="$V" VSESSION_FIXED="$FIXED" \
     python3 "$ROOT/scripts/vsession-peer-tie.py" --user-approved-away "$APPROVAL" > "$OUT/peer-tie.txt" 2>&1 || {
     cat "$OUT/peer-tie.txt" | tee -a "$LOG"; exit 1; }
 tail -2 "$OUT/peer-tie.txt" | tee -a "$LOG"
 
-stamp "3/7 visible reference vs hidden fidelity"
+stamp "3/9 visible reference vs hidden fidelity"
 "$ROOT/scripts/vsession-fidelity.sh" --user-approved-away "$APPROVAL" > "$OUT/fidelity.txt" 2>&1 || {
     cat "$OUT/fidelity.txt" | tee -a "$LOG"; exit 1; }
 tail -12 "$OUT/fidelity.txt" | tee -a "$LOG"
 
-stamp "4/7 hidden chained matrix (functional reference for the real runs)"
+stamp "4/9 hidden chained matrix (functional reference for the real runs)"
 "$S" chain --app "$FIXED" --activation-debug immediate --id "away-hidden-chain" \
     > "$OUT/hidden-chain.json" 2>&1 || true
 grep -E '"pass" :|"fail" :' "$OUT/hidden-chain.json" | tail -4 | tee -a "$LOG"
 
-stamp "5/7 real-cursor current build ($RUNS runs)"
+stamp "5/9 real-cursor current build ($RUNS runs)"
 GATE="$OUT/real-input-gate"
 xcrun swiftc -O "$ROOT/scripts/real_input_gate.swift" -o "$GATE" 2>"$OUT/swiftc.log"
 DATA="$OUT/current-data"; mkdir -p "$DATA"
@@ -125,7 +125,7 @@ if match.group(5) != "true" or match.group(6) != "true":
 print("CURRENT real-cursor cursor/user checks PASS")
 PY
 
-stamp "6/7 REG-154 real cold-open click on 453e07b"
+stamp "6/9 REG-154 real cold-open click on 453e07b"
 OLD_APP=${GLANCE_453E07B_APP:-}
 OLD_BID=${GLANCE_453E07B_BID:-com.heyimteee.glance.dev}
 if [ -z "$OLD_APP" ]; then
@@ -172,7 +172,7 @@ if [ "$REG154_RC" -ne 0 ]; then
     exit 1
 fi
 
-stamp "7/7 real-vs-virtual step comparison + perf/memory"
+stamp "7/9 real-vs-virtual step comparison + perf/memory"
 python3 - "$OUT" <<'PY'
 import json, re, sys
 from pathlib import Path
@@ -211,6 +211,37 @@ print(f"COMPARE {'PASS' if fail == 0 else 'FAIL'} steps_failed={fail}")
 raise SystemExit(0 if fail == 0 else 1)
 PY
 
+stamp "8/9 Settings perf: hidden vs visible (same build)"
+mkdir -p "$OUT/settings-hidden"
+HIDDEN_GATE_RC=0; VISIBLE_GATE_RC=0
+env GLANCE_GATE_APP="$FIXED" GLANCE_HIDDEN_APP="$FIXED" \
+    GLANCE_GATE_ARTIFACTS="$OUT/settings-hidden" \
+    GLANCE_GATE_OUT="$OUT/settings-hidden/gate.log" \
+    "$ROOT/scripts/gate-settings.sh" --hidden > "$OUT/settings-hidden.txt" 2>&1 || HIDDEN_GATE_RC=$?
+if [ "$HIDDEN_GATE_RC" -ne 0 ]; then
+    cat "$OUT/settings-hidden.txt" | tee -a "$LOG"
+    echo "ABORT: hidden Settings gate exited $HIDDEN_GATE_RC" | tee -a "$LOG"
+    exit 1
+fi
+tail -5 "$OUT/settings-hidden.txt" | tee -a "$LOG"
+env GLANCE_GATE_APP="$FIXED" GLANCE_GATE_OUT="$OUT/settings-visible.log" \
+    "$ROOT/scripts/gate-settings.sh" --user-approved-away "$APPROVAL" \
+    > "$OUT/settings-visible.txt" 2>&1 || VISIBLE_GATE_RC=$?
+if [ "$VISIBLE_GATE_RC" -ne 0 ]; then
+    cat "$OUT/settings-visible.txt" | tee -a "$LOG"
+    echo "ABORT: visible Settings gate exited $VISIBLE_GATE_RC" | tee -a "$LOG"
+    exit 1
+fi
+python3 "$ROOT/scripts/vsession-settings-compare.py" \
+    --visible "$OUT/settings-visible.log" \
+    --hidden "$OUT/settings-hidden/gate.log" \
+    --hidden-load "$OUT/settings-hidden/load.log" \
+    --hidden-summary "$OUT/settings-hidden/summary.json" \
+    --out "$OUT/settings-compare.json" | tee -a "$LOG" || {
+    echo "ABORT: visible-vs-hidden Settings comparison failed" | tee -a "$LOG"
+    exit 1
+}
+
 CURRENT_OK=0
 grep -q "REAL_SUMMARY" "$OUT/real-current.txt" && grep -q "front=" "$OUT/real-current.txt" && CURRENT_OK=1
 stamp "bundle done elapsed_ms=$(( $(now_ms) - START_MS ))"
@@ -227,4 +258,48 @@ END_FRONT_BUNDLE=$(printf '%s' "$END_FOCUS" | python3 -c 'import json,sys; print
     echo "ABORT: front baseline not restored: $START_FRONT_PID/$START_FRONT_BUNDLE -> $END_FRONT_PID/$END_FRONT_BUNDLE" | tee -a "$LOG"
     exit 1
 }
+stamp "9/9 one-time calibration record"
+python3 - "$OUT" "$BUILD_ID" <<'PY'
+import json, re, sys
+from pathlib import Path
+
+out = Path(sys.argv[1]); build = sys.argv[2]
+compare = json.loads((out / "settings-compare.json").read_text())
+hidden_text = (out / "hidden-chain.json").read_text(errors="ignore")
+at = hidden_text.find("\n{\n")
+chain = json.loads(hidden_text[at:]) if at >= 0 else {}
+checks = {}
+for scenario in chain.get("scenarios", []):
+    for check in scenario.get("checks", []):
+        checks[check.get("id")] = bool(check.get("ok"))
+real = (out / "real-current.txt").read_text(errors="ignore")
+m = re.search(r"REAL_SUMMARY runs=(\d+) key=(\d+) click=(\d+) row2=(\d+) row0=(\d+) "
+              r".*? tab=(\d+) esc=(\d+) gear=(\d+) menu=(\d+)", real)
+if not m:
+    raise SystemExit("calibration: missing REAL_SUMMARY")
+runs, key, click, row2, row0, tab, esc, gear, menu = map(int, m.groups())
+reg = (out / "real-reg154.txt").read_text(errors="ignore")
+rm = re.search(r"REAL_SUMMARY runs=(\d+).*? click=(\d+)", reg)
+reg_runs, reg_click = (int(rm.group(1)), int(rm.group(2))) if rm else (0, 0)
+flags = {
+    "real_cursor": True,
+    "hover_gear": checks.get("gear_opens_settings") and gear == runs,
+    "menu_settings": checks.get("menu_opens_settings") and menu == runs,
+    "tab_esc": checks.get("tab_moves_focus") and checks.get("esc_closes_settings") and tab == runs and esc == runs,
+    "sidebar_hover": checks.get("sidebar_hover_changes") and row2 == runs,
+    "reg154": reg_runs > 0 and reg_click < reg_runs,
+}
+evidence = {
+    "calibration": flags,
+    "settings": compare,
+    "reg154": {"runs": reg_runs, "cold_click_passed": reg_click,
+               "cold_click_failed": max(0, reg_runs - reg_click)},
+}
+(out / "calibration-evidence.json").write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n")
+print("CALIBRATION evidence " + " ".join(f"{k}={v}" for k, v in flags.items()))
+raise SystemExit(0 if all(flags.values()) else 1)
+PY
+python3 "$ROOT/scripts/vsession-calibration.py" write --root "$ROOT" \
+    --app-build "$BUILD_ID" --evidence "$OUT/calibration-evidence.json" | tee -a "$LOG"
+
 echo "away bundle artifacts: $OUT"

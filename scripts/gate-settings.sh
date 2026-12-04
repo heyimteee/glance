@@ -11,10 +11,13 @@
 # NSApplication.sendEvent -> NSWindow.sendEvent -> hit test -> acceptsFirstMouse -> control.
 # Activation itself is asserted separately (active + key before the click).
 set -euo pipefail
+HIDDEN=0
 APPROVAL=""
 ARGS=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --hidden)
+            HIDDEN=1; shift ;;
         --user-approved-away)
             [[ $# -ge 2 ]] || { echo "missing --user-approved-away token" >&2; exit 64; }
             APPROVAL="$2"; shift 2 ;;
@@ -26,15 +29,105 @@ if [[ ${#ARGS[@]} -gt 0 ]]; then
 else
     set --
 fi
-[[ -n "$APPROVAL" ]] || {
-    echo "ABORT: gate-settings is visible/real and requires --user-approved-away <token>" >&2
-    exit 64
-}
-export GLANCE_USER_APPROVED_AWAY="$APPROVAL"
-idle_ns=$(/usr/sbin/ioreg -c IOHIDSystem | sed -n 's/.*"HIDIdleTime" = \([0-9]*\).*/\1/p' | head -1)
-[[ -n "$idle_ns" && "$idle_ns" -ge 600000000000 ]] || {
-    echo "ABORT: HIDIdleTime < 600 s (visible/real tier)" >&2; exit 3; }
+if [[ "$HIDDEN" -eq 0 ]]; then
+    [[ -n "$APPROVAL" ]] || {
+        echo "ABORT: gate-settings is visible/real and requires --user-approved-away <token>" >&2
+        exit 64
+    }
+    export GLANCE_USER_APPROVED_AWAY="$APPROVAL"
+    idle_ns=$(/usr/sbin/ioreg -c IOHIDSystem | sed -n 's/.*"HIDIdleTime" = \([0-9]*\).*/\1/p' | head -1)
+    [[ -n "$idle_ns" && "$idle_ns" -ge 600000000000 ]] || {
+        echo "ABORT: HIDIdleTime < 600 s (visible/real tier)" >&2; exit 3; }
+fi
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# Hidden tier: the same Settings gate runs under the virtual session. It never activates or
+# shows anything; the repo peer is placed in the below-wallpaper band and the driver models
+# frontmost=peer. Load is sampled continuously so a contended run is reported, not hidden.
+if [[ "$HIDDEN" -eq 1 ]]; then
+    TMP=$(mktemp -d /tmp/opencode/vsession-gate-settings.XXXXXX)
+    OUT="${GLANCE_GATE_OUT:-$TMP/gate-settings.log}"
+    LOAD="$TMP/load.log"
+    STOP_LOAD="$TMP/stop-load"
+    PEER_OUT="$TMP/peer.json"
+    PEER_PID=""
+    LOAD_PID=""
+    CLEANED=0
+    cleanup_hidden() {
+        [[ "$CLEANED" -eq 1 ]] && return
+        CLEANED=1
+        touch "$STOP_LOAD" 2>/dev/null || true
+        [[ -n "$LOAD_PID" ]] && wait "$LOAD_PID" 2>/dev/null || true
+        "${VSESSION_CTL:-$ROOT/tools/vsession/build/vsessionctl}" stop >/dev/null 2>&1 || true
+        if [[ -n "$PEER_PID" ]]; then
+            kill "$PEER_PID" 2>/dev/null || true
+            wait "$PEER_PID" 2>/dev/null || true
+        fi
+    }
+    trap cleanup_hidden EXIT INT TERM
+    APP="${GLANCE_HIDDEN_APP:-$ROOT/dist/Glance.app}"
+    case "$APP" in /Applications/*) echo "refusing /Applications app" >&2; exit 64;; esac
+    [[ -d "$APP" ]] || { echo "missing hidden gate app: $APP" >&2; exit 1; }
+    BID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")
+    case "$BID" in com.heyimteee.glance.dev*) ;; *) echo "refusing non-dev bundle id: $BID" >&2; exit 64;; esac
+    V="${VSESSION_CTL:-$ROOT/tools/vsession/build/vsessionctl}"
+    PEER_APP="${GLANCE_PEER_APP:-$ROOT/tools/vsession/peer/dist/GlancePeer.app}"
+    PEER_BIN="$PEER_APP/Contents/MacOS/GlancePeer"
+    if [[ ! -x "$PEER_BIN" ]]; then
+        "$ROOT/tools/vsession/peer/build.sh" >/dev/null
+    fi
+    if [[ -s "$HOME/Library/Caches/glance-vsession/current" ]]; then
+        echo "ABORT: a current virtual session exists" >&2
+        exit 1
+    fi
+    "$PEER_BIN" --peer-out "$PEER_OUT" --peer-hidden >"$TMP/peer.log" 2>&1 &
+    PEER_PID=$!
+    for _ in $(seq 1 50); do
+        [[ -s "$PEER_OUT" ]] && break
+        sleep 0.1
+    done
+    PEER_BUNDLE=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PEER_APP/Contents/Info.plist")
+    if [[ ! -s "$PEER_OUT" ]] || ! python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get("ok") and d.get("hidden") else 1)' "$PEER_OUT"; then
+        echo "error: hidden peer did not start (see $TMP/peer.log)" >&2
+        exit 1
+    fi
+    echo "==> Hidden peer pid $(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["pid"])' "$PEER_OUT") bundle $PEER_BUNDLE"
+    FAST_ENV=()
+    if [[ -n "${GLANCE_GATE_FAST:-}" ]]; then FAST_ENV=(--env GLANCE_GATE_FAST=1); fi
+    QA_ENV=()
+    if [[ "${GLANCE_HIDDEN_NO_QA:-0}" == "1" ]]; then QA_ENV=(--env GLANCE_SETTINGS_QA_DIR=); fi
+    if [[ "${GLANCE_HIDDEN_NO_DIAG:-0}" == "1" ]]; then
+        QA_ENV+=(--env GLANCE_VSTATUS=0 --env GLANCE_VMONITORS=0 --env GLANCE_VCAPTURE=0)
+    fi
+    START=$("$V" start --app "$APP" --id gate-settings-hidden \
+        --env "GLANCE_GATE_PEER_BUNDLE=$PEER_BUNDLE" \
+        --env GLANCE_GATE_HIDDEN=1 ${FAST_ENV[@]+"${FAST_ENV[@]}"} ${QA_ENV[@]+"${QA_ENV[@]}"} \
+        --arg --glance-harness=gate-settings --arg --gate-out --arg "$OUT") || {
+        echo "error: hidden session failed to start" >&2; exit 1; }
+    APP_PID=$(printf '%s' "$START" | python3 -c 'import json,sys; print(json.load(sys.stdin)["session"]["pid"])')
+    RUN_DIR=$(printf '%s' "$START" | python3 -c 'import json,sys; print(json.load(sys.stdin)["session"]["runDir"])')
+    echo "==> Hidden gate pid $APP_PID run=$RUN_DIR"
+    python3 "$ROOT/scripts/vsession-load.py" --pid "$APP_PID" --out "$LOAD" --stop-file "$STOP_LOAD" &
+    LOAD_PID=$!
+    DEADLINE=$((SECONDS + 300))
+    while [[ "$SECONDS" -lt "$DEADLINE" ]]; do
+        grep -q "GATE done" "$OUT" 2>/dev/null && break
+        kill -0 "$APP_PID" 2>/dev/null || break
+        sleep 0.5
+    done
+    cleanup_hidden
+    [[ -f "$OUT" ]] || { echo "error: hidden gate wrote no log" >&2; exit 1; }
+    RC=0
+    python3 "$ROOT/scripts/vsession-gate-classify.py" --gate "$OUT" --load "$LOAD" --out "$TMP/summary.json" || RC=$?
+    if [[ -n "${GLANCE_GATE_ARTIFACTS:-}" ]]; then
+        mkdir -p "$GLANCE_GATE_ARTIFACTS"
+        cp "$OUT" "$LOAD" "$TMP/summary.json" "$GLANCE_GATE_ARTIFACTS/" 2>/dev/null || true
+    fi
+    echo
+    grep -E "GATE (PASS|FAIL|fail=|LOAD|frontmost|open_ms|switch |toggle |idle |memory_open|close[0-9]+_mb|graphics_max_mb)" "$OUT" | tail -40 || true
+    rm -rf "$TMP"
+    exit "$RC"
+fi
 # shellcheck source=scripts/data-root.sh
 source "${ROOT}/scripts/data-root.sh"
 glance_data_root_init glance-gate-settings
@@ -78,14 +171,23 @@ if [[ "${1:-}" == "--shell" ]]; then
     SHELL_ARG="--gate-shell=${2:-never}"
     shift 2
 fi
-APP_NAME="GlanceGate"
-BUNDLE_ID="com.heyimteee.glance.dev.gate"
-APP="${ROOT}/dist/${APP_NAME}.app"
 OUT="${GLANCE_GATE_OUT:-/tmp/glance-gate-settings.log}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/target}"
-
-echo "==> Building ${BUNDLE_ID}"
-GLANCE_BUNDLE_ID="${BUNDLE_ID}" GLANCE_APP_NAME="${APP_NAME}" "${ROOT}/scripts/bundle-macos.sh"
+if [[ -n "${GLANCE_GATE_APP:-}" ]]; then
+    APP="${GLANCE_GATE_APP}"
+    case "$APP" in /Applications/*) echo "refusing /Applications app" >&2; exit 64;; esac
+    [[ -d "$APP" ]] || { echo "missing gate app: $APP" >&2; exit 1; }
+    APP_NAME=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist")
+    BUNDLE_ID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")
+    case "$BUNDLE_ID" in com.heyimteee.glance.dev*) ;; *) echo "refusing non-dev bundle id: $BUNDLE_ID" >&2; exit 64;; esac
+    echo "==> Using fixed gate app ${APP} (${BUNDLE_ID})"
+else
+    APP_NAME="GlanceGate"
+    BUNDLE_ID="com.heyimteee.glance.dev.gate"
+    APP="${ROOT}/dist/${APP_NAME}.app"
+    echo "==> Building ${BUNDLE_ID}"
+    GLANCE_BUNDLE_ID="${BUNDLE_ID}" GLANCE_APP_NAME="${APP_NAME}" "${ROOT}/scripts/bundle-macos.sh"
+fi
 
 echo "==> Building and launching the repo-owned peer (other app)"
 PEER_APP="${ROOT}/tools/vsession/peer/dist/GlancePeer.app"

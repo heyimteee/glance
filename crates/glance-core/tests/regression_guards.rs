@@ -1386,3 +1386,91 @@ fn reg_181_real_gate_aborts_restore_before_exit() {
         "restore must find a peer whose pid was never recorded"
     );
 }
+
+/// A final release needs a matching one-time real-cursor calibration; missing or stale
+/// macOS-build/tool-hash records fail closed with "calibration required".
+// REG-182: see docs/regressions.md
+#[test]
+fn reg_182_final_requires_matching_calibration() {
+    let gate = read("scripts/verify-release-gate.sh");
+    assert!(
+        gate.contains("vsession-calibration.py") && gate.contains("calibration required"),
+        "final must call the calibration check and fail with calibration required"
+    );
+    assert!(
+        gate.contains("--hidden") && gate.contains("HIDDEN=1"),
+        "the hidden final path must exist (releases no longer need the user away)"
+    );
+    let calibration = read("scripts/vsession-calibration.py");
+    assert!(
+        calibration.contains("REQUIRED_CALIBRATION")
+            && calibration.contains("macos_build")
+            && calibration.contains("tool_hash")
+            && calibration.contains("no record"),
+        "the calibration record must bind macOS build and tool hash"
+    );
+    assert!(
+        workspace_root()
+            .join("tools/vsession/tests/test_calibration.py")
+            .is_file(),
+        "the stale build/hash record logic needs its headless test"
+    );
+}
+
+/// Hidden gate-settings records system load and labels contended numeric failures as
+/// load-flagged instead of silently passing or failing them.
+// REG-183: see docs/regressions.md
+#[test]
+fn reg_183_hidden_gate_flags_load() {
+    let gate = read("scripts/gate-settings.sh");
+    assert!(
+        gate.contains("--hidden")
+            && gate.contains("GLANCE_GATE_HIDDEN=1")
+            && gate.contains("vsession-load.py")
+            && gate.contains("vsession-gate-classify.py")
+            && gate.contains("--peer-hidden"),
+        "the hidden Settings gate needs load sampling, classification and a hidden peer"
+    );
+    let load = read("scripts/vsession-load.py");
+    assert!(
+        load.contains("GATE_LOAD_SUMMARY") && load.contains("other_cpu_pct"),
+        "load samples must record other-process CPU and a summary"
+    );
+    let classify = read("scripts/vsession-gate-classify.py");
+    assert!(
+        classify.contains("load_flagged") && classify.contains("structural"),
+        "the classifier must separate load-flagged numeric failures from structural failures"
+    );
+}
+
+/// Hidden Settings audit captures our own window by id and avoids displayIfNeeded; the
+/// activation canary peer has a below-wallpaper hidden mode.
+// REG-184: see docs/regressions.md
+#[test]
+fn reg_184_hidden_audit_uses_own_window_capture() {
+    let settings = read("crates/glance-macos/src/settings_window.rs");
+    assert!(
+        settings.contains("fn qa_capture_own")
+            && settings.contains("qa_capture_own(path: &str)")
+            && settings.contains("capture_window_id_png"),
+        "the hidden audit needs own-window capture by window id"
+    );
+    let audit = settings
+        .find("pub fn gate_layout_audit")
+        .map(|start| &settings[start..])
+        .expect("gate layout audit");
+    assert!(
+        audit.contains("if !hidden") && audit.contains("window.displayIfNeeded()"),
+        "hidden layout audit must not force a display"
+    );
+    let app = read("crates/glance-app/src/main.rs");
+    assert!(
+        app.contains("qa_capture_own") && app.contains("GLANCE_VHIDDEN"),
+        "the Settings gate must select own-window capture when hidden"
+    );
+    let peer = read("tools/vsession/peer/Sources/main.swift");
+    assert!(
+        peer.contains("--peer-hidden") && peer.contains("-2_147_483_643"),
+        "the hidden peer must sit in the below-wallpaper band"
+    );
+}

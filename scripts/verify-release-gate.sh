@@ -25,6 +25,7 @@ glance_data_root_init glance-release-gate
 APP_BIN="${GLANCE_APP_BIN:-${ROOT_DIR}/dist/Glance.app/Contents/MacOS/Glance}"
 VERBOSE=0
 REBUILD=0
+HIDDEN=0
 MODE=functional
 SOAK_MINUTES="${GLANCE_SOAK_MINUTES:-20}"
 APPROVAL=""
@@ -51,15 +52,16 @@ for arg in "$@"; do
     --soak-minutes=*) SOAK_MINUTES="${arg#--soak-minutes=}" ;;
     --verbose) VERBOSE=1 ;;
     --build) REBUILD=1 ;;
+    --hidden) HIDDEN=1 ;;
     *)
-      echo "usage: $0 [--functional|--final|--soak [--soak-minutes=N]] [--build] [--verbose]" >&2
+      echo "usage: $0 [--functional|--final|--soak [--soak-minutes=N]] [--hidden] [--build] [--verbose]" >&2
       exit 2
       ;;
   esac
 done
 
-if [[ "${MODE}" == "final" && -z "${APPROVAL}" ]]; then
-  echo "ABORT: --final requires --user-approved-away <token> (manual away tier)" >&2
+if [[ "${MODE}" == "final" && "${HIDDEN}" -eq 0 && -z "${APPROVAL}" ]]; then
+  echo "ABORT: visible --final requires --user-approved-away <token> (manual away tier)" >&2
   exit 64
 fi
 
@@ -70,6 +72,15 @@ fi
 
 echo "==> Regression ledger coverage"
 "${ROOT_DIR}/scripts/check-regressions.sh"
+
+# A final release needs the one-time real-cursor calibration for this macOS build and tool
+# version. The record is written only by the away bundle; hidden runs cannot create it.
+if [[ "${MODE}" == "final" ]]; then
+  if ! python3 "${ROOT_DIR}/scripts/vsession-calibration.py" check --root "${ROOT_DIR}"; then
+    echo "ABORT: calibration required (real-cursor calibration record missing or stale)" >&2
+    exit 65
+  fi
+fi
 
 # Tier steps (enforced by regression_guards.rs):
 #   headless            check-regressions.sh (cargo regression_guards)
@@ -234,23 +245,47 @@ if command -v caffeinate >/dev/null 2>&1; then
   caffeinate -di &
   CAFFEINATE_PID=$!
 fi
-trap '[[ -n "${CAFFEINATE_PID}" ]] && kill "${CAFFEINATE_PID}" 2>/dev/null || true; rm -f "${LOG_FILE}"; rm -rf "${FP_DIR}"; prune_rust_artifacts; glance_data_root_cleanup' EXIT
+HIDDEN_V=""
+HIDDEN_SESSION=0
+trap '[[ -n "${CAFFEINATE_PID}" ]] && kill "${CAFFEINATE_PID}" 2>/dev/null || true; [[ -n "${HIDDEN_V}" ]] && "${HIDDEN_V}" stop >/dev/null 2>&1 || true; [[ "${HIDDEN_SESSION}" -eq 0 ]] && rm -f "${LOG_FILE}"; rm -rf "${FP_DIR}"; prune_rust_artifacts; glance_data_root_cleanup' EXIT
 
 # Run Glance.app in automated gate mode, reading checkpoints live to run `/usr/bin/footprint`.
 # Background mode is explicit and also implied by GLANCE_RELEASE_GATE; `GLANCE_GATE_MODE`
 # selects functional evidence vs the final quiet-host certification.
 # Direct exec must measure the same allocator Finder/Login Item get from LSEnvironment.
 # An explicit MallocSpaceEfficient in the caller's environment wins.
-MallocSpaceEfficient="${MallocSpaceEfficient:-1}" \
-  GLANCE_BACKGROUND=1 GLANCE_RELEASE_GATE=1 GLANCE_GATE_MODE="${MODE}" GLANCE_GATE_HOLD_MS=1200 \
-  "${APP_BIN}" --glance-harness=release-gate >"${LOG_FILE}" 2>&1 &
-APP_PID=$!
+APP_PID=""
+if [[ "${HIDDEN}" -eq 1 ]]; then
+  HIDDEN_V="${ROOT_DIR}/tools/vsession/build/vsessionctl"
+  [[ -x "${HIDDEN_V}" ]] || { echo "error: missing ${HIDDEN_V}" >&2; exit 1; }
+  if [[ -s "${HOME}/Library/Caches/glance-vsession/current" ]]; then
+    echo "ABORT: a current virtual session exists" >&2
+    exit 1
+  fi
+  START=$(MallocSpaceEfficient="${MallocSpaceEfficient:-1}" "${HIDDEN_V}" start \
+    --app "${ROOT_DIR}/dist/Glance.app" --id release-gate-hidden \
+    --env GLANCE_BACKGROUND=1 --env GLANCE_RELEASE_GATE=1 \
+    --env "GLANCE_GATE_MODE=${MODE}" --env GLANCE_GATE_HOLD_MS=1200 \
+    --arg --glance-harness=release-gate) || {
+    echo "error: hidden release-gate session failed to start" >&2; exit 1; }
+  APP_PID=$(printf '%s' "${START}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["session"]["pid"])')
+  RUN_DIR=$(printf '%s' "${START}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["session"]["runDir"])')
+  LOG_FILE="${RUN_DIR}/app.log"
+  HIDDEN_SESSION=1
+  echo "==> Hidden release-gate pid ${APP_PID} run=${RUN_DIR}"
+else
+  MallocSpaceEfficient="${MallocSpaceEfficient:-1}" \
+    GLANCE_BACKGROUND=1 GLANCE_RELEASE_GATE=1 GLANCE_GATE_MODE="${MODE}" GLANCE_GATE_HOLD_MS=1200 \
+    "${APP_BIN}" --glance-harness=release-gate >"${LOG_FILE}" 2>&1 &
+  APP_PID=$!
+fi
 
 SAMPLED_STAGES=""
 PEAK_STAGES=""
 CHURN_FAST_SEEN=""
 CHURN_FAST_PIDS=""
-while kill -0 "${APP_PID}" 2>/dev/null; do
+SCAN_DEADLINE=$((SECONDS + 900))
+while kill -0 "${APP_PID}" 2>/dev/null && [[ "${SECONDS}" -lt "${SCAN_DEADLINE}" ]]; do
   if [[ -f "${LOG_FILE}" ]]; then
     while IFS= read -r line; do
       if [[ "${line}" == GATE_STAGE\ * ]]; then
@@ -305,8 +340,24 @@ for churn_pid in ${CHURN_FAST_PIDS}; do
 done
 
 set +e
-wait "${APP_PID}"
-GATE_EXIT=$?
+if [[ "${HIDDEN_SESSION}" -eq 1 ]]; then
+  for _ in $(seq 1 100); do
+    grep -q '^GATE_SUMMARY ' "${LOG_FILE}" 2>/dev/null && break
+    kill -0 "${APP_PID}" 2>/dev/null || break
+    sleep 0.1
+  done
+  sleep 0.5
+  "${HIDDEN_V}" stop >/dev/null 2>&1 || true
+  HIDDEN_V=""
+  if grep -q '^GATE_SUMMARY passed=true ' "${LOG_FILE}" 2>/dev/null; then
+    GATE_EXIT=0
+  else
+    GATE_EXIT=1
+  fi
+else
+  wait "${APP_PID}"
+  GATE_EXIT=$?
+fi
 set -e
 
 echo ""

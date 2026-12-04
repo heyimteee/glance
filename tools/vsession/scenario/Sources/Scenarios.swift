@@ -509,6 +509,20 @@ func scenarioHiddenFlow(_ runner: VSRunner) {
     let (expandedBelow, expandedBelowDetail) = runner.belowWallpaper()
     runner.check("expanded_notch_below_wallpaper", expandedBelow, expandedBelowDetail)
 
+    // Hidden interaction-audit capture: the expanded notch is captured by its own window id,
+    // never from screen pixels. The same capture runs again on the compact state after the
+    // pointer leaves at the end of this scenario.
+    let notchExpandedDir = URL(fileURLWithPath: runner.session.runDir)
+        .appendingPathComponent("capture-hidden/notch-expanded").path
+    let notchExpanded = (try? runner.driver.capture(notchExpandedDir)) ?? [:]
+    let notchExpandedCaptures = notchExpanded["captures"] as? [[String: Any]] ?? []
+    let notchExpandedOk = notchExpandedCaptures.contains {
+        (($0["ok"] as? NSNumber)?.boolValue ?? false) &&
+        (($0["width"] as? NSNumber)?.intValue ?? 0) > 0
+    }
+    runner.check("hidden_notch_expanded_captured", notchExpandedOk,
+                 ["captures": notchExpandedCaptures.count])
+
     let settings = runner.openSettingsViaGear()
     runner.check("gear_opens_settings", settings,
                  ["windows": runner.windows().map { $0.object }])
@@ -613,6 +627,17 @@ func scenarioHiddenFlow(_ runner: VSRunner) {
         }
     }
     _ = try? runner.driver.move(to: CGPoint(x: 900, y: 600), steps: 4)
+    runner.sleep(0.5)
+    let notchCollapsedDir = URL(fileURLWithPath: runner.session.runDir)
+        .appendingPathComponent("capture-hidden/notch-collapsed").path
+    let notchCollapsed = (try? runner.driver.capture(notchCollapsedDir)) ?? [:]
+    let notchCollapsedCaptures = notchCollapsed["captures"] as? [[String: Any]] ?? []
+    let notchCollapsedOk = notchCollapsedCaptures.contains {
+        (($0["ok"] as? NSNumber)?.boolValue ?? false) &&
+        (($0["width"] as? NSNumber)?.intValue ?? 0) > 0
+    }
+    runner.check("hidden_notch_collapsed_captured", notchCollapsedOk,
+                 ["captures": notchCollapsedCaptures.count])
 }
 
 func scenarioGearRightAfterWake(_ runner: VSRunner) {

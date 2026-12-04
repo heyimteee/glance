@@ -3817,6 +3817,23 @@ impl SettingsWindowController {
         views::capture_window_png(&window, path)
     }
 
+    /// Capture our own window through the window server by window id, with no
+    /// displayIfNeeded/cacheDisplay. Works below the wallpaper and cannot see another app.
+    fn qa_capture_own(&self, path: &str) -> bool {
+        let Some(window) = self
+            .ivars()
+            .ui
+            .borrow()
+            .as_ref()
+            .map(|ui| ui.window.clone())
+        else {
+            return false;
+        };
+        u32::try_from(window.windowNumber())
+            .ok()
+            .is_some_and(|id| views::capture_window_id_png(id, path))
+    }
+
     fn finish_menu_capture(&self) {
         let menu = self.ivars().qa_menu.borrow_mut().take();
         let path = self.ivars().qa_menu_path.borrow_mut().take();
@@ -4784,7 +4801,10 @@ pub fn gate_layout_audit(tag: &str, capture_path: Option<&str>) -> GateLayoutAud
         failures.push(format!("target8 layout={tag} no-content"));
         return GateLayoutAudit { failures, report };
     };
-    window.displayIfNeeded();
+    let hidden = std::env::var("GLANCE_VHIDDEN").ok().as_deref() == Some("1");
+    if !hidden {
+        window.displayIfNeeded();
+    }
     content.layoutSubtreeIfNeeded();
     let Some((page_scroll, bar_separator, detail, table)) = WINDOW.with(|slot| {
         let slot = slot.try_borrow().ok()?;
@@ -4935,7 +4955,13 @@ pub fn gate_layout_audit(tag: &str, capture_path: Option<&str>) -> GateLayoutAud
     }
 
     if let Some(path) = capture_path {
-        let captured = views::capture_window_png(&window, path);
+        let captured = if hidden {
+            u32::try_from(window.windowNumber())
+                .ok()
+                .is_some_and(|id| views::capture_window_id_png(id, path))
+        } else {
+            views::capture_window_png(&window, path)
+        };
         report.push_str(&format!(" capture={path} captured={captured}"));
         if !captured {
             failures.push(format!("target8 layout={tag} capture_failed={path}"));
@@ -5379,6 +5405,12 @@ pub fn qa_capture(path: &str) -> bool {
     controller.is_some_and(|controller| controller.qa_capture(path))
 }
 
+/// QA-only: capture our own window by id (hidden-safe, no forced redraw).
+pub fn qa_capture_own(path: &str) -> bool {
+    let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
+    controller.is_some_and(|controller| controller.qa_capture_own(path))
+}
+
 /// QA-only: open the real display popup menu, capture the menu window, then dismiss it.
 pub fn qa_open_display_menu_and_capture(path: &str) -> bool {
     let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
@@ -5547,7 +5579,10 @@ pub fn qa_hit_test_control(id: &str) -> String {
     };
     // The control's window rect is only meaningful after the scroll/layout pass from
     // qa_scroll_control_into_view has been applied.
-    window.displayIfNeeded();
+    let hidden = std::env::var("GLANCE_VHIDDEN").ok().as_deref() == Some("1");
+    if !hidden {
+        window.displayIfNeeded();
+    }
     content.layoutSubtreeIfNeeded();
     // SAFETY: the control is live; convertRect/bounds are ordinary geometry reads.
     let rect: objc2_foundation::NSRect = unsafe {

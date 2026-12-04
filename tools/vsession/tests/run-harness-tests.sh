@@ -30,6 +30,7 @@ run safety_attribution sh "$ROOT/tools/vsession/tests/test_safety_attribution.sh
 run away_approval sh "$ROOT/tools/vsession/tests/test_away_approval.sh"
 run cursor_authority sh "$ROOT/tools/vsession/tests/test_cursor_authority.sh"
 run hidden_top_strip sh "$ROOT/tools/vsession/tests/test_hidden_top_strip.sh"
+run calibration python3 "$ROOT/tools/vsession/tests/test_calibration.py"
 run pixel_route sh -c 'cc -std=c11 -Wall -Wextra -Werror -O2 -I"$ROOT/tools/vsession/dylib/include" -o "$TMP/test_pixel_route" "$ROOT/tools/vsession/dylib/src/vp_route.c" "$ROOT/tools/vsession/tests/test_pixel_route.c" && "$TMP/test_pixel_route"'
 run monitor_wrapper sh "$ROOT/tools/vsession/tests/test_monitor_wrapper.sh"
 run scenario_paths sh "$ROOT/tools/vsession/tests/test_scenario_paths.sh"

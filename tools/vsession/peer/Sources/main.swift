@@ -6,6 +6,7 @@ import Foundation
 // its pid/frame to --peer-out, and is terminated by exact pid by the caller.
 
 let args = CommandLine.arguments
+let peerHidden = args.contains("--peer-hidden")
 func arg(_ key: String) -> String? {
     guard let index = args.firstIndex(of: key), index + 1 < args.count else { return nil }
     return args[index + 1]
@@ -52,6 +53,11 @@ final class PeerDelegate: NSObject, NSApplicationDelegate {
             let parts = requested.split(separator: ",").compactMap { Double($0) }
             if parts.count == 2 { origin = CGPoint(x: parts[0], y: parts[1]) }
         }
+        if origin == nil && peerHidden {
+            // Hidden peers sit below the wallpaper; placement is invisible and must not depend
+            // on whatever user windows currently cover the bottom row.
+            origin = CGPoint(x: screen.minX + 40, y: screen.minY + 40)
+        }
         if origin == nil {
             // The no-argument fallback keeps the old bottom-row Discord-safe placement.
             let maxX = screen.maxX - size.width - 40
@@ -78,11 +84,19 @@ final class PeerDelegate: NSObject, NSApplicationDelegate {
                               styleMask: [.titled, .closable],
                               backing: .buffered, defer: false)
         window.title = "Glance Peer"
-        window.level = .normal
+        // Hidden peer: the normal window sits in the same below-wallpaper band as the
+        // virtual-session windows, so it can be the virtual front without touching the user.
+        window.level = NSWindow.Level(rawValue: peerHidden ? -2_147_483_643 : 0)
         window.isReleasedWhenClosed = false
-        window.makeKeyAndOrderFront(nil)
+        if peerHidden {
+            window.orderFrontRegardless()
+        } else {
+            window.makeKeyAndOrderFront(nil)
+        }
         self.window = window
-        NSApp.activate(ignoringOtherApps: true)
+        if !peerHidden {
+            NSApp.activate(ignoringOtherApps: true)
+        }
         writeInfo([
             "ok": true,
             "pid": getpid(),
@@ -93,6 +107,7 @@ final class PeerDelegate: NSObject, NSApplicationDelegate {
                           size.width, size.height],
             "screen_height": screen.height,
             "discord_windows": discord.count,
+            "hidden": peerHidden,
         ])
     }
 
@@ -104,5 +119,5 @@ final class PeerDelegate: NSObject, NSApplicationDelegate {
 let app = NSApplication.shared
 let delegate = PeerDelegate()
 app.delegate = delegate
-app.setActivationPolicy(.regular)
+app.setActivationPolicy(peerHidden ? .accessory : .regular)
 app.run()

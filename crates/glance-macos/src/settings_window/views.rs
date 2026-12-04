@@ -2451,16 +2451,20 @@ pub fn top_owned_window_id(pid: i32) -> Option<u32> {
 /// QA-only: capture an on-screen rectangle (the Settings window plus its open menu).
 #[allow(deprecated)]
 pub fn capture_screen_rect_png(rect: objc2_core_foundation::CGRect, path: &str) -> bool {
-    use objc2_core_graphics::{CGWindowImageOption, CGWindowListCreateImage, CGWindowListOption};
-    let Some(image) = CGWindowListCreateImage(
-        rect,
-        CGWindowListOption::OptionOnScreenOnly,
-        objc2_core_graphics::kCGNullWindowID,
-        CGWindowImageOption::BoundsIgnoreFraming | CGWindowImageOption::BestResolution,
-    ) else {
-        return false;
-    };
-    write_image_png(&image, path)
+    objc2::rc::autoreleasepool(|_pool| {
+        use objc2_core_graphics::{
+            CGWindowImageOption, CGWindowListCreateImage, CGWindowListOption,
+        };
+        let Some(image) = CGWindowListCreateImage(
+            rect,
+            CGWindowListOption::OptionOnScreenOnly,
+            objc2_core_graphics::kCGNullWindowID,
+            CGWindowImageOption::BoundsIgnoreFraming | CGWindowImageOption::BestResolution,
+        ) else {
+            return false;
+        };
+        write_image_png(&image, path)
+    })
 }
 
 /// QA-only: capture the union of several on-screen windows (Settings + its open menu).
@@ -2492,17 +2496,21 @@ pub fn capture_windows_png(window_ids: &[u32], path: &str) -> bool {
 /// QA-only: capture one on-screen window (such as an open `NSMenu`) by window number.
 #[allow(deprecated)]
 pub fn capture_window_id_png(window_id: u32, path: &str) -> bool {
-    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-    use objc2_core_graphics::{CGWindowImageOption, CGWindowListCreateImage, CGWindowListOption};
-    let Some(image) = CGWindowListCreateImage(
-        CGRect::new(CGPoint::ZERO, CGSize::ZERO),
-        CGWindowListOption::OptionIncludingWindow,
-        window_id,
-        CGWindowImageOption::BoundsIgnoreFraming | CGWindowImageOption::BestResolution,
-    ) else {
-        return false;
-    };
-    write_image_png(&image, path)
+    objc2::rc::autoreleasepool(|_pool| {
+        use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+        use objc2_core_graphics::{
+            CGWindowImageOption, CGWindowListCreateImage, CGWindowListOption,
+        };
+        let Some(image) = CGWindowListCreateImage(
+            CGRect::new(CGPoint::ZERO, CGSize::ZERO),
+            CGWindowListOption::OptionIncludingWindow,
+            window_id,
+            CGWindowImageOption::BoundsIgnoreFraming | CGWindowImageOption::BestResolution,
+        ) else {
+            return false;
+        };
+        write_image_png(&image, path)
+    })
 }
 
 fn write_image_png(image: &objc2_core_graphics::CGImage, path: &str) -> bool {

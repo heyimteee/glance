@@ -6070,11 +6070,24 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             std::thread::sleep(Duration::from_secs(6));
             let fast = std::env::var_os("GLANCE_GATE_FAST").is_some();
             let wait_secs = |secs: u64| if fast { secs.min(2) } else { secs };
+            let hidden = std::env::var("GLANCE_VHIDDEN").ok().as_deref() == Some("1")
+                || std::env::var("GLANCE_GATE_HIDDEN").ok().as_deref() == Some("1");
             let peer_bundle = gate_peer_bundle();
             let activate_peer = peer_bundle.clone();
+            if hidden {
+                // Hidden mode never activates another app for real. Force this app's virtual
+                // focus active, then model the peer handoff so target 1 measures virtual focus
+                // instead of the user's real frontmost app.
+                main(Box::new(|| {
+                    let _ = glance_macos::focus::activate_settings_app();
+                }));
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            let (peer_tx, peer_rx) = mpsc::channel();
             main(Box::new(move || {
-                glance_macos::focus::activate_bundle(&activate_peer);
+                let _ = peer_tx.send(glance_macos::focus::activate_bundle(&activate_peer));
             }));
+            let peer_activated = peer_rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false);
             std::thread::sleep(Duration::from_millis(400));
             let (front_tx, front_rx) = mpsc::channel();
             glance_macos::settings_window::qa_schedule_main(move || {
@@ -6084,8 +6097,19 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             let (frontmost, active) = front_rx
                 .recv_timeout(Duration::from_secs(10))
                 .unwrap_or_default();
-            log(format!("GATE frontmost={frontmost} active={active} peer={peer_bundle}"));
-            let frontmost_ok = frontmost.contains(&peer_bundle);
+            log(format!(
+                "GATE frontmost={frontmost} active={active} peer={peer_bundle} hidden={hidden} peer_activated={peer_activated}"
+            ));
+            let frontmost_ok = if hidden {
+                peer_activated
+            } else {
+                frontmost.contains(&peer_bundle)
+            };
+            if hidden {
+                log(String::from(
+                    "GATE load=hidden virtual_focus=true real_activation=false",
+                ));
+            }
             if !frontmost_ok {
                 log(String::from(
                     "GATE warn=frontmost-is-not-peer; activation is measured against whatever is frontmost",
@@ -6535,8 +6559,12 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 let _ = glance_macos::settings_window::qa_scroll_control_into_view("motion-preview");
             }));
             std::thread::sleep(Duration::from_millis(1000));
-            main(Box::new(|| {
-                let _ = glance_macos::settings_window::qa_capture("/tmp/glance-toggle.png");
+            main(Box::new(move || {
+                let _ = if hidden {
+                    glance_macos::settings_window::qa_capture_own("/tmp/glance-toggle.png")
+                } else {
+                    glance_macos::settings_window::qa_capture("/tmp/glance-toggle.png")
+                };
             }));
             let (hit_tx, hit_rx) = mpsc::channel();
             glance_macos::settings_window::qa_schedule_main(move || {
