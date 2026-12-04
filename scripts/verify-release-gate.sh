@@ -93,6 +93,10 @@ if [[ "${MODE}" == "final" ]]; then
     echo "ABORT: focus-ring code missing from the certified binary (stale build)" >&2
     exit 66
   fi
+  if ! strings "${APP_BIN}" | grep -q "makeFirstResponder:"; then
+    echo "ABORT: makeFirstResponder focus override missing from the certified binary" >&2
+    exit 66
+  fi
   if ! python3 "${ROOT_DIR}/scripts/vsession-app-identity.py" \
       --dev-app "${APP_DIR}" --prod-app "${PROD_APP}" \
       --out "/tmp/opencode/glance-app-identity.json"; then
