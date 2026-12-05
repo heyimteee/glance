@@ -33,6 +33,7 @@ if [[ ${#ARGS[@]} -gt 0 ]]; then
 else
     set --
 fi
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [[ "$HIDDEN" -eq 0 ]]; then
     [[ -n "$APPROVAL" ]] || {
         echo "ABORT: gate-settings is visible/real and requires --user-approved-away <token>" >&2
@@ -41,19 +42,15 @@ if [[ "$HIDDEN" -eq 0 ]]; then
     export GLANCE_USER_APPROVED_AWAY="$APPROVAL"
     case "$IDLE_FLOOR_SEC" in ''|*[!0-9]*) echo "invalid --idle-floor" >&2; exit 64 ;; esac
     [[ "$IDLE_FLOOR_SEC" -ge 180 ]] || { echo "idle floor below the approved 180 s" >&2; exit 64; }
-    floor_ns=$((IDLE_FLOOR_SEC * 1000000000))
-    # The away bundle runs this gate after real HID events; wait for the approved quiet floor
-    # instead of requiring the standalone 600 s default.
-    deadline=$((SECONDS + IDLE_FLOOR_SEC + 120))
-    while :; do
-        idle_ns=$(/usr/sbin/ioreg -c IOHIDSystem | sed -n 's/.*"HIDIdleTime" *= *\([0-9]*\).*/\1/p' | head -1)
-        [[ -n "$idle_ns" && "$idle_ns" -ge "$floor_ns" ]] && break
-        [[ "$SECONDS" -ge "$deadline" ]] && {
-            echo "ABORT: HIDIdleTime < ${IDLE_FLOOR_SEC} s (visible/real tier)" >&2; exit 3; }
-        sleep 2
-    done
+    # HIDIdleTime is reset by our own synthetic events. The listen-only tap counts only
+    # untagged/foreign input, so wait for a genuine user-quiet window.
+    DETECT="$ROOT/tools/vsession/user-input/build/user-input-detect"
+    [[ -x "$DETECT" ]] || "$ROOT/tools/vsession/user-input/build.sh" >/dev/null
+    "$DETECT" --seconds "$IDLE_FLOOR_SEC" || {
+        echo "ABORT: real user input during the ${IDLE_FLOOR_SEC}s quiet window" >&2
+        exit 3
+    }
 fi
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # Hidden tier: the same Settings gate runs under the virtual session. It never activates or
 # shows anything; the repo peer is placed in the below-wallpaper band and the driver models

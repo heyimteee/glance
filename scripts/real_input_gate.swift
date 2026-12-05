@@ -15,6 +15,8 @@ import Foundation
 
 let screenHeight = NSScreen.screens.first?.frame.height ?? 1169
 let screenWidth = NSScreen.screens.first?.frame.width ?? 1800
+// Marks every HID event this gate posts so the listen-only user-input detector ignores it.
+let harnessEventTag: Int64 = 0x474C4E48
 
 typealias SkyMainCID = @convention(c) () -> Int32
 typealias SkyFindWindow = @convention(c) (Int32, Int32, Int32, Int32,
@@ -186,6 +188,7 @@ func postMouse(_ type: CGEventType, at point: CGPoint) {
     // notch edge monitor; clicks keep the HID source.
     let source: CGEventSource? = type == .mouseMoved ? nil : CGEventSource(stateID: .hidSystemState)
     guard let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: quartz(point), mouseButton: .left) else { return }
+    event.setIntegerValueField(.eventSourceUserData, value: harnessEventTag)
     if type != .mouseMoved {
         event.setIntegerValueField(.mouseEventClickState, value: 1)
     }
@@ -204,8 +207,11 @@ func click(_ point: CGPoint) {
 
 func quartzMove(_ point: CGPoint) {
     abortIfUserWindow(point, "quartzMove", click: false)
-    CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left)?
-        .post(tap: .cghidEventTap)
+    if let event = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+                           mouseCursorPosition: point, mouseButton: .left) {
+        event.setIntegerValueField(.eventSourceUserData, value: harnessEventTag)
+        event.post(tap: .cghidEventTap)
+    }
     expectedCursor = point
     sleepMs(90)
 }
@@ -213,11 +219,17 @@ func quartzMove(_ point: CGPoint) {
 func quartzClick(_ point: CGPoint) {
     quartzMove(point)
     sleepMs(40)
-    CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left)?
-        .post(tap: .cghidEventTap)
+    if let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
+                          mouseCursorPosition: point, mouseButton: .left) {
+        down.setIntegerValueField(.eventSourceUserData, value: harnessEventTag)
+        down.post(tap: .cghidEventTap)
+    }
     sleepMs(70)
-    CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)?
-        .post(tap: .cghidEventTap)
+    if let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp,
+                        mouseCursorPosition: point, mouseButton: .left) {
+        up.setIntegerValueField(.eventSourceUserData, value: harnessEventTag)
+        up.post(tap: .cghidEventTap)
+    }
     sleepMs(160)
 }
 
@@ -225,11 +237,13 @@ func key(_ code: CGKeyCode, flags: CGEventFlags = []) {
     let source = CGEventSource(stateID: .hidSystemState)
     if let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true) {
         down.flags = flags
+        down.setIntegerValueField(.eventSourceUserData, value: harnessEventTag)
         down.post(tap: .cghidEventTap)
     }
     sleepMs(35)
     if let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false) {
         up.flags = flags
+        up.setIntegerValueField(.eventSourceUserData, value: harnessEventTag)
         up.post(tap: .cghidEventTap)
     }
     sleepMs(70)
@@ -550,7 +564,11 @@ func restore() {
     if ProcessInfo.processInfo.environment["GLANCE_REAL_INPUT_ABOVE_USER"] == "1" {
         CGWarpMouseCursorPosition(cursor)
     } else {
-        CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: cursor, mouseButton: .left)?.post(tap: .cghidEventTap)
+        if let event = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+                               mouseCursorPosition: cursor, mouseButton: .left) {
+            event.setIntegerValueField(.eventSourceUserData, value: harnessEventTag)
+            event.post(tap: .cghidEventTap)
+        }
     }
     sleepMs(400)
     let nowCursor = CGEvent(source: nil)?.location ?? .zero
@@ -937,6 +955,7 @@ func scrollSettingsPage(targets: Targets) {
     let source = CGEventSource(stateID: .hidSystemState)
     if let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 1, wheel1: -800, wheel2: 0, wheel3: 0) {
         event.location = quartz(point)
+        event.setIntegerValueField(.eventSourceUserData, value: harnessEventTag)
         event.post(tap: .cghidEventTap)
     }
     sleepMs(300)

@@ -12,8 +12,9 @@ mkdir -p "$OUT"
 "$ROOT/tools/vsession/dylib/build.sh" >/dev/null 2>&1 || { echo "dylib build failed" >&2; exit 1; }
 "$ROOT/tools/vsession/ctl/build.sh" >/dev/null 2>&1 || { echo "ctl build failed" >&2; exit 1; }
 "$ROOT/tools/vsession/scenario/build.sh" >/dev/null 2>&1 || { echo "scenario build failed" >&2; exit 1; }
+"$ROOT/tools/vsession/user-input/build.sh" >/dev/null 2>&1 || { echo "user-input detector build failed" >&2; exit 1; }
 cp "$ROOT/tools/vsession/dylib/build/vpointer.dylib" "$ROOT/tools/vsession/build/vpointer.dylib" 2>/dev/null || true
-idle() { /usr/sbin/ioreg -c IOHIDSystem | sed -n 's/.*"HIDIdleTime" *= *\([0-9]*\).*/\1/p' | head -1; }
+DETECT="$ROOT/tools/vsession/user-input/build/user-input-detect"
 relaunch() { open /Applications/Glance.app >/dev/null 2>&1 || true; sleep 1; }
 quit_user_glance() {
   local pid
@@ -28,13 +29,14 @@ DEADLINE=$((SECONDS + 3600)); attempt=0
 while [ "$SECONDS" -lt "$DEADLINE" ]; do
   attempt=$((attempt + 1))
   quit_user_glance
-  for _ in $(seq 1 180); do
-    [ "$(idle)" -ge 180000000000 ] && break
+  if ! "$DETECT" --seconds 180; then
+    relaunch
+    echo "attempt $attempt: real input during the 180 s quiet window" >> "$OUT/progress.txt"
     sleep 5
-  done
-  [ "$(idle)" -ge 180000000000 ] || { relaunch; echo "attempt $attempt: no quiet window" >> "$OUT/progress.txt"; continue; }
-  echo "attempt $attempt start $(date '+%H:%M:%S') idle=$(idle)" >> "$OUT/progress.txt"
-  VSESSION_FIXED="$APP" GLANCE_AWAY_ALLOW_PRODUCTION_GLANCE=1 \
+    continue
+  fi
+  echo "attempt $attempt start $(date '+%H:%M:%S') quiet=180" >> "$OUT/progress.txt"
+  VSESSION_FIXED="$APP" GLANCE_AWAY_ALLOW_PRODUCTION_GLANCE=1 GLANCE_WRAPPER_QUIET=1 \
     GLANCE_453E07B_APP="${GLANCE_453E07B_APP:-$HOME/dev/glance-v13/e2e-pre/dist/GlanceE2EPre.app}" \
     GLANCE_453E07B_BID="${GLANCE_453E07B_BID:-com.heyimteee.glance.dev.e2epre}" \
     GLANCE_453E07B_COMMIT="${GLANCE_453E07B_COMMIT:-453e07b}" \
