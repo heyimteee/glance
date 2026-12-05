@@ -62,7 +62,7 @@ same memory ceilings.
 
 ### Release
 
-- Final gate: `<<GATE NUMBERS>>`
-- `Glance-v1.3.3-arm64.dmg`, SHA-256 `<<DMG SHA256>>`
+- Final gate: `hidden gate PASS (expected canaries only), soak 10 runs/420 checks/0 flakes; calibration 26B131-b214bc39 on app code 2add7599 (visible oracle 225/0, real-cursor 10/10, REG-154 confirmation 6/6); visible Settings memory 26.22 MB open / 22.72 MB closed, graphics 0.00 MB; idle CPU 0.099/0.092/0.180 %`
+- `Glance-v1.3.3-arm64.dmg`, SHA-256 `6a23ffe1d2bbaacc9fbc2908fce23ebae2afdbfff1a44c077929305cbc9e698e`
 
 Earlier releases are summarised in the [README roadmap](./README.md#roadmap).
