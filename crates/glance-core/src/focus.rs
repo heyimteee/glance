@@ -202,3 +202,41 @@ mod tests {
         assert_eq!(FrontmostApp::new(7, None).bundle_id(), None);
     }
 }
+
+/// Focus ring inside a view's own bounds.
+///
+/// AppKit clips `drawRect:` to the dirty rect, and the QA path invalidates only `bounds`.
+/// Drawing a ring at a negative origin therefore loses it; the ring must be inset so it is
+/// painted both on screen and by the own-window capture. `inset` is clamped so tiny controls
+/// still get a positive ring.
+pub fn inset_focus_ring(
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    inset: f64,
+) -> (f64, f64, f64, f64) {
+    let inset = inset.min(width / 3.0).min(height / 3.0).max(0.0);
+    (
+        x + inset,
+        y + inset,
+        (width - 2.0 * inset).max(0.0),
+        (height - 2.0 * inset).max(0.0),
+    )
+}
+
+#[cfg(test)]
+mod focus_ring_tests {
+    use super::inset_focus_ring;
+
+    #[test]
+    fn focus_ring_stays_inside_the_view_bounds() {
+        for (w, h) in [(38.0, 22.0), (120.0, 30.0), (8.0, 8.0)] {
+            let (x, y, rw, rh) = inset_focus_ring(10.0, 20.0, w, h, 2.0);
+            assert!(x >= 10.0 && y >= 20.0);
+            assert!(x + rw <= 10.0 + w + 1e-9);
+            assert!(y + rh <= 20.0 + h + 1e-9);
+            assert!(rw > 0.0 && rh > 0.0);
+        }
+    }
+}

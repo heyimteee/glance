@@ -10,6 +10,7 @@
 //! 4. Missing-file share invocation fails fast with `PlatformEvent::ShareFailed` and leaves
 //!    zero lingering active sessions or handles.
 
+// REG-114, REG-130: see docs/regressions.md
 #[cfg(target_os = "macos")]
 fn main() {
     use std::fs;

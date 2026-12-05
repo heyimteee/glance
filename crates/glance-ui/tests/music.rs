@@ -248,6 +248,7 @@ fn compact_music_pill_renders_bounded_art_and_3bar_live_spectrum_inside_concave_
     );
 }
 
+// REG-006: see docs/regressions.md
 #[test]
 fn compact_time_omits_duration_when_the_track_duration_is_unknown() {
     let (mut rt, _commands) = make_runtime();
@@ -442,6 +443,7 @@ fn paused_player_has_zero_timers_and_deep_dormant_trims_reused_artwork_slot() {
     );
 }
 
+// REG-001: see docs/regressions.md
 #[test]
 fn compact_native_labels_tick_once_per_displayed_second_without_a_rune_burst() {
     let (mut rt, log) = make_runtime_with_native(true);
@@ -562,6 +564,7 @@ fn compact_native_paused_freezes_time_and_stops_the_synth() {
     assert_eq!(rt.state.next_media_time_deadline(), None);
 }
 
+// REG-009: see docs/regressions.md
 #[test]
 fn compact_native_late_wake_shows_the_current_clock() {
     let (mut rt, log) = make_runtime_with_native(true);
@@ -630,6 +633,7 @@ fn compact_native_double_speed_ticks_twice_per_second() {
     );
 }
 
+// REG-009: see docs/regressions.md
 #[test]
 fn compact_native_synth_stays_static_under_reduce_motion() {
     let (mut rt, log) = make_runtime_with_native(true);
@@ -664,6 +668,7 @@ fn compact_native_synth_stays_static_under_reduce_motion() {
     assert!(playing && animate);
 }
 
+// REG-131: see docs/regressions.md
 #[test]
 fn compact_native_layers_detach_on_expand_and_dormant_and_reattach_on_collapse() {
     let (mut rt, log) = make_runtime_with_native(true);
@@ -836,6 +841,7 @@ fn reduce_motion_turned_on_mid_burst_shortens_the_running_spectrum_next_frame() 
     );
 }
 
+// REG-127: see docs/regressions.md
 #[test]
 fn reduce_motion_does_not_arm_the_full_spectrum_burst() {
     let (mut rt, _commands) = make_runtime();
@@ -951,6 +957,89 @@ fn compact_and_expanded_music_use_real_source_labels() {
     step_seconds(&mut rt, 0.8);
     assert_eq!(rt.state.machine().phase(), NotchPhase::ExpandedNotch);
     assert_eq!(element_text(&rt, KEY_MUSIC_SOURCE_LABEL), "Helium");
+}
+
+#[test]
+fn a_no_artist_browser_video_shows_its_source_instead_of_an_empty_line() {
+    let (mut rt, log) = make_runtime_with_native(true);
+    let video = MediaTrack {
+        provider: MediaProvider::MediaRemote,
+        source_bundle_id: Some("com.google.Chrome".into()),
+        source_label: "Google Chrome".into(),
+        track_id: "sys:com.google.Chrome:Netflix|".into(),
+        title: "Netflix".into(),
+        artist: String::new(),
+        album: String::new(),
+        duration_secs: 8_683.966_958,
+        position_secs: 1_470.18,
+        position_timestamp_secs: 0.0,
+        position_known: true,
+        playback_state: PlaybackState::Playing,
+        playback_rate: 1.0,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        artwork_key: None,
+    };
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(video), tx);
+    });
+    step_seconds(&mut rt, 0.4);
+
+    assert_eq!(rt.state.machine().phase(), NotchPhase::CompactPill);
+    assert_eq!(element_text(&rt, KEY_COMPACT_TITLE), "Netflix");
+    assert_eq!(
+        element_text(&rt, KEY_COMPACT_ARTIST),
+        "Google Chrome",
+        "a track without an artist must show its source, not an empty line"
+    );
+    let compact = native_updates(&log)
+        .into_iter()
+        .rev()
+        .find_map(|update| match update {
+            MediaTimeUpdate::ShowCompact { frame, .. } => Some(frame),
+            _ => None,
+        })
+        .expect("compact native frame");
+    assert_eq!(compact.elapsed_text, "24:30");
+    assert_eq!(compact.duration_text, "2:24:43");
+
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::NotchClicked, tx);
+    });
+    step_seconds(&mut rt, 0.9);
+    assert_eq!(rt.state.machine().phase(), NotchPhase::ExpandedNotch);
+    assert_eq!(element_text(&rt, KEY_MUSIC_META_SUBTITLE), "Google Chrome");
+    assert_eq!(element_text(&rt, KEY_MUSIC_SOURCE_LABEL), "Google Chrome");
+    let (_, frame) = last_native_show(&log).expect("expanded native frame");
+    assert_eq!(frame.elapsed_text, "24:31");
+    assert!(frame.duration_known);
+    assert_eq!(frame.duration_text, "2:24:43");
+}
+
+#[test]
+fn a_live_stream_without_a_duration_never_shows_a_fabricated_zero() {
+    let (mut rt, log) = make_runtime_with_native(true);
+    let mut live = sample_track(PlaybackState::Playing);
+    live.track_id = "twitch-live".into();
+    live.title = "Live from the studio".into();
+    live.duration_secs = 0.0;
+    live.position_secs = 1_470.0;
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(live), tx);
+        let _ = state.dispatch(PlatformEvent::NotchClicked, tx);
+    });
+    step_seconds(&mut rt, 0.9);
+
+    let (_, frame) = last_native_show(&log).expect("expanded native frame");
+    assert!(
+        !frame.duration_known,
+        "a live stream has no duration; the frame must report it unknown"
+    );
+    assert_eq!(
+        frame.duration_text,
+        glance_core::media_time::UNKNOWN_MEDIA_TIME_TEXT,
+        "a live stream has no duration; the seek row must not read 0:00"
+    );
 }
 
 #[test]
@@ -1121,6 +1210,7 @@ fn native_show_count(log: &NativeLog) -> usize {
         .count()
 }
 
+// REG-010: see docs/regressions.md
 #[test]
 fn hour_long_track_grows_labels_and_shrinks_the_seek_track_without_overlap() {
     let (mut rt, log) = make_runtime_with_native(true);
@@ -1439,6 +1529,7 @@ fn native_layer_waits_for_the_grow_to_settle_then_hides_immediately_on_collapse(
     ));
 }
 
+// REG-131: see docs/regressions.md
 #[test]
 fn native_layer_hides_on_compact_tab_collapse_and_during_drag_then_resyncs() {
     let (mut rt, log) = make_runtime_with_native(true);

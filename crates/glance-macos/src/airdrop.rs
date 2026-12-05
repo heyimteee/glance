@@ -235,7 +235,9 @@ mod imp {
                 _sharing_service: &NSSharingService,
                 _items: &NSArray,
             ) {
-                self.finish_session(ShareFinish::Completed);
+                crate::objc_guard::guarded_void("share_did_share_items", || {
+                    self.finish_session(ShareFinish::Completed);
+                });
             }
 
             #[unsafe(method(sharingService:didFailToShareItems:error:))]
@@ -245,14 +247,16 @@ mod imp {
                 _items: &NSArray,
                 error: &NSError,
             ) {
-                let domain = error.domain().to_string();
-                let code = error.code();
-                let finish = if is_user_cancelled_error(&domain, code) {
-                    ShareFinish::Cancelled
-                } else {
-                    ShareFinish::Failed(error.localizedDescription().to_string())
-                };
-                self.finish_session(finish);
+                crate::objc_guard::guarded_void("share_did_fail", || {
+                    let domain = error.domain().to_string();
+                    let code = error.code();
+                    let finish = if is_user_cancelled_error(&domain, code) {
+                        ShareFinish::Cancelled
+                    } else {
+                        ShareFinish::Failed(error.localizedDescription().to_string())
+                    };
+                    self.finish_session(finish);
+                });
             }
 
             #[unsafe(method_id(sharingService:sourceWindowForShareItems:sharingContentScope:))]
@@ -262,11 +266,14 @@ mod imp {
                 _items: &NSArray,
                 sharing_content_scope: NonNull<NSSharingContentScope>,
             ) -> Option<Retained<NSWindow>> {
-                // SAFETY: AppKit passes a valid writable out-pointer for `NSSharingContentScope`.
-                unsafe {
-                    *sharing_content_scope.as_ptr() = NSSharingContentScope::Item;
-                }
-                self.ivars().source_window.clone()
+                crate::objc_guard::guarded("share_source_window", None, || {
+                    // SAFETY: AppKit passes a valid writable out-pointer for
+                    // `NSSharingContentScope`.
+                    unsafe {
+                        *sharing_content_scope.as_ptr() = NSSharingContentScope::Item;
+                    }
+                    self.ivars().source_window.clone()
+                })
             }
         }
 

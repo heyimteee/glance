@@ -81,6 +81,7 @@ pub struct NotchShellState {
     calendar_midnight: Option<PendingTimer>,
     media_pause_grace: Option<PendingTimer>,
     battery_alert_dismiss: Option<PendingTimer>,
+    preview_toggle: Option<PendingTimer>,
     calendar_now_epoch_secs: i64,
     /// Bounded GPU `Pixels` handles mirrored 1-to-1 with `machine.shelf().thumbnails`
     /// (`<= 16` entries, flushed 100% on `TrimEphemeralCaches` / `DeepDormant`).
@@ -133,6 +134,7 @@ impl NotchShellState {
             calendar_midnight: None,
             media_pause_grace: None,
             battery_alert_dismiss: None,
+            preview_toggle: None,
             calendar_now_epoch_secs: current_unix_epoch_secs(),
             shelf_pixels: HashMap::new(),
             shelf_pixel_pool: Vec::new(),
@@ -174,6 +176,7 @@ impl NotchShellState {
             calendar_midnight: None,
             media_pause_grace: None,
             battery_alert_dismiss: None,
+            preview_toggle: None,
             calendar_now_epoch_secs: current_unix_epoch_secs(),
             shelf_pixels: HashMap::new(),
             shelf_pixel_pool: Vec::new(),
@@ -935,7 +938,38 @@ impl NotchShellState {
             _ => None,
         };
 
+        let calendar_trace = match &event {
+            PlatformEvent::SetCalendarEnabled(enabled) => Some(format!("ui.enable={enabled}")),
+            PlatformEvent::CalendarAccessRequested => Some(String::from("ui.access_requested")),
+            PlatformEvent::CalendarAuthChanged(status) => Some(format!("ui.auth={status:?}")),
+            PlatformEvent::CalendarUpdated { .. } => Some(String::from("ui.week_updated")),
+            PlatformEvent::CalendarStoreChanged => Some(String::from("ui.store_changed")),
+            _ => None,
+        };
         let effects = self.machine.handle(event);
+        if let Some(trace) = calendar_trace {
+            let calendar = self.machine.calendar();
+            let items = calendar
+                .snapshot()
+                .map(|snapshot| {
+                    snapshot
+                        .days()
+                        .iter()
+                        .map(glance_core::calendar::CalendarDayBucket::item_count)
+                        .sum::<usize>()
+                })
+                .unwrap_or(0);
+            glance_core::diag::log(
+                "calendar",
+                format!(
+                    "{trace} -> enabled={} auth={:?} initialized={} week={} items={items}",
+                    calendar.is_enabled(),
+                    calendar.auth_status(),
+                    calendar.is_initialized(),
+                    calendar.snapshot().is_some(),
+                ),
+            );
+        }
         let defer_collapse = self.sync_shell_presentation(prev_phase, prev_dims, tx);
 
         if self.machine.shelf().revision() != prev_shelf_rev {
@@ -1216,7 +1250,8 @@ impl NotchShellState {
             | PlatformCommand::QuitApp
             | PlatformCommand::SendMediaCommand { .. }
             | PlatformCommand::SetUniversalMediaRemote { .. }
-            | PlatformCommand::ProbeMediaNowPlaying) => {
+            | PlatformCommand::ProbeMediaNowPlaying
+            | PlatformCommand::HoverTrace { .. }) => {
                 if let Some(sink) = &self.command_sink {
                     sink(other);
                 }
@@ -1234,6 +1269,7 @@ impl NotchShellState {
             TimerKind::CalendarMidnightRollover => &mut self.calendar_midnight,
             TimerKind::MediaPauseIdleGrace => &mut self.media_pause_grace,
             TimerKind::BatteryAlertDismiss => &mut self.battery_alert_dismiss,
+            TimerKind::PreviewToggle => &mut self.preview_toggle,
         }
     }
 
@@ -1305,6 +1341,7 @@ impl NotchShellState {
             TimerKind::CalendarMidnightRollover,
             TimerKind::MediaPauseIdleGrace,
             TimerKind::BatteryAlertDismiss,
+            TimerKind::PreviewToggle,
         ] {
             let slot = *self.timer_slot_mut(kind);
             if let Some(timer) = slot {
@@ -1414,6 +1451,7 @@ impl NotchShellState {
             TimerKind::CalendarMidnightRollover,
             TimerKind::MediaPauseIdleGrace,
             TimerKind::BatteryAlertDismiss,
+            TimerKind::PreviewToggle,
         ] {
             if let Some(timer) = *self.timer_slot(kind) {
                 let remaining_ms = ((timer.due - now).max(0.0) * 1000.0).round() as u64;
@@ -1433,6 +1471,7 @@ impl NotchShellState {
             TimerKind::CalendarMidnightRollover => &self.calendar_midnight,
             TimerKind::MediaPauseIdleGrace => &self.media_pause_grace,
             TimerKind::BatteryAlertDismiss => &self.battery_alert_dismiss,
+            TimerKind::PreviewToggle => &self.preview_toggle,
         }
     }
 

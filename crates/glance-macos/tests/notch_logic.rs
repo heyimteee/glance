@@ -58,6 +58,7 @@ fn edge_events_map_to_the_exact_platform_events() {
     );
 }
 
+// REG-030: see docs/regressions.md
 #[test]
 fn tracker_initial_sync_and_focus_recheck_cover_parked_and_outside_pointers() {
     let displays = vec![macbook()];

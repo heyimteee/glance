@@ -18,6 +18,8 @@ fn make_runtime() -> (Runtime<NotchShellState>, Arc<Mutex<Vec<PlatformCommand>>>
             hover_delay: Duration::ZERO,
             leave_delay: Duration::ZERO,
             deep_dormant_timeout: Duration::from_secs(60),
+
+            hover_wake_in_fullscreen: true,
         },
         NotchGeometry::macbook_pro_default(),
     )
@@ -434,6 +436,11 @@ fn escape_dismissal_survives_shell_pruning_and_a_parked_cursor_rearm() {
     expand_from_compact(&mut rt);
     step_seconds(&mut rt, 0.4);
 
+    // Model the parked cursor: Escape only fences a dismissal when the machine knows the
+    // pointer was on the notch (#84).
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::PointerEnteredNotch, tx);
+    });
     rt.update(|state, tx| {
         let _ = state.dispatch(PlatformEvent::MediaActivityChanged { active: false }, tx);
     });
@@ -462,6 +469,7 @@ fn escape_dismissal_survives_shell_pruning_and_a_parked_cursor_rearm() {
     );
 }
 
+// REG-025: see docs/regressions.md
 #[test]
 fn a_parked_cursor_synthesizes_an_open_after_an_automatic_collapse() {
     let (mut rt, _) = make_runtime();
@@ -641,6 +649,11 @@ fn an_explicit_park_stays_parked_when_the_monitor_rearms_inside() {
     expand_from_compact(&mut rt);
     step_seconds(&mut rt, 0.4);
 
+    // Model the parked cursor: an explicit park only fences when the machine knows the
+    // pointer was on the notch (#84).
+    rt.update(|state, tx| {
+        let _ = state.dispatch(PlatformEvent::PointerEnteredNotch, tx);
+    });
     rt.update(|state, tx| {
         let _ = state.dispatch(PlatformEvent::MediaActivityChanged { active: false }, tx);
         let _ = state.dispatch(PlatformEvent::ForceDeepDormant, tx);

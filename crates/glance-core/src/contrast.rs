@@ -214,6 +214,8 @@ pub struct Palette {
     /// Switch thumb on top of the accent track.
     pub knob_on: Rgb,
     pub focus: Rgb,
+    /// Focus ring drawn over a switch track (accent when on, well when off).
+    pub focus_on_track: Rgb,
     /// Focus ring drawn on top of the accent fill.
     pub focus_on_accent: Rgb,
 }
@@ -234,13 +236,16 @@ impl Palette {
             accent: Rgb::new(63, 116, 146),
             accent_hover: Rgb::new(72, 124, 155),
             accent_ink: Rgb::new(55, 108, 138),
-            sage: Rgb::new(59, 116, 81),
+            // Audited light chip text was 4.4955:1 on the rendered #E5EBE7 wash; keep a
+            // capture/P3 margin over the 4.5 text floor (source pair is 5.13:1).
+            sage: Rgb::new(52, 107, 74),
             sand: Rgb::new(128, 92, 36),
             clay: Rgb::new(156, 79, 69),
             hairline: Rgb::new(226, 226, 226),
             knob: Rgb::new(255, 255, 255),
             knob_on: Rgb::new(255, 255, 255),
             focus: Rgb::new(22, 22, 22),
+            focus_on_track: Rgb::new(22, 22, 22),
             focus_on_accent: Rgb::new(255, 255, 255),
         }
     }
@@ -267,6 +272,9 @@ impl Palette {
             knob: Rgb::new(242, 242, 242),
             knob_on: Rgb::new(10, 10, 10),
             focus: Rgb::new(242, 242, 242),
+            // Mid-grey deliberately clears 3:1 against the pale accent track, the
+            // near-black well/card and the raised surface (WCAG 2.4.11).
+            focus_on_track: Rgb::new(104, 104, 104),
             focus_on_accent: Rgb::new(10, 10, 10),
         }
     }
@@ -557,6 +565,27 @@ pub fn settings_pairings() -> Vec<Pairing> {
             p.focus,
             p.card,
         );
+        row(
+            "switch focus ring on",
+            "focused",
+            Element::NonText,
+            p.focus_on_track,
+            p.accent,
+        );
+        row(
+            "switch focus ring on raised",
+            "focused",
+            Element::NonText,
+            p.focus_on_track,
+            p.raised,
+        );
+        row(
+            "switch focus ring off",
+            "focused",
+            Element::NonText,
+            p.focus,
+            p.well,
+        );
 
         // Slider, steppers.
         row("slider fill", "normal", Element::NonText, p.accent, p.well);
@@ -650,5 +679,50 @@ mod settings_audit_tests {
         let translucent = Rgb::new(0, 0, 0).alpha(0.5);
         let composited = translucent.over(Rgb::new(255, 255, 255));
         assert!((composited.r - 0.5).abs() < 1e-9);
+    }
+
+    // REG-064 class: source tokens must clear the 4.5 text floor with a small margin because
+    // the audited ScreenCaptureKit pixels are Display-P3 encoded and anti-aliased (the light
+    // sage pair measured 4.4955 there while the source pair was 4.59).
+    #[test]
+    fn switch_focus_ring_contrasts_with_track_and_panel() {
+        for appearance in Appearance::ALL {
+            let p = appearance.palette();
+            for (name, fg, bg) in [
+                ("on/track", p.focus_on_track, p.accent),
+                ("on/raised", p.focus_on_track, p.raised),
+                ("off/track", p.focus, p.well),
+                ("off/card", p.focus, p.card),
+            ] {
+                let ratio = rgb_contrast_ratio(fg, bg);
+                assert!(
+                    ratio >= 3.0,
+                    "{} switch focus {name} is {ratio:.2}:1",
+                    appearance.label()
+                );
+            }
+        }
+    }
+
+    fn tinted_chip_text_clears_the_text_floor_with_capture_margin() {
+        for appearance in Appearance::ALL {
+            let p = appearance.palette();
+            for (tone, ink) in [
+                ("sage", p.sage),
+                ("sand", p.sand),
+                ("clay", p.clay),
+                ("accent", p.accent_ink),
+            ] {
+                let bg = chip_background(p, if tone == "accent" { p.accent } else { ink });
+                let ratio = rgb_contrast_ratio(ink, bg);
+                assert!(
+                    ratio >= 4.6,
+                    "{} chip {tone} is {ratio:.3}:1 (fg {:?} bg {:?})",
+                    appearance.label(),
+                    ink,
+                    bg
+                );
+            }
+        }
     }
 }

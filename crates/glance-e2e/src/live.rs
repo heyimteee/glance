@@ -7,6 +7,7 @@
 //! model, logical/forwarded key state, armed timers, fired-timer count, focus evidence and
 //! process footprint.
 
+// REG-105: see docs/regressions.md
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -185,12 +186,20 @@ impl LiveAppDriver {
                 .map_or(0, |d| d.as_nanos())
         ));
         std::fs::create_dir_all(&temp_home).expect("create live temp home");
+        let temp_data = temp_home.join("data");
+        std::fs::create_dir_all(&temp_data).expect("create live temp data root");
+        assert!(
+            !glance_core::data_root::is_production_data_dir(&temp_data),
+            "live harness data root must not be the production directory: {}",
+            temp_data.display()
+        );
         let mut child = Command::new(&bin)
             .args(["--glance-harness=live-e2e"])
             .env("GLANCE_LIVE_E2E", "1")
             .env("GLANCE_BACKGROUND", "1")
             .env("HOME", &temp_home)
             .env("CFFIXED_USER_HOME", &temp_home)
+            .env(glance_core::data_root::DATA_DIR_ENV, &temp_data)
             .env(
                 "GLANCE_LIVE_EDGE_MONITOR",
                 if edge_monitor { "1" } else { "0" },
@@ -555,6 +564,7 @@ fn timer_kind(value: &str) -> Option<TimerKind> {
         "CalendarMidnightRollover" => TimerKind::CalendarMidnightRollover,
         "MediaPauseIdleGrace" => TimerKind::MediaPauseIdleGrace,
         "BatteryAlertDismiss" => TimerKind::BatteryAlertDismiss,
+        "PreviewToggle" => TimerKind::PreviewToggle,
         _ => return None,
     })
 }
@@ -729,6 +739,8 @@ impl NotchDriver for LiveAppDriver {
                 serde_json::json!({ "cmd": "share-cancelled", "id": session_id })
             }
             PlatformEvent::ForceDeepDormant => serde_json::json!({ "cmd": "force-deep-dormant" }),
+            PlatformEvent::SettingsOpened => serde_json::json!({ "cmd": "settings-opened" }),
+            PlatformEvent::SettingsClosed => serde_json::json!({ "cmd": "settings-closed" }),
             PlatformEvent::TimerFired { .. } => return,
             _ => return,
         };

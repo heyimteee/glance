@@ -1,0 +1,29 @@
+away approved token=user-approved-2026-12-04-1619 start_idle_ns=13728763250 front=15502/com.superlogical.rex
+NOTE: production Glance is running; approved away run leaves it untouched
+FOCUS front=Rex(15502) keyboard=?
+== 1/7 visible routing oracle
+ORACLE decisions=905 ok=905 bad=0
+ORACLE PASS
+== 2/7 peer otherFront tie model
+PEER_TIE state={'activation_grant': False, 'active': False, 'buttons': 0, 'cursor': '{1146, 1143}', 'first_responder': 'GlanceSettingsSidebarTable', 'hidden': False, 'key_window': 144138, 'main_window': 144138, 'monitors': 0, 'other_front': True, 'routing_enabled': True, 'windows': [{'alpha': 1, 'class': 'NSStatusBarWindow', 'frame': '{{1315, 1130}, {34, 39}}', 'ignores_mouse': False, 'intended_level': 25, 'key': False, 'level': 25, 'main': False, 'occlusion': 1, 'onscreen': False, 'visible': True, 'window': 4294967296}, {'alpha': 1, 'class': 'NSStatusBarWindow', 'frame': '{{0, -39}, {34, 39}}', 'ignores_mouse': False, 'intended_level': 25, 'key': False, 'level': 25, 'main': False, 'occlusion': 1, 'onscreen': False, 'visible': True, 'window': 8589934592}, {'alpha': 1, 'class': 'NSStatusBarWindow', 'frame': '{{0, -39}, {34, 39}}', 'ignores_mouse': False, 'intended_level': 25, 'key': False, 'level': 25, 'main': False, 'occlusion': 0, 'onscreen': False, 'visible': True, 'window': 12884901888}, {'alpha': 1, 'class': 'NSStatusBarWindow', 'frame': '{{0, -39}, {34, 39}}', 'ignores_mouse': False, 'intended_level': 25, 'key': False, 'level': 25, 'main': False, 'occlusion': 0, 'onscreen': False, 'visible': True, 'window': 17179869184}, {'alpha': 1, 'class': 'NSStatusBarWindow', 'frame': '{{0, -39}, {34, 39}}', 'ignores_mouse': False, 'intended_level': 25, 'key': False, 'level': 25, 'main': False, 'occlusion': 0, 'onscreen': False, 'visible': True, 'window': 21474836480}, {'alpha': 1, 'class': 'NSStatusBarWindow', 'frame': '{{0, -39}, {34, 39}}', 'ignores_mouse': False, 'intended_level': 25, 'key': False, 'level': 25, 'main': False, 'occlusion': 0, 'onscreen': False, 'visible': True, 'window': 25769803776}, {'alpha': 1, 'class': 'NSStatusBarWindow', 'frame': '{{0, -39}, {34, 39}}', 'ignores_mouse': False, 'intended_level': 25, 'key': False, 'level': 25, 'main': False, 'occlusion': 0, 'onscreen': False, 'visible': True, 'window': 30064771072}, {'alpha': 1, 'class': 'NSStatusBarWindow', 'frame': '{{0, -39}, {34, 39}}', 'ignores_mouse': False, 'intended_level': 25, 'key': False, 'level': 25, 'main': False, 'occlusion': 0, 'onscreen': False, 'visible': True, 'window': 34359738368}, {'alpha': 1, 'class': 'NSStatusBarWindow', 'frame': '{{0, -39}, {34, 39}}', 'ignores_mouse': False, 'intended_level': 25, 'key': False, 'level': 25, 'main': False, 'occlusion': 0, 'onscreen': False, 'visible': True, 'window': 38654705664}, {'alpha': 1, 'class': 'NSStatusBarWindow', 'frame': '{{0, -39}, {34, 39}}', 'ignores_mouse': False, 'intended_level': 25, 'key': False, 'level': 25, 'main': False, 'occlusion': 0, 'onscreen': False, 'visible': True, 'window': 42949672960}, {'alpha': 1, 'class': 'NSStatusBarWindow', 'frame': '{{0, -39}, {34, 39}}', 'ignores_mouse': False, 'intended_level': 25, 'key': False, 'level': 25, 'main': False, 'occlusion': 0, 'onscreen': False, 'visible': True, 'window': 47244640256}, {'alpha': 1, 'class': 'GlanceSettingsWindow', 'frame': '{{0, 0}, {720, 500}}', 'ignores_mouse': False, 'intended_level': 3, 'key': True, 'level': 3, 'main': True, 'occlusion': 1, 'onscreen': True, 'visible': True, 'window': 144138}, {'alpha': 1, 'class': 'NSWindow', 'frame': '{{40, 40}, {800, 592}}', 'ignores_mouse': False, 'intended_level': 0, 'key': False, 'level': 0, 'main': False, 'occlusion': 1, 'onscreen': True, 'visible': True, 'window': 144140}]}
+PEER_TIE PASS peer=2987 point=(820, 589) route={'app': 'GlancePeer', 'layer': 0, 'model': {'target': 0, 'why': 'equal_level_behind ws=144145(2987 lv=0) best=-1/2', 'ws_level': 0, 'ws_pid': 2987, 'ws_wid': 144145}, 'pid': 2987, 'point': [820, 589], 'wid': 144145}
+== 3/7 visible reference vs hidden fidelity
+TIMING (visible reference is the authority)
+stage                       visible     hidden      delta
+first_frame                   104.0      103.0       -1.0
+content                       104.0      103.0       -1.0
+settled                       472.0      478.0        6.0
+first_expanded_region        1172.3     1175.7        3.4
+pacing_p50_ms                  8.39       8.60
+pacing_fps                    119.2      116.3
+rss_mb                         92.0       92.5        0.5
+FIDELITY: functional parity PASS (decisions, regions, geometry)
+TIMING: hidden matches the visible reference within tolerance
+raw visible=/Users/tristan/Library/Caches/glance-vsession/runs/2026-12-04T09-40-04Z-fidelity-visible-minimal hidden=/Users/tristan/Library/Caches/glance-vsession/runs/2026-12-04T09-40-06Z-fidelity-hidden-full
+== 4/7 hidden chained matrix (functional reference for the real runs)
+      "fail" : 0,
+      "pass" : 6,
+      "fail" : 0,
+      "pass" : 9,
+== 5/7 real-cursor current build (10 runs)
+ABORT: current real-cursor gate exited 5

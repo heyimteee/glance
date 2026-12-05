@@ -36,6 +36,14 @@ fn main() {
         return;
     };
     drop(std::fs::create_dir_all(&dir));
+    let capture_mode = std::env::var("GLANCE_VSESSION_CAPTURE").ok().as_deref() == Some("own");
+    let capture = move |path: &str| {
+        if capture_mode {
+            settings_window::qa_capture_own(path)
+        } else {
+            settings_window::qa_capture(path)
+        }
+    };
 
     let mtm = MainThreadMarker::new().expect("main thread");
     let app = NSApplication::sharedApplication(mtm);
@@ -115,6 +123,8 @@ fn main() {
             open_fds: 17,
         }),
         on_close: Arc::new(|| eprintln!("settings_window_qa_live: CLOSED")),
+        on_focus_change: Arc::new(|_| {}),
+        on_recheck_calendar: Arc::new(|| {}),
     };
     settings_window::qa_set_bottom_left(true);
     let status = settings_window::open_or_focus(request, true, None).expect("open native settings");
@@ -160,17 +170,11 @@ fn main() {
                 settings_window::qa_scroll(false);
                 settings_window::qa_spin(0.06);
                 let top = dir.join(format!("{appearance}-{pane}-top-{size}.png"));
-                assert!(
-                    settings_window::qa_capture(&top.to_string_lossy()),
-                    "capture {top:?}"
-                );
+                assert!(capture(&top.to_string_lossy()), "capture {top:?}");
                 settings_window::qa_scroll(true);
                 settings_window::qa_spin(0.06);
                 let bottom = dir.join(format!("{appearance}-{pane}-bottom-{size}.png"));
-                assert!(
-                    settings_window::qa_capture(&bottom.to_string_lossy()),
-                    "capture {bottom:?}"
-                );
+                assert!(capture(&bottom.to_string_lossy()), "capture {bottom:?}");
             }
         }
     }
@@ -181,15 +185,13 @@ fn main() {
     settings_window::qa_select_pane(0);
     settings_window::qa_spin(0.1);
     settings_window::qa_focus("switch");
-    let _captured =
-        settings_window::qa_capture(&dir.join("light-focus-switch-720.png").to_string_lossy());
+    let _captured = capture(&dir.join("light-focus-switch-720.png").to_string_lossy());
     settings_window::qa_focus("preview");
-    let _captured =
-        settings_window::qa_capture(&dir.join("light-focus-preview-720.png").to_string_lossy());
+    let _captured = capture(&dir.join("light-focus-preview-720.png").to_string_lossy());
     settings_window::qa_select_pane(2);
     settings_window::qa_spin(0.1);
     settings_window::qa_focus("primary");
-    let _captured = settings_window::qa_capture(
+    let _captured = capture(
         &dir.join("light-focus-primary-memory-720.png")
             .to_string_lossy(),
     );

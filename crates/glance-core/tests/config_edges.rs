@@ -9,6 +9,7 @@ use glance_core::config::{
     AppConfig, ConfigError, ConfigLoadStatus, ConfigStore, config_path_for_home,
     default_config_path,
 };
+use glance_core::data_root::DataRoot;
 use glance_core::machine::NotchConfig;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -64,7 +65,17 @@ fn paths_default_location_and_notch_config_conversion_match_the_spec() {
         PathBuf::from("/Users/example/Library/Application Support/Glance/config.toml")
     );
     let default = default_config_path().expect("HOME is set in the test environment");
-    assert!(default.ends_with("Library/Application Support/Glance/config.toml"));
+    let resolved = DataRoot::resolve().expect("test data root");
+    assert_eq!(default, resolved.config_path());
+    assert!(
+        !resolved.is_production(),
+        "an unbundled test process must never resolve the production data root"
+    );
+    assert!(
+        !default.ends_with("Library/Application Support/Glance/config.toml"),
+        "an unbundled test process resolved the production config: {}",
+        default.display()
+    );
     let store = ConfigStore::default_location().expect("default location");
     assert_eq!(store.path(), default.as_path());
 

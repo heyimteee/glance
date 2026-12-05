@@ -1,0 +1,4 @@
+Hidden gate clean: exit 0, 200 PASS, 22 expected canary/negative FAIL. Fixed settings-scroll 3/3 PASS; canaries 3/3 FAIL as required.
+Root cause proof: passing scroll_chain frame={{24,16},{450,444}} doc=GlanceSettingsFlippedView before={0,0} after={0,4}; failing scroll_chain frame={{24,175},{450,285}} before={0,0} after={0,20}. The wheel reached the visible page and moved it, but vp_scroll_state also walked a hidden retained pane and returned its offset 0. Filter isHiddenOrHasHiddenAncestor; 5/5 isolation PASS.
+Focus clean hidden: switch 740 px PASS; preview 0 px FAIL; primary 0 px FAIL.
+Oracle: (1200,600) other-app churn ignored; top-edge hover+resign transitions 10; bound 5% max(10,11)=11; not rerun due user input.

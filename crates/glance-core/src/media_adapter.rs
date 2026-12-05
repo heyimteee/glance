@@ -645,6 +645,7 @@ pub fn system_source_label(bundle_id: Option<&str>) -> String {
         ("app.zen-browser.zen", "Zen"),
         ("com.apple.Music", "Music"),
         ("com.spotify.client", "Spotify"),
+        ("com.apple.podcasts", "Podcasts"),
         ("com.apple.QuickTimePlayerX", "QuickTime Player"),
         ("com.apple.TV", "Apple TV"),
         ("com.apple.iTunes", "iTunes"),

@@ -191,9 +191,11 @@ fn enabling_calendar_while_already_expanded_initializes_immediately() {
     session.platform_mut().clear_commands();
 
     session.dispatch(PlatformEvent::SetCalendarEnabled(true));
-    assert_eq!(
-        session.platform().commands(),
-        &[PlatformCommand::InitCalendar]
+    let commands = session.platform().commands();
+    assert_eq!(commands[0], PlatformCommand::InitCalendar);
+    assert!(
+        matches!(&commands[1], PlatformCommand::SaveConfig(cfg) if cfg.calendar_enabled),
+        "enabling Calendar must persist immediately: {commands:?}"
     );
 }
 
@@ -219,9 +221,11 @@ fn permission_flow_transitions_to_authorized_and_loads_one_current_week() {
     assert!(session.platform().pending_timers().is_empty());
 
     session.dispatch(PlatformEvent::CalendarAccessRequested);
-    assert_eq!(
-        session.platform().commands(),
-        &[PlatformCommand::RequestCalendarAccess]
+    let commands = session.platform().commands();
+    assert_eq!(commands[0], PlatformCommand::RequestCalendarAccess);
+    assert!(
+        matches!(&commands[1], PlatformCommand::SaveConfig(cfg) if cfg.calendar_enabled),
+        "granting is an enable intent and must persist: {commands:?}"
     );
     session.platform_mut().clear_commands();
 
@@ -544,6 +548,7 @@ fn store_change_while_not_determined_rechecks_and_then_loads_the_granted_week() 
     );
 }
 
+// REG-051: see docs/regressions.md
 #[test]
 fn a_stale_not_determined_read_never_downgrades_a_granted_calendar() {
     let mut session = authorized_session();
@@ -574,6 +579,54 @@ fn a_stale_not_determined_read_never_downgrades_a_granted_calendar() {
         session.platform().pending_timers().len(),
         1,
         "the midnight rollover stays scheduled"
+    );
+}
+
+// REG-142: see docs/regressions.md
+#[test]
+fn every_store_change_and_expand_refetches_even_with_a_loaded_week() {
+    let mut session = authorized_session();
+    let now = DAY_START_UTC + 10 * HOUR;
+    session.dispatch(PlatformEvent::CalendarUpdated {
+        snapshot: sample_snapshot(now),
+        now_epoch_secs: now,
+    });
+    session.platform_mut().clear_commands();
+
+    // A stored week must not swallow a store change: both notifications refetch, and the
+    // worker coalesces bursts rather than latching the first one forever.
+    session.dispatch(PlatformEvent::CalendarStoreChanged);
+    session.dispatch(PlatformEvent::CalendarStoreChanged);
+    let refreshes = session
+        .platform()
+        .commands()
+        .iter()
+        .filter(|cmd| {
+            **cmd
+                == PlatformCommand::RefreshCalendar {
+                    week_offset_weeks: 0,
+                }
+        })
+        .count();
+    assert_eq!(
+        refreshes, 2,
+        "every store change must refetch the loaded week"
+    );
+
+    // The expand path must not wait for a missing snapshot either: a notification missed
+    // while collapsed is recovered on the next hover.
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::EscapePressed);
+    session.dispatch(PlatformEvent::NotchClicked);
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::RefreshCalendar {
+                week_offset_weeks: 0,
+            }),
+        "expanding with a loaded week must re-query the store: {:?}",
+        session.platform().commands()
     );
 }
 

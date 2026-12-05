@@ -33,6 +33,8 @@ fn fast_config(leave_delay: Duration) -> NotchConfig {
         hover_delay: Duration::ZERO,
         leave_delay,
         deep_dormant_timeout: Duration::from_secs(60),
+
+        hover_wake_in_fullscreen: true,
     }
 }
 
@@ -254,6 +256,7 @@ fn hovering_the_notch_to_expand_registers_the_scoped_cmd_v_shortcut_without_taki
     );
 }
 
+// REG-047: see docs/regressions.md
 #[test]
 fn every_collapse_dormant_suspend_and_quit_path_releases_the_shortcut() {
     // Escape collapses while the pointer is still over the notch: the shortcut must go with

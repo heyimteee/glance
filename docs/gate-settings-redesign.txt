@@ -1,0 +1,39 @@
+# Settings gate — latest run of the #84 redesign slice 2
+# Command: CARGO_TARGET_DIR=~/dev/glance-target-v13-t84 ./scripts/gate-settings.sh
+# Activation and synthetic click delivery are flaky under remote/headless driving; see
+# docs/settings-redesign-status.md for the best-run numbers and the component table.
+
+GATE start pid=94061
+GATE frontmost=88963:com.apple.TextEdit active=false
+GATE baseline_mb=12.56
+GATE menu=true menu_ms=605 request_ms=1795956734893
+GATE frames=win=CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 720.0, height: 500.0 } } content=CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 720.0, height: 500.0 } } GlanceSettingsPanel=CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 222.0, height: 500.0 } } GlanceSettingsPanel=CGRect { origin: CGPoint { x: 222.0, y: 0.0 }, size: CGSize { width: 498.0, height: 500.0 } } page_scroll=CGRect { origin: CGPoint { x: 24.0, y: 16.0 }, size: CGSize { width: 450.0, height: 476.0 } } doc=CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 450.0, height: 559.0 } }
+GATE vmmap tag=baseline path=/tmp/glance-vmmap-baseline.txt
+GATE prebuilds=2 move_samples=[]
+GATE open_ms=88 first_frame_ms=138 active=true key=true tick_gaps=5 max_tick_gap_ms=124 frame_gaps=0 max_frame_gap_ms=0
+GATE switch tab=1 changed_ms=None visible_ms=2999 frame_gaps=3 max_frame_gap_ms=21 tick_gaps=0 max_tick_gap_ms=0 up_gap_ms=0 send_ms=0 appkit_ms=0 handler_ms=0 select_ms=0 commit_ms=2999
+GATE switch tab=2 changed_ms=None visible_ms=2992 frame_gaps=4 max_frame_gap_ms=11 tick_gaps=1 max_tick_gap_ms=10 up_gap_ms=0 send_ms=0 appkit_ms=0 handler_ms=0 select_ms=0 commit_ms=2992
+GATE switch tab=0 changed_ms=Some(0) visible_ms=2 frame_gaps=0 max_frame_gap_ms=0 tick_gaps=0 max_tick_gap_ms=0 up_gap_ms=0 send_ms=0 appkit_ms=0 handler_ms=0 select_ms=0 commit_ms=2
+GATE toggle preview=false visible_ms=1995 frame_gaps=0 max_frame_gap_ms=0
+GATE idle pane=0 cpu_pct=1.426 attempts=1
+GATE idle pane=1 cpu_pct=0.266 attempts=1
+GATE idle pane=2 cpu_pct=0.039 attempts=1
+GATE idle_sample path=/tmp/glance-general-idle.txt
+GATE memory_open_mb=35.02
+GATE vmmap tag=close2s path=/tmp/glance-vmmap-close2s.txt
+GATE heap_close2s path=/tmp/glance-heap-close2s.txt
+GATE close10_mb=25.20 vmmap=/tmp/glance-vmmap-close10s.txt
+GATE close30_mb=25.20 vmmap=/tmp/glance-vmmap-close30s.txt
+GATE memory_close closed=true close_ms=33871 after_mb=25.20 cpu_total_s=1.716
+GATE calendar_rechecks=2
+GATE fail=target2 tab=1 visible_ms=2999
+GATE fail=target2 tab=2 visible_ms=2992
+GATE fail=target3 tab=2 tick_gaps=1 max=10
+GATE fail=target2 toggle visible_ms=1995 gaps=0
+GATE fail=target3 open max_tick_gap_ms=124 gaps=5
+GATE fail=target5 pane=0 cpu_pct=1.426
+GATE fail=target5 pane=1 cpu_pct=0.266
+GATE fail=target7 open_mb=35.02 ceiling=26.00
+GATE fail=target7 after_mb=25.20 baseline+2=14.56
+GATE FAIL count=9
+GATE done

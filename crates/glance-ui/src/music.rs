@@ -14,12 +14,12 @@ use glance_core::display::NotchDimensions;
 use std::cell::Cell;
 
 use glance_core::media::{
-    MediaCommand, MediaTrack, PlaybackClock, PlaybackState, RepeatMode, format_media_time,
-    progress_fraction,
+    MediaCommand, MediaLabels, MediaTrack, PlaybackClock, PlaybackState, RepeatMode,
+    format_media_time, progress_fraction,
 };
 use glance_core::media_time::{
-    COMPACT_TIME_ROW_GAP, SEEK_TIME_FONT_SIZE, compact_time_available_label_width,
-    compact_time_font_and_width, media_time_label_width,
+    COMPACT_TIME_ROW_GAP, SEEK_TIME_FONT_SIZE, UNKNOWN_MEDIA_TIME_TEXT,
+    compact_time_available_label_width, compact_time_font_and_width, media_time_label_width,
 };
 use glance_core::motion::MotionSpec;
 use glance_core::platform::PlatformEvent;
@@ -288,11 +288,19 @@ impl MusicLiveVisuals {
                 }
 
                 if self.scrub_fraction.is_none() {
-                    let elapsed = clock
-                        .map(|clock| clock.elapsed_at(now_secs))
-                        .unwrap_or_else(|| t.estimated_position_at(now_secs));
+                    let (elapsed, elapsed_known) = match clock {
+                        Some(clock) => (clock.elapsed_at(now_secs), clock.position_known()),
+                        None => (t.estimated_position_at(now_secs), t.position_known),
+                    };
+                    let duration_known = t.duration_secs.is_finite() && t.duration_secs > 0.0;
                     let frac = progress_fraction(elapsed, t.duration_secs);
-                    self.apply_seek_visuals(frac, elapsed, t.duration_secs);
+                    self.apply_seek_visuals(
+                        frac,
+                        elapsed,
+                        t.duration_secs,
+                        elapsed_known,
+                        duration_known,
+                    );
                 }
             }
             None => {
@@ -301,7 +309,7 @@ impl MusicLiveVisuals {
                 self.spectrum_burst_until = None;
                 self.set_paused_spectrum();
                 self.scrub_fraction = None;
-                self.apply_seek_visuals(0.0, 0.0, 0.0);
+                self.apply_seek_visuals(0.0, 0.0, 0.0, false, false);
             }
         }
     }
@@ -387,39 +395,64 @@ impl MusicLiveVisuals {
         let frac = (drag.x / track_w.max(1.0)).clamp(0.0, 1.0);
         let preview_secs = f64::from(frac) * duration_secs.max(0.0);
 
+        let duration_known = duration_secs.is_finite() && duration_secs > 0.0;
         match drag.phase {
             Phase::Down | Phase::Move => {
                 self.scrub_fraction = Some(frac);
-                self.apply_seek_visuals(frac, preview_secs, duration_secs);
+                self.apply_seek_visuals(frac, preview_secs, duration_secs, true, duration_known);
                 None
             }
             Phase::Up => {
                 self.scrub_fraction = None;
-                if drag.cancelled() || duration_secs <= 0.0 {
+                if drag.cancelled() || !duration_known {
+                    self.apply_seek_visuals(frac, preview_secs, duration_secs, true, false);
                     None
                 } else {
-                    self.apply_seek_visuals(frac, preview_secs, duration_secs);
+                    self.apply_seek_visuals(frac, preview_secs, duration_secs, true, true);
                     Some(preview_secs)
                 }
             }
         }
     }
 
-    fn apply_seek_visuals(&self, frac: f32, elapsed_secs: f64, duration_secs: f64) {
+    fn apply_seek_visuals(
+        &self,
+        frac: f32,
+        elapsed_secs: f64,
+        duration_secs: f64,
+        elapsed_known: bool,
+        duration_known: bool,
+    ) {
         let clamped = frac.clamp(0.0, 1.0);
         let track_width = self.seek_track_width.get();
-        let fill_w = clamped * track_width;
+        let progress_known = elapsed_known && duration_known;
+        let fill_w = if progress_known {
+            clamped * track_width
+        } else {
+            0.0
+        };
         let thumb_x =
             (fill_w - SEEK_THUMB_SIZE * 0.5).clamp(0.0, (track_width - SEEK_THUMB_SIZE).max(0.0));
 
         let _ = self
             .seek_fill_rect
             .set([0.0, SEEK_TRACK_TOP, fill_w, SEEK_TRACK_HEIGHT]);
-        let _ =
-            self.seek_thumb_rect
-                .set([thumb_x, SEEK_THUMB_TOP, SEEK_THUMB_SIZE, SEEK_THUMB_SIZE]);
-        let _ = self.elapsed_label.set(format_media_time(elapsed_secs));
-        let _ = self.duration_label.set(format_media_time(duration_secs));
+        // An unknown position/duration has no trustworthy progress: hide the thumb too.
+        let _ = self.seek_thumb_rect.set(if progress_known {
+            [thumb_x, SEEK_THUMB_TOP, SEEK_THUMB_SIZE, SEEK_THUMB_SIZE]
+        } else {
+            [0.0, SEEK_THUMB_TOP, 0.0, 0.0]
+        });
+        let _ = self.elapsed_label.set(if elapsed_known {
+            format_media_time(elapsed_secs)
+        } else {
+            UNKNOWN_MEDIA_TIME_TEXT.to_string()
+        });
+        let _ = self.duration_label.set(if duration_known {
+            format_media_time(duration_secs)
+        } else {
+            UNKNOWN_MEDIA_TIME_TEXT.to_string()
+        });
     }
 }
 
@@ -488,14 +521,15 @@ pub fn compact_pill_view(state: &NotchShellState) -> El {
             ))
     };
 
-    let title = track
-        .map(|t| t.title.as_str())
-        .filter(|t| !t.is_empty())
-        .unwrap_or("Now Playing");
-    let artist = track
-        .map(|t| t.artist.as_str())
-        .filter(|a| !a.is_empty())
-        .unwrap_or_default();
+    let labels = track.map(MediaLabels::from_track);
+    let title = labels
+        .as_ref()
+        .map_or("Now Playing", |labels| labels.compact_title.as_str());
+    // Browser videos often omit the artist. Show the reporting source instead of leaving a
+    // blank second line; the source is always non-empty ("Google Chrome", "Now Playing").
+    let artist = labels
+        .as_ref()
+        .map_or("", |labels| labels.subtitle.as_str());
 
     let meta = col()
         .key(KEY_COMPACT_META)
@@ -676,13 +710,9 @@ fn build_player_pane(state: &NotchShellState) -> El {
             ))
     };
 
-    let source_label = track.resolved_source_label();
-    let subtitle = if track.artist.is_empty() {
-        source_label.to_string()
-    } else {
-        track.artist.clone()
-    };
-    let status_text = if playing { source_label } else { "Paused" };
+    let labels = MediaLabels::from_track(track);
+    let subtitle = labels.subtitle.as_str();
+    let status_text = labels.status.as_str();
 
     let source_row = row()
         .items_center()
@@ -707,14 +737,10 @@ fn build_player_pane(state: &NotchShellState) -> El {
         .justify_center()
         .gap(2.0)
         .child(
-            text(if track.title.is_empty() {
-                "Unknown Track"
-            } else {
-                &track.title
-            })
-            .font(theme::body(13.5, 600.0))
-            .color(theme::notch::ink_primary())
-            .truncate(),
+            text(labels.expanded_title.as_str())
+                .font(theme::body(13.5, 600.0))
+                .color(theme::notch::ink_primary())
+                .truncate(),
         )
         .child(
             text(subtitle)

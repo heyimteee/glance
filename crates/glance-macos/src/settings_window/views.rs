@@ -3,33 +3,36 @@
 //! Everything is draw-rect based: no layer-backed cards, no visual-effect views, no blur and no
 //! per-card `CALayer`. That is the measured-cheap variant from the audited prototype.
 
+// REG-073: see docs/regressions.md
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol};
 use objc2::{
-    AllocAnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message,
-    define_class, msg_send, sel,
+    AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class,
+    msg_send, sel,
 };
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSApplication, NSBezierPath, NSBitmapImageFileType,
-    NSBitmapImageRep, NSBox, NSBoxType, NSButton, NSButtonType, NSColor, NSControlStateValueOff,
-    NSControlStateValueOn, NSEventMask, NSFocusRingType, NSFontAttributeName,
+    NSAppearance, NSAppearanceCustomization, NSBezierPath, NSBitmapImageFileType, NSBitmapImageRep,
+    NSBox, NSBoxType, NSButton, NSButtonType, NSColor, NSControlStateValueOff,
+    NSControlStateValueOn, NSEvent, NSFocusRingType, NSFontAttributeName,
     NSForegroundColorAttributeName, NSImage, NSImageScaling, NSImageView, NSKernAttributeName,
     NSLayoutAttribute, NSLayoutConstraintOrientation, NSLayoutPriorityDefaultHigh,
     NSLayoutPriorityDefaultLow, NSLayoutPriorityRequired, NSLineBreakMode, NSPopUpButton,
-    NSScrollView, NSSegmentStyle, NSSegmentSwitchTracking, NSSegmentedControl, NSSlider,
-    NSStackView, NSStackViewDistribution, NSTableRowView, NSTextField, NSTitlePosition,
-    NSTrackingArea, NSTrackingAreaOptions, NSUserInterfaceLayoutOrientation, NSView,
-    NSViewBoundsDidChangeNotification, NSWindowStyleMask,
+    NSResponder, NSScrollView, NSSegmentStyle, NSSegmentSwitchTracking, NSSegmentedControl,
+    NSSlider, NSStackView, NSStackViewDistribution, NSTableRowView, NSTableView, NSTextField,
+    NSTitlePosition, NSTrackingArea, NSTrackingAreaOptions, NSUserInterfaceLayoutOrientation,
+    NSView, NSViewBoundsDidChangeNotification, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
     NSArray, NSAttributedString, NSDictionary, NSNotificationCenter, NSNumber, NSPoint, NSRect,
     NSSize, NSString, NSTimer,
 };
-use objc2_quartz_core::{CAMediaTiming, CAShapeLayer, CASpringAnimation, CATransform3D};
+use objc2_quartz_core::{
+    CALayer, CAMediaTiming, CAShapeLayer, CASpringAnimation, CATransaction, CATransform3D,
+};
 
 use glance_core::settings::StatusTone;
 
@@ -94,6 +97,11 @@ pub fn restyle_registered() {
 
 /// Drops every retained view reference and the controller-backed restyle hook. Called from
 /// `windowWillClose`; the next open rebuilds from scratch.
+/// Drops labels created by the launch-time prewarm (they must not stay in the theme registry).
+pub fn clear_prewarm_labels() {
+    LABELS.with(|labels| labels.borrow_mut().clear());
+}
+
 pub fn clear_theme_registry() {
     LABELS.with(|labels| labels.borrow_mut().clear());
     IMAGE_VIEWS.with(|views| views.borrow_mut().clear());
@@ -198,43 +206,19 @@ define_class!(
     unsafe impl NSObjectProtocol for Panel {}
 
     impl Panel {
-        #[unsafe(method(drawRect:))]
-        fn draw_rect(&self, _dirty: objc2_foundation::NSRect) {
-            crate::objc_guard::guarded_void("draw_rect", || {
-            let bounds = self.bounds();
-            let palette = palette();
-            let style = self.ivars().style.get();
-            let (radius, fill, stroke) = match style {
-                PanelStyle::Canvas => (0.0, palette.canvas, None),
-                PanelStyle::Sidebar => (0.0, palette.sidebar, None),
-                PanelStyle::Card => (12.0, palette.card, Some(palette.hairline)),
-                PanelStyle::Pill => (8.0, palette.raised, Some(palette.hairline)),
-                PanelStyle::Tile => (9.0, palette.raised, Some(palette.hairline)),
-                PanelStyle::Accent => (8.0, palette.accent, None),
-                PanelStyle::ChipSage => (6.0, palette.sage.alpha(0.14), None),
-                PanelStyle::ChipSand => (6.0, palette.sand.alpha(0.14), None),
-                PanelStyle::ChipClay => (6.0, palette.clay.alpha(0.14), None),
-                PanelStyle::ChipAccent => (6.0, palette.accent.alpha(0.12), None),
-                PanelStyle::ChipNeutral => (6.0, palette.raised, None),
-                PanelStyle::Hairline => (0.0, palette.hairline, None),
-            };
-            let path =
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius);
-            fill.color().setFill();
-            path.fill();
-            if let Some(stroke) = stroke {
-                stroke.color().setStroke();
-                path.setLineWidth(1.0);
-                path.stroke();
-            }
-            if style == PanelStyle::Sidebar {
-                let line_rect = NSRect::new(
-                    NSPoint::new(bounds.origin.x + bounds.size.width - 1.0, bounds.origin.y),
-                    NSSize::new(1.0, bounds.size.height),
-                );
-                palette.hairline.color().setFill();
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(line_rect, 0.0, 0.0).fill();
-            }
+        /// Panels are filled from their layer, never from `drawRect:`. A large drawing through
+        /// `drawRect:` makes Core Animation acquire its accelerated-CG Metal renderer (~48 MB
+        /// of AGX pages) for the window's layer contents; background colour, corner radius and
+        /// border are plain layer properties and stay on the compositor's vector path.
+        #[unsafe(method(wantsUpdateLayer))]
+        fn wants_update_layer(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(updateLayer))]
+        fn update_layer(&self) {
+            crate::objc_guard::guarded_void("update_layer", || {
+                self.apply_layer_style();
             });
         }
 
@@ -269,12 +253,51 @@ impl Panel {
             style: Cell::new(style),
         });
         // SAFETY: Initializing the allocated subclass with its superclass initializer.
-        unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] }
+        let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+        // Do not call `setWantsLayer(true)`: AppKit's own backing layer keeps the text fields'
+        // subpixel antialiasing path identical to the audited drawRect build. `updateLayer` is
+        // used because the window is layer-backed and `wantsUpdateLayer` returns true.
+        view.apply_layer_style();
+        view
     }
 
     pub fn set_style(&self, style: PanelStyle) {
         if self.ivars().style.replace(style) != style {
             self.setNeedsDisplayInRect(self.bounds());
+            self.apply_layer_style();
+        }
+    }
+
+    fn apply_layer_style(&self) {
+        let Some(layer) = self.layer() else {
+            return;
+        };
+        let palette = palette();
+        let style = self.ivars().style.get();
+        let (radius, fill, stroke) = match style {
+            PanelStyle::Canvas => (0.0, palette.canvas, None),
+            PanelStyle::Sidebar => (0.0, palette.sidebar, None),
+            PanelStyle::Card => (12.0, palette.card, Some(palette.hairline)),
+            PanelStyle::Pill => (8.0, palette.raised, Some(palette.hairline)),
+            PanelStyle::Tile => (9.0, palette.raised, Some(palette.hairline)),
+            PanelStyle::Accent => (8.0, palette.accent, None),
+            PanelStyle::ChipSage => (6.0, palette.sage.alpha(0.14), None),
+            PanelStyle::ChipSand => (6.0, palette.sand.alpha(0.14), None),
+            PanelStyle::ChipClay => (6.0, palette.clay.alpha(0.14), None),
+            PanelStyle::ChipAccent => (6.0, palette.accent.alpha(0.12), None),
+            PanelStyle::ChipNeutral => (6.0, palette.raised, None),
+            PanelStyle::Hairline => (0.0, palette.hairline, None),
+        };
+        layer.setBackgroundColor(Some(&fill.color().CGColor()));
+        layer.setCornerRadius(radius);
+        match stroke {
+            Some(stroke) => {
+                layer.setBorderWidth(1.0);
+                layer.setBorderColor(Some(&stroke.color().CGColor()));
+            }
+            None => {
+                layer.setBorderWidth(0.0);
+            }
         }
     }
 }
@@ -296,6 +319,21 @@ define_class!(
     unsafe impl NSObjectProtocol for ThemedLabel {}
 
     impl ThemedLabel {
+        /// Labels are decoration: a click must reach the row/table underneath, not stop here.
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, _point: NSPoint) -> *mut NSView {
+            std::ptr::null_mut()
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, dirty: NSRect) {
+            crate::objc_guard::guarded_void("draw_rect", || {
+                super::ca_trace::count("Label");
+                // SAFETY: Forwarding the same drawRect to NSTextField's implementation.
+                let _: () = unsafe { msg_send![super(self), drawRect: dirty] };
+            });
+        }
+
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn appearance_changed(&self) {
             crate::objc_guard::guarded_void("appearance_changed", || {
@@ -337,11 +375,22 @@ impl ThemedLabel {
     }
 
     pub fn set_ink(&self, ink: Ink) {
-        self.ivars().ink.set(ink);
-        self.apply();
+        if self.ivars().ink.replace(ink) != ink {
+            self.apply();
+        }
     }
 
+    /// Sets the displayed text. An equal string is a no-op: `setStringValue` still invalidates
+    /// the field and commits a window transaction, and the Memory heartbeat must not do that.
     pub fn set_text(&self, value: &str) {
+        // Setting an equal string still invalidates the field and commits a window transaction;
+        // the live Memory refresh must be a no-op when the displayed text did not change.
+        if self.stringValue().to_string() == value {
+            return;
+        }
+        if super::ca_trace::enabled() {
+            super::session_log::log(&format!("ca text changed={value}"));
+        }
         self.setStringValue(&NSString::from_str(value));
     }
 
@@ -380,6 +429,84 @@ fn logo_icon(dark: bool) -> Option<Retained<NSImage>> {
         *slot.borrow_mut() = Some(image.clone());
         Some(image)
     })
+}
+
+/// Loads the Settings assets and text stack on an idle turn after launch, so the first
+/// Settings open does not pay CoreText/CoreUI first-use costs on its critical path.
+pub fn prewarm_text_system() {
+    for dark in [false, true] {
+        if let Some(image) = logo_icon(dark) {
+            let mut rect = NSRect::new(NSPoint::ZERO, NSSize::new(36.0, 36.0));
+            // SAFETY: the image is live; the rect is a local and the hints/context are optional.
+            unsafe {
+                let _ = image.CGImageForProposedRect_context_hints(&mut rect, None, None);
+            }
+        }
+    }
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    for size in [9.5, 10.0, 11.0, 11.5, 12.0, 13.0, 14.0] {
+        for weight in [regular(), medium(), semibold()] {
+            let field = NSTextField::new(mtm);
+            field.setStringValue(&NSString::from_str(
+                "Glance Settings memory footprint and calendar access",
+            ));
+            field.setFont(Some(&font(size, weight)));
+            field.sizeToFit();
+        }
+    }
+    for size in [10.0, 11.0, 12.0] {
+        let field = NSTextField::new(mtm);
+        field.setStringValue(&NSString::from_str("173.0 MB 0.05 % 1,234 files"));
+        field.setFont(Some(&mono_font(size, medium())));
+        field.sizeToFit();
+    }
+    // The Media pane's tile icon comes from CoreUI's symbol catalog; load it once off the
+    // open path.
+    let _ = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str("music.note"),
+        None,
+    );
+    // The first page header's two wrapping labels were a 12 ms first-layout cost inside the
+    // first pane; warm the same construction and wrap path here at the pane's real width.
+    let header = page_header(
+        mtm,
+        "General",
+        "Display, motion, capture, and system behavior",
+    );
+    header.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(450.0, 96.0)));
+    header.layoutSubtreeIfNeeded();
+    // Control cells and a two-label setting row are the expensive part of the first pane's
+    // card construction. Build and lay out one of each, then drop the registered labels so
+    // none of the prewarm survives into Settings memory.
+    let popup = NSPopUpButton::new(mtm);
+    let titles: Vec<Retained<NSString>> = ["15 Seconds", "30 Seconds", "1 Minute"]
+        .iter()
+        .map(|item| NSString::from_str(item))
+        .collect();
+    popup.addItemsWithTitles(&NSArray::from_retained_slice(&titles));
+    popup.setFont(Some(&font(12.0, regular())));
+    popup.sizeToFit();
+    let row = setting_row(mtm, "Prewarm", "Warm the row layout", &popup);
+    row.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(450.0, 44.0)));
+    row.layoutSubtreeIfNeeded();
+    let segmented = NSSegmentedControl::new(mtm);
+    segmented.setSegmentCount(3);
+    segmented.setLabel_forSegment(&NSString::from_str("Calm"), 0);
+    segmented.setLabel_forSegment(&NSString::from_str("Balanced"), 1);
+    segmented.setLabel_forSegment(&NSString::from_str("Snappy"), 2);
+    segmented.setFont(Some(&font(11.5, medium())));
+    segmented.sizeToFit();
+    let slider = NSSlider::new(mtm);
+    slider.setMinValue(0.0);
+    slider.setMaxValue(600.0);
+    slider.sizeToFit();
+    // The first pane scroll view loads overlay-scroller templates; warm and drop one.
+    let scroll = page_scroll_shell(mtm);
+    scroll.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(450.0, 476.0)));
+    scroll.layoutSubtreeIfNeeded();
+    clear_prewarm_labels();
 }
 
 define_class!(
@@ -438,6 +565,12 @@ define_class!(
     unsafe impl NSObjectProtocol for ThemedImageView {}
 
     impl ThemedImageView {
+        /// Icons are decoration: a click must reach the control underneath, not stop here.
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, _point: NSPoint) -> *mut NSView {
+            std::ptr::null_mut()
+        }
+
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn appearance_changed(&self) {
             crate::objc_guard::guarded_void("appearance_changed", || {
@@ -480,44 +613,93 @@ impl ThemedImageView {
 // -------------------------------------------------------------------------------------------------
 // Focus helpers
 
-pub fn is_first_responder(view: &NSView) -> bool {
-    let Some(window) = view.window() else {
-        return false;
+/// Focus ring inside the view's own bounds.
+///
+/// AppKit clips `drawRect:` to the dirty rect, and this QA path invalidates only `bounds`.
+/// The old rings were drawn at negative origins, outside the bounds, so they were never
+/// visible (and `cacheDisplayInRect` reproduced that). Keeping the ring inset guarantees it
+/// is painted for both on-screen focus and the own-window capture.
+pub fn focus_ring_rect(bounds: NSRect, inset: f64) -> NSRect {
+    let (x, y, width, height) = glance_core::focus::inset_focus_ring(
+        bounds.origin.x,
+        bounds.origin.y,
+        bounds.size.width,
+        bounds.size.height,
+        inset,
+    );
+    NSRect::new(NSPoint::new(x, y), NSSize::new(width, height))
+}
+
+/// Increase Contrast thickens the focus ring; Reduce Motion does not apply to this static ring.
+fn focus_ring_width(normal: f64) -> f64 {
+    let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
+    // SAFETY: `NSWorkspace` is a live shared object and this is a read-only accessibility query.
+    let increased: bool =
+        unsafe { msg_send![&*workspace, accessibilityDisplayShouldIncreaseContrast] };
+    if increased { normal + 1.0 } else { normal }
+}
+
+/// Dedicated focus-ring layer. Independent of `drawRect:` and cheap (one CAShapeLayer per
+/// control), so it survives layer-backed views and the own-window QA capture.
+fn update_focus_layer(
+    view: &NSView,
+    slot: &RefCell<Option<Retained<CAShapeLayer>>>,
+    visible: bool,
+    inset: f64,
+    corner: f64,
+    normal_width: f64,
+    ink: super::theme::Rgb,
+) {
+    let layer = if let Some(layer) = slot.borrow().as_ref() {
+        layer.clone()
+    } else {
+        if view.layer().is_none() {
+            view.setWantsLayer(true);
+        }
+        let Some(parent) = view.layer() else {
+            return;
+        };
+        let layer = CAShapeLayer::new();
+        layer.setFillColor(None);
+        layer.setZPosition(1000.0);
+        parent.addSublayer(&layer);
+        *slot.borrow_mut() = Some(layer.clone());
+        layer
     };
-    let Some(responder) = window.firstResponder() else {
-        return false;
-    };
-    let responder_ptr = Retained::as_ptr(&responder) as *const c_void;
-    let view_ptr = view as *const NSView as *const c_void;
-    responder_ptr == view_ptr
+    CATransaction::begin();
+    CATransaction::setDisableActions(true);
+    let ring_rect = focus_ring_rect(view.bounds(), inset);
+    layer.setFrame(ring_rect);
+    let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(ring_rect, corner, corner);
+    layer.setPath(Some(&path.CGPath()));
+    layer.setStrokeColor(Some(&ink.color().CGColor()));
+    layer.setLineWidth(focus_ring_width(normal_width));
+    layer.setHidden(!visible);
+    CATransaction::commit();
 }
 
 // -------------------------------------------------------------------------------------------------
 // Toggle
 
+pub struct ToggleIvars {
+    focused: Cell<bool>,
+    ring: RefCell<Option<Retained<CAShapeLayer>>>,
+}
+
 define_class!(
     #[unsafe(super(NSButton))]
     #[thread_kind = MainThreadOnly]
     #[name = "GlanceSettingsToggle"]
-    #[ivars = ()]
+    #[ivars = ToggleIvars]
     pub struct ToggleView;
 
     unsafe impl NSObjectProtocol for ToggleView {}
 
     impl ToggleView {
-        #[unsafe(method(mouseDown:))]
-        fn mouse_down(&self, event: &objc2_app_kit::NSEvent) {
-            crate::objc_guard::guarded_void("toggle_mouse_down", || {
-                // SAFETY: Forwarding the same event to NSButton's tracking path. Without this
-                // override, a first-open click delivered through -[NSWindow sendEvent:] never
-                // reaches NSButton's cell tracking and the action is silently dropped.
-                let _: () = unsafe { msg_send![super(self), mouseDown: event] };
-            });
-        }
-
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
             crate::objc_guard::guarded_void("draw_rect", || {
+            super::ca_trace::count("Toggle");
             let palette = palette();
             let bounds = self.bounds();
             let on = self.state() == NSControlStateValueOn;
@@ -578,17 +760,6 @@ define_class!(
                     .setFill();
                 path.fill();
             }
-            if is_first_responder(self) {
-                let ring_rect = NSRect::new(
-                    NSPoint::new(bounds.origin.x - 2.0, bounds.origin.y - 2.0),
-                    NSSize::new(bounds.size.width + 4.0, bounds.size.height + 4.0),
-                );
-                let ring =
-                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(ring_rect, 9.0, 9.0);
-                palette.focus.color().setStroke();
-                ring.setLineWidth(1.5);
-                ring.stroke();
-            }
             });
         }
 
@@ -597,10 +768,65 @@ define_class!(
             crate::objc_guard::guarded("accepts_first_responder", false, || true)
         }
 
+        #[unsafe(method(setGlanceFocusVisible:))]
+        fn set_glance_focus_visible(&self, visible: bool) {
+            crate::objc_guard::guarded_void("set_glance_focus_visible", || {
+                self.ivars().focused.set(visible);
+                self.refresh_focus_ring();
+            });
+        }
+
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            crate::objc_guard::guarded("become_first_responder", false, || {
+                // SAFETY: This is NSResponder's own focus transition on the live view.
+                let accepted: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+                if accepted {
+                    self.ivars().focused.set(true);
+                    self.refresh_focus_ring();
+                }
+                accepted
+            })
+        }
+
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            crate::objc_guard::guarded("resign_first_responder", false, || {
+                // SAFETY: This is NSResponder's own focus transition on the live view.
+                let resigned: bool = unsafe { msg_send![super(self), resignFirstResponder] };
+                if resigned {
+                    self.ivars().focused.set(false);
+                    self.refresh_focus_ring();
+                }
+                resigned
+            })
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn toggle_mouse_down(&self, event: &NSEvent) {
+            crate::objc_guard::guarded_void("toggle_mouse_down", || {
+                // SAFETY: Forwarding the same event to NSButton's tracking path. Without this
+                // override, a first-open click delivered through -[NSWindow sendEvent:] never
+                // reaches NSButton's cell tracking and the action is silently dropped
+                // (REG-154; the #84 native redesign dropped the v1.3.0 REG-065 fix).
+                let _: () = unsafe { msg_send![super(self), mouseDown: event] };
+            });
+        }
+
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn appearance_changed(&self) {
             crate::objc_guard::guarded_void("appearance_changed", || {
             self.setNeedsDisplayInRect(self.bounds());
+            self.refresh_focus_ring();
+            });
+        }
+
+        #[unsafe(method(layout))]
+        fn layout(&self) {
+            crate::objc_guard::guarded_void("layout", || {
+                // SAFETY: NSView's own layout pass on the live view.
+                let _: () = unsafe { msg_send![super(self), layout] };
+                self.refresh_focus_ring();
             });
         }
     }
@@ -615,7 +841,10 @@ impl ToggleView {
         target: &AnyObject,
         action: objc2::runtime::Sel,
     ) -> Retained<Self> {
-        let this = mtm.alloc().set_ivars(());
+        let this = mtm.alloc().set_ivars(ToggleIvars {
+            focused: Cell::new(false),
+            ring: RefCell::new(None),
+        });
         // SAFETY: Initializing the allocated subclass with its superclass initializer.
         let button: Retained<Self> = unsafe {
             msg_send![super(this), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(38.0, 22.0))]
@@ -649,12 +878,31 @@ impl ToggleView {
         button
     }
 
+    fn refresh_focus_ring(&self) {
+        let palette = palette();
+        let ink = if self.state() == NSControlStateValueOn {
+            palette.focus_on_track
+        } else {
+            palette.focus
+        };
+        update_focus_layer(
+            self,
+            &self.ivars().ring,
+            self.ivars().focused.get(),
+            2.0,
+            7.0,
+            1.5,
+            ink,
+        );
+    }
+
     pub fn set_state_value(&self, on: bool) {
         self.setState(if on {
             NSControlStateValueOn
         } else {
             NSControlStateValueOff
         });
+        self.refresh_focus_ring();
     }
 }
 
@@ -663,6 +911,8 @@ impl ToggleView {
 
 pub struct FocusButtonIvars {
     on_accent: Cell<bool>,
+    focused: Cell<bool>,
+    ring: RefCell<Option<Retained<CAShapeLayer>>>,
 }
 
 define_class!(
@@ -676,11 +926,10 @@ define_class!(
 
     impl FocusButtonView {
         #[unsafe(method(mouseDown:))]
-        fn mouse_down(&self, event: &objc2_app_kit::NSEvent) {
+        fn focus_button_mouse_down(&self, event: &NSEvent) {
             crate::objc_guard::guarded_void("focus_button_mouse_down", || {
-                // SAFETY: Forwarding the same event to NSButton's tracking path. Without this
-                // override, a first-open click delivered through -[NSWindow sendEvent:] never
-                // reaches NSButton's cell tracking and the action is silently dropped.
+                // SAFETY: Forwarding the same event to NSButton's tracking path; see the
+                // ToggleView override for why the first-open click needs it (REG-154).
                 let _: () = unsafe { msg_send![super(self), mouseDown: event] };
             });
         }
@@ -690,9 +939,61 @@ define_class!(
             crate::objc_guard::guarded("accepts_first_responder", false, || true)
         }
 
+        #[unsafe(method(setGlanceFocusVisible:))]
+        fn set_glance_focus_visible(&self, visible: bool) {
+            crate::objc_guard::guarded_void("set_glance_focus_visible", || {
+                self.ivars().focused.set(visible);
+                self.refresh_focus_ring();
+            });
+        }
+
+        #[unsafe(method(viewDidChangeEffectiveAppearance))]
+        fn appearance_changed(&self) {
+            crate::objc_guard::guarded_void("appearance_changed", || {
+                self.setNeedsDisplayInRect(self.bounds());
+                self.refresh_focus_ring();
+            });
+        }
+
+        #[unsafe(method(layout))]
+        fn layout(&self) {
+            crate::objc_guard::guarded_void("layout", || {
+                // SAFETY: NSView's own layout pass on the live view.
+                let _: () = unsafe { msg_send![super(self), layout] };
+                self.refresh_focus_ring();
+            });
+        }
+
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            crate::objc_guard::guarded("become_first_responder", false, || {
+                // SAFETY: This is NSResponder's own focus transition on the live view.
+                let accepted: bool = unsafe { msg_send![super(self), becomeFirstResponder] };
+                if accepted {
+                    self.ivars().focused.set(true);
+                    self.refresh_focus_ring();
+                }
+                accepted
+            })
+        }
+
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            crate::objc_guard::guarded("resign_first_responder", false, || {
+                // SAFETY: This is NSResponder's own focus transition on the live view.
+                let resigned: bool = unsafe { msg_send![super(self), resignFirstResponder] };
+                if resigned {
+                    self.ivars().focused.set(false);
+                    self.refresh_focus_ring();
+                }
+                resigned
+            })
+        }
+
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, dirty_rect: NSRect) {
             crate::objc_guard::guarded_void("draw_rect", || {
+            super::ca_trace::count("FocusButton");
             // SAFETY: Forwarding the same drawRect to NSButton's implementation.
             let _: () = unsafe { msg_send![super(self), drawRect: dirty_rect] };
             let palette = palette();
@@ -705,28 +1006,29 @@ define_class!(
                     .setFill();
                 path.fill();
             }
-            if is_first_responder(self) {
-                let ring_rect = NSRect::new(
-                    NSPoint::new(bounds.origin.x - 3.0, bounds.origin.y - 3.0),
-                    NSSize::new(bounds.size.width + 6.0, bounds.size.height + 6.0),
-                );
-                let ring =
-                    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(ring_rect, 10.0, 10.0);
-                let ring_ink = if self.ivars().on_accent.get() {
-                    palette.focus_on_accent
-                } else {
-                    palette.focus
-                };
-                ring_ink.color().setStroke();
-                ring.setLineWidth(2.0);
-                ring.stroke();
-            }
             });
         }
     }
 );
 
 impl FocusButtonView {
+    fn refresh_focus_ring(&self) {
+        let palette = palette();
+        update_focus_layer(
+            self,
+            &self.ivars().ring,
+            self.ivars().focused.get(),
+            2.5,
+            7.0,
+            2.0,
+            if self.ivars().on_accent.get() {
+                palette.focus_on_accent
+            } else {
+                palette.focus
+            },
+        );
+    }
+
     pub fn new(
         mtm: MainThreadMarker,
         target: &AnyObject,
@@ -752,6 +1054,8 @@ impl FocusButtonView {
     ) -> Retained<Self> {
         let this = mtm.alloc().set_ivars(FocusButtonIvars {
             on_accent: Cell::new(on_accent),
+            focused: Cell::new(false),
+            ring: RefCell::new(None),
         });
         // SAFETY: Initializing the allocated subclass with its superclass initializer.
         let button: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
@@ -798,26 +1102,6 @@ impl FlippedView {
     }
 }
 
-fn forward_sidebar_mouse_down(view: &NSView, event: &objc2_app_kit::NSEvent) {
-    // SAFETY: The view is live; superview is a normal AppKit query.
-    let mut current = unsafe { view.superview() };
-    for _ in 0..8 {
-        let Some(candidate) = current else {
-            return;
-        };
-        // SAFETY: Class query and mouseDown on a live AppKit view.
-        let is_table: bool =
-            unsafe { msg_send![&*candidate, isKindOfClass: objc2_app_kit::NSTableView::class()] };
-        if is_table {
-            // SAFETY: The table is live and receives the same NSEvent AppKit would route.
-            let _: () = unsafe { msg_send![&*candidate, mouseDown: event] };
-            return;
-        }
-        // SAFETY: The candidate is live; superview is a normal AppKit query.
-        current = unsafe { candidate.superview() };
-    }
-}
-
 // -------------------------------------------------------------------------------------------------
 // Sidebar table row + cell
 
@@ -835,18 +1119,66 @@ define_class!(
     unsafe impl NSObjectProtocol for SidebarRow {}
 
     impl SidebarRow {
+        /// The row is the click target (the cell and its labels are decoration).
+        #[unsafe(method(hitTest:))]
+        fn hit_test(&self, _point: NSPoint) -> *mut NSView {
+            self as *const Self as *mut NSView
+        }
+
+        /// A non-activating panel is key but not main on first open; a real first click must
+        /// reach the row instead of being spent activating the window.
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: *mut objc2_app_kit::NSEvent) -> bool {
+            true
+        }
+
+        /// Select on mouse-down, like Finder and System Settings, instead of waiting for the
+        /// table's tracking loop to see the mouse-up.
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &objc2_app_kit::NSEvent) {
             crate::objc_guard::guarded_void("sidebar_row_mouse_down", || {
-                // SAFETY: The superview chain is live; the helper forwards to the table.
-                let me: &NSView = unsafe { &*(self as *const Self as *const NSView) };
-                forward_sidebar_mouse_down(me, event);
+                // SAFETY: the row's superview in a view-based table is the NSTableView.
+                let table = (unsafe { self.superview() })
+                    .and_then(|view| view.downcast::<NSTableView>().ok());
+                let Some(table) = table else {
+                    crate::settings_window::session_log::log("row_mouse_down table=missing");
+                    return;
+                };
+                let point = table.convertPoint_fromView(event.locationInWindow(), None);
+                let row = table.rowAtPoint(point);
+                let window = self.window();
+                let key = window.as_ref().is_some_and(|window| window.isKeyWindow());
+                let active = MainThreadMarker::new()
+                    .is_some_and(|mtm| objc2_app_kit::NSApplication::sharedApplication(mtm).isActive());
+                let responder = window
+                    .as_ref()
+                    .and_then(|window| window.firstResponder())
+                    .map(|responder| {
+                        objc2::runtime::AnyObject::class(&responder)
+                            .name()
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .unwrap_or_default();
+                let selected_before = table.selectedRow();
+                crate::settings_window::session_log::log(&format!(
+                    "row_mouse_down row={row} point={:.1},{:.1} key={key} active={active} responder={responder} selected_before={selected_before}",
+                    point.x, point.y
+                ));
+                if row < 0 {
+                    return;
+                }
+                table.selectRowIndexes_byExtendingSelection(
+                    &objc2_foundation::NSIndexSet::indexSetWithIndex(row as usize),
+                    false,
+                );
             });
         }
 
         #[unsafe(method(drawBackgroundInRect:))]
         fn draw_background(&self, _dirty_rect: NSRect) {
             crate::objc_guard::guarded_void("draw_background", || {
+            super::ca_trace::count("SidebarRow");
             let selected = self.isSelected();
             let hovered = self.ivars().hovered.get();
             if !selected && !hovered {
@@ -959,22 +1291,10 @@ define_class!(
     unsafe impl NSObjectProtocol for NavCell {}
 
     impl NavCell {
+        /// The cell is painted decoration; the enclosing NSTableView owns selection and clicks.
         #[unsafe(method(hitTest:))]
         fn hit_test(&self, _point: NSPoint) -> *mut NSView {
-            crate::objc_guard::guarded("nav_cell_hit_test", std::ptr::null_mut(), || {
-                // SAFETY: Returning this live cell view; it forwards the click to the table and
-                // the hierarchy owns the lifetime.
-                self as *const Self as *mut NSView
-            })
-        }
-
-        #[unsafe(method(mouseDown:))]
-        fn mouse_down(&self, event: &objc2_app_kit::NSEvent) {
-            crate::objc_guard::guarded_void("nav_cell_mouse_down", || {
-                // SAFETY: The superview chain is live; the helper forwards to the table.
-                let me: &NSView = unsafe { &*(self as *const Self as *const NSView) };
-                forward_sidebar_mouse_down(me, event);
-            });
+            std::ptr::null_mut()
         }
 
         #[unsafe(method(setSelected:))]
@@ -1050,6 +1370,8 @@ impl NavCell {
 pub struct BarIvars {
     fraction: Cell<f64>,
     role: Cell<u8>,
+    track: Retained<CALayer>,
+    fill: Retained<CALayer>,
 }
 
 define_class!(
@@ -1062,53 +1384,19 @@ define_class!(
     unsafe impl NSObjectProtocol for Bar {}
 
     impl Bar {
-        #[unsafe(method(drawRect:))]
-        fn draw(&self, _dirty: NSRect) {
-            crate::objc_guard::guarded_void("draw", || {
-            let bounds = self.bounds();
-            if bounds.size.width <= 0.0 || bounds.size.height <= 0.0 {
-                return;
-            }
-            let palette = palette();
-            let radius = bounds.size.height / 2.0;
-            let track =
-                NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(bounds, radius, radius);
-            palette.well.color().setFill();
-            track.fill();
-
-            let fraction = self.ivars().fraction.get().clamp(0.0, 1.0);
-            if fraction <= 0.0 {
-                return;
-            }
-            let width = (bounds.size.width * fraction).max(bounds.size.height);
-            let fill_rect = NSRect::new(
-                bounds.origin,
-                NSSize::new(width.min(bounds.size.width), bounds.size.height),
-            );
-            let fill_radius = fill_rect.size.height / 2.0;
-            let fill = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                fill_rect,
-                fill_radius,
-                fill_radius,
-            );
-            let color = match self.ivars().role.get() {
-                1 => palette.accent.alpha(0.85),
-                2 => palette.accent.alpha(0.62),
-                3 => palette.accent.alpha(0.42),
-                4 => palette.ink3,
-                5 => palette.sage,
-                6 => palette.clay,
-                _ => palette.accent,
-            };
-            color.color().setFill();
-            fill.fill();
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, size: NSSize) {
+            crate::objc_guard::guarded_void("set_frame_size", || {
+                // SAFETY: Forwarding the same frame-size change to NSView's implementation.
+                let _: () = unsafe { msg_send![super(self), setFrameSize: size] };
+                self.sync_layers();
             });
         }
 
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn appearance_changed(&self) {
             crate::objc_guard::guarded_void("appearance_changed", || {
-            self.setNeedsDisplayInRect(self.bounds());
+                self.apply_palette();
             });
         }
     }
@@ -1116,27 +1404,82 @@ define_class!(
 
 impl Bar {
     pub fn new(mtm: MainThreadMarker, fraction: f64, role: u8) -> Retained<Self> {
+        let track = CALayer::new();
+        let fill = CALayer::new();
         let this = mtm.alloc().set_ivars(BarIvars {
-            fraction: Cell::new(fraction),
+            fraction: Cell::new(fraction.clamp(0.0, 1.0)),
             role: Cell::new(role),
+            track: track.clone(),
+            fill: fill.clone(),
         });
         // SAFETY: Initializing the allocated subclass with its superclass initializer.
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: NSRect::ZERO] };
+        view.setWantsLayer(true);
+        if let Some(layer) = view.layer() {
+            layer.addSublayer(&track);
+            layer.addSublayer(&fill);
+        }
         view.heightAnchor()
             .constraintEqualToConstant(6.0)
             .setActive(true);
+        view.apply_palette();
         view
     }
 
     pub fn set_fraction(&self, fraction: f64) {
-        self.ivars().fraction.set(fraction.clamp(0.0, 1.0));
-        self.setNeedsDisplayInRect(self.bounds());
+        let fraction = fraction.clamp(0.0, 1.0);
+        if self.ivars().fraction.replace(fraction) != fraction {
+            self.sync_layers();
+        }
     }
 
     pub fn set_role(&self, role: u8) {
         if self.ivars().role.replace(role) != role {
-            self.setNeedsDisplayInRect(self.bounds());
+            self.apply_palette();
         }
+    }
+
+    fn apply_palette(&self) {
+        let palette = palette();
+        let ivars = self.ivars();
+        ivars
+            .track
+            .setBackgroundColor(Some(&palette.well.color().CGColor()));
+        let color = match ivars.role.get() {
+            1 => palette.accent.alpha(0.85),
+            2 => palette.accent.alpha(0.62),
+            3 => palette.accent.alpha(0.42),
+            4 => palette.ink3,
+            5 => palette.sage,
+            6 => palette.clay,
+            _ => palette.accent,
+        };
+        ivars
+            .fill
+            .setBackgroundColor(Some(&color.color().CGColor()));
+        self.sync_layers();
+    }
+
+    fn sync_layers(&self) {
+        let bounds = self.bounds();
+        let ivars = self.ivars();
+        let radius = (bounds.size.height / 2.0).max(0.0);
+        ivars.track.setFrame(bounds);
+        ivars.track.setCornerRadius(radius);
+        ivars.fill.setCornerRadius(radius);
+        let fraction = ivars.fraction.get().clamp(0.0, 1.0);
+        let width = if fraction <= 0.0 {
+            0.0
+        } else {
+            (bounds.size.width * fraction)
+                .max(bounds.size.height)
+                .min(bounds.size.width)
+        };
+        ivars.fill.setFrame(NSRect::new(
+            bounds.origin,
+            NSSize::new(width.max(0.0), bounds.size.height),
+        ));
+        ivars.fill.setHidden(width <= 0.0);
     }
 }
 
@@ -1145,6 +1488,17 @@ impl Bar {
 
 pub struct NotchPreviewIvars {
     silhouette: Retained<CAShapeLayer>,
+    scale_x: Retained<CASpringAnimation>,
+    scale_y: Retained<CASpringAnimation>,
+}
+
+fn preview_spring(key: &str) -> Retained<CASpringAnimation> {
+    let animation = CASpringAnimation::animationWithKeyPath(Some(&NSString::from_str(key)));
+    animation.setMass(1.0);
+    animation.setInitialVelocity(0.0);
+    animation.setAutoreverses(true);
+    animation.setRemovedOnCompletion(true);
+    animation
 }
 
 define_class!(
@@ -1170,9 +1524,15 @@ impl NotchPreview {
     pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
         let this = mtm.alloc();
         let silhouette = CAShapeLayer::new();
+        let scale_x = preview_spring("transform.scale.x");
+        let scale_y = preview_spring("transform.scale.y");
         // SAFETY: Initializing the allocated NSView subclass with its superclass initializer.
         let view: Retained<Self> = unsafe {
-            msg_send![super(this.set_ivars(NotchPreviewIvars { silhouette: silhouette.clone() })), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(128.0, 26.0))]
+            msg_send![super(this.set_ivars(NotchPreviewIvars {
+                silhouette: silhouette.clone(),
+                scale_x,
+                scale_y,
+            })), initWithFrame: NSRect::new(NSPoint::ZERO, NSSize::new(128.0, 26.0))]
         };
         view.widthAnchor()
             .constraintEqualToConstant(128.0)
@@ -1210,18 +1570,14 @@ impl NotchPreview {
         let duration = duration_secs.clamp(0.12, 2.4) / 2.0;
         let stiffness = (std::f64::consts::TAU / duration).powi(2);
         let damping = (2.0 * stiffness.sqrt() * (1.0 - bounce.clamp(0.0, 0.9))).max(0.1);
-        for (key, from, to) in [
-            ("transform.scale.x", 0.42, 1.0),
-            ("transform.scale.y", 0.50, 1.0),
+        for (animation, from, to) in [
+            (&self.ivars().scale_x, 0.42, 1.0),
+            (&self.ivars().scale_y, 0.50, 1.0),
         ] {
-            let animation = CASpringAnimation::animationWithKeyPath(Some(&NSString::from_str(key)));
-            animation.setMass(1.0);
+            // The CASpringAnimation objects are created with the view; only their numbers change.
             animation.setStiffness(stiffness);
             animation.setDamping(damping);
-            animation.setInitialVelocity(0.0);
             animation.setDuration(duration);
-            animation.setAutoreverses(true);
-            animation.setRemovedOnCompletion(true);
             let from = NSNumber::new_f64(from);
             let to = NSNumber::new_f64(to);
             // SAFETY: NSNumber values live through this call; the animation copies them.
@@ -1229,9 +1585,7 @@ impl NotchPreview {
                 animation.setFromValue(Some(&from));
                 animation.setToValue(Some(&to));
             }
-            self.ivars()
-                .silhouette
-                .addAnimation_forKey(&animation, None);
+            self.ivars().silhouette.addAnimation_forKey(animation, None);
         }
     }
 
@@ -1264,8 +1618,21 @@ fn silhouette_path() -> Retained<objc2_core_graphics::CGPath> {
 // -------------------------------------------------------------------------------------------------
 // Settings window (Cmd-W / Escape close)
 
+fn set_responder_focus_visible(responder: Option<&NSResponder>, visible: bool) {
+    let Some(responder) = responder else {
+        return;
+    };
+    // SAFETY: Only the two custom focusable classes implement this method; the selector check
+    // keeps every other responder (table, field editor, window) untouched.
+    let responds: bool =
+        unsafe { msg_send![responder, respondsToSelector: sel!(setGlanceFocusVisible:)] };
+    if responds {
+        let _: () = unsafe { msg_send![responder, setGlanceFocusVisible: visible] };
+    }
+}
+
 define_class!(
-    #[unsafe(super(objc2_app_kit::NSWindow))]
+    #[unsafe(super(objc2_app_kit::NSPanel))]
     #[thread_kind = MainThreadOnly]
     #[name = "GlanceSettingsWindow"]
     #[ivars = ()]
@@ -1274,60 +1641,32 @@ define_class!(
     unsafe impl NSObjectProtocol for SettingsWindow {}
 
     impl SettingsWindow {
-        #[unsafe(method(sendEvent:))]
-        fn send_event(&self, event: &objc2_app_kit::NSEvent) {
-            crate::objc_guard::guarded_void("send_event", || {
-                if std::env::var_os("GLANCE_COLD_DEBUG").is_some() {
-                    eprintln!(
-                        "COLD_SEND type={:?} key={} active={}",
-                        event.r#type(),
-                        self.isKeyWindow(),
-                        MainThreadMarker::new().is_some_and(|mtm| NSApplication::sharedApplication(mtm).isActive())
-                    );
+        #[unsafe(method(canBecomeKeyWindow))]
+        fn can_become_key(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(canBecomeMainWindow))]
+        fn can_become_main(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(makeFirstResponder:))]
+        fn make_first_responder(&self, responder: Option<&NSResponder>) -> bool {
+            crate::objc_guard::guarded("make_first_responder", false, || {
+                let previous = self.firstResponder();
+                // SAFETY: NSWindow's own responder transition on the live window.
+                let accepted: bool =
+                    unsafe { msg_send![super(self), makeFirstResponder: responder] };
+                if accepted {
+                    // The product focus ring follows AppKit's real responder transition, not
+                    // each control's becomeFirstResponder dispatch (which AppKit may skip for
+                    // NSButton subclasses).
+                    set_responder_focus_visible(previous.as_deref(), false);
+                    set_responder_focus_visible(responder, true);
                 }
-                let app_active = objc2::MainThreadMarker::new().is_some_and(|mtm| {
-                    objc2_app_kit::NSApplication::sharedApplication(mtm).isActive()
-                });
-                if matches!(event.r#type(), objc2_app_kit::NSEventType::LeftMouseDown)
-                    && !app_active
-                    && !self.isKeyWindow()
-                    && background_mouse_down(self, event)
-                {
-                    // The fallback consumed the down without a tracking loop, so the matching
-                    // synthetic up is still queued. Discard it instead of letting hundreds of
-                    // dead events accumulate across a long soak.
-                    drain_queued_mouse_up();
-                    // A real user click is the activation event macOS is waiting for (synthetic
-                    // events carry event number 0). Ask cooperatively — never
-                    // `ignoringOtherApps` — so a harness or background gate never steals focus;
-                    // if the system denies activation, the action above already took effect and
-                    // only keyboard focus stays pending.
-                    if event.eventNumber() != 0 {
-                        if let Some(mtm) = objc2::MainThreadMarker::new() {
-                            objc2_app_kit::NSApplication::sharedApplication(mtm).activate();
-                        }
-                        self.makeKeyWindow();
-                    }
-                    return;
-                }
-                if matches!(event.r#type(), objc2_app_kit::NSEventType::KeyDown)
-                    && !self.isKeyWindow()
-                    && background_key_down(self, event)
-                {
-                    return;
-                }
-                if matches!(
-                    event.r#type(),
-                    objc2_app_kit::NSEventType::LeftMouseDown
-                        | objc2_app_kit::NSEventType::RightMouseDown
-                        | objc2_app_kit::NSEventType::OtherMouseDown
-                ) && !self.isKeyWindow()
-                {
-                    self.makeKeyWindow();
-                }
-                // SAFETY: Forwarding the same event to NSWindow's implementation.
-                let _: () = unsafe { msg_send![super(self), sendEvent: event] };
-            });
+                accepted
+            })
         }
 
         #[unsafe(method(performKeyEquivalent:))]
@@ -1374,187 +1713,6 @@ define_class!(
     }
 );
 
-/// Routes a key event to the first responder when the window cannot be key. Popups change their
-/// selection with the arrow keys without opening a menu, which is the background-safe path the
-/// harness and gate use.
-fn background_key_down(window: &SettingsWindow, event: &objc2_app_kit::NSEvent) -> bool {
-    use objc2::ClassType;
-    let Some(responder) = window.firstResponder() else {
-        return false;
-    };
-    // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-    let is_popup: bool =
-        unsafe { msg_send![&*responder, isKindOfClass: objc2_app_kit::NSPopUpButton::class()] };
-    if is_popup {
-        let key = event.keyCode();
-        let delta = match key {
-            125 => 1isize,
-            126 => -1,
-            _ => 0,
-        };
-        if delta != 0 {
-            let popup: &objc2_app_kit::NSPopUpButton =
-                // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-                unsafe { &*(Retained::as_ptr(&responder) as *const objc2_app_kit::NSPopUpButton) };
-            let count = popup.numberOfItems();
-            if count > 0 {
-                let current = popup.indexOfSelectedItem();
-                let next = if current < 0 {
-                    0
-                } else {
-                    (current + delta).rem_euclid(count)
-                };
-                popup.selectItemAtIndex(next);
-                // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-                let _: bool = unsafe {
-                    msg_send![popup, sendAction: popup.action(), to: popup.target().as_deref()]
-                };
-            }
-            return true;
-        }
-    }
-    false
-}
-
-/// Dispatches a synthesized click when the window cannot become key because the process is not
-/// the active application (background gate, or the instant before macOS completes a foreground
-/// activation). Returns true when the event was consumed.
-fn background_mouse_down(window: &SettingsWindow, event: &objc2_app_kit::NSEvent) -> bool {
-    use objc2::ClassType;
-    let Some(content) = window.contentView() else {
-        return false;
-    };
-    let point = event.locationInWindow();
-    let Some(hit) = content.hitTest(point) else {
-        return false;
-    };
-    let mut current: Retained<NSView> = hit;
-    for _ in 0..8 {
-        let local = current.convertPoint_fromView(point, None);
-        // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-        let is_popup: bool =
-            unsafe { msg_send![&*current, isKindOfClass: objc2_app_kit::NSPopUpButton::class()] };
-        if is_popup {
-            // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-            let popup: &objc2_app_kit::NSPopUpButton =
-                unsafe { &*(Retained::as_ptr(&current) as *const objc2_app_kit::NSPopUpButton) };
-            let count = popup.numberOfItems();
-            if popup.isEnabled() && count > 0 {
-                let current_index = popup.indexOfSelectedItem();
-                let next = if current_index < 0 {
-                    0
-                } else {
-                    (current_index + 1) % count
-                };
-                popup.selectItemAtIndex(next);
-                // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-                let _: bool = unsafe {
-                    msg_send![popup, sendAction: popup.action(), to: popup.target().as_deref()]
-                };
-            }
-            return true;
-        }
-        // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-        let is_button: bool =
-            unsafe { msg_send![&*current, isKindOfClass: objc2_app_kit::NSButton::class()] };
-        if is_button {
-            // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-            let button: &objc2_app_kit::NSButton =
-                unsafe { &*(Retained::as_ptr(&current) as *const objc2_app_kit::NSButton) };
-            if button.isEnabled() {
-                // SAFETY: The button is live and this is NSControl's own click simulation.
-                unsafe { button.performClick(None) };
-            }
-            return true;
-        }
-        // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-        let is_segmented: bool = unsafe {
-            msg_send![&*current, isKindOfClass: objc2_app_kit::NSSegmentedControl::class()]
-        };
-        if is_segmented {
-            // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-            let control: &objc2_app_kit::NSSegmentedControl = unsafe {
-                &*(Retained::as_ptr(&current) as *const objc2_app_kit::NSSegmentedControl)
-            };
-            let count = control.segmentCount().max(1);
-            let frame = current.bounds();
-            let index = ((local.x / (frame.size.width / count as f64)).floor() as isize)
-                .clamp(0, count - 1);
-            if control.isEnabledForSegment(index) {
-                control.setSelectedSegment(index);
-                // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-                let _: bool = unsafe {
-                    msg_send![
-                        control,
-                        sendAction: control.action(),
-                        to: control.target().as_deref()
-                    ]
-                };
-            }
-            return true;
-        }
-        // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-        let is_slider: bool =
-            unsafe { msg_send![&*current, isKindOfClass: objc2_app_kit::NSSlider::class()] };
-        if is_slider {
-            // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-            let slider: &objc2_app_kit::NSSlider =
-                unsafe { &*(Retained::as_ptr(&current) as *const objc2_app_kit::NSSlider) };
-            let frame = current.bounds();
-            let fraction = ((local.x - frame.origin.x) / frame.size.width).clamp(0.0, 1.0);
-            let value = slider.minValue() + fraction * (slider.maxValue() - slider.minValue());
-            slider.setDoubleValue(value);
-            // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-            let _: bool = unsafe {
-                msg_send![slider, sendAction: slider.action(), to: slider.target().as_deref()]
-            };
-            return true;
-        }
-        // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-        let is_table: bool =
-            unsafe { msg_send![&*current, isKindOfClass: objc2_app_kit::NSTableView::class()] };
-        if is_table {
-            // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-            let table: &objc2_app_kit::NSTableView =
-                unsafe { &*(Retained::as_ptr(&current) as *const objc2_app_kit::NSTableView) };
-            let row = table.rowAtPoint(local);
-            if row >= 0 {
-                table.selectRowIndexes_byExtendingSelection(
-                    &objc2_foundation::NSIndexSet::indexSetWithIndex(row as usize),
-                    false,
-                );
-            }
-            return true;
-        }
-        // SAFETY: The receiver is a live AppKit view/control from this window's view tree.
-        let superview = unsafe { current.superview() };
-        let Some(superview) = superview else {
-            break;
-        };
-        current = superview;
-    }
-    false
-}
-
-pub(super) fn drain_queued_mouse_up() {
-    let Some(mtm) = MainThreadMarker::new() else {
-        return;
-    };
-    let app = NSApplication::sharedApplication(mtm);
-    let past = objc2_foundation::NSDate::distantPast();
-    for _ in 0..4 {
-        let Some(_) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
-            NSEventMask::LeftMouseUp,
-            Some(&past),
-            // SAFETY: AppKit-linked run-loop mode constant.
-            unsafe { objc2_foundation::NSDefaultRunLoopMode },
-            true,
-        ) else {
-            break;
-        };
-    }
-}
-
 impl SettingsWindow {
     pub fn new(mtm: MainThreadMarker, rect: NSRect, style: NSWindowStyleMask) -> Retained<Self> {
         let this = mtm.alloc().set_ivars(());
@@ -1570,6 +1728,84 @@ impl SettingsWindow {
         }
     }
 }
+
+// -------------------------------------------------------------------------------------------------
+// Sidebar table
+
+define_class!(
+    #[unsafe(super(NSTableView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "GlanceSettingsSidebarTable"]
+    #[ivars = ()]
+    pub struct SidebarTable;
+
+    unsafe impl NSObjectProtocol for SidebarTable {}
+
+    impl SidebarTable {
+        #[unsafe(method(insertTab:))]
+        fn insert_tab(&self, sender: Option<&AnyObject>) {
+            crate::objc_guard::guarded_void("sidebar_insert_tab", || {
+                if let Some(window) = self.window() {
+                    window.selectNextKeyView(sender);
+                }
+            });
+        }
+
+        #[unsafe(method(insertBacktab:))]
+        fn insert_backtab(&self, sender: Option<&AnyObject>) {
+            crate::objc_guard::guarded_void("sidebar_insert_backtab", || {
+                if let Some(window) = self.window() {
+                    window.selectPreviousKeyView(sender);
+                }
+            });
+        }
+
+        /// Tab must walk the Settings focus chain, not the table's selection. NSTableView
+        /// otherwise consumes Tab for cell navigation and the key view never moves.
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &objc2_app_kit::NSEvent) {
+            crate::objc_guard::guarded_void("sidebar_table_key_down", || {
+                if event.keyCode() == 48 {
+                    // SAFETY: key-view links are ordinary live-view reads.
+                    let next = unsafe {
+                        if event
+                            .modifierFlags()
+                            .contains(objc2_app_kit::NSEventModifierFlags::Shift)
+                        {
+                            self.previousKeyView()
+                        } else {
+                            self.nextKeyView()
+                        }
+                    };
+                    let next_class = next
+                        .as_ref()
+                        .map(|view| {
+                            objc2::runtime::AnyObject::class(view)
+                                .name()
+                                .to_string_lossy()
+                                .into_owned()
+                        })
+                        .unwrap_or_else(|| String::from("nil"));
+                    super::session_log::log(&format!("sidebar_table_tab next={next_class}"));
+                    if let Some(window) = self.window() {
+                        // `selectNextKeyView` can refuse when the loop has not been
+                        // recalculated; the chain is explicit, so set the responder directly.
+                        if let Some(next) = next {
+                            if !window.makeFirstResponder(Some(&next)) {
+                                window.selectNextKeyView(None);
+                            }
+                        } else {
+                            window.selectNextKeyView(None);
+                        }
+                    }
+                    return;
+                }
+                // SAFETY: Forwarding the same key event to NSTableView's implementation.
+                let _: () = unsafe { msg_send![super(self), keyDown: event] };
+            });
+        }
+    }
+);
 
 // -------------------------------------------------------------------------------------------------
 // Layout helpers
@@ -1689,6 +1925,8 @@ pub struct Chip {
     pub panel: Retained<Panel>,
     pub dot: Retained<NSBox>,
     pub label: Retained<ThemedLabel>,
+    tone: Cell<Option<StatusTone>>,
+    dark: Cell<bool>,
 }
 
 pub fn chip(mtm: MainThreadMarker, label: &str, ink: Ink) -> Chip {
@@ -1728,11 +1966,20 @@ pub fn chip(mtm: MainThreadMarker, label: &str, ink: Ink) -> Chip {
         panel,
         dot,
         label: text_field,
+        tone: Cell::new(None),
+        dark: Cell::new(super::theme::is_dark()),
     }
 }
 
 /// Applies a semantic status tone (used when the calendar or media state changes live).
 pub fn set_chip(chip: &Chip, label: &str, tone: StatusTone) {
+    let dark = super::theme::is_dark();
+    if chip.tone.get() == Some(tone) && chip.dark.get() == dark {
+        chip.label.set_text(label);
+        return;
+    }
+    chip.tone.set(Some(tone));
+    chip.dark.set(dark);
     let palette = palette();
     let (style, ink) = match tone {
         StatusTone::Neutral => (PanelStyle::ChipNeutral, Ink::Secondary),
@@ -1835,9 +2082,6 @@ pub fn page_document(mtm: MainThreadMarker, stack: &NSStackView) -> Retained<NSV
         .widthAnchor()
         .constraintLessThanOrEqualToConstant(760.0)
         .setActive(true);
-    let cap = column.widthAnchor().constraintEqualToConstant(760.0);
-    cap.setPriority(500.0);
-    cap.setActive(true);
     let fill = column
         .widthAnchor()
         .constraintEqualToAnchor(&doc.widthAnchor());
@@ -2409,16 +2653,20 @@ pub fn top_owned_window_id(pid: i32) -> Option<u32> {
 /// QA-only: capture an on-screen rectangle (the Settings window plus its open menu).
 #[allow(deprecated)]
 pub fn capture_screen_rect_png(rect: objc2_core_foundation::CGRect, path: &str) -> bool {
-    use objc2_core_graphics::{CGWindowImageOption, CGWindowListCreateImage, CGWindowListOption};
-    let Some(image) = CGWindowListCreateImage(
-        rect,
-        CGWindowListOption::OptionOnScreenOnly,
-        objc2_core_graphics::kCGNullWindowID,
-        CGWindowImageOption::BoundsIgnoreFraming | CGWindowImageOption::BestResolution,
-    ) else {
-        return false;
-    };
-    write_image_png(&image, path)
+    objc2::rc::autoreleasepool(|_pool| {
+        use objc2_core_graphics::{
+            CGWindowImageOption, CGWindowListCreateImage, CGWindowListOption,
+        };
+        let Some(image) = CGWindowListCreateImage(
+            rect,
+            CGWindowListOption::OptionOnScreenOnly,
+            objc2_core_graphics::kCGNullWindowID,
+            CGWindowImageOption::BoundsIgnoreFraming | CGWindowImageOption::BestResolution,
+        ) else {
+            return false;
+        };
+        write_image_png(&image, path)
+    })
 }
 
 /// QA-only: capture the union of several on-screen windows (Settings + its open menu).
@@ -2450,17 +2698,21 @@ pub fn capture_windows_png(window_ids: &[u32], path: &str) -> bool {
 /// QA-only: capture one on-screen window (such as an open `NSMenu`) by window number.
 #[allow(deprecated)]
 pub fn capture_window_id_png(window_id: u32, path: &str) -> bool {
-    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-    use objc2_core_graphics::{CGWindowImageOption, CGWindowListCreateImage, CGWindowListOption};
-    let Some(image) = CGWindowListCreateImage(
-        CGRect::new(CGPoint::ZERO, CGSize::ZERO),
-        CGWindowListOption::OptionIncludingWindow,
-        window_id,
-        CGWindowImageOption::BoundsIgnoreFraming | CGWindowImageOption::BestResolution,
-    ) else {
-        return false;
-    };
-    write_image_png(&image, path)
+    objc2::rc::autoreleasepool(|_pool| {
+        use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+        use objc2_core_graphics::{
+            CGWindowImageOption, CGWindowListCreateImage, CGWindowListOption,
+        };
+        let Some(image) = CGWindowListCreateImage(
+            CGRect::new(CGPoint::ZERO, CGSize::ZERO),
+            CGWindowListOption::OptionIncludingWindow,
+            window_id,
+            CGWindowImageOption::BoundsIgnoreFraming | CGWindowImageOption::BestResolution,
+        ) else {
+            return false;
+        };
+        write_image_png(&image, path)
+    })
 }
 
 fn write_image_png(image: &objc2_core_graphics::CGImage, path: &str) -> bool {

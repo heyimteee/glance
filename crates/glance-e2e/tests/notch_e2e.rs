@@ -42,6 +42,12 @@ fn just_after(driver: &dyn NotchDriver, _deadline: Duration) -> Duration {
     driver.timing_slack() + Duration::from_millis(1)
 }
 
+/// Synthetic hover debounce plus the normal reveal delay, with the live driver's slack.
+fn synthetic_then_hover(driver: &mut dyn NotchDriver) {
+    let delay = Duration::from_millis(120) + HOVER_DELAY + just_after(driver, Duration::ZERO);
+    advance(driver, delay);
+}
+
 #[test]
 fn startup_rests_warm_dormant_with_no_visible_surface_and_asleep_timers() {
     let driver = open_driver();
@@ -194,6 +200,7 @@ fn playback_appears_as_a_compact_pill_and_pause_returns_to_dormant() {
     assert!(!content(driver.as_ref()).media_active);
 }
 
+// REG-024: see docs/regressions.md
 #[test]
 fn hour_long_media_still_shows_the_pill_and_opens_on_hover() {
     let mut driver = open_driver();
@@ -532,6 +539,116 @@ fn fullscreen_suppresses_automatic_live_activity_but_not_manual_hover() {
     assert_eq!(driver.phase(), glance_e2e::NotchPhase::ExpandedNotch);
 }
 
+// REG-011
+#[test]
+fn a_no_artist_browser_video_survives_fullscreen_auto_hide_and_hover() {
+    // Chrome publishes `title: "Netflix", artist: ""` and elapsed 0 with a real
+    // measurement age. The compact pill is suppressed while Chrome owns a full-screen Space
+    // (the user's Full-Screen Auto-Hide policy is Any App), but the media must not be dropped:
+    // a deliberate hover opens the expanded player with the film, play state and clock intact.
+    let mut driver = open_driver();
+    let mut video = track(PlaybackState::Playing, "Netflix");
+    video.provider = MediaProvider::MediaRemote;
+    video.source_bundle_id = Some("com.google.Chrome".into());
+    video.source_label = "Google Chrome".into();
+    video.artist.clear();
+    video.album.clear();
+    video.duration_secs = 8_683.966_958;
+    video.position_secs = 1_470.18;
+    driver.dispatch(PlatformEvent::MediaPlaybackUpdated(video));
+
+    assert_eq!(driver.phase(), glance_e2e::NotchPhase::CompactPill);
+    let compact = content(driver.as_ref());
+    let media = compact.media.expect("compact pill carries the video");
+    assert_eq!(media.title, "Netflix");
+    assert_eq!(media.artist, "");
+    assert!(media.playing);
+
+    driver.dispatch(PlatformEvent::FullscreenStateChanged(vec![
+        glance_e2e::DisplayFullscreenState {
+            display_uuid: default_display().uuid,
+            is_fullscreen: true,
+            app_bundle_ids: vec!["com.google.Chrome".into()],
+        },
+    ]));
+    assert_eq!(
+        driver.phase(),
+        glance_e2e::NotchPhase::WarmDormant,
+        "full-screen auto-hide suppresses the automatic pill"
+    );
+    assert!(content(driver.as_ref()).media_active);
+
+    driver.dispatch(PlatformEvent::PointerEnteredNotch);
+    advance(driver.as_mut(), HOVER_DELAY);
+    assert_eq!(driver.phase(), glance_e2e::NotchPhase::ExpandedNotch);
+    let expanded = content(driver.as_ref());
+    let media = expanded
+        .media
+        .expect("a deliberate hover must still show the browser video");
+    assert_eq!(media.title, "Netflix");
+    assert_eq!(media.artist, "");
+    assert!(media.playing);
+    assert!((media.duration_secs - 8_683.966_958).abs() < 1e-6);
+}
+
+#[test]
+fn fullscreen_hides_the_pill_but_a_hover_after_settings_still_opens() {
+    let mut driver = open_driver();
+    driver.dispatch(PlatformEvent::MediaPlaybackUpdated(track(
+        PlaybackState::Playing,
+        "Horizon",
+    )));
+    driver.dispatch(PlatformEvent::FullscreenStateChanged(vec![
+        glance_e2e::DisplayFullscreenState {
+            display_uuid: default_display().uuid,
+            is_fullscreen: true,
+            app_bundle_ids: vec!["com.apple.Safari".into()],
+        },
+    ]));
+    assert_eq!(driver.phase(), glance_e2e::NotchPhase::WarmDormant);
+
+    driver.dispatch(PlatformEvent::SettingsOpened);
+    driver.dispatch(PlatformEvent::SettingsClosed);
+    // Closing Settings released the device; the cursor is parked in the band.
+    driver.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: true,
+    });
+    synthetic_then_hover(driver.as_mut());
+    assert_eq!(
+        driver.phase(),
+        glance_e2e::NotchPhase::ExpandedNotch,
+        "full-screen auto-hide hides the pill, never the deliberate hover"
+    );
+}
+
+// REG-028: see docs/regressions.md
+#[test]
+fn fullscreen_never_wedges_hover_after_the_idle_gpu_release() {
+    let mut driver = open_driver();
+    driver.dispatch(PlatformEvent::FullscreenStateChanged(vec![
+        glance_e2e::DisplayFullscreenState {
+            display_uuid: default_display().uuid,
+            is_fullscreen: true,
+            app_bundle_ids: vec!["com.apple.Safari".into()],
+        },
+    ]));
+    advance(driver.as_mut(), GPU_RELEASE);
+    assert!(content(driver.as_ref()).gpu_parked);
+    driver.take_actions();
+
+    driver.dispatch(PlatformEvent::PointerEnteredNotch);
+    assert!(
+        driver
+            .take_actions()
+            .iter()
+            .any(|action| matches!(action, glance_e2e::PlatformCommand::PrewarmOverlay)),
+        "a released shell must prewarm on hover even in full screen"
+    );
+    advance(driver.as_mut(), HOVER_DELAY);
+    assert_eq!(driver.phase(), glance_e2e::NotchPhase::ExpandedNotch);
+    assert!(!content(driver.as_ref()).gpu_parked);
+}
+
 // ---------------------------------------------------------------------------
 // Timers, prewarm and teardown
 // ---------------------------------------------------------------------------
@@ -590,6 +707,7 @@ fn a_wake_armed_inside_the_band_synthesizes_a_hover_after_the_debounce() {
     assert_eq!(driver.phase(), glance_e2e::NotchPhase::ExpandedNotch);
 }
 
+// REG-105: see docs/regressions.md
 #[test]
 fn quitting_tears_down_timers_share_and_the_paste_hotkey() {
     let mut driver = open_driver();
@@ -634,6 +752,111 @@ fn settings_and_capture_toggles_dispatch_the_expected_actions() {
         actions
             .iter()
             .any(|action| matches!(action, glance_e2e::PlatformCommand::SaveConfig(_)))
+    );
+}
+
+// REG-027: see docs/regressions.md
+#[test]
+fn settings_suspends_hover_and_every_close_rearms_it() {
+    let mut driver = open_driver();
+    for cycle in 0..3 {
+        driver.dispatch(PlatformEvent::SettingsOpened);
+        assert!(
+            !content(driver.as_ref()).passive_monitor,
+            "cycle {cycle}: Settings must disarm the hover wake"
+        );
+        driver.dispatch(PlatformEvent::PointerEnteredNotch);
+        advance(driver.as_mut(), HOVER_DELAY * 2);
+        assert_ne!(
+            driver.phase(),
+            glance_e2e::NotchPhase::ExpandedNotch,
+            "cycle {cycle}: hover must never open the notch over Settings"
+        );
+
+        driver.dispatch(PlatformEvent::SettingsClosed);
+        assert!(
+            content(driver.as_ref()).passive_monitor,
+            "cycle {cycle}: closing Settings must arm the hover wake again"
+        );
+        driver.dispatch(PlatformEvent::PointerEnteredNotch);
+        advance(driver.as_mut(), HOVER_DELAY);
+        assert_eq!(
+            driver.phase(),
+            glance_e2e::NotchPhase::ExpandedNotch,
+            "cycle {cycle}: the first hover after Settings closes must open"
+        );
+        driver.dispatch(PlatformEvent::PointerLeftNotch);
+        advance(driver.as_mut(), LEAVE_GRACE);
+        assert_eq!(driver.phase(), glance_e2e::NotchPhase::WarmDormant);
+    }
+}
+
+// REG-026: see docs/regressions.md
+#[test]
+fn closing_settings_with_the_cursor_parked_in_the_band_still_opens_on_hover() {
+    let mut driver = open_driver();
+    driver.dispatch(PlatformEvent::SettingsOpened);
+    driver.dispatch(PlatformEvent::SettingsClosed);
+    // The native monitor announces its re-arm while the cursor is already in the band.
+    driver.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: true,
+    });
+    synthetic_then_hover(driver.as_mut());
+    assert_eq!(driver.phase(), glance_e2e::NotchPhase::ExpandedNotch);
+}
+
+#[test]
+fn a_preview_dismissal_inside_settings_does_not_fence_the_next_hover() {
+    let mut driver = open_driver();
+    driver.dispatch(PlatformEvent::SettingsOpened);
+    driver.dispatch(PlatformEvent::ToggleNotch);
+    assert_eq!(driver.phase(), glance_e2e::NotchPhase::ExpandedNotch);
+    driver.dispatch(PlatformEvent::ToggleNotch);
+    assert_eq!(driver.phase(), glance_e2e::NotchPhase::WarmDormant);
+
+    driver.dispatch(PlatformEvent::SettingsClosed);
+    driver.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: true,
+    });
+    synthetic_then_hover(driver.as_mut());
+    assert_eq!(
+        driver.phase(),
+        glance_e2e::NotchPhase::ExpandedNotch,
+        "a Preview collapse must not swallow the next hover"
+    );
+}
+
+#[test]
+fn a_menu_toggle_dismissal_with_the_pointer_outside_does_not_fence_hover() {
+    let mut driver = open_driver();
+    driver.dispatch(PlatformEvent::ToggleNotch);
+    assert_eq!(driver.phase(), glance_e2e::NotchPhase::ExpandedNotch);
+    // The tray item toggled the notch; the pointer was never inside the band.
+    driver.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: false,
+    });
+    driver.dispatch(PlatformEvent::ToggleNotch);
+    assert_eq!(driver.phase(), glance_e2e::NotchPhase::WarmDormant);
+
+    driver.dispatch(PlatformEvent::PointerEnteredNotch);
+    advance(driver.as_mut(), HOVER_DELAY);
+    assert_eq!(driver.phase(), glance_e2e::NotchPhase::ExpandedNotch);
+}
+
+// REG-025: see docs/regressions.md
+#[test]
+fn parking_the_notch_twice_does_not_fence_hover() {
+    let mut driver = open_driver();
+    driver.dispatch(PlatformEvent::ForceDeepDormant);
+    driver.dispatch(PlatformEvent::ForceDeepDormant);
+    assert_eq!(driver.phase(), glance_e2e::NotchPhase::DeepDormant);
+
+    driver.dispatch(PlatformEvent::PointerEnteredNotch);
+    advance(driver.as_mut(), HOVER_DELAY);
+    assert_eq!(
+        driver.phase(),
+        glance_e2e::NotchPhase::ExpandedNotch,
+        "Settings > Park now must not leave a dismissal fence behind"
     );
 }
 
@@ -928,6 +1151,7 @@ fn cmd_c_writes_files_and_texts_in_visual_order() {
     std::fs::remove_dir_all(dir).expect("clean temp drop dir");
 }
 
+// REG-047: see docs/regressions.md
 #[test]
 fn a_tracker_rearm_with_the_pointer_outside_the_expanded_notch_releases_the_hotkey() {
     let mut driver = open_driver();

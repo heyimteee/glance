@@ -6,9 +6,30 @@ set -euo pipefail
 # required macOS 14+ TCC usage descriptions.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="1.3.2"
-APP_NAME="Glance"
-BUNDLE_ID="com.heyimteee.glance"
+VERSION="1.3.3"
+APP_NAME="${GLANCE_APP_NAME:-Glance}"
+# Dev/test builds use a distinct bundle id by default. Only an explicit `--production`
+# produces the shipped id, so a gate/CI invocation can never request TCC or write data under
+# the user's production Glance identity by accident (REG-152).
+PRODUCTION=0
+for arg in "$@"; do
+  case "${arg}" in
+    --production) PRODUCTION=1 ;;
+    *)
+      echo "usage: $0 [--production]" >&2
+      exit 2
+      ;;
+  esac
+done
+if [[ "${PRODUCTION}" -eq 1 ]]; then
+  BUNDLE_ID="${GLANCE_BUNDLE_ID:-com.heyimteee.glance}"
+else
+  BUNDLE_ID="${GLANCE_BUNDLE_ID:-com.heyimteee.glance.dev}"
+  if [[ "${BUNDLE_ID}" == "com.heyimteee.glance" ]]; then
+    echo "error: the production bundle id requires --production" >&2
+    exit 64
+  fi
+fi
 DIST_DIR="${ROOT_DIR}/dist"
 APP_DIR="${DIST_DIR}/${APP_NAME}.app"
 TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
@@ -144,6 +165,8 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
 EOF
 
 plutil -lint "${APP_DIR}/Contents/Info.plist"
+APP_COMMIT="${GLANCE_APP_COMMIT:-$(git -C "${ROOT_DIR}" rev-parse HEAD 2>/dev/null || echo unknown)}"
+printf '%s\n' "${APP_COMMIT}" > "${APP_DIR}/Contents/Resources/GlanceCommit"
 
 echo "==> Ad-hoc code signing ${APP_DIR}..."
 codesign --force --sign - "${ADAPTER_DEST}/MediaRemoteAdapter.framework"

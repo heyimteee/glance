@@ -9,6 +9,7 @@
 //! `GLANCE_SETTINGS_STRESS_SECS` (minimum 600 for the acceptance run) to add the randomized
 //! stress phase, and `GLANCE_SETTINGS_INVENTORY=1` to print the live control inventory.
 
+// REG-056, REG-061, REG-063, REG-064, REG-065, REG-066, REG-068, REG-077, REG-103, REG-154: see docs/regressions.md
 #[cfg(target_os = "macos")]
 fn main() {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -158,6 +159,8 @@ fn main() {
                 open_fds: 17,
             }),
             on_close: Arc::new(|| {}),
+            on_focus_change: Arc::new(|_| {}),
+            on_recheck_calendar: Arc::new(|| {}),
         }
     }
 

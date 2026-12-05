@@ -1,0 +1,9 @@
+# Real-input smoke — 5 runs, every run reopens via real notch hover + gear
+# Build: same as the switch distribution; cold+warm.
+#
+REAL run=0 mode=cold open=true key=true click=true row2=true row0=true switch=true popup=true speed=true preview=true rekey=true tab=true esc=true gear=true menu=true level=true reach=true reach_n=11/2/2 front=true open_ms=92 click_ms=44 rows=3 frame=540.0,315.0,720.0,500.0
+REAL run=1 mode=warm open=true key=true click=true row2=true row0=true switch=true popup=true speed=true preview=true rekey=true tab=true esc=true gear=true menu=true level=true reach=true reach_n=11/2/2 front=true open_ms=87 click_ms=42 rows=3 frame=540.0,315.0,720.0,500.0
+REAL run=2 mode=cold open=true key=true click=true row2=true row0=true switch=true popup=true speed=true preview=true rekey=true tab=true esc=true gear=true menu=true level=true reach=true reach_n=11/2/2 front=true open_ms=84 click_ms=50 rows=3 frame=540.0,315.0,720.0,500.0
+REAL run=3 mode=warm open=true key=true click=true row2=true row0=true switch=true popup=true speed=true preview=true rekey=true tab=true esc=true gear=true menu=true level=true reach=true reach_n=11/2/2 front=true open_ms=78 click_ms=46 rows=3 frame=540.0,315.0,720.0,500.0
+REAL run=4 mode=cold open=true key=true click=true row2=true row0=true switch=true popup=true speed=true preview=true rekey=true tab=true esc=true gear=true menu=true level=true reach=true reach_n=11/2/2 front=true open_ms=86 click_ms=45 rows=3 frame=540.0,315.0,720.0,500.0
+REAL restored cursor=1392.55078125,1030.24609375 cursor_now=1392.55078125,1030.24609375 user_textedit_pids=[33941] user_running=true user_windows_unchanged=true user_ok=true textedit_user_running=true dev=false user_glance=false discord=true helium=false

@@ -1,0 +1,2 @@
+audit pngs=51 path=/home/tristan/dev/glance-v13-work/audit/v133-final
+visible-focus=switch 13446/2008px max3; preview 13446/2007px max2; primary 432306/14px max1

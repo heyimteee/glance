@@ -1,0 +1,12 @@
+canary identity OK com.heyimteee.glance.dev.canary027 5767b18c7c7acd0f7c5647e0e50d69cde33165054c55fb1da3746fed1ab7efc4
+canary identity OK com.heyimteee.glance.dev.e2epre076 d5cdd72fc8afcaab5002799ecc468ca19505fc39ce9906f053759103905f3dff
+canary identity OK com.heyimteee.glance.dev.actcanary d669572b87da235a7f7beb869d2b4262adc7c7dc9a7a556b313ff3745656fc2e
+/Users/tristan/dev/glance-v13/t84/tools/vsession/dylib/src/vp_ax.m:141:58: warning: capturing 'walk' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
+  141 |                     for (NSView *child in view.subviews) walk(child);
+      |                                                          ^~~~
+/Users/tristan/dev/glance-v13/t84/tools/vsession/dylib/src/vp_ax.m:130:17: note: block will be retained by the captured object
+  130 |                 walk = ^(NSView *view) {
+      |                 ^~~~
+1 warning generated.
+route tests: 66 checks, 0 failures
+FOCUS front=Discord(56809) keyboard=?

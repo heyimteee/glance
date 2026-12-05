@@ -9,9 +9,10 @@ use glance_core::media_adapter::{MediaHelperInfo, MediaHelperStatus};
 use glance_core::motion::MotionSpeedTier;
 use glance_core::platform::SettingsTab;
 use glance_core::settings::{
-    CalendarCallToAction, OVER_BUDGET_LABEL, SettingsAction, SettingsLightUsage, SettingsSession,
-    StatusTone, calendar_presentation, display_selection, media_helper_presentation,
-    memory_presentation, motion_presentation, tab_header, tab_index, unaccounted_delta_text,
+    CalendarCallToAction, MEMORY_REFRESH_SECS, OVER_BUDGET_LABEL, SettingsAction,
+    SettingsLightUsage, SettingsSession, StatusTone, calendar_presentation, display_selection,
+    media_helper_presentation, memory_presentation, motion_presentation, tab_header, tab_index,
+    unaccounted_delta_text,
 };
 use glance_core::telemetry::MemoryTelemetry;
 
@@ -92,8 +93,89 @@ fn sampled_session() -> (
     (session, samples, actions)
 }
 
+// REG-110: a warm duplicate show must not take a second immediate sample or re-arm the settle.
 #[test]
-fn opening_memory_samples_once_settles_once_and_refreshes_at_most_once_per_second() {
+fn reg_110_warm_duplicate_show_does_not_resample_or_rearm() {
+    let (mut session, samples, _) = sampled_session();
+    session.open_on_tab(SettingsTab::MemoryAndPerformance, 0.0);
+    assert_eq!(
+        samples.load(Ordering::Relaxed),
+        1,
+        "the open takes exactly one immediate sample"
+    );
+    assert!(session.is_measuring(), "the open withholds the first paint");
+    assert_eq!(
+        session.next_deadline(),
+        Some(2.5),
+        "the settle is armed at 2.5 s"
+    );
+
+    // A warm show of an already-visible window is the #42 path: `on_visibility(true)` used to
+    // call the open sampler again, producing a second immediate sample, a new settle deadline
+    // and a Measuring flash.
+    session.handle_visibility(true, 1.0);
+    assert_eq!(
+        samples.load(Ordering::Relaxed),
+        1,
+        "a duplicate warm show must not sample again"
+    );
+    assert_eq!(
+        session.next_deadline(),
+        Some(2.5),
+        "a duplicate warm show must not move the settle deadline"
+    );
+    assert!(session.is_measuring(), "the first paint stays withheld");
+
+    assert!(session.poll(2.5), "the single settle sample lands");
+    let settled = session.displayed_current_mb().expect("settled footprint");
+    assert!((settled - 17.0).abs() < 0.01);
+    assert_eq!(samples.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn memory_refresh_is_five_seconds_and_entry_and_refresh_are_immediate() {
+    assert!(
+        (MEMORY_REFRESH_SECS - 5.0).abs() < 1e-9,
+        "the visible Memory heartbeat is 5 s, got {MEMORY_REFRESH_SECS}"
+    );
+    let (mut session, samples, _) = sampled_session();
+    session.open_on_tab(SettingsTab::MediaAndCalendar, 0.0);
+    assert_eq!(
+        samples.load(Ordering::Relaxed),
+        0,
+        "a non-Memory pane does not sample"
+    );
+    session.select_tab(SettingsTab::MemoryAndPerformance, 10.0);
+    assert_eq!(
+        samples.load(Ordering::Relaxed),
+        0,
+        "the sample is queued, not taken on the caller thread"
+    );
+    assert_eq!(
+        session.next_deadline(),
+        Some(10.0),
+        "entering Memory arms the sample immediately"
+    );
+    assert!(session.poll(10.0));
+    assert_eq!(samples.load(Ordering::Relaxed), 1);
+    assert!(session.refresh_telemetry());
+    assert_eq!(
+        samples.load(Ordering::Relaxed),
+        2,
+        "Refresh samples immediately"
+    );
+    session.enable_auto_refresh(10.0);
+    assert!(session.has_pending_telemetry_timer());
+    assert!(session.poll(12.5), "the settle sample still fires");
+    let next = session.next_deadline().expect("heartbeat stays armed");
+    assert!(
+        (next - (10.0 + MEMORY_REFRESH_SECS)).abs() < 1e-9,
+        "the heartbeat is 5 s after the pane was enabled, got {next}"
+    );
+}
+
+#[test]
+fn opening_memory_samples_once_settles_once_and_refreshes_on_the_heartbeat() {
     let (mut session, samples, _) = sampled_session();
     assert_eq!(session.next_deadline(), None);
     assert_eq!(samples.load(Ordering::Relaxed), 0);
@@ -111,22 +193,15 @@ fn opening_memory_samples_once_settles_once_and_refreshes_at_most_once_per_secon
     session.enable_auto_refresh(0.0);
     let first = session.next_deadline().expect("a timer is armed");
     assert!(
-        (first - 1.0).abs() < 1e-9,
-        "the key-window refresh is capped at one second, got {first}"
+        (first - 2.5).abs() < 1e-9,
+        "the settle sample is still the next deadline, got {first}"
     );
 
-    assert!(!session.poll(0.99), "nothing fires before the deadline");
+    assert!(!session.poll(2.49), "nothing fires before the deadline");
     assert_eq!(samples.load(Ordering::Relaxed), 1);
 
-    assert!(session.poll(1.0), "the 1 s refresh samples");
-    assert_eq!(samples.load(Ordering::Relaxed), 2);
-    assert!(
-        session.is_measuring(),
-        "still waiting for the settle sample"
-    );
-
     assert!(session.poll(2.5), "the settle sample fires");
-    assert_eq!(samples.load(Ordering::Relaxed), 3);
+    assert_eq!(samples.load(Ordering::Relaxed), 2);
     assert!(!session.is_measuring());
     assert_eq!(session.displayed_current_mb(), Some(17.0));
     assert!(!session.has_pending_telemetry_timer());
@@ -134,17 +209,17 @@ fn opening_memory_samples_once_settles_once_and_refreshes_at_most_once_per_secon
         .next_deadline()
         .expect("visible refresh stays armed");
     assert!(
-        (next - 3.5).abs() < 1e-9,
-        "next refresh at +1 s, got {next}"
+        (next - MEMORY_REFRESH_SECS).abs() < 1e-9,
+        "the heartbeat is the next deadline, got {next}"
     );
 
-    assert!(session.poll(3.5));
-    assert_eq!(samples.load(Ordering::Relaxed), 4);
+    assert!(session.poll(MEMORY_REFRESH_SECS));
+    assert_eq!(samples.load(Ordering::Relaxed), 3);
 
     session.handle_close();
     assert_eq!(session.next_deadline(), None, "no timer survives close");
     assert!(!session.poll(50.0));
-    assert_eq!(samples.load(Ordering::Relaxed), 4);
+    assert_eq!(samples.load(Ordering::Relaxed), 3);
 }
 
 #[test]
@@ -161,11 +236,19 @@ fn leaving_memory_cancels_every_timer_and_returning_samples_immediately() {
     assert_eq!(samples.load(Ordering::Relaxed), 1, "no hidden sampling");
 
     session.select_tab(SettingsTab::MemoryAndPerformance, 6.0);
-    assert_eq!(samples.load(Ordering::Relaxed), 1, "no first-paint sample");
-    assert!(session.is_measuring());
-    assert_eq!(session.displayed_current_mb(), None);
-    assert!(session.poll(8.5));
+    assert_eq!(
+        samples.load(Ordering::Relaxed),
+        1,
+        "no sync sample on switch"
+    );
+    assert!(
+        !session.is_measuring(),
+        "the switch does not withhold the value"
+    );
+    assert!(session.poll(6.0), "the switch's immediate sample fires");
     assert_eq!(samples.load(Ordering::Relaxed), 2);
+    assert!(session.poll(8.5));
+    assert_eq!(samples.load(Ordering::Relaxed), 3);
     assert!(!session.is_measuring(), "the settle sample is shown");
     assert_eq!(session.displayed_current_mb(), Some(17.0));
 }
@@ -361,8 +444,7 @@ fn peak_since_open_tracks_every_sample_and_settled_is_the_settle_sample() {
     assert_eq!(open.peak, "40.0 MB", "the open-time sample is included");
     assert_eq!(open.settled, "—", "no settle sample yet");
 
-    session.enable_auto_refresh(0.0);
-    session.poll(1.0);
+    session.refresh_telemetry();
     assert_eq!(memory_presentation(&session).peak, "44.0 MB");
 
     session.poll(2.5);
@@ -371,8 +453,9 @@ fn peak_since_open_tracks_every_sample_and_settled_is_the_settle_sample() {
     assert_eq!(settled.settled, "41.0 MB", "settled is the 2.5 s sample");
 }
 
+// REG-078: see docs/regressions.md
 #[test]
-fn pane_switch_counts_the_one_hz_tick_in_peak_since_open() {
+fn pane_switch_samples_immediately_and_keeps_the_settle_sample() {
     let sequence = Arc::new(Mutex::new(vec![44_u64, 41]));
     let mut session = SettingsSession::new(AppConfig::default()).with_telemetry_sampler(Arc::new(
         move |phase, seq| {
@@ -384,15 +467,18 @@ fn pane_switch_counts_the_one_hz_tick_in_peak_since_open() {
     session.select_tab(SettingsTab::MemoryAndPerformance, 1.0);
     session.enable_auto_refresh(1.0);
     assert!(
-        session.is_measuring(),
-        "no first-paint sample on a pane switch"
+        !session.is_measuring(),
+        "a switch no longer withholds the first sample"
     );
     assert_eq!(memory_presentation(&session).peak, "0.0 MB");
 
-    assert!(session.poll(2.0), "the 1 Hz tick samples");
-    let after_tick = memory_presentation(&session);
-    assert_eq!(after_tick.peak, "44.0 MB", "the 1 Hz tick is counted");
-    assert_eq!(after_tick.settled, "—");
+    assert!(session.poll(1.0), "the pane switch samples immediately");
+    let after_switch = memory_presentation(&session);
+    assert_eq!(
+        after_switch.peak, "44.0 MB",
+        "the immediate sample is counted"
+    );
+    assert_eq!(after_switch.settled, "—");
 
     assert!(session.poll(3.5), "the settle sample fires");
     let settled = memory_presentation(&session);
@@ -400,6 +486,66 @@ fn pane_switch_counts_the_one_hz_tick_in_peak_since_open() {
     assert_eq!(settled.settled, "41.0 MB");
 }
 
+// REG-071: see docs/regressions.md
+#[test]
+fn presampled_switch_skips_the_entry_sample_and_settles() {
+    let (mut session, samples, _) = sampled_session();
+    session.open_on_tab(SettingsTab::General, 0.0);
+    session.select_tab_presampled(SettingsTab::MemoryAndPerformance, 1.0);
+    assert_eq!(
+        samples.load(Ordering::Relaxed),
+        0,
+        "the pre-displayed values already populated the pane"
+    );
+    assert_eq!(
+        session.next_deadline(),
+        Some(3.5),
+        "only the settle sample is armed"
+    );
+    assert!(session.poll(3.5));
+    assert_eq!(samples.load(Ordering::Relaxed), 1);
+    assert!(!session.is_measuring());
+}
+
+// REG-071, REG-078: see docs/regressions.md
+#[test]
+fn pane_switch_uses_the_light_entry_sample_and_full_settle() {
+    let full = Arc::new(AtomicU64::new(0));
+    let light = Arc::new(AtomicU64::new(0));
+    let full_counter = Arc::clone(&full);
+    let light_counter = Arc::clone(&light);
+    let mut session = SettingsSession::new(AppConfig::default())
+        .with_telemetry_sampler(Arc::new(move |phase, seq| {
+            full_counter.fetch_add(1, Ordering::Relaxed);
+            telemetry(phase, seq, 17)
+        }))
+        .with_light_sampler(Arc::new(move || {
+            light_counter.fetch_add(1, Ordering::Relaxed);
+            SettingsLightUsage {
+                footprint_bytes: 18 * MIB,
+                footprint_peak_bytes: 42 * MIB,
+                resident_bytes: 52 * MIB,
+                cpu_pct: 0.02,
+                open_fds: 17,
+            }
+        }));
+    session.open_on_tab(SettingsTab::General, 0.0);
+    session.select_tab(SettingsTab::MemoryAndPerformance, 1.0);
+    session.enable_auto_refresh(1.0);
+    assert!(session.poll(1.0), "the switch fires the cheap entry sample");
+    assert_eq!(light.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        full.load(Ordering::Relaxed),
+        0,
+        "no procwatch on the switch"
+    );
+    assert_eq!(session.model().telemetry().footprint_mb(), 18.0);
+    assert!(session.poll(3.5), "the settle sample is full");
+    assert_eq!(full.load(Ordering::Relaxed), 1);
+    assert!(!session.is_measuring());
+}
+
+// REG-111: see docs/regressions.md
 #[test]
 fn memory_presentation_withholds_the_peak_until_settled_and_separates_the_gpu_pool() {
     let (mut session, _samples, _) = sampled_session();
@@ -461,6 +607,7 @@ fn tab_headers_and_motion_labels_match_the_native_design() {
     assert_eq!(reduced.caption, "Reduce Motion is on");
 }
 
+// REG-075: see docs/regressions.md
 #[test]
 fn visible_refresh_uses_the_cheap_light_sampler_between_full_samples() {
     let full = Arc::new(AtomicU64::new(0));
@@ -487,15 +634,15 @@ fn visible_refresh_uses_the_cheap_light_sampler_between_full_samples() {
     assert_eq!(full.load(Ordering::Relaxed), 1, "open takes a full sample");
     assert_eq!(light.load(Ordering::Relaxed), 0);
 
-    assert!(session.poll(1.0));
-    assert_eq!(full.load(Ordering::Relaxed), 1, "the 1 Hz tick is cheap");
-    assert_eq!(light.load(Ordering::Relaxed), 1);
-    assert!(session.is_measuring());
-    assert_eq!(session.model().telemetry().footprint_mb(), 18.0);
-
     assert!(session.poll(2.5));
     assert_eq!(full.load(Ordering::Relaxed), 2, "the settle sample is full");
+    assert_eq!(light.load(Ordering::Relaxed), 0);
     assert!(!session.is_measuring());
+
+    assert!(session.poll(MEMORY_REFRESH_SECS));
+    assert_eq!(full.load(Ordering::Relaxed), 2, "the heartbeat is cheap");
+    assert_eq!(light.load(Ordering::Relaxed), 1);
+    assert_eq!(session.model().telemetry().footprint_mb(), 18.0);
 }
 
 #[test]
@@ -520,8 +667,9 @@ fn an_inactive_window_stops_the_visible_refresh_but_keeps_the_settle_sample() {
     assert_eq!(session.next_deadline(), None);
 
     session.enable_auto_refresh(3.0);
-    assert_eq!(session.next_deadline(), Some(4.0));
-    assert!(session.poll_with_auto(4.0, true));
+    let next = 3.0 + MEMORY_REFRESH_SECS;
+    assert_eq!(session.next_deadline(), Some(next));
+    assert!(session.poll_with_auto(next, true));
     assert_eq!(samples.load(Ordering::Relaxed), 3);
 }
 
@@ -567,6 +715,7 @@ fn preview_motion_uses_the_shared_motion_spec_at_the_selected_speed() {
     assert!((session.preview_motion_duration(false) - 0.30).abs() < 1e-6);
 }
 
+// REG-067: see docs/regressions.md
 #[test]
 fn a_preview_collapse_and_a_stale_sample_keep_the_live_phase_label() {
     let mut session = SettingsSession::new(AppConfig::default());
@@ -604,4 +753,39 @@ fn a_preview_collapse_and_a_stale_sample_keep_the_live_phase_label() {
         memory_presentation(&session).phase_label,
         "Notch: Warm Dormant"
     );
+}
+
+// REG-070, REG-081: see docs/regressions.md
+#[test]
+fn deferred_open_plans_a_full_sample_without_sampling_on_the_caller() {
+    use glance_core::settings::TelemetryPlan;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let mut session = SettingsSession::default();
+    session.set_telemetry_sampler({
+        let calls = calls.clone();
+        std::sync::Arc::new(move |phase, seq| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            glance_core::telemetry::MemoryTelemetry {
+                phase,
+                sample_seq: seq,
+                ..glance_core::telemetry::MemoryTelemetry::default()
+            }
+        })
+    });
+    session.set_light_sampler(std::sync::Arc::new(|| {
+        glance_core::settings::SettingsLightUsage::default()
+    }));
+    session.open_on_tab_deferred(SettingsTab::MemoryAndPerformance, 1.0);
+    assert_eq!(calls.load(Ordering::Relaxed), 0, "open must not sample");
+    assert_eq!(session.telemetry_due(1.0, true), Some(TelemetryPlan::Full));
+    assert_eq!(calls.load(Ordering::Relaxed), 0, "planning must not sample");
+    let _ = session.apply_full_sample(glance_core::telemetry::MemoryTelemetry {
+        footprint_bytes: 1,
+        ..glance_core::telemetry::MemoryTelemetry::default()
+    });
+    assert_eq!(session.telemetry_due(1.0, true), None);
+    // Entering another pane cancels whatever the Memory pane had scheduled.
+    session.select_tab(SettingsTab::General, 2.0);
+    assert_eq!(session.telemetry_due(10.0, true), None);
 }

@@ -39,6 +39,7 @@ fn sample_displays() -> Vec<DisplayGeometry> {
     ]
 }
 
+// REG-075, REG-135: see docs/regressions.md
 #[test]
 fn settings_model_only_polls_telemetry_when_visible_and_on_memory_tab() {
     let mut model = SettingsModel::new(AppConfig::default());

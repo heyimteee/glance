@@ -61,6 +61,8 @@ fn warm_dormant_renders_zero_hit_regions_and_transitions_to_deep_dormant_on_time
         hover_delay: Duration::from_millis(200),
         leave_delay: Duration::from_millis(250),
         deep_dormant_timeout: Duration::from_secs(2),
+
+        hover_wake_in_fullscreen: true,
     };
     let (mut rt, commands) = make_runtime(config, NotchGeometry::macbook_pro_default());
 
@@ -168,6 +170,8 @@ fn hovering_from_compact_pill_expands_on_springs_and_leaving_returns_cleanly() {
         hover_delay: Duration::from_millis(200),
         leave_delay: Duration::from_millis(250),
         deep_dormant_timeout: Duration::from_secs(60),
+
+        hover_wake_in_fullscreen: true,
     };
     let (mut rt, commands) = make_runtime(config, NotchGeometry::macbook_pro_default());
 
@@ -248,6 +252,8 @@ fn the_shelf_tab_requests_the_overlay_keys_and_collapse_releases_them() {
         hover_delay: Duration::ZERO,
         leave_delay: Duration::from_millis(100),
         deep_dormant_timeout: Duration::from_secs(60),
+
+        hover_wake_in_fullscreen: true,
     };
     let (mut rt, commands) = make_runtime(config, NotchGeometry::macbook_pro_default());
     rt.update(|state, tx| {
@@ -290,6 +296,8 @@ fn waking_from_deep_dormant_via_drag_opens_shelf_and_escape_returns_to_warm_dorm
         hover_delay: Duration::from_millis(250),
         leave_delay: Duration::from_millis(300),
         deep_dormant_timeout: Duration::from_secs(1),
+
+        hover_wake_in_fullscreen: true,
     };
     let (mut rt, commands) = make_runtime(config, NotchGeometry::macbook_pro_default());
 
@@ -368,6 +376,8 @@ fn collapsing_mid_spring_shrinks_the_shell_then_settles_into_warm_dormant() {
         hover_delay: Duration::ZERO,
         leave_delay: Duration::ZERO,
         deep_dormant_timeout: Duration::from_secs(60),
+
+        hover_wake_in_fullscreen: true,
     };
     let (mut rt, commands) = make_runtime(config, NotchGeometry::macbook_pro_default());
 

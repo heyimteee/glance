@@ -685,10 +685,15 @@ impl CalendarState {
             self.initialized = true;
             return Effects::one(PlatformCommand::InitCalendar);
         }
-        if self.auth_status != CalendarAuthStatus::Authorized {
-            return Effects::one(PlatformCommand::RecheckCalendarAuth);
+        if self.auth_status == CalendarAuthStatus::Authorized {
+            // A store change can arrive while the notch is collapsed, and a notification can
+            // be missed across sleep/wake. Every expand re-queries the week, not only the
+            // first one or a missing snapshot: the store-change path coalesces bursts, but a
+            // loaded week must never pin a stale schedule.
+            Effects::one(self.refresh_command())
+        } else {
+            Effects::one(PlatformCommand::RecheckCalendarAuth)
         }
-        Effects::none()
     }
 
     pub(crate) fn set_enabled(

@@ -58,6 +58,7 @@ fn external_display() -> DisplayGeometry {
     }
 }
 
+// REG-021: see docs/regressions.md
 #[test]
 fn startup_enters_warm_dormant_with_passive_edge_monitor_and_deep_dormant_timer() {
     let platform = FakePlatform::new(vec![macbook_display()]);
@@ -187,6 +188,7 @@ fn the_gpu_release_releases_the_device_but_stays_warm_dormant() {
     assert!(session.platform().commands().is_empty());
 }
 
+// REG-023: see docs/regressions.md
 #[test]
 fn a_pending_reveal_cancels_the_release_and_an_early_leave_rewarms_it() {
     let mut session = NotchSession::start(
@@ -245,6 +247,7 @@ fn a_pending_reveal_cancels_the_release_and_an_early_leave_rewarms_it() {
     assert!(!session.platform().gpu_parked());
 }
 
+// REG-023: see docs/regressions.md
 #[test]
 fn a_released_warm_reveal_primes_the_expanded_canvas_before_the_prewarm() {
     let mut session = NotchSession::start(
@@ -364,6 +367,7 @@ fn drag_in_and_compact_media_cancel_the_release() {
     );
 }
 
+// REG-021, REG-022: see docs/regressions.md
 #[test]
 fn compact_pill_pointer_entry_arms_regions_and_wing_click_expands() {
     let mut session = NotchSession::start(
@@ -463,6 +467,8 @@ fn hovering_from_warm_dormant_cancels_deep_dormant_fences_stale_attempts_and_rea
         hover_delay: Duration::from_millis(220),
         leave_delay: Duration::from_millis(300),
         deep_dormant_timeout: Duration::from_secs(60),
+
+        hover_wake_in_fullscreen: true,
     };
     let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
     let (stale_deep_attempt, _) = session
@@ -549,6 +555,8 @@ fn clicking_the_shelf_tab_is_the_only_notch_key_request() {
         hover_delay: Duration::ZERO,
         leave_delay: Duration::from_millis(300),
         deep_dormant_timeout: Duration::from_secs(60),
+
+        hover_wake_in_fullscreen: true,
     };
     let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
     session.dispatch(PlatformEvent::PointerEnteredNotch);
@@ -590,12 +598,15 @@ fn clicking_the_shelf_tab_is_the_only_notch_key_request() {
     );
 }
 
+// REG-047: see docs/regressions.md
 #[test]
 fn collapsing_the_notch_releases_the_keys() {
     let config = NotchConfig {
         hover_delay: Duration::ZERO,
         leave_delay: Duration::ZERO,
         deep_dormant_timeout: Duration::from_secs(60),
+
+        hover_wake_in_fullscreen: true,
     };
     let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
     session.dispatch(PlatformEvent::PointerEnteredNotch);
@@ -629,12 +640,15 @@ fn collapsing_the_notch_releases_the_keys() {
     );
 }
 
+// REG-047: see docs/regressions.md
 #[test]
 fn collapsing_to_the_compact_pill_releases_the_keys() {
     let config = NotchConfig {
         hover_delay: Duration::ZERO,
         leave_delay: Duration::ZERO,
         deep_dormant_timeout: Duration::from_secs(60),
+
+        hover_wake_in_fullscreen: true,
     };
     let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
     session.dispatch(PlatformEvent::PointerEnteredNotch);
@@ -659,6 +673,8 @@ fn hovering_from_deep_dormant_prewarms_then_parks_on_brief_brush_and_wakes_after
         hover_delay: Duration::from_millis(200),
         leave_delay: Duration::from_millis(250),
         deep_dormant_timeout: Duration::from_secs(30),
+
+        hover_wake_in_fullscreen: true,
     };
     let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
     let deep = session
@@ -712,6 +728,8 @@ fn file_drag_entry_wakes_immediately_onto_shelf_from_warm_or_deep_dormant_and_bl
         hover_delay: Duration::from_millis(250),
         leave_delay: Duration::from_millis(300),
         deep_dormant_timeout: Duration::from_secs(60),
+
+        hover_wake_in_fullscreen: true,
     };
     let mut session = NotchSession::start(config, FakePlatform::new(vec![macbook_display()]));
     let deep = session
@@ -759,6 +777,8 @@ fn media_and_battery_live_activities_wake_to_compact_pill_and_return_to_warm_dor
             hover_delay: Duration::ZERO,
             leave_delay: Duration::ZERO,
             deep_dormant_timeout: Duration::from_secs(60),
+
+            hover_wake_in_fullscreen: true,
         },
         FakePlatform::new(vec![macbook_display()]),
     );
@@ -812,6 +832,8 @@ fn close_fence_blocks_auto_collapse_until_released_and_escape_or_toggle_still_di
             hover_delay: Duration::ZERO,
             leave_delay: Duration::from_millis(300),
             deep_dormant_timeout: Duration::from_secs(60),
+
+            hover_wake_in_fullscreen: true,
         },
         FakePlatform::new(vec![macbook_display()]),
     );
@@ -858,6 +880,8 @@ fn force_deep_dormant_immediately_parks_gpu_trims_caches_and_zero_timeout_skips_
             hover_delay: Duration::ZERO,
             leave_delay: Duration::ZERO,
             deep_dormant_timeout: Duration::ZERO,
+
+            hover_wake_in_fullscreen: true,
         },
         FakePlatform::new(vec![macbook_display()]),
     );
@@ -952,6 +976,8 @@ fn exhaustive_event_walk_maintains_zero_illegal_states_and_strict_platform_invar
             hover_delay: Duration::from_millis(200),
             leave_delay: Duration::from_millis(250),
             deep_dormant_timeout: Duration::from_secs(60),
+
+            hover_wake_in_fullscreen: true,
         },
         FakePlatform::new(vec![macbook_display()]),
     );
@@ -1068,6 +1094,7 @@ fn exhaustive_event_walk_maintains_zero_illegal_states_and_strict_platform_invar
     }
 }
 
+// REG-022: see docs/regressions.md
 #[test]
 fn compact_pill_armed_with_pointer_inside_arms_hover_and_regions() {
     let mut session = NotchSession::start(
@@ -1099,4 +1126,186 @@ fn compact_pill_armed_with_pointer_inside_arms_hover_and_regions() {
         .expect("hover delay fires");
     session.dispatch(fired);
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+}
+
+#[test]
+fn opening_settings_releases_the_idle_overlay_and_suspends_the_hover_wake() {
+    let mut session = NotchSession::start(
+        NotchConfig::default(),
+        FakePlatform::new(vec![macbook_display()]),
+    );
+    assert!(!session.platform().gpu_parked());
+
+    session.dispatch(PlatformEvent::SettingsOpened);
+
+    assert!(session.machine().settings_open());
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(session.platform().gpu_parked());
+    assert!(!session.platform().overlay_visible());
+    assert!(!session.platform().passive_edge_monitor_enabled());
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::ReleaseGpuSurface),
+        "the idle notch must give its Rune device back while Settings is open"
+    );
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::GpuRelease)
+            .is_none(),
+        "the device is already released; a later release timer would be stale"
+    );
+}
+
+#[test]
+fn opening_settings_while_expanded_hides_the_notch_without_showing_it_again() {
+    let mut session = NotchSession::start(
+        NotchConfig {
+            hover_delay: Duration::ZERO,
+            ..NotchConfig::default()
+        },
+        FakePlatform::new(vec![macbook_display()]),
+    );
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+    assert!(session.platform().overlay_visible());
+    let before = session.platform().commands().len();
+
+    session.dispatch(PlatformEvent::SettingsOpened);
+
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(!session.platform().overlay_visible());
+    assert!(session.platform().gpu_parked());
+    assert!(
+        !session.platform().commands()[before..].contains(&PlatformCommand::ShowOverlay),
+        "Settings must not be covered by a queued reveal"
+    );
+}
+
+#[test]
+fn settings_open_suppresses_hover_prewarm_until_it_closes() {
+    let mut session = NotchSession::start(
+        NotchConfig::default(),
+        FakePlatform::new(vec![macbook_display()]),
+    );
+    session.dispatch(PlatformEvent::SettingsOpened);
+    let before = session.platform().commands().len();
+
+    session.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: true,
+    });
+    assert!(
+        !session.platform().commands()[before..].contains(&PlatformCommand::PrewarmOverlay),
+        "a hover wake must not recreate the device over Settings"
+    );
+    assert!(session.platform().gpu_parked());
+
+    session.dispatch(PlatformEvent::SettingsClosed);
+    assert!(!session.machine().settings_open());
+    assert!(session.platform().passive_edge_monitor_enabled());
+    let before = session.platform().commands().len();
+    session.dispatch(PlatformEvent::PointerWakeArmed {
+        pointer_inside: true,
+    });
+    assert!(
+        session.platform().commands()[before..].contains(&PlatformCommand::PrewarmOverlay),
+        "the next hover after Settings closes prewarms the device again"
+    );
+    assert!(!session.platform().gpu_parked());
+}
+
+#[test]
+fn a_live_compact_pill_keeps_its_device_while_settings_is_open() {
+    let mut session = NotchSession::start(
+        NotchConfig::default(),
+        FakePlatform::new(vec![macbook_display()]),
+    );
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(sample_track()));
+    assert_eq!(session.machine().phase(), NotchPhase::CompactPill);
+    let before = session.platform().commands().len();
+
+    session.dispatch(PlatformEvent::SettingsOpened);
+
+    assert_eq!(
+        session.machine().phase(),
+        NotchPhase::CompactPill,
+        "a live pill is app activity, not an idle notch"
+    );
+    assert!(
+        !session.platform().commands()[before..].contains(&PlatformCommand::ReleaseGpuSurface),
+        "the visible live pill owns the device"
+    );
+    assert!(!session.platform().passive_edge_monitor_enabled());
+
+    session.dispatch(PlatformEvent::SettingsClosed);
+    assert!(session.platform().passive_edge_monitor_enabled());
+    assert_eq!(
+        session.platform().passive_edge_focus(),
+        Some(Rect::new(526.0, 0.0, 460.0, 52.0)),
+        "closing Settings restores the wider pill focus the open cleared"
+    );
+}
+
+// REG-150: see docs/regressions.md
+#[test]
+fn preview_reveals_then_collapses_on_its_timer_and_every_user_action_cancels_it() {
+    let platform = FakePlatform::new(vec![macbook_display()]);
+    let mut session = NotchSession::start(NotchConfig::default(), platform);
+
+    session.dispatch(PlatformEvent::PreviewNotch { duration_ms: 1000 });
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+    let (_, delay) = session
+        .platform()
+        .pending_timer(TimerKind::PreviewToggle)
+        .expect("preview must arm one auto-collapse timer");
+    assert_eq!(delay, Duration::from_secs(1));
+    let fired = session
+        .platform_mut()
+        .fire_timer(TimerKind::PreviewToggle)
+        .expect("preview timer");
+    session.dispatch(fired);
+    assert_eq!(
+        session.machine().phase(),
+        NotchPhase::WarmDormant,
+        "the preview timer collapses the notch"
+    );
+
+    // A user hover takes over: the pending auto-collapse is cancelled and the notch stays.
+    session.dispatch(PlatformEvent::PreviewNotch { duration_ms: 1000 });
+    session.dispatch(PlatformEvent::PointerEnteredNotch);
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::PreviewToggle)
+            .is_none(),
+        "hover must cancel the preview auto-collapse"
+    );
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+
+    // A user toggle collapses immediately; the cancelled timer can never fire afterwards.
+    session.dispatch(PlatformEvent::PreviewNotch { duration_ms: 1000 });
+    session.dispatch(PlatformEvent::ToggleNotch);
+    assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
+    assert!(
+        session
+            .platform_mut()
+            .fire_timer(TimerKind::PreviewToggle)
+            .is_none(),
+        "a cancelled preview timer must not survive a user toggle"
+    );
+
+    // Closing Settings cancels the auto-collapse as well.
+    session.dispatch(PlatformEvent::SettingsOpened);
+    session.dispatch(PlatformEvent::PreviewNotch { duration_ms: 1000 });
+    assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
+    session.dispatch(PlatformEvent::SettingsClosed);
+    assert!(
+        session
+            .platform()
+            .pending_timer(TimerKind::PreviewToggle)
+            .is_none(),
+        "closing Settings must cancel the preview auto-collapse"
+    );
 }

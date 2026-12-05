@@ -32,6 +32,8 @@ fn config() -> NotchConfig {
         hover_delay: Duration::from_millis(100),
         leave_delay: Duration::from_millis(120),
         deep_dormant_timeout: Duration::from_secs(60),
+
+        hover_wake_in_fullscreen: true,
     }
 }
 

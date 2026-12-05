@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::data_root::{DataRoot, DataRootError};
 use crate::machine::NotchConfig;
 use crate::motion::{MotionSpec, MotionSpeed};
 
@@ -30,6 +31,7 @@ pub enum FullscreenAutoHide {
 #[derive(Debug)]
 pub enum ConfigError {
     MissingHomeDir,
+    DataRoot(DataRootError),
     Io { path: PathBuf, source: io::Error },
     Parse(toml::de::Error),
     Serialize(toml::ser::Error),
@@ -44,6 +46,7 @@ impl fmt::Display for ConfigError {
                     "HOME environment variable is unset; cannot locate config"
                 )
             }
+            Self::DataRoot(err) => write!(f, "cannot locate Glance config: {err}"),
             Self::Io { path, source } => {
                 write!(f, "config I/O error at {}: {source}", path.display())
             }
@@ -57,6 +60,7 @@ impl std::error::Error for ConfigError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::MissingHomeDir => None,
+            Self::DataRoot(err) => Some(err),
             Self::Io { source, .. } => Some(source),
             Self::Parse(err) => Some(err),
             Self::Serialize(err) => Some(err),
@@ -120,6 +124,9 @@ impl AppConfig {
             hover_delay: Duration::from_millis(self.hover_delay_ms),
             leave_delay: Duration::from_millis(self.leave_delay_ms),
             deep_dormant_timeout: self.deep_dormant_timeout(),
+            // Product policy: full-screen auto-hide hides the automatic pill only; a deliberate
+            // hover still opens the notch. Flip this one flag to keep a parked cursor quiet.
+            hover_wake_in_fullscreen: true,
         }
     }
 
@@ -164,10 +171,14 @@ pub fn config_path_for_home(home: &Path) -> PathBuf {
         .join("config.toml")
 }
 
-/// Resolves the default user configuration path (`~/Library/Application Support/Glance/config.toml`).
+/// Resolves the configuration path for the running identity.
+///
+/// The production bundle keeps `~/Library/Application Support/Glance/config.toml`; dev bundles
+/// and harnesses resolve through [`DataRoot`] so they can never write the production file.
 pub fn default_config_path() -> Result<PathBuf, ConfigError> {
-    let home = std::env::var_os("HOME").ok_or(ConfigError::MissingHomeDir)?;
-    Ok(config_path_for_home(Path::new(&home)))
+    DataRoot::resolve()
+        .map(|root| root.config_path())
+        .map_err(ConfigError::DataRoot)
 }
 
 /// Outcome of loading Glance's persistent configuration from disk.
@@ -203,7 +214,7 @@ impl ConfigStore {
         Self { path: path.into() }
     }
 
-    /// Opens a store pointing at `~/Library/Application Support/Glance/config.toml`.
+    /// Opens a store at the running identity's [`DataRoot`] configuration path.
     pub fn default_location() -> Result<Self, ConfigError> {
         default_config_path().map(Self::new)
     }

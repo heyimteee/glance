@@ -1,10 +1,10 @@
 //! Panic containment for Objective-C callbacks.
 //!
 //! AppKit invokes our `define_class!` methods and block observers through an `extern "C"`
-//! boundary. A Rust panic that unwinds out of that boundary aborts the process (`panic=abort`
-//! in release, and an unwind across FFI is undefined otherwise). Every callback that can touch
-//! Rust state therefore runs inside [`guarded`], which catches the panic, logs it once with the
-//! callback label, and returns the callback's neutral fallback value.
+//! boundary. A Rust panic that unwinds out of that boundary is undefined behaviour (and would
+//! abort the process), so the release profile unwinds and every callback that can touch Rust
+//! state runs inside [`guarded`], which catches the panic, logs it once with the callback
+//! label, and returns the callback's neutral fallback value.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -51,6 +51,7 @@ mod tests {
         assert_eq!(calls.get(), 1);
     }
 
+    // REG-060: see docs/regressions.md
     #[test]
     fn guarded_contains_a_panic_and_returns_the_fallback() {
         let value = guarded("test.panic", 7, || -> i32 {
@@ -59,11 +60,13 @@ mod tests {
         assert_eq!(value, 7);
     }
 
+    // REG-061, REG-062: see docs/regressions.md
     #[test]
     fn guarded_void_contains_a_panic() {
         guarded_void("test.void", || panic!("deliberate test panic"));
     }
 
+    // REG-060, REG-062: see docs/regressions.md
     /// The containment contract at the actual seam: a panic raised inside a callback body never
     /// escapes the guarded closure, which is what keeps it from crossing the AppKit boundary.
     #[test]

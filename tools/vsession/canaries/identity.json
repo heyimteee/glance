@@ -1,0 +1,14 @@
+{
+  "canary027": {
+    "bundle_id": "com.heyimteee.glance.dev.canary027",
+    "sha256": "5767b18c7c7acd0f7c5647e0e50d69cde33165054c55fb1da3746fed1ab7efc4"
+  },
+  "e2e_pre076": {
+    "bundle_id": "com.heyimteee.glance.dev.e2epre076",
+    "sha256": "d5cdd72fc8afcaab5002799ecc468ca19505fc39ce9906f053759103905f3dff"
+  },
+  "activation": {
+    "bundle_id": "com.heyimteee.glance.dev.actcanary",
+    "sha256": "d669572b87da235a7f7beb869d2b4262adc7c7dc9a7a556b313ff3745656fc2e"
+  }
+}

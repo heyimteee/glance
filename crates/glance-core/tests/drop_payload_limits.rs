@@ -47,6 +47,7 @@ fn tiff(width: u16, height: u16) -> Vec<u8> {
     bytes
 }
 
+// REG-042: see docs/regressions.md
 #[test]
 fn pasteboard_types_classify_in_priority_order_and_detect_screenshots() {
     let types = |items: &[&str]| {

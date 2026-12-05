@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
+# REG-108: see docs/regressions.md
 set -euo pipefail
 
 # Packages dist/Glance.app into a compressed, read-only macOS installer disk image
-# (`dist/Glance-v1.3.2-arm64.dmg`) with an Applications symlink and custom volume icon,
+# (`dist/Glance-v1.3.3-arm64.dmg`) with an Applications symlink and custom volume icon,
 # verifies integrity + mounted code signature, and copies to ~/Downloads/.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="1.3.2"
+VERSION="1.3.3"
 APP_NAME="Glance"
 VOL_NAME="${APP_NAME} ${VERSION}"
 DIST_DIR="${ROOT_DIR}/dist"
@@ -35,11 +36,18 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
 fi
 
 if [[ "${SKIP_BUILD}" -eq 0 ]]; then
-  "${ROOT_DIR}/scripts/bundle-macos.sh"
+  "${ROOT_DIR}/scripts/bundle-macos.sh" --production
 fi
 
 if [[ ! -d "${APP_DIR}" ]]; then
-  echo "error: missing ${APP_DIR}; run scripts/bundle-macos.sh first" >&2
+  echo "error: missing ${APP_DIR}; run scripts/bundle-macos.sh --production first" >&2
+  exit 1
+fi
+
+# Never ship a dev/test identity in the release DMG (REG-152).
+ACTUAL_BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "${APP_DIR}/Contents/Info.plist" 2>/dev/null || true)"
+if [[ "${ACTUAL_BUNDLE_ID}" != "com.heyimteee.glance" ]]; then
+  echo "error: ${APP_DIR} has bundle id '${ACTUAL_BUNDLE_ID}', expected com.heyimteee.glance; build with scripts/bundle-macos.sh --production" >&2
   exit 1
 fi
 
@@ -111,7 +119,14 @@ hdiutil detach "${VERIFY_MOUNT}" -quiet
 
 if [[ "${COPY_TO_DOWNLOADS}" -eq 1 ]]; then
   mkdir -p "${HOME}/Downloads"
-  cp -f "${DMG_PATH}" "${DOWNLOADS_PATH}"
+  # Never overwrite a file the user already has in Downloads. A repeated copy of the same
+  # release needs an explicit opt-in (`GLANCE_DMG_OVERWRITE=1`) from the release operator.
+  if [[ -e "${DOWNLOADS_PATH}" && "${GLANCE_DMG_OVERWRITE:-0}" != "1" ]]; then
+    echo "error: ${DOWNLOADS_PATH} already exists; refusing to overwrite it" >&2
+    echo "       move/rename it, or set GLANCE_DMG_OVERWRITE=1 for this release copy" >&2
+    exit 1
+  fi
+  cp "${DMG_PATH}" "${DOWNLOADS_PATH}"
   echo "==> Copied installer to ${DOWNLOADS_PATH}"
 fi
 

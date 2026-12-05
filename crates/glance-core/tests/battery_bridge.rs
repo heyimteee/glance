@@ -39,6 +39,7 @@ fn snap(
     )
 }
 
+// REG-141: see docs/regressions.md
 #[test]
 fn initial_battery_snapshot_never_falsely_alerts_even_when_low_or_plugged() {
     for initial in [

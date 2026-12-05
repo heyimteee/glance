@@ -25,6 +25,7 @@ impl Default for TrayConfig {
 
 #[cfg(target_os = "macos")]
 mod imp {
+    use super::dev_build;
     use std::ptr;
     use std::sync::Arc;
 
@@ -164,18 +165,14 @@ mod imp {
         impl QaMenuTarget {
             #[unsafe(method(qaFire:))]
             fn qa_fire(&self, _timer: &NSTimer) {
-                let menu = &self.ivars().menu;
-                let title = NSString::from_str("Settings…");
-                let index = menu.indexOfItemWithTitle(&title);
-                if index >= 0
-                    && let Some(item) = menu.itemAtIndex(index)
-                    && let Some(target) = item.target()
-                {
-                    // SAFETY: The target is the live GlanceStatusMenuTarget stored in the menu
-                    // controller; this is the same action AppKit sends while tracking.
-                    let _: () = unsafe { msg_send![&*target, onMenuAction: &*item] };
-                }
-                menu.cancelTracking();
+                crate::objc_guard::guarded_void("qa_fire_menu", || {
+                    crate::settings_window::session_log::log("qa_menu_fire begin");
+                    // Mimic AppKit's real selection order: dismiss the menu first, deliver the
+                    // action after tracking ends. Sending the action before cancelTracking
+                    // stamped the request ~240 ms before the menu closed, inflating target 1.
+                    self.ivars().menu.cancelTracking();
+                    crate::settings_window::session_log::log("qa_menu_fire cancel returned");
+                });
             }
         }
     );
@@ -209,6 +206,9 @@ mod imp {
     impl StatusItemController {
         /// QA-only: open the status menu and choose "Settings…" while menu tracking is active.
         pub fn qa_open_settings_menu(&self) -> bool {
+            if !crate::settings_window::qa_harness_enabled() {
+                return false;
+            }
             let Some(status_item) = self.status_item.as_ref() else {
                 return false;
             };
@@ -235,6 +235,18 @@ mod imp {
                 NSPoint::ZERO,
                 Some(&button),
             );
+            crate::settings_window::session_log::log("qa_menu_popup returned");
+            // Real AppKit sends the item action after the menu tracking loop ends.
+            let title = NSString::from_str("Settings…");
+            let index = self.menu.indexOfItemWithTitle(&title);
+            if index >= 0
+                && let Some(item) = self.menu.itemAtIndex(index)
+                && let Some(target) = item.target()
+            {
+                crate::settings_window::session_log::log("qa_menu_action deferred");
+                // SAFETY: the item target is the live status-menu target.
+                let _: () = unsafe { msg_send![&*target, onMenuAction: &*item] };
+            }
             true
         }
 
@@ -248,6 +260,25 @@ mod imp {
             let sink: ActionSink = Arc::new(on_action);
             let menu = NSMenu::new(mtm);
             menu.setAutoenablesItems(true);
+            if dev_build() {
+                let title = NSString::from_str("Glance Dev — test build");
+                let empty = NSString::from_str("");
+                // SAFETY: the item is a new NSMenuItem allocated on the main thread; no action.
+                let item = unsafe {
+                    NSMenuItem::initWithTitle_action_keyEquivalent(
+                        mtm.alloc(),
+                        &title,
+                        None,
+                        &empty,
+                    )
+                };
+                item.setEnabled(false);
+                menu.insertItem_atIndex(&item, 0);
+                if let Some(separator) = NSMenuItem::separatorItem(mtm).into() {
+                    let separator: Retained<NSMenuItem> = separator;
+                    menu.insertItem_atIndex(&separator, 1);
+                }
+            }
 
             let mut action_items = Vec::with_capacity(5);
             let mut targets = Vec::with_capacity(5);
@@ -261,6 +292,7 @@ mod imp {
                 let key_ns = NSString::from_str(key_eq);
                 // SAFETY: `onMenuAction:` matches the exact Objective-C selector declared on
                 // `GlanceStatusMenuTarget` via `define_class!`.
+                // SAFETY: the item is a new NSMenuItem allocated on the main thread; no action.
                 let item = unsafe {
                     NSMenuItem::initWithTitle_action_keyEquivalent(
                         mtm.alloc(),
@@ -347,6 +379,16 @@ mod imp {
             &self.menu
         }
 
+        /// Screen rect of the status-item button, for the real-input driver.
+        pub fn qa_button_rect(&self) -> Option<objc2_foundation::NSRect> {
+            let status_item = self.status_item.as_ref()?;
+            let button = status_item.button(self.mtm)?;
+            let bounds = button.bounds();
+            let in_window = button.convertRect_toView(bounds, None);
+            let window = button.window()?;
+            Some(window.convertRectToScreen(in_window))
+        }
+
         pub fn status_item(&self) -> Option<&NSStatusItem> {
             self.status_item.as_deref()
         }
@@ -380,7 +422,12 @@ mod imp {
                 if let Some(icon) = menubar_template_image() {
                     button.setImage(Some(&icon));
                 }
-                button.setToolTip(Some(&NSString::from_str("Glance")));
+                let tip = if dev_build() {
+                    "Glance Dev (test build)"
+                } else {
+                    "Glance"
+                };
+                button.setToolTip(Some(&NSString::from_str(tip)));
             }
             item.setMenu(Some(&self.menu));
             self.status_item = Some(item);
@@ -424,3 +471,14 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 pub use imp::{StatusItemController, install_status_item, menubar_template_image};
+
+/// A `.dev` bundle or an explicit diagnostic launch gets a visible DEV marker in the menu.
+fn dev_build() -> bool {
+    if std::env::var_os("GLANCE_DEV_DIAG").is_some() {
+        return true;
+    }
+    objc2_foundation::NSBundle::mainBundle()
+        .bundleIdentifier()
+        .map(|id| id.to_string())
+        .is_some_and(|id| id.ends_with(".dev"))
+}

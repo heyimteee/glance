@@ -4,6 +4,7 @@
 
 #![cfg(target_os = "macos")]
 
+// REG-030: see docs/regressions.md
 use std::time::Duration;
 
 use glance_e2e::live::LiveAppDriver;

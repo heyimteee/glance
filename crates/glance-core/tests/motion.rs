@@ -154,6 +154,7 @@ fn every_named_spring_and_duration_scales_with_speed() {
     assert!((snappy.control.bounce - balanced.control.bounce).abs() < f32::EPSILON);
 }
 
+// REG-127: see docs/regressions.md
 #[test]
 fn reduce_motion_removes_large_travel_and_keeps_short_controls() {
     let reduced = MotionSpec::resolved(MotionSpeed::new(2.0), true);

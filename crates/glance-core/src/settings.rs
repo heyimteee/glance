@@ -81,8 +81,12 @@ pub const SETTLE_SAMPLE_SECS: f64 = 2.5;
 /// Rapid follow-up sample after clicking "Trim & Park Now".
 pub const FORCE_DORMANT_FOLLOWUP_SECS: f64 = 0.30;
 
-/// While the Memory pane is visibly open it re-samples at most once per second.
-pub const MEMORY_REFRESH_SECS: f64 = 1.0;
+/// Visible Memory refresh cadence. Every displayed value change commits an AppKit window
+/// transaction (~1 ms for one label, measured), so a fast live readout costs CPU before the
+/// panel draws anything. The idle-CPU target (<= 0.1 %) is met at 5 s; switching to the pane or
+/// pressing Refresh samples immediately, so the headline number is fresh whenever the user looks
+/// at it.
+pub const MEMORY_REFRESH_SECS: f64 = 5.0;
 
 /// Neutral placeholder shown as `CURRENT FOOTPRINT` until the settle sample lands.
 pub const MEASURING_FOOTPRINT_LABEL: &str = "Measuring…";
@@ -104,7 +108,7 @@ pub fn unaccounted_delta_text(kb: i64, narrow: bool) -> String {
 }
 
 /// Displayed application version; the release bump and this label move together.
-pub const APP_VERSION_LABEL: &str = "1.3.2";
+pub const APP_VERSION_LABEL: &str = "1.3.3";
 
 /// Callback type for the host bridge that applies [`SettingsAction`]s.
 pub type SettingsActionSink = Arc<dyn Fn(SettingsAction) + Send + Sync>;
@@ -123,6 +127,14 @@ pub struct SettingsLightUsage {
 
 /// Callback type for the cheap once-per-second refresh.
 pub type SettingsLightSampler = Arc<dyn Fn() -> SettingsLightUsage + Send + Sync>;
+
+/// Which sample the current timer deadline owes. The controller hands this to the background
+/// telemetry queue; the session itself no longer samples on the main thread in the UI path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TelemetryPlan {
+    Full,
+    Light,
+}
 
 /// Semantic tone for a status chip; the view maps it onto its palette.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -757,9 +769,12 @@ pub fn memory_presentation(session: &SettingsSession) -> MemoryPresentation {
         ratio: if measuring {
             0.0
         } else {
-            telemetry
+            // The meter is drawn at ~one pixel per 0.3 %; a sub-0.1 % change is invisible and
+            // must not redraw it (the Memory refresh compares this presentation).
+            let ratio = telemetry
                 .ceiling_ratio_for(V1MemoryCeilings::SETTINGS_OPEN_MB)
-                .clamp(0.0, 1.0)
+                .clamp(0.0, 1.0);
+            (ratio * 1000.0).round() / 1000.0
         },
         peak: format_mb(session.session_peak_bytes().max(telemetry.footprint_bytes)),
         peak_tooltip: format!(
@@ -804,7 +819,10 @@ pub fn memory_presentation(session: &SettingsSession) -> MemoryPresentation {
         refresh_note: if measuring {
             "Sampling on demand"
         } else {
-            "Sampled on demand"
+            // The controller used to flip this to "Sampled just now" after every sample, and
+            // the next presentation flipped it back: two text changes per tick. One stable
+            // string is both correct and the difference between a 1 Hz redraw and none.
+            "Sampled just now"
         },
     }
 }
@@ -1067,17 +1085,42 @@ impl SettingsSession {
         self.sample_if_visible(now, true);
     }
 
+    /// Pane switch where the Memory pane already carries a fresh pre-displayed sample: no entry
+    /// sample on the switch turn, the full settle sample and the normal heartbeat still run.
+    pub fn select_tab_presampled(&mut self, tab: SettingsTab, now: f64) -> bool {
+        if !self.model.select_tab(tab) {
+            return false;
+        }
+        if matches!(tab, SettingsTab::MemoryAndPerformance) {
+            self.settled_footprint_bytes = None;
+            self.cancel_telemetry_timers();
+            self.measuring_footprint = false;
+            self.auto_sample_due = Some(now + MEMORY_REFRESH_SECS);
+            self.settle_sample_due = Some(now + SETTLE_SAMPLE_SECS);
+            true
+        } else {
+            self.sample_if_visible(now, false);
+            true
+        }
+    }
+
     /// Switches panes from the sidebar; entering Memory samples immediately and shows the value.
     pub fn select_tab(&mut self, tab: SettingsTab, now: f64) -> bool {
         if !self.model.select_tab(tab) {
             return false;
         }
         if matches!(tab, SettingsTab::MemoryAndPerformance) {
-            // Swapping the page document allocates a one-time drawable; sampling it would
-            // report that transient as Settings memory. Measure the settle sample instead.
+            // Entry uses the cheap gauges so the full procwatch walk does not contend with the
+            // switch frame. The full sample stays on the settle deadline (2.5 s), off the
+            // interaction critical path.
             self.settled_footprint_bytes = None;
             self.cancel_telemetry_timers();
-            self.measuring_footprint = true;
+            self.measuring_footprint = false;
+            if self.light_sampler.is_some() {
+                self.auto_sample_due = Some(now);
+            } else {
+                self.rapid_sample_due = Some(now);
+            }
             self.settle_sample_due = Some(now + SETTLE_SAMPLE_SECS);
             true
         } else {
@@ -1124,6 +1167,20 @@ impl SettingsSession {
         }
     }
 
+    /// Emits Force Deep Dormant without sampling; the telemetry queue samples at the rapid
+    /// follow-up deadline instead.
+    pub fn trigger_force_deep_dormant_deferred(&mut self, now: f64) -> bool {
+        let action = self.model.force_deep_dormant();
+        self.emit(Some(action));
+        if self.model.should_poll_telemetry() {
+            self.measuring_footprint = false;
+            self.rapid_sample_due = Some(now + FORCE_DORMANT_FOLLOWUP_SECS);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Emits Force Deep Dormant, samples immediately, and schedules the one rapid follow-up.
     pub fn trigger_force_deep_dormant(&mut self, now: f64) -> bool {
         let action = self.model.force_deep_dormant();
@@ -1141,13 +1198,103 @@ impl SettingsSession {
     /// Re-arms the 1 Hz refresh when the Memory pane becomes the key window.
     pub fn enable_auto_refresh(&mut self, now: f64) {
         if self.model.should_poll_telemetry() {
-            self.auto_sample_due = Some(now + MEMORY_REFRESH_SECS);
+            // Preserve an earlier entry deadline (the cheap switch sample) instead of pushing
+            // it out by a full heartbeat.
+            let next = now + MEMORY_REFRESH_SECS;
+            self.auto_sample_due = Some(self.auto_sample_due.map_or(next, |due| due.min(next)));
         }
     }
 
     /// Servicing hook for the native window's one-shot timer; never schedules a thread.
     pub fn poll(&mut self, now: f64) -> bool {
         self.poll_with_auto(now, true)
+    }
+
+    /// Opens visibly onto `tab` without sampling on the calling thread. The first sample is
+    /// scheduled as a rapid deadline and runs on the telemetry queue.
+    pub fn open_on_tab_deferred(&mut self, tab: SettingsTab, now: f64) {
+        self.model.set_visible(true);
+        self.model.select_tab(tab);
+        self.unaccounted_baseline = None;
+        self.session_peak_bytes = 0;
+        self.settled_footprint_bytes = None;
+        self.cancel_telemetry_timers();
+        if self.model.should_poll_telemetry() {
+            self.measuring_footprint = true;
+            self.rapid_sample_due = Some(now);
+            self.settle_sample_due = Some(now + SETTLE_SAMPLE_SECS);
+        } else {
+            self.measuring_footprint = false;
+        }
+    }
+
+    /// Which sample is due now, without sampling. The settle/rapid deadlines clear here so a
+    /// crash or a cancelled queue cannot re-request them forever.
+    pub fn telemetry_due(&mut self, now: f64, allow_auto: bool) -> Option<TelemetryPlan> {
+        if !allow_auto {
+            self.auto_sample_due = None;
+        }
+        if !self.model.should_poll_telemetry() {
+            self.cancel_telemetry_timers();
+            self.measuring_footprint = false;
+            return None;
+        }
+        let settle_ready = self.settle_sample_due.is_some_and(|due| now >= due);
+        let rapid_ready = self.rapid_sample_due.is_some_and(|due| now >= due);
+        let auto_ready = self.auto_sample_due.is_some_and(|due| now >= due);
+        if !(settle_ready || rapid_ready || auto_ready) {
+            return None;
+        }
+        if settle_ready {
+            self.settle_sample_due = None;
+        }
+        if rapid_ready {
+            self.rapid_sample_due = None;
+        }
+        if settle_ready || rapid_ready {
+            self.measuring_footprint = false;
+        }
+        if auto_ready {
+            self.auto_sample_due = Some(now + MEMORY_REFRESH_SECS);
+        }
+        Some(if settle_ready || rapid_ready {
+            TelemetryPlan::Full
+        } else {
+            TelemetryPlan::Light
+        })
+    }
+
+    /// Applies a full sample produced on the telemetry queue.
+    pub fn apply_full_sample(&mut self, sample: MemoryTelemetry) -> bool {
+        if self.unaccounted_baseline.is_none()
+            && !self.measuring_footprint
+            && sample.unaccounted_bytes.is_some()
+        {
+            self.unaccounted_baseline = sample.unaccounted_bytes;
+        }
+        let changed = self.model.update_telemetry(sample);
+        self.session_peak_bytes = self
+            .session_peak_bytes
+            .max(self.model.telemetry().footprint_bytes);
+        changed
+    }
+
+    /// Applies a light sample produced on the telemetry queue.
+    pub fn apply_light_sample(&mut self, usage: SettingsLightUsage) -> bool {
+        self.sample_seq = self.sample_seq.wrapping_add(1);
+        let mut sample = self.model.telemetry().clone();
+        sample.footprint_bytes = usage.footprint_bytes;
+        sample.footprint_peak_bytes = sample.footprint_peak_bytes.max(usage.footprint_peak_bytes);
+        sample.resident_bytes = usage.resident_bytes;
+        sample.cpu_pct = usage.cpu_pct;
+        sample.open_fds = usage.open_fds;
+        sample.phase = self.model.notch_phase();
+        sample.sample_seq = self.sample_seq;
+        let changed = self.model.update_telemetry(sample);
+        self.session_peak_bytes = self
+            .session_peak_bytes
+            .max(self.model.telemetry().footprint_bytes);
+        changed
     }
 
     /// Like [`Self::poll`], but an inactive/background window stops the visible refresh after

@@ -194,7 +194,14 @@ fn non_hotkey_commands(commands: &Arc<Mutex<Vec<PlatformCommand>>>) -> Vec<Platf
         .lock()
         .expect("commands lock")
         .iter()
-        .filter(|command| !matches!(command, PlatformCommand::SetShelfPasteShortcut { .. }))
+        .filter(|command| {
+            // Neither is an EventKit command: the paste shortcut is a registration, and
+            // HoverTrace is the #84 hover diagnostic written to the app's data root.
+            !matches!(
+                command,
+                PlatformCommand::SetShelfPasteShortcut { .. } | PlatformCommand::HoverTrace { .. }
+            )
+        })
         .cloned()
         .collect()
 }
@@ -910,6 +917,7 @@ fn midnight_rollover_schedules_single_wake_and_refreshes_the_loaded_week() {
     );
 }
 
+// REG-134: see docs/regressions.md
 #[test]
 fn truncation_badge_is_attributed_to_the_selected_day_only() {
     let (mut rt, _commands) = make_runtime();

@@ -1,11 +1,13 @@
 //! The three Settings panes, built once at open and updated in place from the session.
 
+use std::cell::Cell;
+
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{
     NSButton, NSLayoutAttribute, NSPopUpButton, NSSegmentedControl, NSSlider, NSView,
 };
-use objc2_foundation::{NSEdgeInsets, NSString};
+use objc2_foundation::{NSEdgeInsets, NSPoint, NSRect, NSSize, NSString};
 
 use glance_core::config::FullscreenAutoHide;
 use glance_core::motion::MotionSpeedTier;
@@ -70,6 +72,8 @@ pub struct MemoryPane {
     pub park_button: Retained<NSButton>,
     pub ledger_dots: Vec<Retained<objc2_app_kit::NSBox>>,
     pub ledger_labels: Vec<Retained<views::ThemedLabel>>,
+    pub ledger_active: Cell<usize>,
+    pub ledger_dark: Cell<bool>,
     pub focus_chain: Vec<Retained<NSView>>,
 }
 
@@ -80,21 +84,34 @@ fn page_document(
     views::page_document(mtm, stack)
 }
 
-pub fn build_general(
+pub struct GeneralDraft {
+    pub page: Retained<objc2_app_kit::NSStackView>,
+    pub focus_chain: Vec<Retained<NSView>>,
+    pub display_popup: Retained<NSPopUpButton>,
+    pub auto_switch: Retained<views::ToggleView>,
+    pub fullscreen: Retained<NSSegmentedControl>,
+}
+
+pub fn start_general(
     mtm: MainThreadMarker,
     controller: &SettingsWindowController,
     session: &SettingsSession,
-) -> (Retained<NSView>, GeneralPane) {
+) -> GeneralDraft {
     let cfg = session.model().config();
     let display = display_selection(session.model());
-    let motion = motion_presentation(session.model(), controller.reduced_motion());
+    super::gate::trace_mark("gen_begin");
     let page = views::vstack(mtm, 0.0);
     let mut focus_chain: Vec<Retained<NSView>> = Vec::new();
 
     let (title, subtitle) = tab_header(glance_core::platform::SettingsTab::General);
     let header = views::page_header(mtm, title, subtitle);
+    // Lay the wrapping header out once at the pane's real width before attaching it. Left to
+    // the layout queue, its first layout absorbed the whole page-document layout (9-11 ms).
+    header.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(450.0, 96.0)));
+    header.layoutSubtreeIfNeeded();
     page.addArrangedSubview(&header);
     page.setCustomSpacing_afterView(8.0, &header);
+    super::gate::trace_mark("gen_header");
 
     // Display & visibility ----------------------------------------------------------------------
     let section = views::section_header(mtm, "Display & Visibility");
@@ -175,6 +192,32 @@ pub fn build_general(
     )));
     views::add_full(&page, &display_card);
     page.setCustomSpacing_afterView(5.0, &display_card);
+    super::gate::trace_mark("gen_display");
+    GeneralDraft {
+        page,
+        focus_chain,
+        display_popup,
+        auto_switch,
+        fullscreen,
+    }
+}
+
+pub fn finish_general(
+    draft: GeneralDraft,
+    mtm: MainThreadMarker,
+    controller: &SettingsWindowController,
+    session: &SettingsSession,
+) -> (Retained<NSView>, GeneralPane) {
+    let GeneralDraft {
+        page,
+        mut focus_chain,
+        display_popup,
+        auto_switch,
+        fullscreen,
+    } = draft;
+    let cfg = session.model().config();
+    let motion = motion_presentation(session.model(), controller.reduced_motion());
+    super::gate::trace_mark("gen_finish_begin");
 
     // Timing & dormancy -------------------------------------------------------------------------
     let section = views::section_header(mtm, "Timing & Dormancy");
@@ -372,6 +415,7 @@ pub fn build_general(
     ));
     views::add_full(&page, &timing_card);
     page.setCustomSpacing_afterView(5.0, &timing_card);
+    super::gate::trace_mark("gen_timing");
 
     // Privacy -----------------------------------------------------------------------------------
     let section = views::section_header(mtm, "Privacy & System");
@@ -417,6 +461,7 @@ pub fn build_general(
         Retained::into_super(menubar.clone()),
     )));
     views::add_full(&page, &privacy_card);
+    super::gate::trace_mark("gen_privacy");
 
     let view = page_document(mtm, &page);
     (
@@ -898,6 +943,8 @@ pub fn build_memory(
             park_button,
             ledger_dots: ledger.dots,
             ledger_labels: ledger.labels,
+            ledger_active: Cell::new(active_ledger),
+            ledger_dark: Cell::new(theme::is_dark()),
             focus_chain,
         },
     )
@@ -982,7 +1029,8 @@ pub fn update_media(pane: &MediaPane, session: &SettingsSession) {
     pane.calendar_note.set_text(calendar.note);
 }
 
-/// Applies the live Memory snapshot.
+/// Applies the live Memory snapshot. Every setter it calls is a no-op when the formatted value
+/// did not change, so the 15 s heartbeat only touches labels that really moved.
 pub fn update_memory(pane: &MemoryPane, session: &SettingsSession, narrow: bool) {
     let memory = memory_presentation(session);
     let over_budget = memory.health == BudgetHealth::OverBudget;
@@ -993,15 +1041,6 @@ pub fn update_memory(pane: &MemoryPane, session: &SettingsSession, narrow: bool)
         theme::Ink::Primary
     });
     pane.settled_note.set_text(memory.settled_note);
-    views::set_chip(
-        &pane.phase_chip,
-        &memory.phase_label,
-        if over_budget {
-            StatusTone::Clay
-        } else {
-            StatusTone::Accent
-        },
-    );
     pane.ceiling.set_text(if over_budget {
         glance_core::settings::OVER_BUDGET_LABEL
     } else {
@@ -1012,14 +1051,13 @@ pub fn update_memory(pane: &MemoryPane, session: &SettingsSession, narrow: bool)
     } else {
         theme::Ink::Tertiary
     });
-    pane.bar.set_role(if over_budget { 6 } else { 0 });
-    pane.bar.set_fraction(memory.ratio);
     pane.peak.set_text(&memory.peak);
     pane.settled.set_text(&memory.settled);
     views::set_label_tooltip(&pane.peak_label, &memory.peak_tooltip);
     views::set_label_tooltip(&pane.peak, &memory.peak_tooltip);
     pane.cpu.set_text(&memory.cpu);
     pane.open_files.set_text(&memory.open_files);
+    super::gate::trace_mark("memory_text_done");
     for (index, row) in memory.subsystems.iter().enumerate() {
         if let Some(value) = pane.sub_values.get(index) {
             value.set_text(&row.value);
@@ -1028,18 +1066,35 @@ pub fn update_memory(pane: &MemoryPane, session: &SettingsSession, narrow: bool)
             bar.set_fraction(f64::from(row.fraction_milli) / 1000.0);
         }
     }
+    super::gate::trace_mark("memory_subsystems_done");
     pane.updated.set_text(memory.refresh_note);
+    pane.bar.set_role(if over_budget { 6 } else { 0 });
+    pane.bar.set_fraction(memory.ratio);
+    views::set_chip(
+        &pane.phase_chip,
+        &memory.phase_label,
+        if over_budget {
+            StatusTone::Clay
+        } else {
+            StatusTone::Accent
+        },
+    );
+    super::gate::trace_mark("memory_chip_done");
     let active = memory
         .ledger
         .iter()
         .position(|item| item.active)
         .unwrap_or(1);
-    views::set_ledger_active(&pane.ledger_dots, &pane.ledger_labels, active);
+    let dark = theme::is_dark();
+    if pane.ledger_active.replace(active) != active || pane.ledger_dark.replace(dark) != dark {
+        views::set_ledger_active(&pane.ledger_dots, &pane.ledger_labels, active);
+    }
     pane.delta
         .set_text(&glance_core::settings::unaccounted_delta_text(
             memory.unaccounted_delta_kb,
             narrow,
         ));
+    super::gate::trace_mark("memory_ledger_done");
     let _ = BUDGET_LEDGER_LABELS;
     let _ = V1MemoryCeilings::DEEP_DORMANT_MB;
     let _ = pane.refresh;

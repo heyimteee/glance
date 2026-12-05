@@ -18,6 +18,7 @@
 //!
 //! An RAII guard closes the panel on panic. The test never writes the pasteboard.
 
+// REG-046: see docs/regressions.md
 #[cfg(target_os = "macos")]
 fn main() {
     use std::fs;

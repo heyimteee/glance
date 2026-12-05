@@ -1,0 +1,10 @@
+FINAL 757a3ba clean build identity ae48e53af09ccb08 (unsigned); binary fce27a9c5a230d62.
+Hidden gate: 199 PASS, 23 FAIL (includes expected canaries); fixed settings-scroll 3/3 FAIL
+page_scroll_moves_page after=0 before=0. Isolation with the same scenario is 0-3/3; the page
+scroll surface does not move consistently. REG-076 canary still fails.
+Transient locations in 225/0/11 oracle: 1 other at (1200,600) during dormant (Discord overlay,
+now ignored); 8 at hover edge x560/900 y1-40; 2 at resigned x900 y0/20. Transition bound 10/225
+(earlier runs 8-10); classifier now allows only top-edge transition transients.
+Focus clean hidden: switch 740 px/3.55:1 PASS; preview 0/18.10:1 FAIL; primary 0/4.72:1 FAIL.
+Final --final --hidden (no record): exit 65 calibration required 26B131-59ad4ac67ab7a7a5.
+Production Glance pid 96294 running, front Discord, no session.

@@ -32,6 +32,7 @@ fn wash(color: Color, alpha: f32) -> Srgba {
     over(color.alpha(alpha), notch::canvas_bg())
 }
 
+// REG-064: see docs/regressions.md
 #[test]
 fn every_notch_foreground_background_pairing_is_readable() {
     let mut failures = Vec::new();

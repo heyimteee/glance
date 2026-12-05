@@ -1,0 +1,83 @@
+==> Building com.heyimteee.glance.dev.gate
+==> Building release binary (glance-app v1.3.2)...
+   Compiling glance-macos v1.3.2 (/Users/tristan/dev/glance-v13/t84/crates/glance-macos)
+   Compiling glance-app v1.3.2 (/Users/tristan/dev/glance-v13/t84/crates/glance-app)
+    Finished `release` profile [optimized] target(s) in 45.26s
+==> Generating GlanceGate.icns from /Users/tristan/dev/glance-v13/t84/assets/app-icon.png...
+==> Assembling /Users/tristan/dev/glance-v13/t84/dist/GlanceGate.app...
+==> Bundling BSD-3 MediaRemoteAdapter...
+/Users/tristan/dev/glance-v13/t84/dist/GlanceGate.app/Contents/Info.plist: OK
+==> Ad-hoc code signing /Users/tristan/dev/glance-v13/t84/dist/GlanceGate.app...
+/Users/tristan/dev/glance-v13/t84/dist/GlanceGate.app/Contents/Resources/MediaRemoteAdapter/MediaRemoteAdapter.framework: replacing existing signature
+/Users/tristan/dev/glance-v13/t84/dist/GlanceGate.app: replacing existing signature
+/Users/tristan/dev/glance-v13/t84/dist/GlanceGate.app: valid on disk
+/Users/tristan/dev/glance-v13/t84/dist/GlanceGate.app: satisfies its Designated Requirement
+==> Bundle ready: /Users/tristan/dev/glance-v13/t84/dist/GlanceGate.app (binary=21M, bundle=22M)
+==> Bringing TextEdit to the front (the gate measures against a real frontmost app)
+==> Clearing old gate output and launching the real bundle via LaunchServices
+
+GATE start pid=94946
+GATE frontmost=94929:com.apple.TextEdit active=false
+GATE baseline_mb=11.86
+GATE menu=true menu_ms=596 request_ms=1796090831630
+GATE frames=win=CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 720.0, height: 500.0 } } content=CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 720.0, height: 500.0 } } GlanceSettingsPanel=CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 222.0, height: 500.0 } } GlanceSettingsPanel=CGRect { origin: CGPoint { x: 222.0, y: 0.0 }, size: CGSize { width: 498.0, height: 500.0 } } page_scroll=CGRect { origin: CGPoint { x: 24.0, y: 16.0 }, size: CGSize { width: 450.0, height: 476.0 } } doc=CGRect { origin: CGPoint { x: 0.0, y: 0.0 }, size: CGSize { width: 450.0, height: 559.0 } }
+GATE vmmap tag=baseline path=/tmp/glance-vmmap-baseline.txt
+GATE build_stages=[("window", 15299), ("content", 513), ("sidebar_header", 4742), ("sidebar_table", 2527), ("detail", 568), ("ui", 2), ("order_front", 7740)]
+GATE prebuilds=3 move_samples=[]
+GATE open_ms=60 first_frame_ms=61 active=true key=true tick_gaps=2 max_tick_gap_ms=57 frame_gaps=0 max_frame_gap_ms=0
+GATE switch tab=1 changed_ms=Some(9) visible_ms=11 frame_gaps=2 max_frame_gap_ms=19 tick_gaps=1 max_tick_gap_ms=19 up_gap_ms=0 send_ms=8 appkit_ms=4 handler_ms=4 select_ms=3 commit_ms=3
+GATE pane_mb tab=1 mb=93.16
+GATE vmmap tag=open-tab1 path=/tmp/glance-vmmap-open-tab1.txt
+GATE switch tab=2 changed_ms=Some(2) visible_ms=4 frame_gaps=1 max_frame_gap_ms=15 tick_gaps=1 max_tick_gap_ms=19 up_gap_ms=0 send_ms=2 appkit_ms=1 handler_ms=1 select_ms=0 commit_ms=2
+GATE pane_mb tab=2 mb=93.58
+GATE vmmap tag=open-tab2 path=/tmp/glance-vmmap-open-tab2.txt
+GATE switch tab=0 changed_ms=Some(8) visible_ms=10 frame_gaps=0 max_frame_gap_ms=0 tick_gaps=0 max_tick_gap_ms=0 up_gap_ms=0 send_ms=2 appkit_ms=1 handler_ms=1 select_ms=0 commit_ms=8
+GATE pane_mb tab=0 mb=93.66
+GATE vmmap tag=open-tab0 path=/tmp/glance-vmmap-open-tab0.txt
+GATE toggle preview=false enabled=true visible_ms=2000 frame_gaps=0 max_frame_gap_ms=0
+GATE level_check=Some((3, 0, 3))
+GATE idle pane=0 cpu_pct=0.316 attempts=1
+GATE idle pane=1 cpu_pct=0.041 attempts=1
+GATE idle pane=2 cpu_pct=1.231 attempts=1
+GATE telemetry_off_main=true
+GATE idle_sample path=/tmp/glance-general-idle.txt
+GATE memory_open_mb=52.55
+GATE vmmap tag=close2s path=/tmp/glance-vmmap-close2s.txt
+GATE heap_close2s path=/tmp/glance-heap-close2s.txt
+GATE close10_mb=31.95 vmmap=/tmp/glance-vmmap-close10s.txt
+GATE close30_mb=26.56 vmmap=/tmp/glance-vmmap-close30s.txt
+GATE second_cycle opened=true ready=true after_mb=33.75
+GATE memory_close closed=true close_ms=37168 after_mb=26.56 cpu_total_s=1.144
+GATE calendar_rechecks=7
+GATE fail=target3 stage=window us=15299
+GATE fail=target3 stage=sidebar_header us=4742
+GATE fail=target3 stage=order_front us=7740
+GATE fail=target2 tab=1 visible_ms=11
+GATE fail=target3 tab=1 tick_gaps=1 max=19
+GATE fail=target3 tab=2 tick_gaps=1 max=19
+GATE fail=target2 tab=0 visible_ms=10
+GATE fail=target2 toggle visible_ms=2000 gaps=0
+GATE fail=target3 open max_tick_gap_ms=57 gaps=2
+GATE fail=target5 pane=0 cpu_pct=0.316
+GATE fail=target5 pane=2 cpu_pct=1.231
+GATE fail=target7 open_mb=52.55 ceiling=26.00
+GATE fail=target7 after_mb=26.56 baseline+2=13.86
+GATE fail=target7 second_cycle_mb=33.75 first_close=26.56
+GATE FAIL count=14
+GATE done
+
+gate-settings: FAIL
+GATE fail=target3 stage=window us=15299
+GATE fail=target3 stage=sidebar_header us=4742
+GATE fail=target3 stage=order_front us=7740
+GATE fail=target2 tab=1 visible_ms=11
+GATE fail=target3 tab=1 tick_gaps=1 max=19
+GATE fail=target3 tab=2 tick_gaps=1 max=19
+GATE fail=target2 tab=0 visible_ms=10
+GATE fail=target2 toggle visible_ms=2000 gaps=0
+GATE fail=target3 open max_tick_gap_ms=57 gaps=2
+GATE fail=target5 pane=0 cpu_pct=0.316
+GATE fail=target5 pane=2 cpu_pct=1.231
+GATE fail=target7 open_mb=52.55 ceiling=26.00
+GATE fail=target7 after_mb=26.56 baseline+2=13.86
+GATE fail=target7 second_cycle_mb=33.75 first_close=26.56

@@ -1,0 +1,1370 @@
+canary identity OK com.heyimteee.glance.dev.canary027 5767b18c7c7acd0f7c5647e0e50d69cde33165054c55fb1da3746fed1ab7efc4
+canary identity OK com.heyimteee.glance.dev.e2epre076 d5cdd72fc8afcaab5002799ecc468ca19505fc39ce9906f053759103905f3dff
+canary identity OK com.heyimteee.glance.dev.actcanary d669572b87da235a7f7beb869d2b4262adc7c7dc9a7a556b313ff3745656fc2e
+/Users/tristan/dev/glance-v13/t84/tools/vsession/dylib/src/vp_ax.m:141:58: warning: capturing 'walk' strongly in this block is likely to lead to a retain cycle [-Warc-retain-cycles]
+  141 |                     for (NSView *child in view.subviews) walk(child);
+      |                                                          ^~~~
+/Users/tristan/dev/glance-v13/t84/tools/vsession/dylib/src/vp_ax.m:130:17: note: block will be retained by the captured object
+  130 |                 walk = ^(NSView *view) {
+      |                 ^~~~
+1 warning generated.
+route tests: 66 checks, 0 failures
+FOCUS front=Discord(56809) keyboard=?
+vsession hidden consistency: PASS (all vs minimal hooks; visible fidelity NOT exercised)
+--- hidden-flow fixed
+PASS hover_expands_notch {"windows":[{"alpha":1,"h":220,"id":153419,"layer":-2147483642,"name":"","onscreen":true,"owner":"Glance","pid":62993,"w":680,"x":560,"y":0},{"alpha":1,"h":220,"id":153418,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":62993,"w":680,"x":560,"y":39}]}
+PASS expanded_notch_unroutable {"leaks":[],"samples":18}
+PASS expanded_notch_below_wallpaper {"bad":[],"lowest":-2147483626,"windows":2}
+PASS hidden_notch_expanded_captured {"captures":12}
+PASS gear_opens_settings {"windows":[{"alpha":1,"h":500,"id":153425,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":62993,"w":720,"x":0,"y":669}]}
+PASS settings_unroutable {"leaks":[],"samples":9}
+PASS settings_below_wallpaper {"bad":[],"lowest":-2147483626,"windows":1}
+PASS toggle_click_persisted {"after":"0","before":"1","config_after":"false","config_before":"true"}
+PASS sidebar_focus {"active":true,"key":153425}
+PASS settings_sidebar_row_present {"point":[111,796],"row":{"class":"GlanceSettingsSidebarRow","found":true,"frame":[16,780,190,32],"hovered":false,"id":"","title":"","value":""}}
+PASS sidebar_hover_changes {"away":false,"before":false,"hovered":true}
+PASS tab_moves_focus {"first_responder":"NSPopUpButton"}
+PASS hidden_settings_captured {"captures":24,"settings_window":153425}
+PASS esc_closes_settings {"windows":[]}
+PASS hover_works_after_escape {"windows":[{"alpha":1,"h":220,"id":153427,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":62993,"w":680,"x":560,"y":39},{"alpha":1,"h":220,"id":153428,"layer":-2147483642,"name":"","onscreen":true,"owner":"Glance","pid":62993,"w":680,"x":560,"y":0}]}
+PASS hidden_notch_collapsed_captured {"captures":12}
+PASS real_cursor_unchanged {"after":[1234.19140625,608.79296875],"attribution":"none","before":[1234.19140625,608.79296875],"hid_idle":0.76914066599999997,"real_events":0}
+PASS front_app_unchanged {"after":"Discord(56809)","after_bundle":"com.hnc.Discord","after_pid":56809,"attribution":"none","before":"Discord(56809)","before_bundle":"com.hnc.Discord","before_pid":56809,"hid_idle":0.76914066599999997,"real_events":0}
+PASS declared_paths_exercised {"exercised":["keyboard","notch-gear-click","notch-hover","routed-settings-click"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+        "windows" : [
+          {
+            "alpha" : 1,
+            "h" : 220,
+            "id" : 153419,
+            "layer" : -2147483642,
+            "name" : "",
+            "onscreen" : true,
+            "owner" : "Glance",
+            "pid" : 62993,
+            "w" : 680,
+            "x" : 560,
+            "y" : 0
+          },
+          {
+            "alpha" : 1,
+            "h" : 220,
+            "id" : 153418,
+            "layer" : -2147483643,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "Glance",
+            "pid" : 62993,
+            "w" : 680,
+            "x" : 560,
+            "y" : 39
+          }
+        ]
+      },
+      "id" : "hover_expands_notch",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "leaks" : [
+
+        ],
+        "samples" : 18
+      },
+      "id" : "expanded_notch_unroutable",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "bad" : [
+
+        ],
+        "lowest" : -2147483626,
+        "windows" : 2
+      },
+      "id" : "expanded_notch_below_wallpaper",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "captures" : 12
+      },
+      "id" : "hidden_notch_expanded_captured",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "windows" : [
+          {
+            "alpha" : 1,
+            "h" : 500,
+            "id" : 153425,
+            "layer" : -2147483643,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "Glance",
+            "pid" : 62993,
+            "w" : 720,
+            "x" : 0,
+            "y" : 669
+          }
+        ]
+      },
+      "id" : "gear_opens_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "leaks" : [
+
+        ],
+        "samples" : 9
+      },
+      "id" : "settings_unroutable",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "bad" : [
+
+        ],
+        "lowest" : -2147483626,
+        "windows" : 1
+      },
+      "id" : "settings_below_wallpaper",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : "0",
+        "before" : "1",
+        "config_after" : "false",
+        "config_before" : "true"
+      },
+      "id" : "toggle_click_persisted",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "active" : true,
+        "key" : 153425
+      },
+      "id" : "sidebar_focus",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "point" : [
+          111,
+          796
+        ],
+        "row" : {
+          "class" : "GlanceSettingsSidebarRow",
+          "found" : true,
+          "frame" : [
+            16,
+            780,
+            190,
+            32
+          ],
+          "hovered" : false,
+          "id" : "",
+          "title" : "",
+          "value" : ""
+        }
+      },
+      "id" : "settings_sidebar_row_present",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "away" : false,
+        "before" : false,
+        "hovered" : true
+      },
+      "id" : "sidebar_hover_changes",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "first_responder" : "NSPopUpButton"
+      },
+      "id" : "tab_moves_focus",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "captures" : 24,
+        "settings_window" : 153425
+      },
+      "id" : "hidden_settings_captured",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "windows" : [
+
+        ]
+      },
+      "id" : "esc_closes_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "windows" : [
+          {
+            "alpha" : 1,
+            "h" : 220,
+            "id" : 153427,
+            "layer" : -2147483643,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "Glance",
+            "pid" : 62993,
+            "w" : 680,
+            "x" : 560,
+            "y" : 39
+          },
+          {
+            "alpha" : 1,
+            "h" : 220,
+            "id" : 153428,
+            "layer" : -2147483642,
+            "name" : "",
+            "onscreen" : true,
+            "owner" : "Glance",
+            "pid" : 62993,
+            "w" : 680,
+            "x" : 560,
+            "y" : 0
+          }
+        ]
+      },
+      "id" : "hover_works_after_escape",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "captures" : 12
+      },
+      "id" : "hidden_notch_collapsed_captured",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : [
+          1234.19140625,
+          608.79296875
+        ],
+        "attribution" : "none",
+        "before" : [
+          1234.19140625,
+          608.79296875
+        ],
+        "hid_idle" : 0.76914066599999997,
+        "real_events" : 0
+      },
+      "id" : "real_cursor_unchanged",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : "Discord(56809)",
+        "after_bundle" : "com.hnc.Discord",
+        "after_pid" : 56809,
+        "attribution" : "none",
+        "before" : "Discord(56809)",
+        "before_bundle" : "com.hnc.Discord",
+        "before_pid" : 56809,
+        "hid_idle" : 0.76914066599999997,
+        "real_events" : 0
+      },
+      "id" : "front_app_unchanged",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "keyboard",
+          "notch-gear-click",
+          "notch-hover",
+          "routed-settings-click"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 0,
+  "ok" : true,
+  "pass" : 19,
+  "pid" : 62993,
+  "scenario" : "hidden-flow",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-04T19-58-05Z-gate-hidden-flow",
+  "setup_direct" : [
+
+  ]
+}
+--- reg027 fixed
+PASS setup_hover_expands {}
+PASS setup_gear_opens_settings {}
+PASS setup_settings_key {}
+PASS setup_notch_collapsed_after_resign {}
+PASS hover_opens_with_settings_behind_another_app {"windows":[{"alpha":1,"h":220,"id":153444,"layer":-2147483641,"name":"","onscreen":true,"owner":"Glance","pid":63032,"w":680,"x":560,"y":0},{"alpha":1,"h":220,"id":153443,"layer":-2147483642,"name":"","onscreen":false,"owner":"Glance","pid":63032,"w":680,"x":560,"y":39},{"alpha":1,"h":500,"id":153441,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":63032,"w":720,"x":0,"y":669}]}
+PASS real_cursor_unchanged {"after":[1234.19140625,608.79296875],"attribution":"none","before":[1234.19140625,608.79296875],"hid_idle":2.5268394160000001,"real_events":0}
+PASS front_app_unchanged {"after":"Discord(56809)","after_bundle":"com.hnc.Discord","after_pid":56809,"attribution":"none","before":"Discord(56809)","before_bundle":"com.hnc.Discord","before_pid":56809,"hid_idle":2.5268394160000001,"real_events":0}
+PASS declared_paths_exercised {"exercised":["notch-gear-click","notch-hover"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_hover_expands",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_gear_opens_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_settings_key",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_notch_collapsed_after_resign",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "windows" : [
+          {
+            "alpha" : 1,
+            "h" : 220,
+            "id" : 153444,
+            "layer" : -2147483641,
+            "name" : "",
+            "onscreen" : true,
+            "owner" : "Glance",
+            "pid" : 63032,
+            "w" : 680,
+            "x" : 560,
+            "y" : 0
+          },
+          {
+            "alpha" : 1,
+            "h" : 220,
+            "id" : 153443,
+            "layer" : -2147483642,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "Glance",
+            "pid" : 63032,
+            "w" : 680,
+            "x" : 560,
+            "y" : 39
+          },
+          {
+            "alpha" : 1,
+            "h" : 500,
+            "id" : 153441,
+            "layer" : -2147483643,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "Glance",
+            "pid" : 63032,
+            "w" : 720,
+            "x" : 0,
+            "y" : 669
+          }
+        ]
+      },
+      "id" : "hover_opens_with_settings_behind_another_app",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : [
+          1234.19140625,
+          608.79296875
+        ],
+        "attribution" : "none",
+        "before" : [
+          1234.19140625,
+          608.79296875
+        ],
+        "hid_idle" : 2.5268394160000001,
+        "real_events" : 0
+      },
+      "id" : "real_cursor_unchanged",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : "Discord(56809)",
+        "after_bundle" : "com.hnc.Discord",
+        "after_pid" : 56809,
+        "attribution" : "none",
+        "before" : "Discord(56809)",
+        "before_bundle" : "com.hnc.Discord",
+        "before_pid" : 56809,
+        "hid_idle" : 2.5268394160000001,
+        "real_events" : 0
+      },
+      "id" : "front_app_unchanged",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "notch-gear-click",
+          "notch-hover"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 0,
+  "ok" : true,
+  "pass" : 8,
+  "pid" : 63032,
+  "scenario" : "reg027",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-04T19-58-14Z-gate-reg027-fixed",
+  "setup_direct" : [
+
+  ]
+}
+--- reg027 canary
+PASS setup_hover_expands {}
+PASS setup_gear_opens_settings {}
+PASS setup_settings_key {}
+PASS setup_notch_collapsed_after_resign {}
+FAIL hover_opens_with_settings_behind_another_app {"windows":[{"alpha":1,"h":500,"id":153456,"layer":-2147483643,"name":"","onscreen":false,"owner":"GlanceCanary027","pid":63061,"w":720,"x":0,"y":669}]}
+PASS real_cursor_unchanged {"after":[1234.19140625,608.79296875],"attribution":"none","before":[1234.19140625,608.79296875],"hid_idle":0.250515708,"real_events":0}
+PASS front_app_unchanged {"after":"Discord(56809)","after_bundle":"com.hnc.Discord","after_pid":56809,"attribution":"none","before":"Discord(56809)","before_bundle":"com.hnc.Discord","before_pid":56809,"hid_idle":0.250515708,"real_events":0}
+PASS declared_paths_exercised {"exercised":["notch-gear-click","notch-hover"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_hover_expands",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_gear_opens_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_settings_key",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_notch_collapsed_after_resign",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "windows" : [
+          {
+            "alpha" : 1,
+            "h" : 500,
+            "id" : 153456,
+            "layer" : -2147483643,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "GlanceCanary027",
+            "pid" : 63061,
+            "w" : 720,
+            "x" : 0,
+            "y" : 669
+          }
+        ]
+      },
+      "id" : "hover_opens_with_settings_behind_another_app",
+      "ok" : false
+    },
+    {
+      "detail" : {
+        "after" : [
+          1234.19140625,
+          608.79296875
+        ],
+        "attribution" : "none",
+        "before" : [
+          1234.19140625,
+          608.79296875
+        ],
+        "hid_idle" : 0.250515708,
+        "real_events" : 0
+      },
+      "id" : "real_cursor_unchanged",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : "Discord(56809)",
+        "after_bundle" : "com.hnc.Discord",
+        "after_pid" : 56809,
+        "attribution" : "none",
+        "before" : "Discord(56809)",
+        "before_bundle" : "com.hnc.Discord",
+        "before_pid" : 56809,
+        "hid_idle" : 0.250515708,
+        "real_events" : 0
+      },
+      "id" : "front_app_unchanged",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "notch-gear-click",
+          "notch-hover"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 1,
+  "ok" : false,
+  "pass" : 7,
+  "pid" : 63061,
+  "scenario" : "reg027",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-04T19-58-18Z-gate-reg027-canary",
+  "setup_direct" : [
+
+  ]
+}
+--- reg076 fixed
+PASS setup_gear_opens_settings {}
+PASS setup_settings_open {}
+PASS routed_click_changes_toggle {"after":"0","before":"1"}
+PASS real_cursor_unchanged {"after":[1234.19140625,608.79296875],"attribution":"none","before":[1234.19140625,608.79296875],"hid_idle":2.9377244579999999,"real_events":0}
+PASS front_app_unchanged {"after":"Discord(56809)","after_bundle":"com.hnc.Discord","after_pid":56809,"attribution":"none","before":"Discord(56809)","before_bundle":"com.hnc.Discord","before_pid":56809,"hid_idle":2.9377244579999999,"real_events":0}
+PASS declared_paths_exercised {"exercised":["notch-gear-click","notch-hover","routed-settings-click"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_gear_opens_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_settings_open",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : "0",
+        "before" : "1"
+      },
+      "id" : "routed_click_changes_toggle",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : [
+          1234.19140625,
+          608.79296875
+        ],
+        "attribution" : "none",
+        "before" : [
+          1234.19140625,
+          608.79296875
+        ],
+        "hid_idle" : 2.9377244579999999,
+        "real_events" : 0
+      },
+      "id" : "real_cursor_unchanged",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : "Discord(56809)",
+        "after_bundle" : "com.hnc.Discord",
+        "after_pid" : 56809,
+        "attribution" : "none",
+        "before" : "Discord(56809)",
+        "before_bundle" : "com.hnc.Discord",
+        "before_pid" : 56809,
+        "hid_idle" : 2.9377244579999999,
+        "real_events" : 0
+      },
+      "id" : "front_app_unchanged",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "notch-gear-click",
+          "notch-hover",
+          "routed-settings-click"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 0,
+  "ok" : true,
+  "pass" : 6,
+  "pid" : 63089,
+  "scenario" : "reg076",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-04T19-58-25Z-gate-reg076-fixed",
+  "setup_direct" : [
+
+  ]
+}
+--- reg076 canary
+PASS setup_gear_opens_settings {}
+PASS setup_settings_open {}
+FAIL routed_click_changes_toggle {"after":"1","before":"1"}
+PASS real_cursor_unchanged {"after":[1234.19140625,608.79296875],"attribution":"none","before":[1234.19140625,608.79296875],"hid_idle":2.941755916,"real_events":0}
+PASS front_app_unchanged {"after":"Discord(56809)","after_bundle":"com.hnc.Discord","after_pid":56809,"attribution":"none","before":"Discord(56809)","before_bundle":"com.hnc.Discord","before_pid":56809,"hid_idle":2.941755916,"real_events":0}
+PASS declared_paths_exercised {"exercised":["notch-gear-click","notch-hover","routed-settings-click"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_gear_opens_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_settings_open",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : "1",
+        "before" : "1"
+      },
+      "id" : "routed_click_changes_toggle",
+      "ok" : false
+    },
+    {
+      "detail" : {
+        "after" : [
+          1234.19140625,
+          608.79296875
+        ],
+        "attribution" : "none",
+        "before" : [
+          1234.19140625,
+          608.79296875
+        ],
+        "hid_idle" : 2.941755916,
+        "real_events" : 0
+      },
+      "id" : "real_cursor_unchanged",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : "Discord(56809)",
+        "after_bundle" : "com.hnc.Discord",
+        "after_pid" : 56809,
+        "attribution" : "none",
+        "before" : "Discord(56809)",
+        "before_bundle" : "com.hnc.Discord",
+        "before_pid" : 56809,
+        "hid_idle" : 2.941755916,
+        "real_events" : 0
+      },
+      "id" : "front_app_unchanged",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "notch-gear-click",
+          "notch-hover",
+          "routed-settings-click"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 1,
+  "ok" : false,
+  "pass" : 5,
+  "pid" : 63116,
+  "scenario" : "reg076",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-04T19-58-30Z-gate-reg076-canary",
+  "setup_direct" : [
+
+  ]
+}
+--- menu to Settings
+PASS setup_status_menu_opened {"ax_result":-25204,"bar_children":1,"menu_windows":2}
+PASS status_item_press_semantics {"ax_result":-25204,"menu_frame":true,"menu_windows":2}
+PASS status_menu_opens_settings {}
+PASS menu_opens_settings {"windows":[{"alpha":1,"h":500,"id":153485,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":63140,"w":720,"x":0,"y":669}]}
+PASS menu_settings_is_key {"active":true,"key_window":153485}
+PASS menu_settings_esc_closes {}
+PASS real_cursor_unchanged {"after":[1234.19140625,608.79296875],"attribution":"none","before":[1234.19140625,608.79296875],"hid_idle":1.4953255830000001,"real_events":0}
+PASS front_app_unchanged {"after":"Discord(56809)","after_bundle":"com.hnc.Discord","after_pid":56809,"attribution":"none","before":"Discord(56809)","before_bundle":"com.hnc.Discord","before_pid":56809,"hid_idle":1.4953255830000001,"real_events":0}
+PASS declared_paths_exercised {"exercised":["routed-menu-item-click","status-item-press"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+        "ax_result" : -25204,
+        "bar_children" : 1,
+        "menu_windows" : 2
+      },
+      "id" : "setup_status_menu_opened",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "ax_result" : -25204,
+        "menu_frame" : true,
+        "menu_windows" : 2
+      },
+      "id" : "status_item_press_semantics",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "status_menu_opens_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "windows" : [
+          {
+            "alpha" : 1,
+            "h" : 500,
+            "id" : 153485,
+            "layer" : -2147483643,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "Glance",
+            "pid" : 63140,
+            "w" : 720,
+            "x" : 0,
+            "y" : 669
+          }
+        ]
+      },
+      "id" : "menu_opens_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "active" : true,
+        "key_window" : 153485
+      },
+      "id" : "menu_settings_is_key",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "menu_settings_esc_closes",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : [
+          1234.19140625,
+          608.79296875
+        ],
+        "attribution" : "none",
+        "before" : [
+          1234.19140625,
+          608.79296875
+        ],
+        "hid_idle" : 1.4953255830000001,
+        "real_events" : 0
+      },
+      "id" : "real_cursor_unchanged",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : "Discord(56809)",
+        "after_bundle" : "com.hnc.Discord",
+        "after_pid" : 56809,
+        "attribution" : "none",
+        "before" : "Discord(56809)",
+        "before_bundle" : "com.hnc.Discord",
+        "before_pid" : 56809,
+        "hid_idle" : 1.4953255830000001,
+        "real_events" : 0
+      },
+      "id" : "front_app_unchanged",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "routed-menu-item-click",
+          "status-item-press"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 0,
+  "ok" : true,
+  "pass" : 9,
+  "pid" : 63140,
+  "scenario" : "menu-settings",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-04T19-58-35Z-gate-menu",
+  "setup_direct" : [
+
+  ]
+}
+--- activation fixed
+PASS setup_hover_expands {}
+PASS setup_gear_opens_settings {}
+PASS settings_activation_grants_active {"active":true,"key_window":153494,"policy":false}
+PASS settings_becomes_key {"key_window":153494}
+PASS real_cursor_unchanged {"after":[1234.19140625,608.79296875],"attribution":"none","before":[1234.19140625,608.79296875],"hid_idle":0.928432166,"real_events":0}
+PASS front_app_unchanged {"after":"Discord(56809)","after_bundle":"com.hnc.Discord","after_pid":56809,"attribution":"none","before":"Discord(56809)","before_bundle":"com.hnc.Discord","before_pid":56809,"hid_idle":0.928432166,"real_events":0}
+PASS declared_paths_exercised {"exercised":["activation-request","notch-gear-click","notch-hover"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_hover_expands",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_gear_opens_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "active" : true,
+        "key_window" : 153494,
+        "policy" : false
+      },
+      "id" : "settings_activation_grants_active",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "key_window" : 153494
+      },
+      "id" : "settings_becomes_key",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : [
+          1234.19140625,
+          608.79296875
+        ],
+        "attribution" : "none",
+        "before" : [
+          1234.19140625,
+          608.79296875
+        ],
+        "hid_idle" : 0.928432166,
+        "real_events" : 0
+      },
+      "id" : "real_cursor_unchanged",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : "Discord(56809)",
+        "after_bundle" : "com.hnc.Discord",
+        "after_pid" : 56809,
+        "attribution" : "none",
+        "before" : "Discord(56809)",
+        "before_bundle" : "com.hnc.Discord",
+        "before_pid" : 56809,
+        "hid_idle" : 0.928432166,
+        "real_events" : 0
+      },
+      "id" : "front_app_unchanged",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "activation-request",
+          "notch-gear-click",
+          "notch-hover"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 0,
+  "ok" : true,
+  "pass" : 7,
+  "pid" : 63161,
+  "scenario" : "activation",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-04T19-58-39Z-gate-act-fixed",
+  "setup_direct" : [
+
+  ]
+}
+--- activation canary
+PASS setup_hover_expands {}
+PASS setup_gear_opens_settings {}
+FAIL settings_activation_grants_active {"active":false,"key_window":0,"policy":true}
+FAIL settings_becomes_key {"key_window":0}
+PASS real_cursor_unchanged {"after":[1234.19140625,608.79296875],"attribution":"none","before":[1234.19140625,608.79296875],"hid_idle":3.4758531659999998,"real_events":0}
+PASS front_app_unchanged {"after":"Discord(56809)","after_bundle":"com.hnc.Discord","after_pid":56809,"attribution":"none","before":"Discord(56809)","before_bundle":"com.hnc.Discord","before_pid":56809,"hid_idle":3.4758531659999998,"real_events":0}
+PASS declared_paths_exercised {"exercised":["activation-request","notch-gear-click","notch-hover"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_hover_expands",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_gear_opens_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "active" : false,
+        "key_window" : 0,
+        "policy" : true
+      },
+      "id" : "settings_activation_grants_active",
+      "ok" : false
+    },
+    {
+      "detail" : {
+        "key_window" : 0
+      },
+      "id" : "settings_becomes_key",
+      "ok" : false
+    },
+    {
+      "detail" : {
+        "after" : [
+          1234.19140625,
+          608.79296875
+        ],
+        "attribution" : "none",
+        "before" : [
+          1234.19140625,
+          608.79296875
+        ],
+        "hid_idle" : 3.4758531659999998,
+        "real_events" : 0
+      },
+      "id" : "real_cursor_unchanged",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : "Discord(56809)",
+        "after_bundle" : "com.hnc.Discord",
+        "after_pid" : 56809,
+        "attribution" : "none",
+        "before" : "Discord(56809)",
+        "before_bundle" : "com.hnc.Discord",
+        "before_pid" : 56809,
+        "hid_idle" : 3.4758531659999998,
+        "real_events" : 0
+      },
+      "id" : "front_app_unchanged",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "activation-request",
+          "notch-gear-click",
+          "notch-hover"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 2,
+  "ok" : false,
+  "pass" : 5,
+  "pid" : 63183,
+  "scenario" : "activation",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-04T19-58-42Z-gate-act-canary",
+  "setup_direct" : [
+
+  ]
+}
+--- preflight
+PASS preflight_ok {"checks":[{"check":"manifest","ok":true},{"check":"hooks","ok":true},{"base":-2147483643,"check":"hidden_band_fits","lowest_wallpaper":-2147483626,"ok":true},{"appkit":-2147483643,"check":"hidden_base_constant","ok":true,"pure":-2147483643},{"check":"windows_below_wallpaper","details":[{"base":-2147483643,"check":"hidden_band","lowest_wallpaper":-2147483626,"ok":true},{"check":"below_wallpaper","class":"WinitWindow","layer":-2147483648,"lowest_wallpaper":-2147483626,"ok":true,"onscreen":false,"window":153505},{"check":"below_wallpaper","class":"RuneOverlayPanel","layer":-2147483642,"lowest_wallpaper":-2147483626,"ok":true,"onscreen":true,"window":153506}],"ok":true},{"check":"window_present","ok":true,"windows":2},{"check":"hidden_not_routable","leaks":0,"ok":true,"sample_points":18},{"check":"routing_higher_level_wins","ok":true,"reason":"above_ws"},{"check":"routing_same_level_behind_yields","ok":true,"reason":"equal_level_behind"},{"check":"routing_same_level_front_wins","ok":true,"reason":"equal_level_front"},{"check":"routing_transparent_pixel_passes_through","ok":true,"reason":"candidate_transparent"},{"check":"routing_half_open_top_left","ok":true}]}
+PASS preflight_hidden {"base":-2147483643,"enabled":true,"lowest_wallpaper":-2147483626}
+PASS real_cursor_unchanged {"after":[1234.19140625,608.79296875],"attribution":"none","before":[1234.19140625,608.79296875],"hid_idle":4.2007546659999999,"real_events":0}
+PASS front_app_unchanged {"after":"Discord(56809)","after_bundle":"com.hnc.Discord","after_pid":56809,"attribution":"none","before":"Discord(56809)","before_bundle":"com.hnc.Discord","before_pid":56809,"hid_idle":4.2007546659999999,"real_events":0}
+PASS declared_paths_exercised {"exercised":[],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+        "checks" : [
+          {
+            "check" : "manifest",
+            "ok" : true
+          },
+          {
+            "check" : "hooks",
+            "ok" : true
+          },
+          {
+            "base" : -2147483643,
+            "check" : "hidden_band_fits",
+            "lowest_wallpaper" : -2147483626,
+            "ok" : true
+          },
+          {
+            "appkit" : -2147483643,
+            "check" : "hidden_base_constant",
+            "ok" : true,
+            "pure" : -2147483643
+          },
+          {
+            "check" : "windows_below_wallpaper",
+            "details" : [
+              {
+                "base" : -2147483643,
+                "check" : "hidden_band",
+                "lowest_wallpaper" : -2147483626,
+                "ok" : true
+              },
+              {
+                "check" : "below_wallpaper",
+                "class" : "WinitWindow",
+                "layer" : -2147483648,
+                "lowest_wallpaper" : -2147483626,
+                "ok" : true,
+                "onscreen" : false,
+                "window" : 153505
+              },
+              {
+                "check" : "below_wallpaper",
+                "class" : "RuneOverlayPanel",
+                "layer" : -2147483642,
+                "lowest_wallpaper" : -2147483626,
+                "ok" : true,
+                "onscreen" : true,
+                "window" : 153506
+              }
+            ],
+            "ok" : true
+          },
+          {
+            "check" : "window_present",
+            "ok" : true,
+            "windows" : 2
+          },
+          {
+            "check" : "hidden_not_routable",
+            "leaks" : 0,
+            "ok" : true,
+            "sample_points" : 18
+          },
+          {
+            "check" : "routing_higher_level_wins",
+            "ok" : true,
+            "reason" : "above_ws"
+          },
+          {
+            "check" : "routing_same_level_behind_yields",
+            "ok" : true,
+            "reason" : "equal_level_behind"
+          },
+          {
+            "check" : "routing_same_level_front_wins",
+            "ok" : true,
+            "reason" : "equal_level_front"
+          },
+          {
+            "check" : "routing_transparent_pixel_passes_through",
+            "ok" : true,
+            "reason" : "candidate_transparent"
+          },
+          {
+            "check" : "routing_half_open_top_left",
+            "ok" : true
+          }
+        ]
+      },
+      "id" : "preflight_ok",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "base" : -2147483643,
+        "enabled" : true,
+        "lowest_wallpaper" : -2147483626
+      },
+      "id" : "preflight_hidden",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : [
+          1234.19140625,
+          608.79296875
+        ],
+        "attribution" : "none",
+        "before" : [
+          1234.19140625,
+          608.79296875
+        ],
+        "hid_idle" : 4.2007546659999999,
+        "real_events" : 0
+      },
+      "id" : "real_cursor_unchanged",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : "Discord(56809)",
+        "after_bundle" : "com.hnc.Discord",
+        "after_pid" : 56809,
+        "attribution" : "none",
+        "before" : "Discord(56809)",
+        "before_bundle" : "com.hnc.Discord",
+        "before_pid" : 56809,
+        "hid_idle" : 4.2007546659999999,
+        "real_events" : 0
+      },
+      "id" : "front_app_unchanged",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "exercised" : [
+
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 0,
+  "ok" : true,
+  "pass" : 5,
+  "pid" : 63208,
+  "scenario" : "preflight",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-04T19-58-47Z-gate-preflight",
+  "setup_direct" : [
+
+  ]
+}
+--- Settings scroll fixed 1
+PASS setup_gear_opens_settings {"windows":[{"alpha":1,"h":500,"id":153519,"layer":-2147483643,"name":"","onscreen":false,"owner":"Glance","pid":63215,"w":720,"x":0,"y":669}]}
+PASS scroll_page_ready {"max_y":78,"memory_row":false,"offset":0,"window":[0,0,720,500]}
+PASS sidebar_scroll_keeps_page {"after":0,"before":0}
+FAIL page_scroll_moves_page {"after":0,"before":0}
+PASS page_scroll_returns_to_top {"after":0}
+PASS settings_still_open {}
+PASS real_cursor_unchanged {"after":[1234.19140625,608.79296875],"attribution":"none","before":[1234.19140625,608.79296875],"hid_idle":0.42766845799999997,"real_events":0}
+PASS front_app_unchanged {"after":"Discord(56809)","after_bundle":"com.hnc.Discord","after_pid":56809,"attribution":"none","before":"Discord(56809)","before_bundle":"com.hnc.Discord","before_pid":56809,"hid_idle":0.42766845799999997,"real_events":0}
+PASS declared_paths_exercised {"exercised":["notch-gear-click","notch-hover","settings-scroll"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+        "windows" : [
+          {
+            "alpha" : 1,
+            "h" : 500,
+            "id" : 153519,
+            "layer" : -2147483643,
+            "name" : "",
+            "onscreen" : false,
+            "owner" : "Glance",
+            "pid" : 63215,
+            "w" : 720,
+            "x" : 0,
+            "y" : 669
+          }
+        ]
+      },
+      "id" : "setup_gear_opens_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "max_y" : 78,
+        "memory_row" : false,
+        "offset" : 0,
+        "window" : [
+          0,
+          0,
+          720,
+          500
+        ]
+      },
+      "id" : "scroll_page_ready",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : 0,
+        "before" : 0
+      },
+      "id" : "sidebar_scroll_keeps_page",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : 0,
+        "before" : 0
+      },
+      "id" : "page_scroll_moves_page",
+      "ok" : false
+    },
+    {
+      "detail" : {
+        "after" : 0
+      },
+      "id" : "page_scroll_returns_to_top",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "settings_still_open",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : [
+          1234.19140625,
+          608.79296875
+        ],
+        "attribution" : "none",
+        "before" : [
+          1234.19140625,
+          608.79296875
+        ],
+        "hid_idle" : 0.42766845799999997,
+        "real_events" : 0
+      },
+      "id" : "real_cursor_unchanged",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : "Discord(56809)",
+        "after_bundle" : "com.hnc.Discord",
+        "after_pid" : 56809,
+        "attribution" : "none",
+        "before" : "Discord(56809)",
+        "before_bundle" : "com.hnc.Discord",
+        "before_pid" : 56809,
+        "hid_idle" : 0.42766845799999997,
+        "real_events" : 0
+      },
+      "id" : "front_app_unchanged",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "notch-gear-click",
+          "notch-hover",
+          "settings-scroll"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 1,
+  "ok" : false,
+  "pass" : 8,
+  "pid" : 63215,
+  "scenario" : "settings-scroll",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-04T19-58-48Z-gate-scroll-fixed-1",
+  "setup_direct" : [
+
+  ]
+}

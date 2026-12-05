@@ -58,6 +58,7 @@ fn settings_edits_reach_the_notch_machine_with_the_spec_values() {
     assert!((machine.app_config().motion_spec().notch_enter.duration - 0.18).abs() < 1e-6);
 }
 
+// REG-066: see docs/regressions.md
 #[test]
 fn preview_emits_the_real_notch_action_with_the_selected_motion_duration() {
     use std::sync::{Arc, Mutex};

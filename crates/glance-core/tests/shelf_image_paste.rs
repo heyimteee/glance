@@ -63,6 +63,8 @@ fn fast_config() -> NotchConfig {
         hover_delay: Duration::from_millis(200),
         leave_delay: Duration::from_millis(250),
         deep_dormant_timeout: Duration::from_secs(60),
+
+        hover_wake_in_fullscreen: true,
     }
 }
 
@@ -143,6 +145,7 @@ fn a_pasted_screenshot_shows_a_human_title_not_the_content_hash() {
     );
 }
 
+// REG-041: see docs/regressions.md
 #[test]
 fn a_generic_pasted_image_uses_pasted_image_and_repeats_do_not_duplicate() {
     let path = cached_image_path();
@@ -168,6 +171,7 @@ fn a_generic_pasted_image_uses_pasted_image_and_repeats_do_not_duplicate() {
     );
 }
 
+// REG-044: see docs/regressions.md
 #[test]
 fn a_repeat_image_paste_presents_the_existing_entry_on_its_page() {
     let path = cached_image_path();

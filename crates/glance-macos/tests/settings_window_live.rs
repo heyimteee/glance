@@ -7,6 +7,7 @@
 //! window over the user. Set `GLANCE_LIVE_GUI=1` to run the same proof on-screen while using the
 //! shared focus/cursor guard.
 
+// REG-069, REG-113: see docs/regressions.md
 #[cfg(target_os = "macos")]
 fn main() {
     use glance_macos::focus::capture_focus_snapshot;

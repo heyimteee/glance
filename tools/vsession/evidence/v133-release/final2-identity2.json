@@ -1,0 +1,21 @@
+{
+  "dev": {
+    "app": "/Users/tristan/dev/glance-v13/t84/dist/Glance.app",
+    "bundle": "com.heyimteee.glance.dev",
+    "executable_sha256": "ae48e53af09ccb081aa397631c47f2de195228db0caa3c424b8624ce06c27a1a"
+  },
+  "passed": true,
+  "plist_diff": [
+    "CFBundleDisplayName",
+    "CFBundleExecutable",
+    "CFBundleIconFile",
+    "CFBundleIdentifier",
+    "CFBundleName"
+  ],
+  "production": {
+    "app": "/Users/tristan/dev/glance-v13/t84/dist/GlanceProduction.app",
+    "bundle": "com.heyimteee.glance",
+    "executable_sha256": "ae48e53af09ccb081aa397631c47f2de195228db0caa3c424b8624ce06c27a1a"
+  },
+  "unexpected_plist_diff": []
+}

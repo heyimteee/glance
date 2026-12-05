@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Behavioural tests: sustained load makes timing inconclusive, never a pass."""
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+SCRIPT = ROOT / "scripts/vsession-gate-classify.py"
+
+
+def run(gate, load, *extra):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        gate_path = root / "gate.log"
+        load_path = root / "load.log"
+        out = root / "summary.json"
+        gate_path.write_text(gate, encoding="utf-8")
+        load_path.write_text(load, encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--gate", str(gate_path), "--load", str(load_path),
+             "--out", str(out), *extra],
+            capture_output=True, text=True, check=False,
+        )
+        payload = json.loads(out.read_text()) if out.is_file() else {}
+        return result, payload
+
+
+def load(samples=100, busy=60):
+    return (
+        f"GATE_LOAD_SUMMARY samples={samples} busy_samples={busy} "
+        "max_other_cpu_pct=210.00 mean_other_cpu_pct=100.00 max_load1=4.00 busy=true\n"
+    )
+
+
+class LoadClassifyTest(unittest.TestCase):
+    def test_quiet_pass(self):
+        result, _ = run("GATE PASS\nGATE done\n", load(busy=5))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("PASS", result.stdout)
+
+    def test_sustained_load_is_inconclusive_even_without_failures(self):
+        result, out = run("GATE PASS\nGATE done\n", load())
+        self.assertEqual(result.returncode, 75)
+        self.assertIn("INCONCLUSIVE", result.stdout)
+        self.assertFalse(out["passed"])
+
+    def test_memory_failure_is_never_load_classified(self):
+        gate = "GATE fail=target7 open_mb=42.00 ceiling=28.00\nGATE done\n"
+        result, _ = run(gate, load())
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("GATE_CLASSIFY FAIL", result.stdout)
+
+    def test_structural_failure_is_never_load_classified(self):
+        gate = "GATE fail=target8 layout=open band_height=0\nGATE done\n"
+        result, _ = run(gate, load())
+        self.assertEqual(result.returncode, 1)
+
+    def test_valid_relative_ab_certifies_timing_under_load(self):
+        gate = "GATE fail=target2 tab=1 visible_ms=20 ceiling=17\nGATE done\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            ab = Path(tmp) / "ab.json"
+            ab.write_text(
+                json.dumps(
+                    {
+                        "method": "relative-ab",
+                        "passed": True,
+                        "interleaved": ["a", "b", "c"],
+                        "ci": [0.98, 1.02],
+                        "winner": "b",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            result, _ = run(gate, load(), "--ab-evidence", str(ab))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("ab_certified=true", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -6,6 +6,7 @@
 //! that a flipped content view (winit's `WinitView`) places the row at `row.y` while an
 //! unflipped parent keeps the bottom-up conversion.
 
+// REG-007, REG-008: see docs/regressions.md
 #[cfg(target_os = "macos")]
 mod flipped_parent {
     use objc2::rc::Retained;
@@ -111,6 +112,7 @@ fn main() {
         duration_secs: 243.0,
         progress,
         elapsed_known: true,
+        duration_known: true,
         elapsed_text: glance_core::media::format_media_time(elapsed),
         duration_text: "4:03".into(),
         playing: true,
@@ -200,6 +202,7 @@ fn main() {
         duration_secs: 243.0,
         progress: 0.0,
         elapsed_known: false,
+        duration_known: true,
         elapsed_text: UNKNOWN_MEDIA_TIME_TEXT.into(),
         duration_text: "4:03".into(),
         playing: true,
@@ -287,6 +290,7 @@ fn main() {
         duration_secs: 5_316.0,
         progress: 4_000.0 / 5_316.0,
         elapsed_known: true,
+        duration_known: true,
         elapsed_text: glance_core::media::format_media_time(4_000.0),
         duration_text: glance_core::media::format_media_time(5_316.0),
         playing: true,
@@ -540,6 +544,7 @@ fn main() {
             duration_secs: 243.0,
             progress: 136.0 / 243.0,
             elapsed_known: true,
+            duration_known: true,
             elapsed_text: "2:16".into(),
             duration_text: "4:03".into(),
             playing: false,

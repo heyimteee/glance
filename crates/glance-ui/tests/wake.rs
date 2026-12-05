@@ -55,6 +55,8 @@ fn entering_deep_dormant_warms_the_surface_during_the_hover_delay_without_conten
         hover_delay: Duration::from_millis(200),
         leave_delay: Duration::ZERO,
         deep_dormant_timeout: Duration::ZERO,
+
+        hover_wake_in_fullscreen: true,
     });
     enter_deep(&mut rt);
     commands.lock().expect("commands").clear();
@@ -105,12 +107,15 @@ fn entering_deep_dormant_warms_the_surface_during_the_hover_delay_without_conten
     );
 }
 
+// REG-116: see docs/regressions.md
 #[test]
 fn a_deep_wake_shows_content_on_the_first_visible_frame_and_traces_every_stage() {
     let (mut rt, commands) = make_runtime(NotchConfig {
         hover_delay: Duration::from_millis(200),
         leave_delay: Duration::ZERO,
         deep_dormant_timeout: Duration::ZERO,
+
+        hover_wake_in_fullscreen: true,
     });
     enter_deep(&mut rt);
     commands.lock().expect("commands").clear();
@@ -183,6 +188,8 @@ fn a_parked_cursor_wake_prewarms_during_the_synthetic_debounce_even_at_zero_hove
         hover_delay: Duration::ZERO,
         leave_delay: Duration::ZERO,
         deep_dormant_timeout: Duration::ZERO,
+
+        hover_wake_in_fullscreen: true,
     });
     enter_deep(&mut rt);
     commands.lock().expect("commands").clear();
@@ -253,6 +260,8 @@ fn warm_dormant_and_compact_pill_do_not_request_a_prewarm_surface() {
         hover_delay: Duration::from_millis(200),
         leave_delay: Duration::ZERO,
         deep_dormant_timeout: Duration::from_secs(60),
+
+        hover_wake_in_fullscreen: true,
     });
     warm.update(|state, tx| {
         let _ = state.start_dormant(tx);
@@ -276,6 +285,8 @@ fn warm_dormant_and_compact_pill_do_not_request_a_prewarm_surface() {
         hover_delay: Duration::from_millis(200),
         leave_delay: Duration::ZERO,
         deep_dormant_timeout: Duration::from_secs(60),
+
+        hover_wake_in_fullscreen: true,
     });
     pill.update(|state, tx| {
         let _ = state.dispatch(PlatformEvent::MediaActivityChanged { active: true }, tx);
@@ -315,6 +326,8 @@ fn one_hundred_deep_dormant_wakes_keep_content_latency_within_the_hover_delay() 
         hover_delay: Duration::from_millis(100),
         leave_delay: Duration::ZERO,
         deep_dormant_timeout: Duration::ZERO,
+
+        hover_wake_in_fullscreen: true,
     });
 
     let mut content_ms = Vec::with_capacity(100);
@@ -386,6 +399,8 @@ fn the_trace_only_marks_a_wake_that_actually_happened_and_is_bounded() {
         hover_delay: Duration::from_millis(100),
         leave_delay: Duration::ZERO,
         deep_dormant_timeout: Duration::ZERO,
+
+        hover_wake_in_fullscreen: true,
     });
     enter_deep(&mut rt);
 

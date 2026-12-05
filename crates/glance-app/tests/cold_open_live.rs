@@ -4,6 +4,10 @@
 //! the actual "Settings…" menu item while menu tracking is active, then clicks a sidebar row and
 //! a control with synthesized events. Set `GLANCE_COLD_ACTIVE=1` to exercise the active-app path.
 
+// REG-065, REG-069, REG-077, REG-154: see docs/regressions.md
+// REG-154: the #84 native redesign dropped the NSButton `mouseDown:` forwarding that the
+// v1.3.0 cold-open fix added, so the first click on Auto-Switch Display was dead. This test's
+// control probe is the regression: it must toggle through the real window event path.
 #[cfg(target_os = "macos")]
 fn main() {
     use std::path::PathBuf;
@@ -25,13 +29,18 @@ fn main() {
         return;
     }
     let home = std::env::temp_dir().join(format!("glance-cold-live-{}", std::process::id()));
-    drop(std::fs::create_dir_all(
-        home.join("Library/Application Support/Glance"),
-    ));
+    let data_root = home.join("data");
+    drop(std::fs::create_dir_all(&data_root));
+    assert!(
+        !glance_core::data_root::is_production_data_dir(&data_root),
+        "cold-open data root must not be the production directory: {}",
+        data_root.display()
+    );
     let mut command = Command::new(&app);
     command
         .arg("--glance-harness=cold-open")
         .env("HOME", &home)
+        .env(glance_core::data_root::DATA_DIR_ENV, &data_root)
         .env("MallocSpaceEfficient", "1")
         .env("GLANCE_BACKGROUND", "1");
     if std::env::var_os("GLANCE_COLD_ACTIVE").is_some() {

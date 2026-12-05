@@ -329,11 +329,13 @@ mod imp {
         impl CompactTickTarget {
             #[unsafe(method(compactTick:))]
             fn compact_tick(&self, timer: &NSTimer) {
-                let Some(view) = self.ivars().view.load() else {
-                    timer.invalidate();
-                    return;
-                };
-                view.compact_tick();
+                crate::objc_guard::guarded_void("compact_tick", || {
+                    let Some(view) = self.ivars().view.load() else {
+                        timer.invalidate();
+                        return;
+                    };
+                    view.compact_tick();
+                });
             }
         }
     );
@@ -1668,6 +1670,7 @@ pub fn media_time_overlay_snapshot() -> Option<MediaTimeOverlaySnapshot> {
 mod tests {
     use super::{local_layer_y, overlay_frame_origin_y, thumb_origin_x};
 
+    // REG-118: see docs/regressions.md
     #[test]
     fn flipped_parent_uses_the_row_y_directly() {
         // The real panel content view is winit's flipped `WinitView`: a row 120 pt below the
@@ -1684,6 +1687,7 @@ mod tests {
         assert_eq!(overlay_frame_origin_y(206.0, 14.0, 220.0, false), 0.0);
     }
 
+    // REG-118: see docs/regressions.md
     #[test]
     fn flipped_and_unflipped_parents_differ_for_the_same_row() {
         // Regression guard for #37: the pre-fix code always took the unflipped branch.

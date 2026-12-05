@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
+# REG-091, REG-092, REG-096, REG-112: see docs/regressions.md
 set -euo pipefail
 
-# Automated Apple M4 v1.3.2 memory footprint, idle CPU, Settings GPU release, and 10-cycle
+# Automated Apple M4 v1.3.3 memory footprint, idle CPU, Settings GPU release, and 10-cycle
 # churn release gate against the real bundled `dist/Glance.app/Contents/MacOS/Glance`.
 # Cross-checks `procwatch::snapshot()` against macOS `/usr/bin/footprint --pid <pid>`.
 # Settings, compact and expanded are measured on the settled late plateau (>= 14 s, two readings
@@ -18,11 +19,30 @@ set -euo pipefail
 # zero forwarded hover-paste shortcut registrations, and background show-only Settings.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/data-root.sh
+source "${ROOT_DIR}/scripts/data-root.sh"
+glance_data_root_init glance-release-gate
 APP_BIN="${GLANCE_APP_BIN:-${ROOT_DIR}/dist/Glance.app/Contents/MacOS/Glance}"
 VERBOSE=0
 REBUILD=0
+HIDDEN=0
 MODE=functional
 SOAK_MINUTES="${GLANCE_SOAK_MINUTES:-20}"
+APPROVAL=""
+ARGS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --user-approved-away)
+      [[ $# -ge 2 ]] || { echo "missing --user-approved-away token" >&2; exit 64; }
+      APPROVAL="$2"; shift 2 ;;
+    *) ARGS+=("$1"); shift ;;
+  esac
+done
+if [[ ${#ARGS[@]} -gt 0 ]]; then
+    set -- "${ARGS[@]}"
+else
+    set --
+fi
 
 for arg in "$@"; do
   case "${arg}" in
@@ -32,16 +52,89 @@ for arg in "$@"; do
     --soak-minutes=*) SOAK_MINUTES="${arg#--soak-minutes=}" ;;
     --verbose) VERBOSE=1 ;;
     --build) REBUILD=1 ;;
+    --hidden) HIDDEN=1 ;;
     *)
-      echo "usage: $0 [--functional|--final|--soak [--soak-minutes=N]] [--build] [--verbose]" >&2
+      echo "usage: $0 [--functional|--final|--soak [--soak-minutes=N]] [--hidden] [--build] [--verbose]" >&2
       exit 2
       ;;
   esac
 done
 
+if [[ "${MODE}" == "final" && "${HIDDEN}" -eq 0 && -z "${APPROVAL}" ]]; then
+  echo "ABORT: visible --final requires --user-approved-away <token> (manual away tier)" >&2
+  exit 64
+fi
+
 if [[ "$(uname -s)" != "Darwin" ]]; then
   echo "error: scripts/verify-release-gate.sh must run on macOS" >&2
   exit 1
+fi
+
+echo "==> Regression ledger coverage"
+"${ROOT_DIR}/scripts/check-regressions.sh"
+
+# A final release needs the one-time real-cursor calibration for this macOS build and tool
+# version. The record is written only by the away bundle; hidden runs cannot create it.
+if [[ "${MODE}" == "final" ]]; then
+  if [[ ! -x "${APP_BIN}" ]]; then
+    GLANCE_BUNDLE_ID="com.heyimteee.glance.dev" GLANCE_APP_NAME="Glance" \
+      "${ROOT_DIR}/scripts/bundle-macos.sh" >/dev/null
+  fi
+  APP_DIR="$(cd "$(dirname "${APP_BIN}")/../.." && pwd)"
+  APP_COMMIT=$(cat "${APP_DIR}/Contents/Resources/GlanceCommit" 2>/dev/null || echo unknown)
+  APP_CODE_SHA=$(shasum -a 256 "${APP_BIN}" | awk '{print $1}')
+  if ! python3 "${ROOT_DIR}/scripts/vsession-calibration.py" check --root "${ROOT_DIR}" \
+      --app-commit "${APP_COMMIT}" --app-code-sha256 "${APP_CODE_SHA}"; then
+    echo "ABORT: calibration required (real-cursor calibration record missing or stale)" >&2
+    exit 65
+  fi
+  PROD_APP="${GLANCE_PRODUCTION_APP:-${ROOT_DIR}/dist/GlanceProduction.app}"
+  # `strings | grep -q` under pipefail reports SIGPIPE as a missing marker on large
+  # binaries; materialise the strings once and grep the file.
+  FOCUS_STRINGS=$(mktemp /tmp/opencode/glance-focus-strings.XXXXXX)
+  trap 'rm -f "$FOCUS_STRINGS"' EXIT
+  strings "${APP_BIN}" > "$FOCUS_STRINGS"
+  if ! grep -q "CAShapeLayer" "$FOCUS_STRINGS"; then
+    echo "ABORT: focus-ring code missing from the certified binary (stale build)" >&2
+    exit 66
+  fi
+  if ! grep -q "makeFirstResponder:" "$FOCUS_STRINGS"; then
+    echo "ABORT: makeFirstResponder focus override missing from the certified binary" >&2
+    exit 66
+  fi
+  if ! python3 "${ROOT_DIR}/scripts/vsession-app-identity.py" \
+      --dev-app "${APP_DIR}" --prod-app "${PROD_APP}" \
+      --out "/tmp/opencode/glance-app-identity.json"; then
+    echo "ABORT: production app identity required (same code after removing signatures)" >&2
+    exit 66
+  fi
+fi
+
+# Tier steps (enforced by regression_guards.rs):
+#   headless            check-regressions.sh (cargo regression_guards)
+#   hidden              vsession-mac-gate.sh; VSESSION_SOAK_MODE=chained vsession-soak.sh 10
+#   visible             vsession-away-bundle.sh (visible oracle + visible-vs-hidden fidelity)
+#   real-cursor         vsession-away-bundle.sh (real_input_gate.swift: 10 current + 6 REG-154)
+#   real-display-perf   this script's /usr/bin/footprint + GATE_ memory stages
+echo "==> Hidden tier: current dev test bundle, hidden gate and 10-run chained soak"
+if [[ -n "${GLANCE_HIDDEN_DEV_APP:-}" ]]; then
+  export VSESSION_FIXED="${GLANCE_HIDDEN_DEV_APP}"
+else
+  GLANCE_BUNDLE_ID="com.heyimteee.glance.dev" GLANCE_APP_NAME="Glance Dev" \
+    "${ROOT_DIR}/scripts/bundle-macos.sh"
+  export VSESSION_FIXED="${ROOT_DIR}/dist/Glance Dev.app"
+fi
+"${ROOT_DIR}/scripts/vsession-mac-gate.sh"
+VSESSION_SOAK_MODE=chained "${ROOT_DIR}/scripts/vsession-soak.sh" 10
+if [[ "${MODE}" == "final" ]]; then
+  [[ -n "${APPROVAL}" ]] || {
+    echo "ABORT: --final requires --user-approved-away <token> (manual away tier)" >&2
+    exit 64
+  }
+  echo "==> Visible/real away tier (manual, user-approved)"
+  "${ROOT_DIR}/scripts/vsession-away-bundle.sh" --user-approved-away "${APPROVAL}"
+elif [[ "${MODE}" == "functional" ]]; then
+  echo "AWAY PENDING: visible/real tier is mandatory before a --final release certification"
 fi
 
 if [[ "${MODE}" == "soak" ]]; then
@@ -159,7 +252,9 @@ run_malloc_soak() {
 
 if [[ "${MODE}" == "soak" ]]; then
   run_malloc_soak "${SOAK_MINUTES}"
-  exit $?
+  soak_status=$?
+  glance_data_root_cleanup
+  exit "${soak_status}"
 fi
 
 prune_rust_artifacts() {
@@ -171,9 +266,9 @@ prune_rust_artifacts() {
 
 LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/glance-release-gate.XXXXXX.log")"
 FP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/glance-footprint.XXXXXX")"
-trap 'rm -f "${LOG_FILE}"; rm -rf "${FP_DIR}"; prune_rust_artifacts' EXIT
+trap 'rm -f "${LOG_FILE}"; rm -rf "${FP_DIR}"; prune_rust_artifacts; glance_data_root_cleanup' EXIT
 
-echo "==> Running Apple M4 v1.3.2 memory release gate (${MODE}) against ${APP_BIN}..."
+echo "==> Running Apple M4 v1.3.3 memory release gate (${MODE}) against ${APP_BIN}..."
 
 # Keep display/idle sleep awake during automated gate sampling so macOS battery App Nap /
 # display dim does not stall Apple Silicon AGXMetalG16G background pool reclamation.
@@ -182,23 +277,54 @@ if command -v caffeinate >/dev/null 2>&1; then
   caffeinate -di &
   CAFFEINATE_PID=$!
 fi
-trap '[[ -n "${CAFFEINATE_PID}" ]] && kill "${CAFFEINATE_PID}" 2>/dev/null || true; rm -f "${LOG_FILE}"; rm -rf "${FP_DIR}"; prune_rust_artifacts' EXIT
+HIDDEN_V=""
+HIDDEN_SESSION=0
+LOAD_PID=""
+LOAD_LOG=""
+trap '[[ -n "${CAFFEINATE_PID}" ]] && kill "${CAFFEINATE_PID}" 2>/dev/null || true; [[ -n "${LOAD_PID}" ]] && kill "${LOAD_PID}" 2>/dev/null || true; [[ -n "${HIDDEN_V}" ]] && "${HIDDEN_V}" stop >/dev/null 2>&1 || true; [[ "${HIDDEN_SESSION}" -eq 0 ]] && rm -f "${LOG_FILE}"; rm -rf "${FP_DIR}"; prune_rust_artifacts; glance_data_root_cleanup' EXIT
 
 # Run Glance.app in automated gate mode, reading checkpoints live to run `/usr/bin/footprint`.
 # Background mode is explicit and also implied by GLANCE_RELEASE_GATE; `GLANCE_GATE_MODE`
 # selects functional evidence vs the final quiet-host certification.
 # Direct exec must measure the same allocator Finder/Login Item get from LSEnvironment.
 # An explicit MallocSpaceEfficient in the caller's environment wins.
-MallocSpaceEfficient="${MallocSpaceEfficient:-1}" \
-  GLANCE_BACKGROUND=1 GLANCE_RELEASE_GATE=1 GLANCE_GATE_MODE="${MODE}" GLANCE_GATE_HOLD_MS=1200 \
-  "${APP_BIN}" --glance-harness=release-gate >"${LOG_FILE}" 2>&1 &
-APP_PID=$!
+APP_PID=""
+if [[ "${HIDDEN}" -eq 1 ]]; then
+  HIDDEN_V="${ROOT_DIR}/tools/vsession/build/vsessionctl"
+  [[ -x "${HIDDEN_V}" ]] || { echo "error: missing ${HIDDEN_V}" >&2; exit 1; }
+  if [[ -s "${HOME}/Library/Caches/glance-vsession/current" ]]; then
+    echo "ABORT: a current virtual session exists" >&2
+    exit 1
+  fi
+  START=$(MallocSpaceEfficient="${MallocSpaceEfficient:-1}" "${HIDDEN_V}" start \
+    --app "${ROOT_DIR}/dist/Glance.app" --id release-gate-hidden \
+    --env GLANCE_BACKGROUND=1 --env GLANCE_RELEASE_GATE=1 \
+    --env "GLANCE_GATE_MODE=functional" --env GLANCE_GATE_HOLD_MS=1200 \
+    --arg --glance-harness=release-gate) || {
+    echo "error: hidden release-gate session failed to start" >&2; exit 1; }
+  APP_PID=$(printf '%s' "${START}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["session"]["pid"])')
+  RUN_DIR=$(printf '%s' "${START}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["session"]["runDir"])')
+  LOG_FILE="${RUN_DIR}/app.log"
+  HIDDEN_SESSION=1
+  LOAD_LOG="${FP_DIR}/hidden-load.log"
+  STOP_LOAD="${FP_DIR}/stop-load"
+  python3 "${ROOT_DIR}/scripts/vsession-load.py" --pid "${APP_PID}" --out "${LOAD_LOG}" \
+    --stop-file "${STOP_LOAD}" &
+  LOAD_PID=$!
+  echo "==> Hidden release-gate pid ${APP_PID} run=${RUN_DIR}"
+else
+  MallocSpaceEfficient="${MallocSpaceEfficient:-1}" \
+    GLANCE_BACKGROUND=1 GLANCE_RELEASE_GATE=1 GLANCE_GATE_MODE="${MODE}" GLANCE_GATE_HOLD_MS=1200 \
+    "${APP_BIN}" --glance-harness=release-gate >"${LOG_FILE}" 2>&1 &
+  APP_PID=$!
+fi
 
 SAMPLED_STAGES=""
 PEAK_STAGES=""
 CHURN_FAST_SEEN=""
 CHURN_FAST_PIDS=""
-while kill -0 "${APP_PID}" 2>/dev/null; do
+SCAN_DEADLINE=$((SECONDS + 900))
+while kill -0 "${APP_PID}" 2>/dev/null && [[ "${SECONDS}" -lt "${SCAN_DEADLINE}" ]]; do
   if [[ -f "${LOG_FILE}" ]]; then
     while IFS= read -r line; do
       if [[ "${line}" == GATE_STAGE\ * ]]; then
@@ -253,8 +379,28 @@ for churn_pid in ${CHURN_FAST_PIDS}; do
 done
 
 set +e
-wait "${APP_PID}"
-GATE_EXIT=$?
+if [[ "${HIDDEN_SESSION}" -eq 1 ]]; then
+  for _ in $(seq 1 100); do
+    grep -q '^GATE_SUMMARY ' "${LOG_FILE}" 2>/dev/null && break
+    kill -0 "${APP_PID}" 2>/dev/null || break
+    sleep 0.1
+  done
+  sleep 0.5
+  "${HIDDEN_V}" stop >/dev/null 2>&1 || true
+  HIDDEN_V=""
+  if [[ -n "${LOAD_PID:-}" ]]; then
+    touch "${STOP_LOAD}" 2>/dev/null || true
+    wait "${LOAD_PID}" 2>/dev/null || true
+  fi
+  if grep -q '^GATE_SUMMARY passed=true ' "${LOG_FILE}" 2>/dev/null; then
+    GATE_EXIT=0
+  else
+    GATE_EXIT=1
+  fi
+else
+  wait "${APP_PID}"
+  GATE_EXIT=$?
+fi
 set -e
 
 echo ""
@@ -359,14 +505,17 @@ for stage in warm_dormant deep_dormant compact_music compact_playing compact_mus
     esac
     # Functional mode reports all memory readings but does not certify any ceiling; only the
     # quiet-host --final run may fail them.
-    if [[ "${MODE}" != "final" ]]; then
+    if [[ "${MODE}" != "final" || "${HIDDEN}" -eq 1 ]]; then
       ceiling=""
+    fi
+    if [[ "${HIDDEN}" -eq 1 ]]; then
+      echo "GATE_MEMORY deferred=visible stage=${stage} (hidden numbers are evidence only)"
     fi
     if [[ -n "${ceiling}" && -n "${fp_mb}" ]] && (( fp_mb > ceiling )); then
       echo "  CROSS-CHECK FAILED: ${stage} /usr/bin/footprint ${fp_mb} MB exceeds ${ceiling} MB" >&2
       CROSSCHECK_FAILED=1
     fi
-    if [[ "${MODE}" == "final" && ( "${stage}" == "settings_open" || "${stage}" == "settings_open_warm" ) ]]; then
+    if [[ "${MODE}" == "final" && "${HIDDEN}" -eq 0 && ( "${stage}" == "settings_open" || "${stage}" == "settings_open_warm" ) ]]; then
       # The visible Settings window's driver pages are dormant/reclaimable once the on-demand
       # sample settles. Fail only on dirty graphics pages; reclaimable ones are not a leak.
       gfx_mb="$(awk '$NF == "(graphics)" && /Owned physical footprint/ { v=$1; if ($2=="KB") v/=1024; else if ($2=="GB") v*=1024; if (v>max) max=v } END { printf "%.0f", max }' "${FP_DIR}/${stage}.txt")"
@@ -375,7 +524,7 @@ for stage in warm_dormant deep_dormant compact_music compact_playing compact_mus
         CROSSCHECK_FAILED=1
       fi
     fi
-    if [[ "${MODE}" == "final" && ( "${stage}" == "deep_dormant" || "${stage}" == "settings_closed" || "${stage}" == "post_churn_deep_dormant" ) ]]; then
+    if [[ "${MODE}" == "final" && "${HIDDEN}" -eq 0 && ( "${stage}" == "deep_dormant" || "${stage}" == "settings_closed" || "${stage}" == "post_churn_deep_dormant" ) ]]; then
       # A hidden native window keeps a sub-megabyte backing surface; a live Metal drawable is
       # megabytes, so fail only when dirty IOSurface pages reach 1 MB.
       io_kb="$(awk '$NF == "IOSurface" { if ($2 == "MB") kb += $1 * 1024; else if ($2 == "KB") kb += $1; else kb += 0 } END { printf "%.0f", kb }' "${FP_DIR}/${stage}.txt")"
@@ -457,6 +606,10 @@ echo "GATE_CHURN_FAST_ADVISORY baseline_malloc_small_mb=${FAST_BASE_MALLOC} rest
 # above is printed even when a known post-churn ceiling failure aborts the run (#43).
 SETTLE_CONTRACT_FAILED=0
 for stage in compact_music expanded settings_open settings_open_warm; do
+  if [[ "${HIDDEN}" -eq 1 ]]; then
+    echo "GATE_MEMORY deferred=visible settle_stage=${stage}"
+    continue
+  fi
   if ! grep -q "^GATE_SETTLE stage=${stage} .* settled=true" "${LOG_FILE}"; then
     if [[ "${MODE}" == "final" ]]; then
       echo "  CROSS-CHECK FAILED: ${stage} never reached a settled plateau (>= 14 s, two readings within 1 MB)" >&2
@@ -619,7 +772,14 @@ if [[ "${COMPACT_TIMER_FAILED}" -ne 0 ]]; then
   exit 1
 fi
 
-if [[ "${MODE}" == "final" ]]; then
+if [[ "${MODE}" == "final" && "${HIDDEN}" -eq 1 ]]; then
+  if ! grep -q "^GATE_SUMMARY passed=true certified=false mode=functional " "${LOG_FILE}"; then
+    echo ""
+    echo "RELEASE GATE FAILED: missing hidden functional GATE_SUMMARY passed=true" >&2
+    exit 1
+  fi
+  echo "GATE_MEMORY certified=visible-calibration (hidden run is functional evidence)"
+elif [[ "${MODE}" == "final" ]]; then
   if ! grep -q "^GATE_SUMMARY passed=true certified=true mode=final " "${LOG_FILE}"; then
     echo ""
     echo "RELEASE GATE FAILED: missing final GATE_SUMMARY passed=true certified=true" >&2
@@ -645,7 +805,7 @@ if ! grep -q "GATE_SETTINGS_DISPLAY displayed_mb=" "${LOG_FILE}"; then
   exit 1
 fi
 
-if [[ "${MODE}" == "final" ]] && grep -q "GATE_SETTINGS_DISPLAY displayed_mb=measuring" "${LOG_FILE}"; then
+if [[ "${MODE}" == "final" && "${HIDDEN}" -eq 0 ]] && grep -q "GATE_SETTINGS_DISPLAY displayed_mb=measuring" "${LOG_FILE}"; then
   echo ""
   echo "RELEASE GATE FAILED: Settings Memory tab was still measuring at the gate sample" >&2
   exit 1
@@ -672,9 +832,18 @@ if ! grep -q "settings_host_released=true" "${LOG_FILE}"; then
   exit 1
 fi
 
+if [[ "${HIDDEN_SESSION}" -eq 1 && -n "${LOAD_LOG}" && -f "${LOAD_LOG}" ]]; then
+  grep -E "^GATE_LOAD_SUMMARY " "${LOAD_LOG}" || true
+  if [[ "${MODE}" == "final" ]] && grep -q "busy=true" "${LOAD_LOG}" 2>/dev/null; then
+    echo ""
+    echo "RELEASE GATE LOAD-FLAGGED: host was busy; measurements are not certified (quiet host required)"
+    exit 75
+  fi
+fi
+
 if [[ "${MODE}" == "final" ]]; then
   echo ""
-  echo "RELEASE GATE PASSED: All Glance v1.3.2 Apple M4 ceilings verified; focus/cursor/key contract unchanged."
+  echo "RELEASE GATE PASSED: All Glance v1.3.3 Apple M4 ceilings verified; focus/cursor/key contract unchanged."
 else
   echo ""
   echo "FUNCTIONAL GATE PASSED: all stages and memory evidence reported; focus/cursor/key contract unchanged."

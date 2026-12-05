@@ -69,6 +69,7 @@ fn identity_is_stable_across_artwork_and_source_id_churn() {
     assert_ne!(a, MediaIdentity::from_track(&different_source));
 }
 
+// REG-139: see docs/regressions.md
 #[test]
 fn metadata_only_snapshots_never_clear_the_current_cover() {
     let id = MediaIdentity::from_track(&track(
@@ -212,6 +213,7 @@ fn artwork_store_rejects_buffers_beyond_the_one_cover_byte_budget() {
     assert!(!store.has_current());
 }
 
+// REG-120: see docs/regressions.md
 #[test]
 fn artwork_delivery_dedupe_sends_on_track_change_even_for_the_same_cover_bytes() {
     let a = MediaIdentity::from_track(&track(

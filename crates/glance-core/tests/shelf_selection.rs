@@ -63,6 +63,8 @@ fn fast_config() -> NotchConfig {
         hover_delay: Duration::from_millis(200),
         leave_delay: Duration::from_millis(250),
         deep_dormant_timeout: Duration::from_secs(60),
+
+        hover_wake_in_fullscreen: true,
     }
 }
 
@@ -169,6 +171,7 @@ fn plain_cmd_and_shift_clicks_replace_toggle_and_extend_from_the_anchor() {
     assert_eq!(selected(&session), [ids[3].clone(), ids[4].clone()]);
 }
 
+// REG-045: see docs/regressions.md
 #[test]
 fn pressing_a_selected_tile_keeps_the_selection_and_pressing_an_unselected_one_replaces_it() {
     let (items, ids) = five_items();

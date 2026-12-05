@@ -1,3 +1,4 @@
+// REG-030: see docs/regressions.md
 use glance_core::display::{DisplayGeometry, Rect};
 use glance_core::platform::PlatformEvent;
 use glance_macos::hover::{EdgeWakeEvent, PassiveEdgeTracker};
