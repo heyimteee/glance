@@ -119,9 +119,12 @@ int vp_route_hidden_base(void) { return VP_MEASURED_MIN_WINDOW_LEVEL; }
 // ranks the top is base + 7, strictly below the lowest wallpaper layer (base + 17).
 int vp_route_hidden_level(int hidden_base, int rank) { return hidden_base + rank; }
 
-int vp_route_raised_level(int raised_base, int rank, int system_cap) {
+int vp_route_raised_level(int intended, int rank, int raised_base, int highest_user,
+                          int lowest_kept, int system_cap) {
+    if (intended > highest_user) return intended;   // panel/system-level windows keep theirs
     int level = raised_base + rank;
-    return level < system_cap ? level : -1;
+    if (level >= lowest_kept || level >= system_cap) return -1;
+    return level;
 }
 
 int vp_route_intended_level(int appkit_level, int hidden_base, int has_recorded, int recorded) {

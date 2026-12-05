@@ -117,9 +117,12 @@ static void test_levels_and_ties(void) {
     vp_point p = {150, 150};
 
     // Raised calibration mapping preserves relative order and stays below system UI.
-    CHECK(vp_route_raised_level(5, 0, 24) == 5, "raised rank 0");
-    CHECK(vp_route_raised_level(5, 3, 24) == 8, "raised rank 3");
-    CHECK(vp_route_raised_level(5, 3, 8) == -1, "raised mapping refuses system-cap collision");
+    CHECK(vp_route_raised_level(0, 0, 4, 3, 27, 24) == 4, "raised Settings 0 -> 4");
+    CHECK(vp_route_raised_level(3, 1, 4, 3, 27, 24) == 5, "raised Settings 3 -> 5");
+    CHECK(vp_route_raised_level(27, 9, 4, 3, 27, 24) == 27,
+          "raised panel keeps intended 27 above the menu bar");
+    CHECK(vp_route_raised_level(0, 0, 24, 23, 27, 24) == -1,
+          "raised mapping refuses collision with menu bar");
 
     // Candidate above the WindowServer answer wins regardless of virtual focus.
     vp_candidate high = cand(100, 100, 200, 100, 25);

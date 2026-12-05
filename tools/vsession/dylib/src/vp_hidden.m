@@ -57,31 +57,60 @@ static int vp_highest_user_layer(void) {
     for (NSDictionary *d in list) {
         pid_t pid = [d[(id)kCGWindowOwnerPID] intValue];
         if (pid == getpid()) continue;
+        NSString *owner = d[(id)kCGWindowOwnerName];
+        if ([owner isEqualToString:@"Window Server"] || [owner isEqualToString:@"Dock"] ||
+            [owner isEqualToString:@"SystemUIServer"] || [owner isEqualToString:@"ControlCenter"] ||
+            [owner isEqualToString:@"Notification Center"]) {
+            continue;
+        }
         int layer = [d[(id)kCGWindowLayer] intValue];
-        if (layer > highest) highest = layer;
+        if (layer < (int)CGWindowLevelForKey(kCGMainMenuWindowLevelKey) && layer > highest) {
+            highest = layer;
+        }
     }
     return highest;
 }
 
+static int vp_lowest_kept_level(int highestUser) {
+    int lowest = INT_MAX;
+    for (NSWindow *window in NSApp.windows) {
+        if (window.windowNumber <= 0) continue;
+        int intended = vp_intended_level(window);
+        if (intended > highestUser && intended < lowest) lowest = intended;
+    }
+    return lowest == INT_MAX ? vp_system_cap() : lowest;
+}
+
 static void vp_raised_enable(void) {
     gVP.raised = YES;
-    int cap = vp_system_cap();
-    int base = vp_highest_user_layer() + 2;
-    if (base < 5) base = 5;
-    if (base + 7 >= cap) base = cap - 8;   // ranks 0..7 stay below menu-bar/system UI
-    if (base < 1) base = 1;
-    gVP.raised_base = base;
-    vp_log_event(@"raised_mode", @{ @"base": @(base), @"highest_user": @(vp_highest_user_layer()),
+    int cap = (int)CGWindowLevelForKey(kCGMainMenuWindowLevelKey);
+    gVP.raised_high_user = vp_highest_user_layer();
+    gVP.raised_base = gVP.raised_high_user + 1;
+    if (gVP.raised_base < 1) gVP.raised_base = 1;
+    vp_log_event(@"raised_mode", @{ @"base": @(gVP.raised_base),
+                                    @"highest_user": @(gVP.raised_high_user),
+                                    @"lowest_kept": @(vp_lowest_kept_level(gVP.raised_high_user)),
                                     @"system_cap": @(cap) });
     gEnforceDirty = YES;
     vp_enforce_hidden();
 }
 
 static NSInteger vp_raised_level(NSWindow *window, NSArray *sorted) {
-    NSInteger rank = [sorted indexOfObject:@(vp_intended_level(window))];
+    int intended = vp_intended_level(window);
+    NSMutableOrderedSet *lifted = [NSMutableOrderedSet orderedSet];
+    for (NSNumber *number in sorted) {
+        if (number.intValue <= gVP.raised_high_user) [lifted addObject:number];
+    }
+    NSInteger rank = [lifted indexOfObject:@(intended)];
     if (rank == NSNotFound) rank = 0;
-    int level = vp_route_raised_level(gVP.raised_base, (int)rank, vp_system_cap());
-    return level > 0 ? level : vp_system_cap() - 1;
+    int lowestKept = vp_lowest_kept_level(gVP.raised_high_user);
+    int level = vp_route_raised_level(intended, (int)rank, gVP.raised_base,
+                                      gVP.raised_high_user, lowestKept,
+                                      (int)CGWindowLevelForKey(kCGMainMenuWindowLevelKey));
+    if (level > 0) return level;
+    vp_log_event(@"raised_refused", @{ @"intended": @(intended), @"rank": @(rank),
+                                       @"base": @(gVP.raised_base), @"lowest_kept": @(lowestKept) });
+    return intended;
 }
 
 static NSInteger vp_hidden_level(NSWindow *window, NSArray *sorted) {

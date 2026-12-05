@@ -14,6 +14,7 @@ typedef struct {
     BOOL hidden;             // hidden mode: windows live below the wallpaper
     BOOL raised;             // visible calibration: our windows are mapped above user windows
     int raised_base;         // first WindowServer level for intended rank 0
+    int raised_high_user;    // highest ordinary user window layer measured at start
     BOOL pixel_rule;         // per-pixel alpha participates in routing (GLANCE_VNOPIXEL disables)
     BOOL installed;
     BOOL manifest_ok;        // every private API matched its measured signature

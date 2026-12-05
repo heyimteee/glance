@@ -112,7 +112,8 @@ int vp_route_in_hidden_band(int level, int hidden_base);
 int vp_route_hidden_base(void);
 int vp_route_hidden_level(int hidden_base, int rank);
 int vp_route_intended_level(int appkit_level, int hidden_base, int has_recorded, int recorded);
-int vp_route_raised_level(int raised_base, int rank, int system_cap);
+int vp_route_raised_level(int intended, int rank, int raised_base, int highest_user,
+                          int lowest_kept, int system_cap);
 
 const char *vp_route_reason_name(vp_route_reason reason);
 

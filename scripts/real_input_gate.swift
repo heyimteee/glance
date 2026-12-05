@@ -75,7 +75,7 @@ func raisedBase() -> Int {
         }
     }
     let cap = 23
-    return max(5, min(highest + 2, cap - 7))
+    return max(1, min(highest + 1, cap))
 }
 
 /// Pure free-region search in WindowServer top-left coordinates: slide a rectangle over the
