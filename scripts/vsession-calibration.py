@@ -111,7 +111,7 @@ def parse_real_current(text: str):
     runs, key, click, row2, row0, tab, esc, gear, menu = map(int, match.groups())
     restored = re.search(
         r"REAL restored cursor=([-\d.]+),([-\d.]+) cursor_now=([-\d.]+),([-\d.]+) "
-        r".*?user_windows_unchanged=(true|false) user_ok=(true|false)",
+        r".*?user_windows_unchanged=(true|false).*?user_ok=(true|false)",
         text,
     )
     cursor_ok = bool(restored and restored.group(1, 2) == restored.group(3, 4))
