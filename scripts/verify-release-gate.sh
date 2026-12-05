@@ -89,11 +89,16 @@ if [[ "${MODE}" == "final" ]]; then
     exit 65
   fi
   PROD_APP="${GLANCE_PRODUCTION_APP:-${ROOT_DIR}/dist/GlanceProduction.app}"
-  if ! strings "${APP_BIN}" | grep -q "CAShapeLayer"; then
+  # `strings | grep -q` under pipefail reports SIGPIPE as a missing marker on large
+  # binaries; materialise the strings once and grep the file.
+  FOCUS_STRINGS=$(mktemp /tmp/opencode/glance-focus-strings.XXXXXX)
+  trap 'rm -f "$FOCUS_STRINGS"' EXIT
+  strings "${APP_BIN}" > "$FOCUS_STRINGS"
+  if ! grep -q "CAShapeLayer" "$FOCUS_STRINGS"; then
     echo "ABORT: focus-ring code missing from the certified binary (stale build)" >&2
     exit 66
   fi
-  if ! strings "${APP_BIN}" | grep -q "makeFirstResponder:"; then
+  if ! grep -q "makeFirstResponder:" "$FOCUS_STRINGS"; then
     echo "ABORT: makeFirstResponder focus override missing from the certified binary" >&2
     exit 66
   fi
