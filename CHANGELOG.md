@@ -1,6 +1,6 @@
 # Changelog
 
-## v1.3.3 — 2026-12-03
+## v1.3.3 — 2026-12-05
 
 Glance v1.3.3 is a Settings and reliability release. It adds no new permissions and keeps the
 same memory ceilings.
@@ -13,6 +13,10 @@ same memory ceilings.
 - Preview is reliable: it plays a native miniature and the real notch once, then returns focus
   and the phase label to the live notch.
 - The titlebar band and page padding are restored.
+- **Keyboard focus is visible.** Focus rings were drawn outside the control bounds and never
+  shown; every focusable control now shows a ring (≥3:1 against its surroundings, light and dark,
+  thicker with Increase Contrast).
+- **Light-mode status badges meet WCAG AA** (sage text 5.06:1).
 - Rust panics inside AppKit callbacks are contained in release builds instead of ending the app.
 
 ### Hover
@@ -44,15 +48,21 @@ same memory ceilings.
 - Dev builds use their own data directory and cannot read or replace your real config, Shelf or
   Drop Cache.
 - Diagnostics live in `~/Library/Application Support/Glance/Logs/` (`hover.log`, `Glance.log`).
-- A 120-entry regression ledger maps every known bug to a test that fails if it returns.
+- The regression ledger maps every known bug to a test that fails if it returns, and every entry
+  names the tier that certifies it.
+- New background UI test harness (development only, never shipped): Glance test builds run real
+  interaction scenarios hidden below the wallpaper with their own virtual cursor and focus, and a
+  one-time real-cursor calibration proves the harness against real input.
 
 ### Known
 
 - Glance is ad-hoc signed. After updating, macOS may ask for Calendar access once more.
+- Two Settings timing residuals were measured on the reference Mac and are not hidden: one first
+  tab switch dropped 2 frames (ceiling 1), and the Memory page idles at 0.18 % CPU. Tracked in #86.
 
 ### Release
 
-- Certified final gate: `<<GATE NUMBERS>>`
+- Final gate: `<<GATE NUMBERS>>`
 - `Glance-v1.3.3-arm64.dmg`, SHA-256 `<<DMG SHA256>>`
 
 Earlier releases are summarised in the [README roadmap](./README.md#roadmap).
