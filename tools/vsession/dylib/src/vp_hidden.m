@@ -64,7 +64,10 @@ static int vp_highest_user_layer(void) {
             continue;
         }
         int layer = [d[(id)kCGWindowLayer] intValue];
-        if (layer < (int)CGWindowLevelForKey(kCGMainMenuWindowLevelKey) && layer > highest) {
+        // System UI starts at the Dock layer (Notification Centre/Siri sit at 23). Ordinary
+        // app windows (normal, floating, full-screen) are below it and are the only ones the
+        // calibration may raise above.
+        if (layer < (int)CGWindowLevelForKey(kCGDockWindowLevelKey) && layer > highest) {
             highest = layer;
         }
     }
@@ -84,13 +87,23 @@ static int vp_lowest_kept_level(int highestUser) {
 static void vp_raised_enable(void) {
     gVP.raised = YES;
     int cap = (int)CGWindowLevelForKey(kCGMainMenuWindowLevelKey);
-    gVP.raised_high_user = vp_highest_user_layer();
-    gVP.raised_base = gVP.raised_high_user + 1;
+    // The driver measures the base before it starts the repo peer, so the peer and Settings use
+    // the same mapping; measuring here would see the peer's own raised window as a user layer.
+    const char *override = getenv("GLANCE_RAISED_BASE");
+    int forced = override ? atoi(override) : 0;
+    if (forced > 0) {
+        gVP.raised_base = forced;
+        gVP.raised_high_user = forced - 1;
+    } else {
+        gVP.raised_high_user = vp_highest_user_layer();
+        gVP.raised_base = gVP.raised_high_user + 1;
+    }
     if (gVP.raised_base < 1) gVP.raised_base = 1;
     vp_log_event(@"raised_mode", @{ @"base": @(gVP.raised_base),
                                     @"highest_user": @(gVP.raised_high_user),
                                     @"lowest_kept": @(vp_lowest_kept_level(gVP.raised_high_user)),
-                                    @"system_cap": @(cap) });
+                                    @"system_cap": @(cap),
+                                    @"source": forced > 0 ? @"driver" : @"measured" });
     gEnforceDirty = YES;
     vp_enforce_hidden();
 }
@@ -107,6 +120,9 @@ static NSInteger vp_raised_level(NSWindow *window, NSArray *sorted) {
     int level = vp_route_raised_level(intended, (int)rank, gVP.raised_base,
                                       gVP.raised_high_user, lowestKept,
                                       (int)CGWindowLevelForKey(kCGMainMenuWindowLevelKey));
+    vp_log_event(@"raised_level", @{ @"window": @(window.windowNumber),
+                                     @"intended": @(intended),
+                                     @"applied": @(level > 0 ? level : intended) });
     if (level > 0) return level;
     vp_log_event(@"raised_refused", @{ @"intended": @(intended), @"rank": @(rank),
                                        @"base": @(gVP.raised_base), @"lowest_kept": @(lowestKept) });

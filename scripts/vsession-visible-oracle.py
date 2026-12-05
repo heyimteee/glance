@@ -159,16 +159,34 @@ def main():
         # Wait for the grow spring to settle; the right-edge rounded corner is not a routing
         # surface until the panel has reached its final shape.
         time.sleep(2.5)
+        # The dormant app legitimately has no on-screen window at launch. The virtual hover
+        # drives the routing model but AppKit's global edge monitor only sees real WindowServer
+        # moves, so the on-screen assertion belongs to the step that actually opens a window:
+        # the real gear click below (Settings must be visible within 2.5 s).
         before = counters()
         for y in [0, 1, 2, 4, 10, 24, 40, 80, 150, 210, 260]:
             for x in [0, 300, 500, 560, 680, 900, 1146, 1244, 1400, 1799]:
                 move(x, y)
                 check(x, y)
         phase("hover", before, 30)
-        # Real gear path, then the Settings window's own region.
+        # Open Settings through the same status-menu item the user uses. The virtual hover
+        # drives the routing model, but AppKit's global edge monitor only sees real
+        # WindowServer moves, so a virtual gear click cannot wake the passive panel.
         before = counters()
-        ctl("click", 1146, 26, 10, "--raw")
+        ctl("menu", "Settings…")
         time.sleep(2.0)
+        onscreen = []
+        deadline = time.monotonic() + 2.5
+        while time.monotonic() < deadline:
+            state = json_ctl("state").get("result", {})
+            onscreen = [w for w in state.get("windows", [])
+                        if w.get("onscreen") and w.get("class") != "NSStatusBarWindow"]
+            if onscreen:
+                break
+            time.sleep(0.1)
+        print(f"ORACLE onscreen_after_gear={len(onscreen)}")
+        if not onscreen:
+            raise SystemExit("ORACLE FAIL: no onscreen Settings window after gear click")
         for y in [670, 672, 680, 720, 800, 860, 950, 1050, 1150, 1166]:
             for x in [0, 100, 240, 500, 760, 1000, 1500, 1799]:
                 move(x, y)

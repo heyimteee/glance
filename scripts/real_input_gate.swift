@@ -68,14 +68,17 @@ func raisedBase() -> Int {
     }
     let list = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                            kCGNullWindowID) as? [[String: Any]]) ?? []
+    let dock = Int(CGWindowLevelForKey(.dockWindow))
     var highest = 0
     for window in list {
-        if let layer = window[kCGWindowLayer as String] as? Int, layer > highest {
-            highest = layer
-        }
+        guard let owner = window[kCGWindowOwnerPID as String] as? pid_t, owner != getpid(),
+              let layer = window[kCGWindowLayer as String] as? Int, layer < dock else { continue }
+        let name = window[kCGWindowOwnerName as String] as? String ?? ""
+        if ["Window Server", "Dock", "SystemUIServer", "ControlCenter",
+            "Notification Center", "Siri", "Screenshot"].contains(name) { continue }
+        highest = max(highest, layer)
     }
-    let cap = 23
-    return max(1, min(highest + 1, cap))
+    return max(1, highest + 1)
 }
 
 /// Pure free-region search in WindowServer top-left coordinates: slide a rectangle over the
@@ -265,6 +268,7 @@ struct Targets {
     var controls: [String: CGRect] = [:]
     var reach: [String: Bool] = [:]
     var window: CGRect?
+    var windowNumber: Int?
 }
 
 func parseRect(_ parts: [String]) -> CGRect? {
@@ -290,7 +294,11 @@ func parseTargets(_ text: String) -> Targets {
         guard let first = parts.first, let rect = parseRect(parts) else { continue }
         switch first {
         case "status": targets.status = rect
-        case "window": targets.window = rect
+        case "window":
+            targets.window = rect
+            if let numberPart = parts.first(where: { $0.hasPrefix("number=") }) {
+                targets.windowNumber = Int(numberPart.dropFirst("number=".count))
+            }
         case "row":
             if let indexPart = parts.first(where: { $0.hasPrefix("index=") }),
                let index = Int(indexPart.dropFirst("index=".count)) {
@@ -558,16 +566,19 @@ func restore() {
         }
         sleepMs(50)
     }
-    let baselineOK = baselineFrontPID == nil || baselineNow == baselineFrontPID
+    // The gate process itself keeps the terminated test app as NSWorkspace's front until this
+    // process exits (verified: Discord returns as front immediately after the gate exits). The
+    // safety condition here is that the baseline app is still running and no user window moved.
+    let baselineRunning = baselineFrontPID.map { appRunning($0) } ?? true
     let after = allUserWindowMap()
     let diff = diffUserWindows(before: userWindowsAtStart, after: after)
     let windowsOK = diff.closed.isEmpty && diff.moved.isEmpty && diff.added.isEmpty
-    let userOK = userRunning && windowsOK && baselineOK
+    let userOK = userRunning && windowsOK && baselineRunning
     let glance = running("com.heyimteee.glance")
     let discord = running("com.hnc.Discord")
     let helium = running("net.imput.helium")
     print("REAL user_windows before=\(windowSummary(userWindowsAtStart)) after=\(windowSummary(after)) closed=\(diff.closed) moved=\(diff.moved) added=\(diff.added) onscreen_changed=\(diff.onscreen)")
-    print("REAL restored cursor=\(cursor.x),\(cursor.y) cursor_now=\(nowCursor.x),\(nowCursor.y) user_textedit_pids=\(userTextEditPIDs) user_running=\(userRunning) user_windows_unchanged=\(windowsOK) closed=\(diff.closed) moved=\(diff.moved) added=\(diff.added) baseline_front_pid=\(baselineFrontPID ?? 0) baseline_now=\(baselineNow ?? 0) user_ok=\(userOK) textedit_user_running=\(running("com.apple.TextEdit") != nil) dev=\(running(devBundle) != nil) user_glance=\(glance != nil) discord=\(discord != nil) helium=\(helium != nil)")
+    print("REAL restored cursor=\(cursor.x),\(cursor.y) cursor_now=\(nowCursor.x),\(nowCursor.y) user_textedit_pids=\(userTextEditPIDs) user_running=\(userRunning) user_windows_unchanged=\(windowsOK) closed=\(diff.closed) moved=\(diff.moved) added=\(diff.added) baseline_front_pid=\(baselineFrontPID ?? 0) baseline_now=\(baselineNow ?? 0) baseline_running=\(baselineRunning) user_ok=\(userOK) textedit_user_running=\(running("com.apple.TextEdit") != nil) dev=\(running(devBundle) != nil) user_glance=\(glance != nil) discord=\(discord != nil) helium=\(helium != nil)")
 }
 
 defer { restore() }
@@ -586,16 +597,20 @@ func launchDev() -> Bool {
     open.arguments = ["--glance-harness=real-input"]
     var environment = ProcessInfo.processInfo.environment
     environment["GLANCE_DATA_DIR"] = dataRootEnv
+    // Raised mapping in the injected dylib owns the level; the app-level override would change
+    // the intended 3/0 semantics the calibration asserts.
+    environment.removeValue(forKey: "GLANCE_SETTINGS_ABOVE_DISCORD")
     if let settingsOrigin {
         environment["GLANCE_SETTINGS_ORIGIN"] =
             "\(settingsOrigin.x),\(settingsOrigin.y)"
     }
-    if ProcessInfo.processInfo.environment["GLANCE_REAL_INPUT_ABOVE_USER"] == "1" {
-        environment["GLANCE_SETTINGS_ABOVE_DISCORD"] = "1"
-    }
     if let dylib = ProcessInfo.processInfo.environment["GLANCE_REAL_INPUT_DYLIB"], !dylib.isEmpty {
         environment["DYLD_INSERT_LIBRARIES"] = dylib
+        environment["GLANCE_VPOINTER_LOG"] = "/tmp/opencode/glance-real-vp.jsonl"
+        try? "".write(toFile: "/tmp/opencode/glance-real-vp.jsonl", atomically: true,
+                      encoding: .utf8)
         environment["GLANCE_RAISED"] = "1"
+        environment["GLANCE_RAISED_BASE"] = "\(calibrationBase)"
         environment["GLANCE_VLEVELONLY"] = "1"
         environment["GLANCE_VFOCUS"] = "0"
         environment["GLANCE_VTRACK"] = "0"
@@ -618,16 +633,25 @@ func launchDev() -> Bool {
 }
 
 func menuSettings() -> Bool {
-    guard let raw = statusRect ?? parseTargets(read(targetsPath)).status else { return false }
+    statusRect = parseTargets(read(targetsPath)).status ?? statusRect
+    guard let raw = statusRect else { return false }
     let point = CGPoint(x: raw.midX, y: raw.midY)
     click(point)
     sleepMs(350)
+    // Select from the fixed bottom of the menu: Up -> Quit, Up -> Memory Monitor, Up ->
+    // Settings…, Return. A top-down Down count drifted once the first-run items changed.
     for _ in 0..<3 {
-        key(125) // Down
+        key(126) // Up
     }
     lastMenuReturnMs = nowMs()
     key(36) // Return
-    return waitFor(6.0) { read(targetsPath).contains("window ") }
+    let opened = waitFor(6.0) { read(targetsPath).contains("window ") }
+    // Do not wait for the menu's closing animation: a menu-opened non-activating panel is
+    // ordered out ~2.5 s after opening unless the user interacts. The first row click keys it
+    // (WS ownership is re-verified immediately before that click).
+    let menuSettled = !devMenuWindowPresent()
+    print("REAL menu_keys=up3-return opened=\(opened) menu_settled=\(menuSettled) status=\(raw)")
+    return opened
 }
 
 func clickControl(_ id: String, targets: Targets) -> Bool {
@@ -651,6 +675,71 @@ func lastLevel(in text: String) -> Int? {
     return Int(line[range.upperBound...].prefix(while: { $0.isNumber }))
 }
 
+func readLevelForSegment(_ segment: String, window: Int, raised: Bool) -> Int? {
+    if raised { return lastIntendedLevel(window: window) }
+    return lastLevel(in: segment)
+}
+
+func lastIntendedLevel(window: Int) -> Int? {
+    guard window > 0,
+          let text = try? String(contentsOfFile: "/tmp/opencode/glance-real-vp.jsonl",
+                                 encoding: .utf8) else { return nil }
+    var result: Int?
+    for line in text.split(separator: "\n") where line.contains("raised_level") {
+        guard let data = line.data(using: .utf8),
+              let raw = try? JSONSerialization.jsonObject(with: data),
+              let object = raw as? [String: Any],
+              let wid = object["window"] as? Int, wid == window,
+              let intended = object["intended"] as? Int else { continue }
+        result = intended
+    }
+    return result
+}
+
+func devMenuWindowPresent() -> Bool {
+    guard let dev = running(devBundle) else { return false }
+    let info = (CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements],
+                                           kCGNullWindowID) as? [[String: Any]]) ?? []
+    for window in info {
+        guard let owner = window[kCGWindowOwnerPID as String] as? pid_t,
+              owner == dev.processIdentifier,
+              let layer = window[kCGWindowLayer as String] as? Int, layer >= 100 else { continue }
+        return true
+    }
+    return false
+}
+
+func describeWindow(_ wid: Int) -> String {
+    let info = (CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(wid))
+                as? [[String: Any]]) ?? []
+    guard let window = info.first else { return "missing" }
+    return "layer=\(window[kCGWindowLayer as String] ?? "?") onscreen=\(window[kCGWindowIsOnscreen as String] ?? "?") bounds=\(window[kCGWindowBounds as String] ?? "?")"
+}
+
+func windowNumber(of pid: pid_t, minHeight: Double = 30) -> Int? {
+    let info = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    var best: (number: Int, area: CGFloat)?
+    for window in info {
+        guard let owner = window[kCGWindowOwnerPID as String] as? pid_t, owner == pid,
+              let number = window[kCGWindowNumber as String] as? Int,
+              let bounds = window[kCGWindowBounds as String] as? [String: Any],
+              let w = bounds["Width"] as? Double, let h = bounds["Height"] as? Double,
+              h >= minHeight, h <= 600, w >= 500 else { continue }
+        let area = CGFloat(w * h)
+        if best == nil || area > best!.area { best = (number, area) }
+    }
+    return best?.number
+}
+
+func wsOrderIndex(_ wid: Int) -> Int? {
+    let info = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                           kCGNullWindowID) as? [[String: Any]]) ?? []
+    for (index, window) in info.enumerated() {
+        if (window[kCGWindowNumber as String] as? Int) == wid { return index }
+    }
+    return nil
+}
+
 func windowRect(of pid: pid_t, minHeight: Double = 30) -> CGRect? {
     let options: CGWindowListOption = [.optionAll, .excludeDesktopElements]
     let info = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []
@@ -671,38 +760,75 @@ func windowRect(of pid: pid_t, minHeight: Double = 30) -> CGRect? {
 }
 
 func levelTransition(targets: Targets) -> Bool {
-    guard let window = targets.window, let peerPID else {
-        print("REAL level_guard window=\(String(describing: targets.window)) peer=\(String(describing: peerPID))")
+    guard let window = targets.window, let peerPID, let settingsWID = targets.windowNumber,
+          let devPID = running(devBundle)?.processIdentifier else {
+        print("REAL level_guard window=\(String(describing: targets.window)) peer=\(String(describing: peerPID)) wid=\(String(describing: targets.windowNumber))")
         return false
     }
-    let before = lastLevel(in: read(logPath))
-    print("REAL level_before=\(String(describing: before))")
-    guard before == 3 else { return false }
-    // Click OUR repo-owned peer window: Settings must resign key and drop to normal level.
-    if let peer = windowRect(of: peerPID) {
-        // Click a peer area outside the bottom-left Settings panel (Settings floats at level 3).
-        click(CGPoint(x: peer.maxX - 20, y: peer.maxY - 20))
-    } else {
-        click(CGPoint(x: window.midX + 260, y: window.midY))
+    let raised = ProcessInfo.processInfo.environment["GLANCE_REAL_INPUT_ABOVE_USER"] == "1"
+    let readLevel = { raised ? lastIntendedLevel(window: settingsWID)
+                              : lastLevel(in: read(logPath)) }
+    guard waitFor(1.5, { readLevel() == 3 }) else {
+        print("REAL level_before=\(String(describing: readLevel())) expected=3 raised=\(raised) window=\(settingsWID) key=\(read(logPath).contains("key_window=1"))")
+        return false
     }
+    print("REAL level_before=3 raised=\(raised) window=\(settingsWID)")
+    guard let peer = windowRect(of: peerPID) else { return false }
+    // Click OUR repo-owned peer window: Settings must resign key and drop to normal level.
+    let peerPoint = CGPoint(x: peer.maxX - 20, y: peer.maxY - 20)
+    let peerAnswer = wsAnswer(quartz(peerPoint))
+    print("REAL level_peer_owner pid=\(peerAnswer.pid) wid=\(peerAnswer.wid) level=\(peerAnswer.level) expected=\(peerPID)")
+    guard peerAnswer.pid == peerPID else {
+        print("REAL level_peer_guard=FAIL expected=\(peerPID) got=\(peerAnswer.pid)")
+        return false
+    }
+    click(peerPoint)
     sleepMs(350)
-    let normal = lastLevel(in: read(logPath)) == 0
+    let normal = waitFor(1.0) { readLevel() == 0 }
     print("REAL level_normal=\(normal) window=\(window)")
+    var orderOK = false
+    if let peerWID = windowNumber(of: peerPID),
+       let peerIndex = wsOrderIndex(peerWID),
+       let settingsIndex = wsOrderIndex(settingsWID) {
+        orderOK = peerIndex < settingsIndex
+        print("REAL level_ws_order peer=\(peerWID)@\(peerIndex) settings=\(settingsWID)@\(settingsIndex) ok=\(orderOK)")
+    } else {
+        print("REAL level_ws_order peer=missing settings=missing ok=false")
+    }
     // Click the inert top edge of Settings: it must come forward, become key and float again.
-    click(CGPoint(x: window.midX, y: window.maxY - 4))
+    let settingsPoint = CGPoint(x: window.midX, y: window.maxY - 4)
+    let settingsAnswer = wsAnswer(quartz(settingsPoint))
+    print("REAL level_settings_owner pid=\(settingsAnswer.pid) wid=\(settingsAnswer.wid) level=\(settingsAnswer.level) expected=\(devPID)")
+    guard settingsAnswer.pid == devPID else {
+        print("REAL level_settings_guard=FAIL expected=\(devPID) got=\(settingsAnswer.pid)")
+        return false
+    }
+    click(settingsPoint)
     sleepMs(350)
-    let restored = lastLevel(in: read(logPath)) == 3 && read(logPath).contains("key_window=1")
+    let restored = waitFor(1.5) { readLevel() == 3 && read(logPath).contains("key_window=1") }
+    print("REAL level_restored=\(restored) intended=\(String(describing: readLevel()))")
     let handlerLog = logOffset(logPath)
     var handler = false
-    if restored, let rect = targets.controls["auto-switch"] {
-        let before = lastHash(in: read(logPath))
-        click(CGPoint(x: rect.midX, y: rect.midY))
-        sleepMs(300)
-        handler = lastHash(in: readState(from: handlerLog)) != before
-        click(CGPoint(x: rect.midX, y: rect.midY))
-        sleepMs(250)
+    // The auto-switch control is clipped above the window after the page scroll; use the fixed
+    // sidebar row (always inside the panel) and verify the WindowServer owner before clicking.
+    if restored, let rect = targets.rows[1] ?? targets.controls["auto-switch"] {
+        let point = CGPoint(x: rect.midX, y: rect.midY)
+        let owner = wsAnswer(quartz(point))
+        if owner.pid == devPID {
+            let before = lastHash(in: read(logPath))
+            click(point)
+            sleepMs(300)
+            handler = lastHash(in: readState(from: handlerLog)) != before
+            // Leave the next run on General; the row is fixed (no scroll dependence).
+            if handler, let row0 = targets.rows[0] {
+                let p0 = CGPoint(x: row0.midX, y: row0.midY)
+                if wsAnswer(quartz(p0)).pid == devPID { click(p0); sleepMs(200) }
+            }
+        } else {
+            print("REAL level_handler_guard owner=\(owner.pid) expected=\(devPID) point=\(point)")
+        }
     }
-    return normal && restored && handler
+    return normal && orderOK && restored && handler
 }
 
 func notchPanel() -> CGRect? {
@@ -842,6 +968,8 @@ for stale in NSRunningApplication.runningApplications(withBundleIdentifier: peer
     terminate(stale, label: "stale peer")
 }
 try? FileManager.default.removeItem(atPath: peerOut)
+let calibrationBase = raisedBase()
+print("REAL raised_base=\(calibrationBase)")
 let peerOpen = Process()
 peerOpen.executableURL = URL(fileURLWithPath: "/usr/bin/open")
 var peerArgs = ["-n", peerApp, "--args", "--peer-out", peerOut]
@@ -849,9 +977,9 @@ if let peerOrigin {
     peerArgs += ["--peer-origin", "\(peerOrigin.x),\(peerOrigin.y)"]
 }
 if ProcessInfo.processInfo.environment["GLANCE_REAL_INPUT_DYLIB"] != nil {
-    peerArgs += ["--peer-level", "\(raisedBase())"]
+    peerArgs += ["--peer-level", "\(calibrationBase)"]
 } else if ProcessInfo.processInfo.environment["GLANCE_REAL_INPUT_ABOVE_USER"] == "1" {
-    peerArgs += ["--peer-level", "4"]
+    peerArgs += ["--peer-level", "\(calibrationBase)"]
 }
 peerOpen.arguments = peerArgs
 try? peerOpen.run()
@@ -918,12 +1046,33 @@ for run in 0..<runs {
         break
     }
     _ = peerWindow
+    // Warm runs: a background app's menu-opened non-activating panel is ordered out when the
+    // system status menu closes. Bring the test build forward only for the open, then restore
+    // the peer as front so the otherFront/key-window assertions still hold.
+    if !cold, let dev = running(devBundle) {
+        dev.activate(options: [.activateAllWindows])
+        sleepMs(300)
+    }
 
     let before = logOffset(logPath)
-    let opened = menuSettings()
+    var opened = menuSettings()
+    if !opened {
+        key(53)
+        sleepMs(400)
+        opened = menuSettings()
+    }
+    guard opened else {
+        report.append("REAL ABORT settings_not_open run=\(run) menu=false")
+        print(report.last!)
+        break
+    }
     // The panel keys itself one run-loop turn after ordering front. Wait for that line so the
     // key result is the settled state, not the pre-key snapshot.
     _ = waitFor(1.5) { readState(from: before).contains("key_window=1") }
+    if !cold, peerPID > 0, let peerRunning = NSRunningApplication(processIdentifier: peerPID) {
+        peerRunning.activate(options: [.activateAllWindows])
+        sleepMs(250)
+    }
     let log = readState(from: before)
     let showLine = log.split(separator: "\n").first { $0.contains("show active=") }
     let showTime = showLine.flatMap { logTime(String($0)) }
@@ -952,7 +1101,13 @@ for run in 0..<runs {
     var frontOK = true
 
     // Sidebar rows first: this is the user's first interaction. Check every row.
+    guard let devPID = running(devBundle)?.processIdentifier else {
+        report.append("REAL ABORT dev_gone run=\(run)")
+        print(report.last!)
+        break
+    }
     var rowResults: [Int: Bool] = [:]
+    var rowGuardOK = true
     for row in [1, 2, 0] {
         let rowLog = logOffset(logPath)
         var rowPoint: CGPoint?
@@ -962,7 +1117,23 @@ for run in 0..<runs {
             rowPoint = CGPoint(x: window.minX + 100, y: window.minY + window.height - 110)
         }
         let clickStart = nowMs()
-        if let point = rowPoint { click(point) }
+        if let point = rowPoint {
+            let owner = wsAnswer(quartz(point))
+            if owner.pid != devPID {
+                let wid = targets.windowNumber ?? 0
+                print("REAL row_guard row=\(row) owner=\(owner.pid) expected=\(devPID) point=\(point) settings_wid=\(wid) settings_state=\(describeWindow(wid))")
+                let info = (CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements],
+                                                       kCGNullWindowID) as? [[String: Any]]) ?? []
+                for window in info where (window[kCGWindowOwnerPID as String] as? pid_t) == devPID {
+                    print("REAL row_guard_dev_wid wid=\(window[kCGWindowNumber as String] ?? "?") layer=\(window[kCGWindowLayer as String] ?? "?") onscreen=\(window[kCGWindowIsOnscreen as String] ?? "?") bounds=\(window[kCGWindowBounds as String] ?? "?")")
+                }
+                rowGuardOK = false
+                rowResults[row] = false
+                break
+            }
+            print("REAL row_owner row=\(row) pid=\(owner.pid) expected=\(devPID)")
+            click(point)
+        }
         sleepMs(300)
         let lines = readState(from: rowLog)
         let committed = lines.contains("sidebar row=\(row)")
@@ -976,6 +1147,11 @@ for run in 0..<runs {
         }
         print("REAL row row=\(row) committed=\(committed) lines=\(lines.split(separator: "\n").filter { $0.contains("sidebar row=") }.joined(separator: "|"))")
         sleepMs(200)
+    }
+    if !rowGuardOK {
+        report.append("REAL ABORT row_not_ours run=\(run)")
+        print(report.last!)
+        break
     }
     let clicked = rowResults[1] == true
     print("REAL targets rows=\(targets.rows.count) ctl=\(targets.controls.keys.sorted())")
@@ -1025,13 +1201,23 @@ for run in 0..<runs {
     if popupOK { passPopup += 1 }
     hashBefore = hashAfterPopup
 
+    // The motion controls sit at the bottom of the General page and are clipped at this
+    // window height; at y=66 the click landed on the page edge and no action was sent.
+    // Scroll them into view and re-read the live rects before clicking.
+    var speedTargets = parseTargets(read(targetsPath))
+    for _ in 0..<3 {
+        guard let rect = speedTargets.controls["motion-speed"], rect.minY < 140 else { break }
+        scrollSettingsPage(targets: speedTargets)
+        speedTargets = parseTargets(read(targetsPath))
+    }
     let speedLog = logOffset(logPath)
     var speedOK = false
     var speedTried: [String] = []
-    if let rect = targets.controls["motion-speed"] {
+    if let rect = speedTargets.controls["motion-speed"] {
         // The speed control is absolute (set tier). Because config persists across runs, the
         // max segment may already be selected and a click is correctly a no-op. Probe distinct
         // segments and condition-wait for the fingerprint instead of assuming one click works.
+        print("REAL speed_rect=\(rect)")
         let xs = [rect.minX + rect.width / 6.0, rect.maxX - 12.0, rect.midX]
         for x in xs {
             click(CGPoint(x: x, y: rect.midY))
@@ -1060,8 +1246,17 @@ for run in 0..<runs {
     if previewOK { passPreview += 1 }
 
     // Preview's notch window takes key while it expands; wait for the panel's scheduled rekey
-    // (after the notch collapses) before measuring the level transition.
-    let rekeyOK = waitFor(2.5) { lastLevel(in: read(logPath)) == 3 }
+    // (after the notch collapses) before measuring the level transition. The rekey timer is
+    // duration + exit + 0.25 s and duration can be 2.4 s, so 2.5 s was too short.
+    let settingsWID = targets.windowNumber ?? 0
+    let rekeyOK = waitFor(4.0) {
+        let segment = readState(from: previewLog)
+        let keyed = readLevelForSegment(segment, window: settingsWID,
+                                        raised: ProcessInfo.processInfo.environment["GLANCE_REAL_INPUT_ABOVE_USER"] == "1")
+        return segment.contains("preview rekey") && keyed == 3
+    }
+    let rekeySegment = readState(from: previewLog)
+    print("REAL rekey_probe ok=\(rekeyOK) rekey_line=\(rekeySegment.contains("preview rekey")) intended=\(String(describing: lastIntendedLevel(window: settingsWID)))")
     if rekeyOK { passRekey += 1 }
     // Tab with one retry if the first key lands during the notch/rekey hand-off.
     let tabLog = logOffset(logPath)

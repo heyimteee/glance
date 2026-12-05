@@ -148,9 +148,11 @@ NSDictionary *vp_preflight_run(void) {
             visible++;
             if (vp_window_is_onscreen(window)) onscreen++;
         }
-        BOOL visibleOK = visible > 0 && onscreen > 0;
+        // A dormant app legitimately has its notch panel ordered out until the first hover.
+        // Do not require an on-screen window at launch; scenarios assert it after hover/Settings.
+        BOOL visibleOK = visible > 0;
         add_check(checks, @"visible_window_present", visibleOK,
-                  @{ @"windows": @(visible), @"onscreen": @(onscreen) });
+                  @{ @"windows": @(visible), @"onscreen": @(onscreen), @"deferred_onscreen": @(onscreen == 0) });
         ok = ok && visibleOK;
     }
 
