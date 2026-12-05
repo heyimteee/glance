@@ -457,6 +457,10 @@ def check(root, build, tool, app_commit, app_code):
         f"calibration OK macos_build={build} tool_hash={tool[:16]} "
         f"app={app.get('commit', '?')[:12]} code={app.get('executable_sha256', '?')[:12]}"
     )
+    visible = (record.get("settings") or {}).get("visible") or {}
+    for failure in visible.get("failures") or []:
+        if failure.startswith(("target3 ", "target5 ")):
+            print(f"TIMING_RESIDUAL {failure} verdict=FAIL (visible; recorded)")
     return 0
 
 
