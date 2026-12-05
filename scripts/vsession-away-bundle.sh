@@ -135,7 +135,7 @@ python3 - "$OUT/real-current.txt" <<'PY'
 import re, sys
 text = open(sys.argv[1], errors="ignore").read()
 match = re.search(r"REAL restored cursor=([-\d.]+),([-\d.]+) cursor_now=([-\d.]+),([-\d.]+).*?"
-                  r"user_windows_unchanged=(true|false) user_ok=(true|false)", text)
+                  r"user_windows_unchanged=(true|false).*?user_ok=(true|false)", text)
 if not match:
     print("ABORT: current real-cursor report lacks cursor/user check", file=sys.stderr)
     raise SystemExit(1)
@@ -164,6 +164,19 @@ fi
 if [ -d "$OLD_APP" ]; then
     OLD_BIN="$OLD_APP/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$OLD_APP/Contents/Info.plist")"
     OLD_ID=$(shasum -a 256 "$OLD_BIN" | awk '{print $1}')
+    OLD_COMMIT=${GLANCE_453E07B_COMMIT:-}
+    if [ -z "$OLD_COMMIT" ]; then
+        OLD_COMMIT=$(cat "$OLD_APP/Contents/Resources/GlanceCommit" 2>/dev/null || true)
+    fi
+    [ -n "$OLD_COMMIT" ] || OLD_COMMIT=unknown
+    python3 - "$OUT/reg154-app.json" "$OLD_APP" "$OLD_BID" "$OLD_BIN" "$OLD_ID" "$OLD_COMMIT" <<'PY'
+import json, sys
+out, app, bid, binary, sha, commit = sys.argv[1:]
+json.dump({"app": app, "bundle_id": bid, "executable": binary,
+           "executable_sha256": sha, "commit": commit},
+          open(out, "w"), indent=2, sort_keys=True)
+print(f"REG154_APP path={app} bundle={bid} sha256={sha} commit={commit}")
+PY
     OLD_DATA="$OUT/reg154-data"; mkdir -p "$OLD_DATA"
     env GLANCE_DATA_DIR="$OLD_DATA" GLANCE_REAL_INPUT_APP="$OLD_APP" \
         GLANCE_REAL_INPUT_PEER_APP="$PEER" \

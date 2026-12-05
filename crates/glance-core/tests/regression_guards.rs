@@ -54,6 +54,12 @@ fn repo_peer_target(line: &str) -> bool {
     line.contains("peerRunning") || line.contains("peerApp")
 }
 
+// The repo-owned test build is the only non-peer app the harness may activate (warm-run
+// Settings open); the user's apps stay forbidden.
+fn repo_dev_target(line: &str) -> bool {
+    line.contains("dev.activate(")
+}
+
 fn app_activation_violation(line: &str) -> Option<&'static str> {
     let line = line.trim_start();
     if line.starts_with('#') || line.starts_with("//") {
@@ -79,6 +85,7 @@ fn app_activation_violation(line: &str) -> Option<&'static str> {
         && !line.contains("NSApp.")
         && !line.contains("NSApplication.shared")
         && !repo_peer_target(line)
+        && !repo_dev_target(line)
     {
         return Some("activate non-test app");
     }

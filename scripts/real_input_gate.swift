@@ -731,6 +731,15 @@ func windowNumber(of pid: pid_t, minHeight: Double = 30) -> Int? {
     return best?.number
 }
 
+func windowOnscreen(_ wid: Int) -> Bool {
+    let info = (CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements],
+                                           kCGNullWindowID) as? [[String: Any]]) ?? []
+    for window in info where (window[kCGWindowNumber as String] as? Int) == wid {
+        return (window[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false
+    }
+    return false
+}
+
 func wsOrderIndex(_ wid: Int) -> Int? {
     let info = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                            kCGNullWindowID) as? [[String: Any]]) ?? []
@@ -1069,6 +1078,14 @@ for run in 0..<runs {
     // The panel keys itself one run-loop turn after ordering front. Wait for that line so the
     // key result is the settled state, not the pre-key snapshot.
     _ = waitFor(1.5) { readState(from: before).contains("key_window=1") }
+    // A cold menu open briefly shows the pre-build shell and then re-shows the real panel.
+    // Wait for the WindowServer to report the current target on-screen before parsing/clicking.
+    let settingsReady = waitFor(3.5) {
+        let fresh = parseTargets(read(targetsPath))
+        guard let wid = fresh.windowNumber, wid > 0 else { return false }
+        return windowOnscreen(wid)
+    }
+    print("REAL settings_ready=\(settingsReady)")
     if !cold, peerPID > 0, let peerRunning = NSRunningApplication(processIdentifier: peerPID) {
         peerRunning.activate(options: [.activateAllWindows])
         sleepMs(250)
@@ -1149,9 +1166,14 @@ for run in 0..<runs {
         sleepMs(200)
     }
     if !rowGuardOK {
-        report.append("REAL ABORT row_not_ours run=\(run)")
-        print(report.last!)
-        break
+        // A row point is not owned by the test build (old REG-154 build or a closed panel).
+        // Never post the click; emit a safe partial run so the expected-red build still has a
+        // summary line, and let the caller's pass counts fail the run.
+        let frameLine = targets.window.map { "\($0.origin.x),\($0.origin.y),\($0.size.width),\($0.size.height)" } ?? "?"
+        let partial = "REAL run=\(run) mode=\(cold ? "cold" : "warm") open=\(opened) key=\(keyOK) click=false row2=false row0=false switch=false popup=false speed=false preview=false rekey=false tab=false esc=false gear=false menu=false level=false reach=false reach_n=0/0/0 front=false bottom_left=\(bottomLeft) open_ms=\(openMs) click_ms=0 rows=\(targets.rows.count) frame=\(frameLine)"
+        report.append(partial)
+        print(partial)
+        continue
     }
     let clicked = rowResults[1] == true
     print("REAL targets rows=\(targets.rows.count) ctl=\(targets.controls.keys.sorted())")
