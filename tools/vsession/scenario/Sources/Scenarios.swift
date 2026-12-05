@@ -456,13 +456,13 @@ final class VSRunner {
         check("setup_status_menu_opened", setupOK, setupDetail)
         check("status_item_press_semantics", semanticsOK, setupDetail)
         if environmentHidden {
-            // The extra is not displayable (notch/overflow). Use the same Settings menu action
-            // the item performs; the rest of the scenario still tests the real app path.
-            let menu = command("menu-action Settings…")
-            record(.statusItemPress)
-            record(.routedMenuItemClick)
-            _ = (menu["ok"] as? Bool) ?? false
-            return waitFor(3.0) { self.settingsOpen() }
+            // The extra is not displayable (notch/overflow), so the routed menu-item click CANNOT be
+            // exercised here. Never substitute a direct action and record the path as exercised:
+            // report it as not exercised so the scenario fails honestly with the environment reason
+            // (the operator must make the test item visible; the user's apps are never touched).
+            check("routed_menu_item_click_exercised", false, environmentDetail.merging(
+                ["reason": "status item not displayable; direct action not accepted as the real path"]) { _, new in new })
+            return false
         }
         guard frameReady, let frame = statusMenuSettingsFrame() else { return false }
         record(.statusItemPress)
