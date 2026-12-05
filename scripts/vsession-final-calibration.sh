@@ -35,7 +35,9 @@ while [ "$SECONDS" -lt "$DEADLINE" ]; do
   [ "$(idle)" -ge 180000000000 ] || { relaunch; echo "attempt $attempt: no quiet window" >> "$OUT/progress.txt"; continue; }
   echo "attempt $attempt start $(date '+%H:%M:%S') idle=$(idle)" >> "$OUT/progress.txt"
   VSESSION_FIXED="$APP" GLANCE_AWAY_ALLOW_PRODUCTION_GLANCE=1 \
-    GLANCE_453E07B_APP="$HOME/dev/glance-v13/v133-cold-open/dist/Glance Dev.app" \
+    GLANCE_453E07B_APP="${GLANCE_453E07B_APP:-$HOME/dev/glance-v13/e2e-pre/dist/GlanceE2EPre.app}" \
+    GLANCE_453E07B_BID="${GLANCE_453E07B_BID:-com.heyimteee.glance.dev.e2epre}" \
+    GLANCE_453E07B_COMMIT="${GLANCE_453E07B_COMMIT:-453e07b}" \
     GLANCE_AWAY_RUNS=10 GLANCE_AWAY_REG154_RUNS=6 \
     nice -n 19 "$ROOT/scripts/vsession-away-bundle.sh" --user-approved-away "$TOKEN" \
       --idle-floor 180 > "$OUT/away-$attempt.log" 2>&1

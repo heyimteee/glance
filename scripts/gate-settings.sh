@@ -13,6 +13,7 @@
 set -euo pipefail
 HIDDEN=0
 APPROVAL=""
+IDLE_FLOOR_SEC=600
 ARGS=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -21,6 +22,9 @@ while [[ $# -gt 0 ]]; do
         --user-approved-away)
             [[ $# -ge 2 ]] || { echo "missing --user-approved-away token" >&2; exit 64; }
             APPROVAL="$2"; shift 2 ;;
+        --idle-floor)
+            [[ $# -ge 2 ]] || { echo "missing --idle-floor" >&2; exit 64; }
+            IDLE_FLOOR_SEC="$2"; shift 2 ;;
         *) ARGS+=("$1"); shift ;;
     esac
 done
@@ -35,9 +39,19 @@ if [[ "$HIDDEN" -eq 0 ]]; then
         exit 64
     }
     export GLANCE_USER_APPROVED_AWAY="$APPROVAL"
-    idle_ns=$(/usr/sbin/ioreg -c IOHIDSystem | sed -n 's/.*"HIDIdleTime" = \([0-9]*\).*/\1/p' | head -1)
-    [[ -n "$idle_ns" && "$idle_ns" -ge 600000000000 ]] || {
-        echo "ABORT: HIDIdleTime < 600 s (visible/real tier)" >&2; exit 3; }
+    case "$IDLE_FLOOR_SEC" in ''|*[!0-9]*) echo "invalid --idle-floor" >&2; exit 64 ;; esac
+    [[ "$IDLE_FLOOR_SEC" -ge 180 ]] || { echo "idle floor below the approved 180 s" >&2; exit 64; }
+    floor_ns=$((IDLE_FLOOR_SEC * 1000000000))
+    # The away bundle runs this gate after real HID events; wait for the approved quiet floor
+    # instead of requiring the standalone 600 s default.
+    deadline=$((SECONDS + IDLE_FLOOR_SEC + 120))
+    while :; do
+        idle_ns=$(/usr/sbin/ioreg -c IOHIDSystem | sed -n 's/.*"HIDIdleTime" *= *\([0-9]*\).*/\1/p' | head -1)
+        [[ -n "$idle_ns" && "$idle_ns" -ge "$floor_ns" ]] && break
+        [[ "$SECONDS" -ge "$deadline" ]] && {
+            echo "ABORT: HIDIdleTime < ${IDLE_FLOOR_SEC} s (visible/real tier)" >&2; exit 3; }
+        sleep 2
+    done
 fi
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 

@@ -266,6 +266,7 @@ fi
 tail -5 "$OUT/settings-hidden.txt" | tee -a "$LOG"
 env GLANCE_GATE_APP="$FIXED" GLANCE_GATE_OUT="$OUT/settings-visible.log" \
     "$ROOT/scripts/gate-settings.sh" --user-approved-away "$APPROVAL" \
+    --idle-floor "$IDLE_FLOOR_SEC" \
     > "$OUT/settings-visible.txt" 2>&1 || VISIBLE_GATE_RC=$?
 if [ "$VISIBLE_GATE_RC" -ne 0 ]; then
     if ! python3 - "$OUT/settings-visible.log" <<'PY'
