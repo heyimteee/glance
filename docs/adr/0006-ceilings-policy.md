@@ -76,7 +76,7 @@ ceiling (13-F6, 13-F7, 10-F2, 11-F4, 11-F21).
 - `crates/glance-core/tests/regression_guards.rs::reg_179_switch_and_preview_ceilings_stay_user_approved`
   fails if the Media 17/1 and Preview 18/3 values are edited without this ADR.
 - `tools/vsession/tests/test_final_verifies_record.py` proves `--final` verifies the record
-  without an away run and refuses an environment ceiling (REG-195).
+  without an away run and refuses an environment ceiling (REG-197).
 - `reg_147` and `reg_187` keep the exception and hidden-memory rules honest until the new gate
   replaces them.
 - A stale ceiling in README/CHANGELOG is a `check-docs.sh` failure once that script lands.

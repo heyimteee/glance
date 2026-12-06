@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verify the bound calibration record for a --final release (REG-195, ADR 0006).
+# Verify the bound calibration record for a --final release (REG-197, ADR 0006).
 #
 # This is the only thing --final does with the away tier: it reads the hashed record that the
 # one-time real-cursor run wrote. It never launches the away bundle, never needs an away window

@@ -38,7 +38,7 @@ warmed_deep_dormant_mb = 30.0
 }
 
 #[test]
-// REG-195: see docs/regressions.md
+// REG-197: see docs/regressions.md
 fn committed_ceilings_match_the_user_approved_set() {
     // The approval recorded in ADR 0006 on 2026-12-06.
     assert_eq!(COMMITTED.settings_open_mb, 28.0);

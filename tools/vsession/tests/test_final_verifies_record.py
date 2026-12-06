@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""`--final` verifies the bound calibration record; it never re-runs the away tier (REG-195).
+"""`--final` verifies the bound calibration record; it never re-runs the away tier (REG-197).
 
 The fixture is the same one the calibration tests use: real evidence files, compiled tool
 binaries and a real record written by `vsession-calibration.py`.
@@ -62,7 +62,7 @@ def valid_record(root):
 
 
 class FinalVerifiesRecordTest(unittest.TestCase):
-    # REG-195: see docs/regressions.md
+    # REG-197: see docs/regressions.md
     def test_valid_record_is_verified_without_an_away_run(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = valid_record(Path(tmp))
@@ -107,7 +107,7 @@ class FinalVerifiesRecordTest(unittest.TestCase):
                 self.assertIn("release.toml", output.stderr)
 
     def test_final_rejects_environment_ceiling_overrides(self):
-        # REG-195: checked before the macOS stage, so the refusal is observable on Linux too.
+        # REG-197: checked before the macOS stage, so the refusal is observable on Linux too.
         for variable in ("GLANCE_GATE_OPEN_MB", "GLANCE_GATE_CLOSE_MB"):
             output = gate("--final", "--hidden", env={variable: "99"})
             self.assertEqual(output.returncode, 64, output.stderr)

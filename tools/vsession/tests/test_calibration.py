@@ -5,7 +5,7 @@ The record is keyed to the macOS build, hardware, display profile, compiled harn
 binaries and the harness protocol version. The app build is provenance only. It is also
 bound to the committed ceilings in release.toml (ADR 0006), so a final run cannot verify a
 record measured against different limits.
-REG-194, REG-195: see docs/regressions.md
+REG-194, REG-197: see docs/regressions.md
 """
 import json
 import subprocess
@@ -273,7 +273,7 @@ class CalibrationRecordTest(unittest.TestCase):
             self.assertIn("real-input-gate", checked.stderr)
 
     def test_record_binds_the_committed_ceilings(self):
-        # REG-195
+        # REG-197
         with tempfile.TemporaryDirectory() as tmp:
             fixture(Path(tmp))
             run_dir = Path(tmp) / "run"
@@ -298,7 +298,7 @@ class CalibrationRecordTest(unittest.TestCase):
             self.assertIn("re-record", stale.stderr)
 
     def test_write_refuses_without_the_committed_ceilings(self):
-        # REG-195
+        # REG-197
         with tempfile.TemporaryDirectory() as tmp:
             fixture(Path(tmp))
             (Path(tmp) / "release.toml").unlink()
