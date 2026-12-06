@@ -3,7 +3,7 @@
 //! The product serves [`Request`] lines and returns [`Response`] lines over a local socket; the
 //! harness never scrapes logs or `qa_*` functions for this state. A snapshot is a
 //! product-authored view of one surface at one instant. This first slice is the Settings
-//! window: pages, rows, frames, visibility, alpha, document-vs-content height, scroll-vs-pane
+//! window: pages, rows, controls, frames, visibility, alpha, document-vs-content height, scroll-vs-pane
 //! and focus. [`Snapshot::capture`] runs the same page-completeness check the product logs and
 //! exposes the result as typed [`Violation`]s.
 //!
@@ -17,7 +17,7 @@ use crate::platform::SettingsTab;
 use crate::settings_geometry::{GeometryViolationKind, SettingsGeometry};
 
 /// Bumped whenever the wire shape changes. The gate record binds to this value.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// One harness request.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
