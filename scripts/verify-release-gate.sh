@@ -81,12 +81,14 @@ if [[ "${RECALIBRATE}" -eq 1 && -z "${APPROVAL}" ]]; then
 fi
 if [[ "${MODE}" == "final" ]]; then
   # ADR 0006: a final run reads release.toml and cannot be talked out of a ceiling.
-  for name in GLANCE_GATE_OPEN_MB GLANCE_GATE_CLOSE_MB; do
-    if [[ -n "${!name:-}" ]]; then
-      echo "ABORT: ${name} is not allowed in --final; ceilings come from release.toml (ADR 0006)" >&2
-      exit 64
-    fi
-  done
+  if [[ -n "${GLANCE_GATE_OPEN_MB:-}" ]]; then
+    echo "ABORT: GLANCE_GATE_OPEN_MB is not allowed in --final; ceilings come from release.toml (ADR 0006)" >&2
+    exit 64
+  fi
+  if [[ -n "${GLANCE_GATE_CLOSE_MB:-}" ]]; then
+    echo "ABORT: GLANCE_GATE_CLOSE_MB is not allowed in --final; ceilings come from release.toml (ADR 0006)" >&2
+    exit 64
+  fi
 fi
 
 if [[ "$(uname -s)" != "Darwin" ]]; then

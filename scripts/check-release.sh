@@ -32,12 +32,14 @@ done
 
 # A final certification has one ceiling owner. Receiving an override here is a refusal, not a
 # warning: the run would otherwise be able to raise its own limit.
-for name in GLANCE_GATE_OPEN_MB GLANCE_GATE_CLOSE_MB; do
-    if [[ -n "${!name:-}" ]]; then
-        echo "RELEASE RECORD REFUSED: ${name} is not allowed in --final; ceilings come from release.toml (ADR 0006)" >&2
-        exit 64
-    fi
-done
+if [[ -n "${GLANCE_GATE_OPEN_MB:-}" ]]; then
+    echo "RELEASE RECORD REFUSED: GLANCE_GATE_OPEN_MB is not allowed in --final; ceilings come from release.toml (ADR 0006)" >&2
+    exit 64
+fi
+if [[ -n "${GLANCE_GATE_CLOSE_MB:-}" ]]; then
+    echo "RELEASE RECORD REFUSED: GLANCE_GATE_CLOSE_MB is not allowed in --final; ceilings come from release.toml (ADR 0006)" >&2
+    exit 64
+fi
 
 echo "==> Approved ceilings (release.toml, ADR 0006)"
 if ! python3 "${SCRIPT_ROOT}/scripts/release_ceilings.py" --root "${DATA_ROOT}" --check; then
