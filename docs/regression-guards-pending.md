@@ -61,7 +61,7 @@ fails if a new source guard appears without an entry, or if an entry outlives it
 | `reg_189_review_followups` | REG-189 | A menu window is asserted, key notifications are single, QA hooks are harness-gated, and the input-mode tags are documented. | replace: move each item to the scenario/harness test that observes it. | #103 |
 | `reg_190_hidden_front_wins_below_user_window` | REG-190 | The route model names `VP_REASON_HIDDEN_FRONT` and the fixture covers the hidden front. | replace: `tools/vsession/dylib/tests/test_route.c` already covers the decision; delete the Rust copy. | #103 |
 | `reg_191_hidden_enforcer_is_throttled` | REG-191 | The hidden enforcer has a dirty flag and a 250 ms idle throttle. | replace: sample the enforcer's window-list calls over an idle interval in the dylib test. | #103, #142 |
-| `reg_000_every_ledger_entry_has_a_resolvable_tagged_test` | — | The ledger schema, red-proof status, guard link, coverage counts and admission snapshot. | keep (structural): this is the ledger's own meta-check. | #102 |
+| `reg_000_every_ledger_entry_has_a_resolvable_tagged_test` | REG-T102-1 | The ledger schema, red-proof status, ticket id format, guard link and admission snapshot. | keep (structural): this is the ledger's own meta-check. | #102 |
 
 The pure decision guards (reg_158, reg_174, reg_175, reg_176, reg_178) are already behavioural
 fixtures of pure functions and are not part of this list.

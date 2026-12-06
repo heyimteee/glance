@@ -1176,6 +1176,70 @@ fn contains_id(text: &str, id: &str) -> bool {
     })
 }
 
+/// Length of a `REG-` id at the start of `text`: a legacy `REG-NNN`, or a ticket-derived
+/// `REG-T<issue>-<n>` (for example `REG-T102-1`). New rows use the ticket form so parallel
+/// branches never contend for "the next free number".
+fn reg_id_len(text: &str) -> Option<usize> {
+    let rest = text.strip_prefix("REG-")?;
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3
+        && bytes[..3].iter().all(u8::is_ascii_digit)
+        && bytes.get(3).is_none_or(|byte| !byte.is_ascii_digit())
+    {
+        return Some(7);
+    }
+    if bytes.first() != Some(&b'T') {
+        return None;
+    }
+    let mut index = 1;
+    while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+        index += 1;
+    }
+    if index == 1 || bytes.get(index) != Some(&b'-') {
+        return None;
+    }
+    index += 1;
+    let sequence = index;
+    while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+        index += 1;
+    }
+    (index > sequence).then_some(4 + index)
+}
+
+fn is_reg_id(id: &str) -> bool {
+    reg_id_len(id) == Some(id.len())
+}
+
+/// Every well-formed REG id in a piece of source or prose.
+fn reg_ids_in(text: &str) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    let mut rest = text;
+    while let Some(index) = rest.find("REG-") {
+        if index > 0
+            && rest[..index]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+        {
+            rest = &rest[index + 1..];
+            continue;
+        }
+        if let Some(length) = reg_id_len(&rest[index..]) {
+            ids.insert(rest[index..index + length].to_string());
+        }
+        rest = &rest[index + 1..];
+    }
+    ids
+}
+
+/// The `reg_` test-name spelling of an id: `REG-194` -> `194`, `REG-T102-1` -> `t102_1`.
+fn reg_test_key(id: &str) -> String {
+    id.strip_prefix("REG-")
+        .unwrap_or(id)
+        .to_ascii_lowercase()
+        .replace('-', "_")
+}
+
 /// Parse and validate the red-proof cell. The field must be machine-readable: the leading
 /// token is the status, an optional ISO date follows, and a parenthetical records the evidence.
 fn parse_red_proof(id: &str, cell: &str) -> RedProof {
@@ -1272,27 +1336,26 @@ fn assert_test_link(id: &str, file: &str, test: &str, source: &str) {
          comment block immediately above the test, not merely near the function name"
     );
     if let Some(rest) = test.strip_prefix("reg_") {
-        let digits = id.strip_prefix("REG-").expect("validated id");
-        assert!(
-            rest.starts_with(&format!("{digits}_")),
-            "{id}: cites {file}::{test} but the guard number does not match the row"
-        );
+        let id_rest = id.strip_prefix("REG-").unwrap_or(id);
+        if id_rest.len() == 3 && id_rest.bytes().all(|byte| byte.is_ascii_digit()) {
+            assert!(
+                rest.starts_with(&format!("{id_rest}_")),
+                "{id}: cites {file}::{test} but the guard number does not match the row"
+            );
+        } else if rest.starts_with('t') {
+            let key = reg_test_key(id);
+            assert!(
+                rest.starts_with(&format!("{key}_")),
+                "{id}: cites {file}::{test} but the guard name does not match the ticket id"
+            );
+        }
     }
-}
-
-fn read_number_before(line: &str, suffix: &str) -> Option<usize> {
-    let index = line.find(suffix)?;
-    let digits: String = line[..index]
-        .chars()
-        .rev()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    digits.chars().rev().collect::<String>().parse().ok()
 }
 
 /// The ledger is evidence, not citations: every row states its red proof, every cited test is a
 /// real `#[test]` whose attached comment block carries the row's marker, the admission snapshot
-/// prevents silent deletion, and the coverage counts are checked against the table.
+/// prevents silent deletion, and a row only leaves through the retirement table.
+// REG-T102-1: see docs/regressions.md
 #[test]
 fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
     let ledger = read("docs/regressions.md");
@@ -1319,10 +1382,7 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
         let cells: Vec<&str> = line.trim_matches('|').split('|').collect();
         assert_eq!(cells.len(), 6, "malformed ledger row (six cells): {line}");
         let id = cells[0].trim();
-        assert!(
-            id.strip_prefix("REG-").is_some_and(|n| n.len() == 3),
-            "malformed id: {id}"
-        );
+        assert!(is_reg_id(id), "malformed id: {id}");
         assert!(ids.insert(id.to_string()), "duplicate ledger id: {id}");
         assert!(
             corpus.contains(id),
@@ -1430,7 +1490,7 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
             continue;
         }
         assert!(
-            line.strip_prefix("REG-").is_some_and(|n| n.len() == 3),
+            is_reg_id(line),
             "malformed id in docs/regressions.ids: {line:?}"
         );
         assert!(
@@ -1453,10 +1513,7 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
             "malformed retired row (three cells): {line}"
         );
         let id = cells[0].trim();
-        assert!(
-            id.strip_prefix("REG-").is_some_and(|n| n.len() == 3),
-            "malformed retired id: {id}"
-        );
+        assert!(is_reg_id(id), "malformed retired id: {id}");
         assert!(
             retired_ids.insert(id.to_string()),
             "duplicate retired id: {id}"
@@ -1486,41 +1543,6 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
         );
     }
 
-    // The coverage paragraph is a claim the build checks. Release notes and the README may cite
-    // only the observed-red count; unproven rows are reported here, never hidden.
-    let coverage: Vec<&str> = ledger
-        .lines()
-        .filter(|line| line.starts_with("**Coverage:**"))
-        .collect();
-    assert_eq!(
-        coverage.len(),
-        1,
-        "the ledger needs exactly one coverage statement"
-    );
-    let claim = coverage[0];
-    let claimed_total = read_number_before(claim, " entries").expect("coverage entry count");
-    let claimed_observed = read_number_before(claim, " observed red").expect("coverage red count");
-    let claimed_unproven = read_number_before(claim, " unproven").expect("coverage unproven count");
-    assert_eq!(
-        claimed_total,
-        ids.len(),
-        "coverage entry count is stale: {claim}"
-    );
-    assert_eq!(
-        claimed_observed,
-        observed.len(),
-        "coverage observed-red count is stale: {claim}"
-    );
-    assert_eq!(
-        claimed_unproven,
-        unproven.len(),
-        "coverage unproven count is stale: {claim}"
-    );
-    assert_eq!(
-        claimed_total,
-        claimed_observed + claimed_unproven,
-        "coverage counts do not add up: {claim}"
-    );
     println!(
         "ledger: {} entries, {} observed red, {} unproven; unproven: {}",
         ids.len(),
@@ -1563,24 +1585,58 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
     );
 
     // Orphan markers: a REG id in source that the ledger dropped.
-    let mut marker_ids = BTreeSet::new();
-    let mut rest = corpus.as_str();
-    while let Some(index) = rest.find("REG-") {
-        let tail = &rest[index..];
-        if let Some(candidate) = tail.get(0..7)
-            && candidate
-                .strip_prefix("REG-")
-                .is_some_and(|n| n.len() == 3 && n.chars().all(|c| c.is_ascii_digit()))
-        {
-            marker_ids.insert(candidate.to_string());
-        }
-        rest = &tail[1..];
-    }
+    let marker_ids = reg_ids_in(&corpus);
     let known: BTreeSet<String> = ids.union(&retired_ids).cloned().collect();
     let orphans: Vec<_> = marker_ids.difference(&known).cloned().collect();
     assert!(
         orphans.is_empty(),
         "source markers without a ledger entry: {orphans:?}"
+    );
+}
+
+/// New rows use a ticket-derived id so two branches never contend for "the next free number".
+/// The parser keeps every legacy `REG-NNN` id and accepts `REG-T<issue>-<n>`, while rejecting
+/// malformed or ambiguous forms.
+#[test]
+fn ticket_ids_are_collision_free_and_legacy_ids_stay_valid() {
+    assert!(is_reg_id("REG-001"));
+    assert!(is_reg_id("REG-194"));
+    assert!(is_reg_id("REG-T102-1"));
+    let second_ticket = format!("REG-T{}-{}", 143, 12);
+    assert!(is_reg_id(&second_ticket));
+    assert!(!is_reg_id("REG-12"));
+    assert!(!is_reg_id("REG-1000"));
+    assert!(!is_reg_id("REG-abc"));
+    assert!(!is_reg_id("REG-T102"));
+    assert!(!is_reg_id("REG-T102-"));
+    assert!(!is_reg_id("REG-T-1"));
+    assert!(!is_reg_id("REG-T102-1x"));
+    assert!(!is_reg_id("REG-102-1"));
+
+    let found = reg_ids_in("see REG-T102-1 and REG-194, not REG-T102-");
+    assert!(found.contains("REG-T102-1"));
+    assert!(found.contains("REG-194"));
+    assert!(!found.contains("REG-T102"));
+
+    assert_eq!(reg_test_key("REG-194"), "194");
+    assert_eq!(reg_test_key("REG-T102-1"), "t102_1");
+
+    let ticket_named =
+        "// REG-T102-1: see docs/regressions.md\n#[test]\nfn reg_t102_1_ledger_is_honest() {}\n";
+    assert_test_link(
+        "REG-T102-1",
+        "tests/example.rs",
+        "reg_t102_1_ledger_is_honest",
+        ticket_named,
+    );
+    // A ticket row may cite an older guard by its legacy name; the attached marker is the link.
+    let legacy_named =
+        "// REG-T102-1: see docs/regressions.md\n#[test]\nfn reg_000_existing_guard() {}\n";
+    assert_test_link(
+        "REG-T102-1",
+        "tests/example.rs",
+        "reg_000_existing_guard",
+        legacy_named,
     );
 }
 

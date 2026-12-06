@@ -1,7 +1,7 @@
 # Glance regression ledger
 
-Every bug encountered through v1.3.3 is listed with its root cause, the guard(s) that would
-fail if it came back, its execution tier, and its **red proof**. Tests carry a `// REG-xxx`
+Every known bug is listed with its root cause, the guard(s) that would fail if it came back, its
+execution tier, and its **red proof**. Guards carry a `// REG-xxx` or `// REG-T<issue>-<n>`
 marker (or a `# REG-xxx` marker in a gate script) so
 `crates/glance-core/tests/regression_guards.rs` can prove coverage.
 
@@ -11,7 +11,13 @@ was seen. `unproven (...)` means no failing run is recorded — the test was add
 only a green live/AppKit/gate run exists, or the row is a policy decision. A row is never
 deleted silently: `docs/regressions.ids` is the admission list, and a row leaves only through
 the [Retired entries](#retired-entries) table with a date and a reason. `reg_000` checks the
-status vocabulary, the guard link, the coverage counts and the snapshot.
+status vocabulary, the guard link and the snapshot.
+
+**Ids.** Legacy rows keep their `REG-NNN` id forever; ids are never reused or renumbered. A new
+row uses `REG-T<issue>-<n>` — its ticket number and a per-ticket sequence, for example
+`REG-T102-1` — so parallel branches cannot collide on "the next free number". A guard named with
+the `reg_` prefix uses `reg_t<issue>_<n>_...`; any descriptive test name is fine otherwise. Keep
+the `// REG-T<issue>-<n>` marker in the comment block immediately above the test.
 
 Ad-hoc signing/TCC survival (#84) is a user-accepted limitation: signing stays ad-hoc and a
 re-grant after an update is release-note information, not a failing regression. It is not an
@@ -23,13 +29,12 @@ and live/AppKit gate; **real-cursor** is real HID input; **real-display-perf** i
 release gate's real-display memory/present evidence. Every entry declares one or more tiers;
 `regression_guards.rs` enforces the vocabulary and the release-gate step for each tier.
 
-**Coverage:** 162 entries: 27 observed red, 135 unproven. Only the observed-red count may be
-cited as release evidence; unproven rows are reported, not hidden. Every entry has at least one
-tagged test or gate check, and the tier that certifies it. The 2026-12-03 v1.3.3 Mac
-certification re-ran the live rows green (cold open, 20-minute soak, real input 20/20 with two
-cold speed/Esc reads attributed to the driver race); a green run is not a red proof, so those
-rows stay unproven. The separate gate target1/2/3 residuals are recorded in
-`docs/settings-redesign-status.md`. [Source-text guards scheduled for behavioural replacement](regression-guards-pending.md).
+Unproven rows are reported per row, never hidden. Every entry has at least one tagged test or
+gate check and names the tier that certifies it. The 2026-12-03 v1.3.3 Mac certification re-ran
+the live rows green (cold open, 20-minute soak, real input 20/20 with two cold speed/Esc reads
+attributed to the driver race); a green run is not a red proof, so those rows stay unproven. The
+separate gate target1/2/3 residuals are recorded in `docs/settings-redesign-status.md`.
+[Source-text guards scheduled for behavioural replacement](regression-guards-pending.md).
 
 | ID | Bug | Root cause | Test(s) | Tier | Red proof |
 |---|---|---|---|---|---|
@@ -198,6 +203,7 @@ rows stay unproven. The separate gate target1/2/3 residuals are recorded in
 
 | REG-195 | Closing Settings could activate an unrelated app, stealing the user's focus. | `end_settings_focus` always activated the app captured at open, even though the shipped non-activating panel never took activation and the user may have moved to another app; the restore session also had no frontmost-at-close check. | `tools/vsession/scenario/Sources/Scenarios.swift` (`settings-close-focus`) | hidden | observed red 2026-12-06 (against b288be7: close yielded to and called `activateWithOptions` on the frontmost user app; green after session removal) |
 | REG-196 | The calendar persisted a navigated week only as a relative offset: it survived collapse and at a week boundary the same offset silently named a different week; store-change/recheck refreshes always queried week 0 and dropped the result. | `CalendarState.week_offset_weeks` was the durable selection, collapse did not reset it, `on_updated` matched offsets, and the worker's `reconcile` hardcoded `fetch(0)`. | `crates/glance-core/tests/calendar_bridge.rs::a_navigated_week_snaps_back_to_today_when_the_notch_collapses`, `::the_default_open_only_accepts_the_week_containing_today`, `crates/glance-core/tests/calendar_week.rs::the_default_week_does_not_jump_at_the_week_boundary`, `::midnight_keeps_the_same_calendar_week_on_screen_across_the_boundary`, `::recheck_and_store_change_refresh_the_week_on_screen_not_week_zero` | headless | observed red 2026-12-06 (collapse reopened on week +1; the default and navigated weeks jumped at the boundary; a mutated `reconcile` fetched week 0) |
+| REG-T102-1 | The ledger counted citations as evidence: the numeric floor let more than 50 rows be deleted silently, and the tag check accepted an ID merely near a function name (09-F2). | "Verified red" was a free-text cell with no status vocabulary, and the meta-test enforced a count rather than an admission list or a real test link. | `crates/glance-core/tests/regression_guards.rs::reg_000_every_ledger_entry_has_a_resolvable_tagged_test` | headless | observed red 2026-12-06 (mutations on the new check: deleting `REG-001` fails the admission snapshot; moving a marker off its test fails the attached-block link; a status without evidence fails the vocabulary) |
 
 ## Verification notes
 
