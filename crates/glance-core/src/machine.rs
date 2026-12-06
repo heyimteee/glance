@@ -1733,10 +1733,7 @@ impl NotchMachine {
         let line = match self.media.track() {
             Some(track) => line
                 .private("title", &track.title)
-                .field(
-                    "source",
-                    format_args!("{:?}", track.resolved_source_label()),
-                )
+                .field("source", track.resolved_source_label())
                 .field("state", format_args!("{:?}", track.playback_state)),
             None => line.field("title", "none"),
         };

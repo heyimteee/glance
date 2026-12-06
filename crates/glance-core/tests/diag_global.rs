@@ -35,7 +35,11 @@ fn the_process_log_records_events_and_panics_once_started() {
         .lines()
         .find(|line| line.contains(" lvl=error code=panic "))
         .unwrap_or_else(|| panic!("no panic line in {log}"));
-    assert!(panic_line.contains(r#"message="boom 7""#), "{panic_line}");
+    assert!(panic_line.contains(" message=h:"), "{panic_line}");
+    assert!(
+        !log.contains("boom 7"),
+        "the panic message is personal and stays hashed: {log}"
+    );
     assert!(
         panic_line.contains("location=") && panic_line.contains("diag_global.rs"),
         "{panic_line}"

@@ -665,6 +665,31 @@ impl fmt::Display for ShelfError {
     }
 }
 
+impl crate::diag::ErrorSummary for ShelfError {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::MissingHomeDir => "missing_home",
+            Self::DataRoot(_) => "data_root",
+            Self::Io { .. } => "io",
+            Self::Json(_) => "json",
+        }
+    }
+
+    fn io_kind(&self) -> Option<io::ErrorKind> {
+        match self {
+            Self::Io { source, .. } => Some(source.kind()),
+            _ => None,
+        }
+    }
+
+    fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Io { path, .. } => Some(path),
+            _ => None,
+        }
+    }
+}
+
 impl std::error::Error for ShelfError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
