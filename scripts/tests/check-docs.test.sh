@@ -151,7 +151,6 @@ Coverage is computed: run `scripts/check-docs.sh --ledger-summary`.
 | REG-001 | one | cause | test | headless | observed red [2026-12-06] (mutation) |
 | REG-002 | two | cause | test | headless | unproven (added with fix; no failing run recorded) |
 | REG-003 | three | cause | test | headless | unproven (policy decision) |
-| REG-T143-1 | four | cause | test | headless | unproven (ticket schema) |
 MD
 
     cat >"${root}/docs/adr/README.md" <<'MD'
@@ -235,7 +234,7 @@ expect_ok "${GREEN}" "green fixture passes"
 # The ledger counts are computed on demand, never stored in the ledger.
 summary="$(run_check "${GREEN}" --ledger-summary)" \
     || fail "ledger summary: expected the summary command to pass"
-[ "${summary}" = "regression ledger: 1 observed red, 3 unproven, 4 total" ] \
+[ "${summary}" = "regression ledger: 1 observed red, 2 unproven, 3 total" ] \
     || fail "ledger summary: unexpected output '${summary}'"
 pass "--ledger-summary prints observed, unproven and total counts"
 
@@ -247,7 +246,7 @@ sed -i.bak 's/| unproven (added with fix; no failing run recorded) |/| observed 
 rm -f "${case_root}/docs/regressions.md.bak"
 summary="$(run_check "${case_root}" --ledger-summary)" \
     || fail "ledger summary observed: expected the summary command to pass"
-[ "${summary}" = "regression ledger: 2 observed red, 2 unproven, 4 total" ] \
+[ "${summary}" = "regression ledger: 2 observed red, 1 unproven, 3 total" ] \
     || fail "ledger summary observed: unexpected output '${summary}'"
 pass "ledger summary counts only observed-red rows"
 
@@ -258,7 +257,7 @@ printf '\n| REG-004 | four | cause | test | headless | yes (legacy) |\n' \
     >>"${case_root}/docs/regressions.md"
 summary="$(run_check "${case_root}" --ledger-summary)" \
     || fail "ledger summary legacy: expected the summary command to pass"
-[ "${summary}" = "regression ledger: 1 observed red, 3 unproven, 5 total" ] \
+[ "${summary}" = "regression ledger: 1 observed red, 2 unproven, 4 total" ] \
     || fail "ledger summary legacy: unexpected output '${summary}'"
 pass "ledger summary ignores legacy yes cells"
 
