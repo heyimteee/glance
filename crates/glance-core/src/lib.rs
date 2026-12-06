@@ -15,6 +15,7 @@ pub mod drop_payload;
 pub mod focus;
 #[cfg(feature = "harness")]
 pub mod harness;
+pub mod hidden_gate;
 pub mod hotkey;
 pub mod machine;
 pub mod media;

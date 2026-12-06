@@ -88,11 +88,16 @@ tools/vsession/build/vsession-scenario hidden-flow --app <dev.app> \
 ```
 
 The Settings interaction matrix is a real gate step, not a manual claim:
-`scripts/settings-interaction-matrix.sh` runs `settings_interaction_live --scenario all`, which
-executes every deterministic off-screen scenario in its own process and fails if any scenario
-fails. `pixels` and `sidebar-live` stay explicit visible-tier runs because they move the window
-onto the display; `stress` joins `all` only when `GLANCE_SETTINGS_STRESS_SECS` is set.
-`scripts/vsession-mac-gate.sh` invokes the matrix after the typed seam.
+`scripts/settings-interaction-matrix.sh` injects `vpointer.dylib` and runs
+`settings_interaction_live --scenario all` with a temporary `HOME`/data root, so every
+deterministic scenario runs in its own process **below the wallpaper** with virtual focus. The
+harness refuses to open a window without the dylib, and its hidden-gate guard samples the real
+WindowServer frontmost app and on-screen window list before, during and after every step; any
+test-owned on-screen window or activation of the test process fails the run. `pixels` and
+`sidebar-live` stay explicit visible-tier runs (they need `GLANCE_SETTINGS_VISIBLE=1` and user
+approval) because they move the window onto the display and measure screen pixels; `stress`
+joins `all` only when `GLANCE_SETTINGS_STRESS_SECS` is set. `scripts/vsession-mac-gate.sh`
+invokes the matrix after the typed seam.
 
 ## Session lifecycle
 
