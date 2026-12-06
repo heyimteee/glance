@@ -4956,14 +4956,14 @@ pub fn qa_walk_key_loop() -> Vec<String> {
             Retained::as_ptr(&view) as *const NSView,
             Retained::as_ptr(&table) as *const NSView,
         ) {
-            if window.makeFirstResponder(Some(&table)) {
+            if table.acceptsFirstResponder() && window.makeFirstResponder(Some(&table)) {
                 seen.push(String::from("sidebar"));
             } else {
                 seen.push(String::from("sidebar!refused"));
             }
             break;
         }
-        let accepted = window.makeFirstResponder(Some(&view));
+        let accepted = view.acceptsFirstResponder() && window.makeFirstResponder(Some(&view));
         let label = id.unwrap_or_else(|| {
             AnyObject::class(&view)
                 .name()

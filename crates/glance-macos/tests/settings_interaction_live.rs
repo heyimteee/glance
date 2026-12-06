@@ -2178,6 +2178,7 @@ fn main() {
         // responder, not merely a link in the key-view graph.
         "keyboard" => {
             let (_sink, _config) = open(SettingsTab::General);
+            focus_window_for_keyboard();
             for (pane, expected) in [
                 (
                     0usize,
