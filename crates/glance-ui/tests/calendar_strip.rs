@@ -2,7 +2,8 @@ use std::sync::{Arc, Mutex};
 
 use glance_core::calendar::{
     CalendarAuthStatus, CalendarColor, CalendarDayBounds, CalendarItem, CalendarItemKind,
-    CalendarWeekSnapshot, DAYS_PER_WEEK, MAX_ITEMS_PER_DAY, local_day_start_epoch_secs,
+    CalendarWeekRequest, CalendarWeekSnapshot, DAYS_PER_WEEK, MAX_ITEMS_PER_DAY,
+    local_day_start_epoch_secs,
 };
 use glance_core::display::{NotchDimensions, NotchGeometry};
 use glance_core::machine::{NotchConfig, NotchPhase};
@@ -479,7 +480,7 @@ fn previous_week_and_today_controls_update_selection_without_per_day_queries() {
             .lock()
             .expect("commands lock")
             .contains(&PlatformCommand::RefreshCalendar {
-                week_offset_weeks: -1
+                week: CalendarWeekRequest::Offset(-1)
             }),
         "previous-week control must request exactly one week query"
     );
@@ -501,7 +502,7 @@ fn previous_week_and_today_controls_update_selection_without_per_day_queries() {
             .lock()
             .expect("commands lock")
             .contains(&PlatformCommand::RefreshCalendar {
-                week_offset_weeks: 1
+                week: CalendarWeekRequest::Offset(1)
             })
     );
     assert!(rt.state.machine().is_expanded());
@@ -619,7 +620,7 @@ fn week_nav_arrows_flank_the_week_strip_at_full_height_and_page_the_week() {
             .lock()
             .expect("commands lock")
             .contains(&PlatformCommand::RefreshCalendar {
-                week_offset_weeks: -1
+                week: CalendarWeekRequest::Offset(-1)
             }),
         "the previous-week arrow must request exactly the previous week"
     );
@@ -632,7 +633,7 @@ fn week_nav_arrows_flank_the_week_strip_at_full_height_and_page_the_week() {
             .lock()
             .expect("commands lock")
             .contains(&PlatformCommand::RefreshCalendar {
-                week_offset_weeks: 0
+                week: CalendarWeekRequest::Offset(0)
             }),
         "the next-week arrow must page forward from the shown week"
     );
@@ -855,7 +856,7 @@ fn authorization_grant_replaces_the_access_prompt_with_the_week() {
             .lock()
             .expect("commands lock")
             .contains(&PlatformCommand::RefreshCalendar {
-                week_offset_weeks: 0
+                week: CalendarWeekRequest::Today
             }),
         "the grant must ask the adapter for the current week"
     );
@@ -897,7 +898,7 @@ fn midnight_rollover_schedules_single_wake_and_refreshes_the_loaded_week() {
             .lock()
             .expect("commands lock")
             .contains(&PlatformCommand::RefreshCalendar {
-                week_offset_weeks: 0
+                week: CalendarWeekRequest::WeekStart(WEEK_START_UTC)
             })
     );
 
@@ -907,7 +908,7 @@ fn midnight_rollover_schedules_single_wake_and_refreshes_the_loaded_week() {
             .lock()
             .expect("commands lock")
             .contains(&PlatformCommand::RefreshCalendar {
-                week_offset_weeks: 0
+                week: CalendarWeekRequest::WeekStart(WEEK_START_UTC)
             })
     );
     assert_eq!(

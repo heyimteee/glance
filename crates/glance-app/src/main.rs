@@ -1715,13 +1715,13 @@ fn wire_overlay_command_sink(
                 adapter.request_access();
             });
         }
-        PlatformCommand::RefreshCalendar { week_offset_weeks } => {
+        PlatformCommand::RefreshCalendar { week } => {
             #[cfg(target_os = "macos")]
             with_lazy_calendar(&calendar_slot, &cmd_overlay, |adapter| {
-                adapter.refresh(week_offset_weeks);
+                adapter.refresh(week);
             });
             #[cfg(not(target_os = "macos"))]
-            let _ = week_offset_weeks;
+            let _ = week;
         }
         PlatformCommand::RecheckCalendarAuth => {
             CALENDAR_RECHECKS.fetch_add(1, Ordering::Relaxed);
