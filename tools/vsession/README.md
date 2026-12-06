@@ -142,7 +142,8 @@ for hidden and left to the visible/real tier; it is never silently accepted.
 Hidden timing measured 2026-12-04 (override on): first frame/content ~106–109 ms, shell settle
 ~476–481 ms, ~96–103 fps presents (p50 ~9 ms); the earlier 1.47 s figure was full-region polling,
 not first content. The visible reference must confirm the spring/region timing. Raw:
-`evidence/hidden-timing-2026-12-04.txt`.
+`hidden-timing-2026-12-04.txt` in the evidence archive documented in
+[`docs/evidence.md`](../../docs/evidence.md).
 
 `gear-click-right-after-wake` (REG-157) is the cold-first-hover guard: 6/6 with the override;
 the dedicated override-off negative fails both target checks 3/3. The chain runner resets between scenarios; it catches state bleed

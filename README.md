@@ -211,6 +211,14 @@ cargo build --release -p glance-app
 ./scripts/package-dmg.sh
 ```
 
+### Evidence
+
+Generated gate dumps, captures and soak output are not committed. `scripts/evidence_archive.py`
+writes each run outside the checkout and keeps the newest three runs per tier; the live root,
+retention and the recovery of the pre-renewal dumps (git history plus a host-local copy) are
+documented in [docs/evidence.md](docs/evidence.md). The December 2026 audit under
+[docs/audit/2026-12](docs/audit/2026-12/) is frozen input, not a run archive.
+
 ---
 
 ## Roadmap

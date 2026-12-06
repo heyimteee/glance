@@ -1,8 +1,0 @@
-away approved token=user-approved-2026-12-04-2029 start_idle_ns=33536735416 front=658/com.apple.finder
-FOCUS front=Finder(658) keyboard=?
-== 1/7 visible routing oracle
-ORACLE tier=visible idle=34s approval=yes app=/Users/tristan/dev/glance-v13/t84/dist/Glance.app
-ORACLE phase=dormant decisions=5 ok=5 bad=0
-ORACLE phase=hover decisions=431 ok=455 bad=1
-ORACLE FAIL: hover added 1 mismatches
-exit=1

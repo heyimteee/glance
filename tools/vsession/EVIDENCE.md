@@ -1,5 +1,10 @@
 # Virtual input session — REG-157 hidden-mode occlusion (2026-12-04)
 
+> Raw run evidence cited below was moved out of the repository by #142. Names are relative to
+> `tools/vsession/evidence/` as committed at `c9d1ea5`; the live evidence root and recovery are
+> documented in [`docs/evidence.md`](../../docs/evidence.md). The small red proofs are kept at
+> [`docs/red-proof/`](../../docs/red-proof/).
+
 Mac: macOS 27.2.1 (26B131), 1800×1169 pt. Hidden only; all runs with the t84 fixed binary and all
 session features on (REG-156 fidelity guard PASS). Discord remained frontmost; no real input.
 
@@ -43,10 +48,10 @@ has the panel above the wallpaper, so it is not occluded and the same spring com
 ## (2) Is the gear visible?
 
 Own-window captures (window 114591):
-- Override off: `evidence/reg157/panel-100ms.png`, `panel-500ms.png`, `panel-1000ms.png`,
+- Override off: `docs/red-proof/reg157/panel-100ms.png`, `panel-500ms.png`, `panel-1000ms.png`,
   `panel-3000ms.png` — the same empty 680×220 black panel; coverage **0.0576 / 0.0586**, luminance
   **0.007 / 0.002** (64×64 sample). No header, gear or body drawn.
-- Override on: `evidence/reg157/occl-on-100ms.png`, `occl-on-500ms.png`, `occl-on-1000ms.png`,
+- Override on: `docs/red-proof/reg157/occl-on-100ms.png`, `occl-on-500ms.png`, `occl-on-1000ms.png`,
   `occl-on-3000ms.png` — the growing panel; **1000 ms and 3000 ms show the full header, gear,
   battery, Now Playing and Up Next**. (The override run captures via `view_cache`; the stalled run
   via `windowserver`.)
@@ -86,7 +91,7 @@ The blanket 4.5 s settle is removed; scenarios wait only for the grow spring a r
 (≤2 s) before the gear click. With the override: hidden-flow **17/17**, reg027 **8/8**, reg076
 **6/6**, menu-settings **9/9**, activation **7/7**; the chain hidden→reg027→reg076→menu
 **40/40**; REG-157 positive **6/6** and override-off negative **3/3 ×3**. `scripts/vsession-mac-gate.sh` PASS; raw gate log
-`evidence/gate-reg157-2026-12-04.txt`, chain `evidence/chain-30-2026-12-04.txt`. This is a harness
+`gate-reg157-2026-12-04.txt`, chain `chain-30-2026-12-04.txt`. This is a harness
 fidelity fix, not a product change; v1.3.3 is not blocked.
 
 ## Earlier accepted evidence
@@ -107,7 +112,7 @@ Hidden timing with the override (wake trace + pacing, 3 trials): first frame/con
 shell settle 476–481 ms, ~96–103 fps presents (p50 ~9 ms); the earlier 1.47 s was full-region
 polling, not first content. The visible reference must confirm the spring/region timing. If it is
 materially faster, timing-sensitive assertions are declared hidden-out-of-scope and remain in the
-visible/real tier; hidden keeps functional parity. Raw: `evidence/hidden-timing-2026-12-04.txt`.
+visible/real tier; hidden keeps functional parity. Raw: `hidden-timing-2026-12-04.txt`.
 
 ## (B) Phase B hidden-safe coverage / tier map
 
@@ -138,15 +143,15 @@ matrices (one session), 40 checks each. Final driver-authoritative run: **100 ru
 50 chained), 4,000 checks, 0 flakes, 0 user-attributed events** while the user was active. The
 pre-fix no-retry run was 100 runs / 4,017 checks / 17 user-attributed events / 3 failing runs
 (10 failed checks): two lost-final-hover coalescing cases (REG-173) and one shared-menu-bar
-case (REG-172 quiet press). Raw: `tools/vsession/evidence/soak-100-2026-12-04.txt`.
+case (REG-172 quiet press). Raw: `soak-100-2026-12-04.txt`.
 
 Release-gate soak-lite (`VSESSION_SOAK_MODE=chained`, 10 chained): **400 checks, 0 flakes**;
-raw `tools/vsession/evidence/soak-lite-10-2026-12-04.txt`. The independent-review hidden gate
+raw `soak-lite-10-2026-12-04.txt`. The independent-review hidden gate
 (adds sidebar hover, status semantics, settings identity and per-scenario safety) PASSes:
 hidden-flow **17/17**, reg027 **8/8** (+canary 7/8), reg076 **6/6** (+5/6), menu **9/9**,
 activation **7/7** (+canary 5/7), preflight **5/5**, scroll **9/9 ×3** (+canary 8/9 ×3),
 hotkey **8/8 ×3** (+leak 7/8, off 6/8 ×3), REG-157 positive **6/6** and override-off negative
-**3/3**, canary identity 3/3; final gate **220/220**; raw `tools/vsession/evidence/gate-review-2026-12-04.txt`.
+**3/3**, canary identity 3/3; final gate **220/220**; raw `gate-review-2026-12-04.txt`.
 
 ## (F) Independent-review P1 fixes (REG-158…178)
 
@@ -160,7 +165,7 @@ including `reg_158`, `reg_170`, `reg_172`, `reg_174`…`reg_178` in the full tre
 `docs/regressions.md` now has **144** entries (REG-158…178), each with a tier and an executable
 release-gate step. `reg_170` scans `scripts` and `tools/vsession` and rejects any harness
 launch/activation of another app; the killed idle loop is the red fixture (raw
-`tools/vsession/evidence/reg170-killed-loop-red.txt`). The away bundle
+`docs/red-proof/reg170-killed-loop-red.txt`). The away bundle
 now refuses a nonzero current real-cursor gate and parses the cursor/user-window report; the
 canary gate verifies bundle id + binary hash. The real-tier other app is the repo-owned
 `tools/vsession/peer` (`com.heyimteee.glance.dev.peer`), launched by exact path; it replaces
@@ -181,7 +186,7 @@ Glance window occupies the peer/Settings outside-Settings point. No real click w
 a user window; cursor restored to 567.890625,396.9453125, front returned to Rex (15502) after
 the peer quit. The immediate real-gate `user_ok=false` read saw peer 3242 during teardown.
 The away bundle cannot complete until the user closes/repositions production Glance; no user
-app was activated or quit by the harness. Raw: `tools/vsession/evidence/away-authority-*`.
+app was activated or quit by the harness. Raw: `away-authority-*`.
 
 ## (H) Dynamic placement / remaining real tier (2026-12-04 16:19 approval)
 
@@ -212,7 +217,7 @@ frame 103/104 ms, settle 481/477 ms, first region 1183.5/1166.3 ms, p50 8.27/8.6
 RSS 92.4/92.4 MB. The real gate aborted `exit 6 no_free_region`: current user/chrome windows
 include WindowServer menu bar and a full-screen `Screenshot` window at layer 24, plus Dock/
 Notification Center; no free Settings+peer region exists. No user app was touched; front Finder.
-Raw: `tools/vsession/evidence/away-final-2029c.log`.
+Raw: `away-final-2029c.log`.
 
 ## (J) Atomic oracle and WS no-go
 

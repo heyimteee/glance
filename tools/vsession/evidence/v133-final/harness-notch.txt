@@ -1,3 +1,0 @@
-production Glance pid 45888 quit gracefully 03:38:42 (osascript quit; command /Applications/Glance.app/Contents/MacOS/Glance); relaunched 03:49:56 pid 85181 via open /Applications/Glance.app; verified running.
-hidden expanded capture win-155613.png 1360x440 black fractions tl/tr/bl/br=0.975/0.979/0.987/0.987; visible capture produced only 68x78 status windows (visible test notch did not expand). Notch verdict: capture incomplete; no product P1 confirmed.
-focus add-on: whole-window diffs invalid; control-region diff 0 px per auditor; focus P1 remains fix/v133-focus.
