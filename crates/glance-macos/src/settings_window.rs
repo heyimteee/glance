@@ -208,17 +208,19 @@ thread_local! {
 /// Process-wide harness placement switch: all harness threads share it, not a thread-local.
 static BOTTOM_LEFT: AtomicBool = AtomicBool::new(false);
 
-/// QA-only: place harness-opened Settings windows at the screen's bottom-left visible corner.
-/// This is never enabled by product code; tests and soak harnesses call it explicitly.
+/// QA-only: place a visible-tier harness Settings window at the screen's bottom-left corner.
+/// This is never enabled by product code; approved visible-tier tests and soak harnesses call it
+/// explicitly. The hidden Settings matrix calls it with `false`: the virtual session keeps its
+/// window below the wallpaper, where placement cannot expose it (ADR 0005/0010).
 pub fn qa_set_bottom_left(enabled: bool) {
     BOTTOM_LEFT.store(enabled, Ordering::Relaxed);
 }
 
 /// True when a test/gate/soak/live harness is driving this process.
 ///
-/// Every harness path parks Settings at the screen's bottom-left so the user's desktop is never
-/// covered. The explicit [`qa_set_bottom_left`] switch and the harness environment variables are
-/// the same rule: product runs match neither.
+/// Visible harness paths use the bottom-left corner for a predictable position; that is a
+/// placement convention, not a hiding mechanism. The hidden tier relies on the virtual session's
+/// below-wallpaper window level instead. Product runs match neither the switch nor the env names.
 fn harness_bottom_left() -> bool {
     BOTTOM_LEFT.load(Ordering::Relaxed)
         || real_input()
