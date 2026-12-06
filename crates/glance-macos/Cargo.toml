@@ -144,6 +144,7 @@ objc2-foundation = { workspace = true, features = [
     "NSDictionary",
     "NSDistributedNotificationCenter",
     "NSError",
+    "NSFileManager",
     "NSGeometry",
     "NSIndexSet",
     "NSNotification",

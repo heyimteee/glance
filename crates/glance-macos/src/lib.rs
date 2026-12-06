@@ -21,6 +21,7 @@ pub mod pasteboard;
 pub mod quicklook;
 pub mod settings_window;
 pub mod shelf;
+pub mod trash;
 pub mod tray;
 mod tray_icon_mask;
 pub mod window;

@@ -160,10 +160,10 @@ mod imp {
         cache().release_share_pending();
     }
 
-    /// Removes retained cache files that the persisted Shelf no longer references, except the
-    /// paths that predate this session. Returns how many files were removed.
+    /// Sends retained cache payloads that the persisted Shelf no longer references to the macOS
+    /// Trash, except the paths that predate this session. Returns how many left the cache.
     pub fn retain_cached_paths(paths: &[PathBuf], protected: &[PathBuf]) -> usize {
-        cache().retain_only_except(paths, protected)
+        cache().retain_only_except(paths, protected, &crate::trash::MacPayloadTrash)
     }
 
     /// Top-level cache payload files that already exist before this session starts.
@@ -262,10 +262,11 @@ mod imp {
     /// dimension and pixel bounds, and writes a content-addressed file so pasting the same
     /// image twice stages one copy. TIFF-only clipboards are converted to PNG on this worker
     /// thread first, so every pasted image is stored, thumbnailed and dragged out as `.png`.
-    /// `display_name` is the human title the Shelf shows instead of the cache hash. `sink`
-    /// receives [`PlatformEvent::ShelfImagePasted`] or [`PlatformEvent::DropPayloadRejected`]
-    /// on the worker thread, exactly like the drop destination's sink. No thread is created
-    /// until the user pastes an image.
+    /// `display_name` is the human title the Shelf shows instead of the cache hash; it is also
+    /// the name the Trash shows if the copy is later removed. `sink` receives
+    /// [`PlatformEvent::ShelfImagePasted`] or [`PlatformEvent::DropPayloadRejected`] on the
+    /// worker thread, exactly like the drop destination's sink. No thread is created until the
+    /// user pastes an image.
     pub fn materialize_pasted_image(
         data: Vec<u8>,
         display_name: String,
@@ -277,7 +278,7 @@ mod imp {
             .spawn(move || {
                 let result = crate::pasteboard::image_bytes_as_png(data).and_then(|png| {
                     cache().materialize_image_content_addressed(
-                        "Pasted Image",
+                        &display_name,
                         &png,
                         DropCacheRetention::Retained,
                     )

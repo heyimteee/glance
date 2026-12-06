@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::data_root::DataRoot;
+use crate::diag::{self, Level};
 use crate::shelf::{format_byte_size, normalize_path};
 
 static CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -341,6 +342,60 @@ pub enum DropCacheRetention {
     Transient,
 }
 
+/// The platform's recoverable Trash for Glance-owned payloads (spec #88 decision 9).
+///
+/// Removing a pasted image, a received file promise, or the oldest item evicted by the Shelf cap
+/// must not destroy the user's only copy. The Drop Cache hands unreferenced payloads to this
+/// seam instead of unlinking them. The product adapter is macOS `NSFileManager`; core tests use
+/// a recording fake, so no test ever touches a real Trash.
+pub trait PayloadTrash {
+    /// Moves `path` to the user's Trash under `friendly_name` (a human file name such as
+    /// `Screenshot.png` or `Quarterly Report.pdf`, never a content hash).
+    ///
+    /// On `Ok`, `path` must no longer exist and the payload must be recoverable by the user. On
+    /// `Err`, the implementation must leave the payload in place so a later collection retries;
+    /// it is never deleted as a fallback.
+    fn trash(&self, path: &Path, friendly_name: &str) -> Result<(), TrashError>;
+}
+
+/// Why a [`PayloadTrash`] could not move a payload.
+///
+/// `detail` can contain an absolute path or a file name, so it is diagnostic-only and is never
+/// written to the log; [`TrashError::kind`] and [`TrashError::code`] are the stable fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrashError {
+    /// Stable category for the log (`appkit`, `io`, `test`).
+    pub kind: &'static str,
+    /// Platform error code when the OS supplied one.
+    pub code: Option<i64>,
+    /// Human detail for developers; never logged.
+    pub detail: String,
+}
+
+impl TrashError {
+    pub fn new(kind: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            code: None,
+            detail: detail.into(),
+        }
+    }
+
+    pub fn with_code(kind: &'static str, code: i64, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            code: Some(code),
+            detail: detail.into(),
+        }
+    }
+}
+
+impl fmt::Display for TrashError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.kind, self.detail)
+    }
+}
+
 /// Disk bounds for the app-owned drop cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DropCacheLimits {
@@ -365,6 +420,8 @@ struct DropCacheEntry {
     bytes: usize,
     retention: DropCacheRetention,
     share_pending: bool,
+    /// Human title used if this payload is ever sent to the Trash.
+    friendly_name: String,
 }
 
 /// Bounded, app-owned cache for promised files and pasteboard images.
@@ -436,6 +493,7 @@ impl DropCache {
             bytes: data.len(),
             retention,
             share_pending: false,
+            friendly_name: name,
         });
         Ok(path)
     }
@@ -467,10 +525,10 @@ impl DropCache {
         self.prepare()?;
 
         let digest = content_digest(data);
-        let name = sanitize_file_name(
-            &format!("{name_hint} {digest:016x}"),
-            probe.format.extension(),
-        );
+        let extension = probe.format.extension();
+        let name = sanitize_file_name(&format!("{name_hint} {digest:016x}"), extension);
+        // The Trash keeps the human title; the content hash exists only to dedupe the cache.
+        let friendly_name = sanitize_file_name(name_hint, extension);
         let path = self.root.join(name);
 
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.path == path) {
@@ -478,6 +536,7 @@ impl DropCache {
             if retention == DropCacheRetention::Retained {
                 entry.retention = DropCacheRetention::Retained;
                 entry.share_pending = false;
+                entry.friendly_name = friendly_name;
             }
             return Ok(path);
         }
@@ -494,6 +553,7 @@ impl DropCache {
             bytes: data.len(),
             retention,
             share_pending: false,
+            friendly_name,
         });
         Ok(path)
     }
@@ -527,6 +587,7 @@ impl DropCache {
             bytes,
             retention,
             share_pending: false,
+            friendly_name: name,
         });
         Ok(path)
     }
@@ -557,27 +618,29 @@ impl DropCache {
         self.release_where(|entry| entry.retention == DropCacheRetention::Transient)
     }
 
-    /// Deletes retained cache files that no longer appear in the persisted Shelf.
+    /// Sends retained cache payloads that are no longer referenced by the persisted Shelf to the
+    /// user's Trash.
     ///
-    /// Paths outside this cache are ignored, and entries backing an active share are kept.
-    pub fn retain_only(&mut self, keep: &[PathBuf]) -> usize {
-        self.retain_only_except(keep, &[])
-    }
-
-    /// [`DropCache::retain_only`] that never deletes a payload in `protected`.
-    ///
-    /// A session that did not load a valid shelf file passes the cache files that existed at
-    /// startup here, so a later save can still collect its own new payloads without touching
-    /// the previous session's only copies.
-    pub fn retain_only_except(&mut self, keep: &[PathBuf], protected: &[PathBuf]) -> usize {
+    /// Paths outside this cache are ignored, entries backing an active share are kept, and a
+    /// payload whose trash operation fails stays in the cache for a later retry (it is never
+    /// unlinked as a fallback). Returns how many payloads left the cache.
+    pub fn retain_only_except(
+        &mut self,
+        keep: &[PathBuf],
+        protected: &[PathBuf],
+        trash: &dyn PayloadTrash,
+    ) -> usize {
         let keep: HashSet<PathBuf> = keep.iter().map(|path| path_key(path)).collect();
         let protected: HashSet<PathBuf> = protected.iter().map(|path| path_key(path)).collect();
-        self.release_where(|entry| {
-            entry.retention == DropCacheRetention::Retained
-                && !entry.share_pending
-                && !keep.contains(&path_key(&entry.path))
-                && !protected.contains(&path_key(&entry.path))
-        })
+        self.trash_where(
+            |entry| {
+                entry.retention == DropCacheRetention::Retained
+                    && !entry.share_pending
+                    && !keep.contains(&path_key(&entry.path))
+                    && !protected.contains(&path_key(&entry.path))
+            },
+            trash,
+        )
     }
 
     /// Removes one entry by path (partial promise batches and explicit cleanup).
@@ -650,6 +713,54 @@ impl DropCache {
         removed
     }
 
+    /// Removes matching entries only after the Trash accepted them.
+    ///
+    /// A failed trash operation logs `shelf.trash_failed` and leaves the entry (and its file) in
+    /// place, so the next collection retries instead of destroying the only copy.
+    fn trash_where(
+        &mut self,
+        predicate: impl Fn(&DropCacheEntry) -> bool,
+        trash: &dyn PayloadTrash,
+    ) -> usize {
+        let mut removed = 0;
+        let mut index = 0;
+        while index < self.entries.len() {
+            if !predicate(&self.entries[index]) {
+                index += 1;
+                continue;
+            }
+            let (path, friendly_name) = {
+                let entry = &self.entries[index];
+                (entry.path.clone(), entry.friendly_name.clone())
+            };
+            if !path.exists() {
+                // The payload is already gone (a partial batch, or the user emptied the cache).
+                self.entries.remove(index);
+                removed += 1;
+                continue;
+            }
+            match trash.trash(&path, &friendly_name) {
+                Ok(()) => {
+                    self.entries.remove(index);
+                    removed += 1;
+                }
+                Err(error) => {
+                    let mut event =
+                        diag::event(Level::Warn, "shelf.trash_failed").field("kind", error.kind);
+                    if let Some(code) = error.code {
+                        event = event.field("code", code);
+                    }
+                    event
+                        .private("path", path.display().to_string())
+                        .private("friendly_name", friendly_name)
+                        .emit();
+                    index += 1;
+                }
+            }
+        }
+        removed
+    }
+
     fn remove_index(&mut self, index: usize) {
         if index >= self.entries.len() {
             return;
@@ -702,6 +813,7 @@ impl DropCache {
 
         struct Existing {
             path: PathBuf,
+            name: String,
             bytes: usize,
             modified: std::time::SystemTime,
         }
@@ -729,6 +841,7 @@ impl DropCache {
             let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
             existing.push(Existing {
                 path,
+                name: name.into_owned(),
                 bytes: usize::try_from(meta.len()).unwrap_or(usize::MAX),
                 modified,
             });
@@ -750,6 +863,7 @@ impl DropCache {
                 bytes: entry.bytes,
                 retention: DropCacheRetention::Retained,
                 share_pending: false,
+                friendly_name: friendly_name_from_cache_file(&entry.name),
             });
         }
         Ok(())
@@ -814,6 +928,46 @@ pub fn sanitize_file_name(name_hint: &str, extension: &str) -> String {
 
 fn path_key(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| normalize_path(path))
+}
+
+/// The human name hidden inside a cache file name.
+///
+/// Sequential payloads carry a `NNNN-` cache prefix (`0002-Quarterly Report.pdf`) and
+/// content-addressed images carry a 16-hex digest before the extension
+/// (`Screenshot 0123456789abcdef.png`). Both are cache bookkeeping; the Trash shows the name the
+/// user saw. A payload created by this process stores its friendly name directly, so this is
+/// only the adoption path for files left by an earlier session.
+fn friendly_name_from_cache_file(cache_name: &str) -> String {
+    let file_name = Path::new(cache_name)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(cache_name);
+    let without_sequence = match file_name.split_once('-') {
+        Some((prefix, rest))
+            if !prefix.is_empty() && prefix.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            rest
+        }
+        _ => file_name,
+    };
+    let path = Path::new(without_sequence);
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("");
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    if let Some((base, digest)) = stem.rsplit_once(' ')
+        && !base.is_empty()
+        && digest.len() == 16
+        && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return match extension {
+            Some(extension) => format!("{base}.{extension}"),
+            None => base.to_owned(),
+        };
+    }
+    without_sequence.to_owned()
 }
 
 /// Stable content key for a materialized image (FNV-1a 64). This only has to avoid accidental
