@@ -179,6 +179,24 @@ static BOOL vp_command(NSString *line, NSDictionary **result) {
         }
         out[@"result"] = @{ @"window": @([tokens[1] longLongValue]),
                             @"key": @(window.isKeyWindow) };
+    } else if ([verb isEqualToString:@"settings-resize"] && tokens.count >= 3) {
+        // Harness-only stand-in for a user dragging the Settings edge: resize the live native
+        // window so a scenario can prove the product keeps that size across `reopen()`.
+        NSWindow *settings = nil;
+        for (NSWindow *window in NSApp.windows) {
+            if ([NSStringFromClass(window.class) containsString:@"Settings"]) {
+                settings = window;
+                break;
+            }
+        }
+        if (settings) {
+            NSRect frame = settings.frame;
+            frame.size = NSMakeSize([tokens[1] doubleValue], [tokens[2] doubleValue]);
+            [settings setFrame:frame display:YES];
+        }
+        out[@"result"] = @{ @"found": @(settings != nil),
+                            @"width": @(settings ? settings.frame.size.width : 0),
+                            @"height": @(settings ? settings.frame.size.height : 0) };
     } else if ([verb isEqualToString:@"hide"] && tokens.count >= 2) {
         vp_hidden_set_enabled([tokens[1] isEqualToString:@"on"]);
         out[@"result"] = @{ @"hidden": @(vp_hidden_enabled()) };

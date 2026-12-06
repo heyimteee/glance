@@ -990,7 +990,7 @@ fn reg_145_reopen_never_resets_a_user_resized_settings_window() {
         .expect("show body");
     assert!(
         show.contains("if !self.ivars().first_show.get()")
-            && show.contains("window.setContentSize(NSSize::new(WINDOW_MIN_W, WINDOW_MIN_H))"),
+            && show.contains("window.setContentSize(NSSize::new(WINDOW_MIN_W, WINDOW_DEFAULT_H))"),
         "show must pin the designed size only on the first show: {show}"
     );
     let reopen = window

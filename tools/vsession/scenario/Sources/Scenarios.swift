@@ -37,6 +37,7 @@ let scenarioPaths: [String: Set<ScenarioPath>] = [
     "menu-settings": [.statusItemPress, .routedMenuItemClick],
     "settings-close-focus": [.notchHover, .notchGearClick],
     "settings-scroll": [.notchHover, .notchGearClick, .settingsScroll],
+    "settings-size": [.notchHover, .notchGearClick],
     "cursor-authority": [],
     "shelf-hotkey": [.notchHover, .shelfPasteHotkey],
     "activation": [.notchHover, .notchGearClick, .activationRequest],
@@ -503,32 +504,25 @@ final class VSRunner {
         (command("ax-dump")["result"] as? [[String: Any]]) ?? []
     }
 
-    /// The Memory & Performance sidebar row, restricted to the Settings window geometry. The
-    /// Memory pane overflows at the default 720×500 size; the page shell receives the wheel.
-    func settingsMemoryPoint() -> CGPoint? {
-        for entry in inProcessAX() {
-            guard (entry["role"] as? String) == "AXStaticText",
-                  ((entry["title"] as? String) ?? "").contains("Memory & Performance"),
-                  let frame = entry["frame"] as? [NSNumber], frame.count == 4,
-                  frame[0].doubleValue < 720, frame[1].doubleValue > 600 else { continue }
-            return CGPoint(x: frame[0].doubleValue + frame[2].doubleValue / 2,
-                           y: frame[1].doubleValue + frame[3].doubleValue / 2)
-        }
-        return nil
-    }
-
     /// The page-shell scroll view that receives the routed wheel event, from the dylib's
     /// in-process view walk. It is the first page scroll with overflow; the sidebar and the
     /// larger cached content pane are not the routed target.
     func settingsPageScroll() -> (y: Double, maxY: Double)? {
+        guard let shell = settingsPageShell(),
+              let y = (shell["offset_y"] as? NSNumber)?.doubleValue,
+              let maxY = (shell["max_y"] as? NSNumber)?.doubleValue, maxY > 0 else { return nil }
+        return (y, maxY)
+    }
+
+    /// The page shell even when the page fits (max_y == 0). At the 720×620 default the general
+    /// page is 559 pt in a 564 pt clip, so a correct build has a page shell but no page scroll;
+    /// the scroll scenario must be able to prove that instead of treating it as a setup failure.
+    func settingsPageShell() -> [String: Any]? {
         let entries = (command("scroll-state")["result"] as? [[String: Any]]) ?? []
-        for entry in entries {
-            guard let x = (entry["x"] as? NSNumber)?.doubleValue, x > 240,
-                  let y = (entry["offset_y"] as? NSNumber)?.doubleValue,
-                  let maxY = (entry["max_y"] as? NSNumber)?.doubleValue, maxY > 0 else { continue }
-            return (y, maxY)
+        return entries.first {
+            (($0["x"] as? NSNumber)?.doubleValue ?? 0) > 240 &&
+            ($0["max_y"] as? NSNumber) != nil
         }
-        return nil
     }
 
     func privatePaste(_ text: String) -> [String: Any] {
@@ -608,6 +602,41 @@ final class VSRunner {
         return numbers.count >= 4 ? numbers.map { NSNumber(value: $0) } : nil
     }
 
+    /// The last `settings.geometry` record from the product log. This is the same record the
+    /// shipped app writes; the scenario reads it through the session's temporary data root.
+    func lastGeometryRecord() -> String? {
+        let path = session.dataDir + "/Logs/Glance.log"
+        guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+        return text.split(separator: "\n")
+            .filter { $0.contains("code=settings.geometry") }
+            .last.map(String.init)
+    }
+
+    /// One `key=value` / `key="quoted value"` field from a diagnostic line.
+    func geometryField(_ record: String, _ key: String) -> String? {
+        guard let start = record.range(of: "\(key)=") else { return nil }
+        var rest = record[start.upperBound...]
+        if rest.first == "\"" {
+            rest = rest.dropFirst()
+            guard let end = rest.firstIndex(of: "\"") else { return nil }
+            return String(rest[..<end])
+        }
+        return String(rest.prefix { $0 != " " })
+    }
+
+    /// The quoted `page="<tab> ..."` fields for one page, split on spaces.
+    func geometryPageFields(_ record: String, tab: String) -> [String: String] {
+        guard let start = record.range(of: "page=\"\(tab) ") else { return [:] }
+        let rest = record[start.upperBound...]
+        guard let end = rest.firstIndex(of: "\"") else { return [:] }
+        var fields: [String: String] = [:]
+        for token in rest[..<end].split(separator: " ") {
+            let parts = token.split(separator: "=", maxSplits: 1)
+            if parts.count == 2 { fields[String(parts[0])] = String(parts[1]) }
+        }
+        return fields
+    }
+
     func toggleInfo() -> [String: Any] {
         (command("ax-find auto-switch")["result"] as? [String: Any]) ?? [:]
     }
@@ -682,11 +711,16 @@ func scenarioHiddenFlow(_ runner: VSRunner) {
                      ["before": before ?? "?", "after": after ?? "?", "config_before": beforeConfig,
                       "config_after": afterConfig ?? "?"])
 
-        // Wait for the final 720x500 placement; the staged Settings build starts smaller.
+        // Wait for the final placement; the staged Settings build starts smaller. Accept any
+        // designed height (the default grew from 500 to 620 in #92) so this scenario also runs
+        // against older builds; #92's own scenario asserts the current default.
+        var settled: [NSNumber] = []
         _ = runner.waitFor(2.0) {
-            let frame = runner.settingsWindowFrame()
-            return frame != nil && abs(frame![2].doubleValue - 720) < 2 &&
-                   abs(frame![3].doubleValue - 500) < 2
+            guard let frame = runner.settingsWindowFrame(), frame.count == 4 else { return false }
+            let stable = settled.count == 4 && frame == settled
+            settled = frame
+            return stable && abs(frame[2].doubleValue - 720) < 2
+                && frame[3].doubleValue >= 500
         }
         let focusState = runner.state()
         runner.check("sidebar_focus", (focusState["active"] as? Bool) == true &&
@@ -823,46 +857,61 @@ func scenarioShelfHotkey(_ runner: VSRunner) {
 }
 
 func scenarioSettingsScroll(_ runner: VSRunner) {
-    // Phase B: routed scroll through the real status-menu Settings path. The AX scroll bar is
-    // the observable: a sidebar scroll must not move the page, a page scroll must, and the
-    // page must return to the top. Positive + negative in one run.
+    // Phase B: routed scroll through the real Settings path. The page shell is the observable: a
+    // sidebar scroll must not move the page, a page scroll must, and the page must return to the
+    // top. At the 720×620 default every page fits (General 559 pt, Memory 448 pt in a 564 pt
+    // clip), so the correct positive result is "page shell present, not scrollable"; the REG-076
+    // canary keeps its old 500 pt default, still overflows, and must fail page_scroll_moves_page.
     let opened = runner.openSettingsViaGear()
     runner.check("setup_gear_opens_settings", opened,
                  ["windows": runner.windows().map { $0.object }])
     guard opened else {
-        for id in ["scroll_page_ready", "sidebar_scroll_keeps_page", "page_scroll_moves_page",
-                   "page_scroll_returns_to_top", "settings_still_open"] {
+        for id in ["scroll_page_ready", "page_fits_at_default_size", "sidebar_scroll_keeps_page",
+                   "page_scroll_moves_page", "page_scroll_returns_to_top", "settings_still_open"] {
             runner.check(id, false, ["reason": "settings_not_open"])
         }
         return
     }
 
-    // Settings is staged and then moves to the bottom-left. Wait for the final placement, then
-    // use the AX row when it is exposed; the fixed row point is the measured 720×500 fallback.
+    // The Settings window is staged. Wait for the final placement and the active page's scroll
+    // shell; the fallback row point uses the measured header offset.
     let settings = runner.settingsWindowFrame()
-    let top = settings.map { screenPointSize().height - ($0[1].doubleValue + $0[3].doubleValue) } ?? 669
-    let memoryPoint = runner.settingsMemoryPoint() ?? CGPoint(x: 111, y: top + 63)
-    var before = runner.settingsPageScroll()
-    var ready = false
-    for _ in 0..<4 {
-        _ = try? runner.driver.click(memoryPoint, steps: 4, right: false, clicks: 1)
-        ready = runner.waitFor(1.5) {
-            runner.settingsPageScroll().map { $0.maxY > 50 } == true
-        }
-        before = runner.settingsPageScroll()
-        if ready, before != nil { break }
-        runner.sleep(0.25)
-    }
-    runner.check("scroll_page_ready", ready && before != nil,
-                 ["offset": before?.y ?? "?", "max_y": before?.maxY ?? "?",
-                  "memory_row": runner.settingsMemoryPoint() != nil,
+    let top = settings.map { screenPointSize().height - ($0[1].doubleValue + $0[3].doubleValue) } ?? 549
+    _ = runner.waitFor(2.0) { runner.settingsPageShell() != nil }
+    let shell = runner.settingsPageShell()
+    let pageMaxY = (shell?["max_y"] as? NSNumber)?.doubleValue ?? -1
+    let pageOffset = (shell?["offset_y"] as? NSNumber)?.doubleValue ?? -1
+    runner.check("scroll_page_ready", shell != nil,
+                 ["offset": pageOffset, "max_y": pageMaxY,
                   "window": runner.settingsWindowFrame() ?? []])
 
-    guard let before else {
+    guard let shell else {
         runner.scrollSettingsPage(dy: -20, at: CGPoint(x: 250, y: top + 181))
+        runner.check("page_fits_at_default_size", false, ["reason": "no page scroll view"])
         runner.check("sidebar_scroll_keeps_page", false, ["reason": "no page scroll view"])
         runner.check("page_scroll_moves_page", false, ["reason": "no page scroll view"])
         runner.check("page_scroll_returns_to_top", false, ["reason": "no page scroll view"])
+        runner.check("settings_still_open", runner.settingsOpen(), [:])
+        _ = try? runner.driver.key(53, flags: [])
+        _ = runner.waitFor(2.0) { !runner.settingsOpen() }
+        return
+    }
+
+    if pageMaxY <= 0.5 {
+        // The page fits the window: there is no scroll range to move. Assert the shell really is
+        // complete (the document is no taller than the clip), then prove the wheel is inert.
+        let docHeight = (shell["doc_h"] as? NSNumber)?.doubleValue ?? -1
+        let clipHeight = (shell["clip_h"] as? NSNumber)?.doubleValue ?? -1
+        runner.check("page_fits_at_default_size", docHeight <= clipHeight + 0.5,
+                     ["doc_h": docHeight, "clip_h": clipHeight, "max_y": pageMaxY])
+        runner.scrollSettingsPage(dy: -20, at: CGPoint(x: 250, y: top + 181))
+        runner.sleep(0.35)
+        let after = runner.settingsPageShell()
+        let afterY = (after?["offset_y"] as? NSNumber)?.doubleValue ?? -1
+        runner.check("sidebar_scroll_keeps_page", after != nil && abs(afterY - pageOffset) < 1.0,
+                     ["before": pageOffset, "after": afterY])
+        runner.check("page_scroll_returns_to_top", after != nil && afterY < 1.0,
+                     ["after": afterY])
         runner.check("settings_still_open", runner.settingsOpen(), [:])
         _ = try? runner.driver.key(53, flags: [])
         _ = runner.waitFor(2.0) { !runner.settingsOpen() }
@@ -873,15 +922,15 @@ func scenarioSettingsScroll(_ runner: VSRunner) {
     runner.scrollSettingsPage(dy: -20, at: CGPoint(x: 100, y: top + 181))
     runner.sleep(0.35)
     let sidebar = runner.settingsPageScroll()
-    runner.check("sidebar_scroll_keeps_page", sidebar != nil && abs(sidebar!.y - before.y) < 1.0,
-                 ["before": before.y, "after": sidebar?.y ?? "?"])
+    runner.check("sidebar_scroll_keeps_page", sidebar != nil && abs(sidebar!.y - pageOffset) < 1.0,
+                 ["before": pageOffset, "after": sidebar?.y ?? "?"])
 
     // Positive: the page scroll bar advances, then returns to the top.
     runner.scrollSettingsPage(dy: -20, at: CGPoint(x: 250, y: top + 181))
     runner.sleep(0.35)
     let down = runner.settingsPageScroll()
-    runner.check("page_scroll_moves_page", down != nil && down!.y > before.y + 0.5,
-                 ["before": before.y, "after": down?.y ?? "?"])
+    runner.check("page_scroll_moves_page", down != nil && down!.y > pageOffset + 0.5,
+                 ["before": pageOffset, "after": down?.y ?? "?"])
 
     runner.scrollSettingsPage(dy: 20, at: CGPoint(x: 250, y: top + 181))
     runner.sleep(0.35)
@@ -890,6 +939,84 @@ func scenarioSettingsScroll(_ runner: VSRunner) {
                  ["after": up?.y ?? "?"])
 
     runner.check("settings_still_open", runner.settingsOpen(), [:])
+    _ = try? runner.driver.key(53, flags: [])
+    _ = runner.waitFor(2.0) { !runner.settingsOpen() }
+}
+
+func scenarioSettingsSize(_ runner: VSRunner) {
+    // The default height must show General without scrolling (720×620), and a size the user
+    // chose by resizing the window must survive the product's reopen() path.
+    let opened = runner.openSettingsViaGear()
+    runner.check("setup_gear_opens_settings", opened,
+                 ["windows": runner.windows().map { $0.object }])
+    guard opened else {
+        for id in ["default_size_is_720x620", "general_fits_without_scrolling",
+                   "user_resize_applied", "user_size_survives_reopen"] {
+            runner.check(id, false, ["reason": "settings_not_open"])
+        }
+        return
+    }
+
+    let defaultOK = runner.waitFor(3.0) {
+        guard let frame = runner.settingsWindowFrame(), frame.count == 4 else { return false }
+        return abs(frame[2].doubleValue - 720) < 2 && abs(frame[3].doubleValue - 620) < 2
+    }
+    runner.check("default_size_is_720x620", defaultOK,
+                 ["frame": runner.settingsWindowFrame() ?? []])
+
+    // Acceptance for #92, read from the shipped `settings.geometry` record: every General row is
+    // inside the document (rows=7/7), the document fits the pane the window's layout intends
+    // (`scroll_expected` height), and the only allowed violation is the known copied-scroll-frame
+    // defect (#106), which is recorded but ignored here by the ticket instruction.
+    let record = runner.lastGeometryRecord() ?? ""
+    let page = runner.geometryPageFields(record, tab: "general")
+    let contentH = Double(page["content_h"] ?? "") ?? -1
+    let rows = page["rows"] ?? "?"
+    let expectedScroll = runner.geometryField(record, "scroll_expected") ?? ""
+    let expectedClip = Double(expectedScroll.split(separator: "x").last ?? "") ?? -1
+    let violations = runner.geometryField(record, "violations") ?? "missing"
+    let onlyScrollFrame = !violations.isEmpty &&
+        violations.split(separator: ",").allSatisfy {
+            $0 == "scroll-frame" || $0.hasSuffix(":scroll-frame")
+        }
+    let fits = record.contains("active=general")
+        && rows == "7/7"
+        && contentH > 0
+        && expectedClip > 0
+        && contentH <= expectedClip + 0.5
+        && (violations.isEmpty || onlyScrollFrame)
+    runner.check("general_fits_without_scrolling", fits,
+                 ["content_h": contentH, "expected_clip_h": expectedClip, "rows": rows,
+                  "violations": violations, "record": record])
+
+    // Harness stand-in for the user's resize: the injected dylib sets the live window frame.
+    // This is the same native path a drag ends in (windowDidResize + geometry record).
+    let resize = runner.command("settings-resize 900 700")["result"] as? [String: Any] ?? [:]
+    runner.sleep(0.35)
+    let resizedFrame = runner.settingsWindowFrame() ?? []
+    let resized = (resize["found"] as? NSNumber)?.boolValue == true
+        && resizedFrame.count == 4
+        && abs(resizedFrame[2].doubleValue - 900) < 2
+        && abs(resizedFrame[3].doubleValue - 700) < 2
+    runner.check("user_resize_applied", resized,
+                 ["result": resize, "frame": resizedFrame])
+
+    // Reopen the window that already exists: resign the virtual app so hover is allowed again,
+    // then gear-click the same Settings entry. open_or_focus takes reopen(); show() must not
+    // restore the default size on a non-first show.
+    _ = runner.command("resign")
+    runner.sleep(0.25)
+    _ = try? runner.driver.move(to: CGPoint(x: 900, y: 600), steps: 8)
+    _ = runner.waitFor(3.0) { !runner.expanded() }
+    let reopened = runner.openSettingsViaGear()
+    runner.sleep(0.5)
+    let after = runner.settingsWindowFrame() ?? []
+    let preserved = reopened && after.count == 4
+        && abs(after[2].doubleValue - 900) < 2
+        && abs(after[3].doubleValue - 700) < 2
+    runner.check("user_size_survives_reopen", preserved,
+                 ["reopened": reopened, "frame": after])
+
     _ = try? runner.driver.key(53, flags: [])
     _ = runner.waitFor(2.0) { !runner.settingsOpen() }
 }
@@ -1060,6 +1187,7 @@ func scenarioNamed(_ name: String, _ runner: VSRunner) -> Bool {
     case "menu-settings": scenarioMenuSettings(runner)
     case "settings-close-focus": scenarioSettingsCloseFocus(runner)
     case "settings-scroll": scenarioSettingsScroll(runner)
+    case "settings-size": scenarioSettingsSize(runner)
     case "shelf-hotkey": scenarioShelfHotkey(runner)
     case "activation": scenarioActivation(runner)
     case "preflight": scenarioPreflight(runner)

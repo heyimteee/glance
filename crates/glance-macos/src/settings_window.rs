@@ -61,6 +61,11 @@ use theme::RgbColor;
 const SIDEBAR_WIDTH: f64 = 222.0;
 const WINDOW_MIN_W: f64 = 720.0;
 const WINDOW_MIN_H: f64 = 500.0;
+/// The designed content height. The General page's document is ~559 pt at the default width
+/// (audit 01 §9 Q1), and the pane clip is 56 pt shorter than the content view, so 620 is the
+/// smallest round height that shows every General row without scrolling. The minimum stays 500:
+/// a user may still shrink the window and scroll.
+const WINDOW_DEFAULT_H: f64 = 620.0;
 const WINDOW_MAX: f64 = 2000.0;
 
 /// Cards above the fold made display-ready before a switch. Lower cards are unhidden after the
@@ -1966,16 +1971,16 @@ impl SettingsWindowController {
         let content = views::Panel::new(mtm, views::PanelStyle::Canvas);
         content.setFrame(NSRect::new(
             NSPoint::ZERO,
-            NSSize::new(WINDOW_MIN_W, WINDOW_MIN_H),
+            NSSize::new(WINDOW_MIN_W, WINDOW_DEFAULT_H),
         ));
         sidebar.setFrame(NSRect::new(
             NSPoint::ZERO,
-            NSSize::new(SIDEBAR_WIDTH, WINDOW_MIN_H),
+            NSSize::new(SIDEBAR_WIDTH, WINDOW_DEFAULT_H),
         ));
         sidebar.setAutoresizingMask(objc2_app_kit::NSAutoresizingMaskOptions::ViewHeightSizable);
         detail.setFrame(NSRect::new(
             NSPoint::new(SIDEBAR_WIDTH, 0.0),
-            NSSize::new(WINDOW_MIN_W - SIDEBAR_WIDTH, WINDOW_MIN_H),
+            NSSize::new(WINDOW_MIN_W - SIDEBAR_WIDTH, WINDOW_DEFAULT_H),
         ));
         detail.setAutoresizingMask(
             objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable
@@ -1991,7 +1996,7 @@ impl SettingsWindowController {
         let sidebar_edge = views::Panel::new(mtm, views::PanelStyle::Hairline);
         sidebar_edge.setFrame(NSRect::new(
             NSPoint::new(SIDEBAR_WIDTH - 1.0, 0.0),
-            NSSize::new(1.0, WINDOW_MIN_H),
+            NSSize::new(1.0, WINDOW_DEFAULT_H),
         ));
         sidebar_edge.setAutoresizingMask(
             objc2_app_kit::NSAutoresizingMaskOptions::ViewMinXMargin
@@ -2001,7 +2006,7 @@ impl SettingsWindowController {
         content.addSubview(&detail);
         content.setWantsLayer(false);
         window.setContentView(Some(&content));
-        window.setContentSize(NSSize::new(WINDOW_MIN_W, WINDOW_MIN_H));
+        window.setContentSize(NSSize::new(WINDOW_MIN_W, WINDOW_DEFAULT_H));
         {
             let frame = window.frame();
             window.setFrameOrigin(initial_settings_origin(mtm, frame.size));
@@ -3488,7 +3493,7 @@ impl SettingsWindowController {
         // height; pin the designed size immediately before ordering front. Only the first
         // show does this: `reopen` must preserve a size the user chose by dragging the edge.
         if !self.ivars().first_show.get() {
-            window.setContentSize(NSSize::new(WINDOW_MIN_W, WINDOW_MIN_H));
+            window.setContentSize(NSSize::new(WINDOW_MIN_W, WINDOW_DEFAULT_H));
         }
         self.ivars().activation_done.set(false);
         if focused {
@@ -4095,7 +4100,7 @@ fn make_settings_window(mtm: MainThreadMarker) -> Retained<views::SettingsWindow
     }
     let window = views::SettingsWindow::new(
         mtm,
-        NSRect::new(NSPoint::ZERO, NSSize::new(WINDOW_MIN_W, WINDOW_MIN_H)),
+        NSRect::new(NSPoint::ZERO, NSSize::new(WINDOW_MIN_W, WINDOW_DEFAULT_H)),
         style,
     );
     if nonactivating {

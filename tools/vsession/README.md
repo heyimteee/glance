@@ -17,7 +17,7 @@ either the recorded measurement or a new measurement noted in `docs/`/the sessio
 | `dylib/tests/test_route.c` | Fixtures for every measured routing rule |
 | `dylib/include/vp_*.h` | Module headers; `vp_route.h` is the pure contract |
 | `ctl/` | `vsessionctl` Swift CLI: start/stop/input/route/cmd/capture/menu/observers |
-| `scenario/` | Typed scenario runner: hidden-flow, reg027, reg076, menu-settings, settings-scroll, shelf-hotkey, activation, preflight, chain |
+| `scenario/` | Typed scenario runner: hidden-flow, reg027, reg076, menu-settings, settings-scroll, settings-size, shelf-hotkey, activation, preflight, chain |
 | `canaries/activation/` | REG-155 scratch canary builder (old cooperative activation pattern) |
 | `docs/PRIVATE_APIS.md` | Every SkyLight symbol, private selector, measured encoding, ivar, tag note, wallpaper assumption |
 | `docs/ACTIVATION.md` | macOS 14+ cooperative activation sources and the exact virtual-focus model |
@@ -205,7 +205,9 @@ change without HID input, or any test-build/peer activation, fails. Visible/real
 auto-started or queued on HIDIdleTime.
 
 Phase B: `settings-scroll` (fixed 9/9 ×3; REG-076 canary 8/9 ×3) routes a wheel to the page
-shell and reads the real `NSScrollView` offset; `shelf-hotkey` (fixed 8/8 ×3; leak 7/8,
+shell and reads the real `NSScrollView` offset; after #92 the 720×620 default fits General, so the
+fixed build also proves the shell has no scroll range. `settings-size` proves the default size and
+that a user resize survives `reopen()`. `shelf-hotkey` (fixed 8/8 ×3; leak 7/8,
 not-registered 6/8 ×3) interposes Carbon `RegisterEventHotKey` and stages a private pasteboard
 item, never sending a real ⌘V. The release gate always runs the hidden gate + 10-chain soak-lite;
 `--final` also runs the away bundle (visible + real-cursor), including the repo-owned peer

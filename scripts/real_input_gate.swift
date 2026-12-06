@@ -986,14 +986,14 @@ print("REAL user_textedit_pids=\(userTextEditPIDs) windows=\(windowSummary(userT
 baselineFrontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
 print("REAL baseline_front_pid=\(baselineFrontPID ?? 0)")
 userWindowsAtStart = allUserWindowMap()
-guard let settingsTop = freeOrigin(size: CGSize(width: 720, height: 500)),
+guard let settingsTop = freeOrigin(size: CGSize(width: 720, height: 620)),
       let peerTop = freeOrigin(size: CGSize(width: 800, height: 560),
-                               avoid: [CGRect(origin: settingsTop, size: CGSize(width: 720, height: 500))]) else {
+                               avoid: [CGRect(origin: settingsTop, size: CGSize(width: 720, height: 620))]) else {
     print("REAL ABORT no_free_region ws_grid")
     restore()
     exit(6)
 }
-settingsOrigin = CGPoint(x: settingsTop.x, y: screenHeight - (settingsTop.y + 500))
+settingsOrigin = CGPoint(x: settingsTop.x, y: screenHeight - (settingsTop.y + 620))
 peerOrigin = CGPoint(x: peerTop.x, y: screenHeight - (peerTop.y + 560))
 print("REAL placement settings=\(settingsOrigin!) peer=\(peerOrigin!)")
 for stale in NSRunningApplication.runningApplications(withBundleIdentifier: peerBundle) {
@@ -1250,9 +1250,9 @@ for run in 0..<runs {
     if popupOK { passPopup += 1 }
     hashBefore = hashAfterPopup
 
-    // The motion controls sit at the bottom of the General page and are clipped at this
-    // window height; at y=66 the click landed on the page edge and no action was sent.
-    // Scroll them into view and re-read the live rects before clicking.
+    // The motion controls sat at the bottom of the General page and were clipped at the old
+    // 500 pt default; a smaller window can still clip them. Scroll them into view and re-read
+    // the live rects before clicking.
     var speedTargets = parseTargets(read(targetsPath))
     for _ in 0..<3 {
         guard let rect = speedTargets.controls["motion-speed"], rect.minY < 140 else { break }
