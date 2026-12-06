@@ -2682,9 +2682,9 @@ impl SettingsWindowController {
                 }
                 gate::trace_mark("attach_unhide_begin");
                 scroll.setHidden(false);
-                // A pane warmed in its build turn already has its document at the pane width.
-                // If that layout raced with the window's first pass, do it now; this is the
-                // same one layout owner, not a second geometry copy.
+                // A pane laid out in its build turn already has its document at the pane
+                // width. If that layout raced with the window's first pass, do it now; this is
+                // the same one layout owner, not a second geometry copy.
                 let clip_width = scroll.contentView().frame().size.width;
                 let document_width = ui.pages[index]
                     .as_ref()
@@ -2708,8 +2708,8 @@ impl SettingsWindowController {
         }
     }
 
-    /// Applies a cheap light sample to the hidden Memory pane during pre-display so the first
-    /// switch shows already-rendered values and does not invalidate the pane.
+    /// Applies a cheap light sample when the hidden Memory pane is built so the first switch
+    /// shows current values and does not invalidate the pane.
     fn prewarm_memory_values(&self) {
         let light = self
             .ivars()
