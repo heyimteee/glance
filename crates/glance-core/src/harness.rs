@@ -17,7 +17,7 @@ use crate::platform::SettingsTab;
 use crate::settings_geometry::{GeometryViolationKind, SettingsGeometry};
 
 /// Bumped whenever the wire shape changes. The gate record binds to this value.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// One harness request.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
