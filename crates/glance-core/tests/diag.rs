@@ -105,7 +105,7 @@ fn personal_values_are_hashed_by_default_and_stable() {
         })
         .collect();
     assert!(
-        titles[0].starts_with("h:") && titles[0].len() == 10,
+        titles[0].starts_with("h:") && titles[0].len() == 14,
         "{titles:?}"
     );
     assert_eq!(titles[0], titles[1], "same value, same hash");
@@ -225,25 +225,39 @@ fn a_full_queue_drops_events_without_blocking_and_reports_the_count() {
     assert_eq!(kept + dropped, total, "every event is written or counted");
 }
 
+// REG-194: see docs/regressions.md
 #[test]
-fn a_runaway_session_stops_at_its_cap_and_keeps_the_early_lines() {
+fn a_runaway_session_stops_at_its_byte_cap_and_keeps_the_early_lines() {
     let dir = TempDir::new("cap");
     let mut config = Config::new(dir.log());
-    config.max_lines_per_session = 5;
+    config.max_file_bytes = 64 * 1024;
+    config.max_bytes_per_session = 200;
     let logger = Logger::start(config).expect("start logger");
 
     for n in 0..50 {
         logger.emit(event(Level::Info, "loop.line").field("n", n));
-        flushed(&logger);
     }
+    flushed(&logger);
 
     let written = event_lines(&dir.log());
     let kept: Vec<&String> = written
         .iter()
         .filter(|line| line.contains("code=loop.line"))
         .collect();
-    assert_eq!(kept.len(), 5, "{written:?}");
-    assert!(kept[0].ends_with(" n=0"), "the earliest lines survive");
+    assert!(!kept.is_empty(), "{written:?}");
+    assert!(
+        kept.len() < 50,
+        "the session cap stops the loop: {written:?}"
+    );
+    assert!(
+        kept[0].ends_with(" n=0"),
+        "the earliest lines survive: {written:?}"
+    );
+    let kept_bytes: usize = kept.iter().map(|line| line.len() + 1).sum();
+    assert!(
+        kept_bytes <= 200 + glance_core::diag::MAX_LINE_BYTES,
+        "accepted lines stay near the byte cap: {kept_bytes}"
+    );
     let caps = written
         .iter()
         .filter(|line| line.contains("code=diag.cap_reached"))
@@ -290,6 +304,141 @@ fn each_session_starts_with_a_header_naming_the_process() {
         "header comes first"
     );
     assert!(headers[0].contains(&format!(" pid={}", std::process::id())));
+}
+
+// REG-194: see docs/regressions.md
+#[cfg(unix)]
+#[test]
+fn hashes_are_keyed_per_install_and_the_key_never_enters_the_log() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let hash_in = |dir: &TempDir| -> String {
+        let logger = Logger::start(Config::new(dir.log())).expect("start logger");
+        logger.emit(event(Level::Info, "media.selected").private("title", "Secret Song"));
+        flushed(&logger);
+        event_lines(&dir.log())[0]
+            .split(" title=")
+            .nth(1)
+            .expect("title field")
+            .to_owned()
+    };
+
+    let first_install = TempDir::new("hash-first");
+    let other_install = TempDir::new("hash-other");
+    let first_hash = hash_in(&first_install);
+    let later_hash = hash_in(&first_install);
+    let other_hash = hash_in(&other_install);
+
+    assert_eq!(
+        first_hash, later_hash,
+        "the same install keeps its hash across sessions"
+    );
+    assert_ne!(
+        first_hash, other_hash,
+        "a different install must not produce the same hash"
+    );
+    assert_eq!(first_hash.len(), 14, "h: plus 12 hex: {first_hash}");
+    assert!(first_hash.starts_with("h:"), "{first_hash}");
+    assert!(
+        first_hash[2..].bytes().all(|b| b.is_ascii_hexdigit()),
+        "{first_hash}"
+    );
+
+    let key_path = first_install.0.join(".diag-key");
+    let key = fs::read_to_string(&key_path).expect("key file next to the log");
+    let key_mode = fs::metadata(&key_path)
+        .expect("key metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(key_mode, 0o600, "the key is owner-only");
+    assert_eq!(key.trim().len(), 32, "128-bit hex key: {key}");
+    let log = fs::read_to_string(first_install.log()).expect("read log");
+    assert!(
+        !log.contains(key.trim()),
+        "the key must never enter the log"
+    );
+}
+
+// REG-194: see docs/regressions.md
+// REG-194: see docs/regressions.md
+#[cfg(unix)]
+#[test]
+fn startup_rotation_tightens_the_old_log_and_the_logs_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = |path: &Path| {
+        fs::metadata(path)
+            .unwrap_or_else(|_| panic!("metadata for {}", path.display()))
+            .permissions()
+            .mode()
+            & 0o777
+    };
+
+    let dir = TempDir::new("mode-startup");
+    let logs = dir.0.join("Logs");
+    fs::create_dir_all(&logs).expect("old Logs directory");
+    fs::set_permissions(&logs, fs::Permissions::from_mode(0o755)).expect("chmod Logs");
+    let log_path = logs.join("Glance.log");
+    fs::write(&log_path, "t=1 lvl=info code=old.line\n".repeat(40)).expect("seed old log");
+    fs::set_permissions(&log_path, fs::Permissions::from_mode(0o644)).expect("chmod old log");
+
+    let mut config = Config::new(&log_path);
+    config.max_file_bytes = 512;
+    let logger = Logger::start(config).expect("start logger");
+    flushed(&logger);
+
+    assert_eq!(mode(&log_path), 0o600, "the new log is owner-only");
+    assert_eq!(
+        mode(&logs.join("Glance.log.1")),
+        0o600,
+        "the rotated log was tightened before the rename"
+    );
+    assert_eq!(mode(&logs), 0o700, "the Logs directory is owner-only");
+    drop(logger);
+
+    // A fresh install creates the directory owner-only too.
+    fs::remove_dir_all(&logs).expect("remove old Logs");
+    let logger = Logger::start(Config::new(&log_path)).expect("start logger");
+    flushed(&logger);
+    assert_eq!(mode(&logs), 0o700, "a created Logs directory is owner-only");
+    assert_eq!(mode(&log_path), 0o600);
+}
+
+#[test]
+fn an_oversized_value_renders_one_bounded_utf8_line_per_file() {
+    let dir = TempDir::new("line-cap");
+    let mut config = Config::new(dir.log());
+    config.max_file_bytes = 512;
+    let logger = Logger::start(config).expect("start logger");
+
+    // Multi-byte characters prove the cut lands on a UTF-8 boundary.
+    let huge = "é".repeat(512 * 1024);
+    for _ in 0..2 {
+        logger.emit(event(Level::Info, "big.line").field("value", &huge));
+    }
+    flushed(&logger);
+
+    for path in [dir.log(), rotated(&dir)] {
+        let raw = fs::read_to_string(&path).expect("the log stays valid UTF-8");
+        for line in raw.lines() {
+            assert!(
+                line.len() <= glance_core::diag::MAX_LINE_BYTES,
+                "one line stays bounded ({} bytes)",
+                line.len()
+            );
+        }
+        assert!(
+            !raw.contains(&huge),
+            "the 1 MiB value is never written whole"
+        );
+    }
+    assert!(
+        fs::read_to_string(dir.log())
+            .expect("current log")
+            .contains(" truncated=true"),
+        "the cut is marked in the event"
+    );
 }
 
 #[test]

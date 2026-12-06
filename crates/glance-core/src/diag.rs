@@ -16,14 +16,26 @@
 //! With no logger started, every call is a no-op.
 
 use std::collections::VecDeque;
+use std::collections::hash_map::RandomState;
 use std::fmt::{Display, Write as _};
 use std::fs::{File, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Write};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Longest rendered line. Longer events are cut on a UTF-8 boundary and marked
+/// `truncated=true`, so one runaway value cannot break the file-size bound.
+pub const MAX_LINE_BYTES: usize = 16 * 1024;
+
+/// Personal values are hashed over at most this many leading bytes; hashing a gigabyte-long
+/// string on the caller's thread would be its own problem.
+const PRIVATE_HASH_INPUT_MAX: usize = 4 * 1024;
+
+const TRUNCATION_MARKER: &str = " truncated=true\n";
 
 /// Severity of an event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,9 +66,9 @@ pub struct Config {
     /// When the file would grow past this, it is renamed to `<name>.1` (replacing the older
     /// one) and a fresh file starts. Disk use is bounded by twice this; nothing is truncated.
     pub max_file_bytes: u64,
-    /// Events accepted per process. Past this, one `diag.cap_reached` line is written and
+    /// Bytes accepted per process. Past this, one `diag.cap_reached` line is written and
     /// later events are ignored, so a runaway loop cannot rotate the early evidence away.
-    pub max_lines_per_session: u64,
+    pub max_bytes_per_session: u64,
     /// Most recent lines kept in memory for a diagnostics snapshot.
     pub recent_capacity: usize,
     /// Write personal values (song titles, file names) in plain text instead of hashed.
@@ -70,7 +82,7 @@ impl Config {
             path: path.into(),
             queue_depth: 256,
             max_file_bytes: 512 * 1024,
-            max_lines_per_session: 20_000,
+            max_bytes_per_session: 512 * 1024,
             recent_capacity: 128,
             reveal_private: false,
         }
@@ -124,7 +136,7 @@ impl Event {
         self
     }
 
-    fn render(&self, now_ms: u128, reveal_private: bool) -> String {
+    fn render(&self, now_ms: u128, reveal_private: bool, hash_key: HashKey) -> String {
         let mut line = format!("t={now_ms} lvl={} code={}", self.level.label(), self.code);
         for (key, value) in &self.fields {
             write!(line, " {key}=").ok();
@@ -132,13 +144,44 @@ impl Event {
                 Value::Public(value) => push_value(&mut line, value),
                 Value::Private(value) if reveal_private => push_value(&mut line, value),
                 Value::Private(value) => {
-                    write!(line, "h:{:08x}", short_hash(value)).ok();
+                    write!(
+                        line,
+                        "h:{:012x}",
+                        short_hash(hash_input(value), hash_key) >> 16
+                    )
+                    .ok();
                 }
             }
         }
         line.push('\n');
-        line
+        cap_line(line)
     }
+}
+
+/// Cuts a rendered line to [`MAX_LINE_BYTES`] on a character boundary and marks the cut.
+fn cap_line(mut line: String) -> String {
+    if line.len() <= MAX_LINE_BYTES {
+        return line;
+    }
+    let mut cut = MAX_LINE_BYTES - TRUNCATION_MARKER.len();
+    while !line.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    line.truncate(cut);
+    line.push_str(TRUNCATION_MARKER);
+    line
+}
+
+/// The leading bytes of a personal value that are hashed (a valid slice boundary).
+fn hash_input(value: &str) -> &str {
+    if value.len() <= PRIVATE_HASH_INPUT_MAX {
+        return value;
+    }
+    let mut cut = PRIVATE_HASH_INPUT_MAX;
+    while !value.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    &value[..cut]
 }
 
 fn push_value(line: &mut String, value: &str) {
@@ -167,15 +210,89 @@ fn push_value(line: &mut String, value: &str) {
     line.push('"');
 }
 
-/// FNV-1a folded to 32 bits: stable across runs and platforms, enough to correlate one value
-/// across lines without writing it.
-fn short_hash(value: &str) -> u32 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in value.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+/// A per-install key for [`short_hash`]. It lives in `Logs/.diag-key` (owner-only), never in
+/// the log itself, so two installs cannot be joined by comparing hashes.
+type HashKey = (u64, u64);
+
+const KEY_FILE: &str = ".diag-key";
+
+/// A stable keyed 64-bit hash: the same value on the same install always hashes alike, so
+/// lines can be correlated; a different install cannot reproduce it without the key. This is
+/// correlation, not anonymity from someone who holds `Logs/.diag-key`.
+fn short_hash(value: &str, key: HashKey) -> u64 {
+    #[allow(deprecated)]
+    let mut hasher = std::hash::SipHasher::new_with_keys(key.0, key.1);
+    hasher.write(value.as_bytes());
+    hasher.finish()
+}
+
+/// Draws a fresh 128-bit key from the process RNG (`RandomState` is seeded from the OS).
+fn random_hash_key() -> HashKey {
+    let draw = |seed: u64| {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u64(seed);
+        hasher.finish()
+    };
+    (draw(0x9e37_79b9_7f4a_7c15), draw(0xd1b5_4a32_d192_ed03))
+}
+
+fn parse_hash_key(raw: &str) -> Option<HashKey> {
+    let raw = raw.trim();
+    if raw.len() != 32 || !raw.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
     }
-    (hash ^ (hash >> 32)) as u32
+    let high = u64::from_str_radix(&raw[..16], 16).ok()?;
+    let low = u64::from_str_radix(&raw[16..], 16).ok()?;
+    Some((high, low))
+}
+
+/// Loads the install key next to the log, creating it owner-only on first use. The key is
+/// written once and read on every later start, so hashes stay comparable across runs.
+fn load_or_create_hash_key(log_path: &Path) -> io::Result<HashKey> {
+    let path = key_path(log_path);
+    match std::fs::read_to_string(&path) {
+        Ok(raw) => {
+            if let Some(key) = parse_hash_key(&raw) {
+                return Ok(key);
+            }
+        }
+        Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+        Err(_) => {}
+    }
+    let key = random_hash_key();
+    let raw = format!("{:016x}{:016x}\n", key.0, key.1);
+    write_restricted(&path, raw.as_bytes())?;
+    Ok(key)
+}
+
+fn key_path(log_path: &Path) -> PathBuf {
+    match log_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        Some(parent) => parent.join(KEY_FILE),
+        None => PathBuf::from(KEY_FILE),
+    }
+}
+
+/// Creates (or replaces) `path` with owner-only permissions and writes `bytes`.
+fn write_restricted(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o600);
+        let mut file = options.open(path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.write_all(bytes)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let mut file = options.open(path)?;
+        file.write_all(bytes)
+    }
 }
 
 fn now_ms() -> u128 {
@@ -194,11 +311,14 @@ enum Msg {
 pub struct Logger {
     tx: SyncSender<Msg>,
     reveal_private: bool,
+    hash_key: HashKey,
     /// Events dropped on a full queue and not yet reported in the log.
     dropped: AtomicU64,
-    /// Events accepted this session, against `max_lines`.
-    accepted: AtomicU64,
-    max_lines: u64,
+    /// Bytes accepted this session, against `max_bytes`.
+    accepted_bytes: AtomicU64,
+    max_bytes: u64,
+    /// Set once the `diag.cap_reached` notice has been queued.
+    cap_reported: AtomicBool,
     recent: Mutex<VecDeque<String>>,
     recent_capacity: usize,
 }
@@ -211,13 +331,17 @@ impl Logger {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
         {
-            std::fs::create_dir_all(parent)?;
+            ensure_log_dir(parent)?;
         }
         let mut sink = FileSink::open(config.path.clone(), config.max_file_bytes)?;
+        // The header carries no private values, so it is written before the install key is
+        // loaded: a path that cannot be written (for example `/dev/full`) fails here without
+        // touching a key beside it.
         let header = event(Level::Info, "diag.session_start")
             .field("pid", std::process::id())
-            .render(now_ms(), false);
-        sink.write_line(&header);
+            .render(now_ms(), false, (0, 0));
+        sink.write_line(&header)?;
+        let hash_key = load_or_create_hash_key(&config.path)?;
         let (tx, rx) = mpsc::sync_channel(config.queue_depth.max(1));
         std::thread::Builder::new()
             .name("glance-diag".into())
@@ -225,9 +349,11 @@ impl Logger {
         Ok(Self {
             tx,
             reveal_private: config.reveal_private,
+            hash_key,
             dropped: AtomicU64::new(0),
-            accepted: AtomicU64::new(0),
-            max_lines: config.max_lines_per_session,
+            accepted_bytes: AtomicU64::new(0),
+            max_bytes: config.max_bytes_per_session,
+            cap_reported: AtomicBool::new(false),
             recent: Mutex::new(VecDeque::with_capacity(config.recent_capacity)),
             recent_capacity: config.recent_capacity,
         })
@@ -236,19 +362,14 @@ impl Logger {
     /// Queues one event. Never blocks: a full queue drops the event, and the number of dropped
     /// events is written as a `diag.dropped` event once the queue has room again.
     pub fn emit(&self, event: Event) {
-        let seen = self.accepted.fetch_add(1, Ordering::Relaxed);
-        if seen >= self.max_lines {
-            if seen == self.max_lines {
-                let notice = self::event(Level::Warn, "diag.cap_reached")
-                    .field("lines", self.max_lines)
-                    .render(now_ms(), self.reveal_private);
-                if self.tx.try_send(Msg::Line(notice)).is_err() {
-                    self.dropped.fetch_add(1, Ordering::Relaxed);
-                }
-            }
+        let line = event.render(now_ms(), self.reveal_private, self.hash_key);
+        let prior = self
+            .accepted_bytes
+            .fetch_add(line.len() as u64, Ordering::Relaxed);
+        if prior >= self.max_bytes {
+            self.report_cap();
             return;
         }
-        let line = event.render(now_ms(), self.reveal_private);
         self.remember(&line);
         match self.tx.try_send(Msg::Line(line)) {
             Ok(()) => self.report_dropped(None),
@@ -299,6 +420,18 @@ impl Logger {
             .is_ok()
     }
 
+    /// Queues the one `diag.cap_reached` notice once the session byte cap is reached.
+    fn report_cap(&self) {
+        if !self.cap_reported.swap(true, Ordering::Relaxed) {
+            let notice = event(Level::Warn, "diag.cap_reached")
+                .field("bytes", self.max_bytes)
+                .render(now_ms(), self.reveal_private, self.hash_key);
+            if self.tx.try_send(Msg::Line(notice)).is_err() {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
     /// Writes the pending drop count. Without a deadline it never waits.
     fn report_dropped(&self, deadline: Option<Instant>) {
         let count = self.dropped.swap(0, Ordering::Relaxed);
@@ -307,7 +440,7 @@ impl Logger {
         }
         let line = event(Level::Warn, "diag.dropped")
             .field("count", count)
-            .render(now_ms(), self.reveal_private);
+            .render(now_ms(), self.reveal_private, self.hash_key);
         let sent = match deadline {
             Some(deadline) => self.send_until(Msg::Line(line), deadline),
             None => self.tx.try_send(Msg::Line(line)).is_ok(),
@@ -346,6 +479,9 @@ struct FileSink {
 impl FileSink {
     fn open(path: PathBuf, max_len: u64) -> io::Result<Self> {
         if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > max_len) {
+            // Older builds created the log world-readable. Tighten it *before* the rename,
+            // otherwise the rotated file would keep the old permissions.
+            tighten_file(&path)?;
             std::fs::rename(&path, rotated_path(&path))?;
         }
         let file = open_append(&path)?;
@@ -361,7 +497,9 @@ impl FileSink {
     fn run(&mut self, rx: Receiver<Msg>) {
         while let Ok(msg) = rx.recv() {
             match msg {
-                Msg::Line(line) => self.write_line(&line),
+                Msg::Line(line) => {
+                    self.write_line(&line).ok();
+                }
                 Msg::Flush(ack) => {
                     self.file.flush().ok();
                     ack.try_send(()).ok();
@@ -370,18 +508,19 @@ impl FileSink {
         }
     }
 
-    fn write_line(&mut self, line: &str) {
+    fn write_line(&mut self, line: &str) -> io::Result<()> {
         let bytes = line.len() as u64;
         if self.len > 0 && self.len + bytes > self.max_len {
             self.rotate();
         }
-        if self.file.write_all(line.as_bytes()).is_ok() {
-            self.len += bytes;
-        }
+        self.file.write_all(line.as_bytes())?;
+        self.len += bytes;
+        Ok(())
     }
 
     fn rotate(&mut self) {
         self.file.flush().ok();
+        tighten_file(&self.path).ok();
         if std::fs::rename(&self.path, rotated_path(&self.path)).is_err() {
             return;
         }
@@ -396,6 +535,37 @@ fn rotated_path(path: &std::path::Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".1");
     path.with_file_name(name)
+}
+
+/// Creates (or tightens) the app-owned log directory owner-only.
+fn ensure_log_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(dir)?;
+        // `mode` only applies to newly created directories; tighten an old one too.
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+/// Makes `path` owner-only. Called before a rename so a rotated log cannot stay world-readable.
+fn tighten_file(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
 }
 
 /// Opens for append, creating the file owner-only. An existing file is tightened too: older
