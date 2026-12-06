@@ -631,7 +631,9 @@ impl CalendarState {
         self.selected_day
     }
 
-    /// Week offset relative to "now": `0` is the current week, `-1` the previous week.
+    /// Display label for the loaded week: `0` was the current week when it loaded, `-1` the
+    /// previous week. The loaded week itself is identified by its absolute start, never by
+    /// this label.
     pub const fn week_offset_weeks(&self) -> i32 {
         self.week_offset_weeks
     }
