@@ -1239,6 +1239,56 @@ fn reg_test_key(id: &str) -> String {
         .replace('-', "_")
 }
 
+/// Canonical id order: legacy `REG-NNN` numerically, then `REG-T<issue>-<n>` by issue number
+/// and then sequence. Different tickets therefore insert at different positions instead of
+/// appending at EOF and colliding.
+fn reg_order_key(id: &str) -> (u8, u32, u32) {
+    let rest = id.strip_prefix("REG-").expect("validated id");
+    match rest.split_once('-') {
+        Some((ticket, sequence)) => (
+            1,
+            ticket
+                .strip_prefix('T')
+                .and_then(|ticket| ticket.parse().ok())
+                .unwrap_or(u32::MAX),
+            sequence.parse().unwrap_or(u32::MAX),
+        ),
+        None => (0, rest.parse().unwrap_or(u32::MAX), 0),
+    }
+}
+
+/// Name the neighbours the out-of-order id belongs between, so the author can move it without
+/// searching the table.
+fn position_hint(label: &str, ids: &[String], current: &str) -> String {
+    let mut rest: Vec<&String> = ids.iter().filter(|id| id.as_str() != current).collect();
+    rest.sort_by_key(|id| reg_order_key(id.as_str()));
+    let position = rest.partition_point(|id| reg_order_key(id.as_str()) < reg_order_key(current));
+    let before = position.checked_sub(1).map(|index| rest[index].as_str());
+    let after = rest.get(position).map(|id| id.as_str());
+    match (before, after) {
+        (Some(before), Some(after)) => {
+            format!("{label}: `{current}` belongs between `{before}` and `{after}`")
+        }
+        (Some(before), None) => format!("{label}: `{current}` belongs after `{before}`"),
+        (None, Some(after)) => format!("{label}: `{current}` belongs before `{after}`"),
+        (None, None) => format!("{label}: `{current}` is the only id"),
+    }
+}
+
+fn assert_canonical_order(label: &str, ids: &[String]) {
+    for pair in ids.windows(2) {
+        if reg_order_key(&pair[0]) >= reg_order_key(&pair[1]) {
+            panic!(
+                "{} (found `{}` after `{}`); order is legacy REG-NNN numerically, then \
+                 REG-T<issue>-<n> by issue then n",
+                position_hint(label, ids, &pair[1]),
+                pair[1],
+                pair[0]
+            );
+        }
+    }
+}
+
 /// Parse and validate the red-proof cell. The field must be machine-readable: the leading
 /// token is the status, an optional ISO date follows, and a parenthetical records the evidence.
 fn parse_red_proof(id: &str, cell: &str) -> RedProof {
@@ -1377,12 +1427,14 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
     .into_iter()
     .collect();
     let mut refs_checked = 0usize;
+    let mut row_order = Vec::new();
     for line in active.lines().filter(|line| line.starts_with("| REG-")) {
         let cells: Vec<&str> = line.trim_matches('|').split('|').collect();
         assert_eq!(cells.len(), 6, "malformed ledger row (six cells): {line}");
         let id = cells[0].trim();
         assert!(is_reg_id(id), "malformed id: {id}");
         assert!(ids.insert(id.to_string()), "duplicate ledger id: {id}");
+        row_order.push(id.to_string());
         assert!(
             corpus.contains(id),
             "{id} has no tagged test or guard outside docs/regressions.md"
@@ -1480,10 +1532,13 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
         );
     }
 
+    assert_canonical_order("docs/regressions.md rows", &row_order);
+
     // The ledger may not shrink silently. Every id ever admitted stays in the snapshot; a row
     // leaves only through an explicit retirement record with a date and a reason.
     let snapshot = read("docs/regressions.ids");
     let mut snapshot_ids = BTreeSet::new();
+    let mut snapshot_order = Vec::new();
     for line in snapshot.lines().map(str::trim) {
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -1496,7 +1551,9 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
             snapshot_ids.insert(line.to_string()),
             "duplicate id in docs/regressions.ids: {line}"
         );
+        snapshot_order.push(line.to_string());
     }
+    assert_canonical_order("docs/regressions.ids", &snapshot_order);
     for id in &ids {
         assert!(
             snapshot_ids.contains(id),
@@ -1504,6 +1561,7 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
         );
     }
     let mut retired_ids = BTreeSet::new();
+    let mut retired_order = Vec::new();
     for line in retired.lines().filter(|line| line.starts_with("| REG-")) {
         let cells: Vec<&str> = line.trim_matches('|').split('|').collect();
         assert_eq!(
@@ -1517,6 +1575,7 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
             retired_ids.insert(id.to_string()),
             "duplicate retired id: {id}"
         );
+        retired_order.push(id.to_string());
         assert!(
             is_iso_date(cells[1].trim()),
             "{id}: retirement date {:?} is not YYYY-MM-DD",
@@ -1527,6 +1586,7 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
             "{id}: retirement needs a reason"
         );
     }
+    assert_canonical_order("docs/regressions.md retired rows", &retired_order);
     for id in &retired_ids {
         assert!(!ids.contains(id), "{id} is both active and retired");
         assert!(
@@ -1619,6 +1679,13 @@ fn ticket_ids_are_collision_free_and_legacy_ids_stay_valid() {
 
     assert_eq!(reg_test_key("REG-194"), "194");
     assert_eq!(reg_test_key("REG-T102-1"), "t102_1");
+
+    assert!(reg_order_key("REG-196") < reg_order_key("REG-197"));
+    assert!(reg_order_key("REG-197") < reg_order_key("REG-T102-1"));
+    let next_on_ticket = format!("REG-T{}-{}", 102, 2);
+    assert!(reg_order_key("REG-T102-1") < reg_order_key(&next_on_ticket));
+    let another_ticket = format!("REG-T{}-{}", 143, 1);
+    assert!(reg_order_key(&next_on_ticket) < reg_order_key(&another_ticket));
 
     let ticket_named =
         "// REG-T102-1: see docs/regressions.md\n#[test]\nfn reg_t102_1_ledger_is_honest() {}\n";
