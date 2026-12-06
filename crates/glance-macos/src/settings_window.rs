@@ -2604,6 +2604,10 @@ impl SettingsWindowController {
         } else {
             ui.detail.addSubview(&scroll);
         }
+        // The new scroll is not in `ui.scrolls` yet, so `sync_page_frames` below cannot reach
+        // it. Apply the one pane rect now: the page must be laid out at the width the user
+        // will see in this build turn, not for the first time on the click that reveals it.
+        apply_pane_frame(&scroll, ui);
         sync_page_frames(ui);
         gate::trace_mark("pane_scroll_added");
         scroll.setDocumentView(Some(&view));
@@ -2614,13 +2618,27 @@ impl SettingsWindowController {
         // The page is laid out in full in its build turn while it is still hidden (the initial
         // pane before show, the other panes in an idle post-show turn). A hidden scroll view
         // does not tile, so a post-show pane is made visible below the active pane for this
-        // one layout pass and hidden again in the same turn; it is not drawn or pre-displayed.
-        // A later switch is a visibility toggle, not a first layout on the user's click.
+        // one layout pass and hidden again in the same turn.
         if build_in_place {
             scroll.setHidden(false);
             scroll.layoutSubtreeIfNeeded();
             view.layoutSubtreeIfNeeded();
             scroll.layoutSubtreeIfNeeded();
+            // Rasterise the page's visible rows once, here, into an offscreen bitmap. Without
+            // this the first unhide rasterises every glyph of the page inside the switch's CA
+            // commit (measured 11-18 ms, the 22-26 ms first switch of REG-T146-1). The draw is
+            // bounded by the pane's visible rect, runs in the page's own build turn, off the
+            // click, and owns no state: the pane is still a visibility toggle on switch.
+            let started = Instant::now();
+            let visible = view.visibleRect();
+            if visible.size.width > 0.0
+                && visible.size.height > 0.0
+                && let Some(bitmap) =
+                    unsafe { view.bitmapImageRepForCachingDisplayInRect(visible) }
+            {
+                unsafe { view.cacheDisplayInRect_toBitmapImageRep(visible, &bitmap) };
+            }
+            gate::note_build_stage("pane_raster", started.elapsed().as_micros() as u64);
         } else {
             view.layoutSubtreeIfNeeded();
             scroll.layoutSubtreeIfNeeded();
@@ -3560,8 +3578,24 @@ fn pane_frame(ui: &Ui) -> NSRect {
 /// after every resize, so the active page and the retained hidden pages always match the
 /// window's layout.
 fn sync_page_frames(ui: &Ui) {
-    let frame = pane_frame(ui);
     for scroll in ui.scrolls.iter().flatten() {
+        apply_pane_frame(scroll, ui);
+    }
+}
+
+/// The one application of the pane rect. Setting a frame that already matches still runs the
+/// scroll view's document layout, so an unchanged frame is left alone. A pane built after show
+/// is not in `ui.scrolls` yet; `ensure_page` applies the rect to it directly before its build
+/// turn, so the page is laid out at the width the user will see and the switch stays a
+/// visibility toggle.
+fn apply_pane_frame(scroll: &NSScrollView, ui: &Ui) {
+    let frame = pane_frame(ui);
+    let current = scroll.frame();
+    if (current.origin.x - frame.origin.x).abs() > 0.5
+        || (current.origin.y - frame.origin.y).abs() > 0.5
+        || (current.size.width - frame.size.width).abs() > 0.5
+        || (current.size.height - frame.size.height).abs() > 0.5
+    {
         scroll.setFrame(frame);
     }
 }

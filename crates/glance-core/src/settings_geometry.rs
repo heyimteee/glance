@@ -76,6 +76,10 @@ pub struct SettingsPageGeometry {
     pub tab: SettingsTab,
     /// The page has been laid out at least once; frames are meaningful only from then on.
     pub laid_out: bool,
+    /// The page's scroll view frame (detail coordinates). Every laid-out page, visible or
+    /// hidden, must fill the same pane rectangle: the frame is set when the page is installed,
+    /// not on the user's first switch.
+    pub scroll: Rect,
     /// The page document view's frame.
     pub document: Rect,
     /// The laid-out height of the page's content: the bottom of its lowest row. The document
@@ -191,9 +195,10 @@ impl GeometryVerdict {
 /// the pane rectangle the window's layout computes.
 ///
 /// Frame, visibility and height rules apply to the active page, the one the user is looking at.
-/// Inactive pages are checked for their roster only: they can be mid-build or mid-pre-display,
-/// and their own scroll is hidden. A control that is deliberately hidden (for example the
-/// Calendar CTA while access is authorized) is present in the roster but skipped for framing.
+/// Inactive pages are checked for their roster and for their scroll sitting at the pane rect
+/// (a built page must not be waiting to be laid out on the click). A control that is
+/// deliberately hidden (for example the Calendar CTA while access is authorized) is present in
+/// the roster but skipped for framing.
 pub fn check(geometry: &SettingsGeometry) -> GeometryVerdict {
     let mut verdict = GeometryVerdict::default();
     for page in &geometry.pages {
@@ -202,6 +207,8 @@ pub fn check(geometry: &SettingsGeometry) -> GeometryVerdict {
         if page.tab == geometry.active {
             check_active_page(page, &mut verdict);
             check_active_controls(page, &mut verdict);
+        } else {
+            check_inactive_scroll(page, geometry.expected_scroll, &mut verdict);
         }
     }
     check_active_scroll(geometry, &mut verdict);
@@ -222,6 +229,37 @@ fn check_active_scroll(geometry: &SettingsGeometry, verdict: &mut GeometryVerdic
     };
     let scroll = geometry.scroll;
     let expected = geometry.expected_scroll;
+    let differs = (scroll.x - expected.x).abs() > SCROLL_TOLERANCE
+        || (scroll.y - expected.y).abs() > SCROLL_TOLERANCE
+        || (scroll.width - expected.width).abs() > SCROLL_TOLERANCE
+        || (scroll.height - expected.height).abs() > SCROLL_TOLERANCE;
+    if differs {
+        verdict.violations.push(GeometryViolation {
+            tab: page.tab,
+            row: None,
+            kind: GeometryViolationKind::ScrollFrame,
+            detail: format!(
+                "scroll={} expected={}",
+                rect_field(scroll),
+                rect_field(expected)
+            ),
+        });
+    }
+}
+
+/// A hidden page is still a built page: its scroll frame is set when it is installed, so a
+/// switch is a visibility toggle and never a first layout. A page that is only laid out at the
+/// pane rect on the click pays that layout in the interaction budget; this is the invariant the
+/// hidden tier measures. Unbuilt pages (`laid_out = false`) are mid-build and not checked.
+fn check_inactive_scroll(
+    page: &SettingsPageGeometry,
+    expected: Rect,
+    verdict: &mut GeometryVerdict,
+) {
+    if !page.laid_out {
+        return;
+    }
+    let scroll = page.scroll;
     let differs = (scroll.x - expected.x).abs() > SCROLL_TOLERANCE
         || (scroll.y - expected.y).abs() > SCROLL_TOLERANCE
         || (scroll.width - expected.width).abs() > SCROLL_TOLERANCE
@@ -267,9 +305,10 @@ impl SettingsGeometry {
             fields.push((
                 "page",
                 format!(
-                    "{} laid_out={} doc={:.1}x{:.1} content_h={:.1} clip_h={:.1} rows={}/{} controls={}/{}",
+                    "{} laid_out={} scroll={} doc={:.1}x{:.1} content_h={:.1} clip_h={:.1} rows={}/{} controls={}/{}",
                     tab_label(page.tab),
                     page.laid_out,
+                    rect_field(page.scroll),
                     page.document.width,
                     page.document.height,
                     page.content_height,

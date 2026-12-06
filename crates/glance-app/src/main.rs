@@ -6487,8 +6487,11 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                     // spike 25.5); capped at 26 ms.
                     "window" => 26_000,
                     "initial_pane" => 28_000,
-                    "present" | "pane_build" | "pane_layout" | "pane_doc" | "pane_settle"
-                    | "predisplay_card" | "table_rows" | "table_layout" | "make_key" => 8_000,
+                    // `pane_raster` is the one viewport-bounded page draw in a post-show build
+                    // turn (REG-T146-1); it keeps the glyph raster out of the switch commit.
+                    "present" | "pane_build" | "pane_raster" | "pane_layout" | "pane_doc"
+                    | "pane_settle" | "predisplay_card" | "table_rows" | "table_layout"
+                    | "make_key" => 8_000,
                     _ => 4_000,
                 };
                 if *us > ceiling {

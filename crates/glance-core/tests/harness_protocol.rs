@@ -41,6 +41,7 @@ fn general_page() -> SettingsPageGeometry {
     SettingsPageGeometry {
         tab: SettingsTab::General,
         laid_out: true,
+        scroll: Rect::new(24.0, 16.0, 450.0, 444.0),
         document: Rect::new(0.0, 0.0, 450.0, 559.0),
         content_height: 559.0,
         clip_height: 444.0,
