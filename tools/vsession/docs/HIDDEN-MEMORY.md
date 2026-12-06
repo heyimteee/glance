@@ -11,7 +11,7 @@ the two facts separate.
 
 - A hidden memory check still prints its raw `GATE fail=target7 ...` line. The hidden gate's
   classifier keeps every such line in `memory_deferred`; it never counts one as a hidden pass and
-  never deletes it. `memory_passed` is absent (not `true`) in a hidden result.
+  never deletes it. A hidden result never reports `memory_passed: true` (the field is null).
 - `scripts/vsession-settings-compare.py` reports the hidden and visible numbers and the measured
   offset under `memory`, with `"tier": "deferred-to-visible"` and `"certified": false`. There is
   no +10 MB allowance and no memory row in `failures`.
