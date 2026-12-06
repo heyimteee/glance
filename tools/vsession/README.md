@@ -68,6 +68,10 @@ The client is `scripts/vsession-harness.py`; the messages and the one invariant 
 after every step of the existing gate-settings Settings scenario when that gate runs a
 `--harness` build.
 
+The Settings clipping repro is `scripts/vsession-settings-clipping-repro.sh` (seeded
+open/switch/resize/close explorer; `VSESSION_REPRO_SEQUENCE=minimal` for the load-bearing
+open/close sequence). It is red until #106; see `docs/settings-clipping-root-cause.md`.
+
 ## Session lifecycle
 
 `start` validates the bundle, creates a fresh run directory with a temp `HOME`, `GLANCE_DATA_DIR`,

@@ -136,6 +136,189 @@ def check(snapshot_value: dict, step: str, echo=print) -> bool:
     return True
 
 
+# -------------------------------------------------------------------------------------------------
+# Clipping reproduction explorer (REG-T105-1)
+#
+# The Settings clipping bug is a race: the staged build lets AppKit fit the window to its content
+# between build turns, and `ensure_page` copies the placeholder scroll's transient frame once.
+# The symptom is timing-dependent, so the repro is a seeded explorer over the user lifecycle:
+# open, switch, resize, close, open... with delays drawn from the product's own deferred-work
+# windows (0/2/5/20/24/30 ms). A seed reproduces the plan exactly; the seed that failed is the
+# replay key. The explorer never reads logs: every verdict is a product-authored snapshot.
+#
+# Minimal failing sequence: `open` alone (a cold open can fail). Repeated runs use `close; open`
+# so one process yields many fresh builds; `close` is load-bearing only for that repetition.
+# Switches and resizes are optional breadth: removing them does not remove the failure.
+
+# Delays around the product's deferred steps: immediate, 2 ms predisplay, 5 ms pane layout,
+# 20 ms next-pane predisplay, 24 ms post-switch apply, 30 ms pane prebuild, and the 250 ms
+# real-input pause. Values are milliseconds.
+CLIPPING_DELAY_PALETTE_MS = (0, 1, 2, 5, 8, 13, 16, 21, 24, 30, 42, 60, 90, 140, 200, 250)
+CLIPPING_TABS = ("media_and_calendar", "memory_and_performance", "general")
+CLIPPING_SIZES = ((860.0, 620.0), (720.0, 620.0), (900.0, 500.0), (720.0, 500.0))
+
+
+class SeedStream:
+    """SplitMix64, so a seed selects the same delay plan on every Python version."""
+
+    MASK = (1 << 64) - 1
+
+    def __init__(self, seed: int):
+        self.state = seed & self.MASK
+
+    def next(self) -> int:
+        self.state = (self.state + 0x9E3779B97F4A7C15) & self.MASK
+        value = self.state
+        value = ((value ^ (value >> 30)) * 0xBF58476D1CE4E5B9) & self.MASK
+        value = ((value ^ (value >> 27)) * 0x94D049BB133111EB) & self.MASK
+        return value ^ (value >> 31)
+
+    def below(self, bound: int) -> int:
+        return self.next() % bound
+
+
+def _palette_delay(rng: SeedStream, max_delay_ms: int) -> int:
+    options = [ms for ms in CLIPPING_DELAY_PALETTE_MS if ms <= max_delay_ms]
+    if not options:
+        return 0
+    return options[rng.below(len(options))]
+
+
+def clipping_plan(
+    seed: int, cycles: int, max_delay_ms: int = 250, sequence: str = "mixed"
+) -> list[dict]:
+    """The exact seeded action/delay plan, so a failing run can be replayed by seed."""
+    rng = SeedStream(seed)
+    mixed = sequence == "mixed"
+    plan: list[dict] = []
+    for cycle in range(cycles):
+        plan.append(
+            {
+                "cycle": cycle,
+                "step": "open",
+                "delay_ms": _palette_delay(rng, max_delay_ms),
+                "action": {"act": "open"},
+            }
+        )
+        if mixed:
+            choice = rng.below(4)
+            if choice in (1, 3):
+                tab = CLIPPING_TABS[rng.below(len(CLIPPING_TABS))]
+                plan.append(
+                    {
+                        "cycle": cycle,
+                        "step": f"switch:{tab}",
+                        "delay_ms": _palette_delay(rng, max_delay_ms),
+                        "action": {"act": "show_page", "tab": tab},
+                    }
+                )
+            if choice in (2, 3):
+                width, height = CLIPPING_SIZES[rng.below(len(CLIPPING_SIZES))]
+                plan.append(
+                    {
+                        "cycle": cycle,
+                        "step": f"resize:{int(width)}x{int(height)}",
+                        "delay_ms": _palette_delay(rng, max_delay_ms),
+                        "action": {"act": "resize", "width": width, "height": height},
+                    }
+                )
+        plan.append(
+            {
+                "cycle": cycle,
+                "step": "close",
+                "delay_ms": _palette_delay(rng, max_delay_ms),
+                "action": {"act": "close"},
+            }
+        )
+    return plan
+
+
+def clipping_explorer(
+    stream: socket.socket,
+    seed: int = 105,
+    cycles: int = 24,
+    max_delay_ms: int = 250,
+    sequence: str = "mixed",
+    echo=print,
+) -> tuple[bool, int]:
+    """Run the seeded open/switch/resize/close explorer, checking every snapshot."""
+    plan = clipping_plan(seed, cycles, max_delay_ms, sequence)
+    echo(
+        "CLIPPING_PLAN seed={} cycles={} sequence={} plan={}".format(
+            seed,
+            cycles,
+            sequence,
+            json.dumps(
+                [
+                    {"cycle": item["cycle"], "step": item["step"], "delay_ms": item["delay_ms"]}
+                    for item in plan
+                ],
+                separators=(",", ":"),
+            ),
+        )
+    )
+    opens = 0
+    failing_opens = 0
+    failing_steps = 0
+    total_violations = 0
+    for item in plan:
+        if item["delay_ms"]:
+            time.sleep(item["delay_ms"] / 1000.0)
+        snapshot_value = act(stream, item["action"])
+        if item["step"] == "open":
+            opens += 1
+        problems = violations(snapshot_value)
+        if problems:
+            failing_steps += 1
+            total_violations += len(problems)
+            if item["step"] == "open":
+                failing_opens += 1
+            for violation in problems:
+                echo(
+                    "CLIPPING_VIOLATION seed={} cycle={} step={} delay_ms={} code={} "
+                    "page={} row={} detail={}".format(
+                        seed,
+                        item["cycle"],
+                        item["step"],
+                        item["delay_ms"],
+                        violation.get("code") or "?",
+                        violation.get("page") or "-",
+                        violation.get("row") or "-",
+                        violation.get("detail") or "-",
+                    )
+                )
+        echo(
+            "CLIPPING_STEP seed={} cycle={} step={} delay_ms={} ok={} violations={}".format(
+                seed,
+                item["cycle"],
+                item["step"],
+                item["delay_ms"],
+                not problems,
+                violations_text(snapshot_value),
+            )
+        )
+    if failing_steps:
+        echo(
+            "CLIPPING_FAIL seed={} cycles={} sequence={} opens={} failing_opens={} "
+            "failing_steps={} violations={}".format(
+                seed,
+                cycles,
+                sequence,
+                opens,
+                failing_opens,
+                failing_steps,
+                total_violations,
+            )
+        )
+        return False, opens
+    echo(
+        "CLIPPING_PASS seed={} cycles={} sequence={} opens={} failing_opens=0".format(
+            seed, cycles, sequence, opens
+        )
+    )
+    return True, opens
+
+
 def settings_scenario(stream: socket.socket, echo=print) -> tuple[bool, int]:
     """Open, switch every page, resize, close and reopen, checking after every step."""
     steps: list[tuple[str, dict]] = [
@@ -185,8 +368,14 @@ def settings_scenario(stream: socket.socket, echo=print) -> tuple[bool, int]:
 def main(argv: Iterable[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--socket", required=True)
-    parser.add_argument("--scenario", default="settings", choices=["settings"])
+    parser.add_argument(
+        "--scenario", default="settings", choices=["settings", "clipping-explorer"]
+    )
     parser.add_argument("--timeout", type=float, default=30.0)
+    parser.add_argument("--seed", type=int, default=105)
+    parser.add_argument("--cycles", type=int, default=24)
+    parser.add_argument("--max-delay-ms", type=int, default=250)
+    parser.add_argument("--sequence", default="mixed", choices=["mixed", "minimal"])
     args = parser.parse_args(argv)
     try:
         with connect(args.socket, timeout=args.timeout) as stream:
@@ -197,6 +386,15 @@ def main(argv: Iterable[str] | None = None) -> int:
                     return 1
                 print(f"HARNESS_PASS scenario=settings steps={steps}")
                 return 0
+            if args.scenario == "clipping-explorer":
+                passed, _opens = clipping_explorer(
+                    stream,
+                    seed=args.seed,
+                    cycles=args.cycles,
+                    max_delay_ms=args.max_delay_ms,
+                    sequence=args.sequence,
+                )
+                return 0 if passed else 1
     except (HarnessError, OSError) as error:
         print(f"HARNESS_FAIL error={error}")
         return 1
