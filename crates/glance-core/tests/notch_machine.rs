@@ -1249,7 +1249,7 @@ fn a_live_compact_pill_keeps_its_device_while_settings_is_open() {
     );
 }
 
-// REG-150: see docs/regressions.md
+// REG-150, REG-193: see docs/regressions.md
 #[test]
 fn preview_reveals_then_collapses_on_its_timer_and_every_user_action_cancels_it() {
     let platform = FakePlatform::new(vec![macbook_display()]);
@@ -1297,7 +1297,8 @@ fn preview_reveals_then_collapses_on_its_timer_and_every_user_action_cancels_it(
         "a cancelled preview timer must not survive a user toggle"
     );
 
-    // Closing Settings cancels the auto-collapse as well.
+    // Closing Settings ends the preview through the ordinary collapse path, so the notch is
+    // never left expanded without a deadline (03-F2).
     session.dispatch(PlatformEvent::SettingsOpened);
     session.dispatch(PlatformEvent::PreviewNotch { duration_ms: 1000 });
     assert_eq!(session.machine().phase(), NotchPhase::ExpandedNotch);
@@ -1308,5 +1309,10 @@ fn preview_reveals_then_collapses_on_its_timer_and_every_user_action_cancels_it(
             .pending_timer(TimerKind::PreviewToggle)
             .is_none(),
         "closing Settings must cancel the preview auto-collapse"
+    );
+    assert_eq!(
+        session.machine().phase(),
+        NotchPhase::WarmDormant,
+        "ending the preview must collapse the notch instead of leaving it expanded"
     );
 }
