@@ -62,8 +62,9 @@ numbers live in several places, and nothing fails when one drifts.
 
 - `.github/workflows/ci.yml` job `docs`: `bash scripts/tests/check-docs.test.sh` and
   `./scripts/check-docs.sh`.
-- `scripts/check-docs.sh --ledger-summary` prints the ledger counts. The fixture suite asserts
-  that output and that a reintroduced hardcoded count fails.
+- `scripts/check-docs.sh --ledger-summary` prints observed-red, unproven and total counts. The
+  fixture suite asserts that output, that only `observed red` counts as verified, and that a
+  reintroduced hardcoded count fails.
 - The ceiling rule compares ADR 0006's approved values and a current README Settings ceiling with
   `release.toml`; the fixture mutates each side and observes red.
 - `scripts/tests/check-docs.test.sh` mutates a green fixture for every rule and observes red;

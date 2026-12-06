@@ -146,11 +146,11 @@ MD
 
 Coverage is computed: run `scripts/check-docs.sh --ledger-summary`.
 
-| ID | Bug | Root cause | Test(s) | Tier | Verified red |
+| ID | Bug | Root cause | Test(s) | Tier | Red proof |
 |---|---|---|---|---|---|
-| REG-001 | one | cause | test | headless | yes (added with fix) |
-| REG-002 | two | cause | test | headless | no (citation row) |
-| REG-003 | three | cause | test | headless | observed red [2026-12-06] (mutation) |
+| REG-001 | one | cause | test | headless | observed red [2026-12-06] (mutation) |
+| REG-002 | two | cause | test | headless | unproven (added with fix; no failing run recorded) |
+| REG-003 | three | cause | test | headless | unproven (policy decision) |
 MD
 
     cat >"${root}/docs/adr/README.md" <<'MD'
@@ -234,9 +234,32 @@ expect_ok "${GREEN}" "green fixture passes"
 # The ledger counts are computed on demand, never stored in the ledger.
 summary="$(run_check "${GREEN}" --ledger-summary)" \
     || fail "ledger summary: expected the summary command to pass"
-[ "${summary}" = "regression ledger: 3 entries, 2 verified-red" ] \
+[ "${summary}" = "regression ledger: 1 observed red, 2 unproven, 3 total" ] \
     || fail "ledger summary: unexpected output '${summary}'"
-pass "--ledger-summary prints the computed counts"
+pass "--ledger-summary prints observed, unproven and total counts"
+
+# Only an 'observed red' cell counts as verified: an 'unproven' row does not.
+case_root="${WORK}/ledger-summary-observed"
+fresh "${case_root}"
+sed -i.bak 's/| unproven (added with fix; no failing run recorded) |/| observed red [2026-12-06] (mutation) |/' \
+    "${case_root}/docs/regressions.md"
+rm -f "${case_root}/docs/regressions.md.bak"
+summary="$(run_check "${case_root}" --ledger-summary)" \
+    || fail "ledger summary observed: expected the summary command to pass"
+[ "${summary}" = "regression ledger: 2 observed red, 1 unproven, 3 total" ] \
+    || fail "ledger summary observed: unexpected output '${summary}'"
+pass "ledger summary counts only observed-red rows"
+
+# A legacy 'yes' cell is not red evidence under the current schema.
+case_root="${WORK}/ledger-summary-legacy"
+fresh "${case_root}"
+printf '\n| REG-004 | four | cause | test | headless | yes (legacy) |\n' \
+    >>"${case_root}/docs/regressions.md"
+summary="$(run_check "${case_root}" --ledger-summary)" \
+    || fail "ledger summary legacy: expected the summary command to pass"
+[ "${summary}" = "regression ledger: 1 observed red, 2 unproven, 4 total" ] \
+    || fail "ledger summary legacy: unexpected output '${summary}'"
+pass "ledger summary ignores legacy yes cells"
 
 # A template placeholder is never allowed outside the frozen audit.
 case_root="${WORK}/placeholder"

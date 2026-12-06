@@ -61,7 +61,8 @@ values, and any current README Settings ceiling, with `release.toml`.
 ## Verification
 
 - `docs/regressions.md` is the only regression ledger. `scripts/check-docs.sh --ledger-summary`
-  prints its computed entry and red-evidence counts; the ledger stores no count.
+  prints its observed-red, unproven and total counts; the ledger stores no count and only an
+  `observed red` row counts as verified.
 - `crates/glance-e2e/tests/notch_e2e.rs` is the parity suite. Parity scenarios: **45** in that file.
 - `cargo test -p glance-core` runs on Linux. `glance-macos`, `glance-ui`, `glance-app` and the
   live/hidden/visible tiers need the reference Mac.

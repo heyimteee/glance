@@ -26,7 +26,8 @@ It verifies the facts that have a mechanical source:
 - the release panic strategy against `Cargo.toml`, and no abort prescription;
 - the approved ceilings in ADR 0006, and any current README Settings ceiling, against
   `release.toml`;
-- that the regression ledger stores no hardcoded counts (`--ledger-summary` computes them);
+- that the regression ledger stores no hardcoded counts (`--ledger-summary` prints the observed,
+  unproven and total counts);
 - the parity scenario count against `crates/glance-e2e/tests/notch_e2e.rs`;
 - the ADR index against the files;
 - relative links and local workspace paths;
@@ -37,7 +38,8 @@ once per rule to observe the check fail. The frozen `docs/audit` fixture carries
 and must still pass. The repository check then runs.
 
 The ledger counts are computed, not stored: `scripts/check-docs.sh --ledger-summary` prints the
-current entry and red-evidence totals from the table.
+observed-red, unproven and total counts from the table. Only an `observed red` cell counts as
+verified; `unproven` rows are reported, not hidden.
 
 ### `rust` — pure core
 

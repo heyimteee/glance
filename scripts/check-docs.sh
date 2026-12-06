@@ -68,20 +68,23 @@ ok() {
 # humans and scripts, and the docs check only asserts that the prose has no hardcoded count.
 ledger_counts() {
     local ledger=${1:-docs/regressions.md}
-    local rows verified
+    local observed unproven total counts
     if [ ! -f "${ledger}" ]; then
         return 1
     fi
-    rows="$(grep -cE '^\| REG-[0-9]+ ' "${ledger}" || true)"
-    verified="$(awk -F'|' '
-        /^\| REG-[0-9]+ / {
+    counts="$(awk -F'|' '
+        /^\| REG-[0-9]+ / || /^\| REG-T[0-9]+-/ {
+            total++
             value = $(NF - 1)
             gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
-            if (value ~ /^(yes|observed red)/) verified++
+            if (value ~ /^observed red/) observed++
+            else if (value ~ /^unproven/) unproven++
         }
-        END { print verified + 0 }
+        END { printf "%d %d %d\n", observed + 0, unproven + 0, total + 0 }
     ' "${ledger}")"
-    printf 'regression ledger: %s entries, %s verified-red\n' "${rows}" "${verified}"
+    read -r observed unproven total <<<"${counts}"
+    printf 'regression ledger: %s observed red, %s unproven, %s total\n' \
+        "${observed}" "${unproven}" "${total}"
 }
 
 # Read one numeric value from release.toml. Missing values return nothing; the caller reports a
