@@ -561,11 +561,22 @@ impl DropCache {
     ///
     /// Paths outside this cache are ignored, and entries backing an active share are kept.
     pub fn retain_only(&mut self, keep: &[PathBuf]) -> usize {
+        self.retain_only_except(keep, &[])
+    }
+
+    /// [`DropCache::retain_only`] that never deletes a payload in `protected`.
+    ///
+    /// A session that did not load a valid shelf file passes the cache files that existed at
+    /// startup here, so a later save can still collect its own new payloads without touching
+    /// the previous session's only copies.
+    pub fn retain_only_except(&mut self, keep: &[PathBuf], protected: &[PathBuf]) -> usize {
         let keep: HashSet<PathBuf> = keep.iter().map(|path| path_key(path)).collect();
+        let protected: HashSet<PathBuf> = protected.iter().map(|path| path_key(path)).collect();
         self.release_where(|entry| {
             entry.retention == DropCacheRetention::Retained
                 && !entry.share_pending
                 && !keep.contains(&path_key(&entry.path))
+                && !protected.contains(&path_key(&entry.path))
         })
     }
 

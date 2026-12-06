@@ -589,17 +589,22 @@ mod imp {
                     if let Some(store) = &store {
                         // A failure is already logged as `shelf.save_failed` by the store; the
                         // in-memory Shelf stays live and the next mutation retries.
-                        let _commit = store.save_then_collect(&items, |items| {
-                            let retained_paths: Vec<PathBuf> = items
+                        let _commit = store.save_then_collect(&items, |plan| {
+                            let retained_paths: Vec<PathBuf> = plan
+                                .items
                                 .iter()
                                 .filter_map(|item| item.path().map(Path::to_path_buf))
                                 .collect();
-                            let exported_paths: Vec<PathBuf> = items
+                            let exported_paths: Vec<PathBuf> = plan
+                                .items
                                 .iter()
                                 .filter_map(|item| item.export_path().map(Path::to_path_buf))
                                 .collect();
-                            let removed = crate::drop::retain_cached_paths(&retained_paths);
-                            crate::drop::retain_exported_paths(&exported_paths);
+                            let removed =
+                                crate::drop::retain_cached_paths(&retained_paths, plan.protected);
+                            if plan.collect_exports {
+                                crate::drop::retain_exported_paths(&exported_paths);
+                            }
                             removed
                         });
                     }

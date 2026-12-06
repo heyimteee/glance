@@ -118,6 +118,7 @@ fn a_corrupt_shelf_keeps_its_backup_and_never_collects_cached_payloads_after_a_d
     fs::create_dir_all(&cache_root).expect("create cache root");
     let payload = cache_root.join("0000-Pasted Image.png");
     fs::write(&payload, b"the only copy of a pasted screenshot").expect("write cached payload");
+    store.record_preexisting_payloads([payload.clone()]);
 
     // Startup load recovers from the unreadable file, keeps it byte-for-byte as a timestamped
     // backup, and enters the process-wide recovery state.
@@ -146,7 +147,7 @@ fn a_corrupt_shelf_keeps_its_backup_and_never_collects_cached_payloads_after_a_d
     // The first cache use in this process adopts the previous session's file as a retained
     // entry, exactly as a paste or image drop does before its SaveShelf.
     let mut cache = cache_in(&tmp);
-    cache
+    let session_payload = cache
         .materialize_bytes(
             "New Drop",
             "png",
@@ -156,17 +157,201 @@ fn a_corrupt_shelf_keeps_its_backup_and_never_collects_cached_payloads_after_a_d
         .expect("first cache use prepares the existing entries");
 
     let commit = store
-        .save_then_collect(&items, |items| cache.retain_only(&retained_paths(items)))
+        .save_then_collect(&items, |plan| {
+            cache.retain_only_except(&retained_paths(plan.items), plan.protected)
+        })
         .expect("the recovered shelf persists the new drop");
     assert!(
         payload.exists(),
-        "a recovery load must never collect the only copy of a cached payload"
+        "a recovery load must never collect a payload that predates the session"
     );
-    assert_eq!(commit.collected, ShelfCollection::HeldByRecovery);
+    assert!(
+        !session_payload.exists(),
+        "payloads created during the session are collected as usual"
+    );
+    assert_eq!(commit.protected, 1);
+    assert_eq!(commit.collected, ShelfCollection::Collected { removed: 1 });
     assert_eq!(
         store.load().expect("reload the new shelf").len(),
         1,
         "the drop is durable while the old payload is held"
+    );
+}
+
+// REG-T93-1: see docs/regressions.md
+#[test]
+fn a_relaunched_missing_shelf_never_collects_payloads_from_the_previous_session() {
+    let tmp = TempDir::new("missing-relaunch");
+    // The corrupt file was quarantined by the previous launch, so this launch sees `Missing`.
+    let shelf_path = tmp.path().join("shelf.json");
+    assert!(!shelf_path.exists());
+    let store = ShelfStore::new(&shelf_path);
+
+    let cache_root = tmp.path().join("Drop Cache");
+    fs::create_dir_all(&cache_root).expect("create cache root");
+    let previous_payload = cache_root.join("0000-Pasted Image.png");
+    fs::write(&previous_payload, b"only copy from the previous session")
+        .expect("write previous payload");
+    store.record_preexisting_payloads([previous_payload.clone()]);
+
+    let loaded = store.load_or_empty();
+    assert_eq!(loaded.status, ShelfLoadStatus::Missing);
+    assert!(loaded.items.is_empty());
+
+    let mut session = start_session();
+    session.dispatch(PlatformEvent::DropFilesDropped {
+        zone: DropZone::Shelf,
+        paths: vec![tmp.file("Dropped.pdf", b"drop")],
+    });
+    let items = last_saved(&session);
+
+    let mut cache = cache_in(&tmp);
+    let session_payload = cache
+        .materialize_bytes(
+            "New Drop",
+            "png",
+            b"a payload created in this session",
+            DropCacheRetention::Retained,
+        )
+        .expect("first cache use prepares the existing entries");
+    let commit = store
+        .save_then_collect(&items, |plan| {
+            cache.retain_only_except(&retained_paths(plan.items), plan.protected)
+        })
+        .expect("the missing-shelf session saves its drop");
+    assert!(
+        previous_payload.exists(),
+        "a Missing session must not collect a payload that predates the session"
+    );
+    assert!(
+        !session_payload.exists(),
+        "payloads created during this session are still collected"
+    );
+    assert_eq!(commit.protected, 1);
+    assert_eq!(commit.collected, ShelfCollection::Collected { removed: 1 });
+}
+
+// REG-T93-1: see docs/regressions.md
+#[test]
+fn a_valid_loaded_session_still_collects_unreferenced_payloads() {
+    let tmp = TempDir::new("loaded-collects");
+    let shelf_path = tmp.path().join("shelf.json");
+    let store = ShelfStore::new(&shelf_path);
+    let keep = ShelfEntry::from_path(tmp.file("Keep.pdf", b"keep"));
+    store
+        .save(std::slice::from_ref(&keep))
+        .expect("seed a valid shelf");
+
+    let cache_root = tmp.path().join("Drop Cache");
+    fs::create_dir_all(&cache_root).expect("create cache root");
+    let old_payload = cache_root.join("0000-Old.png");
+    fs::write(&old_payload, b"unreferenced payload").expect("write old payload");
+    store.record_preexisting_payloads([old_payload.clone()]);
+
+    let loaded = store.load_or_empty();
+    assert_eq!(loaded.status, ShelfLoadStatus::Loaded);
+
+    let mut cache = cache_in(&tmp);
+    let session_payload = cache
+        .materialize_bytes(
+            "New Drop",
+            "png",
+            b"a payload created in this session",
+            DropCacheRetention::Retained,
+        )
+        .expect("first cache use prepares the existing entries");
+    let commit = store
+        .save_then_collect(std::slice::from_ref(&keep), |plan| {
+            cache.retain_only_except(&retained_paths(plan.items), plan.protected)
+        })
+        .expect("the loaded session saves");
+    assert!(
+        !old_payload.exists(),
+        "a Loaded session still collects an unreferenced payload"
+    );
+    assert!(!session_payload.exists());
+    assert_eq!(commit.protected, 0);
+    assert_eq!(commit.collected, ShelfCollection::Collected { removed: 2 });
+}
+
+// REG-T93-1: see docs/regressions.md
+#[test]
+fn a_failed_validation_protects_pre_session_payloads() {
+    let tmp = TempDir::new("validation-failed");
+    let shelf_path = tmp.path().join("shelf.json");
+    let store = ShelfStore::new(&shelf_path);
+    let keep = ShelfEntry::from_path(tmp.file("Keep.pdf", b"keep"));
+    store
+        .save(std::slice::from_ref(&keep))
+        .expect("seed a valid shelf");
+
+    let cache_root = tmp.path().join("Drop Cache");
+    fs::create_dir_all(&cache_root).expect("create cache root");
+    let previous_payload = cache_root.join("0000-Pasted Image.png");
+    fs::write(&previous_payload, b"only copy from the previous session")
+        .expect("write previous payload");
+    store.record_preexisting_payloads([previous_payload.clone()]);
+
+    let loaded = store.load_or_empty();
+    assert_eq!(loaded.status, ShelfLoadStatus::Loaded);
+    // A startup-validation spawn failure or contained panic marks the session failed.
+    store.mark_validation_failed();
+
+    let mut cache = cache_in(&tmp);
+    let session_payload = cache
+        .materialize_bytes(
+            "New Drop",
+            "png",
+            b"a payload created in this session",
+            DropCacheRetention::Retained,
+        )
+        .expect("first cache use prepares the existing entries");
+    let commit = store
+        .save_then_collect(std::slice::from_ref(&keep), |plan| {
+            cache.retain_only_except(&retained_paths(plan.items), plan.protected)
+        })
+        .expect("the failed-validation session saves");
+    assert!(
+        previous_payload.exists(),
+        "a failed validation must not collect a payload that predates the session"
+    );
+    assert!(
+        !session_payload.exists(),
+        "payloads created during this session are still collected"
+    );
+    assert_eq!(commit.protected, 1);
+    assert_eq!(commit.collected, ShelfCollection::Collected { removed: 1 });
+}
+
+// REG-T93-1: see docs/regressions.md
+#[test]
+fn an_unreadable_cache_snapshot_holds_all_collection() {
+    let tmp = TempDir::new("unknown-cache");
+    let store = ShelfStore::new(tmp.path().join("shelf.json"));
+    let loaded = store.load_or_empty();
+    assert_eq!(loaded.status, ShelfLoadStatus::Missing);
+
+    // The product calls this when the cache root cannot be listed at startup.
+    store.hold_all_collection();
+
+    let mut cache = cache_in(&tmp);
+    let session_payload = cache
+        .materialize_bytes(
+            "New Drop",
+            "png",
+            b"a payload created in this session",
+            DropCacheRetention::Retained,
+        )
+        .expect("materialize a session payload");
+    let commit = store
+        .save_then_collect(&[], |plan| {
+            cache.retain_only_except(&retained_paths(plan.items), plan.protected)
+        })
+        .expect("the session saves");
+    assert_eq!(commit.collected, ShelfCollection::HeldForUnknownCache);
+    assert!(
+        session_payload.exists(),
+        "an unknown pre-session cache means nothing is collected"
     );
 }
 
@@ -194,9 +379,9 @@ fn a_failed_save_never_collects_cached_payloads() {
     fs::create_dir(&shelf_path).expect("occupy the save path with a directory");
 
     let collected = Cell::new(false);
-    let result = store.save_then_collect(std::slice::from_ref(&seed), |items| {
+    let result = store.save_then_collect(std::slice::from_ref(&seed), |plan| {
         collected.set(true);
-        cache.retain_only(&retained_paths(items))
+        cache.retain_only(&retained_paths(plan.items))
     });
 
     assert!(result.is_err(), "the save fails");

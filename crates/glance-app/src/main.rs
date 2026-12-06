@@ -1465,6 +1465,14 @@ fn load_runtime_shelf_store() -> (Option<Arc<ShelfStore>>, Option<LoadedShelf>) 
             // save. The async startup thread only validates bookmarks; it never writes. The
             // ShelfAdapter worker is the one writer for the rest of the process.
             let loaded = store.load_or_empty();
+            #[cfg(target_os = "macos")]
+            match glance_macos::drop::cache_payload_files() {
+                Some(paths) => store.record_preexisting_payloads(paths),
+                None => {
+                    diag::event(Level::Warn, "shelf.cache_snapshot_failed").emit();
+                    store.hold_all_collection();
+                }
+            }
             (Some(Arc::new(store)), Some(loaded))
         }
         Err(err) => {
@@ -1489,7 +1497,20 @@ fn spawn_startup_shelf_loader(
     if let Err(err) = std::thread::Builder::new()
         .name("glance-shelf-init".into())
         .spawn(move || {
-            let validated = store.validate_loaded(loaded, glance_macos::shelf::validate_shelf_item);
+            let validated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                store.validate_loaded(loaded, glance_macos::shelf::validate_shelf_item)
+            }));
+            let validated = match validated {
+                Ok(validated) => validated,
+                Err(_) => {
+                    store.mark_validation_failed();
+                    store.mark_startup_applied();
+                    diag::event(Level::Error, "shelf.validation_failed")
+                        .field("reason", "panic")
+                        .emit();
+                    return;
+                }
+            };
             if !validated.items.is_empty() {
                 let applied_store = Arc::clone(&store);
                 overlay.update(move |state, tx| {
@@ -1501,8 +1522,10 @@ fn spawn_startup_shelf_loader(
             }
         })
     {
-        // No startup snapshot will ever reach the machine; release the collection fence so a
-        // failed thread cannot disable cache collection for the whole session.
+        // No startup snapshot will ever reach the machine. Release the fence so the session can
+        // collect its own new payloads, but mark validation as failed so the payloads that
+        // predate the session stay protected.
+        fallback_store.mark_validation_failed();
         fallback_store.mark_startup_applied();
         diag::event(Level::Error, "shelf.loader_spawn_failed")
             .error(&err)
