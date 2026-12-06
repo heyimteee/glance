@@ -589,8 +589,8 @@ The evidence-bound record of the visible/real measurements that cannot be repeat
 hardware/display, tool binaries and protocol; `--final` verifies it instead of re-running the
 away ceremony.
 
-- **Code:** `scripts/vsession-calibration.py`, `tools/vsession/calibration/`; current
-  limitations (app-bound key) recorded in REG-182/REG-185; target in ADR 0010.
+- **Code:** `scripts/vsession-calibration.py`, `tools/vsession/calibration/`; the
+  environment-bound key and the re-record path are recorded in REG-194; the target is ADR 0010.
 - **Avoid:** certificate, baseline, calibration file.
 
 ### Settled
