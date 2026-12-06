@@ -1,3 +1,5 @@
+mod common;
+
 use std::time::Duration;
 
 use glance_core::display::{DisplayGeometry, NotchDimensions, Rect};
@@ -971,6 +973,10 @@ fn updating_deep_dormant_timeout_reschedules_or_immediately_parks_when_warm_dorm
 
 #[test]
 fn exhaustive_event_walk_maintains_zero_illegal_states_and_strict_platform_invariants() {
+    common::for_each_seed(0x5EED_CAFE_1234_ABCD, walk_notch_machine);
+}
+
+fn walk_notch_machine(mut seed: u64) {
     let mut session = NotchSession::start(
         NotchConfig {
             hover_delay: Duration::from_millis(200),
@@ -982,7 +988,6 @@ fn exhaustive_event_walk_maintains_zero_illegal_states_and_strict_platform_invar
         FakePlatform::new(vec![macbook_display()]),
     );
 
-    let mut seed: u64 = 0x5EED_CAFE_1234_ABCD;
     let mut next_u32 = || {
         seed = seed
             .wrapping_mul(6364136223846793005)
@@ -1008,7 +1013,9 @@ fn exhaustive_event_walk_maintains_zero_illegal_states_and_strict_platform_invar
             12 => PlatformEvent::SetCloseFence { fenced: false },
             13 => PlatformEvent::ForceDeepDormant,
             _ => {
-                // Fire either an active timer or a stale/synthetic attempt.
+                // Fire either an active timer or a stale/synthetic attempt. A synthetic attempt
+                // must never equal the one the platform is holding (see
+                // `common::stale_timer_event`).
                 let kinds = [
                     TimerKind::HoverEnter,
                     TimerKind::HoverLeave,
@@ -1019,16 +1026,10 @@ fn exhaustive_event_walk_maintains_zero_illegal_states_and_strict_platform_invar
                     if let Some(ev) = session.platform_mut().fire_timer(kind) {
                         ev
                     } else {
-                        PlatformEvent::TimerFired {
-                            kind,
-                            attempt: rune_core::machine::Attempt(next_u32() % 5),
-                        }
+                        common::stale_timer_event(session.platform(), kind, next_u32() % 5)
                     }
                 } else {
-                    PlatformEvent::TimerFired {
-                        kind,
-                        attempt: rune_core::machine::Attempt(next_u32() % 5),
-                    }
+                    common::stale_timer_event(session.platform(), kind, next_u32() % 5)
                 }
             }
         };
