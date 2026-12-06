@@ -41,6 +41,23 @@ pub enum CalendarAuthStatus {
     Denied,
 }
 
+/// Which calendar week a query targets.
+///
+/// `Today` follows the week containing now. `Offset` is a relative navigation whose absolute
+/// boundaries only the platform calendar can resolve. `WeekStart` pins an exact week that is
+/// already on screen, so a midnight or week boundary cannot silently select another week.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CalendarWeekRequest {
+    /// The week containing today (the default view).
+    #[default]
+    Today,
+    /// A week `n` weeks from the week containing today (`0` is the current week).
+    Offset(i32),
+    /// The exact week whose start is this Unix epoch second, as previously returned by the
+    /// platform calendar.
+    WeekStart(i64),
+}
+
 /// Compact 24-bit sRGB calendar accent color.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CalendarColor {
@@ -548,6 +565,10 @@ pub struct CalendarState {
     snapshot: Option<CalendarWeekSnapshot>,
     selected_day: usize,
     selection_follows_today: bool,
+    /// The week the next refresh must load. Once the user navigates, this becomes the loaded
+    /// week's absolute start so midnight keeps that week rather than re-resolving an offset.
+    week_request: CalendarWeekRequest,
+    /// Display label only: how far the loaded week is from the week containing today.
     week_offset_weeks: i32,
     now_epoch_secs: i64,
     revision: u64,
@@ -570,6 +591,7 @@ impl CalendarState {
             snapshot: None,
             selected_day: 0,
             selection_follows_today: true,
+            week_request: CalendarWeekRequest::Today,
             week_offset_weeks: 0,
             now_epoch_secs: 0,
             revision: 0,
@@ -609,7 +631,9 @@ impl CalendarState {
         self.selected_day
     }
 
-    /// Week offset relative to "now": `0` is the current week, `-1` the previous week.
+    /// Display label for the loaded week: `0` was the current week when it loaded, `-1` the
+    /// previous week. The loaded week itself is identified by its absolute start, never by
+    /// this label.
     pub const fn week_offset_weeks(&self) -> i32 {
         self.week_offset_weeks
     }
@@ -641,6 +665,15 @@ impl CalendarState {
         self.week_offset_weeks = snapshot
             .as_ref()
             .map_or(0, CalendarWeekSnapshot::week_offset_weeks);
+        self.week_request = snapshot
+            .as_ref()
+            .map_or(CalendarWeekRequest::Today, |snapshot| {
+                if snapshot.today_index(now_epoch_secs).is_some() {
+                    CalendarWeekRequest::Today
+                } else {
+                    CalendarWeekRequest::WeekStart(snapshot.week_start_epoch_secs())
+                }
+            });
         self.selected_day = snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.today_index(now_epoch_secs))
@@ -710,6 +743,7 @@ impl CalendarState {
 
         if enabled {
             self.auth_status = CalendarAuthStatus::NotDetermined;
+            self.week_request = CalendarWeekRequest::Today;
             self.week_offset_weeks = 0;
             self.selected_day = 0;
             self.selection_follows_today = true;
@@ -724,6 +758,7 @@ impl CalendarState {
             self.initialized = false;
             self.auth_status = CalendarAuthStatus::Disabled;
             self.snapshot = None;
+            self.week_request = CalendarWeekRequest::Today;
             self.week_offset_weeks = 0;
             self.selected_day = 0;
             self.selection_follows_today = true;
@@ -780,6 +815,7 @@ impl CalendarState {
                 self.snapshot = None;
                 self.selected_day = 0;
                 self.selection_follows_today = true;
+                self.week_request = CalendarWeekRequest::Today;
                 self.week_offset_weeks = 0;
                 self.cancel_midnight_timer()
             }
@@ -795,11 +831,23 @@ impl CalendarState {
         if !self.enabled || self.auth_status != CalendarAuthStatus::Authorized {
             return Effects::none();
         }
-        if snapshot.week_offset_weeks() != self.week_offset_weeks {
+        let target_matches = match self.week_request {
+            // The default view only ever shows the calendar week that contains today.
+            CalendarWeekRequest::Today => snapshot.today_index(now_epoch_secs).is_some(),
+            // A navigation is resolved by the platform; accept the week it names.
+            CalendarWeekRequest::Offset(offset) => snapshot.week_offset_weeks() == offset,
+            // A pinned week keeps its absolute identity even when today moves into it.
+            CalendarWeekRequest::WeekStart(start) => snapshot.week_start_epoch_secs() == start,
+        };
+        if !target_matches {
             // A stale week query finished after the user moved on; never replace the target.
             return Effects::none();
         }
 
+        // A loaded week is no longer relative: pin its exact start so midnight, a store
+        // change or a recheck all reload this week rather than re-resolving "today".
+        self.week_request = CalendarWeekRequest::WeekStart(snapshot.week_start_epoch_secs());
+        self.week_offset_weeks = snapshot.week_offset_weeks();
         self.now_epoch_secs = now_epoch_secs;
         if self.selection_follows_today
             && let Some(today_index) = snapshot.today_index(now_epoch_secs)
@@ -849,6 +897,7 @@ impl CalendarState {
             return Effects::none();
         }
 
+        self.week_request = CalendarWeekRequest::Offset(week_offset);
         self.week_offset_weeks = week_offset;
         self.selection_follows_today = false;
         self.revision = self.revision.wrapping_add(1);
@@ -864,6 +913,17 @@ impl CalendarState {
         let already_current = self.snapshot.as_ref().is_some_and(|snapshot| {
             snapshot.week_offset_weeks() == 0 && snapshot.today_index(self.now_epoch_secs).is_some()
         });
+        // Once a week is on screen it stays anchored, including the current week; only an
+        // empty state needs the platform to resolve "today" again.
+        self.week_request = if already_current {
+            self.snapshot
+                .as_ref()
+                .map_or(CalendarWeekRequest::Today, |snapshot| {
+                    CalendarWeekRequest::WeekStart(snapshot.week_start_epoch_secs())
+                })
+        } else {
+            CalendarWeekRequest::Today
+        };
         self.week_offset_weeks = 0;
         self.selection_follows_today = true;
         self.revision = self.revision.wrapping_add(1);
@@ -880,6 +940,30 @@ impl CalendarState {
         } else {
             Effects::one(self.refresh_command())
         }
+    }
+
+    /// Collapse is not a calendar navigation: the next open always starts on the current
+    /// week, so a week the user browsed away from never outlives the open notch.
+    pub(crate) fn on_notch_collapsed(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        self.week_request = CalendarWeekRequest::Today;
+        self.week_offset_weeks = 0;
+        self.selection_follows_today = true;
+        let today_index = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.today_index(self.now_epoch_secs));
+        if let Some(today_index) = today_index {
+            self.selected_day = today_index;
+        } else {
+            // A navigated week is not a valid default view; show loading until the current
+            // week arrives instead of briefly rendering another week.
+            self.snapshot = None;
+            self.selected_day = 0;
+        }
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub(crate) fn on_store_changed(&self) -> Effects<PlatformCommand> {
@@ -942,7 +1026,7 @@ impl CalendarState {
 
     fn refresh_command(&self) -> PlatformCommand {
         PlatformCommand::RefreshCalendar {
-            week_offset_weeks: self.week_offset_weeks,
+            week: self.week_request,
         }
     }
 }

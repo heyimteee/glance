@@ -999,6 +999,7 @@ impl NotchMachine {
     }
 
     fn enter_suspended(&mut self) -> Effects<PlatformCommand> {
+        self.calendar.on_notch_collapsed();
         self.hovered = false;
         self.pointer_inside = false;
         self.drop.clear();
@@ -1845,6 +1846,7 @@ impl NotchMachine {
     }
 
     fn on_force_deep_dormant(&mut self) -> Effects<PlatformCommand> {
+        self.calendar.on_notch_collapsed();
         self.hovered = false;
         // Same rule as an explicit dismiss: only a pointer that is still on the notch needs a
         // fence. "Park now" runs from Settings, where the cursor is over the Settings window.
@@ -1883,6 +1885,8 @@ impl NotchMachine {
         self.hovered = false;
         self.pointer_inside = false;
         self.dismissed = false;
+        // Settings hides an expanded notch, which is a collapse for calendar navigation.
+        self.calendar.on_notch_collapsed();
         let active_pill = self.phase == NotchPhase::CompactPill && self.should_show_compact_pill();
         let mut effects = self.cancel_hover_enter();
         effects.extend(self.cancel_synthetic_hover());
@@ -2261,6 +2265,7 @@ impl NotchMachine {
     }
 
     fn collapse_from_expanded(&mut self) -> Effects<PlatformCommand> {
+        self.calendar.on_notch_collapsed();
         self.share.clear_transient_on_collapse();
         if self.display_suspended {
             self.enter_suspended()

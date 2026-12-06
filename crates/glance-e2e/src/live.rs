@@ -541,7 +541,13 @@ fn construct_actions(records: &[LiveAction]) -> Vec<PlatformCommand> {
                 },
                 "quit-app" => PlatformCommand::QuitApp,
                 "refresh-calendar" => PlatformCommand::RefreshCalendar {
-                    week_offset_weeks: detail["week_offset"].as_i64().unwrap_or(0) as i32,
+                    week: if let Some(start) = detail["week_start"].as_i64() {
+                        glance_core::calendar::CalendarWeekRequest::WeekStart(start)
+                    } else if let Some(offset) = detail["week_offset"].as_i64() {
+                        glance_core::calendar::CalendarWeekRequest::Offset(offset as i32)
+                    } else {
+                        glance_core::calendar::CalendarWeekRequest::Today
+                    },
                 },
                 "request-calendar-access" => PlatformCommand::RequestCalendarAccess,
                 "set-reminder-completed" => PlatformCommand::SetReminderCompleted {

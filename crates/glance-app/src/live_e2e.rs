@@ -16,7 +16,7 @@ use std::sync::{Mutex, OnceLock, mpsc};
 use glance_core::battery::BatterySnapshot;
 use glance_core::calendar::{
     CalendarAuthStatus, CalendarColor, CalendarDayBounds, CalendarItem, CalendarItemKind,
-    CalendarWeekSnapshot,
+    CalendarWeekRequest, CalendarWeekSnapshot,
 };
 use glance_core::display::DisplayFullscreenState;
 use glance_core::drop::DropZone;
@@ -185,9 +185,17 @@ pub fn record_action(command: &PlatformCommand) {
             record.detail = Some(serde_json::json!({ "excluded": excluded }));
         }
         PlatformCommand::QuitApp => record.kind = "quit-app",
-        PlatformCommand::RefreshCalendar { week_offset_weeks } => {
+        PlatformCommand::RefreshCalendar { week } => {
             record.kind = "refresh-calendar";
-            record.detail = Some(serde_json::json!({ "week_offset": week_offset_weeks }));
+            record.detail = Some(match week {
+                CalendarWeekRequest::Today => serde_json::json!({ "week": "today" }),
+                CalendarWeekRequest::Offset(offset) => {
+                    serde_json::json!({ "week_offset": offset })
+                }
+                CalendarWeekRequest::WeekStart(start) => {
+                    serde_json::json!({ "week_start": start })
+                }
+            });
         }
         PlatformCommand::RequestCalendarAccess => record.kind = "request-calendar-access",
         PlatformCommand::SetReminderCompleted { id, completed } => {
