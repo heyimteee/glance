@@ -85,6 +85,7 @@ mod imp {
     use std::thread;
 
     use block2::RcBlock;
+    use glance_core::diag::{self, Level};
     use glance_core::drop::{DropTarget, DropZone};
     use glance_core::drop_payload::{
         DropCache, DropCacheLimits, DropCacheRetention, DropPayloadError, DropPayloadKind,
@@ -164,6 +165,16 @@ mod imp {
     /// Trash, except the paths that predate this session. Returns how many left the cache.
     pub fn retain_cached_paths(paths: &[PathBuf], protected: &[PathBuf]) -> usize {
         cache().retain_only_except(paths, protected, &crate::trash::MacPayloadTrash)
+    }
+
+    /// Adopts the payload files a previous session left in the Drop Cache, moving over-bound
+    /// payloads the persisted Shelf does not reference to the macOS Trash. `protected` is every
+    /// pre-session payload when the session did not load a valid `shelf.json`, so a held session
+    /// evicts nothing. Returns how many payloads left the cache.
+    pub fn adopt_preexisting_payloads(keep: &[PathBuf], protected: &[PathBuf]) -> usize {
+        cache()
+            .adopt_preexisting_payloads(keep, protected, &crate::trash::MacPayloadTrash)
+            .unwrap_or(0)
     }
 
     /// Top-level cache payload files that already exist before this session starts.
@@ -250,8 +261,15 @@ mod imp {
                 continue;
             }
             let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-            if !keep.contains(&key) {
-                fs::remove_dir_all(&path).ok();
+            if !keep.contains(&key)
+                && let Err(err) = fs::remove_dir_all(&path)
+            {
+                // Keep the orphan for a later retry instead of hiding the failure; the path is
+                // personal content, so the log carries its hash only.
+                diag::event(Level::Warn, "shelf.export_cleanup_failed")
+                    .error(&err)
+                    .private("path", path.display().to_string())
+                    .emit();
             }
         }
     }
@@ -835,10 +853,10 @@ mod imp {
 pub use imp::install_overlay_drop_view;
 #[cfg(target_os = "macos")]
 pub use imp::{
-    cache_payload_files, drop_cache_root, export_shelf_file, export_shelf_file_in,
-    mark_share_pending, materialize_pasted_image, on_share_event, pending_payload_dir_count,
-    release_share_pending, retain_cached_paths, retain_exported_paths, retain_exported_paths_in,
-    shutdown_drop_cache,
+    adopt_preexisting_payloads, cache_payload_files, drop_cache_root, export_shelf_file,
+    export_shelf_file_in, mark_share_pending, materialize_pasted_image, on_share_event,
+    pending_payload_dir_count, release_share_pending, retain_cached_paths, retain_exported_paths,
+    retain_exported_paths_in, shutdown_drop_cache,
 };
 
 #[cfg(not(target_os = "macos"))]
