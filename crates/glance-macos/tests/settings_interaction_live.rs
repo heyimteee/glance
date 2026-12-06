@@ -46,7 +46,8 @@ fn main() {
     use objc2::rc::Retained;
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventMask, NSEventModifierFlags,
-        NSEventType, NSUserInterfaceItemIdentification, NSView, NSWindow, NSWorkspace,
+        NSEventType, NSUserInterfaceItemIdentification, NSView, NSWindow, NSWindowStyleMask,
+        NSWorkspace,
     };
     use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString};
 
@@ -676,9 +677,32 @@ fn main() {
             frame.origin.x + 4.0,
             frame.origin.y + frame.size.height / 2.0,
         ));
+        let window = settings_window_handle();
+        if hidden_session_installed() && !window.isKeyWindow() {
+            // The synthetic click lands on the nonactivating panel, but AppKit's click-to-key
+            // funnel does not run for this inactive accessory process. `makeKeyWindow` is the
+            // dylib's virtual-focus entry (the same method the product's focused open uses):
+            // for a nonactivating panel it sets the virtual key window without activating the
+            // app. The hidden guard fails the run if this ever becomes real activation.
+            window.makeKeyWindow();
+            spin(0.05);
+        }
+        let window = settings_window_handle();
+        let mtm = MainThreadMarker::new().expect("main thread");
+        let app = NSApplication::sharedApplication(mtm);
         assert!(
-            settings_window_handle().isKeyWindow(),
-            "the keyboard scenario must key the Settings window"
+            window.isKeyWindow(),
+            "the keyboard scenario must key the Settings window through virtual focus: \
+             window={} isKey={} app_active={} key_window={} hidden={} nonactivating={} qa_status={:?}",
+            window.windowNumber(),
+            window.isKeyWindow(),
+            app.isActive(),
+            app.keyWindow().map(|key| key.windowNumber()).unwrap_or(0),
+            hidden_session_installed(),
+            window
+                .styleMask()
+                .contains(NSWindowStyleMask::NonactivatingPanel),
+            settings_window::qa_status(),
         );
     }
 
@@ -704,7 +728,13 @@ fn main() {
             mode,
             true,
         ) else {
-            panic!("missing key event for {id}");
+            panic!(
+                "missing key event for {id}: isKey={} app_active={} key_window={} hidden={}",
+                window.isKeyWindow(),
+                app.isActive(),
+                app.keyWindow().map(|key| key.windowNumber()).unwrap_or(0),
+                hidden_session_installed(),
+            );
         };
         app.sendEvent(&event);
         spin(0.1);
