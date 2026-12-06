@@ -1,7 +1,0 @@
-# Empty Settings panel shell probe (measurement only)
-# `open -W -n dist/GlanceGate.app --args --glance-harness=shell-probe`
-# The probe waits 3 s after launch (the launch prewarm is still settling there), creates the
-# shell on main, then samples again immediately and after 30 s.
-SHELL baseline mb=19.58 resident_mb=88.56
-SHELL created mb=16.64 resident_mb=89.94
-SHELL after30 mb=16.16 resident_mb=86.95

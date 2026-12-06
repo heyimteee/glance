@@ -24,6 +24,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=scripts/data-root.sh
 source "${ROOT_DIR}/scripts/data-root.sh"
+# shellcheck source=scripts/evidence-archive.sh
+source "${ROOT_DIR}/scripts/evidence-archive.sh"
 glance_data_root_init glance-release-gate
 APP_BIN="${GLANCE_APP_BIN:-${ROOT_DIR}/dist/Glance.app/Contents/MacOS/Glance}"
 VERBOSE=0
@@ -159,8 +161,10 @@ if [[ "${RECALIBRATE}" -eq 1 ]]; then
 fi
 
 echo "==> Hidden tier: hidden gate and 10-run chained soak"
-"${ROOT_DIR}/scripts/vsession-mac-gate.sh"
-VSESSION_SOAK_MODE=chained "${ROOT_DIR}/scripts/vsession-soak.sh" 10
+HIDDEN_EVIDENCE="$(evidence_new_run hidden release-gate)"
+"${ROOT_DIR}/scripts/vsession-mac-gate.sh" 2>&1 | tee "${HIDDEN_EVIDENCE}/mac-gate.log"
+VSESSION_SOAK_MODE=chained VSESSION_SOAK_OUT="${HIDDEN_EVIDENCE}/soak" \
+  "${ROOT_DIR}/scripts/vsession-soak.sh" 10 2>&1 | tee "${HIDDEN_EVIDENCE}/soak.log"
 if [[ "${MODE}" == "final" ]]; then
   echo "RECORD VERIFIED: the away tier is not re-run; --recalibrate writes a new record"
 elif [[ "${MODE}" == "functional" ]]; then
@@ -281,8 +285,13 @@ run_malloc_soak() {
 }
 
 if [[ "${MODE}" == "soak" ]]; then
+  SOAK_EVIDENCE="$(evidence_new_run real-display-perf soak)"
+  if [[ -z "${GLANCE_SOAK_KEEP_DIR:-}" ]]; then
+    export GLANCE_SOAK_KEEP_DIR="${SOAK_EVIDENCE}/soak"
+  fi
   run_malloc_soak "${SOAK_MINUTES}"
   soak_status=$?
+  echo "soak evidence: ${SOAK_EVIDENCE}"
   glance_data_root_cleanup
   exit "${soak_status}"
 fi
@@ -297,9 +306,19 @@ prune_rust_artifacts() {
   fi
 }
 
-LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/glance-release-gate.XXXXXX.log")"
-FP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/glance-footprint.XXXXXX")"
-trap 'rm -f "${LOG_FILE}"; rm -rf "${FP_DIR}"; prune_rust_artifacts; glance_data_root_cleanup' EXIT
+EVIDENCE_RUN="$(evidence_new_run real-display-perf "${MODE}")"
+LOG_FILE="${EVIDENCE_RUN}/gate.log"
+FP_DIR="${EVIDENCE_RUN}/footprint"
+mkdir -p "${FP_DIR}"
+collect_gate_evidence() {
+  if [[ "${HIDDEN_SESSION:-0}" -eq 1 && -f "${LOG_FILE}" ]]; then
+    cp "${LOG_FILE}" "${EVIDENCE_RUN}/gate.log" 2>/dev/null || true
+  fi
+  if [[ -n "${LOAD_LOG:-}" && -f "${LOAD_LOG}" ]]; then
+    cp "${LOAD_LOG}" "${EVIDENCE_RUN}/load.log" 2>/dev/null || true
+  fi
+}
+trap 'collect_gate_evidence; prune_rust_artifacts; glance_data_root_cleanup' EXIT
 
 echo "==> Running Apple M4 v1.3.3 memory release gate (${MODE}) against ${APP_BIN}..."
 
@@ -314,7 +333,7 @@ HIDDEN_V=""
 HIDDEN_SESSION=0
 LOAD_PID=""
 LOAD_LOG=""
-trap '[[ -n "${CAFFEINATE_PID}" ]] && kill "${CAFFEINATE_PID}" 2>/dev/null || true; [[ -n "${LOAD_PID}" ]] && kill "${LOAD_PID}" 2>/dev/null || true; [[ -n "${HIDDEN_V}" ]] && "${HIDDEN_V}" stop >/dev/null 2>&1 || true; [[ "${HIDDEN_SESSION}" -eq 0 ]] && rm -f "${LOG_FILE}"; rm -rf "${FP_DIR}"; prune_rust_artifacts; glance_data_root_cleanup' EXIT
+trap 'collect_gate_evidence; [[ -n "${CAFFEINATE_PID}" ]] && kill "${CAFFEINATE_PID}" 2>/dev/null || true; [[ -n "${LOAD_PID}" ]] && kill "${LOAD_PID}" 2>/dev/null || true; [[ -n "${HIDDEN_V}" ]] && "${HIDDEN_V}" stop >/dev/null 2>&1 || true; prune_rust_artifacts; glance_data_root_cleanup' EXIT
 
 # Run Glance.app in automated gate mode, reading checkpoints live to run `/usr/bin/footprint`.
 # Background mode is explicit and also implied by GLANCE_RELEASE_GATE; `GLANCE_GATE_MODE`
