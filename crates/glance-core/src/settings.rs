@@ -732,7 +732,7 @@ pub fn memory_presentation(session: &SettingsSession) -> MemoryPresentation {
     let total = telemetry.footprint_bytes.max(1);
     let gpu = telemetry.gpu_driver_bytes.min(telemetry.footprint_bytes);
     let os_runtime = telemetry.os_runtime_non_neg_bytes();
-    let health = telemetry.budget_health_for_ceiling(V1MemoryCeilings::SETTINGS_OPEN_MB);
+    let health = telemetry.budget_health_for_ceiling(V1MemoryCeilings::SETTINGS_BUDGET_MB);
     let phase = telemetry.phase;
     let ledger = [
         LedgerItem {
@@ -763,7 +763,7 @@ pub fn memory_presentation(session: &SettingsSession) -> MemoryPresentation {
         } else {
             "Settled after 2.5 s · Refresh re-samples"
         },
-        ceiling_label: format!("Ceiling ≤ {:.0} MB", V1MemoryCeilings::SETTINGS_OPEN_MB),
+        ceiling_label: format!("Budget ≤ {:.0} MB", V1MemoryCeilings::SETTINGS_BUDGET_MB),
         phase_label: format!("Notch: {}", phase_label(phase)),
         health,
         ratio: if measuring {
@@ -772,7 +772,7 @@ pub fn memory_presentation(session: &SettingsSession) -> MemoryPresentation {
             // The meter is drawn at ~one pixel per 0.3 %; a sub-0.1 % change is invisible and
             // must not redraw it (the Memory refresh compares this presentation).
             let ratio = telemetry
-                .ceiling_ratio_for(V1MemoryCeilings::SETTINGS_OPEN_MB)
+                .ceiling_ratio_for(V1MemoryCeilings::SETTINGS_BUDGET_MB)
                 .clamp(0.0, 1.0);
             (ratio * 1000.0).round() / 1000.0
         },
@@ -975,7 +975,7 @@ impl SettingsSession {
     }
 
     pub const fn memory_budget_ceiling_mb(&self) -> f64 {
-        V1MemoryCeilings::SETTINGS_OPEN_MB
+        V1MemoryCeilings::SETTINGS_BUDGET_MB
     }
 
     pub fn memory_budget_ratio(&self) -> f64 {

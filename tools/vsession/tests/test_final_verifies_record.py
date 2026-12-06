@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""`--final` verifies the bound calibration record; it never re-runs the away tier (REG-195).
+
+The fixture is the same one the calibration tests use: real evidence files, compiled tool
+binaries and a real record written by `vsession-calibration.py`.
+"""
+import copy
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_calibration import (  # noqa: E402
+    ROOT,
+    env_args,
+    evidence,
+    fixture,
+    write_record,
+)
+
+SCRIPT = ROOT / "scripts/check-release.sh"
+GATE = ROOT / "scripts/verify-release-gate.sh"
+
+
+def gate(*args, env=None):
+    merged = dict(os.environ)
+    merged.update(env or {})
+    return subprocess.run(
+        ["bash", str(GATE), *args],
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+        env=merged,
+        check=False,
+    )
+
+
+def check(root, *extra, env=None):
+    merged = dict(os.environ)
+    merged.update(env or {})
+    return subprocess.run(
+        ["bash", str(SCRIPT), "--root", str(root), *env_args(), *extra],
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+        env=merged,
+        check=False,
+    )
+
+
+def valid_record(root):
+    fixture(root)
+    run_dir = root / "run"
+    evidence(run_dir)
+    written = write_record(str(root), run_dir)
+    assert written.returncode == 0, written.stderr
+    return root
+
+
+class FinalVerifiesRecordTest(unittest.TestCase):
+    # REG-195: see docs/regressions.md
+    def test_valid_record_is_verified_without_an_away_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = valid_record(Path(tmp))
+            output = check(root)
+            self.assertEqual(output.returncode, 0, output.stderr)
+            self.assertIn("RELEASE RECORD VERIFIED", output.stdout)
+            self.assertIn("away", output.stdout.lower())
+
+    def test_missing_record_fails_with_a_clear_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            output = check(Path(tmp))
+            self.assertEqual(output.returncode, 65)
+            self.assertIn("calibration required", output.stderr)
+            self.assertIn("no record", output.stderr)
+
+    def test_changed_ceiling_invalidates_the_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = valid_record(Path(tmp))
+            release = root / "release.toml"
+            release.write_text(
+                release.read_text(encoding="utf-8").replace(
+                    "open_mb = 28.0", "open_mb = 29.0"
+                ),
+                encoding="utf-8",
+            )
+            output = check(root)
+            self.assertEqual(output.returncode, 65)
+            self.assertIn("ceilings changed", output.stderr)
+            self.assertIn("settings.memory.open_mb", output.stderr)
+
+    def test_environment_overrides_are_refused_in_final(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = valid_record(Path(tmp))
+            for variable, value in (
+                ("GLANCE_GATE_OPEN_MB", "29.0"),
+                ("GLANCE_GATE_CLOSE_MB", "26.0"),
+            ):
+                output = check(root, env={variable: value})
+                self.assertEqual(output.returncode, 64, output.stderr)
+                self.assertIn(variable, output.stderr)
+                self.assertIn("release.toml", output.stderr)
+
+    def test_final_rejects_environment_ceiling_overrides(self):
+        # REG-195: checked before the macOS stage, so the refusal is observable on Linux too.
+        for variable in ("GLANCE_GATE_OPEN_MB", "GLANCE_GATE_CLOSE_MB"):
+            output = gate("--final", "--hidden", env={variable: "99"})
+            self.assertEqual(output.returncode, 64, output.stderr)
+            self.assertIn(variable, output.stderr)
+            self.assertIn("release.toml", output.stderr)
+
+    def test_final_does_not_require_the_away_approval(self):
+        # A valid record is the only away evidence a final run needs; the platform is the next
+        # stop on Linux.
+        output = gate("--final", "--hidden")
+        self.assertEqual(output.returncode, 1, output.stderr)
+        self.assertIn("must run on macOS", output.stderr)
+        self.assertNotIn("requires --user-approved-away", output.stderr)
+
+    def test_final_and_recalibrate_are_mutually_exclusive(self):
+        output = gate("--final", "--recalibrate")
+        self.assertEqual(output.returncode, 2, output.stderr)
+        self.assertIn("mutually exclusive", output.stderr)
+
+    def test_recalibrate_requires_explicit_away_approval(self):
+        output = gate("--recalibrate")
+        self.assertEqual(output.returncode, 64, output.stderr)
+        self.assertIn("--user-approved-away", output.stderr)
+
+    def test_recalibrate_is_the_away_path_and_needs_macos(self):
+        output = gate("--recalibrate", "--user-approved-away", "token")
+        self.assertEqual(output.returncode, 1, output.stderr)
+        self.assertIn("must run on macOS", output.stderr)
+
+    def test_missing_ceilings_file_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = valid_record(Path(tmp))
+            (root / "release.toml").unlink()
+            output = check(root)
+            self.assertNotEqual(output.returncode, 0)
+            self.assertIn("release.toml", output.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

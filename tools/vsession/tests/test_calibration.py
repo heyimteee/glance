@@ -2,8 +2,10 @@
 """Behavioural tests for the environment-bound one-time calibration record.
 
 The record is keyed to the macOS build, hardware, display profile, compiled harness
-binaries and the harness protocol version. The app build is provenance only.
-REG-194: see docs/regressions.md
+binaries and the harness protocol version. The app build is provenance only. It is also
+bound to the committed ceilings in release.toml (ADR 0006), so a final run cannot verify a
+record measured against different limits.
+REG-194, REG-195: see docs/regressions.md
 """
 import json
 import subprocess
@@ -59,6 +61,11 @@ def env_args(build=BUILD, hw=HW, display=DISPLAY, protocol=1):
 
 
 def fixture(root: Path):
+    # The calibration record binds the committed ceilings, so every fixture needs the same
+    # release.toml the product and gate read.
+    (root / "release.toml").write_text(
+        (ROOT / "release.toml").read_text(encoding="utf-8"), encoding="utf-8"
+    )
     for name, content in {**BINARIES, **SOURCES}.items():
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -264,6 +271,42 @@ class CalibrationRecordTest(unittest.TestCase):
             self.assertEqual(checked.returncode, 1)
             self.assertIn("missing tool binary", checked.stderr)
             self.assertIn("real-input-gate", checked.stderr)
+
+    def test_record_binds_the_committed_ceilings(self):
+        # REG-195
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir)
+            written = write_record(tmp, run_dir)
+            self.assertEqual(written.returncode, 0, written.stderr)
+            checked = run("check", "--root", tmp, *env_args())
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+
+            release = Path(tmp) / "release.toml"
+            release.write_text(
+                release.read_text(encoding="utf-8").replace(
+                    "open_mb = 28.0", "open_mb = 29.0"
+                ),
+                encoding="utf-8",
+            )
+            stale = run("check", "--root", tmp, *env_args())
+            self.assertEqual(stale.returncode, 1)
+            self.assertIn("calibration required", stale.stderr)
+            self.assertIn("ceilings changed", stale.stderr)
+            self.assertIn("settings.memory.open_mb", stale.stderr)
+            self.assertIn("re-record", stale.stderr)
+
+    def test_write_refuses_without_the_committed_ceilings(self):
+        # REG-195
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture(Path(tmp))
+            (Path(tmp) / "release.toml").unlink()
+            run_dir = Path(tmp) / "run"
+            evidence(run_dir)
+            refused = write_record(tmp, run_dir)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("release.toml", refused.stderr)
 
     def test_legacy_app_bound_record_requires_re_record(self):
         with tempfile.TemporaryDirectory() as tmp:

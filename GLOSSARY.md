@@ -616,9 +616,9 @@ and does not fail a run by itself.
 A user-approved maximum that fails the gate when exceeded. Ceilings are never loosened silently
 and are not environment-overridable in `--final`.
 
-- **Code:** the authoritative file is `release.toml` at the repo root (created by the renewal's
-  gate ticket); today the values live in `scripts/verify-release-gate.sh`,
-  `crates/glance-core/src/telemetry.rs` (`V1MemoryCeilings`) and the guard tests. See ADR 0006.
+- **Code:** the authoritative file is `release.toml` at the repo root. `crates/glance-core/build.rs`
+  compiles it into `glance_core::ceilings`, `scripts/release_ceilings.py` reads it for the shell
+  gate, and the calibration record stores its digest. See ADR 0006.
 - **Avoid:** limit, target, budget. A budget is advisory; a ceiling is a contract.
 
 ### Budget
