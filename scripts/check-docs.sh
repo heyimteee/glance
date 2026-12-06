@@ -384,7 +384,11 @@ else
         done <<<"${readme_hits}"
         [ "${readme_ok}" -eq 1 ] && ok "README Settings ceilings match release.toml"
     else
-        ok "README states no Settings ceiling (links ADR 0006/release.toml)"
+        if grep -qF 'release.toml' README.md || grep -qF '0006-ceilings-policy.md' README.md; then
+            ok "README states no Settings ceiling and links ADR 0006/release.toml"
+        else
+            fail "README.md: no Settings ceiling and no link to ADR 0006 or release.toml"
+        fi
     fi
 fi
 

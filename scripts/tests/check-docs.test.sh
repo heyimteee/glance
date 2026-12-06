@@ -277,6 +277,13 @@ sed -i.bak 's/The 28 MB Settings ceiling/The 55 MB Settings ceiling/' \
 rm -f "${case_root}/README.md.bak"
 expect_red "${case_root}" "README ceiling mismatch fails" "release.toml"
 
+# A README that neither states nor links the ceiling source is not authoritative.
+case_root="${WORK}/ceiling-readme-link"
+fresh "${case_root}"
+sed -i.bak '/28 MB Settings ceiling/d' "${case_root}/README.md"
+rm -f "${case_root}/README.md.bak"
+expect_red "${case_root}" "missing README ceiling link fails" "no link"
+
 # ADR 0006's approved values must match release.toml.
 case_root="${WORK}/ceiling-adr"
 fresh "${case_root}"
