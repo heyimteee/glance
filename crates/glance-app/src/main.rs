@@ -2520,7 +2520,9 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
     // an explicit socket path. The harness drives Settings through snapshot/act/wait and never
     // scrapes logs or calls qa_* for state.
     #[cfg(all(target_os = "macos", feature = "harness"))]
-    if let Some(path) = harness_socket::requested_path() {
+    if harness_active("harness")
+        && let Some(path) = harness_socket::requested_path()
+    {
         let fault = std::env::args()
             .find_map(|arg| arg.strip_prefix("--harness-fault=").map(str::to_owned));
         glance_macos::settings_window::harness::set_fault(
