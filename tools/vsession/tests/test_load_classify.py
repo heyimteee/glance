@@ -47,9 +47,28 @@ class LoadClassifyTest(unittest.TestCase):
         self.assertIn("INCONCLUSIVE", result.stdout)
         self.assertFalse(out["passed"])
 
-    def test_memory_failure_is_never_load_classified(self):
+    def test_memory_failure_is_deferred_not_failed_even_under_load(self):
+        # REG-198: the hidden tier measures memory; only the visible tier certifies it. Under
+        # sustained load the timing is still inconclusive, but memory is never the failure.
         gate = "GATE fail=target7 open_mb=42.00 ceiling=28.00\nGATE done\n"
-        result, _ = run(gate, load())
+        result, out = run(gate, load())
+        self.assertEqual(result.returncode, 75, result.stdout)
+        self.assertIn("memory_deferred=1", result.stdout)
+        self.assertFalse(out["passed"])
+        self.assertTrue(out["inconclusive"])
+        self.assertEqual(out["memory_deferred"], ["target7 open_mb=42.00 ceiling=28.00"])
+        self.assertEqual(out["contract_failures"], [])
+
+    def test_memory_only_failure_does_not_fail_the_hidden_contract_on_a_quiet_host(self):
+        gate = "GATE fail=target7 open_mb=42.00 ceiling=28.00\nGATE done\n"
+        result, out = run(gate, load(busy=5))
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertTrue(out["passed"])
+        self.assertFalse(out["gate_pass"], "the product raw log had no GATE PASS")
+
+    def test_an_unknown_failure_is_still_a_failure(self):
+        gate = "GATE fail=target7 release.toml is missing the ceiling\nGATE done\n"
+        result, _ = run(gate, load(busy=5))
         self.assertEqual(result.returncode, 1)
         self.assertIn("GATE_CLASSIFY FAIL", result.stdout)
 

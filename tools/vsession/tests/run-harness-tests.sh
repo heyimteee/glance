@@ -36,6 +36,7 @@ run release_ceilings sh "$ROOT/tools/vsession/tests/test_release_ceilings.sh"
 run final_verifies_record sh "$ROOT/tools/vsession/tests/test_final_verifies_record.sh"
 run app_identity python3 "$ROOT/tools/vsession/tests/test_app_identity.py"
 run load_classify python3 "$ROOT/tools/vsession/tests/test_load_classify.py"
+run memory_tier sh "$ROOT/tools/vsession/tests/test_memory_tier.sh"
 run pixel_route sh -c 'cc -std=c11 -Wall -Wextra -Werror -O2 -I"$ROOT/tools/vsession/dylib/include" -o "$TMP/test_pixel_route" "$ROOT/tools/vsession/dylib/src/vp_route.c" "$ROOT/tools/vsession/tests/test_pixel_route.c" && "$TMP/test_pixel_route"'
 run monitor_wrapper sh "$ROOT/tools/vsession/tests/test_monitor_wrapper.sh"
 run scenario_paths sh "$ROOT/tools/vsession/tests/test_scenario_paths.sh"

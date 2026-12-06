@@ -79,6 +79,16 @@ class FinalVerifiesRecordTest(unittest.TestCase):
             self.assertIn("RELEASE RECORD VERIFIED", output.stdout)
             self.assertIn("away", output.stdout.lower())
 
+    def test_gate_output_states_which_tier_certified_memory(self):
+        # REG-198: hidden memory is deferred; the visible record certifies it.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = valid_record(Path(tmp))
+            output = check(root)
+            self.assertEqual(output.returncode, 0, output.stderr)
+            self.assertIn("MEMORY certified=visible tier=visible", output.stdout)
+            self.assertIn("hidden=deferred", output.stdout)
+            self.assertIn("certified_hidden=false", output.stdout)
+
     def test_missing_record_fails_with_a_clear_reason(self):
         with tempfile.TemporaryDirectory() as tmp:
             fixture(Path(tmp))
