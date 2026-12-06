@@ -1557,7 +1557,8 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
     for id in &ids {
         assert!(
             snapshot_ids.contains(id),
-            "{id} is missing from docs/regressions.ids; append every new ledger id"
+            "{id} is missing from docs/regressions.ids; insert every new ledger id in canonical \
+             order (legacy REG-NNN numerically, then REG-T<issue>-<n> by issue then n)"
         );
     }
     let mut retired_ids = BTreeSet::new();
