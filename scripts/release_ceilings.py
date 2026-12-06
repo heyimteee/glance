@@ -153,7 +153,11 @@ def parse(text):
     ceilings = {}
     for path, kind in REQUIRED.items():
         value = _lookup(document, path)
-        if isinstance(value, bool) or not isinstance(value, kind):
+        if isinstance(value, bool):
+            raise CeilingsError(f"{FILE_NAME} ceiling {path} must be {kind.__name__}")
+        if kind is float and isinstance(value, int):
+            value = float(value)
+        if not isinstance(value, kind):
             raise CeilingsError(f"{FILE_NAME} ceiling {path} must be {kind.__name__}")
         if kind is float:
             if value != value or value < 0 or value in (float("inf"), float("-inf")):
