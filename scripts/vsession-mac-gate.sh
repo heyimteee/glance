@@ -87,6 +87,10 @@ done
 # builds its own harness-feature dev bundle; the release bundle does not enable it.
 run "Settings typed seam" "$ROOT/scripts/vsession-settings-seam.sh"
 
+# The interaction matrix was a no-op before #104 (09-F3). This runs every deterministic
+# off-screen scenario, each in its own process, and fails on any scenario failure.
+run "Settings interaction matrix" "$ROOT/scripts/settings-interaction-matrix.sh"
+
 # Phase B: in-process Carbon Cmd+V. The dylib interposes RegisterEventHotKey, never claims the
 # user's chord, and delivers the pressed/released event for a tagged matching key. The fixed
 # must stage a private pasteboard item and release after pointer-leave; the leak and

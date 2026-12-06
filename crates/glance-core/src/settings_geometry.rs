@@ -35,6 +35,18 @@ pub struct SettingsRowGeometry {
     pub alpha: f64,
 }
 
+/// One interactive control of a Settings page (`auto-switch`, `motion-speed`, ...).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SettingsControlGeometry {
+    /// Stable control id, the name a failure report carries.
+    pub id: String,
+    /// Frame in the page document's coordinate space.
+    pub frame: Rect,
+    pub hidden: bool,
+    pub alpha: f64,
+    pub enabled: bool,
+}
+
 /// One built Settings page.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SettingsPageGeometry {
@@ -57,6 +69,10 @@ pub struct SettingsPageGeometry {
     pub rows: Vec<SettingsRowGeometry>,
     /// Every row the page must render, in build order.
     pub expected_rows: Vec<String>,
+    /// Every interactive control found in the live view tree, in view order.
+    pub controls: Vec<SettingsControlGeometry>,
+    /// Every control the page must render, in build order.
+    pub expected_controls: Vec<String>,
 }
 
 /// The whole Settings window at one instant.
@@ -82,19 +98,19 @@ pub struct SettingsGeometry {
 /// Why a page failed the completeness check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GeometryViolationKind {
-    /// An expected row is absent from the live view tree.
+    /// An expected row or control is absent from the live view tree.
     Missing,
-    /// A row id appears more than once.
+    /// A row or control id appears more than once.
     Duplicate,
-    /// A live row is not in the page's roster.
+    /// A live element is not in the page's roster.
     Unexpected,
     /// Present but zero-sized in one axis.
     EmptyFrame,
-    /// The row extends past the page document.
+    /// The element extends past the page document.
     OutsideDocument,
-    /// A row on the active page is hidden (or detached by the stack).
+    /// A row or control on the active page is hidden (or detached by the stack).
     Hidden,
-    /// A row on the active page is transparent.
+    /// A row or control on the active page is transparent.
     Transparent,
     /// The document height disagrees with the content height.
     DocumentHeight,
@@ -152,19 +168,22 @@ impl GeometryVerdict {
     }
 }
 
-/// The one completeness check: every row present, framed, inside the document and visible,
-/// the document height equal to the content height, and the active page's scroll filling the
-/// pane rectangle the window's layout computes.
+/// The one completeness check: every row and control present, framed, inside the document and
+/// visible, the document height equal to the content height, and the active page's scroll filling
+/// the pane rectangle the window's layout computes.
 ///
-/// Frame, visibility and height rules apply to the active page, the one the user is looking
-/// at. Inactive pages are checked for their row roster only: they can be mid-build or
-/// mid-pre-display, and their own scroll is hidden.
+/// Frame, visibility and height rules apply to the active page, the one the user is looking at.
+/// Inactive pages are checked for their roster only: they can be mid-build or mid-pre-display,
+/// and their own scroll is hidden. A control that is deliberately hidden (for example the
+/// Calendar CTA while access is authorized) is present in the roster but skipped for framing.
 pub fn check(geometry: &SettingsGeometry) -> GeometryVerdict {
     let mut verdict = GeometryVerdict::default();
     for page in &geometry.pages {
         check_roster(page, &mut verdict);
+        check_control_roster(page, &mut verdict);
         if page.tab == geometry.active {
             check_active_page(page, &mut verdict);
+            check_active_controls(page, &mut verdict);
         }
     }
     check_active_scroll(geometry, &mut verdict);
@@ -230,7 +249,7 @@ impl SettingsGeometry {
             fields.push((
                 "page",
                 format!(
-                    "{} laid_out={} predisplayed={} cards={} doc={:.1}x{:.1} content_h={:.1} clip_h={:.1} rows={}/{}",
+                    "{} laid_out={} predisplayed={} cards={} doc={:.1}x{:.1} content_h={:.1} clip_h={:.1} rows={}/{} controls={}/{}",
                     tab_label(page.tab),
                     page.laid_out,
                     page.predisplayed,
@@ -240,7 +259,9 @@ impl SettingsGeometry {
                     page.content_height,
                     page.clip_height,
                     page.rows.len(),
-                    page.expected_rows.len()
+                    page.expected_rows.len(),
+                    page.controls.len(),
+                    page.expected_controls.len()
                 ),
             ));
         }
@@ -258,6 +279,23 @@ impl SettingsGeometry {
                         row.frame.height,
                         row.hidden,
                         row.alpha
+                    ),
+                ));
+            }
+            for control in &page.controls {
+                fields.push((
+                    "control",
+                    format!(
+                        "{}:{} {:.1},{:.1} {:.1}x{:.1} hidden={} alpha={:.2} enabled={}",
+                        tab_label(self.active),
+                        control.id,
+                        control.frame.x,
+                        control.frame.y,
+                        control.frame.width,
+                        control.frame.height,
+                        control.hidden,
+                        control.alpha,
+                        control.enabled
                     ),
                 ));
             }
@@ -313,6 +351,93 @@ fn check_roster(page: &SettingsPageGeometry, verdict: &mut GeometryVerdict) {
                 row: Some(row.id.clone()),
                 kind: GeometryViolationKind::Unexpected,
                 detail: format!("{} is not in the page roster", row.id),
+            });
+        }
+    }
+}
+
+fn check_control_roster(page: &SettingsPageGeometry, verdict: &mut GeometryVerdict) {
+    for expected in &page.expected_controls {
+        if !page.controls.iter().any(|control| &control.id == expected) {
+            verdict.violations.push(GeometryViolation {
+                tab: page.tab,
+                row: Some(expected.clone()),
+                kind: GeometryViolationKind::Missing,
+                detail: format!("expected control {expected}"),
+            });
+        }
+    }
+    for control in &page.controls {
+        let occurrences = page
+            .controls
+            .iter()
+            .filter(|other| other.id == control.id)
+            .count();
+        if occurrences > 1 {
+            verdict.violations.push(GeometryViolation {
+                tab: page.tab,
+                row: Some(control.id.clone()),
+                kind: GeometryViolationKind::Duplicate,
+                detail: format!("{occurrences} controls named {}", control.id),
+            });
+        }
+        if !page
+            .expected_controls
+            .iter()
+            .any(|expected| expected == &control.id)
+        {
+            verdict.violations.push(GeometryViolation {
+                tab: page.tab,
+                row: Some(control.id.clone()),
+                kind: GeometryViolationKind::Unexpected,
+                detail: format!("control {} is not in the page roster", control.id),
+            });
+        }
+    }
+}
+
+/// A control is a setting the user can operate. Its frame must sit inside the page document,
+/// whether or not the user has scrolled it into view; a control left outside the document is
+/// the clipped-page shape and fails with its id instead of being skipped.
+fn check_active_controls(page: &SettingsPageGeometry, verdict: &mut GeometryVerdict) {
+    if !page.laid_out {
+        return;
+    }
+    for control in &page.controls {
+        // A hidden control is not the user-visible clipping defect (the Calendar CTA hides by
+        // design when access is granted); it is still present in the roster above.
+        if control.hidden {
+            continue;
+        }
+        let frame = control.frame;
+        let empty = frame.width <= FRAME_TOLERANCE || frame.height <= FRAME_TOLERANCE;
+        if empty {
+            verdict.violations.push(GeometryViolation {
+                tab: page.tab,
+                row: Some(control.id.clone()),
+                kind: GeometryViolationKind::EmptyFrame,
+                detail: format!("control frame={:.1}x{:.1}", frame.width, frame.height),
+            });
+            continue;
+        }
+        let outside = frame.x < -EDGE_TOLERANCE
+            || frame.y < -FRAME_TOLERANCE
+            || frame.x + frame.width > page.document.width + EDGE_TOLERANCE
+            || frame.y + frame.height > page.document.height + FRAME_TOLERANCE;
+        if outside {
+            verdict.violations.push(GeometryViolation {
+                tab: page.tab,
+                row: Some(control.id.clone()),
+                kind: GeometryViolationKind::OutsideDocument,
+                detail: format!(
+                    "control={:.1},{:.1} {:.1}x{:.1} document={:.1}x{:.1}",
+                    frame.x,
+                    frame.y,
+                    frame.width,
+                    frame.height,
+                    page.document.width,
+                    page.document.height
+                ),
             });
         }
     }

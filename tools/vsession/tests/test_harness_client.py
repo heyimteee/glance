@@ -23,14 +23,14 @@ SPEC.loader.exec_module(harness)
 
 def snapshot(violations=None, open_=True):
     return {
-        "version": 1,
+        "version": harness.PROTOCOL_VERSION,
         "settings": {"open": open_},
         "violations": violations or [],
     }
 
 
 def response(payload, ok=True, error=None):
-    body = {"version": 1, "ok": ok, "snapshot": payload}
+    body = {"version": harness.PROTOCOL_VERSION, "ok": ok, "snapshot": payload}
     if error is not None:
         body["error"] = error
     return body
@@ -148,7 +148,7 @@ class HarnessClientTests(unittest.TestCase):
     def test_a_protocol_version_mismatch_is_refused(self):
         def responder(_request, _count):
             body = response(snapshot())
-            body["version"] = 2
+            body["version"] = harness.PROTOCOL_VERSION + 1
             return body
 
         self.serve(responder)
