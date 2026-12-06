@@ -33,17 +33,16 @@ The seed (default 105) selects the exact delay/action plan; the plan is printed 
 `CLIPPING_PLAN` and can be replayed by seed. Delays are drawn from a palette around the
 product's own deferred windows (0/2/5/20/24/30 ms) plus longer settle delays up to 250 ms.
 
-Measured on 2026-12-06:
+Measured on 2026-12-06 on the #104-merged tree (protocol 2):
 
 | Sequence | Runs red | Opens reporting the stale scroll |
 |---|---|---|
-| minimal (`open; close` × 24), seed 105 | 5 / 5 | 28 / 120 |
-| mixed (adds switches/resizes), seed 105 | 9 / 9 completed | 43 / 216 |
+| minimal (`open; close` × 24), seed 105 | 5 / 5 | 25 / 120 |
+| mixed (adds switches/resizes), seed 105 | 5 / 5 | 19 / 120 |
 
-One further mixed session aborted before its first snapshot (harness socket closed during the
-first open); it is excluded from the table. A 12-cycle minimal run against the wrapper's own
-default-built bundle also caught the 27 pt variant (`24.0,43.0 450.0x417.0`), so the command
-does not depend on the harness app built by the earlier runs.
+An earlier 12-cycle minimal run against the wrapper's own default-built bundle also caught the
+27 pt variant (`24.0,43.0 450.0x417.0`), so the command sees both fit phases and does not depend
+on a harness app built by the earlier runs.
 
 **Minimised sequence.** `open` is the only required product action: a single cold open can fail.
 The repeated form adds `close` only so the next open starts a fresh staged build; that is what
