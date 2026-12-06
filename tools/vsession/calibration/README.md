@@ -8,8 +8,15 @@ Source edits that do not change a compiled binary do not invalidate the record; 
 change that changes one does. The app commit and executable hash are provenance only, so an
 app rebuild does not force a recalibration.
 
-`scripts/verify-release-gate.sh --final` requires a matching record; a missing, stale or
-legacy-record failure prints `calibration required` and the key field that changed. Records
-are local evidence for the machine that produced them and are not committed. A record written
-before the environment-bound key (schema 2) is refused; re-record it once with
-`scripts/vsession-away-bundle.sh --user-approved-away <token>` during an approved away window.
+The record also stores the approved ceilings from `release.toml` (ADR 0006) and their digest.
+`scripts/check-release.sh` compares that digest with the committed file, so a record measured
+against a different limit is refused with `ceilings changed: <key>` and must be re-recorded.
+
+`scripts/verify-release-gate.sh --final` verifies the record and never runs the away bundle. A
+missing, stale, changed-ceiling or legacy-record failure prints `calibration required` and the
+reason. Re-recording is a separate, explicitly approved action:
+`scripts/verify-release-gate.sh --recalibrate --user-approved-away <token>` (which runs
+`scripts/vsession-away-bundle.sh`) during an away window. Records are local evidence for the
+machine that produced them and are not committed. A record written before the
+environment-bound key (schema 2) or before the ceilings binding (schema 3) is refused; re-record
+it once during an approved away window.

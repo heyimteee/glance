@@ -78,8 +78,8 @@ fn settings_open_budget_rates_a_deep_dormant_settings_footprint_healthy() {
     // The notch-phase ceiling sees the visible Settings window as over budget.
     assert_eq!(settings.budget_health(), BudgetHealth::OverBudget);
 
-    // Settings' own Memory tab rates the same footprint against the 55 MB Settings-open budget.
-    let settings_ceiling = V1MemoryCeilings::SETTINGS_OPEN_MB;
+    // Settings' own Memory tab rates the same footprint against its advisory 55 MB budget.
+    let settings_ceiling = V1MemoryCeilings::SETTINGS_BUDGET_MB;
     assert_eq!(
         settings.budget_health_for_ceiling(settings_ceiling),
         BudgetHealth::Healthy
@@ -111,11 +111,11 @@ fn release_gate_metrics_evaluate_passes_within_all_v1_ceilings_and_fails_any_bre
         compact_music_settlement: settled_stage(24.5),
         expanded_mb: 33.4,
         expanded_settlement: settled_stage(33.4),
-        settings_open_mb: 42.0,
-        settings_open_settlement: settled_stage(42.0),
-        settings_displayed_mb: Some(41.5),
-        settings_open_warm_mb: 42.0,
-        settings_open_warm_settlement: settled_stage(42.0),
+        settings_open_mb: 27.5,
+        settings_open_settlement: settled_stage(27.5),
+        settings_displayed_mb: Some(26.9),
+        settings_open_warm_mb: 27.8,
+        settings_open_warm_settlement: settled_stage(27.8),
         settings_idle_no_timer: true,
         settings_host_released: true,
         settings_idle_cpu_pct: 0.00,
@@ -168,7 +168,7 @@ fn release_gate_metrics_evaluate_passes_within_all_v1_ceilings_and_fails_any_bre
     bad_cpu.deep_idle_cpu_pct = 0.05;
     assert!(!bad_cpu.evaluate().passed);
 
-    // The displayed Settings footprint must be settled and <= 55 MB.
+    // The displayed Settings footprint must be settled and within the release.toml ceiling.
     let mut measuring_display = passing.clone();
     measuring_display.settings_displayed_mb = None;
     let res = measuring_display.evaluate();
@@ -178,7 +178,7 @@ fn release_gate_metrics_evaluate_passes_within_all_v1_ceilings_and_fails_any_bre
     }));
 
     let mut bad_display = passing.clone();
-    bad_display.settings_displayed_mb = Some(55.1);
+    bad_display.settings_displayed_mb = Some(28.1);
     let res = bad_display.evaluate();
     assert!(!res.passed);
     assert!(
@@ -188,7 +188,7 @@ fn release_gate_metrics_evaluate_passes_within_all_v1_ceilings_and_fails_any_bre
     );
 
     let mut good_display = passing.clone();
-    good_display.settings_displayed_mb = Some(42.9);
+    good_display.settings_displayed_mb = Some(26.9);
     assert!(good_display.evaluate().passed);
 
     // A pending Settings telemetry wake or idle Settings CPU >= 0.05% fails the gate.
@@ -292,33 +292,33 @@ fn telemetry_formatting_produces_clean_tabular_readouts() {
 #[test]
 fn settled_gate_stage_measures_the_late_plateau_and_reports_transient_release() {
     // #38 diagnostic: Settings first paint reads 88.56 MB at 6 s while the owned graphics
-    // pool is resident, then sits flat at 38.27 MB from 14 s onwards.
+    // pool is resident, then sits flat at 27.2 MB from 14 s onwards.
     let settings = StageSettlement::from_samples(
         Some(88.56),
         &[
             SettleSample {
                 elapsed_ms: 14_010,
-                footprint_mb: 38.27,
+                footprint_mb: 27.2,
             },
             SettleSample {
                 elapsed_ms: 16_020,
-                footprint_mb: 38.27,
+                footprint_mb: 27.2,
             },
         ],
     );
 
     assert!(settings.settled);
     assert_eq!(settings.elapsed_ms, 16_020);
-    assert!((settings.measured_mb - 38.27).abs() < 1e-9);
+    assert!((settings.measured_mb - 27.2).abs() < 1e-9);
     assert!(settings.spread_mb == Some(0.0));
-    assert!((settings.transient_release_mb() - 50.29).abs() < 1e-9);
+    assert!((settings.transient_release_mb() - 61.36).abs() < 1e-9);
     assert!(
         settings.is_transient_only_over(V1MemoryCeilings::SETTINGS_OPEN_MB),
-        "an early 88 MB spike that settles at 38 MB is a transient, not a 55 MB breach"
+        "an early 88 MB spike that settles at 27 MB is a transient, not a 28 MB breach"
     );
     assert!(
-        !settings.is_transient_only_over(V1MemoryCeilings::COMPACT_MUSIC_MB),
-        "38.27 MB exceeds the 30 MB compact ceiling even at the settled plateau"
+        !settings.is_transient_only_over(V1MemoryCeilings::WARM_DORMANT_MB),
+        "27.2 MB exceeds the 22 MB warm ceiling even at the settled plateau"
     );
 }
 
@@ -362,11 +362,11 @@ fn settled_gate_stage_rejects_early_short_and_moving_readings() {
         &[
             SettleSample {
                 elapsed_ms: 14_000,
-                footprint_mb: 43.49,
+                footprint_mb: 26.0,
             },
             SettleSample {
                 elapsed_ms: 16_000,
-                footprint_mb: 39.00,
+                footprint_mb: 27.9,
             },
         ],
     );
@@ -396,32 +396,32 @@ fn release_gate_distinguishes_a_transient_settings_spike_from_a_stable_overage()
         compact_music_settlement: settled_stage(24.5),
         expanded_mb: 33.4,
         expanded_settlement: settled_stage(33.4),
-        settings_open_mb: 38.59,
+        settings_open_mb: 27.5,
         settings_open_settlement: StageSettlement::from_samples(
             Some(78.66),
             &[
                 SettleSample {
                     elapsed_ms: 14_000,
-                    footprint_mb: 38.59,
+                    footprint_mb: 27.5,
                 },
                 SettleSample {
                     elapsed_ms: 16_000,
-                    footprint_mb: 38.59,
+                    footprint_mb: 27.5,
                 },
             ],
         ),
-        settings_displayed_mb: Some(38.0),
-        settings_open_warm_mb: 39.0,
+        settings_displayed_mb: Some(26.9),
+        settings_open_warm_mb: 27.8,
         settings_open_warm_settlement: StageSettlement::from_samples(
             Some(98.56),
             &[
                 SettleSample {
                     elapsed_ms: 14_000,
-                    footprint_mb: 39.0,
+                    footprint_mb: 27.8,
                 },
                 SettleSample {
                     elapsed_ms: 16_000,
-                    footprint_mb: 39.0,
+                    footprint_mb: 27.8,
                 },
             ],
         ),
@@ -437,7 +437,7 @@ fn release_gate_distinguishes_a_transient_settings_spike_from_a_stable_overage()
         shelf_thumbnails_peak_bytes: 294_912,
     };
 
-    // The 6 s graphics pool passes over 55 MB but the settled sample does not: the gate
+    // The 6 s graphics pool passes over the release.toml ceiling but the settled sample does not: the gate
     // passes and the evidence classifies the excursion as transient-only.
     let result = passing.evaluate();
     assert!(
@@ -451,10 +451,10 @@ fn release_gate_distinguishes_a_transient_settings_spike_from_a_stable_overage()
             .any(|c| c.name == "Settings Settled Sample" && c.passed)
     );
 
-    // A genuinely stable 56 MB Settings window fails the 55 MB ceiling.
+    // A genuinely stable 28.5 MB Settings window fails the release.toml ceiling.
     let mut stable = passing.clone();
-    stable.settings_open_mb = 56.0;
-    stable.settings_open_settlement = settled_stage(56.0);
+    stable.settings_open_mb = 28.5;
+    stable.settings_open_settlement = settled_stage(28.5);
     let result = stable.evaluate();
     assert!(!result.passed);
     assert!(
@@ -472,17 +472,17 @@ fn release_gate_distinguishes_a_transient_settings_spike_from_a_stable_overage()
     // A late sample that is still moving fails the settled-sample contract, not the ceiling,
     // so the failure is visibly a measurement race rather than a retention regression.
     let mut moving = passing.clone();
-    moving.settings_open_mb = 39.0;
+    moving.settings_open_mb = 27.9;
     moving.settings_open_settlement = StageSettlement::from_samples(
         Some(88.56),
         &[
             SettleSample {
                 elapsed_ms: 14_000,
-                footprint_mb: 43.49,
+                footprint_mb: 26.0,
             },
             SettleSample {
                 elapsed_ms: 16_000,
-                footprint_mb: 39.00,
+                footprint_mb: 27.9,
             },
         ],
     );
@@ -500,8 +500,8 @@ fn release_gate_distinguishes_a_transient_settings_spike_from_a_stable_overage()
     bad_compact.compact_music_settlement = StageSettlement::default();
     assert!(!bad_compact.evaluate().passed);
     let mut bad_warm = passing;
-    bad_warm.settings_open_warm_settlement = settled_stage(60.0);
-    bad_warm.settings_open_warm_mb = 60.0;
+    bad_warm.settings_open_warm_settlement = settled_stage(28.5);
+    bad_warm.settings_open_warm_mb = 28.5;
     let result = bad_warm.evaluate();
     assert!(!result.passed);
     assert!(

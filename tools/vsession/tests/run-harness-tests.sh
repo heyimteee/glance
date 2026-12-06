@@ -32,6 +32,8 @@ run cursor_authority sh "$ROOT/tools/vsession/tests/test_cursor_authority.sh"
 run hidden_top_strip sh "$ROOT/tools/vsession/tests/test_hidden_top_strip.sh"
 run session_lock sh "$ROOT/tools/vsession/tests/test_session_lock.sh"
 run calibration python3 "$ROOT/tools/vsession/tests/test_calibration.py"
+run release_ceilings sh "$ROOT/tools/vsession/tests/test_release_ceilings.sh"
+run final_verifies_record sh "$ROOT/tools/vsession/tests/test_final_verifies_record.sh"
 run app_identity python3 "$ROOT/tools/vsession/tests/test_app_identity.py"
 run load_classify python3 "$ROOT/tools/vsession/tests/test_load_classify.py"
 run pixel_route sh -c 'cc -std=c11 -Wall -Wextra -Werror -O2 -I"$ROOT/tools/vsession/dylib/include" -o "$TMP/test_pixel_route" "$ROOT/tools/vsession/dylib/src/vp_route.c" "$ROOT/tools/vsession/tests/test_pixel_route.c" && "$TMP/test_pixel_route"'

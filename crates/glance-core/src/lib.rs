@@ -4,6 +4,7 @@ pub mod background;
 pub mod battery;
 pub mod calendar;
 pub mod calendar_worker;
+pub mod ceilings;
 pub mod config;
 pub mod contrast;
 pub mod data_root;

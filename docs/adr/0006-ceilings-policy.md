@@ -25,11 +25,15 @@ ceiling (13-F6, 13-F7, 10-F2, 11-F4, 11-F21).
 ## Decision
 
 1. **One committed file is authoritative.** The repository root `release.toml` is the only
-   source of ceilings, stage budgets and named exceptions. It is created by the renewal's gate
-   ticket; until then the values below are the contract and this ADR is the reference.
+   source of ceilings, stage budgets and named exceptions. It landed with #108 and the
+   approval of 2026-12-06. `crates/glance-core/build.rs` compiles it into the product gate and
+   `scripts/release_ceilings.py` reads it for the shell gate; neither side has a fallback
+   number. Every key is required, so a deleted line fails the build and the gate by name.
 2. **`--final` cannot override it.** `--final` reads `release.toml`; no environment variable may
-   raise, disable or replace a ceiling in a final run. Development and exploratory runs may use
-   a local override, but the resulting run is not a certification.
+   raise, disable or replace a ceiling in a final run. `scripts/check-release.sh` refuses
+   `GLANCE_GATE_OPEN_MB` and `GLANCE_GATE_CLOSE_MB` before any measurement, and the product
+   gate refuses the same names when `GLANCE_GATE_MODE=final`. Development and exploratory runs
+   may still use a local override, but the resulting run is not a certification.
 3. **Ceilings change only with the user.** A change requires an explicit user decision in chat,
    a dated amendment to this ADR, and a `release.toml` diff in the same change. A measurement
    that cannot meet a ceiling is reported to the user with its cost; it is not reclassified as
@@ -52,19 +56,27 @@ ceiling (13-F6, 13-F7, 10-F2, 11-F4, 11-F21).
 
 - A gate run either matches `release.toml` or fails; an exception is visible in one place with
   its reason and date.
-- The release checklist gains one check: the manifest's ceilings hash equals the committed
-  file.
+- The release checklist gains one check: the calibration record's ceilings digest equals the
+  committed file. A ceiling change retires the record with the reason (`ceilings changed:
+  <key>`), so a certification cannot silently reuse limits that were measured under different
+  numbers.
 - A future performance change cannot silently "make the gate pass" by editing a constant; the
   change is visible in `release.toml` and must be measured and approved.
-- The old env overrides and `V1MemoryCeilings` duplicate are deleted by the Phase 1/2 tickets,
-  not by this documentation ticket.
+- The old env overrides are gone: a final run refuses them. `V1MemoryCeilings` now delegates to
+  the compiled file, and the Settings Memory tab's advisory 55 MB display budget is named
+  `SETTINGS_BUDGET_MB` so it cannot be mistaken for the certifying ceiling.
 
 ## How enforced
 
-- `release.toml` is read by the gate; `scripts/check-release.sh` (Phase 1) asserts that the
-  certification record's ceilings match the committed file.
+- `release.toml` is read by the gate; `scripts/check-release.sh` asserts that the
+  certification record's ceilings digest matches the committed file.
+- `crates/glance-core/tests/ceilings.rs` pins the approved values and proves the compiled
+  constants equal the file; `tools/vsession/tests/test_release_ceilings.py` proves the shell
+  parser reads the same file and maps every gate stage to it.
 - `crates/glance-core/tests/regression_guards.rs::reg_179_switch_and_preview_ceilings_stay_user_approved`
-  fails if the Media 17/1 and Preview 18/3 tuples are edited without this ADR.
+  fails if the Media 17/1 and Preview 18/3 values are edited without this ADR.
+- `tools/vsession/tests/test_final_verifies_record.py` proves `--final` verifies the record
+  without an away run and refuses an environment ceiling (REG-197).
 - `reg_147` and `reg_187` keep the exception and hidden-memory rules honest until the new gate
   replaces them.
 - A stale ceiling in README/CHANGELOG is a `check-docs.sh` failure once that script lands.
