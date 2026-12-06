@@ -227,6 +227,47 @@ impl ArtworkStore {
         true
     }
 
+    /// Keeps a decoded cover warm for a track that is not selected.
+    ///
+    /// The cover enters the same bounded recent cache that [`Self::sync_identity`] restores
+    /// when that track is selected again; it never replaces the visible current cover and
+    /// does not consume more than the existing `current + ARTWORK_RECENT_CACHE_CAP` covers
+    /// (each already bounded by `is_bounded_cover`). This is how a cover decoded for the
+    /// previous song survives a quick skip back without the producer resending it.
+    ///
+    /// Returns `true` when a new cover was cached.
+    pub fn cache_for_owner(
+        &mut self,
+        identity: &MediaIdentity,
+        key: ArtworkKey,
+        artwork: DecodedArtwork,
+    ) -> bool {
+        if !is_bounded_cover(&artwork) {
+            return false;
+        }
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|current| current.identity == *identity)
+        {
+            // The owner is the visible track; the caller must use `store` instead.
+            return false;
+        }
+        if self.recent.iter().any(|existing| {
+            existing.identity == *identity
+                && existing.key == key
+                && existing.artwork.fingerprint == artwork.fingerprint
+        }) {
+            return false;
+        }
+        self.put_recent(StoredArtwork {
+            identity: identity.clone(),
+            key,
+            artwork,
+        });
+        true
+    }
+
     /// The current decoded cover, if the store has one for the active track.
     pub fn current(&self) -> Option<&DecodedArtwork> {
         self.current.as_ref().map(|cover| &cover.artwork)
@@ -266,6 +307,16 @@ impl ArtworkStore {
         {
             return;
         }
+        if self.recent.len() >= ARTWORK_RECENT_CACHE_CAP {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(cover);
+    }
+
+    /// Inserts or replaces a recent entry by owner, keeping the cache at its bound.
+    fn put_recent(&mut self, cover: StoredArtwork) {
+        self.recent
+            .retain(|existing| existing.identity != cover.identity);
         if self.recent.len() >= ARTWORK_RECENT_CACHE_CAP {
             self.recent.pop_front();
         }
