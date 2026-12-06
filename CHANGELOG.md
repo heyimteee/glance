@@ -92,21 +92,24 @@ It adds no new permissions and keeps the same memory ceilings.
 
 ### Known limits
 
-These limits are measured in the hidden test tier. Present and Preview are shared with v1.3.3;
-the first page build is marginal on this release. They are disclosed rather than claimed as
-fixed:
+These limits are measured in the hidden test tier; they are not certified visible numbers.
+Present and Preview miss the same budgets on v1.3.3, and the first page build is marginal on
+this release. They are disclosed rather than claimed as fixed:
 
 - **Presenting the Settings window is slower than its internal 8 ms budget on both releases.**
-  Most of the time is the two WindowServer round-trips that make the window active and key in
-  the test path, not building the page.
-- **Preview can miss its 3-dropped-frame budget on both releases, and the result varies run to
-  run.** The Settings click pays the cost of the notch's GPU surface starting cold while
-  Settings is open; the toggle itself is fast.
-- **The first Settings page build is marginal against its 28 ms budget on this release.** It
-  passed on v1.3.3 and is sometimes just over here. The full page layout is the work; it is not
-  page construction.
+  It measured 14.5–20.4 ms over the four final hidden-tier runs (v1.3.3: 14.1–16.9 ms). Most of
+  the time is the two WindowServer round-trips that make the window active and key in the test
+  path, not building the page.
+- **Preview varies run to run and can miss its 18 ms / 3-dropped-frame budget on both releases.**
+  Over the four final hidden-tier runs it measured 14–20 ms with 1–4 dropped frames; one of the
+  four went over the limit, where only one of four v1.3.3 runs stayed within it. The Settings
+  click pays the cost of the notch's GPU surface starting cold while Settings is open; the
+  toggle itself is fast.
+- **The first Settings page build is marginal against its 28 ms budget.** It measured
+  25.3–26.8 ms over the final hidden-tier runs: under the limit, but with little headroom. The
+  full page layout is the work; it is not page construction.
 
-Settings memory at the taller window is certified by the visible release run. Hidden-tier
+Settings memory at the taller window is certified only by the visible release run. Hidden-tier
 memory readings are reported as deferred evidence, not as a pass.
 
 ## v1.3.3 — 2026-12-05
