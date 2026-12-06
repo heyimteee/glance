@@ -1,4 +1,5 @@
 #!/bin/sh
+# REG-T148-1: see docs/regressions.md
 # Virtual-session Mac gate (#85). Hidden mode only; test builds only.
 #
 # REG-155: cooperative activation refusal was a blind spot of the first virtual-session evidence.
@@ -6,6 +7,16 @@
 # activateIgnoringOtherApps: selector is patched to the old cooperative activate; the scenario
 # must FAIL on the canary and PASS on the fixed build.
 set -eu
+# The whole gate is the hidden tier. Reject visible mode and the matrix fixture override so a
+# leaked environment cannot turn any step into an on-screen run.
+[ -z "${GLANCE_SETTINGS_VISIBLE:-}" ] || {
+    echo "refusing hidden gate with GLANCE_SETTINGS_VISIBLE set" >&2
+    exit 64
+}
+[ -z "${VSESSION_MATRIX_BIN:-}" ] || {
+    echo "refusing hidden gate with the matrix fixture binary" >&2
+    exit 64
+}
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 VS="$ROOT/tools/vsession"
 # REG-155 path guard: the four user-path scenarios must not fall back to a direct menu action.
@@ -95,8 +106,9 @@ run "Settings clipping explorer" env \
     VSESSION_REPRO_SEED="${VSESSION_CLIPPING_SEED:-105}" \
     "$ROOT/scripts/vsession-settings-clipping-repro.sh"
 
-# The interaction matrix was a no-op before #104 (09-F3). This runs every deterministic
-# off-screen scenario, each in its own process, and fails on any scenario failure.
+# The interaction matrix was a no-op before #104 (09-F3). It now runs every deterministic
+# scenario in its own process *inside the virtual session* (#148): below-wallpaper window,
+# virtual focus, and a WindowServer guard that fails on any on-screen test window or activation.
 run "Settings interaction matrix" "$ROOT/scripts/settings-interaction-matrix.sh"
 
 # Phase B: in-process Carbon Cmd+V. The dylib interposes RegisterEventHotKey, never claims the
