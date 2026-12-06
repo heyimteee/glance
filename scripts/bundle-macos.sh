@@ -6,7 +6,7 @@ set -euo pipefail
 # required macOS 14+ TCC usage descriptions.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="1.3.3"
+VERSION="1.3.4"
 APP_NAME="${GLANCE_APP_NAME:-Glance}"
 # Dev/test builds use a distinct bundle id by default. Only an explicit `--production`
 # produces the shipped id, so a gate/CI invocation can never request TCC or write data under
