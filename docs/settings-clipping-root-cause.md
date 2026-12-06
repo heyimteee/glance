@@ -46,10 +46,11 @@ on a harness app built by the earlier runs.
 
 **Minimised sequence.** `open` is the only required product action: a single cold open can fail.
 The repeated form adds `close` only so the next open starts a fresh staged build; that is what
-makes the rate high enough to pin. Switches and resizes are not load-bearing: the minimal
-sequence is red 5/5 without them. On #92's 620 pt default the same invariant applies; the
-expected rect becomes `24,16 450x564` and the predicted stale copy is `24,175 450x405` (the same
-159 pt lag), to be re-measured when #92 lands.
+makes the rate high enough to pin, and each `close`→`open` pair is the reopen lifecycle with a
+seeded delay between the two. Switches and resizes are not load-bearing: the minimal sequence is
+red 5/5 without them. On #92's 620 pt default the same invariant applies; the expected rect
+becomes `24,16 450x564` and the predicted stale copy is `24,175 450x405` (the same 159 pt lag),
+to be re-measured when #92 lands.
 
 ## What fires
 
