@@ -5433,6 +5433,7 @@ pub fn qa_capture(path: &str) -> bool {
 }
 
 /// QA-only: capture our own window by id (hidden-safe, no forced redraw).
+// REG-184: see docs/regressions.md
 pub fn qa_capture_own(path: &str) -> bool {
     let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
     controller.is_some_and(|controller| controller.qa_capture_own(path))
