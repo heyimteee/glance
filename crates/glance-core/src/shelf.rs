@@ -825,6 +825,9 @@ struct ShelfSession {
     /// Cache payload files that existed before this session. They are passed to the collector
     /// as protected when `clean_load` is false.
     preexisting_payloads: Mutex<Vec<PathBuf>>,
+    /// Whether the pre-session cache snapshot was recorded (an empty snapshot is still a
+    /// recording). A non-clean session without one cannot safely collect anything.
+    preexisting_recorded: AtomicBool,
     /// Payload paths of the startup snapshot until a save carries all of them. While armed, a
     /// save that omits any of them is a pre-merge view (a drop before startup items arrived)
     /// and must not collect cache files the startup shelf still references.
@@ -957,6 +960,9 @@ impl ShelfStore {
             recorded.extend(paths);
             recorded.sort();
             recorded.dedup();
+            self.session
+                .preexisting_recorded
+                .store(true, Ordering::SeqCst);
         }
     }
 
@@ -1296,6 +1302,19 @@ impl ShelfStore {
         }
 
         let clean = self.session.clean_load.load(Ordering::SeqCst);
+        if !clean && !self.session.preexisting_recorded.load(Ordering::SeqCst) {
+            // A non-clean session that was never told its pre-session cache cannot know what is
+            // safe to delete, so it collects nothing.
+            diag::event(Level::Warn, "shelf.collection_held")
+                .field("generation", generation)
+                .field("reason", "unknown_cache")
+                .emit();
+            return Ok(ShelfCommit {
+                generation,
+                collected: ShelfCollection::HeldForUnknownCache,
+                protected: 0,
+            });
+        }
         let protected: Vec<PathBuf> = if clean {
             Vec::new()
         } else {

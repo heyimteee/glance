@@ -325,6 +325,37 @@ fn a_failed_validation_protects_pre_session_payloads() {
 
 // REG-T93-1: see docs/regressions.md
 #[test]
+fn a_non_clean_session_without_a_cache_snapshot_holds_all_collection() {
+    let tmp = TempDir::new("no-snapshot");
+    let store = ShelfStore::new(tmp.path().join("shelf.json"));
+    let loaded = store.load_or_empty();
+    assert_eq!(loaded.status, ShelfLoadStatus::Missing);
+    // Deliberately no `record_preexisting_payloads`: a caller that cannot say what predates the
+    // session must not collect anything.
+
+    let mut cache = cache_in(&tmp);
+    let session_payload = cache
+        .materialize_bytes(
+            "New Drop",
+            "png",
+            b"a payload created in this session",
+            DropCacheRetention::Retained,
+        )
+        .expect("materialize a session payload");
+    let commit = store
+        .save_then_collect(&[], |plan| {
+            cache.retain_only_except(&retained_paths(plan.items), plan.protected)
+        })
+        .expect("the session saves");
+    assert_eq!(commit.collected, ShelfCollection::HeldForUnknownCache);
+    assert!(
+        session_payload.exists(),
+        "a non-clean session without a cache snapshot collects nothing"
+    );
+}
+
+// REG-T93-1: see docs/regressions.md
+#[test]
 fn an_unreadable_cache_snapshot_holds_all_collection() {
     let tmp = TempDir::new("unknown-cache");
     let store = ShelfStore::new(tmp.path().join("shelf.json"));
