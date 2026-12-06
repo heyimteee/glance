@@ -11,7 +11,8 @@
 //! - A passive status read is published only when it actually changed.
 //! - A user-initiated request always reports the current status and always fetches when
 //!   authorized, so a click can never be a silent no-op after a cached/stale state.
-//! - A passive refresh can upgrade to authorized but never downgrades a granted state.
+//! - A passive refresh can upgrade to authorized, and always publishes a Denied downgrade;
+//!   only a stale `NotDetermined` read never downgrades a granted state.
 //! - Any authorization arriving after a prompt replaces the pre-grant store, because
 //!   EventKit stores used before a grant do not see calendar data until they are reset.
 //! - Sequential prompts: events first, reminders only from the events completion. A completion
@@ -438,12 +439,23 @@ impl<B: CalendarBackend> CalendarWorker<B> {
 
     fn refresh(&mut self, week: CalendarWeekRequest) {
         let status = self.backend.authorization_status();
-        if status == CalendarAuthStatus::Authorized {
-            self.auth_trusted = true;
-            self.published.publish(&self.sink, status);
-        } else if !self.auth_trusted {
-            // Never publish a downgrade from a passive refresh.
-            return;
+        match status {
+            CalendarAuthStatus::Authorized => {
+                self.auth_trusted = true;
+                self.published.publish(&self.sink, status);
+            }
+            // A revoke is unambiguous and always wins: a passive refresh that kept the old
+            // Authorized state would render the empty week the revoked store now returns
+            // instead of the permission prompt.
+            CalendarAuthStatus::Denied | CalendarAuthStatus::Disabled => {
+                self.auth_trusted = false;
+                self.published.publish(&self.sink, status);
+                return;
+            }
+            // Only a stale NotDetermined read after a grant may keep fetching (REG-051);
+            // without a grant there is nothing to load and no downgrade to publish.
+            CalendarAuthStatus::NotDetermined if !self.auth_trusted => return,
+            CalendarAuthStatus::NotDetermined => {}
         }
         self.set_desired_week(week);
         self.ensure_authorized_store();
@@ -660,8 +672,8 @@ impl<B: CalendarBackend + Send + 'static> CalendarService<B> {
         let event =
             diag::event(Level::Info, "calendar.send").field("message", message_kind(&message));
         match &message {
-            CalendarWorkerMessage::Refresh { week_offset_weeks } => {
-                event.field("week", *week_offset_weeks).emit();
+            CalendarWorkerMessage::Refresh { week } => {
+                event.field("week", format_args!("{week:?}")).emit();
             }
             CalendarWorkerMessage::GrantCompleted { kind, granted } => {
                 event

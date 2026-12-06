@@ -3,11 +3,11 @@
 //! process-wide state, so this binary owns it.
 
 use std::fs;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use glance_core::calendar::CalendarAuthStatus;
+use glance_core::calendar::{CalendarAuthStatus, CalendarWeekRequest};
 use glance_core::calendar_worker::{CalendarBackend, CalendarService, EventSink};
 use glance_core::diag::{self, Config};
 use glance_core::display::{DisplayGeometry, Rect};
@@ -52,13 +52,18 @@ fn playing_track(title: &str) -> MediaTrack {
     }
 }
 
-struct DiagCalendarBackend;
+struct DiagCalendarBackend {
+    status: Arc<Mutex<CalendarAuthStatus>>,
+}
 
 impl CalendarBackend for DiagCalendarBackend {
     type Store = ();
 
     fn authorization_status(&self) -> CalendarAuthStatus {
-        CalendarAuthStatus::Authorized
+        *self
+            .status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn create_store(&mut self) {}
@@ -67,13 +72,14 @@ impl CalendarBackend for DiagCalendarBackend {
 
     fn request_reminders_access(&mut self, _store: &()) {}
 
-    fn fetch_week(&mut self, _store: &(), _week_offset_weeks: i32) {}
+    fn fetch_week(&mut self, _store: &(), _week: CalendarWeekRequest) {}
 
     fn set_reminder_completed(&mut self, _store: &(), _id: &str, _completed: bool) -> bool {
         true
     }
 }
 
+// REG-T98-1: see docs/regressions.md
 #[test]
 fn settings_and_media_transitions_are_logged_with_codes_and_no_song_titles() {
     let dir = std::env::temp_dir().join(format!("glance-core-diag-events-{}", std::process::id()));
@@ -117,14 +123,18 @@ fn settings_and_media_transitions_are_logged_with_codes_and_no_song_titles() {
     // Calendar events at the domain seam. The worker runs on its own thread, so wait for its
     // fetch evidence before flushing.
     let sink: EventSink = Arc::new(|_event: PlatformEvent| {});
+    let calendar_status = Arc::new(Mutex::new(CalendarAuthStatus::Authorized));
+    let backend_status = Arc::clone(&calendar_status);
     let mut calendar = CalendarService::new(
         sink,
         Arc::new(|| CalendarAuthStatus::Authorized),
         true,
-        |_tx| DiagCalendarBackend,
+        move |_tx| DiagCalendarBackend {
+            status: backend_status,
+        },
     );
     calendar.init();
-    calendar.refresh(0);
+    calendar.refresh(CalendarWeekRequest::Today);
     calendar.set_reminder_completed("reminder-private-id".to_owned(), true);
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
@@ -135,6 +145,25 @@ fn settings_and_media_transitions_are_logged_with_codes_and_no_song_titles() {
         assert!(
             Instant::now() < deadline,
             "calendar.fetch never logged:\n{log}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    // The user revokes access; the next passive refresh must log the Denied transition.
+    *calendar_status
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = CalendarAuthStatus::Denied;
+    calendar.refresh(CalendarWeekRequest::Today);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let log = fs::read_to_string(&path).unwrap_or_default();
+        if log.lines().any(|line| {
+            line.contains(" code=calendar.auth_published ") && line.contains(" status=Denied")
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the Denied transition was never logged:\n{log}"
         );
         thread::sleep(Duration::from_millis(5));
     }
@@ -149,7 +178,13 @@ fn settings_and_media_transitions_are_logged_with_codes_and_no_song_titles() {
     );
     assert!(
         log.lines()
-            .any(|line| line.contains(" code=calendar.fetch ") && line.contains(" week=0")),
+            .any(|line| line.contains(" code=calendar.auth_published ")
+                && line.contains(" status=Denied")),
+        "the revocation logs its Authorized -> Denied transition:\n{log}"
+    );
+    assert!(
+        log.lines()
+            .any(|line| line.contains(" code=calendar.fetch ") && line.contains(" week=Today")),
         "calendar.fetch has its code and fields:\n{log}"
     );
     assert!(

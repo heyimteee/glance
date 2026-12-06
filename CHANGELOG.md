@@ -48,8 +48,9 @@ same memory ceilings.
 - Dev builds use their own data directory and cannot read or replace your real config, Shelf or
   Drop Cache.
 - Diagnostics live in `~/Library/Application Support/Glance/Logs/` (`hover.log`, `Glance.log`).
-- The regression ledger maps every known bug to a test that fails if it returns, and every entry
-  names the tier that certifies it.
+- The regression ledger maps every known bug to its guard, names the tier that certifies it,
+  and records whether the guard was observed failing against the unfixed code, a named mutation
+  or the recorded pre-fix pattern; only observed-red rows are counted as proof.
 - New background UI test harness (development only, never shipped): Glance test builds run real
   interaction scenarios hidden below the wallpaper with their own virtual cursor and focus, and a
   one-time real-cursor calibration proves the harness against real input.
