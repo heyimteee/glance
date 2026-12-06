@@ -41,7 +41,7 @@ fn fire(session: &mut NotchSession<FakePlatform>, kind: TimerKind) {
     }
 }
 
-// REG-192: see docs/regressions.md
+// REG-193: see docs/regressions.md
 #[test]
 fn closing_settings_during_preview_runs_the_normal_collapse_path() {
     let mut session = session();
@@ -99,7 +99,7 @@ fn closing_settings_during_preview_runs_the_normal_collapse_path() {
     );
 }
 
-// REG-192: see docs/regressions.md
+// REG-193: see docs/regressions.md
 #[test]
 fn closing_settings_during_preview_collapses_to_a_live_pill_instead_of_staying_expanded() {
     let mut session = session();
@@ -124,7 +124,7 @@ fn closing_settings_during_preview_collapses_to_a_live_pill_instead_of_staying_e
     );
 }
 
-// REG-192: see docs/regressions.md
+// REG-193: see docs/regressions.md
 #[test]
 fn hover_takes_over_a_running_preview_and_keeps_the_notch_open() {
     let mut session = session();
@@ -171,7 +171,7 @@ fn hover_takes_over_a_running_preview_and_keeps_the_notch_open() {
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
 }
 
-// REG-192: see docs/regressions.md
+// REG-193: see docs/regressions.md
 #[test]
 fn a_user_hold_at_settings_close_keeps_the_notch_open() {
     let mut session = session();
@@ -200,7 +200,7 @@ fn a_user_hold_at_settings_close_keeps_the_notch_open() {
     assert_eq!(session.machine().phase(), NotchPhase::WarmDormant);
 }
 
-// REG-192: see docs/regressions.md
+// REG-193: see docs/regressions.md
 #[test]
 fn a_preview_that_reaches_its_own_deadline_still_collapses_as_before() {
     let mut session = session();

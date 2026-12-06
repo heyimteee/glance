@@ -2,7 +2,12 @@
 # Prune stale Rust build artifacts for Glance worktrees and shared targets.
 #
 # Safe by default: prints what it would remove. Pass --apply to delete.
-# Keeps active targets (lsof/process path), recent targets, and every --keep name.
+# Default roots are the current Mac layout: ~/dev/glance-v13 (worktrees) and
+# ~/dev/glance (main checkout); repeatable --root overrides them.
+# Keeps active targets (lsof/process path), recent targets, every --keep name
+# (default: glance-target-v12-base and glance-target-v133-final3), and the Rune
+# checkout whose short rev matches the rev pinned in a repo Cargo.toml/Cargo.lock
+# under the roots. If a Rune checkout exists but no rev can be read, --apply refuses.
 # If any cargo/rustc process is alive, skips the whole run: macOS `ps` does not expose
 # the environment, so a shared CARGO_TARGET_DIR target could be in use.
 # Never touches source files, .git, dist, Cargo.toml/Cargo.lock, or the current Rune
@@ -12,14 +17,17 @@
 #   scripts/prune-rust-artifacts.sh                 # dry-run
 #   scripts/prune-rust-artifacts.sh --apply         # delete stale targets
 #   scripts/prune-rust-artifacts.sh --apply --age-days 14 --keep glance-target-v12-base
+#   scripts/prune-rust-artifacts.sh --root ~/dev/glance-v13 --apply
 #   scripts/prune-rust-artifacts.sh --cargo-cache --apply
 #
 # The weekly macOS LaunchAgent uses:
-#   prune-rust-artifacts.sh --apply --age-days 7 --keep glance-target-v12-base --quiet
+#   prune-rust-artifacts.sh --apply --age-days 7 --keep glance-target-v12-base \
+#     --keep glance-target-v133-final3 --quiet
 
 set -euo pipefail
 
-ROOT="${HOME}/dev/glance-v12"
+ROOTS=()
+ROOTS_EXPLICIT=0
 SHARED_GLOB="${HOME}/dev/glance-target-*"
 AGE_DAYS=7
 TOOLCHAIN_AGE_DAYS=30
@@ -28,15 +36,15 @@ RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
 APPLY=0
 QUIET=0
 CARGO_CACHE=0
-KEEP=(glance-target-v12-base)
+KEEP=(glance-target-v12-base glance-target-v133-final3)
 
 usage() {
-    sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'
     echo
     echo "Options:"
     echo "  --apply              Delete (default is dry-run)"
     echo "  --dry-run            Print only (default)"
-    echo "  --root PATH          Worktree root (default: $ROOT)"
+    echo "  --root PATH          Worktree root; repeatable (default: ${HOME}/dev/glance-v13, ${HOME}/dev/glance)"
     echo "  --shared-glob GLOB   Shared target glob (default: $SHARED_GLOB)"
     echo "  --age-days N         Remove targets older than N days (default: 7)"
     echo "  --toolchain-age-days N  Remove obsolete toolchains/Rune checkouts older than N (default: 30)"
@@ -50,7 +58,7 @@ while (($#)); do
     case "$1" in
         --apply) APPLY=1 ;;
         --dry-run) APPLY=0 ;;
-        --root) ROOT="$2"; shift ;;
+        --root) ROOTS+=("$2"); ROOTS_EXPLICIT=1; shift ;;
         --shared-glob) SHARED_GLOB="$2"; shift ;;
         --age-days) AGE_DAYS="$2"; shift ;;
         --toolchain-age-days) TOOLCHAIN_AGE_DAYS="$2"; shift ;;
@@ -62,6 +70,10 @@ while (($#)); do
     esac
     shift
 done
+
+if [ "$ROOTS_EXPLICIT" = 0 ]; then
+    ROOTS=("${HOME}/dev/glance-v13" "${HOME}/dev/glance")
+fi
 
 now=$(date +%s)
 say() { if [ "$QUIET" = 0 ]; then printf '%s\n' "$*"; fi; }
@@ -116,29 +128,92 @@ cargo_running() {
 }
 
 safe_target() {
-    local path=$1
+    local path=$1 root
+    for root in "${ROOTS[@]}"; do
+        case "$path" in
+            "$root"/*/target|"$root"/target) return 0 ;;
+        esac
+    done
     case "$path" in
-        "$ROOT"/*/target|"$ROOT"/target) return 0 ;;
         $SHARED_GLOB) return 0 ;;
         *) return 1 ;;
     esac
 }
 
-# Current Rune rev: prefer the integration Cargo.lock, then Cargo.toml.
-current_rune_rev=""
-for source in "$ROOT/integration/Cargo.lock" "$ROOT/integration/Cargo.toml"; do
-    [ -f "$source" ] || continue
-    current_rune_rev=$(grep -Eo 'rev[= ]+"?[0-9a-f]{7,40}' "$source" 2>/dev/null | head -1 | grep -Eo '[0-9a-f]{7,40}' || true)
-    [ -n "$current_rune_rev" ] && break
+# Pinned Rune revs: read every workspace Cargo.toml/Cargo.lock under the roots.
+# Cargo.toml holds the pin; Cargo.lock records the resolved source line. Never hardcode
+# the rev, and keep the union when several worktrees pin different revisions.
+RUNE_REVS=()
+add_rune_revs() {
+    local file=$1 rev existing seen
+    [ -f "$file" ] || return 0
+    while IFS= read -r rev; do
+        [ -n "$rev" ] || continue
+        seen=0
+        if [ ${#RUNE_REVS[@]} -gt 0 ]; then
+            for existing in "${RUNE_REVS[@]}"; do
+                [ "$existing" = "$rev" ] && seen=1 && break
+            done
+        fi
+        [ "$seen" = 1 ] || RUNE_REVS+=("$rev")
+    done < <(grep -E 'heyimteee/rune' "$file" 2>/dev/null \
+        | grep -Eo 'rev[= ]+"?[0-9a-f]{7,40}' | grep -Eo '[0-9a-f]{7,40}' || true)
+}
+
+for root in "${ROOTS[@]}"; do
+    [ -d "$root" ] || continue
+    while IFS= read -r -d '' file; do
+        add_rune_revs "$file"
+    done < <(find "$root" -maxdepth 2 -type f \( -name Cargo.toml -o -name Cargo.lock \) -print0 2>/dev/null)
 done
 
+is_pinned_rune() {
+    local base=$1 rev
+    case "$base" in
+        ''|*[!0-9a-f]*) return 1 ;;
+    esac
+    [ ${#base} -ge 7 ] || return 1
+    if [ ${#RUNE_REVS[@]} -gt 0 ]; then
+        for rev in "${RUNE_REVS[@]}"; do
+            case "$rev" in
+                "$base"*) return 0 ;;
+            esac
+            case "$base" in
+                "$rev"*) return 0 ;;
+            esac
+        done
+    fi
+    return 1
+}
+
+has_rune_checkouts() {
+    local path
+    for path in "$CARGO_HOME"/git/checkouts/rune-*/*; do
+        [ -d "$path" ] && return 0
+    done
+    return 1
+}
+
+rune_rev_known=1
+if [ ${#RUNE_REVS[@]} -eq 0 ]; then
+    rune_rev_known=0
+fi
+
 say "Glance Rust artifact prune"
-say "  root:       $ROOT"
+say "  roots:      ${ROOTS[*]}"
 say "  shared:     $SHARED_GLOB"
 say "  age:        ${AGE_DAYS}d targets, ${TOOLCHAIN_AGE_DAYS}d toolchains/checkouts"
 say "  keep:       ${KEEP[*]}"
 say "  mode:       $([ "$APPLY" = 1 ] && echo APPLY || echo DRY-RUN)"
-[ -n "$current_rune_rev" ] && say "  Rune rev:   ${current_rune_rev:0:12}"
+if [ "$rune_rev_known" = 1 ]; then
+    rev_display=""
+    for rev in "${RUNE_REVS[@]}"; do
+        rev_display="${rev_display}${rev_display:+, }${rev:0:12}"
+    done
+    say "  Rune rev:   $rev_display"
+else
+    say "  Rune rev:   unknown"
+fi
 say
 
 if cargo_running; then
@@ -148,14 +223,26 @@ if cargo_running; then
     exit 0
 fi
 
+if [ "$rune_rev_known" = 0 ] && has_rune_checkouts; then
+    if [ "$APPLY" = 1 ]; then
+        echo "refusing --apply: cannot determine the pinned Rune revision from Cargo.toml/Cargo.lock under:" >&2
+        for root in "${ROOTS[@]}"; do
+            echo "  $root" >&2
+        done
+        exit 2
+    fi
+    warn "cannot determine the pinned Rune revision; checkout cleanup is disabled for this dry-run"
+fi
+
 candidates=()
 
-# Per-worktree target dirs, and the root target if it exists.
-if [ -d "$ROOT" ]; then
+# Per-worktree target dirs, and each root target if it exists.
+for root in "${ROOTS[@]}"; do
+    [ -d "$root" ] || continue
     while IFS= read -r -d '' path; do
         candidates+=("$path")
-    done < <(find "$ROOT" -maxdepth 4 -type d -name target -prune -print0 2>/dev/null)
-fi
+    done < <(find "$root" -maxdepth 4 -type d -name target -prune -print0 2>/dev/null)
+done
 
 # Shared CARGO_TARGET_DIRs.
 for path in $SHARED_GLOB; do
@@ -193,14 +280,18 @@ for path in "${candidates[@]}"; do
 done
 fi
 
-# Old cargo git checkouts: keep the current Rune rev and recent checkouts.
-if [ -d "$CARGO_HOME/git/checkouts" ]; then
+# Old cargo git checkouts: keep the pinned Rune revs and recent checkouts.
+if [ "$rune_rev_known" = 0 ]; then
+    if [ -d "$CARGO_HOME/git/checkouts" ]; then
+        say "skip     cargo git checkouts (no pinned Rune revision)"
+    fi
+elif [ -d "$CARGO_HOME/git/checkouts" ]; then
     while IFS= read -r -d '' repo; do
         for path in "$repo"/*; do
             [ -d "$path" ] || continue
             base=$(basename "$path")
-            if [ -n "$current_rune_rev" ] && [[ "$current_rune_rev" == "$base"* ]]; then
-                say "keep     $(size_of "$path")  $path  (current Rune)"
+            if is_pinned_rune "$base"; then
+                say "keep     $(size_of "$path")  $path  (pinned Rune)"
                 continue
             fi
             age=$(age_days "$path")

@@ -1248,7 +1248,7 @@ fn a_live_compact_pill_keeps_its_device_while_settings_is_open() {
     );
 }
 
-// REG-150, REG-192: see docs/regressions.md
+// REG-150, REG-193: see docs/regressions.md
 #[test]
 fn preview_reveals_then_collapses_on_its_timer_and_every_user_action_cancels_it() {
     let platform = FakePlatform::new(vec![macbook_display()]);
