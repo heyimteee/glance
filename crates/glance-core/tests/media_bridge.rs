@@ -356,6 +356,53 @@ fn artwork_decoded_for_a_previous_track_never_attaches_to_the_current_track() {
     assert!(session.machine().media().revision() > revision_before);
 }
 
+// REG-197: see docs/regressions.md
+#[test]
+fn artwork_dropped_for_the_wrong_track_returns_when_its_owner_is_selected_again() {
+    let mut session = NotchSession::start(
+        NotchConfig::default(),
+        FakePlatform::new(vec![macbook_display()]),
+    );
+    let track_a = sample_track(MediaProvider::Spotify, PlaybackState::Playing);
+    let identity_a = MediaIdentity::from_track(&track_a);
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(track_a.clone()));
+
+    // Skip forward to B while A's cover is still being decoded off-thread.
+    let mut track_b = sample_track(MediaProvider::Spotify, PlaybackState::Playing);
+    track_b.track_id = "track-2".into();
+    track_b.title = "Outro".into();
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(track_b));
+
+    let revision_before = session.machine().media().revision();
+    session.platform_mut().clear_commands();
+    let cover_a = artwork_with(77);
+    let fingerprint_a = cover_a.fingerprint;
+    session.dispatch(PlatformEvent::MediaArtworkUpdated {
+        owner: identity_a,
+        artwork: cover_a,
+    });
+    assert!(
+        !session.machine().media().has_artwork(),
+        "B must not show the cover decoded for A"
+    );
+    assert_eq!(
+        session.machine().media().revision(),
+        revision_before,
+        "caching A's cover for later must not rebuild the notch now"
+    );
+    assert!(session.platform().commands().is_empty());
+    assert!(session.platform().pending_timers().is_empty());
+
+    // Skip back to A without any new artwork delivery: A's own cover is still there.
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(track_a));
+    assert_eq!(
+        session.machine().media().artwork_fingerprint(),
+        Some(fingerprint_a),
+        "a quick skip back to A must show A's cover, not the generated fallback"
+    );
+    assert!(session.machine().media().revision() > revision_before);
+}
+
 #[test]
 fn artwork_update_and_opt_in_universal_media_remote_config_toggle_cleanly() {
     let mut session = NotchSession::start_with_config(

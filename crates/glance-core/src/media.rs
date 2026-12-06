@@ -1228,9 +1228,10 @@ impl MediaState {
     /// Stores an off-thread decoded cover for the track it was decoded for.
     ///
     /// `owner` is captured together with the decode request, never inferred at arrival. A
-    /// cover whose track is no longer selected is dropped: a slow cover for the previous
-    /// song must never appear on the next one, and dropping it must not rebuild the notch
-    /// (no revision bump, no present, no wake).
+    /// cover whose track is no longer selected never touches the visible cover: it is kept
+    /// warm under its own identity in the bounded recent cache so a quick skip back shows it
+    /// without waiting for the producer to resend, and the delivery itself does not rebuild
+    /// the notch (no revision bump, no present, no wake).
     ///
     /// Metadata-only snapshots are handled by identity reconciliation and never reach here,
     /// so they cannot erase a retained cover.
@@ -1239,13 +1240,15 @@ impl MediaState {
         owner: &MediaIdentity,
         decoded: DecodedArtwork,
     ) -> bool {
+        let key = ArtworkKey::from_fingerprint(decoded.fingerprint);
         let current_owner = self.track.as_ref().map(MediaIdentity::from_track);
         if current_owner.as_ref() != Some(owner) {
+            // The selected track changed while this cover was decoding. Cache it by owner;
+            // `reconcile_selection` restores it if that track comes back.
+            let _ = self.artwork.cache_for_owner(owner, key, decoded);
             return false;
         }
-        let identity = owner.clone();
-        let key = ArtworkKey::from_fingerprint(decoded.fingerprint);
-        if !self.artwork.store(&identity, key, decoded) {
+        if !self.artwork.store(owner, key, decoded) {
             return false;
         }
         self.refresh_accent();
