@@ -153,7 +153,8 @@ impl GeometryVerdict {
 }
 
 /// The one completeness check: every row present, framed, inside the document and visible,
-/// and the document height equal to the content height.
+/// the document height equal to the content height, and the active page's scroll filling the
+/// pane rectangle the window's layout computes.
 ///
 /// Frame, visibility and height rules apply to the active page, the one the user is looking
 /// at. Inactive pages are checked for their row roster only: they can be mid-build or
