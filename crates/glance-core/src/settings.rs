@@ -31,14 +31,17 @@ pub const DEEP_DORMANT_SECS_MAX: u64 = 300;
 /// Preset Deep Dormant quiet-window stops exposed in Settings.
 pub const DEEP_DORMANT_PRESETS_SECS: &[u64] = &[15, 30, 60, 120, 300];
 
-/// Whether a Settings open activates Glance.
+/// How a user-initiated Settings open treats focus.
 ///
-/// Settings is a normal native window: the default open activates Glance and restores the app
-/// the user came from on close. Background/gate opens (`#48` builds the gate) only show the
-/// window, never activate, and therefore start no focus session.
+/// The shipped non-activating panel keeps the user's app frontmost and never restores or
+/// activates another app on close. Background/gate opens (`#48` builds the gate) only show the
+/// window and never activate; the legacy activating modes are debug/A-B experiments reached
+/// only through `GLANCE_SETTINGS_ACTIVATION_DEBUG`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsOpenMode {
-    /// Native focus: activate on open, restore the previous app on close.
+    /// User-initiated open: key the panel. The shipped non-activating panel keeps the user's
+    /// app frontmost; only the debug activation modes activate Glance, and closing never
+    /// restores another app.
     Focused,
     /// Background/gate: `show()` only; no activation, key request, or focus capture.
     Background,

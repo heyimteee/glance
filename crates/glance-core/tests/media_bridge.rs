@@ -302,7 +302,7 @@ fn transport_commands_dispatch_to_active_provider_and_update_optimistic_state() 
     );
 }
 
-// REG-195: see docs/regressions.md
+// REG-196: see docs/regressions.md
 #[test]
 fn artwork_decoded_for_a_previous_track_never_attaches_to_the_current_track() {
     let mut session = NotchSession::start(
