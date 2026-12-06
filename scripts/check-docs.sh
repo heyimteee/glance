@@ -77,7 +77,7 @@ ledger_counts() {
         /^\| REG-[0-9]+ / {
             value = $(NF - 1)
             gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
-            if (value ~ /^yes/) verified++
+            if (value ~ /^(yes|observed red)/) verified++
         }
         END { print verified + 0 }
     ' "${ledger}")"

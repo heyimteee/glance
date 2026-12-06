@@ -150,6 +150,7 @@ Coverage is computed: run `scripts/check-docs.sh --ledger-summary`.
 |---|---|---|---|---|---|
 | REG-001 | one | cause | test | headless | yes (added with fix) |
 | REG-002 | two | cause | test | headless | no (citation row) |
+| REG-003 | three | cause | test | headless | observed red [2026-12-06] (mutation) |
 MD
 
     cat >"${root}/docs/adr/README.md" <<'MD'
@@ -233,7 +234,7 @@ expect_ok "${GREEN}" "green fixture passes"
 # The ledger counts are computed on demand, never stored in the ledger.
 summary="$(run_check "${GREEN}" --ledger-summary)" \
     || fail "ledger summary: expected the summary command to pass"
-[ "${summary}" = "regression ledger: 2 entries, 1 verified-red" ] \
+[ "${summary}" = "regression ledger: 3 entries, 2 verified-red" ] \
     || fail "ledger summary: unexpected output '${summary}'"
 pass "--ledger-summary prints the computed counts"
 
