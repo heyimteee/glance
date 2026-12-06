@@ -1225,15 +1225,25 @@ impl MediaState {
         (desired_active, effects)
     }
 
-    /// Stores an off-thread decoded cover for the current stable track identity.
+    /// Stores an off-thread decoded cover for the track it was decoded for.
+    ///
+    /// `owner` is captured together with the decode request, never inferred at arrival. A
+    /// cover whose track is no longer selected is dropped: a slow cover for the previous
+    /// song must never appear on the next one, and dropping it must not rebuild the notch
+    /// (no revision bump, no present, no wake).
     ///
     /// Metadata-only snapshots are handled by identity reconciliation and never reach here,
     /// so they cannot erase a retained cover.
-    pub(crate) fn on_artwork_decoded(&mut self, decoded: DecodedArtwork) -> bool {
-        let Some(track) = self.track.as_ref() else {
+    pub(crate) fn on_artwork_decoded(
+        &mut self,
+        owner: &MediaIdentity,
+        decoded: DecodedArtwork,
+    ) -> bool {
+        let current_owner = self.track.as_ref().map(MediaIdentity::from_track);
+        if current_owner.as_ref() != Some(owner) {
             return false;
-        };
-        let identity = MediaIdentity::from_track(track);
+        }
+        let identity = owner.clone();
         let key = ArtworkKey::from_fingerprint(decoded.fingerprint);
         if !self.artwork.store(&identity, key, decoded) {
             return false;

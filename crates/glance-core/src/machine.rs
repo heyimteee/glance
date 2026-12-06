@@ -12,7 +12,9 @@ use crate::display::{
     Rect, resolve_target_display, should_auto_hide_for_fullscreen,
 };
 use crate::drop::{DropLayout, DropState, DropTarget, DropZone};
-use crate::media::{DecodedArtwork, MediaCommand, MediaProvider, MediaState, MediaTrack};
+use crate::media::{
+    DecodedArtwork, MediaCommand, MediaIdentity, MediaProvider, MediaState, MediaTrack,
+};
 use crate::platform::{
     OverlayInputMode, PlatformBridge, PlatformCommand, PlatformEvent, SettingsTab,
     ShelfClipboardItem, TimerKind, TrayAction,
@@ -824,8 +826,8 @@ impl NotchMachine {
             PlatformEvent::MediaSourceCleared { provider } => {
                 self.on_media_source_cleared(provider)
             }
-            PlatformEvent::MediaArtworkUpdated(artwork) => {
-                self.on_media_artwork_updated(artwork);
+            PlatformEvent::MediaArtworkUpdated { owner, artwork } => {
+                self.on_media_artwork_updated(owner, artwork);
                 Effects::none()
             }
             PlatformEvent::MediaHelperStatusChanged(info) => {
@@ -1745,8 +1747,8 @@ impl NotchMachine {
             .emit();
     }
 
-    fn on_media_artwork_updated(&mut self, artwork: DecodedArtwork) {
-        self.media.on_artwork_decoded(artwork);
+    fn on_media_artwork_updated(&mut self, owner: MediaIdentity, artwork: DecodedArtwork) {
+        self.media.on_artwork_decoded(&owner, artwork);
     }
 
     fn on_media_transport(
