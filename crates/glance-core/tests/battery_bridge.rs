@@ -1,3 +1,5 @@
+mod common;
+
 use glance_core::battery::{
     BatteryAccent, BatteryAlertKind, BatterySnapshot, DEFAULT_BATTERY_ALERT_DURATION,
     LOW_BATTERY_THRESHOLD_PCT,
@@ -583,6 +585,10 @@ fn desktop_mac_without_battery_and_snapshot_normalization_work_cleanly() {
 
 #[test]
 fn randomized_battery_and_notch_walk_preserves_strict_timer_and_phase_invariants() {
+    common::for_each_seed(0xBA77_E81E_CAFE_1234, walk_battery_and_notch);
+}
+
+fn walk_battery_and_notch(mut seed: u64) {
     let mut session = NotchSession::start(
         NotchConfig::default(),
         FakePlatform::new(vec![macbook_display()]),
@@ -591,7 +597,6 @@ fn randomized_battery_and_notch_walk_preserves_strict_timer_and_phase_invariants
         60, false, false, false, None,
     ))));
 
-    let mut seed: u64 = 0xBA77_E81E_CAFE_1234;
     let mut next_u32 = || {
         seed = seed
             .wrapping_mul(6364136223846793005)
@@ -628,10 +633,7 @@ fn randomized_battery_and_notch_walk_preserves_strict_timer_and_phase_invariants
                 if let Some(fired) = session.platform_mut().fire_timer(kind) {
                     fired
                 } else {
-                    PlatformEvent::TimerFired {
-                        kind,
-                        attempt: rune_core::machine::Attempt(next_u32() % 6),
-                    }
+                    common::stale_timer_event(session.platform(), kind, next_u32() % 6)
                 }
             }
         };

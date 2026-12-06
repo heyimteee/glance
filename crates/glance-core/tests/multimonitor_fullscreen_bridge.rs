@@ -1,3 +1,5 @@
+mod common;
+
 use glance_core::battery::BatterySnapshot;
 use glance_core::config::{AppConfig, FullscreenAutoHide};
 use glance_core::display::{DisplayFullscreenState, DisplayGeometry, Rect};
@@ -739,6 +741,10 @@ fn disconnecting_monitor_mid_hover_cancels_stale_hover_and_rearms_deep_dormant()
 
 #[test]
 fn randomized_multimonitor_and_fullscreen_walk_preserves_dormancy_and_hover_invariants() {
+    common::for_each_seed(0x5EED_1010_CAFE_BABE, walk_multimonitor_and_fullscreen);
+}
+
+fn walk_multimonitor_and_fullscreen(mut seed: u64) {
     let mut session = NotchSession::start_with_config(
         AppConfig {
             preferred_display_uuid: Some("STUDIO-DISPLAY-UUID".into()),
@@ -752,12 +758,11 @@ fn randomized_multimonitor_and_fullscreen_walk_preserves_dormancy_and_hover_inva
         ]),
     );
 
-    let mut rng: u64 = 0x5EED_1010_CAFE_BABEu64;
     let mut next_u32 = || {
-        rng ^= rng << 13;
-        rng ^= rng >> 7;
-        rng ^= rng << 17;
-        (rng as u32) % 100
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed as u32) % 100
     };
 
     for step in 0..400u32 {
