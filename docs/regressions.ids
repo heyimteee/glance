@@ -1,4 +1,4 @@
-# Every id ever admitted to docs/regressions.md, oldest first.
+# Every id ever admitted to docs/regressions.md, one per line.
 # Append a new id when you add a row. To remove a row, add it to the Retired entries
 # table in docs/regressions.md with a date and a reason; keep its id here.
 REG-001
