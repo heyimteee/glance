@@ -2,8 +2,8 @@ use glance_core::config::AppConfig;
 use glance_core::display::{DisplayGeometry, Rect};
 use glance_core::machine::{NotchConfig, NotchPhase, NotchSession};
 use glance_core::media::{
-    DEFAULT_PAUSE_IDLE_GRACE, DecodedArtwork, MediaCommand, MediaProvider, MediaTrack,
-    PlaybackState, RepeatMode, bound_rgba_and_extract_accent,
+    DEFAULT_PAUSE_IDLE_GRACE, DecodedArtwork, MediaCommand, MediaIdentity, MediaProvider,
+    MediaTrack, PlaybackState, RepeatMode, bound_rgba_and_extract_accent,
 };
 use glance_core::platform::{FakePlatform, PlatformCommand, PlatformEvent, TimerKind, TrayAction};
 
@@ -24,6 +24,11 @@ fn macbook_display() -> DisplayGeometry {
 
 fn sample_artwork() -> DecodedArtwork {
     let rgba = [213u8, 140, 110, 255].repeat(16 * 16);
+    bound_rgba_and_extract_accent(&rgba, 16, 16).expect("bounded sample artwork")
+}
+
+fn artwork_with(seed: u8) -> DecodedArtwork {
+    let rgba = [seed, seed.wrapping_add(8), seed.wrapping_add(16), 255].repeat(16 * 16);
     bound_rgba_and_extract_accent(&rgba, 16, 16).expect("bounded sample artwork")
 }
 
@@ -297,6 +302,107 @@ fn transport_commands_dispatch_to_active_provider_and_update_optimistic_state() 
     );
 }
 
+// REG-198: see docs/regressions.md
+#[test]
+fn artwork_decoded_for_a_previous_track_never_attaches_to_the_current_track() {
+    let mut session = NotchSession::start(
+        NotchConfig::default(),
+        FakePlatform::new(vec![macbook_display()]),
+    );
+    let track_a = sample_track(MediaProvider::Spotify, PlaybackState::Playing);
+    let identity_a = MediaIdentity::from_track(&track_a);
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(track_a));
+
+    // Track A is replaced by track B while A's cover is still being decoded off-thread.
+    let mut track_b = sample_track(MediaProvider::Spotify, PlaybackState::Playing);
+    track_b.track_id = "track-2".into();
+    track_b.title = "Outro".into();
+    let identity_b = MediaIdentity::from_track(&track_b);
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(track_b));
+    assert!(!session.machine().media().has_artwork());
+
+    let revision_before = session.machine().media().revision();
+    session.platform_mut().clear_commands();
+
+    // A's slow cover lands after the switch. It must be dropped, not shown for B.
+    session.dispatch(PlatformEvent::MediaArtworkUpdated {
+        owner: identity_a,
+        artwork: artwork_with(11),
+    });
+    assert!(
+        !session.machine().media().has_artwork(),
+        "artwork decoded for the previous track must never attach to the new one"
+    );
+    assert_eq!(session.machine().media().artwork_fingerprint(), None);
+    assert_eq!(
+        session.machine().media().revision(),
+        revision_before,
+        "a dropped cover must not rebuild the notch or schedule a present/wake"
+    );
+    assert!(session.platform().commands().is_empty());
+    assert!(session.platform().pending_timers().is_empty());
+
+    // B's own cover still attaches and is visible.
+    let cover_b = artwork_with(200);
+    let fingerprint_b = cover_b.fingerprint;
+    session.dispatch(PlatformEvent::MediaArtworkUpdated {
+        owner: identity_b,
+        artwork: cover_b,
+    });
+    assert_eq!(
+        session.machine().media().artwork_fingerprint(),
+        Some(fingerprint_b)
+    );
+    assert!(session.machine().media().revision() > revision_before);
+}
+
+// REG-198: see docs/regressions.md
+#[test]
+fn artwork_dropped_for_the_wrong_track_returns_when_its_owner_is_selected_again() {
+    let mut session = NotchSession::start(
+        NotchConfig::default(),
+        FakePlatform::new(vec![macbook_display()]),
+    );
+    let track_a = sample_track(MediaProvider::Spotify, PlaybackState::Playing);
+    let identity_a = MediaIdentity::from_track(&track_a);
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(track_a.clone()));
+
+    // Skip forward to B while A's cover is still being decoded off-thread.
+    let mut track_b = sample_track(MediaProvider::Spotify, PlaybackState::Playing);
+    track_b.track_id = "track-2".into();
+    track_b.title = "Outro".into();
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(track_b));
+
+    let revision_before = session.machine().media().revision();
+    session.platform_mut().clear_commands();
+    let cover_a = artwork_with(77);
+    let fingerprint_a = cover_a.fingerprint;
+    session.dispatch(PlatformEvent::MediaArtworkUpdated {
+        owner: identity_a,
+        artwork: cover_a,
+    });
+    assert!(
+        !session.machine().media().has_artwork(),
+        "B must not show the cover decoded for A"
+    );
+    assert_eq!(
+        session.machine().media().revision(),
+        revision_before,
+        "caching A's cover for later must not rebuild the notch now"
+    );
+    assert!(session.platform().commands().is_empty());
+    assert!(session.platform().pending_timers().is_empty());
+
+    // Skip back to A without any new artwork delivery: A's own cover is still there.
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(track_a));
+    assert_eq!(
+        session.machine().media().artwork_fingerprint(),
+        Some(fingerprint_a),
+        "a quick skip back to A must show A's cover, not the generated fallback"
+    );
+    assert!(session.machine().media().revision() > revision_before);
+}
+
 #[test]
 fn artwork_update_and_opt_in_universal_media_remote_config_toggle_cleanly() {
     let mut session = NotchSession::start_with_config(
@@ -317,14 +423,13 @@ fn artwork_update_and_opt_in_universal_media_remote_config_toggle_cleanly() {
     );
 
     // Artwork update records the decoded cover/accent and bumps revision once.
-    session.dispatch(PlatformEvent::MediaPlaybackUpdated(sample_track(
-        MediaProvider::Spotify,
-        PlaybackState::Playing,
-    )));
+    let track = sample_track(MediaProvider::Spotify, PlaybackState::Playing);
+    let owner = MediaIdentity::from_track(&track);
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(track));
     let rev0 = session.machine().media().revision();
     let artwork = sample_artwork();
     let accent = artwork.accent;
-    session.dispatch(PlatformEvent::MediaArtworkUpdated(artwork));
+    session.dispatch(PlatformEvent::MediaArtworkUpdated { owner, artwork });
     assert_eq!(session.machine().media().accent(), accent);
     assert!(session.machine().media().has_artwork());
     assert!(session.machine().media().revision() > rev0);
