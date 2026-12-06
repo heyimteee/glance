@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::battery::{BatterySnapshot, BatteryState};
 use crate::calendar::CalendarState;
 use crate::config::AppConfig;
+use crate::diag::Level;
 use crate::display::{
     DisplayFullscreenState, DisplayGeometry, DisplaySelection, NotchDimensions, NotchGeometry,
     Rect, resolve_target_display, should_auto_hide_for_fullscreen,
@@ -672,10 +673,10 @@ impl NotchMachine {
             PlatformEvent::ConfigUpdated(config) => self.on_config_updated(*config),
             PlatformEvent::SetCalendarEnabled(enabled) => {
                 self.app_config.calendar_enabled = enabled;
-                crate::diag::log(
-                    "calendar",
-                    format!("persist calendar_enabled={enabled} (notch enable)"),
-                );
+                crate::diag::event(Level::Info, "calendar.persist_enabled")
+                    .field("enabled", enabled)
+                    .field("via", "notch_enable")
+                    .emit();
                 let mut effects = self.calendar.set_enabled(enabled, self.is_expanded());
                 // Persist at the moment the user enables it, exactly like the Settings
                 // window's ConfigChanged path. Without this a quit/relaunch (or a config
@@ -688,7 +689,10 @@ impl NotchMachine {
             }
             PlatformEvent::CalendarAccessRequested => {
                 self.app_config.calendar_enabled = true;
-                crate::diag::log("calendar", "persist calendar_enabled=true (notch grant)");
+                crate::diag::event(Level::Info, "calendar.persist_enabled")
+                    .field("enabled", true)
+                    .field("via", "notch_grant")
+                    .emit();
                 let mut effects = self.calendar.on_access_requested();
                 // Granting is an explicit enable intent; heal a config that was rewritten
                 // externally while the app was running.
@@ -1723,32 +1727,22 @@ impl NotchMachine {
     /// stayed hidden, exactly which gate did it. Media bugs are otherwise invisible in the field
     /// (`Netflix` parsed, active, but suppressed by full-screen auto-hide looked like a drop).
     fn log_media_selection(&self, origin: &str) {
-        let Some(track) = self.media.track() else {
-            crate::diag::log(
-                "media",
-                format!(
-                    "{origin} title=<none> active={} phase={:?} pill={} fullscreen_hidden={}",
-                    self.media_active,
-                    self.phase,
-                    self.should_show_compact_pill(),
-                    self.is_fullscreen_auto_hidden(),
-                ),
-            );
-            return;
+        let line = crate::diag::event(Level::Info, "media.selection").field("origin", origin);
+        let line = match self.media.track() {
+            Some(track) => line
+                .private("title", &track.title)
+                .field(
+                    "source",
+                    format_args!("{:?}", track.resolved_source_label()),
+                )
+                .field("state", format_args!("{:?}", track.playback_state)),
+            None => line.field("title", "none"),
         };
-        crate::diag::log(
-            "media",
-            format!(
-                "{origin} title={:?} source={:?} state={:?} active={} phase={:?} pill={} fullscreen_hidden={}",
-                track.title,
-                track.resolved_source_label(),
-                track.playback_state,
-                self.media_active,
-                self.phase,
-                self.should_show_compact_pill(),
-                self.is_fullscreen_auto_hidden(),
-            ),
-        );
+        line.field("active", self.media_active)
+            .field("phase", format_args!("{:?}", self.phase))
+            .field("pill", self.should_show_compact_pill())
+            .field("fullscreen_hidden", self.is_fullscreen_auto_hidden())
+            .emit();
     }
 
     fn on_media_artwork_updated(&mut self, artwork: DecodedArtwork) {
@@ -1880,6 +1874,9 @@ impl NotchMachine {
             return Effects::none();
         }
         self.settings_open = true;
+        crate::diag::event(Level::Info, "settings.open")
+            .field("phase", format_args!("{:?}", self.phase))
+            .emit();
         self.hovered = false;
         self.pointer_inside = false;
         self.dismissed = false;
@@ -1919,6 +1916,9 @@ impl NotchMachine {
             return Effects::none();
         }
         self.settings_open = false;
+        crate::diag::event(Level::Info, "settings.close")
+            .field("phase", format_args!("{:?}", self.phase))
+            .emit();
         // The notch could not be interacted with while Settings was frontmost, so a fence set
         // by Preview or "Park now" inside Settings is stale: the next deliberate hover opens.
         self.dismissed = false;
@@ -2019,10 +2019,10 @@ impl NotchMachine {
             effects.push(PlatformCommand::SetMenuBarIconVisible { visible });
         }
         if calendar_changed {
-            crate::diag::log(
-                "calendar",
-                format!("config calendar_enabled={calendar_enabled} (settings)"),
-            );
+            crate::diag::event(Level::Info, "calendar.persist_enabled")
+                .field("enabled", calendar_enabled)
+                .field("via", "settings")
+                .emit();
             effects.extend(
                 self.calendar
                     .set_enabled(calendar_enabled, self.is_expanded()),

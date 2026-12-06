@@ -181,10 +181,16 @@ def parse_wake(line):
 
 def hover_log(run_dir):
     info = session_info(run_dir)
-    path = Path(info["dataDir"]) / "Logs" / "hover.log"
+    path = Path(info["dataDir"]) / "Logs" / "Glance.log"
     if not path.exists():
         return ""
-    return "\n".join(re.sub(r"^t=\d+ms ", "", line) for line in path.read_text(errors="ignore").splitlines())
+    # Hover decisions are `hover.decision` events in the structured log (#90); keep only their
+    # fields so the comparison is independent of timestamps and other events.
+    return "\n".join(
+        re.sub(r"^.* code=hover\.decision ", "", line)
+        for line in path.read_text(errors="ignore").splitlines()
+        if " code=hover.decision " in line
+    )
 
 
 def geometry(run_dir):

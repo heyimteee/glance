@@ -40,7 +40,8 @@ capture() {
     sleep 1.5
     grep 'source=regions' "$D/app.log" | tail -1 |
         sed -E 's/.*(frame=.*regions=\[\[[^]]*\]\]).*/\1/' > "$TMP/$name.regions"
-    sed -E 's/^t=[0-9]+ms //' "$D/data/Logs/hover.log" > "$TMP/$name.hover"
+    # Hover decisions are `hover.decision` events in the structured log (#90).
+    sed -nE 's/^.* code=hover\.decision //p' "$D/data/Logs/Glance.log" > "$TMP/$name.hover"
     "$V" state > "$TMP/$name.state.json"
     python3 - "$TMP/$name.state.json" > "$TMP/$name.geometry" <<'PY'
 import json, sys

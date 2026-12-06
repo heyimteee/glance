@@ -1138,32 +1138,6 @@ fn reg_152_bundle_defaults_to_dev_and_production_needs_an_explicit_flag() {
     );
 }
 
-/// Hover logging must not perform synchronous file I/O on the main thread.
-// REG-153: see docs/regressions.md
-#[test]
-fn reg_153_hover_log_writes_off_the_main_thread_with_a_bounded_queue() {
-    let source = read("crates/glance-app/src/hover_log.rs");
-    let trace = source
-        .split("pub fn trace(")
-        .nth(1)
-        .and_then(|tail| tail.split("fn writer()").next())
-        .expect("trace body");
-    assert!(
-        !trace.contains("create_dir_all")
-            && !trace.contains("OpenOptions")
-            && !trace.contains("writeln!"),
-        "trace() must not touch the filesystem: {trace}"
-    );
-    assert!(
-        source.contains("sync_channel(QUEUE_DEPTH)") && source.contains("try_send"),
-        "the writer queue must be bounded and drop on full"
-    );
-    assert!(
-        source.contains("\"glance-hover-log\".into()"),
-        "a single background writer thread owns the file"
-    );
-}
-
 /// Release signing must use a stable identity; ad-hoc cdhash identity breaks TCC on update.
 #[test]
 fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {

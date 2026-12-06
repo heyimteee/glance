@@ -434,9 +434,9 @@ pub enum PlatformCommand {
     SetUniversalMediaRemote { enabled: bool },
     /// Probe the current system now-playing item (notch opened/woke) without waiting for audio.
     ProbeMediaNowPlaying,
-    /// Low-volume hover-wake diagnostic, never shown to the user. The app appends one line per
-    /// arm, disarm or suppression to `Logs/hover.log` in its data root so a real user's hover
-    /// failure leaves evidence behind.
+    /// Low-volume hover-wake diagnostic, never shown to the user. The app writes one
+    /// `hover.decision` event per arm, disarm or suppression to the structured log
+    /// (`Logs/Glance.log`) so a real user's hover failure leaves evidence behind.
     HoverTrace {
         /// Stable source token: `"pointer"`, `"armed"`, `"synthetic"`, `"settings"`,
         /// `"prewarm"` or `"monitor"`.

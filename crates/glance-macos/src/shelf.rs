@@ -242,7 +242,12 @@ mod imp {
         if validated.dirty
             && let Err(err) = store.save(&validated.items)
         {
-            eprintln!("glance: failed to rewrite validated shelf.json: {err}");
+            glance_core::diag::event(
+                glance_core::diag::Level::Error,
+                "shelf.validated_save_failed",
+            )
+            .field("error", err)
+            .emit();
         }
         validated.items
     }
@@ -597,7 +602,12 @@ mod imp {
                     if let Some(store) = &store
                         && let Err(err) = store.save(&items)
                     {
-                        eprintln!("glance: failed to save shelf.json: {err}");
+                        glance_core::diag::event(
+                            glance_core::diag::Level::Error,
+                            "shelf.save_failed",
+                        )
+                        .field("error", err)
+                        .emit();
                     }
                 }
                 WorkerMsg::Shutdown => break,

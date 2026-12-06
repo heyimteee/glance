@@ -959,16 +959,14 @@ impl NotchShellState {
                         .sum::<usize>()
                 })
                 .unwrap_or(0);
-            glance_core::diag::log(
-                "calendar",
-                format!(
-                    "{trace} -> enabled={} auth={:?} initialized={} week={} items={items}",
-                    calendar.is_enabled(),
-                    calendar.auth_status(),
-                    calendar.is_initialized(),
-                    calendar.snapshot().is_some(),
-                ),
-            );
+            glance_core::diag::event(glance_core::diag::Level::Info, "calendar.ui")
+                .field("trigger", trace)
+                .field("enabled", calendar.is_enabled())
+                .field("auth", format_args!("{:?}", calendar.auth_status()))
+                .field("initialized", calendar.is_initialized())
+                .field("week", calendar.snapshot().is_some())
+                .field("items", items)
+                .emit();
         }
         let defer_collapse = self.sync_shell_presentation(prev_phase, prev_dims, tx);
 

@@ -30,7 +30,11 @@ fn log_panic(label: &str, payload: &Box<dyn std::any::Any + Send>) {
         .map(|message| (*message).to_string())
         .or_else(|| payload.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| String::from("<non-string panic payload>"));
-    eprintln!("glance: contained panic in AppKit callback {label}: {message}");
+    // The panic hook has already logged the message and location; this records containment.
+    glance_core::diag::event(glance_core::diag::Level::Error, "ffi.panic_contained")
+        .field("callback", label)
+        .field("message", message)
+        .emit();
     crate::settings_window::note_contained_panic();
 }
 

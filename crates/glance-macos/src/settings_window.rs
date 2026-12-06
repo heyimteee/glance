@@ -1890,7 +1890,9 @@ impl SettingsWindowController {
     /// `SettingsClosed`, `RESTYLE_HOOK` must be released and the controller must not stay
     /// retained forever after a failed or panicking stage.
     fn fail_build(&self, reason: &str) {
-        eprintln!("glance: Settings build failed: {reason}");
+        glance_core::diag::event(glance_core::diag::Level::Error, "settings.build_failed")
+            .field("reason", reason)
+            .emit();
         self.ivars().status.set_pending_open(false);
         *self.ivars().build.borrow_mut() = None;
         self.teardown_and_close();

@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-mod hover_log;
 mod live_e2e;
 
 static RELEASE_GATE_FAILED: AtomicBool = AtomicBool::new(false);
@@ -39,6 +38,7 @@ use glance_core::calendar::{
     CalendarWeekSnapshot, DAYS_PER_WEEK, MAX_ITEMS_PER_DAY,
 };
 use glance_core::config::{AppConfig, ConfigLoadStatus, ConfigStore};
+use glance_core::diag::{self, Level};
 use glance_core::display::{
     DisplayFullscreenState, DisplayGeometry, NotchDimensions, NotchGeometry, Rect,
     resolve_target_display,
@@ -1075,15 +1075,17 @@ fn load_runtime_config() -> (Option<Arc<ConfigStore>>, AppConfig) {
         Ok(store) => {
             let loaded = store.load_or_default();
             if let ConfigLoadStatus::RecoveredFromCorrupt { reason } = loaded.status {
-                eprintln!(
-                    "glance: recovered default config after invalid {}: {reason}",
-                    store.path().display()
-                );
+                diag::event(Level::Warn, "config.recovered_default")
+                    .private("path", store.path().display().to_string())
+                    .field("reason", reason)
+                    .emit();
             }
             (Some(Arc::new(store)), loaded.config)
         }
         Err(err) => {
-            eprintln!("glance: using default config (persistence disabled): {err}");
+            diag::event(Level::Error, "config.persistence_disabled")
+                .field("error", err)
+                .emit();
             (None, AppConfig::default())
         }
     }
@@ -1439,7 +1441,9 @@ fn open_or_focus_settings_from_overlay(
                 }
             }
             Err(err) => {
-                eprintln!("glance: failed to open native Settings window: {err}");
+                diag::event(Level::Error, "settings.open_failed")
+                    .field("error", err)
+                    .emit();
                 SETTINGS_HOST_CLOSED.store(true, Ordering::Relaxed);
                 if let Ok(mut guard) = slot.lock() {
                     *guard = None;
@@ -1459,7 +1463,9 @@ fn load_runtime_shelf_store() -> Option<Arc<ShelfStore>> {
     match ShelfStore::default_location() {
         Ok(store) => Some(Arc::new(store)),
         Err(err) => {
-            eprintln!("glance: shelf persistence disabled: {err}");
+            diag::event(Level::Error, "shelf.persistence_disabled")
+                .field("error", err)
+                .emit();
             None
         }
     }
@@ -1481,7 +1487,9 @@ fn spawn_startup_shelf_loader(store: Arc<ShelfStore>, overlay: OverlayHandle<Not
             }
         })
     {
-        eprintln!("glance: failed to spawn shelf startup loader: {err}");
+        diag::event(Level::Error, "shelf.loader_spawn_failed")
+            .field("error", err)
+            .emit();
     }
 }
 
@@ -1684,9 +1692,9 @@ fn wire_overlay_command_sink(
                     }
                     Ok(ShelfPasteShortcutChange::Failed(error)) => {
                         // There is no focus fallback: clicking the Shelf tab still pastes.
-                        eprintln!(
-                            "glance: hover paste unavailable ({error}); click the Shelf tab to paste"
-                        );
+                        diag::event(Level::Warn, "shelf.hover_paste_unavailable")
+                            .field("error", error)
+                            .emit();
                     }
                     Ok(ShelfPasteShortcutChange::Unchanged) => {}
                     Err(_) => {
@@ -1943,7 +1951,9 @@ fn wire_overlay_command_sink(
             if let Some(store) = &config_store
                 && let Err(err) = store.save(&cfg)
             {
-                eprintln!("glance: failed to save config: {err}");
+                diag::event(Level::Error, "config.save_failed")
+                    .field("error", err)
+                    .emit();
             }
             sync_open_settings_from_overlay(&cmd_overlay, &cmd_settings);
         }
@@ -2010,7 +2020,11 @@ fn wire_overlay_command_sink(
             source,
             decision,
             reason,
-        } => hover_log::trace(source, decision, reason),
+        } => diag::event(Level::Info, "hover.decision")
+            .field("source", source)
+            .field("decision", decision)
+            .field("reason", reason)
+            .emit(),
         PlatformCommand::ScheduleTimer { .. } | PlatformCommand::CancelTimer { .. } => {}
     });
 
@@ -2243,7 +2257,7 @@ fn install_overlay_drop_target(
         });
     });
     if !glance_macos::drop::install_overlay_drop_view(window_number, sink) {
-        eprintln!("glance: failed to install overlay drop destination");
+        diag::event(Level::Error, "shelf.drop_destination_install_failed").emit();
     }
 }
 
@@ -7225,10 +7239,20 @@ fn main() {
     if let Some(name) = harness_name() {
         enforce_harness_data_isolation(&name);
     }
-    // The app's own low-volume log (Calendar/TCC is the first producer). It lives under the
-    // resolved data root, so harnesses and dev bundles can never write into the user's log.
+    // The app's one structured diagnostic log. It lives under the resolved data root, so
+    // harnesses and dev bundles can never write into the user's log. Personal values (song
+    // titles, file names) are hashed unless the user opts in with GLANCE_DIAG_REVEAL_PRIVATE=1.
     if let Ok(root) = glance_core::data_root::DataRoot::resolve() {
-        glance_core::diag::init(root.log_file("Glance.log"));
+        let mut config = glance_core::diag::Config::new(root.log_file("Glance.log"));
+        config.reveal_private =
+            std::env::var_os("GLANCE_DIAG_REVEAL_PRIVATE").is_some_and(|value| value == "1");
+        if glance_core::diag::start(config) {
+            glance_core::diag::install_panic_hook();
+            glance_core::diag::event(glance_core::diag::Level::Info, "app.start")
+                .field("version", env!("CARGO_PKG_VERSION"))
+                .field("harness", harness_name().as_deref().unwrap_or("none"))
+                .emit();
+        }
     }
     if harness_active("release-gate") && std::env::var_os("GLANCE_RELEASE_GATE").is_some() {
         spawn_startup_peak_sampler();

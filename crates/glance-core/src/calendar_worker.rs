@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::calendar::CalendarAuthStatus;
-use crate::diag;
+use crate::diag::{self, Level};
 use crate::platform::PlatformEvent;
 
 /// Receives platform events from the worker.
@@ -150,10 +150,11 @@ impl PublishedAuth {
         }
         *last = Some(status);
         drop(last);
-        diag::log(
-            "calendar",
-            format!("publish status={status:?} force={force} changed={changed}"),
-        );
+        diag::event(Level::Info, "calendar.auth_published")
+            .field("status", format_args!("{status:?}"))
+            .field("force", force)
+            .field("changed", changed)
+            .emit();
         sink(PlatformEvent::CalendarAuthChanged(status));
         true
     }
@@ -233,7 +234,7 @@ impl<B: CalendarBackend> CalendarWorker<B> {
                 }
             }
             CalendarWorkerMessage::Shutdown => {
-                diag::log("calendar", "worker shutdown");
+                diag::event(Level::Info, "calendar.worker_shutdown").emit();
                 self.store = None;
                 return false;
             }
@@ -252,13 +253,11 @@ impl<B: CalendarBackend> CalendarWorker<B> {
     /// Re-reads TCC (and the current week when authorized) after init, a recheck or a change.
     fn reconcile(&mut self) {
         let status = self.backend.authorization_status();
-        diag::log(
-            "calendar",
-            format!(
-                "recheck status={status:?} trusted={} store_gen={}",
-                self.auth_trusted, self.store_generation
-            ),
-        );
+        diag::event(Level::Info, "calendar.recheck")
+            .field("status", format_args!("{status:?}"))
+            .field("trusted", self.auth_trusted)
+            .field("store_gen", self.store_generation)
+            .emit();
         if status == CalendarAuthStatus::Authorized {
             self.auth_trusted = true;
         } else if status == CalendarAuthStatus::Denied || status == CalendarAuthStatus::Disabled {
@@ -278,13 +277,12 @@ impl<B: CalendarBackend> CalendarWorker<B> {
     /// or leave the denied state for the UI to explain. Never a silent no-op.
     fn request_access(&mut self) {
         let status = self.backend.authorization_status();
-        diag::log(
-            "calendar",
-            format!(
-                "access_requested status={status:?} trusted={} events_latched={} reminders_latched={}",
-                self.auth_trusted, self.events_requested, self.reminders_requested
-            ),
-        );
+        diag::event(Level::Info, "calendar.access_requested")
+            .field("status", format_args!("{status:?}"))
+            .field("trusted", self.auth_trusted)
+            .field("events_latched", self.events_requested)
+            .field("reminders_latched", self.reminders_requested)
+            .emit();
         // Force the transition even when the status is unchanged: the machine may have missed
         // the last event, and a silent click is the stuck-CTA bug.
         self.published.publish_force(&self.sink, status);
@@ -327,10 +325,10 @@ impl<B: CalendarBackend> CalendarWorker<B> {
     /// reminders requests keep it (never double-prompt).
     fn issue_prompt(&mut self, kind: GrantKind, user_initiated: bool) {
         if self.backend.entity_status(kind) != CalendarAuthStatus::NotDetermined {
-            diag::log(
-                "calendar",
-                format!("prompt skip kind={kind:?} (already decided)"),
-            );
+            diag::event(Level::Info, "calendar.prompt_skipped")
+                .field("kind", format_args!("{kind:?}"))
+                .field("reason", "already_decided")
+                .emit();
             return;
         }
         let latched = match kind {
@@ -347,13 +345,11 @@ impl<B: CalendarBackend> CalendarWorker<B> {
         let Some(store) = self.store.as_ref() else {
             return;
         };
-        diag::log(
-            "calendar",
-            format!(
-                "prompt kind={kind:?} store_gen={} user={user_initiated}",
-                self.store_generation
-            ),
-        );
+        diag::event(Level::Info, "calendar.prompt")
+            .field("kind", format_args!("{kind:?}"))
+            .field("store_gen", self.store_generation)
+            .field("user", user_initiated)
+            .emit();
         match kind {
             GrantKind::Events => self.backend.request_events_access(store),
             GrantKind::Reminders => self.backend.request_reminders_access(store),
@@ -374,12 +370,12 @@ impl<B: CalendarBackend> CalendarWorker<B> {
             self.backend.wait_for_settled_status()
         };
         self.auth_trusted = status == CalendarAuthStatus::Authorized;
-        diag::log(
-            "calendar",
-            format!(
-                "grant kind={kind:?} granted={granted} observed={observed:?} applied={status:?}"
-            ),
-        );
+        diag::event(Level::Info, "calendar.grant")
+            .field("kind", format_args!("{kind:?}"))
+            .field("granted", granted)
+            .field("observed", format_args!("{observed:?}"))
+            .field("applied", format_args!("{status:?}"))
+            .emit();
         self.published.publish(&self.sink, status);
         match kind {
             GrantKind::Events => self.events_requested = false,
@@ -428,13 +424,10 @@ impl<B: CalendarBackend> CalendarWorker<B> {
 
     fn fetch(&mut self, week_offset_weeks: i32) {
         if let Some(store) = self.store.as_ref() {
-            diag::log(
-                "calendar",
-                format!(
-                    "fetch week={week_offset_weeks} store_gen={}",
-                    self.store_generation
-                ),
-            );
+            diag::event(Level::Info, "calendar.fetch")
+                .field("week", week_offset_weeks)
+                .field("store_gen", self.store_generation)
+                .emit();
             self.backend.fetch_week(store, week_offset_weeks);
         }
     }
@@ -448,13 +441,10 @@ impl<B: CalendarBackend> CalendarWorker<B> {
         self.store_generation += 1;
         self.pre_grant_store =
             self.backend.authorization_status() != CalendarAuthStatus::Authorized;
-        diag::log(
-            "calendar",
-            format!(
-                "store_created gen={} pre_grant={}",
-                self.store_generation, self.pre_grant_store
-            ),
-        );
+        diag::event(Level::Info, "calendar.store_created")
+            .field("gen", self.store_generation)
+            .field("pre_grant", self.pre_grant_store)
+            .emit();
     }
 
     /// Makes sure the store can see authorized data, resetting a pre-grant store if needed.
@@ -470,10 +460,9 @@ impl<B: CalendarBackend> CalendarWorker<B> {
         self.store = Some(self.backend.create_store());
         self.store_generation += 1;
         self.pre_grant_store = false;
-        diag::log(
-            "calendar",
-            format!("store_recreated gen={}", self.store_generation),
-        );
+        diag::event(Level::Info, "calendar.store_recreated")
+            .field("gen", self.store_generation)
+            .emit();
     }
 }
 
@@ -518,7 +507,9 @@ impl<B: CalendarBackend + Send + 'static> CalendarService<B> {
     /// First show: read TCC and start the worker only when access is already granted.
     pub fn init(&mut self) {
         let status = (self.probe)();
-        diag::log("calendar", format!("init status={status:?}"));
+        diag::event(Level::Info, "calendar.init")
+            .field("status", format_args!("{status:?}"))
+            .emit();
         if status == CalendarAuthStatus::Authorized {
             self.ensure_worker_started();
         }
@@ -532,7 +523,9 @@ impl<B: CalendarBackend + Send + 'static> CalendarService<B> {
             return;
         }
         let status = (self.probe)();
-        diag::log("calendar", format!("recheck_light status={status:?}"));
+        diag::event(Level::Info, "calendar.recheck_light")
+            .field("status", format_args!("{status:?}"))
+            .emit();
         if status == CalendarAuthStatus::Authorized {
             self.ensure_worker_started();
             self.send(CalendarWorkerMessage::Recheck);
@@ -547,7 +540,9 @@ impl<B: CalendarBackend + Send + 'static> CalendarService<B> {
     /// - not determined: read TCC, then prompt (or fetch, if the grant just landed).
     pub fn request_access(&mut self) {
         let status = (self.probe)();
-        diag::log("calendar", format!("request_access status={status:?}"));
+        diag::event(Level::Info, "calendar.request_access")
+            .field("status", format_args!("{status:?}"))
+            .emit();
         if status == CalendarAuthStatus::Authorized {
             self.ensure_worker_started();
             self.published.publish_force(&self.sink, status);
@@ -621,7 +616,9 @@ impl<B: CalendarBackend + Send + 'static> CalendarService<B> {
     }
 
     fn send(&self, message: CalendarWorkerMessage) {
-        diag::log("calendar", format!("send {message:?}"));
+        diag::event(Level::Info, "calendar.send")
+            .field("message", format_args!("{message:?}"))
+            .emit();
         if let Some(worker) = &self.worker {
             worker.tx.send(message).ok();
         }
@@ -650,7 +647,7 @@ impl<B: CalendarBackend + Send + 'static> CalendarService<B> {
             .ok();
         if join.is_some() {
             self.worker = Some(WorkerHandle { tx, join, exited });
-            diag::log("calendar", "worker_started");
+            diag::event(Level::Info, "calendar.worker_started").emit();
         }
     }
 }
@@ -671,7 +668,7 @@ pub fn run_calendar_worker<B: CalendarBackend>(
     while let Ok(message) = rx.recv() {
         if message == CalendarWorkerMessage::StoreChanged {
             std::thread::sleep(STORE_CHANGE_COALESCE_DELAY);
-            diag::log("calendar", "store_changed");
+            diag::event(Level::Info, "calendar.store_changed").emit();
             let mut deferred = Vec::new();
             while let Ok(next) = rx.try_recv() {
                 match next {
