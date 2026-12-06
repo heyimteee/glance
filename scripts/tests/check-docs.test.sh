@@ -1,0 +1,269 @@
+#!/usr/bin/env bash
+# Fixture checks for scripts/check-docs.sh.
+#
+# Each scenario builds a tiny repository under a temporary directory. The green fixture has one
+# source per fact; every other scenario mutates one copy and expects the docs check to name the
+# broken fact. docs/audit is included in every fixture with forbidden content to prove that the
+# frozen evidence is exempt.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CHECK="${HERE}/../check-docs.sh"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/glance-docs-test.XXXXXX")"
+trap 'rm -rf "${WORK}"' EXIT
+
+fail() {
+    printf 'FAIL: %s\n' "$*" >&2
+    exit 1
+}
+
+pass() {
+    printf 'ok - %s\n' "$*"
+}
+
+run_check() {
+    local root=$1 out rc
+    if out=$(bash "${CHECK}" --root "${root}" 2>&1); then
+        rc=0
+    else
+        rc=$?
+    fi
+    printf '%s' "${out}"
+    return "${rc}"
+}
+
+expect_ok() {
+    local root=$1 name=$2 out
+    if ! out=$(run_check "${root}"); then
+        printf '%s\n' "${out}" >&2
+        fail "${name}: expected the docs check to pass"
+    fi
+    pass "${name}"
+}
+
+expect_red() {
+    local root=$1 name=$2 pattern=$3 out rc
+    set +e
+    out=$(run_check "${root}")
+    rc=$?
+    set -e
+    [ "${rc}" -ne 0 ] || fail "${name}: expected the docs check to fail"
+    printf '%s\n' "${out}" | grep -Eq -- "${pattern}" \
+        || fail "${name}: expected /${pattern}/ in output; got:\n${out}"
+    pass "${name}"
+}
+
+fresh() {
+    local dest=$1
+    cp -R "${GREEN}" "${dest}"
+}
+
+make_green() {
+    local root=$1
+    mkdir -p "${root}/crates/glance-core/src" \
+        "${root}/crates/glance-e2e/src" \
+        "${root}/crates/glance-e2e/tests" \
+        "${root}/docs/adr" \
+        "${root}/docs/agents" \
+        "${root}/docs/audit/2026-12" \
+        "${root}/docs/history"
+
+    cat >"${root}/Cargo.toml" <<'TOML'
+[workspace]
+members = [
+    "crates/glance-core",
+    "crates/glance-e2e",
+]
+
+[workspace.dependencies]
+rune = { git = "https://github.com/heyimteee/rune", rev = "81a476506c1b367ae6b24a5d32f8b6a06e51971f", default-features = false }
+
+[profile.release]
+opt-level = 3
+panic = "unwind"
+TOML
+
+    cat >"${root}/README.md" <<'MD'
+# Glance
+
+Glance is a two-crate Rust workspace. See [architecture](docs/architecture.md) and
+[Rune](https://github.com/heyimteee/rune).
+
+The release profile uses `panic = "unwind"` so AppKit guards stay active.
+MD
+
+    cat >"${root}/CHANGELOG.md" <<'MD'
+# Changelog
+
+Historical release notes.
+MD
+
+    cat >"${root}/GLOSSARY.md" <<'MD'
+# Glossary
+MD
+
+    cat >"${root}/docs/architecture.md" <<'MD'
+# Architecture
+
+| Crate | Responsibility |
+|---|---|
+| `glance-core` | domain |
+| `glance-e2e` | parity |
+
+Rune is pinned from https://github.com/heyimteee/rune at
+`81a476506c1b367ae6b24a5d32f8b6a06e51971f`.
+
+The release profile is `panic = "unwind"`.
+
+Parity scenarios: **2** in `crates/glance-e2e/tests/notch_e2e.rs`.
+MD
+
+    cat >"${root}/docs/regressions.md" <<'MD'
+# Ledger
+
+**Coverage:** 2 entries, 1 verified-red.
+
+| ID | Bug | Root cause | Test(s) | Tier | Verified red |
+|---|---|---|---|---|---|
+| REG-001 | one | cause | test | headless | yes (added with fix) |
+| REG-002 | two | cause | test | headless | no (citation row) |
+MD
+
+    cat >"${root}/docs/adr/README.md" <<'MD'
+# ADR index
+
+| ADR | Title |
+|---|---|
+| [0001-test](0001-test.md) | Test decision |
+MD
+
+    cat >"${root}/docs/adr/0001-test.md" <<'MD'
+# ADR 0001 — Test decision
+
+- Status: Accepted
+- Date: 2026-12-06
+MD
+
+    cat >"${root}/docs/agents/domain.md" <<'MD'
+# Domain docs
+
+Read GLOSSARY.md and docs/adr/.
+MD
+
+    cat >"${root}/docs/ci.md" <<'MD'
+# CI
+
+Runs `scripts/check-docs.sh`.
+MD
+
+    cat >"${root}/docs/history/v1-plan.md" <<'MD'
+# Frozen v1 plan (historical)
+
+Historical text may name the old `anomalyco/rune` source. This is kept as history.
+MD
+
+    cat >"${root}/crates/glance-e2e/README.md" <<'MD'
+# glance-e2e
+
+- `tests/notch_e2e.rs` — the parity suite (2 scenarios: lifecycle, media).
+MD
+
+    cat >"${root}/crates/glance-e2e/tests/notch_e2e.rs" <<'RS'
+#[test]
+fn one() {}
+
+#[test]
+fn two() {}
+RS
+
+    cat >"${root}/docs/audit/2026-12/bad.md" <<'MD'
+# Frozen audit evidence
+
+<<GATE NUMBERS>> https://github.com/anomalyco/rune `panic = "abort"`
+/home/tristan/dev/glance [missing](./not-there.md)
+MD
+}
+
+GREEN="${WORK}/green"
+make_green "${GREEN}"
+
+# The green fixture must pass every rule, including the audit exemption.
+expect_ok "${GREEN}" "green fixture passes"
+
+# A template placeholder is never allowed outside the frozen audit.
+case_root="${WORK}/placeholder"
+fresh "${case_root}"
+printf '\n<<GATE NUMBERS>>\n' >>"${case_root}/docs/architecture.md"
+expect_red "${case_root}" "placeholder fails" "placeholder"
+
+# The crate table is checked against Cargo.toml, not prose memory.
+case_root="${WORK}/crate-table"
+fresh "${case_root}"
+sed -i.bak '/glance-e2e.*parity/d' "${case_root}/docs/architecture.md"
+rm -f "${case_root}/docs/architecture.md.bak"
+expect_red "${case_root}" "missing crate row fails" "crate"
+
+# The README crate count is checked against Cargo.toml.
+case_root="${WORK}/crate-count"
+fresh "${case_root}"
+sed -i.bak 's/two-crate/four-crate/' "${case_root}/README.md"
+rm -f "${case_root}/README.md.bak"
+expect_red "${case_root}" "crate count mismatch fails" "crate count"
+
+# The retired upstream URL is stale in current docs (history and audit may keep it).
+case_root="${WORK}/rune-source"
+fresh "${case_root}"
+printf '\nOld: https://github.com/anomalyco/rune\n' >>"${case_root}/README.md"
+expect_red "${case_root}" "stale Rune source fails" "anomalyco/rune"
+
+# The panic strategy is checked against Cargo.toml and is banned as a prescription.
+case_root="${WORK}/panic-abort"
+fresh "${case_root}"
+printf '\nUse `panic = "abort"` for size.\n' >>"${case_root}/docs/architecture.md"
+expect_red "${case_root}" "panic abort fails" "panic"
+
+# The ledger coverage line is computed from the table.
+case_root="${WORK}/ledger"
+fresh "${case_root}"
+sed -i.bak 's/2 entries, 1 verified-red/3 entries, 1 verified-red/' \
+    "${case_root}/docs/regressions.md"
+rm -f "${case_root}/docs/regressions.md.bak"
+expect_red "${case_root}" "ledger count mismatch fails" "ledger"
+
+# The current parity scenario count is computed from notch_e2e.rs.
+case_root="${WORK}/scenario-count"
+fresh "${case_root}"
+sed -i.bak 's/Parity scenarios: \*\*2\*\*/Parity scenarios: **3**/' \
+    "${case_root}/docs/architecture.md"
+rm -f "${case_root}/docs/architecture.md.bak"
+expect_red "${case_root}" "scenario count mismatch fails" "scenario"
+
+# Every ADR has an index row and every index row has a file.
+case_root="${WORK}/adr-index"
+fresh "${case_root}"
+cat >"${case_root}/docs/adr/0002-unindexed.md" <<'MD'
+# ADR 0002 — Unindexed
+
+- Status: Accepted
+MD
+expect_red "${case_root}" "unindexed ADR fails" "ADR"
+
+# Relative links in current docs must resolve.
+case_root="${WORK}/dead-link"
+fresh "${case_root}"
+printf '\nSee [missing](./missing.md).\n' >>"${case_root}/README.md"
+expect_red "${case_root}" "dead relative link fails" "link"
+
+# Current docs may not name the local workspace.
+case_root="${WORK}/local-path"
+fresh "${case_root}"
+printf '\nBuild in `/home/tristan/dev/glance`.\n' >>"${case_root}/README.md"
+expect_red "${case_root}" "local workspace path fails" "local"
+
+# The #97 Settings contract is current, not the retired restore session.
+case_root="${WORK}/settings-focus"
+fresh "${case_root}"
+printf '\nSettings yields and restores the previous app.\n' >>"${case_root}/README.md"
+expect_red "${case_root}" "stale Settings focus text fails" "Settings focus"
+
+echo "check-docs: all checks passed"

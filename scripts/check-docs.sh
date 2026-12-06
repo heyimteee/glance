@@ -1,0 +1,361 @@
+#!/usr/bin/env bash
+# Documentation contract (#143).
+#
+# Docs are authoritative only when a stale fact fails a check. This script verifies the facts
+# that have a mechanical source:
+#
+#   - template placeholders (outside the frozen audit evidence);
+#   - the crate list and crate count against `Cargo.toml`;
+#   - the Rune repository and revision against `Cargo.toml`;
+#   - the release panic strategy against `Cargo.toml`;
+#   - the regression-ledger coverage line against its own table;
+#   - the current parity scenario count against `notch_e2e.rs`;
+#   - the ADR index (one row per ADR, one file per row);
+#   - dead relative links and local workspace paths;
+#   - the retired v1 plan and the #97 Settings focus contract.
+#
+# Historical release notes are kept, not rewritten: `docs/history/`, `docs/audit/` and the
+# historical dossiers are exempt from current-fact checks. The retired plan must still be free of
+# placeholders and must not prescribe `panic = "abort"`.
+#
+# Usage: scripts/check-docs.sh [--root DIR]
+set -uo pipefail
+
+ROOT=""
+case "${1:-}" in
+    --root)
+        [ "$#" -ge 2 ] || { echo "check-docs: --root needs a directory" >&2; exit 2; }
+        ROOT=$2
+        shift 2
+        ;;
+    --help|-h)
+        sed -n '2,/^set -uo/p' "${BASH_SOURCE[0]}" | sed '$d'
+        exit 0
+        ;;
+    "")
+        ;;
+    *)
+        echo "check-docs: unknown argument: $1" >&2
+        exit 2
+        ;;
+esac
+
+ROOT="${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+if [ ! -d "${ROOT}" ]; then
+    echo "check-docs: not a directory: ${ROOT}" >&2
+    exit 2
+fi
+ROOT="$(cd "${ROOT}" && pwd)"
+cd "${ROOT}"
+
+errors=0
+fail() {
+    printf 'docs check: %s\n' "$*" >&2
+    errors=$((errors + 1))
+}
+ok() {
+    printf 'ok - %s\n' "$*"
+}
+
+current_docs() {
+    printf '%s\n' README.md CHANGELOG.md GLOSSARY.md docs/architecture.md docs/ci.md
+    if [ -d docs/adr ]; then
+        find docs/adr -maxdepth 1 -name '*.md' | sort
+    fi
+    if [ -d docs/agents ]; then
+        find docs/agents -maxdepth 1 -name '*.md' | sort
+    fi
+    find crates -maxdepth 2 -name README.md 2>/dev/null | sort
+}
+
+markdown_files() {
+    find . -name '*.md' \
+        -not -path './.git/*' \
+        -not -path './target/*' \
+        -not -path './vendor/*' \
+        -not -path './docs/audit/*' \
+        | sort
+}
+
+grep_docs() {
+    local pattern=$1
+    shift
+    local files=()
+    local file
+    while IFS= read -r file; do
+        files+=("${file}")
+    done <<<"$(current_docs)"
+    [ "${#files[@]}" -gt 0 ] || return 0
+    grep -nE -- "${pattern}" "${files[@]}" 2>/dev/null || true
+}
+
+# 1. No unresolved template tokens outside the frozen audit.
+placeholder_hits="$(grep -rnE --include='*.md' \
+    --exclude-dir=.git --exclude-dir=target --exclude-dir=vendor --exclude-dir=audit \
+    '<<[A-Z][A-Z0-9 _-]*>>' . 2>/dev/null || true)"
+if [ -n "${placeholder_hits}" ]; then
+    while IFS= read -r hit; do
+        fail "unresolved placeholder: ${hit#./}"
+    done <<<"${placeholder_hits}"
+else
+    ok "no unresolved template placeholders"
+fi
+
+# 2. The crate list in docs/architecture.md matches the workspace members.
+members="$(awk '
+    /^members[[:space:]]*=[[:space:]]*\[/ { in_members = 1; next }
+    in_members && /\]/ { in_members = 0 }
+    in_members {
+        gsub(/[",[:space:]]/, "", $0)
+        if ($0 != "") {
+            sub(/^crates\//, "", $0)
+            print
+        }
+    }
+' Cargo.toml | sort -u)"
+member_count="$(printf '%s\n' "${members}" | grep -c . || true)"
+if [ ! -f docs/architecture.md ]; then
+    fail "docs/architecture.md is missing"
+    arch_members=""
+else
+    arch_members="$(grep -oE '^\|[[:space:]]*`glance-[a-z0-9-]+`' docs/architecture.md \
+        | grep -oE 'glance-[a-z0-9-]+' | sort -u || true)"
+fi
+missing_members="$(comm -23 <(printf '%s\n' "${members}") <(printf '%s\n' "${arch_members}") || true)"
+extra_members="$(comm -13 <(printf '%s\n' "${members}") <(printf '%s\n' "${arch_members}") || true)"
+if [ -n "${missing_members}" ]; then
+    while IFS= read -r crate; do
+        fail "docs/architecture.md: crate table is missing ${crate} (source: Cargo.toml)"
+    done <<<"${missing_members}"
+fi
+if [ -n "${extra_members}" ]; then
+    while IFS= read -r crate; do
+        fail "docs/architecture.md: crate table lists ${crate}, which is not a workspace member"
+    done <<<"${extra_members}"
+fi
+
+# 3. The README names the same number of crates as Cargo.toml.
+count_word="$(grep -oE '\b(one|two|three|four|five|six|seven|eight|nine|ten)-crate' README.md 2>/dev/null \
+    | head -1 | cut -d- -f1 || true)"
+expected_word=""
+case "${member_count}" in
+    1) expected_word=one ;;
+    2) expected_word=two ;;
+    3) expected_word=three ;;
+    4) expected_word=four ;;
+    5) expected_word=five ;;
+    6) expected_word=six ;;
+    7) expected_word=seven ;;
+    8) expected_word=eight ;;
+    9) expected_word=nine ;;
+    10) expected_word=ten ;;
+esac
+if [ -z "${count_word}" ]; then
+    fail "README.md: no '<number>-crate' statement found (Cargo.toml has ${member_count})"
+elif [ -n "${expected_word}" ] && [ "${count_word}" != "${expected_word}" ]; then
+    fail "README.md: crate count says ${count_word}-crate but Cargo.toml has ${member_count} members"
+fi
+if [ -z "${missing_members}" ] && [ -z "${extra_members}" ] && [ -n "${count_word}" ]; then
+    ok "crate table and README count match Cargo.toml (${member_count} crates)"
+fi
+
+# 4. Rune source and revision come from Cargo.toml.
+rune_line="$(grep -m1 -E '^rune[[:space:]]*=' Cargo.toml 2>/dev/null || true)"
+rune_repo="$(printf '%s\n' "${rune_line}" \
+    | sed -nE 's#.*git = "https://github.com/([^"]+)".*#\1#p')"
+rune_rev="$(printf '%s\n' "${rune_line}" | sed -nE 's/.*rev = "([0-9a-f]+)".*/\1/p')"
+if [ -z "${rune_repo}" ] || [ -z "${rune_rev}" ]; then
+    fail "Cargo.toml: could not read the Rune repository and revision"
+else
+    rune_ok=1
+    if ! grep -qF "github.com/${rune_repo}" docs/architecture.md 2>/dev/null; then
+        fail "docs/architecture.md: Rune repository is not github.com/${rune_repo}"
+        rune_ok=0
+    fi
+    if ! grep -qF "${rune_rev}" docs/architecture.md 2>/dev/null; then
+        fail "docs/architecture.md: Rune revision is not ${rune_rev}"
+        rune_ok=0
+    fi
+    if ! grep -qF "github.com/${rune_repo}" README.md 2>/dev/null; then
+        fail "README.md: Rune repository is not github.com/${rune_repo}"
+        rune_ok=0
+    fi
+    [ "${rune_ok}" -eq 1 ] && ok "Rune source and revision match Cargo.toml"
+fi
+while IFS= read -r hit; do
+    [ -n "${hit}" ] && fail "stale Rune source: ${hit}"
+done <<<"$(grep_docs 'anomalyco/rune')"
+while IFS= read -r hit; do
+    [ -n "${hit}" ] && fail "stale Rune revision: ${hit}"
+done <<<"$(grep_docs 'b9a0563')"
+
+# 5. The release panic strategy comes from Cargo.toml; abort is never prescribed.
+panic="$(awk '
+    /^\[profile\.release\]/ { release = 1; next }
+    /^\[/ { release = 0 }
+    release && /^panic[[:space:]]*=/ {
+        gsub(/"/, "", $3)
+        print $3
+        exit
+    }
+' Cargo.toml)"
+if [ -z "${panic}" ]; then
+    fail "Cargo.toml: could not read [profile.release] panic"
+else
+    if ! grep -qF "panic = \"${panic}\"" docs/architecture.md 2>/dev/null; then
+        fail "docs/architecture.md: release panic is not ${panic}"
+    fi
+    abort_hits="$(grep -rnE --include='*.md' \
+        --exclude-dir=.git --exclude-dir=target --exclude-dir=vendor --exclude-dir=audit \
+        --exclude=regressions.md \
+        'panic[[:space:]]*=[[:space:]]*"abort"' . 2>/dev/null || true)"
+    if [ -n "${abort_hits}" ]; then
+        while IFS= read -r hit; do
+            fail "retired panic=abort prescription: ${hit#./}"
+        done <<<"${abort_hits}"
+    else
+        ok "release panic matches Cargo.toml (${panic}); no abort prescription"
+    fi
+fi
+
+# 6. The regression-ledger coverage line is computed from its table.
+if [ ! -f docs/regressions.md ]; then
+    fail "docs/regressions.md is missing"
+else
+    ledger_rows="$(grep -cE '^\| REG-[0-9]+ ' docs/regressions.md || true)"
+    ledger_verified="$(awk -F'|' '
+        /^\| REG-[0-9]+ / {
+            value = $(NF - 1)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
+            if (value ~ /^yes/) verified++
+        }
+        END { print verified + 0 }
+    ' docs/regressions.md)"
+    coverage="$(grep -m1 -oE '\*\*Coverage:\*\* [0-9]+ entries, [0-9]+ verified-red' \
+        docs/regressions.md 2>/dev/null || true)"
+    expected="**Coverage:** ${ledger_rows} entries, ${ledger_verified} verified-red"
+    if [ -z "${coverage}" ]; then
+        fail "docs/regressions.md: coverage line is missing"
+    elif [ "${coverage}" != "${expected}" ]; then
+        fail "regression ledger coverage in docs/regressions.md says '${coverage}', table has '${expected}'"
+    else
+        ok "regression ledger coverage matches its table (${ledger_rows} entries)"
+    fi
+fi
+
+# 7. The current parity scenario count is computed from notch_e2e.rs.
+scenario_file="crates/glance-e2e/tests/notch_e2e.rs"
+if [ ! -f "${scenario_file}" ]; then
+    fail "${scenario_file} is missing"
+else
+    scenarios="$(grep -cE '^[[:space:]]*#\[test\]' "${scenario_file}" || true)"
+    arch_scenarios="$(grep -oE 'Parity scenarios: \*\*[0-9]+\*\*' docs/architecture.md 2>/dev/null \
+        | grep -oE '[0-9]+' | head -1 || true)"
+    e2e_scenarios="$(grep -oE '\([0-9]+ scenarios' crates/glance-e2e/README.md 2>/dev/null \
+        | grep -oE '[0-9]+' | head -1 || true)"
+    if [ "${arch_scenarios}" != "${scenarios}" ]; then
+        fail "docs/architecture.md: parity scenarios is '${arch_scenarios:-missing}', ${scenario_file} has ${scenarios}"
+    fi
+    if [ "${e2e_scenarios}" != "${scenarios}" ]; then
+        fail "crates/glance-e2e/README.md: parity scenarios is '${e2e_scenarios:-missing}', ${scenario_file} has ${scenarios}"
+    fi
+    if [ "${arch_scenarios}" = "${scenarios}" ] && [ "${e2e_scenarios}" = "${scenarios}" ]; then
+        ok "parity scenario count matches ${scenario_file} (${scenarios})"
+    fi
+fi
+
+# 8. The ADR index has one row per ADR and every row resolves.
+if [ ! -f docs/adr/README.md ]; then
+    fail "docs/adr/README.md index is missing"
+else
+    adr_ok=1
+    for adr in docs/adr/[0-9][0-9][0-9][0-9]-*.md; do
+        [ -e "${adr}" ] || continue
+        base="$(basename "${adr}")"
+        if ! grep -qF "](${base})" docs/adr/README.md; then
+            fail "ADR index: no row for ${base}"
+            adr_ok=0
+        fi
+        if ! grep -qE '^- Status:' "${adr}"; then
+            fail "${adr}: no '- Status:' line"
+            adr_ok=0
+        fi
+        if ! grep -qE '^# ADR [0-9]{4} ' "${adr}"; then
+            fail "${adr}: title is not '# ADR NNNN — ...'"
+            adr_ok=0
+        fi
+    done
+    while IFS= read -r target; do
+        [ -n "${target}" ] || continue
+        if [ ! -f "docs/adr/${target}" ]; then
+            fail "docs/adr/README.md: index row points at missing ${target}"
+            adr_ok=0
+        fi
+    done <<<"$(grep -oE '\]\([0-9]{4}-[^)]+\.md\)' docs/adr/README.md \
+        | sed -E 's/^\]\(//; s/\)$//' || true)"
+    [ "${adr_ok}" -eq 1 ] && ok "ADR index matches docs/adr"
+fi
+
+# 9. Relative links in docs resolve (the frozen audit is excluded).
+link_ok=1
+while IFS= read -r file; do
+    while IFS= read -r target; do
+        case "${target}" in
+            http://*|https://*|mailto:*|file:*|'#'*|'') continue ;;
+        esac
+        target="${target%%#*}"
+        [ -n "${target}" ] || continue
+        case "${target}" in
+            /*) path=".${target}" ;;
+            *) path="$(dirname "${file}")/${target}" ;;
+        esac
+        if [ ! -e "${path}" ]; then
+            fail "${file#./}: dead relative link ${target}"
+            link_ok=0
+        fi
+    done < <(grep -oE '\]\([^)]*\)' "${file}" 2>/dev/null \
+        | sed -E 's/^\]\(//; s/\)$//' || true)
+done < <(markdown_files)
+[ "${link_ok}" -eq 1 ] && ok "relative links in docs resolve"
+
+# 10. Current docs do not name the local workspace or a retired plan.
+path_ok=1
+while IFS= read -r hit; do
+    [ -n "${hit}" ] && { fail "local workspace path in current docs: ${hit}"; path_ok=0; }
+done <<<"$(grep_docs '/home/tristan|notes/')"
+if [ -e implementation_plan.md ]; then
+    fail "implementation_plan.md is still at the root; it must be retired"
+    path_ok=0
+fi
+if [ ! -f docs/history/v1-plan.md ]; then
+    fail "docs/history/v1-plan.md is missing (the retired plan)"
+    path_ok=0
+elif ! grep -qF 'Frozen v1 plan' docs/history/v1-plan.md; then
+    fail "docs/history/v1-plan.md: missing the frozen-plan banner"
+    path_ok=0
+fi
+[ "${path_ok}" -eq 1 ] && ok "no local workspace paths; the v1 plan is retired"
+
+# 11. Known stale claims fail, including the #97 Settings focus contract.
+stale_ok=1
+stale_patterns=(
+    'four Cargo crates|stale crate count'
+    'Settings yields and restores|stale Settings focus text (#97, ADR 0003)'
+    'restores the previous app|stale Settings focus text (#97, ADR 0003)'
+    'focus handoff/restore|stale Settings focus text (#97, ADR 0003)'
+    'once workspace crates are scaffolded|stale scaffolding note'
+)
+for entry in "${stale_patterns[@]}"; do
+    pattern="${entry%%|*}"
+    reason="${entry#*|}"
+    while IFS= read -r hit; do
+        [ -n "${hit}" ] && { fail "${reason}: ${hit}"; stale_ok=0; }
+    done <<<"$(grep_docs "${pattern}")"
+done
+[ "${stale_ok}" -eq 1 ] && ok "no known stale claims in current docs"
+
+if [ "${errors}" -ne 0 ]; then
+    printf 'docs check failed: %d problem(s)\n' "${errors}" >&2
+    exit 1
+fi
+echo "docs check passed"
