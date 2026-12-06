@@ -275,7 +275,7 @@ impl WeekHarness {
     }
 }
 
-// REG-195: see docs/regressions.md
+// REG-196: see docs/regressions.md
 #[test]
 fn recheck_and_store_change_refresh_the_week_on_screen_not_week_zero() {
     let now = WEEK_START_UTC + DAY + 10 * HOUR; // Tuesday
@@ -326,7 +326,7 @@ fn recheck_and_store_change_refresh_the_week_on_screen_not_week_zero() {
     assert_eq!(harness.displayed_week_start(), Some(next_week));
 }
 
-// REG-195: see docs/regressions.md
+// REG-196: see docs/regressions.md
 #[test]
 fn the_default_week_does_not_jump_at_the_week_boundary() {
     let now = WEEK_START_UTC + DAY + 10 * HOUR; // Tuesday
@@ -361,7 +361,7 @@ fn the_default_week_does_not_jump_at_the_week_boundary() {
     );
 }
 
-// REG-195: see docs/regressions.md
+// REG-196: see docs/regressions.md
 #[test]
 fn midnight_keeps_the_same_calendar_week_on_screen_across_the_boundary() {
     let now = WEEK_START_UTC + DAY + 10 * HOUR; // Tuesday

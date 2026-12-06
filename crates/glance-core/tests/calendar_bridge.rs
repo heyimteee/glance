@@ -343,7 +343,7 @@ fn week_navigation_loads_one_week_and_keeps_the_selected_weekday() {
     assert!(session.machine().calendar().snapshot().is_some());
 }
 
-// REG-195: see docs/regressions.md
+// REG-196: see docs/regressions.md
 #[test]
 fn the_default_open_only_accepts_the_week_containing_today() {
     let mut session = authorized_session();
@@ -380,7 +380,7 @@ fn the_default_open_only_accepts_the_week_containing_today() {
     );
 }
 
-// REG-195: see docs/regressions.md
+// REG-196: see docs/regressions.md
 #[test]
 fn a_navigated_week_snaps_back_to_today_when_the_notch_collapses() {
     let mut session = authorized_session();
