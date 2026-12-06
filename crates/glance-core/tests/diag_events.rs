@@ -3,7 +3,7 @@
 //! process-wide state, so this binary owns it.
 
 use std::fs;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -52,13 +52,18 @@ fn playing_track(title: &str) -> MediaTrack {
     }
 }
 
-struct DiagCalendarBackend;
+struct DiagCalendarBackend {
+    status: Arc<Mutex<CalendarAuthStatus>>,
+}
 
 impl CalendarBackend for DiagCalendarBackend {
     type Store = ();
 
     fn authorization_status(&self) -> CalendarAuthStatus {
-        CalendarAuthStatus::Authorized
+        *self
+            .status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn create_store(&mut self) {}
@@ -74,6 +79,7 @@ impl CalendarBackend for DiagCalendarBackend {
     }
 }
 
+// REG-T98-1: see docs/regressions.md
 #[test]
 fn settings_and_media_transitions_are_logged_with_codes_and_no_song_titles() {
     let dir = std::env::temp_dir().join(format!("glance-core-diag-events-{}", std::process::id()));
@@ -117,11 +123,15 @@ fn settings_and_media_transitions_are_logged_with_codes_and_no_song_titles() {
     // Calendar events at the domain seam. The worker runs on its own thread, so wait for its
     // fetch evidence before flushing.
     let sink: EventSink = Arc::new(|_event: PlatformEvent| {});
+    let calendar_status = Arc::new(Mutex::new(CalendarAuthStatus::Authorized));
+    let backend_status = Arc::clone(&calendar_status);
     let mut calendar = CalendarService::new(
         sink,
         Arc::new(|| CalendarAuthStatus::Authorized),
         true,
-        |_tx| DiagCalendarBackend,
+        move |_tx| DiagCalendarBackend {
+            status: backend_status,
+        },
     );
     calendar.init();
     calendar.refresh(CalendarWeekRequest::Today);
@@ -138,6 +148,25 @@ fn settings_and_media_transitions_are_logged_with_codes_and_no_song_titles() {
         );
         thread::sleep(Duration::from_millis(5));
     }
+    // The user revokes access; the next passive refresh must log the Denied transition.
+    *calendar_status
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = CalendarAuthStatus::Denied;
+    calendar.refresh(CalendarWeekRequest::Today);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let log = fs::read_to_string(&path).unwrap_or_default();
+        if log.lines().any(|line| {
+            line.contains(" code=calendar.auth_published ") && line.contains(" status=Denied")
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the Denied transition was never logged:\n{log}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
     calendar.shutdown();
     assert!(diag::flush(Duration::from_secs(2)));
 
@@ -146,6 +175,12 @@ fn settings_and_media_transitions_are_logged_with_codes_and_no_song_titles() {
         log.lines()
             .any(|line| line.contains(" code=calendar.auth_published ")),
         "calendar.auth_published has its code:\n{log}"
+    );
+    assert!(
+        log.lines()
+            .any(|line| line.contains(" code=calendar.auth_published ")
+                && line.contains(" status=Denied")),
+        "the revocation logs its Authorized -> Denied transition:\n{log}"
     );
     assert!(
         log.lines()

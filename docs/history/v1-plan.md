@@ -1,8 +1,19 @@
-# Glance v1.3.3 — Ultra-Low-Memory macOS Notch & Live Activity App on Rune
+# Glance v1 plan — frozen history (v1.0–v1.3.3)
+
+> **Frozen v1 plan; do not follow for current behaviour.** This file is the pre-v1
+> implementation plan plus the release deltas that were appended to it. It is kept because it
+> records the v1 design and the forensic audit, not because it describes the current tree.
+>
+> Current architecture: [docs/architecture.md](../architecture.md). Current ceilings:
+> [ADR 0006](../adr/0006-ceilings-policy.md). Current release notes:
+> [CHANGELOG](../../CHANGELOG.md). The retired plan's workspace paths, the old Rune source name
+> and the v1.0 pin are preserved as written at the time; none of them is current. In particular,
+> the release profile unwinds on panic today (REG-143), because aborting would make every
+> AppKit `catch_unwind` guard inert.
 
 ## Goal Description
 
-Build **Glance v1**, a **macOS-only**, memory- and speed-first dynamic notch & live activity app inspired by [`boring.notch`](file:///home/tristan/dev/boring.notch), engineered on Anomaly's native GPU-rendered Rust UI framework **[Rune](https://github.com/anomalyco/rune)** (pinned rev `81a476506c1b367ae6b24a5d32f8b6a06e51971f` for v1.3.x).
+Build **Glance v1**, a **macOS-only**, memory- and speed-first dynamic notch & live activity app inspired by [`boring.notch`](file:///home/tristan/dev/boring.notch), engineered on Anomaly's native GPU-rendered Rust UI framework **[Rune](https://github.com/heyimteee/rune)** (the v1 plan named the upstream `anomalyco/rune`; the current pin is the `81a476506c1b367ae6b24a5d32f8b6a06e51971f` fork revision in `Cargo.toml` for v1.3.x).
 
 Observed macOS Activity Monitor baseline for `TheBoringNotch`: **365.5 MB** physical memory footprint (5 threads, 556 ports, PID 1426 — excluding its separate `BoringNotchXPCHelper` process and `/usr/bin/perl` `mediaremote-adapter.pl` subprocess).
 
@@ -19,9 +30,9 @@ v1.3.3 rebuilds the Settings window and closes the hover, Calendar, media and re
 | **Calendar grant flow (#84)** | The grant completion is applied directly instead of waiting on a later status read; a second CTA press re-issues after a lost completion; `calendar_enabled` is persisted from the notch; Events and Reminders are requested sequentially; Settings rechecks authorization on open, activation and pane appearance; every `EKEventStoreChangedNotification` and every expand refetches, even with a loaded week. Each step is logged. | `calendar_flow` (immediate week, restart, sequential Reminders, missing snapshot), `calendar_worker` (two store-change bursts), `calendar_bridge` (stale read never downgrades), `calendar_auth`, `calendar_live`. |
 | **Media truth (#84)** | `MediaLabels` provides a source fallback when the artist is empty (`Netflix` / `Google Chrome`) and `duration_known` renders `–:––` for missing, zero or live durations, never `0:00`. One transition diagnostic line is written to `Logs/Glance.log`. Netflix in a full-screen Chrome Space is hidden by the documented Full-Screen Auto-Hide `any_app` policy; `never` keeps the pill and a deliberate hover opens the expanded player. | `media_coverage` (exact Netflix payload, artist-less, live/zero duration), `media_labels`, `music`, parity scenario for no-artist full-screen video. |
 | **Data isolation (#84)** | Every persistent path derives from `DataRoot` by bundle identity: production keeps `Application Support/Glance`; dev/test/harness identities get their own directory, and `GLANCE_DATA_DIR` may not point at production. A harness refuses to start unisolated. | ADR 0004, `data_root` tests, harness launch guard. |
-| **Diagnostics & regression ledger (#84)** | Hover arm/disarm/suppression lines go to `Logs/hover.log`; product flows and Calendar grant steps go to `Logs/Glance.log`. The regression ledger lists **120** past bugs with root cause, tagged test and seam (86 verified red), enforced by `regression_guards`. | `docs/regressions.md`, `regression_guards`, `diag`/`hover_log` tests. |
+| **Diagnostics & regression ledger (#84)** | Hover arm/disarm/suppression lines go to `Logs/hover.log`; product flows and Calendar grant steps go to `Logs/Glance.log`. The regression ledger lists every past bug with root cause, tagged test and seam; [docs/regressions.md](../regressions.md) is the count and the authority, and `regression_guards` enforces its coverage. | `docs/regressions.md`, `regression_guards`, `diag`/`hover_log` tests. |
 
-**v1.3.3 final gate — <<GATE NUMBERS>>.** The quiet-host certification on the reference Apple M4 (macOS 27.2.1, real 220 pt notch) records the final memory and focus evidence for the Settings redesign. `Glance-v1.3.3-arm64.dmg` SHA-256 `<<DMG SHA256>>`. Ceilings are unchanged from v1.3.2 (deep 18 / warm 22 / compact 30 / expanded 46 / Settings 55 MB, post-churn ≤30, churn <2, FD 0, idle CPU <0.05%), and the 43-stage focus/cursor/key evidence must remain unchanged.
+**v1.3.3 final gate — `hidden gate PASS (expected canaries only), soak 10 runs/420 checks/0 flakes; calibration 26B131-b214bc39 on app code 2add7599 (visible oracle 225/0, real-cursor 10/10, REG-154 confirmation 6/6); visible Settings memory 26.22 MB open / 22.72 MB closed, graphics 0.00 MB; idle CPU 0.099/0.092/0.180 %`.** The quiet-host certification on the reference Apple M4 (macOS 27.2.1, real 220 pt notch) records the final memory and focus evidence for the Settings redesign. `Glance-v1.3.3-arm64.dmg` SHA-256 `6a23ffe1d2bbaacc9fbc2908fce23ebae2afdbfff1a44c077929305cbc9e698e`. Ceilings are the values documented at the time (deep 18 / warm 22 / compact 30 / expanded 46 / Settings 55 MB, post-churn ≤30, churn <2, FD 0, idle CPU <0.05%); the current contract is [ADR 0006](../adr/0006-ceilings-policy.md), and the 43-stage focus/cursor/key evidence must remain unchanged.
 
 ## v1.3.2 Release Delta (2026-11-30)
 
@@ -44,7 +55,7 @@ v1.3.1 is a reliability and verification release on top of the certified v1.3.0 
 | Area | v1.3.1 decision | Verification |
 | :--- | :--- | :--- |
 | **Settings reliability (#79)** | The crash was `RefCell` re-entrancy: `setDocumentView:` posts `NSViewBoundsDidChangeNotification` synchronously while AppKit is mutating the scroll view, and the observer re-entered Settings state on that stack. Bounds work is now coalesced and deferred to the next run-loop turn, every Settings AppKit callback is guarded by `objc_guard`/`catch_unwind`, and state access uses `try_borrow`. Sidebar selection has one source of truth: selecting a row invalidates the old and new row views in the same display pass, so exactly one accent pill remains. First-open clicks and keys route through the real controls while the window is not key; Preview runs from the shared MotionSpec; `setAutorecalculatesKeyViewLoop(false)` plus an explicit chain returns the keyboard loop to the sidebar table; Settings light/dark tokens keep labels ≥4.5:1. | `settings_session`/edge tests, `settings_interaction_live` reentrancy/first-open/popup/keyboard/lifecycle/stress scenarios, `sidebar-live` dark+light real-screen matrix, `settings_window_qa_live`. |
-| **Notch parity & coverage (#80)** | `glance-e2e` is renderer-independent: the same **37 scenarios** (lifecycle/pointer, media/battery, scoped `Cmd+V`/keys, Shelf/drag/drop, Calendar, displays/fullscreen, teardown) run through `NotchDriver` on the virtual `CoreNotchDriver` and the real `LiveAppDriver` (real Rune renderer + `glance-macos`, synthesized in-process `NSEvent`s, private pasteboard, live window/focus/timers/footprint). A 600 s randomized live stress and 90.91% line coverage back the seam; notch-only contrast tokens fix seek trough, battery gauge tracks, paused synth, disabled chevrons, drop-ready rim, AirDrop/tile borders and highlighted Shelf subtitle. | `cargo test -p glance-e2e` (**37/37 virtual and 37/37 live**), `notch_stress` 600 s (746 scenarios, zero invariant failures), coverage report (7765/8541 lines), headless + real-pixel contrast suites. |
+| **Notch parity & coverage (#80)** | `glance-e2e` is renderer-independent: the same **36 scenarios** (lifecycle/pointer, media/battery, scoped `Cmd+V`/keys, Shelf/drag/drop, Calendar, displays/fullscreen, teardown) run through `NotchDriver` on the virtual `CoreNotchDriver` and the real `LiveAppDriver` (real Rune renderer + `glance-macos`, synthesized in-process `NSEvent`s, private pasteboard, live window/focus/timers/footprint). A 600 s randomized live stress and 90.91% line coverage back the seam; notch-only contrast tokens fix seek trough, battery gauge tracks, paused synth, disabled chevrons, drop-ready rim, AirDrop/tile borders and highlighted Shelf subtitle. | `cargo test -p glance-e2e` (**36/36 virtual and 36/36 live**), `notch_stress` 600 s (746 scenarios, zero invariant failures), coverage report (7765/8541 lines), headless + real-pixel contrast suites. |
 | **Testing protocol** | Settings and notch evidence comes from real-screen `CGWindowListCreateImage` captures of our own windows, placed at the screen visibleFrame's bottom-left and ordered front before sampling. Tests never call `displayIfNeeded`/`cacheDisplay` or force a redraw before a capture, so a stale row or a missing invalidation fails the run. Harness windows are env-gated, non-activating, and never move the cursor, touch the general pasteboard, script Helium or use the installed app. | `sidebar-live` and contrast captures review; gate free of forced-redraw helpers. |
 
 **v1.3.1 final gate — certified at `eacd097` (ticket/79-80-release-v1.3.1).** The quiet-host certification on the reference Apple M4 (macOS 27.2.1, real 220 pt notch) records deep **12.00 MB**, warm **12.03 MB**, compact **18.84 MB**, expanded **38.66 MB**, Settings open **26.83 MB** / warm **25.47 MB**, post-churn **21.69 MB** (churn delta **-2.75 MB**, FD **0**), compact-playing presents/wakes/idle CPU **0 / 0 / 0.0295%**, and `Glance-v1.3.1-arm64.dmg` **11 MB** / SHA-256 `fb1d25b9ab4685c584a2ab2246b5e4e33af55ed4fceec4d011d16f52dad8ba46`. Advisory evidence: startup high-water **67.05 MB** (settles to 12.61 MB), per-stage peaks compact **75.14 MB**, hover **86.95 MB**, expanded **88.33 MB**, Settings open **27.14 MB** / warm **25.83 MB**, churn max **113.00 MB**, and reveal latency warm p50 **106.06 ms** / p95 **111.86 ms**, release p50 **115.66 ms** / p95 **117.37 ms** (extra p95 **5.51 ms**, release parked 5/5). Ceilings are unchanged from v1.3.0 (deep 18 / warm 22 / compact 30 / expanded 46 / Settings 55 MB, post-churn ≤30, churn <2, FD 0, idle CPU <0.05%), and the 43-stage focus/cursor/key evidence remained unchanged.
@@ -78,7 +89,7 @@ v1.3 keeps the v1.2 memory, focus and Monochrome contracts and fixes the remaini
 - **Startup GPU high-water 71–95 MB.** The one-time Metal/AGX shader, binary-archive and drawable pools are paid at launch; the process settles to the dormant footprint. `GATE_STARTUP_PEAK` records it separately and it is not a ceiling.
 - **Hover GPU-driver pool ~55 MB while the Rune notch draws.** The AGX `Owned physical footprint (unmapped) (graphics)` pool is live only while the Metal overlay draws; it is reclaimable after idle and freed when #63 drops the device.
 - **Malloc fragmentation floor ~50 MB with Metal.** DefaultMallocZone reserves ~60 MB while only ~17 MB is live (77.7% fragmented in the #64 soak); the Metal binary-archive re-parse after a GPU release seeds the small-allocation churn, and `malloc_zone_pressure_relief` cannot return whole pages.
-- **Addressed by the planned v1.4.0 native Core Animation notch**, which removes the Metal device, drawable and AGX pool; the prototype measured **16.44 MB** settled / **16.61 MB** lifetime peak at 120 fps. The v1.3.2 final-gate values are certified above at `3167698`; v1.3.3 certified values are `<<GATE NUMBERS>>`.
+- **Addressed by the planned v1.4.0 native Core Animation notch**, which removes the Metal device, drawable and AGX pool; the prototype measured **16.44 MB** settled / **16.61 MB** lifetime peak at 120 fps. The v1.3.2 final-gate values are certified above at `3167698`; the v1.3.3 certified values are recorded in the final-gate paragraph above and in [CHANGELOG.md](../../CHANGELOG.md).
 - **Ad-hoc signing.** Glance is not notarised; after updating, macOS may ask for Calendar access once more.
 - **⌘, is not a global hotkey.** It works only as the status menu's key equivalent (or the gear button); with the menu closed no global shortcut is registered.
 
@@ -124,7 +135,7 @@ The browser-extension + loopback bridge remains the v1.2 successor; v1.1's adapt
 
 | Decision | Finalized Choice |
 | :--- | :--- |
-| **Target Platform** | **macOS-only** for v1 (Apple Silicon & Intel, macOS 14+ Sonoma / 15+ Sequoia) — enables tightest binary size, native `metal-backend`, zero cross-platform bloat. |
+| **Target Platform** | **macOS-only** for v1 (Apple Silicon, macOS 14+ Sonoma / 15+ Sequoia). The v1 decision named Intel as well, but no Intel artifact was built; every shipped DMG is `arm64` only. |
 | **v1 Feature Scope** | 1. **Notch Shell** (concave `NotchShape`, hover/click expansion, level-27 overlay, click-through outside silhouette, `NSStatusItem` tray)<br>2. **Multi-Monitor Display Switching & Full-Screen Media Auto-Hide** (display UUID targeting, automatic display-switch on connect/disconnect, auto-hide during full-screen media)<br>3. **Music Live Activity + Controls** (native zero-subprocess Apple Music & Spotify, optional lean universal MediaRemote adapter, 176px downscaled art, 16×16 OKLCH tint, `Live<f32>` spectrum & scrubber)<br>4. **Battery Live Activity** (event-driven IOKit charging, percentage, low-power alerts)<br>5. **Lazy Settings + On-Demand `procwatch` Memory View** (native AppKit since v1.3, no Metal host; `ri_phys_footprint`, peak, resident, CPU %, FDs, gauges, unaccounted leak check; sampled on open/Refresh with no periodic repaint)<br>6. **File Shelf** (`on_drop_files`, `drag_out`, JSON bookmark persistence, 16-item bounded LRU QuickLook thumbnail cache)<br>7. **AirDrop & Quick Share** (lazy `NSSharingService` / AirDrop on drop or click, zero startup TIFF caching)<br>8. **Calendar & Reminders** (lazy `EventKit` `EKEventStore` reader for today's events & reminders) |
 | **Deferred to v2 / Out of Scope** | **v2:** Webcam Mirror (`NativeSurface`), Lock Screen SkyLight, trackpad swipe gestures.<br>**Omitted (Not Planned):** System HUD replacement (Volume/Brightness/Backlight `CGEventTap`). *(v1 needs **zero Accessibility** and **zero Camera** permissions.)* |
 | **Idle Strategy** | **Tier 0 Dormant Mode + Instant Wake** (Two-stage: Warm Dormant `alpha=0` with 0.4 ms wake → Deep Dormant GPU park after 60 s quiet at ~16–18 MB cold (~22 MB once Rune atlases are warm)). |
@@ -278,9 +289,12 @@ stateDiagram-v2
 
 #### [NEW] `Cargo.toml`
 - Rust **Edition 2024** (`rust-version = "1.100"`).
-- Pin Rune (`rev = "b9a0563e79e01c9170eb43b5255d03bad383a56d"`) with minimal features:
+- Historical v1.0 pin `b9a0563e79e01c9170eb43b5255d03bad383a56d`; the current workspace pins
+  the fork revision recorded in [docs/architecture.md](../architecture.md) and `Cargo.toml`.
   ```toml
   [workspace]
+  # Historical v1.0 workspace: four members. glance-e2e joined in v1.3.1; the workspace has
+  # five members today.
   members = ["crates/glance-core", "crates/glance-macos", "crates/glance-ui", "crates/glance-app"]
   resolver = "2"
 
@@ -289,6 +303,7 @@ stateDiagram-v2
   rust-version = "1.100"
 
   [workspace.dependencies]
+  # Historical v1.0 source. The current source is https://github.com/heyimteee/rune.
   rune = { git = "https://github.com/anomalyco/rune", rev = "b9a0563e79e01c9170eb43b5255d03bad383a56d", default-features = false, features = ["metal-backend"] }
   procwatch = { git = "https://github.com/anomalyco/rune", rev = "b9a0563e79e01c9170eb43b5255d03bad383a56d" }
 
@@ -297,7 +312,8 @@ stateDiagram-v2
   lto = "thin"
   codegen-units = 1
   strip = "symbols"
-  panic = "abort"
+  # The v1 plan prescribed abort here. REG-143 later showed that this made every AppKit
+  # catch_unwind guard inert; the release profile unwinds today (docs/architecture.md).
   ```
 - Optional `dev-tooling` feature on `glance-app` enables `rune/tooling` for `--snap`/`--tree`/`--script` headless tests while keeping release binaries completely stripped (-3.48 MB).
 

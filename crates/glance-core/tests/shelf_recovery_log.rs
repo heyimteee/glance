@@ -43,7 +43,7 @@ impl Drop for TempDir {
     }
 }
 
-// REG-198: see docs/regressions.md
+// REG-T93-1: see docs/regressions.md
 #[test]
 fn recovery_backup_and_collection_hold_are_logged_with_event_codes() {
     let tmp = TempDir::new("log");

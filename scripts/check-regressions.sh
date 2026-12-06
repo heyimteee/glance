@@ -11,7 +11,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
 
 if [[ "${1:-}" == "--list" ]]; then
-    awk -F'|' '/^\| REG-/{gsub(/^ +| +$/, "", $2); print $2}' docs/regressions.md
+    awk -F'|' '/^## Retired entries/{exit} /^\| REG-/{gsub(/^ +| +$/, "", $2); print $2}' docs/regressions.md
     exit 0
 fi
 

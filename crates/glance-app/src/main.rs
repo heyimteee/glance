@@ -49,8 +49,8 @@ use glance_core::focus::FocusSnapshot;
 use glance_core::hotkey::{ShelfPasteShortcut, ShelfPasteShortcutChange};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
 use glance_core::media::{
-    DecodedArtwork, MediaCommand, MediaProvider, MediaTrack, PlaybackState, RepeatMode,
-    bound_rgba_and_extract_accent,
+    DecodedArtwork, MediaCommand, MediaIdentity, MediaProvider, MediaTrack, PlaybackState,
+    RepeatMode, bound_rgba_and_extract_accent,
 };
 use glance_core::platform::{
     OverlayInputMode, PlatformCommand, PlatformEvent, SettingsTab, TrayAction,
@@ -3352,9 +3352,9 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                                 state.dispatch(PlatformEvent::MediaSourceCleared { provider }, tx);
                         });
                     }
-                    glance_macos::media::MediaUpdate::Artwork(decoded) => {
+                    glance_macos::media::MediaUpdate::Artwork { owner, artwork } => {
                         media_overlay.update(move |state, tx| {
-                            let _ = state.set_artwork(decoded, tx);
+                            let _ = state.set_artwork(owner, artwork, tx);
                         });
                         // The decoded source and the old cover are unreachable once Rune has the new
                         // pixels; give their pages back off the main thread.
@@ -4569,12 +4569,13 @@ fn spawn_soak(
 
                 // Media snapshot + a fresh 512x512 cover (alternating playing/paused).
                 let playing = cycle % 2 == 0;
+                let track = if playing {
+                    sample_playing_track()
+                } else {
+                    sample_paused_track()
+                };
+                let artwork_owner = MediaIdentity::from_track(&track);
                 overlay.update(move |state, tx| {
-                    let track = if playing {
-                        sample_playing_track()
-                    } else {
-                        sample_paused_track()
-                    };
                     let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
                 });
                 std::thread::sleep(Duration::from_millis(1000));
@@ -4591,7 +4592,7 @@ fn spawn_soak(
                         .or_else(|| sample_soak_artwork(176, cycle as u32 * 7));
                     if let Some(artwork) = artwork {
                         overlay.update(move |state, tx| {
-                            let _ = state.set_artwork(artwork, tx);
+                            let _ = state.set_artwork(artwork_owner, artwork, tx);
                         });
                     }
                     std::thread::sleep(Duration::from_millis(450));
@@ -5044,14 +5045,13 @@ fn spawn_release_gate(
             let compact_start = Instant::now();
             let compact_peak = StagePeakSampler::start("compact_music");
             let mut artwork_peak = 0u64;
-            overlay.update(|state, tx| {
+            let track = sample_playing_track();
+            let artwork_owner = MediaIdentity::from_track(&track);
+            overlay.update(move |state, tx| {
                 let _ = state.dispatch(PlatformEvent::FullscreenStateChanged(Vec::new()), tx);
-                let _ = state.dispatch(
-                    PlatformEvent::MediaPlaybackUpdated(sample_playing_track()),
-                    tx,
-                );
+                let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
                 if let Some(art) = sample_horizon_artwork() {
-                    let _ = state.set_artwork(art, tx);
+                    let _ = state.set_artwork(artwork_owner, art, tx);
                 }
             });
             std::thread::sleep(Duration::from_millis(6000));
@@ -5358,23 +5358,23 @@ fn spawn_release_gate(
             // 6. 10-cycle churn: expand + artwork + shelf thumbnails + Settings open/close + DeepDormant!
             for cycle in 0..10u32 {
                 let churn_peak = StagePeakSampler::start(format!("churn_{cycle}"));
+                let track = if cycle % 2 == 0 {
+                    sample_playing_track()
+                } else {
+                    sample_paused_track()
+                };
+                let artwork_owner = MediaIdentity::from_track(&track);
                 overlay.update(move |state, tx| {
                     let _ = state.dispatch(PlatformEvent::ToggleNotch, tx);
-                    let _ = state.dispatch(
-                        PlatformEvent::MediaPlaybackUpdated(if cycle % 2 == 0 {
-                            sample_playing_track()
-                        } else {
-                            sample_paused_track()
-                        }),
-                        tx,
-                    );
+                    let _ =
+                        state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
                     let art = if cycle % 2 == 0 {
                         sample_horizon_artwork()
                     } else {
                         sample_amber_artwork()
                     };
                     if let Some(a) = art {
-                        let _ = state.set_artwork(a, tx);
+                        let _ = state.set_artwork(artwork_owner, a, tx);
                     }
                     let (items, thumbs) = sample_populated_shelf_scene();
                     state.set_shelf_scene(items, thumbs);

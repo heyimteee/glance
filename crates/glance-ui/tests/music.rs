@@ -4,8 +4,8 @@ use std::time::Duration;
 use glance_core::display::{NotchDimensions, NotchGeometry};
 use glance_core::machine::{NotchConfig, NotchPhase, NotchTab};
 use glance_core::media::{
-    ARTWORK_MAX_DIM, MediaCommand, MediaProvider, MediaTrack, PlaybackState, RepeatMode,
-    bound_rgba_and_extract_accent,
+    ARTWORK_MAX_DIM, MediaCommand, MediaIdentity, MediaProvider, MediaTrack, PlaybackState,
+    RepeatMode, bound_rgba_and_extract_accent,
 };
 use glance_core::media_time::{
     MediaTimeUpdate, NATIVE_MEDIA_TIME_TICK_SECS, media_time_text_width,
@@ -153,12 +153,11 @@ fn compact_music_pill_renders_bounded_art_and_3bar_live_spectrum_inside_concave_
     assert_eq!(art.width, ARTWORK_MAX_DIM);
     assert_eq!(art.height, ARTWORK_MAX_DIM);
 
-    rt.update(|state, tx| {
-        let _ = state.dispatch(
-            PlatformEvent::MediaPlaybackUpdated(sample_track(PlaybackState::Playing)),
-            tx,
-        );
-        let _ = state.set_artwork(art, tx);
+    let track = sample_track(PlaybackState::Playing);
+    let owner = MediaIdentity::from_track(&track);
+    rt.update(move |state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
+        let _ = state.set_artwork(owner, art, tx);
     });
     step_seconds(&mut rt, 0.5);
 
@@ -278,12 +277,11 @@ fn expanded_music_player_renders_controls_and_dispatches_transport_without_colla
     let (mut rt, commands) = make_runtime();
     let art = sample_large_artwork();
 
-    rt.update(|state, tx| {
-        let _ = state.dispatch(
-            PlatformEvent::MediaPlaybackUpdated(sample_track(PlaybackState::Playing)),
-            tx,
-        );
-        let _ = state.set_artwork(art, tx);
+    let track = sample_track(PlaybackState::Playing);
+    let owner = MediaIdentity::from_track(&track);
+    rt.update(move |state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
+        let _ = state.set_artwork(owner, art, tx);
         let _ = state.dispatch(PlatformEvent::NotchClicked, tx);
     });
     step_seconds(&mut rt, 0.8);
@@ -397,12 +395,11 @@ fn paused_player_has_zero_timers_and_deep_dormant_trims_reused_artwork_slot() {
         .set_pause_idle_grace(Duration::ZERO);
     let art = sample_large_artwork();
 
-    rt.update(|state, tx| {
-        let _ = state.dispatch(
-            PlatformEvent::MediaPlaybackUpdated(sample_track(PlaybackState::Playing)),
-            tx,
-        );
-        let _ = state.set_artwork(art, tx);
+    let track = sample_track(PlaybackState::Playing);
+    let owner = MediaIdentity::from_track(&track);
+    rt.update(move |state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
+        let _ = state.set_artwork(owner, art, tx);
         let _ = state.dispatch(PlatformEvent::NotchClicked, tx);
     });
     step_seconds(&mut rt, 0.8);
@@ -1117,12 +1114,11 @@ fn no_artwork_source_renders_a_generated_initial_cover_instead_of_a_blank_card()
 fn metadata_only_track_updates_keep_the_uploaded_cover_and_deep_reopen_reuploads_it() {
     let (mut rt, _commands) = make_runtime();
     let art = sample_large_artwork();
-    rt.update(|state, tx| {
-        let _ = state.dispatch(
-            PlatformEvent::MediaPlaybackUpdated(sample_track(PlaybackState::Playing)),
-            tx,
-        );
-        let _ = state.set_artwork(art, tx);
+    let track = sample_track(PlaybackState::Playing);
+    let owner = MediaIdentity::from_track(&track);
+    rt.update(move |state, tx| {
+        let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
+        let _ = state.set_artwork(owner, art, tx);
     });
     step_seconds(&mut rt, 0.4);
     assert_eq!(

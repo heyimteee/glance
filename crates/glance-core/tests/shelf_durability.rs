@@ -103,7 +103,7 @@ fn cache_in(tmp: &TempDir) -> DropCache {
     DropCache::new(tmp.path().join("Drop Cache"), DropCacheLimits::default())
 }
 
-// REG-198: see docs/regressions.md
+// REG-T93-1: see docs/regressions.md
 #[test]
 fn a_corrupt_shelf_keeps_its_backup_and_never_collects_cached_payloads_after_a_drop() {
     let tmp = TempDir::new("corrupt-drop");
@@ -170,7 +170,7 @@ fn a_corrupt_shelf_keeps_its_backup_and_never_collects_cached_payloads_after_a_d
     );
 }
 
-// REG-198: see docs/regressions.md
+// REG-T93-1: see docs/regressions.md
 #[test]
 fn a_failed_save_never_collects_cached_payloads() {
     let tmp = TempDir::new("failed-save");
@@ -210,7 +210,7 @@ fn a_failed_save_never_collects_cached_payloads() {
     );
 }
 
-// REG-198: see docs/regressions.md
+// REG-T93-1: see docs/regressions.md
 #[test]
 fn the_startup_fence_releases_once_the_machine_applies_the_snapshot() {
     let tmp = TempDir::new("startup-ack");
@@ -242,7 +242,7 @@ fn the_startup_fence_releases_once_the_machine_applies_the_snapshot() {
     );
 }
 
-// REG-198: see docs/regressions.md
+// REG-T93-1: see docs/regressions.md
 #[test]
 fn startup_validation_never_writes_and_the_worker_persists_the_merged_shelf() {
     let tmp = TempDir::new("startup-order");
