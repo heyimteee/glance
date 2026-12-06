@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(all(feature = "harness", target_os = "macos"))]
+mod harness_socket;
 mod live_e2e;
 
 static RELEASE_GATE_FAILED: AtomicBool = AtomicBool::new(false);
@@ -2491,12 +2493,40 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
         || harness_active("settings-soak")
         || harness_active("cold-open")
         || harness_active("gate-settings")
+        || harness_active("harness")
         || harness_active("close-memory")
         || std::env::var_os("GLANCE_SETTINGS_QA_DIR").is_some()
         || std::env::var_os("GLANCE_RELEASE_GATE").is_some()
         || std::env::var_os("GLANCE_GATE_MODE").is_some()
     {
         glance_macos::settings_window::qa_set_bottom_left(true);
+    }
+
+    // Typed harness endpoint (ADR 0010). Dev/test builds only; inert unless the launcher passes
+    // an explicit socket path. The harness drives Settings through snapshot/act/wait and never
+    // scrapes logs or calls qa_* for state.
+    #[cfg(all(target_os = "macos", feature = "harness"))]
+    if let Some(path) = harness_socket::requested_path() {
+        let fault = std::env::args()
+            .find_map(|arg| arg.strip_prefix("--harness-fault=").map(str::to_owned));
+        glance_macos::settings_window::harness::set_fault(
+            glance_macos::settings_window::harness::Fault::parse(fault.as_deref()),
+        );
+        let open = Arc::new(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            glance_macos::settings_window::qa_schedule_main(move || {
+                let opened = STATUS_ITEM.with(|slot| {
+                    slot.borrow()
+                        .as_ref()
+                        .is_some_and(|controller| controller.qa_open_settings_menu())
+                });
+                if tx.send(opened).is_err() {
+                    // The request thread timed out or disconnected; nothing to observe.
+                }
+            });
+            rx.recv_timeout(Duration::from_secs(10)).unwrap_or(false)
+        });
+        harness_socket::spawn(path, open);
     }
 
     // Real-input certification (opt-in): the app waits for real HID events from the driver.
@@ -6361,6 +6391,42 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             let graphics_mb = |path: &str| vmmap_graphics_mb(path).unwrap_or(0.0);
             let mut graphics_checks: Vec<(String, f64)> = Vec::new();
             let mut failures: Vec<String> = Vec::new();
+            #[cfg(feature = "harness")]
+            macro_rules! harness_step {
+                ($tag:expr) => {{
+                    let tag = $tag.to_string();
+                    let (tx, rx) = mpsc::channel();
+                    glance_macos::settings_window::qa_schedule_main(move || {
+                        if tx
+                            .send(glance_macos::settings_window::harness::snapshot())
+                            .is_err()
+                        {
+                            // The gate thread is gone; nothing to report.
+                        }
+                    });
+                    match rx.recv_timeout(Duration::from_secs(5)) {
+                        Ok(snapshot) if snapshot.is_ok() => {
+                            log(format!("HARNESS_STEP step={tag} ok=true violations=none"));
+                        }
+                        Ok(snapshot) => {
+                            let summary = snapshot.summary();
+                            log(format!("HARNESS_STEP step={tag} ok=false violations={summary}"));
+                            failures.push(format!("target9 step={tag} violations={summary}"));
+                        }
+                        Err(_) => {
+                            log(format!(
+                                "HARNESS_STEP step={tag} ok=false violations=snapshot-timeout"
+                            ));
+                            failures
+                                .push(format!("target9 step={tag} violations=snapshot-timeout"));
+                        }
+                    }
+                }};
+            }
+            #[cfg(not(feature = "harness"))]
+            macro_rules! harness_step {
+                ($tag:expr) => {};
+            }
             // Live layout audit against the audited v1.3.2 titlebar band. Runs on the real panel
             // after it has been displayed; the capture is the window's own theme frame with the
             // traffic lights, no other app's pixels.
@@ -6386,6 +6452,7 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             );
             log(format!("GATE layout {}", audit.report));
             failures.extend(audit.failures);
+            harness_step!("open");
             // Staged chrome build: every stage must be a bounded unit (<= 4 ms), and the
             // 8 ms tick detector above covers the gap between stages.
             let (stages_tx, stages_rx) = mpsc::channel();
@@ -6645,6 +6712,7 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                     stats.max_frame_gap_ms,
                     main_block_ms,
                 ));
+                harness_step!(format!("switch-{tab}"));
                 std::thread::sleep(Duration::from_millis(120));
             }
 
@@ -6844,6 +6912,7 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             );
             log(format!("GATE layout {}", audit.report));
             failures.extend(audit.failures);
+            harness_step!("resize-860x620");
             main(Box::new(|| {
                 glance_macos::settings_window::qa_resize(720.0, 500.0);
             }));
@@ -6851,6 +6920,7 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             let audit = layout_audit("resized-back-720x500", None);
             log(format!("GATE layout {}", audit.report));
             failures.extend(audit.failures);
+            harness_step!("resize-720x500");
 
             let close_at = Instant::now();
             main(Box::new(glance_macos::settings_window::close_active));
@@ -6862,6 +6932,7 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
+            harness_step!("close");
             glance_macos::memory::request_malloc_trim(0);
             std::thread::sleep(Duration::from_millis(2000));
             let close2s_vmmap = vmmap("close2s");
@@ -6935,6 +7006,7 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 std::thread::sleep(Duration::from_millis(400));
+                harness_step!(format!("reopen-{cycle}"));
                 main(Box::new(glance_macos::settings_window::close_active));
                 std::thread::sleep(Duration::from_secs(wait_secs(12)));
                 glance_macos::memory::request_malloc_trim(0);

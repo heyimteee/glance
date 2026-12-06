@@ -82,6 +82,11 @@ for i in 1 2 3; do
         --activation-debug immediate --id "gate-scroll-canary-$i" --expect-fail=page_scroll_moves_page
 done
 
+# Typed Settings seam: the hidden tier drives the same surface through snapshot/act/wait and
+# fails on any page-completeness, visibility or focus violation after each step. The script
+# builds its own harness-feature dev bundle; the release bundle does not enable it.
+run "Settings typed seam" "$ROOT/scripts/vsession-settings-seam.sh"
+
 # Phase B: in-process Carbon Cmd+V. The dylib interposes RegisterEventHotKey, never claims the
 # user's chord, and delivers the pressed/released event for a tagged matching key. The fixed
 # must stage a private pasteboard item and release after pointer-leave; the leak and
