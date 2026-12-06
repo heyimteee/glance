@@ -7,6 +7,16 @@
 # activateIgnoringOtherApps: selector is patched to the old cooperative activate; the scenario
 # must FAIL on the canary and PASS on the fixed build.
 set -eu
+# The whole gate is the hidden tier. Reject visible mode and the matrix fixture override so a
+# leaked environment cannot turn any step into an on-screen run.
+[ -z "${GLANCE_SETTINGS_VISIBLE:-}" ] || {
+    echo "refusing hidden gate with GLANCE_SETTINGS_VISIBLE set" >&2
+    exit 64
+}
+[ -z "${VSESSION_MATRIX_BIN:-}" ] || {
+    echo "refusing hidden gate with the matrix fixture binary" >&2
+    exit 64
+}
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 VS="$ROOT/tools/vsession"
 # REG-155 path guard: the four user-path scenarios must not fall back to a direct menu action.

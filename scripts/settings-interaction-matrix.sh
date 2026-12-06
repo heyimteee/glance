@@ -37,7 +37,12 @@ mkdir -p "$OUT/data" "$OUT/qa" "$OUT/home"
 
 # Test fixture: a failing binary must still reach the RC reporting path. The harness tests use
 # this to prove that `set -eu` does not abort before the log tail and FAIL line. It is never set
-# by the gate.
+# by the gate, and the second switch keeps a leaked fixture variable from bypassing the dylib,
+# hidden-mode and band preconditions.
+if [ -n "${VSESSION_MATRIX_BIN:-}" ] && [ "${VSESSION_MATRIX_TEST_FIXTURE:-0}" != "1" ]; then
+    echo "error: VSESSION_MATRIX_BIN requires VSESSION_MATRIX_TEST_FIXTURE=1" >&2
+    exit 64
+fi
 if [ -n "${VSESSION_MATRIX_BIN:-}" ]; then
     BIN=$VSESSION_MATRIX_BIN
     [ -x "$BIN" ] || { echo "error: fixture binary is not executable: $BIN" >&2; exit 1; }

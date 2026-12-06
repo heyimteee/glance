@@ -19,7 +19,8 @@ EOF
 chmod +x "$FAKE"
 
 set +e
-VSESSION_MATRIX_BIN="$FAKE" VSESSION_MATRIX_OUT="$OUT" VSESSION_MATRIX_SCENARIO=first-open \
+VSESSION_MATRIX_BIN="$FAKE" VSESSION_MATRIX_TEST_FIXTURE=1 \
+    VSESSION_MATRIX_OUT="$OUT" VSESSION_MATRIX_SCENARIO=first-open \
     sh "$ROOT/scripts/settings-interaction-matrix.sh" >"$OUT/stdout" 2>"$OUT/stderr"
 rc=$?
 set -e
@@ -40,6 +41,23 @@ grep -q "fixture: scenario stderr" "$OUT/stdout" || {
 grep -q "settings matrix: FAIL rc=7 scenario=first-open" "$OUT/stderr" || {
     echo "fixture: the FAIL line with rc 7 is missing" >&2
     cat "$OUT/stderr" >&2
+    exit 1
+}
+
+# A leaked fixture binary must not bypass the hidden-session preconditions.
+set +e
+VSESSION_MATRIX_BIN="$FAKE" VSESSION_MATRIX_OUT="$OUT/leaked" \
+    sh "$ROOT/scripts/settings-interaction-matrix.sh" >"$OUT/leaked.out" 2>"$OUT/leaked.err"
+rc=$?
+set -e
+if [ "$rc" -ne 64 ]; then
+    echo "fixture: leaked VSESSION_MATRIX_BIN should be refused with 64, got $rc" >&2
+    cat "$OUT/leaked.out" "$OUT/leaked.err" >&2
+    exit 1
+fi
+grep -q "requires VSESSION_MATRIX_TEST_FIXTURE=1" "$OUT/leaked.err" || {
+    echo "fixture: leaked fixture refusal message is missing" >&2
+    cat "$OUT/leaked.err" >&2
     exit 1
 }
 echo "matrix failure reporting PASS"
