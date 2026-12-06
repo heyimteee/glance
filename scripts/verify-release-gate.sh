@@ -2,7 +2,7 @@
 # REG-091, REG-092, REG-096, REG-112: see docs/regressions.md
 set -euo pipefail
 
-# Automated Apple M4 v1.3.3 memory footprint, idle CPU, Settings GPU release, and 10-cycle
+# Automated Apple M4 v1.3.4 memory footprint, idle CPU, Settings GPU release, and 10-cycle
 # churn release gate against the real bundled `dist/Glance.app/Contents/MacOS/Glance`.
 # Cross-checks `procwatch::snapshot()` against macOS `/usr/bin/footprint --pid <pid>`.
 # Settings, compact and expanded are measured on the settled late plateau (>= 14 s, two readings
@@ -320,7 +320,7 @@ collect_gate_evidence() {
 }
 trap 'collect_gate_evidence; prune_rust_artifacts; glance_data_root_cleanup' EXIT
 
-echo "==> Running Apple M4 v1.3.3 memory release gate (${MODE}) against ${APP_BIN}..."
+echo "==> Running Apple M4 v1.3.4 memory release gate (${MODE}) against ${APP_BIN}..."
 
 # Keep display/idle sleep awake during automated gate sampling so macOS battery App Nap /
 # display dim does not stall Apple Silicon AGXMetalG16G background pool reclamation.
@@ -904,7 +904,7 @@ fi
 
 if [[ "${MODE}" == "final" ]]; then
   echo ""
-  echo "RELEASE GATE PASSED: All Glance v1.3.3 Apple M4 ceilings verified; focus/cursor/key contract unchanged."
+  echo "RELEASE GATE PASSED: All Glance v1.3.4 Apple M4 ceilings verified; focus/cursor/key contract unchanged."
   echo "CERTIFIED RECORD: the bound calibration record was verified, not re-run."
 else
   echo ""

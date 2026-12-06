@@ -93,6 +93,11 @@ for i in 1 2 3; do
         --activation-debug immediate --id "gate-scroll-canary-$i" --expect-fail=page_scroll_moves_page
 done
 
+# Settings default size and reopen (#92): the window must open at 720×620 with every General
+# row inside the document, and a size the user chose by resizing must survive reopen().
+run "Settings size" "$S" settings-size --app "$FIXED" \
+    --activation-debug immediate --id gate-settings-size
+
 # Typed Settings seam: the hidden tier drives the same surface through snapshot/act/wait and
 # fails on any page-completeness, visibility or focus violation after each step. The script
 # builds its own harness-feature dev bundle; the release bundle does not enable it.

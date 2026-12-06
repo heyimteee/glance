@@ -10,7 +10,7 @@
     <img src="https://img.shields.io/badge/Rust-1.100%20%7C%20Edition%202024-0A0B0F?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.100" />
     <img src="https://img.shields.io/badge/UI%20Engine-Rune%20%28Native%20Metal%29-0A0B0F?style=flat-square" alt="Rune Native Metal" />
     <img src="https://img.shields.io/badge/Measured%20Idle%20RAM-~12%20MB-0EA5E9?style=flat-square" alt="Measured Idle RAM ~12 MB" />
-    <img src="https://img.shields.io/badge/Status-Active%20Development%20%28v1.3.3%29-4F46E5?style=flat-square" alt="Status Active Development" />
+    <img src="https://img.shields.io/badge/Status-Active%20Development%20%28v1.3.4%29-4F46E5?style=flat-square" alt="Status Active Development" />
   </p>
 
   <p>
@@ -76,6 +76,18 @@ release history below and in [CHANGELOG.md](./CHANGELOG.md).
 ---
 
 ## Features
+
+### v1.3.4 Scope
+- **Settings clipping fixed (#105, #106)** — Settings no longer opens with part of the page cropped or with a blank band. The page derives its size from the window on every install, attach and resize; the copied frame and the deferred layout chain that caused the bug are gone.
+- **Taller Settings (#92)** — The default is 720×620 (620 pt instead of 500 pt), so General fits without scrolling. A window you resize keeps that size when you close and reopen Settings.
+- **Non-activating Settings (#97)** — Opening Settings never pulls focus back from the app you are using, and closing it activates nothing ([ADR 0003](./docs/adr/0003-focus-safety.md)).
+- **Preview collapses with Settings (#96)** — Closing Settings during a running Preview no longer leaves the notch open; a real hold still keeps it open.
+- **Shelf durability (#93, #94, #95, #145)** — A corrupt `shelf.json` is preserved and the session enters recovery, so pasted content is never deleted after a bad load. Removed Glance-owned copies go to the macOS Trash under a friendly name; files on a disconnected volume stay visible with an "Offline" badge.
+- **Calendar truth (#98, #99)** — The calendar opens on the current week, a navigated week snaps back on collapse, the displayed week is pinned so midnight never shifts it, and revoked access shows the permission prompt instead of an empty week.
+- **Artwork ownership (#100)** — A cover is attached only to the track it belongs to; a cover for another track waits in the recent cache and is shown again when you skip back.
+- **Private structured log (#90)** — One `key=value` event per line with a stable code, owner-only files, a 16 KiB line cap and bounded rotation. Titles, file names and paths are short per-install keyed hashes, never clear text.
+- **Checked docs and release records (#102, #107, #108, #109, #142, #143)** — `scripts/check-docs.sh` verifies the current facts in CI, the ledger states each row's red proof, `release.toml` is the only ceiling source, and `--final` verifies an environment-bound calibration record instead of re-running the away tier.
+- **Known** — Glance is ad-hoc signed; after updating, macOS may ask for Calendar access once more. The shared v1.3.3 timing limits (present, Preview, first page build) are disclosed in [Known Limits](#known-limits-v134).
 
 ### v1.3.3 Scope
 - **Native Settings Redesign (#84)** — Settings opens fast and no longer freezes. The window is built in stages, draws with layers only, and releases the notch GPU while it is open: about **27 MB open / 23 MB closed** with **0 MB graphics**. First clicks work on the first open, Preview plays the real notch reliably and returns the phase label to the live notch, the titlebar band and padding are restored, and AppKit callback panics are contained in release builds.
@@ -207,7 +219,7 @@ cargo build --release -p glance-app
 # writes the record --final verifies).
 ./scripts/verify-release-gate.sh --recalibrate --user-approved-away <token>
 
-# Build the signed app and Glance-v1.3.3-arm64.dmg installer
+# Build the signed app and Glance-v1.3.4-arm64.dmg installer
 ./scripts/package-dmg.sh
 ```
 
@@ -223,13 +235,24 @@ documented in [docs/evidence.md](docs/evidence.md). The December 2026 audit unde
 
 ## Roadmap
 
-> **Historical release notes.** Each shipped section records what that release delivered and the
-> ceilings documented at the time. It is not the current contract: current ceilings are
+> **Historical release notes.** Each section records what that release delivered and the
+> ceilings documented at the time; the v1.3.4 section is prepared and unreleased. It is not the current contract: current ceilings are
 > [ADR 0006](./docs/adr/0006-ceilings-policy.md), the current Settings focus contract is
-> [ADR 0003](./docs/adr/0003-focus-safety.md), and the current v1.3.3 notes are in
+> [ADR 0003](./docs/adr/0003-focus-safety.md), and the v1.3.4 notes are in
 > [CHANGELOG.md](./CHANGELOG.md).
 
-### v1.3.3 (Current Release)
+### v1.3.4 (Unreleased)
+- [x] Settings clipping fixed (#105, #106): pages derive their size from the window on install, attach and resize; the copied frame and the deferred layout chain are gone
+- [x] Taller Settings (#92): 720×620 default (620 pt instead of 500 pt), General fits without scrolling, and a user-resized window keeps its size on reopen
+- [x] Non-activating Settings (#97): opening keeps the user's app frontmost and closing activates nothing
+- [x] Preview collapses with Settings (#96): a running Preview follows the normal collapse path; a real hold still keeps the notch open
+- [x] Shelf durability (#93, #94, #95, #145): corrupt shelf preserved and recovery entered, cache collection only after a durable save and a valid load, removals go to the Trash, offline entries stay visible
+- [x] Calendar truth (#98, #99): current week by default, snap back on collapse, absolute week pin, revoked access shows the permission prompt
+- [x] Artwork ownership (#100): a delivery is attached only to its own track, non-selected covers wait in the recent cache
+- [x] Private structured log (#90): bounded `key=value` events, owner-only files, keyed hashes for personal content
+- [x] Release integrity (#101, #102, #103, #104, #107, #108, #109, #142, #143, #147, #148, #149): Linux CI, honest ledger, typed harness seam, content checks, environment-bound calibration, one ceilings file, deferred hidden memory, checked docs
+
+### v1.3.3 (Shipped)
 - [x] Native Settings redesign (#84): staged open, layer-only drawing, ~27 MB open / ~23 MB closed, 0 MB graphics, first clicks, reliable Preview, restored padding, release crash containment
 - [x] Hover reliability (#84): five wedges fixed, one Settings-modal invariant, deliberate hover in full-screen
 - [x] Calendar grant flow (#84): immediate week, saved setting, sequential Reminders, recheck on open/activate, live refresh on every edit
@@ -271,7 +294,19 @@ documented in [docs/evidence.md](docs/evidence.md). The December 2026 audit unde
 - [x] Quiet-host final gate — certified at `00cb027`: deep **12.05 MB**, warm **12.05 MB**, compact **18.99 MB**, expanded **30.63 MB**, Settings open **26.24 MB** / warm **24.78 MB**, post-churn **21.25 MB** (churn delta **-0.38 MB**, FD **0**), compact-playing **0 presents / 0 wakes / 0.0314% idle CPU**; ceilings unchanged (deep 18 / warm 22 / compact 30 / expanded 46 / Settings 55 MB, post-churn ≤30, churn <2, FD 0, idle CPU <0.05%)
 - [x] `Glance-v1.3.0-arm64.dmg` — 11 MB, SHA-256 `7273c8ef2530684aaa063b8fdd0610142abd56d575b50ca6ba61617685c84bc4`
 
-### Known Issues (v1.3.3)
+### Known Limits (v1.3.4)
+
+These limits are measured in the hidden test tier. Present and Preview are shared with v1.3.3;
+the first page build is marginal on this release. They are disclosed rather than claimed as
+fixed.
+
+- **Presenting the Settings window is slower than its internal 8 ms budget on both releases.** Most of the time is the two WindowServer round-trips that make the window active and key in the test path, not building the page.
+- **Preview can miss its 3-dropped-frame budget on both releases, and the result varies run to run.** The Settings click pays the cost of the notch's GPU surface starting cold while Settings is open; the toggle itself is fast.
+- **The first Settings page build is marginal against its 28 ms budget on this release.** It passed on v1.3.3 and is sometimes just over here. The full page layout is the work; it is not page construction.
+
+Settings memory at the taller window is certified by the visible release run. Hidden-tier memory readings are reported as deferred evidence, not as a pass.
+
+### Known Issues (v1.3.3, historical)
 
 - **Startup GPU high-water 71–95 MB.** One-time Metal/AGX shader, archive and drawable pools are paid at launch; the process settles to the measured dormant footprint. Recorded by `GATE_STARTUP_PEAK`, not a ceiling.
 - **Hover GPU-driver pool ~55 MB while the Rune notch draws.** `Owned physical footprint (unmapped) (graphics)` while the Metal overlay is live; reclaimable after idle and freed when #63 drops the device.
