@@ -203,11 +203,10 @@ sed -i.bak '/glance-e2e.*parity/d' "${case_root}/docs/architecture.md"
 rm -f "${case_root}/docs/architecture.md.bak"
 expect_red "${case_root}" "missing crate row fails" "crate"
 
-# The README crate count is checked against Cargo.toml.
+# The README crate count is checked against Cargo.toml for every mention.
 case_root="${WORK}/crate-count"
 fresh "${case_root}"
-sed -i.bak 's/two-crate/four-crate/' "${case_root}/README.md"
-rm -f "${case_root}/README.md.bak"
+printf '\nAn older note called this a four-crate workspace.\n' >>"${case_root}/README.md"
 expect_red "${case_root}" "crate count mismatch fails" "crate count"
 
 # The retired upstream URL is stale in current docs (history and audit may keep it).

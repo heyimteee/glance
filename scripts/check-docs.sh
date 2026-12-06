@@ -135,8 +135,8 @@ if [ -n "${extra_members}" ]; then
 fi
 
 # 3. The README names the same number of crates as Cargo.toml.
-count_word="$(grep -oE '\b(one|two|three|four|five|six|seven|eight|nine|ten)-crate' README.md 2>/dev/null \
-    | head -1 | cut -d- -f1 || true)"
+count_words="$(grep -oE '\b(one|two|three|four|five|six|seven|eight|nine|ten)-crate' README.md 2>/dev/null \
+    | cut -d- -f1 | sort -u || true)"
 expected_word=""
 case "${member_count}" in
     1) expected_word=one ;;
@@ -150,12 +150,17 @@ case "${member_count}" in
     9) expected_word=nine ;;
     10) expected_word=ten ;;
 esac
-if [ -z "${count_word}" ]; then
+if [ -z "${count_words}" ]; then
     fail "README.md: no '<number>-crate' statement found (Cargo.toml has ${member_count})"
-elif [ -n "${expected_word}" ] && [ "${count_word}" != "${expected_word}" ]; then
-    fail "README.md: crate count says ${count_word}-crate but Cargo.toml has ${member_count} members"
+else
+    while IFS= read -r count_word; do
+        [ -n "${count_word}" ] || continue
+        if [ -n "${expected_word}" ] && [ "${count_word}" != "${expected_word}" ]; then
+            fail "README.md: crate count says ${count_word}-crate but Cargo.toml has ${member_count} members"
+        fi
+    done <<<"${count_words}"
 fi
-if [ -z "${missing_members}" ] && [ -z "${extra_members}" ] && [ -n "${count_word}" ]; then
+if [ -z "${missing_members}" ] && [ -z "${extra_members}" ] && [ -n "${count_words}" ]; then
     ok "crate table and README count match Cargo.toml (${member_count} crates)"
 fi
 
