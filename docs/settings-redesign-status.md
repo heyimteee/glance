@@ -287,9 +287,11 @@ real-click check is recorded. The window class is an `NSPanel` with `canBecomeKe
 - App: `~/Applications/Glance Dev.app`, id `com.heyimteee.glance.dev`, display name “Glance Dev”,
   grey “Glance Dev — test build” item at the top of its status menu, DEV tooltip.
 - Launch: `open -n "$HOME/Applications/Glance Dev.app"`.
-- Log capture: `~/glance-dev-log.sh` (starts the app if needed, follows
-  `~/Library/Logs/GlanceDev.log`; the app logs `show active=… key=…`, `key_window=1/0`,
-  `sidebar row=…`, `action tab=…`, `calendar_cta` with `t=<ms>`).
+- Log capture: `tail -f` the one product diagnostic log at
+  `~/Library/Application Support/com.heyimteee.glance.dev/Logs/Glance.log`; Settings writes
+  `settings.show`, `settings.focus key_window=1/0`, `settings.sidebar_select row=…`,
+  `settings.action tab=…` and one `settings.geometry` record per open/switch/resize/appearance/close
+  (each line starts `t=<ms>`).
 - Steps: `~/glance-dev-check.md` (8 steps, copy in `docs/glance-dev-check.md`). It does not request
   Calendar; only clicking the Calendar button can prompt, under the `.dev` id.
 

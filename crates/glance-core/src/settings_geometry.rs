@@ -1,0 +1,341 @@
+//! Geometry and completeness of the live Settings window, as data.
+//!
+//! The macOS window snapshots its AppKit views into these types at each lifecycle event
+//! (`settings.geometry` in the diagnostic log); [`SettingsGeometry::verdict`] is the one
+//! completeness check. It is pure, so the same function runs in the product, in unit tests on
+//! Linux, and in the harness once #103 exposes the snapshot through the typed seam.
+//!
+//! A page's **rows** are its top-level blocks in build order: the page header, section headers,
+//! cards and notes. A page view that loses one of them (removed, detached or left hidden by a
+//! deferred layout step) still scrolls; only this roster comparison notices.
+
+use crate::display::Rect;
+use crate::platform::SettingsTab;
+
+/// Frames round to pixels; two rectangles within this distance are the same rectangle.
+pub const FRAME_TOLERANCE: f32 = 0.5;
+
+/// AppKit aligns a view's alignment rect, not its frame: a text field's frame can sit a couple
+/// of points outside the stack's leading edge without being clipped. Structural clipping (the
+/// bug this check exists for) is far larger, so the containment test allows this optical inset.
+pub const EDGE_TOLERANCE: f32 = 4.0;
+
+/// One top-level block of a Settings page (header, section header, card or note).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingsRowGeometry {
+    /// Stable row id (`page-header`, `card-timing`, ...), the name a failure report carries.
+    pub id: String,
+    /// Frame in the page document's coordinate space.
+    pub frame: Rect,
+    pub hidden: bool,
+    pub alpha: f64,
+}
+
+/// One built Settings page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingsPageGeometry {
+    pub tab: SettingsTab,
+    /// The page has been laid out at least once; frames are meaningful only from then on.
+    pub laid_out: bool,
+    /// The pre-display machine has restored this page (inactive pages only). Reported, not
+    /// checked: only the active page's visibility is a user-visible invariant.
+    pub predisplayed: bool,
+    /// Cards the layout queue has laid out for this page. Reported, not checked.
+    pub cards_laid_out: usize,
+    /// The page document view's frame.
+    pub document: Rect,
+    /// The laid-out height of the page's content: the bottom of its lowest row. The document
+    /// must be exactly this tall; a shorter or taller document is the blank-gap/clipped shape.
+    pub content_height: f32,
+    /// The height of the scroll clip the page is viewed through.
+    pub clip_height: f32,
+    /// Every row found in the live view tree, in build order.
+    pub rows: Vec<SettingsRowGeometry>,
+    /// Every row the page must render, in build order.
+    pub expected_rows: Vec<String>,
+}
+
+/// The whole Settings window at one instant.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingsGeometry {
+    pub active: SettingsTab,
+    /// The effective appearance the window is drawn in.
+    pub dark: bool,
+    pub window: Rect,
+    /// The window's content view frame (window coordinates).
+    pub content: Rect,
+    /// The detail panel frame (content coordinates).
+    pub detail: Rect,
+    /// The active page's scroll view frame (detail coordinates).
+    pub scroll: Rect,
+    pub pages: Vec<SettingsPageGeometry>,
+}
+
+/// Why a page failed the completeness check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GeometryViolationKind {
+    /// An expected row is absent from the live view tree.
+    Missing,
+    /// A row id appears more than once.
+    Duplicate,
+    /// A live row is not in the page's roster.
+    Unexpected,
+    /// Present but zero-sized in one axis.
+    EmptyFrame,
+    /// The row extends past the page document.
+    OutsideDocument,
+    /// A row on the active page is hidden (or detached by the stack).
+    Hidden,
+    /// A row on the active page is transparent.
+    Transparent,
+    /// The document height disagrees with the content height.
+    DocumentHeight,
+}
+
+impl GeometryViolationKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Duplicate => "duplicate",
+            Self::Unexpected => "unexpected",
+            Self::EmptyFrame => "empty-frame",
+            Self::OutsideDocument => "outside-document",
+            Self::Hidden => "hidden",
+            Self::Transparent => "transparent",
+            Self::DocumentHeight => "document-height",
+        }
+    }
+}
+
+/// One failed rule, naming its page and (when it is about one) its row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GeometryViolation {
+    pub tab: SettingsTab,
+    pub row: Option<String>,
+    pub kind: GeometryViolationKind,
+    /// Measured values, for the log line: never source text.
+    pub detail: String,
+}
+
+/// The completeness verdict for one snapshot.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GeometryVerdict {
+    pub violations: Vec<GeometryViolation>,
+}
+
+impl GeometryVerdict {
+    pub fn is_ok(&self) -> bool {
+        self.violations.is_empty()
+    }
+
+    /// A compact, stable list for the log: `card-timing:hidden,document-height`.
+    pub fn summary(&self) -> String {
+        self.violations
+            .iter()
+            .map(|violation| match &violation.row {
+                Some(row) => format!("{row}:{}", violation.kind.label()),
+                None => violation.kind.label().to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+/// The one completeness check: every row present, framed, inside the document and visible,
+/// and the document height equal to the content height.
+///
+/// Frame, visibility and height rules apply to the active page, the one the user is looking
+/// at. Inactive pages are checked for their row roster only: they can be mid-build or
+/// mid-pre-display, and their own scroll is hidden.
+pub fn check(geometry: &SettingsGeometry) -> GeometryVerdict {
+    let mut verdict = GeometryVerdict::default();
+    for page in &geometry.pages {
+        check_roster(page, &mut verdict);
+        if page.tab == geometry.active {
+            check_active_page(page, &mut verdict);
+        }
+    }
+    verdict
+}
+
+impl SettingsGeometry {
+    /// [`check`] for callers that already hold a snapshot.
+    pub fn verdict(&self) -> GeometryVerdict {
+        check(self)
+    }
+
+    /// The record written at every lifecycle event: window, content, detail, the active page's
+    /// scroll frame, each built page's state and its document-vs-content heights, and the active
+    /// page's per-row frame/visibility/alpha. Values avoid spaces so a line stays scannable;
+    /// [`crate::diag`] quotes and escapes any that slip through.
+    pub fn trace_fields(&self) -> Vec<(&'static str, String)> {
+        let mut fields = vec![
+            ("active", tab_label(self.active).to_owned()),
+            (
+                "appearance",
+                if self.dark { "dark" } else { "light" }.to_owned(),
+            ),
+            ("window", rect_field(self.window)),
+            ("content", rect_field(self.content)),
+            ("detail", rect_field(self.detail)),
+            ("scroll", rect_field(self.scroll)),
+        ];
+        for page in &self.pages {
+            fields.push((
+                "page",
+                format!(
+                    "{} laid_out={} predisplayed={} cards={} doc={:.1}x{:.1} content_h={:.1} clip_h={:.1} rows={}/{}",
+                    tab_label(page.tab),
+                    page.laid_out,
+                    page.predisplayed,
+                    page.cards_laid_out,
+                    page.document.width,
+                    page.document.height,
+                    page.content_height,
+                    page.clip_height,
+                    page.rows.len(),
+                    page.expected_rows.len()
+                ),
+            ));
+        }
+        if let Some(page) = self.pages.iter().find(|page| page.tab == self.active) {
+            for row in &page.rows {
+                fields.push((
+                    "row",
+                    format!(
+                        "{}:{} {:.1},{:.1} {:.1}x{:.1} hidden={} alpha={:.2}",
+                        tab_label(self.active),
+                        row.id,
+                        row.frame.x,
+                        row.frame.y,
+                        row.frame.width,
+                        row.frame.height,
+                        row.hidden,
+                        row.alpha
+                    ),
+                ));
+            }
+        }
+        fields
+    }
+}
+
+/// Stable log names for the three tabs.
+pub const fn tab_label(tab: SettingsTab) -> &'static str {
+    match tab {
+        SettingsTab::General => "general",
+        SettingsTab::MediaAndCalendar => "media",
+        SettingsTab::MemoryAndPerformance => "memory",
+    }
+}
+
+fn rect_field(rect: Rect) -> String {
+    format!(
+        "{:.1},{:.1} {:.1}x{:.1}",
+        rect.x, rect.y, rect.width, rect.height
+    )
+}
+
+fn check_roster(page: &SettingsPageGeometry, verdict: &mut GeometryVerdict) {
+    for expected in &page.expected_rows {
+        if !page.rows.iter().any(|row| &row.id == expected) {
+            verdict.violations.push(GeometryViolation {
+                tab: page.tab,
+                row: Some(expected.clone()),
+                kind: GeometryViolationKind::Missing,
+                detail: format!("expected {expected}"),
+            });
+        }
+    }
+    for row in &page.rows {
+        let occurrences = page.rows.iter().filter(|other| other.id == row.id).count();
+        if occurrences > 1 {
+            verdict.violations.push(GeometryViolation {
+                tab: page.tab,
+                row: Some(row.id.clone()),
+                kind: GeometryViolationKind::Duplicate,
+                detail: format!("{occurrences} views named {}", row.id),
+            });
+        }
+        if !page
+            .expected_rows
+            .iter()
+            .any(|expected| expected == &row.id)
+        {
+            verdict.violations.push(GeometryViolation {
+                tab: page.tab,
+                row: Some(row.id.clone()),
+                kind: GeometryViolationKind::Unexpected,
+                detail: format!("{} is not in the page roster", row.id),
+            });
+        }
+    }
+}
+
+fn check_active_page(page: &SettingsPageGeometry, verdict: &mut GeometryVerdict) {
+    for row in &page.rows {
+        if row.hidden {
+            verdict.violations.push(GeometryViolation {
+                tab: page.tab,
+                row: Some(row.id.clone()),
+                kind: GeometryViolationKind::Hidden,
+                detail: "row is hidden".to_owned(),
+            });
+        }
+        if !row.alpha.is_finite() || row.alpha < 0.99 {
+            verdict.violations.push(GeometryViolation {
+                tab: page.tab,
+                row: Some(row.id.clone()),
+                kind: GeometryViolationKind::Transparent,
+                detail: format!("alpha={:.2}", row.alpha),
+            });
+        }
+    }
+    if !page.laid_out {
+        return;
+    }
+    for row in &page.rows {
+        let frame = row.frame;
+        let empty = frame.width <= FRAME_TOLERANCE || frame.height <= FRAME_TOLERANCE;
+        if empty {
+            verdict.violations.push(GeometryViolation {
+                tab: page.tab,
+                row: Some(row.id.clone()),
+                kind: GeometryViolationKind::EmptyFrame,
+                detail: format!("frame={:.1}x{:.1}", frame.width, frame.height),
+            });
+            continue;
+        }
+        let outside = frame.x < -EDGE_TOLERANCE
+            || frame.y < -FRAME_TOLERANCE
+            || frame.x + frame.width > page.document.width + EDGE_TOLERANCE
+            || frame.y + frame.height > page.document.height + FRAME_TOLERANCE;
+        if outside {
+            verdict.violations.push(GeometryViolation {
+                tab: page.tab,
+                row: Some(row.id.clone()),
+                kind: GeometryViolationKind::OutsideDocument,
+                detail: format!(
+                    "row={:.1},{:.1} {:.1}x{:.1} document={:.1}x{:.1}",
+                    frame.x,
+                    frame.y,
+                    frame.width,
+                    frame.height,
+                    page.document.width,
+                    page.document.height
+                ),
+            });
+        }
+    }
+    if (page.document.height - page.content_height).abs() > FRAME_TOLERANCE {
+        verdict.violations.push(GeometryViolation {
+            tab: page.tab,
+            row: None,
+            kind: GeometryViolationKind::DocumentHeight,
+            detail: format!(
+                "document={:.1} content={:.1}",
+                page.document.height, page.content_height
+            ),
+        });
+    }
+}

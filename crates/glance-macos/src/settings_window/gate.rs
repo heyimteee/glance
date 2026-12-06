@@ -241,10 +241,13 @@ pub fn install_mouse_monitor() {
                         .into_owned()
                 })
                 .unwrap_or_else(|| String::from("nil"));
-            super::session_log::log(&format!(
-                "mouse win={number} x={:.1} y={:.1} hit={hit}",
-                point.x, point.y
-            ));
+            glance_core::diag::event(glance_core::diag::Level::Debug, "settings.input")
+                .field("kind", "mouse")
+                .field("win", number)
+                .field("x", format_args!("{:.1}", point.x))
+                .field("y", format_args!("{:.1}", point.y))
+                .field("hit", hit)
+                .emit();
         }
         event
     });
@@ -277,7 +280,11 @@ pub fn install_key_monitor() {
                         .into_owned()
                 })
                 .unwrap_or_else(|| String::from("nil"));
-            super::session_log::log(&format!("real_key code={} first={first}", event.keyCode()));
+            glance_core::diag::event(glance_core::diag::Level::Debug, "settings.input")
+                .field("kind", "key")
+                .field("keycode", event.keyCode())
+                .field("first", first)
+                .emit();
             let code = event.keyCode();
             // Local monitors see the event before AppKit dispatches it. Re-read the first
             // responder on the main queue afterwards so Tab focus moves are observable.
@@ -295,9 +302,11 @@ pub fn install_key_monitor() {
                                     .into_owned()
                             })
                             .unwrap_or_else(|| String::from("nil"));
-                        super::session_log::log(&format!(
-                            "real_focus_after code={code} first={first}"
-                        ));
+                        glance_core::diag::event(glance_core::diag::Level::Debug, "settings.input")
+                            .field("kind", "focus_after")
+                            .field("keycode", code)
+                            .field("first", first)
+                            .emit();
                     });
                 })
                 .ok();

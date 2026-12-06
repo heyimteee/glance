@@ -25,6 +25,7 @@ pub mod motion;
 pub mod platform;
 pub mod presentation;
 pub mod settings;
+pub mod settings_geometry;
 pub mod share;
 pub mod shelf;
 pub mod telemetry;
