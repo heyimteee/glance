@@ -1884,6 +1884,16 @@ fn wire_overlay_command_sink(
             #[cfg(not(target_os = "macos"))]
             let _ = items;
         }
+        PlatformCommand::RevalidateShelfItems(items) => {
+            // The worker owns stat/bookmark resolution off the main thread; a returned volume
+            // answers with ShelfItemPrepared and clears the offline badge.
+            #[cfg(target_os = "macos")]
+            with_lazy_shelf(&shelf_slot, &shelf_store, &cmd_overlay, |adapter| {
+                adapter.revalidate_items(items);
+            });
+            #[cfg(not(target_os = "macos"))]
+            let _ = items;
+        }
         PlatformCommand::PrepareShelfItem {
             id,
             path,

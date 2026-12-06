@@ -1493,12 +1493,19 @@ impl NotchMachine {
             .shelf
             .selected_entries()
             .into_iter()
-            .map(|entry| match entry {
-                crate::shelf::ShelfEntry::Text(text) => ShelfClipboardItem::Text(text.text.clone()),
-                crate::shelf::ShelfEntry::File(file) => ShelfClipboardItem::File(ShareFileSpec {
-                    path: file.outgoing_path().to_path_buf(),
-                    bookmark_b64: file.bookmark_b64.clone(),
-                }),
+            .filter_map(|entry| match entry {
+                crate::shelf::ShelfEntry::Text(text) => {
+                    Some(ShelfClipboardItem::Text(text.text.clone()))
+                }
+                crate::shelf::ShelfEntry::File(file) if !file.is_offline() => {
+                    Some(ShelfClipboardItem::File(ShareFileSpec {
+                        path: file.outgoing_path().to_path_buf(),
+                        bookmark_b64: file.bookmark_b64.clone(),
+                    }))
+                }
+                // An offline entry has no readable payload; Cmd+C copies the rest of the
+                // selection so one ejected volume cannot block the available files.
+                crate::shelf::ShelfEntry::File(_) => None,
             })
             .collect();
         if items.is_empty() {
@@ -1514,8 +1521,13 @@ impl NotchMachine {
         if !self.is_expanded() || self.active_tab != NotchTab::Shelf {
             return Effects::none();
         }
-        let entries: Vec<crate::shelf::ShelfEntry> =
-            self.shelf.selected_entries().into_iter().cloned().collect();
+        let entries: Vec<crate::shelf::ShelfEntry> = self
+            .shelf
+            .selected_entries()
+            .into_iter()
+            .filter(|entry| !entry.is_offline())
+            .cloned()
+            .collect();
         if entries.is_empty() {
             return Effects::none();
         }
@@ -1633,6 +1645,9 @@ impl NotchMachine {
         else {
             return Effects::none();
         };
+        if file.is_offline() {
+            return Effects::none();
+        }
         let spec = ShareFileSpec {
             path: file.path.clone(),
             bookmark_b64: file.bookmark_b64.clone(),
@@ -1656,6 +1671,7 @@ impl NotchMachine {
             .items()
             .iter()
             .filter_map(crate::shelf::ShelfEntry::as_file)
+            .filter(|file| !file.is_offline())
             .map(|file| ShareFileSpec {
                 path: file.path.clone(),
                 bookmark_b64: file.bookmark_b64.clone(),

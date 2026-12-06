@@ -164,6 +164,12 @@ pub struct ShelfFile {
     /// Unix epoch timestamp (seconds) when the item was staged.
     #[serde(default)]
     pub added_epoch_secs: u64,
+    /// Whether the last validation could not reach this file (for example an unmounted volume).
+    ///
+    /// Runtime-only: the badge and outbound refusal derive from it, but it is never persisted,
+    /// so an absent volume can neither rewrite `shelf.json` nor leave a stale badge behind.
+    #[serde(skip)]
+    pub offline: bool,
 }
 
 impl ShelfFile {
@@ -206,7 +212,18 @@ impl ShelfFile {
             display_name_override: None,
             export_path: None,
             added_epoch_secs: 0,
+            offline: false,
         }
+    }
+
+    /// `true` when the file is retained but currently unreachable (the "offline" badge).
+    pub const fn is_offline(&self) -> bool {
+        self.offline
+    }
+
+    /// Marks the staged file as offline after validation could not reach it.
+    pub fn mark_offline(&mut self) {
+        self.offline = true;
     }
 
     /// The title the Shelf shows for this file: the friendly override when present, otherwise
@@ -255,6 +272,7 @@ impl ShelfFile {
         self.path = normalized;
         self.is_dir = is_dir;
         self.file_size = if is_dir { 0 } else { file_size };
+        self.offline = false;
         self.extension = if is_dir {
             None
         } else {
@@ -411,6 +429,11 @@ impl ShelfEntry {
 
     pub const fn is_text(&self) -> bool {
         matches!(self, Self::Text(_))
+    }
+
+    /// `true` when this is a file entry that is retained but currently unreachable.
+    pub fn is_offline(&self) -> bool {
+        self.as_file().is_some_and(ShelfFile::is_offline)
     }
 
     pub fn as_file(&self) -> Option<&ShelfFile> {
@@ -743,6 +766,51 @@ pub struct LoadedShelf {
     pub quarantined: Option<PathBuf>,
 }
 
+/// Best-effort reachability of one staged path after a failed filesystem probe.
+///
+/// The distinction exists so startup never conflates "not mounted / not readable now" with
+/// "deleted": only [`Self::Missing`] may prune a persisted entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShelfPathAvailability {
+    /// The path exists and metadata was readable.
+    Live,
+    /// The file is retained but the volume, a parent directory or a permission grant is absent.
+    Offline,
+    /// The parent directory is reachable and the entry itself is gone.
+    Missing,
+}
+
+/// Classifies a staged path after a failed metadata probe.
+///
+/// `NotFound` with a reachable parent directory means the entry was deleted. A missing parent or
+/// mount point, a permission denial and every other I/O error mean the file is only temporarily
+/// unreachable, so the Shelf keeps it instead of deleting the user's reference.
+pub fn classify_shelf_path(path: &Path, error: &io::Error) -> ShelfPathAvailability {
+    if path.exists() {
+        return ShelfPathAvailability::Live;
+    }
+    match error.kind() {
+        io::ErrorKind::NotFound => {
+            let parent_reachable = match path.parent() {
+                Some(parent) if parent.as_os_str().is_empty() => true,
+                Some(parent) => parent.exists(),
+                None => false,
+            };
+            // `/Volumes/<name>` is a mount point: when it is gone the volume was ejected, not
+            // the folder deleted. Keep the reference and show the offline badge.
+            let is_volume_mount_point = path
+                .parent()
+                .is_some_and(|parent| parent == Path::new("/Volumes"));
+            if parent_reachable && !is_volume_mount_point {
+                ShelfPathAvailability::Missing
+            } else {
+                ShelfPathAvailability::Offline
+            }
+        }
+        _ => ShelfPathAvailability::Offline,
+    }
+}
+
 /// Result of validating one persisted [`ShelfFile`] during startup (via macOS security-scoped
 /// bookmark resolution or filesystem existence check). Text entries skip this validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -760,6 +828,9 @@ pub enum BookmarkValidation {
         file_size: u64,
         is_dir: bool,
     },
+    /// The file is retained but temporarily unreachable (unmounted or unreadable volume).
+    /// The entry keeps its persisted reference and is shown with an offline badge.
+    Offline,
     /// Target file was deleted or bookmark could not be resolved; prune on startup.
     Invalid,
 }
@@ -771,6 +842,8 @@ pub struct ValidatedShelf {
     pub status: ShelfLoadStatus,
     pub pruned_count: usize,
     pub refreshed_count: usize,
+    /// Retained file entries the validator could not reach (unmounted or unreadable volume).
+    pub offline_count: usize,
     /// `true` when items were pruned, deduplicated, or refreshed. The startup path never writes;
     /// the single Shelf writer persists this state after the next mutation.
     pub dirty: bool,
@@ -1129,6 +1202,7 @@ impl ShelfStore {
         let mut items: Vec<ShelfEntry> = Vec::with_capacity(loaded.items.len());
         let mut pruned_count = 0usize;
         let mut refreshed_count = 0usize;
+        let mut offline_count = 0usize;
         let mut dirty = false;
 
         for entry in loaded.items {
@@ -1207,6 +1281,13 @@ impl ShelfStore {
                         dirty = true;
                         items.push(ShelfEntry::File(file));
                     }
+                    BookmarkValidation::Offline => {
+                        file.mark_offline();
+                        offline_count += 1;
+                        // Offline is runtime state and is never persisted, so an absent volume
+                        // neither dirties the document nor causes a save.
+                        items.push(ShelfEntry::File(file));
+                    }
                     BookmarkValidation::Invalid => {
                         pruned_count += 1;
                         dirty = true;
@@ -1226,6 +1307,7 @@ impl ShelfStore {
             .field("items", items.len())
             .field("pruned", pruned_count)
             .field("refreshed", refreshed_count)
+            .field("offline", offline_count)
             .field("dirty", dirty)
             .field("recovery", loaded.quarantined.is_some())
             .emit();
@@ -1234,6 +1316,7 @@ impl ShelfStore {
             status: loaded.status,
             pruned_count,
             refreshed_count,
+            offline_count,
             dirty,
             quarantined: loaded.quarantined,
         }
@@ -1367,6 +1450,9 @@ impl ShelfStore {
     }
 
     /// Convenience pure-filesystem startup validator that checks `fs::metadata` & canonicalization.
+    ///
+    /// A path that cannot be reached but whose parent directory still exists is reported as
+    /// [`BookmarkValidation::Offline`], so an ejected volume never prunes the staged reference.
     pub fn load_and_prune_existing(&self) -> ValidatedShelf {
         self.load_and_validate(|file| match fs::metadata(&file.path) {
             Ok(meta) => {
@@ -1378,7 +1464,11 @@ impl ShelfStore {
                     is_dir: meta.is_dir(),
                 }
             }
-            Err(_) => BookmarkValidation::Invalid,
+            Err(err) => match classify_shelf_path(&file.path, &err) {
+                ShelfPathAvailability::Missing => BookmarkValidation::Invalid,
+                ShelfPathAvailability::Offline => BookmarkValidation::Offline,
+                ShelfPathAvailability::Live => BookmarkValidation::Offline,
+            },
         })
     }
 
@@ -1866,6 +1956,14 @@ impl ShelfState {
         self.items.iter().filter(|item| item.is_file()).count()
     }
 
+    /// Number of file entries an outbound share can actually read right now.
+    pub fn online_file_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|item| item.as_file().is_some_and(|file| !file.is_offline()))
+            .count()
+    }
+
     pub fn text_count(&self) -> usize {
         self.items.iter().filter(|item| item.is_text()).count()
     }
@@ -2332,8 +2430,10 @@ impl ShelfState {
     }
 
     /// Tab-switch hook: keeps the current selection when it is still live, otherwise selects
-    /// the first shelf entry so Shelf keyboard mode always has a target.
+    /// the first shelf entry so Shelf keyboard mode always has a target. Offline entries are
+    /// re-checked through the adapter, so a volume mounted after launch clears its badge.
     pub(crate) fn on_tab_activated(&mut self) -> Effects<PlatformCommand> {
+        let effects = self.revalidate_offline();
         let mut changed = self.retain_live_selection();
         if self.selection.is_empty()
             && let Some(first) = self.items.first()
@@ -2344,7 +2444,7 @@ impl ShelfState {
         if changed {
             self.bump_revision();
         }
-        Effects::none()
+        effects
     }
 
     pub(crate) fn on_item_prepared(
@@ -2441,6 +2541,9 @@ impl ShelfState {
         let Some(file) = self.get(id).and_then(ShelfEntry::as_file) else {
             return Effects::none();
         };
+        if file.is_offline() {
+            return Effects::none();
+        }
         Effects::one(PlatformCommand::RevealShelfItem {
             path: file.path.clone(),
             bookmark_b64: file.bookmark_b64.clone(),
@@ -2517,8 +2620,26 @@ impl ShelfState {
         }
     }
 
+    /// Hands every offline file entry to the adapter for a fresh probe. A reachable file comes
+    /// back through `ShelfItemPrepared` (clearing the badge); a genuinely deleted one through
+    /// `ShelfItemInvalidated`. An empty list emits nothing.
+    pub(crate) fn revalidate_offline(&self) -> Effects<PlatformCommand> {
+        let entries: Vec<ShelfEntry> = self
+            .items
+            .iter()
+            .filter(|item| item.is_offline())
+            .cloned()
+            .collect();
+        if entries.is_empty() {
+            Effects::none()
+        } else {
+            Effects::one(PlatformCommand::RevalidateShelfItems(entries))
+        }
+    }
+
     /// Lazily requests QuickLook thumbnails for visible file items not cached or in-flight.
-    /// Text snippets are skipped entirely (they have no thumbnail).
+    /// Text snippets are skipped entirely (they have no thumbnail); offline files are skipped
+    /// because Quick Look cannot read them.
     pub(crate) fn request_visible_thumbnails(&mut self) -> Effects<PlatformCommand> {
         let epoch = self.thumbnail_epoch;
         let start = (self.page * SHELF_PAGE_SIZE).min(self.items.len());
@@ -2529,6 +2650,9 @@ impl ShelfState {
             let Some(file) = item.as_file() else {
                 continue;
             };
+            if file.is_offline() {
+                continue;
+            }
             if !self.thumbnails.contains(&file.id)
                 && self.requested_thumbnails.insert(file.id.clone())
             {
