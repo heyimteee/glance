@@ -148,7 +148,7 @@ if [[ "$HIDDEN" -eq 1 ]]; then
     cp "$OUT" "$LOAD" "$TMP/summary.json" "$ARTIFACTS/" 2>/dev/null || true
     echo "gate-settings artifacts: $ARTIFACTS"
     echo
-    grep -E "GATE (PASS|FAIL|fail=|LOAD|frontmost|open_ms|switch |toggle |idle |memory_open|close[0-9]+_mb|graphics_max_mb)" "$OUT" | tail -40 || true
+    grep -E "GATE (PASS|FAIL|fail=|LOAD|frontmost|open_ms|switch |toggle |preview_ca_commit|idle |memory_open|close[0-9]+_mb|graphics_max_mb)" "$OUT" | tail -40 || true
     DEFERRED=$(python3 -c 'import json,sys; print(len((json.load(open(sys.argv[1])).get("memory_deferred") or [])))' "$TMP/summary.json" 2>/dev/null || echo "?")
     echo "GATE_MEMORY certified=none tier=hidden deferred=visible memory_deferred=${DEFERRED} (hidden measures memory; only the visible tier certifies)"
     rm -rf "$TMP"
