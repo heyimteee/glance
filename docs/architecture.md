@@ -66,8 +66,10 @@ values, and any current README Settings ceiling, with `release.toml`.
 - `crates/glance-e2e/tests/notch_e2e.rs` is the parity suite. Parity scenarios: **45** in that file.
 - `cargo test -p glance-core` runs on Linux. `glance-macos`, `glance-ui`, `glance-app` and the
   live/hidden/visible tiers need the reference Mac.
-- The release gate and its evidence are described in [ADR 0010](adr/0010-harness-architecture.md)
+- The release gate and its record are described in [ADR 0010](adr/0010-harness-architecture.md)
   and the release history; they are not restated here.
+- Generated gate logs, captures and soak output live outside the checkout; the live root,
+  retention and pre-renewal recovery are in [docs/evidence.md](evidence.md).
 
 ## Documentation sources
 
@@ -78,6 +80,7 @@ values, and any current README Settings ceiling, with `release.toml`.
 | release panic strategy | `Cargo.toml` | `scripts/check-docs.sh` |
 | memory and timing ceilings | `release.toml`; [ADR 0006](adr/0006-ceilings-policy.md) records the approval | `scripts/check-docs.sh` ADR/README ceiling check |
 | regression entries and red evidence | [docs/regressions.md](regressions.md) | `regression_guards`; `scripts/check-docs.sh --ledger-summary` |
+| generated gate evidence | [docs/evidence.md](evidence.md); `scripts/evidence_archive.py` | `tools/vsession/tests/test_evidence_archive.py` |
 | parity scenario count | `crates/glance-e2e/tests/notch_e2e.rs` | `scripts/check-docs.sh` |
 | current Settings focus contract | [ADR 0003](adr/0003-focus-safety.md) | `scripts/check-docs.sh` stale-claim check and the hidden-tier scenario |
 | release history | [CHANGELOG.md](../CHANGELOG.md) and [docs/history/v1-plan.md](history/v1-plan.md) | historical; marked and not rewritten |

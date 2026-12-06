@@ -1,7 +1,0 @@
-GATE_CURSOR stage=start position=(-10000.0,-10000.0) unchanged=true
-GATE_COMPACT_PLAYING stage=compact_playing seconds=3.01 presents=0 redraws=0 wakes=0 updates=3 timer=true synth_bars=3 compact=true visible=true idle_cpu_pct=0.1048 footprint_mb=30.22 ok=true
-GATE_FOCUS_SUMMARY unchanged=true stages=47 failures=0
-GATE_KEYS forwarded=0 suppressed=1 unchanged=true
-GATE_HOTKEYS forwarded=0 suppressed=11 registered=false unchanged=true
-GATE_SUMMARY passed=true certified=false mode=functional deep_mb=21.70 deep_init_mb=21.70 deep_final_mb=36.80 warm_mb=21.74 compact_mb=29.67 expanded_mb=40.30 settings_open_mb=38.88 settings_displayed_mb=38.77 settings_open_warm_mb=38.09 settings_pending_timer=false settings_host_released=true settings_close_count=18 settings_generation=18 settings_cpu=0.0146 deep_cpu=0.0065 warm_cpu=0.0044 churn_delta_mb=+0.12 settings_first_delta_mb=+11.19 settings_delta_mb=-0.77 fd_delta=+0 art_peak_b=123904 shelf_peak_b=73728 focus_unchanged=true key_requests_ok=true
-GATE_SETTLE_SUMMARY host=Tristans-MacBook-Pro.local deep_mb=21.70 warm_mb=21.74 settings_early_mb=38.88 settings_settled=true settings_spread_mb=0.00 settings_warm_early_mb=38.09 settings_warm_settled=true settings_warm_spread_mb=0.00 compact_early_mb=29.59 compact_settled=true compact_spread_mb=0.00 expanded_early_mb=41.69 expanded_settled=true expanded_spread_mb=0.03

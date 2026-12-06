@@ -7,13 +7,13 @@
 # Usage: scripts/vsession-soak.sh [runs]   (default 100; even runs are fresh, odd chained)
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+# shellcheck source=scripts/evidence-archive.sh
+. "$ROOT/scripts/evidence-archive.sh"
 V=${VSESSION_CTL:-"$ROOT/tools/vsession/build/vsessionctl"}
 S=${VSESSION_SCENARIO:-"$ROOT/tools/vsession/build/vsession-scenario"}
 APP=${VSESSION_FIXED:-"$HOME/dev/glance-v13/t84/dist/Glance.app"}
 RUNS=${1:-100}
 MODE=${VSESSION_SOAK_MODE:-alternate}
-OUT=${VSESSION_SOAK_OUT:-"/tmp/opencode/vsession-soak-$(date +%Y%m%dT%H%M%S)"}
-mkdir -p "$OUT"
 BID=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Contents/Info.plist")
 [ "$BID" != "com.heyimteee.glance" ] || { echo "refusing production bundle id" >&2; exit 64; }
 case "$APP" in /Applications/*) echo "refusing production path" >&2; exit 64;; esac
@@ -22,6 +22,12 @@ if [ -s "$HOME/Library/Caches/glance-vsession/current" ]; then
     echo "refusing to soak with a current session; stop it first" >&2
     exit 1
 fi
+if [ -n "${VSESSION_SOAK_OUT:-}" ]; then
+    OUT=$VSESSION_SOAK_OUT
+else
+    OUT=$(evidence_new_run hidden soak)
+fi
+mkdir -p "$OUT"
 
 cleanup() {
     "$V" stop >/dev/null 2>&1 || true
