@@ -781,38 +781,57 @@ fn main() {
         }
         "preview" => {
             let (_sink, _config) = open(SettingsTab::General);
-            let (running, _, runs) = settings_window::qa_preview_state().expect("preview state");
-            assert!(!running && runs == 0, "Preview starts idle");
+            let state = settings_window::qa_preview_state().expect("preview state");
+            assert!(!state.running && state.runs == 0, "Preview starts idle");
+            assert!(!state.animating, "an idle swatch carries no animation");
             click_control("motion-preview");
             spin(0.1);
-            let (running, progress, runs) =
-                settings_window::qa_preview_state().expect("preview state");
-            eprintln!("preview after click: running={running} progress={progress:.3} runs={runs}");
-            assert!(running, "Preview must start the animation");
-            assert!(
-                progress > 0.0,
-                "the swatch must be moving, progress={progress}"
+            let state = settings_window::qa_preview_state().expect("preview state");
+            eprintln!(
+                "preview after click: running={} progress={:.3} runs={} animating={}",
+                state.running, state.progress, state.runs, state.animating
             );
-            assert_eq!(runs, 1, "one Preview run");
-            spin(0.7);
-            let (running, progress, runs) =
-                settings_window::qa_preview_state().expect("preview state");
-            assert!(!running, "the 0.6 s preview must finish");
-            assert_eq!(progress, 0.0, "the swatch returns to compact");
-            assert_eq!(runs, 1);
+            assert!(state.running, "Preview must start the animation");
+            assert!(
+                state.animating,
+                "the swatch layer must carry its spring animations: {state:?}"
+            );
+            assert!(
+                state.progress > 0.0 && state.progress < 1.0,
+                "the swatch must be partway through the preview, got progress={}",
+                state.progress
+            );
+            assert_eq!(state.runs, 1, "one Preview run");
+            let first = state.progress;
+            spin(0.05);
+            let state = settings_window::qa_preview_state().expect("preview state");
+            assert!(
+                state.progress > first,
+                "the swatch must advance across samples, got {first:.3} -> {:.3}",
+                state.progress
+            );
+            spin(0.6);
+            let state = settings_window::qa_preview_state().expect("preview state");
+            assert!(!state.running, "the 0.6 s preview must finish");
+            assert_eq!(state.progress, 0.0, "the swatch returns to compact");
+            assert!(!state.animating, "a settled swatch must carry no animation");
+            assert_eq!(state.runs, 1);
 
             // Snappy is twice as fast: the same preview completes within 0.3 s.
             click_control_at("motion-speed", 5.0 / 6.0);
             spin(0.1);
             click_control("motion-preview");
             spin(0.08);
-            let (snappy_running, _, snappy_runs) =
-                settings_window::qa_preview_state().expect("preview state");
-            assert!(snappy_running, "Snappy preview must start");
-            assert_eq!(snappy_runs, 2);
+            let state = settings_window::qa_preview_state().expect("preview state");
+            assert!(state.running, "Snappy preview must start");
+            assert!(
+                state.animating && state.progress > 0.0 && state.progress < 1.0,
+                "the Snappy swatch must be moving: {state:?}"
+            );
+            assert_eq!(state.runs, 2);
             spin(0.3);
-            let (running, _, _) = settings_window::qa_preview_state().expect("preview state");
-            assert!(!running, "the Snappy preview must finish within 0.3 s");
+            let state = settings_window::qa_preview_state().expect("preview state");
+            assert!(!state.running, "the Snappy preview must finish within 0.3 s");
             close();
         }
         "hover" => {

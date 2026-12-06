@@ -1602,6 +1602,18 @@ impl NotchPreview {
         }
     }
 
+    /// True while the swatch's spring animations are attached to its layer.
+    ///
+    /// The timer that clears the running flag is not evidence that the swatch moved: a Preview
+    /// whose `animate` call was skipped still runs its clock. Core Animation attaches both
+    /// transform springs when the swatch is moving and removes them when it settles.
+    pub fn is_animating(&self) -> bool {
+        self.ivars()
+            .silhouette
+            .animationKeys()
+            .is_some_and(|keys| !keys.is_empty())
+    }
+
     pub fn stop(&self) {
         self.ivars().silhouette.removeAllAnimations();
         self.set_compact_transform();
