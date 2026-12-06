@@ -9,12 +9,15 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rune_core::machine::Effects;
 use serde::{Deserialize, Serialize};
 
 use crate::data_root::{DataRoot, DataRootError};
+use crate::diag::{self, Level};
 use crate::platform::PlatformCommand;
 
 static SHELF_ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -736,6 +739,8 @@ pub enum ShelfLoadStatus {
 pub struct LoadedShelf {
     pub items: Vec<ShelfEntry>,
     pub status: ShelfLoadStatus,
+    /// Timestamped backup the unreadable `shelf.json` was moved to, when the load was corrupt.
+    pub quarantined: Option<PathBuf>,
 }
 
 /// Result of validating one persisted [`ShelfFile`] during startup (via macOS security-scoped
@@ -766,8 +771,67 @@ pub struct ValidatedShelf {
     pub status: ShelfLoadStatus,
     pub pruned_count: usize,
     pub refreshed_count: usize,
-    /// `true` when items were pruned, deduplicated, or refreshed and `shelf.json` should be rewritten.
+    /// `true` when items were pruned, deduplicated, or refreshed. The startup path never writes;
+    /// the single Shelf writer persists this state after the next mutation.
     pub dirty: bool,
+    /// Timestamped backup of the unreadable `shelf.json`, when the load was corrupt.
+    pub quarantined: Option<PathBuf>,
+}
+
+/// Verdict of a durable Shelf save: its in-process generation and whether cache collection ran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShelfCommit {
+    pub generation: u64,
+    pub collected: ShelfCollection,
+    /// Pre-session cache payloads the collector was told to leave alone.
+    pub protected: usize,
+}
+
+/// What the cache collector may delete after a durable Shelf save.
+#[derive(Clone, Copy, Debug)]
+pub struct ShelfCollectionPlan<'a> {
+    /// The item set that is now durable; the collector keeps payloads referenced by it.
+    pub items: &'a [ShelfEntry],
+    /// Cache payloads that existed before this session. They are never collected.
+    pub protected: &'a [PathBuf],
+    /// Export links may be collected only in a session that loaded a valid shelf file.
+    pub collect_exports: bool,
+}
+
+/// Whether the cache collector ran after a durable Shelf save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShelfCollection {
+    /// Collection ran against the just-persisted item set.
+    Collected { removed: usize },
+    /// The startup snapshot has reached neither the in-memory Shelf nor this save yet, so the
+    /// save is a partial view and collection must wait for the merged snapshot.
+    HeldForStartup,
+    /// The session could not enumerate its pre-session cache payloads, so nothing is collected.
+    HeldForUnknownCache,
+}
+
+#[derive(Debug, Default)]
+struct ShelfSession {
+    /// Set once a corrupt/unreadable `shelf.json` was found (diagnostics and `recovery_held`).
+    recovery: AtomicBool,
+    /// True only when this session loaded a valid `shelf.json`. A session that started
+    /// `Missing`, recovered from a corrupt file, or failed validation may collect payloads it
+    /// created itself but never the cache files that predate the session.
+    clean_load: AtomicBool,
+    /// The pre-session cache could not be enumerated; disable collection for this session.
+    hold_all_collection: AtomicBool,
+    /// Successful durable saves in this process (monotonic).
+    generation: AtomicU64,
+    /// Cache payload files that existed before this session. They are passed to the collector
+    /// as protected when `clean_load` is false.
+    preexisting_payloads: Mutex<Vec<PathBuf>>,
+    /// Whether the pre-session cache snapshot was recorded (an empty snapshot is still a
+    /// recording). A non-clean session without one cannot safely collect anything.
+    preexisting_recorded: AtomicBool,
+    /// Payload paths of the startup snapshot until a save carries all of them. While armed, a
+    /// save that omits any of them is a pre-merge view (a drop before startup items arrived)
+    /// and must not collect cache files the startup shelf still references.
+    startup_paths: Mutex<Option<HashSet<PathBuf>>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -848,14 +912,72 @@ fn sanitize_entries(items: &mut Vec<ShelfEntry>) -> bool {
 ///
 /// Writes to a unique sibling temporary file in the same directory, calls `sync_all`,
 /// and atomically `rename`s onto the target path so crashes never truncate `shelf.json`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// The store also carries the process-wide persistence session: the durable-save generation,
+/// the pre-session payload protection after a `Missing`, corrupt or validation-failed load, and
+/// the startup fence. Clones share it, so the startup reader and the worker agree;
+/// [`ShelfStore::save_then_collect`] is the product's one persistence path.
+#[derive(Clone, Debug)]
 pub struct ShelfStore {
     path: PathBuf,
+    /// Shared by every clone, so the startup loader and the worker see the same recovery and
+    /// generation state even though they hold the store through separate `Arc`s.
+    session: Arc<ShelfSession>,
 }
 
 impl ShelfStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            session: Arc::new(ShelfSession::default()),
+        }
+    }
+
+    /// `true` once this process recovered from a corrupt/unreadable `shelf.json`.
+    pub fn recovery_held(&self) -> bool {
+        self.session.recovery.load(Ordering::SeqCst)
+    }
+
+    /// Durable saves completed by this process so far.
+    pub fn generation(&self) -> u64 {
+        self.session.generation.load(Ordering::SeqCst)
+    }
+
+    /// Marks the startup snapshot as present in the in-memory Shelf. Called on the main thread
+    /// immediately after `ShelfItemsLoaded` is dispatched, so a later save is a full view even
+    /// when the user's first action was to remove one of the startup items.
+    pub fn mark_startup_applied(&self) {
+        if let Ok(mut armed) = self.session.startup_paths.lock() {
+            *armed = None;
+        }
+    }
+
+    /// Records the cache payloads that existed before this session. A session that did not load
+    /// a valid shelf file never collects them, even after its own saves succeed.
+    pub fn record_preexisting_payloads(&self, paths: impl IntoIterator<Item = PathBuf>) {
+        if let Ok(mut recorded) = self.session.preexisting_payloads.lock() {
+            recorded.clear();
+            recorded.extend(paths);
+            recorded.sort();
+            recorded.dedup();
+            self.session
+                .preexisting_recorded
+                .store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Marks startup validation as failed (spawn failure or a contained panic). The session may
+    /// still collect the payloads it creates, but not the ones that predate it.
+    pub fn mark_validation_failed(&self) {
+        self.session.clean_load.store(false, Ordering::SeqCst);
+    }
+
+    /// Disables collection for this session because the pre-session cache could not be listed.
+    pub fn hold_all_collection(&self) {
+        self.session.clean_load.store(false, Ordering::SeqCst);
+        self.session
+            .hold_all_collection
+            .store(true, Ordering::SeqCst);
     }
 
     /// Opens a store at the running identity's [`DataRoot`] shelf path.
@@ -881,38 +1003,129 @@ impl ShelfStore {
     pub fn load_or_empty(&self) -> LoadedShelf {
         match fs::read_to_string(&self.path) {
             Ok(raw) => match serde_json::from_str::<ShelfDocument>(&raw) {
-                Ok(doc) => LoadedShelf {
-                    items: doc.items,
-                    status: ShelfLoadStatus::Loaded,
-                },
-                Err(err) => LoadedShelf {
+                Ok(doc) => {
+                    self.session.clean_load.store(true, Ordering::SeqCst);
+                    self.arm_startup_paths(&doc.items);
+                    LoadedShelf {
+                        items: doc.items,
+                        status: ShelfLoadStatus::Loaded,
+                        quarantined: None,
+                    }
+                }
+                Err(err) => self.recover_from_corrupt(err.to_string(), "corrupt_json"),
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                self.session.clean_load.store(false, Ordering::SeqCst);
+                self.arm_startup_paths(&[]);
+                LoadedShelf {
                     items: Vec::new(),
-                    status: ShelfLoadStatus::RecoveredFromCorrupt {
-                        reason: err.to_string(),
-                    },
-                },
-            },
-            Err(err) if err.kind() == io::ErrorKind::NotFound => LoadedShelf {
-                items: Vec::new(),
-                status: ShelfLoadStatus::Missing,
-            },
-            Err(err) => LoadedShelf {
-                items: Vec::new(),
-                status: ShelfLoadStatus::RecoveredFromCorrupt {
-                    reason: err.to_string(),
-                },
-            },
+                    status: ShelfLoadStatus::Missing,
+                    quarantined: None,
+                }
+            }
+            Err(err) => self.recover_from_corrupt(err.to_string(), "unreadable"),
         }
+    }
+
+    /// Enters the recovery state after an unreadable `shelf.json`, keeping the file as a
+    /// timestamped backup. Payloads that predate this session stay protected; collection may
+    /// still remove payloads the session creates itself.
+    fn recover_from_corrupt(&self, reason: String, cause: &'static str) -> LoadedShelf {
+        self.session.recovery.store(true, Ordering::SeqCst);
+        self.session.clean_load.store(false, Ordering::SeqCst);
+        self.arm_startup_paths(&[]);
+        diag::event(Level::Warn, "shelf.recovery_entered")
+            .field("cause", cause)
+            .field("items", 0)
+            .private("path", self.path.display().to_string())
+            .emit();
+
+        let quarantined = match self.quarantine_corrupt_file() {
+            Ok(path) => {
+                diag::event(Level::Info, "shelf.recovery_backup")
+                    .private("path", path.display().to_string())
+                    .emit();
+                Some(path)
+            }
+            Err(err) => {
+                // The original is left untouched when it cannot be moved or copied, so a later
+                // save can still be avoided by the operator; the cache stays protected either way.
+                diag::event(Level::Error, "shelf.recovery_backup_failed")
+                    .error(&err)
+                    .emit();
+                None
+            }
+        };
+
+        LoadedShelf {
+            items: Vec::new(),
+            status: ShelfLoadStatus::RecoveredFromCorrupt { reason },
+            quarantined,
+        }
+    }
+
+    /// Moves the unreadable `shelf.json` to `shelf.json.corrupt-<unix-secs>[-n]`.
+    ///
+    /// A rename is preferred. If the file cannot be renamed (for example a read-only directory),
+    /// a byte-for-byte copy is written to the same timestamped name so the backup still exists
+    /// before any later save may replace the original.
+    fn quarantine_corrupt_file(&self) -> Result<PathBuf, ShelfError> {
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("shelf.json");
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0);
+        let mut last_error = None;
+        for attempt in 0..100u32 {
+            let suffix = if attempt == 0 {
+                String::new()
+            } else {
+                format!("-{attempt}")
+            };
+            let candidate = self
+                .path
+                .with_file_name(format!("{file_name}.corrupt-{stamp}{suffix}"));
+            if candidate.exists() {
+                continue;
+            }
+            match fs::rename(&self.path, &candidate) {
+                Ok(()) => return Ok(candidate),
+                Err(err) => last_error = Some(err),
+            }
+            if fs::copy(&self.path, &candidate).is_ok() {
+                return Ok(candidate);
+            }
+        }
+        Err(ShelfError::Io {
+            path: self.path.clone(),
+            source: last_error
+                .unwrap_or_else(|| io::Error::other("no free corrupt-backup file name")),
+        })
     }
 
     /// Loads `shelf.json`, validates file entries using `validator` (e.g., macOS security-scoped
     /// bookmark resolution), keeps text entries as-is (they have no bookmark), prunes deleted or
     /// invalid entries, refreshes stale bookmarks, and enforces the item/text caps.
+    ///
+    /// Read-only: startup validation never writes `shelf.json`. The single writer persists the
+    /// validated state after the next mutation.
     pub fn load_and_validate(
         &self,
+        validator: impl FnMut(&ShelfFile) -> BookmarkValidation,
+    ) -> ValidatedShelf {
+        self.validate_loaded(self.load_or_empty(), validator)
+    }
+
+    /// Validates an already-loaded snapshot without touching the save file.
+    pub fn validate_loaded(
+        &self,
+        loaded: LoadedShelf,
         mut validator: impl FnMut(&ShelfFile) -> BookmarkValidation,
     ) -> ValidatedShelf {
-        let loaded = self.load_or_empty();
         let mut items: Vec<ShelfEntry> = Vec::with_capacity(loaded.items.len());
         let mut pruned_count = 0usize;
         let mut refreshed_count = 0usize;
@@ -1008,13 +1221,149 @@ impl ShelfStore {
         }
         pruned_count += before_sanitize.saturating_sub(items.len());
 
+        self.arm_startup_paths(&items);
+        diag::event(Level::Info, "shelf.validation")
+            .field("items", items.len())
+            .field("pruned", pruned_count)
+            .field("refreshed", refreshed_count)
+            .field("dirty", dirty)
+            .field("recovery", loaded.quarantined.is_some())
+            .emit();
         ValidatedShelf {
             items,
             status: loaded.status,
             pruned_count,
             refreshed_count,
             dirty,
+            quarantined: loaded.quarantined,
         }
+    }
+
+    /// Remembers the payload paths still owned by the startup snapshot. A save that omits any of
+    /// them is a partial pre-merge view; collection waits until a save carries them all.
+    fn arm_startup_paths(&self, items: &[ShelfEntry]) {
+        let paths: HashSet<PathBuf> = items
+            .iter()
+            .filter_map(ShelfEntry::path)
+            .map(Path::to_path_buf)
+            .collect();
+        if let Ok(mut armed) = self.session.startup_paths.lock() {
+            *armed = if paths.is_empty() { None } else { Some(paths) };
+        }
+    }
+
+    /// Persists `items` and then collects cache payloads no longer referenced by them.
+    ///
+    /// Collection is structurally ordered after a successful durable save: the `collect` closure
+    /// never runs when [`ShelfStore::save`] fails. It is also skipped while the startup snapshot
+    /// has not reached a save yet.
+    ///
+    /// Only a session that loaded a valid `shelf.json` may collect payloads that predate it.
+    /// `Missing`, recovered and validation-failed sessions pass those cache files to the
+    /// collector as protected, while still allowing their own new payloads to be collected.
+    pub fn save_then_collect(
+        &self,
+        items: &[ShelfEntry],
+        collect: impl FnOnce(&ShelfCollectionPlan<'_>) -> usize,
+    ) -> Result<ShelfCommit, ShelfError> {
+        if let Err(err) = self.save(items) {
+            diag::event(Level::Error, "shelf.save_failed")
+                .error(&err)
+                .emit();
+            return Err(err);
+        }
+        let generation = self.session.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        diag::event(Level::Info, "shelf.saved")
+            .field("generation", generation)
+            .field("items", items.len())
+            .emit();
+
+        if !self.startup_snapshot_merged(items) {
+            diag::event(Level::Warn, "shelf.collection_held")
+                .field("generation", generation)
+                .field("reason", "startup")
+                .emit();
+            return Ok(ShelfCommit {
+                generation,
+                collected: ShelfCollection::HeldForStartup,
+                protected: 0,
+            });
+        }
+        if self.session.hold_all_collection.load(Ordering::SeqCst) {
+            diag::event(Level::Warn, "shelf.collection_held")
+                .field("generation", generation)
+                .field("reason", "unknown_cache")
+                .emit();
+            return Ok(ShelfCommit {
+                generation,
+                collected: ShelfCollection::HeldForUnknownCache,
+                protected: 0,
+            });
+        }
+
+        let clean = self.session.clean_load.load(Ordering::SeqCst);
+        if !clean && !self.session.preexisting_recorded.load(Ordering::SeqCst) {
+            // A non-clean session that was never told its pre-session cache cannot know what is
+            // safe to delete, so it collects nothing.
+            diag::event(Level::Warn, "shelf.collection_held")
+                .field("generation", generation)
+                .field("reason", "unknown_cache")
+                .emit();
+            return Ok(ShelfCommit {
+                generation,
+                collected: ShelfCollection::HeldForUnknownCache,
+                protected: 0,
+            });
+        }
+        let protected: Vec<PathBuf> = if clean {
+            Vec::new()
+        } else {
+            self.session
+                .preexisting_payloads
+                .lock()
+                .map(|paths| paths.clone())
+                .unwrap_or_default()
+        };
+        if !clean && !protected.is_empty() {
+            diag::event(Level::Warn, "shelf.collection_protected")
+                .field("generation", generation)
+                .field("protected", protected.len())
+                .emit();
+        }
+        let plan = ShelfCollectionPlan {
+            items,
+            protected: &protected,
+            collect_exports: clean,
+        };
+        let removed = collect(&plan);
+        diag::event(Level::Info, "shelf.collection")
+            .field("generation", generation)
+            .field("removed", removed)
+            .field("protected", plan.protected.len())
+            .field("exports", plan.collect_exports)
+            .emit();
+        Ok(ShelfCommit {
+            generation,
+            collected: ShelfCollection::Collected { removed },
+            protected: plan.protected.len(),
+        })
+    }
+
+    /// Disarms the startup fence once this save carries every payload path of the startup
+    /// snapshot. A save that omits any of them is a pre-merge view and must not collect.
+    fn startup_snapshot_merged(&self, items: &[ShelfEntry]) -> bool {
+        let Ok(mut armed) = self.session.startup_paths.lock() else {
+            return true;
+        };
+        let Some(paths) = armed.as_ref() else {
+            return true;
+        };
+        let present: HashSet<&Path> = items.iter().filter_map(ShelfEntry::path).collect();
+        let merged = paths.iter().all(|path| present.contains(path.as_path()));
+        if merged {
+            *armed = None;
+        }
+        merged
     }
 
     /// Convenience pure-filesystem startup validator that checks `fs::metadata` & canonicalization.
@@ -1083,6 +1432,20 @@ impl ShelfStore {
                 path: self.path.clone(),
                 source,
             });
+        }
+
+        // The rename is only discovered after a crash once the directory entry itself is
+        // durable. Best effort: a filesystem that refuses a directory fsync still has the file.
+        #[cfg(unix)]
+        if let Ok(dir) = fs::File::open(parent)
+            && let Err(source) = dir.sync_all()
+        {
+            diag::event(Level::Warn, "shelf.dir_sync_failed")
+                .error(&ShelfError::Io {
+                    path: parent.to_path_buf(),
+                    source,
+                })
+                .emit();
         }
 
         Ok(())

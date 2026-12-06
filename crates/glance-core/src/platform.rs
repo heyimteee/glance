@@ -9,7 +9,7 @@ use crate::config::AppConfig;
 use crate::display::{DisplayFullscreenState, DisplayGeometry, Rect};
 use crate::drop::DropZone;
 use crate::machine::NotchTab;
-use crate::media::{DecodedArtwork, MediaCommand, MediaProvider, MediaTrack};
+use crate::media::{DecodedArtwork, MediaCommand, MediaIdentity, MediaProvider, MediaTrack};
 use crate::media_adapter::MediaHelperInfo;
 use crate::share::{ShareAnchor, ShareFileSpec, ShareTarget};
 use crate::shelf::{ShelfEntry, ThumbnailImage};
@@ -277,8 +277,15 @@ pub enum PlatformEvent {
     MediaPlaybackCleared,
     /// One media provider's session ended while other sources may remain active.
     MediaSourceCleared { provider: MediaProvider },
-    /// Off-thread bounded artwork decode finished for the current track.
-    MediaArtworkUpdated(DecodedArtwork),
+    /// Off-thread bounded artwork decode finished for the track it was decoded for.
+    ///
+    /// `owner` is the track identity captured with the decode request. The core attaches the
+    /// cover only while that identity is still the selected track, so a slow cover for the
+    /// previous song can never be shown on the next one.
+    MediaArtworkUpdated {
+        owner: MediaIdentity,
+        artwork: DecodedArtwork,
+    },
     /// Lazy Browser & System Media helper lifecycle/status changed.
     MediaHelperStatusChanged(MediaHelperInfo),
     /// User triggered a playback transport control or seek scrubber interaction.

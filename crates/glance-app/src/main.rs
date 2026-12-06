@@ -49,8 +49,8 @@ use glance_core::focus::FocusSnapshot;
 use glance_core::hotkey::{ShelfPasteShortcut, ShelfPasteShortcutChange};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
 use glance_core::media::{
-    DecodedArtwork, MediaCommand, MediaProvider, MediaTrack, PlaybackState, RepeatMode,
-    bound_rgba_and_extract_accent,
+    DecodedArtwork, MediaCommand, MediaIdentity, MediaProvider, MediaTrack, PlaybackState,
+    RepeatMode, bound_rgba_and_extract_accent,
 };
 use glance_core::platform::{
     OverlayInputMode, PlatformCommand, PlatformEvent, SettingsTab, TrayAction,
@@ -59,7 +59,7 @@ use glance_core::settings::{SettingsAction, SettingsOpenMode};
 use glance_core::share::{ActiveShareSession, ShareTarget};
 #[cfg(target_os = "macos")]
 use glance_core::shelf::decode_base64;
-use glance_core::shelf::{ShelfEntry, ShelfStore, ThumbnailImage};
+use glance_core::shelf::{LoadedShelf, ShelfEntry, ShelfStore, ThumbnailImage};
 use glance_core::telemetry::{
     GATE_PEAK_CAPTURE_MB, GATE_PEAK_SAMPLE_MS, GATE_SETTLE_MIN_MS, GATE_SETTLE_STEP_MS, GateMode,
     PeakSample, ReleaseGateMetrics, SettleSample, StagePeak, StageSettlement, artwork_rgba_bytes,
@@ -1460,34 +1460,75 @@ fn open_or_focus_settings_from_overlay(
     });
 }
 
-fn load_runtime_shelf_store() -> Option<Arc<ShelfStore>> {
+fn load_runtime_shelf_store() -> (Option<Arc<ShelfStore>>, Option<LoadedShelf>) {
     match ShelfStore::default_location() {
-        Ok(store) => Some(Arc::new(store)),
+        Ok(store) => {
+            // Read (and quarantine a corrupt file) synchronously, before any drop can ask for a
+            // save. The async startup thread only validates bookmarks; it never writes. The
+            // ShelfAdapter worker is the one writer for the rest of the process.
+            let loaded = store.load_or_empty();
+            #[cfg(target_os = "macos")]
+            match glance_macos::drop::cache_payload_files() {
+                Some(paths) => store.record_preexisting_payloads(paths),
+                None => {
+                    diag::event(Level::Warn, "shelf.cache_snapshot_failed").emit();
+                    store.hold_all_collection();
+                }
+            }
+            (Some(Arc::new(store)), Some(loaded))
+        }
         Err(err) => {
             diag::event(Level::Error, "shelf.persistence_disabled")
                 .error(&err)
                 .emit();
-            None
+            (None, None)
         }
     }
 }
 
 #[cfg(target_os = "macos")]
-fn spawn_startup_shelf_loader(store: Arc<ShelfStore>, overlay: OverlayHandle<NotchShellState>) {
-    if !store.path().exists() {
+fn spawn_startup_shelf_loader(
+    store: Arc<ShelfStore>,
+    loaded: LoadedShelf,
+    overlay: OverlayHandle<NotchShellState>,
+) {
+    if loaded.items.is_empty() {
         return;
     }
+    let fallback_store = Arc::clone(&store);
     if let Err(err) = std::thread::Builder::new()
         .name("glance-shelf-init".into())
         .spawn(move || {
-            let items = glance_macos::shelf::load_and_validate_shelf_store(&store);
-            if !items.is_empty() {
+            let validated = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                store.validate_loaded(loaded, glance_macos::shelf::validate_shelf_item)
+            }));
+            let validated = match validated {
+                Ok(validated) => validated,
+                Err(_) => {
+                    store.mark_validation_failed();
+                    store.mark_startup_applied();
+                    diag::event(Level::Error, "shelf.validation_failed")
+                        .field("reason", "panic")
+                        .emit();
+                    return;
+                }
+            };
+            if !validated.items.is_empty() {
+                let applied_store = Arc::clone(&store);
                 overlay.update(move |state, tx| {
-                    let _ = state.dispatch(PlatformEvent::ShelfItemsLoaded(items), tx);
+                    // `dispatch` is synchronous, so the machine holds the startup items before
+                    // the fence is released. A save that raced ahead of this remains held.
+                    let _ = state.dispatch(PlatformEvent::ShelfItemsLoaded(validated.items), tx);
+                    applied_store.mark_startup_applied();
                 });
             }
         })
     {
+        // No startup snapshot will ever reach the machine. Release the fence so the session can
+        // collect its own new payloads, but mark validation as failed so the payloads that
+        // predate the session stay protected.
+        fallback_store.mark_validation_failed();
+        fallback_store.mark_startup_applied();
         diag::event(Level::Error, "shelf.loader_spawn_failed")
             .error(&err)
             .emit();
@@ -1833,22 +1874,13 @@ fn wire_overlay_command_sink(
             let _ = entries;
         }
         PlatformCommand::SaveShelf(items) => {
+            // Persistence and cache collection are one operation on the Shelf worker. The
+            // collector runs only after the save is durable, never here on the main thread and
+            // never before the save (05-F1/F3, 12-F7).
             #[cfg(target_os = "macos")]
-            {
-                let retained_paths: Vec<std::path::PathBuf> = items
-                    .iter()
-                    .filter_map(|item| item.path().map(|p| p.to_path_buf()))
-                    .collect();
-                let exported_paths: Vec<std::path::PathBuf> = items
-                    .iter()
-                    .filter_map(|item| item.export_path().map(|p| p.to_path_buf()))
-                    .collect();
-                glance_macos::drop::retain_cached_paths(&retained_paths);
-                glance_macos::drop::retain_exported_paths(&exported_paths);
-                with_lazy_shelf(&shelf_slot, &shelf_store, &cmd_overlay, |adapter| {
-                    adapter.save_items(items);
-                });
-            }
+            with_lazy_shelf(&shelf_slot, &shelf_store, &cmd_overlay, |adapter| {
+                adapter.save_items(items);
+            });
             #[cfg(not(target_os = "macos"))]
             let _ = items;
         }
@@ -2281,7 +2313,7 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
     let live_phase = Arc::new(AtomicU8::new(encode_phase(NotchPhase::WarmDormant)));
     let settings_slot: SettingsWindowSlot = Arc::new(Mutex::new(None));
     let (config_store, initial_config) = load_runtime_config();
-    let shelf_store = load_runtime_shelf_store();
+    let (shelf_store, startup_shelf) = load_runtime_shelf_store();
 
     #[cfg(target_os = "macos")]
     let initial_displays = glance_macos::display::current_displays();
@@ -3345,9 +3377,9 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
                                 state.dispatch(PlatformEvent::MediaSourceCleared { provider }, tx);
                         });
                     }
-                    glance_macos::media::MediaUpdate::Artwork(decoded) => {
+                    glance_macos::media::MediaUpdate::Artwork { owner, artwork } => {
                         media_overlay.update(move |state, tx| {
-                            let _ = state.set_artwork(decoded, tx);
+                            let _ = state.set_artwork(owner, artwork, tx);
                         });
                         // The decoded source and the old cover are unreachable once Rune has the new
                         // pixels; give their pages back off the main thread.
@@ -3411,9 +3443,12 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
     #[cfg(target_os = "macos")]
     if std::env::var_os("GLANCE_LIVE_E2E").is_none()
         && let Some(store) = shelf_store
+        && let Some(loaded) = startup_shelf
     {
-        spawn_startup_shelf_loader(store, overlay.clone());
+        spawn_startup_shelf_loader(store, loaded, overlay.clone());
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = startup_shelf;
 
     if harness_active("release-gate") && std::env::var_os("GLANCE_RELEASE_GATE").is_some() {
         spawn_release_gate(overlay, app_handle, settings_slot);
@@ -4559,12 +4594,13 @@ fn spawn_soak(
 
                 // Media snapshot + a fresh 512x512 cover (alternating playing/paused).
                 let playing = cycle % 2 == 0;
+                let track = if playing {
+                    sample_playing_track()
+                } else {
+                    sample_paused_track()
+                };
+                let artwork_owner = MediaIdentity::from_track(&track);
                 overlay.update(move |state, tx| {
-                    let track = if playing {
-                        sample_playing_track()
-                    } else {
-                        sample_paused_track()
-                    };
                     let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
                 });
                 std::thread::sleep(Duration::from_millis(1000));
@@ -4581,7 +4617,7 @@ fn spawn_soak(
                         .or_else(|| sample_soak_artwork(176, cycle as u32 * 7));
                     if let Some(artwork) = artwork {
                         overlay.update(move |state, tx| {
-                            let _ = state.set_artwork(artwork, tx);
+                            let _ = state.set_artwork(artwork_owner, artwork, tx);
                         });
                     }
                     std::thread::sleep(Duration::from_millis(450));
@@ -5034,14 +5070,13 @@ fn spawn_release_gate(
             let compact_start = Instant::now();
             let compact_peak = StagePeakSampler::start("compact_music");
             let mut artwork_peak = 0u64;
-            overlay.update(|state, tx| {
+            let track = sample_playing_track();
+            let artwork_owner = MediaIdentity::from_track(&track);
+            overlay.update(move |state, tx| {
                 let _ = state.dispatch(PlatformEvent::FullscreenStateChanged(Vec::new()), tx);
-                let _ = state.dispatch(
-                    PlatformEvent::MediaPlaybackUpdated(sample_playing_track()),
-                    tx,
-                );
+                let _ = state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
                 if let Some(art) = sample_horizon_artwork() {
-                    let _ = state.set_artwork(art, tx);
+                    let _ = state.set_artwork(artwork_owner, art, tx);
                 }
             });
             std::thread::sleep(Duration::from_millis(6000));
@@ -5348,23 +5383,23 @@ fn spawn_release_gate(
             // 6. 10-cycle churn: expand + artwork + shelf thumbnails + Settings open/close + DeepDormant!
             for cycle in 0..10u32 {
                 let churn_peak = StagePeakSampler::start(format!("churn_{cycle}"));
+                let track = if cycle % 2 == 0 {
+                    sample_playing_track()
+                } else {
+                    sample_paused_track()
+                };
+                let artwork_owner = MediaIdentity::from_track(&track);
                 overlay.update(move |state, tx| {
                     let _ = state.dispatch(PlatformEvent::ToggleNotch, tx);
-                    let _ = state.dispatch(
-                        PlatformEvent::MediaPlaybackUpdated(if cycle % 2 == 0 {
-                            sample_playing_track()
-                        } else {
-                            sample_paused_track()
-                        }),
-                        tx,
-                    );
+                    let _ =
+                        state.dispatch(PlatformEvent::MediaPlaybackUpdated(track), tx);
                     let art = if cycle % 2 == 0 {
                         sample_horizon_artwork()
                     } else {
                         sample_amber_artwork()
                     };
                     if let Some(a) = art {
-                        let _ = state.set_artwork(a, tx);
+                        let _ = state.set_artwork(artwork_owner, a, tx);
                     }
                     let (items, thumbs) = sample_populated_shelf_scene();
                     state.set_shelf_scene(items, thumbs);

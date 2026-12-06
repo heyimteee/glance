@@ -160,9 +160,36 @@ mod imp {
         cache().release_share_pending();
     }
 
-    /// Removes retained cache files that the persisted Shelf no longer references.
-    pub fn retain_cached_paths(paths: &[PathBuf]) {
-        cache().retain_only(paths);
+    /// Removes retained cache files that the persisted Shelf no longer references, except the
+    /// paths that predate this session. Returns how many files were removed.
+    pub fn retain_cached_paths(paths: &[PathBuf], protected: &[PathBuf]) -> usize {
+        cache().retain_only_except(paths, protected)
+    }
+
+    /// Top-level cache payload files that already exist before this session starts.
+    ///
+    /// `Exports/`, promise staging directories and atomic temp files are not payloads and are
+    /// excluded. An unreadable cache root returns `None`, which the caller treats as "unknown,
+    /// protect everything" rather than "empty".
+    pub fn cache_payload_files() -> Option<Vec<PathBuf>> {
+        let root = cache_root();
+        let entries = match fs::read_dir(&root) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+            Err(_) => return None,
+        };
+        let mut files = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') {
+                continue;
+            }
+            if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                files.push(entry.path());
+            }
+        }
+        Some(files)
     }
 
     /// Creates (or reuses) a stable, symlink-free hard link with a human file name for a
@@ -807,9 +834,10 @@ mod imp {
 pub use imp::install_overlay_drop_view;
 #[cfg(target_os = "macos")]
 pub use imp::{
-    drop_cache_root, export_shelf_file, export_shelf_file_in, mark_share_pending,
-    materialize_pasted_image, on_share_event, pending_payload_dir_count, release_share_pending,
-    retain_cached_paths, retain_exported_paths, retain_exported_paths_in, shutdown_drop_cache,
+    cache_payload_files, drop_cache_root, export_shelf_file, export_shelf_file_in,
+    mark_share_pending, materialize_pasted_image, on_share_event, pending_payload_dir_count,
+    release_share_pending, retain_cached_paths, retain_exported_paths, retain_exported_paths_in,
+    shutdown_drop_cache,
 };
 
 #[cfg(not(target_os = "macos"))]

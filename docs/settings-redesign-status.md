@@ -1,8 +1,20 @@
 # Settings redesign (#84) — status, measurements, residuals
 
-Worktree `wt/t84`, branch `ticket/84-settings-redesign`, based on `97e6ae7`. Not merged.
+> **Historical working dossier, not current status.** This was written on the #84 branch before
+> the redesign merged; it merged in v1.3.3 and is kept as measurement evidence. Current Settings
+> contract: [ADR 0003](adr/0003-focus-safety.md). Current ceilings:
+> [ADR 0006](adr/0006-ceilings-policy.md). Current release notes: [CHANGELOG](../CHANGELOG.md).
+> The local worktree and branch names below are preserved as written.
+>
+> Raw gate dumps referenced in this dossier (`docs/gate-*.txt`, `docs/focus-ab-*.txt`,
+> `docs/memory-switch-attribution.txt`, `docs/quiet-attempt.txt`, `docs/real-input-report.txt`)
+> were moved out of git by #142. They are recoverable from git history (see
+> [docs/evidence.md](evidence.md)); the paths below are relative to the tree at `c9d1ea5`.
 
-## v1.3.4 performance residuals — 2026-12-03 (fix/v133-perf)
+Worktree `wt/t84`, branch `ticket/84-settings-redesign`, based on `97e6ae7`. Merged in v1.3.3
+(commit `02629e6`); this file is historical.
+
+## Post-v1.3.3 performance residuals (v1.3.4 branch) — 2026-12-03 (fix/v133-perf)
 
 - First frame from the corrected request origin: **346 → 104–114 ms**. The 250 ms was the
   status menu dismissal; the QA action was stamped before `cancelTracking`. The request is now

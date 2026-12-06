@@ -61,7 +61,7 @@ fn a_complete_general_page_passes() {
     );
 }
 
-// REG-198: see docs/regressions.md
+// REG-199: see docs/regressions.md
 #[test]
 fn a_hidden_row_fails_the_verdict_and_names_the_row() {
     let mut geometry = geometry();
@@ -73,7 +73,7 @@ fn a_hidden_row_fails_the_verdict_and_names_the_row() {
     assert_eq!(verdict.violations[0].tab, SettingsTab::General);
 }
 
-// REG-198: see docs/regressions.md
+// REG-199: see docs/regressions.md
 #[test]
 fn a_missing_row_fails_the_verdict_and_names_the_row() {
     let mut geometry = geometry();
@@ -106,7 +106,7 @@ fn a_transparent_row_fails_the_verdict_and_names_the_row() {
     assert_eq!(verdict.summary(), "section-display:transparent");
 }
 
-// REG-198: see docs/regressions.md
+// REG-199: see docs/regressions.md
 #[test]
 fn a_document_height_that_disagrees_with_the_content_fails_the_verdict() {
     let mut geometry = geometry();

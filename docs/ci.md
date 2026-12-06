@@ -13,7 +13,37 @@ A newer run on the same ref cancels the older one. The workflow has `contents: r
 
 ## What runs
 
-One job on `ubuntu-latest`, with the toolchain pinned in `rust-toolchain.toml` (currently Rust
+Two jobs on `ubuntu-latest`.
+
+### `docs` — documentation contract
+
+`scripts/check-docs.sh` is the check described in [ADR 0012](adr/0012-documentation-authority.md).
+It verifies the facts that have a mechanical source:
+
+- no template placeholders outside the frozen audit;
+- the crate table and the README count against `Cargo.toml`;
+- the Rune repository and revision against `Cargo.toml`;
+- the release panic strategy against `Cargo.toml`, and no abort prescription;
+- the approved ceilings in ADR 0006, and any current README Settings ceiling, against
+  `release.toml`;
+- that the regression ledger stores no hardcoded counts (`--ledger-summary` prints the observed,
+  unproven and total counts);
+- the parity scenario count against `crates/glance-e2e/tests/notch_e2e.rs`;
+- the ADR index against the files;
+- relative links and local workspace paths;
+- the retired v1 plan and the #97 Settings focus contract.
+
+The job first runs `scripts/tests/check-docs.test.sh`, which builds a green fixture and mutates it
+once per rule to observe the check fail. The frozen `docs/audit` fixture carries forbidden text
+and must still pass. The repository check then runs.
+
+The ledger counts are computed, not stored: `scripts/check-docs.sh --ledger-summary` prints the
+observed-red, unproven and total counts from the table. Only an `observed red` cell counts as
+verified; `unproven` rows are reported, not hidden.
+
+### `rust` — pure core
+
+The toolchain is pinned in `rust-toolchain.toml` (currently Rust
 1.100.0 plus `clippy` and `rustfmt`; the workflow reads the channel from that file, so the pin has
 one owner). Cargo's registry, git checkouts and `target/` are cached on `Cargo.lock` +
 `rust-toolchain.toml`.
@@ -30,8 +60,8 @@ cargo test -p glance-core --locked
   so this is the one check that sees every crate.
 - `clippy` treats warnings as errors for `glance-core` and all of its targets (library, unit
   tests, the integration test binaries). No lint is loosened for CI.
-- `test` runs the library tests, the integration tests and the doc tests: **592 tests, 0 ignored**
-  (measured 2026-12-06 on the merged integration branch).
+- `test` runs the library tests, the integration tests and the doc tests: the full `glance-core`
+  suite, with 0 ignored.
 - `--locked` fails the job when `Cargo.lock` is stale instead of silently re-resolving. A
   dependency change must commit the updated lock file.
 
@@ -89,9 +119,9 @@ Not covered, and why:
 | live / hidden / visible tiers, release gate, memory ceilings, captures | need the Mac, real windows, real input or the app bundle; the release gate still runs there |
 | clippy and tests of the macOS crates | run on the Mac (brief gates: `cargo clippy --workspace --all-targets`, `cargo test`) |
 
-So a green run proves: the pure core is formatted, lint-clean and passes its 592 tests (including
-the six-seed walks) on Linux. It says nothing about the macOS crates or the release gate; those
-remain manual until the Mac runner exists.
+So a green run proves: the pure core is formatted, lint-clean and passes its full test suite
+(including the six-seed walks) on Linux. It says nothing about the macOS crates or the release
+gate; those remain manual until the Mac runner exists.
 
 ## Dependencies and authentication
 
@@ -147,3 +177,30 @@ Expected: the `rust` job fails at `cargo test -p glance-core`, the log names
 `ci_gate_fails_on_a_deliberate_red`, and the PR check is red. Close the PR and delete the branch
 afterwards. A push to `renewal/integration` directly would also run (and fail) the same job, but a
 pull request keeps the integration branch clean.
+
+## Verifying the docs gate fails
+
+The fixture suite is the local red proof. It builds a green repository under a temporary
+directory, mutates one fact per scenario, and asserts that `scripts/check-docs.sh` exits non-zero
+with a message naming that fact:
+
+```sh
+bash scripts/tests/check-docs.test.sh
+```
+
+To prove the repository check itself is live, reintroduce a stale claim in a scratch copy and run
+the check against it:
+
+```sh
+tmp=$(mktemp -d)
+rsync -a --exclude .git --exclude target ./ "${tmp}/"
+printf '\nGlance is a four-crate Rust workspace.\n' >>"${tmp}/README.md"
+./scripts/check-docs.sh --root "${tmp}"   # exits 1, names the stale crate count
+rm -rf "${tmp}"
+```
+
+The branch for #143 observed this red before the documentation was fixed: the first run named the
+two `<<...>>` placeholders, the missing architecture page, the stale Rune URL, the abort
+prescription, a ledger coverage mismatch under the initial equality rule, the scenario mismatch,
+the missing ADR index and the stale Settings focus text. The ledger rule was then changed to
+forbid hardcoded counts; after all the fixes the same command is green.

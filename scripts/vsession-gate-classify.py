@@ -2,13 +2,19 @@
 """Classify a hidden gate-settings run against sustained system-load evidence.
 
 Under sustained load, timing results are INCONCLUSIVE and the gate exits nonzero; it never
-passes them. Memory/RSS/graphics and structural failures are never load-classified. A relative
-A/B evidence file is the only alternative that can certify timing under load.
+passes them. Memory failures are deferred to the visible tier (ADR 0006 section 5): they stay
+in the summary as `memory_deferred`, but they never decide the hidden pass. Structural failures
+and unknown failures are never deferred; RSS/graphics measurements are the only deferred class.
+A relative A/B evidence file is the only alternative that can certify timing under load.
 """
 import argparse
 import json
 import re
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import vsession_memory_tier  # noqa: E402
 
 TIMING_PREFIXES = (
     "target1 first_frame",
@@ -38,7 +44,7 @@ def main() -> int:
 
     gate_text = _read(args.gate)
     load_text = _read(args.load)
-    failures = re.findall(r"^GATE fail=(.+)$", gate_text, re.M)
+    failures = vsession_memory_tier.gate_failures(gate_text)
     passed = "GATE PASS" in gate_text
     done = "GATE done" in gate_text
     summary = _load_summary(load_text)
@@ -49,14 +55,23 @@ def main() -> int:
     sustained = bool(summary and summary.get("sustained_busy"))
     timing = [f for f in failures if f.startswith(TIMING_PREFIXES)]
     structural = [f for f in failures if f.startswith(STRUCTURAL_PREFIXES)]
-    memory = [f for f in failures if f not in timing and f not in structural]
+    deferred, memory = [], []
+    for failure in failures:
+        if failure in timing or failure in structural:
+            continue
+        if vsession_memory_tier.is_memory_failure(failure):
+            memory.append(failure)
+        else:
+            deferred.append(failure)  # still a contract failure; named for the verdict
+    contract = timing + structural + deferred
     verdict = {
         "gate_pass": passed,
         "gate_done": done,
         "failures": failures,
         "timing_failures": timing,
-        "memory_failures": memory,
+        "memory_deferred": memory,
         "structural_failures": structural,
+        "contract_failures": contract,
         "load": summary,
         "sustained_busy": sustained,
         "ab_evidence": ab,
@@ -66,39 +81,48 @@ def main() -> int:
 
     if not done:
         return _fail("gate incomplete (no GATE done)", failures, summary, args.out, verdict)
-    if structural:
-        return _fail("structural failures", structural, summary, args.out, verdict)
+    if structural or deferred:
+        return _fail(
+            "structural or unknown failures", structural + deferred, summary, args.out, verdict
+        )
     if not sustained:
-        if passed and not failures:
-            verdict["passed"] = True
-            _write(args.out, verdict)
-            _echo(summary)
-            print("GATE_CLASSIFY PASS load=false failures=0")
-            return 0
-        return _fail("failures on a quiet host", failures, summary, args.out, verdict)
-    # Sustained load: memory failures are real failures, never inconclusive/flagged.
-    if memory:
-        return _fail("memory failures under load", memory, summary, args.out, verdict)
+        if contract:
+            return _fail("timing failures on a quiet host", contract, summary, args.out, verdict)
+        verdict["passed"] = True
+        _write(args.out, verdict)
+        _echo(summary)
+        print(
+            f"GATE_CLASSIFY PASS load=false memory_deferred={len(memory)} "
+            "memory_tier=deferred-to-visible"
+        )
+        return 0
+    if not contract and not (ab and ab.get("passed")):
+        verdict["inconclusive"] = True
+        _write(args.out, verdict)
+        _echo(summary)
+        print(
+            f"GATE_CLASSIFY INCONCLUSIVE load=true sustained=true "
+            f"timing_failures=0 memory_deferred={len(memory)} structural=0"
+        )
+        return 75
     if ab and ab.get("passed"):
-        if not memory and (passed or timing):
-            verdict["passed"] = True
-            verdict["ab_certified"] = True
-            _write(args.out, verdict)
-            _echo(summary)
-            print(
-                f"GATE_CLASSIFY PASS load=true ab_certified=true "
-                f"timing_failures={len(timing)} memory_failures={len(memory)}"
-            )
-            return 0
-        return _fail("memory failures under A/B", memory, summary, args.out, verdict)
+        verdict["passed"] = True
+        verdict["ab_certified"] = True
+        _write(args.out, verdict)
+        _echo(summary)
+        print(
+            f"GATE_CLASSIFY PASS load=true ab_certified=true "
+            f"timing_failures={len(timing)} memory_deferred={len(memory)}"
+        )
+        return 0
     verdict["inconclusive"] = True
     _write(args.out, verdict)
     _echo(summary)
-    for failure in failures:
+    for failure in contract:
         print(f"CHECK_LOAD check={failure} load=sustained timing={failure in timing}")
     print(
         f"GATE_CLASSIFY INCONCLUSIVE load=true sustained=true "
-        f"timing_failures={len(timing)} memory_failures={len(memory)} structural=0"
+        f"timing_failures={len(timing)} memory_deferred={len(memory)} structural=0"
     )
     return 75
 

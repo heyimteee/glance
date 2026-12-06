@@ -79,6 +79,16 @@ class FinalVerifiesRecordTest(unittest.TestCase):
             self.assertIn("RELEASE RECORD VERIFIED", output.stdout)
             self.assertIn("away", output.stdout.lower())
 
+    def test_gate_output_states_which_tier_certified_memory(self):
+        # REG-T109-1: hidden memory is deferred; the visible record certifies it.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = valid_record(Path(tmp))
+            output = check(root)
+            self.assertEqual(output.returncode, 0, output.stderr)
+            self.assertIn("MEMORY certified=visible tier=visible", output.stdout)
+            self.assertIn("hidden=deferred", output.stdout)
+            self.assertIn("certified_hidden=false", output.stdout)
+
     def test_missing_record_fails_with_a_clear_reason(self):
         with tempfile.TemporaryDirectory() as tmp:
             fixture(Path(tmp))
@@ -86,6 +96,16 @@ class FinalVerifiesRecordTest(unittest.TestCase):
             self.assertEqual(output.returncode, 65)
             self.assertIn("calibration required", output.stderr)
             self.assertIn("no record", output.stderr)
+
+    def test_evidence_archive_root_does_not_move_the_calibration_record(self):
+        # #142: generated evidence moves outside the checkout; the certification record stays
+        # in tools/vsession/calibration so --final still finds it.
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as evidence:
+            root = valid_record(Path(tmp))
+            output = check(root, env={"GLANCE_EVIDENCE_ROOT": evidence})
+            self.assertEqual(output.returncode, 0, output.stderr)
+            self.assertIn("RELEASE RECORD VERIFIED", output.stdout)
+            self.assertFalse(list(Path(evidence).iterdir()), "check must not write evidence")
 
     def test_changed_ceiling_invalidates_the_record(self):
         with tempfile.TemporaryDirectory() as tmp:

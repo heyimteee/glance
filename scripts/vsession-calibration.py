@@ -10,8 +10,10 @@ are no default-pass flags. `check` re-hashes and re-parses the stored copies, an
 stale environment, a changed tool binary, a changed protocol, failed result, missing evidence
 or tampered file. It also stores the approved ceilings from `release.toml` (ADR 0006) and
 their digest; a changed ceiling refuses the record with the changed key, so `--final`
-cannot verify evidence measured against different limits. A legacy app-bound record is
-refused and must be re-recorded with
+cannot verify evidence measured against different limits. Memory is stored as one contract:
+the visible `settings-visible.log` certifies, the hidden measurement stays
+`deferred-to-visible` with its measured offset, and `check` prints which tier certified.
+A legacy app-bound record is refused and must be re-recorded with
 `scripts/vsession-away-bundle.sh --user-approved-away <token>`.
 """
 import argparse
@@ -27,9 +29,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_ceilings  # noqa: E402
+import vsession_memory_tier  # noqa: E402
 
-# Bumped when the record shape changes (schema 3 records predate the ceilings binding).
-SCHEMA = 4
+# Bumped when the record shape changes (schema 4 records predate the memory-tier binding).
+SCHEMA = 5
 # Bump when the snapshot/act/wait protocol or the record's interface changes.
 PROTOCOL = 1
 TOOL_BINARIES = {
@@ -314,42 +317,50 @@ def parse_real_reg154(text: str):
 
 
 def parse_settings_gate(text: str, hidden=False, ceilings=None):
-    failures = re.findall(r"^GATE fail=(.+)$", text, re.M)
-    if hidden:
-        # Hidden memory is deferred to the visible calibration run, same app build.
-        memory_prefixes = (
-            "target7 open_mb",
-            "target7 after_mb",
-            "target7 graphics",
-            "target7 open_graphics",
-            "target7 cycle=",
-            "target7 three_cycle",
-        )
-        failures = [failure for failure in failures if not failure.startswith(memory_prefixes)]
-    passed = "GATE PASS" in text and not failures
+    failures = vsession_memory_tier.gate_failures(text)
+    contract_failures, memory_failures = vsession_memory_tier.split_gate_failures(failures)
     open_match = re.search(r"^GATE open_ms=(\d+) first_frame_ms=(\d+)", text, re.M)
     memory = re.search(r"^GATE memory_open_mb=([\d.]+)", text, re.M)
     close = re.search(r"^GATE close10_mb=([\d.]+)", text, re.M)
+    if hidden:
+        # ADR 0006 section 5: hidden memory is deferred to the visible tier. The measurements
+        # stay in `memory_failures` (never dropped); the hidden pass is about the non-memory
+        # contract only, and memory_passed is absent rather than true.
+        passed = "GATE PASS" in text or (
+            "GATE done" in text and not contract_failures
+        )
+        return {
+            "passed": passed,
+            "memory_passed": None,
+            "memory_tier": "deferred",
+            "memory_failures": memory_failures,
+            "failures": contract_failures,
+            "open_ms": int(open_match.group(1)) if open_match else None,
+            "first_frame_ms": int(open_match.group(2)) if open_match else None,
+            "open_mb": float(memory.group(1)) if memory else None,
+            "after_mb": float(close.group(1)) if close else None,
+        }
+    ceilings = ceilings or {}
+    open_ceiling = ceilings.get("settings.memory.open_mb")
+    closed_ceiling = ceilings.get("settings.memory.closed_mb")
+    if open_ceiling is None or closed_ceiling is None:
+        raise CalibrationError("the committed Settings memory ceilings are missing")
     result = {
-        "passed": passed,
+        "passed": "GATE PASS" in text and not failures,
         "memory_passed": True,
+        "memory_tier": "visible",
+        "memory_failures": [],
         "failures": failures,
         "open_ms": int(open_match.group(1)) if open_match else None,
         "first_frame_ms": int(open_match.group(2)) if open_match else None,
         "open_mb": float(memory.group(1)) if memory else None,
         "after_mb": float(close.group(1)) if close else None,
     }
-    if not hidden:
-        ceilings = ceilings or {}
-        open_ceiling = ceilings.get("settings.memory.open_mb")
-        closed_ceiling = ceilings.get("settings.memory.closed_mb")
-        if open_ceiling is None or closed_ceiling is None:
-            raise CalibrationError("the committed Settings memory ceilings are missing")
-        if result["open_mb"] is not None and result["open_mb"] > open_ceiling:
-            result["memory_passed"] = False
-        if result["after_mb"] is not None and result["after_mb"] > closed_ceiling:
-            result["memory_passed"] = False
-        result["passed"] = result["passed"] and result["memory_passed"]
+    if result["open_mb"] is not None and result["open_mb"] > open_ceiling:
+        result["memory_passed"] = False
+    if result["after_mb"] is not None and result["after_mb"] > closed_ceiling:
+        result["memory_passed"] = False
+    result["passed"] = result["passed"] and result["memory_passed"]
     return result
 
 
@@ -451,15 +462,18 @@ def collect_evidence(run_dir: Path, ceilings):
     missing = [name for name in required if not (run_dir / name).is_file()]
     if missing:
         return None, f"missing evidence files: {missing}"
+    visible_text = _read(run_dir / "settings-visible.log")
+    hidden_text = _read(run_dir / "settings-hidden/gate.log")
     results = {
         "real_current": parse_real_current(_read(run_dir / "real-current.txt")),
         "real_reg154": parse_real_reg154(_read(run_dir / "real-reg154.txt")),
-        "settings_visible": parse_settings_gate(
-            _read(run_dir / "settings-visible.log"), ceilings=ceilings
-        ),
+        "settings_visible": parse_settings_gate(visible_text, ceilings=ceilings),
         "settings_hidden": parse_settings_gate(
-            _read(run_dir / "settings-hidden/gate.log"), hidden=True, ceilings=ceilings
+            hidden_text, hidden=True, ceilings=ceilings
         ),
+        # Same-build hidden and visible logs are the paired measurement. Hidden is deferred;
+        # the visible log certifies (ADR 0006 section 5).
+        "memory": vsession_memory_tier.describe_hidden_memory(hidden_text, visible_text),
         "hidden_summary": parse_hidden_summary(run_dir / "settings-hidden/summary.json"),
         "settings_compare": parse_compare(run_dir / "settings-compare.json"),
         "hidden_chain": parse_hidden_chain(run_dir / "hidden-chain.json"),
@@ -598,7 +612,7 @@ def _missing_record(root, key, path):
         if record.get("schema") != SCHEMA:
             print(
                 f"calibration required: record {name} schema {record.get('schema')!r} "
-                f"predates the ceilings binding (need {SCHEMA})",
+                f"predates the current record shape (need {SCHEMA})",
                 file=sys.stderr,
             )
         else:
@@ -717,6 +731,13 @@ def check(root, key, ceilings, live_commit=None, live_code=None):
     if not visible_memory.get("passed"):
         print("calibration required: visible memory did not pass", file=sys.stderr)
         return 1
+    memory = parsed.get("memory") or {}
+    if memory.get("tier") != "deferred-to-visible" or memory.get("certified") is not False:
+        print(
+            "calibration required: hidden memory is not reported as deferred",
+            file=sys.stderr,
+        )
+        return 1
     digest = key_digest(key)
     print(
         f"calibration OK macos_build={key['macos_build']} key={digest[:16]} "
@@ -733,6 +754,18 @@ def check(root, key, ceilings, live_commit=None, live_code=None):
             f"calibration live app app_commit={(live_commit or '?')[:12]} "
             f"app_code_sha256={(live_code or '?')[:12]} (provenance only; not a key)"
         )
+    hidden = memory.get("hidden") or {}
+    overhead = memory.get("overhead") or {}
+    print(
+        "MEMORY certified=visible tier=visible "
+        f"open_mb={visible_memory.get('open_mb')} "
+        f"close10_mb={visible_memory.get('after_mb')} "
+        f"hidden=deferred hidden_open_mb={hidden.get('open_mb')} "
+        f"hidden_close10_mb={hidden.get('close10_mb')} "
+        f"overhead_open_mb={overhead.get('open_mb')} "
+        f"overhead_closed_mb={overhead.get('closed_mb')} "
+        "certified_hidden=false"
+    )
     visible = (record.get("settings") or {}).get("visible") or {}
     for failure in visible.get("failures") or []:
         if failure.startswith(("target3 ", "target5 ")):
@@ -774,6 +807,13 @@ def write(root, key, ceilings, run_dir, app_commit, code_sha, ab_path):
             }
         )
     visible = results["settings_visible"]
+    memory = results["memory"]
+    if memory.get("tier") != "deferred-to-visible" or memory.get("certified") is not False:
+        print(
+            "calibration write refused: hidden memory was not reported as deferred",
+            file=sys.stderr,
+        )
+        return 1
     load = results["hidden_load"]
     timing_certified = (
         not load.get("sustained_busy")
@@ -797,6 +837,12 @@ def write(root, key, ceilings, run_dir, app_commit, code_sha, ab_path):
         "evidence": evidence,
         "results": results,
         "settings": results["settings_compare"],
+        "memory": {
+            "certified_by": "visible",
+            "hidden": memory,
+            "visible": memory.get("visible"),
+            "overhead": memory.get("overhead"),
+        },
         "timing_certified": timing_certified,
         "visible_memory": {
             "passed": bool(visible.get("memory_passed")),

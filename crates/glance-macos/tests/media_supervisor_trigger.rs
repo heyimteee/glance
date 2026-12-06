@@ -438,7 +438,7 @@ fn artwork_count(updates: &Arc<Mutex<Vec<MediaUpdate>>>) -> usize {
         .map(|guard| {
             guard
                 .iter()
-                .filter(|update| matches!(update, MediaUpdate::Artwork(_)))
+                .filter(|update| matches!(update, MediaUpdate::Artwork { .. }))
                 .count()
         })
         .unwrap_or(0)

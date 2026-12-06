@@ -43,6 +43,8 @@ export GLANCE_PEER_LEVEL=4
 export GLANCE_PEER_ORIGIN=40,40
 export GLANCE_REAL_INPUT_ABOVE_USER=1
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+# shellcheck source=scripts/evidence-archive.sh
+. "$ROOT/scripts/evidence-archive.sh"
 DETECT="$ROOT/tools/vsession/user-input/build/user-input-detect"
 [ -x "$DETECT" ] || "$ROOT/tools/vsession/user-input/build.sh" >/dev/null
 export GLANCE_REAL_INPUT_DYLIB="$ROOT/tools/vsession/build/vpointer.dylib"
@@ -52,8 +54,11 @@ FIXED=${VSESSION_FIXED:-"$HOME/dev/glance-v13/t84/dist/Glance.app"}
 PEER=${GLANCE_PEER_APP:-"$ROOT/tools/vsession/peer/dist/GlancePeer.app"}
 RUNS=${GLANCE_AWAY_RUNS:-10}
 REG154_RUNS=${GLANCE_AWAY_REG154_RUNS:-6}
-STAMP=$(date +%Y%m%dT%H%M%S)
-OUT=${GLANCE_AWAY_OUT:-"/tmp/opencode/vsession-away-$STAMP"}
+if [ -n "${GLANCE_AWAY_OUT:-}" ]; then
+    OUT=$GLANCE_AWAY_OUT
+else
+    OUT=$(evidence_new_run real-cursor away)
+fi
 mkdir -p "$OUT"
 LOG="$OUT/bundle.log"
 CURRENT_RC=0; REG154_RC=0
@@ -329,34 +334,29 @@ python3 "$ROOT/scripts/vsession-settings-compare.py" \
     --out "$OUT/settings-compare.json" | tee -a "$LOG"
 COMPARE_RC=${PIPESTATUS[0]}
 if [ "$COMPARE_RC" -ne 0 ] && [ "$COMPARE_RC" -ne 75 ]; then
-    # REG-187: hidden memory is inflated by the below-wallpaper band; the visible run is the
-    # authority. Continue when every compare failure is one of the deferred memory rows and the
-    # visible memory itself is within the certified ceilings.
-    if python3 - "$OUT/settings-compare.json" "$ROOT" <<'PY'
+    cat "$OUT/settings-compare.json" | tee -a "$LOG"
+    echo "ABORT: visible-vs-hidden Settings comparison failed rc=$COMPARE_RC" | tee -a "$LOG"
+    exit 1
+fi
+# ADR 0006 section 5: the visible run certifies memory; the hidden measurement must stay
+# explicitly deferred. If the comparison ever claims a hidden certification, stop.
+if ! python3 - "$OUT/settings-compare.json" <<'PY'
 import json, sys
-from pathlib import Path
-sys.path.insert(0, str(Path(sys.argv[2]) / "scripts"))
-import release_ceilings
 data = json.load(open(sys.argv[1]))
-ceilings = release_ceilings.load(sys.argv[2])
-memory = {"open_mb", "after_mb", "close10_mb"}
-visible = data.get("visible") or {}
-ok = (
-    float(visible.get("open_mb", 99)) <= ceilings["settings.memory.open_mb"]
-    and float(visible.get("after_mb", 99)) <= ceilings["settings.memory.closed_mb"]
-    and float(visible.get("close10_mb", 99)) <= ceilings["settings.memory.closed_mb"]
+memory = data.get("memory") or {}
+raise SystemExit(
+    0
+    if memory.get("tier") == "deferred-to-visible"
+    and memory.get("certified") is False
+    else 1
 )
-raise SystemExit(0 if set(data.get("failures") or []) <= memory and ok else 1)
 PY
-    then
-        echo "SETTINGS_COMPARE hidden-memory deferred to visible (REG-187)" | tee -a "$LOG"
-    else
-        echo "ABORT: visible-vs-hidden Settings comparison failed rc=$COMPARE_RC" | tee -a "$LOG"
-        exit 1
-    fi
+then
+    echo "ABORT: hidden Settings memory was not reported as deferred (ADR 0006)" | tee -a "$LOG"
+    exit 1
 fi
 if [ "$COMPARE_RC" -eq 75 ]; then
-    echo "SETTINGS_COMPARE INCONCLUSIVE under call load; timing not certified" | tee -a "$LOG"
+    echo "SETTINGS_COMPARE INCONCLUSIVE under call load; timing not certified; memory deferred to visible" | tee -a "$LOG"
 fi
 
 CURRENT_OK=0

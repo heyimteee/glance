@@ -1,3 +1,5 @@
+// REG-199: see docs/regressions.md
+
 //! Snapshots the live Settings view tree into [`glance_core::settings_geometry`] and writes the
 //! `settings.geometry` diagnostic event.
 //!

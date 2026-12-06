@@ -1,1 +1,0 @@
-Visible raised vsession preflight failed: visible_window_present onscreen=0 windows=2. Real-gate raised attempts exit5 no_go (111,828) Discord pid 56809 layer3; no record. Production Glance relaunched pid 58864; Discord front.

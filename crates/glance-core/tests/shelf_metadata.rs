@@ -294,13 +294,17 @@ fn shelf_store_round_trips_entries_and_reports_missing_or_corrupt_documents() {
     assert_eq!(loaded.items.len(), 2);
 
     std::fs::write(&path, b"{not json").expect("write corrupt shelf");
+    assert!(matches!(store.load(), Err(ShelfError::Json(_))));
     let recovered = store.load_or_empty();
     assert!(matches!(
         recovered.status,
         glance_core::shelf::ShelfLoadStatus::RecoveredFromCorrupt { .. }
     ));
     assert!(recovered.items.is_empty());
-    assert!(matches!(store.load(), Err(ShelfError::Json(_))));
+    assert!(
+        recovered.quarantined.is_some(),
+        "the corrupt file is kept as a timestamped backup"
+    );
 
     std::fs::remove_dir_all(dir).expect("clean temp shelf dir");
 }

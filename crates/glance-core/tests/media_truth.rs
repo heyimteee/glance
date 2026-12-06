@@ -4,8 +4,8 @@ use glance_core::config::AppConfig;
 use glance_core::display::{DisplayGeometry, Rect};
 use glance_core::machine::{NotchConfig, NotchPhase, NotchSession};
 use glance_core::media::{
-    DecodedArtwork, MediaCommand, MediaProvider, MediaTrack, PlaybackState, RepeatMode,
-    bound_rgba_and_extract_accent,
+    DecodedArtwork, MediaCommand, MediaIdentity, MediaProvider, MediaTrack, PlaybackState,
+    RepeatMode, bound_rgba_and_extract_accent,
 };
 use glance_core::platform::{FakePlatform, PlatformEvent};
 
@@ -116,14 +116,19 @@ fn metadata_only_snapshots_and_artwork_key_churn_never_erase_the_current_cover()
         NotchSession::start(NotchConfig::default(), FakePlatform::new(vec![display()]));
     let cover = artwork(120);
     let fingerprint = cover.fingerprint;
-    session.dispatch(PlatformEvent::MediaPlaybackUpdated(track(
+    let first = track(
         "Midnight City",
         10.0,
         100.0,
         PlaybackState::Playing,
         Some("art-1"),
-    )));
-    session.dispatch(PlatformEvent::MediaArtworkUpdated(cover));
+    );
+    let owner = MediaIdentity::from_track(&first);
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(first));
+    session.dispatch(PlatformEvent::MediaArtworkUpdated {
+        owner,
+        artwork: cover,
+    });
     assert!(session.machine().media().has_artwork());
     assert_eq!(
         session.machine().media().artwork_fingerprint(),
@@ -185,14 +190,19 @@ fn deep_dormant_retains_the_current_cover_and_a_real_source_clear_releases_it() 
         NotchSession::start(NotchConfig::default(), FakePlatform::new(vec![display()]));
     let cover = artwork(40);
     let fingerprint = cover.fingerprint;
-    session.dispatch(PlatformEvent::MediaPlaybackUpdated(track(
+    let first = track(
         "Midnight City",
         10.0,
         100.0,
         PlaybackState::Paused,
         Some("art-1"),
-    )));
-    session.dispatch(PlatformEvent::MediaArtworkUpdated(cover));
+    );
+    let owner = MediaIdentity::from_track(&first);
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(first));
+    session.dispatch(PlatformEvent::MediaArtworkUpdated {
+        owner,
+        artwork: cover,
+    });
     assert!(session.machine().media().has_artwork());
 
     // Deep Dormant trims the recent cache but keeps the current 126 KB cover.
@@ -497,14 +507,19 @@ fn disabling_browser_and_system_media_clears_the_selected_media_remote_card() {
     let mut session =
         NotchSession::start(NotchConfig::default(), FakePlatform::new(vec![display()]));
     let cover = artwork(140);
-    session.dispatch(PlatformEvent::MediaPlaybackUpdated(track(
+    let first = track(
         "Midnight City",
         10.0,
         100.0,
         PlaybackState::Playing,
         Some("art-1"),
-    )));
-    session.dispatch(PlatformEvent::MediaArtworkUpdated(cover));
+    );
+    let owner = MediaIdentity::from_track(&first);
+    session.dispatch(PlatformEvent::MediaPlaybackUpdated(first));
+    session.dispatch(PlatformEvent::MediaArtworkUpdated {
+        owner,
+        artwork: cover,
+    });
     assert!(session.machine().media().track().is_some());
     assert!(session.machine().media().has_artwork());
     assert!(session.machine().is_media_active());
