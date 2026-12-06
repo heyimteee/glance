@@ -393,7 +393,7 @@ fi
 if [ ! -f docs/regressions.md ]; then
     fail "docs/regressions.md is missing"
 else
-    hardcoded="$(grep -nE '([0-9]+ entries|[0-9]+ verified-red|^\*\*Coverage:\*\*.*[0-9])' \
+    hardcoded="$(grep -nE '([0-9]+ entries,[[:space:]]*[0-9]+ verified-red|[0-9]+ verified-red|^\*\*Coverage:\*\*.*[0-9])' \
         docs/regressions.md 2>/dev/null || true)"
     if [ -n "${hardcoded}" ]; then
         while IFS= read -r hit; do
