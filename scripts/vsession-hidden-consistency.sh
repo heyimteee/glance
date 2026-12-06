@@ -40,8 +40,17 @@ capture() {
     sleep 1.5
     grep 'source=regions' "$D/app.log" | tail -1 |
         sed -E 's/.*(frame=.*regions=\[\[[^]]*\]\]).*/\1/' > "$TMP/$name.regions"
-    # Hover decisions are `hover.decision` events in the structured log (#90).
-    sed -nE 's/^.* code=hover\.decision //p' "$D/data/Logs/Glance.log" > "$TMP/$name.hover"
+    # Hover decisions are `hover.decision` events in the structured log (#90). Read the
+    # rotated file first so a long run's early decisions are included.
+    : > "$TMP/$name.hover"
+    for f in "$D/data/Logs/Glance.log.1" "$D/data/Logs/Glance.log"; do
+        [ -f "$f" ] || continue
+        sed -nE 's/^.* code=hover\.decision //p' "$f" >> "$TMP/$name.hover"
+    done
+    if ! grep -q 'decision=' "$TMP/$name.hover"; then
+        echo "fidelity $name: no hover decisions in the diagnostic log" >&2
+        exit 1
+    fi
     "$V" state > "$TMP/$name.state.json"
     python3 - "$TMP/$name.state.json" > "$TMP/$name.geometry" <<'PY'
 import json, sys

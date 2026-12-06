@@ -1076,15 +1076,15 @@ fn load_runtime_config() -> (Option<Arc<ConfigStore>>, AppConfig) {
             let loaded = store.load_or_default();
             if let ConfigLoadStatus::RecoveredFromCorrupt { reason } = loaded.status {
                 diag::event(Level::Warn, "config.recovered_default")
+                    .error(&reason)
                     .private("path", store.path().display().to_string())
-                    .field("reason", reason)
                     .emit();
             }
             (Some(Arc::new(store)), loaded.config)
         }
         Err(err) => {
             diag::event(Level::Error, "config.persistence_disabled")
-                .field("error", err)
+                .error(&err)
                 .emit();
             (None, AppConfig::default())
         }
@@ -1463,7 +1463,7 @@ fn load_runtime_shelf_store() -> Option<Arc<ShelfStore>> {
         Ok(store) => Some(Arc::new(store)),
         Err(err) => {
             diag::event(Level::Error, "shelf.persistence_disabled")
-                .field("error", err)
+                .error(&err)
                 .emit();
             None
         }
@@ -1487,7 +1487,7 @@ fn spawn_startup_shelf_loader(store: Arc<ShelfStore>, overlay: OverlayHandle<Not
         })
     {
         diag::event(Level::Error, "shelf.loader_spawn_failed")
-            .field("error", err)
+            .error(&err)
             .emit();
     }
 }
@@ -1951,7 +1951,7 @@ fn wire_overlay_command_sink(
                 && let Err(err) = store.save(&cfg)
             {
                 diag::event(Level::Error, "config.save_failed")
-                    .field("error", err)
+                    .error(&err)
                     .emit();
             }
             sync_open_settings_from_overlay(&cmd_overlay, &cmd_settings);
@@ -2185,6 +2185,12 @@ pub(crate) fn inject_edge_pointer_now(x: f32, y: f32) {
     }
 }
 
+/// Quit hook for the headless notch host, whose state type is not `()`.
+fn on_quit_headless(state: &mut NotchShellState, tx: &mut Tx) {
+    let _ = state;
+    on_quit(&mut (), tx);
+}
+
 fn on_quit(_state: &mut (), _tx: &mut Tx) {
     glance_macos::settings_window::close_active();
     #[cfg(target_os = "macos")]
@@ -2242,6 +2248,9 @@ fn on_quit(_state: &mut (), _tx: &mut Tx) {
             }
         });
     }
+    // The last event of the session; give the writer a bounded chance to reach the file.
+    diag::event(Level::Info, "app.exit").emit();
+    diag::flush(Duration::from_secs(1));
 }
 
 #[cfg(target_os = "macos")]
@@ -6080,6 +6089,18 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 out
             };
 
+            // release.toml is the single authority (ADR 0006); it is compiled into this binary
+            // by glance-core. A final run may not be talked out of a ceiling by the environment.
+            let ceilings = glance_core::ceilings::COMMITTED;
+            let final_run =
+                GateMode::from_env_value(std::env::var("GLANCE_GATE_MODE").ok().as_deref())
+                    == GateMode::Final;
+            let memory_ceilings = glance_core::ceilings::settings_memory_for_run(
+                final_run,
+                std::env::var("GLANCE_GATE_OPEN_MB").ok().as_deref(),
+                std::env::var("GLANCE_GATE_CLOSE_MB").ok().as_deref(),
+            );
+
             std::thread::sleep(Duration::from_secs(6));
             let fast = std::env::var_os("GLANCE_GATE_FAST").is_some();
             let wait_secs = |secs: u64| if fast { secs.min(2) } else { secs };
@@ -6511,17 +6532,26 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 let commit = frame_at.saturating_sub(send_end);
                 // USER-ACCEPTED EXCEPTION (v1.3.3 review P2-6): the first Media switch is the
                 // window's first non-General unhide (compositor + first-click dispatch), ~1-2
-                // frames. The user accepted 17 ms / 1 dropped frame for tab 1; do not tighten
-                // that ceiling. Everything else keeps the 9 ms ceilings.
+                // frames. The user accepted 17 ms / 1 dropped frame for tab 1 and that ceiling
+                // lives in release.toml; do not tighten it here. Everything else keeps the
+                // standard switch budget from the same file.
                 // REG-147: see docs/regressions.md
-                let (commit_limit, _visible_limit, _dropped_limit) = if tab == 1 {
-                    (10u64, 17u64, 1u64)
+                let (commit_limit, visible_limit, dropped_limit) = if tab == 1 {
+                    (
+                        ceilings.settings_first_switch_commit_ms,
+                        ceilings.settings_first_switch_ms,
+                        ceilings.settings_first_switch_drops,
+                    )
                 } else {
-                    (9u64, 9u64, 0u64)
+                    (
+                        ceilings.standard_switch_commit_ms,
+                        ceilings.standard_switch_ms,
+                        ceilings.standard_switch_drops,
+                    )
                 };
                 if tab == 1 {
                     log(format!(
-                        "GATE accepted=target2_media_first_switch visible_ms={visible} commit_ms={commit} dropped_frames={} ceilings=17/1",
+                        "GATE accepted=target2_media_first_switch visible_ms={visible} commit_ms={commit} dropped_frames={} ceilings={visible_limit}/{dropped_limit}",
                         stats.frame_gaps
                     ));
                 }
@@ -6893,9 +6923,17 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             }
             for (tab, visible, dropped, max_drop, main_block) in &switches {
                 let (_, visible_limit, dropped_limit) = if *tab == 1 {
-                    (10u64, 17u64, 1u64)
+                    (
+                        ceilings.settings_first_switch_commit_ms,
+                        ceilings.settings_first_switch_ms,
+                        ceilings.settings_first_switch_drops,
+                    )
                 } else {
-                    (9u64, 9u64, 0u64)
+                    (
+                        ceilings.standard_switch_commit_ms,
+                        ceilings.standard_switch_ms,
+                        ceilings.standard_switch_drops,
+                    )
                 };
                 if *visible > visible_limit {
                     failures.push(format!(
@@ -6913,18 +6951,24 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                     ));
                 }
             }
-            // Preview is a window-server CA animation commit. The user-approved ceiling is
-            // 18 ms visible and 3 dropped frames. Re-check on a quiet machine during final
-            // certification.
+            // Preview is a window-server CA animation commit. Its ceiling lives in
+            // release.toml; re-check on a quiet machine during final certification.
             if preview_enabled {
                 log(format!(
-                    "GATE accepted=preview_ca_commit visible_ms={toggle_visible} gaps={} max_gap_ms={} ceiling_ms=18 ceiling_gaps=3",
-                    toggle_stats.frame_gaps, toggle_stats.max_frame_gap_ms
+                    "GATE accepted=preview_ca_commit visible_ms={toggle_visible} gaps={} max_gap_ms={} ceiling_ms={} ceiling_gaps={}",
+                    toggle_stats.frame_gaps,
+                    toggle_stats.max_frame_gap_ms,
+                    ceilings.settings_preview_ms,
+                    ceilings.settings_preview_drops
                 ));
-                if toggle_visible > 18 || toggle_stats.frame_gaps > 3 {
+                if toggle_visible > ceilings.settings_preview_ms
+                    || toggle_stats.frame_gaps > ceilings.settings_preview_drops
+                {
                     failures.push(format!(
-                        "target2 preview visible_ms={toggle_visible} gaps={} ceilings=18/3",
-                        toggle_stats.frame_gaps
+                        "target2 preview visible_ms={toggle_visible} gaps={} ceilings={}/{}",
+                        toggle_stats.frame_gaps,
+                        ceilings.settings_preview_ms,
+                        ceilings.settings_preview_drops
                     ));
                 }
             }
@@ -6949,9 +6993,10 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             // settles, every pane switch, the live Memory pane, close, and warm cycles.
             // `open_first_graphics_mb` is the one-time first-frame peak (reported, not gated).
             for (tag, mb) in &graphics_checks {
-                if *mb > 2.0 {
+                if *mb > ceilings.settings_graphics_mb {
                     failures.push(format!(
-                        "target7 graphics tag={tag} mb={mb:.2} ceiling=2.00"
+                        "target7 graphics tag={tag} mb={mb:.2} ceiling={:.2}",
+                        ceilings.settings_graphics_mb
                     ));
                 }
             }
@@ -6969,21 +7014,22 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             // SwiftUI / CoreUI caches in any app on macOS 27 (measured with an empty window
             // and a plain Swift probe); that is the platform floor, not Glance state. The
             // settled open ceiling covers the retained panes; the graphics ceiling is the
-            // residual Core Animation pool (a Rune device would be ~50 MB).
-            let ceiling = std::env::var("GLANCE_GATE_OPEN_MB")
-                .ok()
-                .and_then(|value| value.parse::<f64>().ok())
-                .unwrap_or(28.0);
-            let close_ceiling = std::env::var("GLANCE_GATE_CLOSE_MB")
-                .ok()
-                .and_then(|value| value.parse::<f64>().ok())
-                .unwrap_or(24.4);
+            // residual Core Animation pool (a Rune device would be ~50 MB). Both come from
+            // release.toml; a final run refuses to read them from the environment.
+            let (ceiling, close_ceiling) = match &memory_ceilings {
+                Ok(memory) => (memory.open_mb, memory.closed_mb),
+                Err(error) => {
+                    failures.push(format!("target7 {error}"));
+                    (ceilings.settings_open_mb, ceilings.settings_closed_mb)
+                }
+            };
             if open_mb > ceiling {
                 failures.push(format!("target7 open_mb={open_mb:.2} ceiling={ceiling:.2}"));
             }
-            if open_graphics_mb > 2.0 {
+            if open_graphics_mb > ceilings.settings_graphics_mb {
                 failures.push(format!(
-                    "target7 open_graphics_mb={open_graphics_mb:.2} ceiling=2.00"
+                    "target7 open_graphics_mb={open_graphics_mb:.2} ceiling={:.2}",
+                    ceilings.settings_graphics_mb
                 ));
             }
             if after_mb > close_ceiling {
@@ -7241,16 +7287,26 @@ fn main() {
     // The app's one structured diagnostic log. It lives under the resolved data root, so
     // harnesses and dev bundles can never write into the user's log. Personal values (song
     // titles, file names) are hashed unless the user opts in with GLANCE_DIAG_REVEAL_PRIVATE=1.
-    if let Ok(root) = glance_core::data_root::DataRoot::resolve() {
-        let mut config = glance_core::diag::Config::new(root.log_file("Glance.log"));
-        config.reveal_private =
-            std::env::var_os("GLANCE_DIAG_REVEAL_PRIVATE").is_some_and(|value| value == "1");
-        if glance_core::diag::start(config) {
-            glance_core::diag::install_panic_hook();
-            glance_core::diag::event(glance_core::diag::Level::Info, "app.start")
-                .field("version", env!("CARGO_PKG_VERSION"))
-                .field("harness", harness_name().as_deref().unwrap_or("none"))
-                .emit();
+    match glance_core::data_root::DataRoot::resolve() {
+        Ok(root) => {
+            let mut config = glance_core::diag::Config::new(root.log_file("Glance.log"));
+            config.reveal_private =
+                std::env::var_os("GLANCE_DIAG_REVEAL_PRIVATE").is_some_and(|value| value == "1");
+            if glance_core::diag::start(config) {
+                glance_core::diag::install_panic_hook();
+                glance_core::diag::event(glance_core::diag::Level::Info, "app.start")
+                    .field("version", env!("CARGO_PKG_VERSION"))
+                    .field("pid", std::process::id())
+                    .field("bundle", root.bundle_id().unwrap_or("unbundled"))
+                    .field("harness", harness_name().as_deref().unwrap_or("none"))
+                    .private("data_root", root.root().display().to_string())
+                    .emit();
+            } else {
+                eprintln!("glance: diagnostic log unavailable; continuing without file logging");
+            }
+        }
+        Err(_) => {
+            eprintln!("glance: diagnostic log unavailable; the data root cannot be resolved");
         }
     }
     if harness_active("release-gate") && std::env::var_os("GLANCE_RELEASE_GATE").is_some() {
@@ -7262,7 +7318,8 @@ fn main() {
             let app = App::new(notch_app_spec())
                 .accessory()
                 .gpu_backend(GpuBackend::Metal)
-                .windowless();
+                .windowless()
+                .on_quit(on_quit_headless);
             let notch_spec: AnyWindowSpec = WindowSpec::from_app("notch", app)
                 .options(WindowOptions {
                     transparent: true,

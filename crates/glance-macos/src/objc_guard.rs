@@ -12,8 +12,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 pub fn guarded<R>(label: &'static str, fallback: R, body: impl FnOnce() -> R) -> R {
     match catch_unwind(AssertUnwindSafe(body)) {
         Ok(value) => value,
-        Err(payload) => {
-            log_panic(label, &payload);
+        Err(_) => {
+            log_panic(label);
             fallback
         }
     }
@@ -24,16 +24,11 @@ pub fn guarded_void(label: &'static str, body: impl FnOnce()) {
     guarded(label, (), body);
 }
 
-fn log_panic(label: &str, payload: &Box<dyn std::any::Any + Send>) {
-    let message = payload
-        .downcast_ref::<&str>()
-        .map(|message| (*message).to_string())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| String::from("<non-string panic payload>"));
-    // The panic hook has already logged the message and location; this records containment.
+fn log_panic(label: &str) {
+    // The panic hook already logged the message (hashed) and location; this records only
+    // which AppKit callback contained it.
     glance_core::diag::event(glance_core::diag::Level::Error, "ffi.panic_contained")
         .field("callback", label)
-        .field("message", message)
         .emit();
     crate::settings_window::note_contained_panic();
 }

@@ -297,12 +297,20 @@ env GLANCE_GATE_APP="$FIXED" GLANCE_GATE_OUT="$OUT/settings-visible.log" \
     --idle-floor "$IDLE_FLOOR_SEC" \
     > "$OUT/settings-visible.txt" 2>&1 || VISIBLE_GATE_RC=$?
 if [ "$VISIBLE_GATE_RC" -ne 0 ]; then
-    if ! python3 - "$OUT/settings-visible.log" <<'PY'
+    if ! python3 - "$OUT/settings-visible.log" "$ROOT" <<'PY'
 import re, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[2]) / "scripts"))
+import release_ceilings
 text = open(sys.argv[1], errors="ignore").read()
+ceilings = release_ceilings.load(sys.argv[2])
 open_mb = re.search(r"^GATE memory_open_mb=([\d.]+)", text, re.M)
 after_mb = re.search(r"^GATE close10_mb=([\d.]+)", text, re.M)
-ok = open_mb and after_mb and float(open_mb.group(1)) <= 28.0 and float(after_mb.group(1)) <= 24.4
+ok = (
+    open_mb and after_mb
+    and float(open_mb.group(1)) <= ceilings["settings.memory.open_mb"]
+    and float(after_mb.group(1)) <= ceilings["settings.memory.closed_mb"]
+)
 raise SystemExit(0 if ok else 1)
 PY
     then
@@ -324,15 +332,19 @@ if [ "$COMPARE_RC" -ne 0 ] && [ "$COMPARE_RC" -ne 75 ]; then
     # REG-187: hidden memory is inflated by the below-wallpaper band; the visible run is the
     # authority. Continue when every compare failure is one of the deferred memory rows and the
     # visible memory itself is within the certified ceilings.
-    if python3 - "$OUT/settings-compare.json" <<'PY'
+    if python3 - "$OUT/settings-compare.json" "$ROOT" <<'PY'
 import json, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[2]) / "scripts"))
+import release_ceilings
 data = json.load(open(sys.argv[1]))
+ceilings = release_ceilings.load(sys.argv[2])
 memory = {"open_mb", "after_mb", "close10_mb"}
 visible = data.get("visible") or {}
 ok = (
-    float(visible.get("open_mb", 99)) <= 28.0
-    and float(visible.get("after_mb", 99)) <= 24.4
-    and float(visible.get("close10_mb", 99)) <= 24.4
+    float(visible.get("open_mb", 99)) <= ceilings["settings.memory.open_mb"]
+    and float(visible.get("after_mb", 99)) <= ceilings["settings.memory.closed_mb"]
+    and float(visible.get("close10_mb", 99)) <= ceilings["settings.memory.closed_mb"]
 )
 raise SystemExit(0 if set(data.get("failures") or []) <= memory and ok else 1)
 PY

@@ -3,8 +3,12 @@
 //! process-wide state, so this binary owns it.
 
 use std::fs;
-use std::time::Duration;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
+use glance_core::calendar::{CalendarAuthStatus, CalendarWeekRequest};
+use glance_core::calendar_worker::{CalendarBackend, CalendarService, EventSink};
 use glance_core::diag::{self, Config};
 use glance_core::display::{DisplayGeometry, Rect};
 use glance_core::machine::{NotchConfig, NotchSession};
@@ -48,6 +52,28 @@ fn playing_track(title: &str) -> MediaTrack {
     }
 }
 
+struct DiagCalendarBackend;
+
+impl CalendarBackend for DiagCalendarBackend {
+    type Store = ();
+
+    fn authorization_status(&self) -> CalendarAuthStatus {
+        CalendarAuthStatus::Authorized
+    }
+
+    fn create_store(&mut self) {}
+
+    fn request_events_access(&mut self, _store: &()) {}
+
+    fn request_reminders_access(&mut self, _store: &()) {}
+
+    fn fetch_week(&mut self, _store: &(), _week: CalendarWeekRequest) {}
+
+    fn set_reminder_completed(&mut self, _store: &(), _id: &str, _completed: bool) -> bool {
+        true
+    }
+}
+
 #[test]
 fn settings_and_media_transitions_are_logged_with_codes_and_no_song_titles() {
     let dir = std::env::temp_dir().join(format!("glance-core-diag-events-{}", std::process::id()));
@@ -76,6 +102,10 @@ fn settings_and_media_transitions_are_logged_with_codes_and_no_song_titles() {
         .find(|line| line.contains(" code=media.selection ") && line.contains("state=Playing"))
         .unwrap_or_else(|| panic!("no media selection line:\n{log}"));
     assert!(selection.contains(" title=h:"), "{selection}");
+    assert!(
+        selection.contains(" source=Spotify"),
+        "the public source label is a plain token: {selection}"
+    );
     let open = log
         .find(" code=settings.open ")
         .expect("settings.open logged");
@@ -83,6 +113,55 @@ fn settings_and_media_transitions_are_logged_with_codes_and_no_song_titles() {
         .find(" code=settings.close ")
         .expect("settings.close logged");
     assert!(open < close, "open is logged before close");
+
+    // Calendar events at the domain seam. The worker runs on its own thread, so wait for its
+    // fetch evidence before flushing.
+    let sink: EventSink = Arc::new(|_event: PlatformEvent| {});
+    let mut calendar = CalendarService::new(
+        sink,
+        Arc::new(|| CalendarAuthStatus::Authorized),
+        true,
+        |_tx| DiagCalendarBackend,
+    );
+    calendar.init();
+    calendar.refresh(CalendarWeekRequest::Today);
+    calendar.set_reminder_completed("reminder-private-id".to_owned(), true);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let log = fs::read_to_string(&path).unwrap_or_default();
+        if log.contains(" code=calendar.fetch ") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "calendar.fetch never logged:\n{log}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    calendar.shutdown();
+    assert!(diag::flush(Duration::from_secs(2)));
+
+    let log = fs::read_to_string(&path).expect("read log");
+    assert!(
+        log.lines()
+            .any(|line| line.contains(" code=calendar.auth_published ")),
+        "calendar.auth_published has its code:\n{log}"
+    );
+    assert!(
+        log.lines()
+            .any(|line| line.contains(" code=calendar.fetch ") && line.contains(" week=Today")),
+        "calendar.fetch has its code and fields:\n{log}"
+    );
+    assert!(
+        log.lines().any(|line| line.contains(" code=calendar.send ")
+            && line.contains(" message=set_reminder_completed ")
+            && line.contains(" id=h:")),
+        "the reminder id is hashed in calendar.send:\n{log}"
+    );
+    assert!(
+        !log.contains("reminder-private-id"),
+        "the reminder id never appears in clear:\n{log}"
+    );
 
     fs::remove_dir_all(&dir).ok();
 }
