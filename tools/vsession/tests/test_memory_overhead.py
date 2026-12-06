@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Behavioural tests for the paired hidden-memory measurement (REG-198).
+"""Behavioural tests for the paired hidden-memory measurement (REG-T109-1).
 
 The tool reports a measurement, never a certification: it needs at least two hidden runs of
 the same build and, when a same-build visible log is supplied, reports the measured offset.
 Without a visible reference the offset is explicitly unavailable, not zero.
 """
-# REG-198: see docs/regressions.md
+# REG-T109-1: see docs/regressions.md
 import json
 import subprocess
 import sys

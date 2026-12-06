@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Compare the visible and hidden Settings gate on the same build.
 
-The visible run is the reference; the hidden run must stay within a small overhead envelope and
-still be inside the user-approved ceilings. A contended hidden run is reported with its load
-flag instead of being treated as a product regression.
+The visible run is the reference and the only memory certifier. Timing is compared with a
+budget; hidden memory is reported as a deferred measurement with its measured offset and is
+never compared against an arbitrary allowance (ADR 0006 section 5). A contended hidden run is
+reported with its load flag instead of being treated as a product regression.
 """
 import argparse
 import json
@@ -63,10 +64,10 @@ def main() -> int:
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
 
-    visible = metrics(_read(args.visible))
-    hidden = metrics(_read(args.hidden))
     visible_text = _read(args.visible)
     hidden_text = _read(args.hidden)
+    visible = metrics(visible_text)
+    hidden = metrics(hidden_text)
     memory = vsession_memory_tier.describe_hidden_memory(hidden_text, visible_text)
     load = _load_summary(args.hidden_load)
     flagged = False
@@ -76,7 +77,14 @@ def main() -> int:
         except ValueError:
             flagged = False
 
-    required = ("open_ms", "first_frame_ms", "tab1_visible_ms", "preview_visible_ms", "open_mb")
+    required = (
+        "open_ms",
+        "first_frame_ms",
+        "tab1_visible_ms",
+        "preview_visible_ms",
+        "open_mb",
+        "close10_mb",
+    )
     missing = [key for key in required if key not in visible or key not in hidden]
     if missing:
         print(f"SETTINGS_COMPARE FAIL missing={missing}")

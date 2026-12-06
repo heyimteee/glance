@@ -831,7 +831,7 @@ else
   if [[ "${HIDDEN}" -eq 1 ]]; then
     echo "GATE_MEMORY certified=none tier=hidden deferred=visible evidence-only=true"
   else
-    echo "GATE_MEMORY certified=none tier=visible evidence-only=true deferred=visible"
+    echo "GATE_MEMORY certified=none tier=visible evidence-only=true"
   fi
 fi
 

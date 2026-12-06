@@ -10,8 +10,10 @@ are no default-pass flags. `check` re-hashes and re-parses the stored copies, an
 stale environment, a changed tool binary, a changed protocol, failed result, missing evidence
 or tampered file. It also stores the approved ceilings from `release.toml` (ADR 0006) and
 their digest; a changed ceiling refuses the record with the changed key, so `--final`
-cannot verify evidence measured against different limits. A legacy app-bound record is
-refused and must be re-recorded with
+cannot verify evidence measured against different limits. Memory is stored as one contract:
+the visible `settings-visible.log` certifies, the hidden measurement stays
+`deferred-to-visible` with its measured offset, and `check` prints which tier certified.
+A legacy app-bound record is refused and must be re-recorded with
 `scripts/vsession-away-bundle.sh --user-approved-away <token>`.
 """
 import argparse
@@ -610,7 +612,7 @@ def _missing_record(root, key, path):
         if record.get("schema") != SCHEMA:
             print(
                 f"calibration required: record {name} schema {record.get('schema')!r} "
-                f"predates the ceilings binding (need {SCHEMA})",
+                f"predates the current record shape (need {SCHEMA})",
                 file=sys.stderr,
             )
         else:

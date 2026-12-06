@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# REG-198: see docs/regressions.md
+# REG-T109-1: see docs/regressions.md
 # Hidden memory is measured and deferred; only the visible tier certifies it (ADR 0006).
 set -euo pipefail
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Behavioural tests for the honest memory tier (REG-198).
+"""Behavioural tests for the honest memory tier (REG-T109-1).
 
 Hidden runs measure memory; only the visible tier certifies it (ADR 0006 section 5). A hidden
 memory failure is deferred: the line and the number stay in the evidence, but it is never
 reported as a pass and never silently dropped.
 """
-# REG-198: see docs/regressions.md
+# REG-T109-1: see docs/regressions.md
 import json
 import subprocess
 import sys

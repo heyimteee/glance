@@ -48,7 +48,7 @@ class LoadClassifyTest(unittest.TestCase):
         self.assertFalse(out["passed"])
 
     def test_memory_failure_is_deferred_not_failed_even_under_load(self):
-        # REG-198: the hidden tier measures memory; only the visible tier certifies it. Under
+        # REG-T109-1: the hidden tier measures memory; only the visible tier certifies it. Under
         # sustained load the timing is still inconclusive, but memory is never the failure.
         gate = "GATE fail=target7 open_mb=42.00 ceiling=28.00\nGATE done\n"
         result, out = run(gate, load())

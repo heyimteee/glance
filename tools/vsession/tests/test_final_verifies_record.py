@@ -80,7 +80,7 @@ class FinalVerifiesRecordTest(unittest.TestCase):
             self.assertIn("away", output.stdout.lower())
 
     def test_gate_output_states_which_tier_certified_memory(self):
-        # REG-198: hidden memory is deferred; the visible record certifies it.
+        # REG-T109-1: hidden memory is deferred; the visible record certifies it.
         with tempfile.TemporaryDirectory() as tmp:
             root = valid_record(Path(tmp))
             output = check(root)

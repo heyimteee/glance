@@ -77,6 +77,11 @@ ceiling (13-F6, 13-F7, 10-F2, 11-F4, 11-F21).
   fails if the Media 17/1 and Preview 18/3 values are edited without this ADR.
 - `tools/vsession/tests/test_final_verifies_record.py` proves `--final` verifies the record
   without an away run and refuses an environment ceiling (REG-197).
+- `tools/vsession/tests/test_memory_tier.sh` proves a hidden memory failure stays in the
+  evidence as deferred, is never reported as `memory_passed`, and that a >10 MB hidden delta
+  does not pass or fail the comparison; `scripts/vsession-memory-overhead.py` records the
+  paired hidden spread and, with a same-build visible log, the measured offset
+  (`tools/vsession/docs/HIDDEN-MEMORY.md`).
 - `reg_147` and `reg_187` keep the exception and hidden-memory rules honest until the new gate
   replaces them.
 - A stale ceiling in README/CHANGELOG is a `check-docs.sh` failure once that script lands.

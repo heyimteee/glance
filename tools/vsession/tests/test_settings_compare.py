@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Behavioural tests for the hidden-vs-visible Settings comparison (REG-198).
+"""Behavioural tests for the hidden-vs-visible Settings comparison (REG-T109-1).
 
 The visible run certifies memory; the hidden measurement is reported with its offset and is
 never compared against a +10 MB allowance or counted as a pass (ADR 0006 section 5).
 """
-# REG-198: see docs/regressions.md
+# REG-T109-1: see docs/regressions.md
 import json
 import subprocess
 import sys

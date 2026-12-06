@@ -144,6 +144,8 @@ if [[ "$HIDDEN" -eq 1 ]]; then
     fi
     echo
     grep -E "GATE (PASS|FAIL|fail=|LOAD|frontmost|open_ms|switch |toggle |idle |memory_open|close[0-9]+_mb|graphics_max_mb)" "$OUT" | tail -40 || true
+    DEFERRED=$(python3 -c 'import json,sys; print(len((json.load(open(sys.argv[1])).get("memory_deferred") or [])))' "$TMP/summary.json" 2>/dev/null || echo "?")
+    echo "GATE_MEMORY certified=none tier=hidden deferred=visible memory_deferred=${DEFERRED} (hidden measures memory; only the visible tier certifies)"
     rm -rf "$TMP"
     exit "$RC"
 fi
@@ -245,6 +247,7 @@ open -W -n --env "GLANCE_DATA_DIR=${GLANCE_DATA_DIR}" \
 echo
 cat "${OUT}" 2>/dev/null || true
 echo
+echo "GATE_MEMORY certified=visible tier=visible (the visible Settings gate is the memory certifier; release.toml ceilings apply)"
 [ "$PEER_PID" -gt 0 ] && kill "$PEER_PID" 2>/dev/null || true
 if grep -q "^GATE PASS" "${OUT}" 2>/dev/null; then
     echo "gate-settings: PASS"
