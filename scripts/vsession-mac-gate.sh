@@ -1,4 +1,5 @@
 #!/bin/sh
+# REG-T148-1: see docs/regressions.md
 # Virtual-session Mac gate (#85). Hidden mode only; test builds only.
 #
 # REG-155: cooperative activation refusal was a blind spot of the first virtual-session evidence.

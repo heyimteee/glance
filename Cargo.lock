@@ -742,6 +742,7 @@ dependencies = [
  "objc2-quick-look-thumbnailing",
  "procwatch",
  "rune-core",
+ "serde_json",
 ]
 
 [[package]]

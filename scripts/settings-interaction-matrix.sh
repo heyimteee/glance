@@ -1,12 +1,14 @@
 #!/bin/sh
+# REG-T148-1: see docs/regressions.md
 # The real Settings interaction matrix (09-F3), hidden tier only.
 #
 # #148: this script runs `settings_interaction_live --scenario all` *inside the virtual session*:
 # it injects tools/vsession/dylib (below-wallpaper window level, virtual focus) and points the
 # binary at a temporary HOME/data root. The test refuses to open a window without that dylib, and
 # its hidden-gate guard samples the real WindowServer frontmost app and on-screen window list
-# before, during and after every step. A test-owned on-screen window or any activation of the
-# test process fails the run; the guard is also mutation-proven by the recorded red fixtures in
+# before, during and after every step. A test window outside the below-wallpaper band, any
+# activation of the test process, or any `visible_before_fix` entry in the dylib log fails the
+# run; the guard is also mutation-proven by the recorded red fixtures in
 # crates/glance-core/tests/hidden_gate.rs.
 #
 # Every deterministic scenario runs in its own process, and any failure fails this script. The
@@ -111,6 +113,7 @@ fi
 python3 - "$VP_LOG" <<'PY'
 import json, sys
 installed = None
+visible_before_fix = 0
 for line in open(sys.argv[1], encoding="utf-8"):
     try: event = json.loads(line)
     except ValueError: continue
@@ -118,8 +121,12 @@ for line in open(sys.argv[1], encoding="utf-8"):
         installed = event
     if event.get("event") == "install_abort":
         raise SystemExit(f"dylib refused to install: {event}")
+    if event.get("event") == "hide_fix" and event.get("visible_before_fix"):
+        visible_before_fix += 1
 if not installed or not installed.get("hidden") or not installed.get("hidden_hooks_ok"):
     raise SystemExit(f"dylib did not install hidden hooks: {installed}")
+if visible_before_fix:
+    raise SystemExit(f"dylib hid {visible_before_fix} window(s) only after they were visible")
 PY
 
 echo "settings matrix: PASS (hidden; scenarios=$SCENARIO out=$OUT)"

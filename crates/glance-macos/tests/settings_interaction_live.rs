@@ -9,7 +9,8 @@
 //! front app frontmost. The binary refuses to open a window when that dylib is not installed, so
 //! the default `--scenario all` cannot run on the user's screen by accident. A hidden run also
 //! samples the real WindowServer window list and frontmost app before, during and after every
-//! step and fails if the test process becomes frontmost or owns an on-screen window.
+//! step and fails if the test process becomes frontmost or owns a test window outside the
+//! session's below-wallpaper band. It also fails if the dylib log shows `visible_before_fix`.
 //!
 //! `--scenario pixels` and `--scenario sidebar-live` are explicit **visible-tier** runs because
 //! they move the window onto the display and capture screen pixels; they require
@@ -30,7 +31,8 @@ fn main() {
     use glance_core::display::{DisplayGeometry, Rect};
     use glance_core::focus::FrontmostApp;
     use glance_core::hidden_gate::{
-        HiddenGate, HiddenGatePhase, HiddenGateReport, HiddenGateSnapshot, OnScreenWindow,
+        HiddenBand, HiddenGate, HiddenGatePhase, HiddenGateReport, HiddenGateSnapshot,
+        OnScreenWindow,
     };
     use glance_core::machine::NotchPhase;
     use glance_core::media_adapter::MediaHelperInfo;
@@ -199,28 +201,33 @@ fn main() {
         }
     }
 
-    /// Pre-window safety gate: hidden mode must also have a fitting below-wallpaper band. This
-    /// runs before the Settings window exists, so a broken session is refused instead of shown.
-    fn hidden_band_fits() -> bool {
+    /// Pre-window safety gate: hidden mode must have a fitting below-wallpaper band. This runs
+    /// before the Settings window exists, so a broken session is refused instead of shown. The
+    /// returned band is the guard's definition of "hidden": `base <= layer < lowest_wallpaper`.
+    fn hidden_band() -> Option<HiddenBand> {
         let name = std::ffi::CString::new("vp_hidden_band_fits").expect("symbol name");
-        // SAFETY: The dylib exports `BOOL vp_hidden_band_fits(int *, int *)`; both outputs may be
-        // null. Without the symbol the process is not a hidden session.
-        unsafe {
+        let mut base = 0;
+        let mut lowest = 0;
+        // SAFETY: The dylib exports `BOOL vp_hidden_band_fits(int *, int *)`; both pointers are
+        // valid for the call. Without the symbol the process is not a hidden session.
+        let fits = unsafe {
             let symbol = libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr());
             if symbol.is_null() {
-                return false;
+                return None;
             }
             let fits: unsafe extern "C" fn(*mut i32, *mut i32) -> i8 = std::mem::transmute(symbol);
-            fits(std::ptr::null_mut(), std::ptr::null_mut()) != 0
-        }
+            fits(&mut base, &mut lowest) != 0
+        };
+        (fits && base < lowest).then_some(HiddenBand::new(base, lowest))
     }
 
     /// The real WindowServer projection: the frontmost app and every on-screen window. A
-    /// below-wallpaper test window is absent, exactly like the hidden gate requires.
+    /// below-wallpaper test window may still be listed; the guard decides by its layer.
     fn hidden_snapshot() -> HiddenGateSnapshot {
-        use objc2_core_foundation::{CFDictionary, CFIndex, CFNumber, CFString, CFType};
+        use objc2_core_foundation::{CFDictionary, CFIndex, CFNumber, CFString, CFType, CGRect};
         use objc2_core_graphics::{
-            CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID, kCGWindowNumber,
+            CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo, CGWindowListOption,
+            kCGNullWindowID, kCGWindowAlpha, kCGWindowBounds, kCGWindowLayer, kCGWindowNumber,
             kCGWindowOwnerPID,
         };
         use std::ptr::NonNull;
@@ -238,6 +245,9 @@ fn main() {
         }
         fn number(dict: &CFDictionary, key: &CFString) -> Option<i64> {
             value(dict, key)?.downcast_ref::<CFNumber>()?.as_i64()
+        }
+        fn real(dict: &CFDictionary, key: &CFString) -> Option<f64> {
+            value(dict, key)?.downcast_ref::<CFNumber>()?.as_f64()
         }
 
         let frontmost = NSWorkspace::sharedWorkspace()
@@ -264,7 +274,15 @@ fn main() {
                     continue;
                 };
                 // SAFETY: CoreGraphics exports these as immutable CFString keys.
-                let (owner_key, number_key) = unsafe { (kCGWindowOwnerPID, kCGWindowNumber) };
+                let (owner_key, number_key, layer_key, bounds_key, alpha_key) = unsafe {
+                    (
+                        kCGWindowOwnerPID,
+                        kCGWindowNumber,
+                        kCGWindowLayer,
+                        kCGWindowBounds,
+                        kCGWindowAlpha,
+                    )
+                };
                 let Some(pid) = number(dict, owner_key).and_then(|n| i32::try_from(n).ok()) else {
                     continue;
                 };
@@ -272,7 +290,30 @@ fn main() {
                 else {
                     continue;
                 };
-                windows.push(OnScreenWindow::new(window_id, pid));
+                let Some(layer) = number(dict, layer_key).and_then(|n| i32::try_from(n).ok())
+                else {
+                    continue;
+                };
+                let Some(bounds) =
+                    value(dict, bounds_key).and_then(|value| value.downcast_ref::<CFDictionary>())
+                else {
+                    continue;
+                };
+                let mut rect = CGRect::default();
+                // SAFETY: `bounds` is a CoreGraphics window bounds dictionary and `&mut rect`
+                // is a valid aligned pointer.
+                if !unsafe { CGRectMakeWithDictionaryRepresentation(Some(bounds), &mut rect) } {
+                    continue;
+                }
+                let alpha = real(dict, alpha_key).unwrap_or(1.0);
+                windows.push(OnScreenWindow::new(
+                    window_id,
+                    pid,
+                    layer,
+                    rect.size.width,
+                    rect.size.height,
+                    alpha,
+                ));
             }
         }
         HiddenGateSnapshot::new(frontmost, windows)
@@ -288,6 +329,10 @@ fn main() {
                 windows.push(OnScreenWindow::new(
                     771,
                     i32::try_from(std::process::id()).unwrap_or(i32::MAX),
+                    0,
+                    1100.0,
+                    760.0,
+                    1.0,
                 ));
                 HiddenGateSnapshot::new(snapshot.frontmost, windows)
             }
@@ -307,11 +352,12 @@ fn main() {
             const { std::cell::RefCell::new(None) };
     }
 
-    fn hidden_gate_start() {
+    fn hidden_gate_start(band: HiddenBand) {
         let snapshot = hidden_snapshot();
         HIDDEN_GATE.with(|slot| {
             *slot.borrow_mut() = Some(HiddenGate::new(
                 i32::try_from(std::process::id()).unwrap_or(i32::MAX),
+                band,
                 snapshot,
             ));
         });
@@ -332,17 +378,45 @@ fn main() {
         });
     }
 
+    /// The dylib records every level push that had to move a window out of the user-visible
+    /// area. A non-zero count means the window was shown before the session hid it, even if the
+    /// final sample looks hidden, so the gate must fail.
+    fn hidden_visible_before_fix() -> u64 {
+        let Ok(path) = std::env::var("GLANCE_VPOINTER_LOG") else {
+            return 0;
+        };
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return 0;
+        };
+        text.lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|event| event.get("event").and_then(|value| value.as_str()) == Some("hide_fix"))
+            .filter(|event| {
+                event
+                    .get("visible_before_fix")
+                    .and_then(|value| value.as_bool())
+                    == Some(true)
+            })
+            .count() as u64
+    }
+
     fn hidden_gate_finish(scenario: &str) -> Option<HiddenGateReport> {
         let after = hidden_snapshot_with_fixture();
         HIDDEN_GATE.with(|slot| {
             let gate = slot.borrow_mut().take()?;
             let report = gate.finish(after);
-            if !report.is_hidden() {
-                eprintln!("SETTINGS_MATRIX_HIDDEN_FAIL scenario={scenario} {report}");
-                panic!("hidden gate failed: {report}");
+            let visible_before_fix = hidden_visible_before_fix();
+            if !report.is_hidden() || visible_before_fix > 0 {
+                eprintln!(
+                    "SETTINGS_MATRIX_HIDDEN_FAIL scenario={scenario} \
+                     visible_before_fix={visible_before_fix} {report}"
+                );
+                panic!("hidden gate failed: visible_before_fix={visible_before_fix}: {report}");
             }
             eprintln!(
-                "SETTINGS_MATRIX_HIDDEN_PASS scenario={scenario} samples={} frontmost_changed={} windows_changed={}",
+                "SETTINGS_MATRIX_HIDDEN_PASS scenario={scenario} band={} samples={} \
+                 frontmost_changed={} windows_changed={} visible_before_fix=0",
+                report.band(),
                 report.samples(),
                 report.frontmost_changed(),
                 report.windows_changed()
@@ -833,7 +907,7 @@ fn main() {
 
     // #148: this binary opens a real Settings window. Without the virtual-session dylib that
     // window sits on the user's screen and synthetic clicks can activate the test process, so an
-    // unqualified run is refused before AppKit creates anything. The hidden matrix wrapper sets
+    // unqualified run is refused before the test creates a window. The hidden matrix wrapper sets
     // GLANCE_VHIDDEN=1 and injects the dylib; the visible pixel scenarios need explicit approval.
     let hidden = hidden_session_installed();
     let visible = std::env::var_os("GLANCE_SETTINGS_VISIBLE").is_some();
@@ -870,14 +944,14 @@ fn main() {
     if hidden {
         // Checked before the first window: hidden mode with no below-wallpaper band must refuse,
         // not fall back to a visible window.
-        if !hidden_band_fits() {
+        let Some(band) = hidden_band() else {
             eprintln!(
-                "settings interaction matrix: hidden mode has no wall-paper band below the \
+                "settings interaction matrix: hidden mode has no wallpaper band below the \
                  desktop; refusing to open a window"
             );
             std::process::exit(64);
-        }
-        hidden_gate_start();
+        };
+        hidden_gate_start(band);
     }
 
     let before = observe_focus_guard();
