@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """Compare the visible and hidden Settings gate on the same build.
 
-The visible run is the reference; the hidden run must stay within a small overhead envelope and
-still be inside the user-approved ceilings. A contended hidden run is reported with its load
-flag instead of being treated as a product regression.
+The visible run is the reference and the only memory certifier. Timing is compared with a
+budget; hidden memory is reported as a deferred measurement with its measured offset and is
+never compared against an arbitrary allowance (ADR 0006 section 5). A contended hidden run is
+reported with its load flag instead of being treated as a product regression.
 """
 import argparse
 import json
 import re
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import vsession_memory_tier  # noqa: E402
 
 
 def metrics(text):
@@ -59,8 +64,11 @@ def main() -> int:
     parser.add_argument("--out", default=None)
     args = parser.parse_args()
 
-    visible = metrics(_read(args.visible))
-    hidden = metrics(_read(args.hidden))
+    visible_text = _read(args.visible)
+    hidden_text = _read(args.hidden)
+    visible = metrics(visible_text)
+    hidden = metrics(hidden_text)
+    memory = vsession_memory_tier.describe_hidden_memory(hidden_text, visible_text)
     load = _load_summary(args.hidden_load)
     flagged = False
     if args.hidden_summary:
@@ -69,11 +77,18 @@ def main() -> int:
         except ValueError:
             flagged = False
 
-    required = ("open_ms", "first_frame_ms", "tab1_visible_ms", "preview_visible_ms", "open_mb")
+    required = (
+        "open_ms",
+        "first_frame_ms",
+        "tab1_visible_ms",
+        "preview_visible_ms",
+        "open_mb",
+        "close10_mb",
+    )
     missing = [key for key in required if key not in visible or key not in hidden]
     if missing:
         print(f"SETTINGS_COMPARE FAIL missing={missing}")
-        _write(args.out, {"passed": False, "missing": missing})
+        _write(args.out, {"passed": False, "missing": missing, "failures": []})
         return 1
 
     rows = []
@@ -100,22 +115,20 @@ def main() -> int:
         )
         if hidden["idle_cpu_max"] > visible["idle_cpu_max"] + 0.2:
             failures.append("idle_cpu_max")
-    for key in ("open_mb", "after_mb", "close10_mb"):
-        if key in visible and key in hidden:
-            rows.append((key, visible[key], hidden[key], hidden[key] - visible[key],
-                         visible[key] + 10.0))
-            if hidden[key] > visible[key] + 10.0:
-                failures.append(key)
+    # ADR 0006 section 5: hidden memory is a deferred measurement, not a comparison with a
+    # +10 MB allowance. The visible run certifies; `memory` keeps the hidden numbers and the
+    # measured offset as evidence.
 
     ab = _ab_evidence(args.ab_evidence)
     sustained = bool(load and load.get("sustained_busy"))
     if sustained and not (ab and ab.get("passed")):
         _write(args.out, {
             "passed": False, "inconclusive": True, "load_flagged": True,
-            "failures": failures, "rows": [], "load": load,
+            "failures": failures, "rows": [], "load": load, "memory": memory,
         })
         print(
-            f"SETTINGS_COMPARE INCONCLUSIVE sustained_load=true failures={len(failures)}"
+            f"SETTINGS_COMPARE INCONCLUSIVE sustained_load=true failures={len(failures)} "
+            "memory=deferred-to-visible"
         )
         return 75
     verdict = {
@@ -124,6 +137,7 @@ def main() -> int:
         "inconclusive": False,
         "ab_evidence": ab,
         "failures": failures,
+        "memory": memory,
         "visible": visible,
         "hidden": hidden,
         "rows": [
@@ -134,10 +148,19 @@ def main() -> int:
     _write(args.out, verdict)
     print(
         f"SETTINGS_COMPARE {'PASS' if not failures else 'FAIL'} "
-        f"load_flagged={str(flagged).lower()} rows={len(rows)} failures={len(failures)}"
+        f"load_flagged={str(flagged).lower()} rows={len(rows)} failures={len(failures)} "
+        "memory=deferred-to-visible"
     )
     for name, a, b, d, limit in rows:
         print(f"  {name:24} visible={a:<10} hidden={b:<10} delta={d:<10} limit={limit}")
+    if memory.get("overhead"):
+        overhead = memory["overhead"]
+        print(
+            f"  {'memory (deferred)':24} visible_open={memory['visible']['open_mb']:<6} "
+            f"hidden_open={memory['hidden']['open_mb']:<6} "
+            f"delta_open={overhead['open_mb']:+.2f} "
+            f"delta_closed={overhead['closed_mb']:+.2f}"
+        )
     if load:
         print(
             f"  hidden_load max_other_cpu_pct={load['max_other_cpu_pct']:.2f} "

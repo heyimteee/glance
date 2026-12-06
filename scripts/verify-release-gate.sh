@@ -562,7 +562,7 @@ for stage in warm_dormant deep_dormant compact_music compact_playing compact_mus
       ceiling=""
     fi
     if [[ "${HIDDEN}" -eq 1 ]]; then
-      echo "GATE_MEMORY deferred=visible stage=${stage} (hidden numbers are evidence only)"
+      echo "GATE_MEMORY deferred=visible certified=none tier=hidden stage=${stage} (hidden numbers are evidence only)"
     fi
     if [[ -n "${ceiling}" && -n "${fp_mb}" ]] && (( fp_mb > ceiling )); then
       echo "  CROSS-CHECK FAILED: ${stage} /usr/bin/footprint ${fp_mb} MB exceeds ${ceiling} MB" >&2
@@ -662,7 +662,7 @@ echo "GATE_CHURN_FAST_ADVISORY baseline_malloc_small_mb=${FAST_BASE_MALLOC} rest
 SETTLE_CONTRACT_FAILED=0
 for stage in compact_music expanded settings_open settings_open_warm; do
   if [[ "${HIDDEN}" -eq 1 ]]; then
-    echo "GATE_MEMORY deferred=visible settle_stage=${stage}"
+    echo "GATE_MEMORY deferred=visible certified=none tier=hidden settle_stage=${stage}"
     continue
   fi
   if ! grep -q "^GATE_SETTLE stage=${stage} .* settled=true" "${LOG_FILE}"; then
@@ -833,18 +833,24 @@ if [[ "${MODE}" == "final" && "${HIDDEN}" -eq 1 ]]; then
     echo "RELEASE GATE FAILED: missing hidden functional GATE_SUMMARY passed=true" >&2
     exit 1
   fi
-  echo "GATE_MEMORY certified=visible-calibration (hidden run is functional evidence)"
+  echo "GATE_MEMORY certified=visible-calibration certified_by=visible-record tier=visible deferred=hidden (the verified record's visible Settings log certifies memory; the hidden run is functional evidence)"
 elif [[ "${MODE}" == "final" ]]; then
   if ! grep -q "^GATE_SUMMARY passed=true certified=true mode=final " "${LOG_FILE}"; then
     echo ""
     echo "RELEASE GATE FAILED: missing final GATE_SUMMARY passed=true certified=true" >&2
     exit 1
   fi
+  echo "GATE_MEMORY certified=visible tier=visible source=this-run (the final visible Settings stages enforce release.toml)"
 else
   if ! grep -q "^GATE_SUMMARY passed=true certified=false mode=functional " "${LOG_FILE}"; then
     echo ""
     echo "RELEASE GATE FAILED: missing functional GATE_SUMMARY passed=true certified=false" >&2
     exit 1
+  fi
+  if [[ "${HIDDEN}" -eq 1 ]]; then
+    echo "GATE_MEMORY certified=none tier=hidden deferred=visible evidence-only=true"
+  else
+    echo "GATE_MEMORY certified=none tier=visible evidence-only=true"
   fi
 fi
 

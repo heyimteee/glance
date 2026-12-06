@@ -12,11 +12,16 @@ The record also stores the approved ceilings from `release.toml` (ADR 0006) and 
 `scripts/check-release.sh` compares that digest with the committed file, so a record measured
 against a different limit is refused with `ceilings changed: <key>` and must be re-recorded.
 
+Memory has one certifier: the visible `settings-visible.log` in this record. The hidden Settings
+log is kept as `memory.hidden`, explicitly `deferred-to-visible`, with the measured offset when
+both logs are present; `check` prints `MEMORY certified=visible tier=visible ... hidden=deferred
+... certified_hidden=false`. Method and paired measurements are in `docs/HIDDEN-MEMORY.md`.
+
 `scripts/verify-release-gate.sh --final` verifies the record and never runs the away bundle. A
 missing, stale, changed-ceiling or legacy-record failure prints `calibration required` and the
 reason. Re-recording is a separate, explicitly approved action:
 `scripts/verify-release-gate.sh --recalibrate --user-approved-away <token>` (which runs
 `scripts/vsession-away-bundle.sh`) during an away window. Records are local evidence for the
-machine that produced them and are not committed. A record written before the
-environment-bound key (schema 2) or before the ceilings binding (schema 3) is refused; re-record
-it once during an approved away window.
+machine that produced them and are not committed. A record written before the environment-bound
+key (schema 2), before the ceilings binding (schema 3) or before the memory-tier binding
+(schema 4) is refused; re-record it once during an approved away window.
