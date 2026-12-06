@@ -65,7 +65,8 @@ Do not restate a ceiling here: link to the ADR.
 - `crates/glance-e2e/tests/notch_e2e.rs` is the parity suite. Parity scenarios: **45** in that file.
 - `cargo test -p glance-core` runs on Linux. `glance-macos`, `glance-ui`, `glance-app` and the
   live/hidden/visible tiers need the reference Mac.
-- The release gate and its evidence are described in [docs/ci.md](ci.md) and the ADRs, not here.
+- The release gate and its evidence are described in [ADR 0010](adr/0010-harness-architecture.md)
+  and the release history; they are not restated here.
 
 ## Documentation sources
 
