@@ -450,9 +450,10 @@ apply semantics. A row is data; the view renders it.
 ### Settings Page Completeness
 
 The one check that a Settings page renders all of itself: every expected row present, non-zero,
-inside the page document and visible, and the document exactly as tall as its content. The
-product logs the geometry record and verdict (`settings.geometry`) at every open, page switch,
-resize, appearance change and close; the harness runs the same function on a typed snapshot.
+inside the page document and visible, the document exactly as tall as its content, and the active
+page's scroll filling the pane rectangle the window's layout intends. The product logs the
+geometry record and verdict (`settings.geometry`) at every open, page switch, resize, appearance
+change and close; the harness runs the same function on a typed snapshot.
 
 - **Code:** `SettingsGeometry`, `check` in `crates/glance-core/src/settings_geometry.rs`; the
   AppKit snapshot and event in `crates/glance-macos/src/settings_window/geometry.rs`.

@@ -20,6 +20,10 @@ pub const FRAME_TOLERANCE: f32 = 0.5;
 /// bug this check exists for) is far larger, so the containment test allows this optical inset.
 pub const EDGE_TOLERANCE: f32 = 4.0;
 
+/// The visible pane scroll must fill the pane rect within one point; the frame is copied once
+/// from the layout anchor, and a stale copy is tens of points off.
+pub const SCROLL_TOLERANCE: f32 = 1.0;
+
 /// One top-level block of a Settings page (header, section header, card or note).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettingsRowGeometry {
@@ -68,6 +72,10 @@ pub struct SettingsGeometry {
     pub detail: Rect,
     /// The active page's scroll view frame (detail coordinates).
     pub scroll: Rect,
+    /// The pane rectangle the window's own layout constraints compute for the active page
+    /// (detail coordinates). The visible scroll must fill it; a copied stale frame leaves a
+    /// blank band above or below the page.
+    pub expected_scroll: Rect,
     pub pages: Vec<SettingsPageGeometry>,
 }
 
@@ -90,6 +98,8 @@ pub enum GeometryViolationKind {
     Transparent,
     /// The document height disagrees with the content height.
     DocumentHeight,
+    /// The active page's scroll does not fill the pane rectangle the layout intends.
+    ScrollFrame,
 }
 
 impl GeometryViolationKind {
@@ -103,6 +113,7 @@ impl GeometryViolationKind {
             Self::Hidden => "hidden",
             Self::Transparent => "transparent",
             Self::DocumentHeight => "document-height",
+            Self::ScrollFrame => "scroll-frame",
         }
     }
 }
@@ -155,7 +166,40 @@ pub fn check(geometry: &SettingsGeometry) -> GeometryVerdict {
             check_active_page(page, &mut verdict);
         }
     }
+    check_active_scroll(geometry, &mut verdict);
     verdict
+}
+
+/// The active page's visible scroll must occupy exactly the pane rectangle the window's own
+/// constraints compute (the hidden placeholder scroll). The visible pane keeps a frame copied
+/// from that anchor at build time and never re-derives it, so a stale copy leaves the page
+/// shifted and short — the user's "about 40% cropped" report.
+fn check_active_scroll(geometry: &SettingsGeometry, verdict: &mut GeometryVerdict) {
+    let Some(page) = geometry
+        .pages
+        .iter()
+        .find(|page| page.tab == geometry.active)
+    else {
+        return;
+    };
+    let scroll = geometry.scroll;
+    let expected = geometry.expected_scroll;
+    let differs = (scroll.x - expected.x).abs() > SCROLL_TOLERANCE
+        || (scroll.y - expected.y).abs() > SCROLL_TOLERANCE
+        || (scroll.width - expected.width).abs() > SCROLL_TOLERANCE
+        || (scroll.height - expected.height).abs() > SCROLL_TOLERANCE;
+    if differs {
+        verdict.violations.push(GeometryViolation {
+            tab: page.tab,
+            row: None,
+            kind: GeometryViolationKind::ScrollFrame,
+            detail: format!(
+                "scroll={} expected={}",
+                rect_field(scroll),
+                rect_field(expected)
+            ),
+        });
+    }
 }
 
 impl SettingsGeometry {
@@ -179,6 +223,7 @@ impl SettingsGeometry {
             ("content", rect_field(self.content)),
             ("detail", rect_field(self.detail)),
             ("scroll", rect_field(self.scroll)),
+            ("scroll_expected", rect_field(self.expected_scroll)),
         ];
         for page in &self.pages {
             fields.push((

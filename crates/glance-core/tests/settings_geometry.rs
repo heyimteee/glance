@@ -6,8 +6,8 @@ use glance_core::settings_geometry::{
     GeometryViolationKind, SettingsGeometry, SettingsPageGeometry, SettingsRowGeometry, check,
 };
 
-/// The General page at the default 720x500 window, shaped like the certified build: a 450 pt
-/// document whose content is 559 pt inside a 448 pt clip.
+/// The General page at the default 720x500 window, shaped like the healthy certified build: a
+/// 450 pt document whose content is 559 pt inside a 444 pt clip starting 16 pt above the bottom.
 fn general_page() -> SettingsPageGeometry {
     let rows = [
         ("page-header", 0.0, 96.0),
@@ -25,7 +25,7 @@ fn general_page() -> SettingsPageGeometry {
         cards_laid_out: 7,
         document: Rect::new(0.0, 0.0, 450.0, 559.0),
         content_height: 559.0,
-        clip_height: 448.0,
+        clip_height: 444.0,
         rows: rows
             .iter()
             .map(|(id, y, height)| SettingsRowGeometry {
@@ -46,7 +46,8 @@ fn geometry() -> SettingsGeometry {
         window: Rect::new(0.0, 0.0, 720.0, 500.0),
         content: Rect::new(0.0, 0.0, 720.0, 500.0),
         detail: Rect::new(222.0, 0.0, 498.0, 500.0),
-        scroll: Rect::new(24.0, 8.0, 450.0, 448.0),
+        scroll: Rect::new(24.0, 16.0, 450.0, 444.0),
+        expected_scroll: Rect::new(24.0, 16.0, 450.0, 444.0),
         pages: vec![general_page()],
     }
 }
@@ -61,7 +62,46 @@ fn a_complete_general_page_passes() {
     );
 }
 
-// REG-199: see docs/regressions.md
+// REG-T91-1: see docs/regressions.md
+#[test]
+fn a_short_active_scroll_fails_the_verdict_and_names_the_page_and_both_rects() {
+    let mut geometry = geometry();
+    // The field values observed in a normal hidden-tier open: the active scroll was copied at
+    // y=175 with height 285 instead of the pane rect y=16 with height 444.
+    geometry.scroll = Rect::new(24.0, 175.0, 450.0, 285.0);
+    let verdict = check(&geometry);
+    assert_eq!(verdict.summary(), "scroll-frame");
+    assert_eq!(verdict.violations[0].tab, SettingsTab::General);
+    assert_eq!(verdict.violations[0].row, None);
+    let detail = &verdict.violations[0].detail;
+    assert!(
+        detail.contains("scroll=24.0,175.0 450.0x285.0"),
+        "detail names the measured scroll: {detail}"
+    );
+    assert!(
+        detail.contains("expected=24.0,16.0 450.0x444.0"),
+        "detail names the pane rect: {detail}"
+    );
+}
+
+// REG-T91-1: see docs/regressions.md
+#[test]
+fn a_scroll_within_one_point_of_the_pane_rect_passes() {
+    let mut geometry = geometry();
+    geometry.scroll = Rect::new(24.6, 16.6, 449.4, 443.4);
+    assert!(
+        check(&geometry).is_ok(),
+        "a sub-point frame difference is the same rectangle"
+    );
+    geometry.scroll = Rect::new(24.0, 174.0, 450.0, 444.0);
+    assert_eq!(
+        check(&geometry).summary(),
+        "scroll-frame",
+        "a 159 pt offset is a real blank band"
+    );
+}
+
+// REG-T91-1: see docs/regressions.md
 #[test]
 fn a_hidden_row_fails_the_verdict_and_names_the_row() {
     let mut geometry = geometry();
@@ -73,7 +113,7 @@ fn a_hidden_row_fails_the_verdict_and_names_the_row() {
     assert_eq!(verdict.violations[0].tab, SettingsTab::General);
 }
 
-// REG-199: see docs/regressions.md
+// REG-T91-1: see docs/regressions.md
 #[test]
 fn a_missing_row_fails_the_verdict_and_names_the_row() {
     let mut geometry = geometry();
@@ -106,7 +146,7 @@ fn a_transparent_row_fails_the_verdict_and_names_the_row() {
     assert_eq!(verdict.summary(), "section-display:transparent");
 }
 
-// REG-199: see docs/regressions.md
+// REG-T91-1: see docs/regressions.md
 #[test]
 fn a_document_height_that_disagrees_with_the_content_fails_the_verdict() {
     let mut geometry = geometry();
@@ -152,7 +192,14 @@ fn the_trace_record_carries_every_audit_field() {
     let fields = geometry.trace_fields();
     let keys: Vec<&str> = fields.iter().map(|(key, _)| *key).collect();
     for expected in [
-        "active", "window", "content", "detail", "scroll", "page", "row",
+        "active",
+        "window",
+        "content",
+        "detail",
+        "scroll",
+        "scroll_expected",
+        "page",
+        "row",
     ] {
         assert!(
             keys.contains(&expected),
@@ -169,7 +216,7 @@ fn the_trace_record_carries_every_audit_field() {
         "laid_out=true",
         "doc=450.0x559.0",
         "content_h=559.0",
-        "clip_h=448.0",
+        "clip_h=444.0",
         "rows=7/7",
     ] {
         assert!(

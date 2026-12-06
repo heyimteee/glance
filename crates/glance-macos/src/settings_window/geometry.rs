@@ -1,4 +1,4 @@
-// REG-199: see docs/regressions.md
+// REG-T91-1: see docs/regressions.md
 
 //! Snapshots the live Settings view tree into [`glance_core::settings_geometry`] and writes the
 //! `settings.geometry` diagnostic event.
@@ -71,6 +71,7 @@ pub fn snapshot(ui: &Ui) -> Option<SettingsGeometry> {
         content: rect(content.frame()),
         detail: rect(ui.detail.frame()),
         scroll: rect(ui.page_scroll.frame()),
+        expected_scroll: rect(ui.placeholder_scroll.frame()),
         pages,
     })
 }
@@ -91,6 +92,18 @@ pub fn emit(geometry: &SettingsGeometry, reason: &'static str, record_us: u64) {
         .field("us", record_us);
     for (key, value) in geometry.trace_fields() {
         event = event.field(key, value);
+    }
+    for violation in &verdict.violations {
+        event = event.field(
+            "violation",
+            format!(
+                "{}:{}:{} {}",
+                glance_core::settings_geometry::tab_label(violation.tab),
+                violation.row.as_deref().unwrap_or("page"),
+                violation.kind.label(),
+                violation.detail
+            ),
+        );
     }
     event.emit();
 }

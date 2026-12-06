@@ -417,6 +417,9 @@ struct Ui {
     sidebar_phase: Retained<views::ThemedLabel>,
     sidebar_phase_dot: Retained<NSBox>,
     detail: Retained<views::Panel>,
+    /// The invisible placeholder scroll constrained to the content layout guide. Its frame is
+    /// the pane rect the window intends, even though the visible pane keeps its own copied one.
+    placeholder_scroll: Retained<NSScrollView>,
     page_scroll: Retained<NSScrollView>,
     pages: [Option<Retained<NSView>>; 3],
     scrolls: [Option<Retained<NSScrollView>>; 3],
@@ -2463,6 +2466,7 @@ impl SettingsWindowController {
             sidebar_phase: footer_phase,
             sidebar_phase_dot: footer_dot,
             detail,
+            placeholder_scroll: page_scroll.clone(),
             page_scroll,
             pages,
             scrolls,
