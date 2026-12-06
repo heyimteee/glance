@@ -65,7 +65,10 @@ pub enum TrayAction {
 }
 
 /// Destination tab when opening Glance's Settings window.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum SettingsTab {
     #[default]
     General,

@@ -46,6 +46,28 @@ The dylib is ad-hoc signed by the linker; the target must be an ad-hoc `.dev` te
 build, launch or test `/Applications/Glance.app` or bundle id `com.heyimteee.glance`; the CLI
 refuses both.
 
+## Typed Settings seam
+
+The dev/test build can serve the product↔harness `snapshot`/`act`/`wait` protocol (ADR 0010)
+over a Unix socket. It is not in the shipped configuration: `glance-app`'s `harness` feature is
+off by default and `scripts/bundle-macos.sh --harness` is refused with `--production`.
+
+```sh
+# Builds a "Glance Harness" dev bundle, opens Settings through the status menu, switches every
+# page, resizes, closes and reopens; fails on any page-completeness, visibility or focus
+# violation after each step.
+scripts/vsession-settings-seam.sh
+
+# Red proof: the deliberate fault drops a row from the snapshot; the run fails naming it.
+VSESSION_HARNESS_FAULT=drop-row:card-timing scripts/vsession-settings-seam.sh
+```
+
+The client is `scripts/vsession-harness.py`; the messages and the one invariant check live in
+`crates/glance-core/src/harness.rs` and the live AppKit side in
+`crates/glance-macos/src/settings_window/harness.rs`. Hidden-tier runs assert the same check
+after every step of the existing gate-settings Settings scenario when that gate runs a
+`--harness` build.
+
 ## Session lifecycle
 
 `start` validates the bundle, creates a fresh run directory with a temp `HOME`, `GLANCE_DATA_DIR`,

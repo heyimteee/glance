@@ -12,15 +12,21 @@ APP_NAME="${GLANCE_APP_NAME:-Glance}"
 # produces the shipped id, so a gate/CI invocation can never request TCC or write data under
 # the user's production Glance identity by accident (REG-152).
 PRODUCTION=0
+HARNESS=0
 for arg in "$@"; do
   case "${arg}" in
     --production) PRODUCTION=1 ;;
+    --harness) HARNESS=1 ;;
     *)
-      echo "usage: $0 [--production]" >&2
+      echo "usage: $0 [--production] [--harness]" >&2
       exit 2
       ;;
   esac
 done
+if [[ "${PRODUCTION}" -eq 1 && "${HARNESS}" -eq 1 ]]; then
+  echo "error: --harness is a dev/test build only; the production bundle never compiles it" >&2
+  exit 64
+fi
 if [[ "${PRODUCTION}" -eq 1 ]]; then
   BUNDLE_ID="${GLANCE_BUNDLE_ID:-com.heyimteee.glance}"
 else
@@ -57,7 +63,13 @@ if [[ ! -f "${ADAPTER_SRC}/mediaremote-adapter.pl" || ! -d "${ADAPTER_SRC}/Media
 fi
 
 echo "==> Building release binary (glance-app v${VERSION})..."
-(cd "${ROOT_DIR}" && cargo build --release --locked -p glance-app)
+# The typed harness endpoint is an explicit dev/test build (ADR 0010); the shipped bundle is
+# built without it (ADR 0009). It is inert unless launched with --harness-socket.
+FEATURES=()
+if [[ "${HARNESS}" -eq 1 ]]; then
+  FEATURES=(--features harness)
+fi
+(cd "${ROOT_DIR}" && cargo build --release --locked -p glance-app "${FEATURES[@]}")
 
 if [[ ! -x "${BIN_PATH}" ]]; then
   echo "error: release binary not found at ${BIN_PATH}" >&2

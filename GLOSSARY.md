@@ -557,8 +557,10 @@ them. A scenario is data; the assertion is the test.
 The one typed request/response seam between product and harness: `snapshot`, `act`, `wait`, with
 invariants checked after every step. Line-delimited JSON over a local socket; no log scraping.
 
-- **Code:** target in spec #88 and ADR 0010; today the closest seams are the `qa_*` functions,
-  `GATE_*` prints and `LiveAppDriver`'s line JSON (`crates/glance-e2e/src/live.rs`).
+- **Code:** `crates/glance-core/src/harness.rs` (feature `harness`) defines the typed messages
+  and the one check; `crates/glance-app/src/harness_socket.rs` serves them over a Unix socket
+  in dev/test builds; `scripts/vsession-harness.py` is the hidden-tier client. The older
+  `qa_*` functions, `GATE_*` prints and `LiveAppDriver` line JSON remain to be migrated.
 - **Avoid:** QA API, debug API, log protocol.
 
 ### Snapshot
@@ -566,8 +568,9 @@ invariants checked after every step. Line-delimited JSON over a local socket; no
 The product-authored, typed state of the app at one instant: windows, focus, Settings rows and
 controls, notch phase, memory and metrics.
 
-- **Code:** target `Snapshot` in the harness protocol (ADR 0010); today reconstructed by
-  `crates/glance-macos/src/settings_window/gate.rs` and the e2e driver.
+- **Code:** `Snapshot`, `SettingsSnapshot` and `SettingsFocus` in
+  `crates/glance-core/src/harness.rs`; the live AppKit side is
+  `crates/glance-macos/src/settings_window/harness.rs`.
 - **Avoid:** screenshot (a capture is pixels), dump, state log.
 
 ### Act
@@ -575,8 +578,8 @@ controls, notch phase, memory and metrics.
 One typed harness command applied to the product: hover, click a control id, key, scroll, show a
 page, resize, activate or resign.
 
-- **Code:** target `Action` in the harness protocol (ADR 0010); today `qa_*` functions and
-  `LiveAppDriver` commands.
+- **Code:** `Action` in `crates/glance-core/src/harness.rs`; the Settings slice
+  (open, close, reopen, show page, resize) is served by `crates/glance-app/src/harness_socket.rs`.
 - **Avoid:** action (ambiguity with user actions), input (the input hub owns input).
 
 ### Wait
@@ -584,8 +587,8 @@ page, resize, activate or resign.
 A harness request to wait for a predicate or a product deadline, with a timeout, instead of
 sleeping for a fixed wall-clock interval.
 
-- **Code:** target `Wait { predicate, timeout_ms }` in the harness protocol (ADR 0010); today
-  `std::thread::sleep` in the live driver.
+- **Code:** `Predicate` and `RequestKind::Wait` in `crates/glance-core/src/harness.rs`; served
+  by `crates/glance-app/src/harness_socket.rs`.
 - **Avoid:** sleep, delay, poll.
 
 ### Test Session

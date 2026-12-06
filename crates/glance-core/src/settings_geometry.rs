@@ -25,7 +25,7 @@ pub const EDGE_TOLERANCE: f32 = 4.0;
 pub const SCROLL_TOLERANCE: f32 = 1.0;
 
 /// One top-level block of a Settings page (header, section header, card or note).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SettingsRowGeometry {
     /// Stable row id (`page-header`, `card-timing`, ...), the name a failure report carries.
     pub id: String,
@@ -36,7 +36,7 @@ pub struct SettingsRowGeometry {
 }
 
 /// One built Settings page.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SettingsPageGeometry {
     pub tab: SettingsTab,
     /// The page has been laid out at least once; frames are meaningful only from then on.
@@ -60,7 +60,7 @@ pub struct SettingsPageGeometry {
 }
 
 /// The whole Settings window at one instant.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SettingsGeometry {
     pub active: SettingsTab,
     /// The effective appearance the window is drawn in.
