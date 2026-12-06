@@ -1,7 +1,8 @@
 name: CI
 
-# The gate for the crates that do not need macOS. Decision 3 in #88: "Linux CI for the pure
-# crates now; a Mac runner later." See docs/ci.md for what is covered, what is not, and why.
+# The gate for the crates that do not need macOS, plus the documentation contract. Decision 3 in
+# #88: "Linux CI for the pure crates now; a Mac runner later." See docs/ci.md for what is covered,
+# what is not, and why. #143 adds the docs job: one source per checkable fact.
 on:
   push:
     branches: [main, renewal/integration]
@@ -22,6 +23,22 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
+  docs:
+    name: docs facts (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      # The fixture suite mutates a green repository for every rule and observes the check fail.
+      # It includes a frozen docs/audit fixture with forbidden text, which must still pass.
+      - name: Exercise the docs check against fixtures
+        run: bash scripts/tests/check-docs.test.sh
+
+      - name: Check the repository documentation
+        run: ./scripts/check-docs.sh
+
   rust:
     name: fmt, clippy and core tests (Linux)
     runs-on: ubuntu-latest

@@ -41,6 +41,10 @@ attributed to the driver race); a green run is not a red proof, so those rows st
 separate gate target1/2/3 residuals are recorded in `docs/settings-redesign-status.md`.
 [Source-text guards scheduled for behavioural replacement](regression-guards-pending.md).
 
+**Coverage is computed, not maintained here.** Run `scripts/check-docs.sh --ledger-summary` for
+the observed-red, unproven and total counts; only a row whose guard was observed failing counts
+as red evidence.
+
 | ID | Bug | Root cause | Test(s) | Tier | Red proof |
 |---|---|---|---|---|---|
 | REG-001 | Compact elapsed time froze and synth bars stopped while the notch was not hovered (#54). | Compact labels were only redrawn on event dispatch and the synth settled after 1.8 s; no compact timer existed. | `crates/glance-ui/tests/music.rs::compact_native_labels_tick_once_per_displayed_second_without_a_rune_burst`, `crates/glance-core/tests/media_time.rs::compact_synth_rhythm_is_seeded_by_the_track_and_stops_when_paused` | headless | unproven (added with fix; no failing run recorded) |
