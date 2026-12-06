@@ -12,7 +12,8 @@
 //! stress phase to `--scenario all`. `GLANCE_SETTINGS_INVENTORY=1` prints the live control
 //! inventory.
 
-// REG-056, REG-061, REG-063, REG-064, REG-065, REG-066, REG-068, REG-077, REG-103, REG-154: see docs/regressions.md
+// REG-056, REG-061, REG-063, REG-064, REG-065, REG-066, REG-068, REG-077, REG-103, REG-154,
+// REG-T147-1, REG-T147-2, REG-T147-3, REG-T147-4: see docs/regressions.md
 #[cfg(target_os = "macos")]
 fn main() {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,10 +32,10 @@ fn main() {
     use objc2::MainThreadMarker;
     use objc2::rc::Retained;
     use objc2_app_kit::{
-        NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags, NSEventType,
-        NSUserInterfaceItemIdentification, NSView, NSWindow,
+        NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventMask, NSEventModifierFlags,
+        NSEventType, NSUserInterfaceItemIdentification, NSView, NSWindow,
     };
-    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+    use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString};
 
     #[derive(Clone, Default)]
     struct Recorder {
@@ -255,26 +256,79 @@ fn main() {
         event
     }
 
-    /// A real left click delivered to the window. The matching mouse-up is queued on the app's
-    /// own event queue first, exactly as a physical click reaches a tracking NSControl.
+    /// Delivers a real left click through the application's event path, exactly as a physical
+    /// click is dispatched. Both events are posted before the down, so a control that enters a
+    /// modal tracking loop (slider, segmented control, table row) consumes the matching up;
+    /// controls that return from `mouseDown:` immediately are completed by the pumped up. The
+    /// older path (post the up, then `sendEvent(down)`) left the up in the queue for the next
+    /// control when the target was an `NSSegmentedControl`, which then swallowed the next click.
     fn click(point: NSPoint) {
         let mtm = MainThreadMarker::new().expect("main thread");
         let app = NSApplication::sharedApplication(mtm);
-        let up = mouse_event(NSEventType::LeftMouseUp, point, 1);
-        app.postEvent_atStart(&up, false);
         let down = mouse_event(NSEventType::LeftMouseDown, point, 1);
-        app.sendEvent(&down);
+        let up = mouse_event(NSEventType::LeftMouseUp, point, 1);
+        app.postEvent_atStart(&down, false);
+        app.postEvent_atStart(&up, false);
+        for _ in 0..2 {
+            let deadline = NSDate::dateWithTimeIntervalSinceNow(0.02);
+            // SAFETY: `NSDefaultRunLoopMode` is an immutable Foundation constant.
+            let mode = unsafe { NSDefaultRunLoopMode };
+            let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                NSEventMask::LeftMouseDown | NSEventMask::LeftMouseUp,
+                Some(&deadline),
+                mode,
+                true,
+            ) else {
+                break;
+            };
+            app.sendEvent(&event);
+        }
         spin(0.03);
     }
 
-    fn press_key_on(id: &str, characters: &str, key_code: u16) {
+    /// Gives the harness window real keyboard focus the way a keyboard user does: one click on
+    /// harmless page chrome. The product intentionally opens Settings without taking focus, so a
+    /// keyboard scenario must key the window before it can exercise key handling.
+    fn focus_window_for_keyboard() {
+        let header = control_with_id("page-header").expect("page header");
+        let frame = frame_in_window(&header);
+        click(NSPoint::new(
+            frame.origin.x + 4.0,
+            frame.origin.y + frame.size.height / 2.0,
+        ));
+        assert!(
+            settings_window_handle().isKeyWindow(),
+            "the keyboard scenario must key the Settings window"
+        );
+    }
+
+    /// Sends a key sequence to a focused control through the application's event path. Every key
+    /// is queued before the first is dispatched because a popup's menu tracking loop consumes the
+    /// remaining keys itself, exactly as it does for a physical keyboard.
+    fn press_keys_on(id: &str, keys: &[(&str, u16)]) {
         let object = control_with_id(id).unwrap_or_else(|| panic!("missing control {id}"));
         let view: &NSView = &object;
         let window = settings_window_handle();
         window.makeFirstResponder(Some(view));
-        let event = key_event(characters, key_code);
-        window.sendEvent(&event);
-        spin(0.03);
+        let mtm = MainThreadMarker::new().expect("main thread");
+        let app = NSApplication::sharedApplication(mtm);
+        for (characters, key_code) in keys {
+            let event = key_event(characters, *key_code);
+            app.postEvent_atStart(&event, false);
+        }
+        let deadline = NSDate::dateWithTimeIntervalSinceNow(1.0);
+        // SAFETY: `NSDefaultRunLoopMode` is an immutable Foundation constant.
+        let mode = unsafe { NSDefaultRunLoopMode };
+        let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+            NSEventMask::KeyDown,
+            Some(&deadline),
+            mode,
+            true,
+        ) else {
+            panic!("missing key event for {id}");
+        };
+        app.sendEvent(&event);
+        spin(0.1);
     }
 
     fn control_with_id(id: &str) -> Option<Retained<NSView>> {
@@ -681,7 +735,14 @@ fn main() {
                 "popup display titles: {:?}",
                 settings_window::qa_display_titles()
             );
-            press_key_on("display", "\u{F701}", 125);
+            focus_window_for_keyboard();
+            // A popup's first Down opens its menu on the current item; a second Down moves the
+            // highlight to the next item and Return commits it. All three keys are queued before
+            // the first is dispatched, because the menu tracking loop consumes the rest.
+            press_keys_on(
+                "display",
+                &[("\u{F701}", 125), ("\u{F701}", 125), ("\r", 36)],
+            );
             let recorded = sink.snapshot();
             eprintln!(
                 "popup after display down: actions={:?} config={:?}",
@@ -691,25 +752,30 @@ fn main() {
                     .as_ref()
                     .map(|c| c.preferred_display_uuid.clone())
             );
-            assert!(
+            assert_eq!(
                 recorded
                     .config
                     .as_ref()
-                    .is_some_and(|config| config.preferred_display_uuid.is_some()),
-                "arrowing the display popup must choose the connected display"
+                    .and_then(|config| config.preferred_display_uuid.as_deref()),
+                Some("UUID-MBP-14"),
+                "arrowing the display popup must choose the next connected display"
             );
-            press_key_on("dormant-timeout", "\u{F701}", 125);
+            press_keys_on(
+                "dormant-timeout",
+                &[("\u{F701}", 125), ("\u{F701}", 125), ("\r", 36)],
+            );
             let recorded = sink.snapshot();
             eprintln!(
                 "popup after dormant down: deep={:?}",
                 recorded.config.as_ref().map(|c| c.deep_dormant_secs)
             );
-            assert!(
+            assert_eq!(
                 recorded
                     .config
                     .as_ref()
-                    .is_some_and(|config| config.deep_dormant_secs != 60),
-                "arrowing the dormant popup must change the timeout"
+                    .map(|config| config.deep_dormant_secs),
+                Some(120),
+                "arrowing the dormant popup must choose the next timeout preset"
             );
             close();
         }
@@ -842,7 +908,7 @@ fn main() {
             for (id, class) in &seen {
                 eprintln!("inventory: id={id} class={class}");
             }
-            let expected = [
+            let controls = [
                 "auto-switch",
                 "calendar-enabled",
                 "calendar-cta",
@@ -858,11 +924,26 @@ fn main() {
                 "motion-preview",
                 "motion-speed",
                 "refresh-memory",
-                "sidebar",
                 "trim-park",
             ];
+            let mut mapped: Vec<&str> = controls.to_vec();
+            mapped.sort_unstable();
+            // The product declares which identified views are interactive controls and which are
+            // layout chrome. The inventory's seam mapping must cover exactly the control roster;
+            // a row (card, section, header, note) is not an interaction target.
+            let mut declared = settings_window::qa_expected_controls();
+            declared.sort_unstable();
+            assert_eq!(
+                mapped, declared,
+                "the live inventory's interactive controls must match the product's declared roster"
+            );
+            let rows = settings_window::qa_expected_rows();
             let live: Vec<&str> = seen.iter().map(|(id, _)| id.as_str()).collect();
-            for id in expected {
+            assert!(
+                live.contains(&"sidebar"),
+                "the sidebar table must be inventoried: {live:?}"
+            );
+            for id in controls {
                 assert!(
                     live.contains(&id),
                     "inventoried control {id} is missing from the live view tree: {live:?}"
@@ -870,8 +951,9 @@ fn main() {
             }
             for id in &live {
                 assert!(
-                    expected.contains(id),
-                    "live control {id} has no seam-1/seam-2 test mapping: {live:?}"
+                    mapped.contains(id) || rows.contains(id) || *id == "sidebar",
+                    "live view {id} is neither an interactive control with a seam-1 test mapping \
+                     nor a declared page row: {live:?}"
                 );
             }
             close();
@@ -892,9 +974,18 @@ fn main() {
                 config(&sink).fullscreen_auto_hide,
                 glance_core::config::FullscreenAutoHide::Never
             );
-            click_control("display");
+            // A click on a closed popup only opens its menu on the current item; choose the next
+            // display with the keyboard flow a popup uses (down to open, down to move, return).
+            focus_window_for_keyboard();
+            press_keys_on(
+                "display",
+                &[("\u{F701}", 125), ("\u{F701}", 125), ("\r", 36)],
+            );
             exercised.push("display");
-            assert!(config(&sink).preferred_display_uuid.is_some());
+            assert_eq!(
+                config(&sink).preferred_display_uuid.as_deref(),
+                Some("UUID-MBP-14")
+            );
 
             // General: Timing & Dormancy.
             click_control("hover-inc");
@@ -906,7 +997,10 @@ fn main() {
             click_control_at("hover-slider", 0.75);
             exercised.push("hover-slider");
             assert_eq!(config(&sink).hover_delay_ms, 450);
-            click_control("dormant-timeout");
+            press_keys_on(
+                "dormant-timeout",
+                &[("\u{F701}", 125), ("\u{F701}", 125), ("\r", 36)],
+            );
             exercised.push("dormant-timeout");
             assert_eq!(config(&sink).deep_dormant_secs, 120);
 
