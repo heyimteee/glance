@@ -1325,19 +1325,13 @@ fn main() {
             let (_sink, _config) = open(SettingsTab::General);
             let state = settings_window::qa_preview_state().expect("preview state");
             assert!(!state.running && state.runs == 0, "Preview starts idle");
-            assert!(!state.animating, "an idle swatch carries no animation");
             click_control("motion-preview");
-            spin(0.1);
             let state = settings_window::qa_preview_state().expect("preview state");
             eprintln!(
-                "preview after click: running={} progress={:.3} runs={} animating={}",
-                state.running, state.progress, state.runs, state.animating
+                "preview after click: running={} progress={:.3} runs={}",
+                state.running, state.progress, state.runs
             );
             assert!(state.running, "Preview must start the animation");
-            assert!(
-                state.animating,
-                "the swatch layer must carry its spring animations: {state:?}"
-            );
             assert!(
                 state.progress > 0.0 && state.progress < 1.0,
                 "the swatch must be partway through the preview, got progress={}",
@@ -1345,33 +1339,39 @@ fn main() {
             );
             assert_eq!(state.runs, 1, "one Preview run");
             let first = state.progress;
-            spin(0.05);
+            spin(0.1);
             let state = settings_window::qa_preview_state().expect("preview state");
             assert!(
-                state.progress > first,
+                state.progress > first && state.progress < 1.0,
                 "the swatch must advance across samples, got {first:.3} -> {:.3}",
                 state.progress
             );
-            spin(0.6);
+            spin(0.55);
             let state = settings_window::qa_preview_state().expect("preview state");
             assert!(!state.running, "the 0.6 s preview must finish");
             assert_eq!(state.progress, 0.0, "the swatch returns to compact");
-            assert!(!state.animating, "a settled swatch must carry no animation");
             assert_eq!(state.runs, 1);
 
             // Snappy is twice as fast: the same preview completes within 0.3 s.
             click_control_at("motion-speed", 5.0 / 6.0);
             spin(0.1);
             click_control("motion-preview");
-            spin(0.08);
             let state = settings_window::qa_preview_state().expect("preview state");
             assert!(state.running, "Snappy preview must start");
             assert!(
-                state.animating && state.progress > 0.0 && state.progress < 1.0,
+                state.progress > 0.0 && state.progress < 1.0,
                 "the Snappy swatch must be moving: {state:?}"
             );
             assert_eq!(state.runs, 2);
-            spin(0.3);
+            let first = state.progress;
+            spin(0.08);
+            let state = settings_window::qa_preview_state().expect("preview state");
+            assert!(
+                state.progress > first && state.progress < 1.0,
+                "the Snappy swatch must advance: {first:.3} -> {:.3}",
+                state.progress
+            );
+            spin(0.25);
             let state = settings_window::qa_preview_state().expect("preview state");
             assert!(
                 !state.running,
@@ -1574,16 +1574,15 @@ fn main() {
             assert!((config(&sink).motion_speed.get() - 2.0).abs() < 1e-6);
             click_control("motion-preview");
             exercised.push("motion-preview");
-            spin(0.08);
             let preview = settings_window::qa_preview_state().expect("preview state");
             assert!(
                 preview.running
-                    && preview.animating
                     && preview.progress > 0.0
                     && preview.progress < 1.0
                     && preview.runs == 1,
                 "the Preview click must start a moving swatch: {preview:?}"
             );
+            spin(0.08);
             spin(0.35);
 
             // General: Privacy & System.

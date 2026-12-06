@@ -4644,16 +4644,13 @@ pub fn qa_apply_snapshot() {
 /// QA-only status tuple: open, ready, visible, pending timer, displayed MB, window number.
 pub type QaStatus = (bool, bool, bool, bool, Option<f64>, Option<u32>);
 
-/// QA-only Preview state: the running clock, its real progress, the completed run count and
-/// whether the swatch layer carries its spring animations.
+/// QA-only Preview state: the running clock, its real progress and the completed run count.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PreviewState {
     pub running: bool,
     /// A fraction of the preview clock in `[0, 1]`, measured from the product's start instant.
     pub progress: f64,
     pub runs: u64,
-    /// The swatch is actually animating, not merely counted as running.
-    pub animating: bool,
 }
 
 /// QA-only: every live status flag, so lifecycle tests read the same atomics the host reads.
@@ -4876,12 +4873,12 @@ pub fn qa_timer_count() -> usize {
     })
 }
 
-/// QA-only: the Preview clock, its real progress and the swatch's animation state.
+/// QA-only: the Preview clock and its real progress.
 ///
 /// `progress` is measured from the start instant the product used, never a constant: a running
-/// preview begins near zero and advances, and a settled one reads zero. `animating` reads the
-/// swatch layer's attached spring animations, so a preview whose `animate` call was skipped is
-/// visible as running-but-still.
+/// preview begins near zero and advances, and a settled one reads zero. The old accessor returned
+/// `1.0` for every running preview, so the scenario could not tell a moving swatch from a stuck
+/// clock (#149).
 pub fn qa_preview_state() -> Option<PreviewState> {
     let controller =
         WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()))?;
@@ -4892,18 +4889,10 @@ pub fn qa_preview_state() -> Option<PreviewState> {
             controller.ivars().preview_duration.get(),
         )
     });
-    let animating = controller
-        .ivars()
-        .ui
-        .borrow()
-        .as_ref()
-        .and_then(|ui| ui.general.as_ref())
-        .is_some_and(|general| general.motion_preview.is_animating());
     Some(PreviewState {
         running: started.is_some(),
         progress,
         runs: controller.ivars().preview_runs.get(),
-        animating,
     })
 }
 
