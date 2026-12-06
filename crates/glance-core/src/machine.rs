@@ -1410,8 +1410,9 @@ impl NotchMachine {
     }
 
     /// Settings "Preview": reveal the notch now, then collapse from a one-shot timer. A user
-    /// hover/toggle or Settings close cancels the timer, so a preview can never collapse a
-    /// notch the user has taken over.
+    /// hover/toggle cancels the timer, so a preview can never collapse a notch the user has
+    /// taken over; closing Settings ends the preview early through the ordinary collapse path
+    /// in `on_settings_closed`, so the deadline never outlives the reveal.
     fn on_preview(&mut self, duration_ms: u32) -> Effects<PlatformCommand> {
         if self.display_suspended {
             return Effects::none();
