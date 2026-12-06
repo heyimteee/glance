@@ -4,8 +4,20 @@
 #import "vp_state.h"
 
 #import <CoreGraphics/CoreGraphics.h>
+#import <math.h>
+#import <stdlib.h>
+#import <string.h>
 
-static void vp_capture_stats(NSBitmapImageRep *rep, double *coverage, double *luminance) {
+/// Test-only fault for the capture-content red proof: substitute the statistics of an opaque,
+/// perfectly uniform window. A blank white window is exactly coverage 1.0, luminance 255,
+/// stddev 0; the content check must reject it even though the old opacity check accepted it.
+static bool vp_capture_blank_fault(void) {
+    const char *value = getenv("GLANCE_VCAPTUREBLANK");
+    return value && value[0] && strcmp(value, "0") != 0;
+}
+
+static void vp_capture_stats(
+    NSBitmapImageRep *rep, double *coverage, double *luminance, double *stddev) {
     NSInteger width = rep.pixelsWide;
     NSInteger height = rep.pixelsHigh;
     if (width <= 0 || height <= 0) return;
@@ -20,13 +32,24 @@ static void vp_capture_stats(NSBitmapImageRep *rep, double *coverage, double *lu
     if (context) {
         CGContextDrawImage(context, CGRectMake(0, 0, sampleWidth, sampleHeight), rep.CGImage);
         size_t opaque = 0;
-        double lum = 0;
+        double sum = 0, sum_sq = 0;
         for (size_t i = 0; i < sampleWidth * sampleHeight; i++) {
             if (buffer[i * 4 + 3]) opaque++;
-            lum += (buffer[i * 4] + buffer[i * 4 + 1] + buffer[i * 4 + 2]) / 3.0;
+            double lum = (buffer[i * 4] + buffer[i * 4 + 1] + buffer[i * 4 + 2]) / 3.0;
+            sum += lum;
+            sum_sq += lum * lum;
         }
-        *coverage = (double)opaque / (sampleWidth * sampleHeight);
-        *luminance = lum / (sampleWidth * sampleHeight);
+        double count = (double)(sampleWidth * sampleHeight);
+        double mean = sum / count;
+        double variance = sum_sq / count - mean * mean;
+        *coverage = (double)opaque / count;
+        *luminance = mean;
+        *stddev = sqrt(variance > 0 ? variance : 0);
+        if (vp_capture_blank_fault()) {
+            *coverage = 1.0;
+            *luminance = 255.0;
+            *stddev = 0.0;
+        }
         CGContextRelease(context);
     }
     free(buffer);
@@ -67,8 +90,8 @@ void vp_capture_windows(NSString *which, NSString *dir) {
                                          @"reason": @"no_image" });
             continue;
         }
-        double coverage = 0, luminance = 0;
-        vp_capture_stats(rep, &coverage, &luminance);
+        double coverage = 0, luminance = 0, stddev = 0;
+        vp_capture_stats(rep, &coverage, &luminance, &stddev);
         NSString *path =
             [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"win-%ld.png",
                                                                            (long)window.windowNumber]];
@@ -82,6 +105,7 @@ void vp_capture_windows(NSString *which, NSString *dir) {
             @"height": @(rep.pixelsHigh),
             @"coverage": @(coverage),
             @"luminance": @(luminance),
+            @"stddev": @(stddev),
             @"ws_alpha": @(window.alphaValue),
             @"path": path,
         });
