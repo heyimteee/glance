@@ -1695,7 +1695,6 @@ fn main() {
                 (2, vec!["refresh-memory", "trim-park"]),
             ] {
                 click_sidebar(pane);
-                settings_window::qa_focus_sidebar_table();
                 let seen = settings_window::qa_walk_key_loop();
                 eprintln!("KEYBOARD pane={pane} seen={seen:?}");
                 for id in expected {
