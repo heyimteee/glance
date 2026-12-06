@@ -95,8 +95,9 @@ run "Settings clipping explorer" env \
     VSESSION_REPRO_SEED="${VSESSION_CLIPPING_SEED:-105}" \
     "$ROOT/scripts/vsession-settings-clipping-repro.sh"
 
-# The interaction matrix was a no-op before #104 (09-F3). This runs every deterministic
-# off-screen scenario, each in its own process, and fails on any scenario failure.
+# The interaction matrix was a no-op before #104 (09-F3). It now runs every deterministic
+# scenario in its own process *inside the virtual session* (#148): below-wallpaper window,
+# virtual focus, and a WindowServer guard that fails on any on-screen test window or activation.
 run "Settings interaction matrix" "$ROOT/scripts/settings-interaction-matrix.sh"
 
 # Phase B: in-process Carbon Cmd+V. The dylib interposes RegisterEventHotKey, never claims the

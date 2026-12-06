@@ -2,18 +2,24 @@
 //!
 //! One long-lived window is driven entirely by synthesized in-process `NSEvent`s delivered to
 //! the window (`sendEvent` plus `NSApp.postEvent` for the matching mouse-up). The harness never
-//! warps the cursor, never posts to the global event stream and opens the window off-screen in
-//! the non-focusing mode used by the background gate.
+//! warps the cursor and never posts to the global event stream.
 //!
-//! Default runs exercise the deterministic interaction matrix: every off-screen scenario runs
-//! in its own process and any failure fails the run. `--scenario pixels` and `--scenario
-//! sidebar-live` are explicit visible-tier runs because they move the window onto the display;
-//! set `GLANCE_SETTINGS_STRESS_SECS` (minimum 600 for the acceptance run) to add the randomized
-//! stress phase to `--scenario all`. `GLANCE_SETTINGS_INVENTORY=1` prints the live control
-//! inventory.
+//! The matrix is a **hidden-tier** check: `scripts/settings-interaction-matrix.sh` injects the
+//! virtual-session dylib, which puts every test window below the wallpaper and keeps the user's
+//! front app frontmost. The binary refuses to open a window when that dylib is not installed, so
+//! the default `--scenario all` cannot run on the user's screen by accident. A hidden run also
+//! samples the real WindowServer window list and frontmost app before, during and after every
+//! step and fails if the test process becomes frontmost or owns an on-screen window.
+//!
+//! `--scenario pixels` and `--scenario sidebar-live` are explicit **visible-tier** runs because
+//! they move the window onto the display and capture screen pixels; they require
+//! `GLANCE_SETTINGS_VISIBLE=1` and explicit user approval. They are never part of the hidden
+//! matrix. `GLANCE_SETTINGS_STRESS_SECS` (minimum 600 for the acceptance run) adds the
+//! randomized stress phase to a hidden `--scenario all`. `GLANCE_SETTINGS_INVENTORY=1` prints
+//! the live control inventory.
 
 // REG-056, REG-061, REG-063, REG-064, REG-065, REG-066, REG-068, REG-077, REG-103, REG-154,
-// REG-T147-1, REG-T147-2, REG-T147-3, REG-T147-4: see docs/regressions.md
+// REG-T147-1, REG-T147-2, REG-T147-3, REG-T147-4, REG-T148-1: see docs/regressions.md
 #[cfg(target_os = "macos")]
 fn main() {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,6 +28,10 @@ fn main() {
     use glance_core::calendar::CalendarAuthStatus;
     use glance_core::config::AppConfig;
     use glance_core::display::{DisplayGeometry, Rect};
+    use glance_core::focus::FrontmostApp;
+    use glance_core::hidden_gate::{
+        HiddenGate, HiddenGatePhase, HiddenGateReport, HiddenGateSnapshot, OnScreenWindow,
+    };
     use glance_core::machine::NotchPhase;
     use glance_core::media_adapter::MediaHelperInfo;
     use glance_core::platform::SettingsTab;
@@ -33,7 +43,7 @@ fn main() {
     use objc2::rc::Retained;
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventMask, NSEventModifierFlags,
-        NSEventType, NSUserInterfaceItemIdentification, NSView, NSWindow,
+        NSEventType, NSUserInterfaceItemIdentification, NSView, NSWindow, NSWorkspace,
     };
     use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString};
 
@@ -170,6 +180,175 @@ fn main() {
 
     fn spin(seconds: f64) {
         settings_window::qa_spin(seconds);
+        hidden_gate_sample();
+    }
+
+    /// True only when the virtual-session dylib is installed *and* hidden mode is on. The symbol
+    /// comes from the injected dylib, so a missing dylib or a visible session both return false.
+    fn hidden_session_installed() -> bool {
+        let name = std::ffi::CString::new("vp_hidden_enabled").expect("symbol name");
+        // SAFETY: `RTLD_DEFAULT` resolves the vp_hidden_enabled ABI from the injected dylib; the
+        // symbol is a plain `BOOL (void)` function. A missing symbol returns null.
+        unsafe {
+            let symbol = libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr());
+            if symbol.is_null() {
+                return false;
+            }
+            let enabled: unsafe extern "C" fn() -> i8 = std::mem::transmute(symbol);
+            enabled() != 0
+        }
+    }
+
+    /// Pre-window safety gate: hidden mode must also have a fitting below-wallpaper band. This
+    /// runs before the Settings window exists, so a broken session is refused instead of shown.
+    fn hidden_band_fits() -> bool {
+        let name = std::ffi::CString::new("vp_hidden_band_fits").expect("symbol name");
+        // SAFETY: The dylib exports `BOOL vp_hidden_band_fits(int *, int *)`; both outputs may be
+        // null. Without the symbol the process is not a hidden session.
+        unsafe {
+            let symbol = libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr());
+            if symbol.is_null() {
+                return false;
+            }
+            let fits: unsafe extern "C" fn(*mut i32, *mut i32) -> i8 = std::mem::transmute(symbol);
+            fits(std::ptr::null_mut(), std::ptr::null_mut()) != 0
+        }
+    }
+
+    /// The real WindowServer projection: the frontmost app and every on-screen window. A
+    /// below-wallpaper test window is absent, exactly like the hidden gate requires.
+    fn hidden_snapshot() -> HiddenGateSnapshot {
+        use objc2_core_foundation::{CFDictionary, CFIndex, CFNumber, CFString, CFType};
+        use objc2_core_graphics::{
+            CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID, kCGWindowNumber,
+            kCGWindowOwnerPID,
+        };
+        use std::ptr::NonNull;
+
+        fn value<'a>(dict: &'a CFDictionary, key: &CFString) -> Option<&'a CFType> {
+            // SAFETY: `key` is a valid CFString and `dict` is a valid borrowed dictionary.
+            let raw = unsafe { dict.value(std::ptr::from_ref(key).cast()) };
+            // SAFETY: Non-null dictionary values are valid CFType objects for `dict`'s lifetime.
+            unsafe {
+                NonNull::new(raw.cast_mut())?
+                    .cast::<CFType>()
+                    .as_ref()
+                    .into()
+            }
+        }
+        fn number(dict: &CFDictionary, key: &CFString) -> Option<i64> {
+            value(dict, key)?.downcast_ref::<CFNumber>()?.as_i64()
+        }
+
+        let frontmost = NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .map(|app| {
+                FrontmostApp::new(
+                    app.processIdentifier(),
+                    app.bundleIdentifier().map(|id| id.to_string()),
+                )
+            });
+        let mut windows = Vec::new();
+        let options = CGWindowListOption::OptionOnScreenOnly;
+        if let Some(list) = CGWindowListCopyWindowInfo(options, kCGNullWindowID) {
+            for index in 0..list.count() {
+                // SAFETY: `0 <= index < count` keeps the array access in bounds.
+                let raw = unsafe { list.value_at_index(index as CFIndex) };
+                let Some(item) = NonNull::new(raw.cast_mut()) else {
+                    continue;
+                };
+                // SAFETY: Array elements are valid CFDictionary objects retained by `list`.
+                let Some(dict) =
+                    (unsafe { item.cast::<CFType>().as_ref() }).downcast_ref::<CFDictionary>()
+                else {
+                    continue;
+                };
+                // SAFETY: CoreGraphics exports these as immutable CFString keys.
+                let (owner_key, number_key) = unsafe { (kCGWindowOwnerPID, kCGWindowNumber) };
+                let Some(pid) = number(dict, owner_key).and_then(|n| i32::try_from(n).ok()) else {
+                    continue;
+                };
+                let Some(window_id) = number(dict, number_key).and_then(|n| u64::try_from(n).ok())
+                else {
+                    continue;
+                };
+                windows.push(OnScreenWindow::new(window_id, pid));
+            }
+        }
+        HiddenGateSnapshot::new(frontmost, windows)
+    }
+
+    /// Test-only red proof: inject the #147 failure shape without creating a real window. The
+    /// fixture never appears on the user's screen because it exists only in this snapshot value.
+    fn hidden_snapshot_with_fixture() -> HiddenGateSnapshot {
+        let snapshot = hidden_snapshot();
+        match std::env::var("GLANCE_SETTINGS_HIDDEN_FIXTURE").as_deref() {
+            Ok("on-screen-window") => {
+                let mut windows = snapshot.windows;
+                windows.push(OnScreenWindow::new(
+                    771,
+                    i32::try_from(std::process::id()).unwrap_or(i32::MAX),
+                ));
+                HiddenGateSnapshot::new(snapshot.frontmost, windows)
+            }
+            Ok("frontmost") => HiddenGateSnapshot::new(
+                Some(FrontmostApp::new(
+                    i32::try_from(std::process::id()).unwrap_or(i32::MAX),
+                    Some(String::from("com.heyimteee.glance.test")),
+                )),
+                snapshot.windows,
+            ),
+            _ => snapshot,
+        }
+    }
+
+    thread_local! {
+        static HIDDEN_GATE: std::cell::RefCell<Option<HiddenGate>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    fn hidden_gate_start() {
+        let snapshot = hidden_snapshot();
+        HIDDEN_GATE.with(|slot| {
+            *slot.borrow_mut() = Some(HiddenGate::new(
+                i32::try_from(std::process::id()).unwrap_or(i32::MAX),
+                snapshot,
+            ));
+        });
+    }
+
+    fn hidden_gate_sample() {
+        let active = HIDDEN_GATE.with(|slot| slot.borrow().is_some());
+        if !active {
+            return;
+        }
+        let snapshot = hidden_snapshot_with_fixture();
+        HIDDEN_GATE.with(|slot| {
+            if let Some(gate) = slot.borrow_mut().as_mut()
+                && let Some(violation) = gate.observe(HiddenGatePhase::During, &snapshot)
+            {
+                panic!("hidden gate: {violation}; sampled {}", snapshot.label());
+            }
+        });
+    }
+
+    fn hidden_gate_finish(scenario: &str) -> Option<HiddenGateReport> {
+        let after = hidden_snapshot_with_fixture();
+        HIDDEN_GATE.with(|slot| {
+            let gate = slot.borrow_mut().take()?;
+            let report = gate.finish(after);
+            if !report.is_hidden() {
+                eprintln!("SETTINGS_MATRIX_HIDDEN_FAIL scenario={scenario} {report}");
+                panic!("hidden gate failed: {report}");
+            }
+            eprintln!(
+                "SETTINGS_MATRIX_HIDDEN_PASS scenario={scenario} samples={} frontmost_changed={} windows_changed={}",
+                report.samples(),
+                report.frontmost_changed(),
+                report.windows_changed()
+            );
+            Some(report)
+        })
     }
 
     fn settings_window_handle() -> Retained<NSWindow> {
@@ -469,7 +648,22 @@ fn main() {
 
     /// Captures the live screen (no displayIfNeeded/cacheDisplay), then measures the three
     /// sidebar rows. Returns `(selected_row, accent_rows, min_label_ratio)`.
+    ///
+    /// Screen pixels are a visible-tier measurement: a hidden window is below the wallpaper and
+    /// cannot appear in a screen capture. The hidden matrix keeps the row-state assertions and
+    /// skips the pixel half; `--scenario sidebar-live` remains the approved visible measurement.
     fn assert_live_sidebar(tag: &str, dark: bool) -> (usize, Vec<usize>, f64) {
+        if hidden_session_installed() {
+            let selected = settings_window::qa_selected_row().expect("a selected row");
+            let rows = settings_window::qa_sidebar_rows();
+            assert_eq!(
+                rows.iter().filter(|(selected, _)| *selected).count(),
+                1,
+                "exactly one sidebar row may be selected: {tag} {rows:?}"
+            );
+            eprintln!("LIVE_SIDEBAR hidden=1 skip=screen-pixels tag={tag} selected={selected}");
+            return (selected, vec![selected], f64::MAX);
+        }
         let path = std::path::PathBuf::from(format!("sidebar-live-{tag}.png"));
         assert!(
             settings_window::qa_capture_screen(&path.to_string_lossy()),
@@ -606,7 +800,9 @@ fn main() {
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
         let sink = Sink::new();
         let config = AppConfig::default();
-        settings_window::qa_set_bottom_left(true);
+        // A hidden session is already below the wallpaper; keep the off-screen origin as a
+        // second barrier. A visible run (explicit approval) still uses the bottom-left corner.
+        settings_window::qa_set_bottom_left(!hidden_session_installed());
         let request = request(&sink, tab, config.clone(), auth);
         settings_window::open_or_focus(request, false, Some((-10_000.0, -10_000.0)))
             .expect("open native Settings off-screen without focus");
@@ -634,6 +830,55 @@ fn main() {
         .and_then(|index| args.get(index + 1))
         .map(String::as_str)
         .unwrap_or("all");
+
+    // #148: this binary opens a real Settings window. Without the virtual-session dylib that
+    // window sits on the user's screen and synthetic clicks can activate the test process, so an
+    // unqualified run is refused before AppKit creates anything. The hidden matrix wrapper sets
+    // GLANCE_VHIDDEN=1 and injects the dylib; the visible pixel scenarios need explicit approval.
+    let hidden = hidden_session_installed();
+    let visible = std::env::var_os("GLANCE_SETTINGS_VISIBLE").is_some();
+    let explicit_visible_scenario = matches!(scenario, "pixels" | "sidebar-live");
+    if !hidden && !visible {
+        eprintln!(
+            "settings interaction matrix: refusing to open a window outside the virtual session.\n\
+             Run scripts/settings-interaction-matrix.sh for the hidden matrix. A visible/away run \
+             needs explicit user approval and GLANCE_SETTINGS_VISIBLE=1."
+        );
+        std::process::exit(64);
+    }
+    if explicit_visible_scenario && hidden {
+        eprintln!(
+            "settings interaction matrix: {scenario} is a visible-tier scenario and cannot run \
+             inside a hidden session"
+        );
+        std::process::exit(64);
+    }
+    if explicit_visible_scenario && !visible {
+        eprintln!(
+            "settings interaction matrix: {scenario} moves the window onto the display; it needs \
+             explicit user approval and GLANCE_SETTINGS_VISIBLE=1"
+        );
+        std::process::exit(64);
+    }
+    if scenario == "all" && !hidden {
+        eprintln!(
+            "settings interaction matrix: --scenario all is the hidden matrix; visible runs \
+             execute pixels/sidebar-live explicitly with approval"
+        );
+        std::process::exit(64);
+    }
+    if hidden {
+        // Checked before the first window: hidden mode with no below-wallpaper band must refuse,
+        // not fall back to a visible window.
+        if !hidden_band_fits() {
+            eprintln!(
+                "settings interaction matrix: hidden mode has no wall-paper band below the \
+                 desktop; refusing to open a window"
+            );
+            std::process::exit(64);
+        }
+        hidden_gate_start();
+    }
 
     let before = observe_focus_guard();
     // REG-T104-3: see docs/regressions.md
@@ -668,15 +913,26 @@ fn main() {
             let mut failed = Vec::new();
             for name in &scenarios {
                 eprintln!("SETTINGS_MATRIX_BEGIN scenario={name}");
-                let status = std::process::Command::new(&exe)
+                let output = std::process::Command::new(&exe)
                     .arg("--scenario")
                     .arg(name)
-                    .status()
+                    .output()
                     .unwrap_or_else(|error| panic!("spawn scenario {name}: {error}"));
-                if status.success() {
+                // Children inherit no terminal here, so replay both streams in order. The hidden
+                // pass token is the child's proof that its WindowServer guard ran and passed.
+                print!("{}", String::from_utf8_lossy(&output.stdout));
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                eprint!("{stderr}");
+                let hidden_pass = stderr.lines().any(|line| {
+                    line.starts_with(&format!("SETTINGS_MATRIX_HIDDEN_PASS scenario={name} "))
+                });
+                if output.status.success() && hidden_pass {
                     eprintln!("SETTINGS_MATRIX_PASS scenario={name}");
                 } else {
-                    eprintln!("SETTINGS_MATRIX_FAIL scenario={name} status={status}");
+                    eprintln!(
+                        "SETTINGS_MATRIX_FAIL scenario={name} status={} hidden_pass={hidden_pass}",
+                        output.status
+                    );
                     failed.push(*name);
                 }
             }
@@ -1666,6 +1922,18 @@ fn main() {
             change.unchanged(),
             "strict focus guard: before={before:?} after={after:?} change={change:?}"
         );
+    }
+    if hidden {
+        // The real WindowServer guard: no test-owned on-screen window and no activation, sampled
+        // after every spin and closed out here. It is independent of the virtual focus model.
+        let _ = hidden_gate_finish(scenario);
+        if scenario == "all" {
+            let mut count = MATRIX_SCENARIOS.len();
+            if std::env::var_os("GLANCE_SETTINGS_STRESS_SECS").is_some() {
+                count += 1;
+            }
+            eprintln!("SETTINGS_MATRIX_HIDDEN_OK scenarios={count}");
+        }
     }
     eprintln!("settings interaction harness OK: scenario={scenario}");
 }
