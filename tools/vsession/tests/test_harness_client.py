@@ -182,5 +182,95 @@ class HarnessClientTests(unittest.TestCase):
             self.assertIn("settings", harness.snapshot(stream))
 
 
+# REG-T105-1: see docs/regressions.md
+class ClippingExplorerTests(unittest.TestCase):
+    """The seeded clipping explorer (REG-T105-1): the same seed must replay the same plan."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.path = os.path.join(self.temp.name, "harness.sock")
+        self.server = None
+
+    def tearDown(self):
+        if self.server is not None:
+            self.server.stop()
+        self.temp.cleanup()
+
+    def serve(self, responder):
+        self.server = FakeServer(self.path, responder)
+        self.server.start()
+        self.assertTrue(self.server.ready.wait(2.0), "fake server did not start")
+        return self.server
+
+    def test_the_plan_is_reproducible_from_the_seed(self):
+        first = harness.clipping_plan(105, 3, 250, "mixed")
+        again = harness.clipping_plan(105, 3, 250, "mixed")
+        other = harness.clipping_plan(106, 3, 250, "mixed")
+        self.assertEqual(first, again)
+        self.assertNotEqual(first, other)
+        for cycle in range(3):
+            steps = [step["step"] for step in first if step["cycle"] == cycle]
+            self.assertEqual(steps[0], "open")
+            self.assertEqual(steps[-1], "close")
+        self.assertTrue(all(0 <= step["delay_ms"] <= 250 for step in first))
+
+    def test_the_minimal_plan_has_only_the_load_bearing_steps(self):
+        plan = harness.clipping_plan(105, 2, 250, "minimal")
+        self.assertEqual(
+            [step["step"] for step in plan],
+            ["open", "close", "open", "close"],
+        )
+
+    def test_a_clean_explorer_passes_every_cycle(self):
+        self.serve(lambda _request, _count: response(snapshot()))
+        lines = []
+        with harness.connect(self.path) as stream:
+            passed, opens = harness.clipping_explorer(
+                stream, seed=105, cycles=3, max_delay_ms=0, echo=lines.append
+            )
+        self.assertTrue(passed)
+        self.assertEqual(opens, 3)
+        self.assertTrue(any(line.startswith("CLIPPING_PASS") for line in lines))
+
+    def test_a_scroll_frame_violation_fails_naming_the_seed_cycle_and_step(self):
+        opens = {"count": 0}
+
+        def responder(request, _count):
+            if request.get("op") == "act" and request["action"]["act"] == "open":
+                opens["count"] += 1
+                if opens["count"] == 2:
+                    return response(
+                        snapshot(
+                            violations=[
+                                {
+                                    "code": "scroll-frame",
+                                    "page": "general",
+                                    "row": None,
+                                    "detail": "scroll=24.0,175.0 450.0x285.0 "
+                                    "expected=24.0,16.0 450.0x444.0",
+                                }
+                            ]
+                        )
+                    )
+            return response(snapshot())
+
+        self.serve(responder)
+        lines = []
+        with harness.connect(self.path) as stream:
+            passed, _opens = harness.clipping_explorer(
+                stream, seed=105, cycles=3, max_delay_ms=0, echo=lines.append
+            )
+        self.assertFalse(passed)
+        self.assertTrue(
+            any(
+                "CLIPPING_VIOLATION seed=105 cycle=1 step=open" in line
+                and "scroll-frame" in line
+                for line in lines
+            ),
+            f"expected the seed/cycle/step in the report, got {lines}",
+        )
+        self.assertTrue(any(line.startswith("CLIPPING_FAIL seed=105") for line in lines))
+
+
 if __name__ == "__main__":
     unittest.main()

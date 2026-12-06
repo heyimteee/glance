@@ -70,6 +70,10 @@ The client is `scripts/vsession-harness.py`; the messages and the one invariant 
 after every step of the existing gate-settings Settings scenario when that gate runs a
 `--harness` build.
 
+The Settings clipping repro is `scripts/vsession-settings-clipping-repro.sh` (seeded
+open/switch/resize/close explorer; `VSESSION_REPRO_SEQUENCE=minimal` for the load-bearing
+open/close sequence). It is red until #106; see `docs/settings-clipping-root-cause.md`.
+
 ## Content checks and the Settings matrix
 
 Window captures are not certified by opacity alone. `vp_capture` records `coverage`, mean
