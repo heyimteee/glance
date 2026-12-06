@@ -41,8 +41,6 @@ fn general_page() -> SettingsPageGeometry {
     SettingsPageGeometry {
         tab: SettingsTab::General,
         laid_out: true,
-        predisplayed: true,
-        cards_laid_out: 7,
         document: Rect::new(0.0, 0.0, 450.0, 559.0),
         content_height: 559.0,
         clip_height: 444.0,

@@ -35,8 +35,6 @@ fn general_page() -> SettingsPageGeometry {
     SettingsPageGeometry {
         tab: SettingsTab::General,
         laid_out: true,
-        predisplayed: true,
-        cards_laid_out: 7,
         document: Rect::new(0.0, 0.0, 450.0, 559.0),
         content_height: 559.0,
         clip_height: 444.0,
@@ -304,4 +302,62 @@ fn the_trace_record_carries_every_audit_field() {
     assert!(controls[0].contains("160.0x20.0"));
     assert!(controls[0].contains("enabled=true"));
     assert!(verdict.summary().contains("page-header:hidden"));
+}
+
+// REG-T106-1: see docs/regressions.md
+/// The pane rectangle is derived, not copied: the detail panel inset 24 pt on the sides, and
+/// the content layout guide inset 8 pt at the top and 16 pt at the bottom. The default 720x500
+/// window (a 468 pt content layout guide) gives the certified 24,16 450x444 pane.
+#[test]
+fn pane_rect_is_the_detail_inset_by_the_page_padding() {
+    use glance_core::settings_geometry::pane_rect;
+
+    let pane = pane_rect(
+        Rect::new(222.0, 0.0, 498.0, 500.0),
+        Rect::new(0.0, 0.0, 720.0, 468.0),
+    );
+    assert_eq!(pane, Rect::new(24.0, 16.0, 450.0, 444.0));
+}
+
+/// The same rule after a resize: a 860x620 window has a 588 pt content layout guide, and the
+/// pane grows with it. One rule, every size; no frame is carried over from the old size.
+// REG-T106-1: see docs/regressions.md
+#[test]
+fn pane_rect_follows_a_resized_window() {
+    use glance_core::settings_geometry::pane_rect;
+
+    let pane = pane_rect(
+        Rect::new(222.0, 0.0, 638.0, 620.0),
+        Rect::new(0.0, 0.0, 860.0, 588.0),
+    );
+    assert_eq!(pane, Rect::new(24.0, 16.0, 590.0, 564.0));
+}
+
+/// A window caught mid-fit derives a short pane from the same rule. That is the value the old
+/// build copied once (24,175 450x59); deriving it again after the pin is what makes it right.
+// REG-T106-1: see docs/regressions.md
+#[test]
+fn pane_rect_names_the_mid_fit_pane_the_stale_copy_used() {
+    use glance_core::settings_geometry::pane_rect;
+
+    let pane = pane_rect(
+        Rect::new(222.0, 0.0, 498.0, 500.0),
+        Rect::new(0.0, 0.0, 720.0, 83.0),
+    );
+    assert_eq!(pane, Rect::new(24.0, 16.0, 450.0, 59.0));
+}
+
+/// Both rects are in the same coordinate space (window base coordinates); a detail panel that
+/// does not start at the window origin has the guide's origin subtracted, because the result is
+/// the pane rect inside the detail panel.
+// REG-T106-1: see docs/regressions.md
+#[test]
+fn pane_rect_subtracts_the_detail_origin() {
+    use glance_core::settings_geometry::pane_rect;
+
+    let pane = pane_rect(
+        Rect::new(222.0, 10.0, 498.0, 490.0),
+        Rect::new(0.0, 0.0, 720.0, 468.0),
+    );
+    assert_eq!(pane, Rect::new(24.0, 6.0, 450.0, 444.0));
 }

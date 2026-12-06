@@ -1,5 +1,5 @@
 #!/bin/sh
-# REG-T105-1
+# REG-T105-1, REG-T106-1
 # Clipping reproduction: seeded open / switch / resize / close cycles in the hidden tier.
 #
 # This is the deterministic-replay form of the Settings clipping bug (synthesis §4, H-C). It is
@@ -9,7 +9,8 @@
 # never reads logs; every verdict is the product-authored snapshot from the typed seam (ADR 0010).
 #
 # A seed reproduces the exact delay/action plan. The command exits non-zero when any step's
-# snapshot has a violation, so it is red on the unfixed tree and green once #106 lands.
+# snapshot has a violation: it was red on the unfixed tree (REG-T105-1) and is green once #106's
+# derived pane geometry lands. The hidden Mac gate runs the minimal sequence.
 #
 # Dev/test builds only. Hidden tier only. The app must have the `harness` feature compiled in.
 #

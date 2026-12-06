@@ -978,7 +978,8 @@ fn reg_144_failed_or_panicking_build_tears_down_and_closes() {
     );
 }
 
-/// Reopening Settings must keep a size the user chose; only the first show pins the design size.
+/// Reopening Settings must keep a size the user chose; the designed size is pinned only while a
+/// fresh window builds its initial pane, never on show or reopen.
 // REG-145: see docs/regressions.md
 #[test]
 fn reg_145_reopen_never_resets_a_user_resized_settings_window() {
@@ -989,9 +990,8 @@ fn reg_145_reopen_never_resets_a_user_resized_settings_window() {
         .and_then(|tail| tail.split("fn reopen(").next())
         .expect("show body");
     assert!(
-        show.contains("if !self.ivars().first_show.get()")
-            && show.contains("window.setContentSize(NSSize::new(WINDOW_MIN_W, WINDOW_MIN_H))"),
-        "show must pin the designed size only on the first show: {show}"
+        !show.contains("setContentSize"),
+        "show must not resize the window: {show}"
     );
     let reopen = window
         .split("fn reopen(")
@@ -1001,6 +1001,15 @@ fn reg_145_reopen_never_resets_a_user_resized_settings_window() {
     assert!(
         !reopen.contains("setContentSize") && !reopen.contains("setFrame"),
         "reopen must not resize the window: {reopen}"
+    );
+    let initial = window
+        .split("fn build_initial_pane(")
+        .nth(1)
+        .and_then(|tail| tail.split("fn build_order_front(").next())
+        .expect("build_initial_pane body");
+    assert!(
+        initial.contains("window.setContentSize(NSSize::new(WINDOW_MIN_W, WINDOW_MIN_H))"),
+        "a fresh window must pin the designed size before its initial pane is built: {initial}"
     );
 }
 

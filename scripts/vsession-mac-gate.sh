@@ -87,6 +87,14 @@ done
 # builds its own harness-feature dev bundle; the release bundle does not enable it.
 run "Settings typed seam" "$ROOT/scripts/vsession-settings-seam.sh"
 
+# Settings clipping (REG-T105-1, REG-T106-1): the seeded minimal explorer opens and closes
+# Settings through the typed seam and fails on any page-completeness violation. A cold open is
+# the smallest sequence that reproduced the stale pane scroll; this is the user's clipping bug.
+run "Settings clipping explorer" env \
+    VSESSION_REPRO_SEQUENCE=minimal VSESSION_REPRO_CYCLES="${VSESSION_CLIPPING_CYCLES:-24}" \
+    VSESSION_REPRO_SEED="${VSESSION_CLIPPING_SEED:-105}" \
+    "$ROOT/scripts/vsession-settings-clipping-repro.sh"
+
 # The interaction matrix was a no-op before #104 (09-F3). This runs every deterministic
 # off-screen scenario, each in its own process, and fails on any scenario failure.
 run "Settings interaction matrix" "$ROOT/scripts/settings-interaction-matrix.sh"

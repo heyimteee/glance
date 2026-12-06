@@ -20,9 +20,32 @@ pub const FRAME_TOLERANCE: f32 = 0.5;
 /// bug this check exists for) is far larger, so the containment test allows this optical inset.
 pub const EDGE_TOLERANCE: f32 = 4.0;
 
-/// The visible pane scroll must fill the pane rect within one point; the frame is copied once
-/// from the layout anchor, and a stale copy is tens of points off.
+/// The visible pane scroll must fill the pane rect within one point; the frame is derived from
+/// the window's layout on attach and after every resize, and a stale frame is tens of points off.
 pub const SCROLL_TOLERANCE: f32 = 1.0;
+
+/// The page's inset from the detail panel's sides.
+pub const PAGE_INSET_SIDE: f32 = 24.0;
+/// The page's inset below the content layout guide's top (the titlebar band).
+pub const PAGE_INSET_TOP: f32 = 8.0;
+/// The page's inset above the content layout guide's bottom.
+pub const PAGE_INSET_BOTTOM: f32 = 16.0;
+
+/// The one pane rectangle rule, in the detail panel's coordinates: [`PAGE_INSET_SIDE`] from
+/// each side, and the content layout guide inset [`PAGE_INSET_TOP`] at the top and
+/// [`PAGE_INSET_BOTTOM`] at the bottom. `detail` and `content_layout` must share a coordinate
+/// space (the window's base coordinates); the result is relative to `detail`.
+///
+/// The macOS window calls this every time a page is attached and after every resize, and the
+/// geometry snapshot calls it to derive the expected rectangle. No pane keeps a copied frame.
+pub fn pane_rect(detail: Rect, content_layout: Rect) -> Rect {
+    Rect::new(
+        PAGE_INSET_SIDE,
+        content_layout.y - detail.y + PAGE_INSET_BOTTOM,
+        (detail.width - 2.0 * PAGE_INSET_SIDE).max(0.0),
+        (content_layout.height - PAGE_INSET_TOP - PAGE_INSET_BOTTOM).max(0.0),
+    )
+}
 
 /// One top-level block of a Settings page (header, section header, card or note).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -53,11 +76,6 @@ pub struct SettingsPageGeometry {
     pub tab: SettingsTab,
     /// The page has been laid out at least once; frames are meaningful only from then on.
     pub laid_out: bool,
-    /// The pre-display machine has restored this page (inactive pages only). Reported, not
-    /// checked: only the active page's visibility is a user-visible invariant.
-    pub predisplayed: bool,
-    /// Cards the layout queue has laid out for this page. Reported, not checked.
-    pub cards_laid_out: usize,
     /// The page document view's frame.
     pub document: Rect,
     /// The laid-out height of the page's content: the bottom of its lowest row. The document
@@ -249,11 +267,9 @@ impl SettingsGeometry {
             fields.push((
                 "page",
                 format!(
-                    "{} laid_out={} predisplayed={} cards={} doc={:.1}x{:.1} content_h={:.1} clip_h={:.1} rows={}/{} controls={}/{}",
+                    "{} laid_out={} doc={:.1}x{:.1} content_h={:.1} clip_h={:.1} rows={}/{} controls={}/{}",
                     tab_label(page.tab),
                     page.laid_out,
-                    page.predisplayed,
-                    page.cards_laid_out,
                     page.document.width,
                     page.document.height,
                     page.content_height,

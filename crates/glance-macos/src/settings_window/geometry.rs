@@ -22,6 +22,17 @@ use super::Ui;
 /// The stable event code a support report greps for.
 pub const EVENT: &str = "settings.geometry";
 
+/// The pane rectangle the window's own layout computes for the active page, in the detail
+/// panel's coordinates. The visible scroll must fill it.
+fn expected_pane(ui: &Ui) -> Rect {
+    let detail_in_window = ui.detail.convertRect_toView(ui.detail.bounds(), None);
+    let pane = glance_core::settings_geometry::pane_rect(
+        rect(detail_in_window),
+        rect(ui.window.contentLayoutRect()),
+    );
+    Rect::new(pane.x, pane.y, pane.width, pane.height)
+}
+
 /// Takes the snapshot. `None` before a window or page exists.
 pub fn snapshot(ui: &Ui) -> Option<SettingsGeometry> {
     let content = ui.window.contentView()?;
@@ -61,9 +72,9 @@ pub fn snapshot(ui: &Ui) -> Option<SettingsGeometry> {
         );
         pages.push(SettingsPageGeometry {
             tab,
-            laid_out: ui.pane_laid_out[index],
-            predisplayed: ui.predisplayed[index],
-            cards_laid_out: ui.pane_cards_laid_out[index],
+            // A page is laid out in full by `ensure_page` before it is stored, so a built page
+            // is always laid out.
+            laid_out: true,
             document: rect(document.frame()),
             content_height,
             clip_height: scroll.contentView().frame().size.height as f32,
@@ -85,8 +96,11 @@ pub fn snapshot(ui: &Ui) -> Option<SettingsGeometry> {
         window: rect(ui.window.frame()),
         content: rect(content.frame()),
         detail: rect(ui.detail.frame()),
-        scroll: rect(ui.page_scroll.frame()),
-        expected_scroll: rect(ui.placeholder_scroll.frame()),
+        scroll: ui
+            .page_scroll
+            .as_ref()
+            .map_or(Rect::new(0.0, 0.0, 0.0, 0.0), |scroll| rect(scroll.frame())),
+        expected_scroll: expected_pane(ui),
         pages,
     })
 }

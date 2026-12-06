@@ -103,6 +103,23 @@ The other hypotheses do not fire in these runs:
 - Put the minimal explorer in the hidden gate; it is green only when every open's snapshot has
   no violation.
 
+## Fixed in #106
+
+- `glance_core::settings_geometry::pane_rect` is the one pane-rect rule (detail inset 24/24 and
+  the content layout guide inset 8/16). `pane_frame`/`sync_page_frames` apply it when a page is
+  installed, attached and after every resize; the placeholder scroll and the copied frame are
+  deleted. `settings.geometry` derives `expected_scroll` from the same rule.
+- The designed size is pinned in `build_initial_pane` before the pane is built. `show()` no
+  longer pins, so `reopen()` still keeps a user-resized size (REG-145).
+- The pre-display hide/unhide/alpha chain, the per-card layout queue, the thread-per-step
+  selector scheduler and their state cells (`predisplayed`, `predisplay_in_flight`,
+  `predisplay_cards`, `pane_layout`, `pane_cards_laid_out`, `pane_laid_out`,
+  `pane_layout_scheduled`, `first_show`, `pending_switch`) are deleted. A non-initial page is
+  laid out and drawn once in its own post-show build turn, behind the active page, with no
+  timers or per-card cursor.
+- `scripts/vsession-mac-gate.sh` runs the minimal seeded explorer. The measured cost of the
+  deletion is recorded in the ticket's report and the ledger (`REG-T106-1`).
+
 ## Evidence
 
 Durable copies are in `evidence-archive/r105-clipping-repro/`:
