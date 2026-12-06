@@ -28,6 +28,7 @@ STRUCTURAL_PREFIXES = (
     "target7 controllers",
     "target7 telemetry",
     "target8 ",
+    "target9 ",
     "target1 key=",
     "target1 frontmost",
 )

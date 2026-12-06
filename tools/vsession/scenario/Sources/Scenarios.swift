@@ -362,6 +362,30 @@ final class VSRunner {
         return []
     }
 
+    // REG-T104-1: see docs/regressions.md
+    /// An opaque capture certifies content only when it also carries structure. A blank window is
+    /// fully opaque (coverage 1.0) but has zero luminance variance; opacity alone must not pass.
+    /// The thresholds sit far below a real Settings page and far above a solid fill: the measured
+    /// hidden Settings capture is coverage 1.00, luminance 20.2, stddev 29.0, while a blank
+    /// opaque window is coverage 1.00, luminance 255, stddev 0.
+    func captureHasContent(
+        _ capture: [String: Any],
+        minCoverage: Double = 0.99,
+        minLuminance: Double = 4.0,
+        minStddev: Double = 3.0,
+        minWidth: Int = 100,
+        minHeight: Int = 100
+    ) -> Bool {
+        guard (capture["ok"] as? NSNumber)?.boolValue == true else { return false }
+        let coverage = (capture["coverage"] as? NSNumber)?.doubleValue ?? 0
+        let luminance = (capture["luminance"] as? NSNumber)?.doubleValue ?? 0
+        let stddev = (capture["stddev"] as? NSNumber)?.doubleValue ?? 0
+        let width = (capture["width"] as? NSNumber)?.intValue ?? 0
+        let height = (capture["height"] as? NSNumber)?.intValue ?? 0
+        return coverage >= minCoverage && luminance >= minLuminance && stddev >= minStddev &&
+            width >= minWidth && height >= minHeight
+    }
+
     func statusMenuSettingsFrame() -> CGRect? {
         guard let bar = axExtrasMenuBar(session.pid) else { return nil }
         var found: CGRect?
@@ -743,13 +767,23 @@ func scenarioHiddenFlow(_ runner: VSRunner) {
         let settingsWindow = runner.stateWindows().first {
             ($0["class"] as? String) == "GlanceSettingsWindow"
         }.flatMap { ($0["window"] as? NSNumber)?.intValue } ?? 0
-        let settingsCapture = captures.first {
-            (($0["window"] as? NSNumber)?.intValue ?? 0) == settingsWindow &&
-            (($0["ok"] as? NSNumber)?.boolValue ?? false) &&
-            (($0["coverage"] as? NSNumber)?.doubleValue ?? 0) >= 0.99
+        let settingsCandidates = captures.filter {
+            (($0["window"] as? NSNumber)?.intValue ?? 0) == settingsWindow
         }
-        runner.check("hidden_settings_captured", settingsCapture != nil,
-                     ["captures": captures.count, "settings_window": settingsWindow])
+        let settingsCapture = settingsCandidates.first { runner.captureHasContent($0) }
+        let metrics = settingsCapture ?? settingsCandidates.first ?? [:]
+        runner.check(
+            "hidden_settings_captured",
+            settingsCapture != nil,
+            [
+                "captures": captures.count,
+                "settings_window": settingsWindow,
+                "width": metrics["width"] ?? "?",
+                "height": metrics["height"] ?? "?",
+                "coverage": metrics["coverage"] ?? "?",
+                "luminance": metrics["luminance"] ?? "?",
+                "stddev": metrics["stddev"] ?? "?",
+            ])
 
         _ = try? runner.driver.key(53, flags: [])
         let closed = runner.waitFor(2.0) { !runner.settingsOpen() }

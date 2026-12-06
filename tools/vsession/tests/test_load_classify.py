@@ -77,6 +77,14 @@ class LoadClassifyTest(unittest.TestCase):
         result, _ = run(gate, load())
         self.assertEqual(result.returncode, 1)
 
+    def test_settings_invariant_failure_is_structural(self):
+        gate = "GATE fail=target9 step=reopen-2 violations=scroll-frame\nGATE done\n"
+        result, out = run(gate, load())
+        self.assertEqual(result.returncode, 1)
+        self.assertTrue(
+            any(item.startswith("target9 ") for item in out["structural_failures"])
+        )
+
     def test_valid_relative_ab_certifies_timing_under_load(self):
         gate = "GATE fail=target2 tab=1 visible_ms=20 ceiling=17\nGATE done\n"
         with tempfile.TemporaryDirectory() as tmp:

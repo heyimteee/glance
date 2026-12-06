@@ -6,6 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 description = "Pure state machines, display/notch geometry, and PlatformBridge testing seam for Glance."
 
+[features]
+default = []
+# The typed product↔harness protocol (ADR 0010). Dev/test builds only; the release build does
+# not enable it. See ADR 0009.
+harness = []
+
 [build-dependencies]
 toml = { workspace = true }
 

@@ -8,6 +8,8 @@
 pub mod ca_trace;
 pub mod gate;
 mod geometry;
+#[cfg(feature = "harness")]
+pub mod harness;
 mod pages;
 mod telemetry;
 mod theme;

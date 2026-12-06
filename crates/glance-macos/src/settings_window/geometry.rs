@@ -7,12 +7,15 @@
 //! open, page switch, resize, appearance change and close. The check itself is pure and lives in
 //! glance-core, so the harness can run the same verdict on the same data.
 
-use objc2_app_kit::NSUserInterfaceItemIdentification;
+use objc2::{ClassType, msg_send};
+use objc2_app_kit::{NSControl, NSUserInterfaceItemIdentification};
 
 use glance_core::diag::{self, Level};
 use glance_core::display::Rect;
 use glance_core::settings::tab_from_index;
-use glance_core::settings_geometry::{SettingsGeometry, SettingsPageGeometry, SettingsRowGeometry};
+use glance_core::settings_geometry::{
+    SettingsControlGeometry, SettingsGeometry, SettingsPageGeometry, SettingsRowGeometry,
+};
 
 use super::Ui;
 
@@ -49,6 +52,13 @@ pub fn snapshot(ui: &Ui) -> Option<SettingsGeometry> {
             .iter()
             .map(|row| row.frame.y + row.frame.height)
             .fold(0.0, f32::max);
+        let mut controls = Vec::new();
+        collect_controls(
+            stack,
+            &document,
+            super::pages::expected_controls(tab),
+            &mut controls,
+        );
         pages.push(SettingsPageGeometry {
             tab,
             laid_out: ui.pane_laid_out[index],
@@ -59,6 +69,11 @@ pub fn snapshot(ui: &Ui) -> Option<SettingsGeometry> {
             clip_height: scroll.contentView().frame().size.height as f32,
             rows,
             expected_rows: super::pages::expected_rows(tab)
+                .iter()
+                .map(|id| (*id).to_owned())
+                .collect(),
+            controls,
+            expected_controls: super::pages::expected_controls(tab)
                 .iter()
                 .map(|id| (*id).to_owned())
                 .collect(),
@@ -127,6 +142,43 @@ fn page_stack(ui: &Ui, index: usize) -> Option<&objc2_app_kit::NSStackView> {
         _ => None,
     }?;
     Some(stack)
+}
+
+/// Every expected control under `root`, with its frame in page-document coordinates. Control
+/// identifiers sit on the control or on its small wrapper panel (the hover steppers), so the
+/// walk keys on the identifier roster rather than the ObjC class; an empty identifier is not a
+/// user control.
+fn collect_controls(
+    root: &objc2_app_kit::NSView,
+    document: &objc2_app_kit::NSView,
+    expected: &[&str],
+    out: &mut Vec<SettingsControlGeometry>,
+) {
+    if let Some(identifier) = root.identifier() {
+        let id = identifier.to_string();
+        if expected.contains(&id.as_str()) {
+            let frame = root.convertRect_toView(root.bounds(), Some(document));
+            // SAFETY: `root` is live and `isKindOfClass:` is a read-only runtime query.
+            let is_control: bool = unsafe { msg_send![root, isKindOfClass: NSControl::class()] };
+            // SAFETY: `isEnabled` is only sent after the class query proved NSControl.
+            let enabled: bool = if is_control {
+                // SAFETY: `isEnabled` is only sent after the class query proved NSControl.
+                unsafe { msg_send![root, isEnabled] }
+            } else {
+                true
+            };
+            out.push(SettingsControlGeometry {
+                id,
+                frame: rect(frame),
+                hidden: root.isHiddenOrHasHiddenAncestor(),
+                alpha: root.alphaValue(),
+                enabled,
+            });
+        }
+    }
+    for subview in root.subviews().iter() {
+        collect_controls(&subview, document, expected, out);
+    }
 }
 
 fn row_snapshot(

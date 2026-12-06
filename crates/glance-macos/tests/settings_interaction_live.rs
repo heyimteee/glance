@@ -5,9 +5,12 @@
 //! warps the cursor, never posts to the global event stream and opens the window off-screen in
 //! the non-focusing mode used by the background gate.
 //!
-//! Default runs exercise the deterministic interaction matrix and the lifecycle. Set
-//! `GLANCE_SETTINGS_STRESS_SECS` (minimum 600 for the acceptance run) to add the randomized
-//! stress phase, and `GLANCE_SETTINGS_INVENTORY=1` to print the live control inventory.
+//! Default runs exercise the deterministic interaction matrix: every off-screen scenario runs
+//! in its own process and any failure fails the run. `--scenario pixels` and `--scenario
+//! sidebar-live` are explicit visible-tier runs because they move the window onto the display;
+//! set `GLANCE_SETTINGS_STRESS_SECS` (minimum 600 for the acceptance run) to add the randomized
+//! stress phase to `--scenario all`. `GLANCE_SETTINGS_INVENTORY=1` prints the live control
+//! inventory.
 
 // REG-056, REG-061, REG-063, REG-064, REG-065, REG-066, REG-068, REG-077, REG-103, REG-154: see docs/regressions.md
 #[cfg(target_os = "macos")]
@@ -579,7 +582,59 @@ fn main() {
         .unwrap_or("all");
 
     let before = observe_focus_guard();
+    // REG-T104-3: see docs/regressions.md
+    // `--scenario all` (and a bare run) executes every deterministic off-screen scenario in its
+    // own process. `pixels` and `sidebar-live` move the window onto the real display and capture
+    // the screen, so they stay explicit visible-tier runs; `stress` stays the opt-in acceptance
+    // run and joins `all` only when GLANCE_SETTINGS_STRESS_SECS asks for it.
+    const MATRIX_SCENARIOS: &[&str] = &[
+        "reentrancy",
+        "first-open",
+        "popup",
+        "preview",
+        "hover",
+        "sidebar",
+        "inventory",
+        "matrix",
+        "lifecycle",
+        "qa",
+        "keyboard",
+    ];
     match scenario {
+        "all" => {
+            let exe = std::env::current_exe().expect("current settings interaction executable");
+            let mut scenarios: Vec<&str> = MATRIX_SCENARIOS.to_vec();
+            if std::env::var_os("GLANCE_SETTINGS_STRESS_SECS").is_some() {
+                scenarios.push("stress");
+            }
+            assert!(
+                !scenarios.is_empty(),
+                "the Settings matrix must select at least one scenario"
+            );
+            let mut failed = Vec::new();
+            for name in &scenarios {
+                eprintln!("SETTINGS_MATRIX_BEGIN scenario={name}");
+                let status = std::process::Command::new(&exe)
+                    .arg("--scenario")
+                    .arg(name)
+                    .status()
+                    .unwrap_or_else(|error| panic!("spawn scenario {name}: {error}"));
+                if status.success() {
+                    eprintln!("SETTINGS_MATRIX_PASS scenario={name}");
+                } else {
+                    eprintln!("SETTINGS_MATRIX_FAIL scenario={name} status={status}");
+                    failed.push(*name);
+                }
+            }
+            assert!(
+                failed.is_empty(),
+                "settings interaction matrix failed scenarios: {failed:?}"
+            );
+            eprintln!(
+                "SETTINGS_MATRIX_OK scenarios={} visible_explicit=pixels,sidebar-live",
+                scenarios.len()
+            );
+        }
         "reentrancy" => {
             let (sink, _config) = open(SettingsTab::General);
             settings_window::qa_select_pane(2);
@@ -1497,9 +1552,6 @@ fn main() {
                 );
             }
             close();
-        }
-        "all" => {
-            eprintln!("settings interaction harness: no matrix scenario selected");
         }
         other => panic!("unknown scenario {other}"),
     }
