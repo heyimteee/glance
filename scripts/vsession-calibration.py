@@ -34,7 +34,7 @@ import vsession_memory_tier  # noqa: E402
 # Bumped when the record shape changes (schema 4 records predate the memory-tier binding).
 SCHEMA = 5
 # Bump when the snapshot/act/wait protocol or the record's interface changes.
-PROTOCOL = 1
+PROTOCOL = 2
 TOOL_BINARIES = {
     "dylib": "tools/vsession/build/vpointer.dylib",
     "ctl": "tools/vsession/build/vsessionctl",

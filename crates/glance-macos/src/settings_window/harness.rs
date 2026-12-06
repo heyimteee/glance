@@ -25,24 +25,42 @@ use super::{WINDOW, geometry};
 pub struct Fault {
     drop_row: Option<String>,
     hide_row: Option<String>,
+    off_document_row: Option<String>,
+    drop_control: Option<String>,
+    off_document_control: Option<String>,
 }
 
 impl Fault {
-    /// Parses `drop-row:<id>`, `hide-row:<id>`; `None` for an empty value.
+    /// Parses `drop-row:<id>`, `hide-row:<id>`, `off-document-row:<id>`,
+    /// `drop-control:<id>` and `off-document-control:<id>`; `None` for an empty value.
+    /// `off-document-*` moves the element past the page document, the shape a stale layout
+    /// leaves behind; the check must name it rather than skipping it.
     pub fn parse(value: Option<&str>) -> Option<Self> {
         let value = value?;
-        let (kind, row) = value.split_once(':')?;
-        if row.is_empty() {
+        let (kind, id) = value.split_once(':')?;
+        if id.is_empty() {
             return None;
         }
         match kind {
             "drop-row" => Some(Self {
-                drop_row: Some(row.to_owned()),
-                hide_row: None,
+                drop_row: Some(id.to_owned()),
+                ..Self::default()
             }),
             "hide-row" => Some(Self {
-                drop_row: None,
-                hide_row: Some(row.to_owned()),
+                hide_row: Some(id.to_owned()),
+                ..Self::default()
+            }),
+            "off-document-row" => Some(Self {
+                off_document_row: Some(id.to_owned()),
+                ..Self::default()
+            }),
+            "drop-control" => Some(Self {
+                drop_control: Some(id.to_owned()),
+                ..Self::default()
+            }),
+            "off-document-control" => Some(Self {
+                off_document_control: Some(id.to_owned()),
+                ..Self::default()
             }),
             _ => None,
         }
@@ -165,6 +183,25 @@ fn apply_fault(geometry: &mut Option<SettingsGeometry>, fault: Option<&Fault>) {
                 if candidate.id == row {
                     candidate.hidden = true;
                     candidate.alpha = 0.0;
+                }
+            }
+        }
+        if let Some(row) = fault.off_document_row.as_deref() {
+            let document_height = page.document.height;
+            for candidate in &mut page.rows {
+                if candidate.id == row {
+                    candidate.frame.y = document_height + 40.0;
+                }
+            }
+        }
+        if let Some(control) = fault.drop_control.as_deref() {
+            page.controls.retain(|candidate| candidate.id != control);
+        }
+        if let Some(control) = fault.off_document_control.as_deref() {
+            let document_height = page.document.height;
+            for candidate in &mut page.controls {
+                if candidate.id == control {
+                    candidate.frame.y = document_height + 40.0;
                 }
             }
         }

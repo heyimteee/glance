@@ -52,8 +52,12 @@ Two green final gates (`gate-settings.sh`):
 The final-c run was red only on `pane_build 8.11 ms` (ceiling 8) and Media-driven
 idle CPU 0.945/0.668 % (media polling), both environment/load, not the fix.
 
-`settings_hover_protocol_live` PASS; `settings_interaction_live --scenario all`
-PASS; `--scenario first-open` PASS; `scripts/check-regressions.sh` 28/28 PASS.
+`settings_hover_protocol_live` PASS; `settings_interaction_live --scenario first-open` PASS;
+`scripts/check-regressions.sh` 28/28 PASS.
+
+**Correction (#104):** this record also cited `settings_interaction_live --scenario all` as a
+PASS. At that commit `all` printed OK without running a scenario (audit 09-F3), so it is not a
+pass and is not evidence; the real matrix now runs from the hidden gate.
 
 ## Plan for the Mac follow-up (no implementation here)
 

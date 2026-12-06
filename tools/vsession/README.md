@@ -58,8 +58,10 @@ off by default and `scripts/bundle-macos.sh --harness` is refused with `--produc
 # violation after each step.
 scripts/vsession-settings-seam.sh
 
-# Red proof: the deliberate fault drops a row from the snapshot; the run fails naming it.
-VSESSION_HARNESS_FAULT=drop-row:card-timing scripts/vsession-settings-seam.sh
+# Red proof: the deliberate faults drop or push a control past the page document; the run
+# fails naming it instead of skipping it.
+VSESSION_HARNESS_FAULT=drop-control:motion-speed scripts/vsession-settings-seam.sh
+VSESSION_HARNESS_FAULT=off-document-control:motion-speed scripts/vsession-settings-seam.sh
 ```
 
 The client is `scripts/vsession-harness.py`; the messages and the one invariant check live in
@@ -67,6 +69,26 @@ The client is `scripts/vsession-harness.py`; the messages and the one invariant 
 `crates/glance-macos/src/settings_window/harness.rs`. Hidden-tier runs assert the same check
 after every step of the existing gate-settings Settings scenario when that gate runs a
 `--harness` build.
+
+## Content checks and the Settings matrix
+
+Window captures are not certified by opacity alone. `vp_capture` records `coverage`, mean
+`luminance` and luminance `stddev`; a Settings capture must be opaque *and* carry structure, so a
+blank white or black window (coverage 1.0, stddev 0) fails `hidden_settings_captured`. The
+`GLANCE_VCAPTUREBLANK=1` env substitutes that blank-opaque sample for the red proof:
+
+```sh
+tools/vsession/build/vsession-scenario hidden-flow --app <dev.app> \
+    --activation-debug immediate --env GLANCE_VCAPTUREBLANK=1 \
+    --expect-fail=hidden_settings_captured
+```
+
+The Settings interaction matrix is a real gate step, not a manual claim:
+`scripts/settings-interaction-matrix.sh` runs `settings_interaction_live --scenario all`, which
+executes every deterministic off-screen scenario in its own process and fails if any scenario
+fails. `pixels` and `sidebar-live` stay explicit visible-tier runs because they move the window
+onto the display; `stress` joins `all` only when `GLANCE_SETTINGS_STRESS_SECS` is set.
+`scripts/vsession-mac-gate.sh` invokes the matrix after the typed seam.
 
 ## Session lifecycle
 

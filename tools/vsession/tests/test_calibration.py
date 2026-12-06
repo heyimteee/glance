@@ -51,7 +51,7 @@ def run(*args):
     )
 
 
-def env_args(build=BUILD, hw=HW, display=DISPLAY, protocol=1):
+def env_args(build=BUILD, hw=HW, display=DISPLAY, protocol=2):
     return [
         "--macos-build", build,
         "--hw-model", hw,
@@ -154,7 +154,7 @@ class CalibrationRecordTest(unittest.TestCase):
             self.assertEqual(key["display"]["count"], 1)
             self.assertEqual(key["display"]["screens"][0]["width"], 1800)
             self.assertEqual(key["display"]["screens"][0]["scale"], 2.0)
-            self.assertEqual(key["protocol"], 1)
+            self.assertEqual(key["protocol"], 2)
             self.assertEqual(
                 set(key["tools"]),
                 {"dylib", "ctl", "scenario", "user_input", "peer", "real_gate"},
@@ -232,7 +232,7 @@ class CalibrationRecordTest(unittest.TestCase):
             checked = run("check", "--root", tmp, *env_args())
             self.assertEqual(checked.returncode, 0, checked.stderr)
             self.assertIn("calibration OK", checked.stdout)
-            self.assertIn("protocol=1", checked.stdout)
+            self.assertIn("protocol=2", checked.stdout)
 
     def test_each_key_field_is_reported_when_it_changes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -252,7 +252,7 @@ class CalibrationRecordTest(unittest.TestCase):
                 (env_args(build="27A1"), "macos_build"),
                 (env_args(hw="Mac17,1"), "hardware.model"),
                 (env_args(display=two_screens), "display"),
-                (env_args(protocol=2), "protocol"),
+                (env_args(protocol=3), "protocol"),
             ):
                 stale = run("check", "--root", tmp, *args)
                 self.assertEqual(stale.returncode, 1, args)

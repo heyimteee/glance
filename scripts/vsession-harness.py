@@ -18,7 +18,7 @@ import sys
 import time
 from typing import Iterable
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 
 
 class HarnessError(RuntimeError):

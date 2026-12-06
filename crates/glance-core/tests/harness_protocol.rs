@@ -10,7 +10,9 @@ use glance_core::harness::{
     SettingsSnapshot, Snapshot, ViolationCode, check, parse_request,
 };
 use glance_core::platform::SettingsTab;
-use glance_core::settings_geometry::{SettingsGeometry, SettingsPageGeometry, SettingsRowGeometry};
+use glance_core::settings_geometry::{
+    SettingsControlGeometry, SettingsGeometry, SettingsPageGeometry, SettingsRowGeometry,
+};
 
 /// The General page at the default window size, shaped like a healthy open.
 fn general_page() -> SettingsPageGeometry {
@@ -22,6 +24,19 @@ fn general_page() -> SettingsPageGeometry {
         ("card-timing", 305.0, 126.0),
         ("section-privacy", 436.0, 18.0),
         ("card-privacy", 460.0, 99.0),
+    ];
+    let controls = [
+        ("display", 140.0),
+        ("auto-switch", 180.0),
+        ("fullscreen", 210.0),
+        ("hover-dec", 330.0),
+        ("hover-slider", 350.0),
+        ("hover-inc", 370.0),
+        ("dormant-timeout", 390.0),
+        ("motion-speed", 330.0),
+        ("motion-preview", 360.0),
+        ("exclude-capture", 480.0),
+        ("menu-bar-icon", 510.0),
     ];
     SettingsPageGeometry {
         tab: SettingsTab::General,
@@ -41,6 +56,17 @@ fn general_page() -> SettingsPageGeometry {
             })
             .collect(),
         expected_rows: rows.iter().map(|(id, _, _)| (*id).to_owned()).collect(),
+        controls: controls
+            .iter()
+            .map(|(id, y)| SettingsControlGeometry {
+                id: (*id).to_owned(),
+                frame: Rect::new(0.0, *y, 160.0, 20.0),
+                hidden: false,
+                alpha: 1.0,
+                enabled: true,
+            })
+            .collect(),
+        expected_controls: controls.iter().map(|(id, _)| (*id).to_owned()).collect(),
     }
 }
 
@@ -115,6 +141,78 @@ fn a_missing_row_fails_the_snapshot_and_names_the_row() {
     assert_eq!(violation.code, ViolationCode::Missing);
     assert_eq!(violation.page, Some(SettingsTab::General));
     assert_eq!(violation.row.as_deref(), Some("card-timing"));
+}
+
+// REG-T104-2: see docs/regressions.md
+#[test]
+fn a_row_pushed_past_the_document_fails_and_names_it() {
+    let mut settings = open_snapshot();
+    let page = settings
+        .geometry
+        .as_mut()
+        .expect("snapshot is open")
+        .pages
+        .first_mut()
+        .expect("one page");
+    let document_height = page.document.height;
+    page.rows
+        .iter_mut()
+        .find(|row| row.id == "card-timing")
+        .expect("card-timing is in the fixture")
+        .frame
+        .y = document_height + 40.0;
+    let snapshot = Snapshot::capture(settings);
+    assert!(!snapshot.is_ok());
+    assert_eq!(snapshot.summary(), "card-timing:outside-document");
+    let violation = &snapshot.violations[0];
+    assert_eq!(violation.code, ViolationCode::OutsideDocument);
+    assert_eq!(violation.page, Some(SettingsTab::General));
+    assert_eq!(violation.row.as_deref(), Some("card-timing"));
+}
+
+// REG-T104-2: see docs/regressions.md
+#[test]
+fn a_missing_control_fails_the_snapshot_and_names_it() {
+    let mut settings = open_snapshot();
+    settings
+        .geometry
+        .as_mut()
+        .expect("snapshot is open")
+        .pages
+        .first_mut()
+        .expect("one page")
+        .controls
+        .retain(|control| control.id != "motion-speed");
+    let snapshot = Snapshot::capture(settings);
+    assert_eq!(snapshot.summary(), "motion-speed:missing");
+    assert_eq!(snapshot.violations[0].code, ViolationCode::Missing);
+    assert_eq!(snapshot.violations[0].page, Some(SettingsTab::General));
+    assert_eq!(snapshot.violations[0].row.as_deref(), Some("motion-speed"));
+}
+
+// REG-T104-2: see docs/regressions.md
+#[test]
+fn a_control_pushed_past_the_document_fails_and_names_it() {
+    let mut settings = open_snapshot();
+    let page = settings
+        .geometry
+        .as_mut()
+        .expect("snapshot is open")
+        .pages
+        .first_mut()
+        .expect("one page");
+    let document_height = page.document.height;
+    page.controls
+        .iter_mut()
+        .find(|control| control.id == "motion-speed")
+        .expect("motion-speed is in the fixture")
+        .frame
+        .y = document_height + 40.0;
+    let snapshot = Snapshot::capture(settings);
+    assert_eq!(snapshot.summary(), "motion-speed:outside-document");
+    assert_eq!(snapshot.violations[0].code, ViolationCode::OutsideDocument);
+    assert_eq!(snapshot.violations[0].page, Some(SettingsTab::General));
+    assert_eq!(snapshot.violations[0].row.as_deref(), Some("motion-speed"));
 }
 
 // REG-T103-1: see docs/regressions.md

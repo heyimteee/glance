@@ -3,7 +3,8 @@
 use glance_core::display::Rect;
 use glance_core::platform::SettingsTab;
 use glance_core::settings_geometry::{
-    GeometryViolationKind, SettingsGeometry, SettingsPageGeometry, SettingsRowGeometry, check,
+    GeometryViolationKind, SettingsControlGeometry, SettingsGeometry, SettingsPageGeometry,
+    SettingsRowGeometry, check,
 };
 
 /// The General page at the default 720x500 window, shaped like the healthy certified build: a
@@ -17,6 +18,19 @@ fn general_page() -> SettingsPageGeometry {
         ("card-timing", 305.0, 126.0),
         ("section-privacy", 436.0, 18.0),
         ("card-privacy", 460.0, 99.0),
+    ];
+    let controls = [
+        ("display", 140.0),
+        ("auto-switch", 180.0),
+        ("fullscreen", 210.0),
+        ("hover-dec", 330.0),
+        ("hover-slider", 350.0),
+        ("hover-inc", 370.0),
+        ("dormant-timeout", 390.0),
+        ("motion-speed", 330.0),
+        ("motion-preview", 360.0),
+        ("exclude-capture", 480.0),
+        ("menu-bar-icon", 510.0),
     ];
     SettingsPageGeometry {
         tab: SettingsTab::General,
@@ -36,6 +50,17 @@ fn general_page() -> SettingsPageGeometry {
             })
             .collect(),
         expected_rows: rows.iter().map(|(id, _, _)| (*id).to_owned()).collect(),
+        controls: controls
+            .iter()
+            .map(|(id, y)| SettingsControlGeometry {
+                id: (*id).to_owned(),
+                frame: Rect::new(0.0, *y, 160.0, 20.0),
+                hidden: false,
+                alpha: 1.0,
+                enabled: true,
+            })
+            .collect(),
+        expected_controls: controls.iter().map(|(id, _)| (*id).to_owned()).collect(),
     }
 }
 
@@ -163,6 +188,40 @@ fn a_row_outside_the_page_roster_is_reported() {
     assert_eq!(verdict.summary(), "card-privacy:unexpected");
 }
 
+// REG-T104-2: see docs/regressions.md
+#[test]
+fn a_missing_control_fails_the_verdict_and_names_it() {
+    let mut geometry = geometry();
+    geometry.pages[0]
+        .controls
+        .retain(|control| control.id != "motion-speed");
+    let verdict = check(&geometry);
+    assert_eq!(verdict.summary(), "motion-speed:missing");
+    assert_eq!(verdict.violations[0].kind, GeometryViolationKind::Missing);
+    assert_eq!(verdict.violations[0].tab, SettingsTab::General);
+}
+
+// REG-T104-2: see docs/regressions.md
+#[test]
+fn a_control_pushed_past_the_document_fails_and_names_it() {
+    let mut geometry = geometry();
+    let document_height = geometry.pages[0].document.height;
+    geometry.pages[0]
+        .controls
+        .iter_mut()
+        .find(|control| control.id == "motion-speed")
+        .expect("motion-speed is in the fixture")
+        .frame
+        .y = document_height + 20.0;
+    let verdict = check(&geometry);
+    assert_eq!(verdict.summary(), "motion-speed:outside-document");
+    assert_eq!(
+        verdict.violations[0].kind,
+        GeometryViolationKind::OutsideDocument
+    );
+    assert_eq!(verdict.violations[0].tab, SettingsTab::General);
+}
+
 #[test]
 fn an_inactive_page_is_checked_for_its_roster_only() {
     let mut inactive = general_page();
@@ -200,6 +259,7 @@ fn the_trace_record_carries_every_audit_field() {
         "scroll_expected",
         "page",
         "row",
+        "control",
     ] {
         assert!(
             keys.contains(&expected),
@@ -218,6 +278,7 @@ fn the_trace_record_carries_every_audit_field() {
         "content_h=559.0",
         "clip_h=444.0",
         "rows=7/7",
+        "controls=11/11",
     ] {
         assert!(
             page.contains(expected),
@@ -233,5 +294,14 @@ fn the_trace_record_carries_every_audit_field() {
     assert!(rows[0].contains("general:page-header"));
     assert!(rows[0].contains("0.0,0.0 450.0x96.0"));
     assert!(rows[0].contains("hidden=true"));
+    let controls: Vec<&str> = fields
+        .iter()
+        .filter(|(key, _)| *key == "control")
+        .map(|(_, value)| value.as_str())
+        .collect();
+    assert_eq!(controls.len(), 11);
+    assert!(controls[0].contains("general:display"));
+    assert!(controls[0].contains("160.0x20.0"));
+    assert!(controls[0].contains("enabled=true"));
     assert!(verdict.summary().contains("page-header:hidden"));
 }

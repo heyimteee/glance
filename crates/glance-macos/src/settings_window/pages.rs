@@ -132,11 +132,40 @@ pub const MEMORY_ROWS: &[&str] = &[
     CARD_FOOTER,
 ];
 
+/// Every interactive control the page must render, by view identifier. The geometry check
+/// compares the live controls against this roster, so a control that never arrives (or is left
+/// outside the document) fails with its id instead of being skipped by a view-tree walk.
+pub const GENERAL_CONTROLS: &[&str] = &[
+    "display",
+    "auto-switch",
+    "fullscreen",
+    "hover-dec",
+    "hover-slider",
+    "hover-inc",
+    "dormant-timeout",
+    "motion-speed",
+    "motion-preview",
+    "exclude-capture",
+    "menu-bar-icon",
+];
+
+pub const MEDIA_CONTROLS: &[&str] = &["media-remote", "calendar-enabled", "calendar-cta"];
+
+pub const MEMORY_CONTROLS: &[&str] = &["refresh-memory", "trim-park"];
+
 pub fn expected_rows(tab: glance_core::platform::SettingsTab) -> &'static [&'static str] {
     match tab {
         glance_core::platform::SettingsTab::General => GENERAL_ROWS,
         glance_core::platform::SettingsTab::MediaAndCalendar => MEDIA_ROWS,
         glance_core::platform::SettingsTab::MemoryAndPerformance => MEMORY_ROWS,
+    }
+}
+
+pub fn expected_controls(tab: glance_core::platform::SettingsTab) -> &'static [&'static str] {
+    match tab {
+        glance_core::platform::SettingsTab::General => GENERAL_CONTROLS,
+        glance_core::platform::SettingsTab::MediaAndCalendar => MEDIA_CONTROLS,
+        glance_core::platform::SettingsTab::MemoryAndPerformance => MEMORY_CONTROLS,
     }
 }
 
