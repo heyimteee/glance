@@ -1008,7 +1008,7 @@ fn reg_145_reopen_never_resets_a_user_resized_settings_window() {
         .and_then(|tail| tail.split("fn build_order_front(").next())
         .expect("build_initial_pane body");
     assert!(
-        initial.contains("window.setContentSize(NSSize::new(WINDOW_MIN_W, WINDOW_MIN_H))"),
+        initial.contains("window.setContentSize(NSSize::new(WINDOW_MIN_W, WINDOW_DEFAULT_H))"),
         "a fresh window must pin the designed size before its initial pane is built: {initial}"
     );
 }
