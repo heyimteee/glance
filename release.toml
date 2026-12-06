@@ -1,0 +1,43 @@
+# Authoritative release ceilings (ADR 0006).
+#
+# This is the only file a certification may read its limits from. `--final` verifies a run
+# against it and refuses any environment override; a change needs an explicit user decision,
+# a dated amendment to docs/adr/0006-ceilings-policy.md and a diff to this file in the same
+# change. `scripts/release_ceilings.py` reads it for the shell gate and
+# `crates/glance-core/build.rs` compiles it into the product gate, so both sides see one copy.
+#
+# Do not add defaults here. A missing key fails the build and the gate by name.
+
+schema = 1
+
+[approval]
+date = "2026-12-06"
+adr = "docs/adr/0006-ceilings-policy.md"
+
+[settings.memory]
+# Visible/real-display tier only; hidden memory is deferred, never compared with these.
+open_mb = 28.0
+closed_mb = 24.4
+# The accelerated owned-unmapped graphics pool after the first frame. "0 MB" is the approval:
+# a Rune/Metal device would be tens of MB.
+graphics_mb = 0.0
+
+[settings.latency]
+# The user-approved Media first-switch and Preview ceilings.
+first_switch_ms = 17
+first_switch_drops = 1
+preview_ms = 18
+preview_drops = 3
+# Stricter stage budgets the Settings gate already enforces for the same switch.
+first_switch_commit_ms = 10
+standard_switch_ms = 9
+standard_switch_commit_ms = 9
+standard_switch_drops = 0
+
+[notch.memory]
+deep_dormant_mb = 18.0
+warm_dormant_mb = 22.0
+compact_mb = 30.0
+expanded_mb = 46.0
+# Deep Dormant after media/Settings warm Rune's fixed atlases.
+warmed_deep_dormant_mb = 30.0

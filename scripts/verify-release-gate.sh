@@ -14,7 +14,10 @@ set -euo pipefail
 # #48 modes:
 #   --functional (default)  runs every stage in Background mode and reports all memory
 #                           evidence; no memory ceiling or settle plateau is certified.
-#   --final                 the quiet-host release acceptance; every ceiling must pass.
+#   --final                 the quiet-host release acceptance; every ceiling must pass and
+#                           the bound calibration record is verified, never re-run.
+#   --recalibrate           one user-approved away run that writes a new calibration record;
+#                           mutually exclusive with --final and never part of it.
 # Both modes assert GATE_FOCUS/GATE_CURSOR unchanged, zero forwarded overlay key requests,
 # zero forwarded hover-paste shortcut registrations, and background show-only Settings.
 
@@ -26,6 +29,7 @@ APP_BIN="${GLANCE_APP_BIN:-${ROOT_DIR}/dist/Glance.app/Contents/MacOS/Glance}"
 VERBOSE=0
 REBUILD=0
 HIDDEN=0
+RECALIBRATE=0
 MODE=functional
 SOAK_MINUTES="${GLANCE_SOAK_MINUTES:-20}"
 APPROVAL=""
@@ -53,16 +57,38 @@ for arg in "$@"; do
     --verbose) VERBOSE=1 ;;
     --build) REBUILD=1 ;;
     --hidden) HIDDEN=1 ;;
+    --recalibrate) RECALIBRATE=1 ;;
     *)
-      echo "usage: $0 [--functional|--final|--soak [--soak-minutes=N]] [--hidden] [--build] [--verbose]" >&2
+      echo "usage: $0 [--functional|--final|--soak [--soak-minutes=N]|--recalibrate] [--hidden] [--build] [--verbose]" >&2
       exit 2
       ;;
   esac
 done
 
+if [[ "${MODE}" == "final" && "${RECALIBRATE}" -eq 1 ]]; then
+  echo "ABORT: --final and --recalibrate are mutually exclusive: --final verifies the record and never re-runs the away tier" >&2
+  exit 2
+fi
+
 if [[ "${MODE}" == "final" && "${HIDDEN}" -eq 0 && -z "${APPROVAL}" ]]; then
   echo "ABORT: visible --final requires --user-approved-away <token> (manual away tier)" >&2
   exit 64
+fi
+
+if [[ "${RECALIBRATE}" -eq 1 && -z "${APPROVAL}" ]]; then
+  echo "ABORT: --recalibrate requires --user-approved-away <token> (manual away tier)" >&2
+  exit 64
+fi
+if [[ "${MODE}" == "final" ]]; then
+  # ADR 0006: a final run reads release.toml and cannot be talked out of a ceiling.
+  if [[ -n "${GLANCE_GATE_OPEN_MB:-}" ]]; then
+    echo "ABORT: GLANCE_GATE_OPEN_MB is not allowed in --final; ceilings come from release.toml (ADR 0006)" >&2
+    exit 64
+  fi
+  if [[ -n "${GLANCE_GATE_CLOSE_MB:-}" ]]; then
+    echo "ABORT: GLANCE_GATE_CLOSE_MB is not allowed in --final; ceilings come from release.toml (ADR 0006)" >&2
+    exit 64
+  fi
 fi
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
@@ -81,8 +107,9 @@ if [[ "${MODE}" == "final" ]]; then
       "${ROOT_DIR}/scripts/bundle-macos.sh" >/dev/null
   fi
   APP_DIR="$(cd "$(dirname "${APP_BIN}")/../.." && pwd)"
-  if ! python3 "${ROOT_DIR}/scripts/vsession-calibration.py" check --root "${ROOT_DIR}"; then
-    echo "ABORT: calibration required (real-cursor calibration record missing or stale)" >&2
+  echo "==> Final record verification (release.toml ceilings + bound calibration record)"
+  if ! "${ROOT_DIR}/scripts/check-release.sh" --root "${ROOT_DIR}"; then
+    echo "ABORT: calibration required (record invalid; see the reason above)" >&2
     exit 65
   fi
   PROD_APP="${GLANCE_PRODUCTION_APP:-${ROOT_DIR}/dist/GlanceProduction.app}"
@@ -110,10 +137,10 @@ fi
 # Tier steps (enforced by regression_guards.rs):
 #   headless            check-regressions.sh (cargo regression_guards)
 #   hidden              vsession-mac-gate.sh; VSESSION_SOAK_MODE=chained vsession-soak.sh 10
-#   visible             vsession-away-bundle.sh (visible oracle + visible-vs-hidden fidelity)
-#   real-cursor         vsession-away-bundle.sh (real_input_gate.swift: 10 current + 6 REG-154)
+#   visible             vsession-away-bundle.sh via --recalibrate (visible oracle + fidelity)
+#   real-cursor         vsession-away-bundle.sh via --recalibrate (10 current + 6 REG-154)
 #   real-display-perf   this script's /usr/bin/footprint + GATE_ memory stages
-echo "==> Hidden tier: current dev test bundle, hidden gate and 10-run chained soak"
+echo "==> Dev test bundle"
 if [[ -n "${GLANCE_HIDDEN_DEV_APP:-}" ]]; then
   export VSESSION_FIXED="${GLANCE_HIDDEN_DEV_APP}"
 else
@@ -121,17 +148,23 @@ else
     "${ROOT_DIR}/scripts/bundle-macos.sh"
   export VSESSION_FIXED="${ROOT_DIR}/dist/Glance Dev.app"
 fi
+
+if [[ "${RECALIBRATE}" -eq 1 ]]; then
+  echo "==> Recalibrate: one user-approved away run, writing a new environment-bound record"
+  echo "    This is never part of --final; a final run only verifies the record."
+  AWAY_STATUS=0
+  "${ROOT_DIR}/scripts/vsession-away-bundle.sh" --user-approved-away "${APPROVAL}" || AWAY_STATUS=$?
+  glance_data_root_cleanup
+  exit "${AWAY_STATUS}"
+fi
+
+echo "==> Hidden tier: hidden gate and 10-run chained soak"
 "${ROOT_DIR}/scripts/vsession-mac-gate.sh"
 VSESSION_SOAK_MODE=chained "${ROOT_DIR}/scripts/vsession-soak.sh" 10
 if [[ "${MODE}" == "final" ]]; then
-  [[ -n "${APPROVAL}" ]] || {
-    echo "ABORT: --final requires --user-approved-away <token> (manual away tier)" >&2
-    exit 64
-  }
-  echo "==> Visible/real away tier (manual, user-approved)"
-  "${ROOT_DIR}/scripts/vsession-away-bundle.sh" --user-approved-away "${APPROVAL}"
+  echo "RECORD VERIFIED: the away tier is not re-run; --recalibrate writes a new record"
 elif [[ "${MODE}" == "functional" ]]; then
-  echo "AWAY PENDING: visible/real tier is mandatory before a --final release certification"
+  echo "AWAY PENDING: a valid calibration record is mandatory before a --final release certification"
 fi
 
 if [[ "${MODE}" == "soak" ]]; then
@@ -496,12 +529,13 @@ for stage in warm_dormant deep_dormant compact_music compact_playing compact_mus
     fi
     ceiling=""
     case "${stage}" in
-      warm_dormant) ceiling=22 ;;
-      deep_dormant) ceiling=18 ;;
-      compact_music|compact_music_warm|compact_playing) ceiling=30 ;;
-      expanded) ceiling=46 ;;
-      settings_open|settings_open_warm) ceiling=55 ;;
-      settings_closed|settings_closed_warm|post_churn_deep_dormant) ceiling=30 ;;
+      warm_dormant|deep_dormant|compact_music|compact_music_warm|compact_playing|expanded|settings_open|settings_open_warm|settings_closed|settings_closed_warm|post_churn_deep_dormant)
+        if ! ceiling="$(python3 "${ROOT_DIR}/scripts/release_ceilings.py" --root "${ROOT_DIR}" --stage-ceiling "${stage}")"; then
+          echo "  CROSS-CHECK FAILED: release.toml has no ceiling for stage ${stage}" >&2
+          CROSSCHECK_FAILED=1
+          ceiling=""
+        fi
+        ;;
     esac
     # Functional mode reports all memory readings but does not certify any ceiling; only the
     # quiet-host --final run may fail them.
@@ -516,8 +550,10 @@ for stage in warm_dormant deep_dormant compact_music compact_playing compact_mus
       CROSSCHECK_FAILED=1
     fi
     if [[ "${MODE}" == "final" && "${HIDDEN}" -eq 0 && ( "${stage}" == "settings_open" || "${stage}" == "settings_open_warm" ) ]]; then
-      # The visible Settings window's driver pages are dormant/reclaimable once the on-demand
-      # sample settles. Fail only on dirty graphics pages; reclaimable ones are not a leak.
+      # Footprint category cross-check, not the certified accelerated-pool ceiling: the latter
+      # is release.toml's settings.memory.graphics_mb, enforced by the product gate. Here the
+      # visible Settings window's driver pages are dormant/reclaimable once the on-demand
+      # sample settles; fail only on dirty graphics pages, since reclaimable ones are not a leak.
       gfx_mb="$(awk '$NF == "(graphics)" && /Owned physical footprint/ { v=$1; if ($2=="KB") v/=1024; else if ($2=="GB") v*=1024; if (v>max) max=v } END { printf "%.0f", max }' "${FP_DIR}/${stage}.txt")"
       if [[ -n "${gfx_mb}" ]] && (( gfx_mb > 15 )); then
         echo "  CROSS-CHECK FAILED: ${stage} dirty graphics ${gfx_mb} MB exceeds 15 MB" >&2
@@ -844,6 +880,7 @@ fi
 if [[ "${MODE}" == "final" ]]; then
   echo ""
   echo "RELEASE GATE PASSED: All Glance v1.3.3 Apple M4 ceilings verified; focus/cursor/key contract unchanged."
+  echo "CERTIFIED RECORD: the bound calibration record was verified, not re-run."
 else
   echo ""
   echo "FUNCTIONAL GATE PASSED: all stages and memory evidence reported; focus/cursor/key contract unchanged."

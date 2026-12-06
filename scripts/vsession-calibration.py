@@ -8,7 +8,10 @@ or editing the app never invalidates the record, and a tool source edit cannot i
 unless the compiled binary changes. `write` hashes and parses every required file itself; there
 are no default-pass flags. `check` re-hashes and re-parses the stored copies, and rejects a
 stale environment, a changed tool binary, a changed protocol, failed result, missing evidence
-or tampered file. A legacy app-bound record is refused and must be re-recorded with
+or tampered file. It also stores the approved ceilings from `release.toml` (ADR 0006) and
+their digest; a changed ceiling refuses the record with the changed key, so `--final`
+cannot verify evidence measured against different limits. A legacy app-bound record is
+refused and must be re-recorded with
 `scripts/vsession-away-bundle.sh --user-approved-away <token>`.
 """
 import argparse
@@ -22,7 +25,11 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA = 3
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import release_ceilings  # noqa: E402
+
+# Bumped when the record shape changes (schema 3 records predate the ceilings binding).
+SCHEMA = 4
 # Bump when the snapshot/act/wait protocol or the record's interface changes.
 PROTOCOL = 1
 TOOL_BINARIES = {
@@ -50,10 +57,6 @@ REQUIRED_CHECKS = (
     "esc_closes_settings",
     "sidebar_hover_changes",
 )
-MEMORY_CEILINGS = {
-    "open_mb": 28.0,
-    "after_mb": 24.4,
-}
 
 
 class CalibrationError(Exception):
@@ -310,7 +313,7 @@ def parse_real_reg154(text: str):
     }
 
 
-def parse_settings_gate(text: str, hidden=False):
+def parse_settings_gate(text: str, hidden=False, ceilings=None):
     failures = re.findall(r"^GATE fail=(.+)$", text, re.M)
     if hidden:
         # Hidden memory is deferred to the visible calibration run, same app build.
@@ -337,9 +340,14 @@ def parse_settings_gate(text: str, hidden=False):
         "after_mb": float(close.group(1)) if close else None,
     }
     if not hidden:
-        if result["open_mb"] is not None and result["open_mb"] > MEMORY_CEILINGS["open_mb"]:
+        ceilings = ceilings or {}
+        open_ceiling = ceilings.get("settings.memory.open_mb")
+        closed_ceiling = ceilings.get("settings.memory.closed_mb")
+        if open_ceiling is None or closed_ceiling is None:
+            raise CalibrationError("the committed Settings memory ceilings are missing")
+        if result["open_mb"] is not None and result["open_mb"] > open_ceiling:
             result["memory_passed"] = False
-        if result["after_mb"] is not None and result["after_mb"] > MEMORY_CEILINGS["after_mb"]:
+        if result["after_mb"] is not None and result["after_mb"] > closed_ceiling:
             result["memory_passed"] = False
         result["passed"] = result["passed"] and result["memory_passed"]
     return result
@@ -438,7 +446,7 @@ def parse_ab(path: Path):
     }
 
 
-def collect_evidence(run_dir: Path):
+def collect_evidence(run_dir: Path, ceilings):
     required = list(EVIDENCE)
     missing = [name for name in required if not (run_dir / name).is_file()]
     if missing:
@@ -446,9 +454,11 @@ def collect_evidence(run_dir: Path):
     results = {
         "real_current": parse_real_current(_read(run_dir / "real-current.txt")),
         "real_reg154": parse_real_reg154(_read(run_dir / "real-reg154.txt")),
-        "settings_visible": parse_settings_gate(_read(run_dir / "settings-visible.log")),
+        "settings_visible": parse_settings_gate(
+            _read(run_dir / "settings-visible.log"), ceilings=ceilings
+        ),
         "settings_hidden": parse_settings_gate(
-            _read(run_dir / "settings-hidden/gate.log"), hidden=True
+            _read(run_dir / "settings-hidden/gate.log"), hidden=True, ceilings=ceilings
         ),
         "hidden_summary": parse_hidden_summary(run_dir / "settings-hidden/summary.json"),
         "settings_compare": parse_compare(run_dir / "settings-compare.json"),
@@ -541,12 +551,27 @@ def main() -> int:
     if args.command == "key":
         print(json.dumps({"key": key, "key_id": key_digest(key)}, indent=2, sort_keys=True))
         return 0
+    # A certification record is only meaningful for the approved limits. Read the one
+    # committed file (ADR 0006) and bind the record to it; never fall back to a copy.
+    try:
+        ceilings = release_ceilings.load(root)
+    except release_ceilings.CeilingsError as error:
+        prefix = "calibration required" if args.command == "check" else "calibration write refused"
+        print(f"{prefix}: {error}", file=sys.stderr)
+        if args.command == "check":
+            print(
+                "calibration required: fix release.toml (ADR 0006) and re-record with "
+                "scripts/vsession-away-bundle.sh --user-approved-away <token>",
+                file=sys.stderr,
+            )
+        return 1
     if args.command == "check":
-        return check(root, key, args.app_commit, args.app_code_sha256)
+        return check(root, key, ceilings, args.app_commit, args.app_code_sha256)
     if args.command == "write":
         return write(
             root,
             key,
+            ceilings,
             args.run_dir,
             args.app_commit,
             args.app_code_sha256,
@@ -564,14 +589,22 @@ def _missing_record(root, key, path):
             record = json.loads(candidate.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if record.get("schema") == SCHEMA and isinstance(record.get("key"), dict):
-            candidates.append(record)
+        if isinstance(record.get("key"), dict):
+            candidates.append((record, candidate.name))
         elif record.get("macos_build") == key["macos_build"]:
             legacy.append(candidate.name)
     if candidates:
-        differences = key_differences(key, candidates[0]["key"])
-        detail = "; ".join(differences[:4]) or "record key mismatch"
-        print(f"calibration required: key changed: {detail}", file=sys.stderr)
+        record, name = candidates[0]
+        if record.get("schema") != SCHEMA:
+            print(
+                f"calibration required: record {name} schema {record.get('schema')!r} "
+                f"predates the ceilings binding (need {SCHEMA})",
+                file=sys.stderr,
+            )
+        else:
+            differences = key_differences(key, record["key"])
+            detail = "; ".join(differences[:4]) or "record key mismatch"
+            print(f"calibration required: key changed: {detail}", file=sys.stderr)
     elif legacy:
         print(
             f"calibration required: record {legacy[0]} is app-bound and predates the "
@@ -588,7 +621,7 @@ def _missing_record(root, key, path):
     return 1
 
 
-def check(root, key, live_commit=None, live_code=None):
+def check(root, key, ceilings, live_commit=None, live_code=None):
     path = record_path(root, key)
     if not path.is_file():
         return _missing_record(root, key, path)
@@ -598,7 +631,12 @@ def check(root, key, live_commit=None, live_code=None):
         print(f"calibration required: unreadable record ({error})", file=sys.stderr)
         return 1
     if record.get("schema") != SCHEMA:
-        print("calibration required: record schema mismatch", file=sys.stderr)
+        print(
+            f"calibration required: record schema mismatch (found "
+            f"{record.get('schema')!r}, need {SCHEMA}); re-record with "
+            f"scripts/vsession-away-bundle.sh --user-approved-away <token>",
+            file=sys.stderr,
+        )
         return 1
     if record.get("key") != key:
         differences = key_differences(key, record.get("key") or {})
@@ -607,6 +645,32 @@ def check(root, key, live_commit=None, live_code=None):
         return 1
     if record.get("key_id") != key_digest(record["key"]):
         print("calibration required: record key digest mismatch", file=sys.stderr)
+        return 1
+    stored_ceilings = record.get("ceilings")
+    stored_digest = record.get("ceilings_sha256")
+    if not isinstance(stored_ceilings, dict) or not stored_digest:
+        print(
+            "calibration required: record has no committed ceilings; re-record with "
+            "scripts/vsession-away-bundle.sh --user-approved-away <token>",
+            file=sys.stderr,
+        )
+        return 1
+    if release_ceilings.digest(stored_ceilings) != stored_digest:
+        print("calibration required: record ceilings digest mismatch", file=sys.stderr)
+        return 1
+    if stored_digest != release_ceilings.digest(ceilings):
+        changed = sorted(
+            name
+            for name in set(stored_ceilings) | set(ceilings)
+            if stored_ceilings.get(name) != ceilings.get(name)
+        )
+        detail = ", ".join(changed[:6]) or "unknown"
+        print(f"calibration required: ceilings changed: {detail}", file=sys.stderr)
+        print(
+            "calibration required: re-record with "
+            "scripts/vsession-away-bundle.sh --user-approved-away <token>",
+            file=sys.stderr,
+        )
         return 1
     provenance = record.get("provenance") or {}
     if not provenance.get("app_commit") or not provenance.get("app_code_sha256"):
@@ -629,7 +693,7 @@ def check(root, key, live_commit=None, live_code=None):
             print(f"calibration required: evidence {name} tampered", file=sys.stderr)
             return 1
         results[name] = entry.get("results") or {}
-    parsed, error = collect_evidence(base)
+    parsed, error = collect_evidence(base, ceilings)
     if error:
         print(f"calibration required: {error}", file=sys.stderr)
         return 1
@@ -676,12 +740,12 @@ def check(root, key, live_commit=None, live_code=None):
     return 0
 
 
-def write(root, key, run_dir, app_commit, code_sha, ab_path):
+def write(root, key, ceilings, run_dir, app_commit, code_sha, ab_path):
     if not run_dir:
         print("calibration write refused: --run-dir with this run's evidence is required", file=sys.stderr)
         return 1
     run_dir = Path(run_dir).resolve()
-    results, error = collect_evidence(run_dir)
+    results, error = collect_evidence(run_dir, ceilings)
     if error:
         print(f"calibration write refused: {error}", file=sys.stderr)
         return 1
@@ -724,6 +788,8 @@ def write(root, key, run_dir, app_commit, code_sha, ab_path):
         "key": key,
         "key_id": key_digest(key),
         "created_at": datetime.now(timezone.utc).isoformat(),
+        "ceilings": ceilings,
+        "ceilings_sha256": release_ceilings.digest(ceilings),
         "provenance": {
             **app,
             "recorded_by": "scripts/vsession-away-bundle.sh",

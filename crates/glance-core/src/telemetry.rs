@@ -4,6 +4,7 @@
 use procwatch::Gauge;
 use serde::{Deserialize, Serialize};
 
+use crate::ceilings::COMMITTED;
 use crate::machine::NotchPhase;
 use crate::media::ARTWORK_MAX_BYTES;
 use crate::shelf::THUMBNAIL_MAX_TOTAL_BYTES;
@@ -50,19 +51,24 @@ pub fn shelf_thumbnail_bytes() -> u64 {
 pub struct V1MemoryCeilings;
 
 impl V1MemoryCeilings {
-    pub const DEEP_DORMANT_MB: f64 = 18.0;
-    pub const WARM_DORMANT_MB: f64 = 22.0;
-    pub const COMPACT_MUSIC_MB: f64 = 30.0;
+    pub const DEEP_DORMANT_MB: f64 = COMMITTED.notch_deep_dormant_mb;
+    pub const WARM_DORMANT_MB: f64 = COMMITTED.notch_warm_dormant_mb;
+    pub const COMPACT_MUSIC_MB: f64 = COMMITTED.notch_compact_mb;
     /// Expanded notch ceiling. The app's own surfaces, caches and live heap fit under 41 MB;
     /// the extra 4 MB is Rune's immutable `2048x2048` CPU glyph-atlas page, which the framework
     /// allocates on the first text mask and never returns while the overlay stays warm.
-    pub const EXPANDED_MB: f64 = 46.0;
-    /// Settings-window transient footprint ceiling, sampled on open before any repaint. This is
-    /// deliberately separate from the notch-state budgets above.
-    pub const SETTINGS_OPEN_MB: f64 = 55.0;
+    pub const EXPANDED_MB: f64 = COMMITTED.notch_expanded_mb;
+    /// Certified Settings-window footprint ceiling, sampled on open before any repaint
+    /// (`release.toml`; ADR 0006). This is the gate contract, not the Memory tab's advisory
+    /// budget below.
+    pub const SETTINGS_OPEN_MB: f64 = COMMITTED.settings_open_mb;
+    /// Advisory Settings-open budget shown by the Memory tab. A budget is not a ceiling: the
+    /// window is part of its own measurement, so the cockpit gives it more headroom than the
+    /// certifying gate. Never used to certify.
+    pub const SETTINGS_BUDGET_MB: f64 = 55.0;
     /// Warmed Deep Dormant ceiling (after media/shelf/Settings have populated Rune's fixed
     /// 4 MB glyph and 1 MB image atlases). The cold Deep Dormant ceiling stays 18 MB.
-    pub const WARMED_DEEP_DORMANT_MB: f64 = 30.0;
+    pub const WARMED_DEEP_DORMANT_MB: f64 = COMMITTED.notch_warmed_deep_dormant_mb;
     pub const IDLE_CPU_PCT: f64 = 0.05;
     pub const CHURN_DELTA_MB: f64 = 2.0;
     pub const FD_LEAK_MAX: i64 = 0;
@@ -438,8 +444,10 @@ impl MemoryTelemetry {
         }
     }
 
-    /// Health against an explicit budget ceiling. Settings uses its 55 MB Settings-open budget
-    /// instead of the notch-phase ceiling, because the visible Settings window is included.
+    /// Health against an explicit budget ceiling. The Settings Memory tab passes its advisory
+    /// [`V1MemoryCeilings::SETTINGS_BUDGET_MB`] instead of the notch-phase ceiling, because the
+    /// visible Settings window is part of what it measures; the certifying gate uses the
+    /// approved `release.toml` ceiling, not this budget.
     pub fn budget_health_for_ceiling(&self, ceiling_mb: f64) -> BudgetHealth {
         let ratio = self.ceiling_ratio_for(ceiling_mb);
         if ratio > 1.0 {
