@@ -3,12 +3,12 @@
 #
 # The job runs:
 #   scripts/prune-rust-artifacts.sh --apply --age-days 7 \
-#     --keep glance-target-v12-base --quiet
+#     --keep glance-target-v12-base --keep glance-target-v133-final3 --quiet
 # every Sunday at 03:30 local time.
 #
-# It never touches source, .git, dist, the current/active target, recent targets,
-# or the final glance-target-v12-base cache. It logs to
-# ~/Library/Logs/glance-prune-rust.log.
+# It never touches source, .git, dist, the current/active target, recent targets, the
+# final glance-target-v12-base/glance-target-v133-final3 caches, or the Rune checkout pinned
+# in the repo Cargo.toml/Cargo.lock. It logs to ~/Library/Logs/glance-prune-rust.log.
 
 set -euo pipefail
 
@@ -48,6 +48,8 @@ cat > "$PLIST" <<PLIST
         <string>7</string>
         <string>--keep</string>
         <string>glance-target-v12-base</string>
+        <string>--keep</string>
+        <string>glance-target-v133-final3</string>
         <string>--quiet</string>
     </array>
     <key>StartCalendarInterval</key>
