@@ -2007,9 +2007,6 @@ impl SettingsWindowController {
             .and_then(|build| build.window.clone())
         {
             window.setContentSize(NSSize::new(WINDOW_MIN_W, WINDOW_DEFAULT_H));
-            if let Some(content) = window.contentView() {
-                content.layoutSubtreeIfNeeded();
-            }
         }
         if !self.ensure_page(index) {
             return Ok(BuildStage::OrderFront);
