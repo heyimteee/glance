@@ -5,7 +5,6 @@
 
 // REG-073: see docs/regressions.md
 use std::cell::{Cell, RefCell};
-use std::ffi::c_void;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol};
@@ -996,7 +995,6 @@ define_class!(
             super::ca_trace::count("FocusButton");
             // SAFETY: Forwarding the same drawRect to NSButton's implementation.
             let _: () = unsafe { msg_send![super(self), drawRect: dirty_rect] };
-            let palette = palette();
             let bounds = self.bounds();
             if self.isHighlighted() {
                 let path =
@@ -1627,6 +1625,8 @@ fn set_responder_focus_visible(responder: Option<&NSResponder>, visible: bool) {
     let responds: bool =
         unsafe { msg_send![responder, respondsToSelector: sel!(setGlanceFocusVisible:)] };
     if responds {
+        // SAFETY: `responds` proved the receiver implements `setGlanceFocusVisible:` (BOOL arg,
+        // void return), which only the two custom focusable classes define.
         let _: () = unsafe { msg_send![responder, setGlanceFocusVisible: visible] };
     }
 }
