@@ -75,7 +75,9 @@ One-variable probes on the same build:
 
 - **Probe B:** re-derive the pane scroll from the pinned placeholder at the end of `show()`.
   12/12 opens passed; 2/12 had carried the wrong copy (both `24.0,175.0` → `24.0,16.0`). The
-  copied frame alone is the failure.
+  copied frame alone is the failure. On the #104-merged tree the same probe passed 3/3 24-cycle
+  runs (72 opens, 0 violations) while re-deriving 13/72 wrong copies — the repro goes green when
+  the copy is re-derived, so it is red-capable rather than always-red.
 - **Probe A:** pin the window to 720×500 at the start of `build_detail`, before the pane is
   built. 14/14 opens passed; 9/14 had been mid-fit at that point (5×274, 3×115 with content
   274, 1×274 at another origin). A designed-size window before the copy removes the failure.
@@ -104,6 +106,8 @@ Durable copies are in `evidence-archive/r105-clipping-repro/`:
 - `stage-trace-red-open.log`, `stage-trace-red-reopen.log` — the tagged stage/copy/pin trace;
 - `probe-a-window-pin.log` — 14 opens, 9 mid-fit, all pinned, 0 violations;
 - `probe-b-rederive.log` — 12 opens, 2 wrong copies re-derived, 0 violations;
+- `probeb-merged-1.log` … `probeb-merged-3.log`, `probeb-merged-app.log` — the merged-tree
+  green probe (3/3 24-cycle runs, 13/72 wrong copies re-derived);
 - `repro-minimal-*.log`, `repro-mixed-*.log` — seeded transcripts;
 - `repro-27pt-transcript.log`, `repro-27pt-app.log` — the default-built 12-cycle run that caught
   both the 159 pt and 27 pt variants;
