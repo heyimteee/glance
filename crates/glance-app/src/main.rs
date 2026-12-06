@@ -1076,15 +1076,15 @@ fn load_runtime_config() -> (Option<Arc<ConfigStore>>, AppConfig) {
             let loaded = store.load_or_default();
             if let ConfigLoadStatus::RecoveredFromCorrupt { reason } = loaded.status {
                 diag::event(Level::Warn, "config.recovered_default")
+                    .error(&reason)
                     .private("path", store.path().display().to_string())
-                    .field("reason", reason)
                     .emit();
             }
             (Some(Arc::new(store)), loaded.config)
         }
         Err(err) => {
             diag::event(Level::Error, "config.persistence_disabled")
-                .field("error", err)
+                .error(&err)
                 .emit();
             (None, AppConfig::default())
         }
@@ -1464,7 +1464,7 @@ fn load_runtime_shelf_store() -> Option<Arc<ShelfStore>> {
         Ok(store) => Some(Arc::new(store)),
         Err(err) => {
             diag::event(Level::Error, "shelf.persistence_disabled")
-                .field("error", err)
+                .error(&err)
                 .emit();
             None
         }
@@ -1488,7 +1488,7 @@ fn spawn_startup_shelf_loader(store: Arc<ShelfStore>, overlay: OverlayHandle<Not
         })
     {
         diag::event(Level::Error, "shelf.loader_spawn_failed")
-            .field("error", err)
+            .error(&err)
             .emit();
     }
 }
@@ -1952,7 +1952,7 @@ fn wire_overlay_command_sink(
                 && let Err(err) = store.save(&cfg)
             {
                 diag::event(Level::Error, "config.save_failed")
-                    .field("error", err)
+                    .error(&err)
                     .emit();
             }
             sync_open_settings_from_overlay(&cmd_overlay, &cmd_settings);
@@ -2186,6 +2186,12 @@ pub(crate) fn inject_edge_pointer_now(x: f32, y: f32) {
     }
 }
 
+/// Quit hook for the headless notch host, whose state type is not `()`.
+fn on_quit_headless(state: &mut NotchShellState, tx: &mut Tx) {
+    let _ = state;
+    on_quit(&mut (), tx);
+}
+
 fn on_quit(_state: &mut (), _tx: &mut Tx) {
     glance_macos::settings_window::close_active();
     #[cfg(target_os = "macos")]
@@ -2243,6 +2249,9 @@ fn on_quit(_state: &mut (), _tx: &mut Tx) {
             }
         });
     }
+    // The last event of the session; give the writer a bounded chance to reach the file.
+    diag::event(Level::Info, "app.exit").emit();
+    diag::flush(Duration::from_secs(1));
 }
 
 #[cfg(target_os = "macos")]
@@ -7242,16 +7251,26 @@ fn main() {
     // The app's one structured diagnostic log. It lives under the resolved data root, so
     // harnesses and dev bundles can never write into the user's log. Personal values (song
     // titles, file names) are hashed unless the user opts in with GLANCE_DIAG_REVEAL_PRIVATE=1.
-    if let Ok(root) = glance_core::data_root::DataRoot::resolve() {
-        let mut config = glance_core::diag::Config::new(root.log_file("Glance.log"));
-        config.reveal_private =
-            std::env::var_os("GLANCE_DIAG_REVEAL_PRIVATE").is_some_and(|value| value == "1");
-        if glance_core::diag::start(config) {
-            glance_core::diag::install_panic_hook();
-            glance_core::diag::event(glance_core::diag::Level::Info, "app.start")
-                .field("version", env!("CARGO_PKG_VERSION"))
-                .field("harness", harness_name().as_deref().unwrap_or("none"))
-                .emit();
+    match glance_core::data_root::DataRoot::resolve() {
+        Ok(root) => {
+            let mut config = glance_core::diag::Config::new(root.log_file("Glance.log"));
+            config.reveal_private =
+                std::env::var_os("GLANCE_DIAG_REVEAL_PRIVATE").is_some_and(|value| value == "1");
+            if glance_core::diag::start(config) {
+                glance_core::diag::install_panic_hook();
+                glance_core::diag::event(glance_core::diag::Level::Info, "app.start")
+                    .field("version", env!("CARGO_PKG_VERSION"))
+                    .field("pid", std::process::id())
+                    .field("bundle", root.bundle_id().unwrap_or("unbundled"))
+                    .field("harness", harness_name().as_deref().unwrap_or("none"))
+                    .private("data_root", root.root().display().to_string())
+                    .emit();
+            } else {
+                eprintln!("glance: diagnostic log unavailable; continuing without file logging");
+            }
+        }
+        Err(_) => {
+            eprintln!("glance: diagnostic log unavailable; the data root cannot be resolved");
         }
     }
     if harness_active("release-gate") && std::env::var_os("GLANCE_RELEASE_GATE").is_some() {
@@ -7263,7 +7282,8 @@ fn main() {
             let app = App::new(notch_app_spec())
                 .accessory()
                 .gpu_backend(GpuBackend::Metal)
-                .windowless();
+                .windowless()
+                .on_quit(on_quit_headless);
             let notch_spec: AnyWindowSpec = WindowSpec::from_app("notch", app)
                 .options(WindowOptions {
                     transparent: true,

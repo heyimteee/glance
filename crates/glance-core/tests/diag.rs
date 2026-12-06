@@ -2,6 +2,7 @@
 //! temporary directory. Lines are read back from disk exactly as a user would hand them over.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
@@ -19,6 +20,8 @@ impl TempDir {
             "glance-core-diag-{}-{tag}-{id}",
             std::process::id()
         ));
+        // A test killed earlier may have left its directory behind.
+        fs::remove_dir_all(&dir).ok();
         fs::create_dir_all(&dir).expect("create temp test dir");
         Self(dir)
     }
@@ -192,24 +195,35 @@ fn the_log_is_readable_only_by_its_owner() {
     }
 }
 
-// REG-153: hover decisions (and every other event) never touch the filesystem on the
-// caller's thread; a full queue drops and counts instead of blocking.
+// REG-153: see docs/regressions.md
 #[test]
-fn a_full_queue_drops_events_without_blocking_and_reports_the_count() {
-    let dir = TempDir::new("drop");
+fn a_blocked_writer_drops_events_without_blocking_the_caller() {
+    let dir = TempDir::new("gate");
     let mut config = Config::new(dir.log());
-    config.queue_depth = 1;
-    let logger = Logger::start(config).expect("start logger");
+    config.queue_depth = 2;
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+    config.writer_gate = Some(gate_rx);
+    let logger = std::sync::Arc::new(Logger::start(config).expect("start logger"));
 
-    let total = 5_000u64;
-    let started = std::time::Instant::now();
-    for n in 0..total {
-        logger.emit(event(Level::Debug, "burst.line").field("n", n));
-    }
+    let total = 10u64;
+    let emitter = std::sync::Arc::clone(&logger);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for n in 0..total {
+            emitter.emit(event(Level::Debug, "burst.line").field("n", n));
+        }
+        done_tx.send(()).ok();
+    });
     assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "emit must not block"
+        done_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+        "emit returned while the writer was blocked and the queue was full"
     );
+    assert!(
+        logger.dropped() > 0,
+        "the full queue counted drops while the writer was blocked"
+    );
+
+    drop(gate_tx);
     flushed(&logger);
 
     let written = event_lines(&dir.log());
@@ -223,9 +237,10 @@ fn a_full_queue_drops_events_without_blocking_and_reports_the_count() {
         .filter_map(|line| line.split(" count=").nth(1)?.parse::<u64>().ok())
         .sum();
     assert_eq!(kept + dropped, total, "every event is written or counted");
+    assert_eq!(logger.dropped(), 0, "the drop report clears the counter");
 }
 
-// REG-194: see docs/regressions.md
+// REG-153: see docs/regressions.md
 #[test]
 fn a_runaway_session_stops_at_its_byte_cap_and_keeps_the_early_lines() {
     let dir = TempDir::new("cap");
@@ -306,7 +321,7 @@ fn each_session_starts_with_a_header_naming_the_process() {
     assert!(headers[0].contains(&format!(" pid={}", std::process::id())));
 }
 
-// REG-194: see docs/regressions.md
+// REG-153: see docs/regressions.md
 #[cfg(unix)]
 #[test]
 fn hashes_are_keyed_per_install_and_the_key_never_enters_the_log() {
@@ -360,8 +375,69 @@ fn hashes_are_keyed_per_install_and_the_key_never_enters_the_log() {
     );
 }
 
-// REG-194: see docs/regressions.md
-// REG-194: see docs/regressions.md
+// REG-153: see docs/regressions.md
+#[test]
+fn a_failed_rotation_stops_writing_and_fails_flush() {
+    let dir = TempDir::new("rotate-fail");
+    let mut config = Config::new(dir.log());
+    config.max_file_bytes = 128;
+    // Renaming Glance.log onto an existing directory always fails.
+    fs::create_dir_all(rotated(&dir)).expect("make .1 a directory");
+    let logger = Logger::start(config).expect("start logger");
+
+    for n in 0..20 {
+        logger.emit(event(Level::Info, "rotate.line").field("n", n));
+    }
+    assert!(
+        !logger.flush(Duration::from_secs(2)),
+        "flush reports the rotation failure"
+    );
+    assert!(
+        fs::metadata(dir.log()).expect("current log").len() < 1024,
+        "writing stops instead of growing the unrotated file"
+    );
+    assert!(rotated(&dir).is_dir(), "the failed target is untouched");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_header_write_error_is_returned_from_start() {
+    let err = match Logger::start(Config::new("/dev/full")) {
+        Ok(_) => panic!("a full device rejects the header"),
+        Err(err) => err,
+    };
+    assert_eq!(
+        err.kind(),
+        io::ErrorKind::StorageFull,
+        "the real write error is preserved"
+    );
+}
+
+// REG-153: see docs/regressions.md
+#[test]
+fn recent_lines_are_only_those_actually_queued() {
+    let dir = TempDir::new("recent-queued");
+    let mut config = Config::new(dir.log());
+    config.queue_depth = 1;
+    config.recent_capacity = 8;
+    let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+    config.writer_gate = Some(gate_rx);
+    let logger = Logger::start(config).expect("start logger");
+
+    for n in 0..4 {
+        logger.emit(event(Level::Info, "queued.line").field("n", n));
+    }
+    let recent = logger.recent();
+    assert_eq!(
+        recent.len(),
+        1,
+        "only the queued line is recent: {recent:?}"
+    );
+    drop(gate_tx);
+    flushed(&logger);
+}
+
+// REG-153: see docs/regressions.md
 #[cfg(unix)]
 #[test]
 fn startup_rotation_tightens_the_old_log_and_the_logs_directory() {
@@ -405,6 +481,7 @@ fn startup_rotation_tightens_the_old_log_and_the_logs_directory() {
     assert_eq!(mode(&log_path), 0o600);
 }
 
+// REG-153: see docs/regressions.md
 #[test]
 fn an_oversized_value_renders_one_bounded_utf8_line_per_file() {
     let dir = TempDir::new("line-cap");
@@ -439,6 +516,120 @@ fn an_oversized_value_renders_one_bounded_utf8_line_per_file() {
             .contains(" truncated=true"),
         "the cut is marked in the event"
     );
+}
+
+// REG-153: see docs/regressions.md
+#[test]
+fn io_errors_log_a_kind_and_a_hashed_path_never_the_display() {
+    let dir = TempDir::new("error-fields");
+    let logger = Logger::start(Config::new(dir.log())).expect("start logger");
+
+    let config_error = glance_core::config::ConfigError::Io {
+        path: PathBuf::from("/home/tester/Library/Application Support/Glance/config.toml"),
+        source: io::Error::from(io::ErrorKind::PermissionDenied),
+    };
+    let shelf_error = glance_core::shelf::ShelfError::Io {
+        path: PathBuf::from("/Users/tester/Library/Application Support/Glance/shelf.json"),
+        source: io::Error::from(io::ErrorKind::StorageFull),
+    };
+    logger.emit(event(Level::Error, "config.save_failed").error(&config_error));
+    logger.emit(event(Level::Error, "shelf.save_failed").error(&shelf_error));
+    flushed(&logger);
+
+    let raw = fs::read_to_string(dir.log()).expect("read log");
+    assert!(
+        !raw.contains("/home/") && !raw.contains("/Users/"),
+        "an absolute path never appears in clear: {raw}"
+    );
+    let written = event_lines(&dir.log());
+    assert!(
+        written[0].contains(" kind=io io_kind=PermissionDenied path=h:"),
+        "{}",
+        written[0]
+    );
+    assert!(
+        written[1].contains(" kind=io io_kind=StorageFull path=h:"),
+        "{}",
+        written[1]
+    );
+}
+
+#[test]
+fn a_panic_before_start_is_a_noop() {
+    let dir = TempDir::new("panic-early");
+    glance_core::diag::install_panic_hook();
+    let caught = std::panic::catch_unwind(|| panic!("before the log starts"));
+    assert!(caught.is_err());
+    assert!(!dir.log().exists(), "no log is created");
+    assert!(
+        glance_core::diag::recent().is_empty(),
+        "nothing is remembered"
+    );
+}
+
+// REG-153: see docs/regressions.md
+#[test]
+fn concurrent_emits_from_four_threads_reconcile() {
+    let dir = TempDir::new("concurrent");
+    let logger = std::sync::Arc::new(Logger::start(Config::new(dir.log())).expect("start logger"));
+    let per_thread = 250u64;
+
+    std::thread::scope(|scope| {
+        for thread in 0..4u64 {
+            let logger = std::sync::Arc::clone(&logger);
+            scope.spawn(move || {
+                for n in 0..per_thread {
+                    logger.emit(
+                        event(Level::Info, "concurrent.line")
+                            .field("thread", thread)
+                            .field("n", n),
+                    );
+                }
+            });
+        }
+    });
+    flushed(&logger);
+
+    let written = event_lines(&dir.log());
+    let kept = written
+        .iter()
+        .filter(|line| line.contains("code=concurrent.line"))
+        .count() as u64;
+    let dropped: u64 = written
+        .iter()
+        .filter(|line| line.contains("code=diag.dropped"))
+        .filter_map(|line| line.split(" count=").nth(1)?.parse::<u64>().ok())
+        .sum();
+    assert_eq!(kept + dropped, 4 * per_thread, "every emit reconciles");
+}
+
+#[test]
+#[ignore = "prints the hover-decision emit cost; run with --ignored --nocapture"]
+fn hover_decision_emit_cost() {
+    let dir = TempDir::new("emit-cost");
+    let mut config = Config::new(dir.log());
+    // Deep enough that the measured emits take the normal queue path, not the drop path.
+    config.queue_depth = 32_768;
+    let logger = Logger::start(config).expect("start logger");
+    logger.emit(event(Level::Debug, "hover.decision").field("warm", true));
+    flushed(&logger);
+
+    let iterations = 20_000u32;
+    let started = std::time::Instant::now();
+    for _ in 0..iterations {
+        logger.emit(
+            event(Level::Debug, "hover.decision")
+                .field("source", "pointer")
+                .field("decision", "arm")
+                .field("reason", "warm-dormant"),
+        );
+    }
+    let elapsed = started.elapsed();
+    println!(
+        "hover.decision emit: {:.1} ns/emit over {iterations} events",
+        elapsed.as_nanos() as f64 / f64::from(iterations)
+    );
+    flushed(&logger);
 }
 
 #[test]

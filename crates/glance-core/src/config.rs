@@ -56,6 +56,32 @@ impl fmt::Display for ConfigError {
     }
 }
 
+impl crate::diag::ErrorSummary for ConfigError {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::MissingHomeDir => "missing_home",
+            Self::DataRoot(_) => "data_root",
+            Self::Io { .. } => "io",
+            Self::Parse(_) => "parse",
+            Self::Serialize(_) => "serialize",
+        }
+    }
+
+    fn io_kind(&self) -> Option<io::ErrorKind> {
+        match self {
+            Self::Io { source, .. } => Some(source.kind()),
+            _ => None,
+        }
+    }
+
+    fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Io { path, .. } => Some(path),
+            _ => None,
+        }
+    }
+}
+
 impl std::error::Error for ConfigError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
@@ -181,6 +207,30 @@ pub fn default_config_path() -> Result<PathBuf, ConfigError> {
         .map_err(ConfigError::DataRoot)
 }
 
+/// Why a stored config could not be used. Deliberately carries no error text: an I/O
+/// message can name a personal path and a TOML message can quote config values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigLoadError {
+    Io(io::ErrorKind),
+    Parse,
+}
+
+impl crate::diag::ErrorSummary for ConfigLoadError {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Io(_) => "io",
+            Self::Parse => "parse",
+        }
+    }
+
+    fn io_kind(&self) -> Option<io::ErrorKind> {
+        match self {
+            Self::Io(kind) => Some(*kind),
+            Self::Parse => None,
+        }
+    }
+}
+
 /// Outcome of loading Glance's persistent configuration from disk.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfigLoadStatus {
@@ -189,7 +239,7 @@ pub enum ConfigLoadStatus {
     /// Config file does not exist yet (first launch); using defaults.
     Missing,
     /// Existing file was unreadable or malformed TOML; fell back to defaults.
-    RecoveredFromCorrupt { reason: String },
+    RecoveredFromCorrupt { reason: ConfigLoadError },
 }
 
 /// Loaded configuration paired with its [`ConfigLoadStatus`].
@@ -241,10 +291,10 @@ impl ConfigStore {
                     config,
                     status: ConfigLoadStatus::Loaded,
                 },
-                Err(err) => LoadedConfig {
+                Err(_) => LoadedConfig {
                     config: AppConfig::default(),
                     status: ConfigLoadStatus::RecoveredFromCorrupt {
-                        reason: err.to_string(),
+                        reason: ConfigLoadError::Parse,
                     },
                 },
             },
@@ -255,7 +305,7 @@ impl ConfigStore {
             Err(err) => LoadedConfig {
                 config: AppConfig::default(),
                 status: ConfigLoadStatus::RecoveredFromCorrupt {
-                    reason: err.to_string(),
+                    reason: ConfigLoadError::Io(err.kind()),
                 },
             },
         }

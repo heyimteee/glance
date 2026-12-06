@@ -26,7 +26,7 @@ release is **26,234,320 B**: +3,946,464 B (+3.76 MiB, +17.71 %).
   binaries, 753 tests, 0 failed**; `glance-macos --lib` 18/18; every macOS integration binary
   passed including `pasteboard_live` (private-pasteboard images + one guarded general entry;
   clipboard restored, focus/cursor unchanged); `settings_interaction --scenario all` and
-  `first-open` pass; hover protocol PASS; Quick Look PASS; hover_log 2/2. Live: notch E2E
+  `first-open` pass; hover protocol PASS; Quick Look PASS; the pre-#90 `hover_log` suite 2/2 (since replaced by the `diag` module). Live: notch E2E
   **45/45**, mouse 1/1, window 1/1, hour media 3/3. `cold_open_live` **PASS in both modes**
   (`COLD_OPEN_PASS true`; REG-154 forwarders verified).
 - **Real input (20 runs):** build hash `7b2f1f0d…c06427f4` matched the just-built bundle;

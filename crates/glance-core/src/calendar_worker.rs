@@ -616,9 +616,31 @@ impl<B: CalendarBackend + Send + 'static> CalendarService<B> {
     }
 
     fn send(&self, message: CalendarWorkerMessage) {
-        diag::event(Level::Info, "calendar.send")
-            .field("message", format_args!("{message:?}"))
-            .emit();
+        let event =
+            diag::event(Level::Info, "calendar.send").field("message", message_kind(&message));
+        match &message {
+            CalendarWorkerMessage::Refresh { week_offset_weeks } => {
+                event.field("week", *week_offset_weeks).emit();
+            }
+            CalendarWorkerMessage::GrantCompleted { kind, granted } => {
+                event
+                    .field("kind", format_args!("{kind:?}"))
+                    .field("granted", *granted)
+                    .emit();
+            }
+            CalendarWorkerMessage::SetReminderCompleted { id, completed } => {
+                // Reminder identifiers name personal content; only the hash is written.
+                event
+                    .private("id", id)
+                    .field("completed", *completed)
+                    .emit();
+            }
+            CalendarWorkerMessage::Init
+            | CalendarWorkerMessage::RequestAccess
+            | CalendarWorkerMessage::Recheck
+            | CalendarWorkerMessage::StoreChanged
+            | CalendarWorkerMessage::Shutdown => event.emit(),
+        }
         if let Some(worker) = &self.worker {
             worker.tx.send(message).ok();
         }
@@ -655,6 +677,20 @@ impl<B: CalendarBackend + Send + 'static> CalendarService<B> {
 impl<B: CalendarBackend + Send + 'static> Drop for CalendarService<B> {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// The stable variant token logged by `calendar.send` (never `Debug`, which can carry IDs).
+fn message_kind(message: &CalendarWorkerMessage) -> &'static str {
+    match message {
+        CalendarWorkerMessage::Init => "init",
+        CalendarWorkerMessage::RequestAccess => "request_access",
+        CalendarWorkerMessage::Refresh { .. } => "refresh",
+        CalendarWorkerMessage::Recheck => "recheck",
+        CalendarWorkerMessage::StoreChanged => "store_changed",
+        CalendarWorkerMessage::GrantCompleted { .. } => "grant_completed",
+        CalendarWorkerMessage::SetReminderCompleted { .. } => "set_reminder_completed",
+        CalendarWorkerMessage::Shutdown => "shutdown",
     }
 }
 
