@@ -1400,7 +1400,7 @@ fn reg_181_real_gate_aborts_restore_before_exit() {
 }
 
 /// A final release needs a matching one-time real-cursor calibration; missing or stale
-/// macOS-build/tool-hash records fail closed with "calibration required".
+/// environment/tool-binary records fail closed with "calibration required".
 // REG-182: see docs/regressions.md
 #[test]
 fn reg_182_final_requires_matching_calibration() {
@@ -1416,16 +1416,18 @@ fn reg_182_final_requires_matching_calibration() {
     let calibration = read("scripts/vsession-calibration.py");
     assert!(
         calibration.contains("macos_build")
-            && calibration.contains("tool_hash")
+            && calibration.contains("TOOL_BINARIES")
+            && calibration.contains("hardware")
+            && calibration.contains("protocol")
             && calibration.contains("no record")
             && calibration.contains("run-dir"),
-        "the calibration record must bind macOS build, tool hash and this run's evidence"
+        "the calibration record must bind macOS build, hardware, display, tool binaries and protocol"
     );
     assert!(
         workspace_root()
             .join("tools/vsession/tests/test_calibration.py")
             .is_file(),
-        "the stale build/hash record logic needs its headless test"
+        "the stale environment/tool-binary record logic needs its headless test"
     );
 }
 
@@ -1499,7 +1501,7 @@ fn reg_185_calibration_is_evidence_bound() {
             && calibration.contains("executable_sha256")
             && calibration.contains("apply_ab")
             && calibration.contains("failed evidence"),
-        "write/check must hash and parse evidence and bind the app code hash"
+        "write/check must hash and parse evidence and keep the app code hash as provenance"
     );
     assert!(
         !calibration.contains("calibration = {key: True"),
@@ -1539,14 +1541,15 @@ fn reg_186_load_is_inconclusive_not_pass() {
 }
 
 /// Hidden memory is evidence only; final certification requires the visible memory result from
-/// the calibration record for the same app build.
+/// the calibration record.
 // REG-187: see docs/regressions.md
 #[test]
 fn reg_187_hidden_memory_deferred_to_visible() {
     let gate = read("scripts/verify-release-gate.sh");
     assert!(
-        gate.contains("GATE_MEMORY deferred=visible") && gate.contains("--app-code-sha256"),
-        "hidden memory must be deferred and bound to the visible calibration app"
+        gate.contains("GATE_MEMORY deferred=visible")
+            && gate.contains("vsession-calibration.py\" check"),
+        "hidden memory must be deferred to the visible calibration record"
     );
     let calibration = read("scripts/vsession-calibration.py");
     assert!(

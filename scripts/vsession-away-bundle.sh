@@ -128,6 +128,10 @@ grep -E '"pass" :|"fail" :' "$OUT/hidden-chain.json" | tail -4 | tee -a "$LOG"
 stamp "5/9 real-cursor current build ($RUNS runs)"
 GATE="$OUT/real-input-gate"
 xcrun swiftc -O "$ROOT/scripts/real_input_gate.swift" -o "$GATE" 2>"$OUT/swiftc.log"
+# The calibration key hashes the compiled tool binaries; keep the real gate in the shared
+# build directory so a later `check` can verify the same binary.
+mkdir -p "$ROOT/tools/vsession/build"
+cp "$GATE" "$ROOT/tools/vsession/build/real-input-gate"
 DATA="$OUT/current-data"; mkdir -p "$DATA"
 BIN="$FIXED/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$FIXED/Contents/Info.plist")"
 BUILD_ID=$(shasum -a 256 "$BIN" | awk '{print $1}')

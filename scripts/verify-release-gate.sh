@@ -81,10 +81,7 @@ if [[ "${MODE}" == "final" ]]; then
       "${ROOT_DIR}/scripts/bundle-macos.sh" >/dev/null
   fi
   APP_DIR="$(cd "$(dirname "${APP_BIN}")/../.." && pwd)"
-  APP_COMMIT=$(cat "${APP_DIR}/Contents/Resources/GlanceCommit" 2>/dev/null || echo unknown)
-  APP_CODE_SHA=$(shasum -a 256 "${APP_BIN}" | awk '{print $1}')
-  if ! python3 "${ROOT_DIR}/scripts/vsession-calibration.py" check --root "${ROOT_DIR}" \
-      --app-commit "${APP_COMMIT}" --app-code-sha256 "${APP_CODE_SHA}"; then
+  if ! python3 "${ROOT_DIR}/scripts/vsession-calibration.py" check --root "${ROOT_DIR}"; then
     echo "ABORT: calibration required (real-cursor calibration record missing or stale)" >&2
     exit 65
   fi
