@@ -12,7 +12,7 @@ Default five-role vocabulary (`needs-triage`, `needs-info`, `ready-for-agent`, `
 
 ### Domain docs
 
-Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root). See `docs/agents/domain.md`.
+Single-context layout: `GLOSSARY.md` at the repo root and `docs/adr/`. Use the glossary's terms in issues, ADRs, tests and code; read the ADRs that touch your area. See `docs/agents/domain.md`.
 
 ### Rust artifact hygiene
 
