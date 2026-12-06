@@ -528,7 +528,15 @@ def main() -> int:
             args.protocol,
         )
     except CalibrationError as error:
+        if args.command == "key":
+            print(f"calibration key refused: {error}", file=sys.stderr)
+            return 1
         print(f"calibration required: {error}", file=sys.stderr)
+        print(
+            "calibration required: re-record with "
+            "scripts/vsession-away-bundle.sh --user-approved-away <token>",
+            file=sys.stderr,
+        )
         return 1
     if args.command == "key":
         print(json.dumps({"key": key, "key_id": key_digest(key)}, indent=2, sort_keys=True))
