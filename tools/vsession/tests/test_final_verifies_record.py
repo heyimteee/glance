@@ -27,16 +27,24 @@ GATE = ROOT / "scripts/verify-release-gate.sh"
 
 
 def gate(*args, env=None):
-    merged = dict(os.environ)
-    merged.update(env or {})
-    return subprocess.run(
-        ["bash", str(GATE), *args],
-        capture_output=True,
-        text=True,
-        cwd=str(ROOT),
-        env=merged,
-        check=False,
-    )
+    # The argument/refusal checks must never enter the real gate, especially on macOS, where
+    # `uname` would pass and a test could launch a hidden session or the away tier. A shim
+    # `uname` keeps every such case at the platform refusal on both hosts.
+    with tempfile.TemporaryDirectory() as shim:
+        uname = Path(shim) / "uname"
+        uname.write_text("#!/bin/sh\necho Linux\n", encoding="utf-8")
+        uname.chmod(0o755)
+        merged = dict(os.environ)
+        merged.update(env or {})
+        merged["PATH"] = f"{shim}:{merged.get('PATH', '')}"
+        return subprocess.run(
+            ["bash", str(GATE), *args],
+            capture_output=True,
+            text=True,
+            cwd=str(ROOT),
+            env=merged,
+            check=False,
+        )
 
 
 def check(root, *extra, env=None):
