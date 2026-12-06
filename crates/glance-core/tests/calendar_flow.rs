@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use glance_core::calendar::{
     CalendarAuthStatus, CalendarColor, CalendarDayBounds, CalendarItem, CalendarItemKind,
-    CalendarWeekSnapshot, local_day_start_epoch_secs,
+    CalendarWeekRequest, CalendarWeekSnapshot, local_day_start_epoch_secs,
 };
 use glance_core::calendar_worker::{
     CalendarBackend, CalendarService, CalendarWorkerMessage, EventSink, GrantKind, StatusProbe,
@@ -170,7 +170,7 @@ struct FakeLog {
     published: Vec<CalendarAuthStatus>,
     /// `(item_count, reminder_count)` of every delivered week.
     snapshots: Vec<(usize, usize)>,
-    fetched: Vec<(u64, i32, usize)>,
+    fetched: Vec<(u64, CalendarWeekRequest, usize)>,
     created: Vec<(u64, bool)>,
     event_requests: usize,
     reminder_requests: usize,
@@ -334,7 +334,7 @@ impl CalendarBackend for FakeBackend {
         }
     }
 
-    fn fetch_week(&mut self, store: &FakeStore, week_offset_weeks: i32) {
+    fn fetch_week(&mut self, store: &FakeStore, week: CalendarWeekRequest) {
         let snapshot = week_snapshot(store.sees_events, store.sees_reminders);
         let items = snapshot.days().iter().map(|day| day.item_count()).sum();
         {
@@ -342,8 +342,7 @@ impl CalendarBackend for FakeBackend {
                 .log
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            log.fetched
-                .push((store.generation, week_offset_weeks, items));
+            log.fetched.push((store.generation, week, items));
         }
         (self.sink)(PlatformEvent::CalendarUpdated {
             snapshot,
@@ -491,8 +490,8 @@ impl FlowHarness {
                 match command {
                     PlatformCommand::InitCalendar => self.service.init(),
                     PlatformCommand::RequestCalendarAccess => self.service.request_access(),
-                    PlatformCommand::RefreshCalendar { week_offset_weeks } => {
-                        self.service.refresh(week_offset_weeks);
+                    PlatformCommand::RefreshCalendar { week } => {
+                        self.service.refresh(week);
                     }
                     PlatformCommand::RecheckCalendarAuth => self.service.recheck_auth(),
                     PlatformCommand::ShutdownCalendar => self.service.shutdown(),
@@ -860,7 +859,7 @@ fn authorized_expand_refetches_a_missing_week() {
         session.platform().commands().iter().any(|command| matches!(
             command,
             PlatformCommand::RefreshCalendar {
-                week_offset_weeks: 0
+                week: CalendarWeekRequest::Today
             }
         )),
         "an authorized expand with no snapshot must refetch: {:?}",

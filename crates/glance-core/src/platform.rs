@@ -4,7 +4,7 @@ use std::time::Duration;
 use rune_core::machine::Attempt;
 
 use crate::battery::BatterySnapshot;
-use crate::calendar::{CalendarAuthStatus, CalendarWeekSnapshot};
+use crate::calendar::{CalendarAuthStatus, CalendarWeekRequest, CalendarWeekSnapshot};
 use crate::config::AppConfig;
 use crate::display::{DisplayFullscreenState, DisplayGeometry, Rect};
 use crate::drop::DropZone;
@@ -366,7 +366,10 @@ pub enum PlatformCommand {
     /// Prompt the user for macOS EventKit Calendar & Reminders full access.
     RequestCalendarAccess,
     /// Query one week of events & due reminders off the main thread.
-    RefreshCalendar { week_offset_weeks: i32 },
+    ///
+    /// Refreshes of a displayed navigated week carry its absolute start, so a midnight or
+    /// week boundary cannot silently change which calendar week is queried.
+    RefreshCalendar { week: CalendarWeekRequest },
     /// Re-read TCC authorization without instantiating or touching an `EKEventStore`.
     ///
     /// Emitted when the notch expands (or a store change is observed) while access is not
