@@ -3473,7 +3473,6 @@ impl SettingsWindowController {
         }
         self.ivars().activation_done.set(false);
         if focused {
-            let _ = focus::begin_settings_focus();
             match activation_mode() {
                 ActivationMode::NonactivatingPanel => {
                     // A non-activating panel is key without activating the app; the user's app

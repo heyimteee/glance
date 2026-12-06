@@ -967,7 +967,7 @@ fn calendar_grant_shows_the_week_without_a_relaunch() {
     assert!(driver.take_actions().iter().any(|action| matches!(
         action,
         glance_e2e::PlatformCommand::RefreshCalendar {
-            week_offset_weeks: 0
+            week: glance_e2e::CalendarWeekRequest::Today
         }
     )));
 
@@ -1004,7 +1004,7 @@ fn calendar_day_and_week_navigation_matches_the_loaded_week() {
     assert!(driver.take_actions().iter().any(|action| matches!(
         action,
         glance_e2e::PlatformCommand::RefreshCalendar {
-            week_offset_weeks: -1
+            week: glance_e2e::CalendarWeekRequest::Offset(-1)
         }
     )));
 

@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use glance_core::calendar::{
     CalendarAuthStatus, CalendarColor, CalendarDayBounds, CalendarItem, CalendarItemKind,
-    CalendarWeekSnapshot, DAYS_PER_WEEK, local_day_start_epoch_secs,
+    CalendarWeekRequest, CalendarWeekSnapshot, DAYS_PER_WEEK, local_day_start_epoch_secs,
 };
 use glance_core::config::AppConfig;
 use glance_core::display::{DisplayGeometry, Rect};
@@ -235,7 +235,7 @@ fn permission_flow_transitions_to_authorized_and_loads_one_current_week() {
     assert_eq!(
         session.platform().commands(),
         &[PlatformCommand::RefreshCalendar {
-            week_offset_weeks: 0
+            week: CalendarWeekRequest::Today
         }]
     );
     session.platform_mut().clear_commands();
@@ -308,7 +308,7 @@ fn week_navigation_loads_one_week_and_keeps_the_selected_weekday() {
     assert_eq!(
         session.platform().commands(),
         &[PlatformCommand::RefreshCalendar {
-            week_offset_weeks: -1
+            week: CalendarWeekRequest::Offset(-1)
         }]
     );
     assert_eq!(
@@ -341,6 +341,105 @@ fn week_navigation_loads_one_week_and_keeps_the_selected_weekday() {
         now_epoch_secs: previous_week_now,
     });
     assert!(session.machine().calendar().snapshot().is_some());
+}
+
+// REG-196: see docs/regressions.md
+#[test]
+fn the_default_open_only_accepts_the_week_containing_today() {
+    let mut session = authorized_session();
+    let now = DAY_START_UTC + 10 * HOUR;
+
+    // A late answer for another week can never become the default view.
+    let next_week = CalendarWeekSnapshot::new(
+        1,
+        local_day_start_epoch_secs(now, 0) + 24 * HOUR,
+        week_bounds(WEEK_START_UTC + 7 * 24 * HOUR),
+        Vec::new(),
+        now,
+    );
+    session.dispatch(PlatformEvent::CalendarUpdated {
+        snapshot: next_week,
+        now_epoch_secs: now,
+    });
+    assert!(
+        session.machine().calendar().snapshot().is_none(),
+        "a week that does not contain today must not satisfy the default view"
+    );
+
+    session.dispatch(PlatformEvent::CalendarUpdated {
+        snapshot: sample_snapshot(now),
+        now_epoch_secs: now,
+    });
+    assert_eq!(
+        session
+            .machine()
+            .calendar()
+            .snapshot()
+            .map(CalendarWeekSnapshot::week_start_epoch_secs),
+        Some(WEEK_START_UTC)
+    );
+}
+
+// REG-196: see docs/regressions.md
+#[test]
+fn a_navigated_week_snaps_back_to_today_when_the_notch_collapses() {
+    let mut session = authorized_session();
+    let now = DAY_START_UTC + 10 * HOUR;
+    session.dispatch(PlatformEvent::CalendarUpdated {
+        snapshot: sample_snapshot(now),
+        now_epoch_secs: now,
+    });
+
+    // The user browses the next week and it loads.
+    session.dispatch(PlatformEvent::SelectCalendarWeek { week_offset: 1 });
+    let next_week = CalendarWeekSnapshot::new(
+        1,
+        local_day_start_epoch_secs(now, 0) + 24 * HOUR,
+        week_bounds(WEEK_START_UTC + 7 * 24 * HOUR),
+        Vec::new(),
+        now,
+    );
+    session.dispatch(PlatformEvent::CalendarUpdated {
+        snapshot: next_week,
+        now_epoch_secs: now,
+    });
+    assert_eq!(session.machine().calendar().week_offset_weeks(), 1);
+
+    // Collapse and reopen. The navigated week is not the default view any more.
+    session.dispatch(PlatformEvent::EscapePressed);
+    session.platform_mut().clear_commands();
+    session.dispatch(PlatformEvent::NotchClicked);
+
+    assert_eq!(
+        session.machine().calendar().week_offset_weeks(),
+        0,
+        "a collapse must discard the navigated week"
+    );
+    assert!(
+        session
+            .platform()
+            .commands()
+            .contains(&PlatformCommand::RefreshCalendar {
+                week: CalendarWeekRequest::Today
+            }),
+        "reopening must ask for the current week: {:?}",
+        session.platform().commands()
+    );
+
+    // Only the week containing today can satisfy the default view.
+    session.dispatch(PlatformEvent::CalendarUpdated {
+        snapshot: sample_snapshot(now),
+        now_epoch_secs: now,
+    });
+    assert_eq!(
+        session
+            .machine()
+            .calendar()
+            .snapshot()
+            .map(CalendarWeekSnapshot::week_start_epoch_secs),
+        Some(WEEK_START_UTC),
+        "the notch reopens on the week containing today"
+    );
 }
 
 #[test]
@@ -382,7 +481,7 @@ fn today_returns_without_requery_when_current_week_is_loaded_but_requeries_other
     assert_eq!(
         session.platform().commands(),
         &[PlatformCommand::RefreshCalendar {
-            week_offset_weeks: 0
+            week: CalendarWeekRequest::Today
         }]
     );
 }
@@ -431,9 +530,9 @@ fn midnight_rollover_refreshes_the_loaded_week_and_fences_stale_attempts() {
     assert_eq!(
         session.platform().commands(),
         &[PlatformCommand::RefreshCalendar {
-            week_offset_weeks: -1
+            week: CalendarWeekRequest::WeekStart(WEEK_START_UTC - 7 * 24 * HOUR)
         }],
-        "midnight refresh must stay on the week the user is browsing"
+        "midnight refresh must pin the exact week the user is browsing"
     );
     assert!(session.platform().pending_timers().is_empty());
 }
@@ -542,7 +641,7 @@ fn store_change_while_not_determined_rechecks_and_then_loads_the_granted_week() 
     assert_eq!(
         session.platform().commands(),
         &[PlatformCommand::RefreshCalendar {
-            week_offset_weeks: 0
+            week: CalendarWeekRequest::Today
         }],
         "the grant discovered by the store change must load the week immediately"
     );
@@ -604,7 +703,7 @@ fn every_store_change_and_expand_refetches_even_with_a_loaded_week() {
         .filter(|cmd| {
             **cmd
                 == PlatformCommand::RefreshCalendar {
-                    week_offset_weeks: 0,
+                    week: CalendarWeekRequest::WeekStart(WEEK_START_UTC),
                 }
         })
         .count();
@@ -623,7 +722,7 @@ fn every_store_change_and_expand_refetches_even_with_a_loaded_week() {
             .platform()
             .commands()
             .contains(&PlatformCommand::RefreshCalendar {
-                week_offset_weeks: 0,
+                week: CalendarWeekRequest::Today,
             }),
         "expanding with a loaded week must re-query the store: {:?}",
         session.platform().commands()
@@ -662,7 +761,7 @@ fn store_change_notification_triggers_one_refresh_only_when_enabled_and_authoriz
     assert_eq!(
         session.platform().commands(),
         &[PlatformCommand::RefreshCalendar {
-            week_offset_weeks: 0
+            week: CalendarWeekRequest::Today
         }]
     );
 }

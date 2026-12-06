@@ -5,11 +5,11 @@
 //! drop every notification after the first one and leave the loaded week stale forever.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use glance_core::calendar::CalendarAuthStatus;
+use glance_core::calendar::{CalendarAuthStatus, CalendarWeekRequest};
 use glance_core::calendar_worker::{
     CalendarBackend, CalendarService, CalendarWorker, CalendarWorkerMessage, EventSink,
     PublishedAuth, StatusProbe, run_calendar_worker,
@@ -33,7 +33,7 @@ impl CalendarBackend for CountingBackend {
 
     fn request_reminders_access(&mut self, _store: &()) {}
 
-    fn fetch_week(&mut self, _store: &(), _week_offset_weeks: i32) {
+    fn fetch_week(&mut self, _store: &(), _week: CalendarWeekRequest) {
         self.fetches.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -62,7 +62,12 @@ fn two_store_change_bursts_each_refetch_the_authorized_week() {
         fetches: Arc::clone(&fetches),
     };
     let sink: glance_core::calendar_worker::EventSink = Arc::new(|_event: PlatformEvent| {});
-    let worker = CalendarWorker::new(backend, PublishedAuth::new(), sink);
+    let worker = CalendarWorker::new(
+        backend,
+        PublishedAuth::new(),
+        sink,
+        Arc::new(Mutex::new(CalendarWeekRequest::Today)),
+    );
     let handle = thread::Builder::new()
         .name("calendar-worker-test".into())
         .spawn(move || run_calendar_worker(rx, worker))
@@ -107,7 +112,7 @@ impl CalendarBackend for SlowBackend {
 
     fn request_reminders_access(&mut self, _store: &()) {}
 
-    fn fetch_week(&mut self, _store: &(), _week_offset_weeks: i32) {
+    fn fetch_week(&mut self, _store: &(), _week: CalendarWeekRequest) {
         self.started.store(true, Ordering::SeqCst);
         thread::sleep(self.delay);
     }
@@ -129,7 +134,7 @@ fn shutdown_never_blocks_the_caller_on_an_in_flight_eventkit_fetch() {
         delay: Duration::from_millis(400),
     });
     service.init();
-    service.refresh(0);
+    service.refresh(CalendarWeekRequest::Today);
     let wait = Instant::now();
     while !started.load(Ordering::SeqCst) && wait.elapsed() < Duration::from_secs(2) {
         thread::sleep(Duration::from_millis(2));
