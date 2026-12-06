@@ -24,7 +24,9 @@ It verifies the facts that have a mechanical source:
 - the crate table and the README count against `Cargo.toml`;
 - the Rune repository and revision against `Cargo.toml`;
 - the release panic strategy against `Cargo.toml`, and no abort prescription;
-- the regression-ledger coverage line against its own table;
+- the approved ceilings in ADR 0006, and any current README Settings ceiling, against
+  `release.toml`;
+- that the regression ledger stores no hardcoded counts (`--ledger-summary` computes them);
 - the parity scenario count against `crates/glance-e2e/tests/notch_e2e.rs`;
 - the ADR index against the files;
 - relative links and local workspace paths;
@@ -33,6 +35,9 @@ It verifies the facts that have a mechanical source:
 The job first runs `scripts/tests/check-docs.test.sh`, which builds a green fixture and mutates it
 once per rule to observe the check fail. The frozen `docs/audit` fixture carries forbidden text
 and must still pass. The repository check then runs.
+
+The ledger counts are computed, not stored: `scripts/check-docs.sh --ledger-summary` prints the
+current entry and red-evidence totals from the table.
 
 ### `rust` — pure core
 
@@ -194,5 +199,5 @@ rm -rf "${tmp}"
 
 The branch for #143 observed this red before the documentation was fixed: the first run named the
 two `<<...>>` placeholders, the missing architecture page, the stale Rune URL, the abort
-prescription, the ledger coverage mismatch, the scenario mismatch, the missing ADR index and the
+prescription, the hardcoded ledger count, the scenario mismatch, the missing ADR index and the
 stale Settings focus text. After the fixes the same command is green.

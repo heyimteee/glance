@@ -84,6 +84,27 @@ opt-level = 3
 panic = "unwind"
 TOML
 
+    cat >"${root}/release.toml" <<'TOML'
+schema = 1
+
+[settings.memory]
+open_mb = 28.0
+closed_mb = 24.4
+graphics_mb = 0.0
+
+[settings.latency]
+first_switch_ms = 17
+first_switch_drops = 1
+preview_ms = 18
+preview_drops = 3
+
+[notch.memory]
+deep_dormant_mb = 18.0
+warm_dormant_mb = 22.0
+compact_mb = 30.0
+expanded_mb = 46.0
+TOML
+
     cat >"${root}/README.md" <<'MD'
 # Glance
 
@@ -91,6 +112,7 @@ Glance is a two-crate Rust workspace. See [architecture](docs/architecture.md) a
 [Rune](https://github.com/heyimteee/rune).
 
 The release profile uses `panic = "unwind"` so AppKit guards stay active.
+The 28 MB Settings ceiling is approved in [ADR 0006](docs/adr/0006-ceilings-policy.md).
 MD
 
     cat >"${root}/CHANGELOG.md" <<'MD'
@@ -136,6 +158,7 @@ MD
 | ADR | Title |
 |---|---|
 | [0001-test](0001-test.md) | Test decision |
+| [0006-ceilings](0006-ceilings-policy.md) | Approved ceilings |
 MD
 
     cat >"${root}/docs/adr/0001-test.md" <<'MD'
@@ -143,6 +166,22 @@ MD
 
 - Status: Accepted
 - Date: 2026-12-06
+MD
+
+    cat >"${root}/docs/adr/0006-ceilings-policy.md" <<'MD'
+# ADR 0006 — Approved ceilings
+
+- Status: Accepted
+- Date: 2026-12-06
+
+## Decision
+
+4. **The approved values are**:
+   - Settings memory: **28 MB open / 24.4 MB closed / 0 MB graphics**.
+   - Settings media first switch: **≤ 17 ms and ≤ 1 dropped frame**.
+   - Settings Preview: **≤ 18 ms and ≤ 3 dropped frames**.
+   - Notch memory: **Deep Dormant 18 MB / Warm Dormant 22 MB / Compact Pill 30 MB /
+     Expanded Notch 46 MB**.
 MD
 
     cat >"${root}/docs/agents/domain.md" <<'MD'
@@ -228,6 +267,22 @@ case_root="${WORK}/panic-abort"
 fresh "${case_root}"
 printf '\nUse `panic = "abort"` for size.\n' >>"${case_root}/docs/architecture.md"
 expect_red "${case_root}" "panic abort fails" "panic"
+
+# A current README Settings ceiling must match release.toml.
+case_root="${WORK}/ceiling-readme"
+fresh "${case_root}"
+sed -i.bak 's/The 28 MB Settings ceiling/The 55 MB Settings ceiling/' \
+    "${case_root}/README.md"
+rm -f "${case_root}/README.md.bak"
+expect_red "${case_root}" "README ceiling mismatch fails" "release.toml"
+
+# ADR 0006's approved values must match release.toml.
+case_root="${WORK}/ceiling-adr"
+fresh "${case_root}"
+sed -i.bak 's/Settings memory: \*\*28 MB open/Settings memory: **55 MB open/' \
+    "${case_root}/docs/adr/0006-ceilings-policy.md"
+rm -f "${case_root}/docs/adr/0006-ceilings-policy.md.bak"
+expect_red "${case_root}" "ADR ceiling mismatch fails" "ADR 0006"
 
 # The ledger must not store a hand-maintained coverage count.
 case_root="${WORK}/ledger-count"

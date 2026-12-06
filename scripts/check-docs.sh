@@ -84,6 +84,37 @@ ledger_counts() {
     printf 'regression ledger: %s entries, %s verified-red\n' "${rows}" "${verified}"
 }
 
+# Read one numeric value from release.toml. Missing values return nothing; the caller reports a
+# named failure rather than falling back to a number.
+toml_number() {
+    local section=$1 key=$2
+    awk -v want_section="[${section}]" -v want_key="${key}" '
+        /^[[:space:]]*\[/ { in_section = ($0 == want_section); next }
+        in_section {
+            line = $0
+            sub(/#.*/, "", line)
+            if (split(line, parts, "=") >= 2) {
+                name = parts[1]
+                gsub(/[[:space:]]/, "", name)
+                if (name == want_key) {
+                    value = parts[2]
+                    gsub(/[[:space:]]/, "", value)
+                    print value
+                    exit
+                }
+            }
+        }
+    ' release.toml
+}
+
+number_eq() {
+    awk -v a="$1" -v b="$2" 'BEGIN { exit !(a + 0 == b + 0) }'
+}
+
+format_number() {
+    awk -v n="$1" 'BEGIN { printf "%g", n }'
+}
+
 if [ "${LEDGER_SUMMARY}" -eq 1 ]; then
     ledger_counts || { echo "check-docs: docs/regressions.md is missing" >&2; exit 1; }
     exit 0
@@ -255,7 +286,109 @@ else
     fi
 fi
 
-# 6. The regression ledger never stores its counts in prose: a hand-maintained number conflicts
+# 6. Approved ceilings come from release.toml. ADR 0006 records the approval; the README links
+# to it and must not state a different current Settings ceiling.
+open_mb="$(toml_number settings.memory open_mb)"
+closed_mb="$(toml_number settings.memory closed_mb)"
+graphics_mb="$(toml_number settings.memory graphics_mb)"
+first_switch_ms="$(toml_number settings.latency first_switch_ms)"
+first_switch_drops="$(toml_number settings.latency first_switch_drops)"
+preview_ms="$(toml_number settings.latency preview_ms)"
+preview_drops="$(toml_number settings.latency preview_drops)"
+deep_mb="$(toml_number notch.memory deep_dormant_mb)"
+warm_mb="$(toml_number notch.memory warm_dormant_mb)"
+compact_mb="$(toml_number notch.memory compact_mb)"
+expanded_mb="$(toml_number notch.memory expanded_mb)"
+missing_release=""
+for pair in \
+    "settings.memory.open_mb:${open_mb}" \
+    "settings.memory.closed_mb:${closed_mb}" \
+    "settings.memory.graphics_mb:${graphics_mb}" \
+    "settings.latency.first_switch_ms:${first_switch_ms}" \
+    "settings.latency.first_switch_drops:${first_switch_drops}" \
+    "settings.latency.preview_ms:${preview_ms}" \
+    "settings.latency.preview_drops:${preview_drops}" \
+    "notch.memory.deep_dormant_mb:${deep_mb}" \
+    "notch.memory.warm_dormant_mb:${warm_mb}" \
+    "notch.memory.compact_mb:${compact_mb}" \
+    "notch.memory.expanded_mb:${expanded_mb}"; do
+    case "${pair}" in
+        *:) missing_release="${missing_release} ${pair%:}" ;;
+    esac
+done
+if [ ! -f release.toml ]; then
+    fail "release.toml is missing; ADR 0006 ceilings have no authoritative source"
+elif [ -n "${missing_release}" ]; then
+    fail "release.toml: missing ceiling value(s):${missing_release}"
+else
+    open_f="$(format_number "${open_mb}")"
+    closed_f="$(format_number "${closed_mb}")"
+    graphics_f="$(format_number "${graphics_mb}")"
+    first_ms_f="$(format_number "${first_switch_ms}")"
+    first_drops_f="$(format_number "${first_switch_drops}")"
+    preview_ms_f="$(format_number "${preview_ms}")"
+    preview_drops_f="$(format_number "${preview_drops}")"
+    deep_f="$(format_number "${deep_mb}")"
+    warm_f="$(format_number "${warm_mb}")"
+    compact_f="$(format_number "${compact_mb}")"
+    expanded_f="$(format_number "${expanded_mb}")"
+
+    adr=docs/adr/0006-ceilings-policy.md
+    if [ ! -f "${adr}" ]; then
+        fail "docs/adr/0006-ceilings-policy.md is missing"
+    else
+        adr_text="$(tr '\n' ' ' <"${adr}" | sed -E 's/[[:space:]]+/ /g')"
+        adr_ok=1
+        expect_adr() {
+            if ! printf '%s' "${adr_text}" | grep -Fq -- "$1"; then
+                fail "ADR 0006 does not match release.toml: expected '$1'"
+                adr_ok=0
+            fi
+        }
+        expect_adr "Settings memory: **${open_f} MB open / ${closed_f} MB closed / ${graphics_f} MB graphics**"
+        expect_adr "Settings media first switch: **≤ ${first_ms_f} ms and ≤ ${first_drops_f} dropped frame"
+        expect_adr "Settings Preview: **≤ ${preview_ms_f} ms and ≤ ${preview_drops_f} dropped frames**"
+        expect_adr "Deep Dormant ${deep_f} MB / Warm Dormant ${warm_f} MB / Compact Pill ${compact_f} MB / Expanded Notch ${expanded_f} MB"
+        [ "${adr_ok}" -eq 1 ] && ok "ADR 0006 approved values match release.toml"
+    fi
+
+    # Current README lines (not the historical blockquotes or shipped roadmap rows) may state a
+    # Settings ceiling only when it is one of the approved release.toml numbers.
+    readme_hits="$(awk '
+        /^[[:space:]]*>/ || /^[[:space:]]*- \[x\]/ { next }
+        {
+            line = $0
+            if (match(line, /[0-9]+([.][0-9]+)?[[:space:]]*MB[^.]*Settings[^.]*(ceiling|budget)/) ||
+                match(line, /Settings[^.]*(ceiling|budget)[^.]*[0-9]+([.][0-9]+)?[[:space:]]*MB/)) {
+                print NR ":" line
+            }
+        }
+    ' README.md)"
+    if [ -n "${readme_hits}" ]; then
+        readme_ok=1
+        while IFS= read -r hit; do
+            [ -n "${hit}" ] || continue
+            line_no="${hit%%:*}"
+            line_text="${hit#*:}"
+            numbers="$(printf '%s\n' "${line_text}" \
+                | grep -oE '[0-9]+([.][0-9]+)?[[:space:]]*MB' \
+                | grep -oE '[0-9]+([.][0-9]+)?' || true)"
+            for number in ${numbers}; do
+                if ! number_eq "${number}" "${open_mb}" \
+                    && ! number_eq "${number}" "${closed_mb}" \
+                    && ! number_eq "${number}" "${graphics_mb}"; then
+                    fail "README.md:${line_no}: Settings ceiling ${number} MB disagrees with release.toml (open ${open_f}, closed ${closed_f}, graphics ${graphics_f})"
+                    readme_ok=0
+                fi
+            done
+        done <<<"${readme_hits}"
+        [ "${readme_ok}" -eq 1 ] && ok "README Settings ceilings match release.toml"
+    else
+        ok "README states no Settings ceiling (links ADR 0006/release.toml)"
+    fi
+fi
+
+# 7. The regression ledger never stores its counts in prose: a hand-maintained number conflicts
 # whenever two ledger branches add rows. The counts are computed on demand instead.
 if [ ! -f docs/regressions.md ]; then
     fail "docs/regressions.md is missing"

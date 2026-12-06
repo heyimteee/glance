@@ -22,18 +22,21 @@ numbers live in several places, and nothing fails when one drifts.
 ## Decision
 
 1. **Current facts live in one place each.** `docs/architecture.md` is the current architecture
-   page. `Cargo.toml` is the crate list, the Rune pin and the release profile.
-   [ADR 0006](0006-ceilings-policy.md) is the ceiling contract. `docs/regressions.md` is the
-   only regression ledger. `crates/glance-e2e/tests/notch_e2e.rs` is the parity suite.
-   README links to them; it does not restate a count or a pin.
+   page. `Cargo.toml` is the crate list, the Rune pin and the release profile. `release.toml` is
+   the ceiling contract; [ADR 0006](0006-ceilings-policy.md) records the approval.
+   `docs/regressions.md` is the only regression ledger and stores no count.
+   `crates/glance-e2e/tests/notch_e2e.rs` is the parity suite. README links to them; it does not
+   restate a count, a pin or a ceiling.
 2. **Historical notes are marked, not rewritten.** The frozen v1 plan moves to
    `docs/history/v1-plan.md` with a "do not follow" banner. Release certification notes and
    working dossiers keep their measurements and wording, but say which release they describe.
    `docs/audit/2026-12` is frozen evidence.
 3. **A stale fact fails a check.** `scripts/check-docs.sh` checks the facts with a mechanical
    source: placeholders, the crate table and README count, the Rune URL and revision, the panic
-   strategy, the ledger coverage line, the parity scenario count, the ADR index, dead relative
-   links, local workspace paths and the retired Settings focus contract from #97.
+   strategy, the approved ceilings in ADR 0006 and any current README Settings ceiling against
+   `release.toml`, the absence of hardcoded ledger counts (`--ledger-summary` prints them), the
+   parity scenario count, the ADR index, dead relative links, local workspace paths and the
+   retired Settings focus contract from #97.
 4. **CI runs the check.** The `docs` job in `.github/workflows/ci.yml` runs the fixture suite
    (`scripts/tests/check-docs.test.sh`) and then the repository check. Fixtures prove each rule
    can fail, including the `docs/audit` exemption.
@@ -45,10 +48,11 @@ numbers live in several places, and nothing fails when one drifts.
 
 ## Consequences
 
-- README, CHANGELOG and the architecture page cannot silently contradict `Cargo.toml` or the
-  ledger; CI names the stale line.
+- README, CHANGELOG and the architecture page cannot silently contradict `Cargo.toml`,
+  `release.toml` or the ledger; CI names the stale line.
 - The docs check does not try to check every sentence. It checks the facts that are cheap and
-  unambiguous today; ceilings become fully mechanical when the gate manifest lands (#108).
+  unambiguous today; the ceiling rule and the ledger summary are mechanical because their
+  sources exist.
 - Historical release notes remain usable as evidence without being treated as the current
   contract.
 - A reader who follows the old plan reaches a banner that points at the current architecture,
@@ -58,6 +62,10 @@ numbers live in several places, and nothing fails when one drifts.
 
 - `.github/workflows/ci.yml` job `docs`: `bash scripts/tests/check-docs.test.sh` and
   `./scripts/check-docs.sh`.
+- `scripts/check-docs.sh --ledger-summary` prints the ledger counts. The fixture suite asserts
+  that output and that a reintroduced hardcoded count fails.
+- The ceiling rule compares ADR 0006's approved values and a current README Settings ceiling with
+  `release.toml`; the fixture mutates each side and observes red.
 - `scripts/tests/check-docs.test.sh` mutates a green fixture for every rule and observes red;
   the frozen audit fixture contains forbidden text and must still pass.
 - The docs check was run red on this ticket's base before the documentation was fixed, and

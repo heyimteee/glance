@@ -52,16 +52,16 @@ source; [the regression ledger](regressions.md) records the incident.
 
 ## Memory and timing contract
 
-Approved ceilings live in [ADR 0006](adr/0006-ceilings-policy.md), not in this page, the README or
-a release note. The gate-manifest ticket (#108) makes one committed file authoritative and wires
-the gate to it; until that lands, the ADR is the reference and the gate/telemetry constants are
-being reconciled to it. Report a mismatch rather than treating a stale constant as the contract.
-Do not restate a ceiling here: link to the ADR.
+Approved ceilings live in `release.toml`; [ADR 0006](adr/0006-ceilings-policy.md) records the
+approval and is amended in the same change as the manifest. The gate compiles/reads the same file,
+so the product gate and the shell gate cannot drift. Do not restate a ceiling here or in the
+README: link to `release.toml` or the ADR. `scripts/check-docs.sh` compares the ADR's approved
+values, and any current README Settings ceiling, with `release.toml`.
 
 ## Verification
 
-- `docs/regressions.md` is the only regression ledger. Its header computes its own coverage from
-  the table; this page does not repeat the count.
+- `docs/regressions.md` is the only regression ledger. `scripts/check-docs.sh --ledger-summary`
+  prints its computed entry and red-evidence counts; the ledger stores no count.
 - `crates/glance-e2e/tests/notch_e2e.rs` is the parity suite. Parity scenarios: **45** in that file.
 - `cargo test -p glance-core` runs on Linux. `glance-macos`, `glance-ui`, `glance-app` and the
   live/hidden/visible tiers need the reference Mac.
@@ -75,8 +75,8 @@ Do not restate a ceiling here: link to the ADR.
 | crate list | `Cargo.toml` | `scripts/check-docs.sh` crate table and README count |
 | Rune URL and revision | `Cargo.toml` | `scripts/check-docs.sh` |
 | release panic strategy | `Cargo.toml` | `scripts/check-docs.sh` |
-| memory and timing ceilings | [ADR 0006](adr/0006-ceilings-policy.md) | human review until #108 wires the gate manifest; report a mismatch, do not copy a constant |
-| regression entries and red evidence | [docs/regressions.md](regressions.md) | `regression_guards` and the ledger coverage line |
+| memory and timing ceilings | `release.toml`; [ADR 0006](adr/0006-ceilings-policy.md) records the approval | `scripts/check-docs.sh` ADR/README ceiling check |
+| regression entries and red evidence | [docs/regressions.md](regressions.md) | `regression_guards`; `scripts/check-docs.sh --ledger-summary` |
 | parity scenario count | `crates/glance-e2e/tests/notch_e2e.rs` | `scripts/check-docs.sh` |
 | current Settings focus contract | [ADR 0003](adr/0003-focus-safety.md) | `scripts/check-docs.sh` stale-claim check and the hidden-tier scenario |
 | release history | [CHANGELOG.md](../CHANGELOG.md) and [docs/history/v1-plan.md](history/v1-plan.md) | historical; marked and not rewritten |
