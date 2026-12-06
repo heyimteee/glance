@@ -24,7 +24,7 @@ mod imp {
     use block2::RcBlock;
     use glance_core::calendar::{
         CalendarAuthStatus, CalendarColor, CalendarDayBounds, CalendarItem, CalendarItemKind,
-        CalendarWeekSnapshot, DAYS_PER_WEEK, MAX_WEEK_ITEMS, SECONDS_PER_DAY,
+        CalendarWeekRequest, CalendarWeekSnapshot, DAYS_PER_WEEK, MAX_WEEK_ITEMS, SECONDS_PER_DAY,
     };
     use glance_core::platform::PlatformEvent;
     use objc2::rc::Retained;
@@ -158,8 +158,8 @@ mod imp {
         ///
         /// A refresh is passive: it can discover an upgrade, but it never publishes a
         /// downgrade, so a grant can never fall back to "grant access" mid-prompt.
-        pub fn refresh(&mut self, week_offset_weeks: i32) {
-            self.service.refresh(week_offset_weeks);
+        pub fn refresh(&mut self, week: CalendarWeekRequest) {
+            self.service.refresh(week);
         }
 
         /// Handles `PlatformCommand::SetReminderCompleted`.
@@ -291,8 +291,8 @@ mod imp {
             request_reminders_access(store.store(), self.tx.clone());
         }
 
-        fn fetch_week(&mut self, store: &EventKitStore, week_offset_weeks: i32) {
-            deliver_week_snapshot(store.store(), &self.sink, week_offset_weeks);
+        fn fetch_week(&mut self, store: &EventKitStore, week: CalendarWeekRequest) {
+            deliver_week_snapshot(store.store(), &self.sink, week);
         }
 
         fn set_reminder_completed(
@@ -418,20 +418,22 @@ mod imp {
         start: Retained<NSDate>,
         end: Retained<NSDate>,
         next_midnight_epoch_secs: i64,
+        /// Display label only: how far the loaded week is from the week containing now.
+        week_offset_weeks: i32,
     }
 
     fn week_range(
         cal: &NSCalendar,
         time_zone: &NSTimeZone,
         now: &NSDate,
-        week_offset_weeks: i32,
+        request: CalendarWeekRequest,
     ) -> WeekRange {
         let today_start = cal.startOfDayForDate(now);
         let today_start_epoch_secs = today_start.timeIntervalSince1970().floor() as i64;
         let weekday = cal.component_fromDate(NSCalendarUnit::Weekday, &today_start) as i64;
         let first_weekday = cal.firstWeekday() as i64;
         let days_since_week_start = (weekday - first_weekday).rem_euclid(7);
-        let week_start = cal
+        let current_week_start = cal
             .dateByAddingUnit_value_toDate_options(
                 NSCalendarUnit::Day,
                 -days_since_week_start as isize,
@@ -443,16 +445,39 @@ mod imp {
                     (today_start_epoch_secs - days_since_week_start * SECONDS_PER_DAY) as f64,
                 )
             });
-        let week_start = if week_offset_weeks == 0 {
-            week_start
-        } else {
-            cal.dateByAddingUnit_value_toDate_options(
-                NSCalendarUnit::Day,
-                i64::from(week_offset_weeks) as isize * 7,
-                &week_start,
-                NSCalendarOptions::empty(),
-            )
-            .unwrap_or(week_start)
+        let (week_start, week_offset_weeks) = match request {
+            CalendarWeekRequest::Today => (current_week_start, 0),
+            CalendarWeekRequest::Offset(week_offset_weeks) => {
+                let week_offset_weeks = week_offset_weeks.clamp(-52, 52);
+                let week_start = if week_offset_weeks == 0 {
+                    current_week_start
+                } else {
+                    cal.dateByAddingUnit_value_toDate_options(
+                        NSCalendarUnit::Day,
+                        i64::from(week_offset_weeks) as isize * 7,
+                        &current_week_start,
+                        NSCalendarOptions::empty(),
+                    )
+                    .unwrap_or(current_week_start)
+                };
+                (week_start, week_offset_weeks)
+            }
+            // An absolute anchor is a local week start returned by this same function, so
+            // snapping it to local midnight keeps the exact week even if DST moved around it.
+            CalendarWeekRequest::WeekStart(week_start_epoch_secs) => {
+                let week_start = cal.startOfDayForDate(&NSDate::dateWithTimeIntervalSince1970(
+                    week_start_epoch_secs as f64,
+                ));
+                let day_delta = cal
+                    .components_fromDate_toDate_options(
+                        NSCalendarUnit::Day,
+                        &current_week_start,
+                        &week_start,
+                        NSCalendarOptions::empty(),
+                    )
+                    .day();
+                (week_start, (day_delta / 7) as i32)
+            }
         };
         let next_midnight = cal
             .dateByAddingUnit_value_toDate_options(
@@ -506,6 +531,7 @@ mod imp {
             start: week_start,
             end: cursor,
             next_midnight_epoch_secs: next_midnight.timeIntervalSince1970().floor() as i64,
+            week_offset_weeks,
         }
     }
 
@@ -520,7 +546,12 @@ mod imp {
         now: &NSDate,
         week_offset_weeks: i32,
     ) -> (Vec<CalendarDayBounds>, i64, i64) {
-        let range = week_range(calendar, time_zone, now, week_offset_weeks);
+        let range = week_range(
+            calendar,
+            time_zone,
+            now,
+            CalendarWeekRequest::Offset(week_offset_weeks),
+        );
         (
             range.bounds,
             range.end.timeIntervalSince1970().floor() as i64,
@@ -528,12 +559,12 @@ mod imp {
         )
     }
 
-    fn deliver_week_snapshot(store: &EKEventStore, sink: &EventSink, week_offset_weeks: i32) {
+    fn deliver_week_snapshot(store: &EKEventStore, sink: &EventSink, week: CalendarWeekRequest) {
         let now = NSDate::now();
         let now_epoch_secs = now.timeIntervalSince1970().floor() as i64;
         let cal = NSCalendar::currentCalendar();
         let time_zone = NSTimeZone::localTimeZone();
-        let range = week_range(&cal, &time_zone, &now, week_offset_weeks);
+        let range = week_range(&cal, &time_zone, &now, week);
         let today_start_epoch_secs =
             cal.startOfDayForDate(&now).timeIntervalSince1970().floor() as i64;
 
@@ -564,7 +595,7 @@ mod imp {
         }
 
         let snapshot = CalendarWeekSnapshot::new(
-            week_offset_weeks,
+            range.week_offset_weeks,
             range.next_midnight_epoch_secs,
             range.bounds,
             items,
