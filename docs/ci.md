@@ -199,5 +199,6 @@ rm -rf "${tmp}"
 
 The branch for #143 observed this red before the documentation was fixed: the first run named the
 two `<<...>>` placeholders, the missing architecture page, the stale Rune URL, the abort
-prescription, the hardcoded ledger count, the scenario mismatch, the missing ADR index and the
-stale Settings focus text. After the fixes the same command is green.
+prescription, a ledger coverage mismatch under the initial equality rule, the scenario mismatch,
+the missing ADR index and the stale Settings focus text. The ledger rule was then changed to
+forbid hardcoded counts; after all the fixes the same command is green.
