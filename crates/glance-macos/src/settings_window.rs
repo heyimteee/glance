@@ -2791,6 +2791,9 @@ impl SettingsWindowController {
         self.attach_page(index);
         gate::trace_mark("switch_attached");
         gate::trace_mark("switch_row");
+        // The selection may come from a programmatic pane switch; keep the row, hover pill and
+        // nav-cell state in step with the visible page (the deferred apply used to do this).
+        self.select_row(index);
         self.install_focus_chain(index);
         gate::trace_mark("switch_focus");
         // The pane was laid out when it was built and its values are kept current by
