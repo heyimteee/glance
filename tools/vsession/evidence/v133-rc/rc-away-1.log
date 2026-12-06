@@ -1,9 +1,0 @@
-away approved token=user-approved-2026-12-05-0023 start_idle_ns=251166894791 idle_floor_ns=180000000000 idle_floor_override=true front=56809/com.hnc.Discord
-NOTE: production Glance is running; approved away run leaves it untouched
-FOCUS front=Discord(56809) keyboard=?
-== 1/9 visible routing oracle
-ORACLE atomic checks=225 bad=0 transients=9
-ORACLE PASS
-== 2/9 peer otherFront tie model
-/Users/tristan/dev/glance-v13/t84/tools/vsession/peer/dist/GlancePeer.app: replacing existing signature
-PEER_TIE FAIL: peer identity/frame failed: {'error': 'no free bottom-left space away from Discord', 'ok': False, 'pid': 56765}

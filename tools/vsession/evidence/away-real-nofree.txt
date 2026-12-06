@@ -1,6 +1,0 @@
-REAL data_root=/tmp/opencode/vsession-away-20261204T205155/current-data production=/Users/tristan/Library/Application Support/Glance isolated=true
-REAL build app=/Users/tristan/dev/glance-v13/t84/dist/Glance.app bundle=com.heyimteee.glance.dev expected_build_id=144b436053c4ef639f7b35cd7d3e76e2ad82c09df030c68b9901535805512dbc
-REAL preflight post_event_access=true cursor=567.890625,396.9453125
-REAL user_textedit_pids=[] windows=[]
-REAL baseline_front_pid=658
-REAL ABORT no_free_region obstacles=[(0.0, 0.0, 1800.0, 39.0), (0.0, 0.0, 1800.0, 39.0), (0.0, 0.0, 1800.0, 1169.0), (8.0, 39.0, 180.0, 180.0)]

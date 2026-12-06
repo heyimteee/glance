@@ -724,8 +724,10 @@ chat-recorded user approval. Away runs are never auto-started and never use prod
 The raw records a certification is based on: gate logs, captures, `run.json` and hashes. Evidence
 is stored outside the main tree (or under an ignored evidence root), with only recent runs kept.
 
-- **Code:** `tools/vsession/evidence/` (legacy), `scripts/vsession-calibration.py`; target
-  external evidence store in spec #88.
+- **Code:** `scripts/evidence_archive.py` (one run per harness run, newest three per tier);
+  `scripts/vsession-calibration.py` (the certification record).
+- **Location:** documented in [docs/evidence.md](docs/evidence.md); `tools/vsession/evidence/`
+  was the legacy in-tree store and is removed.
 - **Avoid:** proof, results, artifacts.
 
 ## Words that must stay qualified

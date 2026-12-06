@@ -34,6 +34,8 @@ else
     set --
 fi
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=scripts/evidence-archive.sh
+source "$ROOT/scripts/evidence-archive.sh"
 if [[ "$HIDDEN" -eq 0 ]]; then
     [[ -n "$APPROVAL" ]] || {
         echo "ABORT: gate-settings is visible/real and requires --user-approved-away <token>" >&2
@@ -138,10 +140,13 @@ if [[ "$HIDDEN" -eq 1 ]]; then
     if [[ -n "${GLANCE_AB_EVIDENCE:-}" ]]; then AB_ARG=(--ab-evidence "$GLANCE_AB_EVIDENCE"); fi
     python3 "$ROOT/scripts/vsession-gate-classify.py" --gate "$OUT" --load "$LOAD" \
         --out "$TMP/summary.json" ${AB_ARG[@]+"${AB_ARG[@]}"} || RC=$?
-    if [[ -n "${GLANCE_GATE_ARTIFACTS:-}" ]]; then
-        mkdir -p "$GLANCE_GATE_ARTIFACTS"
-        cp "$OUT" "$LOAD" "$TMP/summary.json" "$GLANCE_GATE_ARTIFACTS/" 2>/dev/null || true
+    ARTIFACTS="${GLANCE_GATE_ARTIFACTS:-}"
+    if [[ -z "$ARTIFACTS" ]]; then
+        ARTIFACTS="$(evidence_new_run hidden gate-settings)"
     fi
+    mkdir -p "$ARTIFACTS"
+    cp "$OUT" "$LOAD" "$TMP/summary.json" "$ARTIFACTS/" 2>/dev/null || true
+    echo "gate-settings artifacts: $ARTIFACTS"
     echo
     grep -E "GATE (PASS|FAIL|fail=|LOAD|frontmost|open_ms|switch |toggle |idle |memory_open|close[0-9]+_mb|graphics_max_mb)" "$OUT" | tail -40 || true
     DEFERRED=$(python3 -c 'import json,sys; print(len((json.load(open(sys.argv[1])).get("memory_deferred") or [])))' "$TMP/summary.json" 2>/dev/null || echo "?")
@@ -192,7 +197,11 @@ if [[ "${1:-}" == "--shell" ]]; then
     SHELL_ARG="--gate-shell=${2:-never}"
     shift 2
 fi
-OUT="${GLANCE_GATE_OUT:-/tmp/glance-gate-settings.log}"
+if [[ -n "${GLANCE_GATE_OUT:-}" ]]; then
+    OUT="$GLANCE_GATE_OUT"
+else
+    OUT="$(evidence_new_run visible gate-settings)/gate.log"
+fi
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT}/target}"
 if [[ -n "${GLANCE_GATE_APP:-}" ]]; then
     APP="${GLANCE_GATE_APP}"

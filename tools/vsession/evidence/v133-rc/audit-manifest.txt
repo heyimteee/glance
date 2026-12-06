@@ -1,1 +1,0 @@
-audit pngs=27 path=/home/tristan/dev/glance-v13-work/audit/v133-rc

@@ -43,6 +43,8 @@ export GLANCE_PEER_LEVEL=4
 export GLANCE_PEER_ORIGIN=40,40
 export GLANCE_REAL_INPUT_ABOVE_USER=1
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+# shellcheck source=scripts/evidence-archive.sh
+. "$ROOT/scripts/evidence-archive.sh"
 DETECT="$ROOT/tools/vsession/user-input/build/user-input-detect"
 [ -x "$DETECT" ] || "$ROOT/tools/vsession/user-input/build.sh" >/dev/null
 export GLANCE_REAL_INPUT_DYLIB="$ROOT/tools/vsession/build/vpointer.dylib"
@@ -52,8 +54,11 @@ FIXED=${VSESSION_FIXED:-"$HOME/dev/glance-v13/t84/dist/Glance.app"}
 PEER=${GLANCE_PEER_APP:-"$ROOT/tools/vsession/peer/dist/GlancePeer.app"}
 RUNS=${GLANCE_AWAY_RUNS:-10}
 REG154_RUNS=${GLANCE_AWAY_REG154_RUNS:-6}
-STAMP=$(date +%Y%m%dT%H%M%S)
-OUT=${GLANCE_AWAY_OUT:-"/tmp/opencode/vsession-away-$STAMP"}
+if [ -n "${GLANCE_AWAY_OUT:-}" ]; then
+    OUT=$GLANCE_AWAY_OUT
+else
+    OUT=$(evidence_new_run real-cursor away)
+fi
 mkdir -p "$OUT"
 LOG="$OUT/bundle.log"
 CURRENT_RC=0; REG154_RC=0

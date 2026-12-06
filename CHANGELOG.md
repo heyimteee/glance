@@ -1,5 +1,9 @@
 # Changelog
 
+> **Release notes are historical.** Each section records what shipped at that date. Current
+> ceilings are in [ADR 0006](./docs/adr/0006-ceilings-policy.md), the current architecture is in
+> [docs/architecture.md](./docs/architecture.md), and later changes are listed at the bottom.
+
 ## v1.3.3 — 2026-12-05
 
 Glance v1.3.3 is a Settings and reliability release. It adds no new permissions and keeps the
@@ -67,3 +71,14 @@ same memory ceilings.
 - `Glance-v1.3.3-arm64.dmg`, SHA-256 `6a23ffe1d2bbaacc9fbc2908fce23ebae2afdbfff1a44c077929305cbc9e698e`
 
 Earlier releases are summarised in the [README roadmap](./README.md#roadmap).
+
+## Later changes (after v1.3.3)
+
+- **#97 — Settings is a non-activating panel.** The focus-restore session was removed; opening
+  keeps the user's app frontmost and closing activates nothing. See
+  [ADR 0003](./docs/adr/0003-focus-safety.md).
+- **#143 — docs are authoritative.** The frozen v1 plan moved to
+  [docs/history/v1-plan.md](./docs/history/v1-plan.md); current facts live in
+  [docs/architecture.md](./docs/architecture.md); `scripts/check-docs.sh` runs in CI.
+- **Approved ceilings** are recorded in [ADR 0006](./docs/adr/0006-ceilings-policy.md). The
+  v1.3.x notes above keep the values that were documented then.

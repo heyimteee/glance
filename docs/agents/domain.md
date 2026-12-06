@@ -6,9 +6,15 @@ How the engineering skills should consume this repo's domain documentation when 
 
 - **`GLOSSARY.md`** at the repo root, or
 - **`GLOSSARY-MAP.md`** at the repo root if it exists: it points at one `GLOSSARY.md` per context. Read each one relevant to the topic.
-- **`docs/adr/`**: read ADRs that touch the area you're about to work in. In multi-context repos, also check `src/<context>/docs/adr/` for context-scoped decisions.
+- **`docs/adr/`**: start at the [ADR index](../adr/README.md) and read the ADRs that touch the area
+  you're about to work in. In multi-context repos, also check `src/<context>/docs/adr/` for
+  context-scoped decisions.
 
-If any of these files don't exist, **proceed silently**. Don't flag their absence; don't suggest creating them upfront. The `/domain-modeling` skill (reached via `/grill-with-docs` and `/improve-codebase-architecture`) creates them lazily when terms or decisions actually get resolved.
+If any of these files are missing, **say so in your report and stop**. Do not invent a
+vocabulary or a decision in their place: this repository expects `GLOSSARY.md` and the ADR index
+to exist, and a missing file is a documentation defect, not permission to proceed silently. The
+`/domain-modeling` skill (reached via `/grill-with-docs` and `/improve-codebase-architecture`)
+creates a new glossary entry or ADR when a genuinely new term or decision is resolved.
 
 ## File structure
 

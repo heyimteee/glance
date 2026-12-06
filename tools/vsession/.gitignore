@@ -1,2 +1,4 @@
 build/
 *.dylib
+# Generated evidence lives outside the checkout (#142); see docs/evidence.md.
+/evidence/
