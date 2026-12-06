@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use glance_core::calendar::CalendarAuthStatus;
+use glance_core::calendar::{CalendarAuthStatus, CalendarWeekRequest};
 use glance_core::calendar_worker::{CalendarBackend, CalendarService, EventSink};
 use glance_core::diag::{self, Config};
 use glance_core::display::{DisplayGeometry, Rect};
@@ -67,7 +67,7 @@ impl CalendarBackend for DiagCalendarBackend {
 
     fn request_reminders_access(&mut self, _store: &()) {}
 
-    fn fetch_week(&mut self, _store: &(), _week_offset_weeks: i32) {}
+    fn fetch_week(&mut self, _store: &(), _week: CalendarWeekRequest) {}
 
     fn set_reminder_completed(&mut self, _store: &(), _id: &str, _completed: bool) -> bool {
         true
@@ -124,7 +124,7 @@ fn settings_and_media_transitions_are_logged_with_codes_and_no_song_titles() {
         |_tx| DiagCalendarBackend,
     );
     calendar.init();
-    calendar.refresh(0);
+    calendar.refresh(CalendarWeekRequest::Today);
     calendar.set_reminder_completed("reminder-private-id".to_owned(), true);
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
@@ -149,7 +149,7 @@ fn settings_and_media_transitions_are_logged_with_codes_and_no_song_titles() {
     );
     assert!(
         log.lines()
-            .any(|line| line.contains(" code=calendar.fetch ") && line.contains(" week=0")),
+            .any(|line| line.contains(" code=calendar.fetch ") && line.contains(" week=Today")),
         "calendar.fetch has its code and fields:\n{log}"
     );
     assert!(

@@ -660,8 +660,8 @@ impl<B: CalendarBackend + Send + 'static> CalendarService<B> {
         let event =
             diag::event(Level::Info, "calendar.send").field("message", message_kind(&message));
         match &message {
-            CalendarWorkerMessage::Refresh { week_offset_weeks } => {
-                event.field("week", *week_offset_weeks).emit();
+            CalendarWorkerMessage::Refresh { week } => {
+                event.field("week", format_args!("{week:?}")).emit();
             }
             CalendarWorkerMessage::GrantCompleted { kind, granted } => {
                 event
