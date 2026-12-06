@@ -17,7 +17,7 @@ fn main() {
 
     use glance_core::platform::PlatformEvent;
     use glance_core::shelf::{
-        BookmarkValidation, ShelfFile, ShelfStore, THUMBNAIL_MAX_DIMENSION,
+        BookmarkValidation, ShelfEntry, ShelfFile, ShelfStore, THUMBNAIL_MAX_DIMENSION,
         THUMBNAIL_MAX_ENTRY_BYTES, ThumbnailImage,
     };
     use glance_macos::shelf::{
@@ -115,6 +115,9 @@ fn main() {
         BookmarkValidation::Invalid => {
             panic!("bookmark failed to resolve renamed live file");
         }
+        BookmarkValidation::Offline => {
+            panic!("a reachable renamed file must never be offline");
+        }
     }
 
     // Delete file -> validate_shelf_item must return Invalid so startup prunes it cleanly.
@@ -124,6 +127,27 @@ fn main() {
         BookmarkValidation::Invalid,
         "deleted file bookmark must be pruned on startup"
     );
+
+    // A path whose volume/mount parent disappears is Offline, never pruned: plugging the
+    // directory back in makes the same entry live again.
+    let volume_dir = tmp_dir.join("Volume");
+    fs::create_dir_all(&volume_dir).expect("create volume dir");
+    let volume_file = volume_dir.join("OnVolume.txt");
+    fs::write(&volume_file, b"external drive payload").expect("write volume file");
+    let staged_volume = ShelfFile::from_path(&volume_file);
+    fs::rename(&volume_dir, tmp_dir.join("Volume-away")).expect("eject volume dir");
+    assert_eq!(
+        validate_shelf_item(&staged_volume),
+        BookmarkValidation::Offline,
+        "an ejected volume keeps its staged reference"
+    );
+    fs::rename(tmp_dir.join("Volume-away"), &volume_dir).expect("reconnect volume dir");
+    match validate_shelf_item(&staged_volume) {
+        BookmarkValidation::Valid { .. } | BookmarkValidation::Refreshed { .. } => {}
+        BookmarkValidation::Offline | BookmarkValidation::Invalid => {
+            panic!("a returned volume must validate its staged file live again");
+        }
+    }
 
     // 4. Lazy ShelfAdapter starts with zero worker threads, prepares a live file end-to-end,
     //    and tears down cleanly on drop.
@@ -198,6 +222,42 @@ fn main() {
     };
     assert!(saw_prepared, "ShelfAdapter must emit ShelfItemPrepared");
     assert!(saw_thumb, "ShelfAdapter must emit ShelfThumbnailReady");
+
+    // REG-T95-1: see docs/regressions.md
+    // An offline entry re-checked by the worker comes back through the same prepared event,
+    // which is what clears the badge in the running app.
+    let returning_file = tmp_dir.join("Returning.md");
+    fs::write(&returning_file, b"# back again\n").expect("write returning file");
+    let mut returning = ShelfFile::from_path(&returning_file);
+    returning.mark_offline();
+    let returning_id = returning.id.clone();
+    adapter.revalidate_items(vec![ShelfEntry::File(returning)]);
+    {
+        let mut guard = events.0.lock().expect("events mutex");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let prepared = guard.iter().any(|e| {
+                matches!(
+                    e,
+                    PlatformEvent::ShelfItemPrepared { id, file_size, .. }
+                        if id == &returning_id && *file_size > 0
+                )
+            });
+            if prepared {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "a reachable file must answer a revalidation with ShelfItemPrepared"
+            );
+            let (next, _) = events
+                .1
+                .wait_timeout(guard, remaining)
+                .expect("wait for revalidation event");
+            guard = next;
+        }
+    }
 
     // 4. Pasted images get a stable, symlink-free hard link with a human name. Dragging the
     //    link out writes "Screenshot.png" while the content-addressed cache file stays the

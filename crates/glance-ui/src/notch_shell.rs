@@ -1253,6 +1253,7 @@ impl NotchShellState {
             | PlatformCommand::PreviewShelfItems { .. }
             | PlatformCommand::PrepareShelfItem { .. }
             | PlatformCommand::RequestShelfThumbnail { .. }
+            | PlatformCommand::RevalidateShelfItems(_)
             | PlatformCommand::RevealShelfItem { .. }
             | PlatformCommand::ShareItems { .. }
             | PlatformCommand::CancelShare { .. }

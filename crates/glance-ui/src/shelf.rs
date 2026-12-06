@@ -136,6 +136,11 @@ pub fn shelf_item_detail_key(id: &str) -> String {
     format!("shelf-item-detail-{id}")
 }
 
+/// Element key of the offline badge over one Shelf tile.
+pub fn shelf_item_offline_key(id: &str) -> String {
+    format!("shelf-item-offline-{id}")
+}
+
 /// Builds the native drag payload for one Shelf entry.
 ///
 /// Files keep the real `public.file-url` + `public.url` representations (with the bounded
@@ -144,10 +149,14 @@ pub fn shelf_item_detail_key(id: &str) -> String {
 /// set here, so a file-aware app never receives a path string instead of the file. Drags are
 /// copy-only: the original Shelf entry and the file on disk are never moved or deleted.
 ///
-/// Text snippets drag as plain text and never carry a path or generate a thumbnail.
+/// An offline file has no readable payload and returns `None`, so no drag begins. Text snippets
+/// drag as plain text and never carry a path or generate a thumbnail.
 pub fn shelf_drag_item(entry: &ShelfEntry, thumbnail: Option<&ThumbnailImage>) -> Option<DragItem> {
     match entry {
         ShelfEntry::File(file) => {
+            if file.is_offline() {
+                return None;
+            }
             let mut drag = DragItem::new().file(file.outgoing_path());
             if let Some(thumb) = thumbnail
                 && let Some(img) = DragImage::rgba(thumb.width, thumb.height, &thumb.rgba)
@@ -180,10 +189,11 @@ pub fn shelf_selection_drag_item<'a>(
             let mut texts: Vec<&str> = Vec::new();
             for entry in entries {
                 match entry {
-                    ShelfEntry::File(file) => {
+                    ShelfEntry::File(file) if !file.is_offline() => {
                         drag = drag.file(file.outgoing_path());
                         has_file = true;
                     }
+                    ShelfEntry::File(_) => {}
                     ShelfEntry::Text(text) => texts.push(text.text.as_str()),
                 }
             }
@@ -233,6 +243,9 @@ fn join_selection_texts<'a>(texts: impl IntoIterator<Item = &'a str>) -> Option<
 pub fn shelf_drag_item_for_tile(state: &NotchShellState, id: &str) -> Option<DragItem> {
     let shelf = state.machine().shelf();
     let entry = shelf.get(id)?;
+    if entry.is_offline() {
+        return None;
+    }
     let thumbnail = shelf.thumbnail(id);
     if shelf.selection_count() > 1 && shelf.is_selected(id) {
         shelf_selection_drag_item(shelf.selected_entries(), thumbnail)
@@ -294,7 +307,7 @@ pub fn view(state: &NotchShellState) -> El {
         KEY_AIRDROP_SLOT,
         (
             share.revision(),
-            shelf.file_count(),
+            shelf.online_file_count(),
             drop_revision,
             motion.speed(),
         ),
@@ -320,8 +333,8 @@ pub fn view(state: &NotchShellState) -> El {
 fn build_airdrop_slot(state: &NotchShellState) -> El {
     let motion = state.motion_spec();
     let share = state.machine().share();
-    // Text snippets have no file representation to AirDrop/share; only files count here.
-    let staged_count = state.machine().shelf().file_count();
+    // Text snippets have no file representation to AirDrop/share; offline files cannot be read.
+    let staged_count = state.machine().shelf().online_file_count();
     let drop_hovered = state.machine().drop().is_airdrop_highlighted();
     let active = share.active();
     let last_outcome = share.last_outcome();
@@ -975,8 +988,9 @@ fn shelf_item_tile(state: &NotchShellState, entry: &ShelfEntry) -> El {
     let menu_id = id.to_owned();
     let select_id = id.to_owned();
     let is_text = entry.is_text();
+    let is_offline = entry.is_offline();
 
-    col()
+    let mut tile = col()
         .key(shelf_item_key(id))
         .w(ShelfTrayMetrics::STANDARD.tile_width)
         .h_full()
@@ -992,7 +1006,11 @@ fn shelf_item_tile(state: &NotchShellState, entry: &ShelfEntry) -> El {
         .items_center()
         .justify_center()
         .gap(3.0)
-        .cursor(Cursor::Grab)
+        .cursor(if is_offline {
+            Cursor::NotAllowed
+        } else {
+            Cursor::Grab
+        })
         .transition(Transition::none())
         .on_press_tx(move |s: &mut NotchShellState, tx| {
             let mods = tx.mods();
@@ -1015,13 +1033,6 @@ fn shelf_item_tile(state: &NotchShellState, entry: &ShelfEntry) -> El {
         // never crossed the drag-out threshold, which is exactly the Finder click-to-collapse
         // case. The tray's window-wide press observer selects an unselected tile on mouse-down
         // so a drag still carries the right payload.
-        .drag_out(move |s: &NotchShellState| shelf_drag_item_for_tile(s, &drag_id))
-        .on_drag_start(|s: &mut NotchShellState, tx| {
-            s.dispatch(PlatformEvent::SetCloseFence { fenced: true }, tx);
-        })
-        .on_drag_end(|s: &mut NotchShellState, _outcome, tx| {
-            s.dispatch(PlatformEvent::SetCloseFence { fenced: false }, tx);
-        })
         .on_secondary_press(move |s: &mut NotchShellState, press, tx| {
             s.dispatch(
                 PlatformEvent::SelectShelfItem {
@@ -1032,6 +1043,16 @@ fn shelf_item_tile(state: &NotchShellState, entry: &ShelfEntry) -> El {
             s.dispatch(PlatformEvent::SetCloseFence { fenced: true }, tx);
             let menu = if is_text {
                 PopupMenu::new().item(PopupItem::new("remove", "Remove").symbol("trash"))
+            } else if is_offline {
+                // One clear affordance: outbound actions are absent, Remove always works.
+                PopupMenu::new()
+                    .item(
+                        PopupItem::new("offline", "Offline — reconnect the volume")
+                            .symbol("externaldrive.badge.xmark")
+                            .enabled(false),
+                    )
+                    .separator()
+                    .item(PopupItem::new("remove", "Remove").symbol("trash"))
             } else {
                 PopupMenu::new()
                     .item(PopupItem::new("airdrop", "AirDrop").symbol("airdrop"))
@@ -1080,27 +1101,59 @@ fn shelf_item_tile(state: &NotchShellState, entry: &ShelfEntry) -> El {
                 }
                 s.dispatch(PlatformEvent::SetCloseFence { fenced: false }, tx);
             });
-        })
-        .child(preview)
-        .child(
-            text(entry.display_name())
-                .key(shelf_item_name_key(id))
-                .font(theme::body(10.0, 550.0))
-                .color(theme::notch::ink_primary())
-                .w_full()
-                .align(Align::Center)
-                .truncate(),
-        )
-        .child(
-            text(entry.subtitle_label())
-                .key(shelf_item_detail_key(id))
-                .font(theme::number(8.5, 500.0))
-                .color(if highlighted {
-                    theme::notch::ink_secondary()
-                } else {
-                    theme::notch::ink_tertiary()
-                })
-                .align(Align::Center)
-                .single_line(),
-        )
+        });
+
+    // Only a reachable file can start a native drag: the tile keeps its normal press selection
+    // and the NotAllowed cursor while offline.
+    if !is_offline {
+        tile = tile
+            .drag_out(move |s: &NotchShellState| shelf_drag_item_for_tile(s, &drag_id))
+            .on_drag_start(|s: &mut NotchShellState, tx| {
+                s.dispatch(PlatformEvent::SetCloseFence { fenced: true }, tx);
+            })
+            .on_drag_end(|s: &mut NotchShellState, _outcome, tx| {
+                s.dispatch(PlatformEvent::SetCloseFence { fenced: false }, tx);
+            });
+    }
+
+    tile = tile.child(preview);
+    if is_offline {
+        tile = tile.child(
+            el().key(shelf_item_offline_key(id))
+                .absolute(3.0, 3.0)
+                .px(4.0)
+                .py(1.0)
+                .radius(4.0)
+                .fill(theme::notch::status_sand().alpha(0.16))
+                .border(1.0, theme::notch::status_sand().alpha(0.40))
+                .transition(Transition::none())
+                .child(
+                    text("Offline")
+                        .font(theme::body(8.0, 650.0))
+                        .color(theme::notch::status_sand())
+                        .single_line(),
+                ),
+        );
+    }
+    tile.child(
+        text(entry.display_name())
+            .key(shelf_item_name_key(id))
+            .font(theme::body(10.0, 550.0))
+            .color(theme::notch::ink_primary())
+            .w_full()
+            .align(Align::Center)
+            .truncate(),
+    )
+    .child(
+        text(entry.subtitle_label())
+            .key(shelf_item_detail_key(id))
+            .font(theme::number(8.5, 500.0))
+            .color(if highlighted {
+                theme::notch::ink_secondary()
+            } else {
+                theme::notch::ink_tertiary()
+            })
+            .align(Align::Center)
+            .single_line(),
+    )
 }
