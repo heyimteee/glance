@@ -942,7 +942,7 @@ func scenarioMenuSettings(_ runner: VSRunner) {
     }
 }
 
-// REG-194: see docs/regressions.md
+// REG-195: see docs/regressions.md
 func scenarioSettingsCloseFocus(_ runner: VSRunner) {
     let settings = runner.openSettingsViaGear()
     runner.check("setup_gear_opens_settings", settings, [:])
