@@ -1,8 +1,10 @@
-# ADR 0003 — Focus safety: explicit keys, explicit Shelf, restorable Settings
+# ADR 0003 — Focus safety: explicit keys, explicit Shelf, non-activating Settings
 
-- Status: Accepted for Glance v1.2; amended for Glance v1.3 (#60, clipboard shape)
-- Date: 2026-11-27
-- Tickets: #45, #48 (completion #47); #60 hover-scoped paste; v1.3 review clipboard note
+- Status: Accepted for Glance v1.2; amended for Glance v1.3 (#60, clipboard shape);
+  amended 2026-12-06 (#97, non-activating Settings with no focus restore; spec #88 decision 11)
+- Date: 2026-11-27 (Settings contract amended 2026-12-06)
+- Tickets: #45, #48 (completion #47); #60 hover-scoped paste; #97 Settings focus restore;
+  v1.3 review clipboard note
 - Related: [ADR 0002](0002-media-session-truth.md)
 
 ## Context
@@ -56,13 +58,18 @@ keyboard input (Space, Cmd+C/V), but only when the user has deliberately selecte
   `"\n"` in visual order, stopping at the bounded text cap; it never concatenates files into the
   text payload.
 
-### Settings yields and restores focus
-- A foreground Settings open starts a one-shot `SettingsFocusSession` that records the
-  previous frontmost app, yields activation to Settings, and restores the previous app on
-  close. A user app switch invalidates the restore target so closing Settings never steals
-  focus back.
+### Settings is a non-activating panel with no focus restore
+- A user-initiated Settings open orders the panel front and makes it key without activating
+  Glance or taking activation from the user's frontmost app. The shipped window is a
+  non-activating `NSPanel`: `orderFrontRegardless` followed by a deferred `makeKeyWindow`.
+- Closing Settings activates nothing. There is no captured "previous app", no restore session
+  and no activation request on close. A user who switched apps while Settings was open stays
+  where they are, and a user who never left their app stays there too.
 - Background/gate opens use `show()` only: the window is created hidden and ordered in
   without activation, key capture or a restore target.
+- `GLANCE_SETTINGS_ACTIVATION_DEBUG=after-menu|immediate` keeps the two legacy activating
+  experiments for the gate/A-B harness only. They activate on open; they do not restore on
+  close, and the shipped default never selects them.
 - Closing Settings releases the Rune host/runtime; the next open recreates it lazily.
 
 ### The release gate is background-safe and split by mode
@@ -80,6 +87,8 @@ keyboard input (Space, Cmd+C/V), but only when the user has deliberately selecte
 ## Consequences
 
 - Glance does not need Accessibility permission for its core notch/Shelf interaction.
+- Opening or closing Settings never changes the frontmost app. Settings is reachable and key
+  while the user keeps working, and a close cannot pull a previous app forward.
 - A background gate or live test can exercise the notch, Settings and Shelf while the user
   keeps working in another app; it cannot take keys or move the cursor.
 - The Shelf's keyboard affordances are deliberately narrower: Space/Cmd+C/Cmd+V work only

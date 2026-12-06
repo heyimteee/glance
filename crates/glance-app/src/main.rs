@@ -1380,9 +1380,8 @@ fn open_or_focus_settings_from_overlay(
         let close_slot = Arc::clone(&slot_for_close);
         let close_overlay = close_overlay.clone();
         let close_handler: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            // Cooperatively hand activation back to the app Settings was opened from. A user
-            // switch already invalidated the session, so this is a no-op in that case.
-            glance_macos::focus::end_settings_focus();
+            // Settings is a non-activating panel with no focus restore: closing it leaves the
+            // user's frontmost app exactly where it is.
             SETTINGS_HOST_CLOSED.store(true, Ordering::Relaxed);
             SETTINGS_REQUEST_MS.store(0, Ordering::Relaxed);
             SETTINGS_HOST_CLOSE_COUNT.fetch_add(1, Ordering::Relaxed);
