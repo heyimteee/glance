@@ -1032,20 +1032,19 @@ fn reg_146_target1_measures_from_the_user_request() {
 // REG-147: see docs/regressions.md
 #[test]
 fn reg_147_media_first_switch_ceiling_is_the_documented_accepted_exception() {
-    let app = read("crates/glance-app/src/main.rs");
-    assert!(
-        app.contains("USER-ACCEPTED EXCEPTION")
-            && app.contains("user accepted 17 ms / 1 dropped frame"),
-        "the gate comment must cite the accepted Media first-switch exception"
-    );
-    assert!(
-        app.contains("(10u64, 17u64, 1u64)"),
+    use glance_core::ceilings::COMMITTED;
+    assert_eq!(
+        COMMITTED.settings_first_switch_ms, 17,
         "the accepted Media first-switch ceiling must not change"
     );
-    assert!(
-        app.contains("target2_media_first_switch"),
-        "the accepted exception must be logged as evidence"
-    );
+    assert_eq!(COMMITTED.settings_first_switch_drops, 1);
+    const {
+        assert!(
+            COMMITTED.settings_first_switch_ms > COMMITTED.standard_switch_ms
+                && COMMITTED.settings_first_switch_drops > COMMITTED.standard_switch_drops,
+            "the accepted exception must stay a real exception, not the standard budget"
+        );
+    }
     let ledger = read("docs/regressions.md");
     assert!(
         ledger.contains("REG-147") && ledger.contains("user-accepted"),
@@ -1294,41 +1293,26 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
 }
 
 /// The user-approved Media first-switch and Preview dropped-frame ceilings must not be
-/// loosened. A new user decision must update this guard and the ledger together.
+/// loosened. A new user decision must update ADR 0006, `release.toml` and this guard together.
 // REG-179: see docs/regressions.md
 #[test]
 fn reg_179_switch_and_preview_ceilings_stay_user_approved() {
-    let app = read("crates/glance-app/src/main.rs");
+    use glance_core::ceilings::COMMITTED;
     assert_eq!(
-        app.matches("(10u64, 17u64, 1u64)").count(),
-        2,
-        "Media first-switch ceilings must stay 10/17/1 in both the click and verdict paths"
+        COMMITTED.settings_first_switch_ms, 17,
+        "Media first-switch ceiling was loosened without a user decision"
     );
-    assert!(
-        !app.contains("(10u64, 17u64, 2u64)"),
-        "Media dropped-frame ceiling was loosened to 2 without a user decision"
+    assert_eq!(
+        COMMITTED.settings_first_switch_drops, 1,
+        "Media first-switch dropped-frame ceiling was loosened without a user decision"
     );
-    assert!(
-        app.contains("ceiling_ms=18 ceiling_gaps=3") && app.contains("ceilings=18/3"),
-        "Preview ceiling must stay 18 ms / 3 dropped frames"
-    );
-    assert!(
-        app.contains("toggle_visible > 18"),
+    assert_eq!(
+        COMMITTED.settings_preview_ms, 18,
         "Preview visible ceiling was loosened above 18 ms"
     );
-    assert!(
-        app.contains("toggle_stats.frame_gaps > 3"),
-        "Preview dropped-frame check was loosened above 3"
-    );
-    assert!(
-        !app.contains("ceiling_gaps=4"),
-        "Preview dropped-frame ceiling was loosened to 4 without a user decision"
-    );
-    assert!(
-        app.contains("USER-ACCEPTED EXCEPTION")
-            && app.contains("user accepted 17 ms / 1 dropped frame")
-            && app.contains("target2_media_first_switch"),
-        "the user-accepted Media exception and its evidence log must stay documented"
+    assert_eq!(
+        COMMITTED.settings_preview_drops, 3,
+        "Preview dropped-frame ceiling was loosened above 3"
     );
     let ledger = read("docs/regressions.md");
     assert!(
@@ -1405,9 +1389,12 @@ fn reg_181_real_gate_aborts_restore_before_exit() {
 #[test]
 fn reg_182_final_requires_matching_calibration() {
     let gate = read("scripts/verify-release-gate.sh");
+    let verifier = read("scripts/check-release.sh");
     assert!(
-        gate.contains("vsession-calibration.py") && gate.contains("calibration required"),
-        "final must call the calibration check and fail with calibration required"
+        gate.contains("check-release.sh")
+            && gate.contains("calibration required")
+            && verifier.contains("vsession-calibration.py"),
+        "final must verify the record and fail with calibration required"
     );
     assert!(
         gate.contains("--hidden") && gate.contains("HIDDEN=1"),
@@ -1546,9 +1533,10 @@ fn reg_186_load_is_inconclusive_not_pass() {
 #[test]
 fn reg_187_hidden_memory_deferred_to_visible() {
     let gate = read("scripts/verify-release-gate.sh");
+    let verifier = read("scripts/check-release.sh");
     assert!(
         gate.contains("GATE_MEMORY deferred=visible")
-            && gate.contains("vsession-calibration.py\" check"),
+            && verifier.contains("vsession-calibration.py"),
         "hidden memory must be deferred to the visible calibration record"
     );
     let calibration = read("scripts/vsession-calibration.py");

@@ -246,7 +246,7 @@ mod imp {
                 glance_core::diag::Level::Error,
                 "shelf.validated_save_failed",
             )
-            .field("error", err)
+            .error(&err)
             .emit();
         }
         validated.items
@@ -606,7 +606,7 @@ mod imp {
                             glance_core::diag::Level::Error,
                             "shelf.save_failed",
                         )
-                        .field("error", err)
+                        .error(&err)
                         .emit();
                     }
                 }

@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 description = "Pure state machines, display/notch geometry, and PlatformBridge testing seam for Glance."
 
+[build-dependencies]
+toml = { workspace = true }
+
 [dependencies]
 base64 = { workspace = true }
 image = { workspace = true }

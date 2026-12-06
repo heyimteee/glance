@@ -964,7 +964,8 @@ impl NotchShellState {
                 .field("enabled", calendar.is_enabled())
                 .field("auth", format_args!("{:?}", calendar.auth_status()))
                 .field("initialized", calendar.is_initialized())
-                .field("week", calendar.snapshot().is_some())
+                .field("has_snapshot", calendar.snapshot().is_some())
+                .field("week", calendar.week_offset_weeks())
                 .field("items", items)
                 .emit();
         }
