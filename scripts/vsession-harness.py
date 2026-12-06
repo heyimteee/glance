@@ -201,6 +201,18 @@ def clipping_plan(
             }
         )
         if mixed:
+            # An immediate switch right after open: the post-show page build has not finished
+            # (or has not started), so `attach` must complete the page before showing it. This
+            # is the minimum-delay case the page-build seam must keep green.
+            tab = CLIPPING_TABS[rng.below(len(CLIPPING_TABS))]
+            plan.append(
+                {
+                    "cycle": cycle,
+                    "step": f"switch:{tab}",
+                    "delay_ms": 0,
+                    "action": {"act": "show_page", "tab": tab},
+                }
+            )
             choice = rng.below(4)
             if choice in (1, 3):
                 tab = CLIPPING_TABS[rng.below(len(CLIPPING_TABS))]
@@ -365,17 +377,68 @@ def settings_scenario(stream: socket.socket, echo=print) -> tuple[bool, int]:
     return True, len(steps)
 
 
+def page_build_scenario(stream: socket.socket, phase: str, echo=print) -> tuple[bool, int]:
+    """Select/close/resize while one post-show page build is deliberately unfinished.
+
+    The app is launched with `--harness-fault=hold-page-build:<phase>`; after the phase runs,
+    the next turn is held for 400 ms. The scenario uses that window to prove that a selection
+    completes the page, that a close mid-build cannot touch the reopened window, and that a
+    resize mid-build is picked up by the finished page.
+    """
+    steps: list[tuple[str, dict]] = [
+        ("initial", snapshot(stream)),
+        ("open", act(stream, {"act": "open"})),
+    ]
+    # The first post-show page is constructed and then held before its layout/raster.
+    time.sleep(0.25)
+    steps.append(
+        (
+            "select-mid-build",
+            act(stream, {"act": "show_page", "tab": "media_and_calendar"}),
+        )
+    )
+    # The next page's build is in flight; close it and reopen a new window.
+    time.sleep(0.25)
+    steps.append(("close-mid-build", act(stream, {"act": "close"})))
+    steps.append(("reopen", act(stream, {"act": "reopen"})))
+    # Let the old held turn fire against the old generation, then resize the new window while
+    # its first post-show page is held.
+    time.sleep(0.65)
+    steps.append(
+        (
+            "resize-mid-build",
+            act(stream, {"act": "resize", "width": 860.0, "height": 620.0}),
+        )
+    )
+    steps.append(
+        (
+            "select-after-resize",
+            act(stream, {"act": "show_page", "tab": "media_and_calendar"}),
+        )
+    )
+    steps.append(("close", act(stream, {"act": "close"})))
+    for step, value in steps:
+        if not check(value, f"{phase}:{step}", echo=echo):
+            return False, len(steps)
+    return True, len(steps)
+
+
 def main(argv: Iterable[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--socket", required=True)
     parser.add_argument(
-        "--scenario", default="settings", choices=["settings", "clipping-explorer"]
+        "--scenario",
+        default="settings",
+        choices=["settings", "clipping-explorer", "page-build"],
     )
     parser.add_argument("--timeout", type=float, default=30.0)
     parser.add_argument("--seed", type=int, default=105)
     parser.add_argument("--cycles", type=int, default=24)
     parser.add_argument("--max-delay-ms", type=int, default=250)
     parser.add_argument("--sequence", default="mixed", choices=["mixed", "minimal"])
+    parser.add_argument(
+        "--phase", default="layout", choices=["construct", "layout", "raster"]
+    )
     args = parser.parse_args(argv)
     try:
         with connect(args.socket, timeout=args.timeout) as stream:
@@ -395,6 +458,13 @@ def main(argv: Iterable[str] | None = None) -> int:
                     sequence=args.sequence,
                 )
                 return 0 if passed else 1
+            if args.scenario == "page-build":
+                passed, steps = page_build_scenario(stream, args.phase)
+                if not passed:
+                    print(f"HARNESS_FAIL scenario=page-build phase={args.phase} steps={steps}")
+                    return 1
+                print(f"HARNESS_PASS scenario=page-build phase={args.phase} steps={steps}")
+                return 0
     except (HarnessError, OSError) as error:
         print(f"HARNESS_FAIL error={error}")
         return 1

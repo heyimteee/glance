@@ -29,6 +29,7 @@ pub mod platform;
 pub mod presentation;
 pub mod settings;
 pub mod settings_geometry;
+pub mod settings_page_build;
 pub mod share;
 pub mod shelf;
 pub mod telemetry;

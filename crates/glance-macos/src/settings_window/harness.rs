@@ -17,6 +17,7 @@ use glance_core::harness::{
 };
 use glance_core::settings::{tab_from_index, tab_index};
 use glance_core::settings_geometry::SettingsGeometry;
+use glance_core::settings_page_build::PageBuildPhase;
 
 use super::{WINDOW, geometry};
 
@@ -28,13 +29,17 @@ pub struct Fault {
     off_document_row: Option<String>,
     drop_control: Option<String>,
     off_document_control: Option<String>,
+    hold_page_build: Option<PageBuildPhase>,
 }
 
 impl Fault {
     /// Parses `drop-row:<id>`, `hide-row:<id>`, `off-document-row:<id>`,
-    /// `drop-control:<id>` and `off-document-control:<id>`; `None` for an empty value.
+    /// `drop-control:<id>`, `off-document-control:<id>` and
+    /// `hold-page-build:<construct|layout|raster>`; `None` for an empty value.
     /// `off-document-*` moves the element past the page document, the shape a stale layout
-    /// leaves behind; the check must name it rather than skipping it.
+    /// leaves behind; the check must name it rather than skipping it. `hold-page-build` keeps
+    /// the next page-build phase unfinished long enough for the scenario to select, close or
+    /// resize mid-build.
     pub fn parse(value: Option<&str>) -> Option<Self> {
         let value = value?;
         let (kind, id) = value.split_once(':')?;
@@ -62,9 +67,29 @@ impl Fault {
                 off_document_control: Some(id.to_owned()),
                 ..Self::default()
             }),
+            "hold-page-build" => {
+                let phase = match id {
+                    "construct" => PageBuildPhase::Construct,
+                    "layout" => PageBuildPhase::Layout,
+                    "raster" => PageBuildPhase::Raster,
+                    _ => return None,
+                };
+                Some(Self {
+                    hold_page_build: Some(phase),
+                    ..Self::default()
+                })
+            }
             _ => None,
         }
     }
+}
+
+/// The phase the scenario asked to hold unfinished, if any.
+pub fn page_build_hold() -> Option<PageBuildPhase> {
+    FAULT
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().and_then(|fault| fault.hold_page_build))
 }
 
 static FAULT: Mutex<Option<Fault>> = Mutex::new(None);

@@ -52,6 +52,7 @@ use glance_core::settings::{
     SettingsTelemetrySampler, TelemetryPlan, display_selection, memory_presentation,
     motion_presentation, preview_progress, tab_from_index, tab_index,
 };
+use glance_core::settings_page_build::{PageBuild, PageBuildPhase, PageBuildTurn};
 use glance_core::telemetry::phase_label;
 
 use crate::focus;
@@ -430,6 +431,39 @@ struct Ui {
     focus_chains: [Vec<Retained<NSView>>; 3],
 }
 
+/// One post-show page build in flight. The core [`PageBuild`] owns the pane, generation and
+/// phase; this value owns the AppKit views until the build commits them into [`Ui`].
+struct PageBuildJob {
+    build: PageBuild,
+    work: Option<PageWork>,
+    /// The Memory page's layout is split once: turn 0 installs the scroll, turn 1 lays it out.
+    /// The core phase stays `Layout`; this is the one permitted split of that phase.
+    layout_step: u8,
+}
+
+/// One phase run either completed the phase or completed only its first split step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PhaseOutcome {
+    Done,
+    More,
+}
+
+/// The AppKit side of one page build: the built view, its scroll shell and the pane handles.
+struct PageWork {
+    index: usize,
+    view: Retained<NSView>,
+    scroll: Retained<NSScrollView>,
+    general: Option<pages::GeneralPane>,
+    media: Option<pages::MediaPane>,
+    memory: Option<pages::MemoryPane>,
+    /// Installed below the active page, so a layout/raster pass can be visible and bounded by
+    /// the pane's visible rect. The initial pre-show page is built with `visible = false`.
+    visible: bool,
+    /// Clip width at the end of the layout pass. The raster turn re-lays out only when a
+    /// resize changed it; an unconditional pass added ~1 ms to every raster.
+    laid_out_width: Cell<f64>,
+}
+
 /// Result of one timer-driven real-window stress segment, readable from the soak thread.
 #[allow(dead_code)]
 pub struct QaStressReport {
@@ -578,6 +612,9 @@ struct ControllerIvars {
     activation_done: Cell<bool>,
     last_memory_presentation: RefCell<Option<glance_core::settings::MemoryPresentation>>,
     build: RefCell<Option<BuildState>>,
+    /// The one post-show page build in flight, and the generation that owns it.
+    page_build: RefCell<Option<PageBuildJob>>,
+    build_generation: Cell<u64>,
     telemetry_queue: RefCell<Option<telemetry::TelemetryQueue>>,
     telemetry_samplers: RefCell<Option<(SettingsTelemetrySampler, SettingsLightSampler)>>,
     telemetry_in_flight: Cell<bool>,
@@ -967,55 +1004,57 @@ define_class!(
             });
         }
 
+        #[unsafe(method(pageBuildTurn:))]
+        fn page_build_turn(&self, _sender: Option<&AnyObject>) {
+            crate::objc_guard::guarded_void("page_build_turn", || {
+                self.advance_page_build();
+            });
+        }
+
         #[unsafe(method(prebuildNextPane:))]
         fn prebuild_next_pane(&self, _sender: Option<&AnyObject>) {
             crate::objc_guard::guarded_void("prebuild_next_pane", || {
                 if !self.ivars().status.is_open() {
                     return;
                 }
+                // A page build owns the single build slot until its commit; it schedules the
+                // next prebuild itself. A second selector must never start a competing build.
+                if self.ivars().page_build.borrow().is_some() {
+                    return;
+                }
                 gate::trace_mark("prebuild_begin");
                 let initial = self.ivars().initial_pane.get();
                 let order = [initial, (initial + 1) % 3, (initial + 2) % 3];
-                let mut built = false;
-                let build_start = Instant::now();
-                for index in order {
+                let mut index = None;
+                for candidate in order {
                     let exists = self
                         .ivars()
                         .ui
                         .borrow()
                         .as_ref()
-                        .is_some_and(|ui| ui.pages[index].is_some());
+                        .is_some_and(|ui| ui.pages[candidate].is_some());
                     if !exists {
-                        built = self.ensure_page(index);
-                        if built {
-                            PANE_PREBUILDS.fetch_add(1, Ordering::Relaxed);
-                            let us = build_start.elapsed().as_micros() as u64;
-                            gate::note_build_stage("pane_build", us);
-                            diag::event(Level::Debug, "settings.build")
-                                .field("stage", "pane")
-                                .field("index", index)
-                                .field("us", us)
-                                .emit();
-                        }
+                        index = Some(candidate);
                         break;
                     }
                 }
-                gate::trace_mark("prebuild_end");
-                if built {
-                    // SAFETY: schedules a selector defined on this live controller.
-                    let _: () = unsafe {
-                        msg_send![
-                            self,
-                            performSelector: sel!(prebuildNextPane:),
-                            withObject: std::ptr::null_mut::<AnyObject>(),
-                            afterDelay: 0.02
-                        ]
-                    };
+                if let Some(index) = index {
+                    let build_start = Instant::now();
+                    if self.start_page_build(index) {
+                        let us = build_start.elapsed().as_micros() as u64;
+                        gate::note_build_stage("pane_build", us);
+                        diag::event(Level::Debug, "settings.build")
+                            .field("stage", "pane")
+                            .field("index", index)
+                            .field("us", us)
+                            .emit();
+                    }
                 } else {
                     diag::event(Level::Debug, "settings.build")
                         .field("stage", "prebuild_done")
                         .emit();
                 }
+                gate::trace_mark("prebuild_end");
             });
         }
 
@@ -1269,6 +1308,8 @@ impl SettingsWindowController {
             activation_done: Cell::new(false),
             last_memory_presentation: RefCell::new(None),
             build: RefCell::new(None),
+            page_build: RefCell::new(None),
+            build_generation: Cell::new(0),
             telemetry_queue: RefCell::new(None),
             telemetry_samplers: RefCell::new(None),
             telemetry_in_flight: Cell::new(false),
@@ -2543,6 +2584,9 @@ impl SettingsWindowController {
         *self.ivars().timer.borrow_mut() = Some(timer);
     }
 
+    /// The synchronous "this page must be complete now" entry. It first drains a matching
+    /// owned page build so a click can never attach an unfinished page, then builds the page in
+    /// one turn (the initial page before show, or a click that beat the prebuild).
     fn ensure_page(&self, index: usize) -> bool {
         gate::trace_mark("pane_ensure_begin");
         {
@@ -2554,9 +2598,228 @@ impl SettingsWindowController {
                 return true;
             }
         }
-        let Some(mtm) = MainThreadMarker::new() else {
+        if self.finish_matching_page_build(index) {
+            gate::trace_mark("pane_ensure_done");
+            return true;
+        }
+        let Some(work) = self.construct_page_work(index) else {
             return false;
         };
+        if !self.layout_page_work(&work, false) {
+            self.unobserve_scroll_edge(&work.scroll);
+            work.scroll.removeFromSuperview();
+            return false;
+        }
+        if work.visible {
+            self.raster_page_work(&work);
+        }
+        if !self.commit_page_work(work) {
+            return false;
+        }
+        gate::trace_mark("pane_ensure_done");
+        true
+    }
+
+    /// Starts the one owned post-show build. Construction is this turn's bounded work; layout
+    /// and raster run in their own main-loop turns.
+    fn start_page_build(&self, index: usize) -> bool {
+        let generation = self.ivars().build_generation.get();
+        let Some(work) = self.construct_page_work(index) else {
+            return false;
+        };
+        let mut build = PageBuild::new(index, generation);
+        let advanced = build.finished(PageBuildPhase::Construct);
+        debug_assert!(
+            advanced,
+            "a fresh page build must accept its construct phase"
+        );
+        let _ = advanced;
+        *self.ivars().page_build.borrow_mut() = Some(PageBuildJob {
+            build,
+            work: Some(work),
+            layout_step: 0,
+        });
+        PANE_PREBUILDS.fetch_add(1, Ordering::Relaxed);
+        let delay = self.page_build_hold_delay(PageBuildPhase::Construct);
+        self.schedule_page_build_turn(delay);
+        true
+    }
+
+    /// One turn of the owned page build. A stale generation or a closing window is dropped
+    /// before it can touch a view; every completed phase schedules the next turn.
+    fn advance_page_build(&self) {
+        let Some(mut job) = self.ivars().page_build.borrow_mut().take() else {
+            return;
+        };
+        let generation = self.ivars().build_generation.get();
+        let closing = !self.ivars().status.is_open() || self.ivars().ui.borrow().is_none();
+        match job.build.claim(generation, closing) {
+            PageBuildTurn::Drop => self.discard_page_build(job, "stale-or-closing"),
+            PageBuildTurn::Commit => {
+                let Some(work) = job.work.take() else {
+                    self.discard_page_build(job, "commit-without-work");
+                    return;
+                };
+                if self.commit_page_work(work) {
+                    gate::trace_mark("pane_ensure_done");
+                    self.schedule_next_prebuild();
+                }
+            }
+            PageBuildTurn::Work(phase) => {
+                let started = Instant::now();
+                let outcome = crate::objc_guard::guarded(
+                    "page_build_phase",
+                    Some(Err(String::from("page build phase panicked"))),
+                    || Some(self.run_page_build_phase(phase, &mut job)),
+                );
+                match outcome {
+                    Some(Ok(outcome)) => {
+                        let us = started.elapsed().as_micros() as u64;
+                        // `pane_raster` is recorded by `raster_page_work` itself; the other
+                        // phases are recorded by their owning turn.
+                        if phase == PageBuildPhase::Layout {
+                            gate::note_build_stage(phase.label(), us);
+                        }
+                        diag::event(Level::Debug, "settings.build")
+                            .field("stage", phase.label())
+                            .field("index", job.build.pane())
+                            .field("us", us)
+                            .emit();
+                        if outcome == PhaseOutcome::Done && !job.build.finished(phase) {
+                            self.discard_page_build(job, "phase-out-of-order");
+                            return;
+                        }
+                        let delay = self.page_build_hold_delay(phase);
+                        *self.ivars().page_build.borrow_mut() = Some(job);
+                        self.schedule_page_build_turn(delay);
+                    }
+                    _ => self.discard_page_build(job, "phase-failed"),
+                }
+            }
+        }
+    }
+
+    /// Runs one phase on the owned work. Construct is normally done by `start_page_build`, but
+    /// the synchronous attach path can ask for it too; layout and raster need the work. Memory's
+    /// layout is the one phase split across two owned turns: install, then lay out.
+    fn run_page_build_phase(
+        &self,
+        phase: PageBuildPhase,
+        job: &mut PageBuildJob,
+    ) -> Result<PhaseOutcome, String> {
+        match phase {
+            PageBuildPhase::Construct => {
+                if job.work.is_some() {
+                    return Err(String::from("construct repeated"));
+                }
+                let work = self
+                    .construct_page_work(job.build.pane())
+                    .ok_or_else(|| String::from("construct failed"))?;
+                job.work = Some(work);
+                Ok(PhaseOutcome::Done)
+            }
+            PageBuildPhase::Layout => {
+                let work = job
+                    .work
+                    .as_ref()
+                    .ok_or_else(|| String::from("layout without a page"))?;
+                let split = job.build.pane() == 2;
+                if split && job.layout_step == 0 {
+                    if !self.layout_page_work(work, true) {
+                        return Err(String::from("layout install lost its window"));
+                    }
+                    job.layout_step = 1;
+                    return Ok(PhaseOutcome::More);
+                }
+                if !self.layout_page_work(work, false) {
+                    return Err(String::from("layout lost its window"));
+                }
+                if split {
+                    job.layout_step = 2;
+                }
+                Ok(PhaseOutcome::Done)
+            }
+            PageBuildPhase::Raster => {
+                let work = job
+                    .work
+                    .as_ref()
+                    .ok_or_else(|| String::from("raster without a page"))?;
+                if self.raster_page_work(work) {
+                    Ok(PhaseOutcome::Done)
+                } else {
+                    Err(String::from("raster lost its window"))
+                }
+            }
+        }
+    }
+
+    /// Finishes every phase still owed on a build for `index`, synchronously, then commits it.
+    /// A build for another pane is left in its slot and continues in its own turns.
+    fn finish_matching_page_build(&self, index: usize) -> bool {
+        let Some(mut job) = self.ivars().page_build.borrow_mut().take() else {
+            return false;
+        };
+        if job.build.pane() != index {
+            *self.ivars().page_build.borrow_mut() = Some(job);
+            return false;
+        }
+        let generation = self.ivars().build_generation.get();
+        let closing = !self.ivars().status.is_open() || self.ivars().ui.borrow().is_none();
+        match job.build.claim(generation, closing) {
+            PageBuildTurn::Drop => {
+                self.discard_page_build(job, "attach-stale");
+                return false;
+            }
+            PageBuildTurn::Commit | PageBuildTurn::Work(_) => {}
+        }
+        let mut turns = 0;
+        while !job.build.is_done() {
+            let phase = job.build.phase();
+            let started = Instant::now();
+            match self.run_page_build_phase(phase, &mut job) {
+                Ok(PhaseOutcome::Done) => {
+                    if !job.build.finished(phase) {
+                        self.discard_page_build(job, "attach-phase-out-of-order");
+                        return false;
+                    }
+                    let us = started.elapsed().as_micros() as u64;
+                    if phase == PageBuildPhase::Layout {
+                        gate::note_build_stage(phase.label(), us);
+                    }
+                }
+                Ok(PhaseOutcome::More) => {
+                    let us = started.elapsed().as_micros() as u64;
+                    if phase == PageBuildPhase::Layout {
+                        gate::note_build_stage(phase.label(), us);
+                    }
+                }
+                Err(_) => {
+                    self.discard_page_build(job, "attach-failed");
+                    return false;
+                }
+            }
+            turns += 1;
+            if turns > 6 {
+                self.discard_page_build(job, "attach-phase-loop");
+                return false;
+            }
+        }
+        let Some(work) = job.work.take() else {
+            self.discard_page_build(job, "attach-without-work");
+            return false;
+        };
+        if self.commit_page_work(work) {
+            self.schedule_next_prebuild();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Builds the page view and prepares its scroll shell and pane rectangle off-window. No
+    /// layout, hierarchy join or draw happens here; the layout turn owns installation.
+    fn construct_page_work(&self, index: usize) -> Option<PageWork> {
+        let mtm = MainThreadMarker::new()?;
         gate::trace_mark("pane_build_begin");
         let (view, general, media, memory) = {
             let session = self.ivars().session.borrow();
@@ -2577,76 +2840,160 @@ impl SettingsWindowController {
                     let (view, handles) = pages::build_memory(mtm, self, &session);
                     (view, None, None, Some(handles))
                 }
-                _ => return false,
+                _ => return None,
             }
         };
         gate::trace_mark("pane_built");
         let mut guard = self.ivars().ui.borrow_mut();
-        let Some(ui) = guard.as_mut() else {
-            return false;
-        };
+        let ui = guard.as_mut()?;
         // Each pane keeps its own scroll view; switching is an isHidden toggle, not a document
         // swap plus a whole-tree layout pass. The pane's frame comes from the one pane-rect
         // rule every time it is installed, never from another view's frame.
         let scroll = views::page_scroll_shell(mtm);
-        views::observe_scroll_edge(self, &scroll);
+        // Hidden before it joins the visible detail panel: `setDocumentView:` on a visible
+        // scroll view lays the document out immediately, which would move the page layout into
+        // the construct turn. The layout turn owns that pass.
+        scroll.setHidden(true);
         scroll.setTranslatesAutoresizingMaskIntoConstraints(true);
-        // A pane built after show goes below the visible pane: it is laid out in this same
-        // turn, and the visible pane covers the same rect.
-        let build_in_place = ui.window.isVisible()
-            && ui.pane != usize::MAX
-            && ui.pane != index
-            && ui.page_scroll.is_some();
-        if build_in_place {
-            ui.detail.addSubview_positioned_relativeTo(
-                &scroll,
-                objc2_app_kit::NSWindowOrderingMode::Below,
-                ui.page_scroll.as_deref().map(|scroll| &**scroll),
-            );
-        } else {
-            ui.detail.addSubview(&scroll);
-        }
-        // The new scroll is not in `ui.scrolls` yet, so `sync_page_frames` below cannot reach
-        // it. Apply the one pane rect now: the page must be laid out at the width the user
-        // will see in this build turn, not for the first time on the click that reveals it.
-        apply_pane_frame(&scroll, ui);
-        sync_page_frames(ui);
-        gate::trace_mark("pane_scroll_added");
+        gate::trace_mark("pane_shell_ready");
+        // Prepare the document and the pane rectangle off-window. Joining the hierarchy is the
+        // layout turn's first step: adding a prepared scroll costs 1-2 ms, and keeping it out of
+        // the construct turn is what holds Memory's construct under the 8 ms budget.
         scroll.setDocumentView(Some(&view));
+        gate::trace_mark("pane_document_set");
         let width = view
             .widthAnchor()
             .constraintEqualToAnchor(&scroll.contentView().widthAnchor());
         width.setActive(true);
-        // The page is laid out in full in its build turn while it is still hidden (the initial
-        // pane before show, the other panes in an idle post-show turn). A hidden scroll view
-        // does not tile, so a post-show pane is made visible below the active pane for this
-        // one layout pass and hidden again in the same turn.
-        if build_in_place {
-            scroll.setHidden(false);
-            scroll.layoutSubtreeIfNeeded();
-            view.layoutSubtreeIfNeeded();
-            scroll.layoutSubtreeIfNeeded();
-            // Rasterise the page's visible rows once, here, into an offscreen bitmap. Without
-            // this the first unhide rasterises every glyph of the page inside the switch's CA
-            // commit (measured 11-18 ms, the 22-26 ms first switch of REG-T146-1). The draw is
-            // bounded by the pane's visible rect, runs in the page's own build turn, off the
-            // click, and owns no state: the pane is still a visibility toggle on switch.
-            let started = Instant::now();
-            let visible = view.visibleRect();
-            if visible.size.width > 0.0
-                && visible.size.height > 0.0
-                && let Some(bitmap) = view.bitmapImageRepForCachingDisplayInRect(visible)
-            {
-                view.cacheDisplayInRect_toBitmapImageRep(visible, &bitmap);
+        gate::trace_mark("pane_constraint_set");
+        apply_pane_frame(&scroll, ui);
+        gate::trace_mark("pane_frame_set");
+        // A pane built after show goes below the visible pane: its layout/raster turns are
+        // visible passes, and the visible pane covers the same rect.
+        let visible = ui.window.isVisible()
+            && ui.pane != usize::MAX
+            && ui.pane != index
+            && ui.page_scroll.is_some();
+        gate::trace_mark("pane_scroll_ready");
+        Some(PageWork {
+            index,
+            view,
+            scroll,
+            general,
+            media,
+            memory,
+            visible,
+            laid_out_width: Cell::new(0.0),
+        })
+    }
+
+    /// Installs and/or lays the page out at the pane width. `install_only` is the first half of
+    /// Memory's one permitted layout split: add the prepared scroll and set the one pane rect,
+    /// leaving the page layout for the next turn. A post-show page is unhidden below the active
+    /// page for the layout pass so AppKit tiles it, then hidden again; the initial page is laid
+    /// out while the window is still off-screen.
+    fn layout_page_work(&self, work: &PageWork, install_only: bool) -> bool {
+        {
+            let guard = self.ivars().ui.borrow();
+            let Some(ui) = guard.as_ref() else {
+                return false;
+            };
+            // SAFETY: the scroll and its superview are live AppKit views on this main thread.
+            let attached = unsafe { work.scroll.superview().is_some() };
+            if !attached {
+                if work.visible {
+                    ui.detail.addSubview_positioned_relativeTo(
+                        &work.scroll,
+                        objc2_app_kit::NSWindowOrderingMode::Below,
+                        ui.page_scroll.as_deref().map(|scroll| &**scroll),
+                    );
+                } else {
+                    ui.detail.addSubview(&work.scroll);
+                }
+                gate::trace_mark("pane_added");
             }
-            gate::note_build_stage("pane_raster", started.elapsed().as_micros() as u64);
-        } else {
-            view.layoutSubtreeIfNeeded();
-            scroll.layoutSubtreeIfNeeded();
+            // Re-apply the one pane rect in case a resize happened between the phases.
+            apply_pane_frame(&work.scroll, ui);
+            sync_page_frames(ui);
         }
+        if install_only {
+            gate::trace_mark("pane_layout_installed");
+            return true;
+        }
+        views::observe_scroll_edge(self, &work.scroll);
+        gate::trace_mark("pane_layout_begin");
+        // A hidden scroll view does not tile. The page is unhidden for this one pass — below
+        // the active page after show, or while the window is still off-screen before show —
+        // then hidden again. The initial page keeps the same pass the single-turn build used.
+        work.scroll.setHidden(false);
+        work.scroll.layoutSubtreeIfNeeded();
+        work.view.layoutSubtreeIfNeeded();
+        work.scroll.layoutSubtreeIfNeeded();
+        work.laid_out_width
+            .set(work.scroll.contentView().frame().size.width);
+        work.scroll.setHidden(true);
         gate::trace_mark("pane_layout_done");
+        true
+    }
+
+    /// Rasterises the page's visible rows once into an offscreen bitmap. Without this the first
+    /// unhide rasterises every glyph of the page inside the switch's CA commit (measured
+    /// 11-18 ms, REG-T146-1). Bounded by the pane's visible rect; owns no state.
+    fn raster_page_work(&self, work: &PageWork) -> bool {
+        if !work.visible {
+            return true;
+        }
+        {
+            let guard = self.ivars().ui.borrow();
+            let Some(ui) = guard.as_ref() else {
+                return false;
+            };
+            apply_pane_frame(&work.scroll, ui);
+            sync_page_frames(ui);
+        }
+        let started = Instant::now();
+        work.scroll.setHidden(false);
+        // A resize between the layout and raster turns changes the document width; lay out
+        // again only then, so the cached pixels match the live page without taxing every raster.
+        let clip_width = work.scroll.contentView().frame().size.width;
+        if (clip_width - work.laid_out_width.get()).abs() > 0.5 {
+            work.scroll.layoutSubtreeIfNeeded();
+            work.view.layoutSubtreeIfNeeded();
+            work.scroll.layoutSubtreeIfNeeded();
+            work.laid_out_width.set(clip_width);
+        }
+        let visible = work.view.visibleRect();
+        if visible.size.width > 0.0
+            && visible.size.height > 0.0
+            && let Some(bitmap) = work.view.bitmapImageRepForCachingDisplayInRect(visible)
+        {
+            work.view
+                .cacheDisplayInRect_toBitmapImageRep(visible, &bitmap);
+        }
+        work.scroll.setHidden(true);
+        gate::note_build_stage("pane_raster", started.elapsed().as_micros() as u64);
+        true
+    }
+
+    /// Commits a finished page into the window. The build slot is already empty by the time
+    /// this runs, so no stale turn can observe a half-committed page.
+    fn commit_page_work(&self, work: PageWork) -> bool {
+        let PageWork {
+            index,
+            view,
+            scroll,
+            general,
+            media,
+            memory,
+            ..
+        } = work;
+        let mut guard = self.ivars().ui.borrow_mut();
+        let Some(ui) = guard.as_mut() else {
+            self.unobserve_scroll_edge(&scroll);
+            scroll.removeFromSuperview();
+            return false;
+        };
         scroll.setHidden(true);
-        gate::trace_mark("pane_hidden");
         ui.scrolls[index] = Some(scroll);
         ui.pages[index] = Some(view);
         if let Some(general) = general {
@@ -2661,7 +3008,7 @@ impl SettingsWindowController {
             ui.focus_chains[2] = memory.focus_chain.clone();
             ui.memory = Some(memory);
         }
-        gate::trace_mark("pane_ensure_done");
+        gate::trace_mark("pane_hidden");
         drop(guard);
         if index == 2 {
             let started = Instant::now();
@@ -2669,6 +3016,80 @@ impl SettingsWindowController {
             gate::note_build_stage("memory_prewarm", started.elapsed().as_micros() as u64);
         }
         true
+    }
+
+    /// Drops a half-built page: remove its scroll (and any notification registration) so a
+    /// stale turn leaves nothing behind.
+    fn discard_page_build(&self, mut job: PageBuildJob, reason: &'static str) {
+        if let Some(work) = job.work.take() {
+            self.unobserve_scroll_edge(&work.scroll);
+            work.scroll.setHidden(true);
+            work.scroll.removeFromSuperview();
+        }
+        diag::event(Level::Debug, "settings.build")
+            .field("stage", "page_dropped")
+            .field("reason", reason)
+            .field("index", job.build.pane())
+            .emit();
+    }
+
+    fn unobserve_scroll_edge(&self, scroll: &NSScrollView) {
+        let clip = scroll.contentView();
+        // SAFETY: the observer is this live controller and the object is the clip the matching
+        // `observe_scroll_edge` registered.
+        unsafe {
+            NSNotificationCenter::defaultCenter().removeObserver_name_object(
+                &*(self as *const Self).cast(),
+                None,
+                Some(&clip),
+            );
+        }
+    }
+
+    fn schedule_page_build_turn(&self, delay: f64) {
+        // SAFETY: schedules a selector defined on this live controller.
+        let _: () = unsafe {
+            msg_send![
+                self,
+                performSelector: sel!(pageBuildTurn:),
+                withObject: std::ptr::null_mut::<AnyObject>(),
+                afterDelay: delay
+            ]
+        };
+    }
+
+    fn schedule_next_prebuild(&self) {
+        if !self.ivars().status.is_open() {
+            return;
+        }
+        if std::env::var_os("GLANCE_NO_PANE_PREBUILD").is_some() {
+            return;
+        }
+        // SAFETY: schedules a selector defined on this live controller.
+        let _: () = unsafe {
+            msg_send![
+                self,
+                performSelector: sel!(prebuildNextPane:),
+                withObject: std::ptr::null_mut::<AnyObject>(),
+                afterDelay: 0.02
+            ]
+        };
+    }
+
+    #[cfg(feature = "harness")]
+    fn page_build_hold_delay(&self, phase: PageBuildPhase) -> f64 {
+        if harness::page_build_hold() == Some(phase) {
+            // Harness-only: hold the next turn long enough for the scenario to select, close or
+            // resize while this phase is unfinished.
+            0.4
+        } else {
+            0.0
+        }
+    }
+
+    #[cfg(not(feature = "harness"))]
+    fn page_build_hold_delay(&self, _phase: PageBuildPhase) -> f64 {
+        0.0
     }
 
     fn attach_page(&self, index: usize) {
@@ -3171,6 +3592,15 @@ impl SettingsWindowController {
         self.log_geometry("close");
         self.ivars().status.set_pending_open(false);
         *self.ivars().build.borrow_mut() = None;
+        // Invalidate every in-flight page build before the window's views go away. A turn that
+        // was already scheduled will see the new generation and drop itself; the job's scroll
+        // is removed here so nothing half-built survives the close.
+        self.ivars()
+            .build_generation
+            .set(self.ivars().build_generation.get().wrapping_add(1));
+        if let Some(job) = self.ivars().page_build.borrow_mut().take() {
+            self.discard_page_build(job, "window-closed");
+        }
         // Keep the controller alive through AppKit's close notification and the callback.
         // SAFETY: `self` is a live Objective-C object for the duration of this method.
         let keep_alive = unsafe { Retained::retain(self as *const Self as *mut Self) };
