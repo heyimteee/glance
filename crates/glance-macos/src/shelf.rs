@@ -235,23 +235,6 @@ mod imp {
         }
     }
 
-    /// Loads `shelf.json`, validates/refreshes all macOS security-scoped bookmarks, prunes
-    /// deleted files, and atomically rewrites `shelf.json` if anything changed.
-    pub fn load_and_validate_shelf_store(store: &ShelfStore) -> Vec<ShelfEntry> {
-        let validated = store.load_and_validate(validate_shelf_item);
-        if validated.dirty
-            && let Err(err) = store.save(&validated.items)
-        {
-            glance_core::diag::event(
-                glance_core::diag::Level::Error,
-                "shelf.validated_save_failed",
-            )
-            .error(&err)
-            .emit();
-        }
-        validated.items
-    }
-
     /// Reveals `path` (preferring resolved security-scoped `bookmark_bytes`) in macOS Finder.
     pub fn reveal_in_finder(path: &Path, bookmark_bytes: Option<&[u8]>) -> bool {
         let resolved = bookmark_bytes.and_then(|b| resolve_security_scoped_bookmark(b).ok());
@@ -599,15 +582,31 @@ mod imp {
                     });
                 }
                 WorkerMsg::SaveShelf(items) => {
-                    if let Some(store) = &store
-                        && let Err(err) = store.save(&items)
-                    {
-                        glance_core::diag::event(
-                            glance_core::diag::Level::Error,
-                            "shelf.save_failed",
-                        )
-                        .error(&err)
-                        .emit();
+                    // One writer owns both the save and the cache collection. Collection is
+                    // inside `save_then_collect`, so it only runs after this exact item set is
+                    // durable, and it is held after a corrupt recovery or before the startup
+                    // snapshot has merged.
+                    if let Some(store) = &store {
+                        // A failure is already logged as `shelf.save_failed` by the store; the
+                        // in-memory Shelf stays live and the next mutation retries.
+                        let _commit = store.save_then_collect(&items, |plan| {
+                            let retained_paths: Vec<PathBuf> = plan
+                                .items
+                                .iter()
+                                .filter_map(|item| item.path().map(Path::to_path_buf))
+                                .collect();
+                            let exported_paths: Vec<PathBuf> = plan
+                                .items
+                                .iter()
+                                .filter_map(|item| item.export_path().map(Path::to_path_buf))
+                                .collect();
+                            let removed =
+                                crate::drop::retain_cached_paths(&retained_paths, plan.protected);
+                            if plan.collect_exports {
+                                crate::drop::retain_exported_paths(&exported_paths);
+                            }
+                            removed
+                        });
                     }
                 }
                 WorkerMsg::Shutdown => break,
@@ -619,6 +618,6 @@ mod imp {
 #[cfg(target_os = "macos")]
 pub use imp::{
     ResolvedBookmark, SecurityScopedAccess, ShelfAdapter, cg_image_to_thumbnail,
-    create_security_scoped_bookmark, generate_thumbnail_async, load_and_validate_shelf_store,
-    resolve_security_scoped_bookmark, reveal_in_finder, validate_shelf_item,
+    create_security_scoped_bookmark, generate_thumbnail_async, resolve_security_scoped_bookmark,
+    reveal_in_finder, validate_shelf_item,
 };
