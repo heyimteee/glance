@@ -13,6 +13,9 @@ the glossary and the ADRs are the current, maintained summary of the vocabulary 
   `09-appendix/ledger-table.md` (human-readable).
 - **Not committed:** the `publish/` working folder from the audit; issue bodies are the
   published form.
+- Some reports contain the audit machine's local paths and commands. They are historical
+  evidence, not current instructions. A future `check-docs.sh` must exempt this folder from
+  current-document rules (placeholders, local paths, stale numbers).
 
 ## Index
 

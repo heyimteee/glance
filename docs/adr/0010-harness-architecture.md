@@ -29,9 +29,10 @@ tier and the real-cursor evidence — while removing the ad-hoc surface and the 
    are checked after each `act`; a violation fails the step and attaches the snapshot. Page
    completeness is an invariant, not a scenario assertion.
 3. **Rust orchestration; no new Swift.** The harness is a separate executable that links the app
-   library. Orchestration moves to Rust over time; no new Swift is written. The small
-   in-process ObjC/C injection piece stays, and the existing Swift tooling is migrated or
-   retired as the protocol replaces it.
+   library. Orchestration moves to Rust over time; no new Swift is written. This supersedes
+   ADR 0005's choice of a Swift scenario runner; ADR 0005's virtual input session, routing model
+   and dylib remain. The small in-process ObjC/C injection piece stays, and the existing Swift
+   tooling is migrated or retired as the protocol replaces it.
 4. **The gate keeps running the shipped binary.** The release gate distinguishes the harness
    executable from the release artifact: memory and latency are measured on the shipped app,
    not on a test build. `--final` verifies recorded evidence and does not re-run the away

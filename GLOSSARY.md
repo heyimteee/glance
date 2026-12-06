@@ -183,7 +183,7 @@ activity.
   `crates/glance-ui/src/battery.rs`, `crates/glance-core/src/display.rs`.
 - **Avoid:** side, column, panel.
 
-### Reveal Hold **target**
+### Reveal Hold (target)
 
 One independent reason the notch stays revealed (pointer, drop, share, Settings preview, ...).
 The target core keeps a set of holds instead of the current `hovered`/`dismissed` booleans.
@@ -327,8 +327,9 @@ even when the entry is removed.
 ### Glance-Owned Copy
 
 A payload whose only copy lives in Glance's Drop Cache: a pasted image, a file promise, or the
-17th item evicted from the Shelf. Removing or evicting it moves it to the macOS Trash; it is
-never silently unlinked.
+17th item evicted from the Shelf. Under spec #88 decision 9, removing or evicting it moves it to
+the macOS Trash; it is never silently unlinked. The current code still unlinks some evictions;
+that is the defect the renewal fixes.
 
 - **Code:** `crates/glance-core/src/drop_payload.rs` (`DropPayload`,
   `drop_cache_path_for_home`) and the eviction path in `crates/glance-core/src/shelf.rs`.
@@ -337,7 +338,8 @@ never silently unlinked.
 ### Drop Cache
 
 The content-addressed directory under the data root that holds Glance-Owned Copies and their
-exports. It is not a general cache and is never cleared wholesale.
+exports. It is not a general cache: payloads are removed only by the Shelf ownership policy, and
+the renewal replaces the current GC's unlink with Trash disposition.
 
 - **Code:** `DataRoot::drop_cache_dir`, `crates/glance-core/src/data_root.rs`;
   `default_drop_cache_path`, `crates/glance-core/src/drop_payload.rs`.
@@ -455,8 +457,10 @@ does not own a thread or a poll loop.
 
 ### Focus Session
 
-The activation handoff around Settings: capture the frontmost app before Settings appears,
-invalidate the capture if the user switches away, and return it once on close.
+The current activation handoff around Settings: capture the frontmost app before Settings
+appears, invalidate the capture if the user switches away, and return it once on close. Spec #88
+decision 11 replaces Settings with a non-activating panel and no focus restore; when that lands,
+the capture/restore path is deleted and this term retires with it.
 
 - **Code:** `SettingsFocusSession`, `SettingsFocusPhase`, `crates/glance-core/src/focus.rs`;
   policy in [ADR 0003](docs/adr/0003-focus-safety.md).
