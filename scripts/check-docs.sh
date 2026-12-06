@@ -8,7 +8,8 @@
 #   - the crate list and crate count against `Cargo.toml`;
 #   - the Rune repository and revision against `Cargo.toml`;
 #   - the release panic strategy against `Cargo.toml`;
-#   - the regression-ledger coverage line against its own table;
+#   - the regression ledger (no hardcoded counts; `--ledger-summary` computes them);
+#   - the approved ceilings against `release.toml` (README and ADR 0006);
 #   - the current parity scenario count against `notch_e2e.rs`;
 #   - the ADR index (one row per ADR, one file per row);
 #   - dead relative links and local workspace paths;
@@ -18,27 +19,32 @@
 # historical dossiers are exempt from current-fact checks. The retired plan must still be free of
 # placeholders and must not prescribe `panic = "abort"`.
 #
-# Usage: scripts/check-docs.sh [--root DIR]
+# Usage: scripts/check-docs.sh [--root DIR] [--ledger-summary]
 set -uo pipefail
 
 ROOT=""
-case "${1:-}" in
-    --root)
-        [ "$#" -ge 2 ] || { echo "check-docs: --root needs a directory" >&2; exit 2; }
-        ROOT=$2
-        shift 2
-        ;;
-    --help|-h)
-        sed -n '2,/^set -uo/p' "${BASH_SOURCE[0]}" | sed '$d'
-        exit 0
-        ;;
-    "")
-        ;;
-    *)
-        echo "check-docs: unknown argument: $1" >&2
-        exit 2
-        ;;
-esac
+LEDGER_SUMMARY=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --root)
+            [ "$#" -ge 2 ] || { echo "check-docs: --root needs a directory" >&2; exit 2; }
+            ROOT=$2
+            shift 2
+            ;;
+        --ledger-summary)
+            LEDGER_SUMMARY=1
+            shift
+            ;;
+        --help|-h)
+            sed -n '2,/^set -uo/p' "${BASH_SOURCE[0]}" | sed '$d'
+            exit 0
+            ;;
+        *)
+            echo "check-docs: unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+done
 
 ROOT="${ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 if [ ! -d "${ROOT}" ]; then
@@ -56,6 +62,32 @@ fail() {
 ok() {
     printf 'ok - %s\n' "$*"
 }
+
+# Print the ledger counts from the table. These are never stored in prose: a hand-maintained
+# count conflicts every time two ledger branches add rows. `--ledger-summary` exposes them for
+# humans and scripts, and the docs check only asserts that the prose has no hardcoded count.
+ledger_counts() {
+    local ledger=${1:-docs/regressions.md}
+    local rows verified
+    if [ ! -f "${ledger}" ]; then
+        return 1
+    fi
+    rows="$(grep -cE '^\| REG-[0-9]+ ' "${ledger}" || true)"
+    verified="$(awk -F'|' '
+        /^\| REG-[0-9]+ / {
+            value = $(NF - 1)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
+            if (value ~ /^yes/) verified++
+        }
+        END { print verified + 0 }
+    ' "${ledger}")"
+    printf 'regression ledger: %s entries, %s verified-red\n' "${rows}" "${verified}"
+}
+
+if [ "${LEDGER_SUMMARY}" -eq 1 ]; then
+    ledger_counts || { echo "check-docs: docs/regressions.md is missing" >&2; exit 1; }
+    exit 0
+fi
 
 current_docs() {
     printf '%s\n' README.md CHANGELOG.md GLOSSARY.md docs/architecture.md docs/ci.md
@@ -223,28 +255,19 @@ else
     fi
 fi
 
-# 6. The regression-ledger coverage line is computed from its table.
+# 6. The regression ledger never stores its counts in prose: a hand-maintained number conflicts
+# whenever two ledger branches add rows. The counts are computed on demand instead.
 if [ ! -f docs/regressions.md ]; then
     fail "docs/regressions.md is missing"
 else
-    ledger_rows="$(grep -cE '^\| REG-[0-9]+ ' docs/regressions.md || true)"
-    ledger_verified="$(awk -F'|' '
-        /^\| REG-[0-9]+ / {
-            value = $(NF - 1)
-            gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
-            if (value ~ /^yes/) verified++
-        }
-        END { print verified + 0 }
-    ' docs/regressions.md)"
-    coverage="$(grep -m1 -oE '\*\*Coverage:\*\* [0-9]+ entries, [0-9]+ verified-red' \
+    hardcoded="$(grep -nE '([0-9]+ entries|[0-9]+ verified-red|^\*\*Coverage:\*\*.*[0-9])' \
         docs/regressions.md 2>/dev/null || true)"
-    expected="**Coverage:** ${ledger_rows} entries, ${ledger_verified} verified-red"
-    if [ -z "${coverage}" ]; then
-        fail "docs/regressions.md: coverage line is missing"
-    elif [ "${coverage}" != "${expected}" ]; then
-        fail "regression ledger coverage in docs/regressions.md says '${coverage}', table has '${expected}'"
+    if [ -n "${hardcoded}" ]; then
+        while IFS= read -r hit; do
+            fail "docs/regressions.md:${hit}: hardcoded ledger count; run scripts/check-docs.sh --ledger-summary"
+        done <<<"${hardcoded}"
     else
-        ok "regression ledger coverage matches its table (${ledger_rows} entries)"
+        ok "regression ledger has no hardcoded counts (use --ledger-summary)"
     fi
 fi
 

@@ -16,9 +16,9 @@ and live/AppKit gate; **real-cursor** is real HID input; **real-display-perf** i
 release gate's real-display memory/present evidence. Every entry declares one or more tiers;
 `regression_guards.rs` enforces the vocabulary and the release-gate step for each tier.
 
-**Coverage:** 162 entries, 158 verified-red (fix-commit evidence or a guard run against a
-simulated pre-fix pattern), and 4 rows recorded as partial, confirmation or not-applicable with
-their reason. All live/AppKit/gate/structural rows re-ran on the 2026-12-03 v1.3.3 Mac
+**Coverage is computed, not maintained here.** Run
+`scripts/check-docs.sh --ledger-summary` for the current entry count and the number of rows that
+carry red evidence. The live/AppKit/gate/structural rows re-ran on the 2026-12-03 v1.3.3 Mac
 certification (REG-147 is the documented gate-citation row and stays N/A): cold_open passed in
 both modes after REG-154, the 20-minute soak is clean, and
 real input passed 20/20 except two cold speed/Esc reads (driver race; the app log shows the click

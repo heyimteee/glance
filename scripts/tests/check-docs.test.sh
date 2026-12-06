@@ -23,7 +23,8 @@ pass() {
 
 run_check() {
     local root=$1 out rc
-    if out=$(bash "${CHECK}" --root "${root}" 2>&1); then
+    shift
+    if out=$(bash "${CHECK}" --root "${root}" "$@" 2>&1); then
         rc=0
     else
         rc=$?
@@ -121,7 +122,7 @@ MD
     cat >"${root}/docs/regressions.md" <<'MD'
 # Ledger
 
-**Coverage:** 2 entries, 1 verified-red.
+Coverage is computed: run `scripts/check-docs.sh --ledger-summary`.
 
 | ID | Bug | Root cause | Test(s) | Tier | Verified red |
 |---|---|---|---|---|---|
@@ -190,6 +191,13 @@ make_green "${GREEN}"
 # The green fixture must pass every rule, including the audit exemption.
 expect_ok "${GREEN}" "green fixture passes"
 
+# The ledger counts are computed on demand, never stored in the ledger.
+summary="$(run_check "${GREEN}" --ledger-summary)" \
+    || fail "ledger summary: expected the summary command to pass"
+[ "${summary}" = "regression ledger: 2 entries, 1 verified-red" ] \
+    || fail "ledger summary: unexpected output '${summary}'"
+pass "--ledger-summary prints the computed counts"
+
 # A template placeholder is never allowed outside the frozen audit.
 case_root="${WORK}/placeholder"
 fresh "${case_root}"
@@ -221,13 +229,11 @@ fresh "${case_root}"
 printf '\nUse `panic = "abort"` for size.\n' >>"${case_root}/docs/architecture.md"
 expect_red "${case_root}" "panic abort fails" "panic"
 
-# The ledger coverage line is computed from the table.
-case_root="${WORK}/ledger"
+# The ledger must not store a hand-maintained coverage count.
+case_root="${WORK}/ledger-count"
 fresh "${case_root}"
-sed -i.bak 's/2 entries, 1 verified-red/3 entries, 1 verified-red/' \
-    "${case_root}/docs/regressions.md"
-rm -f "${case_root}/docs/regressions.md.bak"
-expect_red "${case_root}" "ledger count mismatch fails" "ledger"
+printf '\n**Coverage:** 2 entries, 1 verified-red.\n' >>"${case_root}/docs/regressions.md"
+expect_red "${case_root}" "hardcoded ledger count fails" "hardcoded ledger count"
 
 # The current parity scenario count is computed from notch_e2e.rs.
 case_root="${WORK}/scenario-count"
