@@ -1608,10 +1608,18 @@ impl NotchPreview {
     /// whose `animate` call was skipped still runs its clock. Core Animation attaches both
     /// transform springs when the swatch is moving and removes them when it settles.
     pub fn is_animating(&self) -> bool {
-        self.ivars()
-            .silhouette
-            .animationKeys()
-            .is_some_and(|keys| !keys.is_empty())
+        self.ivars().silhouette.animationKeys().is_some_and(|keys| {
+            let mut scale_x = false;
+            let mut scale_y = false;
+            for key in keys.iter() {
+                match key.to_string().as_str() {
+                    "transform.scale.x" => scale_x = true,
+                    "transform.scale.y" => scale_y = true,
+                    _ => {}
+                }
+            }
+            scale_x && scale_y
+        })
     }
 
     pub fn stop(&self) {
