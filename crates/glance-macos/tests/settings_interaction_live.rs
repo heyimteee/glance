@@ -607,6 +607,10 @@ fn main() {
             if std::env::var_os("GLANCE_SETTINGS_STRESS_SECS").is_some() {
                 scenarios.push("stress");
             }
+            assert!(
+                !scenarios.is_empty(),
+                "the Settings matrix must select at least one scenario"
+            );
             let mut failed = Vec::new();
             for name in &scenarios {
                 eprintln!("SETTINGS_MATRIX_BEGIN scenario={name}");
