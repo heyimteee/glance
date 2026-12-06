@@ -7090,18 +7090,21 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 }
             }
             // Preview is a window-server CA animation commit. Its ceiling lives in
-            // release.toml; re-check on a quiet machine during final certification.
+            // release.toml; re-check on a quiet machine during final certification. The record
+            // names the measured verdict, so it can never read as a pass when the ceiling is
+            // missed.
             if preview_enabled {
+                let preview_pass = toggle_visible <= ceilings.settings_preview_ms
+                    && toggle_stats.frame_gaps <= ceilings.settings_preview_drops;
                 log(format!(
-                    "GATE accepted=preview_ca_commit visible_ms={toggle_visible} gaps={} max_gap_ms={} ceiling_ms={} ceiling_gaps={}",
+                    "GATE preview_ca_commit result={} visible_ms={toggle_visible} gaps={} max_gap_ms={} ceiling_ms={} ceiling_gaps={}",
+                    if preview_pass { "pass" } else { "fail" },
                     toggle_stats.frame_gaps,
                     toggle_stats.max_frame_gap_ms,
                     ceilings.settings_preview_ms,
                     ceilings.settings_preview_drops
                 ));
-                if toggle_visible > ceilings.settings_preview_ms
-                    || toggle_stats.frame_gaps > ceilings.settings_preview_drops
-                {
+                if !preview_pass {
                     failures.push(format!(
                         "target2 preview visible_ms={toggle_visible} gaps={} ceilings={}/{}",
                         toggle_stats.frame_gaps,
