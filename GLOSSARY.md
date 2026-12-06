@@ -328,18 +328,30 @@ even when the entry is removed.
 
 A payload whose only copy lives in Glance's Drop Cache: a pasted image, a file promise, or the
 17th item evicted from the Shelf. Under spec #88 decision 9, removing or evicting it moves it to
-the macOS Trash; it is never silently unlinked. The current code still unlinks some evictions;
-that is the defect the renewal fixes.
+the macOS Trash through the [`PayloadTrash`](#trash) seam; it is never silently unlinked.
 
-- **Code:** `crates/glance-core/src/drop_payload.rs` (`DropPayload`,
+- **Code:** `crates/glance-core/src/drop_payload.rs` (`PayloadTrash`,
   `drop_cache_path_for_home`) and the eviction path in `crates/glance-core/src/shelf.rs`.
 - **Avoid:** cached file, temp file, managed copy.
+
+### Trash
+
+The macOS user Trash: the recoverable destination for a Glance-Owned Copy removed from the Shelf
+or evicted by the item cap. The Drop Cache hands the payload and its friendly name to one small
+seam, so core tests use a recording fake and the macOS adapter uses `NSFileManager`. When the
+Trash refuses, the payload stays in the cache for a later retry and the failure is logged; it is
+never unlinked as a fallback. Replacing the file on disk remains the user's action; Glance only
+moves its own copy. Finder References never go to the Trash.
+
+- **Code:** `PayloadTrash` and `TrashError`, `crates/glance-core/src/drop_payload.rs`;
+  `MacPayloadTrash`, `crates/glance-macos/src/trash.rs`.
+- **Avoid:** delete, recycle bin, quarantine. Quarantine is the separate corrupt-file backup.
 
 ### Drop Cache
 
 The content-addressed directory under the data root that holds Glance-Owned Copies and their
-exports. It is not a general cache: payloads are removed only by the Shelf ownership policy, and
-the renewal replaces the current GC's unlink with Trash disposition.
+exports. It is not a general cache: payloads are removed only by the Shelf ownership policy,
+through the Trash seam.
 
 - **Code:** `DataRoot::drop_cache_dir`, `crates/glance-core/src/data_root.rs`;
   `default_drop_cache_path`, `crates/glance-core/src/drop_payload.rs`.

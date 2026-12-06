@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use glance_core::drop_payload::{
     DropCache, DropCacheLimits, DropCacheRetention, DropPayloadError, DropPayloadKind,
-    DropPayloadLimits, ImageFormat, classify_payload_types, looks_like_screenshot, probe_image,
-    probe_image_with_limits, sanitize_file_name,
+    DropPayloadLimits, ImageFormat, PayloadTrash, TrashError, classify_payload_types,
+    looks_like_screenshot, probe_image, probe_image_with_limits, sanitize_file_name,
 };
 
 fn temp_dir(tag: &str) -> PathBuf {
@@ -19,6 +19,17 @@ fn temp_dir(tag: &str) -> PathBuf {
     ));
     std::fs::create_dir_all(&dir).expect("create temp drop dir");
     dir
+}
+
+/// Test-only Trash: moves a payload into a fake Trash directory.
+struct TestTrash(PathBuf);
+
+impl PayloadTrash for TestTrash {
+    fn trash(&self, path: &Path, friendly_name: &str) -> Result<(), TrashError> {
+        std::fs::create_dir_all(&self.0).expect("create fake Trash");
+        std::fs::rename(path, self.0.join(friendly_name))
+            .map_err(|err| TrashError::new("test", err.to_string()))
+    }
 }
 
 fn png(width: u32, height: u32) -> Vec<u8> {
@@ -283,7 +294,14 @@ fn drop_cache_bounds_entries_bytes_and_reuses_content_addressed_images() {
         "promoted image is retained, not transient"
     );
     assert_eq!(cache.release_share_pending(), 0);
-    assert_eq!(cache.retain_only(std::slice::from_ref(&first)), 1);
+    assert_eq!(
+        cache.retain_only_except(
+            std::slice::from_ref(&first),
+            &[],
+            &TestTrash(dir.join("Trash")),
+        ),
+        1
+    );
     assert!(!cached.exists(), "an unkept retained file is removed");
     assert!(first.exists());
     assert_eq!(cache.len(), 1);
