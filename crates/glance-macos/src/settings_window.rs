@@ -7,8 +7,8 @@
 // REG-072, REG-076: see docs/regressions.md
 pub mod ca_trace;
 pub mod gate;
+mod geometry;
 mod pages;
-pub mod session_log;
 mod telemetry;
 mod theme;
 mod views;
@@ -41,6 +41,7 @@ use objc2_quartz_core::CATransaction;
 
 use glance_core::calendar::CalendarAuthStatus;
 use glance_core::config::{AppConfig, FullscreenAutoHide};
+use glance_core::diag::{self, Level};
 use glance_core::display::DisplayGeometry;
 use glance_core::machine::NotchPhase;
 use glance_core::media_adapter::MediaHelperInfo;
@@ -336,7 +337,9 @@ fn apply_panel_level(window: &NSWindow, key: bool) {
         objc2_app_kit::NSNormalWindowLevel
     };
     window.setLevel(level);
-    session_log::log(&format!("level={}", level));
+    diag::event(Level::Debug, "settings.level")
+        .field("level", level)
+        .emit();
 }
 
 fn activation_mode() -> ActivationMode {
@@ -414,6 +417,9 @@ struct Ui {
     sidebar_phase: Retained<views::ThemedLabel>,
     sidebar_phase_dot: Retained<NSBox>,
     detail: Retained<views::Panel>,
+    /// The invisible placeholder scroll constrained to the content layout guide. Its frame is
+    /// the pane rect the window intends, even though the visible pane keeps its own copied one.
+    placeholder_scroll: Retained<NSScrollView>,
     page_scroll: Retained<NSScrollView>,
     pages: [Option<Retained<NSView>>; 3],
     scrolls: [Option<Retained<NSScrollView>>; 3],
@@ -597,6 +603,8 @@ struct ControllerIvars {
     skip_memory_update_once: Cell<bool>,
     pending_switch: Cell<usize>,
     memory_refresh_timer: RefCell<Option<Retained<NSTimer>>>,
+    geometry_resize_timer: RefCell<Option<Retained<NSTimer>>>,
+    last_geometry: RefCell<Option<String>>,
     observer_count: Cell<usize>,
     stress: RefCell<Option<QaStressState>>,
     stress_timer: RefCell<Option<Retained<NSTimer>>>,
@@ -623,7 +631,9 @@ define_class!(
         #[unsafe(method(windowDidBecomeKey:))]
         fn window_did_become_key(&self, _notification: &NSNotification) {
             crate::objc_guard::guarded_void("window_did_become_key", || {
-            session_log::log("key_window=1");
+            diag::event(Level::Info, "settings.focus")
+                .field("key_window", 1)
+                .emit();
             // Settings is frontmost-modal again: hover must yield behind it. The machine treats
             // this exactly like the initial open (idempotent while already suspended).
             if let Some(on_focus_change) = self.ivars().on_focus_change.as_ref() {
@@ -633,12 +643,15 @@ define_class!(
                 && let Some(window) = self.ivars().ui.borrow().as_ref().map(|ui| ui.window.clone())
                 && let Some(first) = window.firstResponder()
             {
-                session_log::log(&format!(
-                    "real_focus first={}",
-                    objc2::runtime::AnyObject::class(&first)
-                        .name()
-                        .to_string_lossy()
-                ));
+                diag::event(Level::Debug, "settings.focus")
+                    .field(
+                        "first",
+                        objc2::runtime::AnyObject::class(&first)
+                            .name()
+                            .to_string_lossy(),
+                    )
+                    .field("real", 1)
+                    .emit();
             }
             if let Some(window) = self.ivars().ui.borrow().as_ref().map(|ui| ui.window.clone()) {
                 apply_panel_level(&window, true);
@@ -650,7 +663,9 @@ define_class!(
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &NSNotification) {
             crate::objc_guard::guarded_void("window_did_resign_key", || {
-                session_log::log("key_window=0");
+                diag::event(Level::Info, "settings.focus")
+                    .field("key_window", 0)
+                    .emit();
                 let window = self.ivars().ui.borrow().as_ref().map(|ui| ui.window.clone());
                 if let Some(window) = window.as_ref() {
                     apply_panel_level(window, false);
@@ -733,10 +748,11 @@ define_class!(
             gate::trace_mark("selection");
             let row = self.ivars().ui.borrow().as_ref().map_or(-1, |ui| ui.table.selectedRow());
             let key = self.ivars().ui.borrow().as_ref().is_some_and(|ui| ui.window.isKeyWindow());
-            session_log::log(&format!(
-                "sidebar row={row} suppress={} key={key}",
-                self.ivars().suppress_selection.get()
-            ));
+            diag::event(Level::Debug, "settings.sidebar_select")
+                .field("row", row)
+                .field("suppress", self.ivars().suppress_selection.get())
+                .field("key", key)
+                .emit();
             if self.ivars().suppress_selection.get() {
                 return;
             }
@@ -860,7 +876,9 @@ define_class!(
         #[unsafe(method(previewChanged:))]
         fn preview_changed(&self, _sender: &objc2_app_kit::NSButton) {
             crate::objc_guard::guarded_void("preview_changed", || {
-            session_log::log("preview clicked");
+            diag::event(Level::Info, "settings.preview")
+                .field("action", "clicked")
+                .emit();
             self.preview_motion();
             });
         }
@@ -990,9 +1008,11 @@ define_class!(
                 if built {
                     let us = build_start.elapsed().as_micros() as u64;
                     gate::note_build_stage("pane_build", us);
-                    session_log::log(&format!(
-                        "build phase=pane index={built_index} us={us}"
-                    ));
+                    diag::event(Level::Debug, "settings.build")
+                        .field("stage", "pane")
+                        .field("index", built_index)
+                        .field("us", us)
+                        .emit();
                     let attach = self
                         .ivars()
                         .ui
@@ -1021,7 +1041,9 @@ self.schedule_selector_after(sel!(prebuildNextPane:), 20);
                     // Every pane exists; make each one display-ready while it is still in an
                     // idle turn, so the first switch to it is a z-order change, not a first
                     // layout/CA commit on the user's click.
-                    session_log::log("prebuild done; scheduling predisplay");
+                    diag::event(Level::Debug, "settings.build")
+                        .field("stage", "prebuild_done")
+                        .emit();
                     // SAFETY: `self` is the live controller; the selector is its own
                     // predisplay method and the null object is a valid `withObject:` argument.
                     let _: () = unsafe {
@@ -1144,9 +1166,6 @@ self.schedule_selector_after(sel!(prebuildNextPane:), 20);
                     }
                     let us = start.elapsed().as_micros() as u64;
                     gate::note_build_stage("pane_layout", us);
-                    session_log::log(&format!(
-                        "pane layout index={index} card={card} us={us}"
-                    ));
                     if let Some(ui) = self.ivars().ui.borrow_mut().as_mut() {
                         ui.pane_cards_laid_out[index] = card + 1;
                     }
@@ -1167,9 +1186,6 @@ self.schedule_selector_after(sel!(prebuildNextPane:), 20);
                     scroll.layoutSubtreeIfNeeded();
                     let us = settle_start.elapsed().as_micros() as u64;
                     gate::note_build_stage("pane_settle", us);
-                    session_log::log(&format!(
-                        "pane settle index={index} doc_us={doc_us} scroll_us={us}"
-                    ));
                     if let Some(ui) = self.ivars().ui.borrow_mut().as_mut() {
                         ui.pane_laid_out[index] = true;
                         ui.pane_layout.remove(0);
@@ -1238,22 +1254,6 @@ self.schedule_selector_after(sel!(layoutNextPane:), 5);
                             && ui.scrolls[index].is_some()
                     });
                     let Some(index) = target else {
-                        let states: Vec<String> = (0..3)
-                            .map(|i| {
-                                format!(
-                                    "{i}:page={} laid={} pre={} scroll={}",
-                                    ui.pages[i].is_some(),
-                                    ui.pane_laid_out[i],
-                                    ui.predisplayed[i],
-                                    ui.scrolls[i].is_some()
-                                )
-                            })
-                            .collect();
-                        session_log::log(&format!(
-                            "predisplay done pane={} states=[{}]",
-                            ui.pane,
-                            states.join(" ")
-                        ));
                         gate::trace_mark("predisplay_done");
                         return;
                     };
@@ -1304,7 +1304,6 @@ self.schedule_selector_after(sel!(layoutNextPane:), 5);
                     ui.predisplay_cards = 0;
                 }
                 gate::trace_mark("predisplay_cards_hidden");
-                session_log::log(&format!("predisplay index={index} shown"));
                 gate::trace_mark("predisplay_shown");
 self.schedule_selector_after(sel!(predisplayCard:), 2);
             });
@@ -1362,9 +1361,6 @@ self.schedule_selector_after(sel!(predisplayCard:), 2);
                 card.setAlphaValue(0.0);
                 let us = start.elapsed().as_micros() as u64;
                 gate::note_build_stage("predisplay_card", us);
-                session_log::log(&format!(
-                    "predisplay index={index} card={cursor} us={us}"
-                ));
                 if let Some(ui) = self.ivars().ui.borrow_mut().as_mut() {
                     ui.predisplay_cards = cursor + 1;
                 }
@@ -1481,6 +1477,16 @@ self.schedule_selector_after(sel!(predisplayNextPane:), 20);
             });
         }
 
+        #[unsafe(method(geometryResizeDue:))]
+        fn geometry_resize_due(&self, _timer: &NSTimer) {
+            crate::objc_guard::guarded_void("geometry_resize_due", || {
+                *self.ivars().geometry_resize_timer.borrow_mut() = None;
+                if self.ivars().status.is_open() {
+                    self.log_geometry("resize");
+                }
+            });
+        }
+
         #[unsafe(method(memoryRefresh:))]
         fn memory_refresh(&self, _timer: &NSTimer) {
             crate::objc_guard::guarded_void("memory_refresh", || {
@@ -1538,7 +1544,9 @@ self.schedule_selector_after(sel!(predisplayNextPane:), 20);
                     && pointer.y <= frame.origin.y + frame.size.height;
                 if window.isVisible() && !window.isKeyWindow() && over_panel {
                     window.makeKeyWindow();
-                    session_log::log("preview rekey");
+                    diag::event(Level::Info, "settings.preview")
+                        .field("action", "rekey")
+                        .emit();
                 }
             });
         }
@@ -1573,24 +1581,19 @@ self.schedule_selector_after(sel!(predisplayNextPane:), 20);
                     }
                 }
                 self.select_row(index);
-                if !predisplayed {
-                    session_log::log(&format!("post_switch_predisplay index={index}"));
-                    if let Some(ui) = self.ivars().ui.borrow_mut().as_mut() {
-                        ui.predisplayed[index] = true;
-                    }
+                if !predisplayed
+                    && let Some(ui) = self.ivars().ui.borrow_mut().as_mut()
+                {
+                    ui.predisplayed[index] = true;
                 }
                 gate::trace_mark("post_switch_apply");
-                let started = Instant::now();
                 if index == 1
                     && let Some(recheck) = self.ivars().on_recheck_calendar.borrow().as_ref()
                 {
                     recheck();
                 }
                 self.apply_snapshot_for_pane(index);
-                session_log::log(&format!(
-                    "post_switch_apply index={index} us={}",
-                    started.elapsed().as_micros()
-                ));
+                self.log_geometry("switch");
             });
         }
 
@@ -1638,17 +1641,11 @@ self.schedule_selector_after(sel!(predisplayNextPane:), 20);
         #[unsafe(method(windowDidResize:))]
         fn window_did_resize(&self, _notification: &NSNotification) {
             crate::objc_guard::guarded_void("window_did_resize", || {
-            if session_log::enabled()
-                && let Some(window) = self.ivars().ui.borrow().as_ref().map(|ui| ui.window.clone())
-            {
-                let frame = window.frame();
-                session_log::log(&format!(
-                    "frame_resize x={:.1} y={:.1} w={:.1} h={:.1}",
-                    frame.origin.x, frame.origin.y, frame.size.width, frame.size.height
-                ));
-            }
             self.apply_snapshot();
             self.update_scroll_edge();
+            if self.ivars().status.is_open() {
+                self.schedule_geometry_resize();
+            }
             });
         }
     }
@@ -1696,6 +1693,8 @@ impl SettingsWindowController {
             skip_memory_update_once: Cell::new(false),
             pending_switch: Cell::new(usize::MAX),
             memory_refresh_timer: RefCell::new(None),
+            geometry_resize_timer: RefCell::new(None),
+            last_geometry: RefCell::new(None),
             observer_count: Cell::new(0),
             stress: RefCell::new(None),
             stress_timer: RefCell::new(None),
@@ -1709,7 +1708,6 @@ impl SettingsWindowController {
     /// built in bounded stages on successive main-queue turns; the initial pane follows the
     /// first frame. Returns without doing anything when the request was cancelled while pending.
     fn configure_and_show(&self, request: SettingsRequest, focused: bool) -> Result<(), String> {
-        session_log::log("work start");
         crate::settings_window::SETTINGS_WORK_MS.store(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1848,7 +1846,10 @@ impl SettingsWindowController {
         );
         let us = started.elapsed().as_micros() as u64;
         gate::trace_mark("stage_end");
-        session_log::log(&format!("build stage={} us={us}", stage.name()));
+        diag::event(Level::Debug, "settings.build")
+            .field("stage", stage.name())
+            .field("us", us)
+            .emit();
         gate::note_build_stage(stage.name(), us);
         match outcome {
             Some(Ok(next)) => {
@@ -2465,6 +2466,7 @@ impl SettingsWindowController {
             sidebar_phase: footer_phase,
             sidebar_phase_dot: footer_dot,
             detail,
+            placeholder_scroll: page_scroll.clone(),
             page_scroll,
             pages,
             scrolls,
@@ -2716,11 +2718,13 @@ impl SettingsWindowController {
     }
 
     fn refresh_after_change(&self) {
-        session_log::log(&format!(
-            "action tab={} hash={}",
-            self.ivars().session.borrow().model().active_tab() as u8,
-            qa_state_fingerprint()
-        ));
+        diag::event(Level::Info, "settings.action")
+            .field(
+                "tab",
+                self.ivars().session.borrow().model().active_tab() as u8,
+            )
+            .field("hash", qa_state_fingerprint())
+            .emit();
         self.ivars().session.borrow_mut().model_mut();
         self.apply_snapshot();
         self.publish_status();
@@ -2729,11 +2733,16 @@ impl SettingsWindowController {
 
     fn preview_motion(&self) {
         if self.ivars().reduced_motion.get() {
-            session_log::log("preview skip=reduced-motion");
+            diag::event(Level::Debug, "settings.preview")
+                .field("action", "skip")
+                .field("reason", "reduced-motion")
+                .emit();
             return;
         }
         gate::note_preview();
-        session_log::log("preview start");
+        diag::event(Level::Info, "settings.preview")
+            .field("action", "start")
+            .emit();
         let duration = self
             .ivars()
             .session
@@ -2955,6 +2964,51 @@ impl SettingsWindowController {
         }
         views::restyle_registered();
         self.apply_snapshot();
+        if self.ivars().status.is_open() {
+            self.log_geometry("appearance");
+        }
+    }
+
+    /// Writes the `settings.geometry` record and its completeness verdict. Resize and
+    /// appearance are coalesced to one record per change: a drag or a multi-view appearance
+    /// notification would otherwise fill the bounded log with identical shapes. Every other
+    /// lifecycle event records unconditionally.
+    fn log_geometry(&self, reason: &'static str) {
+        let started = Instant::now();
+        let Some(geometry) = self
+            .ivars()
+            .ui
+            .borrow()
+            .as_ref()
+            .and_then(geometry::snapshot)
+        else {
+            return;
+        };
+        let signature = geometry::signature(&geometry);
+        let coalesced = matches!(reason, "resize" | "appearance");
+        if coalesced && self.ivars().last_geometry.borrow().as_deref() == Some(signature.as_str()) {
+            return;
+        }
+        *self.ivars().last_geometry.borrow_mut() = Some(signature);
+        geometry::emit(&geometry, reason, started.elapsed().as_micros() as u64);
+    }
+
+    /// Coalesces a resize gesture into one trailing geometry record.
+    fn schedule_geometry_resize(&self) {
+        if let Some(timer) = self.ivars().geometry_resize_timer.borrow_mut().take() {
+            views::timer_invalidate(&timer);
+        }
+        // SAFETY: the target is this live controller and the selector is an `@objc` method.
+        let timer = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                0.1,
+                self,
+                sel!(geometryResizeDue:),
+                None,
+                false,
+            )
+        };
+        *self.ivars().geometry_resize_timer.borrow_mut() = Some(timer);
     }
 
     fn publish_status(&self) {
@@ -3117,7 +3171,10 @@ impl SettingsWindowController {
             {
                 // The switch turn only toggles visibility. An early click must not force a
                 // layout here; the post-switch turn finishes it after the frame commits.
-                session_log::log(&format!("switch unlaid index={index}"));
+                diag::event(Level::Debug, "settings.switch")
+                    .field("index", index)
+                    .field("laid_out", false)
+                    .emit();
             }
         }
         {
@@ -3233,21 +3290,6 @@ impl SettingsWindowController {
                 .last_memory_prewarm
                 .get()
                 .is_some_and(|at| at.elapsed() < Duration::from_secs(10));
-        // Signposts for the first-Memory-switch variance: pre-state at the click and the next
-        // display-link frame after the handler. Attribution only; no behaviour change.
-        let memory_before = if index == 2 && session_log::enabled() {
-            let ui = self.ivars().ui.borrow();
-            ui.as_ref().map(|ui| {
-                (
-                    ui.pane_laid_out[2],
-                    ui.predisplayed[2],
-                    ui.predisplay_in_flight,
-                    gate::stats(),
-                )
-            })
-        } else {
-            None
-        };
         if presampled {
             self.ivars()
                 .session
@@ -3278,31 +3320,6 @@ impl SettingsWindowController {
         self.schedule_timer();
         gate::trace_mark("switch_end");
         gate::note_handler(started.elapsed().as_micros() as u64);
-        if let Some((laid, predisplayed, inflight, before)) = memory_before {
-            let seq = gate::frame_seq();
-            let handler = started;
-            session_log::log(&format!(
-                "sw index=2 laid={laid} predisplayed={predisplayed} inflight={inflight:?} presampled={presampled}"
-            ));
-            std::thread::Builder::new()
-                .name("glance-sw-frame".into())
-                .spawn(move || {
-                    let deadline = Instant::now() + Duration::from_millis(60);
-                    while gate::frame_seq() == seq && Instant::now() < deadline {
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    let after = gate::stats();
-                    session_log::log(&format!(
-                        "sw_frame index=2 delta_us={} frame_gaps={} max_gap={} tick_gaps={} max_tick={}",
-                        handler.elapsed().as_micros(),
-                        after.frame_gaps.saturating_sub(before.frame_gaps),
-                        after.max_frame_gap_ms.max(before.max_frame_gap_ms),
-                        after.tick_gaps.saturating_sub(before.tick_gaps),
-                        after.max_tick_gap_ms.max(before.max_tick_gap_ms),
-                    ));
-                })
-                .ok();
-        }
     }
 
     fn select_row(&self, index: usize) {
@@ -3549,24 +3566,21 @@ impl SettingsWindowController {
                 ];
             }
         }
-        if session_log::enabled() {
-            let mtm = MainThreadMarker::new();
-            let active = mtm.is_some_and(|mtm| NSApplication::sharedApplication(mtm).isActive());
-            session_log::log(&format!(
-                "show active={active} key={} panel={}",
-                window.isKeyWindow(),
-                window.isVisible()
-            ));
-        }
+        let mtm = MainThreadMarker::new();
+        let active = mtm.is_some_and(|mtm| NSApplication::sharedApplication(mtm).isActive());
+        diag::event(Level::Info, "settings.show")
+            .field("active", active)
+            .field("key", window.isKeyWindow())
+            .field("panel", window.isVisible())
+            .emit();
         gate::note_shown(&window);
         if real_input() {
             write_real_input_targets();
         }
-        session_log::log(&format!(
-            "state hash={} level={}",
-            qa_state_fingerprint(),
-            window.level()
-        ));
+        diag::event(Level::Info, "settings.state")
+            .field("hash", qa_state_fingerprint())
+            .field("level", window.level())
+            .emit();
         self.ivars().first_show.set(true);
         // Build the panes the user did not open on, on the next run-loop turns. They are hidden
         // but retained, so the first tab switch is an isHidden toggle rather than a 12-23 ms
@@ -3597,6 +3611,7 @@ impl SettingsWindowController {
         self.update_scroll_edge();
         self.publish_status();
         self.schedule_timer();
+        self.log_geometry("open");
         gate::trace_mark("show_end");
     }
 
@@ -3654,6 +3669,7 @@ impl SettingsWindowController {
     }
 
     fn teardown_and_close(&self) {
+        self.log_geometry("close");
         self.ivars().status.set_pending_open(false);
         *self.ivars().build.borrow_mut() = None;
         self.remove_predisplay_monitor();
@@ -3672,6 +3688,9 @@ impl SettingsWindowController {
         if let Some(timer) = self.ivars().stress_timer.borrow_mut().take() {
             views::timer_invalidate(&timer);
         }
+        if let Some(timer) = self.ivars().geometry_resize_timer.borrow_mut().take() {
+            views::timer_invalidate(&timer);
+        }
         // Join the telemetry worker and drop the samplers it owned. Both own closures over the
         // app's state; a closed window must not keep a sampler or a worker alive.
         self.stop_telemetry_queue();
@@ -3685,7 +3704,9 @@ impl SettingsWindowController {
         self.ivars().status.set_visible(false);
         self.ivars().status.set_pending(false);
         self.ivars().status.set_displayed(None);
-        session_log::log("closed");
+        diag::event(Level::Info, "settings.window_closed")
+            .field("id", self.ivars().id)
+            .emit();
 
         let window = self
             .ivars()
@@ -4144,9 +4165,11 @@ fn precreate_shell_with(force: bool) {
         .as_ref()
         .map(|m| m.resident_bytes as f64 / 1_048_576.0)
         .unwrap_or(0.0);
-    session_log::log(&format!(
-        "shell precreated mode={mode} mb={mb:.2} resident_mb={resident:.2}"
-    ));
+    diag::event(Level::Debug, "settings.shell")
+        .field("mode", mode)
+        .field("mb", format_args!("{mb:.2}"))
+        .field("resident_mb", format_args!("{resident:.2}"))
+        .emit();
     PREBUILT_SHELL.with(|slot| *slot.borrow_mut() = Some(window));
 }
 
@@ -4192,7 +4215,9 @@ pub fn open_or_focus(
         LAST_POSITION.with(|saved| *saved.borrow_mut() = Some((x, y)));
     }
     (request.on_recheck_calendar)();
-    session_log::log("request");
+    diag::event(Level::Info, "settings.request")
+        .field("stage", "request")
+        .emit();
     let existing = WINDOW.with(|slot| {
         slot.borrow()
             .as_ref()
@@ -4210,7 +4235,9 @@ pub fn open_or_focus(
         WINDOW.with(|slot| *slot.borrow_mut() = None);
     }
     let controller = SettingsWindowController::new(mtm, &request)?;
-    session_log::log("open controller created");
+    diag::event(Level::Debug, "settings.request")
+        .field("stage", "controller")
+        .emit();
     CURRENT_CONTROLLER.with(|slot| *slot.borrow_mut() = Some(controller.clone()));
     let status = controller.ivars().status.clone();
     status.set_pending_open(true);
@@ -4602,12 +4629,17 @@ pub fn write_real_input_targets() -> bool {
     }
     let mut text = String::new();
     let frame = window.frame();
-    session_log::log(&format!(
-        "targets frame={:?} content={:?} screen={:?}",
-        frame,
-        window.contentView().map(|view| view.frame()),
-        window.screen().map(|screen| screen.visibleFrame())
-    ));
+    diag::event(Level::Debug, "settings.targets")
+        .field("frame", format_args!("{frame:?}"))
+        .field(
+            "content",
+            format_args!("{:?}", window.contentView().map(|view| view.frame())),
+        )
+        .field(
+            "screen",
+            format_args!("{:?}", window.screen().map(|screen| screen.visibleFrame())),
+        )
+        .emit();
     text.push_str(&format!(
         "window x={:.1} y={:.1} w={:.1} h={:.1} number={}\n",
         frame.origin.x,

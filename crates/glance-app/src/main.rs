@@ -1289,7 +1289,9 @@ fn open_or_focus_settings_from_overlay(
     let open_fail_overlay: OverlayHandle<NotchShellState> = overlay.clone();
     let open_mode = settings_open_mode();
     overlay.update(move |state, _tx| {
-        glance_macos::settings_window::session_log::log("overlay open update");
+        glance_core::diag::event(glance_core::diag::Level::Debug, "settings.request")
+            .field("stage", "overlay_update")
+            .emit();
         if SETTINGS_REQUEST_MS.load(Ordering::Relaxed) == 0 {
             SETTINGS_REQUEST_MS.store(unix_ms_now(), Ordering::Relaxed);
         }
@@ -6788,11 +6790,11 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             // The sample must have run on the serial queue, not on main.
             let telemetry_log = glance_core::data_root::DataRoot::resolve()
                 .ok()
-                .and_then(|root| std::fs::read_to_string(root.log_file("GlanceDev.log")).ok())
+                .and_then(|root| std::fs::read_to_string(root.log_file("Glance.log")).ok())
                 .unwrap_or_default();
-            let telemetry_off_main = telemetry_log
-                .lines()
-                .any(|line| line.contains("telemetry thread=") && line.contains("main=false"));
+            let telemetry_off_main = telemetry_log.lines().any(|line| {
+                line.contains("code=settings.telemetry") && line.contains("main=false")
+            });
             log(format!("GATE telemetry_off_main={telemetry_off_main}"));
             if !telemetry_off_main {
                 failures.push(String::from("target5 telemetry_sample_not_on_worker"));

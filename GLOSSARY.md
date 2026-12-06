@@ -447,6 +447,18 @@ apply semantics. A row is data; the view renders it.
   target `SettingsRow` and the `SettingsRegistry` in spec #88.
 - **Avoid:** control, cell, field, item.
 
+### Settings Page Completeness
+
+The one check that a Settings page renders all of itself: every expected row present, non-zero,
+inside the page document and visible, the document exactly as tall as its content, and the active
+page's scroll filling the pane rectangle the window's layout intends. The product logs the
+geometry record and verdict (`settings.geometry`) at every open, page switch, resize, appearance
+change and close; the harness runs the same function on a typed snapshot.
+
+- **Code:** `SettingsGeometry`, `check` in `crates/glance-core/src/settings_geometry.rs`; the
+  AppKit snapshot and event in `crates/glance-macos/src/settings_window/geometry.rs`.
+- **Avoid:** layout audit, QA check, assertion (a check is one assertion inside a gate).
+
 ### Settings Session
 
 The pure Settings controller state: the model plus the one-shot timers the window may own. It

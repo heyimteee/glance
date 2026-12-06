@@ -1,0 +1,166 @@
+// REG-T91-1: see docs/regressions.md
+
+//! Snapshots the live Settings view tree into [`glance_core::settings_geometry`] and writes the
+//! `settings.geometry` diagnostic event.
+//!
+//! The snapshot is taken at the lifecycle events a clipped or half-drawn page can appear:
+//! open, page switch, resize, appearance change and close. The check itself is pure and lives in
+//! glance-core, so the harness can run the same verdict on the same data.
+
+use objc2_app_kit::NSUserInterfaceItemIdentification;
+
+use glance_core::diag::{self, Level};
+use glance_core::display::Rect;
+use glance_core::settings::tab_from_index;
+use glance_core::settings_geometry::{SettingsGeometry, SettingsPageGeometry, SettingsRowGeometry};
+
+use super::Ui;
+
+/// The stable event code a support report greps for.
+pub const EVENT: &str = "settings.geometry";
+
+/// Takes the snapshot. `None` before a window or page exists.
+pub fn snapshot(ui: &Ui) -> Option<SettingsGeometry> {
+    let content = ui.window.contentView()?;
+    let mut pages = Vec::new();
+    for (index, page) in ui.pages.iter().enumerate() {
+        if page.is_none() {
+            continue;
+        }
+        let Some(tab) = tab_from_index(index) else {
+            continue;
+        };
+        let Some(scroll) = ui.scrolls[index].as_ref() else {
+            continue;
+        };
+        let Some(document) = scroll.documentView() else {
+            continue;
+        };
+        let Some(stack) = page_stack(ui, index) else {
+            continue;
+        };
+        let rows: Vec<SettingsRowGeometry> = stack
+            .arrangedSubviews()
+            .iter()
+            .enumerate()
+            .map(|(ordinal, row)| row_snapshot(&row, ordinal, &document))
+            .collect();
+        let content_height = rows
+            .iter()
+            .map(|row| row.frame.y + row.frame.height)
+            .fold(0.0, f32::max);
+        pages.push(SettingsPageGeometry {
+            tab,
+            laid_out: ui.pane_laid_out[index],
+            predisplayed: ui.predisplayed[index],
+            cards_laid_out: ui.pane_cards_laid_out[index],
+            document: rect(document.frame()),
+            content_height,
+            clip_height: scroll.contentView().frame().size.height as f32,
+            rows,
+            expected_rows: super::pages::expected_rows(tab)
+                .iter()
+                .map(|id| (*id).to_owned())
+                .collect(),
+        });
+    }
+    Some(SettingsGeometry {
+        active: tab_from_index(ui.pane)?,
+        dark: super::theme::is_dark(),
+        window: rect(ui.window.frame()),
+        content: rect(content.frame()),
+        detail: rect(ui.detail.frame()),
+        scroll: rect(ui.page_scroll.frame()),
+        expected_scroll: rect(ui.placeholder_scroll.frame()),
+        pages,
+    })
+}
+
+/// Writes one `settings.geometry` event: `ok`/`violations` plus every measured field the audit
+/// asks for. A failing verdict is a warning naming the page and row.
+pub fn emit(geometry: &SettingsGeometry, reason: &'static str, record_us: u64) {
+    let verdict = geometry.verdict();
+    let level = if verdict.is_ok() {
+        Level::Info
+    } else {
+        Level::Warn
+    };
+    let mut event = diag::event(level, EVENT)
+        .field("reason", reason)
+        .field("ok", verdict.is_ok())
+        .field("violations", verdict.summary())
+        .field("us", record_us);
+    for (key, value) in geometry.trace_fields() {
+        event = event.field(key, value);
+    }
+    for violation in &verdict.violations {
+        event = event.field(
+            "violation",
+            format!(
+                "{}:{}:{} {}",
+                glance_core::settings_geometry::tab_label(violation.tab),
+                violation.row.as_deref().unwrap_or("page"),
+                violation.kind.label(),
+                violation.detail
+            ),
+        );
+    }
+    event.emit();
+}
+
+/// A stable fingerprint of the measured fields, so a resize that changes nothing is not logged
+/// twice.
+pub fn signature(geometry: &SettingsGeometry) -> String {
+    geometry
+        .trace_fields()
+        .into_iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn page_stack(ui: &Ui, index: usize) -> Option<&objc2_app_kit::NSStackView> {
+    let stack = match index {
+        0 => ui.general.as_ref().map(|pane| &pane.stack),
+        1 => ui.media.as_ref().map(|pane| &pane.stack),
+        2 => ui.memory.as_ref().map(|pane| &pane.stack),
+        _ => None,
+    }?;
+    Some(stack)
+}
+
+fn row_snapshot(
+    row: &objc2_app_kit::NSView,
+    ordinal: usize,
+    document: &objc2_app_kit::NSView,
+) -> SettingsRowGeometry {
+    let id = row
+        .identifier()
+        .map(|id| id.to_string())
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| {
+            format!(
+                "{}#{ordinal}",
+                objc2::runtime::AnyObject::class(row)
+                    .name()
+                    .to_string_lossy()
+            )
+        });
+    let (hidden, alpha) = (row.isHidden(), row.alphaValue());
+    let frame = row.convertRect_toView(row.bounds(), Some(document));
+    SettingsRowGeometry {
+        id,
+        frame: rect(frame),
+        hidden,
+        alpha,
+    }
+}
+
+fn rect(rect: objc2_foundation::NSRect) -> Rect {
+    Rect::new(
+        rect.origin.x as f32,
+        rect.origin.y as f32,
+        rect.size.width as f32,
+        rect.size.height as f32,
+    )
+}

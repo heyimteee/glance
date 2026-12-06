@@ -415,7 +415,9 @@ try? FileManager.default.createDirectory(
     withIntermediateDirectories: true
 )
 print("REAL data_root=\(dataRootEnv) production=\(productionDataDir) isolated=true")
-let logPath = "\(dataRootEnv)/Logs/GlanceDev.log"
+// The one product diagnostic log (glance_core::diag); Settings events carry
+// code=settings.* and the fields the checks below read.
+let logPath = "\(dataRootEnv)/Logs/Glance.log"
 let targetsPath = "\(dataRootEnv)/Logs/GlanceDev-targets.log"
 let env = ProcessInfo.processInfo.environment
 let devApp = env["GLANCE_REAL_INPUT_APP"] ?? "\(home)/Applications/Glance Dev.app"
@@ -684,7 +686,9 @@ func clickControl(_ id: String, targets: Targets) -> Bool {
 }
 
 func lastHash(in text: String) -> String {
-    text.split(separator: "\n").last { $0.contains("hash=") }.map(String.init) ?? ""
+    let line = text.split(separator: "\n").last { $0.contains("hash=") }.map(String.init) ?? ""
+    guard let range = line.range(of: "hash=") else { return "" }
+    return String(line[range.upperBound...].prefix(while: { $0.isNumber }))
 }
 
 func lastLevel(in text: String) -> Int? {
@@ -1112,7 +1116,9 @@ for run in 0..<runs {
     let log = readState(from: before)
     let showLine = log.split(separator: "\n").first { $0.contains("show active=") }
     let showTime = showLine.flatMap { logTime(String($0)) }
-    let requestLine = log.split(separator: "\n").first { $0.hasSuffix(" request") }
+    let requestLine = log.split(separator: "\n").first {
+        $0.contains("code=settings.request") && $0.contains("stage=request")
+    }
     let requestTime = requestLine.flatMap { logTime(String($0)) }
     let openMs = showTime.flatMap { show in requestTime.map { show > $0 ? show - $0 : 0 } } ?? 0
     openLatencies.append(openMs)
@@ -1172,7 +1178,9 @@ for run in 0..<runs {
         }
         sleepMs(300)
         let lines = readState(from: rowLog)
-        let committed = lines.contains("sidebar row=\(row)")
+        let committed = lines.split(separator: "\n").contains {
+            $0.contains("code=settings.sidebar_select") && $0.contains("row=\(row) ")
+        }
         if committed, let t = logTime(lines), t > clickStart { clickLatencies.append(t - clickStart) }
         rowResults[row] = committed
         if committed {
@@ -1181,7 +1189,7 @@ for run in 0..<runs {
                 reachSeen[id] = (reachSeen[id] ?? true) && ok
             }
         }
-        print("REAL row row=\(row) committed=\(committed) lines=\(lines.split(separator: "\n").filter { $0.contains("sidebar row=") }.joined(separator: "|"))")
+        print("REAL row row=\(row) committed=\(committed) lines=\(lines.split(separator: "\n").filter { $0.contains("code=settings.sidebar_select") }.joined(separator: "|"))")
         sleepMs(200)
     }
     if !rowGuardOK {
@@ -1219,13 +1227,13 @@ for run in 0..<runs {
     }
 
     // Controls, back on General (row 0).
-    let hashLine = log.split(separator: "\n").last { $0.contains("hash=") }.map(String.init) ?? ""
+    let hashLine = lastHash(in: log)
     var hashBefore = hashLine
     let switchLog = logOffset(logPath)
     _ = clickControl("auto-switch", targets: targets)
     sleepMs(300)
     let switchLines = readState(from: switchLog)
-    let hashAfterSwitch = switchLines.split(separator: "\n").last { $0.contains("hash=") }.map(String.init) ?? ""
+    let hashAfterSwitch = lastHash(in: switchLines)
     let switchOK = !hashAfterSwitch.isEmpty && hashAfterSwitch != hashBefore
     if switchOK { passSwitch += 1 }
     hashBefore = hashAfterSwitch
@@ -1237,7 +1245,7 @@ for run in 0..<runs {
     key(36)
     sleepMs(300)
     let popupLines = readState(from: popupLog)
-    let hashAfterPopup = popupLines.split(separator: "\n").last { $0.contains("hash=") }.map(String.init) ?? ""
+    let hashAfterPopup = lastHash(in: popupLines)
     let popupOK = !hashAfterPopup.isEmpty && hashAfterPopup != hashBefore
     if popupOK { passPopup += 1 }
     hashBefore = hashAfterPopup
@@ -1283,7 +1291,8 @@ for run in 0..<runs {
     let previewHit = clickControl("motion-preview", targets: targets)
     sleepMs(450)
     let previewLines = readState(from: previewLog)
-    let previewOK = previewHit && (previewLines.contains("preview clicked") || previewLines.contains("preview start"))
+    let previewOK = previewHit && (previewLines.contains("code=settings.preview action=clicked")
+        || previewLines.contains("code=settings.preview action=start"))
     if previewOK { passPreview += 1 }
 
     // Preview's notch window takes key while it expands; wait for the panel's scheduled rekey
@@ -1294,22 +1303,24 @@ for run in 0..<runs {
         let segment = readState(from: previewLog)
         let keyed = readLevelForSegment(segment, window: settingsWID,
                                         raised: ProcessInfo.processInfo.environment["GLANCE_REAL_INPUT_ABOVE_USER"] == "1")
-        return segment.contains("preview rekey") && keyed == 3
+        return segment.contains("code=settings.preview action=rekey") && keyed == 3
     }
     let rekeySegment = readState(from: previewLog)
-    print("REAL rekey_probe ok=\(rekeyOK) rekey_line=\(rekeySegment.contains("preview rekey")) intended=\(String(describing: lastIntendedLevel(window: settingsWID)))")
+    print("REAL rekey_probe ok=\(rekeyOK) rekey_line=\(rekeySegment.contains("code=settings.preview action=rekey")) intended=\(String(describing: lastIntendedLevel(window: settingsWID)))")
     if rekeyOK { passRekey += 1 }
     // Tab with one retry if the first key lands during the notch/rekey hand-off.
     let tabLog = logOffset(logPath)
     key(48) // Tab
     sleepMs(300)
     var tabText = readState(from: tabLog)
-    if !tabText.contains("real_focus_after code=48") {
+    if !tabText.contains("code=settings.input kind=focus_after keycode=48") {
         key(48)
         sleepMs(300)
         tabText = readState(from: tabLog)
     }
-    let tabLine = tabText.split(separator: "\n").last { $0.contains("real_focus_after code=48") }
+    let tabLine = tabText.split(separator: "\n").last {
+        $0.contains("code=settings.input kind=focus_after keycode=48")
+    }
     let tabFirst = tabLine?.split(separator: " ").first { $0.hasPrefix("first=") }.map(String.init)
     let tabOK = tabFirst != nil
         && tabFirst != "first=NSTableView"
