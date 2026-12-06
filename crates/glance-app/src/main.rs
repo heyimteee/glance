@@ -59,7 +59,7 @@ use glance_core::settings::{SettingsAction, SettingsOpenMode};
 use glance_core::share::{ActiveShareSession, ShareTarget};
 #[cfg(target_os = "macos")]
 use glance_core::shelf::decode_base64;
-use glance_core::shelf::{LoadedShelf, ShelfEntry, ShelfStore, ThumbnailImage};
+use glance_core::shelf::{LoadedShelf, ShelfEntry, ShelfLoadStatus, ShelfStore, ThumbnailImage};
 use glance_core::telemetry::{
     GATE_PEAK_CAPTURE_MB, GATE_PEAK_SAMPLE_MS, GATE_SETTLE_MIN_MS, GATE_SETTLE_STEP_MS, GateMode,
     PeakSample, ReleaseGateMetrics, SettleSample, StagePeak, StageSettlement, artwork_rgba_bytes,
@@ -1469,7 +1469,21 @@ fn load_runtime_shelf_store() -> (Option<Arc<ShelfStore>>, Option<LoadedShelf>) 
             let loaded = store.load_or_empty();
             #[cfg(target_os = "macos")]
             match glance_macos::drop::cache_payload_files() {
-                Some(paths) => store.record_preexisting_payloads(paths),
+                Some(paths) => {
+                    store.record_preexisting_payloads(paths.iter().cloned());
+                    // Adopt the previous session's payloads now, while the loaded Shelf and the
+                    // load status are known. Only a session that loaded a valid shelf.json may
+                    // let the bound move an unreferenced pre-session payload to the Trash; every
+                    // other session passes its pre-session payloads as protected.
+                    let clean = matches!(loaded.status, ShelfLoadStatus::Loaded);
+                    let keep: Vec<std::path::PathBuf> = loaded
+                        .items
+                        .iter()
+                        .filter_map(|item| item.path().map(|path| path.to_path_buf()))
+                        .collect();
+                    let protected: &[std::path::PathBuf] = if clean { &[] } else { &paths };
+                    glance_macos::drop::adopt_preexisting_payloads(&keep, protected);
+                }
                 None => {
                     diag::event(Level::Warn, "shelf.cache_snapshot_failed").emit();
                     store.hold_all_collection();
