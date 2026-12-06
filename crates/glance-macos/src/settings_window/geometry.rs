@@ -77,7 +77,7 @@ pub fn snapshot(ui: &Ui) -> Option<SettingsGeometry> {
 
 /// Writes one `settings.geometry` event: `ok`/`violations` plus every measured field the audit
 /// asks for. A failing verdict is a warning naming the page and row.
-pub fn emit(geometry: &SettingsGeometry, reason: &'static str, snapshot_us: u64) {
+pub fn emit(geometry: &SettingsGeometry, reason: &'static str, record_us: u64) {
     let verdict = geometry.verdict();
     let level = if verdict.is_ok() {
         Level::Info
@@ -88,7 +88,7 @@ pub fn emit(geometry: &SettingsGeometry, reason: &'static str, snapshot_us: u64)
         .field("reason", reason)
         .field("ok", verdict.is_ok())
         .field("violations", verdict.summary())
-        .field("us", snapshot_us);
+        .field("us", record_us);
     for (key, value) in geometry.trace_fields() {
         event = event.field(key, value);
     }
