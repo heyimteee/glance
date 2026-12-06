@@ -13,7 +13,8 @@
 //! inventory.
 
 // REG-056, REG-061, REG-063, REG-064, REG-065, REG-066, REG-068, REG-077, REG-103, REG-154,
-// REG-T147-1, REG-T147-2, REG-T147-3, REG-T147-4: see docs/regressions.md
+// REG-T147-1, REG-T147-2, REG-T147-3, REG-T147-4, REG-T149-1, REG-T149-2, REG-T149-3:
+// see docs/regressions.md
 #[cfg(target_os = "macos")]
 fn main() {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,6 +23,7 @@ fn main() {
     use glance_core::calendar::CalendarAuthStatus;
     use glance_core::config::AppConfig;
     use glance_core::display::{DisplayGeometry, Rect};
+    use glance_core::focus::ActivationTrace;
     use glance_core::machine::NotchPhase;
     use glance_core::media_adapter::MediaHelperInfo;
     use glance_core::platform::SettingsTab;
@@ -31,6 +33,7 @@ fn main() {
     use glance_macos::settings_window::{self, SettingsRequest};
     use objc2::MainThreadMarker;
     use objc2::rc::Retained;
+    use objc2::runtime::{NSObjectProtocol, ProtocolObject};
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventMask, NSEventModifierFlags,
         NSEventType, NSUserInterfaceItemIdentification, NSView, NSWindow,
@@ -627,6 +630,35 @@ fn main() {
         capture_focus_snapshot()
     }
 
+    /// Every session activation, for the whole run. The before/after snapshots cannot see a run
+    /// that activates the test process and deactivates before it ends (#149).
+    static ACTIVATION: Mutex<ActivationTrace> = Mutex::new(ActivationTrace::new());
+
+    fn watch_activation() -> Retained<ProtocolObject<dyn NSObjectProtocol>> {
+        let block = block2::RcBlock::new(
+            |_notification: std::ptr::NonNull<objc2_foundation::NSNotification>| {
+                if let Ok(mut trace) = ACTIVATION.lock() {
+                    trace.observe(true);
+                }
+            },
+        );
+        // SAFETY: The notification name is a framework constant; the center copies the block and
+        // returns an observer token kept alive for the whole run.
+        unsafe {
+            objc2_foundation::NSNotificationCenter::defaultCenter()
+                .addObserverForName_object_queue_usingBlock(
+                    Some(objc2_app_kit::NSApplicationDidBecomeActiveNotification),
+                    None,
+                    Some(&objc2_foundation::NSOperationQueue::mainQueue()),
+                    &block,
+                )
+        }
+    }
+
+    fn activation_trace() -> ActivationTrace {
+        *ACTIVATION.lock().expect("activation trace lock")
+    }
+
     let args: Vec<String> = std::env::args().collect();
     let scenario = args
         .iter()
@@ -635,7 +667,14 @@ fn main() {
         .map(String::as_str)
         .unwrap_or("all");
 
+    // Registered before the baseline so an activation during startup or the first scenario is
+    // evidence, not a gap between the endpoint snapshots.
+    let _activation_token = watch_activation();
     let before = observe_focus_guard();
+    assert!(
+        !before.glance_active,
+        "the interaction harness must start with Glance inactive: {before:?}"
+    );
     // REG-T104-3: see docs/regressions.md
     // `--scenario all` (and a bare run) executes every deterministic off-screen scenario in its
     // own process. `pixels` and `sidebar-live` move the window onto the real display and capture
@@ -831,7 +870,10 @@ fn main() {
             assert_eq!(state.runs, 2);
             spin(0.3);
             let state = settings_window::qa_preview_state().expect("preview state");
-            assert!(!state.running, "the Snappy preview must finish within 0.3 s");
+            assert!(
+                !state.running,
+                "the Snappy preview must finish within 0.3 s"
+            );
             close();
         }
         "hover" => {
@@ -1030,9 +1072,15 @@ fn main() {
             click_control("motion-preview");
             exercised.push("motion-preview");
             spin(0.08);
-            let (running, progress, runs) =
-                settings_window::qa_preview_state().expect("preview state");
-            assert!(running && progress > 0.0 && runs == 1);
+            let preview = settings_window::qa_preview_state().expect("preview state");
+            assert!(
+                preview.running
+                    && preview.animating
+                    && preview.progress > 0.0
+                    && preview.progress < 1.0
+                    && preview.runs == 1,
+                "the Preview click must start a moving swatch: {preview:?}"
+            );
             spin(0.35);
 
             // General: Privacy & System.
@@ -1624,6 +1672,8 @@ fn main() {
             eprintln!("LIVE_SIDEBAR_OK passes={passes} dark_rounds=20 light_rounds=3");
             close();
         }
+        // REG-T149-2: see docs/regressions.md. Every stop must be an AppKit-accepted first
+        // responder, not merely a link in the key-view graph.
         "keyboard" => {
             let (_sink, _config) = open(SettingsTab::General);
             for (pane, expected) in [
@@ -1670,12 +1720,19 @@ fn main() {
     }
     let after = observe_focus_guard();
     let change = after.changed_from(&before);
+    let activation = activation_trace();
     // The user may move their own pointer during a long run; the harness never moves it. The
     // strict whole-snapshot guard runs on a quiet host / in the release gate.
     let strict = std::env::var_os("GLANCE_SETTINGS_STRICT_FOCUS").is_some();
-    // A long run may span the user switching apps. The harness itself never activates Glance;
-    // the whole-snapshot equality (including the user's frontmost app and pointer) is the
-    // quiet-host gate contract.
+    // A long run may span the user switching apps, so the endpoint equality above stays a
+    // quiet-host contract. Activation is different: the harness owns it and it must never
+    // happen, including between the endpoint snapshots.
+    assert!(
+        !activation.ever_active(),
+        "the interaction harness must never activate Glance: {} active observations, \
+         before={before:?} after={after:?}",
+        activation.active_samples()
+    );
     assert!(
         !change.active,
         "the interaction harness must never activate Glance: before={before:?} after={after:?}"

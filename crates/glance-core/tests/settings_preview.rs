@@ -60,7 +60,11 @@ fn preview_progress_advances_through_the_animation_instead_of_reporting_complete
         "progress must advance between samples, got {early} -> {later}"
     );
     assert!((preview_progress(0.30, 0.6) - 0.5).abs() < 1e-9);
-    assert_eq!(preview_progress(0.60, 0.6), 1.0, "the animation ends at one");
+    assert_eq!(
+        preview_progress(0.60, 0.6),
+        1.0,
+        "the animation ends at one"
+    );
     assert_eq!(
         preview_progress(1.20, 0.6),
         1.0,

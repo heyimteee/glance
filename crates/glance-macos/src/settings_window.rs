@@ -4927,12 +4927,13 @@ pub fn qa_focus_sidebar_table() {
     }
 }
 
-/// QA-only: walk the live key loop from the sidebar table and report every stop AppKit focused.
+/// QA-only: walk the live key loop and report every stop AppKit actually accepted as first
+/// responder.
 ///
-/// The helper asks AppKit to move the first responder (`selectNextKeyView:`) instead of reading
-/// the `nextKeyView` links, so a control that refuses focus never appears in the result and the
-/// keyboard scenario's id assertions fail. The sidebar table is both the start and the loop's
-/// end; returning there is part of the walk, not assumed from the links.
+/// Following `nextKeyView` links alone made the keyboard scenario list ids that AppKit may
+/// refuse to focus (#149, REG-068's claim). Each stop is now handed to
+/// `makeFirstResponder:`, and a refusal is recorded as `<id>!refused` so the scenario's id
+/// assertions fail with the refusal in the list. The sidebar table is the loop's start and end.
 pub fn qa_walk_key_loop() -> Vec<String> {
     let Some(controller) =
         WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()))
@@ -4949,40 +4950,42 @@ pub fn qa_walk_key_loop() -> Vec<String> {
     if !window.makeFirstResponder(Some(&table)) {
         return Vec::new();
     }
+    // SAFETY: The table is live; nextKeyView is a normal AppKit query.
+    let mut current = unsafe { table.nextKeyView() };
     let mut seen = Vec::new();
     for _ in 0..32 {
-        window.selectNextKeyView(None);
-        let Some(responder) = window.firstResponder() else {
+        let Some(view) = current else {
             break;
         };
-        // SAFETY: The responder is live; `isKindOfClass:` is a read-only runtime query.
-        let is_view: bool = unsafe { msg_send![&*responder, isKindOfClass: NSView::class()] };
-        if !is_view {
-            seen.push(String::from("non-view responder"));
-            break;
-        }
+        let id = view
+            .identifier()
+            .map(|id| id.to_string())
+            .filter(|id| !id.is_empty());
         if std::ptr::eq(
-            Retained::as_ptr(&responder) as *const NSView,
+            Retained::as_ptr(&view) as *const NSView,
             Retained::as_ptr(&table) as *const NSView,
         ) {
-            seen.push(String::from("sidebar"));
+            if window.makeFirstResponder(Some(&table)) {
+                seen.push(String::from("sidebar"));
+            } else {
+                seen.push(String::from("sidebar!refused"));
+            }
             break;
         }
-        // SAFETY: `is_view` proved the responder's dynamic type is NSView.
-        let view: &NSView = unsafe { &*(Retained::as_ptr(&responder) as *const NSView) };
-        if let Some(id) = view.identifier() {
-            let id = id.to_string();
-            if !id.is_empty() {
-                seen.push(id);
-                continue;
-            }
-        }
-        seen.push(
-            AnyObject::class(view)
+        let accepted = window.makeFirstResponder(Some(&view));
+        let label = id.unwrap_or_else(|| {
+            AnyObject::class(&view)
                 .name()
                 .to_string_lossy()
-                .into_owned(),
-        );
+                .into_owned()
+        });
+        if accepted {
+            seen.push(label);
+        } else {
+            seen.push(format!("{label}!refused"));
+        }
+        // SAFETY: The view is live; nextKeyView is a normal AppKit query.
+        current = unsafe { view.nextKeyView() };
     }
     seen
 }
