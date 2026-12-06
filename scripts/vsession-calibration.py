@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""One-time real-cursor calibration record for the virtual-session tooling.
+"""Environment-bound one-time real-cursor calibration record for the virtual-session tooling.
 
 The record is written only by the away bundle, only from evidence files produced in that run.
-`write` hashes and parses every required file itself; there are no default-pass flags. `check`
-re-hashes and re-parses the stored copies, and rejects a stale macOS build, tool hash, app
-commit, executable code hash, failed result, missing evidence or tampered file.
+The key is the macOS build, hardware model, display profile, the SHA-256 of every compiled
+harness binary and the harness protocol version. The app build is provenance only: rebuilding
+or editing the app never invalidates the record, and a tool source edit cannot invalidate it
+unless the compiled binary changes. `write` hashes and parses every required file itself; there
+are no default-pass flags. `check` re-hashes and re-parses the stored copies, and rejects a
+stale environment, a changed tool binary, a changed protocol, failed result, missing evidence
+or tampered file. A legacy app-bound record is refused and must be re-recorded with
+`scripts/vsession-away-bundle.sh --user-approved-away <token>`.
 """
 import argparse
 import hashlib
@@ -17,14 +22,17 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-SCHEMA = 2
-TOOL_PATHS = (
-    "tools/vsession/dylib/src",
-    "tools/vsession/dylib/include",
-    "tools/vsession/ctl/Sources/VSDriver.swift",
-    "tools/vsession/ctl/Sources/VSCore.swift",
-    "scripts/real_input_gate.swift",
-)
+SCHEMA = 3
+# Bump when the snapshot/act/wait protocol or the record's interface changes.
+PROTOCOL = 1
+TOOL_BINARIES = {
+    "dylib": "tools/vsession/build/vpointer.dylib",
+    "ctl": "tools/vsession/build/vsessionctl",
+    "scenario": "tools/vsession/build/vsession-scenario",
+    "user_input": "tools/vsession/user-input/build/user-input-detect",
+    "peer": "tools/vsession/peer/dist/GlancePeer.app/Contents/MacOS/GlancePeer",
+    "real_gate": "tools/vsession/build/real-input-gate",
+}
 EVIDENCE = (
     "real-current.txt",
     "real-reg154.txt",
@@ -48,44 +56,178 @@ MEMORY_CEILINGS = {
 }
 
 
-def tool_hash(root: Path) -> str:
-    digest = hashlib.sha256()
-    files = []
-    for entry in TOOL_PATHS:
-        path = root / entry
-        if path.is_dir():
-            files.extend(p for p in path.rglob("*") if p.is_file())
-        elif path.is_file():
-            files.append(path)
-    for path in sorted(set(files), key=lambda item: item.relative_to(root).as_posix()):
-        if path.name == ".DS_Store" or "__pycache__" in path.parts:
-            continue
-        rel = path.relative_to(root).as_posix()
-        digest.update(rel.encode("utf-8"))
-        digest.update(b"\0")
-        digest.update(path.read_bytes())
-        digest.update(b"\0")
-    return digest.hexdigest()
+class CalibrationError(Exception):
+    """The environment or the record key cannot be established."""
+
+
+def _command_output(argv):
+    try:
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip()
 
 
 def macos_build() -> str:
     override = os.environ.get("GLANCE_MACOS_BUILD")
     if override:
         return override
+    return _command_output(["/usr/bin/sw_vers", "-buildVersion"]) or "unknown"
+
+
+def hardware_model() -> str:
+    override = os.environ.get("GLANCE_HW_MODEL")
+    if override:
+        return override
+    return _command_output(["/usr/sbin/sysctl", "-n", "hw.model"]) or "unknown"
+
+
+def _resolution(text):
+    match = re.search(r"(\d+)\s*x\s*(\d+)", text or "")
+    if not match:
+        return None, None
+    return int(match.group(1)), int(match.group(2))
+
+
+def detected_display():
+    text = _command_output(["/usr/sbin/system_profiler", "-json", "SPDisplaysDataType"])
+    if not text:
+        raise CalibrationError("cannot read the display profile (system_profiler failed)")
     try:
-        return subprocess.run(
-            ["/usr/bin/sw_vers", "-buildVersion"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=True,
-        ).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        return "unknown"
+        data = json.loads(text)
+    except ValueError as error:
+        raise CalibrationError(f"cannot read the display profile ({error})")
+    screens = []
+    for gpu in data.get("SPDisplaysDataType") or []:
+        for device in gpu.get("spdisplays_ndrvs") or []:
+            points = device.get("_spdisplays_resolution") or device.get(
+                "spdisplays_resolution"
+            ) or ""
+            pixels = device.get("_spdisplays_pixels") or ""
+            point_width, point_height = _resolution(points)
+            pixel_width, pixel_height = _resolution(pixels)
+            width = point_width or pixel_width
+            height = point_height or pixel_height
+            if width is None or height is None:
+                continue
+            scale = (
+                round(pixel_width / point_width, 3)
+                if point_width and pixel_width
+                else 1.0
+            )
+            screens.append(
+                {
+                    "name": str(device.get("_name") or "display"),
+                    "width": width,
+                    "height": height,
+                    "scale": scale,
+                    "main": device.get("spdisplays_main") == "spdisplays_yes",
+                }
+            )
+    if not screens:
+        raise CalibrationError("cannot read the display profile (no displays)")
+    return normalize_display({"screens": screens})
 
 
-def record_path(root: Path, build: str, tool: str) -> Path:
-    return root / "tools/vsession/calibration" / f"{build}-{tool[:16]}.json"
+def normalize_display(data):
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except ValueError as error:
+            raise CalibrationError(f"invalid display profile ({error})")
+    if not isinstance(data, dict):
+        raise CalibrationError("invalid display profile (expected an object)")
+    raw = data.get("screens")
+    if not isinstance(raw, list) or not raw:
+        raise CalibrationError("invalid display profile (screens must be a non-empty list)")
+    screens = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise CalibrationError("invalid display profile (screen must be an object)")
+        try:
+            screens.append(
+                {
+                    "name": str(item["name"]),
+                    "width": int(item["width"]),
+                    "height": int(item["height"]),
+                    "scale": round(float(item.get("scale", 1.0)), 3),
+                    "main": bool(item.get("main", False)),
+                }
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            raise CalibrationError(f"invalid display profile ({error})")
+    screens.sort(
+        key=lambda screen: (
+            screen["name"],
+            screen["width"],
+            screen["height"],
+            screen["main"],
+        )
+    )
+    return {"count": len(screens), "screens": screens}
+
+
+def tool_hashes(root: Path):
+    hashes = {}
+    for role, relative in TOOL_BINARIES.items():
+        path = root / relative
+        if not path.is_file():
+            raise CalibrationError(f"missing tool binary {relative}")
+        hashes[role] = _sha256(path)
+    return hashes
+
+
+def environment_key(root: Path, macos=None, hardware=None, display=None, protocol=None):
+    return {
+        "macos_build": macos or macos_build(),
+        "hardware": {"model": hardware or hardware_model()},
+        "display": normalize_display(display) if display is not None else detected_display(),
+        "tools": tool_hashes(root),
+        "protocol": PROTOCOL if protocol is None else int(protocol),
+    }
+
+
+def key_digest(key) -> str:
+    payload = json.dumps(key, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def record_path(root: Path, key) -> Path:
+    return (
+        root
+        / "tools/vsession/calibration"
+        / f"{key['macos_build']}-{key_digest(key)[:16]}.json"
+    )
+
+
+def _flatten(value, prefix=""):
+    if isinstance(value, dict):
+        for name in sorted(value):
+            yield from _flatten(value[name], f"{prefix}{name}.")
+    elif isinstance(value, list):
+        yield prefix.rstrip("."), json.dumps(value, sort_keys=True)
+    else:
+        yield prefix.rstrip("."), value
+
+
+def _short(value) -> str:
+    text = str(value)
+    return text if len(text) <= 18 else f"{text[:12]}..."
+
+
+def key_differences(expected, actual):
+    left = dict(_flatten(expected))
+    right = dict(_flatten(actual))
+    differences = []
+    for name in sorted(set(left) | set(right)):
+        if left.get(name) != right.get(name):
+            differences.append(
+                f"{name} {_short(left.get(name, 'missing'))} != "
+                f"{_short(right.get(name, 'missing'))}"
+            )
+    return differences
 
 
 def _read(path: Path) -> str:
@@ -344,44 +486,59 @@ def evidence_failures(results):
     if not visible.get("memory_passed"):
         failures.append("settings_visible_memory")
     return failures
+
+
+def _add_key_arguments(parser):
+    parser.add_argument("--root", default=None)
+    parser.add_argument("--macos-build", default=None)
+    parser.add_argument("--hw-model", default=None)
+    parser.add_argument("--display-json", default=None)
+    parser.add_argument("--protocol", type=int, default=None)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", default=str(Path(__file__).resolve().parent.parent))
     sub = parser.add_subparsers(dest="command", required=True)
 
-    hash_parser = sub.add_parser("hash")
-    hash_parser.add_argument("--root", default=None)
+    key_parser = sub.add_parser("key")
+    _add_key_arguments(key_parser)
 
     check_parser = sub.add_parser("check")
-    check_parser.add_argument("--root", default=None)
-    check_parser.add_argument("--macos-build", default=None)
-    check_parser.add_argument("--tool-hash", default=None)
+    _add_key_arguments(check_parser)
+    # The live app is reported beside the recorded provenance; it is never a key.
     check_parser.add_argument("--app-commit", default=None)
     check_parser.add_argument("--app-code-sha256", default=None)
 
     write_parser = sub.add_parser("write")
-    write_parser.add_argument("--root", default=None)
+    _add_key_arguments(write_parser)
     write_parser.add_argument("--run-dir", default=None)
-    write_parser.add_argument("--macos-build", default=None)
-    write_parser.add_argument("--tool-hash", default=None)
     write_parser.add_argument("--app-commit", required=True)
     write_parser.add_argument("--app-code-sha256", required=True)
     write_parser.add_argument("--ab-evidence", default=None)
 
     args = parser.parse_args()
     root = Path(args.root or parser.get_default("root")).resolve()
-    if args.command == "hash":
-        print(tool_hash(root))
+    try:
+        key = environment_key(
+            root,
+            args.macos_build,
+            args.hw_model,
+            args.display_json,
+            args.protocol,
+        )
+    except CalibrationError as error:
+        print(f"calibration required: {error}", file=sys.stderr)
+        return 1
+    if args.command == "key":
+        print(json.dumps({"key": key, "key_id": key_digest(key)}, indent=2, sort_keys=True))
         return 0
-    build = args.macos_build or macos_build()
-    tool = args.tool_hash or tool_hash(root)
     if args.command == "check":
-        return check(root, build, tool, args.app_commit, args.app_code_sha256)
+        return check(root, key, args.app_commit, args.app_code_sha256)
     if args.command == "write":
         return write(
             root,
-            build,
-            tool,
+            key,
             args.run_dir,
             args.app_commit,
             args.app_code_sha256,
@@ -390,11 +547,43 @@ def main() -> int:
     return 2
 
 
-def check(root, build, tool, app_commit, app_code):
-    path = record_path(root, build, tool)
-    if not path.is_file():
+def _missing_record(root, key, path):
+    candidates = []
+    legacy = []
+    calibration = root / "tools/vsession/calibration"
+    for candidate in sorted(calibration.glob("*.json")):
+        try:
+            record = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if record.get("schema") == SCHEMA and isinstance(record.get("key"), dict):
+            candidates.append(record)
+        elif record.get("macos_build") == key["macos_build"]:
+            legacy.append(candidate.name)
+    if candidates:
+        differences = key_differences(key, candidates[0]["key"])
+        detail = "; ".join(differences[:4]) or "record key mismatch"
+        print(f"calibration required: key changed: {detail}", file=sys.stderr)
+    elif legacy:
+        print(
+            f"calibration required: record {legacy[0]} is app-bound and predates the "
+            f"environment-bound key",
+            file=sys.stderr,
+        )
+    else:
         print(f"calibration required: no record {path.relative_to(root)}", file=sys.stderr)
-        return 1
+    print(
+        "calibration required: re-record with "
+        "scripts/vsession-away-bundle.sh --user-approved-away <token>",
+        file=sys.stderr,
+    )
+    return 1
+
+
+def check(root, key, live_commit=None, live_code=None):
+    path = record_path(root, key)
+    if not path.is_file():
+        return _missing_record(root, key, path)
     try:
         record = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
@@ -403,18 +592,17 @@ def check(root, build, tool, app_commit, app_code):
     if record.get("schema") != SCHEMA:
         print("calibration required: record schema mismatch", file=sys.stderr)
         return 1
-    if record.get("macos_build") != build:
-        print(f"calibration required: macOS build {record.get('macos_build')} != {build}", file=sys.stderr)
+    if record.get("key") != key:
+        differences = key_differences(key, record.get("key") or {})
+        detail = "; ".join(differences[:4]) or "record key mismatch"
+        print(f"calibration required: key changed: {detail}", file=sys.stderr)
         return 1
-    if record.get("tool_hash") != tool:
-        print("calibration required: tool hash changed since calibration", file=sys.stderr)
+    if record.get("key_id") != key_digest(record["key"]):
+        print("calibration required: record key digest mismatch", file=sys.stderr)
         return 1
-    app = record.get("app") or {}
-    if app_commit is not None and app.get("commit") != app_commit:
-        print("calibration required: app commit changed since calibration", file=sys.stderr)
-        return 1
-    if app_code is not None and app.get("executable_sha256") != app_code:
-        print("calibration required: app executable code hash changed since calibration", file=sys.stderr)
+    provenance = record.get("provenance") or {}
+    if not provenance.get("app_commit") or not provenance.get("app_code_sha256"):
+        print("calibration required: record has no app provenance", file=sys.stderr)
         return 1
     evidence = record.get("evidence") or []
     if not evidence:
@@ -447,16 +635,32 @@ def check(root, build, tool, app_commit, app_code):
             print(f"calibration required: evidence {name} results changed", file=sys.stderr)
             return 1
     visible_memory = record.get("visible_memory") or {}
+    app = {
+        "app_commit": provenance["app_commit"],
+        "app_code_sha256": provenance["app_code_sha256"],
+    }
     if visible_memory.get("app") != app:
         print("calibration required: visible memory app identity mismatch", file=sys.stderr)
         return 1
     if not visible_memory.get("passed"):
         print("calibration required: visible memory did not pass", file=sys.stderr)
         return 1
+    digest = key_digest(key)
     print(
-        f"calibration OK macos_build={build} tool_hash={tool[:16]} "
-        f"app={app.get('commit', '?')[:12]} code={app.get('executable_sha256', '?')[:12]}"
+        f"calibration OK macos_build={key['macos_build']} key={digest[:16]} "
+        f"protocol={key['protocol']} hw={key['hardware']['model']} "
+        f"displays={key['display']['count']}"
     )
+    print(
+        f"calibration provenance app_commit={app['app_commit'][:12]} "
+        f"app_code_sha256={app['app_code_sha256'][:12]} "
+        f"created_at={record.get('created_at', '?')}"
+    )
+    if live_commit is not None or live_code is not None:
+        print(
+            f"calibration live app app_commit={(live_commit or '?')[:12]} "
+            f"app_code_sha256={(live_code or '?')[:12]} (provenance only; not a key)"
+        )
     visible = (record.get("settings") or {}).get("visible") or {}
     for failure in visible.get("failures") or []:
         if failure.startswith(("target3 ", "target5 ")):
@@ -464,7 +668,7 @@ def check(root, build, tool, app_commit, app_code):
     return 0
 
 
-def write(root, build, tool, run_dir, app_commit, code_sha, ab_path):
+def write(root, key, run_dir, app_commit, code_sha, ab_path):
     if not run_dir:
         print("calibration write refused: --run-dir with this run's evidence is required", file=sys.stderr)
         return 1
@@ -479,7 +683,7 @@ def write(root, build, tool, run_dir, app_commit, code_sha, ab_path):
     if failures:
         print(f"calibration write refused: failed evidence {failures}", file=sys.stderr)
         return 1
-    path = record_path(root, build, tool)
+    path = record_path(root, key)
     evidence_dir = path.with_suffix(".d")
     if evidence_dir.exists():
         shutil.rmtree(evidence_dir)
@@ -506,20 +710,23 @@ def write(root, build, tool, run_dir, app_commit, code_sha, ab_path):
     )
     if ab and ab.get("passed"):
         timing_certified = True
+    app = {"app_commit": app_commit, "app_code_sha256": code_sha}
     record = {
         "schema": SCHEMA,
-        "macos_build": build,
-        "tool_hash": tool,
-        "tool_hash_short": tool[:16],
+        "key": key,
+        "key_id": key_digest(key),
         "created_at": datetime.now(timezone.utc).isoformat(),
-        "app": {"commit": app_commit, "executable_sha256": code_sha},
+        "provenance": {
+            **app,
+            "recorded_by": "scripts/vsession-away-bundle.sh",
+        },
         "evidence": evidence,
         "results": results,
         "settings": results["settings_compare"],
         "timing_certified": timing_certified,
         "visible_memory": {
             "passed": bool(visible.get("memory_passed")),
-            "app": {"commit": app_commit, "executable_sha256": code_sha},
+            "app": app,
             "open_mb": visible.get("open_mb"),
             "after_mb": visible.get("after_mb"),
             "source": "settings-visible.log",
