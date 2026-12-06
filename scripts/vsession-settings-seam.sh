@@ -4,13 +4,13 @@
 # after every step. Dev/test builds only; the app must have the `harness` feature compiled in.
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-APP=${GLANCE_HARNESS_APP:-}
-FAULT=${GLANCE_HARNESS_FAULT:-}
+APP=${VSESSION_HARNESS_APP:-}
+FAULT=${VSESSION_HARNESS_FAULT:-}
 V=${VSESSION_CTL:-"$ROOT/tools/vsession/build/vsessionctl"}
 PY=${PYTHON:-python3}
-SOCK=${GLANCE_HARNESS_SOCKET:-"/tmp/opencode/glance-harness-$$.sock"}
-OUT=${GLANCE_HARNESS_OUT:-"/tmp/opencode/glance-harness-$$.log"}
-ID=${GLANCE_HARNESS_ID:-gate-settings-seam}
+SOCK=${VSESSION_HARNESS_SOCKET:-"/tmp/opencode/glance-harness-$$.sock"}
+OUT=${VSESSION_HARNESS_OUT:-"/tmp/opencode/glance-harness-$$.log"}
+ID=${VSESSION_HARNESS_ID:-gate-settings-seam}
 
 if [ -z "$APP" ]; then
     APP_NAME="Glance Harness"

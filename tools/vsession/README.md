@@ -59,7 +59,7 @@ off by default and `scripts/bundle-macos.sh --harness` is refused with `--produc
 scripts/vsession-settings-seam.sh
 
 # Red proof: the deliberate fault drops a row from the snapshot; the run fails naming it.
-GLANCE_HARNESS_FAULT=drop-row:card-timing scripts/vsession-settings-seam.sh
+VSESSION_HARNESS_FAULT=drop-row:card-timing scripts/vsession-settings-seam.sh
 ```
 
 The client is `scripts/vsession-harness.py`; the messages and the one invariant check live in
