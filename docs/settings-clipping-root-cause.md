@@ -120,6 +120,37 @@ The other hypotheses do not fire in these runs:
 - `scripts/vsession-mac-gate.sh` runs the minimal seeded explorer. The measured cost of the
   deletion is recorded in the ticket's report and the ledger (`REG-T106-1`).
 
+## First switch after #106 (#146)
+
+The deletion moved two costs onto the first Media click. Profile on the #106 tree (hidden tier,
+2026-12-06/07), from the switch trace plus a 1 ms `sample` of the main thread:
+
+| Phase | Cost | Where |
+|---|---|---|
+| Pane layout | 2.6–10.9 ms | `ensure_page` called `sync_page_frames` before the new scroll was in `ui.scrolls`, so a pane built after show kept a 0×0 frame. The first click's `attach_page` set the pane rect for the first time and laid the page out inside the handler. |
+| Glyph raster | 11–18 ms | The first unhide made Core Animation draw the page inside the switch commit: `CA::Layer::display_if_needed` → `NSViewBackingLayer display` → `_NSViewDrawRect` → `CABackingStoreUpdate_` → `CGGlyphBuilderLockBitmaps` (sampled). |
+| Click dispatch + selection | 1–3 ms | `NSApplication.sendEvent` to `selectionDidChange`. |
+| Row/focus/snapshot/geometry | ~0.5–1 ms | `select_row`, `install_focus_chain`, `apply_snapshot_for_pane`, `log_geometry`. |
+| AppKit send wrap | 2–4 ms |  |
+
+The merge runs measured 26/27 ms visible (commit 13, handler 10); the #106 archive spans
+22–28 ms visible. The fix has two parts, both in the page's own build turn:
+
+- apply the pane rect to the new scroll before it lays out (and leave an already-correct frame
+  alone; setting an identical frame still re-runs the scroll view's document layout);
+- rasterise the page's visible rect once into an offscreen bitmap
+  (`bitmapImageRepForCachingDisplayInRect` + `cacheDisplayInRect`), so the first unhide finds
+  the glyph caches warm. It is one synchronous step, bounded by the viewport, with no state, no
+  copied frame, no hidden arranged subviews and no deferred selector.
+
+The typed seam makes the first part an invariant: every laid-out page reports its scroll frame
+and must fill the pane rect (`SettingsPageGeometry::scroll`, protocol v4), so a pane left at
+0×0 for the click is a violation, not just a slow switch. Hidden gate, 3 clean runs on the
+merged build: first switch 7/13/6 ms visible, commit 4/9/3 ms, 0/0/1 dropped frames; open
+118/121/118 ms. Before: 26/27 ms and 130/131 ms. Preview measured 20/2, 20/4 and 14/2
+(ceiling 18/3), the same intermittent shape as #106's 22/6 and 12/3; #146 does not touch the
+Preview path.
+
 ## Evidence
 
 Durable copies are in `evidence-archive/r105-clipping-repro/`:

@@ -35,6 +35,7 @@ fn general_page() -> SettingsPageGeometry {
     SettingsPageGeometry {
         tab: SettingsTab::General,
         laid_out: true,
+        scroll: Rect::new(24.0, 16.0, 450.0, 444.0),
         document: Rect::new(0.0, 0.0, 450.0, 559.0),
         content_height: 559.0,
         clip_height: 444.0,
@@ -241,6 +242,37 @@ fn an_inactive_page_is_checked_for_its_roster_only() {
     assert_eq!(check(&geometry).summary(), "page-header:missing");
 }
 
+// REG-T146-1: see docs/regressions.md
+/// A page built after show is laid out in its own build turn. If its scroll never received the
+/// pane rect at install it stays zero-sized, and the first switch lays the whole page out on the
+/// click (the hidden tier measures that as handler time), so a laid-out page that is not the
+/// active one must already fill the same pane rectangle as the visible page.
+#[test]
+fn a_laid_out_inactive_page_must_fill_the_pane_rect() {
+    let mut inactive = general_page();
+    inactive.tab = SettingsTab::MediaAndCalendar;
+    inactive.scroll = Rect::new(0.0, 0.0, 0.0, 0.0);
+    let mut geometry = geometry();
+    geometry.pages.push(inactive);
+    let verdict = check(&geometry);
+    assert_eq!(verdict.summary(), "scroll-frame");
+    assert_eq!(verdict.violations[0].tab, SettingsTab::MediaAndCalendar);
+    let detail = &verdict.violations[0].detail;
+    assert!(
+        detail.contains("scroll=0.0,0.0 0.0x0.0"),
+        "detail names the measured scroll: {detail}"
+    );
+    assert!(
+        detail.contains("expected=24.0,16.0 450.0x444.0"),
+        "detail names the pane rect: {detail}"
+    );
+    geometry.pages[1].scroll = Rect::new(24.0, 16.0, 450.0, 444.0);
+    assert!(
+        check(&geometry).is_ok(),
+        "a built page at the pane rect is the one-owner shape"
+    );
+}
+
 #[test]
 fn the_trace_record_carries_every_audit_field() {
     let mut geometry = geometry();
@@ -272,6 +304,7 @@ fn the_trace_record_carries_every_audit_field() {
     for expected in [
         "general",
         "laid_out=true",
+        "scroll=24.0,16.0 450.0x444.0",
         "doc=450.0x559.0",
         "content_h=559.0",
         "clip_h=444.0",

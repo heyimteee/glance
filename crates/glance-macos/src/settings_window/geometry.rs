@@ -75,6 +75,7 @@ pub fn snapshot(ui: &Ui) -> Option<SettingsGeometry> {
             // A page is laid out in full by `ensure_page` before it is stored, so a built page
             // is always laid out.
             laid_out: true,
+            scroll: rect(scroll.frame()),
             document: rect(document.frame()),
             content_height,
             clip_height: scroll.contentView().frame().size.height as f32,
