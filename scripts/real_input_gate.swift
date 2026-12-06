@@ -1250,9 +1250,9 @@ for run in 0..<runs {
     if popupOK { passPopup += 1 }
     hashBefore = hashAfterPopup
 
-    // The motion controls sit at the bottom of the General page and are clipped at this
-    // window height; at y=66 the click landed on the page edge and no action was sent.
-    // Scroll them into view and re-read the live rects before clicking.
+    // The motion controls sat at the bottom of the General page and were clipped at the old
+    // 500 pt default; a smaller window can still clip them. Scroll them into view and re-read
+    // the live rects before clicking.
     var speedTargets = parseTargets(read(targetsPath))
     for _ in 0..<3 {
         guard let rect = speedTargets.controls["motion-speed"], rect.minY < 140 else { break }
