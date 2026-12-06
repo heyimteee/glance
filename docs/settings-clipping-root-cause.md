@@ -145,9 +145,11 @@ The merge runs measured 26/27 ms visible (commit 13, handler 10); the #106 archi
 
 The typed seam makes the first part an invariant: every laid-out page reports its scroll frame
 and must fill the pane rect (`SettingsPageGeometry::scroll`, protocol v4), so a pane left at
-0×0 for the click is a violation, not just a slow switch. Hidden gate, 3 clean runs: first
-switch 13/14/14 ms visible, commit 9/10/10 ms, 0 dropped frames; open 113/121/123 ms. Before:
-26/27 ms and 130/131 ms. Preview stayed inside its historical spread (16–23 ms, 3–5 gaps).
+0×0 for the click is a violation, not just a slow switch. Hidden gate, 3 clean runs on the
+merged build: first switch 7/13/6 ms visible, commit 4/9/3 ms, 0/0/1 dropped frames; open
+118/121/118 ms. Before: 26/27 ms and 130/131 ms. Preview measured 20/2, 20/4 and 14/2
+(ceiling 18/3), the same intermittent shape as #106's 22/6 and 12/3; #146 does not touch the
+Preview path.
 
 ## Evidence
 
