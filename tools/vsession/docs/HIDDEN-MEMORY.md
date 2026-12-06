@@ -60,12 +60,13 @@ The gate's own load classifier records `sustained_busy` and exits 75 rather than
 ### The audit's quoted pair (different runs, treated as an indicator)
 
 Audit finding 10-F4 quoted +18.16 MB open and +21.37 MB closed. Those numbers come from two
-different evidence files, not one paired run:
+different evidence files, not one paired run. Both were committed at `c9d1ea5` and moved out of
+the tree by #142; restore them with `git show` (`docs/evidence.md`):
 
 | Source | baseline | open | close10 |
 |---|---:|---:|---:|
-| hidden `tools/vsession/evidence/v133-release/gate.log` | 25.20 | 46.00 | 44.78 |
-| visible `docs/gate-ca-final.txt` | 12.41 | 27.84 | 23.41 |
+| hidden `git show c9d1ea5:tools/vsession/evidence/v133-release/gate.log` | 25.20 | 46.00 | 44.78 |
+| visible `git show c9d1ea5:docs/gate-ca-final.txt` | 12.41 | 27.84 | 23.41 |
 | **difference** | +12.79 | **+18.16** | **+21.37** |
 
 The hidden log and the visible log are from different days and app builds. The arithmetic is
@@ -75,8 +76,9 @@ real, but it is not a same-build pair; do not cite it as a certified overhead.
 
 Three away bundles on 2026-12-05 (17:32, 17:55, 18:19) ran the hidden and visible Settings gates
 on the same app executable (SHA-256 `ec5f2580…c5ebc`, build of 2026-12-05 05:49). The raw logs
-are the away runs' `settings-hidden/gate.log` and `settings-visible.log` on the reference Mac;
-the numbers below are what `vsession-memory-overhead.py` reports for each pair.
+were copied from the away runs to `~/dev/glance-v13/109-evidence/v133-pair-{1,2,3}-{hidden,visible}.log`
+on the reference Mac; the numbers below are what `vsession-memory-overhead.py` reports for each
+pair.
 
 | Pair | visible open | hidden open | open offset | visible close10 | hidden close10 | closed offset |
 |---|---:|---:|---:|---:|---:|---:|
