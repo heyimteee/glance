@@ -169,6 +169,10 @@ other-app activation and `other_front` tie comparison. Every ledger row carries 
 Right-click/context menus (Settings/notch have no handler; the Shelf popup is real-tier), text
 input/IME (no editable surface), and drag/drop are routed to the real tier (`TIERS.md`). The
 visible oracle, real-cursor calibration and hidden-vs-visible perf/memory run only in the away
-bundle; `--final` release certification requires it. The hidden gate, scroll, Shelf ⌘V and
+bundle; `--final` release certification requires the visible record. Hidden Settings memory is
+measured every hidden run and reported as **deferred**, never as a pass: the hidden gate keeps
+every `target7` line in `memory_deferred`, the comparison reports the offset with
+`certified=false`, and only the visible calibration log certifies memory (ADR 0006 section 5;
+method and paired measurements in `docs/HIDDEN-MEMORY.md`). The hidden gate, scroll, Shelf ⌘V and
 100-run/10-chain soaks are certified now; the visible reference remains required before the
 visible tier is trusted.
