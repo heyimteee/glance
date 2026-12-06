@@ -68,8 +68,11 @@ instrumentation (removed before the commit) on a failing cold open:
 window's content layout guide, so while the window is mid-fit at 115 pt it solves to 59 pt tall.
 The pane scroll is frame-based, so `show()`'s 720×500 pin re-solves the placeholder but only
 grows the pane scroll by the detail's own delta. The 159 pt band is exactly the content/window
-lag (274 − 115), and the copy is never re-derived; a copy taken at a later fit phase leaves the
-smaller 27 pt band (`24,43 450×417`) recorded in #91's field logs.
+lag (274 − 115), and the copy is never re-derived. The product already names this drift at the
+`show()` pin ("the staged pane/layout work can leave the window at the content view's fitting
+height"); the pin is simply too late for the pane copy. The same copy path also produced the
+smaller 27 pt band from #91's field logs (`24,43 450×417`): the band is the residual lag at the
+copy, and its size varies with the fit phase.
 
 One-variable probes on the same build:
 

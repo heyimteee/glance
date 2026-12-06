@@ -31,7 +31,7 @@ SEQUENCE=${VSESSION_REPRO_SEQUENCE:-mixed}
 MAX_DELAY=${VSESSION_REPRO_MAX_DELAY_MS:-250}
 SOCK=${VSESSION_REPRO_SOCKET:-"/tmp/opencode/glance-clipping-$$.sock"}
 OUT=${VSESSION_REPRO_OUT:-"/tmp/opencode/glance-clipping-$$.log"}
-ID=${VSESSION_REPRO_ID:-clipping-repro-$SEED}
+ID=${VSESSION_REPRO_ID:-clipping-repro-$SEED-$$}
 
 if [ -z "$APP" ]; then
     APP_NAME="Glance Clipping Repro"
