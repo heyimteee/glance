@@ -1412,8 +1412,9 @@ impl NotchMachine {
     }
 
     /// Settings "Preview": reveal the notch now, then collapse from a one-shot timer. A user
-    /// hover/toggle or Settings close cancels the timer, so a preview can never collapse a
-    /// notch the user has taken over.
+    /// hover/toggle cancels the timer, so a preview can never collapse a notch the user has
+    /// taken over; closing Settings ends the preview early through the ordinary collapse path
+    /// in `on_settings_closed`, so the deadline never outlives the reveal.
     fn on_preview(&mut self, duration_ms: u32) -> Effects<PlatformCommand> {
         if self.display_suspended {
             return Effects::none();
@@ -1924,6 +1925,12 @@ impl NotchMachine {
         // The notch could not be interacted with while Settings was frontmost, so a fence set
         // by Preview or "Park now" inside Settings is stale: the next deliberate hover opens.
         self.dismissed = false;
+        // A running preview's one-shot deadline is the only record that the reveal was
+        // temporary. Closing Settings drops that deadline, so end the reveal through the
+        // ordinary collapse path; otherwise the notch stays ExpandedNotch with no deadline at
+        // all (03-F2). A real hold (drag, share sheet) still owns the notch and keeps the
+        // usual user rules.
+        let preview_was_running = self.pending_preview.is_some();
         let mut effects = self.cancel_preview();
         effects.extend(self.park_prewarmed_surface());
         if !self.display_suspended {
@@ -1934,6 +1941,14 @@ impl NotchMachine {
                     self.compact_pill_focus_rect(),
                 ));
             }
+        }
+        if preview_was_running
+            && self.phase == NotchPhase::ExpandedNotch
+            && !self.hovered
+            && !self.drop.is_active()
+            && !self.is_close_fenced()
+        {
+            effects.extend(self.collapse_from_expanded());
         }
         // The open canceled the deep-dormant deadline. Re-arm it from the same quiet state so
         // the notch keeps its ordinary cache-trimming schedule after Settings closes.
