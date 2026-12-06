@@ -21,7 +21,8 @@
 //! the live control inventory.
 
 // REG-056, REG-061, REG-063, REG-064, REG-065, REG-066, REG-068, REG-077, REG-103, REG-154,
-// REG-T147-1, REG-T147-2, REG-T147-3, REG-T147-4, REG-T148-1, REG-T148-3: see docs/regressions.md
+// REG-T147-1, REG-T147-2, REG-T147-3, REG-T147-4, REG-T148-1, REG-T148-3, REG-T149-1,
+// REG-T149-2, REG-T149-3: see docs/regressions.md
 #[cfg(target_os = "macos")]
 fn main() {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,7 +31,7 @@ fn main() {
     use glance_core::calendar::CalendarAuthStatus;
     use glance_core::config::AppConfig;
     use glance_core::display::{DisplayGeometry, Rect};
-    use glance_core::focus::FrontmostApp;
+    use glance_core::focus::{ActivationTrace, FrontmostApp};
     use glance_core::hidden_gate::{
         HiddenBand, HiddenGate, HiddenGatePhase, HiddenGateReport, HiddenGateSnapshot,
         OnScreenWindow,
@@ -44,6 +45,7 @@ fn main() {
     use glance_macos::settings_window::{self, SettingsRequest};
     use objc2::MainThreadMarker;
     use objc2::rc::Retained;
+    use objc2::runtime::{NSObjectProtocol, ProtocolObject};
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventMask, NSEventModifierFlags,
         NSEventType, NSUserInterfaceItemIdentification, NSView, NSWindow, NSWindowStyleMask,
@@ -1053,6 +1055,48 @@ fn main() {
         capture_focus_snapshot()
     }
 
+    /// Every session activation, for the whole run. The before/after snapshots cannot see a run
+    /// that activates the test process and deactivates before it ends (#149).
+    static ACTIVATION: Mutex<ActivationTrace> = Mutex::new(ActivationTrace::new());
+
+    /// The real WindowServer frontmost app, not the virtual session's focus model.
+    ///
+    /// The virtual-session dylib can make AppKit believe the test process is active while the
+    /// user's front app never moves (#148). The activation guard must judge the user-visible
+    /// truth, so an activation notification is only evidence when this process is really
+    /// frontmost.
+    fn real_frontmost_is_test() -> bool {
+        let self_pid = i32::try_from(std::process::id()).unwrap_or(i32::MAX);
+        NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .is_some_and(|app| app.processIdentifier() == self_pid)
+    }
+
+    fn watch_activation() -> Retained<ProtocolObject<dyn NSObjectProtocol>> {
+        let block = block2::RcBlock::new(
+            |_notification: std::ptr::NonNull<objc2_foundation::NSNotification>| {
+                if let Ok(mut trace) = ACTIVATION.lock() {
+                    trace.observe(real_frontmost_is_test());
+                }
+            },
+        );
+        // SAFETY: The notification name is a framework constant; the center copies the block and
+        // returns an observer token kept alive for the whole run.
+        unsafe {
+            objc2_foundation::NSNotificationCenter::defaultCenter()
+                .addObserverForName_object_queue_usingBlock(
+                    Some(objc2_app_kit::NSApplicationDidBecomeActiveNotification),
+                    None,
+                    Some(&objc2_foundation::NSOperationQueue::mainQueue()),
+                    &block,
+                )
+        }
+    }
+
+    fn activation_trace() -> ActivationTrace {
+        *ACTIVATION.lock().expect("activation trace lock")
+    }
+
     let args: Vec<String> = std::env::args().collect();
     let scenario = args
         .iter()
@@ -1110,7 +1154,19 @@ fn main() {
         hidden_gate_start(band);
     }
 
+    // Registered before the baseline so an activation during startup or the hidden gate is
+    // evidence, not a gap between the endpoint snapshots. The observer filters by the real
+    // WindowServer frontmost app, so the virtual session's activation cannot trip it.
+    let _activation_token = watch_activation();
+    let self_pid = i32::try_from(std::process::id()).unwrap_or(i32::MAX);
     let before = observe_focus_guard();
+    assert!(
+        before
+            .frontmost_app
+            .as_ref()
+            .is_none_or(|app| app.pid() != self_pid),
+        "the interaction harness must start with another app frontmost: {before:?}"
+    );
     // REG-T104-3: see docs/regressions.md
     // `--scenario all` (and a bare run) executes every deterministic off-screen scenario in its
     // own process. `pixels` and `sidebar-live` move the window onto the real display and capture
@@ -1267,38 +1323,60 @@ fn main() {
         }
         "preview" => {
             let (_sink, _config) = open(SettingsTab::General);
-            let (running, _, runs) = settings_window::qa_preview_state().expect("preview state");
-            assert!(!running && runs == 0, "Preview starts idle");
+            let state = settings_window::qa_preview_state().expect("preview state");
+            assert!(!state.running && state.runs == 0, "Preview starts idle");
             click_control("motion-preview");
-            spin(0.1);
-            let (running, progress, runs) =
-                settings_window::qa_preview_state().expect("preview state");
-            eprintln!("preview after click: running={running} progress={progress:.3} runs={runs}");
-            assert!(running, "Preview must start the animation");
-            assert!(
-                progress > 0.0,
-                "the swatch must be moving, progress={progress}"
+            let state = settings_window::qa_preview_state().expect("preview state");
+            eprintln!(
+                "preview after click: running={} progress={:.3} runs={}",
+                state.running, state.progress, state.runs
             );
-            assert_eq!(runs, 1, "one Preview run");
-            spin(0.7);
-            let (running, progress, runs) =
-                settings_window::qa_preview_state().expect("preview state");
-            assert!(!running, "the 0.6 s preview must finish");
-            assert_eq!(progress, 0.0, "the swatch returns to compact");
-            assert_eq!(runs, 1);
+            assert!(state.running, "Preview must start the animation");
+            assert!(
+                state.progress > 0.0 && state.progress < 1.0,
+                "the swatch must be partway through the preview, got progress={}",
+                state.progress
+            );
+            assert_eq!(state.runs, 1, "one Preview run");
+            let first = state.progress;
+            spin(0.1);
+            let state = settings_window::qa_preview_state().expect("preview state");
+            assert!(
+                state.progress > first && state.progress < 1.0,
+                "the swatch must advance across samples, got {first:.3} -> {:.3}",
+                state.progress
+            );
+            spin(0.55);
+            let state = settings_window::qa_preview_state().expect("preview state");
+            assert!(!state.running, "the 0.6 s preview must finish");
+            assert_eq!(state.progress, 0.0, "the swatch returns to compact");
+            assert_eq!(state.runs, 1);
 
             // Snappy is twice as fast: the same preview completes within 0.3 s.
             click_control_at("motion-speed", 5.0 / 6.0);
             spin(0.1);
             click_control("motion-preview");
+            let state = settings_window::qa_preview_state().expect("preview state");
+            assert!(state.running, "Snappy preview must start");
+            assert!(
+                state.progress > 0.0 && state.progress < 1.0,
+                "the Snappy swatch must be moving: {state:?}"
+            );
+            assert_eq!(state.runs, 2);
+            let first = state.progress;
             spin(0.08);
-            let (snappy_running, _, snappy_runs) =
-                settings_window::qa_preview_state().expect("preview state");
-            assert!(snappy_running, "Snappy preview must start");
-            assert_eq!(snappy_runs, 2);
-            spin(0.3);
-            let (running, _, _) = settings_window::qa_preview_state().expect("preview state");
-            assert!(!running, "the Snappy preview must finish within 0.3 s");
+            let state = settings_window::qa_preview_state().expect("preview state");
+            assert!(
+                state.progress > first && state.progress < 1.0,
+                "the Snappy swatch must advance: {first:.3} -> {:.3}",
+                state.progress
+            );
+            spin(0.25);
+            let state = settings_window::qa_preview_state().expect("preview state");
+            assert!(
+                !state.running,
+                "the Snappy preview must finish within 0.3 s"
+            );
             close();
         }
         "hover" => {
@@ -1496,10 +1574,15 @@ fn main() {
             assert!((config(&sink).motion_speed.get() - 2.0).abs() < 1e-6);
             click_control("motion-preview");
             exercised.push("motion-preview");
+            let preview = settings_window::qa_preview_state().expect("preview state");
+            assert!(
+                preview.running
+                    && preview.progress > 0.0
+                    && preview.progress < 1.0
+                    && preview.runs == 1,
+                "the Preview click must start a moving swatch: {preview:?}"
+            );
             spin(0.08);
-            let (running, progress, runs) =
-                settings_window::qa_preview_state().expect("preview state");
-            assert!(running && progress > 0.0 && runs == 1);
             spin(0.35);
 
             // General: Privacy & System.
@@ -2091,8 +2174,11 @@ fn main() {
             eprintln!("LIVE_SIDEBAR_OK passes={passes} dark_rounds=20 light_rounds=3");
             close();
         }
+        // REG-T149-2: see docs/regressions.md. Every stop must be an AppKit-accepted first
+        // responder, not merely a link in the key-view graph.
         "keyboard" => {
             let (_sink, _config) = open(SettingsTab::General);
+            focus_window_for_keyboard();
             for (pane, expected) in [
                 (
                     0usize,
@@ -2112,7 +2198,6 @@ fn main() {
                 (2, vec!["refresh-memory", "trim-park"]),
             ] {
                 click_sidebar(pane);
-                settings_window::qa_focus_sidebar_table();
                 let seen = settings_window::qa_walk_key_loop();
                 eprintln!("KEYBOARD pane={pane} seen={seen:?}");
                 for id in expected {
@@ -2137,16 +2222,30 @@ fn main() {
     }
     let after = observe_focus_guard();
     let change = after.changed_from(&before);
+    if let Ok(mut trace) = ACTIVATION.lock() {
+        trace.observe(real_frontmost_is_test());
+    }
+    let activation = activation_trace();
     // The user may move their own pointer during a long run; the harness never moves it. The
     // strict whole-snapshot guard runs on a quiet host / in the release gate.
     let strict = std::env::var_os("GLANCE_SETTINGS_STRICT_FOCUS").is_some();
-    // A long run may span the user switching apps. The harness itself never activates Glance;
-    // the whole-snapshot equality (including the user's frontmost app and pointer) is the
-    // quiet-host gate contract.
+    // A long run may span the user switching apps, so the endpoint equality above stays a
+    // quiet-host contract. Real activation is different: the test process must never become the
+    // WindowServer's frontmost app, including between the endpoint snapshots. The hidden tier's
+    // virtual focus may make AppKit report active while the user's front app never moves, so
+    // only the real frontmost app is evidence here (#148/#149).
     assert!(
-        !change.active,
-        "the interaction harness must never activate Glance: before={before:?} after={after:?}"
+        !activation.ever_active(),
+        "the test process must never be the real frontmost app: {} active observations, \
+         before={before:?} after={after:?}",
+        activation.active_samples()
     );
+    if !hidden {
+        assert!(
+            !change.active,
+            "the interaction harness must never activate Glance: before={before:?} after={after:?}"
+        );
+    }
     if strict {
         assert!(
             change.unchanged(),

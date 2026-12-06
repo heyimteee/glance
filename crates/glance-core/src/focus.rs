@@ -97,6 +97,38 @@ impl FocusSnapshot {
     }
 }
 
+/// Records whether the test process was ever active during a harness run.
+///
+/// The before/after [`FocusSnapshot`] guard sees only the endpoints, so a run that activates the
+/// test process and deactivates it again looks clean (#149). The harness feeds every activation
+/// notification (and periodic sample) into one trace; any active sample fails the run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ActivationTrace {
+    active_samples: u64,
+}
+
+impl ActivationTrace {
+    pub const fn new() -> Self {
+        Self { active_samples: 0 }
+    }
+
+    /// Records one observation. An active observation is sticky: ending inactive does not clear
+    /// the evidence.
+    pub const fn observe(&mut self, app_active: bool) {
+        if app_active {
+            self.active_samples += 1;
+        }
+    }
+
+    pub const fn active_samples(&self) -> u64 {
+        self.active_samples
+    }
+
+    pub const fn ever_active(&self) -> bool {
+        self.active_samples > 0
+    }
+}
+
 /// Which parts of the focus evidence moved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FocusChange {

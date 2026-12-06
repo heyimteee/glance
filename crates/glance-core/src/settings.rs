@@ -845,6 +845,20 @@ pub fn motion_presentation(model: &SettingsModel, reduced: bool) -> MotionPresen
     }
 }
 
+/// Fraction of the Preview animation that has elapsed, in `[0, 1]`.
+///
+/// A missing, zero or non-finite duration is idle (`0.0`), never complete: a state reader must
+/// not mistake "no animation" for "the animation has reached its expanded pose".
+pub fn preview_progress(elapsed_secs: f64, duration_secs: f64) -> f64 {
+    if !duration_secs.is_finite() || duration_secs <= 0.0 {
+        return 0.0;
+    }
+    if !elapsed_secs.is_finite() || elapsed_secs < 0.0 {
+        return 0.0;
+    }
+    (elapsed_secs / duration_secs).clamp(0.0, 1.0)
+}
+
 /// Native Settings controller state: the pure model plus the only three one-shot timers the
 /// window may own. No thread, no implicit poll loop, and every timer is cancelled when the
 /// window closes or leaves the Memory pane.

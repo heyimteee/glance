@@ -12,6 +12,7 @@ use glance_core::machine::{NotchConfig, NotchPhase, NotchSession};
 use glance_core::platform::{
     FakePlatform, OverlayInputMode, PlatformCommand, PlatformEvent, TimerKind,
 };
+use glance_core::settings::preview_progress;
 
 fn macbook_display() -> DisplayGeometry {
     DisplayGeometry {
@@ -39,6 +40,41 @@ fn fire(session: &mut NotchSession<FakePlatform>, kind: TimerKind) {
     if let Some(event) = session.platform_mut().fire_timer(kind) {
         session.dispatch(event);
     }
+}
+
+// REG-T149-1: see docs/regressions.md
+#[test]
+fn preview_progress_advances_through_the_animation_instead_of_reporting_complete() {
+    // The old QA accessor returned 1.0 whenever a preview was running, so a "the swatch must be
+    // moving" assertion could never fail. A real progress value is strictly inside the
+    // animation while it runs and only reaches 1.0 at the end.
+    assert_eq!(preview_progress(0.0, 0.6), 0.0, "idle is zero");
+    let early = preview_progress(0.05, 0.6);
+    let later = preview_progress(0.10, 0.6);
+    assert!(
+        early > 0.0 && early < 1.0,
+        "an early sample is inside the animation, got {early}"
+    );
+    assert!(
+        later > early,
+        "progress must advance between samples, got {early} -> {later}"
+    );
+    assert!((preview_progress(0.30, 0.6) - 0.5).abs() < 1e-9);
+    assert_eq!(
+        preview_progress(0.60, 0.6),
+        1.0,
+        "the animation ends at one"
+    );
+    assert_eq!(
+        preview_progress(1.20, 0.6),
+        1.0,
+        "a late sample clamps instead of overshooting"
+    );
+    assert_eq!(
+        preview_progress(0.1, 0.0),
+        0.0,
+        "no duration means no animation, not a completed one"
+    );
 }
 
 // REG-193: see docs/regressions.md

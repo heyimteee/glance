@@ -50,7 +50,7 @@ use glance_core::platform::SettingsTab;
 use glance_core::settings::{
     APP_VERSION_LABEL, SettingsActionSink, SettingsLightSampler, SettingsSession,
     SettingsTelemetrySampler, TelemetryPlan, display_selection, memory_presentation,
-    motion_presentation, tab_from_index, tab_index,
+    motion_presentation, preview_progress, tab_from_index, tab_index,
 };
 use glance_core::telemetry::phase_label;
 
@@ -4677,6 +4677,15 @@ pub fn qa_apply_snapshot() {
 /// QA-only status tuple: open, ready, visible, pending timer, displayed MB, window number.
 pub type QaStatus = (bool, bool, bool, bool, Option<f64>, Option<u32>);
 
+/// QA-only Preview state: the running clock, its real progress and the completed run count.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PreviewState {
+    pub running: bool,
+    /// A fraction of the preview clock in `[0, 1]`, measured from the product's start instant.
+    pub progress: f64,
+    pub runs: u64,
+}
+
 /// QA-only: every live status flag, so lifecycle tests read the same atomics the host reads.
 /// QA-only: first-open state (open, key, app active, window number).
 /// QA-only: run a closure on the AppKit main queue (safe wrapper for harness code that cannot
@@ -4753,7 +4762,7 @@ pub fn qa_cold_preview_probe() -> bool {
     );
     qa_spin(0.1);
     let _captured = qa_capture_screen("preview-expanded.png");
-    qa_preview_state().is_some_and(|(running, _, runs)| running || runs > 0)
+    qa_preview_state().is_some_and(|state| state.running || state.runs > 0)
 }
 
 pub fn qa_cold_click_probe() -> (bool, bool) {
@@ -4897,13 +4906,27 @@ pub fn qa_timer_count() -> usize {
     })
 }
 
-/// QA-only: `(running, swatch progress, completed runs)` for the Preview animation.
-pub fn qa_preview_state() -> Option<(bool, f64, u64)> {
+/// QA-only: the Preview clock and its real progress.
+///
+/// `progress` is measured from the start instant the product used, never a constant: a running
+/// preview begins near zero and advances, and a settled one reads zero. The old accessor returned
+/// `1.0` for every running preview, so the scenario could not tell a moving swatch from a stuck
+/// clock (#149).
+pub fn qa_preview_state() -> Option<PreviewState> {
     let controller =
         WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()))?;
-    let running = controller.ivars().preview_started.get().is_some();
-    let progress = if running { 1.0 } else { 0.0 };
-    Some((running, progress, controller.ivars().preview_runs.get()))
+    let started = controller.ivars().preview_started.get();
+    let progress = started.map_or(0.0, |started| {
+        preview_progress(
+            started.elapsed().as_secs_f64(),
+            controller.ivars().preview_duration.get(),
+        )
+    });
+    Some(PreviewState {
+        running: started.is_some(),
+        progress,
+        runs: controller.ivars().preview_runs.get(),
+    })
 }
 
 pub fn qa_is_dark() -> bool {
@@ -4928,45 +4951,62 @@ pub fn qa_focus_sidebar_table() {
     }
 }
 
-/// QA-only: walk the explicit nextKeyView graph from the sidebar table (key status independent).
+/// QA-only: walk the live key loop and report every stop AppKit actually accepted as first
+/// responder.
+///
+/// Following `nextKeyView` links alone made the keyboard scenario list ids that AppKit may
+/// refuse to focus (#149, REG-068's claim). Each stop is now handed to
+/// `makeFirstResponder:`, and a refusal is recorded as `<id>!refused` so the scenario's id
+/// assertions fail with the refusal in the list. The sidebar table is the loop's start and end.
 pub fn qa_walk_key_loop() -> Vec<String> {
     let Some(controller) =
         WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()))
     else {
         return Vec::new();
     };
-    let table = {
+    let (window, table) = {
         let guard = controller.ivars().ui.borrow();
         let Some(ui) = guard.as_ref() else {
             return Vec::new();
         };
-        ui.table.clone()
+        (ui.window.clone(), ui.table.clone())
     };
-    let mut seen = Vec::new();
+    if !window.makeFirstResponder(Some(&table)) {
+        return Vec::new();
+    }
     // SAFETY: The table is live; nextKeyView is a normal AppKit query.
     let mut current = unsafe { table.nextKeyView() };
-    for _ in 0..24 {
+    let mut seen = Vec::new();
+    for _ in 0..32 {
         let Some(view) = current else {
             break;
         };
-        if std::ptr::eq(
-            Retained::as_ptr(&view) as *const NSView,
-            Retained::as_ptr(&table) as *const NSView,
-        ) {
-            seen.push(String::from("sidebar"));
-            // SAFETY: The table is live; nextKeyView is a normal AppKit query.
-            current = unsafe { table.nextKeyView() };
-            if seen.len() > 1 {
-                break;
-            }
-            continue;
-        }
         let id = view
             .identifier()
             .map(|id| id.to_string())
             .filter(|id| !id.is_empty());
-        if let Some(id) = id {
-            seen.push(id);
+        if std::ptr::eq(
+            Retained::as_ptr(&view) as *const NSView,
+            Retained::as_ptr(&table) as *const NSView,
+        ) {
+            if table.acceptsFirstResponder() && window.makeFirstResponder(Some(&table)) {
+                seen.push(String::from("sidebar"));
+            } else {
+                seen.push(String::from("sidebar!refused"));
+            }
+            break;
+        }
+        let accepted = view.acceptsFirstResponder() && window.makeFirstResponder(Some(&view));
+        let label = id.unwrap_or_else(|| {
+            AnyObject::class(&view)
+                .name()
+                .to_string_lossy()
+                .into_owned()
+        });
+        if accepted {
+            seen.push(label);
+        } else {
+            seen.push(format!("{label}!refused"));
         }
         // SAFETY: The view is live; nextKeyView is a normal AppKit query.
         current = unsafe { view.nextKeyView() };
