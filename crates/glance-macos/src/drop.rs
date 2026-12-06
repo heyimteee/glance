@@ -160,9 +160,10 @@ mod imp {
         cache().release_share_pending();
     }
 
-    /// Removes retained cache files that the persisted Shelf no longer references.
-    pub fn retain_cached_paths(paths: &[PathBuf]) {
-        cache().retain_only(paths);
+    /// Removes retained cache files that the persisted Shelf no longer references. Returns how
+    /// many files were removed.
+    pub fn retain_cached_paths(paths: &[PathBuf]) -> usize {
+        cache().retain_only(paths)
     }
 
     /// Creates (or reuses) a stable, symlink-free hard link with a human file name for a

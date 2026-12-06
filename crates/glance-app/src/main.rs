@@ -59,7 +59,7 @@ use glance_core::settings::{SettingsAction, SettingsOpenMode};
 use glance_core::share::{ActiveShareSession, ShareTarget};
 #[cfg(target_os = "macos")]
 use glance_core::shelf::decode_base64;
-use glance_core::shelf::{ShelfEntry, ShelfStore, ThumbnailImage};
+use glance_core::shelf::{LoadedShelf, ShelfEntry, ShelfStore, ThumbnailImage};
 use glance_core::telemetry::{
     GATE_PEAK_CAPTURE_MB, GATE_PEAK_SAMPLE_MS, GATE_SETTLE_MIN_MS, GATE_SETTLE_STEP_MS, GateMode,
     PeakSample, ReleaseGateMetrics, SettleSample, StagePeak, StageSettlement, artwork_rgba_bytes,
@@ -1458,34 +1458,52 @@ fn open_or_focus_settings_from_overlay(
     });
 }
 
-fn load_runtime_shelf_store() -> Option<Arc<ShelfStore>> {
+fn load_runtime_shelf_store() -> (Option<Arc<ShelfStore>>, Option<LoadedShelf>) {
     match ShelfStore::default_location() {
-        Ok(store) => Some(Arc::new(store)),
+        Ok(store) => {
+            // Read (and quarantine a corrupt file) synchronously, before any drop can ask for a
+            // save. The async startup thread only validates bookmarks; it never writes. The
+            // ShelfAdapter worker is the one writer for the rest of the process.
+            let loaded = store.load_or_empty();
+            (Some(Arc::new(store)), Some(loaded))
+        }
         Err(err) => {
             diag::event(Level::Error, "shelf.persistence_disabled")
                 .error(&err)
                 .emit();
-            None
+            (None, None)
         }
     }
 }
 
 #[cfg(target_os = "macos")]
-fn spawn_startup_shelf_loader(store: Arc<ShelfStore>, overlay: OverlayHandle<NotchShellState>) {
-    if !store.path().exists() {
+fn spawn_startup_shelf_loader(
+    store: Arc<ShelfStore>,
+    loaded: LoadedShelf,
+    overlay: OverlayHandle<NotchShellState>,
+) {
+    if loaded.items.is_empty() {
         return;
     }
+    let fallback_store = Arc::clone(&store);
     if let Err(err) = std::thread::Builder::new()
         .name("glance-shelf-init".into())
         .spawn(move || {
-            let items = glance_macos::shelf::load_and_validate_shelf_store(&store);
-            if !items.is_empty() {
+            let validated = store.validate_loaded(loaded, glance_macos::shelf::validate_shelf_item);
+            if !validated.items.is_empty() {
+                let applied_store = Arc::clone(&store);
                 overlay.update(move |state, tx| {
-                    let _ = state.dispatch(PlatformEvent::ShelfItemsLoaded(items), tx);
+                    // `dispatch` is synchronous, so the machine holds the startup items before
+                    // the fence is released. A save that raced ahead of this remains held.
+                    let _ = state.dispatch(PlatformEvent::ShelfItemsLoaded(validated.items), tx);
+                    applied_store.mark_startup_applied();
                 });
             }
         })
     {
+        // No startup snapshot will ever reach the machine; release the collection fence so a
+        // failed thread cannot disable cache collection for the whole session.
+        fallback_store.mark_startup_applied();
         diag::event(Level::Error, "shelf.loader_spawn_failed")
             .error(&err)
             .emit();
@@ -1831,22 +1849,13 @@ fn wire_overlay_command_sink(
             let _ = entries;
         }
         PlatformCommand::SaveShelf(items) => {
+            // Persistence and cache collection are one operation on the Shelf worker. The
+            // collector runs only after the save is durable, never here on the main thread and
+            // never before the save (05-F1/F3, 12-F7).
             #[cfg(target_os = "macos")]
-            {
-                let retained_paths: Vec<std::path::PathBuf> = items
-                    .iter()
-                    .filter_map(|item| item.path().map(|p| p.to_path_buf()))
-                    .collect();
-                let exported_paths: Vec<std::path::PathBuf> = items
-                    .iter()
-                    .filter_map(|item| item.export_path().map(|p| p.to_path_buf()))
-                    .collect();
-                glance_macos::drop::retain_cached_paths(&retained_paths);
-                glance_macos::drop::retain_exported_paths(&exported_paths);
-                with_lazy_shelf(&shelf_slot, &shelf_store, &cmd_overlay, |adapter| {
-                    adapter.save_items(items);
-                });
-            }
+            with_lazy_shelf(&shelf_slot, &shelf_store, &cmd_overlay, |adapter| {
+                adapter.save_items(items);
+            });
             #[cfg(not(target_os = "macos"))]
             let _ = items;
         }
@@ -2279,7 +2288,7 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
     let live_phase = Arc::new(AtomicU8::new(encode_phase(NotchPhase::WarmDormant)));
     let settings_slot: SettingsWindowSlot = Arc::new(Mutex::new(None));
     let (config_store, initial_config) = load_runtime_config();
-    let shelf_store = load_runtime_shelf_store();
+    let (shelf_store, startup_shelf) = load_runtime_shelf_store();
 
     #[cfg(target_os = "macos")]
     let initial_displays = glance_macos::display::current_displays();
@@ -3409,9 +3418,12 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
     #[cfg(target_os = "macos")]
     if std::env::var_os("GLANCE_LIVE_E2E").is_none()
         && let Some(store) = shelf_store
+        && let Some(loaded) = startup_shelf
     {
-        spawn_startup_shelf_loader(store, overlay.clone());
+        spawn_startup_shelf_loader(store, loaded, overlay.clone());
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = startup_shelf;
 
     if harness_active("release-gate") && std::env::var_os("GLANCE_RELEASE_GATE").is_some() {
         spawn_release_gate(overlay, app_handle, settings_slot);
