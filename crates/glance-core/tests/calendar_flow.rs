@@ -867,7 +867,7 @@ fn enabling_and_granting_persist_calendar_enabled_and_a_restart_shows_the_week()
     );
 }
 
-// REG-198: see docs/regressions.md
+// REG-199: see docs/regressions.md
 #[test]
 fn revoking_access_after_a_grant_replaces_the_week_with_the_permission_prompt() {
     // The user grants Calendar, sees a week, then revokes it in System Settings while the

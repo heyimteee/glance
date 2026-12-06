@@ -441,7 +441,6 @@ enum LineRead {
 /// Adapter-side artwork delivery state shared by the supervisor loop and async fetches.
 #[derive(Default)]
 struct ArtworkState {
-    current: Option<MediaIdentity>,
     dedupe: ArtworkDeliveryDedupe,
     request: Option<(MediaIdentity, String, Instant)>,
 }
@@ -512,25 +511,16 @@ impl Shared {
         true
     }
 
-    fn set_current_identity(&self, identity: &MediaIdentity) {
-        if let Ok(mut artwork) = self.artwork.lock() {
-            artwork.current = Some(identity.clone());
-        }
-    }
-
-    fn is_current_identity(&self, identity: &MediaIdentity) -> bool {
-        self.artwork
-            .lock()
-            .is_ok_and(|artwork| artwork.current.as_ref() == Some(identity))
-    }
-
     fn deliver_artwork(&self, identity: &MediaIdentity, artwork: DecodedArtwork) {
         let should_send = self
             .artwork
             .lock()
             .is_ok_and(|mut state| state.dedupe.should_send(identity, artwork.fingerprint));
         if should_send {
-            (self.sink)(MediaUpdate::Artwork(artwork));
+            (self.sink)(MediaUpdate::Artwork {
+                owner: identity.clone(),
+                artwork,
+            });
         }
     }
 
@@ -1353,7 +1343,6 @@ fn deliver_snapshot(shared: &Arc<Shared>, snapshot: AdapterNowPlaying) {
     // is never carried across the boundary.
     track.position_timestamp_secs = 0.0;
     let identity = MediaIdentity::from_track(&track);
-    shared.set_current_identity(&identity);
 
     // Playback always crosses the boundary first. Artwork bytes (inline or URL) are a
     // later, independently droppable update, so a slow/unreachable cover cannot delay
@@ -1368,11 +1357,11 @@ fn deliver_snapshot(shared: &Arc<Shared>, snapshot: AdapterNowPlaying) {
     } else if let Some(url) = artwork_url
         && shared.should_request_artwork(&identity, &url)
     {
+        // The fetch may finish after a track change; the cover still carries its owner so
+        // the core can drop it unless that track is selected again.
         let weak = Arc::downgrade(shared);
         fetch_artwork_url_async(url, move |artwork| {
-            if let Some(shared) = weak.upgrade()
-                && shared.is_current_identity(&identity)
-            {
+            if let Some(shared) = weak.upgrade() {
                 shared.deliver_artwork(&identity, artwork);
             }
         });
