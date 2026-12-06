@@ -3943,6 +3943,40 @@ pub fn qa_display_titles() -> Vec<String> {
         .collect()
 }
 
+/// QA-only: every identifier the panes declare as an interactive control, de-duplicated across
+/// panes. This is the same roster the geometry check verifies, so the live inventory tests assert
+/// against the product's typed seam instead of a second hand-kept list.
+pub fn qa_expected_controls() -> Vec<&'static str> {
+    let mut ids: Vec<&'static str> = [
+        SettingsTab::General,
+        SettingsTab::MediaAndCalendar,
+        SettingsTab::MemoryAndPerformance,
+    ]
+    .into_iter()
+    .flat_map(pages::expected_controls)
+    .copied()
+    .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// QA-only: every identifier the panes declare as a layout row, de-duplicated across panes.
+pub fn qa_expected_rows() -> Vec<&'static str> {
+    let mut ids: Vec<&'static str> = [
+        SettingsTab::General,
+        SettingsTab::MediaAndCalendar,
+        SettingsTab::MemoryAndPerformance,
+    ]
+    .into_iter()
+    .flat_map(pages::expected_rows)
+    .copied()
+    .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 pub fn qa_sample_memory_now() {
     let controller = WINDOW.with(|slot| slot.borrow().as_ref().map(|open| open.controller.clone()));
     if let Some(controller) = controller {
