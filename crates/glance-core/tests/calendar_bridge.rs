@@ -419,8 +419,9 @@ fn a_navigated_week_snaps_back_to_today_when_the_notch_collapses() {
         session
             .platform()
             .commands()
-            .iter()
-            .any(|command| matches!(command, PlatformCommand::RefreshCalendar { .. })),
+            .contains(&PlatformCommand::RefreshCalendar {
+                week: CalendarWeekRequest::Today
+            }),
         "reopening must ask for the current week: {:?}",
         session.platform().commands()
     );
