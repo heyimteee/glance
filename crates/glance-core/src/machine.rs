@@ -1922,6 +1922,12 @@ impl NotchMachine {
         // The notch could not be interacted with while Settings was frontmost, so a fence set
         // by Preview or "Park now" inside Settings is stale: the next deliberate hover opens.
         self.dismissed = false;
+        // A running preview's one-shot deadline is the only record that the reveal was
+        // temporary. Closing Settings drops that deadline, so end the reveal through the
+        // ordinary collapse path; otherwise the notch stays ExpandedNotch with no deadline at
+        // all (03-F2). A real hold (drag, share sheet) still owns the notch and keeps the
+        // usual user rules.
+        let preview_was_running = self.pending_preview.is_some();
         let mut effects = self.cancel_preview();
         effects.extend(self.park_prewarmed_surface());
         if !self.display_suspended {
@@ -1932,6 +1938,14 @@ impl NotchMachine {
                     self.compact_pill_focus_rect(),
                 ));
             }
+        }
+        if preview_was_running
+            && self.phase == NotchPhase::ExpandedNotch
+            && !self.hovered
+            && !self.drop.is_active()
+            && !self.is_close_fenced()
+        {
+            effects.extend(self.collapse_from_expanded());
         }
         // The open canceled the deep-dormant deadline. Re-arm it from the same quiet state so
         // the notch keeps its ordinary cache-trimming schedule after Settings closes.
