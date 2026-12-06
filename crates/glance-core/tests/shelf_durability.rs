@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use glance_core::display::{DisplayGeometry, Rect};
 use glance_core::drop::DropZone;
-use glance_core::drop_payload::{DropCache, DropCacheLimits, DropCacheRetention};
+use glance_core::drop_payload::{
+    DropCache, DropCacheLimits, DropCacheRetention, PayloadTrash, TrashError,
+};
 use glance_core::machine::{NotchConfig, NotchSession};
 use glance_core::platform::{FakePlatform, PlatformCommand, PlatformEvent};
 use glance_core::shelf::{
@@ -103,6 +105,24 @@ fn cache_in(tmp: &TempDir) -> DropCache {
     DropCache::new(tmp.path().join("Drop Cache"), DropCacheLimits::default())
 }
 
+/// Test-only Trash: moves the payload into a sibling `Trash` directory, like the macOS
+/// `NSFileManager` adapter moves it into the user's Trash.
+struct TestTrash(PathBuf);
+
+impl TestTrash {
+    fn new(root: impl Into<PathBuf>) -> Self {
+        Self(root.into())
+    }
+}
+
+impl PayloadTrash for TestTrash {
+    fn trash(&self, path: &Path, friendly_name: &str) -> Result<(), TrashError> {
+        fs::create_dir_all(&self.0).expect("create fake Trash");
+        fs::rename(path, self.0.join(friendly_name))
+            .map_err(|err| TrashError::new("test", err.to_string()))
+    }
+}
+
 // REG-T93-1: see docs/regressions.md
 #[test]
 fn a_corrupt_shelf_keeps_its_backup_and_never_collects_cached_payloads_after_a_drop() {
@@ -147,6 +167,7 @@ fn a_corrupt_shelf_keeps_its_backup_and_never_collects_cached_payloads_after_a_d
     // The first cache use in this process adopts the previous session's file as a retained
     // entry, exactly as a paste or image drop does before its SaveShelf.
     let mut cache = cache_in(&tmp);
+    let trash = TestTrash::new(tmp.path().join("Trash"));
     let session_payload = cache
         .materialize_bytes(
             "New Drop",
@@ -158,7 +179,7 @@ fn a_corrupt_shelf_keeps_its_backup_and_never_collects_cached_payloads_after_a_d
 
     let commit = store
         .save_then_collect(&items, |plan| {
-            cache.retain_only_except(&retained_paths(plan.items), plan.protected)
+            cache.retain_only_except(&retained_paths(plan.items), plan.protected, &trash)
         })
         .expect("the recovered shelf persists the new drop");
     assert!(
@@ -206,6 +227,7 @@ fn a_relaunched_missing_shelf_never_collects_payloads_from_the_previous_session(
     let items = last_saved(&session);
 
     let mut cache = cache_in(&tmp);
+    let trash = TestTrash::new(tmp.path().join("Trash"));
     let session_payload = cache
         .materialize_bytes(
             "New Drop",
@@ -216,7 +238,7 @@ fn a_relaunched_missing_shelf_never_collects_payloads_from_the_previous_session(
         .expect("first cache use prepares the existing entries");
     let commit = store
         .save_then_collect(&items, |plan| {
-            cache.retain_only_except(&retained_paths(plan.items), plan.protected)
+            cache.retain_only_except(&retained_paths(plan.items), plan.protected, &trash)
         })
         .expect("the missing-shelf session saves its drop");
     assert!(
@@ -252,6 +274,7 @@ fn a_valid_loaded_session_still_collects_unreferenced_payloads() {
     assert_eq!(loaded.status, ShelfLoadStatus::Loaded);
 
     let mut cache = cache_in(&tmp);
+    let trash = TestTrash::new(tmp.path().join("Trash"));
     let session_payload = cache
         .materialize_bytes(
             "New Drop",
@@ -262,7 +285,7 @@ fn a_valid_loaded_session_still_collects_unreferenced_payloads() {
         .expect("first cache use prepares the existing entries");
     let commit = store
         .save_then_collect(std::slice::from_ref(&keep), |plan| {
-            cache.retain_only_except(&retained_paths(plan.items), plan.protected)
+            cache.retain_only_except(&retained_paths(plan.items), plan.protected, &trash)
         })
         .expect("the loaded session saves");
     assert!(
@@ -298,6 +321,7 @@ fn a_failed_validation_protects_pre_session_payloads() {
     store.mark_validation_failed();
 
     let mut cache = cache_in(&tmp);
+    let trash = TestTrash::new(tmp.path().join("Trash"));
     let session_payload = cache
         .materialize_bytes(
             "New Drop",
@@ -308,7 +332,7 @@ fn a_failed_validation_protects_pre_session_payloads() {
         .expect("first cache use prepares the existing entries");
     let commit = store
         .save_then_collect(std::slice::from_ref(&keep), |plan| {
-            cache.retain_only_except(&retained_paths(plan.items), plan.protected)
+            cache.retain_only_except(&retained_paths(plan.items), plan.protected, &trash)
         })
         .expect("the failed-validation session saves");
     assert!(
@@ -334,6 +358,7 @@ fn a_non_clean_session_without_a_cache_snapshot_holds_all_collection() {
     // session must not collect anything.
 
     let mut cache = cache_in(&tmp);
+    let trash = TestTrash::new(tmp.path().join("Trash"));
     let session_payload = cache
         .materialize_bytes(
             "New Drop",
@@ -344,7 +369,7 @@ fn a_non_clean_session_without_a_cache_snapshot_holds_all_collection() {
         .expect("materialize a session payload");
     let commit = store
         .save_then_collect(&[], |plan| {
-            cache.retain_only_except(&retained_paths(plan.items), plan.protected)
+            cache.retain_only_except(&retained_paths(plan.items), plan.protected, &trash)
         })
         .expect("the session saves");
     assert_eq!(commit.collected, ShelfCollection::HeldForUnknownCache);
@@ -366,6 +391,7 @@ fn an_unreadable_cache_snapshot_holds_all_collection() {
     store.hold_all_collection();
 
     let mut cache = cache_in(&tmp);
+    let trash = TestTrash::new(tmp.path().join("Trash"));
     let session_payload = cache
         .materialize_bytes(
             "New Drop",
@@ -376,7 +402,7 @@ fn an_unreadable_cache_snapshot_holds_all_collection() {
         .expect("materialize a session payload");
     let commit = store
         .save_then_collect(&[], |plan| {
-            cache.retain_only_except(&retained_paths(plan.items), plan.protected)
+            cache.retain_only_except(&retained_paths(plan.items), plan.protected, &trash)
         })
         .expect("the session saves");
     assert_eq!(commit.collected, ShelfCollection::HeldForUnknownCache);
@@ -396,6 +422,7 @@ fn a_failed_save_never_collects_cached_payloads() {
     store.save(std::slice::from_ref(&seed)).expect("seed save");
 
     let mut cache = cache_in(&tmp);
+    let trash = TestTrash::new(tmp.path().join("Trash"));
     let payload = cache
         .materialize_bytes(
             "Pasted Image",
@@ -412,7 +439,7 @@ fn a_failed_save_never_collects_cached_payloads() {
     let collected = Cell::new(false);
     let result = store.save_then_collect(std::slice::from_ref(&seed), |plan| {
         collected.set(true);
-        cache.retain_only(&retained_paths(plan.items))
+        cache.retain_only_except(&retained_paths(plan.items), &[], &trash)
     });
 
     assert!(result.is_err(), "the save fails");
