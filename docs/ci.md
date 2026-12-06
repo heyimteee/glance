@@ -53,8 +53,8 @@ cargo test -p glance-core --locked
   so this is the one check that sees every crate.
 - `clippy` treats warnings as errors for `glance-core` and all of its targets (library, unit
   tests, the integration test binaries). No lint is loosened for CI.
-- `test` runs the library tests, the integration tests and the doc tests: **592 tests, 0 ignored**
-  (measured 2026-12-06 on the merged integration branch).
+- `test` runs the library tests, the integration tests and the doc tests: the full `glance-core`
+  suite, with 0 ignored.
 - `--locked` fails the job when `Cargo.lock` is stale instead of silently re-resolving. A
   dependency change must commit the updated lock file.
 
@@ -112,9 +112,9 @@ Not covered, and why:
 | live / hidden / visible tiers, release gate, memory ceilings, captures | need the Mac, real windows, real input or the app bundle; the release gate still runs there |
 | clippy and tests of the macOS crates | run on the Mac (brief gates: `cargo clippy --workspace --all-targets`, `cargo test`) |
 
-So a green run proves: the pure core is formatted, lint-clean and passes its 592 tests (including
-the six-seed walks) on Linux. It says nothing about the macOS crates or the release gate; those
-remain manual until the Mac runner exists.
+So a green run proves: the pure core is formatted, lint-clean and passes its full test suite
+(including the six-seed walks) on Linux. It says nothing about the macOS crates or the release
+gate; those remain manual until the Mac runner exists.
 
 ## Dependencies and authentication
 
