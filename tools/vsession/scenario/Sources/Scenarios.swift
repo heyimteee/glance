@@ -35,6 +35,7 @@ let scenarioPaths: [String: Set<ScenarioPath>] = [
     "gear-click-right-after-wake-negative": [.notchHover, .notchGearClick],
     "reg076": [.notchHover, .notchGearClick, .routedSettingsClick],
     "menu-settings": [.statusItemPress, .routedMenuItemClick],
+    "settings-close-focus": [.notchHover, .notchGearClick],
     "settings-scroll": [.notchHover, .notchGearClick, .settingsScroll],
     "cursor-authority": [],
     "shelf-hotkey": [.notchHover, .shelfPasteHotkey],
@@ -559,6 +560,9 @@ final class VSRunner {
 
     func markLog() { logOffset = logLines(session.logPath, from: 0).next }
 
+    /// Current end of the dylib event log, for scoping an assertion to one action.
+    func logNext() -> UInt64 { logLines(session.logPath, from: 0).next }
+
     func configValue(_ key: String) -> String? {
         let path = URL(fileURLWithPath: session.dataDir).appendingPathComponent("config.toml").path
         guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
@@ -938,6 +942,31 @@ func scenarioMenuSettings(_ runner: VSRunner) {
     }
 }
 
+// REG-192: see docs/regressions.md
+func scenarioSettingsCloseFocus(_ runner: VSRunner) {
+    let settings = runner.openSettingsViaGear()
+    runner.check("setup_gear_opens_settings", settings, [:])
+    guard settings else { return }
+    // Let the staged open finish (window built, key transferred) before scoping the close.
+    _ = runner.waitFor(2.0) {
+        ((runner.state()["key_window"] as? NSNumber)?.intValue ?? 0) != 0
+    }
+    runner.sleep(0.4)
+    // The shipped contract: Settings never takes app activation, and a user switching away is
+    // not a Glance state. Closing must therefore request no activation of any app.
+    let closeOffset = runner.logNext()
+    _ = try? runner.driver.key(53, flags: [])
+    let closed = runner.waitFor(2.0) { !runner.settingsOpen(requireKey: false) }
+    runner.check("settings_esc_closes", closed, [:])
+    runner.sleep(0.25)
+    let requests = runner.events(after: closeOffset).filter {
+        let event = $0["event"] as? String ?? ""
+        return event == "activate_called" || event == "yield_activation" ||
+               event == "model_activate_other"
+    }
+    runner.check("close_requests_no_activation", requests.isEmpty, ["requests": requests])
+}
+
 func scenarioActivation(_ runner: VSRunner) {
     let expanded = runner.hoverUntilExpanded()
     runner.check("setup_hover_expands", expanded, [:])
@@ -995,6 +1024,7 @@ func scenarioNamed(_ name: String, _ runner: VSRunner) -> Bool {
     case "reg027": scenarioReg027(runner)
     case "reg076": scenarioReg076(runner)
     case "menu-settings": scenarioMenuSettings(runner)
+    case "settings-close-focus": scenarioSettingsCloseFocus(runner)
     case "settings-scroll": scenarioSettingsScroll(runner)
     case "shelf-hotkey": scenarioShelfHotkey(runner)
     case "activation": scenarioActivation(runner)
