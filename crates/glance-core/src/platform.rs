@@ -389,6 +389,10 @@ pub enum PlatformCommand {
     /// Atomically persist staged shelf files and text to
     /// `~/Library/Application Support/Glance/shelf.json`.
     SaveShelf(Vec<ShelfEntry>),
+    /// Re-check staged entries that are currently offline. The adapter answers through
+    /// [`PlatformEvent::ShelfItemPrepared`] for a reachable file (clears the badge) or
+    /// [`PlatformEvent::ShelfItemInvalidated`] when the file is genuinely gone.
+    RevalidateShelfItems(Vec<ShelfEntry>),
     /// Read the general pasteboard for a Shelf paste: file URLs first (bounded to
     /// [`crate::shelf::SHELF_MAX_ITEMS`]), then plain UTF-8 text (bounded to
     /// [`crate::shelf::SHELF_TEXT_MAX_BYTES`]). The adapter answers with
@@ -730,6 +734,7 @@ impl PlatformBridge for FakePlatform {
             | PlatformCommand::ShutdownCalendar
             | PlatformCommand::PrepareShelfItem { .. }
             | PlatformCommand::RequestShelfThumbnail { .. }
+            | PlatformCommand::RevalidateShelfItems(_)
             | PlatformCommand::RevealShelfItem { .. }
             | PlatformCommand::ShareItems { .. }
             | PlatformCommand::CancelShare { .. }
