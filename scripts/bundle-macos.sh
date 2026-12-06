@@ -69,7 +69,9 @@ FEATURES=()
 if [[ "${HARNESS}" -eq 1 ]]; then
   FEATURES=(--features harness)
 fi
-(cd "${ROOT_DIR}" && cargo build --release --locked -p glance-app "${FEATURES[@]}")
+# macOS ships bash 3.2, where `set -u` rejects an empty "${FEATURES[@]}". Expand the array only
+# when it has elements.
+(cd "${ROOT_DIR}" && cargo build --release --locked -p glance-app ${FEATURES[@]+"${FEATURES[@]}"})
 
 if [[ ! -x "${BIN_PATH}" ]]; then
   echo "error: release binary not found at ${BIN_PATH}" >&2
