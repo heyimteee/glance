@@ -280,6 +280,44 @@ fn a_runaway_session_stops_at_its_byte_cap_and_keeps_the_early_lines() {
     assert_eq!(caps, 1, "{written:?}");
 }
 
+// REG-153: see docs/regressions.md
+#[test]
+fn the_first_lines_survive_the_session_byte_cap_across_rotation() {
+    let dir = TempDir::new("cap-rotate");
+    let mut config = Config::new(dir.log());
+    // The default relationship: the session cap matches the file cap, so the first part of
+    // the session is in .1 when the cap is reached.
+    config.max_file_bytes = 1024;
+    config.max_bytes_per_session = 1024;
+    let logger = Logger::start(config).expect("start logger");
+
+    for n in 0..100 {
+        logger.emit(event(Level::Info, "cap.line").field("n", n));
+    }
+    flushed(&logger);
+
+    let all: Vec<String> = event_lines(&rotated(&dir))
+        .into_iter()
+        .chain(event_lines(&dir.log()))
+        .collect();
+    assert!(
+        all.iter().any(|line| line.ends_with(" n=0")),
+        "the first-written line survives in .1/current: {all:?}"
+    );
+    assert!(
+        all.iter()
+            .any(|line| line.contains("code=diag.cap_reached")),
+        "the session cap is reported: {all:?}"
+    );
+    assert!(
+        all.iter()
+            .filter(|line| line.contains("code=cap.line"))
+            .count()
+            < 100,
+        "the cap stops the loop: {all:?}"
+    );
+}
+
 #[test]
 fn recent_lines_are_kept_in_memory_newest_last() {
     let dir = TempDir::new("ring");

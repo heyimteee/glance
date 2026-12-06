@@ -118,7 +118,9 @@ pub struct Config {
     /// is bounded by roughly twice this; nothing is truncated for length.
     pub max_file_bytes: u64,
     /// Bytes accepted per process. Past this, one `diag.cap_reached` line is written and
-    /// later events are ignored, so a runaway loop cannot rotate the early evidence away.
+    /// later events are ignored. Keep it around `max_file_bytes` (the default): at that size
+    /// the first part of the session is still in `.1` when the cap is reached, so a runaway
+    /// loop cannot rotate the early evidence away.
     pub max_bytes_per_session: u64,
     /// Most recent lines kept in memory for a diagnostics snapshot.
     pub recent_capacity: usize,
@@ -201,7 +203,7 @@ impl Event {
     }
 
     /// Adds a field holding personal content (a song title, a file name). It is written as a
-    /// stable short hash (`h:1a2b3c4d`) unless the log reveals private values.
+    /// stable short keyed hash (`h:1a2b3c4d5e6f`) unless the log reveals private values.
     pub fn private(mut self, key: &'static str, value: impl AsRef<str>) -> Self {
         debug_assert!(
             is_stable_token(key),
