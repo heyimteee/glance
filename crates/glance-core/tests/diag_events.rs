@@ -79,7 +79,7 @@ impl CalendarBackend for DiagCalendarBackend {
     }
 }
 
-// REG-199: see docs/regressions.md
+// REG-T98-1: see docs/regressions.md
 #[test]
 fn settings_and_media_transitions_are_logged_with_codes_and_no_song_titles() {
     let dir = std::env::temp_dir().join(format!("glance-core-diag-events-{}", std::process::id()));
