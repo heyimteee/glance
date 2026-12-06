@@ -16,7 +16,9 @@
 //!   (`AppConfig.universal_media_remote`, on by default), while the adapter helper process
 //!   only starts after CoreAudio detects sustained non-system audio output.
 
-use glance_core::media::{DecodedArtwork, MediaProvider, MediaTrack, PlaybackState, RepeatMode};
+use glance_core::media::{
+    DecodedArtwork, MediaIdentity, MediaProvider, MediaTrack, PlaybackState, RepeatMode,
+};
 use glance_core::media_adapter::MediaHelperInfo;
 
 /// macOS bundle identifier for Apple Music.
@@ -45,8 +47,12 @@ pub enum MediaUpdate {
     },
     /// Active player stopped completely or quit.
     Cleared { provider: MediaProvider },
-    /// Off-thread bounded (`<= 180×180`, `<= 126 KB`) RGBA artwork + `16×16` OKLCH accent.
-    Artwork(DecodedArtwork),
+    /// Off-thread bounded (`<= 180×180`, `<= 126 KB`) RGBA artwork + `16×16` OKLCH accent,
+    /// tagged with the identity of the track it was decoded for.
+    Artwork {
+        owner: MediaIdentity,
+        artwork: DecodedArtwork,
+    },
     /// Lazy Browser & System Media helper lifecycle/status update for Settings.
     HelperStatus(MediaHelperInfo),
 }
@@ -658,7 +664,10 @@ mod imp {
                 .lock()
                 .is_ok_and(|mut dedupe| dedupe.should_send(identity, artwork.fingerprint));
             if should_send {
-                sink(MediaUpdate::Artwork(artwork));
+                sink(MediaUpdate::Artwork {
+                    owner: identity.clone(),
+                    artwork,
+                });
             }
         }
 
@@ -1120,7 +1129,10 @@ mod imp {
                     .lock()
                     .is_ok_and(|mut dedupe| dedupe.should_send(&expected, artwork.fingerprint));
                 if should_send {
-                    sink(MediaUpdate::Artwork(artwork));
+                    sink(MediaUpdate::Artwork {
+                        owner: expected.clone(),
+                        artwork,
+                    });
                 }
             });
         }
@@ -1268,7 +1280,7 @@ mod imp {
                 .expect("test updates")
                 .iter()
                 .filter_map(|update| match update {
-                    MediaUpdate::Artwork(artwork) => Some(artwork.fingerprint),
+                    MediaUpdate::Artwork { artwork, .. } => Some(artwork.fingerprint),
                     _ => None,
                 })
                 .collect();
