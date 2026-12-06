@@ -21,10 +21,6 @@
 # scenario or without the hidden session fails instead of certifying.
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-[ "$(uname -s)" = "Darwin" ] || {
-    echo "error: scripts/settings-interaction-matrix.sh must run on macOS" >&2
-    exit 1
-}
 if [ -n "${GLANCE_SETTINGS_VISIBLE:-}" ]; then
     echo "error: the hidden matrix refuses GLANCE_SETTINGS_VISIBLE" >&2
     exit 64
@@ -38,17 +34,28 @@ SCENARIO=${VSESSION_MATRIX_SCENARIO:-all}
 LOG="$OUT/matrix.log"
 VP_LOG="$OUT/vp.jsonl"
 mkdir -p "$OUT/data" "$OUT/qa" "$OUT/home"
-case "$DYLIB" in /Applications/*) echo "refusing dylib under /Applications" >&2; exit 64;; esac
 
-if [ ! -f "$DYLIB" ]; then
-    mkdir -p tools/vsession/build
-    ( cd tools/vsession/dylib && ./build.sh >/dev/null && cp build/vpointer.dylib ../build/vpointer.dylib )
-fi
-[ -f "$DYLIB" ] || { echo "missing dylib: $DYLIB" >&2; exit 1; }
+# Test fixture: a failing binary must still reach the RC reporting path. The harness tests use
+# this to prove that `set -eu` does not abort before the log tail and FAIL line. It is never set
+# by the gate.
+if [ -n "${VSESSION_MATRIX_BIN:-}" ]; then
+    BIN=$VSESSION_MATRIX_BIN
+    [ -x "$BIN" ] || { echo "error: fixture binary is not executable: $BIN" >&2; exit 1; }
+else
+    [ "$(uname -s)" = "Darwin" ] || {
+        echo "error: scripts/settings-interaction-matrix.sh must run on macOS" >&2
+        exit 1
+    }
+    case "$DYLIB" in /Applications/*) echo "refusing dylib under /Applications" >&2; exit 64;; esac
+    if [ ! -f "$DYLIB" ]; then
+        mkdir -p tools/vsession/build
+        ( cd tools/vsession/dylib && ./build.sh >/dev/null && cp build/vpointer.dylib ../build/vpointer.dylib )
+    fi
+    [ -f "$DYLIB" ] || { echo "missing dylib: $DYLIB" >&2; exit 1; }
 
-BIN=$(CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$ROOT/target} cargo test -p glance-macos \
-    --test settings_interaction_live --no-run --locked --offline --message-format=json 2>/dev/null |
-    python3 -c '
+    BIN=$(CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$ROOT/target} cargo test -p glance-macos \
+        --test settings_interaction_live --no-run --locked --offline --message-format=json 2>/dev/null |
+        python3 -c '
 import json,sys
 for line in sys.stdin:
     try: item=json.loads(line)
@@ -56,15 +63,16 @@ for line in sys.stdin:
     if item.get("reason")=="compiler-artifact" and item.get("executable") and "settings_interaction_live" in (item.get("target",{}).get("name") or ""):
         print(item["executable"]); break
 ')
-if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
-    echo "error: could not build/find settings_interaction_live" >&2
-    exit 1
+    if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
+        echo "error: could not build/find settings_interaction_live" >&2
+        exit 1
+    fi
 fi
 
 echo "==> hidden Settings matrix bin=$BIN out=$OUT scenario=$SCENARIO"
 # The dylib refuses to install hidden mode if its visibility hooks are missing, and the test
 # refuses before AppKit creates a window if the dylib or the below-wallpaper band is absent.
-env -u GLANCE_SETTINGS_VISIBLE \
+if env -u GLANCE_SETTINGS_VISIBLE \
     HOME="$OUT/home" \
     GLANCE_DATA_DIR="$OUT/data" \
     GLANCE_SETTINGS_QA_DIR="$OUT/qa" \
@@ -76,7 +84,13 @@ env -u GLANCE_SETTINGS_VISIBLE \
     GLANCE_VPOINTER_STATE="$OUT/vp.state" \
     DYLD_INSERT_LIBRARIES="$DYLIB" \
     "$BIN" --scenario "$SCENARIO" >"$LOG" 2>&1
-RC=$?
+then
+    RC=0
+else
+    RC=$?
+fi
+# Always show the scenario's log. With `set -e`, the old direct invocation aborted here before
+# RC was read, so a failing binary produced no log and no FAIL line.
 cat "$LOG"
 if [ "$RC" -ne 0 ]; then
     echo "--- dylib log tail ($VP_LOG)"

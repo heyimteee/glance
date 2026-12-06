@@ -42,6 +42,7 @@ run evidence_archive python3 "$ROOT/tools/vsession/tests/test_evidence_archive.p
 run pixel_route sh -c 'cc -std=c11 -Wall -Wextra -Werror -O2 -I"$ROOT/tools/vsession/dylib/include" -o "$TMP/test_pixel_route" "$ROOT/tools/vsession/dylib/src/vp_route.c" "$ROOT/tools/vsession/tests/test_pixel_route.c" && "$TMP/test_pixel_route"'
 run monitor_wrapper sh "$ROOT/tools/vsession/tests/test_monitor_wrapper.sh"
 run scenario_paths sh "$ROOT/tools/vsession/tests/test_scenario_paths.sh"
+run matrix_failure sh "$ROOT/tools/vsession/tests/test_matrix_failure_reporting.sh"
 run canary_builder sh "$ROOT/tools/vsession/tests/test_canary_builder.sh"
 run away_bundle sh "$ROOT/tools/vsession/tests/test_away_bundle.sh"
 run cf_adr sh "$ROOT/tools/vsession/tests/test_cf_adr.sh"

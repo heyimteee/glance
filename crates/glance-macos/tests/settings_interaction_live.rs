@@ -1,8 +1,9 @@
 //! Real-window interaction harness for the native AppKit Settings window.
 //!
-//! One long-lived window is driven entirely by synthesized in-process `NSEvent`s delivered to
-//! the window (`sendEvent` plus `NSApp.postEvent` for the matching mouse-up). The harness never
-//! warps the cursor and never posts to the global event stream.
+//! One long-lived window is driven by events posted to this exact pid with the virtual-session
+//! `VP_TAG_LOCAL` driver tag, then pumped through `NSApplication`'s queue. This is the same
+//! window-addressed CGEvent path `vsessionctl` uses; the dylib's real-input drop stays intact.
+//! The harness never warps the cursor and never posts to the global event stream.
 //!
 //! The matrix is a **hidden-tier** check: `scripts/settings-interaction-matrix.sh` injects the
 //! virtual-session dylib, which puts every test window below the wallpaper and keeps the user's
@@ -20,7 +21,7 @@
 //! the live control inventory.
 
 // REG-056, REG-061, REG-063, REG-064, REG-065, REG-066, REG-068, REG-077, REG-103, REG-154,
-// REG-T147-1, REG-T147-2, REG-T147-3, REG-T147-4, REG-T148-1: see docs/regressions.md
+// REG-T147-1, REG-T147-2, REG-T147-3, REG-T147-4, REG-T148-1, REG-T148-3: see docs/regressions.md
 #[cfg(target_os = "macos")]
 fn main() {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -183,6 +184,138 @@ fn main() {
     fn spin(seconds: f64) {
         settings_window::qa_spin(seconds);
         hidden_gate_sample();
+    }
+
+    /// `VP_TAG_LOCAL` from `tools/vsession/dylib/include/vp_tags.h`. The matrix is a driver of
+    /// the virtual session, so its events carry the same tag vsessionctl uses. The dylib's
+    /// filter drops every untagged event on purpose: that is what keeps the user's real cursor
+    /// and keyboard out of a run. Tagging here does not weaken that drop.
+    const VP_TAG_LOCAL: i64 = 0x474C_4E4C;
+
+    /// A private CoreGraphics source for the matrix's virtual-session events, matching the
+    /// `vsessionctl` driver. The events are posted to this exact pid, never to the global stream.
+    fn driver_source() -> objc2_core_foundation::CFRetained<objc2_core_graphics::CGEventSource> {
+        use objc2_core_graphics::{CGEventSource, CGEventSourceStateID};
+        CGEventSource::new(CGEventSourceStateID::Private).expect("private CGEventSource")
+    }
+
+    /// `CGEventSetWindowLocation`, the CoreGraphics hook the vsession driver uses to attach a
+    /// tagged event to a window. Without it, AppKit dequeues the event with `windowNumber == 0`
+    /// and `sendEvent:` has no target, even though the window-under-pointer fields are set.
+    fn set_window_location(
+        event: &objc2_core_graphics::CGEvent,
+        local: objc2_core_foundation::CGPoint,
+    ) {
+        use std::ffi::{CString, c_char, c_void};
+        use std::sync::OnceLock;
+        type SetWindowLocation = unsafe extern "C" fn(*mut c_void, objc2_core_foundation::CGPoint);
+        static SYMBOL: OnceLock<Option<SetWindowLocation>> = OnceLock::new();
+        let symbol = SYMBOL.get_or_init(|| {
+            let path =
+                CString::new("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+                    .expect("CoreGraphics path");
+            let name = CString::new("CGEventSetWindowLocation").expect("symbol name");
+            // SAFETY: System framework handle and a NUL-terminated symbol name; the signature is
+            // the documented private CoreGraphics hook the vsession driver already uses.
+            unsafe {
+                let library = libc::dlopen(path.as_ptr() as *const c_char, libc::RTLD_NOW);
+                if library.is_null() {
+                    return None;
+                }
+                let raw = libc::dlsym(library, name.as_ptr());
+                if raw.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<*mut c_void, SetWindowLocation>(raw))
+                }
+            }
+        });
+        let Some(function) = symbol else {
+            panic!("CGEventSetWindowLocation is required by the virtual-session driver");
+        };
+        let raw = std::ptr::from_ref(event).cast_mut().cast::<c_void>();
+        // SAFETY: `raw` is the live CGEvent backing the posted event and `function` has the
+        // CoreGraphics signature.
+        unsafe { function(raw, local) };
+    }
+
+    fn post_driver_mouse(kind: NSEventType, point: NSPoint, clicks: isize) {
+        use objc2_core_foundation::CGPoint;
+        use objc2_core_graphics::{CGEvent, CGEventField};
+        let window = settings_window_handle();
+        let frame = window.frame();
+        let mtm = MainThreadMarker::new().expect("main thread");
+        let screen_height = objc2_app_kit::NSScreen::mainScreen(mtm)
+            .map(|screen| screen.frame().size.height)
+            .unwrap_or(0.0);
+        let top_left = CGPoint {
+            x: frame.origin.x + point.x,
+            y: screen_height - (frame.origin.y + point.y),
+        };
+        // Mirror the dylib's own repost: an NSEvent addressed to the window, then its CGEvent
+        // copy carries the tagged, window-addressed event to the application queue.
+        let ns = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind,
+            point,
+            NSEventModifierFlags::empty(),
+            event_time(),
+            window.windowNumber(),
+            None,
+            0,
+            clicks,
+            1.0,
+        )
+        .expect("synthesize window mouse NSEvent");
+        let cg = ns.CGEvent().expect("synthetic mouse NSEvent has a CGEvent");
+        let event = CGEvent::new_copy(Some(&cg)).expect("copy synthetic CGEvent");
+        CGEvent::set_location(Some(&event), top_left);
+        CGEvent::set_integer_value_field(
+            Some(&event),
+            CGEventField::EventSourceUserData,
+            VP_TAG_LOCAL,
+        );
+        CGEvent::set_integer_value_field(
+            Some(&event),
+            CGEventField::MouseEventWindowUnderMousePointer,
+            window.windowNumber() as i64,
+        );
+        CGEvent::set_integer_value_field(
+            Some(&event),
+            CGEventField::MouseEventWindowUnderMousePointerThatCanHandleThisEvent,
+            window.windowNumber() as i64,
+        );
+        CGEvent::set_integer_value_field(
+            Some(&event),
+            CGEventField::MouseEventClickState,
+            clicks as i64,
+        );
+        set_window_location(
+            &event,
+            CGPoint {
+                x: point.x,
+                y: frame.size.height - point.y,
+            },
+        );
+        CGEvent::post_to_pid(
+            i32::try_from(std::process::id()).unwrap_or(i32::MAX),
+            Some(&event),
+        );
+    }
+
+    fn post_driver_key(key_code: u16) {
+        use objc2_core_graphics::{CGEvent, CGEventField};
+        let source = driver_source();
+        let event =
+            CGEvent::new_keyboard_event(Some(&source), key_code, true).expect("driver key CGEvent");
+        CGEvent::set_integer_value_field(
+            Some(&event),
+            CGEventField::EventSourceUserData,
+            VP_TAG_LOCAL,
+        );
+        CGEvent::post_to_pid(
+            i32::try_from(std::process::id()).unwrap_or(i32::MAX),
+            Some(&event),
+        );
     }
 
     /// True only when the virtual-session dylib is installed *and* hidden mode is on. The symbol
@@ -440,29 +573,10 @@ fn main() {
         fallback.unwrap_or_else(|| panic!("the live Settings window must be present"))
     }
 
-    fn mouse_window_number() -> isize {
-        settings_window_handle().windowNumber()
-    }
-
     fn event_time() -> f64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0.0, |elapsed| elapsed.as_secs_f64())
-    }
-
-    fn mouse_event(kind: NSEventType, point: NSPoint, clicks: isize) -> Retained<NSEvent> {
-        NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
-            kind,
-            point,
-            NSEventModifierFlags::empty(),
-            event_time(),
-            mouse_window_number(),
-            None,
-            0,
-            clicks,
-            1.0,
-        )
-        .expect("synthesize NSEvent")
     }
 
     fn key_event_with_modifiers(
@@ -516,18 +630,24 @@ fn main() {
     /// older path (post the up, then `sendEvent(down)`) left the up in the queue for the next
     /// control when the target was an `NSSegmentedControl`, which then swallowed the next click.
     fn click(point: NSPoint) {
+        post_driver_mouse(NSEventType::LeftMouseDown, point, 1);
+        post_driver_mouse(NSEventType::LeftMouseUp, point, 1);
         let mtm = MainThreadMarker::new().expect("main thread");
         let app = NSApplication::sharedApplication(mtm);
-        let down = mouse_event(NSEventType::LeftMouseDown, point, 1);
-        let up = mouse_event(NSEventType::LeftMouseUp, point, 1);
-        app.postEvent_atStart(&down, false);
-        app.postEvent_atStart(&up, false);
-        for _ in 0..2 {
-            let deadline = NSDate::dateWithTimeIntervalSinceNow(0.02);
+        let mask = NSEventMask::LeftMouseDown | NSEventMask::LeftMouseUp;
+        // CGEventPostToPid is asynchronous; wait for the two events instead of assuming the
+        // old in-process post was already visible.
+        let mut processed = 0;
+        while processed < 2 {
+            // The first event may still be in flight after CGEventPostToPid. Once it has been
+            // dispatched, a tracking control has usually consumed the queued up inside
+            // `sendEvent:`; do not wait half a second for an event that is already gone.
+            let timeout = if processed == 0 { 0.5 } else { 0.02 };
+            let deadline = NSDate::dateWithTimeIntervalSinceNow(timeout);
             // SAFETY: `NSDefaultRunLoopMode` is an immutable Foundation constant.
             let mode = unsafe { NSDefaultRunLoopMode };
             let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(
-                NSEventMask::LeftMouseDown | NSEventMask::LeftMouseUp,
+                mask,
                 Some(&deadline),
                 mode,
                 true,
@@ -535,7 +655,14 @@ fn main() {
                 break;
             };
             app.sendEvent(&event);
+            processed += 1;
         }
+        // A control that tracks the mouse consumes the queued up inside `sendEvent:`; one
+        // delivered event is enough here. The dylib still requires the tagged down to arrive.
+        assert!(
+            processed >= 1,
+            "the virtual-session driver must deliver the tagged mouse down"
+        );
         spin(0.03);
     }
 
@@ -565,9 +692,8 @@ fn main() {
         window.makeFirstResponder(Some(view));
         let mtm = MainThreadMarker::new().expect("main thread");
         let app = NSApplication::sharedApplication(mtm);
-        for (characters, key_code) in keys {
-            let event = key_event(characters, *key_code);
-            app.postEvent_atStart(&event, false);
+        for (_characters, key_code) in keys {
+            post_driver_key(*key_code);
         }
         let deadline = NSDate::dateWithTimeIntervalSinceNow(1.0);
         // SAFETY: `NSDefaultRunLoopMode` is an immutable Foundation constant.
