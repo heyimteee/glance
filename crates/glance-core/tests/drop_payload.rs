@@ -486,7 +486,7 @@ mod machine {
 }
 
 #[test]
-fn cache_sweep_removes_interrupted_pending_dirs_and_bounds_old_files() {
+fn cache_sweep_removes_interrupted_pending_dirs_and_keeps_unmanaged_old_files() {
     let tmp = TempDir::new("sweep");
     let root = tmp.path();
     fs::create_dir_all(root.join(".pending-123-0")).expect("pending dir");
@@ -514,13 +514,13 @@ fn cache_sweep_removes_interrupted_pending_dirs_and_bounds_old_files() {
     );
     assert_eq!(
         cache.len(),
-        1,
-        "old files beyond the entry bound are removed"
+        3,
+        "the lazy scan adopts old files without deleting them",
     );
     assert_eq!(
         fs::read_dir(root).expect("root").count(),
-        1,
-        "only the bounded old cache file remains"
+        3,
+        "no pre-session payload is unlinked by the sweep"
     );
 }
 

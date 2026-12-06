@@ -4,7 +4,9 @@
 #![cfg(target_os = "macos")]
 
 use std::path::PathBuf;
+use std::time::Duration;
 
+use glance_core::diag;
 use glance_macos::drop::{
     accepts_drop_payload, drop_cache_root, expanded_layout, export_shelf_file_in,
     pending_payload_dir_count, retain_exported_paths_in, shell_rect,
@@ -77,5 +79,63 @@ fn a_missing_exports_directory_is_a_no_op() {
     let root = temp_root("missing");
     retain_exported_paths_in(&root, &[]);
     assert!(!root.join("Exports").exists());
+    std::fs::remove_dir_all(root).expect("clean temp root");
+}
+
+// REG-T145-1: see docs/regressions.md
+#[test]
+fn a_failed_export_cleanup_is_logged_instead_of_silently_swallowed() {
+    let root = temp_root("cleanup-log");
+    let log_path = root.join("Glance.log");
+    assert!(
+        diag::start(diag::Config::new(&log_path)),
+        "test owns the process log"
+    );
+
+    let exports = root.join("Exports");
+    let orphan = exports.join("entry-a");
+    std::fs::create_dir_all(&orphan).expect("create orphan export directory");
+
+    // A read-only Exports directory makes the orphan's removal fail. Emptying it first would
+    // partially consume the orphan and make the assertion about the failure ambiguous.
+    let mut permissions = std::fs::metadata(&exports)
+        .expect("exports metadata")
+        .permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(0o555);
+    }
+    #[cfg(not(unix))]
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&exports, permissions).expect("make Exports read-only");
+
+    retain_exported_paths_in(&root, &[]);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&exports)
+            .expect("exports metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&exports, permissions).expect("restore Exports permissions");
+    }
+
+    assert!(
+        orphan.is_dir(),
+        "a failed cleanup keeps the orphan for a later retry"
+    );
+    assert!(diag::flush(Duration::from_secs(2)), "log flushes");
+    let log = std::fs::read_to_string(&log_path).expect("read product log");
+    assert!(
+        log.contains("code=shelf.export_cleanup_failed "),
+        "the failed export cleanup needs an event code:\n{log}"
+    );
+    assert!(
+        !log.contains(&orphan.display().to_string()),
+        "an export path is personal content and must be hashed:\n{log}"
+    );
+
     std::fs::remove_dir_all(root).expect("clean temp root");
 }

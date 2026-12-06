@@ -420,6 +420,10 @@ struct DropCacheEntry {
     bytes: usize,
     retention: DropCacheRetention,
     share_pending: bool,
+    /// `true` when the one-time adoption scan found this file on disk. Only an adopted payload
+    /// may leave the cache to enforce the bound; a payload this session wrote may belong to the
+    /// live Shelf and is collected only by [`DropCache::retain_only_except`].
+    adopted: bool,
     /// Human title used if this payload is ever sent to the Trash.
     friendly_name: String,
 }
@@ -493,6 +497,7 @@ impl DropCache {
             bytes: data.len(),
             retention,
             share_pending: false,
+            adopted: false,
             friendly_name: name,
         });
         Ok(path)
@@ -553,6 +558,7 @@ impl DropCache {
             bytes: data.len(),
             retention,
             share_pending: false,
+            adopted: false,
             friendly_name,
         });
         Ok(path)
@@ -587,6 +593,7 @@ impl DropCache {
             bytes,
             retention,
             share_pending: false,
+            adopted: false,
             friendly_name: name,
         });
         Ok(path)
@@ -643,6 +650,60 @@ impl DropCache {
         )
     }
 
+    /// Adopts the payload files a previous session left in the cache and enforces the cache
+    /// bound without ever unlinking a payload.
+    ///
+    /// Every file found on disk becomes a retained entry. When the cache is over
+    /// [`DropCacheLimits`], an adopted payload is moved to `trash` under its human name only when
+    /// it is neither in `keep` (the payloads the persisted Shelf references) nor in `protected`
+    /// (every payload that predates a session that did not load a valid `shelf.json`). A refused
+    /// Trash logs `shelf.trash_failed`, keeps the payload, and leaves the cache over bound; it is
+    /// never unlinked as a fallback.
+    ///
+    /// The product calls this once after the startup load, before the first materialization. The
+    /// lazy [`Self::prepare`] path only adopts, so skipping this call can never destroy a payload.
+    pub fn adopt_preexisting_payloads(
+        &mut self,
+        keep: &[PathBuf],
+        protected: &[PathBuf],
+        trash: &dyn PayloadTrash,
+    ) -> Result<usize, DropPayloadError> {
+        self.prepare()?;
+        let keep: HashSet<PathBuf> = keep.iter().map(|path| path_key(path)).collect();
+        let protected: HashSet<PathBuf> = protected.iter().map(|path| path_key(path)).collect();
+        let mut removed = 0;
+        let mut index = 0;
+        while index < self.entries.len() && self.over_bound() {
+            let entry = &self.entries[index];
+            let evictable = entry.adopted
+                && !entry.share_pending
+                && !keep.contains(&path_key(&entry.path))
+                && !protected.contains(&path_key(&entry.path));
+            if !evictable {
+                index += 1;
+                continue;
+            }
+            let (path, friendly_name) = (entry.path.clone(), entry.friendly_name.clone());
+            if !path.exists() {
+                // The payload disappeared between the scan and this eviction.
+                self.entries.remove(index);
+                removed += 1;
+                continue;
+            }
+            match trash.trash(&path, &friendly_name) {
+                Ok(()) => {
+                    self.entries.remove(index);
+                    removed += 1;
+                }
+                Err(error) => {
+                    log_trash_failed(&path, &friendly_name, &error);
+                    index += 1;
+                }
+            }
+        }
+        Ok(removed)
+    }
+
     /// Removes one entry by path (partial promise batches and explicit cleanup).
     pub fn remove(&mut self, path: &Path) -> bool {
         let key = path_key(path);
@@ -664,6 +725,10 @@ impl DropCache {
             remove_file_if_present(&entry.path);
         }
         count
+    }
+
+    fn over_bound(&self) -> bool {
+        self.entries.len() > self.limits.max_entries || self.total_bytes() > self.limits.max_bytes
     }
 
     fn validate_item_size(&self, bytes: usize) -> Result<(), DropPayloadError> {
@@ -745,15 +810,7 @@ impl DropCache {
                     removed += 1;
                 }
                 Err(error) => {
-                    let mut event =
-                        diag::event(Level::Warn, "shelf.trash_failed").field("kind", error.kind);
-                    if let Some(code) = error.code {
-                        event = event.field("code", code);
-                    }
-                    event
-                        .private("path", path.display().to_string())
-                        .private("friendly_name", friendly_name)
-                        .emit();
+                    log_trash_failed(&path, &friendly_name, &error);
                     index += 1;
                 }
             }
@@ -800,8 +857,12 @@ impl DropCache {
         result
     }
 
-    /// Lazily scans the cache root once, removing interrupted pending directories and
-    /// enforcing the byte/count bound over files left by an earlier run.
+    /// Lazily scans the cache root once, removing interrupted pending directories and temporary
+    /// files, and adopting every payload left by an earlier run.
+    ///
+    /// The scan never enforces the byte/count bound: without a [`PayloadTrash`] and the session's
+    /// protected set it cannot tell whether a file is still referenced. A caller that wants the
+    /// bound enforced calls [`Self::adopt_preexisting_payloads`] after the startup load.
     fn prepare(&mut self) -> Result<(), DropPayloadError> {
         if self.prepared {
             return Ok(());
@@ -848,21 +909,14 @@ impl DropCache {
         }
         existing.sort_by_key(|entry| entry.modified);
 
-        let mut total: usize = existing.iter().map(|e| e.bytes).sum();
-        let mut count = existing.len();
         for entry in existing {
-            if count > self.limits.max_entries || total > self.limits.max_bytes {
-                remove_file_if_present(&entry.path);
-                total = total.saturating_sub(entry.bytes);
-                count = count.saturating_sub(1);
-                continue;
-            }
             self.next_seq = self.next_seq.wrapping_add(1);
             self.entries.push(DropCacheEntry {
                 path: entry.path,
                 bytes: entry.bytes,
                 retention: DropCacheRetention::Retained,
                 share_pending: false,
+                adopted: true,
                 friendly_name: friendly_name_from_cache_file(&entry.name),
             });
         }
@@ -988,6 +1042,19 @@ fn remove_file_if_present(path: &Path) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(_) => {}
     }
+}
+
+/// One log line for a payload the Trash refused. The path and the friendly name are personal
+/// content, so they are hashed; the stable kind/code fields are enough to diagnose the failure.
+fn log_trash_failed(path: &Path, friendly_name: &str, error: &TrashError) {
+    let mut event = diag::event(Level::Warn, "shelf.trash_failed").field("kind", error.kind);
+    if let Some(code) = error.code {
+        event = event.field("code", code);
+    }
+    event
+        .private("path", path.display().to_string())
+        .private("friendly_name", friendly_name)
+        .emit();
 }
 
 fn move_file(source: &Path, destination: &Path) -> io::Result<()> {
