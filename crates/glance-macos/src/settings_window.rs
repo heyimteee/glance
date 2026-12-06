@@ -2633,10 +2633,9 @@ impl SettingsWindowController {
             let visible = view.visibleRect();
             if visible.size.width > 0.0
                 && visible.size.height > 0.0
-                && let Some(bitmap) =
-                    unsafe { view.bitmapImageRepForCachingDisplayInRect(visible) }
+                && let Some(bitmap) = view.bitmapImageRepForCachingDisplayInRect(visible)
             {
-                unsafe { view.cacheDisplayInRect_toBitmapImageRep(visible, &bitmap) };
+                view.cacheDisplayInRect_toBitmapImageRep(visible, &bitmap);
             }
             gate::note_build_stage("pane_raster", started.elapsed().as_micros() as u64);
         } else {
