@@ -271,6 +271,10 @@ pub enum ArtifactCheck {
 pub struct CheckFinding {
     pub id: String,
     pub ok: bool,
+    /// The check passed but today's script prints INCONCLUSIVE and continues. The runner
+    /// records Warn, never Pass.
+    #[serde(default)]
+    pub warn: bool,
     pub detail: String,
 }
 

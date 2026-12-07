@@ -83,6 +83,7 @@ struct Options {
     run_id: String,
     json: bool,
     journal: Option<PathBuf>,
+    now_ms: u64,
 }
 
 impl Options {
@@ -113,6 +114,10 @@ impl Options {
             run_id: format!("glance-gate-{}", std::process::id()),
             json: false,
             journal: None,
+            now_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+                .unwrap_or(0),
         };
         let mut index = 0;
         while index < args.len() {
@@ -300,6 +305,7 @@ impl Options {
             facts: self.away_facts(),
             run_id: self.run_id.clone(),
             require_facts,
+            now_ms: self.now_ms,
         })
     }
 
@@ -531,6 +537,7 @@ fn run_command(args: &[String]) -> Result<i32, String> {
 
 fn run_away_command(options: &Options, host: &Host) -> Result<i32, String> {
     let mut request = options.away_request(true)?;
+    let now_ms = request.now_ms;
     resolve_facts(host, &mut request)?;
     if request.facts.settings_open_mb.is_empty() {
         request.facts.settings_open_mb = ceiling(host, "settings.memory.open_mb")?;
@@ -561,6 +568,7 @@ fn run_away_command(options: &Options, host: &Host) -> Result<i32, String> {
             approval: &away.approval,
             switches: away.switches.clone(),
             estimate_ms: away.estimate_ms,
+            now_ms,
         },
         &mut executor,
         &mut clock,

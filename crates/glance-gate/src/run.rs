@@ -72,13 +72,32 @@ impl Report {
     }
 }
 
-pub fn run(
+/// Preflight and the first away guard sample are done; the user's Glance may now be quit.
+/// Keeping this state separate lets the away runner prove the environment is safe before it
+/// touches the user's app, while the hidden path still runs the same code through [`run`].
+pub struct PreparedRun {
+    report: Report,
+    ready: bool,
+    started_at: u64,
+}
+
+impl PreparedRun {
+    pub fn ready(&self) -> bool {
+        self.ready
+    }
+
+    pub fn report(&self) -> &Report {
+        &self.report
+    }
+}
+
+pub fn prepare(
     plan: &Plan,
     executor: &mut dyn Executor,
     clock: &mut dyn Clock,
     guard: &mut dyn Guard,
     journal: &mut dyn Journal,
-) -> Report {
+) -> PreparedRun {
     let started_at = clock.now_ms();
     let mut report = Report::new(plan.run_id.clone(), plan.deferred.clone());
 
@@ -103,7 +122,11 @@ pub fn run(
     }) {
         report.verdict = journal_failure(&error);
         finish_report(&mut report, executor, clock, journal, started_at);
-        return report;
+        return PreparedRun {
+            report,
+            ready: false,
+            started_at,
+        };
     }
 
     // Defence in depth: an away plan must carry the user's words and the time they approved,
@@ -119,7 +142,11 @@ pub fn run(
             "an away plan needs the user's words and the time they approved".to_owned(),
         );
         finish_report(&mut report, executor, clock, journal, started_at);
-        return report;
+        return PreparedRun {
+            report,
+            ready: false,
+            started_at,
+        };
     }
 
     // Defence in depth: `plan` refuses this, but a hand-built Plan must not start an
@@ -134,7 +161,11 @@ pub fn run(
             "a visible or real-cursor stage requires a typed away approval".to_owned(),
         );
         finish_report(&mut report, executor, clock, journal, started_at);
-        return report;
+        return PreparedRun {
+            report,
+            ready: false,
+            started_at,
+        };
     }
 
     for check in &plan.preflight {
@@ -173,20 +204,98 @@ pub fn run(
         }) {
             report.verdict = journal_failure(&error);
             finish_report(&mut report, executor, clock, journal, started_at);
-            return report;
+            return PreparedRun {
+                report,
+                ready: false,
+                started_at,
+            };
         }
         if !verdict.is_pass() {
             report.verdict = verdict;
             finish_report(&mut report, executor, clock, journal, started_at);
-            return report;
+            return PreparedRun {
+                report,
+                ready: false,
+                started_at,
+            };
         }
         if let Some(interrupted) = executor.interrupted() {
             report.verdict = Verdict::environment(format!("interrupted by {}", interrupted.name()));
             finish_report(&mut report, executor, clock, journal, started_at);
-            return report;
+            return PreparedRun {
+                report,
+                ready: false,
+                started_at,
+            };
         }
     }
 
+    // The away path must not quit the user's Glance when the machine is already busy. Discord,
+    // a call, a locked screen or real input is refused here, before the user app is touched.
+    if plan.mode == Mode::Away {
+        match guard.sample(GuardSample::Visible) {
+            Ok(snapshot) => {
+                if let Some(first) = plan.stages.first()
+                    && let Some(reason) =
+                        blocked_reason(&first.stage, &snapshot, GuardSample::Visible, true)
+                {
+                    report.verdict = Verdict::environment(reason);
+                    finish_report(&mut report, executor, clock, journal, started_at);
+                    return PreparedRun {
+                        report,
+                        ready: false,
+                        started_at,
+                    };
+                }
+            }
+            Err(error) => {
+                report.verdict =
+                    Verdict::environment(format!("guard sample before the away run: {error}"));
+                finish_report(&mut report, executor, clock, journal, started_at);
+                return PreparedRun {
+                    report,
+                    ready: false,
+                    started_at,
+                };
+            }
+        }
+    }
+    if plan.mode == Mode::Away
+        && let Some(interrupted) = executor.interrupted()
+    {
+        report.verdict = Verdict::environment(format!("interrupted by {}", interrupted.name()));
+        finish_report(&mut report, executor, clock, journal, started_at);
+        return PreparedRun {
+            report,
+            ready: false,
+            started_at,
+        };
+    }
+
+    PreparedRun {
+        report,
+        ready: true,
+        started_at,
+    }
+}
+
+/// Finish a prepared run by starting its stages.
+pub fn run_prepared(
+    plan: &Plan,
+    prepared: PreparedRun,
+    executor: &mut dyn Executor,
+    clock: &mut dyn Clock,
+    guard: &mut dyn Guard,
+    journal: &mut dyn Journal,
+) -> Report {
+    let PreparedRun {
+        mut report,
+        ready,
+        started_at,
+    } = prepared;
+    if !ready {
+        return report;
+    }
     for planned in &plan.stages {
         if let Some(interrupted) = executor.interrupted() {
             report.verdict = Verdict::environment(format!("interrupted by {}", interrupted.name()));
@@ -324,7 +433,14 @@ pub fn run(
                     )
                 };
             }
-            result.status = if verdict.is_pass() {
+            let warning = findings.iter().find(|finding| finding.warn);
+            result.status = if verdict.is_pass()
+                && let Some(warning) = warning
+            {
+                StageOutcome::Warn {
+                    verdict: Verdict::harness(warning.detail.clone()),
+                }
+            } else if verdict.is_pass() {
                 StageOutcome::Pass
             } else if stage.warn_only {
                 StageOutcome::Warn {
@@ -572,8 +688,61 @@ pub fn run(
         record_stage(&mut report, journal, clock, &result);
     }
 
+    // One last visible sample after the final stage: SystemGuard's detector stays alive between
+    // stages and keeps its file offset, so this catches input that arrived in a gap, including
+    // between the record stage and the report. A failing run is not overwritten.
+    if plan.mode == Mode::Away && report.verdict.is_pass() {
+        match guard.sample(GuardSample::Visible) {
+            Ok(snapshot) => {
+                if let Some(first) = plan.stages.first()
+                    && let Some(reason) =
+                        blocked_reason(&first.stage, &snapshot, GuardSample::Visible, true)
+                {
+                    report.verdict = Verdict::environment(reason);
+                }
+            }
+            Err(error) => {
+                report.verdict = Verdict::environment(format!(
+                    "guard sample after the final away stage: {error}"
+                ));
+            }
+        }
+    }
     finish_report(&mut report, executor, clock, journal, started_at);
     report
+}
+
+/// Finish a prepared run without starting a stage: used when the user-app preconditions fail
+/// after preflight (a refused quit or a stale approval).
+pub fn finish_prepared(
+    prepared: PreparedRun,
+    executor: &mut dyn Executor,
+    clock: &mut dyn Clock,
+    journal: &mut dyn Journal,
+    verdict: Verdict,
+) -> Report {
+    let PreparedRun {
+        mut report,
+        started_at,
+        ..
+    } = prepared;
+    if report.verdict.is_pass() {
+        report.verdict = verdict;
+    }
+    finish_report(&mut report, executor, clock, journal, started_at);
+    report
+}
+
+/// Today's behaviour: prepare, then run every stage with no stored verdicts read.
+pub fn run(
+    plan: &Plan,
+    executor: &mut dyn Executor,
+    clock: &mut dyn Clock,
+    guard: &mut dyn Guard,
+    journal: &mut dyn Journal,
+) -> Report {
+    let prepared = prepare(plan, executor, clock, guard, journal);
+    run_prepared(plan, prepared, executor, clock, guard, journal)
 }
 
 fn cleanup_failed_stage(

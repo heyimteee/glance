@@ -14,15 +14,18 @@ use crate::executor::Executor;
 use crate::guard::Guard;
 use crate::journal::{JOURNAL_SCHEMA_VERSION, Journal, JournalEvent, JournalHost};
 use crate::plan::{
-    AwayApproval, DeferredStage, Host, Mode, Plan, PlanError, Request, StageTable, plan,
+    AwayApproval, DeferredStage, Host, Mode, Plan, PlanError, Request, StageTable,
+    check_approval_time, plan,
 };
-use crate::run::{Report, run};
+use crate::run::Report;
 use crate::stage::CheckFinding;
 use crate::stage::{
     Action, AppRole, ArtifactCheck, CommandSpec, Exclusivity, Input, Phase, Stage, StageGroup,
     Tier, Tool,
 };
-use crate::user_app::{UserGlance, UserGlancePlan, UserGlanceState, plan_user_glance};
+use crate::user_app::{
+    UserGlance, UserGlanceGuard, UserGlancePlan, UserGlanceState, plan_user_glance,
+};
 use crate::verdict::{FailureClass, StageOutcome, Verdict};
 
 /// The approved floor the away bundle enforces; a shorter window needs the gate-settings change
@@ -138,6 +141,8 @@ pub struct AwayRequest {
     pub facts: AwayFacts,
     pub run_id: String,
     pub require_facts: bool,
+    /// Injected wall-clock time, Unix milliseconds, for approval freshness.
+    pub now_ms: u64,
 }
 
 /// One switch as the dry run and the report show it.
@@ -265,6 +270,9 @@ pub fn render_switches(switches: &[SwitchState]) -> String {
 /// Build the away plan. The order is prescribed, not likelihood-first.
 pub fn plan_away(host: &Host, request: &AwayRequest) -> Result<AwayPlan, PlanError> {
     request.settings.validate()?;
+    if request.require_facts {
+        check_approval_time(&request.approval, request.now_ms)?;
+    }
     let out = request.settings.out_dir.to_string_lossy().into_owned();
     let mut deferred = Vec::new();
 
@@ -527,28 +535,6 @@ fn shared_deferred(
             reason: "scripts/verify-release-gate.sh has no memory-only or visible-only entry point; its only visible invocation re-runs the hidden gate and the 10-run soak first".to_owned(),
             change: "after v1.3.5, add `--memory-only --visible` (or a stage selector) to scripts/verify-release-gate.sh and call it here after the calibration record".to_owned(),
             after: Some("away.record.calibration".to_owned()),
-        },
-        DeferredStage {
-            stage: synthetic_stage(
-                "away.watch-file",
-                "second user-input watch file",
-                Tier::Hidden,
-                StageGroup::AwayVisible,
-                93,
-                0,
-                "the bundle starts a second listen-only detector and checks user-input.jsonl twice; the runner's guard is the typed real-input stop",
-                Action::Command {
-                    command: CommandSpec::new(
-                        root.join("tools/vsession/user-input/build/user-input-detect")
-                            .to_string_lossy()
-                            .into_owned(),
-                    )
-                    .args(["--watch-out", &format!("{out}/user-input.jsonl")]),
-                },
-            ),
-            reason: "the bundle's background detector covers the gaps between stages; the typed guard covers every stage start and every second inside a stage, but the runner has no background-process start/stop seam yet".to_owned(),
-            change: "add a typed background start/stop to crates/glance-gate/src/executor.rs (our crate, not a release script) and check the watch file before the record; until then the guard is the real-input stop".to_owned(),
-            after: Some("away.focus.start".to_owned()),
         },
         DeferredStage {
             stage: synthetic_stage(
@@ -1626,6 +1612,8 @@ pub struct AwayRun<'a> {
     pub approval: &'a AwayApproval,
     pub switches: Vec<SwitchState>,
     pub estimate_ms: u64,
+    /// Injected wall-clock time, Unix milliseconds, for approval freshness.
+    pub now_ms: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1636,6 +1624,8 @@ pub struct AwayReport {
     pub estimate_ms: u64,
     /// What happened to the user's own Glance, in the report's own words.
     pub user_glance: Vec<String>,
+    /// Set when the reopen or its verification failed, even if the run already failed.
+    pub restore_failure: Option<String>,
 }
 
 impl AwayReport {
@@ -1660,22 +1650,68 @@ pub fn run_away(
 ) -> AwayReport {
     let started_at = clock.now_ms();
     let mut notes = Vec::new();
-    if request.plan.mode != Mode::Away || request.approval.approved_at_ms().is_none() {
-        notes.push("refused an invalid away plan: mode or approval time is missing".to_owned());
+
+    if request.plan.mode != Mode::Away {
         let report = refused_report(
             request.plan,
             clock,
             journal,
-            Verdict::environment(notes[0].clone()),
+            Verdict::environment("run_away needs an away plan".to_owned()),
         );
-        return AwayReport {
+        return finish_away(
+            request.plan,
+            request.approval,
+            request.switches,
+            request.estimate_ms,
             report,
-            approval: request.approval.clone(),
-            switches: request.switches,
-            estimate_ms: request.estimate_ms,
-            user_glance: notes,
-        };
+            notes,
+            None,
+            started_at,
+            clock,
+            journal,
+        );
     }
+    if let Err(error) = check_approval_time(request.approval, request.now_ms) {
+        let report = refused_report(
+            request.plan,
+            clock,
+            journal,
+            Verdict::environment(error.to_string()),
+        );
+        return finish_away(
+            request.plan,
+            request.approval,
+            request.switches,
+            request.estimate_ms,
+            report,
+            notes,
+            None,
+            started_at,
+            clock,
+            journal,
+        );
+    }
+
+    // Preflight, and one full visible guard sample, run before the user's Glance is inspected
+    // or quit. Discord, a call, a locked screen or real input refuses here with the app intact.
+    let prepared = crate::run::prepare(request.plan, executor, clock, guard, journal);
+    if !prepared.ready() {
+        let report =
+            crate::run::run_prepared(request.plan, prepared, executor, clock, guard, journal);
+        return finish_away(
+            request.plan,
+            request.approval,
+            request.switches,
+            request.estimate_ms,
+            report,
+            notes,
+            None,
+            started_at,
+            clock,
+            journal,
+        );
+    }
+
     let state = match user_app.inspect() {
         Ok(state) => state,
         Err(error) => {
@@ -1684,64 +1720,101 @@ pub fn run_away(
             } else {
                 Verdict::harness(error.message)
             };
-            let report = refused_report(request.plan, clock, journal, verdict);
-            return AwayReport {
+            let report = crate::run::finish_prepared(prepared, executor, clock, journal, verdict);
+            return finish_away(
+                request.plan,
+                request.approval,
+                request.switches,
+                request.estimate_ms,
                 report,
-                approval: request.approval.clone(),
-                switches: request.switches,
-                estimate_ms: request.estimate_ms,
-                user_glance: notes,
-            };
+                notes,
+                None,
+                started_at,
+                clock,
+                journal,
+            );
         }
     };
-    let plan = match plan_user_glance(&state, request.approval) {
+    let user_plan = match plan_user_glance(&state, request.approval) {
         Ok(plan) => plan,
         Err(error) => {
             notes.push(error.message.clone());
-            let verdict = Verdict::environment(error.message);
-            let report = refused_report(request.plan, clock, journal, verdict);
-            return AwayReport {
+            let report = crate::run::finish_prepared(
+                prepared,
+                executor,
+                clock,
+                journal,
+                Verdict::environment(error.message),
+            );
+            return finish_away(
+                request.plan,
+                request.approval,
+                request.switches,
+                request.estimate_ms,
                 report,
-                approval: request.approval.clone(),
-                switches: request.switches,
-                estimate_ms: request.estimate_ms,
-                user_glance: notes,
-            };
+                notes,
+                None,
+                started_at,
+                clock,
+                journal,
+            );
         }
     };
+
     let running = match &state {
         UserGlanceState::Running(running) => Some(running.clone()),
         UserGlanceState::NotRunning => None,
     };
-    let mut quit = false;
-    if plan == UserGlancePlan::QuitAndReopen {
-        let Some(running) = &running else {
+    let mut user_guard = if user_plan == UserGlancePlan::QuitAndReopen {
+        running
+            .clone()
+            .map(|running| UserGlanceGuard::new(user_app, running))
+    } else {
+        None
+    };
+    if user_plan == UserGlancePlan::QuitAndReopen {
+        let Some(user_guard) = user_guard.as_mut() else {
             unreachable!("QuitAndReopen requires a running app");
         };
-        match user_app.quit(running) {
-            Ok(()) => {
-                quit = true;
-                notes.push(format!(
-                    "quit the user's Glance from {} (pid {}) politely; it will be reopened in the background",
-                    running.executable.display(),
-                    running.pid
-                ));
-            }
+        let running = running.as_ref().expect("QuitAndReopen has a running app");
+        match user_guard.quit() {
+            Ok(()) => notes.push(format!(
+                "quit the user's Glance from {} (pid {}) politely; it will be reopened in the background",
+                running.executable.display(),
+                running.pid
+            )),
             Err(error) => {
                 notes.push(error.message.clone());
-                let verdict = if error.environment {
-                    Verdict::environment(error.message)
+                if let Err(stop_error) = stop_session(request.plan, executor) {
+                    notes.push(format!("session cleanup: {stop_error}"));
+                }
+                let restore = user_guard.restore();
+                user_guard.disarm();
+                let restore_failure = (!restore.ok).then(|| restore.note.clone());
+                notes.push(restore.note);
+                let verdict = if restore_failure.is_some() {
+                    Verdict::harness(format!(
+                        "the quit request failed and the user's Glance is not confirmed back: {}; {}",
+                        error.message,
+                        restore_failure.as_deref().unwrap_or_default()
+                    ))
                 } else {
-                    Verdict::harness(error.message)
+                    Verdict::environment(error.message)
                 };
-                let report = refused_report(request.plan, clock, journal, verdict);
-                return AwayReport {
+                let report =
+                    crate::run::finish_prepared(prepared, executor, clock, journal, verdict);
+                return finish_away(
+                    request.plan,
+                    request.approval,
+                    request.switches,
+                    request.estimate_ms,
                     report,
-                    approval: request.approval.clone(),
-                    switches: request.switches,
-                    estimate_ms: request.estimate_ms,
-                    user_glance: notes,
-                };
+                    notes,
+                    restore_failure,
+                    started_at,
+                    clock,
+                    journal,
+                );
             }
         }
     } else if let Some(running) = &running {
@@ -1754,7 +1827,8 @@ pub fn run_away(
         notes.push("the user's Glance was not running; it is not opened".to_owned());
     }
 
-    let mut report = run(request.plan, executor, clock, guard, journal);
+    let mut report =
+        crate::run::run_prepared(request.plan, prepared, executor, clock, guard, journal);
 
     if let Err(error) = stop_session(request.plan, executor) {
         notes.push(format!("session cleanup: {error}"));
@@ -1766,26 +1840,60 @@ pub fn run_away(
         notes.push("vsessionctl stop: no virtual session left".to_owned());
     }
 
-    if let Some(running) = &running
-        && quit
-    {
-        match user_app.reopen(running) {
-            Ok(()) => notes.push(format!(
-                "reopened {} in the background",
-                running.executable.display()
-            )),
-            Err(error) => {
-                notes.push(error.message.clone());
-                if report.verdict.is_pass() {
-                    report.verdict =
-                        Verdict::harness(format!("reopen the user's Glance: {}", error.message));
-                    report.exit_code = report.verdict.exit_code();
-                }
+    let mut restore_failure = None;
+    if let Some(user_guard) = user_guard.as_mut() {
+        let restore = user_guard.restore();
+        user_guard.disarm();
+        notes.push(restore.note.clone());
+        if !restore.ok {
+            restore_failure = Some(restore.note);
+            if report.verdict.is_pass() {
+                report.verdict = Verdict::harness(format!(
+                    "the user's Glance was not confirmed back: {}",
+                    restore_failure.as_deref().unwrap_or_default()
+                ));
+                report.exit_code = report.verdict.exit_code();
             }
         }
     }
 
+    finish_away(
+        request.plan,
+        request.approval,
+        request.switches,
+        request.estimate_ms,
+        report,
+        notes,
+        restore_failure,
+        started_at,
+        clock,
+        journal,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_away(
+    plan: &Plan,
+    approval: &AwayApproval,
+    switches: Vec<SwitchState>,
+    estimate_ms: u64,
+    mut report: Report,
+    mut notes: Vec<String>,
+    restore_failure: Option<String>,
+    started_at: u64,
+    clock: &mut dyn Clock,
+    journal: &mut dyn Journal,
+) -> AwayReport {
     report.elapsed_ms = clock.now_ms().saturating_sub(started_at);
+    for stage in &report.stages {
+        if let StageOutcome::Warn { verdict } = &stage.status {
+            let reason = match verdict {
+                Verdict::Fail { reason, .. } | Verdict::Environment { reason } => reason.as_str(),
+                Verdict::Pass => "warning",
+            };
+            notes.push(format!("WARN {}: {reason}", stage.stage_id));
+        }
+    }
     if let Some(last) = report.stages.last()
         && let StageOutcome::Fail { verdict } = &last.status
         && verdict.is_environment()
@@ -1795,6 +1903,9 @@ pub fn run_away(
             last.stage_id
         ));
     }
+    if let Some(failure) = &restore_failure {
+        notes.push(format!("USER GLANCE RESTORE FAILED: {failure}"));
+    }
     notes.push(format!(
         "final verdict: {} (exit {})",
         report.verdict.class_name(),
@@ -1803,16 +1914,17 @@ pub fn run_away(
     let note_text = notes.join("; ");
     drop(journal.record(JournalEvent::RunNote {
         schema: JOURNAL_SCHEMA_VERSION,
-        run_id: request.plan.run_id.clone(),
+        run_id: plan.run_id.clone(),
         note: note_text,
         time_ms: clock.now_ms(),
     }));
     AwayReport {
         report,
-        approval: request.approval.clone(),
-        switches: request.switches,
-        estimate_ms: request.estimate_ms,
+        approval: approval.clone(),
+        switches,
+        estimate_ms,
         user_glance: notes,
+        restore_failure,
     }
 }
 

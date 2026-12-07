@@ -166,6 +166,8 @@ pub struct FakeExecutor {
     pub check_error: Option<ExecutorError>,
     pub written: Vec<(String, String)>,
     pub session_stop_calls: Vec<CommandSpec>,
+    pub session_stop_error: Option<ExecutorError>,
+    pub panic_on_start: bool,
     pub interrupt_once: Option<Interrupt>,
     pub interrupt_after_calls: usize,
     pub interrupt_calls: usize,
@@ -193,6 +195,8 @@ impl Default for FakeExecutor {
             check_error: None,
             written: Vec::new(),
             session_stop_calls: Vec::new(),
+            session_stop_error: None,
+            panic_on_start: false,
             interrupt_once: None,
             interrupt_after_calls: 0,
             interrupt_calls: 0,
@@ -230,6 +234,9 @@ impl Executor for FakeExecutor {
         _command: &CommandSpec,
         priority: Priority,
     ) -> Result<ProcessHandle, ExecutorError> {
+        if self.panic_on_start {
+            panic!("fixture executor panic");
+        }
         if let Some(error) = &self.start_failure {
             return Err(error.clone());
         }
@@ -287,6 +294,7 @@ impl Executor for FakeExecutor {
         }
         if self.check_findings.is_empty() {
             return Ok(vec![glance_gate::stage::CheckFinding {
+                warn: false,
                 id: "fixture".to_owned(),
                 ok: true,
                 detail: "fixture pass".to_owned(),
@@ -319,6 +327,9 @@ impl Executor for FakeExecutor {
 
     fn session_stop(&mut self, command: &CommandSpec) -> Result<(), ExecutorError> {
         self.session_stop_calls.push(command.clone());
+        if let Some(error) = &self.session_stop_error {
+            return Err(error.clone());
+        }
         Ok(())
     }
 
@@ -462,6 +473,11 @@ pub struct FakeUserGlance {
     pub quit_error: Option<UserGlanceError>,
     pub reopen_error: Option<UserGlanceError>,
     pub inspect_error: Option<UserGlanceError>,
+    /// When true, a failed quit leaves the app running (the slow-quit case).
+    pub quit_leaves_running: bool,
+    /// The executable a reopen reports; defaults to the one it was asked to reopen.
+    pub reopen_executable: Option<PathBuf>,
+    pub reopen_pid: u32,
 }
 
 impl Default for FakeUserGlance {
@@ -476,6 +492,9 @@ impl Default for FakeUserGlance {
             quit_error: None,
             reopen_error: None,
             inspect_error: None,
+            quit_leaves_running: false,
+            reopen_executable: None,
+            reopen_pid: 4243,
         }
     }
 }
@@ -506,8 +525,12 @@ impl UserGlance for FakeUserGlance {
         self.quit_calls += 1;
         self.quit_pids.push(running.pid);
         if let Some(error) = &self.quit_error {
+            if !self.quit_leaves_running {
+                self.state = UserGlanceState::NotRunning;
+            }
             return Err(error.clone());
         }
+        self.state = UserGlanceState::NotRunning;
         Ok(())
     }
 
@@ -517,6 +540,13 @@ impl UserGlance for FakeUserGlance {
         if let Some(error) = &self.reopen_error {
             return Err(error.clone());
         }
+        self.state = UserGlanceState::Running(RunningUserGlance {
+            pid: self.reopen_pid,
+            executable: self
+                .reopen_executable
+                .clone()
+                .unwrap_or_else(|| running.executable.clone()),
+        });
         Ok(())
     }
 }

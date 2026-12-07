@@ -294,6 +294,30 @@ impl AwayApproval {
     }
 }
 
+/// A typed approval is valid for twelve hours and may be at most one minute in the future.
+pub const APPROVAL_MAX_AGE_MS: u64 = 12 * 60 * 60 * 1_000;
+pub const APPROVAL_MAX_FUTURE_MS: u64 = 60 * 1_000;
+
+/// Check the approval against an injected wall-clock time. `now_ms` is Unix milliseconds, not
+/// the monotonic run clock.
+pub fn check_approval_time(approval: &AwayApproval, now_ms: u64) -> Result<(), PlanError> {
+    let approved_at = approval
+        .approved_at_ms()
+        .ok_or(PlanError::ApprovalNeedsTime)?;
+    if approved_at > now_ms {
+        let ahead = approved_at - now_ms;
+        if ahead > APPROVAL_MAX_FUTURE_MS {
+            return Err(PlanError::ApprovalInFuture { ahead_ms: ahead });
+        }
+    } else {
+        let age = now_ms - approved_at;
+        if age > APPROVAL_MAX_AGE_MS {
+            return Err(PlanError::ApprovalStale { age_ms: age });
+        }
+    }
+    Ok(())
+}
+
 /// What the caller asks for. The run id keys the journal; the mode selects the tiers.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Request {
@@ -380,6 +404,8 @@ pub enum PlanError {
     InvalidAwayApproval,
     AwayApprovalRequired(String),
     ApprovalNeedsTime,
+    ApprovalStale { age_ms: u64 },
+    ApprovalInFuture { ahead_ms: u64 },
     QuietWindowTooShort { seconds: u64, minimum: u64 },
     RealCursorRoundsZero,
     Reg154AppRequired,
@@ -404,6 +430,14 @@ impl fmt::Display for PlanError {
             Self::ApprovalNeedsTime => write!(
                 f,
                 "the away approval must carry non-empty user words and the time they approved"
+            ),
+            Self::ApprovalStale { age_ms } => write!(
+                f,
+                "the away approval is {age_ms} ms old; it is valid for at most 12 hours"
+            ),
+            Self::ApprovalInFuture { ahead_ms } => write!(
+                f,
+                "the away approval is {ahead_ms} ms in the future; the clock tolerance is one minute"
             ),
             Self::QuietWindowTooShort { seconds, minimum } => write!(
                 f,

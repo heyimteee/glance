@@ -68,6 +68,7 @@ fn run_with_approval(
             approval,
             switches: Vec::new(),
             estimate_ms: 0,
+            now_ms: 1_766_000_000_000,
         },
         executor,
         clock,
@@ -211,8 +212,10 @@ fn a_discord_guard_stop_is_environment_stops_our_process_and_reopens_glance() {
     assert_eq!(report.report.exit_code, EXIT_ENVIRONMENT);
     assert_eq!(executor.start_priority.len(), 0);
     assert_eq!(executor.cleanup_calls, 1);
-    assert_eq!(executor.session_stop_calls.len(), 1);
-    assert_eq!(user.reopen_calls, 1);
+    assert_eq!(executor.session_stop_calls.len(), 0);
+    assert_eq!(user.inspect_calls, 0, "the app is not even inspected");
+    assert_eq!(user.quit_calls, 0);
+    assert_eq!(user.reopen_calls, 0);
 }
 
 #[test]
@@ -220,7 +223,7 @@ fn a_signal_interrupt_is_environment_stops_the_exact_stage_and_reopens_glance() 
     let plan = away_plan(vec![stage("visible", Tier::Visible, Phase::Normal, 5, 100)]);
     let mut executor = FakeExecutor {
         interrupt_once: Some(glance_gate::executor::Interrupt::new(15)),
-        interrupt_after_calls: 1,
+        interrupt_after_calls: 3,
         ..FakeExecutor::default()
     }
     .with_execution(FakeExecution {
@@ -299,11 +302,13 @@ fn a_dev_glance_is_left_untouched() {
 }
 
 #[test]
-fn a_failed_polite_quit_stops_the_run_and_never_reopens() {
+fn a_slow_quit_that_finishes_late_reopens_the_users_glance() {
     let plan = away_plan(vec![stage("visible", Tier::Visible, Phase::Normal, 5, 100)]);
     let mut executor = FakeExecutor::default();
     let mut user = FakeUserGlance::running(production_glance());
-    user.quit_error = Some(UserGlanceError::environment("Glance did not quit"));
+    user.quit_error = Some(UserGlanceError::environment(
+        "Glance did not quit within 6 s",
+    ));
     let report = run_with(
         &plan,
         &mut executor,
@@ -313,7 +318,38 @@ fn a_failed_polite_quit_stops_the_run_and_never_reopens() {
     );
     assert!(report.report.verdict.is_environment());
     assert_eq!(executor.start_priority.len(), 0);
-    assert_eq!(user.reopen_calls, 0);
+    assert_eq!(
+        user.reopen_calls, 1,
+        "a quit that finished late must still reopen"
+    );
+    assert_eq!(report.restore_failure, None);
+}
+
+#[test]
+fn a_quit_that_leaves_glance_running_is_left_alone() {
+    let plan = away_plan(vec![stage("visible", Tier::Visible, Phase::Normal, 5, 100)]);
+    let mut executor = FakeExecutor::default();
+    let mut user = FakeUserGlance::running(production_glance());
+    user.quit_error = Some(UserGlanceError::environment("Glance is still running"));
+    user.quit_leaves_running = true;
+    let report = run_with(
+        &plan,
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut user,
+    );
+    assert!(report.report.verdict.is_environment());
+    assert_eq!(
+        user.reopen_calls, 0,
+        "a reopen event on a running app can show a window"
+    );
+    assert!(
+        report
+            .user_glance
+            .iter()
+            .any(|note| note.contains("still running"))
+    );
 }
 
 #[test]
@@ -388,6 +424,7 @@ fn a_check_stage_records_typed_findings_instead_of_process_output() {
     let plan = away_plan(vec![check]);
     let mut executor = FakeExecutor {
         check_findings: vec![glance_gate::checks::CheckFinding {
+            warn: false,
             id: "current_report_present".to_owned(),
             ok: true,
             detail: "REAL_SUMMARY present".to_owned(),
@@ -481,6 +518,7 @@ fn the_clock_is_virtual_and_the_away_report_keeps_the_estimate() {
             approval: &approval(),
             switches: Vec::new(),
             estimate_ms: 123_000,
+            now_ms: 1_766_000_000_000,
         },
         &mut executor,
         &mut clock,
@@ -500,7 +538,7 @@ fn the_user_app_seam_is_small_enough_for_a_fake() {
 }
 
 #[test]
-fn every_guard_condition_stops_an_away_stage_and_reopens_glance() {
+fn every_guard_condition_refuses_before_the_users_glance_is_quit() {
     for snapshot in [
         glance_gate::guard::GuardSnapshot {
             discord_process: Some(9),
@@ -537,9 +575,35 @@ fn every_guard_condition_stops_an_away_stage_and_reopens_glance() {
         assert_eq!(report.report.exit_code, EXIT_ENVIRONMENT);
         assert_eq!(executor.start_priority.len(), 0);
         assert_eq!(executor.cleanup_calls, 1);
-        assert_eq!(executor.session_stop_calls.len(), 1);
-        assert_eq!(user.reopen_calls, 1);
+        assert_eq!(user.inspect_calls, 0);
+        assert_eq!(user.quit_calls, 0);
+        assert_eq!(user.reopen_calls, 0);
     }
+}
+
+#[test]
+fn a_guard_stop_during_an_away_stage_reopens_the_users_glance() {
+    let mut during = healthy();
+    during.real_input_since_last = true;
+    let plan = away_plan(vec![stage("visible", Tier::Visible, Phase::Normal, 5, 100)]);
+    let mut executor = FakeExecutor::default().with_execution(FakeExecution {
+        output: String::new(),
+        exit: glance_gate::executor::ExitStatus::success(0),
+        running_polls: 100,
+    });
+    let mut user = FakeUserGlance::running(production_glance());
+    let report = run_with(
+        &plan,
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::with_samples(vec![healthy(), healthy(), during]),
+        &mut user,
+    );
+    assert!(report.report.verdict.is_environment());
+    assert_eq!(executor.stop_calls.len(), 1);
+    assert_eq!(executor.cleanup_calls, 1);
+    assert_eq!(executor.session_stop_calls.len(), 1);
+    assert_eq!(user.reopen_calls, 1);
 }
 
 #[test]
@@ -645,4 +709,213 @@ fn run_away_refuses_a_plan_that_is_not_away_mode() {
     assert!(report.report.verdict.is_environment());
     assert_eq!(user.inspect_calls, 0);
     assert_eq!(executor.start_priority.len(), 0);
+}
+
+#[test]
+fn a_panic_inside_the_run_still_reopens_the_users_glance() {
+    let plan = away_plan(vec![stage("visible", Tier::Visible, Phase::Normal, 5, 100)]);
+    let mut executor = FakeExecutor {
+        panic_on_start: true,
+        ..FakeExecutor::default()
+    };
+    let mut user = FakeUserGlance::running(production_glance());
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_with(
+            &plan,
+            &mut executor,
+            &mut VirtualClock::default(),
+            &mut ScriptedGuard::healthy(),
+            &mut user,
+        )
+    }));
+    assert!(result.is_err(), "the fixture must unwind");
+    assert_eq!(user.reopen_calls, 1, "the guard's Drop reopened Glance");
+    assert_eq!(
+        user.reopen_pids,
+        vec![4242],
+        "the exact inspected pid is the one restored"
+    );
+}
+
+#[test]
+fn a_reopen_from_a_different_path_is_reported_as_a_restore_failure() {
+    let plan = away_plan(vec![stage("visible", Tier::Visible, Phase::Normal, 5, 100)]);
+    let mut executor = FakeExecutor::default().with_execution(FakeExecution::pass(""));
+    let mut user = FakeUserGlance::running(production_glance());
+    user.reopen_executable = Some(PathBuf::from(
+        "/Users/teee/Applications/Glance.app/Contents/MacOS/Glance",
+    ));
+    let report = run_with(
+        &plan,
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut user,
+    );
+    assert_eq!(report.report.exit_code, EXIT_HARNESS);
+    assert!(report.restore_failure.is_some());
+    assert!(
+        report
+            .user_glance
+            .iter()
+            .any(|note| note.contains("USER GLANCE RESTORE FAILED"))
+    );
+}
+
+#[test]
+fn a_failed_session_stop_does_not_prevent_the_reopen() {
+    let plan = away_plan(vec![stage("visible", Tier::Visible, Phase::Normal, 5, 100)]);
+    let mut executor = FakeExecutor {
+        session_stop_error: Some(glance_gate::executor::ExecutorError::new(
+            "vsessionctl stop timed out",
+        )),
+        ..FakeExecutor::default()
+    }
+    .with_execution(FakeExecution::pass(""));
+    let mut user = FakeUserGlance::running(production_glance());
+    let report = run_with(
+        &plan,
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut user,
+    );
+    assert_eq!(user.reopen_calls, 1);
+    assert_eq!(report.report.exit_code, EXIT_HARNESS);
+    assert!(
+        report.report.verdict.is_environment() || report.report.verdict.class_name() == "harness"
+    );
+}
+
+#[test]
+fn run_away_refuses_a_stale_approval_before_touching_the_user_app() {
+    let plan = away_plan(vec![stage("visible", Tier::Visible, Phase::Normal, 5, 100)]);
+    let stale_now = 1_766_000_000_000 + 12 * 60 * 60 * 1_000 + 1;
+    let mut executor = FakeExecutor::default();
+    let mut user = FakeUserGlance::running(production_glance());
+    let report = run_away(
+        AwayRun {
+            plan: &plan,
+            approval: &approval(),
+            switches: Vec::new(),
+            estimate_ms: 0,
+            now_ms: stale_now,
+        },
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut RecordingJournal::default(),
+        &mut user,
+    );
+    assert!(report.report.verdict.is_environment());
+    assert_eq!(user.inspect_calls, 0);
+    assert_eq!(user.quit_calls, 0);
+    assert_eq!(executor.start_priority.len(), 0);
+}
+
+#[test]
+fn a_timing_inconclusive_check_is_a_warn_and_is_named_in_the_report() {
+    let mut check = stage("settings.outcome", Tier::Visible, Phase::Normal, 5, 100);
+    check.action = glance_gate::stage::Action::Check {
+        check: glance_gate::stage::ArtifactCheck::Contains {
+            path: "settings-visible.log".to_owned(),
+            needles: vec!["GATE".to_owned()],
+        },
+    };
+    let plan = away_plan(vec![check]);
+    let mut executor = FakeExecutor {
+        check_findings: vec![glance_gate::checks::CheckFinding {
+            id: "visible_settings_outcome".to_owned(),
+            ok: true,
+            warn: true,
+            detail: "memory PASS; timing inconclusive".to_owned(),
+        }],
+        ..FakeExecutor::default()
+    };
+    let mut user = FakeUserGlance::not_running();
+    let report = run_with(
+        &plan,
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut user,
+    );
+    assert_eq!(report.report.verdict, Verdict::pass());
+    assert!(matches!(
+        report.report.stages[0].status,
+        glance_gate::verdict::StageOutcome::Warn { .. }
+    ));
+    assert!(
+        report
+            .user_glance
+            .iter()
+            .any(|note| note.contains("WARN settings.outcome"))
+    );
+}
+
+#[test]
+fn input_arriving_between_two_away_stages_stops_before_the_next_stage() {
+    let plan = away_plan(vec![
+        stage("first", Tier::Visible, Phase::Normal, 5, 100),
+        stage("second", Tier::Visible, Phase::Normal, 4, 100),
+    ]);
+    let mut input = healthy();
+    input.real_input_since_last = true;
+    let mut executor = FakeExecutor::default()
+        .with_execution(FakeExecution::pass(""))
+        .with_execution(FakeExecution::pass(""));
+    let report = run_away(
+        AwayRun {
+            plan: &plan,
+            approval: &approval(),
+            switches: Vec::new(),
+            estimate_ms: 0,
+            now_ms: 1_766_000_000_000,
+        },
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::with_samples(vec![healthy(), healthy(), input]),
+        &mut RecordingJournal::default(),
+        &mut FakeUserGlance::not_running(),
+    );
+    assert!(report.report.verdict.is_environment());
+    assert_eq!(
+        executor.start_priority.len(),
+        1,
+        "second stage never started"
+    );
+    assert_eq!(report.report.stages.len(), 2);
+    assert_eq!(report.report.stages[1].stage_id, "second");
+    assert!(matches!(
+        report.report.stages[1].status,
+        glance_gate::verdict::StageOutcome::Fail { .. }
+    ));
+}
+
+#[test]
+fn input_after_the_final_away_stage_stops_before_the_report_can_pass() {
+    let plan = away_plan(vec![stage("only", Tier::Visible, Phase::Normal, 5, 100)]);
+    let mut input = healthy();
+    input.real_input_since_last = true;
+    let mut executor = FakeExecutor::default().with_execution(FakeExecution::pass(""));
+    let report = run_away(
+        AwayRun {
+            plan: &plan,
+            approval: &approval(),
+            switches: Vec::new(),
+            estimate_ms: 0,
+            now_ms: 1_766_000_000_000,
+        },
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::with_samples(vec![healthy(), healthy(), input]),
+        &mut RecordingJournal::default(),
+        &mut FakeUserGlance::not_running(),
+    );
+    assert!(report.report.verdict.is_environment());
+    assert_eq!(report.report.stages.len(), 1);
+    assert_eq!(
+        report.report.stages[0].status,
+        glance_gate::verdict::StageOutcome::Pass
+    );
 }

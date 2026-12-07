@@ -350,6 +350,7 @@ fn the_typed_away_plan_covers_every_invocation_in_the_real_bundle() {
             facts,
             run_id: "coverage".to_owned(),
             require_facts: true,
+            now_ms: 1_766_000_000_000,
         },
     )
     .expect("away plan");
@@ -390,12 +391,8 @@ fn the_typed_away_plan_covers_every_invocation_in_the_real_bundle() {
         .cloned()
         .collect();
     assert_eq!(watches.len(), 1, "the bundle starts its second detector");
-    assert!(
-        away.plan
-            .deferred
-            .iter()
-            .any(|entry| entry.stage.id == "away.watch-file")
-    );
+    // The second detector is not a stage: SystemGuard's live detector sees a gap before the
+    // next stage and the final visible sample covers the end of the run.
     recorded.retain(|record| {
         !(relative(&record.program, &root, &home).ends_with("user-input-detect")
             && record.args.first().map(String::as_str) == Some("--watch-out"))

@@ -35,10 +35,10 @@ impl RealSummary {
 /// differ between the current and REG-154 summaries only in which counts they read).
 pub fn parse_real_summary(text: &str, required: &str) -> RealSummary {
     for line in text.lines() {
-        let line = line.trim();
-        let Some(rest) = line.strip_prefix("REAL_SUMMARY ") else {
+        let Some(index) = line.find("REAL_SUMMARY ") else {
             continue;
         };
+        let rest = &line[index + "REAL_SUMMARY ".len()..];
         let fields = parse_fields(rest);
         if fields.contains_key(required) {
             return RealSummary {
@@ -131,6 +131,16 @@ fn finding(id: &str, ok: bool, detail: impl Into<String>) -> CheckFinding {
     CheckFinding {
         id: id.to_owned(),
         ok,
+        warn: false,
+        detail: detail.into(),
+    }
+}
+
+fn warning(id: &str, detail: impl Into<String>) -> CheckFinding {
+    CheckFinding {
+        id: id.to_owned(),
+        ok: true,
+        warn: true,
         detail: detail.into(),
     }
 }
@@ -320,8 +330,8 @@ fn hidden_settings(summary: &str, gate_log: &str) -> Vec<CheckFinding> {
 
 fn visible_settings(text: &str, open_ceiling: &str, closed_ceiling: &str) -> Vec<CheckFinding> {
     let pass = text.contains("GATE PASS");
-    let open = field_value(text, "memory_open_mb");
-    let closed = field_value(text, "close10_mb");
+    let open = anchored_value(text, "GATE memory_open_mb=");
+    let closed = anchored_value(text, "GATE close10_mb=");
     let within = match (
         open.as_deref().and_then(|value| value.parse::<f64>().ok()),
         closed
@@ -335,33 +345,35 @@ fn visible_settings(text: &str, open_ceiling: &str, closed_ceiling: &str) -> Vec
         }
         _ => false,
     };
-    vec![finding(
-        "visible_settings_outcome",
-        pass || within,
-        if pass {
-            format!("GATE PASS; open={open:?} closed={closed:?}")
-        } else if within {
-            format!(
-                "memory PASS (open={open:?} closed={closed:?} <= {open_ceiling}/{closed_ceiling}); \
-                 timing inconclusive, as today's bundle continues"
-            )
-        } else {
-            format!(
-                "timing failed and memory is outside the committed ceilings \
-                 (open={open:?} closed={closed:?} > {open_ceiling}/{closed_ceiling})"
-            )
-        },
-    )]
+    let detail = if pass {
+        format!("GATE PASS; open={open:?} closed={closed:?}")
+    } else if within {
+        format!(
+            "memory PASS (open={open:?} closed={closed:?} <= {open_ceiling}/{closed_ceiling}); \
+             timing inconclusive, as today's bundle continues"
+        )
+    } else {
+        format!(
+            "timing failed and memory is outside the committed ceilings \
+             (open={open:?} closed={closed:?} > {open_ceiling}/{closed_ceiling})"
+        )
+    };
+    if !pass && within {
+        vec![warning("visible_settings_outcome", detail)]
+    } else {
+        vec![finding("visible_settings_outcome", pass || within, detail)]
+    }
 }
 
-fn field_value(text: &str, key: &str) -> Option<String> {
-    let marker = format!("{key}=");
-    let start = text.find(&marker)? + marker.len();
-    text[start..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect::<String>()
-        .into()
+fn anchored_value(text: &str, marker: &str) -> Option<String> {
+    text.lines()
+        .find_map(|line| line.strip_prefix(marker))
+        .map(|rest| {
+            rest.chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect::<String>()
+        })
+        .filter(|value: &String| !value.is_empty())
 }
 
 fn contains(text: &str, needles: &[String]) -> Vec<CheckFinding> {
@@ -392,5 +404,7 @@ mod tests {
         assert_eq!(reg.runs(), Some(10), "the first matching line wins");
         let reg_only = parse_real_summary("REAL_SUMMARY runs=6 click=6 switch=6", "switch");
         assert_eq!(reg_only.runs(), Some(6));
+        let prefixed = parse_real_summary("log prefix REAL_SUMMARY runs=3 row2=3", "row2");
+        assert_eq!(prefixed.runs(), Some(3));
     }
 }

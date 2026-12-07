@@ -33,6 +33,7 @@ pub struct ProcessExecutor {
     next_token: u64,
     children: BTreeMap<u64, ChildRecord>,
     stop_grace_ms: u64,
+    session_stop_timeout_ms: u64,
     instance: u64,
 }
 
@@ -45,6 +46,7 @@ impl ProcessExecutor {
             next_token: 1,
             children: BTreeMap::new(),
             stop_grace_ms: 10_000,
+            session_stop_timeout_ms: 10_000,
             instance: next_instance(),
         }
     }
@@ -52,6 +54,12 @@ impl ProcessExecutor {
     /// Shorten the TERM grace window for process tests.
     pub fn with_stop_grace(mut self, milliseconds: u64) -> Self {
         self.stop_grace_ms = milliseconds;
+        self
+    }
+
+    /// Bound `vsessionctl stop` so a hung cleanup cannot keep the user's app away.
+    pub fn with_session_stop_timeout(mut self, milliseconds: u64) -> Self {
+        self.session_stop_timeout_ms = milliseconds;
         self
     }
 
@@ -106,39 +114,104 @@ impl ProcessExecutor {
             .stderr(Stdio::piped())
             .output()
             .map_err(|error| ExecutorError::new(format!("run {}: {error}", spec.program)))?;
-        let mut detail = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        if !stderr.is_empty() {
-            if !detail.is_empty() {
-                detail.push_str(" | ");
-            }
-            detail.push_str(&stderr);
+        Ok(capture_result(output))
+    }
+
+    /// Run a cleanup command with a hard deadline. The exact child gets its own process group;
+    /// after the deadline the group is ended, so a hung `vsessionctl stop` cannot block the
+    /// away runner's reopen.
+    fn run_capture_bounded(
+        &self,
+        spec: &crate::stage::CommandSpec,
+        timeout_ms: u64,
+    ) -> Result<PreflightResult, ExecutorError> {
+        let mut command = self.command(spec)?;
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
         }
-        if detail.len() > 400 {
-            detail.truncate(400);
-            detail.push_str("...");
-        }
-        if output.status.success() {
-            Ok(PreflightResult::ok(if detail.is_empty() {
-                "ok".to_owned()
-            } else {
-                detail
-            }))
-        } else {
-            let code = output
-                .status
-                .code()
-                .map(|code| code.to_string())
-                .unwrap_or_else(|| "signal".to_owned());
-            Ok(PreflightResult::failed(format!(
-                "exit {code}: {}",
-                if detail.is_empty() {
-                    "<no output>"
-                } else {
-                    &detail
+        let mut child = command
+            .spawn()
+            .map_err(|error| ExecutorError::new(format!("run {}: {error}", spec.program)))?;
+        let handle = ProcessHandle {
+            token: 0,
+            pid: child.id(),
+            pgid: Some(child.id()),
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    let output = child.wait_with_output().map_err(|error| {
+                        ExecutorError::new(format!("collect {}: {error}", spec.program))
+                    })?;
+                    return Ok(capture_result(output));
                 }
-            )))
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Ok(None) => {
+                    send_signal(&handle, StopMode::ProcessGroup, "TERM");
+                    let grace = std::time::Instant::now()
+                        + std::time::Duration::from_millis(self.stop_grace_ms.min(500));
+                    while std::time::Instant::now() < grace && group_alive(&handle) {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    if group_alive(&handle) {
+                        send_signal(&handle, StopMode::ProcessGroup, "KILL");
+                    }
+                    let _ = child.wait();
+                    return Err(ExecutorError::new(format!(
+                        "{} timed out after {timeout_ms} ms and was ended",
+                        spec.program
+                    )));
+                }
+                Err(error) => {
+                    return Err(ExecutorError::new(format!(
+                        "poll {}: {error}",
+                        spec.program
+                    )));
+                }
+            }
         }
+    }
+}
+
+fn capture_result(output: std::process::Output) -> PreflightResult {
+    let mut detail = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    if !stderr.is_empty() {
+        if !detail.is_empty() {
+            detail.push_str(" | ");
+        }
+        detail.push_str(&stderr);
+    }
+    if detail.len() > 400 {
+        detail.truncate(400);
+        detail.push_str("...");
+    }
+    if output.status.success() {
+        PreflightResult::ok(if detail.is_empty() {
+            "ok".to_owned()
+        } else {
+            detail
+        })
+    } else {
+        let code = output
+            .status
+            .code()
+            .map(|code| code.to_string())
+            .unwrap_or_else(|| "signal".to_owned());
+        PreflightResult::failed(format!(
+            "exit {code}: {}",
+            if detail.is_empty() {
+                "<no output>"
+            } else {
+                &detail
+            }
+        ))
     }
 }
 
@@ -525,7 +598,7 @@ impl Executor for ProcessExecutor {
     }
 
     fn session_stop(&mut self, command: &crate::stage::CommandSpec) -> Result<(), ExecutorError> {
-        let result = self.run_capture(command)?;
+        let result = self.run_capture_bounded(command, self.session_stop_timeout_ms)?;
         if result.ok {
             Ok(())
         } else {

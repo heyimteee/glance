@@ -328,6 +328,10 @@ fn visible_settings_timing_may_be_inconclusive_when_memory_is_inside_the_ceiling
         )]),
     );
     assert!(inconclusive.iter().all(|finding| finding.ok));
+    assert!(
+        inconclusive[0].warn,
+        "inconclusive timing is a Warn, not a Pass"
+    );
     assert!(inconclusive[0].detail.contains("timing inconclusive"));
 
     let passed = evaluate(
@@ -360,4 +364,22 @@ fn a_visible_settings_gate_without_memory_fails() {
         &contents(&[("settings-visible.log", "GATE done\n")]),
     );
     assert!(checks.iter().any(|finding| !finding.ok));
+}
+
+#[test]
+fn an_unanchored_memory_line_does_not_override_the_gate_line() {
+    let check = ArtifactCheck::VisibleSettingsOutcome {
+        log: "settings-visible.log".to_owned(),
+        open_ceiling_mb: "28.0".to_owned(),
+        closed_ceiling_mb: "24.4".to_owned(),
+    };
+    let checks = evaluate(
+        &check,
+        &contents(&[(
+            "settings-visible.log",
+            "memory_open_mb=99.0\nclose10_mb=99.0\nGATE done\nGATE memory_open_mb=27.9\nGATE close10_mb=24.0\n",
+        )]),
+    );
+    assert!(checks.iter().all(|finding| finding.ok), "{checks:?}");
+    assert!(checks[0].warn);
 }

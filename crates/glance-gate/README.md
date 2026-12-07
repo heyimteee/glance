@@ -88,6 +88,17 @@ Glance that was not running is never opened, and a dev build is left untouched.
 
 The away plan lists every step that still needs a shared-file change, with the exact change:
 `gate-settings.sh`'s own 180 s quiet wait, the missing visible-memory entry point in
-`verify-release-gate.sh`, the REG-154 identity block, the bundle's second detector, and the
-calibration-writer changes needed by the two removal switches. A dry run prints them after the
-switches.
+`verify-release-gate.sh`, the REG-154 identity block, and the calibration-writer changes needed
+by the two removal switches. A dry run prints them after the switches. The guard's detector stays
+alive between stages and keeps its file offset, so the final visible sample sees input from a
+gap (including between the record stage and the report); the bundle's separate watch file is not
+a deferred item.
+
+### Before the first real away run on the Mac
+
+Run the quit Apple event once by hand from the same terminal or agent context that will run the
+gate, and approve the macOS Automation prompt. Otherwise the consent dialog can appear on the
+user's screen during the away window.
+
+SIGKILL and power loss cannot be handled: if the runner dies at the moment the user's Glance is
+quit, the app stays quit. There is deliberately no helper for that case.

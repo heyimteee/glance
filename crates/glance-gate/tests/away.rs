@@ -44,6 +44,7 @@ fn request() -> AwayRequest {
         facts: facts(),
         run_id: "away-test".to_owned(),
         require_facts: true,
+        now_ms: 1_766_000_000_000,
     }
 }
 
@@ -393,4 +394,36 @@ fn away_stages_are_visible_guarded_but_keep_their_real_tier() {
     );
     let real = away.plan.stage("away.real.current").expect("real cursor");
     assert_eq!(real.stage.tier, Tier::RealCursor);
+}
+
+#[test]
+fn an_approval_older_than_twelve_hours_is_refused_for_a_real_plan() {
+    let mut req = request();
+    req.now_ms = 1_766_000_000_000 + 12 * 60 * 60 * 1_000 + 1;
+    assert!(matches!(
+        plan_away(&host(HostOs::MacOs), &req).expect_err("stale"),
+        PlanError::ApprovalStale { .. }
+    ));
+    req.now_ms = 1_766_000_000_000 + 12 * 60 * 60 * 1_000;
+    assert!(plan_away(&host(HostOs::MacOs), &req).is_ok());
+}
+
+#[test]
+fn an_approval_more_than_a_minute_in_the_future_is_refused() {
+    let mut req = request();
+    req.now_ms = 1_766_000_000_000 - 61_000;
+    assert!(matches!(
+        plan_away(&host(HostOs::MacOs), &req).expect_err("future"),
+        PlanError::ApprovalInFuture { .. }
+    ));
+    req.now_ms = 1_766_000_000_000 - 60_000;
+    assert!(plan_away(&host(HostOs::MacOs), &req).is_ok());
+}
+
+#[test]
+fn a_dry_run_can_describe_an_old_approval_without_starting_anything() {
+    let mut req = request();
+    req.require_facts = false;
+    req.now_ms = 1_766_000_000_000 + 48 * 60 * 60 * 1_000;
+    assert!(plan_away(&host(HostOs::Linux), &req).is_ok());
 }
