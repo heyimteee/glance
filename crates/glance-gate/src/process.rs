@@ -214,20 +214,20 @@ impl Executor for ProcessExecutor {
                 };
                 self.run_capture(&spec)
             }
-            PreflightSpec::CurrentSessionAbsent { marker } => {
-                let occupied = std::fs::metadata(marker)
-                    .map(|metadata| metadata.len() > 0)
-                    .unwrap_or(false);
-                if occupied {
-                    Ok(PreflightResult::failed(format!(
-                        "a current virtual session exists: {marker}"
-                    )))
-                } else {
-                    Ok(PreflightResult::ok(format!(
-                        "no current session at {marker}"
-                    )))
-                }
-            }
+            PreflightSpec::CurrentSessionAbsent { marker } => match std::fs::metadata(marker) {
+                Ok(metadata) if metadata.len() > 0 => Ok(PreflightResult::failed(format!(
+                    "a current virtual session exists: {marker}"
+                ))),
+                Ok(_) => Ok(PreflightResult::ok(format!(
+                    "no current session at {marker}"
+                ))),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(
+                    PreflightResult::ok(format!("no current session at {marker}")),
+                ),
+                Err(error) => Ok(PreflightResult::failed(format!(
+                    "cannot read the current-session marker {marker}: {error}"
+                ))),
+            },
             PreflightSpec::Python {
                 program,
                 code,

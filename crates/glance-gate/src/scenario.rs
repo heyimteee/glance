@@ -130,6 +130,12 @@ pub fn judge(report: &ScenarioReport, expectation: &ScenarioExpectation) -> Scen
             ScenarioVerdict::fail(class, checks)
         }
         ScenarioExpectation::Canary { must_fail } => {
+            if must_fail.is_empty() {
+                return ScenarioVerdict::fail(
+                    Verdict::harness("a canary needs at least one named check".to_owned()),
+                    checks,
+                );
+            }
             let mut problems: Vec<String> = Vec::new();
             for target in must_fail {
                 match report.checks.iter().find(|check| &check.id == target) {
