@@ -8,7 +8,7 @@ use crate::preflight::{
     PreflightCheck, PreflightFailure, PreflightSpec, command, command_check, optional_command_check,
 };
 use crate::stage::{
-    Action, AppRole, CommandSpec, Exclusivity, Input, Phase, ScenarioExpectation, Stage,
+    Action, AppRole, CommandSpec, Exclusivity, Input, Phase, Resources, ScenarioExpectation, Stage,
     StageGroup, Storable, Tier, Tool,
 };
 use crate::verdict::FailureClass;
@@ -203,6 +203,7 @@ struct Row {
     flags: &'static [&'static str],
     id_last: bool,
     repeat: u32,
+    resources: Resources,
 }
 
 macro_rules! row {
@@ -223,6 +224,7 @@ macro_rules! row {
             flags: &[],
             id_last: false,
             repeat: 1,
+            resources: Resources::NONE,
         }
     };
 }
@@ -244,9 +246,9 @@ const ROWS: &[Row] = &[
     row!("scenario.reg157.cold-first-hover", "REG-157 cold first hover -> gear", Fixed, "gear-click-right-after-wake", "gate-reg157-cold-first-hover", true, &[], 2, 5_000, "the hidden occlusion override keeps the cold first hover and gear click working (REG-157)", &["REG-157"]),
     Row { repeat: 3, ..row!("scenario.settings-scroll.fixed.{n}", "Settings scroll (fixed) run {n}", Fixed, "settings-scroll", "gate-scroll-fixed-{n}", true, &[], 2, 5_000, "the page shell moves with a routed scroll", &["REG-076"]) },
     Row { repeat: 3, ..row!("scenario.settings-scroll.canary.{n}", "Settings scroll canary run {n}", Pre076, "settings-scroll", "gate-scroll-canary-{n}", true, &["page_scroll_moves_page"], 1, 5_000, "the scroll check can still fail on the placeholder canary (REG-076)", &["REG-076"]) },
-    Row { repeat: 3, ..row!("scenario.shelf-hotkey.fixed.{n}", "Shelf Cmd+V hotkey (fixed) run {n}", Fixed, "shelf-hotkey", "gate-hotkey-fixed-{n}", true, &[], 2, 5_000, "the in-process hotkey stages a private item and releases it after pointer-leave", &["REG-047"]) },
-    Row { repeat: 3, env: &[("GLANCE_VHOTKEYLEAK", "1")], ..row!("scenario.shelf-hotkey.leak-canary.{n}", "Shelf hotkey leak canary run {n}", Fixed, "shelf-hotkey", "gate-hotkey-leak-{n}", true, &["hotkey_released_after_reset"], 1, 5_000, "the hotkey leak canary still fails the release check (REG-047)", &["REG-047"]) },
-    Row { repeat: 3, env: &[("GLANCE_VHOTKEY", "0")], ..row!("scenario.shelf-hotkey.off-canary.{n}", "Shelf hotkey off canary run {n}", Fixed, "shelf-hotkey", "gate-hotkey-off-{n}", true, &["hotkey_registered_when_expanded", "shelf_cmd_v_stages_private_item"], 1, 5_000, "the not-registered canary still fails both hotkey checks (REG-047)", &["REG-047"]) },
+    Row { repeat: 3, resources: Resources::NONE.pasteboard().hotkeys(), ..row!("scenario.shelf-hotkey.fixed.{n}", "Shelf Cmd+V hotkey (fixed) run {n}", Fixed, "shelf-hotkey", "gate-hotkey-fixed-{n}", true, &[], 2, 5_000, "the in-process hotkey stages a private item and releases it after pointer-leave", &["REG-047"]) },
+    Row { repeat: 3, env: &[("GLANCE_VHOTKEYLEAK", "1")], resources: Resources::NONE.pasteboard().hotkeys(), ..row!("scenario.shelf-hotkey.leak-canary.{n}", "Shelf hotkey leak canary run {n}", Fixed, "shelf-hotkey", "gate-hotkey-leak-{n}", true, &["hotkey_released_after_reset"], 1, 5_000, "the hotkey leak canary still fails the release check (REG-047)", &["REG-047"]) },
+    Row { repeat: 3, env: &[("GLANCE_VHOTKEY", "0")], resources: Resources::NONE.pasteboard().hotkeys(), ..row!("scenario.shelf-hotkey.off-canary.{n}", "Shelf hotkey off canary run {n}", Fixed, "shelf-hotkey", "gate-hotkey-off-{n}", true, &["hotkey_registered_when_expanded", "shelf_cmd_v_stages_private_item"], 1, 5_000, "the not-registered canary still fails both hotkey checks (REG-047)", &["REG-047"]) },
     Row { repeat: 3, id_last: true, env: &[("GLANCE_VOCCLUSION", "0")], ..row!("scenario.reg157.negative.{n}", "REG-157 override-off negative run {n}", Fixed, "gear-click-right-after-wake-negative", "gate-reg157-negative-{n}", true, &["occlusion_override_on_regions_expanded", "occlusion_override_on_gear_opens"], 1, 5_000, "the occlusion override is what makes the cold first hover work (REG-157, REG-164)", &["REG-157", "REG-164"]) },
 ];
 
@@ -276,6 +278,7 @@ fn from_row(host: &Host, row: &Row) -> Vec<Stage> {
                 row.flags,
                 row.env,
                 row.id_last,
+                row.resources,
             )
         })
         .collect()
@@ -296,6 +299,7 @@ pub fn stages(host: &Host) -> Vec<Stage> {
             Tool::HiddenConsistency,
             "scripts/vsession-hidden-consistency.sh",
         ))
+        .resources(Resources::NONE.single_session())
         .cost(20_000)
         .likelihood(5)
         .timeout(120_000)
@@ -314,6 +318,12 @@ pub fn stages(host: &Host) -> Vec<Stage> {
     stages.push(
         Draft::hidden("script.settings-seam", "Settings typed seam")
             .inputs(script_inputs(Tool::SettingsSeam, "scripts/vsession-settings-seam.sh"))
+            .resources(
+                Resources::NONE
+                    .single_session()
+                    .cargo_build()
+                    .dist_output(),
+            )
             .cost(30_000)
             .likelihood(4)
             .timeout(300_000)
@@ -334,6 +344,12 @@ pub fn stages(host: &Host) -> Vec<Stage> {
                 Tool::SettingsClipping,
                 "scripts/vsession-settings-clipping-repro.sh",
             ))
+            .resources(
+                Resources::NONE
+                    .single_session()
+                    .cargo_build()
+                    .dist_output(),
+            )
             .cost(60_000)
             .likelihood(4)
             .timeout(300_000)
@@ -364,6 +380,7 @@ pub fn stages(host: &Host) -> Vec<Stage> {
                 Tool::SettingsMatrix,
                 "scripts/settings-interaction-matrix.sh",
             ))
+            .resources(Resources::NONE.cargo_build())
             .cost(120_000)
             .likelihood(3)
             .timeout(600_000)
@@ -410,6 +427,7 @@ pub fn stages(host: &Host) -> Vec<Stage> {
                 Input::SourceTree,
                 Input::Toolchain,
             ])
+            .resources(Resources::NONE.single_session())
             .cost(288_000)
             .likelihood(1)
             .timeout(900_000)
@@ -438,6 +456,7 @@ pub fn stages(host: &Host) -> Vec<Stage> {
             .phase(Phase::Epilogue)
             .optional(true)
             .no_session()
+            .resources(Resources::NONE.focus())
             .inputs({
                 let mut inputs = base_inputs();
                 inputs.push(Input::Tool(Tool::FocusProbe));
@@ -467,6 +486,7 @@ pub fn deferred_stages(host: &Host) -> Vec<DeferredStage> {
         .group(StageGroup::HiddenMemory)
         .phase(Phase::Evidence)
         .evidence_only(true)
+        .resources(Resources::NONE.single_session().peer())
         .not_storable(
             "verify-release-gate.sh builds and drives the whole Gate; this stage does not enumerate \
              that script's input closure",
@@ -625,6 +645,7 @@ fn scenario_stage(
     flags: &[&str],
     app_env: &[(&str, &str)],
     id_last: bool,
+    resources: Resources,
 ) -> Stage {
     let mut command =
         CommandSpec::new(host.tool(Tool::Scenario)).args([scenario, "--app", &host.app(app)]);
@@ -672,6 +693,7 @@ fn scenario_stage(
         phase: Phase::Normal,
         order: None,
         inputs,
+        resources,
         cost_ms,
         likelihood,
         exclusivity: Exclusivity::HIDDEN_SERIAL,
@@ -705,6 +727,7 @@ struct Draft {
     group: StageGroup,
     phase: Phase,
     inputs: Vec<Input>,
+    resources: Resources,
     cost_ms: u64,
     likelihood: u8,
     exclusivity: Exclusivity,
@@ -728,6 +751,7 @@ impl Draft {
             group: StageGroup::HiddenGate,
             phase: Phase::Normal,
             inputs: base_inputs(),
+            resources: Resources::NONE,
             cost_ms: 10_000,
             likelihood: 3,
             exclusivity: Exclusivity::HIDDEN_SERIAL,
@@ -755,6 +779,11 @@ impl Draft {
 
     fn inputs(mut self, inputs: Vec<Input>) -> Self {
         self.inputs = inputs;
+        self
+    }
+
+    fn resources(mut self, resources: Resources) -> Self {
+        self.resources = resources;
         self
     }
 
@@ -833,6 +862,7 @@ impl Draft {
             phase: self.phase,
             order: None,
             inputs: self.inputs,
+            resources: self.resources,
             cost_ms: self.cost_ms,
             likelihood: self.likelihood,
             exclusivity: self.exclusivity,

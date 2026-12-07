@@ -18,7 +18,8 @@ that contradicts an ADR must amend the ADR in the same change.
 | [0010](0010-harness-architecture.md) | Harness architecture: one typed seam, Rust orchestration, no hidden away runs | Accepted | 2026-12-06 |
 | [0011](0011-diagnostic-log.md) | One structured, bounded, privacy-aware diagnostic log | Accepted | 2026-12-06 |
 | [0012](0012-documentation-authority.md) | Documentation is authoritative; one source per checkable fact | Accepted | 2026-12-06 |
+| [0013](0013-parallel-hidden-lanes.md) | Parallel hidden lanes: typed resources, session slots and one guard sampler | Accepted for the Gate runner; tool slots planned | 2026-12-08 |
 
-The next free number is **0013**. A new ADR uses the title form
+The next free number is **0014**. A new ADR uses the title form
 `# ADR NNNN — Short decision`, carries `- Status:`, `- Date:` and the ticket or spec that decided
 it, and states **How enforced** with a named test, script or CI job.

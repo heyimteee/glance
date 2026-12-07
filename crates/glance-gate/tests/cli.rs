@@ -269,3 +269,71 @@ fn plan_refuses_a_resume_request() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("run options"), "stderr: {stderr}");
 }
+
+#[test]
+fn the_dry_run_shows_the_lane_schedule_estimate_and_limiter() {
+    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+        .args(["dry-run", "--lanes", "4", "--session-slots", "4", "--root"])
+        .arg(root())
+        .output()
+        .expect("run glance-gate dry-run --lanes 4");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("schedule (lanes=4, session slots=4):"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("lane 0"), "{stdout}");
+    assert!(stdout.contains("estimate:"), "{stdout}");
+    assert!(stdout.contains("limit:"), "{stdout}");
+    // Today the tools hold one session slot and four scripts read the shared current pointer;
+    // the estimator names that rather than promising a parallel speed-up.
+    assert!(stdout.contains("current` pointer"), "{stdout}");
+}
+
+#[test]
+fn a_lane_count_outside_one_to_four_is_refused() {
+    for (flag, value, message) in [
+        ("--lanes", "5", "lanes must be 1 to 4"),
+        ("--session-slots", "0", "session slots must be 1 to 4"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+            .args(["dry-run", flag, value, "--root"])
+            .arg(root())
+            .output()
+            .expect("run glance-gate dry-run with a bad lane count");
+        assert_eq!(output.status.code(), Some(64), "{flag} {value}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(message), "stderr: {stderr}");
+    }
+}
+
+#[test]
+fn away_mode_refuses_lane_options() {
+    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+        .args([
+            "dry-run",
+            "--mode",
+            "away",
+            "--away-words",
+            "I am away",
+            "--away-at-ms",
+            "1",
+            "--lanes",
+            "2",
+            "--root",
+        ])
+        .arg(root())
+        .output()
+        .expect("run away dry-run with lanes");
+    assert_eq!(output.status.code(), Some(64));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("away mode runs one serial lane"),
+        "{stderr}"
+    );
+}
