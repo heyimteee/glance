@@ -42,6 +42,13 @@ fn screen_lock_absent_key_means_unlocked_but_unreadable_means_locked() {
     assert!(parse_screen_lock(Some(
         r#""IOConsoleUsers" = ({"CGSSessionScreenIsLocked" = <true/>})"#
     )));
+    // `ioreg` prints nested dictionaries without spaces, and other keys follow the lock key.
+    for (value, locked) in [("Yes", true), ("No", false), ("?", true)] {
+        let nested = format!(
+            r#""IOConsoleUsers" = ({{"CGSSessionScreenIsLocked"={value},"kCGSSessionOnConsoleKey"=Yes}})"#
+        );
+        assert_eq!(parse_screen_lock(Some(&nested)), locked, "{nested}");
+    }
     assert!(parse_screen_lock(Some("no console users entry")));
     assert!(parse_screen_lock(None));
 }

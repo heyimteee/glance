@@ -168,3 +168,26 @@ fn a_started_process_group_can_be_stopped_by_its_own_handle() {
         .expect("stop own process group");
     executor.cleanup_all().expect("cleanup");
 }
+
+#[test]
+fn a_stubborn_grandchild_does_not_outlive_its_stopped_parent() {
+    let mut executor = ProcessExecutor::new(host(HostOs::Linux)).with_stop_grace(200);
+    // The leader exits on TERM at once; its background child ignores TERM.
+    let script = "(trap '' TERM; while :; do sleep 0.05; done) & echo $!; wait";
+    let handle = executor
+        .start(&shell(script), Priority::Normal)
+        .expect("start");
+    sleep(Duration::from_millis(150));
+    let grandchild = executor.output(&handle).expect("output").trim().to_owned();
+    assert!(!grandchild.is_empty());
+    executor
+        .stop(&handle, StopMode::ProcessGroup)
+        .expect("stop group");
+    sleep(Duration::from_millis(100));
+    let stat = std::fs::read_to_string(format!("/proc/{grandchild}/stat")).unwrap_or_default();
+    assert!(
+        stat.is_empty() || stat.contains(") Z "),
+        "grandchild survived: {stat}"
+    );
+    executor.cleanup_all().expect("cleanup");
+}

@@ -212,7 +212,6 @@ pub fn run(
             }
         };
         result.real_input = before.real_input_since_last;
-        let hid_start = before.hid_idle;
         if let Some(reason) = blocked_reason(stage, &before, first_sample) {
             result.status = StageOutcome::Fail {
                 verdict: Verdict::environment(reason),
@@ -373,8 +372,10 @@ pub fn run(
                         record_stage(&mut report, journal, clock, &result);
                         break;
                     }
-                    if let (Some(start), Some(end)) = (hid_start, snapshot.hid_idle) {
-                        result.real_input |= end < start;
+                    // Idle shorter than the stage means input arrived during it. Comparing with
+                    // the idle time at the start would miss input early in a long stage.
+                    if let Some(idle_ns) = snapshot.hid_idle {
+                        result.real_input |= idle_ns < result.duration_ms * 1_000_000;
                     }
                 }
                 Err(error) => {

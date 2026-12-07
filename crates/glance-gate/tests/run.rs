@@ -825,7 +825,9 @@ fn safety_only_failures_with_hidden_input_are_environment_not_a_pass() {
             healthy(),
             healthy(),
             healthy(),
-            hid_snapshot(500),
+            // Idle is longer than at the start but shorter than the 3.5 s stage, so the user
+            // touched the Mac during it.
+            hid_snapshot(2_000_000_000),
         ]);
         let stage = scenario_stage(
             "scenario",
@@ -858,7 +860,8 @@ fn safety_only_failures_without_hidden_input_are_harness() {
         healthy(),
         healthy(),
         healthy(),
-        hid_snapshot(2_000),
+        // Idle for longer than the 3.5 s stage: nobody touched the Mac.
+        hid_snapshot(60_000_000_000),
     ]);
     let stage = scenario_stage(
         "scenario",

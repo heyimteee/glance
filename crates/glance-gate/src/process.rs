@@ -457,6 +457,16 @@ impl Executor for ProcessExecutor {
                     Ok(Some(status)) => {
                         record.done = true;
                         record.finished = Some(status_from(status));
+                        // The leader can exit while a child ignores TERM. Give the group the rest
+                        // of the grace period, then end what is left of it.
+                        if mode == StopMode::ProcessGroup {
+                            while group_alive(handle) && std::time::Instant::now() < deadline {
+                                std::thread::sleep(std::time::Duration::from_millis(20));
+                            }
+                            if group_alive(handle) {
+                                send_signal(handle, mode, "KILL");
+                            }
+                        }
                         break;
                     }
                     Ok(None) if std::time::Instant::now() < deadline => {
@@ -517,6 +527,16 @@ impl Executor for ProcessExecutor {
 fn next_instance() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether any member of the stage's own process group is left. Signal 0 only checks.
+#[allow(unsafe_code)]
+fn group_alive(handle: &ProcessHandle) -> bool {
+    let Some(pgid) = handle.pgid.and_then(|pgid| i32::try_from(pgid).ok()) else {
+        return false;
+    };
+    // SAFETY: signal 0 checks existence and permission only; it delivers nothing.
+    pgid > 1 && unsafe { libc::kill(-pgid, 0) == 0 }
 }
 
 fn send_signal(handle: &ProcessHandle, mode: StopMode, signal: &str) {

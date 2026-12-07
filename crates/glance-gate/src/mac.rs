@@ -57,8 +57,11 @@ pub fn parse_screen_lock(output: Option<&str>) -> bool {
     let Some(index) = output.find("CGSSessionScreenIsLocked") else {
         return false;
     };
-    let tail = &output[index..];
-    tail.contains("= Yes") || tail.contains("<true/>")
+    // `ioreg` writes `"Key" = Value` at the top level and `"Key"=Value` inside a dictionary.
+    // Judge only this key's own value; anything but an explicit "no" is locked.
+    let value = output[index + "CGSSessionScreenIsLocked".len()..]
+        .trim_start_matches(|c: char| c == '"' || c == '=' || c.is_whitespace());
+    !(value.starts_with("No") || value.starts_with("<false/>"))
 }
 
 /// Parse `HIDIdleTime` in nanoseconds.
@@ -72,11 +75,6 @@ pub fn parse_hid_idle(output: Option<&str>) -> Option<u64> {
         .collect::<String>()
         .parse()
         .ok()
-}
-
-/// Parse `ioreg -n Root -d 1`.
-fn parse_console_users(output: Option<&str>) -> bool {
-    parse_screen_lock(output)
 }
 
 pub struct SystemGuard {
@@ -142,7 +140,7 @@ impl SystemGuard {
             .ok()
             .filter(|output| output.status.success())
             .map(|output| String::from_utf8_lossy(&output.stdout).into_owned());
-        parse_console_users(output.as_deref())
+        parse_screen_lock(output.as_deref())
     }
 
     fn hid_idle(&self) -> Result<u64, GuardError> {
