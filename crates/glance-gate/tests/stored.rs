@@ -234,6 +234,7 @@ fn pass(key: &StageKey) -> StoredPass {
         recorded_unix_ms: 1_766_000_000_000,
         inputs: Vec::new(),
         tools: std::collections::BTreeMap::new(),
+        evidence: Vec::new(),
         harness_protocol: 4,
         gate_version: "1.3.5".to_owned(),
     }

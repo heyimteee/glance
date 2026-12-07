@@ -291,3 +291,60 @@ impl Guard for SystemGuard {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn temp_root() -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "glance-gate-mac-guard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ))
+    }
+
+    #[test]
+    fn the_detector_stays_alive_and_keeps_its_offset_between_samples() {
+        let root = temp_root();
+        let detector = root.join("tools/vsession/user-input/build/user-input-detect");
+        std::fs::create_dir_all(detector.parent().expect("parent")).expect("dirs");
+        std::fs::write(
+            &detector,
+            "#!/bin/sh\nout=\"$2\"\nprintf '{\"event\":\"first\"}\\n' > \"$out\"\nsleep 30\n",
+        )
+        .expect("write detector");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&detector)
+                .expect("metadata")
+                .permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&detector, permissions).expect("chmod");
+        }
+        let mut guard = SystemGuard::new(root);
+        guard.ensure_detector().expect("start detector");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while std::fs::metadata(&guard.detector_file)
+            .map(|metadata| metadata.len() == 0)
+            .unwrap_or(true)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(guard.real_input().expect("first sample"), "first line seen");
+        assert!(
+            guard.ensure_detector().is_ok(),
+            "the detector is still alive between stages"
+        );
+        assert!(
+            !guard.real_input().expect("second sample"),
+            "the offset persisted; the same line is not reported twice"
+        );
+        drop(std::fs::remove_dir_all(&guard.root));
+    }
+}

@@ -17,7 +17,8 @@ use glance_gate::stage::{
     Action, AppRole, CommandSpec, Exclusivity, Input, Phase, ScenarioExpectation, Stage,
     StageGroup, Storable, Tier,
 };
-use glance_gate::stored::ResolvedInput;
+use glance_gate::stored::{EvidenceDigest, ResolvedInput};
+use glance_gate::user_app::{RunningUserGlance, UserGlance, UserGlanceError, UserGlanceState};
 use glance_gate::verdict::FailureClass;
 
 pub fn host(os: HostOs) -> Host {
@@ -82,6 +83,7 @@ pub fn stage(id: &str, tier: Tier, phase: Phase, likelihood: u8, cost_ms: u64) -
         tier,
         group: StageGroup::HiddenGate,
         phase,
+        order: None,
         inputs: vec![Input::Constant("test/v1".to_owned())],
         cost_ms,
         likelihood,
@@ -99,6 +101,10 @@ pub fn stage(id: &str, tier: Tier, phase: Phase, likelihood: u8, cost_ms: u64) -
         optional: false,
         evidence_only: false,
         storable: Storable::Storable,
+        warn_only: false,
+        allowed_exit_codes: Vec::new(),
+        stdout_path: None,
+        evidence: Vec::new(),
         action: Action::Command {
             command: command("/bin/true"),
         },
@@ -161,7 +167,14 @@ pub struct FakeExecutor {
     pub start_failure: Option<ExecutorError>,
     pub fail_start_once: Option<ExecutorError>,
     pub output_override: Option<String>,
+    pub check_findings: Vec<glance_gate::stage::CheckFinding>,
+    pub check_error: Option<ExecutorError>,
+    pub written: Vec<(String, String)>,
     pub session_stop_calls: Vec<CommandSpec>,
+    pub session_stop_error: Option<ExecutorError>,
+    pub panic_on_start: bool,
+    pub evidence_digests: BTreeMap<String, String>,
+    pub evidence_error: Option<ExecutorError>,
     pub interrupt_once: Option<Interrupt>,
     pub interrupt_after_calls: usize,
     pub interrupt_calls: usize,
@@ -183,7 +196,14 @@ impl Default for FakeExecutor {
             start_failure: None,
             fail_start_once: None,
             output_override: None,
+            check_findings: Vec::new(),
+            check_error: None,
+            written: Vec::new(),
             session_stop_calls: Vec::new(),
+            session_stop_error: None,
+            panic_on_start: false,
+            evidence_digests: BTreeMap::new(),
+            evidence_error: None,
             interrupt_once: None,
             interrupt_after_calls: 0,
             interrupt_calls: 0,
@@ -200,6 +220,12 @@ impl FakeExecutor {
 
     pub fn with_preflight(mut self, id: &str, result: PreflightResult) -> Self {
         self.preflight.insert(id.to_owned(), result);
+        self
+    }
+
+    pub fn with_evidence(mut self, path: &str, digest: &str) -> Self {
+        self.evidence_digests
+            .insert(path.to_owned(), digest.to_owned());
         self
     }
 }
@@ -226,6 +252,9 @@ impl Executor for FakeExecutor {
         _command: &CommandSpec,
         priority: Priority,
     ) -> Result<ProcessHandle, ExecutorError> {
+        if self.panic_on_start {
+            panic!("fixture executor panic");
+        }
         if let Some(error) = &self.start_failure {
             return Err(error.clone());
         }
@@ -274,6 +303,46 @@ impl Executor for FakeExecutor {
             .unwrap_or_default())
     }
 
+    fn artifact(
+        &mut self,
+        _check: &glance_gate::stage::ArtifactCheck,
+    ) -> Result<Vec<glance_gate::stage::CheckFinding>, ExecutorError> {
+        if let Some(error) = &self.check_error {
+            return Err(error.clone());
+        }
+        if self.check_findings.is_empty() {
+            return Ok(vec![glance_gate::stage::CheckFinding {
+                warn: false,
+                id: "fixture".to_owned(),
+                ok: true,
+                detail: "fixture pass".to_owned(),
+            }]);
+        }
+        Ok(self.check_findings.clone())
+    }
+
+    fn write_text(&mut self, path: &str, text: &str) -> Result<(), ExecutorError> {
+        self.written.push((path.to_owned(), text.to_owned()));
+        Ok(())
+    }
+
+    fn evidence(&mut self, paths: &[String]) -> Result<Vec<EvidenceDigest>, ExecutorError> {
+        if let Some(error) = &self.evidence_error {
+            return Err(error.clone());
+        }
+        Ok(paths
+            .iter()
+            .map(|path| EvidenceDigest {
+                path: path.clone(),
+                digest: self
+                    .evidence_digests
+                    .get(path)
+                    .cloned()
+                    .unwrap_or_else(|| format!("fixture:{path}")),
+            })
+            .collect())
+    }
+
     fn stop(&mut self, handle: &ProcessHandle, mode: StopMode) -> Result<(), ExecutorError> {
         if !self.started.contains_key(&handle.token) {
             return Err(ExecutorError::new(format!(
@@ -293,6 +362,9 @@ impl Executor for FakeExecutor {
 
     fn session_stop(&mut self, command: &CommandSpec) -> Result<(), ExecutorError> {
         self.session_stop_calls.push(command.clone());
+        if let Some(error) = &self.session_stop_error {
+            return Err(error.clone());
+        }
         Ok(())
     }
 
@@ -427,4 +499,93 @@ pub fn scenario_stage(
         expectation,
     };
     stage
+}
+
+/// A fake user-app seam. It records the exact pids it was asked to quit or reopen.
+pub struct FakeUserGlance {
+    pub state: UserGlanceState,
+    pub inspect_calls: usize,
+    pub quit_calls: usize,
+    pub reopen_calls: usize,
+    pub quit_pids: Vec<u32>,
+    pub reopen_pids: Vec<u32>,
+    pub quit_error: Option<UserGlanceError>,
+    pub reopen_error: Option<UserGlanceError>,
+    pub inspect_error: Option<UserGlanceError>,
+    /// When true, a failed quit leaves the app running (the slow-quit case).
+    pub quit_leaves_running: bool,
+    /// The executable a reopen reports; defaults to the one it was asked to reopen.
+    pub reopen_executable: Option<PathBuf>,
+    pub reopen_pid: u32,
+}
+
+impl Default for FakeUserGlance {
+    fn default() -> Self {
+        Self {
+            state: UserGlanceState::NotRunning,
+            inspect_calls: 0,
+            quit_calls: 0,
+            reopen_calls: 0,
+            quit_pids: Vec::new(),
+            reopen_pids: Vec::new(),
+            quit_error: None,
+            reopen_error: None,
+            inspect_error: None,
+            quit_leaves_running: false,
+            reopen_executable: None,
+            reopen_pid: 4243,
+        }
+    }
+}
+
+impl FakeUserGlance {
+    pub fn not_running() -> Self {
+        Self::default()
+    }
+
+    pub fn running(running: RunningUserGlance) -> Self {
+        Self {
+            state: UserGlanceState::Running(running),
+            ..Self::default()
+        }
+    }
+}
+
+impl UserGlance for FakeUserGlance {
+    fn inspect(&mut self) -> Result<UserGlanceState, UserGlanceError> {
+        self.inspect_calls += 1;
+        if let Some(error) = &self.inspect_error {
+            return Err(error.clone());
+        }
+        Ok(self.state.clone())
+    }
+
+    fn quit(&mut self, running: &RunningUserGlance) -> Result<(), UserGlanceError> {
+        self.quit_calls += 1;
+        self.quit_pids.push(running.pid);
+        if let Some(error) = &self.quit_error {
+            if !self.quit_leaves_running {
+                self.state = UserGlanceState::NotRunning;
+            }
+            return Err(error.clone());
+        }
+        self.state = UserGlanceState::NotRunning;
+        Ok(())
+    }
+
+    fn reopen(&mut self, running: &RunningUserGlance) -> Result<(), UserGlanceError> {
+        self.reopen_calls += 1;
+        self.reopen_pids.push(running.pid);
+        if let Some(error) = &self.reopen_error {
+            return Err(error.clone());
+        }
+        self.state = UserGlanceState::Running(RunningUserGlance {
+            pid: self.reopen_pid,
+            executable: self
+                .reopen_executable
+                .clone()
+                .unwrap_or_else(|| running.executable.clone()),
+        });
+        Ok(())
+    }
 }

@@ -7,8 +7,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::preflight::{PreflightCheck, PreflightResult};
-use crate::stage::{CommandSpec, Input};
-use crate::stored::ResolvedInput;
+use crate::stage::{ArtifactCheck, CheckFinding, CommandSpec, Input};
+use crate::stored::{EvidenceDigest, ResolvedInput};
 
 /// How urgently a stage should run. During a Discord call hidden stages get background
 /// priority; a visible stage never starts.
@@ -159,6 +159,18 @@ pub trait Executor {
 
     /// Read the stage's captured output. Only Scenario stages call this.
     fn output(&mut self, handle: &ProcessHandle) -> Result<String, ExecutorError>;
+
+    /// Read the documents a typed [`ArtifactCheck`] names and evaluate them. A missing document
+    /// is an executor error: the check never treats absence as a pass.
+    fn artifact(&mut self, check: &ArtifactCheck) -> Result<Vec<CheckFinding>, ExecutorError>;
+
+    /// Write a stage's captured stdout to the artifact path the away bundle expects. This is the
+    /// only file write the runner performs, and it goes through the executor seam.
+    fn write_text(&mut self, path: &str, text: &str) -> Result<(), ExecutorError>;
+
+    /// Digest the evidence files a stage produced. A missing file is an error: the stage must
+    /// not be stored or kept.
+    fn evidence(&mut self, paths: &[String]) -> Result<Vec<EvidenceDigest>, ExecutorError>;
 
     /// Stop a stage the executor started. Unknown handles are refused, never guessed.
     fn stop(&mut self, handle: &ProcessHandle, mode: StopMode) -> Result<(), ExecutorError>;

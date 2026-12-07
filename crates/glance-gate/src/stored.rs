@@ -91,6 +91,10 @@ impl ResolvedInput {
 pub struct StageKey(String);
 
 impl StageKey {
+    pub fn from_digest(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -194,6 +198,13 @@ fn canonicalise(value: &mut serde_json::Value, replacements: &[(&str, String)]) 
     }
 }
 
+/// One evidence file a stage produced, with the content it had when the stage passed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceDigest {
+    pub path: String,
+    pub digest: String,
+}
+
 /// A pass that was proven by an earlier run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredPass {
@@ -207,6 +218,10 @@ pub struct StoredPass {
     pub inputs: Vec<InputValue>,
     /// The tool fingerprints from `inputs`, keyed by tool name.
     pub tools: BTreeMap<String, String>,
+    /// Files the stage produced. A kept pass is only valid while these still exist with the
+    /// recorded content.
+    #[serde(default)]
+    pub evidence: Vec<EvidenceDigest>,
     pub harness_protocol: u32,
     pub gate_version: String,
 }

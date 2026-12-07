@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 pub enum FailureClass {
     Product,
     Harness,
+    /// The environment was unsuitable (a real touch, Discord, a call). It is never a pass.
+    Environment,
 }
 
 impl FailureClass {}
@@ -65,6 +67,10 @@ impl Verdict {
                 class: FailureClass::Harness,
                 ..
             } => EXIT_HARNESS,
+            Self::Fail {
+                class: FailureClass::Environment,
+                ..
+            } => EXIT_ENVIRONMENT,
             Self::Environment { .. } => EXIT_ENVIRONMENT,
         }
     }
@@ -80,6 +86,10 @@ impl Verdict {
                 class: FailureClass::Harness,
                 ..
             } => "harness",
+            Self::Fail {
+                class: FailureClass::Environment,
+                ..
+            } => "environment",
             Self::Environment { .. } => "environment",
         }
     }
@@ -97,10 +107,12 @@ pub const EXIT_ENVIRONMENT: i32 = 75;
 pub const EXIT_PLAN: i32 = 64;
 
 /// The outcome of one Stage attempt. `Skipped` is its own value, never a harness failure.
+/// `Warn` means the stage ran, its finding is reported, and today's script would have continued.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "outcome")]
 pub enum StageOutcome {
     Pass,
+    Warn { verdict: Verdict },
     Fail { verdict: Verdict },
     Skipped { reason: String },
 }

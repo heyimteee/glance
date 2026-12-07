@@ -150,6 +150,29 @@ impl Executor for ChangingExecutor<'_> {
         self.inner.output(handle)
     }
 
+    fn artifact(
+        &mut self,
+        check: &glance_gate::stage::ArtifactCheck,
+    ) -> Result<Vec<glance_gate::stage::CheckFinding>, glance_gate::executor::ExecutorError> {
+        self.inner.artifact(check)
+    }
+
+    fn write_text(
+        &mut self,
+        path: &str,
+        text: &str,
+    ) -> Result<(), glance_gate::executor::ExecutorError> {
+        self.inner.write_text(path, text)
+    }
+
+    fn evidence(
+        &mut self,
+        paths: &[String],
+    ) -> Result<Vec<glance_gate::stored::EvidenceDigest>, glance_gate::executor::ExecutorError>
+    {
+        self.inner.evidence(paths)
+    }
+
     fn stop(
         &mut self,
         handle: &glance_gate::executor::ProcessHandle,
@@ -531,6 +554,28 @@ fn replaying_a_round_seed_repeats_that_exact_round() {
             ..
         })
     ));
+}
+
+#[test]
+fn a_changed_observation_does_not_add_new_keys_to_the_baseline() {
+    let mut build = glance_gate::nightly::BuildIdentity::default();
+    assert!(
+        build
+            .observe(&[ResolvedInput::fact("app.fixed", "old").record()])
+            .is_none()
+    );
+    let change = build
+        .observe(&[
+            ResolvedInput::fact("tool.new", "new-tool").record(),
+            ResolvedInput::fact("app.fixed", "new").record(),
+        ])
+        .expect("the app changed");
+    assert_eq!(change.key, "app.fixed");
+    assert!(
+        !build.tools.contains_key("tool.new"),
+        "the discarded observation must not join the reported build"
+    );
+    assert_eq!(build.app.get("app.fixed"), Some(&"old".to_owned()));
 }
 
 #[test]

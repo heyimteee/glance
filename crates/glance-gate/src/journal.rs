@@ -9,15 +9,16 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::executor::{ExitStatus, Priority, ProcessHandle};
-use crate::plan::{DeferredStage, Host};
+use crate::plan::{AwayApproval, DeferredStage, Host};
 use crate::preflight::PreflightResult;
 use crate::stage::{InputValue, Tier};
-use crate::stored::StoredProof;
+use crate::stored::{EvidenceDigest, StoredProof};
 use crate::verdict::{StageOutcome, Verdict};
 
 /// The journal schema. A reader refuses a version it does not know. Schema 2 adds the stored
-/// verdict key, the proving run for a reused pass and the ignored-entry record.
-pub const JOURNAL_SCHEMA_VERSION: u32 = 2;
+/// verdict key, the proving run, the ignored-entry record and evidence digests; schema 3 adds
+/// the away approval, out directory, notes and evidence required by resume.
+pub const JOURNAL_SCHEMA_VERSION: u32 = 3;
 
 /// One typed scenario check, copied from the typed scenario output rather than a log line.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +68,11 @@ pub enum JournalEvent {
         stage_ids: Vec<String>,
         preflight_ids: Vec<String>,
         deferred: Vec<DeferredStage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval: Option<AwayApproval>,
+        /// The shared away evidence directory, used by resume.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        out_dir: Option<String>,
         time_ms: u64,
     },
     PreflightFinished {
@@ -110,6 +116,10 @@ pub enum JournalEvent {
         /// Why this stage has no stored verdict.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unstorable: Option<String>,
+        /// Evidence files and their content digests at finish. A resumed run checks these
+        /// before keeping a pass.
+        #[serde(default)]
+        evidence: Vec<EvidenceDigest>,
         outcome: StageOutcome,
         duration_ms: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -141,6 +151,13 @@ pub enum JournalEvent {
         dropped_env: Vec<String>,
         time_ms: u64,
     },
+    /// A post-run note (user-app restore, session cleanup). It never changes a stage verdict.
+    RunNote {
+        schema: u32,
+        run_id: String,
+        note: String,
+        time_ms: u64,
+    },
 }
 
 impl JournalEvent {
@@ -151,7 +168,8 @@ impl JournalEvent {
             | Self::StageStarted { schema, .. }
             | Self::StageFinished { schema, .. }
             | Self::StoredIgnored { schema, .. }
-            | Self::RunFinished { schema, .. } => *schema,
+            | Self::RunFinished { schema, .. }
+            | Self::RunNote { schema, .. } => *schema,
         }
     }
 }

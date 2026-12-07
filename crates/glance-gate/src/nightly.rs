@@ -238,6 +238,26 @@ impl BuildIdentity {
     /// Observe one stage's resolved inputs. Returns the first changed app or tool key. New keys
     /// extend the baseline; keys outside `app.*` and `tool.*` are ignored.
     pub fn observe(&mut self, inputs: &[crate::stage::InputValue]) -> Option<BuildChange> {
+        // Check every existing key before inserting a new one: a discarded stage must not add a
+        // key from the new build to the identity the report names.
+        for input in inputs {
+            let bucket = if input.key.starts_with("app.") {
+                &self.app
+            } else if input.key.starts_with("tool.") {
+                &self.tools
+            } else {
+                continue;
+            };
+            if let Some(previous) = bucket.get(&input.key)
+                && previous != &input.value
+            {
+                return Some(BuildChange {
+                    key: input.key.clone(),
+                    before: previous.clone(),
+                    after: input.value.clone(),
+                });
+            }
+        }
         for input in inputs {
             let bucket = if input.key.starts_with("app.") {
                 &mut self.app
@@ -246,19 +266,9 @@ impl BuildIdentity {
             } else {
                 continue;
             };
-            match bucket.get(&input.key) {
-                Some(previous) if previous != &input.value => {
-                    return Some(BuildChange {
-                        key: input.key.clone(),
-                        before: previous.clone(),
-                        after: input.value.clone(),
-                    });
-                }
-                Some(_) => {}
-                None => {
-                    bucket.insert(input.key.clone(), input.value.clone());
-                }
-            }
+            bucket
+                .entry(input.key.clone())
+                .or_insert_with(|| input.value.clone());
         }
         None
     }
@@ -622,6 +632,7 @@ pub enum NightlyEvent {
         passes: u32,
         product_failures: u32,
         harness_failures: u32,
+        warnings: u32,
         environment: u32,
         skipped: u32,
         time_ms: u64,
@@ -638,6 +649,7 @@ pub struct RoundReport {
     pub runs: u32,
     pub passes: u32,
     pub failures: u32,
+    pub warnings: u32,
     pub environment: u32,
     pub skipped: u32,
 }
@@ -780,6 +792,7 @@ pub struct NightlyReport {
     pub passes: u32,
     pub product_failures: u32,
     pub harness_failures: u32,
+    pub warnings: u32,
     pub environment: u32,
     pub skipped: u32,
     pub bounds: Bounds,
@@ -808,6 +821,7 @@ impl NightlyReport {
             return match class {
                 FailureClass::Product => crate::verdict::EXIT_PRODUCT,
                 FailureClass::Harness => crate::verdict::EXIT_HARNESS,
+                FailureClass::Environment => crate::verdict::EXIT_ENVIRONMENT,
             };
         }
         if self.runs == 0 {
@@ -894,6 +908,7 @@ impl<'a> Nightly<'a> {
             passes: 0,
             product_failures: 0,
             harness_failures: 0,
+            warnings: 0,
             environment: 0,
             skipped: 0,
             bounds: Bounds {
@@ -941,6 +956,8 @@ impl<'a> Nightly<'a> {
             mode: Mode::Hidden,
             host: self.plan.host.clone(),
             away_approved: false,
+            approval: None,
+            out_dir: None,
             preflight: self.plan.preflight.clone(),
             stages: Vec::new(),
             deferred: Vec::new(),
@@ -1036,6 +1053,7 @@ impl<'a> Nightly<'a> {
                 runs: 0,
                 passes: 0,
                 failures: 0,
+                warnings: 0,
                 environment: 0,
                 skipped: 0,
             };
@@ -1084,6 +1102,11 @@ impl<'a> Nightly<'a> {
                         }
                         StageOutcome::Fail {
                             verdict: Verdict::Fail { class, .. },
+                        } if *class == FailureClass::Environment => {
+                            round_report.environment += 1;
+                        }
+                        StageOutcome::Fail {
+                            verdict: Verdict::Fail { class, .. },
                         } => {
                             round_report.runs += 1;
                             round_report.failures += 1;
@@ -1105,6 +1128,9 @@ impl<'a> Nightly<'a> {
                             verdict: Verdict::Environment { .. },
                         } => {
                             round_report.environment += 1;
+                        }
+                        StageOutcome::Warn { .. } => {
+                            round_report.warnings += 1;
                         }
                         StageOutcome::Skipped { .. } => {
                             round_report.skipped += 1;
@@ -1131,6 +1157,7 @@ impl<'a> Nightly<'a> {
         let stage_inputs = stage.inputs.clone();
         let declared_env = match &stage.action {
             Action::Command { command } | Action::Scenario { command, .. } => command.env.clone(),
+            Action::Check { .. } => BTreeMap::new(),
         };
         let run_id = format!(
             "{}/r{round:02}/s{seed:016x}/{stage_id}",
@@ -1142,6 +1169,8 @@ impl<'a> Nightly<'a> {
             mode: Mode::Hidden,
             host: self.plan.host.clone(),
             away_approved: false,
+            approval: None,
+            out_dir: None,
             preflight: Vec::new(),
             stages: vec![PlannedStage { sequence: 1, stage }],
             deferred: Vec::new(),
@@ -1285,6 +1314,21 @@ impl<'a> Nightly<'a> {
         if let StageOutcome::Fail {
             verdict: Verdict::Fail { class, reason },
         } = &run.outcome
+            && *class == FailureClass::Environment
+        {
+            let environment_at = self.clock.now_ms();
+            self.record_nightly(NightlyEvent::Environment {
+                schema: NIGHTLY_SCHEMA_VERSION,
+                run_id: self.options.run_id.clone(),
+                round,
+                seed,
+                stage_id: stage_id.clone(),
+                reason: reason.clone(),
+                time_ms: environment_at,
+            });
+        } else if let StageOutcome::Fail {
+            verdict: Verdict::Fail { class, reason },
+        } = &run.outcome
         {
             match self.write_failure_evidence(
                 &run,
@@ -1356,6 +1400,7 @@ impl<'a> Nightly<'a> {
             "class": match class {
                 FailureClass::Product => "product",
                 FailureClass::Harness => "harness",
+                FailureClass::Environment => "environment",
             },
             "reason": reason,
             "failed_checks": run.failed_checks,
@@ -1502,6 +1547,7 @@ impl<'a> Nightly<'a> {
             passes: report.passes,
             product_failures: report.product_failures,
             harness_failures: report.harness_failures,
+            warnings: report.warnings,
             environment: report.environment,
             skipped: report.skipped,
             time_ms: finished_at,
@@ -1614,6 +1660,24 @@ impl Executor for NightlyExecutor<'_> {
             Some(output) => Ok(output.clone()),
             None => self.inner.output(handle),
         }
+    }
+
+    fn artifact(
+        &mut self,
+        check: &crate::stage::ArtifactCheck,
+    ) -> Result<Vec<crate::stage::CheckFinding>, ExecutorError> {
+        self.inner.artifact(check)
+    }
+
+    fn write_text(&mut self, path: &str, text: &str) -> Result<(), ExecutorError> {
+        self.inner.write_text(path, text)
+    }
+
+    fn evidence(
+        &mut self,
+        paths: &[String],
+    ) -> Result<Vec<crate::stored::EvidenceDigest>, ExecutorError> {
+        self.inner.evidence(paths)
     }
 
     fn stop(&mut self, handle: &ProcessHandle, mode: StopMode) -> Result<(), ExecutorError> {
@@ -1742,6 +1806,7 @@ fn failure_fingerprint(run: &StageRun) -> String {
     let class = match run.class() {
         Some(FailureClass::Product) => "product",
         Some(FailureClass::Harness) => "harness",
+        Some(FailureClass::Environment) => "environment",
         None => "none",
     };
     if run.failed_checks.is_empty() {
@@ -1758,6 +1823,7 @@ fn recount(report: &mut NightlyReport) {
     report.passes = 0;
     report.product_failures = 0;
     report.harness_failures = 0;
+    report.warnings = 0;
     report.environment = 0;
     report.skipped = 0;
     for run in &report.results {
@@ -1768,16 +1834,21 @@ fn recount(report: &mut NightlyReport) {
             }
             StageOutcome::Fail {
                 verdict: Verdict::Fail { class, .. },
-            } => {
-                report.runs += 1;
-                match class {
-                    FailureClass::Product => report.product_failures += 1,
-                    FailureClass::Harness => report.harness_failures += 1,
+            } => match class {
+                FailureClass::Product => {
+                    report.runs += 1;
+                    report.product_failures += 1;
                 }
-            }
+                FailureClass::Harness => {
+                    report.runs += 1;
+                    report.harness_failures += 1;
+                }
+                FailureClass::Environment => report.environment += 1,
+            },
             StageOutcome::Fail {
                 verdict: Verdict::Environment { .. },
             } => report.environment += 1,
+            StageOutcome::Warn { .. } => report.warnings += 1,
             StageOutcome::Skipped { .. } => report.skipped += 1,
             StageOutcome::Fail {
                 verdict: Verdict::Pass,
@@ -1793,11 +1864,19 @@ fn bounds(results: &[StageRun]) -> Bounds {
         let failure = match &run.outcome {
             StageOutcome::Pass => false,
             StageOutcome::Fail {
+                verdict:
+                    Verdict::Fail {
+                        class: FailureClass::Environment,
+                        ..
+                    },
+            } => continue,
+            StageOutcome::Fail {
                 verdict: Verdict::Fail { .. },
             } => true,
             StageOutcome::Fail {
                 verdict: Verdict::Environment { .. },
             }
+            | StageOutcome::Warn { .. }
             | StageOutcome::Skipped { .. }
             | StageOutcome::Fail {
                 verdict: Verdict::Pass,
@@ -1823,7 +1902,7 @@ fn bounds(results: &[StageRun]) -> Bounds {
 /// A round that stopped before its first attempt is not shown; the journal already recorded its
 /// seed and order, and an empty row would only look like work that did not happen.
 fn push_round(rounds: &mut Vec<RoundReport>, round: RoundReport) {
-    if round.runs > 0 || round.environment > 0 || round.skipped > 0 {
+    if round.runs > 0 || round.warnings > 0 || round.environment > 0 || round.skipped > 0 {
         rounds.push(round);
     }
 }

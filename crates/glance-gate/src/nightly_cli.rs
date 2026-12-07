@@ -401,14 +401,21 @@ fn print_nightly_report(report: &NightlyReport, journal: &std::path::Path, cli: 
         report.environment,
         report.skipped
     );
+    if report.warnings > 0 {
+        println!(
+            "warnings: {} (reported, not counted as a run)",
+            report.warnings
+        );
+    }
     for round in &report.rounds {
         println!(
-            "  round {:03} seed={} runs={} passes={} failures={} environment={} skipped={}",
+            "  round {:03} seed={} runs={} passes={} failures={} warnings={} environment={} skipped={}",
             round.round,
             round.seed,
             round.runs,
             round.passes,
             round.failures,
+            round.warnings,
             round.environment,
             round.skipped
         );
@@ -445,6 +452,7 @@ fn print_nightly_report(report: &NightlyReport, journal: &std::path::Path, cli: 
             StageOutcome::Fail {
                 verdict: Verdict::Environment { reason },
             } => Some(("environment", reason.as_str())),
+            StageOutcome::Warn { verdict } => Some(("warn", verdict_reason(verdict))),
             _ => None,
         };
         if let Some((class, reason)) = reason {
@@ -479,6 +487,14 @@ fn class_name(class: crate::verdict::FailureClass) -> &'static str {
     match class {
         crate::verdict::FailureClass::Product => "product",
         crate::verdict::FailureClass::Harness => "harness",
+        crate::verdict::FailureClass::Environment => "environment",
+    }
+}
+
+fn verdict_reason(verdict: &Verdict) -> &str {
+    match verdict {
+        Verdict::Pass => "pass",
+        Verdict::Fail { reason, .. } | Verdict::Environment { reason } => reason,
     }
 }
 
