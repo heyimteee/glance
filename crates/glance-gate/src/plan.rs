@@ -224,7 +224,7 @@ impl Mode {
 
 /// A typed away approval. The token must be non-empty and must not look like a flag, matching
 /// the shell Gate's refusal; an idle Mac never authorises a visible run.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct AwayApproval {
     token: String,
 }
@@ -244,7 +244,7 @@ impl AwayApproval {
 }
 
 /// What the caller asks for. The run id keys the journal; the mode selects the tiers.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Request {
     pub mode: Mode,
     pub approval: Option<AwayApproval>,
