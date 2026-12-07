@@ -126,8 +126,10 @@ stamp "3/9 visible reference vs hidden fidelity"
 tail -12 "$OUT/fidelity.txt" | tee -a "$LOG"
 
 stamp "4/9 hidden chained matrix (functional reference for the real runs)"
+CHAIN_RC=0
 "$S" chain --app "$FIXED" --activation-debug immediate --id "away-hidden-chain" \
-    > "$OUT/hidden-chain.json" 2>&1 || true
+    > "$OUT/hidden-chain.json" 2>&1 || CHAIN_RC=$?
+echo "HIDDEN_CHAIN rc=$CHAIN_RC" | tee -a "$LOG"
 grep -E '"pass" :|"fail" :' "$OUT/hidden-chain.json" | tail -4 | tee -a "$LOG"
 
 stamp "5/9 real-cursor current build ($RUNS runs)"
@@ -239,6 +241,12 @@ out = Path(sys.argv[1])
 chain_text = (out / "hidden-chain.json").read_text(errors="ignore")
 at = chain_text.find("\n{\n")
 data = json.loads(chain_text[at:]) if at >= 0 else {}
+if not data.get("scenarios"):
+    # A chain that failed to start writes an error and no JSON. Without this guard the five
+    # checks below read `None` and the table reports five product failures instead of the
+    # harness failure that actually happened (#155).
+    print("COMPARE missing hidden-chain (no scenario JSON; see hidden-chain.json)")
+    raise SystemExit(1)
 checks = {}
 for scenario in data.get("scenarios", []):
     for check in scenario.get("checks", []):
