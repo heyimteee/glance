@@ -98,6 +98,10 @@ impl Fixture {
                 .join("tools/vsession/calibration/15.2-deadbeef.json"),
             app_commit: Some(APP_COMMIT.to_owned()),
         }]);
+        fixture.facts.programs.insert(
+            "/usr/bin/xcrun".to_owned(),
+            Fact::Known(fixture.root.join("bin/xcrun")),
+        );
         fixture
     }
 
@@ -329,7 +333,21 @@ impl Fixture {
             false,
         );
         self.write("scripts/vsession-load.py", "print('load')\n", false);
+        self.write("scripts/gate-settings.sh", "#!/bin/sh\nset -eu\n", true);
+        self.write(
+            "scripts/vsession-visible-oracle.py",
+            "print('oracle')\n",
+            false,
+        );
+        self.write("scripts/vsession-peer-tie.py", "print('peer')\n", false);
+        self.write("scripts/vsession-fidelity.sh", "#!/bin/sh\nset -eu\n", true);
+        self.write(
+            "scripts/vsession-settings-compare.py",
+            "print('compare')\n",
+            false,
+        );
         self.write("bin/footprint", "#!/bin/sh\nexit 0\n", true);
+        self.write("bin/xcrun", "#!/bin/sh\nexit 0\n", true);
         for (path, source) in [
             (
                 "tools/vsession/dylib/build.sh",
@@ -459,7 +477,7 @@ impl Fixture {
         let _ = &mut self.home;
     }
 
-    fn write_app(&self, label: &str, app: &Path, bundle: &str) {
+    pub fn write_app(&self, label: &str, app: &Path, bundle: &str) {
         let executable = "Glance";
         fs::create_dir_all(app.join("Contents/MacOS")).expect("app binary dir");
         fs::create_dir_all(app.join("Contents/Resources")).expect("app resources");
@@ -592,6 +610,7 @@ pub struct FixtureFacts {
     pub by_pid: BTreeMap<u32, Fact<ProcessFact>>,
     pub calibration: Fact<Vec<CalibrationRecord>>,
     pub mtimes: BTreeMap<PathBuf, Fact<u64>>,
+    pub programs: BTreeMap<String, Fact<PathBuf>>,
 }
 
 impl Default for FixtureFacts {
@@ -605,6 +624,7 @@ impl Default for FixtureFacts {
             by_pid: BTreeMap::new(),
             calibration: Fact::Known(Vec::new()),
             mtimes: BTreeMap::new(),
+            programs: BTreeMap::new(),
         }
     }
 }
@@ -656,6 +676,27 @@ impl HostFacts for FixtureFacts {
 
     fn calibration(&self, _root: &Path) -> Fact<Vec<CalibrationRecord>> {
         self.calibration.clone()
+    }
+
+    fn program(&self, program: &str) -> Fact<PathBuf> {
+        if let Some(fact) = self.programs.get(program) {
+            return fact.clone();
+        }
+        let path = Path::new(program);
+        if path.is_absolute() {
+            return if path.is_file() {
+                Fact::Known(path.to_path_buf())
+            } else {
+                Fact::Missing
+            };
+        }
+        std::env::var_os("PATH")
+            .and_then(|paths| {
+                std::env::split_paths(&paths)
+                    .map(|dir| dir.join(program))
+                    .find(|candidate| candidate.is_file())
+            })
+            .map_or(Fact::Missing, Fact::Known)
     }
 
     fn modified_ms(&self, path: &Path) -> Fact<u64> {

@@ -11,7 +11,8 @@ use glance_gate::clock::SystemClock;
 use glance_gate::journal::FileJournal;
 use glance_gate::plan::{AwayApproval, Host, HostOs, Mode, Plan, Request, plan};
 use glance_gate::rehearse::{
-    Request as RehearsalRequest, Scope, SystemFacts, rehearse, release_plan, require_start,
+    PathRequest, Request as RehearsalRequest, Scope, SystemFacts, build_path, rehearse,
+    require_start,
 };
 use glance_gate::resume::JournalResume;
 use glance_gate::run::{Report, RunOptions, StoredPolicy, run_with};
@@ -636,28 +637,34 @@ fn rehearse_command(args: &[String]) -> Result<i32, String> {
         request.facts.settings_closed_mb =
             ceiling(&host, "settings.memory.closed_mb").unwrap_or_default();
     }
-    let away = plan_away(&host, &request).map_err(|error| error.to_string())?;
-    let plan = match scope {
-        Scope::Away => away.plan.clone(),
-        Scope::Release => release_plan(&host, &away, &away.approval),
-    };
+    let built = build_path(&PathRequest {
+        scope,
+        host: &host,
+        approval: &request.approval,
+        settings: &request.settings,
+        facts: &request.facts,
+        run_id: request.run_id.clone(),
+        require_facts: false,
+        now_ms: request.now_ms,
+    })?;
+    let away = built.away;
+    let plan = built.plan;
     let token_path = options.token.clone().unwrap_or_else(|| {
         host.root
             .join("target/glance-gate")
             .join(format!("rehearsal-{}.json", scope.as_str()))
     });
-    let outcome = rehearse(
-        &RehearsalRequest {
-            scope,
-            plan: &plan,
-            settings: &away.settings,
-            approval: &away.approval,
-            root: &host.root,
-            token_path: Some(&token_path),
-            now_ms: options.now_ms,
-        },
-        &SystemFacts::new(),
-    );
+    let facts = SystemFacts::new();
+    let outcome = rehearse(&RehearsalRequest {
+        scope,
+        plan: &plan,
+        settings: &away.settings,
+        approval: &away.approval,
+        root: &host.root,
+        token_path: Some(&token_path),
+        now_ms: options.now_ms,
+        facts: &facts,
+    });
     if options.json {
         println!(
             "{}",
@@ -790,21 +797,33 @@ fn run_away_command(options: &Options, host: &Host) -> Result<i32, String> {
     if request.facts.settings_closed_mb.is_empty() {
         request.facts.settings_closed_mb = ceiling(host, "settings.memory.closed_mb")?;
     }
-    let away = plan_away(host, &request).map_err(|error| error.to_string())?;
+    let built = build_path(&PathRequest {
+        scope: Scope::Away,
+        host,
+        approval: &request.approval,
+        settings: &request.settings,
+        facts: &request.facts,
+        run_id: request.run_id.clone(),
+        require_facts: request.require_facts,
+        now_ms: request.now_ms,
+    })?;
+    let away = built.away;
     let token_path = options
         .token
         .clone()
         .unwrap_or_else(|| host.root.join("target/glance-gate/rehearsal-away.json"));
-    if let Err(findings) = require_start(
-        Scope::Away,
-        &away.plan,
-        &away.settings,
-        &away.approval,
-        &host.root,
-        &SystemFacts::new(),
+    let facts = SystemFacts::new();
+    let rehearsal = RehearsalRequest {
+        scope: Scope::Away,
+        plan: &away.plan,
+        settings: &away.settings,
+        approval: &away.approval,
+        root: &host.root,
+        token_path: Some(&token_path),
         now_ms,
-        &token_path,
-    ) {
+        facts: &facts,
+    };
+    if let Err(findings) = require_start(&rehearsal) {
         eprintln!(
             "environment: the away run has no valid rehearsal token for these inputs ({})",
             token_path.display()

@@ -29,8 +29,9 @@ first. `--json` prints the same result as a typed document. A fact the host cann
 
 1. The plan: unique ids, contiguous sequence, the mode, the typed approval, every visible or
    real-cursor Stage.
-2. Every preflight check: paths, bundle ids, canaries, the session marker, build commands and the
-   Python guard.
+2. Every preflight command and path. App bundle ids and canaries are checked by the apps pass,
+   and the session marker by the runtime pass; the preflight's own runtime guards stay with the
+   preflight.
 3. Every Stage command: the program, every argument, the declared environment, the script's
    syntax and the variables it reads under `set -u`.
 4. Every document check between the Stages: the file it reads must be produced by an earlier
@@ -60,6 +61,13 @@ work.
 | Tools | every tool the path uses exists, and its binary is newer than its source unless the path rebuilds it |
 | Real input | when a current `real-input-gate` exists, its pure `--reg-t156-fixtures` cursor test runs; a stale binary is rebuilt by the path |
 | Apps | the fixed, old, release and canary apps the plan uses: path, production bundle id, and the fixed/release version label |
+
+A label printed by the build or the Gate (the bundle and DMG `VERSION`, the Settings label, the
+gate banners, the changelog and the Info.plist template) is a **finding for `--for release` and a
+note for `--for away`**: a wrong string cannot spoil an away run. A stale `Cargo.lock`, a missing
+`release.toml`, the wrong app plist or app commit against the plan and a stale calibration commit
+are findings in both scopes; they can stop or invalidate the away run. A quick-marked
+`GlanceBuildKind` in the fixed, old or release app is a finding in both scopes.
 
 A host fact that Linux cannot answer (macOS build, hardware, display, apps, Mac binaries, the
 record, processes) is a note. A rehearsal with any such note writes a token whose
@@ -102,7 +110,7 @@ The rehearsal targets the recorded mistakes, not a story. Each row names the sou
 | 18:35 | away attempt 3, step 8 | first switch 22 ms / 2 drops and close10 24.52 MB; product #155 key cost | `renewal/STATE.md` 230 | **Product**, not a script/lock/version mistake; excluded |
 | 19:55 | the away run | `real_input_gate.swift` counted the WindowServer cursor as a user window (#156) | `renewal/STATE.md` 241; issue #156 | `tool.selftest` runs the recorded `--reg-t156-fixtures` when the gate is current; `tool.stale` catches an old gate |
 | 20:35 | the visible Settings gate | first switch 33 ms / 2 drops; product #155 | `renewal/STATE.md` 234 | **Product**; excluded |
-| 2026-12-07 | one of the 19 failed runs | a wrong version label; the count is from the day, the exact attempt is not in STATE | `design/fast-gates.md` §1; commits `9186711`, `593d813`, `c530ba5` | `version.*`; at this commit `scripts/verify-release-gate.sh:911` still says v1.3.4 (a finding) and the README badge is a note |
+| 2026-12-07 | one of the 19 failed runs | a wrong version label; the count is from the day, the exact attempt is not in STATE | `design/fast-gates.md` §1; commits `9186711`, `593d813`, `c530ba5` | `version.*`; at this commit `scripts/verify-release-gate.sh:911` still says v1.3.4: a note for an away run and a finding for a release |
 | 2026-12-06 | any dev bundle between #103 and #104 | `FEATURES=()` under `set -u` failed on macOS bash 3.2 | `renewal/STATE.md` 147; commit `1b222e7` | `script.bash32` |
 
 The other failures in the day's 19-run count have no individual record in `STATE.md`; they are
@@ -126,7 +134,9 @@ On the Linux worktree at `gates/162-rehearsal` (debug build, 2026-12-08):
 
 | Path | Stages | Checks | Time |
 |---|---|---|---|
-| away | 26 | 7 | about 105 ms |
-| release | 66 | 7 | about 165 ms |
+| away | 26 | 7 | about 125 ms |
+| release | 66 | 7 | about 170 ms |
 
-Both are far below the 10 s budget. A clean fixture rehearsal is about 20 ms in the test suite.
+Both are far below the 10 s budget. On the real tree at this commit the away rehearsal passes and
+writes a non-unlocking token (18 host facts are unchecked on Linux); the release rehearsal stops
+on the v1.3.4 gate banner. A clean fixture rehearsal is about 20 ms in the test suite.

@@ -359,8 +359,10 @@ release-gate banners, the changelog, the Info.plist template and the tag), the c
 record's app commit, approvals, the session lock and another Gate's pid, free disk, the tool
 binaries against their sources and the fixed, old, release and canary apps the plan uses.
 
-Every problem is printed with its fix in one run. A fact Linux cannot read is printed as
-"not checked here". A clean rehearsal writes `target/glance-gate/rehearsal-<scope>.json`, keyed
+Every problem is printed with its fix in one run. A printed label blocks a release but is only a
+note for an away run; a stale package lock, the wrong app plist or commit, or a stale calibration
+commit blocks both, as does a quick-marked fixed, old or release app. A fact Linux cannot read is
+printed as "not checked here". A clean rehearsal writes `target/glance-gate/rehearsal-<scope>.json`, keyed
 on the source tree, scripts, tools, app bundles, settings and plan with the `#160` digests. The
 away command refuses to start without a token for identical inputs and `host_verified = true`;
 release mode (#174) uses the same `require_start` function with `Scope::Release`. Locks, disk and

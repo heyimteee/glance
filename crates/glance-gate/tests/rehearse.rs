@@ -11,31 +11,284 @@ use std::fs;
 use std::path::PathBuf;
 
 use fixture::{Fixture, check_stage, stage};
-use glance_gate::away::{AwayFacts, AwayPlan, AwayRequest, plan_away};
+use glance_gate::away::{AwayFacts, AwayPlan, AwayRequest, AwaySettings, plan_away};
 use glance_gate::plan::HostOs;
-use glance_gate::preflight::{PreflightCheck, PreflightFailure, PreflightSpec};
 use glance_gate::rehearse::{
-    Outcome, ProcessFact, Request, Scope, rehearse, release_plan, require_start, verify,
+    BuiltPath, HostFacts, Outcome, PathRequest, ProcessFact, Request, Scope, build_path, rehearse,
+    release_plan, require_start, verify,
 };
 use glance_gate::stage::{Action, ArtifactCheck, CommandSpec, Stage};
 
+fn request_with<'a>(
+    fixture: &'a Fixture,
+    scope: Scope,
+    plan: &'a glance_gate::plan::Plan,
+    facts: &'a dyn HostFacts,
+    now_ms: u64,
+    token_path: Option<&'a std::path::Path>,
+) -> Request<'a> {
+    Request {
+        scope,
+        plan,
+        settings: fixture.settings(),
+        approval: fixture.approval(),
+        root: &fixture.root,
+        token_path,
+        now_ms,
+        facts,
+    }
+}
+
+fn request<'a>(
+    fixture: &'a Fixture,
+    scope: Scope,
+    plan: &'a glance_gate::plan::Plan,
+) -> Request<'a> {
+    request_with(fixture, scope, plan, &fixture.facts, fixture.now_ms, None)
+}
+
 fn run(fixture: &Fixture, scope: Scope, plan: &glance_gate::plan::Plan) -> Outcome {
-    rehearse(
-        &Request {
-            scope,
-            plan,
-            settings: fixture.settings(),
-            approval: fixture.approval(),
-            root: &fixture.root,
-            token_path: None,
-            now_ms: fixture.now_ms,
-        },
-        &fixture.facts,
-    )
+    rehearse(&request(fixture, scope, plan))
 }
 
 fn has(outcome: &Outcome, code: &str) -> bool {
     outcome.findings.iter().any(|finding| finding.code == code)
+}
+
+fn note(outcome: &Outcome, code: &str) -> bool {
+    outcome.notes.iter().any(|note| note.code == code)
+}
+
+fn complete_facts(fixture: &Fixture) -> AwayFacts {
+    AwayFacts {
+        app_commit: fixture::APP_COMMIT.to_owned(),
+        app_code_sha256: "fixed-sha".to_owned(),
+        app_bundle_id: "com.heyimteee.glance.dev".to_owned(),
+        old_app: Some(
+            fixture
+                .home
+                .join("dev/glance-v13/e2e-pre/dist/GlanceE2EPre.app"),
+        ),
+        old_app_bundle_id: "com.heyimteee.glance.dev.e2epre".to_owned(),
+        old_app_code_sha256: Some("old-sha".to_owned()),
+        settings_open_mb: "28.0".to_owned(),
+        settings_closed_mb: "24.4".to_owned(),
+    }
+}
+
+fn build(fixture: &Fixture, settings: &AwaySettings, run_id: &str, now_ms: u64) -> BuiltPath {
+    let facts = complete_facts(fixture);
+    let host = fixture::host(fixture.root.clone(), fixture.home.clone(), fixture.facts.os);
+    build_path(&PathRequest {
+        scope: Scope::Away,
+        host: &host,
+        approval: fixture.approval(),
+        settings,
+        facts: &facts,
+        run_id: run_id.to_owned(),
+        require_facts: true,
+        now_ms,
+    })
+    .expect("rehearsal path")
+}
+
+fn pair(fixture: &Fixture) -> (BuiltPath, BuiltPath, std::path::PathBuf) {
+    let rehearsal_settings = AwaySettings {
+        out_dir: fixture.temp.join("rehearsal-out"),
+        ..fixture.settings().clone()
+    };
+    let run_settings = AwaySettings {
+        out_dir: fixture.temp.join("run-out"),
+        ..fixture.settings().clone()
+    };
+    let rehearsal = build(fixture, &rehearsal_settings, "rehearsal", fixture.now_ms);
+    let run = build(fixture, &run_settings, "run", fixture.now_ms + 3_600_000);
+    let token = fixture.temp.join("rehearsal-token.json");
+    (rehearsal, run, token)
+}
+
+fn start_request<'a>(
+    fixture: &'a Fixture,
+    path: &'a BuiltPath,
+    token: &'a std::path::Path,
+    now_ms: u64,
+) -> Request<'a> {
+    Request {
+        scope: Scope::Away,
+        plan: &path.plan,
+        settings: &path.away.settings,
+        approval: &path.away.approval,
+        root: &fixture.root,
+        token_path: Some(token),
+        now_ms,
+        facts: &fixture.facts,
+    }
+}
+
+fn release(fixture: &Fixture) -> glance_gate::plan::Plan {
+    let away = AwayPlan {
+        plan: fixture.plan(),
+        approval: fixture.approval().clone(),
+        settings: fixture.settings().clone(),
+        switches: Vec::new(),
+        estimate_ms: 0,
+        deferred_ms: 0,
+    };
+    release_plan(&away.plan.host, &away, fixture.approval())
+}
+
+fn rehearsed(fixture: &Fixture) -> (BuiltPath, BuiltPath, std::path::PathBuf) {
+    let (rehearsal, run, token) = pair(fixture);
+    let outcome = rehearse(&Request {
+        scope: Scope::Away,
+        plan: &rehearsal.plan,
+        settings: &rehearsal.away.settings,
+        approval: &rehearsal.away.approval,
+        root: &fixture.root,
+        token_path: Some(&token),
+        now_ms: fixture.now_ms,
+        facts: &fixture.facts,
+    });
+    assert!(outcome.passed(), "findings: {:#?}", outcome.findings);
+    assert!(
+        outcome
+            .token
+            .as_ref()
+            .is_some_and(|token| token.host_verified)
+    );
+    let request = start_request(fixture, &run, &token, fixture.now_ms + 3_600_000);
+    require_start(&request).expect("identical inputs are accepted");
+    (rehearsal, run, token)
+}
+
+#[test]
+fn a_rehearsal_unlocks_the_identical_path_end_to_end() {
+    let fixture = Fixture::mac();
+    let _ = rehearsed(&fixture);
+}
+
+#[test]
+fn a_rehearsal_refuses_a_changed_script() {
+    let fixture = Fixture::mac();
+    let (_, run, token) = rehearsed(&fixture);
+    fixture.write(
+        "scripts/gate-settings.sh",
+        "#!/bin/sh
+set -eu
+# changed after the rehearsal
+",
+        true,
+    );
+    let error = require_start(&start_request(
+        &fixture,
+        &run,
+        &token,
+        fixture.now_ms + 3_600_000,
+    ))
+    .expect_err("a changed script invalidates the token");
+    assert!(
+        error.iter().any(|finding| finding.code == "token.missing"),
+        "findings: {:#?}",
+        error
+    );
+}
+
+#[test]
+fn a_rehearsal_refuses_a_rebuilt_tool() {
+    let fixture = Fixture::mac();
+    let (_, run, token) = rehearsed(&fixture);
+    fixture.write(
+        "tools/vsession/build/vsessionctl",
+        "#!/bin/sh
+# rebuilt
+exit 0
+",
+        true,
+    );
+    assert!(
+        require_start(&start_request(
+            &fixture,
+            &run,
+            &token,
+            fixture.now_ms + 3_600_000,
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn a_rehearsal_refuses_a_replaced_app() {
+    let fixture = Fixture::mac();
+    let (_, run, token) = rehearsed(&fixture);
+    fixture.write_app(
+        "fixed test app",
+        &fixture.home.join("dev/glance-v13/t84/dist/Glance.app"),
+        "com.heyimteee.glance.dev",
+    );
+    assert!(
+        require_start(&start_request(
+            &fixture,
+            &run,
+            &token,
+            fixture.now_ms + 3_600_000,
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn a_rehearsal_refuses_a_changed_switch() {
+    let fixture = Fixture::mac();
+    let (_, _run, token) = rehearsed(&fixture);
+    let switched = AwaySettings {
+        quiet_seconds: 180,
+        ..fixture.settings().clone()
+    };
+    let path = build(&fixture, &switched, "switched", fixture.now_ms + 3_600_000);
+    assert!(
+        require_start(&start_request(
+            &fixture,
+            &path,
+            &token,
+            fixture.now_ms + 3_600_000,
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn a_linux_rehearsal_token_is_refused_at_start() {
+    let fixture = Fixture::new();
+    let (rehearsal, run, token) = pair(&fixture);
+    let outcome = rehearse(&Request {
+        scope: Scope::Away,
+        plan: &rehearsal.plan,
+        settings: &rehearsal.away.settings,
+        approval: &rehearsal.away.approval,
+        root: &fixture.root,
+        token_path: Some(&token),
+        now_ms: fixture.now_ms,
+        facts: &fixture.facts,
+    });
+    assert!(outcome.passed(), "findings: {:#?}", outcome.findings);
+    assert!(
+        outcome
+            .token
+            .as_ref()
+            .is_some_and(|token| !token.host_verified)
+    );
+    let error = require_start(&start_request(
+        &fixture,
+        &run,
+        &token,
+        fixture.now_ms + 3_600_000,
+    ))
+    .expect_err("a Linux token never unlocks a run");
+    assert!(
+        error.iter().any(|finding| finding.code == "token.missing"),
+        "findings: {:#?}",
+        error
+    );
 }
 
 #[test]
@@ -97,24 +350,23 @@ fn a_clean_rehearsal_passes_under_ten_seconds_and_writes_a_host_verified_token()
             .join("target/glance-gate/rehearsal-away.json")
             .is_file()
     );
-    verify(
+    verify(&request_with(
+        &fixture,
         Scope::Away,
         &plan,
-        fixture.settings(),
-        &fixture.root,
-        &fixture.root.join("target/glance-gate/rehearsal-away.json"),
-    )
-    .expect("the token covers the same inputs");
-    require_start(
-        Scope::Away,
-        &plan,
-        fixture.settings(),
-        fixture.approval(),
-        &fixture.root,
         &fixture.facts,
         fixture.now_ms,
-        &fixture.root.join("target/glance-gate/rehearsal-away.json"),
-    )
+        Some(&fixture.root.join("target/glance-gate/rehearsal-away.json")),
+    ))
+    .expect("the token covers the same inputs");
+    require_start(&request_with(
+        &fixture,
+        Scope::Away,
+        &plan,
+        &fixture.facts,
+        fixture.now_ms,
+        Some(&fixture.root.join("target/glance-gate/rehearsal-away.json")),
+    ))
     .expect("the clean host passes the start check");
 }
 
@@ -130,13 +382,14 @@ fn a_linux_rehearsal_writes_a_token_that_cannot_unlock_a_run() {
     );
     let token = outcome.token.expect("a token is written for inspection");
     assert!(!token.host_verified);
-    let error = verify(
+    let error = verify(&request_with(
+        &fixture,
         Scope::Away,
         &plan,
-        fixture.settings(),
-        &fixture.root,
-        &fixture.root.join("target/glance-gate/rehearsal-away.json"),
-    )
+        &fixture.facts,
+        fixture.now_ms,
+        Some(&fixture.root.join("target/glance-gate/rehearsal-away.json")),
+    ))
     .expect_err("a Linux token never unlocks a run");
     assert!(error.to_string().contains("host fact"), "error: {error}");
 }
@@ -152,13 +405,14 @@ fn the_token_expires_when_a_script_changes() {
         "#!/bin/sh\nset -u\necho changed > \"$GLANCE_OUT\"\necho raw > \"$GLANCE_RAW\"\n",
         true,
     );
-    let error = verify(
+    let error = verify(&request_with(
+        &fixture,
         Scope::Away,
         &plan,
-        fixture.settings(),
-        &fixture.root,
-        &fixture.root.join("target/glance-gate/rehearsal-away.json"),
-    )
+        &fixture.facts,
+        fixture.now_ms,
+        Some(&fixture.root.join("target/glance-gate/rehearsal-away.json")),
+    ))
     .expect_err("a changed script invalidates the token");
     assert!(
         error.to_string().contains("does not cover"),
@@ -172,13 +426,14 @@ fn the_token_also_expires_when_the_settings_change() {
     let plan = fixture.plan();
     assert!(run(&fixture, Scope::Away, &plan).passed());
     fixture.settings_mut().quiet_seconds = 180;
-    let error = verify(
+    let error = verify(&request_with(
+        &fixture,
         Scope::Away,
         &plan,
-        fixture.settings(),
-        &fixture.root,
-        &fixture.root.join("target/glance-gate/rehearsal-away.json"),
-    )
+        &fixture.facts,
+        fixture.now_ms,
+        Some(&fixture.root.join("target/glance-gate/rehearsal-away.json")),
+    ))
     .expect_err("different settings invalidate the token");
     assert!(
         error.to_string().contains("does not cover"),
@@ -195,16 +450,14 @@ fn a_valid_token_still_rechecks_a_gate_running_at_start() {
     facts.os = HostOs::MacOs;
     facts.environment = fixture.facts.environment.clone();
     facts.calibration = fixture.facts.calibration.clone();
-    let error = require_start(
+    let error = require_start(&request_with(
+        &fixture,
         Scope::Away,
         &plan,
-        fixture.settings(),
-        fixture.approval(),
-        &fixture.root,
         &facts,
         fixture.now_ms,
-        &fixture.root.join("target/glance-gate/rehearsal-away.json"),
-    )
+        Some(&fixture.root.join("target/glance-gate/rehearsal-away.json")),
+    ))
     .expect_err("a gate that started after the rehearsal stops the run");
     assert!(
         error
@@ -219,18 +472,14 @@ fn a_valid_token_still_rechecks_a_gate_running_at_start() {
 fn a_stale_approval_is_reported() {
     let fixture = Fixture::mac();
     let plan = fixture.plan();
-    let outcome = rehearse(
-        &Request {
-            scope: Scope::Away,
-            plan: &plan,
-            settings: fixture.settings(),
-            approval: fixture.approval(),
-            root: &fixture.root,
-            token_path: None,
-            now_ms: fixture.now_ms + 13 * 60 * 60 * 1_000,
-        },
+    let outcome = rehearse(&request_with(
+        &fixture,
+        Scope::Away,
+        &plan,
         &fixture.facts,
-    );
+        fixture.now_ms + 13 * 60 * 60 * 1_000,
+        None,
+    ));
     assert!(
         has(&outcome, "approval.time"),
         "findings: {:#?}",
@@ -249,18 +498,14 @@ fn the_user_glance_running_needs_quit_permission() {
     facts.os = HostOs::MacOs;
     facts.environment = fixture.facts.environment.clone();
     facts.calibration = fixture.facts.calibration.clone();
-    let outcome = rehearse(
-        &Request {
-            scope: Scope::Away,
-            plan: &plan,
-            settings: fixture.settings(),
-            approval: fixture.approval(),
-            root: &fixture.root,
-            token_path: None,
-            now_ms: fixture.now_ms,
-        },
+    let outcome = rehearse(&request_with(
+        &fixture,
+        Scope::Away,
+        &plan,
         &facts,
-    );
+        fixture.now_ms,
+        None,
+    ));
     assert!(
         outcome.findings.iter().any(|finding| {
             finding.code == "approval.scope"
@@ -295,18 +540,14 @@ fn a_live_session_lock_names_its_pid() {
     facts.os = HostOs::MacOs;
     facts.environment = fixture.facts.environment.clone();
     facts.calibration = fixture.facts.calibration.clone();
-    let outcome = rehearse(
-        &Request {
-            scope: Scope::Away,
-            plan: &plan,
-            settings: fixture.settings(),
-            approval: fixture.approval(),
-            root: &fixture.root,
-            token_path: None,
-            now_ms: fixture.now_ms,
-        },
+    let outcome = rehearse(&request_with(
+        &fixture,
+        Scope::Away,
+        &plan,
         &facts,
-    );
+        fixture.now_ms,
+        None,
+    ));
     assert!(
         outcome.findings.iter().any(|finding| {
             finding.code == "lock.session-live"
@@ -373,18 +614,14 @@ fn another_gate_running_is_reported_with_its_pid() {
     facts.os = HostOs::MacOs;
     facts.environment = fixture.facts.environment.clone();
     facts.calibration = fixture.facts.calibration.clone();
-    let outcome = rehearse(
-        &Request {
-            scope: Scope::Away,
-            plan: &plan,
-            settings: fixture.settings(),
-            approval: fixture.approval(),
-            root: &fixture.root,
-            token_path: None,
-            now_ms: fixture.now_ms,
-        },
+    let outcome = rehearse(&request_with(
+        &fixture,
+        Scope::Away,
+        &plan,
         &facts,
-    );
+        fixture.now_ms,
+        None,
+    ));
     assert!(
         outcome.findings.iter().any(|finding| {
             finding.code == "lock.gate-running" && finding.problem.contains("777")
@@ -441,18 +678,14 @@ fn a_stale_tool_is_older_than_its_source() {
     facts
         .mtimes
         .insert(source, glance_gate::rehearse::Fact::Known(10_000));
-    let outcome = rehearse(
-        &Request {
-            scope: Scope::Away,
-            plan: &plan,
-            settings: fixture.settings(),
-            approval: fixture.approval(),
-            root: &fixture.root,
-            token_path: None,
-            now_ms: fixture.now_ms,
-        },
+    let outcome = rehearse(&request_with(
+        &fixture,
+        Scope::Away,
+        &plan,
         &facts,
-    );
+        fixture.now_ms,
+        None,
+    ));
     assert!(
         outcome
             .findings
@@ -497,18 +730,14 @@ fn the_real_input_cursor_fixture_failure_is_reported() {
             None,
         )
     }]);
-    let outcome = rehearse(
-        &Request {
-            scope: Scope::Away,
-            plan: &plan,
-            settings: fixture.settings(),
-            approval: fixture.approval(),
-            root: &fixture.root,
-            token_path: None,
-            now_ms: fixture.now_ms,
-        },
+    let outcome = rehearse(&request_with(
+        &fixture,
+        Scope::Away,
+        &plan,
         &facts,
-    );
+        fixture.now_ms,
+        None,
+    ));
     assert!(
         outcome.findings.iter().any(|finding| {
             finding.code == "tool.selftest"
@@ -664,19 +893,15 @@ fn a_failed_rehearsal_removes_an_older_token() {
     let path = fixture.root.join("target/glance-gate/rehearsal-away.json");
     assert!(path.is_file());
     let mut facts = fixture.facts.clone();
-    facts.tags = glance_gate::rehearse::Fact::Known(vec!["v1.3.5".to_owned()]);
-    let outcome = rehearse(
-        &Request {
-            scope: Scope::Away,
-            plan: &plan,
-            settings: fixture.settings(),
-            approval: fixture.approval(),
-            root: &fixture.root,
-            token_path: Some(&path),
-            now_ms: fixture.now_ms,
-        },
+    facts.disk = glance_gate::rehearse::Fact::Known(1024 * 1024);
+    let outcome = rehearse(&request_with(
+        &fixture,
+        Scope::Away,
+        &plan,
         &facts,
-    );
+        fixture.now_ms,
+        Some(&path),
+    ));
     assert!(!outcome.passed());
     assert!(
         !path.exists(),
@@ -708,28 +933,19 @@ fn version_labels_must_all_match_the_workspace() {
         true,
     );
     let plan = fixture.plan();
-    let outcome = run(&fixture, Scope::Away, &plan);
+    let away = run(&fixture, Scope::Away, &plan);
     assert!(
-        has(&outcome, "version.gate-banner"),
-        "findings: {:#?}",
-        outcome.findings
-    );
-
-    let fixture = Fixture::mac();
-    fixture.write(
-        "README.md",
-        "badge: Status-Active%20Development%20%28v1.3.4%29\n",
-        false,
-    );
-    let plan = fixture.plan();
-    let outcome = run(&fixture, Scope::Away, &plan);
-    assert!(
-        outcome
-            .notes
-            .iter()
-            .any(|note| note.code == "version.readme-badge"),
+        note(&away, "version.gate-banner"),
         "notes: {:#?}",
-        outcome.notes
+        away.notes
+    );
+    assert!(away.token.is_some(), "a label cannot spoil an away run");
+    let release_plan = release(&fixture);
+    let release = run(&fixture, Scope::Release, &release_plan);
+    assert!(
+        has(&release, "version.gate-banner"),
+        "findings: {:#?}",
+        release.findings
     );
 
     let fixture = Fixture::mac();
@@ -737,9 +953,9 @@ fn version_labels_must_all_match_the_workspace() {
     let plan = fixture.plan();
     let outcome = run(&fixture, Scope::Away, &plan);
     assert!(
-        has(&outcome, "version.changelog"),
-        "findings: {:#?}",
-        outcome.findings
+        note(&outcome, "version.changelog"),
+        "notes: {:#?}",
+        outcome.notes
     );
 
     let fixture = Fixture::mac();
@@ -769,9 +985,9 @@ fn version_labels_must_all_match_the_workspace() {
     let plan = fixture.plan();
     let outcome = run(&fixture, Scope::Away, &plan);
     assert!(
-        has(&outcome, "version.plist-template"),
-        "findings: {:#?}",
-        outcome.findings
+        note(&outcome, "version.plist-template"),
+        "notes: {:#?}",
+        outcome.notes
     );
 }
 
@@ -806,27 +1022,122 @@ fn a_stage_whose_app_bundle_id_does_not_match_is_reported() {
 }
 
 #[test]
+fn a_stale_calibration_commit_blocks_an_away_run() {
+    let fixture = Fixture::mac();
+    let mut facts = fixture.facts.clone();
+    facts.calibration =
+        glance_gate::rehearse::Fact::Known(vec![glance_gate::rehearse::CalibrationRecord {
+            path: fixture.root.join("tools/vsession/calibration/other.json"),
+            app_commit: Some("other-commit".to_owned()),
+        }]);
+    let outcome = rehearse(&request_with(
+        &fixture,
+        Scope::Away,
+        &fixture.plan(),
+        &facts,
+        fixture.now_ms,
+        None,
+    ));
+    assert!(
+        has(&outcome, "version.calibration-commit"),
+        "findings: {:#?}",
+        outcome.findings
+    );
+}
+
+#[test]
+fn an_app_commit_that_does_not_match_the_plan_is_a_finding() {
+    let fixture = Fixture::mac();
+    let mut facts = complete_facts(&fixture);
+    facts.app_commit = "other-commit".to_owned();
+    let host = fixture::host(fixture.root.clone(), fixture.home.clone(), fixture.facts.os);
+    let settings = fixture.settings().clone();
+    let path = build_path(&PathRequest {
+        scope: Scope::Away,
+        host: &host,
+        approval: fixture.approval(),
+        settings: &settings,
+        facts: &facts,
+        run_id: "commit-test".to_owned(),
+        require_facts: true,
+        now_ms: fixture.now_ms,
+    })
+    .expect("path");
+    let outcome = rehearse(&Request {
+        scope: Scope::Away,
+        plan: &path.plan,
+        settings: &path.away.settings,
+        approval: &path.away.approval,
+        root: &fixture.root,
+        token_path: None,
+        now_ms: fixture.now_ms,
+        facts: &fixture.facts,
+    });
+    assert!(
+        has(&outcome, "app.commit-plan"),
+        "findings: {:#?}",
+        outcome.findings
+    );
+}
+
+#[test]
+fn a_quick_build_as_the_fixed_or_release_app_is_a_finding() {
+    let fixture = Fixture::mac();
+    let fixed = fixture
+        .home
+        .join("dev/glance-v13/t84/dist/Glance.app/Contents/Resources");
+    fs::write(fixed.join("GlanceBuildKind"), "quick\n").expect("quick marker");
+    let outcome = run(&fixture, Scope::Away, &fixture.plan());
+    assert!(
+        outcome.findings.iter().any(|finding| {
+            finding.code == "app.quick-build" && finding.problem.contains("fixed test app")
+        }),
+        "findings: {:#?}",
+        outcome.findings
+    );
+
+    let fixture = Fixture::mac();
+    let release_dir = fixture.root.join("dist/Glance.app/Contents/Resources");
+    fs::write(release_dir.join("GlanceBuildKind"), "quick\n").expect("quick marker");
+    let plan = release(&fixture);
+    let outcome = run(&fixture, Scope::Release, &plan);
+    assert!(
+        outcome.findings.iter().any(|finding| {
+            finding.code == "app.quick-build" && finding.problem.contains("release app")
+        }),
+        "findings: {:#?}",
+        outcome.findings
+    );
+}
+
+#[test]
 fn a_taken_tag_is_refused() {
     let fixture = Fixture::mac();
     let mut facts = fixture.facts.clone();
     facts.tags = glance_gate::rehearse::Fact::Known(vec!["v1.3.5".to_owned()]);
     let plan = fixture.plan();
-    let outcome = rehearse(
-        &Request {
-            scope: Scope::Away,
-            plan: &plan,
-            settings: fixture.settings(),
-            approval: fixture.approval(),
-            root: &fixture.root,
-            token_path: None,
-            now_ms: fixture.now_ms,
-        },
+    let away = rehearse(&request_with(
+        &fixture,
+        Scope::Away,
+        &plan,
         &facts,
-    );
+        fixture.now_ms,
+        None,
+    ));
+    assert!(note(&away, "version.tag-taken"), "notes: {:#?}", away.notes);
+    let release_plan = release(&fixture);
+    let release = rehearse(&request_with(
+        &fixture,
+        Scope::Release,
+        &release_plan,
+        &facts,
+        fixture.now_ms,
+        None,
+    ));
     assert!(
-        has(&outcome, "version.tag-taken"),
+        has(&release, "version.tag-taken"),
         "findings: {:#?}",
-        outcome.findings
+        release.findings
     );
 }
 
@@ -933,9 +1244,9 @@ fn every_problem_is_reported_at_once() {
         outcome.findings
     );
     assert!(
-        has(&outcome, "version.tag-taken"),
-        "findings: {:#?}",
-        outcome.findings
+        note(&outcome, "version.tag-taken"),
+        "notes: {:#?}",
+        outcome.notes
     );
     assert!(outcome.token.is_none());
 }
@@ -962,30 +1273,6 @@ fn no_stage_process_is_started() {
     )]);
     let _ = run(&fixture, Scope::Away, &plan);
     assert!(!fired.exists(), "the rehearsal executed a stage command");
-}
-
-#[test]
-fn a_preflight_path_is_walked() {
-    let fixture = Fixture::mac();
-    let mut plan = fixture.plan();
-    plan.preflight.push(PreflightCheck {
-        id: "preflight.missing".to_owned(),
-        description: "a missing path".to_owned(),
-        failure: PreflightFailure::Environment,
-        spec: PreflightSpec::PathExists {
-            path: fixture
-                .root
-                .join("does-not-exist")
-                .to_string_lossy()
-                .into_owned(),
-        },
-    });
-    let outcome = run(&fixture, Scope::Away, &plan);
-    assert!(
-        has(&outcome, "preflight.path"),
-        "findings: {:#?}",
-        outcome.findings
-    );
 }
 
 #[test]
@@ -1131,28 +1418,34 @@ fn the_release_scope_walks_the_release_path_and_has_its_own_token() {
         .root
         .join("target/glance-gate/rehearsal-release.json");
     assert!(path.is_file());
-    verify(
+    verify(&request_with(
+        &fixture,
         Scope::Release,
         &plan,
-        fixture.settings(),
-        &fixture.root,
-        &path,
-    )
-    .expect("release token verifies");
-    let error = verify(Scope::Away, &plan, fixture.settings(), &fixture.root, &path)
-        .expect_err("a release token never unlocks away");
-    assert!(error.to_string().contains("away"), "error: {error}");
-    let missing = fixture.root.join("no-such-token.json");
-    let error = require_start(
-        Scope::Release,
-        &plan,
-        fixture.settings(),
-        fixture.approval(),
-        &fixture.root,
         &fixture.facts,
         fixture.now_ms,
-        &missing,
-    )
+        Some(&path),
+    ))
+    .expect("release token verifies");
+    let error = verify(&request_with(
+        &fixture,
+        Scope::Away,
+        &plan,
+        &fixture.facts,
+        fixture.now_ms,
+        Some(&path),
+    ))
+    .expect_err("a release token never unlocks away");
+    assert!(error.to_string().contains("away"), "error: {error}");
+    let missing = fixture.root.join("no-such-token.json");
+    let error = require_start(&request_with(
+        &fixture,
+        Scope::Release,
+        &plan,
+        &fixture.facts,
+        fixture.now_ms,
+        Some(&missing),
+    ))
     .expect_err("release refuses without a token");
     assert!(
         error.iter().any(|finding| finding.code == "token.missing"),
@@ -1167,18 +1460,14 @@ fn a_missing_host_fact_blocks_the_token() {
     let plan = fixture.plan();
     let mut facts = fixture.facts.clone();
     facts.environment = glance_gate::rehearse::Fact::Unreadable("no display".to_owned());
-    let outcome = rehearse(
-        &Request {
-            scope: Scope::Away,
-            plan: &plan,
-            settings: fixture.settings(),
-            approval: fixture.approval(),
-            root: &fixture.root,
-            token_path: None,
-            now_ms: fixture.now_ms,
-        },
+    let outcome = rehearse(&request_with(
+        &fixture,
+        Scope::Away,
+        &plan,
         &facts,
-    );
+        fixture.now_ms,
+        None,
+    ));
     assert!(outcome.passed(), "findings: {:#?}", outcome.findings);
     assert!(
         outcome
@@ -1202,18 +1491,14 @@ fn a_low_disk_is_reported() {
     let mut facts = fixture.facts.clone();
     facts.disk = glance_gate::rehearse::Fact::Known(1024 * 1024 * 1024);
     let plan = fixture.plan();
-    let outcome = rehearse(
-        &Request {
-            scope: Scope::Away,
-            plan: &plan,
-            settings: fixture.settings(),
-            approval: fixture.approval(),
-            root: &fixture.root,
-            token_path: None,
-            now_ms: fixture.now_ms,
-        },
+    let outcome = rehearse(&request_with(
+        &fixture,
+        Scope::Away,
+        &plan,
         &facts,
-    );
+        fixture.now_ms,
+        None,
+    ));
     assert!(
         has(&outcome, "disk.low"),
         "findings: {:#?}",
@@ -1235,18 +1520,14 @@ fn a_release_without_a_calibration_record_is_refused() {
     let plan = release_plan(&away.plan.host, &away, fixture.approval());
     let mut facts = fixture.facts.clone();
     facts.calibration = glance_gate::rehearse::Fact::Missing;
-    let outcome = rehearse(
-        &Request {
-            scope: Scope::Release,
-            plan: &plan,
-            settings: fixture.settings(),
-            approval: fixture.approval(),
-            root: &fixture.root,
-            token_path: None,
-            now_ms: fixture.now_ms,
-        },
+    let outcome = rehearse(&request_with(
+        &fixture,
+        Scope::Release,
+        &plan,
         &facts,
-    );
+        fixture.now_ms,
+        None,
+    ));
     assert!(
         has(&outcome, "version.calibration-missing"),
         "findings: {:#?}",

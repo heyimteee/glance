@@ -9,12 +9,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::away::AwaySettings;
-use crate::plan::{AwayApproval, Plan};
+use crate::plan::Plan;
 use crate::stage::{Action, Input};
 
-use super::facts::HostFacts;
 use super::walk;
-use super::{Finding, Note, Scope};
+use super::{Finding, Note, Request, Scope};
 
 /// The token schema. A reader refuses a shape it does not know.
 pub const TOKEN_SCHEMA: u32 = 1;
@@ -410,32 +409,20 @@ pub fn verify_path(path: &Path, scope: Scope, key: &str) -> Result<Token, TokenE
 
 /// The same check a release command (#174) will use: the token for this scope and these inputs
 /// must exist and every host fact must have been checked.
-pub fn verify(
-    scope: Scope,
-    plan: &Plan,
-    settings: &AwaySettings,
-    root: &Path,
-    token_path: &Path,
-) -> Result<Token, TokenError> {
-    verify_path(token_path, scope, &key(scope, plan, settings, root))
+pub fn verify(request: &Request<'_>) -> Result<Token, TokenError> {
+    verify_path(
+        &request.token_path(),
+        request.scope,
+        &key(request.scope, request.plan, request.settings, request.root),
+    )
 }
 
 /// Check the token and then read the host facts that change between the rehearsal and the run
 /// (locks, another gate, disk, approval). A token never replaces these.
-#[allow(clippy::too_many_arguments)]
-pub fn require_start(
-    scope: Scope,
-    plan: &Plan,
-    settings: &AwaySettings,
-    approval: &AwayApproval,
-    root: &Path,
-    facts: &dyn HostFacts,
-    now_ms: u64,
-    token_path: &Path,
-) -> Result<Token, Vec<Finding>> {
+pub fn require_start(request: &Request<'_>) -> Result<Token, Vec<Finding>> {
     let mut findings = Vec::new();
     let mut notes: Vec<Note> = Vec::new();
-    let token = match verify(scope, plan, settings, root, token_path) {
+    let token = match verify(request) {
         Ok(token) => Some(token),
         Err(error) => {
             findings.push(Finding::new(
@@ -446,16 +433,7 @@ pub fn require_start(
             None
         }
     };
-    walk::check_runtime(
-        scope,
-        plan,
-        approval,
-        root,
-        facts,
-        now_ms,
-        &mut findings,
-        &mut notes,
-    );
+    walk::check_runtime(request, &mut findings, &mut notes);
     match (findings.is_empty(), token) {
         (true, Some(token)) => Ok(token),
         (true, None) => Err(vec![Finding::new(

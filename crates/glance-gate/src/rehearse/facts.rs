@@ -75,6 +75,10 @@ pub trait HostFacts {
 
     fn processes(&self) -> Fact<Vec<ProcessFact>>;
 
+    /// The path a program resolves to. `Missing` is a program this host does not have; the
+    /// rehearsal notes it on Linux and reports it on the Mac.
+    fn program(&self, program: &str) -> Fact<PathBuf>;
+
     fn calibration(&self, root: &Path) -> Fact<Vec<CalibrationRecord>>;
 
     fn modified_ms(&self, path: &Path) -> Fact<u64>;
@@ -230,6 +234,27 @@ impl HostFacts for SystemFacts {
             }
         }
         Fact::Known(processes)
+    }
+
+    fn program(&self, program: &str) -> Fact<PathBuf> {
+        let path = Path::new(program);
+        if path.is_absolute() {
+            return if path.is_file() {
+                Fact::Known(path.to_path_buf())
+            } else {
+                Fact::Missing
+            };
+        }
+        match std::env::var_os("PATH") {
+            Some(paths) => match std::env::split_paths(&paths)
+                .map(|dir| dir.join(program))
+                .find(|candidate| candidate.is_file())
+            {
+                Some(path) => Fact::Known(path),
+                None => Fact::Missing,
+            },
+            None => Fact::Unreadable("PATH is not set".to_owned()),
+        }
     }
 
     fn calibration(&self, root: &Path) -> Fact<Vec<CalibrationRecord>> {

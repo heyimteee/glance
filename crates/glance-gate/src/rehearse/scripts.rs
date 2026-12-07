@@ -1,12 +1,11 @@
-//! Static analysis of the shell and Python scripts a stage runs. It checks the syntax with the
-//! interpreter the script names, collects the variables the script reads, and finds the known
-//! bash 3.2 empty-array failure. It never runs the script itself.
+//! Static analysis of the shell and Python scripts a stage runs. It checks syntax with the
+//! interpreter the script names, collects the variables it reads, and finds the known bash 3.2
+//! empty-array failure. It never runs the script itself.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// The interpreter named by the shebang. `Other` still gets a syntax note, never a guess.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Interpreter {
     Sh,
@@ -28,29 +27,22 @@ impl Interpreter {
     }
 }
 
-/// One parsed script. `required` depends on the stage environment, so it is computed per stage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Script {
     pub path: PathBuf,
     pub interpreter: Interpreter,
     pub syntax_error: Option<String>,
-    /// Variables the script assigns anywhere (including a source file).
     pub assigned: BTreeSet<String>,
-    /// Variables the script reads with a default (`${VAR:-...}`), so `set -u` does not fail.
     pub defaulted: BTreeSet<String>,
-    /// Variables the script reads without a default.
     pub referenced: BTreeSet<String>,
-    /// Array names expanded without the bash 3.2 empty-array guard.
     pub unguarded_arrays: BTreeSet<String>,
-    /// Literal `.`/`source` targets.
     pub sources: Vec<PathBuf>,
-    /// Source targets that do not exist. The script would fail at `.`.
     pub missing_sources: Vec<PathBuf>,
 }
 
 impl Script {
-    /// Variables that `set -u` requires from the environment: read without a default, never
-    /// assigned by the script or one of its sources, and not supplied by the shell itself.
+    /// The environment names `set -u` requires: upper-case, read without a default, never
+    /// assigned by the script or a source, and not provided by the shell itself.
     pub fn required(&self, env: &BTreeMap<String, String>) -> BTreeSet<String> {
         self.referenced
             .iter()
@@ -64,7 +56,6 @@ impl Script {
     }
 }
 
-/// Read and check one script. `root` resolves literal `$ROOT` source paths.
 pub fn read(path: &Path, root: &Path) -> Result<Script, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| format!("read {}: {error}", path.display()))?;
@@ -95,8 +86,6 @@ pub fn read(path: &Path, root: &Path) -> Result<Script, String> {
     })
 }
 
-/// Fold the assignments and defaults of every source into the main script. References stay from
-/// the main script; each source is checked separately by the caller.
 pub fn merge_sources(script: &mut Script, sources: &[Script]) {
     for source in sources {
         script.assigned.extend(source.assigned.iter().cloned());
@@ -108,8 +97,7 @@ pub fn merge_sources(script: &mut Script, sources: &[Script]) {
 }
 
 fn interpreter(path: &Path, shebang: &str) -> Interpreter {
-    let line = shebang.trim();
-    let Some(rest) = line.strip_prefix("#!") else {
+    let Some(rest) = shebang.trim().strip_prefix("#!") else {
         return match path.extension().and_then(|value| value.to_str()) {
             Some("sh") => Interpreter::Sh,
             Some("bash") => Interpreter::Bash,
@@ -146,7 +134,6 @@ fn syntax(path: &Path, interpreter: &Interpreter) -> Option<String> {
                 "import sys; compile(open(sys.argv[1], 'rb').read(), sys.argv[1], 'exec')",
             ],
         ),
-        // Swift needs the full SDK and is checked on the Mac only.
         Interpreter::Swift => return None,
         Interpreter::Other(_) => return None,
     };
@@ -177,10 +164,7 @@ fn resolve_source(raw: &str, parent: Option<&Path>, root: &Path) -> PathBuf {
         text = text.replace(&plain, &root.to_string_lossy());
     }
     let path = PathBuf::from(text);
-    if path.is_absolute() {
-        path
-    } else if rooted {
-        // `$ROOT` was the whole prefix; with root="." the replacement starts with "./".
+    if path.is_absolute() || rooted {
         path
     } else if let Some(rest) = path.to_str().and_then(|text| text.strip_prefix("./")) {
         root.join(rest)
@@ -208,17 +192,17 @@ fn parse(body: &str, parsed: &mut Parsed) {
     while index < lines.len() {
         let line = lines[index];
         index += 1;
-        if starts_comment(line) {
+        if line.trim_start().starts_with('#') {
             continue;
         }
         if is_nounset(line) {
             nounset = true;
         }
-        collect_assignments(line, parsed, &mut arrays);
+        let clean = clean_line(line);
+        collect_assignments(&clean, parsed, &mut arrays);
         collect_source(line, parsed);
-        scan_expansions(line, parsed);
-        let delimiters = here_doc_delimiters(line);
-        for delimiter in delimiters {
+        scan_expansions(&clean, parsed);
+        for delimiter in here_doc_delimiters(line) {
             while index < lines.len() {
                 let candidate = lines[index].trim_start_matches('\t');
                 index += 1;
@@ -231,38 +215,76 @@ fn parse(body: &str, parsed: &mut Parsed) {
     if nounset {
         for name in arrays {
             let guarded = lines.iter().any(|line| {
-                line.contains(&format!("${{{name}[@]+"))
+                line.contains(&format!("${{#{name}[@]}}"))
+                    || line.contains(&format!("${{{name}[@]+"))
                     || line.contains(&format!("${{{name}[@]:+"))
-                    || line.contains(&format!("${{#{name}[@]}}"))
             });
-            if guarded {
-                continue;
-            }
-            let broken = lines
-                .iter()
-                .any(|line| line.contains(&format!("${{{name}[@]}}")));
-            if broken {
+            if !guarded
+                && lines
+                    .iter()
+                    .any(|line| line.contains(&format!("${{{name}[@]}}")))
+            {
                 parsed.unguarded_arrays.insert(name);
             }
         }
     }
 }
 
-fn starts_comment(line: &str) -> bool {
-    line.trim_start().starts_with('#')
+/// Drop a comment and every single-quoted span. Double quotes stay: `$` still expands there.
+fn clean_line(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut single = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if single {
+            if byte == b'\'' {
+                single = false;
+                out.push(' ');
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'\'' {
+            single = true;
+            out.push(' ');
+            index += 1;
+            continue;
+        }
+        if byte == b'\\' {
+            out.push(' ');
+            index += 2;
+            continue;
+        }
+        if byte == b'#' && comment_at(bytes, index) {
+            break;
+        }
+        out.push(byte as char);
+        index += 1;
+    }
+    out
+}
+
+fn comment_at(bytes: &[u8], index: usize) -> bool {
+    index == 0
+        || matches!(
+            bytes[index - 1],
+            b' ' | b'\t' | b';' | b'&' | b'|' | b'(' | b'\n'
+        )
 }
 
 fn is_nounset(line: &str) -> bool {
     let trimmed = line.trim();
-    if let Some(options) = trimmed.strip_prefix("set ") {
-        if options.split_whitespace().any(|option| option == "-o") {
-            return options.split_whitespace().any(|option| option == "nounset");
-        }
-        return options
-            .split_whitespace()
-            .any(|option| option.starts_with('-') && option.contains('u'));
+    let Some(options) = trimmed.strip_prefix("set ") else {
+        return false;
+    };
+    if options.split_whitespace().any(|option| option == "-o") {
+        return options.split_whitespace().any(|option| option == "nounset");
     }
-    false
+    options
+        .split_whitespace()
+        .any(|option| option.starts_with('-') && option.contains('u'))
 }
 
 fn collect_assignments(line: &str, parsed: &mut Parsed, arrays: &mut BTreeSet<String>) {
@@ -324,13 +346,13 @@ fn collect_assignments(line: &str, parsed: &mut Parsed, arrays: &mut BTreeSet<St
             }
         }
     }
-    if let Some(position) = trimmed.find("printf -v ") {
-        let tail = &trimmed[position + "printf -v ".len()..];
-        if let Some(name) = tail.split_whitespace().next()
-            && is_name(name)
-        {
-            parsed.assigned.insert(name.to_owned());
-        }
+    if let Some(position) = trimmed.find("printf -v ")
+        && let Some(name) = trimmed[position + "printf -v ".len()..]
+            .split_whitespace()
+            .next()
+        && is_name(name)
+    {
+        parsed.assigned.insert(name.to_owned());
     }
 }
 
@@ -350,66 +372,27 @@ fn collect_source(line: &str, parsed: &mut Parsed) {
 fn scan_expansions(line: &str, parsed: &mut Parsed) {
     let bytes = line.as_bytes();
     let mut index = 0;
-    let mut single = false;
-    let mut double = false;
     while index < bytes.len() {
-        let byte = bytes[index];
-        if single {
-            if byte == b'\'' {
-                single = false;
-            }
+        if bytes[index] != b'$' {
             index += 1;
             continue;
         }
-        if double && byte == b'"' {
-            double = false;
-            index += 1;
-            continue;
-        }
-        if !double && byte == b'\'' {
-            single = true;
-            index += 1;
-            continue;
-        }
-        if !double && byte == b'"' {
-            double = true;
-            index += 1;
-            continue;
-        }
-        if byte == b'\\' {
-            index += 2;
-            continue;
-        }
-        if !double && byte == b'#' && comment_starts_at(bytes, index) {
-            return;
-        }
-        if byte != b'$' {
-            index += 1;
-            continue;
-        }
-        let next = bytes.get(index + 1).copied();
-        match next {
+        match bytes.get(index + 1).copied() {
             Some(b'{') => {
-                let (end, expansion) = read_braced(line, index + 2);
-                if let Some((name, defaulted, array)) = braced_name(&expansion) {
+                let Some(end) = line[index + 2..].find('}') else {
+                    break;
+                };
+                let expansion = &line[index + 2..index + 2 + end];
+                if let Some((name, defaulted)) = braced_name(expansion) {
                     if defaulted {
-                        parsed.defaulted.insert(name.clone());
+                        parsed.defaulted.insert(name);
                     } else {
-                        parsed.referenced.insert(name.clone());
-                    }
-                    if array {
-                        let _ = name;
+                        parsed.referenced.insert(name);
                     }
                 }
-                index = end;
+                index += 2 + end + 1;
             }
-            Some(b'(') => {
-                // Command or arithmetic substitution: keep scanning inside; a `$` there still
-                // expands. Skip the opening parenthesis.
-                index += 2;
-            }
-            Some(b'\'') | Some(b'"') => {
-                // ANSI-C or locale string; no variable expansion in `$'...'`.
+            Some(b'(') | Some(b'\'') | Some(b'"') => {
                 index += 2;
             }
             Some(byte) if is_name_start(byte) => {
@@ -421,50 +404,18 @@ fn scan_expansions(line: &str, parsed: &mut Parsed) {
                 parsed.referenced.insert(line[start..end].to_owned());
                 index = end;
             }
-            _ => {
-                index += 2;
-            }
+            _ => index += 2,
         }
     }
 }
 
-fn comment_starts_at(bytes: &[u8], index: usize) -> bool {
-    index == 0
-        || matches!(
-            bytes[index - 1],
-            b' ' | b'\t' | b';' | b'&' | b'|' | b'(' | b'\n'
-        )
-}
-
-fn read_braced(line: &str, start: usize) -> (usize, String) {
-    let bytes = line.as_bytes();
-    let mut depth = 1;
-    let mut index = start;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return (index + 1, line[start..index].to_owned());
-                }
-            }
-            b'\\' => index += 1,
-            _ => {}
-        }
-        index += 1;
-    }
-    (bytes.len(), line[start..].to_owned())
-}
-
-/// Extract the variable name and whether the expansion supplies a default. `${#VAR}` and
-/// `${VAR%...}` still read `VAR`; `${VAR:-x}` does not require it.
-fn braced_name(expansion: &str) -> Option<(String, bool, bool)> {
+fn braced_name(expansion: &str) -> Option<(String, bool)> {
     let mut text = expansion.trim();
-    if let Some(rest) = text.strip_prefix('#') {
-        text = rest;
-    } else if let Some(rest) = text.strip_prefix('!') {
-        text = rest;
+    for prefix in ['#', '!'] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            text = rest;
+            break;
+        }
     }
     let bytes = text.as_bytes();
     if bytes.is_empty() || !is_name_start(bytes[0]) {
@@ -476,12 +427,10 @@ fn braced_name(expansion: &str) -> Option<(String, bool, bool)> {
     }
     let name = text[..end].to_owned();
     let mut rest = &text[end..];
-    let mut array = false;
-    if let Some(tail) = rest.strip_prefix('[') {
-        array = true;
-        if let Some(close) = tail.find(']') {
-            rest = &tail[close + 1..];
-        }
+    if let Some(tail) = rest.strip_prefix('[')
+        && let Some(close) = tail.find(']')
+    {
+        rest = &tail[close + 1..];
     }
     let defaulted = matches!(
         rest.as_bytes(),
@@ -492,7 +441,7 @@ fn braced_name(expansion: &str) -> Option<(String, bool, bool)> {
             | [b':', b'+', ..]
             | [b'+', ..]
     );
-    Some((name, defaulted, array))
+    Some((name, defaulted))
 }
 
 fn here_doc_delimiters(line: &str) -> Vec<String> {
@@ -516,7 +465,11 @@ fn here_doc_delimiters(line: &str) -> Vec<String> {
                 index += 1;
             }
             let start = index;
-            while index < bytes.len() && is_delimiter_byte(bytes[index]) {
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric()
+                    || bytes[index] == b'_'
+                    || bytes[index] == b'-')
+            {
                 index += 1;
             }
             if index > start {
@@ -530,10 +483,6 @@ fn here_doc_delimiters(line: &str) -> Vec<String> {
         index += 1;
     }
     delimiters
-}
-
-fn is_delimiter_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
 }
 
 fn is_name_start(byte: u8) -> bool {
@@ -552,7 +501,12 @@ fn is_name(name: &str) -> bool {
     is_name_start(first) && bytes.all(is_name_continue)
 }
 
-/// Variables every POSIX shell or the shell itself provides. They are not the stage's job.
+fn is_environment_name(name: &str) -> bool {
+    name.chars().all(|character| {
+        character.is_ascii_uppercase() || character.is_ascii_digit() || character == '_'
+    })
+}
+
 fn shell_supplied(name: &str) -> bool {
     matches!(
         name,
@@ -590,7 +544,6 @@ fn shell_supplied(name: &str) -> bool {
             | "OPTARG"
             | "OPTIND"
             | "_"
-            // awk's own names, seen inside a quoted awk program.
             | "NF"
             | "NR"
             | "FNR"
@@ -603,12 +556,4 @@ fn shell_supplied(name: &str) -> bool {
             | "RSTART"
             | "RLENGTH"
     ) || name.starts_with("LC_")
-}
-
-/// The environment names a Gate scripts reads are upper-case. A lower-case shell variable is a
-/// local, not a stage input.
-fn is_environment_name(name: &str) -> bool {
-    name.chars().all(|character| {
-        character.is_ascii_uppercase() || character.is_ascii_digit() || character == '_'
-    })
 }

@@ -10,6 +10,7 @@
 //! unlock a real run.
 
 pub mod facts;
+mod path;
 mod release;
 mod scripts;
 mod token;
@@ -25,6 +26,7 @@ use crate::away::AwaySettings;
 use crate::plan::{AwayApproval, Plan};
 
 pub use facts::{CalibrationRecord, Fact, HostEnvironment, HostFacts, ProcessFact, SystemFacts};
+pub use path::{BuiltPath, PathRequest, build as build_path};
 pub use release::release_plan;
 pub use token::{Token, TokenError, key, require_start, verify};
 
@@ -156,22 +158,29 @@ pub struct Request<'a> {
     pub token_path: Option<&'a Path>,
     /// Injected wall clock, Unix milliseconds, for approval freshness.
     pub now_ms: u64,
+    /// The host facts a Linux box cannot answer; the real adapter on the Mac, a fixture in tests.
+    pub facts: &'a dyn HostFacts,
+}
+
+impl Request<'_> {
+    pub fn token_path(&self) -> PathBuf {
+        self.token_path
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_token_path(self.root, self.scope))
+    }
 }
 
 /// Walk the plan, check the path, and write a token when nothing is wrong.
-pub fn rehearse(request: &Request<'_>, facts: &dyn HostFacts) -> Outcome {
+pub fn rehearse(request: &Request<'_>) -> Outcome {
     let started = Instant::now();
     let mut findings = Vec::new();
     let mut notes = Vec::new();
 
-    let walked = walk::walk(request, facts, &mut findings, &mut notes);
-    versions::check(request, facts, &mut findings, &mut notes);
-    walk::check_host_facts(request, facts, &mut findings, &mut notes);
+    let walked = walk::walk(request, &mut findings, &mut notes);
+    versions::check(request, &mut findings, &mut notes);
+    walk::check_host_facts(request, &mut findings, &mut notes);
 
-    let token_path = request
-        .token_path
-        .map(PathBuf::from)
-        .unwrap_or_else(|| default_token_path(request.root, request.scope));
+    let token_path = request.token_path();
     let mut token = if findings.is_empty() {
         let unchecked = notes
             .iter()
