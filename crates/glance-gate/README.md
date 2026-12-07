@@ -28,6 +28,10 @@ cargo run -p glance-gate -- run --stored-verdicts
 cargo run -p glance-gate -- run --fresh --store /path/to/verdicts
 ```
 
+Every document or line the runner parses is listed with its producer in
+[PARSERS.md](PARSERS.md): a fixture comes from the real producer, or it copies the producer's
+format string and names the source line.
+
 ## Quick: one logic check, one fast build, every affected hidden check
 
 `glance-gate quick [--base REF]` runs `scripts/check-logic.sh`, runs `scripts/check-docs.sh` and

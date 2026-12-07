@@ -23,7 +23,8 @@ fn real(restored: &str, windows: bool, ok: bool) -> String {
     )
 }
 
-/// Today's form, still printed by the checked-out gate until renewal/integration is merged.
+/// Today's form (scripts/real_input_gate.swift:1540 in this checkout), still printed until
+/// renewal/integration is merged.
 fn real_today(restored: &str, windows: bool, ok: bool) -> String {
     format!(
         "noise\nREAL_SUMMARY runs=10 key=10 click=10 row2=10 row0=10 tab=10 esc=10 gear=10 menu=10\n\
@@ -31,6 +32,8 @@ fn real_today(restored: &str, windows: bool, ok: bool) -> String {
     )
 }
 
+/// The scenario tool's document: tools/vsession/scenario/Sources/main.swift:107-111 writes
+/// `{"scenarios": [{"checks": [{"id", "ok", ...}]}], ...}` via JSONSerialization.
 fn hidden_chain(checks: &[(&str, bool)]) -> String {
     let scenarios: Vec<serde_json::Value> = checks
         .iter()
@@ -203,6 +206,8 @@ fn a_hidden_check_that_is_false_or_a_count_short_of_the_runs_fails_the_compariso
     assert!(short.iter().any(|check| !check.ok));
 }
 
+/// tools/vsession/ctl/Sources/VSObserve.swift:88-89 writes the focus document as
+/// `{"front_pid": N, "front_bundle": "..."}`.
 #[test]
 fn the_front_app_check_compares_the_recorded_baseline_exactly() {
     let pass = evaluate(
@@ -242,6 +247,8 @@ fn the_front_app_check_compares_the_recorded_baseline_exactly() {
     assert!(fail.iter().any(|check| !check.ok));
 }
 
+/// scripts/vsession-settings-compare.py's memory_tier (vsession_memory_tier.py:84-85) always
+/// writes tier deferred-to-visible with certified false.
 #[test]
 fn hidden_memory_must_stay_deferred_to_visible() {
     let pass = evaluate(
@@ -370,6 +377,8 @@ fn a_contains_check_needs_every_needle() {
     );
 }
 
+/// The app's own GATE lines: crates/glance-app/src/main.rs:7268 (memory_open_mb),
+/// 7331 (close10_mb), 7580 (GATE PASS) and 7584 (GATE done).
 #[test]
 fn visible_settings_timing_may_be_inconclusive_when_memory_is_inside_the_ceilings() {
     let check = ArtifactCheck::VisibleSettingsOutcome {
