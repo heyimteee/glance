@@ -57,6 +57,9 @@ pub struct StageResult {
     pub pid: Option<u32>,
     pub real_input: bool,
     pub cleanup: Option<String>,
+    /// The kept output file for a failed stage, when the executor owns one. Printed in the
+    /// result table so a failure's output stays available to the user.
+    pub output_path: Option<String>,
     pub note: Option<String>,
 }
 
@@ -416,6 +419,7 @@ pub fn run_prepared_with(
             pid: None,
             real_input: false,
             cleanup: None,
+            output_path: None,
             note: None,
         };
 
@@ -663,7 +667,7 @@ pub fn run_prepared_with(
             };
             report.verdict = failure_from(&result);
             discard_stored(&mut options, key.as_ref(), &mut result.note);
-            cleanup_failed_stage(plan, executor, stage, &mut result);
+            cleanup_failed_stage(plan, executor, stage, &handle, &mut result);
             record_stage(&mut report, journal, clock, &result);
             break;
         }
@@ -744,7 +748,7 @@ pub fn run_prepared_with(
             result.status = StageOutcome::Fail { verdict };
             report.verdict = failure_from(&result);
             discard_stored(&mut options, key.as_ref(), &mut result.note);
-            cleanup_failed_stage(plan, executor, stage, &mut result);
+            cleanup_failed_stage(plan, executor, stage, &handle, &mut result);
             record_stage(&mut report, journal, clock, &result);
             break;
         }
@@ -761,7 +765,7 @@ pub fn run_prepared_with(
                     };
                     report.verdict = failure_from(&result);
                     discard_stored(&mut options, key.as_ref(), &mut result.note);
-                    cleanup_failed_stage(plan, executor, stage, &mut result);
+                    cleanup_failed_stage(plan, executor, stage, &handle, &mut result);
                     record_stage(&mut report, journal, clock, &result);
                     break;
                 }
@@ -775,7 +779,7 @@ pub fn run_prepared_with(
                 };
                 report.verdict = failure_from(&result);
                 discard_stored(&mut options, key.as_ref(), &mut result.note);
-                cleanup_failed_stage(plan, executor, stage, &mut result);
+                cleanup_failed_stage(plan, executor, stage, &handle, &mut result);
                 record_stage(&mut report, journal, clock, &result);
                 break;
             }
@@ -792,7 +796,7 @@ pub fn run_prepared_with(
                         };
                         report.verdict = failure_from(&result);
                         discard_stored(&mut options, key.as_ref(), &mut result.note);
-                        cleanup_failed_stage(plan, executor, stage, &mut result);
+                        cleanup_failed_stage(plan, executor, stage, &handle, &mut result);
                         record_stage(&mut report, journal, clock, &result);
                         break;
                     }
@@ -858,9 +862,16 @@ pub fn run_prepared_with(
         ) {
             report.verdict = failure_from(&result);
             discard_stored(&mut options, key.as_ref(), &mut result.note);
-            cleanup_failed_stage(plan, executor, stage, &mut result);
+            cleanup_failed_stage(plan, executor, stage, &handle, &mut result);
             record_stage(&mut report, journal, clock, &result);
             break;
+        }
+        // A pass no longer needs its output. A warning keeps it, like a failure, so the user can
+        // read what produced the finding; a warning is not stored as a pass.
+        if matches!(result.status, StageOutcome::Warn { .. }) {
+            result.output_path = executor.retire(&handle, true);
+        } else {
+            executor.retire(&handle, false);
         }
         // Files can change while a stage runs. A pass belongs to a key only when the inputs are
         // the same before and after; otherwise neither the store nor a resume may reuse it.
@@ -954,8 +965,12 @@ fn cleanup_failed_stage(
     plan: &Plan,
     executor: &mut dyn Executor,
     stage: &Stage,
+    handle: &ProcessHandle,
     result: &mut StageResult,
 ) {
+    // A failed stage's log stays for the user who reads the result table. A nightly executor
+    // ignores `keep` and deletes it after capturing the output for its own evidence.
+    result.output_path = executor.retire(handle, true);
     if !stage.starts_session || plan.mode == Mode::Away {
         // Away mode stops the session once, after the plan, on every exit path.
         return;
