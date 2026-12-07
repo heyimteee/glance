@@ -4,7 +4,7 @@ import AppKit
 func scenarioCLI() throws {
     var arguments = Array(CommandLine.arguments.dropFirst())
     guard let name = arguments.first else {
-        throw fail("usage: vsession-scenario <hidden-flow|reg027|reg076|menu-settings|settings-scroll|shelf-hotkey|activation|preflight|gear-click-right-after-wake-negative> [--app path] [--session dir] [--activation-debug immediate] [--expect-fail=check[,check]]")
+        throw fail("usage: vsession-scenario <hidden-flow|reg027|reg076|menu-settings|settings-close-focus|settings-scroll|settings-size|shelf-hotkey|activation|preflight|gear-click-right-after-wake-negative> [--app path] [--session dir] [--activation-debug immediate] [--expect-fail=check[,check]]")
     }
     arguments.removeFirst()
     if name == "safety-self-test" {

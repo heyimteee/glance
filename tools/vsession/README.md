@@ -17,7 +17,7 @@ either the recorded measurement or a new measurement noted in `docs/`/the sessio
 | `dylib/tests/test_route.c` | Fixtures for every measured routing rule |
 | `dylib/include/vp_*.h` | Module headers; `vp_route.h` is the pure contract |
 | `ctl/` | `vsessionctl` Swift CLI: start/stop/input/route/cmd/capture/menu/observers |
-| `scenario/` | Typed scenario runner: hidden-flow, reg027, reg076, menu-settings, settings-scroll, shelf-hotkey, activation, preflight, chain |
+| `scenario/` | Typed scenario runner: hidden-flow, reg027, reg076, menu-settings, settings-scroll, settings-size, shelf-hotkey, activation, preflight, chain |
 | `canaries/activation/` | REG-155 scratch canary builder (old cooperative activation pattern) |
 | `docs/PRIVATE_APIS.md` | Every SkyLight symbol, private selector, measured encoding, ivar, tag note, wallpaper assumption |
 | `docs/ACTIVATION.md` | macOS 14+ cooperative activation sources and the exact virtual-focus model |
@@ -45,6 +45,59 @@ tools/vsession/scenario/build.sh       # build/vsession-scenario
 The dylib is ad-hoc signed by the linker; the target must be an ad-hoc `.dev` test build. Never
 build, launch or test `/Applications/Glance.app` or bundle id `com.heyimteee.glance`; the CLI
 refuses both.
+
+## Typed Settings seam
+
+The dev/test build can serve the product↔harness `snapshot`/`act`/`wait` protocol (ADR 0010)
+over a Unix socket. It is not in the shipped configuration: `glance-app`'s `harness` feature is
+off by default and `scripts/bundle-macos.sh --harness` is refused with `--production`.
+
+```sh
+# Builds a "Glance Harness" dev bundle, opens Settings through the status menu, switches every
+# page, resizes, closes and reopens; fails on any page-completeness, visibility or focus
+# violation after each step.
+scripts/vsession-settings-seam.sh
+
+# Red proof: the deliberate faults drop or push a control past the page document; the run
+# fails naming it instead of skipping it.
+VSESSION_HARNESS_FAULT=drop-control:motion-speed scripts/vsession-settings-seam.sh
+VSESSION_HARNESS_FAULT=off-document-control:motion-speed scripts/vsession-settings-seam.sh
+```
+
+The client is `scripts/vsession-harness.py`; the messages and the one invariant check live in
+`crates/glance-core/src/harness.rs` and the live AppKit side in
+`crates/glance-macos/src/settings_window/harness.rs`. Hidden-tier runs assert the same check
+after every step of the existing gate-settings Settings scenario when that gate runs a
+`--harness` build.
+
+The Settings clipping repro is `scripts/vsession-settings-clipping-repro.sh` (seeded
+open/switch/resize/close explorer; `VSESSION_REPRO_SEQUENCE=minimal` for the load-bearing
+open/close sequence). It is red until #106; see `docs/settings-clipping-root-cause.md`.
+
+## Content checks and the Settings matrix
+
+Window captures are not certified by opacity alone. `vp_capture` records `coverage`, mean
+`luminance` and luminance `stddev`; a Settings capture must be opaque *and* carry structure, so a
+blank white or black window (coverage 1.0, stddev 0) fails `hidden_settings_captured`. The
+`GLANCE_VCAPTUREBLANK=1` env substitutes that blank-opaque sample for the red proof:
+
+```sh
+tools/vsession/build/vsession-scenario hidden-flow --app <dev.app> \
+    --activation-debug immediate --env GLANCE_VCAPTUREBLANK=1 \
+    --expect-fail=hidden_settings_captured
+```
+
+The Settings interaction matrix is a real gate step, not a manual claim:
+`scripts/settings-interaction-matrix.sh` injects `vpointer.dylib` and runs
+`settings_interaction_live --scenario all` with a temporary `HOME`/data root, so every
+deterministic scenario runs in its own process **below the wallpaper** with virtual focus. The
+harness refuses to open a window without the dylib, and its hidden-gate guard samples the real
+WindowServer frontmost app and on-screen window list before, during and after every step; any
+test-owned on-screen window or activation of the test process fails the run. `pixels` and
+`sidebar-live` stay explicit visible-tier runs (they need `GLANCE_SETTINGS_VISIBLE=1` and user
+approval) because they move the window onto the display and measure screen pixels; `stress`
+joins `all` only when `GLANCE_SETTINGS_STRESS_SECS` is set. `scripts/vsession-mac-gate.sh`
+invokes the matrix after the typed seam.
 
 ## Session lifecycle
 
@@ -142,7 +195,8 @@ for hidden and left to the visible/real tier; it is never silently accepted.
 Hidden timing measured 2026-12-04 (override on): first frame/content ~106–109 ms, shell settle
 ~476–481 ms, ~96–103 fps presents (p50 ~9 ms); the earlier 1.47 s figure was full-region polling,
 not first content. The visible reference must confirm the spring/region timing. Raw:
-`evidence/hidden-timing-2026-12-04.txt`.
+`hidden-timing-2026-12-04.txt` in the evidence archive documented in
+[`docs/evidence.md`](../../docs/evidence.md).
 
 `gear-click-right-after-wake` (REG-157) is the cold-first-hover guard: 6/6 with the override;
 the dedicated override-off negative fails both target checks 3/3. The chain runner resets between scenarios; it catches state bleed
@@ -156,7 +210,9 @@ change without HID input, or any test-build/peer activation, fails. Visible/real
 auto-started or queued on HIDIdleTime.
 
 Phase B: `settings-scroll` (fixed 9/9 ×3; REG-076 canary 8/9 ×3) routes a wheel to the page
-shell and reads the real `NSScrollView` offset; `shelf-hotkey` (fixed 8/8 ×3; leak 7/8,
+shell and reads the real `NSScrollView` offset; after #92 the 720×620 default fits General, so the
+fixed build also proves the shell has no scroll range. `settings-size` proves the default size and
+that a user resize survives `reopen()`. `shelf-hotkey` (fixed 8/8 ×3; leak 7/8,
 not-registered 6/8 ×3) interposes Carbon `RegisterEventHotKey` and stages a private pasteboard
 item, never sending a real ⌘V. The release gate always runs the hidden gate + 10-chain soak-lite;
 `--final` also runs the away bundle (visible + real-cursor), including the repo-owned peer
@@ -168,6 +224,10 @@ other-app activation and `other_front` tie comparison. Every ledger row carries 
 Right-click/context menus (Settings/notch have no handler; the Shelf popup is real-tier), text
 input/IME (no editable surface), and drag/drop are routed to the real tier (`TIERS.md`). The
 visible oracle, real-cursor calibration and hidden-vs-visible perf/memory run only in the away
-bundle; `--final` release certification requires it. The hidden gate, scroll, Shelf ⌘V and
+bundle; `--final` release certification requires the visible record. Hidden Settings memory is
+measured every hidden run and reported as **deferred**, never as a pass: the hidden gate keeps
+every `target7` line in `memory_deferred`, the comparison reports the offset with
+`certified=false`, and only the visible calibration log certifies memory (ADR 0006 section 5;
+method and paired measurements in `docs/HIDDEN-MEMORY.md`). The hidden gate, scroll, Shelf ⌘V and
 100-run/10-chain soaks are certified now; the visible reference remains required before the
 visible tier is trusted.

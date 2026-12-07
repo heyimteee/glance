@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use glance_core::calendar::{
     CalendarAuthStatus, CalendarColor, CalendarDayBounds, CalendarItem, CalendarItemKind,
-    CalendarWeekSnapshot, local_day_start_epoch_secs,
+    CalendarWeekRequest, CalendarWeekSnapshot, local_day_start_epoch_secs,
 };
 use glance_core::calendar_worker::{
     CalendarBackend, CalendarService, CalendarWorkerMessage, EventSink, GrantKind, StatusProbe,
@@ -170,7 +170,7 @@ struct FakeLog {
     published: Vec<CalendarAuthStatus>,
     /// `(item_count, reminder_count)` of every delivered week.
     snapshots: Vec<(usize, usize)>,
-    fetched: Vec<(u64, i32, usize)>,
+    fetched: Vec<(u64, CalendarWeekRequest, usize)>,
     created: Vec<(u64, bool)>,
     event_requests: usize,
     reminder_requests: usize,
@@ -334,16 +334,30 @@ impl CalendarBackend for FakeBackend {
         }
     }
 
-    fn fetch_week(&mut self, store: &FakeStore, week_offset_weeks: i32) {
-        let snapshot = week_snapshot(store.sees_events, store.sees_reminders);
+    fn fetch_week(&mut self, store: &FakeStore, week: CalendarWeekRequest) {
+        // Production `deliver_week_snapshot` checks FullAccess on every delivery: a revoked
+        // grant yields an empty week, not the cached one.
+        let (events_granted, reminders_granted) = self
+            .auth
+            .lock()
+            .map(|model| {
+                (
+                    model.events != GrantTruth::Denied,
+                    model.reminders != GrantTruth::Denied,
+                )
+            })
+            .unwrap_or((false, false));
+        let snapshot = week_snapshot(
+            store.sees_events && events_granted,
+            store.sees_reminders && reminders_granted,
+        );
         let items = snapshot.days().iter().map(|day| day.item_count()).sum();
         {
             let mut log = self
                 .log
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            log.fetched
-                .push((store.generation, week_offset_weeks, items));
+            log.fetched.push((store.generation, week, items));
         }
         (self.sink)(PlatformEvent::CalendarUpdated {
             snapshot,
@@ -393,6 +407,7 @@ impl CalendarBackend for FakeBackend {
 struct FlowHarness {
     session: Arc<Mutex<NotchSession<FakePlatform>>>,
     service: CalendarService<FakeBackend>,
+    auth: Arc<Mutex<AuthModel>>,
     log: Arc<Mutex<FakeLog>>,
     saved_config: Option<AppConfig>,
 }
@@ -452,9 +467,22 @@ impl FlowHarness {
         Self {
             session,
             service,
+            auth,
             log,
             saved_config: None,
         }
+    }
+
+    /// Revokes Calendar and Reminders access in System Settings, as the user can at any time.
+    fn revoke_access(&self) {
+        let mut auth = self
+            .auth
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        auth.events = GrantTruth::Denied;
+        auth.reminders = GrantTruth::Denied;
+        auth.events_status = CalendarAuthStatus::Denied;
+        auth.reminders_status = CalendarAuthStatus::Denied;
     }
 
     fn dispatch(&mut self, event: PlatformEvent) {
@@ -491,8 +519,8 @@ impl FlowHarness {
                 match command {
                     PlatformCommand::InitCalendar => self.service.init(),
                     PlatformCommand::RequestCalendarAccess => self.service.request_access(),
-                    PlatformCommand::RefreshCalendar { week_offset_weeks } => {
-                        self.service.refresh(week_offset_weeks);
+                    PlatformCommand::RefreshCalendar { week } => {
+                        self.service.refresh(week);
                     }
                     PlatformCommand::RecheckCalendarAuth => self.service.recheck_auth(),
                     PlatformCommand::ShutdownCalendar => self.service.shutdown(),
@@ -839,6 +867,76 @@ fn enabling_and_granting_persist_calendar_enabled_and_a_restart_shows_the_week()
     );
 }
 
+// REG-T98-1: see docs/regressions.md
+#[test]
+fn revoking_access_after_a_grant_replaces_the_week_with_the_permission_prompt() {
+    // The user grants Calendar, sees a week, then revokes it in System Settings while the
+    // notch is open. The next passive refresh (a collapse/expand) must publish the Denied
+    // downgrade and query nothing: an empty week under "Authorized" looks like "No events"
+    // instead of the permission CTA.
+    let mut harness = FlowHarness::new(AuthModel::default());
+    open_notch(&mut harness);
+    harness.dispatch(PlatformEvent::SetCalendarEnabled(true));
+    harness.pump();
+    harness.dispatch(PlatformEvent::CalendarAccessRequested);
+    harness.pump();
+    assert!(
+        harness.wait_for(Duration::from_secs(2), |harness| {
+            harness.calendar_auth() == CalendarAuthStatus::Authorized
+                && harness.has_week()
+                && harness.week_items() == 2
+        }),
+        "the grant must show both granted items before the revoke: auth={:?} week={} items={}",
+        harness.calendar_auth(),
+        harness.has_week(),
+        harness.week_items()
+    );
+
+    harness.revoke_access();
+    // Let any fetch already queued by the grant finish before counting.
+    let settle = Instant::now();
+    let mut last_len = harness.log().fetched.len();
+    while settle.elapsed() < Duration::from_millis(300) {
+        thread::sleep(Duration::from_millis(20));
+        let len = harness.log().fetched.len();
+        if len == last_len {
+            break;
+        }
+        last_len = len;
+    }
+    let fetches_before = harness.log().fetched.len();
+
+    // The notch is collapsed and re-expanded: an authorized machine asks for a refresh.
+    harness.dispatch(PlatformEvent::EscapePressed);
+    harness.dispatch(PlatformEvent::NotchClicked);
+    harness.pump();
+
+    let denied = harness.wait_for(Duration::from_secs(2), |harness| {
+        harness.calendar_auth() == CalendarAuthStatus::Denied
+    });
+    let (week, published, fetched) = {
+        let log = harness.log();
+        (
+            harness.has_week(),
+            log.published.clone(),
+            log.fetched.clone(),
+        )
+    };
+    assert!(
+        denied,
+        "revocation must reach the UI as Denied, not stay Authorized: published={published:?} fetched={fetched:?}"
+    );
+    assert!(
+        !week,
+        "the revoked week must not stay rendered under the permission prompt"
+    );
+    assert_eq!(
+        fetched.len(),
+        fetches_before,
+        "a refresh without authorization must not query EventKit: {fetched:?}"
+    );
+}
+
 // REG-054: see docs/regressions.md
 #[test]
 fn authorized_expand_refetches_a_missing_week() {
@@ -860,7 +958,7 @@ fn authorized_expand_refetches_a_missing_week() {
         session.platform().commands().iter().any(|command| matches!(
             command,
             PlatformCommand::RefreshCalendar {
-                week_offset_weeks: 0
+                week: CalendarWeekRequest::Today
             }
         )),
         "an authorized expand with no snapshot must refetch: {:?}",

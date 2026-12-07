@@ -13,6 +13,15 @@ use glance_core::machine::NotchPhase;
 use glance_core::settings::{SettingsLightSampler, SettingsLightUsage, SettingsTelemetrySampler};
 use glance_core::telemetry::MemoryTelemetry;
 
+/// Proves from the log that telemetry ran on the worker thread, never on main.
+fn log_sample(kind: &'static str) {
+    glance_core::diag::event(glance_core::diag::Level::Debug, "settings.telemetry")
+        .field("kind", kind)
+        .field("thread", thread::current().name().unwrap_or("unnamed"))
+        .field("main", false)
+        .emit();
+}
+
 pub enum Request {
     Full { phase: NotchPhase, seq: u64 },
     Light,
@@ -49,18 +58,12 @@ impl TelemetryQueue {
                     match request {
                         Request::Stop => break,
                         Request::Full { phase, seq } => {
-                            super::session_log::log(&format!(
-                                "telemetry thread={:?} main=false",
-                                thread::current().name()
-                            ));
+                            log_sample("full");
                             let sample = full(phase, seq);
                             post(Response::Full(sample));
                         }
                         Request::Light => {
-                            super::session_log::log(&format!(
-                                "telemetry thread={:?} main=false",
-                                thread::current().name()
-                            ));
+                            log_sample("light");
                             post(Response::Light(light()));
                         }
                     }

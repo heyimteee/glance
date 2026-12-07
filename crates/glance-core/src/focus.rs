@@ -1,21 +1,14 @@
-//! Pure focus-session rules for Glance's native Settings window.
+//! Pure focus evidence for the release gate, plus the focus-ring helper.
 //!
-//! Settings is a normal activating `NSWindow`: opening it makes Glance active, and closing it
-//! should hand activation back to the app the user came from. This module owns only the
-//! decision of *whether* that handoff may happen; the `glance-macos` adapter performs the
-//! AppKit activation. Keeping it pure makes every rule (capture before activation, invalidate
-//! on a user switch, restore at most once) testable without a window server.
-//!
-//! The contract:
-//! - [`SettingsFocusSession::begin`] captures the frontmost app *before* Settings activates.
-//! - [`SettingsFocusSession::user_switched`] invalidates the capture when the user switches to
-//!   another app while Settings is open, so closing never steals focus back.
-//! - [`SettingsFocusSession::closed`] returns the captured app once, for a cooperative restore.
+//! Settings ships as a non-activating panel with no focus restore: opening it never takes app
+//! activation, and closing it never activates another app. This module therefore keeps only the
+//! snapshots the gate compares before/after every stage and the focus-ring geometry. There is
+//! deliberately no restore-session state.
 
-/// An app that was frontmost before Glance activated Settings.
+/// An app observed as frontmost for focus evidence.
 ///
-/// `bundle_id` is a second identity check: if the pid was recycled after the previous app quit,
-/// the adapter must not activate an unrelated process.
+/// `bundle_id` is a second identity check: the pid/bundle pair keeps gate output and before/after
+/// comparisons from mistaking a recycled pid for the app the stage started with.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrontmostApp {
     pid: i32,
@@ -104,6 +97,38 @@ impl FocusSnapshot {
     }
 }
 
+/// Records whether the test process was ever active during a harness run.
+///
+/// The before/after [`FocusSnapshot`] guard sees only the endpoints, so a run that activates the
+/// test process and deactivates it again looks clean (#149). The harness feeds every activation
+/// notification (and periodic sample) into one trace; any active sample fails the run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ActivationTrace {
+    active_samples: u64,
+}
+
+impl ActivationTrace {
+    pub const fn new() -> Self {
+        Self { active_samples: 0 }
+    }
+
+    /// Records one observation. An active observation is sticky: ending inactive does not clear
+    /// the evidence.
+    pub const fn observe(&mut self, app_active: bool) {
+        if app_active {
+            self.active_samples += 1;
+        }
+    }
+
+    pub const fn active_samples(&self) -> u64 {
+        self.active_samples
+    }
+
+    pub const fn ever_active(&self) -> bool {
+        self.active_samples > 0
+    }
+}
+
 /// Which parts of the focus evidence moved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FocusChange {
@@ -117,76 +142,6 @@ impl FocusChange {
     /// True when the gate may keep the stage as background-safe.
     pub const fn unchanged(&self) -> bool {
         !(self.frontmost_app || self.key_window || self.cursor || self.active)
-    }
-}
-
-/// Whether a Settings focus session currently holds a restore target.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SettingsFocusPhase {
-    /// Settings is not open, or it opened without activating (background mode).
-    #[default]
-    Idle,
-    /// The frontmost app was captured and may be restored when Settings closes.
-    Held,
-    /// The user switched away while Settings was open; the capture is stale.
-    Invalidated,
-}
-
-/// The focus-session state machine for one Settings window.
-#[derive(Clone, Debug, Default)]
-pub struct SettingsFocusSession {
-    previous: Option<FrontmostApp>,
-    invalidated: bool,
-}
-
-impl SettingsFocusSession {
-    pub const fn new() -> Self {
-        Self {
-            previous: None,
-            invalidated: false,
-        }
-    }
-
-    pub const fn phase(&self) -> SettingsFocusPhase {
-        if self.previous.is_some() {
-            SettingsFocusPhase::Held
-        } else if self.invalidated {
-            SettingsFocusPhase::Invalidated
-        } else {
-            SettingsFocusPhase::Idle
-        }
-    }
-
-    /// Captures `frontmost` as the app to restore when Settings closes.
-    ///
-    /// `None` means the frontmost app is Glance itself (or unknown, or a background open): it
-    /// leaves an existing capture untouched and starts no session on its own. Beginning again
-    /// from a different app replaces the target, so a Settings re-focus from the tray restores
-    /// the app the user was actually in.
-    pub fn begin(&mut self, frontmost: Option<FrontmostApp>) -> bool {
-        let Some(frontmost) = frontmost else {
-            return false;
-        };
-        self.previous = Some(frontmost);
-        self.invalidated = false;
-        true
-    }
-
-    /// The user switched to another app while Settings was open: never steal it back.
-    pub fn user_switched(&mut self) -> bool {
-        if self.phase() != SettingsFocusPhase::Held {
-            return false;
-        }
-        self.previous = None;
-        self.invalidated = true;
-        true
-    }
-
-    /// Settings closed. Returns the app to restore, at most once.
-    pub fn closed(&mut self) -> Option<FrontmostApp> {
-        let previous = self.previous.take();
-        self.invalidated = false;
-        previous
     }
 }
 

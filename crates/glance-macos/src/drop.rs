@@ -85,6 +85,7 @@ mod imp {
     use std::thread;
 
     use block2::RcBlock;
+    use glance_core::diag::{self, Level};
     use glance_core::drop::{DropTarget, DropZone};
     use glance_core::drop_payload::{
         DropCache, DropCacheLimits, DropCacheRetention, DropPayloadError, DropPayloadKind,
@@ -160,9 +161,46 @@ mod imp {
         cache().release_share_pending();
     }
 
-    /// Removes retained cache files that the persisted Shelf no longer references.
-    pub fn retain_cached_paths(paths: &[PathBuf]) {
-        cache().retain_only(paths);
+    /// Sends retained cache payloads that the persisted Shelf no longer references to the macOS
+    /// Trash, except the paths that predate this session. Returns how many left the cache.
+    pub fn retain_cached_paths(paths: &[PathBuf], protected: &[PathBuf]) -> usize {
+        cache().retain_only_except(paths, protected, &crate::trash::MacPayloadTrash)
+    }
+
+    /// Adopts the payload files a previous session left in the Drop Cache, moving over-bound
+    /// payloads the persisted Shelf does not reference to the macOS Trash. `protected` is every
+    /// pre-session payload when the session did not load a valid `shelf.json`, so a held session
+    /// evicts nothing. Returns how many payloads left the cache.
+    pub fn adopt_preexisting_payloads(keep: &[PathBuf], protected: &[PathBuf]) -> usize {
+        cache()
+            .adopt_preexisting_payloads(keep, protected, &crate::trash::MacPayloadTrash)
+            .unwrap_or(0)
+    }
+
+    /// Top-level cache payload files that already exist before this session starts.
+    ///
+    /// `Exports/`, promise staging directories and atomic temp files are not payloads and are
+    /// excluded. An unreadable cache root returns `None`, which the caller treats as "unknown,
+    /// protect everything" rather than "empty".
+    pub fn cache_payload_files() -> Option<Vec<PathBuf>> {
+        let root = cache_root();
+        let entries = match fs::read_dir(&root) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+            Err(_) => return None,
+        };
+        let mut files = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') {
+                continue;
+            }
+            if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                files.push(entry.path());
+            }
+        }
+        Some(files)
     }
 
     /// Creates (or reuses) a stable, symlink-free hard link with a human file name for a
@@ -223,8 +261,15 @@ mod imp {
                 continue;
             }
             let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-            if !keep.contains(&key) {
-                fs::remove_dir_all(&path).ok();
+            if !keep.contains(&key)
+                && let Err(err) = fs::remove_dir_all(&path)
+            {
+                // Keep the orphan for a later retry instead of hiding the failure; the path is
+                // personal content, so the log carries its hash only.
+                diag::event(Level::Warn, "shelf.export_cleanup_failed")
+                    .error(&err)
+                    .private("path", path.display().to_string())
+                    .emit();
             }
         }
     }
@@ -235,10 +280,11 @@ mod imp {
     /// dimension and pixel bounds, and writes a content-addressed file so pasting the same
     /// image twice stages one copy. TIFF-only clipboards are converted to PNG on this worker
     /// thread first, so every pasted image is stored, thumbnailed and dragged out as `.png`.
-    /// `display_name` is the human title the Shelf shows instead of the cache hash. `sink`
-    /// receives [`PlatformEvent::ShelfImagePasted`] or [`PlatformEvent::DropPayloadRejected`]
-    /// on the worker thread, exactly like the drop destination's sink. No thread is created
-    /// until the user pastes an image.
+    /// `display_name` is the human title the Shelf shows instead of the cache hash; it is also
+    /// the name the Trash shows if the copy is later removed. `sink` receives
+    /// [`PlatformEvent::ShelfImagePasted`] or [`PlatformEvent::DropPayloadRejected`] on the
+    /// worker thread, exactly like the drop destination's sink. No thread is created until the
+    /// user pastes an image.
     pub fn materialize_pasted_image(
         data: Vec<u8>,
         display_name: String,
@@ -250,7 +296,7 @@ mod imp {
             .spawn(move || {
                 let result = crate::pasteboard::image_bytes_as_png(data).and_then(|png| {
                     cache().materialize_image_content_addressed(
-                        "Pasted Image",
+                        &display_name,
                         &png,
                         DropCacheRetention::Retained,
                     )
@@ -807,9 +853,10 @@ mod imp {
 pub use imp::install_overlay_drop_view;
 #[cfg(target_os = "macos")]
 pub use imp::{
-    drop_cache_root, export_shelf_file, export_shelf_file_in, mark_share_pending,
-    materialize_pasted_image, on_share_event, pending_payload_dir_count, release_share_pending,
-    retain_cached_paths, retain_exported_paths, retain_exported_paths_in, shutdown_drop_cache,
+    adopt_preexisting_payloads, cache_payload_files, drop_cache_root, export_shelf_file,
+    export_shelf_file_in, mark_share_pending, materialize_pasted_image, on_share_event,
+    pending_payload_dir_count, release_share_pending, retain_cached_paths, retain_exported_paths,
+    retain_exported_paths_in, shutdown_drop_cache,
 };
 
 #[cfg(not(target_os = "macos"))]

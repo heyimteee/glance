@@ -20,7 +20,7 @@ use glance_core::platform::{FakePlatform, OverlayInputMode};
 pub use glance_core::battery::{BatteryAlertKind, BatterySnapshot};
 pub use glance_core::calendar::{
     CalendarAuthStatus, CalendarColor, CalendarDayBounds, CalendarItem, CalendarItemKind,
-    CalendarWeekSnapshot,
+    CalendarWeekRequest, CalendarWeekSnapshot,
 };
 pub use glance_core::display::DisplayFullscreenState;
 pub use glance_core::drop::DropZone;

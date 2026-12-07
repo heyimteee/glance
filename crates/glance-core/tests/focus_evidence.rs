@@ -1,4 +1,4 @@
-use glance_core::focus::{CursorPosition, FocusSnapshot, FrontmostApp};
+use glance_core::focus::{ActivationTrace, CursorPosition, FocusSnapshot, FrontmostApp};
 
 fn app(pid: i32, bundle: &str) -> FrontmostApp {
     FrontmostApp::new(pid, Some(bundle.into()))
@@ -80,6 +80,31 @@ fn glance_becoming_active_is_focus_evidence() {
 
     assert!(change.active);
     assert!(!change.unchanged());
+}
+
+// REG-T149-3: see docs/regressions.md
+#[test]
+fn an_activation_trace_keeps_a_mid_run_activation_after_the_endpoints_look_clean() {
+    let mut trace = ActivationTrace::new();
+    trace.observe(false);
+    assert_eq!(trace.active_samples(), 0);
+    assert!(
+        !trace.ever_active(),
+        "inactive observations are clean evidence"
+    );
+
+    trace.observe(true);
+    assert_eq!(trace.active_samples(), 1);
+    assert!(
+        trace.ever_active(),
+        "a mid-run activation must fail even if the run ends inactive"
+    );
+
+    trace.observe(false);
+    assert!(
+        trace.ever_active(),
+        "the trace is sticky; a later inactive sample must not excuse the activation"
+    );
 }
 
 #[test]

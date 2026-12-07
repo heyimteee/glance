@@ -1,5 +1,140 @@
 # Changelog
 
+> **Release notes are historical.** Each section records the release it names; the top section
+> is the latest release; a section is marked unreleased until it ships. Current ceilings are in
+> [ADR 0006](./docs/adr/0006-ceilings-policy.md) and the current architecture is in
+> [docs/architecture.md](./docs/architecture.md).
+
+## v1.3.4 — 2026-12-07
+
+Glance v1.3.4 is a safety and reliability release on top of the v1.3.3 Settings redesign.
+It adds no new permissions and keeps the same memory ceilings.
+
+### Settings
+
+- **The clipped Settings page is fixed.** Settings could open with about a third of the page
+  cut off, or with a blank band above it: the page kept a frame copied while the window was
+  still being laid out. Pages now take their size from the window every time they are shown or
+  resized, so General fits without scrolling and the clipped frame cannot come back. (#105,
+  #106)
+- **Settings is taller by default.** It opens at 620 pt instead of 500 pt, so the whole General
+  page is visible without scrolling. A size you choose by resizing the window now survives
+  closing and reopening. (#92)
+- **Opening Settings no longer takes focus back.** Settings is a non-activating panel: it opens
+  over your work without becoming the front app, and closing it activates nothing, so the app
+  you were using keeps focus. (#97)
+- **Closing Settings during Preview no longer leaves the notch open.** A running Preview
+  collapses normally when Settings closes, or stays compact while media is playing. (#96)
+
+### Shelf
+
+- **A bad shelf file can no longer delete pasted content.** An unreadable `shelf.json` is kept
+  next to the new one and the session enters recovery. Cleanup runs only after a successful
+  save, and only a session that loaded a valid shelf may collect older payloads; a failed or
+  recovering load protects them. (#93)
+- **Removed copies go to the Trash.** Deleting a pasted image or received file, and evicting the
+  oldest item, moves Glance's own copy to the macOS Trash under a friendly name. A Finder file
+  is never touched. If the Trash refuses, the item is kept and the failure is logged. (#94,
+  #145)
+- **Files on a disconnected volume stay on the Shelf with an "Offline" badge.** Offline tiles
+  refuse drag-out, copy, Quick Look, Share and Reveal, and the badge clears when the volume is
+  readable again. Truly deleted files are still pruned. (#95)
+
+### Calendar
+
+- **The calendar opens on the current week.** A week you navigate to snaps back when the notch
+  collapses, and the displayed week is pinned to an absolute week start, so it never jumps at
+  midnight or across a week boundary. (#99)
+- **Revoked access shows the permission prompt.** If Calendar access is revoked while Glance is
+  running, the next refresh shows the prompt instead of an empty week. (#98)
+
+### Media
+
+- **Artwork stays with the track it belongs to.** A cover that arrives for a different track is
+  attached to that track (and kept in the small recent cache), never painted over the track you
+  are playing. Skipping back shows the first track's cover again. (#100)
+
+### Privacy and diagnostics
+
+- **One private structured log.** Glance writes one `key=value` line per event with a stable
+  code. Files are owner-only (`0600`, in an owner-only `0700` directory), each line is capped at
+  16 KiB, and the log rotates at 512 KiB with a 512 KiB per-session cap, so it never grows
+  without bound. Song titles, file names and paths are written as short per-install keyed
+  hashes: they correlate within an install but cannot be matched across installs, and the key
+  never appears in the log. (#90)
+- **Documentation is checked, not trusted.** The README, changelog, architecture notes and ADRs
+  are verified against the code, `release.toml` and the ledger by `scripts/check-docs.sh` in CI,
+  and generated evidence no longer lives in the repository. (#142, #143)
+
+### Release and testing
+
+- **Every regression row states its proof.** The ledger records whether each guard was actually
+  seen failing before the fix (`observed red` with the observation) or is still `unproven`, and
+  the counts are computed instead of hand-written. (#102)
+- **Linux CI for the pure crates.** Formatting, clippy with `-D warnings` and `glance-core` tests
+  run on GitHub for every push. macOS crates still need the Mac. (#101)
+- **The hidden gate checks content, not just shapes.** The product↔test harness is a typed,
+  versioned protocol; the gate now fails on a missing or off-document Settings control, on a
+  blank capture, and after every step of a Settings walkthrough. (#103, #104)
+- **The Settings interaction matrix is hidden.** Its window now lives below the wallpaper inside
+  the virtual session and its input is posted only to the test process; the gate fails if any
+  test window leaves the band or the test process becomes frontmost. Three matrix checks that
+  could never fail were made real. (#147, #148, #149)
+- **One ceilings file, one certification record.** Approved limits live in `release.toml` and
+  are compiled into the product and read by the shell gate. `--final` verifies a calibration
+  record bound to the macOS build, hardware, display, tool binaries, protocol and ceilings
+  digest, and refuses environment overrides; it never re-runs the away tier. (#107, #108)
+- **Hidden memory is reported, never certified.** Hidden-tier memory is classified as deferred
+  and the gate states which tier certifies it; only the visible run can certify the Settings
+  memory ceilings. (#109)
+- **Rust artifact hygiene.** The weekly prune script now keeps the active release target and the
+  pinned Rune checkout, and no longer targets the retired `glance-target-v12-base`. (#110)
+- **The gate no longer disturbs the memory it measures.** The release gate's focus probe used to
+  redraw the notch inside the settled window, so the measurement included a frame still holding
+  GPU memory. It now reads without drawing, and a settled sample is rejected if the notch
+  presents any frame while it is being measured. (#152)
+- **The hidden consistency check compares the settled input state.** It used to compare a log
+  field printed before the notch applied its new clickable region, so two identical runs could
+  disagree on that stale value. It now waits for the notch to settle and compares the real
+  regions and whether the panel accepts the pointer. (#151)
+
+### Certification
+
+- **Final gate passed on the visible display** at `914edea` on the reference Apple M4 (macOS
+  27.2.1): deep dormant 15.92 MB, warm 15.99 MB, compact 21.24 MB, expanded 28.69 MB, Settings
+  26.53 MB open / 24.52 MB warm, post-churn 22.77 MB (churn -0.30 MB, FD 0), compact playing
+  0 presents / 0 wakes / 0.0292 % CPU. Ceilings are unchanged.
+- **Hidden gate and soak:** every scenario passed, every canary failed as required, 10 runs /
+  420 checks / 0 flakes.
+- **Real-cursor record `26B131-e820d3e292ad1a90`:** visible routing oracle 225 checks, real
+  mouse and keyboard 10/10. It was recorded at `b79bb7c`; after that only the gate's
+  measurement code, test scripts and documentation changed. Visible Settings memory in that
+  run: 26.16 MB open, 22.56 MB closed, 0 MB graphics.
+- **Expanded notch proof (#152):** 10 of 10 visible runs settled at 28.5-28.9 MB. With the old
+  probe, 6 of 13 runs across v1.3.3 and v1.3.4 read over 46 MB.
+- `Glance-v1.3.4-arm64.dmg`: 13,227,803 bytes, SHA-256
+  `1eec089b1ce90812e91b3eb6bcb3187bc25b860e4973cf1e8c7af56ba6b7de78`.
+
+### Known limits
+
+- **Presenting the Settings window missed its internal 8 ms budget in the hidden runs of both
+  releases:** 14.5–20.4 ms (v1.3.3: 14.1–16.9 ms). Most of it is the two WindowServer round-trips
+  that make the window active and key in the test path.
+- **Preview varies from run to run.** The visible run measured 9 ms with 1 dropped frame, within
+  its 18 ms / 3-frame limit. One of four hidden runs went over it; three of four did on v1.3.3.
+- **The first Settings page build has little headroom:** 25.1 ms visible and 25.3–26.8 ms hidden,
+  against 28 ms.
+- **The Memory page idles above its 0.1 % CPU target:** 0.148 % in the visible run (v1.3.3:
+  0.180 %).
+- **Closed Settings memory grew 1.03 MB by the third open and close,** against a 1.0 MB target. It
+  stayed under the 24.4 MB ceiling.
+- **The REG-154 check on the old build gave no usable evidence this time.** The gate recorded
+  0 of 6 toggles and no row commits on it, probably because it can no longer read that build's
+  log format.
+- **An open notch holds extra GPU memory for a while after each redraw,** as in earlier releases,
+  and for longer while the Mac is busy. The active browser-media helper can cause a needless
+  redraw every 5 s (#135). The native notch removes this cost (#67).
+
 ## v1.3.3 — 2026-12-05
 
 Glance v1.3.3 is a Settings and reliability release. It adds no new permissions and keeps the
@@ -48,8 +183,9 @@ same memory ceilings.
 - Dev builds use their own data directory and cannot read or replace your real config, Shelf or
   Drop Cache.
 - Diagnostics live in `~/Library/Application Support/Glance/Logs/` (`hover.log`, `Glance.log`).
-- The regression ledger maps every known bug to a test that fails if it returns, and every entry
-  names the tier that certifies it.
+- The regression ledger maps every known bug to its guard, names the tier that certifies it,
+  and records whether the guard was observed failing against the unfixed code, a named mutation
+  or the recorded pre-fix pattern; only observed-red rows are counted as proof.
 - New background UI test harness (development only, never shipped): Glance test builds run real
   interaction scenarios hidden below the wallpaper with their own virtual cursor and focus, and a
   one-time real-cursor calibration proves the harness against real input.
@@ -66,3 +202,6 @@ same memory ceilings.
 - `Glance-v1.3.3-arm64.dmg`, SHA-256 `6a23ffe1d2bbaacc9fbc2908fce23ebae2afdbfff1a44c077929305cbc9e698e`
 
 Earlier releases are summarised in the [README roadmap](./README.md#roadmap).
+
+Approved ceilings are recorded in [ADR 0006](./docs/adr/0006-ceilings-policy.md); the historical
+notes above keep the values that were documented at their release.

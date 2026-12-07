@@ -1,4 +1,5 @@
 #!/bin/sh
+# REG-T148-1: see docs/regressions.md
 # Virtual-session Mac gate (#85). Hidden mode only; test builds only.
 #
 # REG-155: cooperative activation refusal was a blind spot of the first virtual-session evidence.
@@ -6,6 +7,16 @@
 # activateIgnoringOtherApps: selector is patched to the old cooperative activate; the scenario
 # must FAIL on the canary and PASS on the fixed build.
 set -eu
+# The whole gate is the hidden tier. Reject visible mode and the matrix fixture override so a
+# leaked environment cannot turn any step into an on-screen run.
+[ -z "${GLANCE_SETTINGS_VISIBLE:-}" ] || {
+    echo "refusing hidden gate with GLANCE_SETTINGS_VISIBLE set" >&2
+    exit 64
+}
+[ -z "${VSESSION_MATRIX_BIN:-}" ] || {
+    echo "refusing hidden gate with the matrix fixture binary" >&2
+    exit 64
+}
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 VS="$ROOT/tools/vsession"
 # REG-155 path guard: the four user-path scenarios must not fall back to a direct menu action.
@@ -66,6 +77,8 @@ run "reg027 canary" "$S" reg027 --app "$CANARY027" --activation-debug immediate 
 run "reg076 fixed" "$S" reg076 --app "$FIXED" --activation-debug immediate --id gate-reg076-fixed
 run "reg076 canary" "$S" reg076 --app "$PRE076" --activation-debug immediate --id gate-reg076-canary --expect-fail=routed_click_changes_toggle
 run "menu to Settings" "$S" menu-settings --app "$FIXED" --activation-debug immediate --id gate-menu
+# REG-195: the shipped non-activating panel must request no activation on close.
+run "settings close focus" "$S" settings-close-focus --app "$FIXED" --id gate-settings-close-focus
 run "activation fixed" "$S" activation --app "$FIXED" --activation-debug immediate --id gate-act-fixed
 run "activation canary" "$S" activation --app "$CANARY_ACT" --activation-debug immediate --id gate-act-canary --expect-fail=settings_activation_grants_active,settings_becomes_key
 run "preflight" "$S" preflight --app "$FIXED" --activation-debug immediate --id gate-preflight
@@ -79,6 +92,29 @@ for i in 1 2 3; do
     run "Settings scroll canary $i" "$S" settings-scroll --app "$PRE076" \
         --activation-debug immediate --id "gate-scroll-canary-$i" --expect-fail=page_scroll_moves_page
 done
+
+# Settings default size and reopen (#92): the window must open at 720×620 with every General
+# row inside the document, and a size the user chose by resizing must survive reopen().
+run "Settings size" "$S" settings-size --app "$FIXED" \
+    --activation-debug immediate --id gate-settings-size
+
+# Typed Settings seam: the hidden tier drives the same surface through snapshot/act/wait and
+# fails on any page-completeness, visibility or focus violation after each step. The script
+# builds its own harness-feature dev bundle; the release bundle does not enable it.
+run "Settings typed seam" "$ROOT/scripts/vsession-settings-seam.sh"
+
+# Settings clipping (REG-T105-1, REG-T106-1): the seeded minimal explorer opens and closes
+# Settings through the typed seam and fails on any page-completeness violation. A cold open is
+# the smallest sequence that reproduced the stale pane scroll; this is the user's clipping bug.
+run "Settings clipping explorer" env \
+    VSESSION_REPRO_SEQUENCE=minimal VSESSION_REPRO_CYCLES="${VSESSION_CLIPPING_CYCLES:-24}" \
+    VSESSION_REPRO_SEED="${VSESSION_CLIPPING_SEED:-105}" \
+    "$ROOT/scripts/vsession-settings-clipping-repro.sh"
+
+# The interaction matrix was a no-op before #104 (09-F3). It now runs every deterministic
+# scenario in its own process *inside the virtual session* (#148): below-wallpaper window,
+# virtual focus, and a WindowServer guard that fails on any on-screen test window or activation.
+run "Settings interaction matrix" "$ROOT/scripts/settings-interaction-matrix.sh"
 
 # Phase B: in-process Carbon Cmd+V. The dylib interposes RegisterEventHotKey, never claims the
 # user's chord, and delivers the pressed/released event for a tagged matching key. The fixed

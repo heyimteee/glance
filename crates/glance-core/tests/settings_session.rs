@@ -564,7 +564,7 @@ fn memory_presentation_withholds_the_peak_until_settled_and_separates_the_gpu_po
     assert_eq!(settled.footprint_label, "17.0 MB");
     assert!(!settled.measuring);
     assert_eq!(settled.phase_label, "Notch: Compact Pill");
-    assert_eq!(settled.ceiling_label, "Ceiling ≤ 55 MB");
+    assert_eq!(settled.ceiling_label, "Budget ≤ 55 MB");
     assert_eq!(settled.peak, "17.0 MB");
     assert_eq!(settled.settled, "17.0 MB");
     assert_eq!(

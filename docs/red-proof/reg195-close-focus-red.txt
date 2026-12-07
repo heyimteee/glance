@@ -1,0 +1,101 @@
+PASS setup_gear_opens_settings {}
+PASS settings_esc_closes {}
+FAIL close_requests_no_activation {"requests":[{"event":"yield_activation","pid":87406,"seq":178,"to_pid":80842,"ts":818239202.29789495},{"event":"activate_called","kind":"NSRunningApplication.activateWithOptions","options":0,"pid":80842,"seq":179,"ts":818239202.29798996}]}
+PASS real_cursor_unchanged {"after":[1533.125,302.6875],"attribution":"none","before":[1533.125,302.6875],"hid_idle":2.026470083,"real_events":0}
+PASS front_app_unchanged {"after":"Helium(80842)","after_bundle":"net.imput.helium","after_pid":80842,"attribution":"none","before":"Helium(80842)","before_bundle":"net.imput.helium","before_pid":80842,"hid_idle":2.026470083,"real_events":0}
+PASS declared_paths_exercised {"exercised":["notch-gear-click","notch-hover"],"missing":[]}
+{
+  "checks" : [
+    {
+      "detail" : {
+
+      },
+      "id" : "setup_gear_opens_settings",
+      "ok" : true
+    },
+    {
+      "detail" : {
+
+      },
+      "id" : "settings_esc_closes",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "requests" : [
+          {
+            "event" : "yield_activation",
+            "pid" : 87406,
+            "seq" : 178,
+            "to_pid" : 80842,
+            "ts" : 818239202.29789495
+          },
+          {
+            "event" : "activate_called",
+            "kind" : "NSRunningApplication.activateWithOptions",
+            "options" : 0,
+            "pid" : 80842,
+            "seq" : 179,
+            "ts" : 818239202.29798996
+          }
+        ]
+      },
+      "id" : "close_requests_no_activation",
+      "ok" : false
+    },
+    {
+      "detail" : {
+        "after" : [
+          1533.125,
+          302.6875
+        ],
+        "attribution" : "none",
+        "before" : [
+          1533.125,
+          302.6875
+        ],
+        "hid_idle" : 2.026470083,
+        "real_events" : 0
+      },
+      "id" : "real_cursor_unchanged",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "after" : "Helium(80842)",
+        "after_bundle" : "net.imput.helium",
+        "after_pid" : 80842,
+        "attribution" : "none",
+        "before" : "Helium(80842)",
+        "before_bundle" : "net.imput.helium",
+        "before_pid" : 80842,
+        "hid_idle" : 2.026470083,
+        "real_events" : 0
+      },
+      "id" : "front_app_unchanged",
+      "ok" : true
+    },
+    {
+      "detail" : {
+        "exercised" : [
+          "notch-gear-click",
+          "notch-hover"
+        ],
+        "missing" : [
+
+        ]
+      },
+      "id" : "declared_paths_exercised",
+      "ok" : true
+    }
+  ],
+  "fail" : 1,
+  "ok" : false,
+  "pass" : 5,
+  "pid" : 87406,
+  "scenario" : "settings-close-focus",
+  "session" : "\/Users\/tristan\/Library\/Caches\/glance-vsession\/runs\/2026-12-06T08-39-58Z-r97-red-close-focus",
+  "setup_direct" : [
+
+  ]
+}

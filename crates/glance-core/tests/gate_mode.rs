@@ -10,15 +10,21 @@ use glance_core::telemetry::{
 
 fn settled(footprint_mb: f64) -> StageSettlement {
     StageSettlement::from_samples(
-        Some(footprint_mb),
+        Some(SettleSample {
+            elapsed_ms: 0,
+            footprint_mb,
+            presents: 0,
+        }),
         &[
             SettleSample {
                 elapsed_ms: 14_000,
                 footprint_mb,
+                presents: 0,
             },
             SettleSample {
                 elapsed_ms: 16_000,
                 footprint_mb,
+                presents: 0,
             },
         ],
     )
@@ -33,11 +39,11 @@ fn metrics(deep_mb: f64, warmed_deep_mb: f64) -> ReleaseGateMetrics {
         compact_music_settlement: settled(24.0),
         expanded_mb: 34.0,
         expanded_settlement: settled(34.0),
-        settings_open_mb: 42.0,
-        settings_open_settlement: settled(42.0),
-        settings_displayed_mb: Some(41.0),
-        settings_open_warm_mb: 42.0,
-        settings_open_warm_settlement: settled(42.0),
+        settings_open_mb: 27.5,
+        settings_open_settlement: settled(27.5),
+        settings_displayed_mb: Some(26.9),
+        settings_open_warm_mb: 27.8,
+        settings_open_warm_settlement: settled(27.8),
         settings_idle_no_timer: true,
         settings_host_released: true,
         settings_idle_cpu_pct: 0.01,

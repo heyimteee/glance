@@ -11,7 +11,7 @@ use glance_core::config::AppConfig;
 use glance_core::display::{DisplayGeometry, NotchDimensions, NotchGeometry, Rect};
 use glance_core::drop::{DropLayout, DropTarget, DropZone};
 use glance_core::machine::{NotchConfig, NotchMachine, NotchPhase, NotchTab};
-use glance_core::media::{DecodedArtwork, MediaCommand, MediaTrack};
+use glance_core::media::{DecodedArtwork, MediaCommand, MediaIdentity, MediaTrack};
 use glance_core::media_time::{
     CompactMediaGeometry, CompactMediaTimeStyle, CompactSynth, MediaTimeFrame, MediaTimeGeometry,
     MediaTimeSink, MediaTimeStyle, MediaTimeUpdate, next_update_due,
@@ -694,8 +694,22 @@ impl NotchShellState {
 
     /// Stores the bounded decoded cover in the durable [`glance_core::media::ArtworkStore`]
     /// and uploads it into the single reused GPU pixel slot when a media surface is visible.
-    pub fn set_artwork(&mut self, decoded: DecodedArtwork, tx: &mut Tx) -> bool {
-        let changed = self.dispatch(PlatformEvent::MediaArtworkUpdated(decoded), tx);
+    ///
+    /// `owner` is the identity of the track the cover was decoded for; the core drops the
+    /// update when that track is no longer selected.
+    pub fn set_artwork(
+        &mut self,
+        owner: MediaIdentity,
+        decoded: DecodedArtwork,
+        tx: &mut Tx,
+    ) -> bool {
+        let changed = self.dispatch(
+            PlatformEvent::MediaArtworkUpdated {
+                owner,
+                artwork: decoded,
+            },
+            tx,
+        );
         self.sync_artwork_pixels();
         changed
     }
@@ -959,16 +973,15 @@ impl NotchShellState {
                         .sum::<usize>()
                 })
                 .unwrap_or(0);
-            glance_core::diag::log(
-                "calendar",
-                format!(
-                    "{trace} -> enabled={} auth={:?} initialized={} week={} items={items}",
-                    calendar.is_enabled(),
-                    calendar.auth_status(),
-                    calendar.is_initialized(),
-                    calendar.snapshot().is_some(),
-                ),
-            );
+            glance_core::diag::event(glance_core::diag::Level::Info, "calendar.ui")
+                .field("trigger", trace)
+                .field("enabled", calendar.is_enabled())
+                .field("auth", format_args!("{:?}", calendar.auth_status()))
+                .field("initialized", calendar.is_initialized())
+                .field("has_snapshot", calendar.snapshot().is_some())
+                .field("week", calendar.week_offset_weeks())
+                .field("items", items)
+                .emit();
         }
         let defer_collapse = self.sync_shell_presentation(prev_phase, prev_dims, tx);
 
@@ -1240,6 +1253,7 @@ impl NotchShellState {
             | PlatformCommand::PreviewShelfItems { .. }
             | PlatformCommand::PrepareShelfItem { .. }
             | PlatformCommand::RequestShelfThumbnail { .. }
+            | PlatformCommand::RevalidateShelfItems(_)
             | PlatformCommand::RevealShelfItem { .. }
             | PlatformCommand::ShareItems { .. }
             | PlatformCommand::CancelShare { .. }

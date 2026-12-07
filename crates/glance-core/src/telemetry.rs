@@ -4,6 +4,7 @@
 use procwatch::Gauge;
 use serde::{Deserialize, Serialize};
 
+use crate::ceilings::COMMITTED;
 use crate::machine::NotchPhase;
 use crate::media::ARTWORK_MAX_BYTES;
 use crate::shelf::THUMBNAIL_MAX_TOTAL_BYTES;
@@ -50,19 +51,24 @@ pub fn shelf_thumbnail_bytes() -> u64 {
 pub struct V1MemoryCeilings;
 
 impl V1MemoryCeilings {
-    pub const DEEP_DORMANT_MB: f64 = 18.0;
-    pub const WARM_DORMANT_MB: f64 = 22.0;
-    pub const COMPACT_MUSIC_MB: f64 = 30.0;
+    pub const DEEP_DORMANT_MB: f64 = COMMITTED.notch_deep_dormant_mb;
+    pub const WARM_DORMANT_MB: f64 = COMMITTED.notch_warm_dormant_mb;
+    pub const COMPACT_MUSIC_MB: f64 = COMMITTED.notch_compact_mb;
     /// Expanded notch ceiling. The app's own surfaces, caches and live heap fit under 41 MB;
     /// the extra 4 MB is Rune's immutable `2048x2048` CPU glyph-atlas page, which the framework
     /// allocates on the first text mask and never returns while the overlay stays warm.
-    pub const EXPANDED_MB: f64 = 46.0;
-    /// Settings-window transient footprint ceiling, sampled on open before any repaint. This is
-    /// deliberately separate from the notch-state budgets above.
-    pub const SETTINGS_OPEN_MB: f64 = 55.0;
+    pub const EXPANDED_MB: f64 = COMMITTED.notch_expanded_mb;
+    /// Certified Settings-window footprint ceiling, sampled on open before any repaint
+    /// (`release.toml`; ADR 0006). This is the gate contract, not the Memory tab's advisory
+    /// budget below.
+    pub const SETTINGS_OPEN_MB: f64 = COMMITTED.settings_open_mb;
+    /// Advisory Settings-open budget shown by the Memory tab. A budget is not a ceiling: the
+    /// window is part of its own measurement, so the cockpit gives it more headroom than the
+    /// certifying gate. Never used to certify.
+    pub const SETTINGS_BUDGET_MB: f64 = 55.0;
     /// Warmed Deep Dormant ceiling (after media/shelf/Settings have populated Rune's fixed
     /// 4 MB glyph and 1 MB image atlases). The cold Deep Dormant ceiling stays 18 MB.
-    pub const WARMED_DEEP_DORMANT_MB: f64 = 30.0;
+    pub const WARMED_DEEP_DORMANT_MB: f64 = COMMITTED.notch_warmed_deep_dormant_mb;
     pub const IDLE_CPU_PCT: f64 = 0.05;
     pub const CHURN_DELTA_MB: f64 = 2.0;
     pub const FD_LEAK_MAX: i64 = 0;
@@ -92,18 +98,26 @@ pub const GATE_SETTLE_STEP_MS: u64 = 2_000;
 pub const GATE_SETTLE_TOLERANCE_MB: f64 = 1.0;
 
 /// One timestamped footprint reading taken by the release gate.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SettleSample {
     /// Milliseconds since the stage was entered (window open, compact reveal, ...).
     pub elapsed_ms: u64,
     /// `procwatch` physical footprint in MiB.
     pub footprint_mb: f64,
+    /// Cumulative frames the notch surface has presented at this reading
+    /// (`SurfaceStats::totals.presents`). The settled contract compares this count between
+    /// the early reading and the measured plateau.
+    #[serde(default)]
+    pub presents: u64,
 }
 
 /// Evidence for one release-gate stage measured on the settled plateau.
 ///
 /// The legacy early sample is kept so a transient-only excursion (first paint above a
 /// ceiling that releases before the plateau) is distinguishable from a stable overage.
+/// A plateau is only settled when the notch presented **zero** frames between that early
+/// reading and the measured one: a present allocates a full Metal frame on the visible
+/// display and its driver pool is still resident at the settled reading.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct StageSettlement {
     /// Footprint at the early diagnostic sample (for example 6 s), when one was taken.
@@ -114,33 +128,48 @@ pub struct StageSettlement {
     pub spread_mb: Option<f64>,
     /// Elapsed time of the measured late reading.
     pub elapsed_ms: u64,
+    /// Frames the notch presented between the early reading and the measured late reading.
+    #[serde(default)]
+    pub presented_frames: u64,
     /// True when both late readings are at/after [`GATE_SETTLE_MIN_MS`], at least
-    /// [`GATE_SETTLE_STEP_MS`] apart, and within [`GATE_SETTLE_TOLERANCE_MB`].
+    /// [`GATE_SETTLE_STEP_MS`] apart, within [`GATE_SETTLE_TOLERANCE_MB`], and no notch
+    /// frame was presented between the early and measured readings.
     pub settled: bool,
 }
 
 impl StageSettlement {
     /// Evaluates the settled-sample contract for `samples` (oldest first).
-    pub fn from_samples(early_mb: Option<f64>, samples: &[SettleSample]) -> Self {
+    ///
+    /// `early` is the stage's early reading (for example 6 s/9.4 s); its present count opens
+    /// the measured window. Without an early reading the window opens at the first late
+    /// sample, which is conservative for the frames drawn between the late readings.
+    pub fn from_samples(early: Option<SettleSample>, samples: &[SettleSample]) -> Self {
         let Some(last) = samples.last() else {
             return Self {
-                early_mb,
+                early_mb: early.map(|sample| sample.footprint_mb),
                 ..Self::default()
             };
         };
         let previous = samples.len().checked_sub(2).map(|idx| samples[idx]);
         let spread_mb = previous.map(|prev| (last.footprint_mb - prev.footprint_mb).abs());
-        let settled = previous.is_some_and(|prev| {
-            prev.elapsed_ms >= GATE_SETTLE_MIN_MS
-                && last.elapsed_ms >= GATE_SETTLE_MIN_MS
-                && last.elapsed_ms.saturating_sub(prev.elapsed_ms) >= GATE_SETTLE_STEP_MS
-                && spread_mb.is_some_and(|spread| spread <= GATE_SETTLE_TOLERANCE_MB)
-        });
+        let window_start_presents = early
+            .map(|sample| sample.presents)
+            .or_else(|| samples.first().map(|sample| sample.presents))
+            .unwrap_or(last.presents);
+        let presented_frames = last.presents.saturating_sub(window_start_presents);
+        let settled = presented_frames == 0
+            && previous.is_some_and(|prev| {
+                prev.elapsed_ms >= GATE_SETTLE_MIN_MS
+                    && last.elapsed_ms >= GATE_SETTLE_MIN_MS
+                    && last.elapsed_ms.saturating_sub(prev.elapsed_ms) >= GATE_SETTLE_STEP_MS
+                    && spread_mb.is_some_and(|spread| spread <= GATE_SETTLE_TOLERANCE_MB)
+            });
         Self {
-            early_mb,
+            early_mb: early.map(|sample| sample.footprint_mb),
             measured_mb: last.footprint_mb,
             spread_mb,
             elapsed_ms: last.elapsed_ms,
+            presented_frames,
             settled,
         }
     }
@@ -438,8 +467,10 @@ impl MemoryTelemetry {
         }
     }
 
-    /// Health against an explicit budget ceiling. Settings uses its 55 MB Settings-open budget
-    /// instead of the notch-phase ceiling, because the visible Settings window is included.
+    /// Health against an explicit budget ceiling. The Settings Memory tab passes its advisory
+    /// [`V1MemoryCeilings::SETTINGS_BUDGET_MB`] instead of the notch-phase ceiling, because the
+    /// visible Settings window is part of what it measures; the certifying gate uses the
+    /// approved `release.toml` ceiling, not this budget.
     pub fn budget_health_for_ceiling(&self, ceiling_mb: f64) -> BudgetHealth {
         let ratio = self.ceiling_ratio_for(ceiling_mb);
         if ratio > 1.0 {
@@ -590,6 +621,10 @@ impl GateCheck {
             "Settings Idle Telemetry Timer"
                 | "Settings Host Released on Close"
                 | "Open File Descriptor Delta"
+                | "Compact Settled Sample Frames"
+                | "Expanded Settled Sample Frames"
+                | "Settings Settled Sample Frames"
+                | "Settings Warm Settled Sample Frames"
         )
     }
 
@@ -611,13 +646,19 @@ fn settlement_check(name: &'static str, settlement: &StageSettlement) -> GateChe
     let spread = settlement
         .spread_mb
         .map_or_else(|| String::from("n/a"), |spread| format!("{spread:.2} MB"));
+    let presents = settlement.presented_frames;
     let measured = if settlement.settled {
         format!(
-            "settled {:.2} MB, spread {spread} @ {} ms",
+            "settled {:.2} MB, spread {spread} @ {} ms, 0 presents",
             settlement.measured_mb, settlement.elapsed_ms
         )
     } else if settlement.elapsed_ms == 0 {
         String::from("no late sample")
+    } else if presents > 0 {
+        format!(
+            "unsettled: {presents} notch frame(s) presented between the early and late readings, spread {spread} @ {} ms",
+            settlement.elapsed_ms
+        )
     } else {
         format!("unsettled, spread {spread} @ {} ms", settlement.elapsed_ms)
     };
@@ -625,11 +666,29 @@ fn settlement_check(name: &'static str, settlement: &StageSettlement) -> GateChe
         name,
         measured,
         ceiling: format!(
-            ">= {:.0} s and <= {:.1} MB spread",
+            ">= {:.0} s, <= {:.1} MB spread, 0 presents",
             GATE_SETTLE_MIN_MS as f64 / 1000.0,
             GATE_SETTLE_TOLERANCE_MB
         ),
         passed: settlement.settled,
+    }
+}
+
+/// Builds the gate check that fails a settled stage whose measurement window drew a frame.
+///
+/// This row is a functional invariant: the present count does not depend on host load, and a
+/// read-only observer must not disturb the memory it measures. It fails in both gate modes.
+fn settlement_frames_check(name: &'static str, settlement: &StageSettlement) -> GateCheck {
+    let measured = match settlement.presented_frames {
+        0 => String::from("none"),
+        1 => String::from("1 frame"),
+        frames => format!("{frames} frames"),
+    };
+    GateCheck {
+        name,
+        measured,
+        ceiling: String::from("0 frames"),
+        passed: settlement.presented_frames == 0,
     }
 }
 
@@ -662,6 +721,10 @@ impl ReleaseGateMetrics {
                 passed: self.compact_music_mb <= V1MemoryCeilings::COMPACT_MUSIC_MB,
             },
             settlement_check("Compact Settled Sample", &self.compact_music_settlement),
+            settlement_frames_check(
+                "Compact Settled Sample Frames",
+                &self.compact_music_settlement,
+            ),
             GateCheck {
                 name: "Expanded Notch Footprint",
                 measured: format!("{:.2} MB", self.expanded_mb),
@@ -669,6 +732,7 @@ impl ReleaseGateMetrics {
                 passed: self.expanded_mb <= V1MemoryCeilings::EXPANDED_MB,
             },
             settlement_check("Expanded Settled Sample", &self.expanded_settlement),
+            settlement_frames_check("Expanded Settled Sample Frames", &self.expanded_settlement),
             GateCheck {
                 name: "Settings Open Footprint",
                 measured: format!("{:.2} MB", self.settings_open_mb),
@@ -676,6 +740,10 @@ impl ReleaseGateMetrics {
                 passed: self.settings_open_mb <= V1MemoryCeilings::SETTINGS_OPEN_MB,
             },
             settlement_check("Settings Settled Sample", &self.settings_open_settlement),
+            settlement_frames_check(
+                "Settings Settled Sample Frames",
+                &self.settings_open_settlement,
+            ),
             GateCheck {
                 name: "Settings Displayed Footprint",
                 measured: self
@@ -694,6 +762,10 @@ impl ReleaseGateMetrics {
             },
             settlement_check(
                 "Settings Warm Settled Sample",
+                &self.settings_open_warm_settlement,
+            ),
+            settlement_frames_check(
+                "Settings Warm Settled Sample Frames",
                 &self.settings_open_warm_settlement,
             ),
             GateCheck {

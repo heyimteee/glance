@@ -15,7 +15,7 @@ use glance_ui::shelf::{
     KEY_SHELF_GRID, KEY_SHELF_HEADER, KEY_SHELF_PAGE_NEXT, KEY_SHELF_PAGE_PREV,
     KEY_SHELF_SELECTION_COUNT, KEY_SHELF_SHARE_ALL, KEY_SHELF_SLOT, ShelfTrayMetrics,
     shelf_drag_item, shelf_drag_item_for_tile, shelf_item_detail_key, shelf_item_icon_key,
-    shelf_item_key, shelf_item_name_key, shelf_thumb_key,
+    shelf_item_key, shelf_item_name_key, shelf_item_offline_key, shelf_thumb_key,
 };
 use glance_ui::theme;
 use rune::{Env, Key, KeyEvent, Mods, PhysicalInput, Runtime};
@@ -436,6 +436,67 @@ fn four_tiles_per_page_keep_all_sixteen_items_reachable() {
     assert_eq!(rt.state.machine().shelf().page(), 2);
     assert!(rt.presented(&shelf_item_key(&ids[8])).is_some());
     assert!(rt.presented(&shelf_item_key(&ids[12])).is_none());
+}
+
+// REG-T95-1: see docs/regressions.md
+#[test]
+fn an_offline_tile_shows_a_badge_refuses_drag_and_only_offers_remove() {
+    let (mut rt, _) = make_runtime(NotchConfig::default());
+
+    let mut item = ShelfEntry::from_path("/Volumes/Ejected/Photo.png");
+    item.as_file_mut().expect("file entry").mark_offline();
+    let id = item.id().to_string();
+    rt.update(|state, _tx| {
+        state.set_shelf_scene(vec![item], Vec::new());
+    });
+    rt.frame(1.0 / 120.0);
+
+    let (tile, _) = rt
+        .presented(&shelf_item_key(&id))
+        .expect("offline tile is still rendered");
+    let _badge = rt
+        .elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some(shelf_item_offline_key(&id).as_str()))
+        .expect("offline tile shows a badge");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.text.as_deref() == Some("Offline")),
+        "the badge text is Offline"
+    );
+    let (badge_rect, _) = rt
+        .presented(&shelf_item_offline_key(&id))
+        .expect("presented badge");
+    assert_contained_in(badge_rect, tile, "offline badge");
+
+    let card = rt
+        .elements()
+        .into_iter()
+        .find(|el| el.key.as_deref() == Some(shelf_item_key(&id).as_str()))
+        .expect("offline tile element");
+    assert!(
+        !card.drag_out,
+        "an offline tile must not advertise native drag-out"
+    );
+    assert!(
+        shelf_drag_item_for_tile(&rt.state, &id).is_none(),
+        "an offline file never builds a drag payload"
+    );
+
+    // The context menu keeps Remove and states why the other outbound actions are gone.
+    secondary_click_key(&mut rt, &shelf_item_key(&id));
+    let menu = rt.popup_menu().expect("offline popup menu");
+    assert_eq!(menu.find("remove").map(|item| item.title()), Some("Remove"));
+    assert!(menu.find("airdrop").is_none(), "no AirDrop while offline");
+    assert!(menu.find("share").is_none(), "no Share while offline");
+    assert!(menu.find("reveal").is_none(), "no Reveal while offline");
+    assert!(
+        menu.find("offline").is_some_and(|item| !item.is_enabled()),
+        "the menu explains that the volume is offline"
+    );
+    rt.resolve_popup(None).expect("cancel offline menu");
+    rt.frame(1.0 / 120.0);
 }
 
 #[test]

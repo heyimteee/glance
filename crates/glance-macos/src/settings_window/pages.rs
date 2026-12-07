@@ -38,6 +38,7 @@ pub struct GeneralPane {
     pub motion_caption: Retained<views::ThemedLabel>,
     pub capture: Retained<views::ToggleView>,
     pub menubar: Retained<views::ToggleView>,
+    pub stack: Retained<objc2_app_kit::NSStackView>,
     pub focus_chain: Vec<Retained<NSView>>,
 }
 
@@ -48,6 +49,7 @@ pub struct MediaPane {
     pub auth_chip: views::Chip,
     pub calendar_cta: Retained<NSButton>,
     pub calendar_note: Retained<views::ThemedLabel>,
+    pub stack: Retained<objc2_app_kit::NSStackView>,
     pub focus_chain: Vec<Retained<NSView>>,
 }
 
@@ -74,7 +76,97 @@ pub struct MemoryPane {
     pub ledger_labels: Vec<Retained<views::ThemedLabel>>,
     pub ledger_active: Cell<usize>,
     pub ledger_dark: Cell<bool>,
+    pub stack: Retained<objc2_app_kit::NSStackView>,
     pub focus_chain: Vec<Retained<NSView>>,
+}
+
+const PAGE_HEADER: &str = "page-header";
+const SECTION_DISPLAY: &str = "section-display";
+const CARD_DISPLAY: &str = "card-display";
+const SECTION_TIMING: &str = "section-timing";
+const CARD_TIMING: &str = "card-timing";
+const SECTION_PRIVACY: &str = "section-privacy";
+const CARD_PRIVACY: &str = "card-privacy";
+const SECTION_MEDIA: &str = "section-media";
+const CARD_MEDIA: &str = "card-media";
+const NOTE_MEDIA: &str = "note-media";
+const SECTION_CALENDAR: &str = "section-calendar";
+const CARD_CALENDAR: &str = "card-calendar";
+const NOTE_CALENDAR: &str = "note-calendar";
+const CARD_COCKPIT: &str = "card-cockpit";
+const HEADER_BREAKDOWN: &str = "header-breakdown";
+const CARD_BREAKDOWN: &str = "card-breakdown";
+const CARD_LEDGER: &str = "card-ledger";
+const CARD_FOOTER: &str = "footer";
+
+/// Every top-level row the page must render, in build order. The geometry check compares the
+/// live stack against this roster, so a row that never arrives or is left hidden is named in
+/// the diagnostic log. A new row belongs here in the same change that adds it; the build sets
+/// the same constant as the view identifier, so the two cannot drift apart.
+pub const GENERAL_ROWS: &[&str] = &[
+    PAGE_HEADER,
+    SECTION_DISPLAY,
+    CARD_DISPLAY,
+    SECTION_TIMING,
+    CARD_TIMING,
+    SECTION_PRIVACY,
+    CARD_PRIVACY,
+];
+
+pub const MEDIA_ROWS: &[&str] = &[
+    PAGE_HEADER,
+    SECTION_MEDIA,
+    CARD_MEDIA,
+    NOTE_MEDIA,
+    SECTION_CALENDAR,
+    CARD_CALENDAR,
+    NOTE_CALENDAR,
+];
+
+pub const MEMORY_ROWS: &[&str] = &[
+    PAGE_HEADER,
+    CARD_COCKPIT,
+    HEADER_BREAKDOWN,
+    CARD_BREAKDOWN,
+    CARD_LEDGER,
+    CARD_FOOTER,
+];
+
+/// Every interactive control the page must render, by view identifier. The geometry check
+/// compares the live controls against this roster, so a control that never arrives (or is left
+/// outside the document) fails with its id instead of being skipped by a view-tree walk.
+pub const GENERAL_CONTROLS: &[&str] = &[
+    "display",
+    "auto-switch",
+    "fullscreen",
+    "hover-dec",
+    "hover-slider",
+    "hover-inc",
+    "dormant-timeout",
+    "motion-speed",
+    "motion-preview",
+    "exclude-capture",
+    "menu-bar-icon",
+];
+
+pub const MEDIA_CONTROLS: &[&str] = &["media-remote", "calendar-enabled", "calendar-cta"];
+
+pub const MEMORY_CONTROLS: &[&str] = &["refresh-memory", "trim-park"];
+
+pub fn expected_rows(tab: glance_core::platform::SettingsTab) -> &'static [&'static str] {
+    match tab {
+        glance_core::platform::SettingsTab::General => GENERAL_ROWS,
+        glance_core::platform::SettingsTab::MediaAndCalendar => MEDIA_ROWS,
+        glance_core::platform::SettingsTab::MemoryAndPerformance => MEMORY_ROWS,
+    }
+}
+
+pub fn expected_controls(tab: glance_core::platform::SettingsTab) -> &'static [&'static str] {
+    match tab {
+        glance_core::platform::SettingsTab::General => GENERAL_CONTROLS,
+        glance_core::platform::SettingsTab::MediaAndCalendar => MEDIA_CONTROLS,
+        glance_core::platform::SettingsTab::MemoryAndPerformance => MEMORY_CONTROLS,
+    }
 }
 
 fn page_document(
@@ -105,6 +197,7 @@ pub fn start_general(
 
     let (title, subtitle) = tab_header(glance_core::platform::SettingsTab::General);
     let header = views::page_header(mtm, title, subtitle);
+    views::set_identifier(&header, PAGE_HEADER);
     // Lay the wrapping header out once at the pane's real width before attaching it. Left to
     // the layout queue, its first layout absorbed the whole page-document layout (9-11 ms).
     header.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(450.0, 96.0)));
@@ -115,10 +208,12 @@ pub fn start_general(
 
     // Display & visibility ----------------------------------------------------------------------
     let section = views::section_header(mtm, "Display & Visibility");
+    views::set_identifier(&section, SECTION_DISPLAY);
     page.addArrangedSubview(&section);
     page.setCustomSpacing_afterView(6.0, &section);
 
     let (display_card, display_stack) = views::card(mtm);
+    views::set_identifier(&display_card, CARD_DISPLAY);
     let display_labels: Vec<String> = display
         .options
         .iter()
@@ -221,10 +316,12 @@ pub fn finish_general(
 
     // Timing & dormancy -------------------------------------------------------------------------
     let section = views::section_header(mtm, "Timing & Dormancy");
+    views::set_identifier(&section, SECTION_TIMING);
     page.addArrangedSubview(&section);
     page.setCustomSpacing_afterView(6.0, &section);
 
     let (timing_card, timing_stack) = views::card(mtm);
+    views::set_identifier(&timing_card, CARD_TIMING);
     let hover_control = views::hstack(mtm, 6.0);
     let hover_dec = views::step_button(
         mtm,
@@ -419,10 +516,12 @@ pub fn finish_general(
 
     // Privacy -----------------------------------------------------------------------------------
     let section = views::section_header(mtm, "Privacy & System");
+    views::set_identifier(&section, SECTION_PRIVACY);
     page.addArrangedSubview(&section);
     page.setCustomSpacing_afterView(6.0, &section);
 
     let (privacy_card, privacy_stack) = views::card(mtm);
+    views::set_identifier(&privacy_card, CARD_PRIVACY);
     let capture = views::switch_control(
         mtm,
         cfg.exclude_from_capture,
@@ -463,6 +562,7 @@ pub fn finish_general(
     views::add_full(&page, &privacy_card);
     super::gate::trace_mark("gen_privacy");
 
+    let stack = page.clone();
     let view = page_document(mtm, &page);
     (
         view,
@@ -480,6 +580,7 @@ pub fn finish_general(
             motion_caption,
             capture,
             menubar,
+            stack,
             focus_chain,
         },
     )
@@ -497,14 +598,17 @@ pub fn build_media(
 
     let (title, subtitle) = tab_header(glance_core::platform::SettingsTab::MediaAndCalendar);
     let header = views::page_header(mtm, title, subtitle);
+    views::set_identifier(&header, PAGE_HEADER);
     page.addArrangedSubview(&header);
     page.setCustomSpacing_afterView(8.0, &header);
 
     let section = views::section_header(mtm, "Media Sources");
+    views::set_identifier(&section, SECTION_MEDIA);
     page.addArrangedSubview(&section);
     page.setCustomSpacing_afterView(6.0, &section);
 
     let (media_card, media_stack) = views::card(mtm);
+    views::set_identifier(&media_card, CARD_MEDIA);
     let hero = views::hstack(mtm, 11.0);
     let media_tile = views::icon_tile(mtm, "music.note", 32.0, 17.0);
     let media_text = views::vstack(mtm, 2.0);
@@ -562,14 +666,17 @@ pub fn build_media(
         theme::regular(),
         theme::Ink::Tertiary,
     );
+    views::set_identifier(&helper_note, NOTE_MEDIA);
     page.addArrangedSubview(&helper_note);
     page.setCustomSpacing_afterView(8.0, &helper_note);
 
     let section = views::section_header(mtm, "Calendar & Reminders");
+    views::set_identifier(&section, SECTION_CALENDAR);
     page.addArrangedSubview(&section);
     page.setCustomSpacing_afterView(6.0, &section);
 
     let (calendar_card, calendar_stack) = views::card(mtm);
+    views::set_identifier(&calendar_card, CARD_CALENDAR);
     let calendar_switch = views::switch_control(
         mtm,
         cfg.calendar_enabled,
@@ -630,6 +737,7 @@ pub fn build_media(
         theme::regular(),
         theme::Ink::Secondary,
     );
+    views::set_identifier(&calendar_note, NOTE_CALENDAR);
     page.addArrangedSubview(&calendar_note);
 
     let mut focus_chain = vec![
@@ -646,6 +754,7 @@ pub fn build_media(
     ) {
         focus_chain.push(Retained::into_super(Retained::into_super(manage.clone())));
     }
+    let stack = page.clone();
     let view = page_document(mtm, &page);
     (
         view,
@@ -656,6 +765,7 @@ pub fn build_media(
             auth_chip,
             calendar_cta: manage,
             calendar_note,
+            stack,
             focus_chain,
         },
     )
@@ -683,11 +793,13 @@ pub fn build_memory(
 
     let (title, subtitle) = tab_header(glance_core::platform::SettingsTab::MemoryAndPerformance);
     let header = views::page_header(mtm, title, subtitle);
+    views::set_identifier(&header, PAGE_HEADER);
     page.addArrangedSubview(&header);
     page.setCustomSpacing_afterView(8.0, &header);
 
     // Cockpit -----------------------------------------------------------------------------------
     let (cockpit, cockpit_stack) = views::card(mtm);
+    views::set_identifier(&cockpit, CARD_COCKPIT);
     let upper = views::hstack(mtm, 16.0);
     let left = views::vstack(mtm, 3.0);
     let kicker = views::section_header(mtm, "Physical Footprint");
@@ -809,10 +921,12 @@ pub fn build_memory(
     header_row.addArrangedSubview(&views::spacer(mtm));
     header_row.addArrangedSubview(&updated);
     header_row.addArrangedSubview(&refresh);
+    views::set_identifier(&header_row, HEADER_BREAKDOWN);
     page.addArrangedSubview(&header_row);
     page.setCustomSpacing_afterView(6.0, &header_row);
 
     let (breakdown, breakdown_stack) = views::card(mtm);
+    views::set_identifier(&breakdown, CARD_BREAKDOWN);
     let mut sub_bars = Vec::new();
     let mut sub_values = Vec::new();
     for (index, row) in memory.subsystems.iter().enumerate() {
@@ -862,6 +976,7 @@ pub fn build_memory(
 
     // Footer ------------------------------------------------------------------------------------
     let ledger = views::budget_ledger(mtm);
+    views::set_identifier(&ledger.view, CARD_LEDGER);
     views::add_full(&page, &ledger.view);
     page.setCustomSpacing_afterView(8.0, &ledger.view);
 
@@ -906,6 +1021,7 @@ pub fn build_memory(
     footer.addArrangedSubview(&footer_left);
     footer.addArrangedSubview(&views::spacer(mtm));
     footer.addArrangedSubview(&park);
+    views::set_identifier(&footer, CARD_FOOTER);
     views::add_full(&page, &footer);
 
     let active_ledger = memory
@@ -919,6 +1035,7 @@ pub fn build_memory(
         Retained::into_super(Retained::into_super(refresh.clone())),
         Retained::into_super(Retained::into_super(park_button.clone())),
     ];
+    let stack = page.clone();
     let view = page_document(mtm, &page);
     (
         view,
@@ -945,6 +1062,7 @@ pub fn build_memory(
             ledger_labels: ledger.labels,
             ledger_active: Cell::new(active_ledger),
             ledger_dark: Cell::new(theme::is_dark()),
+            stack,
             focus_chain,
         },
     )

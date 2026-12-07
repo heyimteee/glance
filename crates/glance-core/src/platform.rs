@@ -4,12 +4,12 @@ use std::time::Duration;
 use rune_core::machine::Attempt;
 
 use crate::battery::BatterySnapshot;
-use crate::calendar::{CalendarAuthStatus, CalendarWeekSnapshot};
+use crate::calendar::{CalendarAuthStatus, CalendarWeekRequest, CalendarWeekSnapshot};
 use crate::config::AppConfig;
 use crate::display::{DisplayFullscreenState, DisplayGeometry, Rect};
 use crate::drop::DropZone;
 use crate::machine::NotchTab;
-use crate::media::{DecodedArtwork, MediaCommand, MediaProvider, MediaTrack};
+use crate::media::{DecodedArtwork, MediaCommand, MediaIdentity, MediaProvider, MediaTrack};
 use crate::media_adapter::MediaHelperInfo;
 use crate::share::{ShareAnchor, ShareFileSpec, ShareTarget};
 use crate::shelf::{ShelfEntry, ThumbnailImage};
@@ -65,7 +65,10 @@ pub enum TrayAction {
 }
 
 /// Destination tab when opening Glance's Settings window.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum SettingsTab {
     #[default]
     General,
@@ -277,8 +280,15 @@ pub enum PlatformEvent {
     MediaPlaybackCleared,
     /// One media provider's session ended while other sources may remain active.
     MediaSourceCleared { provider: MediaProvider },
-    /// Off-thread bounded artwork decode finished for the current track.
-    MediaArtworkUpdated(DecodedArtwork),
+    /// Off-thread bounded artwork decode finished for the track it was decoded for.
+    ///
+    /// `owner` is the track identity captured with the decode request. The core attaches the
+    /// cover only while that identity is still the selected track, so a slow cover for the
+    /// previous song can never be shown on the next one.
+    MediaArtworkUpdated {
+        owner: MediaIdentity,
+        artwork: DecodedArtwork,
+    },
     /// Lazy Browser & System Media helper lifecycle/status changed.
     MediaHelperStatusChanged(MediaHelperInfo),
     /// User triggered a playback transport control or seek scrubber interaction.
@@ -366,7 +376,10 @@ pub enum PlatformCommand {
     /// Prompt the user for macOS EventKit Calendar & Reminders full access.
     RequestCalendarAccess,
     /// Query one week of events & due reminders off the main thread.
-    RefreshCalendar { week_offset_weeks: i32 },
+    ///
+    /// Refreshes of a displayed navigated week carry its absolute start, so a midnight or
+    /// week boundary cannot silently change which calendar week is queried.
+    RefreshCalendar { week: CalendarWeekRequest },
     /// Re-read TCC authorization without instantiating or touching an `EKEventStore`.
     ///
     /// Emitted when the notch expands (or a store change is observed) while access is not
@@ -379,6 +392,10 @@ pub enum PlatformCommand {
     /// Atomically persist staged shelf files and text to
     /// `~/Library/Application Support/Glance/shelf.json`.
     SaveShelf(Vec<ShelfEntry>),
+    /// Re-check staged entries that are currently offline. The adapter answers through
+    /// [`PlatformEvent::ShelfItemPrepared`] for a reachable file (clears the badge) or
+    /// [`PlatformEvent::ShelfItemInvalidated`] when the file is genuinely gone.
+    RevalidateShelfItems(Vec<ShelfEntry>),
     /// Read the general pasteboard for a Shelf paste: file URLs first (bounded to
     /// [`crate::shelf::SHELF_MAX_ITEMS`]), then plain UTF-8 text (bounded to
     /// [`crate::shelf::SHELF_TEXT_MAX_BYTES`]). The adapter answers with
@@ -434,9 +451,9 @@ pub enum PlatformCommand {
     SetUniversalMediaRemote { enabled: bool },
     /// Probe the current system now-playing item (notch opened/woke) without waiting for audio.
     ProbeMediaNowPlaying,
-    /// Low-volume hover-wake diagnostic, never shown to the user. The app appends one line per
-    /// arm, disarm or suppression to `Logs/hover.log` in its data root so a real user's hover
-    /// failure leaves evidence behind.
+    /// Low-volume hover-wake diagnostic, never shown to the user. The app writes one
+    /// `hover.decision` event per arm, disarm or suppression to the structured log
+    /// (`Logs/Glance.log`) so a real user's hover failure leaves evidence behind.
     HoverTrace {
         /// Stable source token: `"pointer"`, `"armed"`, `"synthetic"`, `"settings"`,
         /// `"prewarm"` or `"monitor"`.
@@ -720,6 +737,7 @@ impl PlatformBridge for FakePlatform {
             | PlatformCommand::ShutdownCalendar
             | PlatformCommand::PrepareShelfItem { .. }
             | PlatformCommand::RequestShelfThumbnail { .. }
+            | PlatformCommand::RevalidateShelfItems(_)
             | PlatformCommand::RevealShelfItem { .. }
             | PlatformCommand::ShareItems { .. }
             | PlatformCommand::CancelShare { .. }

@@ -31,14 +31,17 @@ pub const DEEP_DORMANT_SECS_MAX: u64 = 300;
 /// Preset Deep Dormant quiet-window stops exposed in Settings.
 pub const DEEP_DORMANT_PRESETS_SECS: &[u64] = &[15, 30, 60, 120, 300];
 
-/// Whether a Settings open activates Glance.
+/// How a user-initiated Settings open treats focus.
 ///
-/// Settings is a normal native window: the default open activates Glance and restores the app
-/// the user came from on close. Background/gate opens (`#48` builds the gate) only show the
-/// window, never activate, and therefore start no focus session.
+/// The shipped non-activating panel keeps the user's app frontmost and never restores or
+/// activates another app on close. Background/gate opens (`#48` builds the gate) only show the
+/// window and never activate; the legacy activating modes are debug/A-B experiments reached
+/// only through `GLANCE_SETTINGS_ACTIVATION_DEBUG`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsOpenMode {
-    /// Native focus: activate on open, restore the previous app on close.
+    /// User-initiated open: key the panel. The shipped non-activating panel keeps the user's
+    /// app frontmost; only the debug activation modes activate Glance, and closing never
+    /// restores another app.
     Focused,
     /// Background/gate: `show()` only; no activation, key request, or focus capture.
     Background,
@@ -108,7 +111,7 @@ pub fn unaccounted_delta_text(kb: i64, narrow: bool) -> String {
 }
 
 /// Displayed application version; the release bump and this label move together.
-pub const APP_VERSION_LABEL: &str = "1.3.3";
+pub const APP_VERSION_LABEL: &str = "1.3.4";
 
 /// Callback type for the host bridge that applies [`SettingsAction`]s.
 pub type SettingsActionSink = Arc<dyn Fn(SettingsAction) + Send + Sync>;
@@ -732,7 +735,7 @@ pub fn memory_presentation(session: &SettingsSession) -> MemoryPresentation {
     let total = telemetry.footprint_bytes.max(1);
     let gpu = telemetry.gpu_driver_bytes.min(telemetry.footprint_bytes);
     let os_runtime = telemetry.os_runtime_non_neg_bytes();
-    let health = telemetry.budget_health_for_ceiling(V1MemoryCeilings::SETTINGS_OPEN_MB);
+    let health = telemetry.budget_health_for_ceiling(V1MemoryCeilings::SETTINGS_BUDGET_MB);
     let phase = telemetry.phase;
     let ledger = [
         LedgerItem {
@@ -763,7 +766,7 @@ pub fn memory_presentation(session: &SettingsSession) -> MemoryPresentation {
         } else {
             "Settled after 2.5 s · Refresh re-samples"
         },
-        ceiling_label: format!("Ceiling ≤ {:.0} MB", V1MemoryCeilings::SETTINGS_OPEN_MB),
+        ceiling_label: format!("Budget ≤ {:.0} MB", V1MemoryCeilings::SETTINGS_BUDGET_MB),
         phase_label: format!("Notch: {}", phase_label(phase)),
         health,
         ratio: if measuring {
@@ -772,7 +775,7 @@ pub fn memory_presentation(session: &SettingsSession) -> MemoryPresentation {
             // The meter is drawn at ~one pixel per 0.3 %; a sub-0.1 % change is invisible and
             // must not redraw it (the Memory refresh compares this presentation).
             let ratio = telemetry
-                .ceiling_ratio_for(V1MemoryCeilings::SETTINGS_OPEN_MB)
+                .ceiling_ratio_for(V1MemoryCeilings::SETTINGS_BUDGET_MB)
                 .clamp(0.0, 1.0);
             (ratio * 1000.0).round() / 1000.0
         },
@@ -840,6 +843,20 @@ pub fn motion_presentation(model: &SettingsModel, reduced: bool) -> MotionPresen
         },
         reduced,
     }
+}
+
+/// Fraction of the Preview animation that has elapsed, in `[0, 1]`.
+///
+/// A missing, zero or non-finite duration is idle (`0.0`), never complete: a state reader must
+/// not mistake "no animation" for "the animation has reached its expanded pose".
+pub fn preview_progress(elapsed_secs: f64, duration_secs: f64) -> f64 {
+    if !duration_secs.is_finite() || duration_secs <= 0.0 {
+        return 0.0;
+    }
+    if !elapsed_secs.is_finite() || elapsed_secs < 0.0 {
+        return 0.0;
+    }
+    (elapsed_secs / duration_secs).clamp(0.0, 1.0)
 }
 
 /// Native Settings controller state: the pure model plus the only three one-shot timers the
@@ -975,7 +992,7 @@ impl SettingsSession {
     }
 
     pub const fn memory_budget_ceiling_mb(&self) -> f64 {
-        V1MemoryCeilings::SETTINGS_OPEN_MB
+        V1MemoryCeilings::SETTINGS_BUDGET_MB
     }
 
     pub fn memory_budget_ratio(&self) -> f64 {

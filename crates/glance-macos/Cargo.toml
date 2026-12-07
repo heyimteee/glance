@@ -6,6 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 description = "Thin macOS FFI adapters implementing Glance's PlatformBridge seam."
 
+[features]
+default = []
+# Typed harness snapshot/act support for the Settings surface (ADR 0010). Dev/test builds only.
+harness = ["glance-core/harness"]
+
 [dependencies]
 glance-core = { path = "../glance-core" }
 procwatch = { workspace = true }
@@ -144,6 +149,7 @@ objc2-foundation = { workspace = true, features = [
     "NSDictionary",
     "NSDistributedNotificationCenter",
     "NSError",
+    "NSFileManager",
     "NSGeometry",
     "NSIndexSet",
     "NSNotification",
@@ -192,6 +198,7 @@ workspace = true
 
 [dev-dependencies]
 image = { workspace = true }
+serde_json = { workspace = true }
 
 [[test]]
 name = "display_live"

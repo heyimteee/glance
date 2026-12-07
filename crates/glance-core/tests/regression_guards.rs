@@ -978,7 +978,8 @@ fn reg_144_failed_or_panicking_build_tears_down_and_closes() {
     );
 }
 
-/// Reopening Settings must keep a size the user chose; only the first show pins the design size.
+/// Reopening Settings must keep a size the user chose; the designed size is pinned only while a
+/// fresh window builds its initial pane, never on show or reopen.
 // REG-145: see docs/regressions.md
 #[test]
 fn reg_145_reopen_never_resets_a_user_resized_settings_window() {
@@ -989,9 +990,8 @@ fn reg_145_reopen_never_resets_a_user_resized_settings_window() {
         .and_then(|tail| tail.split("fn reopen(").next())
         .expect("show body");
     assert!(
-        show.contains("if !self.ivars().first_show.get()")
-            && show.contains("window.setContentSize(NSSize::new(WINDOW_MIN_W, WINDOW_MIN_H))"),
-        "show must pin the designed size only on the first show: {show}"
+        !show.contains("setContentSize"),
+        "show must not resize the window: {show}"
     );
     let reopen = window
         .split("fn reopen(")
@@ -1001,6 +1001,15 @@ fn reg_145_reopen_never_resets_a_user_resized_settings_window() {
     assert!(
         !reopen.contains("setContentSize") && !reopen.contains("setFrame"),
         "reopen must not resize the window: {reopen}"
+    );
+    let initial = window
+        .split("fn build_initial_pane(")
+        .nth(1)
+        .and_then(|tail| tail.split("fn build_order_front(").next())
+        .expect("build_initial_pane body");
+    assert!(
+        initial.contains("window.setContentSize(NSSize::new(WINDOW_MIN_W, WINDOW_DEFAULT_H))"),
+        "a fresh window must pin the designed size before its initial pane is built: {initial}"
     );
 }
 
@@ -1032,20 +1041,19 @@ fn reg_146_target1_measures_from_the_user_request() {
 // REG-147: see docs/regressions.md
 #[test]
 fn reg_147_media_first_switch_ceiling_is_the_documented_accepted_exception() {
-    let app = read("crates/glance-app/src/main.rs");
-    assert!(
-        app.contains("USER-ACCEPTED EXCEPTION")
-            && app.contains("user accepted 17 ms / 1 dropped frame"),
-        "the gate comment must cite the accepted Media first-switch exception"
-    );
-    assert!(
-        app.contains("(10u64, 17u64, 1u64)"),
+    use glance_core::ceilings::COMMITTED;
+    assert_eq!(
+        COMMITTED.settings_first_switch_ms, 17,
         "the accepted Media first-switch ceiling must not change"
     );
-    assert!(
-        app.contains("target2_media_first_switch"),
-        "the accepted exception must be logged as evidence"
-    );
+    assert_eq!(COMMITTED.settings_first_switch_drops, 1);
+    const {
+        assert!(
+            COMMITTED.settings_first_switch_ms > COMMITTED.standard_switch_ms
+                && COMMITTED.settings_first_switch_drops > COMMITTED.standard_switch_drops,
+            "the accepted exception must stay a real exception, not the standard budget"
+        );
+    }
     let ledger = read("docs/regressions.md");
     assert!(
         ledger.contains("REG-147") && ledger.contains("user-accepted"),
@@ -1138,39 +1146,285 @@ fn reg_152_bundle_defaults_to_dev_and_production_needs_an_explicit_flag() {
     );
 }
 
-/// Hover logging must not perform synchronous file I/O on the main thread.
-// REG-153: see docs/regressions.md
-#[test]
-fn reg_153_hover_log_writes_off_the_main_thread_with_a_bounded_queue() {
-    let source = read("crates/glance-app/src/hover_log.rs");
-    let trace = source
-        .split("pub fn trace(")
-        .nth(1)
-        .and_then(|tail| tail.split("fn writer()").next())
-        .expect("trace body");
-    assert!(
-        !trace.contains("create_dir_all")
-            && !trace.contains("OpenOptions")
-            && !trace.contains("writeln!"),
-        "trace() must not touch the filesystem: {trace}"
-    );
-    assert!(
-        source.contains("sync_channel(QUEUE_DEPTH)") && source.contains("try_send"),
-        "the writer queue must be bounded and drop on full"
-    );
-    assert!(
-        source.contains("\"glance-hover-log\".into()"),
-        "a single background writer thread owns the file"
-    );
+/// A ledger row's red-proof status. `observed red` means the cited guard was watched failing
+/// against the unfixed code, a named mutation or the documented pre-fix pattern; `unproven`
+/// means no such run is recorded. Only observed rows may be cited as release evidence.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RedProof {
+    Observed,
+    Unproven,
 }
 
-/// Release signing must use a stable identity; ad-hoc cdhash identity breaks TCC on update.
+fn is_iso_date(text: &str) -> bool {
+    if !text.is_ascii() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit())
+        && text[5..7]
+            .parse::<u8>()
+            .is_ok_and(|month| (1..=12).contains(&month))
+        && text[8..10]
+            .parse::<u8>()
+            .is_ok_and(|day| (1..=31).contains(&day))
+}
+
+fn contains_id(text: &str, id: &str) -> bool {
+    text.match_indices(id).any(|(index, _)| {
+        let before = text[..index].chars().next_back();
+        let after = text[index + id.len()..].chars().next();
+        !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '-')
+            && !after.is_some_and(|c| c.is_ascii_digit())
+    })
+}
+
+/// Length of a `REG-` id at the start of `text`: a legacy `REG-NNN`, or a ticket-derived
+/// `REG-T<issue>-<n>` (for example `REG-T102-1`). New rows use the ticket form so parallel
+/// branches never contend for "the next free number".
+fn reg_id_len(text: &str) -> Option<usize> {
+    let rest = text.strip_prefix("REG-")?;
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3
+        && bytes[..3].iter().all(u8::is_ascii_digit)
+        && bytes.get(3).is_none_or(|byte| !byte.is_ascii_digit())
+    {
+        return Some(7);
+    }
+    if bytes.first() != Some(&b'T') {
+        return None;
+    }
+    let mut index = 1;
+    while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+        index += 1;
+    }
+    if index == 1 || bytes.get(index) != Some(&b'-') {
+        return None;
+    }
+    index += 1;
+    let sequence = index;
+    while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+        index += 1;
+    }
+    (index > sequence).then_some(4 + index)
+}
+
+fn is_reg_id(id: &str) -> bool {
+    reg_id_len(id) == Some(id.len())
+}
+
+/// Every well-formed REG id in a piece of source or prose.
+fn reg_ids_in(text: &str) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    let mut rest = text;
+    while let Some(index) = rest.find("REG-") {
+        if index > 0
+            && rest[..index]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+        {
+            rest = &rest[index + 1..];
+            continue;
+        }
+        if let Some(length) = reg_id_len(&rest[index..]) {
+            ids.insert(rest[index..index + length].to_string());
+        }
+        rest = &rest[index + 1..];
+    }
+    ids
+}
+
+/// The `reg_` test-name spelling of an id: `REG-194` -> `194`, `REG-T102-1` -> `t102_1`.
+fn reg_test_key(id: &str) -> String {
+    id.strip_prefix("REG-")
+        .unwrap_or(id)
+        .to_ascii_lowercase()
+        .replace('-', "_")
+}
+
+/// Canonical id order: legacy `REG-NNN` numerically, then `REG-T<issue>-<n>` by issue number
+/// and then sequence. Different tickets therefore insert at different positions instead of
+/// appending at EOF and colliding.
+fn reg_order_key(id: &str) -> (u8, u32, u32) {
+    let rest = id.strip_prefix("REG-").expect("validated id");
+    match rest.split_once('-') {
+        Some((ticket, sequence)) => (
+            1,
+            ticket
+                .strip_prefix('T')
+                .and_then(|ticket| ticket.parse().ok())
+                .unwrap_or(u32::MAX),
+            sequence.parse().unwrap_or(u32::MAX),
+        ),
+        None => (0, rest.parse().unwrap_or(u32::MAX), 0),
+    }
+}
+
+/// Name the neighbours the out-of-order id belongs between, so the author can move it without
+/// searching the table.
+fn position_hint(label: &str, ids: &[String], current: &str) -> String {
+    let mut rest: Vec<&String> = ids.iter().filter(|id| id.as_str() != current).collect();
+    rest.sort_by_key(|id| reg_order_key(id.as_str()));
+    let position = rest.partition_point(|id| reg_order_key(id.as_str()) < reg_order_key(current));
+    let before = position.checked_sub(1).map(|index| rest[index].as_str());
+    let after = rest.get(position).map(|id| id.as_str());
+    match (before, after) {
+        (Some(before), Some(after)) => {
+            format!("{label}: `{current}` belongs between `{before}` and `{after}`")
+        }
+        (Some(before), None) => format!("{label}: `{current}` belongs after `{before}`"),
+        (None, Some(after)) => format!("{label}: `{current}` belongs before `{after}`"),
+        (None, None) => format!("{label}: `{current}` is the only id"),
+    }
+}
+
+fn assert_canonical_order(label: &str, ids: &[String]) {
+    for pair in ids.windows(2) {
+        if reg_order_key(&pair[0]) >= reg_order_key(&pair[1]) {
+            panic!(
+                "{} (found `{}` after `{}`); order is legacy REG-NNN numerically, then \
+                 REG-T<issue>-<n> by issue then n",
+                position_hint(label, ids, &pair[1]),
+                pair[1],
+                pair[0]
+            );
+        }
+    }
+}
+
+/// Parse and validate the red-proof cell. The field must be machine-readable: the leading
+/// token is the status, an optional ISO date follows, and a parenthetical records the evidence.
+fn parse_red_proof(id: &str, cell: &str) -> RedProof {
+    if let Some(rest) = cell.strip_prefix("unproven") {
+        let evidence = rest.trim();
+        assert!(
+            evidence.starts_with('(') && evidence.ends_with(')') && evidence.len() > 2,
+            "{id}: unproven must carry the reason in parentheses, found {cell:?}"
+        );
+        return RedProof::Unproven;
+    }
+    let Some(rest) = cell.strip_prefix("observed red") else {
+        panic!(
+            "{id}: red proof must be `observed red [date] (...)` or `unproven (...)`, found {cell:?}"
+        );
+    };
+    let mut evidence = rest.trim();
+    if evidence.starts_with(|c: char| c.is_ascii_digit()) {
+        assert!(
+            evidence.is_ascii() && evidence.len() >= 10,
+            "{id}: observed-red date {evidence:?} is not YYYY-MM-DD"
+        );
+        let (date, tail) = evidence.split_at(10);
+        assert!(
+            is_iso_date(date),
+            "{id}: observed-red date {date:?} is not YYYY-MM-DD"
+        );
+        evidence = tail.trim();
+    }
+    assert!(
+        evidence.starts_with('(') && evidence.ends_with(')') && evidence.len() > 2,
+        "{id}: observed red must name the evidence in parentheses, found {cell:?}"
+    );
+    for contradiction in [
+        "not re-proven",
+        "not re-run",
+        "added with fix",
+        "no failing run recorded",
+        "not observed",
+        "confirmation only",
+    ] {
+        assert!(
+            !cell.contains(contradiction),
+            "{id}: an observed-red row cannot also say {contradiction:?}; mark it unproven"
+        );
+    }
+    RedProof::Observed
+}
+
+/// The comment and attribute lines directly attached to a function, with no blank line
+/// between them. An ID merely near a function name is not a link to that function's test.
+fn attached_block(source: &str, index: usize) -> Vec<&str> {
+    let before: Vec<&str> = source[..index].lines().collect();
+    let mut block = Vec::new();
+    let mut cursor = before.len();
+    if before.last().is_some_and(|line| line.trim().is_empty()) {
+        cursor -= 1;
+    }
+    while cursor > 0 {
+        let line = before[cursor - 1].trim();
+        if line.starts_with("#[")
+            || line.starts_with("//")
+            || line.starts_with("/*")
+            || line.starts_with('*')
+            || line == "*/"
+        {
+            block.push(line);
+            cursor -= 1;
+        } else {
+            break;
+        }
+    }
+    block
+}
+
+/// A cited test must be a real `#[test]` whose contiguous comment block carries the row's
+/// marker. A `reg_NNN_*` guard must also carry the same number as the row, so a marker cannot
+/// be moved onto an unrelated test.
+fn assert_test_link(id: &str, file: &str, test: &str, source: &str) {
+    let needle = format!("fn {test}(");
+    let index = source
+        .find(&needle)
+        .unwrap_or_else(|| panic!("{id} references missing test {file}::{test}"));
+    let block = attached_block(source, index);
+    assert!(
+        block.iter().any(|line| line.starts_with("#[test]")),
+        "{id}: {file}::{test} has no #[test] attribute in its attached block"
+    );
+    assert!(
+        block
+            .iter()
+            .any(|line| line.starts_with("//") && contains_id(line, id)),
+        "{id}: the REG marker is not attached to {file}::{test}; it must sit in the contiguous \
+         comment block immediately above the test, not merely near the function name"
+    );
+    if let Some(rest) = test.strip_prefix("reg_") {
+        let id_rest = id.strip_prefix("REG-").unwrap_or(id);
+        if id_rest.len() == 3 && id_rest.bytes().all(|byte| byte.is_ascii_digit()) {
+            assert!(
+                rest.starts_with(&format!("{id_rest}_")),
+                "{id}: cites {file}::{test} but the guard number does not match the row"
+            );
+        } else if rest.starts_with('t') {
+            let key = reg_test_key(id);
+            assert!(
+                rest.starts_with(&format!("{key}_")),
+                "{id}: cites {file}::{test} but the guard name does not match the ticket id"
+            );
+        }
+    }
+}
+
+/// The ledger is evidence, not citations: every row states its red proof, every cited test is a
+/// real `#[test]` whose attached comment block carries the row's marker, the admission snapshot
+/// prevents silent deletion, and a row only leaves through the retirement table.
+// REG-T102-1: see docs/regressions.md
 #[test]
 fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
     let ledger = read("docs/regressions.md");
     let corpus = source_corpus();
     let root = workspace_root();
+    let (active, retired) = ledger
+        .split_once("## Retired entries")
+        .expect("the ledger needs a `## Retired entries` section");
     let mut ids = BTreeSet::new();
+    let mut observed = BTreeSet::new();
+    let mut unproven = BTreeSet::new();
     let mut tiers_seen = BTreeSet::new();
     let allowed_tiers: BTreeSet<&str> = [
         "headless",
@@ -1182,15 +1436,14 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
     .into_iter()
     .collect();
     let mut refs_checked = 0usize;
-    for line in ledger.lines().filter(|line| line.starts_with("| REG-")) {
+    let mut row_order = Vec::new();
+    for line in active.lines().filter(|line| line.starts_with("| REG-")) {
         let cells: Vec<&str> = line.trim_matches('|').split('|').collect();
-        assert!(cells.len() >= 6, "malformed ledger row: {line}");
+        assert_eq!(cells.len(), 6, "malformed ledger row (six cells): {line}");
         let id = cells[0].trim();
-        assert!(
-            id.strip_prefix("REG-").is_some_and(|n| n.len() == 3),
-            "malformed id: {id}"
-        );
+        assert!(is_reg_id(id), "malformed id: {id}");
         assert!(ids.insert(id.to_string()), "duplicate ledger id: {id}");
+        row_order.push(id.to_string());
         assert!(
             corpus.contains(id),
             "{id} has no tagged test or guard outside docs/regressions.md"
@@ -1207,8 +1460,18 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
             tiers_seen.insert(tier.to_string());
         }
 
+        match parse_red_proof(id, cells[5].trim()) {
+            RedProof::Observed => {
+                observed.insert(id.to_string());
+            }
+            RedProof::Unproven => {
+                unproven.insert(id.to_string());
+            }
+        }
+
         let tests = cells[3];
         let mut last_file: Option<String> = None;
+        let mut row_refs = 0usize;
         let mut parts = tests.split('`');
         while let Some(_before) = parts.next() {
             let Some(reference) = parts.next() else {
@@ -1234,6 +1497,7 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
                 && !file.ends_with(".sh")
                 && !file.ends_with(".swift")
                 && !file.ends_with(".c")
+                && !file.ends_with(".py")
             {
                 continue;
             }
@@ -1242,31 +1506,118 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
             assert!(path.is_file(), "{id} references missing file {file}");
             let source = std::fs::read_to_string(&path).unwrap_or_default();
             if let Some(test) = test {
-                let needle = format!("fn {test}");
-                let index = source
-                    .find(&needle)
-                    .unwrap_or_else(|| panic!("{id} references missing test {file}::{test}"));
-                let line = source[..index].lines().count();
-                let lines: Vec<&str> = source.lines().collect();
-                let start = line.saturating_sub(8);
-                let window = lines[start..line].join("\n");
+                if file.ends_with(".py") {
+                    let method = test.rsplit("::").next().unwrap_or(test);
+                    assert!(
+                        method.starts_with("test_"),
+                        "{id}: {file}::{test} is not a test method"
+                    );
+                    assert!(
+                        source.contains(&format!("def {method}(")),
+                        "{id} references missing test {file}::{test}"
+                    );
+                    assert!(
+                        source.lines().any(|line| contains_id(line, id)),
+                        "{id}: {file} has no REG marker for the cited test"
+                    );
+                } else if file.ends_with(".rs") {
+                    assert_test_link(id, &file, test, &source);
+                }
+            } else if file.ends_with(".rs") {
                 assert!(
-                    window.contains(id),
-                    "{id} cites {file}::{test} but the REG marker is not attached to that test"
+                    source
+                        .lines()
+                        .any(|line| line.trim_start().starts_with("//") && contains_id(line, id)),
+                    "{id}: the whole-file reference {file} carries no REG marker; cite the tagged \
+                     test or add the marker at the guarded code"
                 );
             }
+            row_refs += 1;
             refs_checked += 1;
         }
+        assert!(
+            row_refs > 0,
+            "{id} has no concrete guard reference (a test, harness binary or gate script)"
+        );
     }
 
-    assert!(
-        ids.len() >= 106,
-        "the ledger must keep every known bug (found {})",
-        ids.len()
-    );
-    assert!(
-        refs_checked >= ids.len(),
-        "every entry needs at least one concrete test reference"
+    assert_canonical_order("docs/regressions.md rows", &row_order);
+
+    // The ledger may not shrink silently. Every id ever admitted stays in the snapshot; a row
+    // leaves only through an explicit retirement record with a date and a reason.
+    let snapshot = read("docs/regressions.ids");
+    let mut snapshot_ids = BTreeSet::new();
+    let mut snapshot_order = Vec::new();
+    for line in snapshot.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        assert!(
+            is_reg_id(line),
+            "malformed id in docs/regressions.ids: {line:?}"
+        );
+        assert!(
+            snapshot_ids.insert(line.to_string()),
+            "duplicate id in docs/regressions.ids: {line}"
+        );
+        snapshot_order.push(line.to_string());
+    }
+    assert_canonical_order("docs/regressions.ids", &snapshot_order);
+    for id in &ids {
+        assert!(
+            snapshot_ids.contains(id),
+            "{id} is missing from docs/regressions.ids; insert every new ledger id in canonical \
+             order (legacy REG-NNN numerically, then REG-T<issue>-<n> by issue then n)"
+        );
+    }
+    let mut retired_ids = BTreeSet::new();
+    let mut retired_order = Vec::new();
+    for line in retired.lines().filter(|line| line.starts_with("| REG-")) {
+        let cells: Vec<&str> = line.trim_matches('|').split('|').collect();
+        assert_eq!(
+            cells.len(),
+            3,
+            "malformed retired row (three cells): {line}"
+        );
+        let id = cells[0].trim();
+        assert!(is_reg_id(id), "malformed retired id: {id}");
+        assert!(
+            retired_ids.insert(id.to_string()),
+            "duplicate retired id: {id}"
+        );
+        retired_order.push(id.to_string());
+        assert!(
+            is_iso_date(cells[1].trim()),
+            "{id}: retirement date {:?} is not YYYY-MM-DD",
+            cells[1].trim()
+        );
+        assert!(
+            !cells[2].trim().is_empty(),
+            "{id}: retirement needs a reason"
+        );
+    }
+    assert_canonical_order("docs/regressions.md retired rows", &retired_order);
+    for id in &retired_ids {
+        assert!(!ids.contains(id), "{id} is both active and retired");
+        assert!(
+            snapshot_ids.contains(id),
+            "retired {id} must stay in docs/regressions.ids"
+        );
+    }
+    for id in &snapshot_ids {
+        assert!(
+            ids.contains(id) || retired_ids.contains(id),
+            "{id} was admitted to the ledger but is neither active nor retired; restore the row \
+             or add it to the Retired entries table with a date and reason"
+        );
+    }
+
+    println!(
+        "ledger: {} entries, {} observed red, {} unproven; unproven: {}",
+        ids.len(),
+        observed.len(),
+        unproven.len(),
+        unproven.iter().cloned().collect::<Vec<_>>().join(", ")
     );
 
     // Every tier used by the ledger must be exercised by executable release-gate code. The
@@ -1297,64 +1648,140 @@ fn reg_000_every_ledger_entry_has_a_resolvable_tagged_test() {
         active_line(&gate, "vsession-away-bundle.sh"),
         "release gate must invoke the away bundle for visible/real-cursor"
     );
+    assert!(
+        refs_checked >= ids.len(),
+        "every entry needs at least one concrete test reference"
+    );
 
     // Orphan markers: a REG id in source that the ledger dropped.
-    let mut marker_ids = BTreeSet::new();
-    let mut rest = corpus.as_str();
-    while let Some(index) = rest.find("REG-") {
-        let tail = &rest[index..];
-        if let Some(candidate) = tail.get(0..7)
-            && candidate
-                .strip_prefix("REG-")
-                .is_some_and(|n| n.len() == 3 && n.chars().all(|c| c.is_ascii_digit()))
-        {
-            marker_ids.insert(candidate.to_string());
-        }
-        rest = &tail[1..];
-    }
-    let orphans: Vec<_> = marker_ids.difference(&ids).cloned().collect();
+    let marker_ids = reg_ids_in(&corpus);
+    let known: BTreeSet<String> = ids.union(&retired_ids).cloned().collect();
+    let orphans: Vec<_> = marker_ids.difference(&known).cloned().collect();
     assert!(
         orphans.is_empty(),
         "source markers without a ledger entry: {orphans:?}"
     );
 }
 
+/// New rows use a ticket-derived id so two branches never contend for "the next free number".
+/// The parser keeps every legacy `REG-NNN` id and accepts `REG-T<issue>-<n>`, while rejecting
+/// malformed or ambiguous forms.
+#[test]
+fn ticket_ids_are_collision_free_and_legacy_ids_stay_valid() {
+    assert!(is_reg_id("REG-001"));
+    assert!(is_reg_id("REG-194"));
+    assert!(is_reg_id("REG-T102-1"));
+    let second_ticket = format!("REG-T{}-{}", 143, 12);
+    assert!(is_reg_id(&second_ticket));
+    assert!(!is_reg_id("REG-12"));
+    assert!(!is_reg_id("REG-1000"));
+    assert!(!is_reg_id("REG-abc"));
+    assert!(!is_reg_id("REG-T102"));
+    assert!(!is_reg_id("REG-T102-"));
+    assert!(!is_reg_id("REG-T-1"));
+    assert!(!is_reg_id("REG-T102-1x"));
+    assert!(!is_reg_id("REG-102-1"));
+
+    let found = reg_ids_in("see REG-T102-1 and REG-194, not REG-T102-");
+    assert!(found.contains("REG-T102-1"));
+    assert!(found.contains("REG-194"));
+    assert!(!found.contains("REG-T102"));
+
+    assert_eq!(reg_test_key("REG-194"), "194");
+    assert_eq!(reg_test_key("REG-T102-1"), "t102_1");
+
+    assert!(reg_order_key("REG-196") < reg_order_key("REG-197"));
+    assert!(reg_order_key("REG-197") < reg_order_key("REG-T102-1"));
+    let next_on_ticket = format!("REG-T{}-{}", 102, 2);
+    assert!(reg_order_key("REG-T102-1") < reg_order_key(&next_on_ticket));
+    let another_ticket = format!("REG-T{}-{}", 143, 1);
+    assert!(reg_order_key(&next_on_ticket) < reg_order_key(&another_ticket));
+
+    let ticket_named =
+        "// REG-T102-1: see docs/regressions.md\n#[test]\nfn reg_t102_1_ledger_is_honest() {}\n";
+    assert_test_link(
+        "REG-T102-1",
+        "tests/example.rs",
+        "reg_t102_1_ledger_is_honest",
+        ticket_named,
+    );
+    // A ticket row may cite an older guard by its legacy name; the attached marker is the link.
+    let legacy_named =
+        "// REG-T102-1: see docs/regressions.md\n#[test]\nfn reg_000_existing_guard() {}\n";
+    assert_test_link(
+        "REG-T102-1",
+        "tests/example.rs",
+        "reg_000_existing_guard",
+        legacy_named,
+    );
+}
+
+/// The audit found 43 of 48 guards asserting on source text. Every source-reading `reg_*`
+/// guard is inventoried in `docs/regression-guards-pending.md` with either a behavioural
+/// replacement and a follow-up ticket, or the structural decision it encodes. This test keeps
+/// that inventory complete so a new string guard cannot slip in unaccounted for.
+#[test]
+fn source_text_guards_are_listed_for_later_replacement() {
+    let guards = read("crates/glance-core/tests/regression_guards.rs");
+    let inventory = read("docs/regression-guards-pending.md");
+    let mut source_guards = BTreeSet::new();
+    for part in guards.split("#[test]").skip(1) {
+        let Some(rest) = part.split_once("fn reg_") else {
+            continue;
+        };
+        let name = format!("reg_{}", rest.1.split('(').next().unwrap_or(""));
+        let body = part.split("\n#[test]").next().unwrap_or(part);
+        if body.contains("read(")
+            || body.contains("source_corpus()")
+            || body.contains("activation_files()")
+            || body.contains("wait_loop_polls_hidle(")
+        {
+            assert!(
+                inventory.contains(&format!("`{name}`")),
+                "{name} reads repository source but is missing from \
+                 docs/regression-guards-pending.md; list it with a disposition"
+            );
+            source_guards.insert(name);
+        }
+    }
+    for name in inventory
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .filter(|token| token.starts_with("reg_") && !token.contains('*'))
+    {
+        assert!(
+            guards.contains(&format!("fn {name}(")),
+            "docs/regression-guards-pending.md names a guard that no longer exists: {name}"
+        );
+        assert!(
+            source_guards.contains(name),
+            "{name} is listed as a source guard but no longer reads source; update the inventory"
+        );
+    }
+}
+
 /// The user-approved Media first-switch and Preview dropped-frame ceilings must not be
-/// loosened. A new user decision must update this guard and the ledger together.
+/// loosened. A new user decision must update ADR 0006, `release.toml` and this guard together.
 // REG-179: see docs/regressions.md
 #[test]
 fn reg_179_switch_and_preview_ceilings_stay_user_approved() {
-    let app = read("crates/glance-app/src/main.rs");
+    use glance_core::ceilings::COMMITTED;
     assert_eq!(
-        app.matches("(10u64, 17u64, 1u64)").count(),
-        2,
-        "Media first-switch ceilings must stay 10/17/1 in both the click and verdict paths"
+        COMMITTED.settings_first_switch_ms, 17,
+        "Media first-switch ceiling was loosened without a user decision"
     );
-    assert!(
-        !app.contains("(10u64, 17u64, 2u64)"),
-        "Media dropped-frame ceiling was loosened to 2 without a user decision"
+    assert_eq!(
+        COMMITTED.settings_first_switch_drops, 1,
+        "Media first-switch dropped-frame ceiling was loosened without a user decision"
     );
-    assert!(
-        app.contains("ceiling_ms=18 ceiling_gaps=3") && app.contains("ceilings=18/3"),
-        "Preview ceiling must stay 18 ms / 3 dropped frames"
-    );
-    assert!(
-        app.contains("toggle_visible > 18"),
+    assert_eq!(
+        COMMITTED.settings_preview_ms, 18,
         "Preview visible ceiling was loosened above 18 ms"
     );
-    assert!(
-        app.contains("toggle_stats.frame_gaps > 3"),
-        "Preview dropped-frame check was loosened above 3"
-    );
-    assert!(
-        !app.contains("ceiling_gaps=4"),
-        "Preview dropped-frame ceiling was loosened to 4 without a user decision"
-    );
-    assert!(
-        app.contains("USER-ACCEPTED EXCEPTION")
-            && app.contains("user accepted 17 ms / 1 dropped frame")
-            && app.contains("target2_media_first_switch"),
-        "the user-accepted Media exception and its evidence log must stay documented"
+    assert_eq!(
+        COMMITTED.settings_preview_drops, 3,
+        "Preview dropped-frame ceiling was loosened above 3"
     );
     let ledger = read("docs/regressions.md");
     assert!(
@@ -1426,14 +1853,17 @@ fn reg_181_real_gate_aborts_restore_before_exit() {
 }
 
 /// A final release needs a matching one-time real-cursor calibration; missing or stale
-/// macOS-build/tool-hash records fail closed with "calibration required".
+/// environment/tool-binary records fail closed with "calibration required".
 // REG-182: see docs/regressions.md
 #[test]
 fn reg_182_final_requires_matching_calibration() {
     let gate = read("scripts/verify-release-gate.sh");
+    let verifier = read("scripts/check-release.sh");
     assert!(
-        gate.contains("vsession-calibration.py") && gate.contains("calibration required"),
-        "final must call the calibration check and fail with calibration required"
+        gate.contains("check-release.sh")
+            && gate.contains("calibration required")
+            && verifier.contains("vsession-calibration.py"),
+        "final must verify the record and fail with calibration required"
     );
     assert!(
         gate.contains("--hidden") && gate.contains("HIDDEN=1"),
@@ -1442,16 +1872,18 @@ fn reg_182_final_requires_matching_calibration() {
     let calibration = read("scripts/vsession-calibration.py");
     assert!(
         calibration.contains("macos_build")
-            && calibration.contains("tool_hash")
+            && calibration.contains("TOOL_BINARIES")
+            && calibration.contains("hardware")
+            && calibration.contains("protocol")
             && calibration.contains("no record")
             && calibration.contains("run-dir"),
-        "the calibration record must bind macOS build, tool hash and this run's evidence"
+        "the calibration record must bind macOS build, hardware, display, tool binaries and protocol"
     );
     assert!(
         workspace_root()
             .join("tools/vsession/tests/test_calibration.py")
             .is_file(),
-        "the stale build/hash record logic needs its headless test"
+        "the stale environment/tool-binary record logic needs its headless test"
     );
 }
 
@@ -1525,7 +1957,7 @@ fn reg_185_calibration_is_evidence_bound() {
             && calibration.contains("executable_sha256")
             && calibration.contains("apply_ab")
             && calibration.contains("failed evidence"),
-        "write/check must hash and parse evidence and bind the app code hash"
+        "write/check must hash and parse evidence and keep the app code hash as provenance"
     );
     assert!(
         !calibration.contains("calibration = {key: True"),
@@ -1565,14 +1997,16 @@ fn reg_186_load_is_inconclusive_not_pass() {
 }
 
 /// Hidden memory is evidence only; final certification requires the visible memory result from
-/// the calibration record for the same app build.
+/// the calibration record.
 // REG-187: see docs/regressions.md
 #[test]
 fn reg_187_hidden_memory_deferred_to_visible() {
     let gate = read("scripts/verify-release-gate.sh");
+    let verifier = read("scripts/check-release.sh");
     assert!(
-        gate.contains("GATE_MEMORY deferred=visible") && gate.contains("--app-code-sha256"),
-        "hidden memory must be deferred and bound to the visible calibration app"
+        gate.contains("GATE_MEMORY deferred=visible")
+            && verifier.contains("vsession-calibration.py"),
+        "hidden memory must be deferred to the visible calibration record"
     );
     let calibration = read("scripts/vsession-calibration.py");
     assert!(

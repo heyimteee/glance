@@ -34,11 +34,11 @@ visible_hits() {  # how many sample points over the test app's windows does Wind
 }
 ./vdrive move $PID 900 600 1 >/dev/null
 ./vdrive move $PID 900 8 20 >/dev/null; sleep 1.5
-check "hover expands notch" "tail -3 $D/Logs/hover.log | grep -q 'decision=disarm reason=expanded\|already-hovered'"
+check "hover expands notch" "grep 'code=hover.decision' $D/Logs/Glance.log | tail -3 | grep -q 'decision=disarm reason=expanded\|already-hovered'"
 check "expanded notch unroutable" "[[ \$(visible_hits) == 0 ]]"
 check "expanded notch drawn below wallpaper" "below_wallpaper"
 ./vdrive click $PID 1146 26 10 >/dev/null; sleep 3
-check "gear opened Settings" "tail -3 $D/Logs/hover.log | grep -q settings-open"
+check "gear opened Settings" "grep 'code=hover.decision' $D/Logs/Glance.log | tail -3 | grep -q settings-open"
 check "Settings unroutable" "[[ \$(visible_hits) == 0 ]]"
 check "Settings drawn below wallpaper" "below_wallpaper"
 L=$(./axprobe hit $PID auto-switch | grep AXPROBE_TARGET); TX=$(echo $L | sed -E 's/.*\[([0-9]+),([0-9]+) ([0-9]+)x([0-9]+)\].*/\1/'); TY=$(echo $L | sed -E 's/.*\[([0-9]+),([0-9]+) .*/\2/')
@@ -55,6 +55,6 @@ check "hidden Settings captured" "grep 'VP capture' $D/vp.log | grep -v FAILED |
 ./vdrive key $PID 53 >/dev/null; sleep 1.5
 check "Esc closed Settings" "! ./winlist $PID | grep -q 'w=720 h=500'"
 ./vdrive move $PID 900 600 20 >/dev/null; sleep 1; ./vdrive move $PID 900 8 20 >/dev/null; sleep 1.5
-check "hover works again after Esc" "tail -4 $D/Logs/hover.log | grep -q 'reason=expanded\|already-hovered'"
+check "hover works again after Esc" "grep 'code=hover.decision' $D/Logs/Glance.log | tail -4 | grep -q 'reason=expanded\|already-hovered'"
 ./vdrive move $PID 900 600 20 >/dev/null; sleep 1
 print "HIDDEN-FLOW pass=$pass fail=$fail"

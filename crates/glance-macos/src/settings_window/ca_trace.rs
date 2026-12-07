@@ -130,12 +130,24 @@ pub fn report(root: &NSView, tag: &str) -> String {
             agg.views, agg.layers, agg.contents, agg.backgrounds, agg.masked, agg.async_layers
         ));
     }
-    super::session_log::log(&format!("ca report {tag} draws={}", draws_summary()));
+    glance_core::diag::event(glance_core::diag::Level::Debug, "settings.ca")
+        .field("tag", tag)
+        .field("kind", "draws")
+        .field("value", draws_summary())
+        .emit();
     for line in &lines {
-        super::session_log::log(&format!("ca tree {tag}{line}"));
+        glance_core::diag::event(glance_core::diag::Level::Debug, "settings.ca")
+            .field("tag", tag)
+            .field("kind", "tree")
+            .field("value", line)
+            .emit();
     }
     for line in &classes {
-        super::session_log::log(&format!("ca class {tag} {line}"));
+        glance_core::diag::event(glance_core::diag::Level::Debug, "settings.ca")
+            .field("tag", tag)
+            .field("kind", "class")
+            .field("value", line)
+            .emit();
     }
     format!("classes={} draws={}", classes.join(";"), draws_summary())
 }

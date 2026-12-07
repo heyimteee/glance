@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use glance_core::drop::{DropState, DropZone};
 use glance_core::drop_payload::{
     DropCache, DropCacheLimits, DropCacheRetention, DropPayloadError, DropPayloadKind, ImageFormat,
-    classify_payload_types, looks_like_screenshot, probe_image,
+    PayloadTrash, TrashError, classify_payload_types, looks_like_screenshot, probe_image,
 };
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -37,6 +37,17 @@ impl TempDir {
 impl Drop for TempDir {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.0).ok();
+    }
+}
+
+/// Test-only Trash: moves a payload into a fake Trash directory.
+struct TestTrash(PathBuf);
+
+impl PayloadTrash for TestTrash {
+    fn trash(&self, path: &Path, friendly_name: &str) -> Result<(), TrashError> {
+        fs::create_dir_all(&self.0).expect("create fake Trash");
+        fs::rename(path, self.0.join(friendly_name))
+            .map_err(|err| TrashError::new("test", err.to_string()))
     }
 }
 
@@ -278,7 +289,11 @@ fn transient_cache_entries_are_released_while_retained_entries_follow_the_shelf(
     assert!(!shared.exists());
     assert!(staged.exists() && other.exists());
 
-    cache.retain_only(std::slice::from_ref(&staged));
+    cache.retain_only_except(
+        std::slice::from_ref(&staged),
+        &[],
+        &TestTrash(tmp.path().join("Trash")),
+    );
     assert!(staged.exists(), "a referenced shelf path must be kept");
     assert!(
         !other.exists(),
@@ -471,7 +486,7 @@ mod machine {
 }
 
 #[test]
-fn cache_sweep_removes_interrupted_pending_dirs_and_bounds_old_files() {
+fn cache_sweep_removes_interrupted_pending_dirs_and_keeps_unmanaged_old_files() {
     let tmp = TempDir::new("sweep");
     let root = tmp.path();
     fs::create_dir_all(root.join(".pending-123-0")).expect("pending dir");
@@ -499,13 +514,13 @@ fn cache_sweep_removes_interrupted_pending_dirs_and_bounds_old_files() {
     );
     assert_eq!(
         cache.len(),
-        1,
-        "old files beyond the entry bound are removed"
+        3,
+        "the lazy scan adopts old files without deleting them",
     );
     assert_eq!(
         fs::read_dir(root).expect("root").count(),
-        1,
-        "only the bounded old cache file remains"
+        3,
+        "no pre-session payload is unlinked by the sweep"
     );
 }
 
@@ -673,7 +688,7 @@ fn a_pasted_image_promotes_an_airdrop_copy_and_cleanup_leaves_user_files_alone()
     assert!(pasted.exists());
 
     // Removing the Shelf entry cleans up Glance's cached copy only.
-    cache.retain_only(&[]);
+    cache.retain_only_except(&[], &[], &TestTrash(tmp.path().join("Trash")));
     assert!(
         !pasted.exists(),
         "the unreferenced cache copy must be removed"

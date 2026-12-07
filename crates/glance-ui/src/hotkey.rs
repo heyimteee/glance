@@ -61,7 +61,12 @@ impl ShelfPasteShortcutBackend for RuneShelfPasteShortcut {
 
     fn unregister(&mut self, token: ShortcutId) {
         if let Err(error) = self.app.unregister_shortcut(token) {
-            eprintln!("glance: failed to release the Shelf paste shortcut: {error}");
+            glance_core::diag::event(
+                glance_core::diag::Level::Warn,
+                "shelf.paste_shortcut_release_failed",
+            )
+            .field("error", error)
+            .emit();
         }
     }
 }

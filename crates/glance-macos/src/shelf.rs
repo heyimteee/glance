@@ -14,6 +14,7 @@
 mod imp {
     use std::ffi::c_void;
     use std::fs;
+    use std::io;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread::{self, JoinHandle};
@@ -21,9 +22,9 @@ mod imp {
     use block2::RcBlock;
     use glance_core::platform::PlatformEvent;
     use glance_core::shelf::{
-        BookmarkValidation, ShelfEntry, ShelfFile, ShelfStore, THUMBNAIL_MAX_DIMENSION,
-        ThumbnailImage, clamped_thumbnail_dimensions, decode_base64, encode_base64, normalize_path,
-        unpremultiply_rgba_in_place,
+        BookmarkValidation, ShelfEntry, ShelfFile, ShelfPathAvailability, ShelfStore,
+        THUMBNAIL_MAX_DIMENSION, ThumbnailImage, clamped_thumbnail_dimensions, classify_shelf_path,
+        decode_base64, encode_base64, normalize_path, unpremultiply_rgba_in_place,
     };
     use objc2::rc::Retained;
     use objc2::runtime::Bool;
@@ -184,13 +185,15 @@ mod imp {
     }
 
     /// Validates one persisted [`ShelfFile`] on startup using macOS security-scoped bookmark
-    /// resolution, refreshing stale bookmarks and pruning deleted or unresolvable files.
+    /// resolution, refreshing stale bookmarks, pruning deleted files, and keeping an entry whose
+    /// volume is merely unmounted or unreadable as `Offline`.
     pub fn validate_shelf_item(item: &ShelfFile) -> BookmarkValidation {
         if let Some(bytes) = item.bookmark_bytes()
             && let Ok(resolved) = resolve_security_scoped_bookmark(&bytes)
         {
-            let Ok(meta) = fs::metadata(&resolved.path) else {
-                return BookmarkValidation::Invalid;
+            let meta = match fs::metadata(&resolved.path) {
+                Ok(meta) => meta,
+                Err(err) => return unavailable_validation(&resolved.path, &err),
             };
             let is_dir = meta.is_dir();
             let file_size = if is_dir { 0 } else { meta.len() };
@@ -211,12 +214,27 @@ mod imp {
             };
         }
 
-        // No bookmark or bookmark failed to resolve: check direct path as fallback.
-        let Ok(meta) = fs::metadata(&item.path) else {
-            return BookmarkValidation::Invalid;
+        // No bookmark or bookmark failed to resolve: check the direct path as fallback.
+        let meta = match fs::metadata(&item.path) {
+            Ok(meta) => meta,
+            Err(err) => return unavailable_validation(&item.path, &err),
         };
-        let resolved_path =
-            fs::canonicalize(&item.path).unwrap_or_else(|_| normalize_path(&item.path));
+        live_or_refreshed(&item.path, &meta)
+    }
+
+    /// Classifies a failed `stat` without turning an absent volume into a deletion.
+    fn unavailable_validation(path: &Path, err: &io::Error) -> BookmarkValidation {
+        match classify_shelf_path(path, err) {
+            ShelfPathAvailability::Missing => BookmarkValidation::Invalid,
+            ShelfPathAvailability::Live | ShelfPathAvailability::Offline => {
+                BookmarkValidation::Offline
+            }
+        }
+    }
+
+    /// Builds `Valid`/`Refreshed` for a reachable direct path, matching the fallback policy.
+    fn live_or_refreshed(path: &Path, meta: &fs::Metadata) -> BookmarkValidation {
+        let resolved_path = fs::canonicalize(path).unwrap_or_else(|_| normalize_path(path));
         let is_dir = meta.is_dir();
         let file_size = if is_dir { 0 } else { meta.len() };
         if let Ok(fresh) = create_security_scoped_bookmark(&resolved_path) {
@@ -233,18 +251,6 @@ mod imp {
                 is_dir,
             }
         }
-    }
-
-    /// Loads `shelf.json`, validates/refreshes all macOS security-scoped bookmarks, prunes
-    /// deleted files, and atomically rewrites `shelf.json` if anything changed.
-    pub fn load_and_validate_shelf_store(store: &ShelfStore) -> Vec<ShelfEntry> {
-        let validated = store.load_and_validate(validate_shelf_item);
-        if validated.dirty
-            && let Err(err) = store.save(&validated.items)
-        {
-            eprintln!("glance: failed to rewrite validated shelf.json: {err}");
-        }
-        validated.items
     }
 
     /// Reveals `path` (preferring resolved security-scoped `bookmark_bytes`) in macOS Finder.
@@ -406,6 +412,8 @@ mod imp {
             bookmark_b64: Option<String>,
             epoch: u64,
         },
+        /// Re-probe staged entries that are currently offline.
+        RevalidateItems(Vec<ShelfEntry>),
         SaveShelf(Vec<ShelfEntry>),
         Shutdown,
     }
@@ -469,6 +477,16 @@ mod imp {
                 bookmark_b64,
                 epoch,
             });
+        }
+
+        /// Re-checks offline entries on the worker. A reachable file answers with
+        /// `ShelfItemPrepared` (clearing its badge); a deleted one with `ShelfItemInvalidated`.
+        pub fn revalidate_items(&mut self, items: Vec<ShelfEntry>) {
+            if items.is_empty() {
+                return;
+            }
+            self.ensure_worker_started();
+            self.send(WorkerMsg::RevalidateItems(items));
         }
 
         pub fn save_items(&mut self, items: Vec<ShelfEntry>) {
@@ -593,11 +611,71 @@ mod imp {
                         }
                     });
                 }
+                WorkerMsg::RevalidateItems(items) => {
+                    for item in items {
+                        let ShelfEntry::File(file) = item else {
+                            continue;
+                        };
+                        match validate_shelf_item(&file) {
+                            BookmarkValidation::Valid {
+                                resolved_path,
+                                file_size,
+                                is_dir,
+                            } => sink(PlatformEvent::ShelfItemPrepared {
+                                id: file.id.clone(),
+                                canonical_path: resolved_path,
+                                bookmark_b64: file.bookmark_b64.clone(),
+                                file_size,
+                                is_dir,
+                                export_path: None,
+                            }),
+                            BookmarkValidation::Refreshed {
+                                resolved_path,
+                                bookmark_bytes,
+                                file_size,
+                                is_dir,
+                            } => sink(PlatformEvent::ShelfItemPrepared {
+                                id: file.id.clone(),
+                                canonical_path: resolved_path,
+                                bookmark_b64: Some(encode_base64(&bookmark_bytes)),
+                                file_size,
+                                is_dir,
+                                export_path: None,
+                            }),
+                            // Still unreachable: keep the entry and its badge; retry next open.
+                            BookmarkValidation::Offline => {}
+                            BookmarkValidation::Invalid => {
+                                sink(PlatformEvent::ShelfItemInvalidated { id: file.id });
+                            }
+                        }
+                    }
+                }
                 WorkerMsg::SaveShelf(items) => {
-                    if let Some(store) = &store
-                        && let Err(err) = store.save(&items)
-                    {
-                        eprintln!("glance: failed to save shelf.json: {err}");
+                    // One writer owns both the save and the cache collection. Collection is
+                    // inside `save_then_collect`, so it only runs after this exact item set is
+                    // durable, and it is held after a corrupt recovery or before the startup
+                    // snapshot has merged.
+                    if let Some(store) = &store {
+                        // A failure is already logged as `shelf.save_failed` by the store; the
+                        // in-memory Shelf stays live and the next mutation retries.
+                        let _commit = store.save_then_collect(&items, |plan| {
+                            let retained_paths: Vec<PathBuf> = plan
+                                .items
+                                .iter()
+                                .filter_map(|item| item.path().map(Path::to_path_buf))
+                                .collect();
+                            let exported_paths: Vec<PathBuf> = plan
+                                .items
+                                .iter()
+                                .filter_map(|item| item.export_path().map(Path::to_path_buf))
+                                .collect();
+                            let removed =
+                                crate::drop::retain_cached_paths(&retained_paths, plan.protected);
+                            if plan.collect_exports {
+                                crate::drop::retain_exported_paths(&exported_paths);
+                            }
+                            removed
+                        });
                     }
                 }
                 WorkerMsg::Shutdown => break,
@@ -609,6 +687,6 @@ mod imp {
 #[cfg(target_os = "macos")]
 pub use imp::{
     ResolvedBookmark, SecurityScopedAccess, ShelfAdapter, cg_image_to_thumbnail,
-    create_security_scoped_bookmark, generate_thumbnail_async, load_and_validate_shelf_store,
-    resolve_security_scoped_bookmark, reveal_in_finder, validate_shelf_item,
+    create_security_scoped_bookmark, generate_thumbnail_async, resolve_security_scoped_bookmark,
+    reveal_in_finder, validate_shelf_item,
 };

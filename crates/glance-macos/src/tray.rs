@@ -166,12 +166,16 @@ mod imp {
             #[unsafe(method(qaFire:))]
             fn qa_fire(&self, _timer: &NSTimer) {
                 crate::objc_guard::guarded_void("qa_fire_menu", || {
-                    crate::settings_window::session_log::log("qa_menu_fire begin");
+                    glance_core::diag::event(glance_core::diag::Level::Debug, "settings.menu")
+                        .field("action", "fire_begin")
+                        .emit();
                     // Mimic AppKit's real selection order: dismiss the menu first, deliver the
                     // action after tracking ends. Sending the action before cancelTracking
                     // stamped the request ~240 ms before the menu closed, inflating target 1.
                     self.ivars().menu.cancelTracking();
-                    crate::settings_window::session_log::log("qa_menu_fire cancel returned");
+                    glance_core::diag::event(glance_core::diag::Level::Debug, "settings.menu")
+                        .field("action", "cancel_returned")
+                        .emit();
                 });
             }
         }
@@ -235,7 +239,9 @@ mod imp {
                 NSPoint::ZERO,
                 Some(&button),
             );
-            crate::settings_window::session_log::log("qa_menu_popup returned");
+            glance_core::diag::event(glance_core::diag::Level::Debug, "settings.menu")
+                .field("action", "popup_returned")
+                .emit();
             // Real AppKit sends the item action after the menu tracking loop ends.
             let title = NSString::from_str("Settings…");
             let index = self.menu.indexOfItemWithTitle(&title);
@@ -243,7 +249,9 @@ mod imp {
                 && let Some(item) = self.menu.itemAtIndex(index)
                 && let Some(target) = item.target()
             {
-                crate::settings_window::session_log::log("qa_menu_action deferred");
+                glance_core::diag::event(glance_core::diag::Level::Debug, "settings.menu")
+                    .field("action", "deferred")
+                    .emit();
                 // SAFETY: the item target is the live status-menu target.
                 let _: () = unsafe { msg_send![&*target, onMenuAction: &*item] };
             }

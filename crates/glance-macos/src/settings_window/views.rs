@@ -5,7 +5,6 @@
 
 // REG-073: see docs/regressions.md
 use std::cell::{Cell, RefCell};
-use std::ffi::c_void;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol};
@@ -389,7 +388,10 @@ impl ThemedLabel {
             return;
         }
         if super::ca_trace::enabled() {
-            super::session_log::log(&format!("ca text changed={value}"));
+            glance_core::diag::event(glance_core::diag::Level::Debug, "settings.ca")
+                .field("kind", "text")
+                .field("value", value)
+                .emit();
         }
         self.setStringValue(&NSString::from_str(value));
     }
@@ -996,7 +998,6 @@ define_class!(
             super::ca_trace::count("FocusButton");
             // SAFETY: Forwarding the same drawRect to NSButton's implementation.
             let _: () = unsafe { msg_send![super(self), drawRect: dirty_rect] };
-            let palette = palette();
             let bounds = self.bounds();
             if self.isHighlighted() {
                 let path =
@@ -1141,7 +1142,13 @@ define_class!(
                 let table = (unsafe { self.superview() })
                     .and_then(|view| view.downcast::<NSTableView>().ok());
                 let Some(table) = table else {
-                    crate::settings_window::session_log::log("row_mouse_down table=missing");
+                    glance_core::diag::event(
+                        glance_core::diag::Level::Debug,
+                        "settings.input",
+                    )
+                    .field("kind", "row_mouse_down")
+                    .field("table", "missing")
+                    .emit();
                     return;
                 };
                 let point = table.convertPoint_fromView(event.locationInWindow(), None);
@@ -1161,10 +1168,16 @@ define_class!(
                     })
                     .unwrap_or_default();
                 let selected_before = table.selectedRow();
-                crate::settings_window::session_log::log(&format!(
-                    "row_mouse_down row={row} point={:.1},{:.1} key={key} active={active} responder={responder} selected_before={selected_before}",
-                    point.x, point.y
-                ));
+                glance_core::diag::event(glance_core::diag::Level::Debug, "settings.input")
+                    .field("kind", "row_mouse_down")
+                    .field("row", row)
+                    .field("x", format_args!("{:.1}", point.x))
+                    .field("y", format_args!("{:.1}", point.y))
+                    .field("key", key)
+                    .field("active", active)
+                    .field("responder", responder)
+                    .field("selected_before", selected_before)
+                    .emit();
                 if row < 0 {
                     return;
                 }
@@ -1627,6 +1640,8 @@ fn set_responder_focus_visible(responder: Option<&NSResponder>, visible: bool) {
     let responds: bool =
         unsafe { msg_send![responder, respondsToSelector: sel!(setGlanceFocusVisible:)] };
     if responds {
+        // SAFETY: `responds` proved the receiver implements `setGlanceFocusVisible:` (BOOL arg,
+        // void return), which only the two custom focusable classes define.
         let _: () = unsafe { msg_send![responder, setGlanceFocusVisible: visible] };
     }
 }
@@ -1786,7 +1801,13 @@ define_class!(
                                 .into_owned()
                         })
                         .unwrap_or_else(|| String::from("nil"));
-                    super::session_log::log(&format!("sidebar_table_tab next={next_class}"));
+                    glance_core::diag::event(
+                        glance_core::diag::Level::Debug,
+                        "settings.input",
+                    )
+                    .field("kind", "tab")
+                    .field("next", next_class)
+                    .emit();
                     if let Some(window) = self.window() {
                         // `selectNextKeyView` can refuse when the loop has not been
                         // recalculated; the chain is explicit, so set the responder directly.

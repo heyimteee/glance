@@ -6,12 +6,15 @@ use serde::{Deserialize, Serialize};
 use crate::battery::{BatterySnapshot, BatteryState};
 use crate::calendar::CalendarState;
 use crate::config::AppConfig;
+use crate::diag::Level;
 use crate::display::{
     DisplayFullscreenState, DisplayGeometry, DisplaySelection, NotchDimensions, NotchGeometry,
     Rect, resolve_target_display, should_auto_hide_for_fullscreen,
 };
 use crate::drop::{DropLayout, DropState, DropTarget, DropZone};
-use crate::media::{DecodedArtwork, MediaCommand, MediaProvider, MediaState, MediaTrack};
+use crate::media::{
+    DecodedArtwork, MediaCommand, MediaIdentity, MediaProvider, MediaState, MediaTrack,
+};
 use crate::platform::{
     OverlayInputMode, PlatformBridge, PlatformCommand, PlatformEvent, SettingsTab,
     ShelfClipboardItem, TimerKind, TrayAction,
@@ -672,10 +675,10 @@ impl NotchMachine {
             PlatformEvent::ConfigUpdated(config) => self.on_config_updated(*config),
             PlatformEvent::SetCalendarEnabled(enabled) => {
                 self.app_config.calendar_enabled = enabled;
-                crate::diag::log(
-                    "calendar",
-                    format!("persist calendar_enabled={enabled} (notch enable)"),
-                );
+                crate::diag::event(Level::Info, "calendar.persist_enabled")
+                    .field("enabled", enabled)
+                    .field("via", "notch_enable")
+                    .emit();
                 let mut effects = self.calendar.set_enabled(enabled, self.is_expanded());
                 // Persist at the moment the user enables it, exactly like the Settings
                 // window's ConfigChanged path. Without this a quit/relaunch (or a config
@@ -688,7 +691,10 @@ impl NotchMachine {
             }
             PlatformEvent::CalendarAccessRequested => {
                 self.app_config.calendar_enabled = true;
-                crate::diag::log("calendar", "persist calendar_enabled=true (notch grant)");
+                crate::diag::event(Level::Info, "calendar.persist_enabled")
+                    .field("enabled", true)
+                    .field("via", "notch_grant")
+                    .emit();
                 let mut effects = self.calendar.on_access_requested();
                 // Granting is an explicit enable intent; heal a config that was rewritten
                 // externally while the app was running.
@@ -820,8 +826,8 @@ impl NotchMachine {
             PlatformEvent::MediaSourceCleared { provider } => {
                 self.on_media_source_cleared(provider)
             }
-            PlatformEvent::MediaArtworkUpdated(artwork) => {
-                self.on_media_artwork_updated(artwork);
+            PlatformEvent::MediaArtworkUpdated { owner, artwork } => {
+                self.on_media_artwork_updated(owner, artwork);
                 Effects::none()
             }
             PlatformEvent::MediaHelperStatusChanged(info) => {
@@ -993,6 +999,7 @@ impl NotchMachine {
     }
 
     fn enter_suspended(&mut self) -> Effects<PlatformCommand> {
+        self.calendar.on_notch_collapsed();
         self.hovered = false;
         self.pointer_inside = false;
         self.drop.clear();
@@ -1406,8 +1413,9 @@ impl NotchMachine {
     }
 
     /// Settings "Preview": reveal the notch now, then collapse from a one-shot timer. A user
-    /// hover/toggle or Settings close cancels the timer, so a preview can never collapse a
-    /// notch the user has taken over.
+    /// hover/toggle cancels the timer, so a preview can never collapse a notch the user has
+    /// taken over; closing Settings ends the preview early through the ordinary collapse path
+    /// in `on_settings_closed`, so the deadline never outlives the reveal.
     fn on_preview(&mut self, duration_ms: u32) -> Effects<PlatformCommand> {
         if self.display_suspended {
             return Effects::none();
@@ -1485,12 +1493,19 @@ impl NotchMachine {
             .shelf
             .selected_entries()
             .into_iter()
-            .map(|entry| match entry {
-                crate::shelf::ShelfEntry::Text(text) => ShelfClipboardItem::Text(text.text.clone()),
-                crate::shelf::ShelfEntry::File(file) => ShelfClipboardItem::File(ShareFileSpec {
-                    path: file.outgoing_path().to_path_buf(),
-                    bookmark_b64: file.bookmark_b64.clone(),
-                }),
+            .filter_map(|entry| match entry {
+                crate::shelf::ShelfEntry::Text(text) => {
+                    Some(ShelfClipboardItem::Text(text.text.clone()))
+                }
+                crate::shelf::ShelfEntry::File(file) if !file.is_offline() => {
+                    Some(ShelfClipboardItem::File(ShareFileSpec {
+                        path: file.outgoing_path().to_path_buf(),
+                        bookmark_b64: file.bookmark_b64.clone(),
+                    }))
+                }
+                // An offline entry has no readable payload; Cmd+C copies the rest of the
+                // selection so one ejected volume cannot block the available files.
+                crate::shelf::ShelfEntry::File(_) => None,
             })
             .collect();
         if items.is_empty() {
@@ -1506,8 +1521,13 @@ impl NotchMachine {
         if !self.is_expanded() || self.active_tab != NotchTab::Shelf {
             return Effects::none();
         }
-        let entries: Vec<crate::shelf::ShelfEntry> =
-            self.shelf.selected_entries().into_iter().cloned().collect();
+        let entries: Vec<crate::shelf::ShelfEntry> = self
+            .shelf
+            .selected_entries()
+            .into_iter()
+            .filter(|entry| !entry.is_offline())
+            .cloned()
+            .collect();
         if entries.is_empty() {
             return Effects::none();
         }
@@ -1625,6 +1645,9 @@ impl NotchMachine {
         else {
             return Effects::none();
         };
+        if file.is_offline() {
+            return Effects::none();
+        }
         let spec = ShareFileSpec {
             path: file.path.clone(),
             bookmark_b64: file.bookmark_b64.clone(),
@@ -1648,6 +1671,7 @@ impl NotchMachine {
             .items()
             .iter()
             .filter_map(crate::shelf::ShelfEntry::as_file)
+            .filter(|file| !file.is_offline())
             .map(|file| ShareFileSpec {
                 path: file.path.clone(),
                 bookmark_b64: file.bookmark_b64.clone(),
@@ -1723,36 +1747,23 @@ impl NotchMachine {
     /// stayed hidden, exactly which gate did it. Media bugs are otherwise invisible in the field
     /// (`Netflix` parsed, active, but suppressed by full-screen auto-hide looked like a drop).
     fn log_media_selection(&self, origin: &str) {
-        let Some(track) = self.media.track() else {
-            crate::diag::log(
-                "media",
-                format!(
-                    "{origin} title=<none> active={} phase={:?} pill={} fullscreen_hidden={}",
-                    self.media_active,
-                    self.phase,
-                    self.should_show_compact_pill(),
-                    self.is_fullscreen_auto_hidden(),
-                ),
-            );
-            return;
+        let line = crate::diag::event(Level::Info, "media.selection").field("origin", origin);
+        let line = match self.media.track() {
+            Some(track) => line
+                .private("title", &track.title)
+                .field("source", track.resolved_source_label())
+                .field("state", format_args!("{:?}", track.playback_state)),
+            None => line.field("title", "none"),
         };
-        crate::diag::log(
-            "media",
-            format!(
-                "{origin} title={:?} source={:?} state={:?} active={} phase={:?} pill={} fullscreen_hidden={}",
-                track.title,
-                track.resolved_source_label(),
-                track.playback_state,
-                self.media_active,
-                self.phase,
-                self.should_show_compact_pill(),
-                self.is_fullscreen_auto_hidden(),
-            ),
-        );
+        line.field("active", self.media_active)
+            .field("phase", format_args!("{:?}", self.phase))
+            .field("pill", self.should_show_compact_pill())
+            .field("fullscreen_hidden", self.is_fullscreen_auto_hidden())
+            .emit();
     }
 
-    fn on_media_artwork_updated(&mut self, artwork: DecodedArtwork) {
-        self.media.on_artwork_decoded(artwork);
+    fn on_media_artwork_updated(&mut self, owner: MediaIdentity, artwork: DecodedArtwork) {
+        self.media.on_artwork_decoded(&owner, artwork);
     }
 
     fn on_media_transport(
@@ -1848,6 +1859,7 @@ impl NotchMachine {
     }
 
     fn on_force_deep_dormant(&mut self) -> Effects<PlatformCommand> {
+        self.calendar.on_notch_collapsed();
         self.hovered = false;
         // Same rule as an explicit dismiss: only a pointer that is still on the notch needs a
         // fence. "Park now" runs from Settings, where the cursor is over the Settings window.
@@ -1880,9 +1892,14 @@ impl NotchMachine {
             return Effects::none();
         }
         self.settings_open = true;
+        crate::diag::event(Level::Info, "settings.open")
+            .field("phase", format_args!("{:?}", self.phase))
+            .emit();
         self.hovered = false;
         self.pointer_inside = false;
         self.dismissed = false;
+        // Settings hides an expanded notch, which is a collapse for calendar navigation.
+        self.calendar.on_notch_collapsed();
         let active_pill = self.phase == NotchPhase::CompactPill && self.should_show_compact_pill();
         let mut effects = self.cancel_hover_enter();
         effects.extend(self.cancel_synthetic_hover());
@@ -1919,9 +1936,18 @@ impl NotchMachine {
             return Effects::none();
         }
         self.settings_open = false;
+        crate::diag::event(Level::Info, "settings.close")
+            .field("phase", format_args!("{:?}", self.phase))
+            .emit();
         // The notch could not be interacted with while Settings was frontmost, so a fence set
         // by Preview or "Park now" inside Settings is stale: the next deliberate hover opens.
         self.dismissed = false;
+        // A running preview's one-shot deadline is the only record that the reveal was
+        // temporary. Closing Settings drops that deadline, so end the reveal through the
+        // ordinary collapse path; otherwise the notch stays ExpandedNotch with no deadline at
+        // all (03-F2). A real hold (drag, share sheet) still owns the notch and keeps the
+        // usual user rules.
+        let preview_was_running = self.pending_preview.is_some();
         let mut effects = self.cancel_preview();
         effects.extend(self.park_prewarmed_surface());
         if !self.display_suspended {
@@ -1932,6 +1958,14 @@ impl NotchMachine {
                     self.compact_pill_focus_rect(),
                 ));
             }
+        }
+        if preview_was_running
+            && self.phase == NotchPhase::ExpandedNotch
+            && !self.hovered
+            && !self.drop.is_active()
+            && !self.is_close_fenced()
+        {
+            effects.extend(self.collapse_from_expanded());
         }
         // The open canceled the deep-dormant deadline. Re-arm it from the same quiet state so
         // the notch keeps its ordinary cache-trimming schedule after Settings closes.
@@ -2019,10 +2053,10 @@ impl NotchMachine {
             effects.push(PlatformCommand::SetMenuBarIconVisible { visible });
         }
         if calendar_changed {
-            crate::diag::log(
-                "calendar",
-                format!("config calendar_enabled={calendar_enabled} (settings)"),
-            );
+            crate::diag::event(Level::Info, "calendar.persist_enabled")
+                .field("enabled", calendar_enabled)
+                .field("via", "settings")
+                .emit();
             effects.extend(
                 self.calendar
                     .set_enabled(calendar_enabled, self.is_expanded()),
@@ -2244,6 +2278,7 @@ impl NotchMachine {
     }
 
     fn collapse_from_expanded(&mut self) -> Effects<PlatformCommand> {
+        self.calendar.on_notch_collapsed();
         self.share.clear_transient_on_collapse();
         if self.display_suspended {
             self.enter_suspended()

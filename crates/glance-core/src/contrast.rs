@@ -704,6 +704,7 @@ mod settings_audit_tests {
         }
     }
 
+    #[test]
     fn tinted_chip_text_clears_the_text_floor_with_capture_margin() {
         for appearance in Appearance::ALL {
             let p = appearance.palette();

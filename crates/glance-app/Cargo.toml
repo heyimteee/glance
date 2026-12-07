@@ -9,6 +9,8 @@ description = "Glance macOS dynamic notch accessory entrypoint and headless veri
 [features]
 default = []
 dev-tooling = ["rune/tooling"]
+# The typed product↔harness endpoint (ADR 0010). Never enabled by the production bundle.
+harness = ["glance-core/harness", "glance-macos/harness"]
 
 [dependencies]
 glance-core = { path = "../glance-core" }

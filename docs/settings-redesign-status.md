@@ -1,8 +1,20 @@
 # Settings redesign (#84) — status, measurements, residuals
 
-Worktree `wt/t84`, branch `ticket/84-settings-redesign`, based on `97e6ae7`. Not merged.
+> **Historical working dossier, not current status.** This was written on the #84 branch before
+> the redesign merged; it merged in v1.3.3 and is kept as measurement evidence. Current Settings
+> contract: [ADR 0003](adr/0003-focus-safety.md). Current ceilings:
+> [ADR 0006](adr/0006-ceilings-policy.md). Current release notes: [CHANGELOG](../CHANGELOG.md).
+> The local worktree and branch names below are preserved as written.
+>
+> Raw gate dumps referenced in this dossier (`docs/gate-*.txt`, `docs/focus-ab-*.txt`,
+> `docs/memory-switch-attribution.txt`, `docs/quiet-attempt.txt`, `docs/real-input-report.txt`)
+> were moved out of git by #142. They are recoverable from git history (see
+> [docs/evidence.md](evidence.md)); the paths below are relative to the tree at `c9d1ea5`.
 
-## v1.3.4 performance residuals — 2026-12-03 (fix/v133-perf)
+Worktree `wt/t84`, branch `ticket/84-settings-redesign`, based on `97e6ae7`. Merged in v1.3.3
+(commit `02629e6`); this file is historical.
+
+## Post-v1.3.3 performance residuals (v1.3.4 branch) — 2026-12-03 (fix/v133-perf)
 
 - First frame from the corrected request origin: **346 → 104–114 ms**. The 250 ms was the
   status menu dismissal; the QA action was stamped before `cancelTracking`. The request is now
@@ -14,7 +26,9 @@ Worktree `wt/t84`, branch `ticket/84-settings-redesign`, based on `97e6ae7`. Not
   `main_block_ms=0` hard.
 - Full gate green twice: open 26.5/26.7, close 23.3–24.0, cycles 23.0–23.8, graphics 0.00;
   Media 4–10/8–15, Memory 2–7/4–9, Preview 10/2. Evidence: `docs/v133-perf-residuals.md`.
-- Hover protocol, settings interaction `all`, `first-open`, and 28/28 regression guards PASS.
+- Hover protocol, settings interaction `first-open`, and 28/28 regression guards PASS. The same
+  note's "interaction `all`" was a no-op at that commit (audit 09-F3; fixed by #104) and is not
+  counted as a pass.
 
 ## v1.3.3 final certification — 2026-12-03 (branch `df93f59`, version 1.3.3)
 
@@ -25,10 +39,13 @@ release is **26,234,320 B**: +3,946,464 B (+3.76 MiB, +17.71 %).
 - fmt and `clippy --workspace --all-targets -- -D warnings` pass. Workspace **89/89 test
   binaries, 753 tests, 0 failed**; `glance-macos --lib` 18/18; every macOS integration binary
   passed including `pasteboard_live` (private-pasteboard images + one guarded general entry;
-  clipboard restored, focus/cursor unchanged); `settings_interaction --scenario all` and
-  `first-open` pass; hover protocol PASS; Quick Look PASS; hover_log 2/2. Live: notch E2E
+  clipboard restored, focus/cursor unchanged); `settings_interaction --scenario first-open`
+  passes; hover protocol PASS; Quick Look PASS; the pre-#90 `hover_log` suite 2/2 (since replaced by the `diag` module). Live: notch E2E
   **45/45**, mouse 1/1, window 1/1, hour media 3/3. `cold_open_live` **PASS in both modes**
   (`COLD_OPEN_PASS true`; REG-154 forwarders verified).
+  **Correction (#104):** the same record cited `settings_interaction --scenario all` as a pass,
+  but that arm printed OK without running a scenario (audit 09-F3). It is not evidence and is
+  not counted here; the real matrix now runs from the hidden gate.
 - **Real input (20 runs):** build hash `7b2f1f0d…c06427f4` matched the just-built bundle;
   bottom-left 20/20; key/click/sidebar/switch/Display/Preview/rekey/Tab/gear/level/reach/front
   all **20/20**; cursor restored to (1405.09,354.67); dev app quit. **speed 18/20 and Esc 18/20**
@@ -59,7 +76,9 @@ used a fresh temp `GLANCE_DATA_DIR` and `.dev`/`.dev.gate` bundle ids. Results:
   65536 B cap, PNG/TIFF ordering, image staging; private pasteboard for images plus the one
   guarded general entry; focus/cursor unchanged, clipboard restored). Live: notch E2E **45/45**,
   mouse events 1/1, live window 1/1, hour media 3/3; settings hover protocol PASS, settings
-  interaction `scenario=all` PASS, Quick Look PASS, media supervisor 14/14, AirDrop PASS.
+  interaction `scenario=first-open` PASS, Quick Look PASS, media supervisor 14/14, AirDrop PASS.
+  The original note's `scenario=all` claim was a no-op at that commit (audit 09-F3; fixed by
+  #104) and is not evidence.
 - **`cold_open_live` is RED** in both background and active modes: active+key true, the Media row
   click commits, but the General auto-switch control click never toggles (`clicks=(true,false)`).
   It fails identically at `b07086b`, so it is inherited, not a media/version regression. REG-065,
@@ -287,9 +306,11 @@ real-click check is recorded. The window class is an `NSPanel` with `canBecomeKe
 - App: `~/Applications/Glance Dev.app`, id `com.heyimteee.glance.dev`, display name “Glance Dev”,
   grey “Glance Dev — test build” item at the top of its status menu, DEV tooltip.
 - Launch: `open -n "$HOME/Applications/Glance Dev.app"`.
-- Log capture: `~/glance-dev-log.sh` (starts the app if needed, follows
-  `~/Library/Logs/GlanceDev.log`; the app logs `show active=… key=…`, `key_window=1/0`,
-  `sidebar row=…`, `action tab=…`, `calendar_cta` with `t=<ms>`).
+- Log capture: `tail -f` the one product diagnostic log at
+  `~/Library/Application Support/com.heyimteee.glance.dev/Logs/Glance.log`; Settings writes
+  `settings.show`, `settings.focus key_window=1/0`, `settings.sidebar_select row=…`,
+  `settings.action tab=…` and one `settings.geometry` record per open/switch/resize/appearance/close
+  (each line starts `t=<ms>`).
 - Steps: `~/glance-dev-check.md` (8 steps, copy in `docs/glance-dev-check.md`). It does not request
   Calendar; only clicking the Calendar button can prompt, under the `.dev` id.
 
