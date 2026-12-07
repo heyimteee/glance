@@ -3,14 +3,14 @@
 #
 # This is deliberately separate from scripts/bundle-macos.sh: the release packaging path is never
 # touched by quick. The output is dist-quick/GlanceQuick.app with the `quick-app` cargo profile,
-# bundle id com.heyimteee.glance.quick and Contents/Resources/GlanceBuildKind=quick. Memory,
+# bundle id com.heyimteee.glance.dev.quick and Contents/Resources/GlanceBuildKind=quick. Memory,
 # latency, calibration, packaging and release stages refuse a bundle with that marker.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="0.0.0"
 APP_NAME="${GLANCE_QUICK_APP_NAME:-GlanceQuick}"
-BUNDLE_ID="${GLANCE_QUICK_BUNDLE_ID:-com.heyimteee.glance.quick}"
+BUNDLE_ID="${GLANCE_QUICK_BUNDLE_ID:-com.heyimteee.glance.dev.quick}"
 if [[ "${BUNDLE_ID}" == "com.heyimteee.glance" ]]; then
   echo "error: the production bundle id cannot be a quick build" >&2
   exit 64

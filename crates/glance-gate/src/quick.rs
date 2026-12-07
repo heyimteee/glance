@@ -22,7 +22,10 @@ use crate::verdict::{FailureClass, StageOutcome, Verdict};
 /// The fast test-app cargo profile. It inherits `dev`; `Cargo.toml` records the measured choice.
 pub const QUICK_PROFILE: &str = "quick-app";
 pub const QUICK_APP_NAME: &str = "GlanceQuick";
-pub const QUICK_BUNDLE_ID: &str = "com.heyimteee.glance.quick";
+/// The tool's rule, not ours: `VSSession.swift` refuses a bundle id outside
+/// `com.heyimteee.glance.dev*` and an app outside `~/dev/glance-v13`. The quick build keeps the
+/// dev prefix (its own TCC identity and, per ADR 0004, its own data folder) and adds `.quick`.
+pub const QUICK_BUNDLE_ID: &str = "com.heyimteee.glance.dev.quick";
 /// The marker inside a quick bundle. The runner reads it; the shared gate scripts do not yet.
 pub const BUILD_MARKER: &str = "Contents/Resources/GlanceBuildKind";
 pub const BUILD_MARKER_VALUE: &str = "quick";
@@ -63,6 +66,30 @@ pub fn build_kind(app: &Path) -> BuildKind {
 pub fn quick_app_dir(root: &Path) -> PathBuf {
     root.join("dist-quick")
         .join(format!("{QUICK_APP_NAME}.app"))
+}
+
+/// The path half of `VSSession.swift`'s identity rule: the app must be under
+/// `~/dev/glance-v13` and never under `/Applications`. The tool resolves symlinks and enforces
+/// this when it starts; checking before the build turns a late refusal into one clear fix.
+/// `None` means the path follows the rule.
+pub fn app_path_refusal(app: &Path, home: &Path) -> Option<String> {
+    let allowed = home.join("dev/glance-v13");
+    if app.starts_with("/Applications") {
+        return Some(format!(
+            "the quick app {} is under /Applications; move the checkout under {} or pass --app",
+            app.display(),
+            allowed.display()
+        ));
+    }
+    if app.starts_with(&allowed) {
+        return None;
+    }
+    Some(format!(
+        "VSSession refuses an app outside {allowed_dir}: the quick app {app} is outside it; \
+         move the checkout under that root or pass --app pointing at a quick build there",
+        allowed_dir = allowed.display(),
+        app = app.display()
+    ))
 }
 
 /// A stage that may not use the quick build: visible/real tiers (latency, calibration, memory on
@@ -852,15 +879,26 @@ pub fn command(args: &[String]) -> Result<i32, String> {
     }
     let workspace = Workspace::for_repo(&root).map_err(|error| error.to_string())?;
     let table = crate::catalog::hidden_gate(&host);
-    let plan = plan(&request, &workspace, &table, &host).map_err(|error| error.to_string())?;
+    let mut plan = plan(&request, &workspace, &table, &host).map_err(|error| error.to_string())?;
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.clone());
+    let refusal = app_path_refusal(&plan.app, &home);
 
     if request.dry_run {
+        if let Some(refusal) = &refusal {
+            plan.notes.push(format!("preflight: {refusal}"));
+        }
         if request.json {
             print_json(&plan, None);
         } else {
             print_plan(&plan);
         }
         return Ok(0);
+    }
+    if let Some(refusal) = refusal {
+        eprintln!("environment: {refusal}");
+        return Ok(crate::verdict::EXIT_ENVIRONMENT);
     }
     if host.os != crate::plan::HostOs::MacOs {
         eprintln!(

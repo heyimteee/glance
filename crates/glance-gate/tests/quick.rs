@@ -1032,6 +1032,67 @@ fn a_stored_hidden_pass_is_used_without_starting_the_hidden_stage() {
     assert!(hidden.stages[0].stored.is_some());
 }
 
+fn swift_literal<'a>(text: &'a str, before: &str) -> &'a str {
+    let start = text
+        .find(before)
+        .expect("the rule is still in VSSession.swift")
+        + before.len();
+    let rest = &text[start..];
+    let end = rest.find('"').expect("a closing quote");
+    &rest[..end]
+}
+
+#[test]
+fn the_quick_bundle_id_and_app_path_follow_the_vsession_tool_rule() {
+    // The rule is not ours to invent: VSSession.swift refuses a bundle id and an app path, and
+    // a quick build that misses it fails only after the whole build. Read the real rule here so
+    // the constant and the rule cannot drift apart.
+    const SESSION: &str = include_str!("../../../tools/vsession/ctl/Sources/VSSession.swift");
+    let id_prefix = swift_literal(SESSION, "identity.bundleID.hasPrefix(\"");
+    let allowed_line = SESSION
+        .lines()
+        .find(|line| line.contains("appendingPathComponent(\"dev/glance-v13\""))
+        .expect("the allowed root is still in VSSession.swift");
+    let allowed_component = swift_literal(allowed_line, "appendingPathComponent(\"");
+    assert!(
+        glance_gate::quick::QUICK_BUNDLE_ID.starts_with(id_prefix),
+        "{} must start with {id_prefix} (VSSession.swift)",
+        glance_gate::quick::QUICK_BUNDLE_ID
+    );
+    assert_ne!(
+        glance_gate::quick::QUICK_BUNDLE_ID,
+        "com.heyimteee.glance",
+        "a quick build must never share the production identity"
+    );
+
+    let home = PathBuf::from("/home/tester");
+    let allowed_root = home.join(allowed_component);
+    let app = quick_app_dir(&allowed_root.join("wt-quick"));
+    assert_eq!(
+        glance_gate::quick::app_path_refusal(&app, &home),
+        None,
+        "a checkout under the tool's allowed root must pass"
+    );
+
+    let outside = PathBuf::from("/home/tester/dev/glance-v13-work/wt-gates/fix");
+    let refusal = glance_gate::quick::app_path_refusal(&quick_app_dir(&outside), &home)
+        .expect("a checkout outside the allowed root must be refused before the build");
+    assert!(refusal.contains(&allowed_root.to_string_lossy().into_owned()));
+    assert!(
+        refusal.contains("--app") || refusal.contains("move the checkout"),
+        "the refusal must name the fix: {refusal}"
+    );
+
+    let script: &str = include_str!("../../../scripts/bundle-macos-quick.sh");
+    assert!(
+        script.contains(&format!(
+            "GLANCE_QUICK_BUNDLE_ID:-{}}}",
+            glance_gate::quick::QUICK_BUNDLE_ID
+        )),
+        "scripts/bundle-macos-quick.sh's default must be the same id"
+    );
+}
+
 #[test]
 fn the_hidden_step_is_a_normal_run_with_stored_verdicts_allowed() {
     let host = host(glance_gate::plan::HostOs::MacOs);

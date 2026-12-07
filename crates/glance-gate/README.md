@@ -94,7 +94,7 @@ cargo test -p glance-gate --test replay -- --ignored --nocapture
 ### The fast test build
 
 `scripts/bundle-macos-quick.sh` is a standalone script for the quick test app: the `quick-app`
-cargo profile, `dist-quick/GlanceQuick.app`, bundle id `com.heyimteee.glance.quick` and
+cargo profile, `dist-quick/GlanceQuick.app`, bundle id `com.heyimteee.glance.dev.quick` and
 `Contents/Resources/GlanceBuildKind=quick`. It does not touch `scripts/bundle-macos.sh`; that
 release path is byte-identical to `gates/integration`, so its default, `--harness` and
 `--production` behaviour is unchanged. `quick::release_only` types a stage from its tier, its
