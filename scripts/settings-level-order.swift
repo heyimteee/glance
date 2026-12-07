@@ -121,6 +121,10 @@ guard NSWorkspace.shared.frontmostApplication?.processIdentifier == peerPid else
     die("the repo peer did not become frontmost")
 }
 
+if !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty {
+    peer.terminate()
+    die("a dev Glance is already running; quit it before the order check")
+}
 let dataRoot = temp.appendingPathComponent("data")
 try? FileManager.default.createDirectory(at: dataRoot, withIntermediateDirectories: true)
 let dev = Process()
