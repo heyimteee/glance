@@ -3516,6 +3516,10 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
         && std::env::var_os("GLANCE_COMPACT_LIVE_PROBE").is_some()
     {
         spawn_compact_live_probe(overlay);
+    } else if harness_active("compact-time")
+        && std::env::var_os("GLANCE_COMPACT_TIME_PROBE").is_some()
+    {
+        spawn_compact_time_probe(overlay, app_handle);
     } else if harness_active("media-time") && std::env::var_os("GLANCE_MEDIA_TIME_PROBE").is_some()
     {
         spawn_media_time_probe(overlay, app_handle);
@@ -4055,6 +4059,313 @@ fn spawn_compact_live_probe(overlay: OverlayHandle<NotchShellState>) {
     {
         eprintln!("failed to spawn compact live probe thread: {err}");
     }
+}
+
+/// Hidden proof for ticket #154 (`GLANCE_COMPACT_TIME_PROBE=1`).
+///
+/// The app is launched by `vsessionctl` in the hidden tier with
+/// `GLANCE_MEDIAREMOTE_ADAPTER_DIR` pointing at a stub adapter that reports a short track, then
+/// (after `GLANCE_COMPACT_TIME_ADVANCE` exists) an hour-long one. The probe captures the native
+/// compact time row at both durations, proves the pill stayed compact across the change, and
+/// asserts the slash layer sits between the two values on one baseline, both geometrically and
+/// in the captured pixels. It never touches the user's players, cursor or front app.
+fn spawn_compact_time_probe(overlay: OverlayHandle<NotchShellState>, app_handle: AppHandle<()>) {
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    if let Err(err) = std::thread::Builder::new()
+        .name("glance-compact-time-probe".into())
+        .spawn(move || {
+            let stats = || glance_macos::media_time::media_time_overlay_stats();
+            let out_dir = std::env::var_os("GLANCE_COMPACT_TIME_OUT")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| std::env::temp_dir().join("glance-compact-time-probe"));
+            if let Err(err) = std::fs::create_dir_all(&out_dir) {
+                println!("COMPACT_TIME_PROBE result ok=false reason=out_dir {err}");
+                app_handle.quit();
+                return;
+            }
+            let advance = std::env::var_os("GLANCE_COMPACT_TIME_ADVANCE").map(PathBuf::from);
+
+            // The hidden session never receives a real CoreAudio start. Ask the product's
+            // system-media supervisor for the same bounded now-playing probe a notch wake
+            // sends; the stub adapter answers it.
+            overlay.update_if(|_state, _tx| {
+                #[cfg(target_os = "macos")]
+                MEDIA_MONITOR.with(|slot| {
+                    if let Ok(guard) = slot.try_borrow()
+                        && let Some(monitor) = guard.as_ref()
+                    {
+                        monitor.probe_now_playing();
+                    }
+                });
+                false
+            });
+
+            let wait_start = Instant::now();
+            while wait_start.elapsed() < Duration::from_secs(30) {
+                if stats().compact {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if !stats().compact {
+                println!(
+                    "COMPACT_TIME_PROBE result ok=false reason=no_compact_pill compact={} visible={}",
+                    stats().compact,
+                    stats().visible
+                );
+                app_handle.quit();
+                return;
+            }
+
+            let short_path = out_dir.join("compact-time-short.png");
+            let long_path = out_dir.join("compact-time-long.png");
+            let Some(short) = wait_for_compact_shot(
+                &overlay,
+                &short_path,
+                "4:09",
+                Duration::from_secs(20),
+            ) else {
+                println!("COMPACT_TIME_PROBE result ok=false reason=short_shot");
+                app_handle.quit();
+                return;
+            };
+            println!("{}", compact_shot_line("short", &short));
+
+            // Flip the stub to the hour-long track only after the short capture is complete.
+            if let Some(advance) = advance
+                && let Err(err) = std::fs::write(&advance, b"long\n")
+            {
+                println!("COMPACT_TIME_PROBE result ok=false reason=advance_write {err}");
+                app_handle.quit();
+                return;
+            }
+            let Some(long) = wait_for_compact_shot(
+                &overlay,
+                &long_path,
+                "1:00:09",
+                Duration::from_secs(30),
+            ) else {
+                println!("COMPACT_TIME_PROBE result ok=false reason=long_shot");
+                app_handle.quit();
+                return;
+            };
+            println!("{}", compact_shot_line("long", &long));
+
+            let (short_ok, short_reason) = compact_shot_check(&short);
+            let (long_ok, long_reason) = compact_shot_check(&long);
+            let stayed_compact = short.snapshot.compact && long.snapshot.compact;
+            let ok = short_ok && long_ok && stayed_compact;
+            let reason = [short_reason, long_reason]
+                .into_iter()
+                .filter(|reason| !reason.is_empty())
+                .collect::<Vec<_>>()
+                .join(";");
+            println!(
+                "COMPACT_TIME_PROBE result ok={ok} compact_short={} compact_long={} \
+                 short_duration={} long_duration={} short_font={:.2} long_font={:.2} \
+                 short_png={} long_png={} reason={reason}",
+                short.snapshot.compact,
+                long.snapshot.compact,
+                short.snapshot.duration,
+                long.snapshot.duration,
+                short.snapshot.font_size,
+                long.snapshot.font_size,
+                short_path.display(),
+                long_path.display(),
+            );
+            app_handle.quit();
+        })
+    {
+        eprintln!("failed to spawn compact time probe thread: {err}");
+    }
+}
+
+/// One native compact-row capture plus the ink boxes of its three text pieces.
+struct CompactTimeProbeShot {
+    snapshot: glance_macos::media_time::MediaTimeOverlaySnapshot,
+    view_size: [f32; 2],
+    elapsed_ink: Option<[u32; 4]>,
+    slash_ink: Option<[u32; 4]>,
+    duration_ink: Option<[u32; 4]>,
+}
+
+/// Captures and ink-analyses the native compact row on the AppKit main thread.
+fn compact_time_probe_shot(
+    overlay: &OverlayHandle<NotchShellState>,
+    path: &std::path::Path,
+) -> Option<CompactTimeProbeShot> {
+    let slot = Arc::new(Mutex::new(None));
+    let write = Arc::clone(&slot);
+    let path = path.to_path_buf();
+    overlay.update_if(move |_state, _tx| {
+        let snapshot = glance_macos::media_time::media_time_overlay_snapshot();
+        let view = glance_macos::media_time::media_time_overlay_frame();
+        let captured = glance_macos::media_time::capture_media_time_overlay_png(
+            path.to_str().unwrap_or_default(),
+        );
+        let rgba = glance_macos::media_time::capture_media_time_overlay_rgba();
+        let shot = match (snapshot, view, captured, rgba) {
+            (Some(snapshot), Some(view), true, Some(rgba)) => {
+                let view_size = [view.size.width as f32, view.size.height as f32];
+                let elapsed_ink = compact_probe_ink(&rgba, view_size, snapshot.elapsed_frame);
+                let slash_ink = compact_probe_ink(&rgba, view_size, snapshot.slash_frame);
+                let duration_ink = compact_probe_ink(&rgba, view_size, snapshot.duration_frame);
+                Some(CompactTimeProbeShot {
+                    snapshot,
+                    view_size,
+                    elapsed_ink,
+                    slash_ink,
+                    duration_ink,
+                })
+            }
+            _ => None,
+        };
+        if let Ok(mut guard) = write.lock() {
+            *guard = shot;
+        }
+        false
+    });
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(1) {
+        if let Ok(guard) = slot.lock()
+            && let Some(shot) = guard.as_ref()
+        {
+            return Some(CompactTimeProbeShot {
+                snapshot: shot.snapshot.clone(),
+                view_size: shot.view_size,
+                elapsed_ink: shot.elapsed_ink,
+                slash_ink: shot.slash_ink,
+                duration_ink: shot.duration_ink,
+            });
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    None
+}
+
+/// Waits for a compact capture whose duration label already matches and whose ink check passes.
+fn wait_for_compact_shot(
+    overlay: &OverlayHandle<NotchShellState>,
+    path: &std::path::Path,
+    duration: &str,
+    timeout: Duration,
+) -> Option<CompactTimeProbeShot> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(shot) = compact_time_probe_shot(overlay, path)
+            && shot.snapshot.duration == duration
+        {
+            let (ok, _) = compact_shot_check(&shot);
+            if ok {
+                return Some(shot);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    // Keep the last matching frame for diagnostics even if the pixel check never settled.
+    compact_time_probe_shot(overlay, path).filter(|shot| shot.snapshot.duration == duration)
+}
+
+/// Ink box `[x0, y0, x1, y1]` inside one native layer box, in captured pixels.
+fn compact_probe_ink(
+    rgba: &(u32, u32, Vec<u8>),
+    view_size: [f32; 2],
+    frame: [f32; 4],
+) -> Option<[u32; 4]> {
+    let (width, height, data) = rgba;
+    let (width, height) = (*width, *height);
+    if data.len() < width as usize * height as usize * 4 {
+        return None;
+    }
+    let scale = width as f32 / view_size[0].max(1.0);
+    let x0 = (frame[0] * scale).floor().max(0.0) as u32;
+    let x1 = ((frame[0] + frame[2]) * scale).ceil().min(width as f32) as u32;
+    let top = view_size[1] - frame[1] - frame[3];
+    let y0 = (top * scale).floor().max(0.0) as u32;
+    let y1 = ((top + frame[3]) * scale).ceil().min(height as f32) as u32;
+    let mut bbox: Option<[u32; 4]> = None;
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let offset = (y as usize * width as usize + x as usize) * 4;
+            let pixel = &data[offset..offset + 4];
+            let ink = pixel[3] > 16 && pixel[0].max(pixel[1]).max(pixel[2]) > 8;
+            if !ink {
+                continue;
+            }
+            bbox = Some(match bbox {
+                None => [x, y, x, y],
+                Some([ax, ay, bx, by]) => [ax.min(x), ay.min(y), bx.max(x), by.max(y)],
+            });
+        }
+    }
+    bbox
+}
+
+/// The #154 rule, checked in layer geometry and in the captured pixels.
+fn compact_shot_check(shot: &CompactTimeProbeShot) -> (bool, String) {
+    let snapshot = &shot.snapshot;
+    let mut failures: Vec<String> = Vec::new();
+    if !snapshot.visible || snapshot.hidden || !snapshot.compact {
+        failures.push(String::from("pill_not_native_compact"));
+    }
+    if snapshot.slash_hidden {
+        failures.push(String::from("slash_hidden"));
+    }
+    if snapshot.slash_string != "/" {
+        failures.push(format!("slash_string={:?}", snapshot.slash_string));
+    }
+    let elapsed = snapshot.elapsed_frame;
+    let slash = snapshot.slash_frame;
+    let duration = snapshot.duration_frame;
+    if slash[0] < elapsed[0] + elapsed[2] - 0.01 {
+        failures.push(String::from("slash_before_elapsed_end"));
+    }
+    if slash[0] + slash[2] > duration[0] + 0.01 {
+        failures.push(String::from("slash_after_duration_start"));
+    }
+    if (slash[1] - duration[1]).abs() > 0.01 || (slash[3] - duration[3]).abs() > 0.01 {
+        failures.push(String::from("slash_off_baseline"));
+    }
+    let (Some(elapsed_ink), Some(slash_ink), Some(duration_ink)) =
+        (shot.elapsed_ink, shot.slash_ink, shot.duration_ink)
+    else {
+        failures.push(String::from("missing_ink"));
+        return (false, failures.join(","));
+    };
+    if elapsed_ink[2] >= slash_ink[0] {
+        failures.push(String::from("ink_slash_not_after_elapsed"));
+    }
+    if slash_ink[2] >= duration_ink[0] {
+        failures.push(String::from("ink_slash_after_duration"));
+    }
+    let overlap = |a: [u32; 4], b: [u32; 4]| a[1] <= b[3] && b[1] <= a[3];
+    if !overlap(slash_ink, elapsed_ink) || !overlap(slash_ink, duration_ink) {
+        failures.push(String::from("ink_second_line"));
+    }
+    (failures.is_empty(), failures.join(","))
+}
+
+fn compact_shot_line(label: &str, shot: &CompactTimeProbeShot) -> String {
+    let snapshot = &shot.snapshot;
+    format!(
+        "COMPACT_TIME_PROBE shot={label} compact={} visible={} duration={} elapsed={} \
+         font={:.2} view={:?} elapsed_frame={:?} slash_frame={:?} duration_frame={:?} \
+         elapsed_ink={:?} slash_ink={:?} duration_ink={:?}",
+        snapshot.compact,
+        snapshot.visible,
+        snapshot.duration,
+        snapshot.elapsed,
+        snapshot.font_size,
+        shot.view_size,
+        snapshot.elapsed_frame,
+        snapshot.slash_frame,
+        snapshot.duration_frame,
+        shot.elapsed_ink,
+        shot.slash_ink,
+        shot.duration_ink,
+    )
 }
 
 /// Targeted live probe for ticket #30 (`GLANCE_MEDIA_TIME_PROBE=1`).

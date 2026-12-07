@@ -132,6 +132,8 @@ pub struct CompactMediaTimeStyle {
     pub font_weight: f32,
     pub elapsed_color: RgbaSrgb,
     pub duration_color: RgbaSrgb,
+    /// The `/` between the two values (tertiary ink, like the duration).
+    pub slash_color: RgbaSrgb,
     /// Bar fill while playing (`accent`).
     pub bar_color: RgbaSrgb,
     /// Dimmed bar fill while paused or after the track ends.
@@ -150,6 +152,7 @@ impl Default for CompactMediaTimeStyle {
             font_weight: 500.0,
             elapsed_color: RgbaSrgb::new(0.64, 0.63, 0.61, 1.0),
             duration_color: RgbaSrgb::new(0.43, 0.42, 0.40, 1.0),
+            slash_color: RgbaSrgb::new(0.43, 0.42, 0.40, 1.0),
             bar_color: RgbaSrgb::new(0.66, 0.78, 0.86, 1.0),
             paused_bar_color: RgbaSrgb::new(0.49, 0.49, 0.49, 0.70),
             bar_width: 2.5,
@@ -165,37 +168,46 @@ impl Default for CompactMediaTimeStyle {
 pub struct CompactMediaGeometry {
     /// The 3-bar synth column laid out by Rune.
     pub spectrum: Rect,
-    /// The elapsed label box (fixed width, right-aligned text).
+    /// The elapsed label box (reserved for the longest format, right-aligned text).
     pub elapsed: Rect,
+    /// The `/` separator drawn by the native layer.
+    pub slash: Option<Rect>,
     /// The duration label box when the track reports a usable duration.
     pub duration: Option<Rect>,
+    /// The whole right-aligned time run (`elapsed` through `duration`).
+    pub time: Rect,
+    /// The compact clock font size chosen for this run.
+    pub font_size: f32,
 }
 
 impl CompactMediaGeometry {
-    pub fn from_pill_parts(spectrum: Rect, elapsed: Rect, duration: Option<Rect>) -> Self {
+    pub fn from_pill_parts(spectrum: Rect, time: CompactTimeRowLayout) -> Self {
         Self {
             spectrum,
-            elapsed,
-            duration,
+            elapsed: time.elapsed,
+            slash: time.slash,
+            duration: time.duration,
+            time: time.cluster,
+            font_size: time.font_size,
         }
     }
 
-    /// One native view frame covering the bars and both labels, with no negative extent.
+    /// One native view frame covering the bars and the whole time run, with no negative extent.
     pub fn native_frame(&self) -> Rect {
-        let mut min_x = self.spectrum.x.min(self.elapsed.x);
-        let mut min_y = self.spectrum.y.min(self.elapsed.y);
+        let mut min_x = self.spectrum.x.min(self.time.x);
+        let mut min_y = self.spectrum.y.min(self.time.y);
         let mut max_x = self
             .spectrum
             .x
-            .max(self.elapsed.x)
+            .max(self.time.x)
             .max(self.spectrum.x + self.spectrum.width.max(0.0))
-            .max(self.elapsed.x + self.elapsed.width.max(0.0));
+            .max(self.time.x + self.time.width.max(0.0));
         let mut max_y = self
             .spectrum
             .y
-            .max(self.elapsed.y)
+            .max(self.time.y)
             .max(self.spectrum.y + self.spectrum.height.max(0.0))
-            .max(self.elapsed.y + self.elapsed.height.max(0.0));
+            .max(self.time.y + self.time.height.max(0.0));
         if let Some(duration) = self.duration {
             min_x = min_x.min(duration.x);
             min_y = min_y.min(duration.y);
@@ -372,34 +384,50 @@ pub const COMPACT_TIME_ROW_GAP: f32 = 2.0;
 /// Minimum clear space between the compact spectrum bars and the time cluster.
 pub const COMPACT_TIME_MIN_SPACER: f32 = 1.0;
 
-/// Width of a tabular-digit time string at `font_size`, including a 1.5 pt safety margin.
+/// Horizontal padding a measured time string adds for font substitution and fractional
+/// backing-scale rounding. Glyph advances themselves are exact em sums.
+pub const MEDIA_TIME_BOX_MARGIN: f32 = 1.5;
+
+/// Sum of the tabular advances of `text` in em units (no safety margin).
 ///
 /// Calibrated against the system font's `tnum` advances (SF Pro medium): digit `0.664 em`,
-/// colon `0.334 em`, en dash `0.618 em`. The margin covers font substitution and fractional
-/// backing-scale rounding.
-pub fn media_time_text_width(text: &str, font_size: f32) -> f32 {
-    let em: f32 = text
-        .chars()
+/// colon `0.334 em` (also the compact `/`), en dash `0.618 em`. Unknown characters keep a
+/// neutral `0.5 em` so a malformed label cannot measure as zero.
+pub fn media_time_em_width(text: &str) -> f32 {
+    text.chars()
         .map(|character| match character {
             '0'..='9' => 0.664,
-            ':' => 0.334,
+            ':' | '/' => 0.334,
             '–' => 0.618,
             _ => 0.5,
         })
-        .sum();
-    font_size * em + 1.5
+        .sum()
+}
+
+/// Width of a tabular-digit time string at `font_size`, including [`MEDIA_TIME_BOX_MARGIN`].
+pub fn media_time_text_width(text: &str, font_size: f32) -> f32 {
+    font_size * media_time_em_width(text) + MEDIA_TIME_BOX_MARGIN
 }
 
 /// Label-box width that always fits the longest time text this track can display.
 ///
 /// The duration sets the longest format (`m:ss` below an hour, `h:mm:ss` above it), and the
 /// unknown-position text is measured too so `–:––` never clips. Boxes never shrink below
-/// [`MIN_TIME_LABEL_WIDTH`], which keeps the short-track layout unchanged.
+/// [`MIN_TIME_LABEL_WIDTH`], which keeps the short-track layout unchanged. Whole-point
+/// rounding keeps neighbouring boxes pixel-aligned.
 pub fn media_time_label_width(font_size: f32, duration_secs: f64) -> f32 {
+    media_time_reserved_label_width(font_size, duration_secs).ceil()
+}
+
+/// Unrounded reserved label width: the largest time text this track can display.
+///
+/// The compact pill's adjacent run needs the exact width so its gaps stay equal; the expanded
+/// seek row rounds up through [`media_time_label_width`].
+pub fn media_time_reserved_label_width(font_size: f32, duration_secs: f64) -> f32 {
     let duration =
         media_time_text_width(&crate::media::format_media_time(duration_secs), font_size);
     let unknown = media_time_text_width(UNKNOWN_MEDIA_TIME_TEXT, font_size);
-    duration.max(unknown).max(MIN_TIME_LABEL_WIDTH).ceil()
+    duration.max(unknown).max(MIN_TIME_LABEL_WIDTH)
 }
 
 /// Compact `(font_size, label_width)` for the available label column.
@@ -417,13 +445,18 @@ pub fn compact_time_font_and_width(available_label_width: f32, duration_secs: f6
     (font, width)
 }
 
+/// The compact cluster width available beside the spectrum bars.
+///
+/// The bars sit `COMPACT_TIME_MIN_SPACER` clear of the right-aligned time run; the whole run
+/// (elapsed, slash and duration) must fit inside this width.
+pub fn compact_time_available_width(content_width: f32, spectrum_width: f32) -> f32 {
+    (content_width - spectrum_width - COMPACT_TIME_MIN_SPACER).max(0.0)
+}
+
 /// The compact label width available for one side of the `/` at a given wing content width.
 pub fn compact_time_available_label_width(content_width: f32, spectrum_width: f32) -> f32 {
-    let reserved = spectrum_width
-        + COMPACT_TIME_MIN_SPACER
-        + COMPACT_TIME_SLASH_WIDTH
-        + 2.0 * COMPACT_TIME_ROW_GAP;
-    ((content_width - reserved) * 0.5).max(0.0)
+    let reserved = COMPACT_TIME_SLASH_WIDTH + 2.0 * COMPACT_TIME_ROW_GAP;
+    ((compact_time_available_width(content_width, spectrum_width) - reserved) * 0.5).max(0.0)
 }
 
 /// Inverse of [`compact_time_font_and_width`] from an already-laid-out compact label box.
@@ -432,6 +465,112 @@ pub fn compact_time_font_for_width(label_width: f32, duration_secs: f64) -> f32 
     let required_at_full = media_time_label_width(COMPACT_TIME_FONT_SIZE, duration_secs);
     (COMPACT_TIME_FONT_SIZE * (label_width / required_at_full))
         .clamp(COMPACT_TIME_MIN_FONT_SIZE, COMPACT_TIME_FONT_SIZE)
+}
+
+/// One compact time row, laid out by the **right-aligned adjacent run** rule.
+///
+/// The expanded card reads `33:34 / 1:00:09` with its three pieces adjacent. The compact row
+/// keeps that reading with one owner: a reserved-width elapsed box (right-aligned inside it,
+/// so its text always ends at the box's right edge), a fixed slash box, and a duration box
+/// that hugs its text. The run's right edge is the wing inset. Nothing about the row depends
+/// on the Rune label boxes a second owner would also draw (#154).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CompactTimeRowLayout {
+    /// The compact clock's font size, between [`COMPACT_TIME_MIN_FONT_SIZE`] and
+    /// [`COMPACT_TIME_FONT_SIZE`].
+    pub font_size: f32,
+    /// The elapsed box. Its width reserves the longest format this track can display and its
+    /// text is right-aligned, so the digits end at the box's right edge without moving the slash.
+    pub elapsed: Rect,
+    /// The `/` separator when the duration is known.
+    pub slash: Option<Rect>,
+    /// The duration box, hugging its formatted text, when the duration is known.
+    pub duration: Option<Rect>,
+    /// The whole run, right-aligned to the requested edge.
+    pub cluster: Rect,
+}
+
+/// Lays the compact elapsed/slash/duration row out as one right-aligned adjacent run.
+///
+/// `right_x` is the wing's time edge (12 pt before the centred camera housing);
+/// `available_width` is the clear width between the spectrum column and that edge minus the
+/// minimum spacer. The font shrinks toward [`COMPACT_TIME_MIN_FONT_SIZE`] until the longest
+/// format this track can display (`m:ss` or `h:mm:ss`, plus [`UNKNOWN_MEDIA_TIME_TEXT`]) fits.
+/// At the floor the boxes keep the full measured text width, so a glyph is never clipped even
+/// when the wing is narrower than the reference 14-inch layout.
+pub fn compact_time_row_layout(
+    right_x: f32,
+    top_y: f32,
+    height: f32,
+    elapsed_text: &str,
+    duration_text: Option<&str>,
+    duration_secs: f64,
+    available_width: f32,
+) -> CompactTimeRowLayout {
+    let available = available_width.max(1.0);
+    let height = height.max(0.0);
+    let duration_text = duration_text.map(str::trim).filter(|text| !text.is_empty());
+    let font_size = match duration_text {
+        None => compact_time_font_and_width(available, duration_secs).0,
+        Some(text) => compact_time_row_font(available, text, duration_secs),
+    };
+    // The reserved box must fit this tick's elapsed text too (an unknown placeholder, or a
+    // provider that briefly reports elapsed longer than its duration).
+    let elapsed_width = media_time_reserved_label_width(font_size, duration_secs)
+        .max(media_time_text_width(elapsed_text, font_size));
+    let duration_width = duration_text.map(|text| media_time_text_width(text, font_size));
+    let fixed = if duration_width.is_some() {
+        COMPACT_TIME_SLASH_WIDTH + 2.0 * COMPACT_TIME_ROW_GAP
+    } else {
+        0.0
+    };
+    let cluster_width = elapsed_width + fixed + duration_width.unwrap_or(0.0);
+    let left = right_x - cluster_width;
+    let cluster = Rect::new(left, top_y, cluster_width, height);
+    let elapsed = Rect::new(left, top_y, elapsed_width, height);
+    let (slash, duration) = match duration_width {
+        Some(width) => {
+            let slash_x = left + elapsed_width + COMPACT_TIME_ROW_GAP;
+            let duration_x = slash_x + COMPACT_TIME_SLASH_WIDTH + COMPACT_TIME_ROW_GAP;
+            (
+                Some(Rect::new(slash_x, top_y, COMPACT_TIME_SLASH_WIDTH, height)),
+                Some(Rect::new(duration_x, top_y, width, height)),
+            )
+        }
+        None => (None, None),
+    };
+    CompactTimeRowLayout {
+        font_size,
+        elapsed,
+        slash,
+        duration,
+        cluster,
+    }
+}
+
+/// Font size at which the whole adjacent run fits `available_width`, or the floor.
+///
+/// The two boxes contribute their em advances plus the fixed box margins, the slash box and
+/// both gaps. Solving the linear form directly (rather than stepping sizes) keeps the rule
+/// exact: at the reference 14-inch wing an `h:mm:ss` duration lands at ~8.2 pt and the
+/// ten-hour six-digit format at ~7.0 pt, both without clipping.
+fn compact_time_row_font(available_width: f32, duration_text: &str, duration_secs: f64) -> f32 {
+    let full_width = media_time_reserved_label_width(COMPACT_TIME_FONT_SIZE, duration_secs)
+        + media_time_text_width(duration_text, COMPACT_TIME_FONT_SIZE)
+        + COMPACT_TIME_SLASH_WIDTH
+        + 2.0 * COMPACT_TIME_ROW_GAP;
+    if full_width <= available_width {
+        return COMPACT_TIME_FONT_SIZE;
+    }
+    let label_em =
+        media_time_em_width(duration_text).max(media_time_em_width(UNKNOWN_MEDIA_TIME_TEXT));
+    let duration_em = media_time_em_width(duration_text);
+    let glyph_em = label_em + duration_em;
+    if glyph_em <= f32::EPSILON {
+        return COMPACT_TIME_FONT_SIZE;
+    }
+    let fixed = COMPACT_TIME_SLASH_WIDTH + 2.0 * COMPACT_TIME_ROW_GAP + 2.0 * MEDIA_TIME_BOX_MARGIN;
+    ((available_width - fixed) / glyph_em).clamp(COMPACT_TIME_MIN_FONT_SIZE, COMPACT_TIME_FONT_SIZE)
 }
 
 /// One displayed native frame: formatted labels plus the raw clock values and progress.

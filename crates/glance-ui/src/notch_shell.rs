@@ -34,7 +34,7 @@ use crate::music::{
 };
 use crate::{battery, calendar_strip, icons, music, shelf, theme};
 use glance_core::media_time::{
-    SEEK_TIME_FONT_SIZE, compact_time_font_for_width, media_time_label_width,
+    COMPACT_TIME_MIN_SPACER, SEEK_TIME_FONT_SIZE, compact_time_row_layout, media_time_label_width,
 };
 
 pub const KEY_NOTCH_ROOT: &str = "notch-root";
@@ -101,8 +101,8 @@ pub struct NotchShellState {
     /// Compact left-wing native layer: theme style, laid-out parts and ownership.
     native_compact_style: CompactMediaTimeStyle,
     native_compact_spectrum: Option<Rect>,
-    native_compact_elapsed: Option<Rect>,
-    native_compact_duration: Option<Rect>,
+    /// The Rune time cluster's laid-out box; its right edge anchors the native run.
+    native_compact_time: Option<Rect>,
     native_compact_active: bool,
     /// Two-frame shell presentation: previous geometry first, then the unified grow spring.
     presentation: ShellPresentation,
@@ -148,8 +148,7 @@ impl NotchShellState {
             native_media_time_last: None,
             native_compact_style: theme::compact_media_time_style(),
             native_compact_spectrum: None,
-            native_compact_elapsed: None,
-            native_compact_duration: None,
+            native_compact_time: None,
             native_compact_active: false,
             presentation: ShellPresentation::default(),
             reduced_motion: Cell::new(false),
@@ -190,8 +189,7 @@ impl NotchShellState {
             native_media_time_last: None,
             native_compact_style: theme::compact_media_time_style(),
             native_compact_spectrum: None,
-            native_compact_elapsed: None,
-            native_compact_duration: None,
+            native_compact_time: None,
             native_compact_active: false,
             presentation: ShellPresentation::default(),
             reduced_motion: Cell::new(false),
@@ -311,23 +309,28 @@ impl NotchShellState {
         self.native_compact_active
     }
 
-    /// The compact left-wing geometry last laid out by Rune.
-    pub fn compact_media_geometry(&self) -> Option<CompactMediaGeometry> {
+    /// The compact time-row geometry derived from the Rune cluster's laid-out right edge.
+    ///
+    /// One module (the core `compact_time_row_layout` rule) owns every piece of the row. The
+    /// Rune cluster only reports where the wing's inset lands and how tall the line is; its
+    /// child boxes are never used as a second source of truth.
+    pub fn compact_media_geometry(&self, frame: &MediaTimeFrame) -> Option<CompactMediaGeometry> {
         let spectrum = self.native_compact_spectrum?;
-        let elapsed = self.native_compact_elapsed?;
-        let duration_known = self
-            .machine
-            .media()
-            .track()
-            .is_some_and(|track| track.duration_secs.is_finite() && track.duration_secs > 0.0);
-        let duration = if duration_known {
-            Some(self.native_compact_duration?)
-        } else {
-            None
-        };
-        Some(CompactMediaGeometry::from_pill_parts(
-            spectrum, elapsed, duration,
-        ))
+        let time = self.native_compact_time?;
+        let available_width =
+            (time.x + time.width - (spectrum.x + spectrum.width) - COMPACT_TIME_MIN_SPACER)
+                .max(0.0);
+        let duration_text = frame.duration_known.then_some(frame.duration_text.as_str());
+        let layout = compact_time_row_layout(
+            time.x + time.width,
+            time.y,
+            time.height,
+            &frame.elapsed_text,
+            duration_text,
+            frame.duration_secs,
+            available_width,
+        );
+        Some(CompactMediaGeometry::from_pill_parts(spectrum, layout))
     }
 
     pub fn set_compact_spectrum_layout(&mut self, rect: [f32; 4], tx: &mut Tx) {
@@ -335,13 +338,8 @@ impl NotchShellState {
         self.on_compact_layout_changed(tx);
     }
 
-    pub fn set_compact_elapsed_layout(&mut self, rect: [f32; 4], tx: &mut Tx) {
-        self.native_compact_elapsed = Some(Rect::new(rect[0], rect[1], rect[2], rect[3]));
-        self.on_compact_layout_changed(tx);
-    }
-
-    pub fn set_compact_duration_layout(&mut self, rect: [f32; 4], tx: &mut Tx) {
-        self.native_compact_duration = Some(Rect::new(rect[0], rect[1], rect[2], rect[3]));
+    pub fn set_compact_time_layout(&mut self, rect: [f32; 4], tx: &mut Tx) {
+        self.native_compact_time = Some(Rect::new(rect[0], rect[1], rect[2], rect[3]));
         self.on_compact_layout_changed(tx);
     }
 
@@ -491,29 +489,20 @@ impl NotchShellState {
         self.native_media_time_active = false;
         self.music_visuals.set_native_seek_visible(false);
 
-        let duration_known = self
-            .machine
-            .media()
-            .track()
-            .is_some_and(|track| track.duration_secs.is_finite() && track.duration_secs > 0.0);
-        if !duration_known {
-            self.native_compact_duration = None;
-        }
-
-        let Some(geometry) = self.compact_media_geometry() else {
-            self.await_compact_layout(&sink);
-            return;
-        };
         let Some(track) = self.machine.media().track() else {
             self.await_compact_layout(&sink);
             return;
         };
         let frame = MediaTimeFrame::at(track, self.machine.media().clock(), now);
+        let Some(geometry) = self.compact_media_geometry(&frame) else {
+            self.await_compact_layout(&sink);
+            return;
+        };
         let track_id = track.track_id.clone();
         let playing = frame.playing;
         let synth = CompactSynth::for_track(&track_id, playing, self.reduced_motion.get());
         let mut style = self.native_compact_style.clone();
-        style.font_size = compact_time_font_for_width(geometry.elapsed.width, frame.duration_secs);
+        style.font_size = geometry.font_size;
         let update = MediaTimeUpdate::ShowCompact {
             style,
             geometry,
@@ -731,8 +720,7 @@ impl NotchShellState {
         self.native_media_time_last = None;
         self.native_media_time_active = false;
         self.native_compact_spectrum = None;
-        self.native_compact_elapsed = None;
-        self.native_compact_duration = None;
+        self.native_compact_time = None;
         self.native_compact_active = false;
         self.music_visuals.set_native_seek_visible(false);
         self.music_visuals.set_native_compact_visible(false);
@@ -817,8 +805,7 @@ impl NotchShellState {
         self.native_media_time_last = None;
         self.native_media_time_active = false;
         self.native_compact_spectrum = None;
-        self.native_compact_elapsed = None;
-        self.native_compact_duration = None;
+        self.native_compact_time = None;
         self.native_compact_active = false;
         self.music_visuals.set_native_seek_visible(false);
         self.music_visuals.set_native_compact_visible(false);
