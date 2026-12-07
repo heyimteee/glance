@@ -50,6 +50,12 @@ release-gate tool), deferred stages and the ten-run soak stay out; each is named
 unless every affected check ran. JSON carries `"outcome": "first_checks_ok"`, the run/affected/
 not-run counts and exit `3`.
 
+A change that only names test or example sources no quick step and no hidden stage runs is
+`NOTHING CHECKED` with exit `4` (JSON `"outcome": "nothing_checked"` and the paths). It is not a
+pass: nothing observed the change. A mapped live test (for example
+`crates/glance-macos/tests/settings_interaction_live.rs` → `script.settings-matrix`) runs that
+stage instead.
+
 The plan (`src/affected.rs`) is fail-safe. Facts come from
 `cargo metadata --no-deps`: a crate is a product crate when `glance-app` reaches it through
 normal dependencies. Two typed areas divide the product source:

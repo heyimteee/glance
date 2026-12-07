@@ -33,6 +33,9 @@ pub const BUILD_MARKER_VALUE: &str = "quick";
 pub const QUICK_STAGE_BUDGET_MS: u64 = 6_000;
 /// `--first` is its own outcome, never a pass. 3 is unused by the Gate runner.
 pub const EXIT_FIRST_CHECKS_OK: i32 = 3;
+/// A change only touched sources quick does not build or run. This is not a pass and not the
+/// Gate's environment exit either.
+pub const EXIT_NOTHING_CHECKED: i32 = 4;
 pub const LOGIC_TIMEOUT_MS: u64 = 300_000;
 pub const CHECK_TIMEOUT_MS: u64 = 120_000;
 pub const BUILD_TIMEOUT_MS: u64 = 600_000;
@@ -544,6 +547,11 @@ pub enum QuickOutcome {
         affected: usize,
         not_run: usize,
     },
+    /// The change set named only test or example sources that no quick step and no hidden stage
+    /// runs. Something must not read as a pass just because nothing failed.
+    NothingChecked {
+        unchecked: Vec<String>,
+    },
     Fail(Verdict),
     Environment(Verdict),
 }
@@ -553,6 +561,7 @@ impl QuickOutcome {
         match self {
             Self::Pass => 0,
             Self::FirstChecksOk { .. } => EXIT_FIRST_CHECKS_OK,
+            Self::NothingChecked { .. } => EXIT_NOTHING_CHECKED,
             Self::Fail(verdict) => verdict.exit_code(),
             Self::Environment(verdict) => verdict.exit_code(),
         }
@@ -566,6 +575,7 @@ impl QuickOutcome {
         match self {
             Self::Pass => "pass",
             Self::FirstChecksOk { .. } => "first_checks_ok",
+            Self::NothingChecked { .. } => "nothing_checked",
             Self::Fail(verdict) | Self::Environment(verdict) => verdict.class_name(),
         }
     }
@@ -580,6 +590,11 @@ impl QuickOutcome {
             } => format!(
                 "FIRST CHECKS OK: {run} of {affected} affected checks run, {not_run} not run \
                  (exit {})",
+                self.exit_code()
+            ),
+            Self::NothingChecked { unchecked } => format!(
+                "NOTHING CHECKED: no quick step or hidden stage runs {} (exit {})",
+                unchecked.join(", "),
                 self.exit_code()
             ),
             Self::Fail(_) | Self::Environment(_) => {
@@ -749,6 +764,18 @@ pub fn run(
                 }
             } else {
                 QuickOutcome::Pass
+            }
+        }
+        None if plan.selection.is_empty()
+            && !plan.selection.unchecked.is_empty()
+            && plan
+                .selection
+                .changes
+                .iter()
+                .all(|change| plan.selection.unchecked.contains(&change.path)) =>
+        {
+            QuickOutcome::NothingChecked {
+                unchecked: plan.selection.unchecked.clone(),
             }
         }
         None if plan.selection.is_empty() => QuickOutcome::Pass,
@@ -1318,6 +1345,9 @@ fn print_json(plan: &QuickPlan, report: Option<&QuickReport>) {
                 }))
                 .collect::<Vec<_>>()
         );
+        if let QuickOutcome::NothingChecked { unchecked } = &report.outcome {
+            value["nothing_checked"] = serde_json::json!(unchecked);
+        }
         if let QuickOutcome::FirstChecksOk {
             run,
             affected,

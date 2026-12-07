@@ -1117,3 +1117,46 @@ fn the_hidden_step_is_a_normal_run_with_stored_verdicts_allowed() {
     assert_eq!(hidden.stages.len(), 1);
     assert!(matches!(hidden.stages[0].status, StageOutcome::Pass));
 }
+
+#[test]
+fn a_live_test_that_quick_does_not_run_is_nothing_checked_not_a_pass() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = real_table(&host);
+    let live = "crates/glance-macos/tests/settings_key_policy_live.rs";
+    let quick = plan_for(
+        &request(),
+        &real_workspace(),
+        &table,
+        &host,
+        &[live.to_owned()],
+    )
+    .expect("quick plan");
+    assert!(quick.selection.stages.is_empty());
+    assert!(
+        quick.selection.unchecked.iter().any(|path| path == live),
+        "the live test is named as unchecked: {:?}",
+        quick.selection.unchecked
+    );
+    let mut executor = executor_for(&quick, &[]);
+    let report = run_quick(
+        &quick,
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut RecordingJournal::default(),
+    );
+    assert!(
+        !report.outcome.is_pass(),
+        "a live test quick does not build is not a pass: {:?}",
+        report.outcome
+    );
+    assert_eq!(report.outcome.class_name(), "nothing_checked");
+    assert_eq!(report.exit_code, 4);
+    assert!(
+        report
+            .not_run
+            .iter()
+            .any(|entry| entry.stage_id == "script.settings-matrix"),
+        "no hidden stage ran, so every stage is named not run"
+    );
+}

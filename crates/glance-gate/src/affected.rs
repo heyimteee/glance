@@ -121,6 +121,9 @@ pub struct Selection {
     /// areas.
     pub direct: BTreeSet<String>,
     pub stages: Vec<SelectedStage>,
+    /// Test or example sources no quick step and no hidden stage runs. A change that only names
+    /// these is "nothing checked", never a pass.
+    pub unchecked: Vec<String>,
     pub notes: Vec<String>,
 }
 
@@ -338,10 +341,14 @@ pub fn select(table: &StageTable, workspace: &Workspace, paths: &[String]) -> Se
     let mut everything = false;
     let mut areas = BTreeSet::new();
     let mut direct = BTreeSet::new();
+    let mut unchecked = Vec::new();
     for path in paths {
         let disposition = classify(workspace, path);
         if let Some(note) = test_note(path) {
             notes.push(note);
+        }
+        if test_source_not_run(path) {
+            unchecked.push(path.clone());
         }
         match &disposition {
             Disposition::Everything { .. } => everything = true,
@@ -418,6 +425,7 @@ pub fn select(table: &StageTable, workspace: &Workspace, paths: &[String]) -> Se
         scope,
         direct,
         stages,
+        unchecked,
         notes,
     }
 }
@@ -624,6 +632,15 @@ fn stage_test_source(path: &str) -> Option<&'static [&'static str]> {
         }
         _ => None,
     }
+}
+
+/// A test or example source that no quick step reads: no logic check, no hidden stage, no
+/// docs/regression check. A change to only these proves nothing.
+pub fn test_source_not_run(path: &str) -> bool {
+    stage_test_source(path).is_none()
+        && !path.starts_with("crates/glance-core/tests/")
+        && path != "crates/glance-e2e/tests/notch_e2e.rs"
+        && (path.contains("/tests/") || path.contains("/benches/") || path.contains("/examples/"))
 }
 
 /// What a changed test file means for quick. Test sources that the logic check runs are covered;
