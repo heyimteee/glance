@@ -227,3 +227,52 @@ fn a_stubborn_grandchild_does_not_outlive_its_stopped_parent() {
     );
     executor.cleanup_all().expect("cleanup");
 }
+
+#[test]
+fn a_hung_session_stop_is_bounded_and_ends_the_exact_child() {
+    let temp = std::env::temp_dir().join(format!(
+        "glance-gate-session-stop-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&temp).expect("temp");
+    let pid_file = temp.join("pid");
+    let script = format!("echo $$ > {}; trap '' TERM; sleep 30", pid_file.display());
+    let mut executor = ProcessExecutor::new(host(HostOs::Linux))
+        .with_session_stop_timeout(120)
+        .with_stop_grace(50);
+    let started = std::time::Instant::now();
+    let error = executor
+        .session_stop(&shell(&script))
+        .expect_err("must time out");
+    assert!(error.to_string().contains("timed out"), "{error}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the stop must be bounded"
+    );
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .expect("child wrote its pid")
+        .trim()
+        .parse()
+        .expect("pid");
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let alive = std::process::Command::new("/bin/kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .expect("kill -0")
+            .success();
+        if !alive {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the exact child {pid} survived the bounded stop"
+        );
+        sleep(Duration::from_millis(20));
+    }
+    drop(std::fs::remove_dir_all(&temp));
+}

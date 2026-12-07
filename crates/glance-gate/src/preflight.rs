@@ -45,6 +45,8 @@ pub enum PreflightSpec {
     },
     /// A build or setup command. A non-zero exit fails preflight.
     Command { command: CommandSpec },
+    /// Build a tool only when its executable is absent (today's `[ -x ... ] || build.sh`).
+    CommandIfMissing { probe: String, command: CommandSpec },
     /// A probe that runs only when its program exists; absent is not a failure.
     OptionalCommand { command: CommandSpec },
 }
@@ -106,6 +108,25 @@ pub fn command_check(
         description: description.to_owned(),
         failure,
         spec: PreflightSpec::Command { command },
+    }
+}
+
+/// Build a check that runs only when the probe executable is absent.
+pub fn command_if_missing_check(
+    id: &str,
+    description: &str,
+    failure: PreflightFailure,
+    probe: &str,
+    command: CommandSpec,
+) -> PreflightCheck {
+    PreflightCheck {
+        id: id.to_owned(),
+        description: description.to_owned(),
+        failure,
+        spec: PreflightSpec::CommandIfMissing {
+            probe: probe.to_owned(),
+            command,
+        },
     }
 }
 

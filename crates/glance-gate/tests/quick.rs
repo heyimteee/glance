@@ -393,6 +393,7 @@ fn hidden_stage(host: &Host, id: &str, cost_ms: u64, likelihood: u8) -> Stage {
         tier: Tier::Hidden,
         group: StageGroup::HiddenGate,
         phase: Phase::Normal,
+        order: None,
         inputs: vec![Input::Constant("test/v1".to_owned())],
         cost_ms,
         likelihood,
@@ -406,6 +407,10 @@ fn hidden_stage(host: &Host, id: &str, cost_ms: u64, likelihood: u8) -> Stage {
         optional: false,
         evidence_only: false,
         storable: Storable::Storable,
+        evidence: Vec::new(),
+        warn_only: false,
+        allowed_exit_codes: Vec::new(),
+        stdout_path: None,
         action: Action::Command {
             command: CommandSpec::new("/bin/true"),
         },

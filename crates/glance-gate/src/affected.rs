@@ -597,7 +597,7 @@ fn stage_areas(stage: &Stage) -> BTreeSet<Area> {
                 areas.insert(Area::AnyProduct);
             }
         },
-        Action::Command { .. } => match stage.id.as_str() {
+        Action::Command { .. } | Action::Check { .. } => match stage.id.as_str() {
             "hidden.consistency" => {
                 areas.insert(Area::Notch);
             }

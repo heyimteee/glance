@@ -603,6 +603,9 @@ fn run_step(
                         FailureClass::Harness => {
                             Verdict::harness(format!("the {name} step failed: {status}"))
                         }
+                        FailureClass::Environment => {
+                            Verdict::environment(format!("the {name} step could not run: {status}"))
+                        }
                     };
                 }
                 Ok(Poll::Running) => {}
@@ -940,6 +943,7 @@ fn print_report(plan: &QuickPlan, report: &QuickReport, journal_path: &Path) {
                 stage.stage_id,
                 match &stage.status {
                     crate::verdict::StageOutcome::Pass => "pass",
+                    crate::verdict::StageOutcome::Warn { .. } => "warn",
                     crate::verdict::StageOutcome::Fail { .. } => "FAIL",
                     crate::verdict::StageOutcome::Skipped { .. } => "skip",
                 },

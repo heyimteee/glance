@@ -9,9 +9,9 @@ Dev-only Gate runner. It does not ship in the product and has no product-crate d
   process execution, time, safety guards and the journal. It stops at the first hard failure.
 - Verdicts are `pass`, `fail(product)`, `fail(harness)` or `environment`. Environment is never a
   pass and exits `75`; product exits `1`, harness `2`, a bad plan `64`.
-- The journal is JSON Lines with `schema: 2` on every record. It records each stage's resolved
-  inputs, its stored-verdict key, an optional proving run and the reason a stage is not storable,
-  so #161 can resume from the keys already proven in an interrupted run.
+- The journal is JSON Lines with `schema: 3` on every record. It records each stage's resolved
+  inputs, its stored-verdict key, an optional proving run, evidence digests and the reason a stage
+  is not storable, so #161 can resume from the keys already proven in an interrupted run.
 
 ```sh
 # Pure plan; works on Linux.
@@ -87,6 +87,76 @@ sample plus HID idle readings at start and end; visible stages get the full Disc
 camera, screen-lock and user-input check. A visible stage refuses a running hidden watcher; a
 hidden stage refuses a missing one.
 
+## Away mode
+
+`plan --mode away` is pure and works on Linux. It needs a typed approval that carries the user's
+own words and the time they said them:
+
+```sh
+cargo run -p glance-gate -- dry-run --mode away \
+    --away-words "I am away for coffee" --away-at-ms 1766000000000
+```
+
+The away table is in `src/away.rs`; every stage calls an existing script or tool unchanged. The
+order is prescribed, not likelihood-first:
+
+1. one quiet window (default 600 s; the approved floor is 180 s)
+2. the visible Settings gate, so the likeliest failure is reported first
+3. the front-app baseline, the visible routing oracle, the peer tie, fidelity, the hidden chain
+4. the real-cursor gate and the old-build REG-154 rounds
+5. the hidden Settings gate and the visible-vs-hidden comparison
+6. the front-app and real-cursor document checks, then the one-time calibration record
+
+The bundle's inline checks (cursor restored, user windows unchanged, front app restored, the five
+step-comparison rows, hidden memory deferred to visible) are typed artifact checks in
+`src/checks.rs`. They read only the documents the real tools wrote; the gates and
+`vsession-calibration.py write` are called unchanged and are never reimplemented.
+
+`tests/away_coverage.rs` runs the real `scripts/vsession-away-bundle.sh` from a temporary root
+with recording stubs and compares every recorded invocation and its environment with the away
+plan. The bundle's own `vsessionctl stop` and second detector are asserted separately; the
+runner's SystemGuard detector stays alive between stages and keeps its file offset, and a final
+visible sample after the last stage covers input from a gap.
+
+### Switches
+
+Every switch defaults to today's behaviour and the dry run and report always name a switched-off
+check:
+
+- `--remove-old-build-reg154` (default off)
+- `--remove-hidden-settings-gate` (default off)
+- `--real-cursor-rounds N` (default 10; the spec's proposal is 3)
+- `--quiet-seconds N` (default 600; the approved floor is 180)
+
+Removing either stage needs a matching change in `scripts/vsession-calibration.py` because the
+record writer requires that evidence; the deferred list names both changes.
+
+### The user's Glance
+
+Before any stage the runner inspects the user's Glance. A production app running from
+`/Applications` is refused unless the approval used `--allow-quit-user-glance`; then it is asked
+to quit politely (an Apple event, never a kill), the exact pid is waited for, and the same app
+bundle is reopened in the background on every exit path, including a guard stop and a signal. A
+Glance that was not running is never opened, and a dev build is left untouched.
+
+### Deferred items
+
+The away plan lists every step that still needs a shared-file change, with the exact change:
+`gate-settings.sh`'s own 180 s quiet wait, the missing visible-memory entry point in
+`verify-release-gate.sh`, the REG-154 identity block, and the calibration-writer changes needed
+by the two removal switches. A dry run prints them after the switches. The guard's detector stays
+alive between stages and keeps its file offset, so the final visible sample sees input from a
+gap (including between the record stage and the report); the bundle's separate watch file is not
+a deferred item.
+
+### Before the first real away run on the Mac
+
+Run the quit Apple event once by hand from the same terminal or agent context that will run the
+gate, and approve the macOS Automation prompt. Otherwise the consent dialog can appear on the
+user's screen during the away window.
+
+SIGKILL and power loss cannot be handled: if the runner dies at the moment the user's Glance is
+quit, the app stays quit. There is deliberately no helper for that case.
 ## Controlled stage environment
 
 A stage inherits nothing from the parent shell unless it is allowlisted or the stage declares
@@ -193,3 +263,26 @@ app whose bytes differ keys differently; a commit-only change also changes `Glan
 is over-inclusive but safe. The limits: only declared environment values are in the key (an
 inherited `VSESSION_*`/`GLANCE_*` override can still change a stage's result), and the key covers
 the app bundle rather than the process's loaded image.
+
+### Controlled stage environment
+
+Every stage starts from the controlled environment in `src/environment.rs`: only the allowlisted
+parent keys (`PATH`, `HOME`, locale, toolchain) plus the stage's own declared `GLANCE_*` and
+`VSESSION_*` values reach the script. The away table declares the bundle's exports and each
+stage's extra variables. The coverage test computes the effective environment with
+`environment::stage_environment` and compares it with what the real script saw, so it cannot pass
+by inheriting an undeclared value.
+
+### Resume
+
+`--resume <run-id>` reads `target/glance-gate/<run-id>.jsonl`; nothing else turns resume on.
+It uses the interrupted run's shared output directory (recorded in `RunStarted`), requires a new
+valid approval and a new quiet window, and answers lookups through the same `StoredVerdicts`
+trait as the cross-run store — but only from that one journal. A pass counts only when the old
+line was a fresh pass (`recorded`, not itself kept), has a stage key, and its evidence files
+still have the recorded digest. Warn, skipped, failed and environment results never count. A
+truncated line is reported and ignored. Live-state stages (quiet, focus, focusprobe, front and
+current checks) are marked unstorable and always run, so the start and end focus samples come
+from the same attempt. The report prints each kept stage with the run that proved it. The
+calibration JSON cannot name an earlier attempt yet; the typed report and journal do, and the
+deferred `away.resume-provenance` item names the `vsession-calibration.py` change.

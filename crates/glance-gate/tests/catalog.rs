@@ -21,7 +21,7 @@ fn the_hidden_gate_has_the_expected_stage_and_invocation_counts() {
     assert_eq!(plan.deferred[1].stage.id, "script.quick-build-refusal");
     assert!(
         plan.deferred[1]
-            .reason
+            .change
             .contains("GlanceBuildKind is absent or not `quick`")
     );
     assert!(

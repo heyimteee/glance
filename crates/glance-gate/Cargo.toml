@@ -13,10 +13,15 @@ name = "glance-gate-signal-fixture"
 path = "src/bin/signal_fixture.rs"
 
 [dependencies]
-blake3 = "1"
 libc = "0.2"
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+blake3 = { version = "1", features = ["pure"] }
+
+[target.'cfg(not(all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
+blake3 = "1"
 
 [dev-dependencies]
 serde_json = { workspace = true }

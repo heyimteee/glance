@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use glance_gate::catalog::hidden_gate;
 use glance_gate::plan::{HostOs, Request, plan};
-use glance_gate::stage::{Action, StageGroup};
+use glance_gate::stage::StageGroup;
 
 use support::host_with;
 
@@ -297,9 +297,8 @@ fn the_catalog_matches_the_real_hidden_gate_and_soak_scripts() {
     );
 
     for stage in expected {
-        let (command, _) = match &stage.stage.action {
-            Action::Command { command } => (command, ""),
-            Action::Scenario { command, .. } => (command, ""),
+        let Some(command) = stage.stage.action.command() else {
+            continue;
         };
         let program = relative(&command.program, &root);
         let index = recorded

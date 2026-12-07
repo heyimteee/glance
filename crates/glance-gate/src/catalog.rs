@@ -538,15 +538,19 @@ pub fn deferred_stages(host: &Host) -> Vec<DeferredStage> {
         DeferredStage {
             stage: memory,
             reason: "verify-release-gate.sh has no memory-only entry point; its only command repeats the hidden gate and soak. Deferred until v1.3.5 allows that script to be edited.".to_owned(),
+            change: "after v1.3.5, add a `--hidden-memory-only` entry point to scripts/verify-release-gate.sh so the hidden memory stage can run without repeating the hidden gate and soak".to_owned(),
+            after: None,
         },
         DeferredStage {
             stage: quick_refusal,
-            reason: "The shared scripts do not read the quick marker yet. Exact change: in \
-                     scripts/vsession-mac-gate.sh and scripts/gate-settings.sh, before any \
-                     memory, latency, calibration, packaging or release stage, fail unless \
-                     Contents/Resources/GlanceBuildKind is absent or not `quick`. The runner's \
-                     typed refusal covers quick until v1.3.5 allows those scripts to be edited."
+            reason: "the shared gate scripts do not read the quick marker yet; the runner refuses a \
+                     quick build by stage type"
                 .to_owned(),
+            change: "in scripts/vsession-mac-gate.sh and scripts/gate-settings.sh, before any \
+                     memory, latency, calibration, packaging or release stage, fail unless \
+                     Contents/Resources/GlanceBuildKind is absent or not `quick`"
+                .to_owned(),
+            after: None,
         },
     ]
 }
@@ -666,6 +670,7 @@ fn scenario_stage(
         tier: Tier::Hidden,
         group: StageGroup::HiddenGate,
         phase: Phase::Normal,
+        order: None,
         inputs,
         cost_ms,
         likelihood,
@@ -679,6 +684,10 @@ fn scenario_stage(
         optional: false,
         evidence_only: false,
         storable: Storable::Storable,
+        warn_only: false,
+        allowed_exit_codes: Vec::new(),
+        stdout_path: None,
+        evidence: Vec::new(),
         action: Action::Scenario {
             command,
             scenario: scenario.to_owned(),
@@ -822,6 +831,7 @@ impl Draft {
             tier: self.tier,
             group: self.group,
             phase: self.phase,
+            order: None,
             inputs: self.inputs,
             cost_ms: self.cost_ms,
             likelihood: self.likelihood,
@@ -835,6 +845,10 @@ impl Draft {
             optional: self.optional,
             evidence_only: self.evidence_only,
             storable: self.storable,
+            warn_only: false,
+            allowed_exit_codes: Vec::new(),
+            stdout_path: None,
+            evidence: Vec::new(),
             action,
         }
     }
