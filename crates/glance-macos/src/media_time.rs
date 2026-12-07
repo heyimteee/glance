@@ -126,6 +126,14 @@ pub struct MediaTimeOverlaySnapshot {
     pub elapsed_color: [f32; 4],
     /// Resolved duration label colour (`sRGB` components).
     pub duration_color: [f32; 4],
+    /// Compact slash frame in the native view's bottom-up points (`x, y, w, h`).
+    pub slash_frame: [f32; 4],
+    /// Whether the compact slash layer is hidden.
+    pub slash_hidden: bool,
+    /// Resolved compact slash colour (`sRGB` components).
+    pub slash_color: [f32; 4],
+    /// The slash layer's current string.
+    pub slash_string: String,
     /// Resolved fill colour of the first compact synth bar (all three share a colour).
     pub bar_color: [f32; 4],
     /// Whether the expanded seek fill is hidden (unknown elapsed position).
@@ -255,6 +263,8 @@ mod imp {
 
     struct MediaTimeIvars {
         elapsed: Retained<CATextLayer>,
+        /// The compact `/` between elapsed and duration. Expanded mode hides it.
+        slash: Retained<CATextLayer>,
         /// Compact elapsed digits as pre-rendered images. The clock tick swaps only the
         /// changed slots, so no `CATextLayer` re-lays-out the string every second.
         compact_glyphs: [Retained<CALayer>; COMPACT_GLYPH_CELLS],
@@ -354,6 +364,9 @@ mod imp {
         fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
             // SAFETY: `kCAAlignmentLeft` is an immutable QuartzCore string constant.
             let elapsed = make_text_layer(unsafe { kCAAlignmentLeft });
+            // SAFETY: `kCAAlignmentCenter` is an immutable QuartzCore string constant.
+            let slash = make_text_layer(unsafe { kCAAlignmentCenter });
+            set_text(&slash, "/");
             // SAFETY: `kCAAlignmentRight` is an immutable QuartzCore string constant.
             let duration = make_text_layer(unsafe { kCAAlignmentRight });
             let fill = make_shape_layer();
@@ -367,6 +380,7 @@ mod imp {
             });
             let this = mtm.alloc().set_ivars(MediaTimeIvars {
                 elapsed,
+                slash,
                 compact_glyphs,
                 compact_glyph_images: RefCell::new(Vec::new()),
                 compact_glyph_digit_width: Cell::new(0.0),
@@ -396,6 +410,7 @@ mod imp {
                 root.setMasksToBounds(false);
                 let ivars = view.ivars();
                 root.addSublayer(&ivars.elapsed);
+                root.addSublayer(&ivars.slash);
                 root.addSublayer(&ivars.duration);
                 for glyph in &ivars.compact_glyphs {
                     root.addSublayer(glyph);
@@ -431,6 +446,7 @@ mod imp {
                 glyph.setHidden(true);
             }
             ivars.elapsed.setHidden(false);
+            ivars.slash.setHidden(true);
             ivars.fill.setHidden(!frame.elapsed_known);
             ivars.thumb.setHidden(!frame.elapsed_known);
             ivars.duration.setHidden(false);
@@ -554,6 +570,7 @@ mod imp {
                         glyph.setHidden(true);
                     }
                     ivars.elapsed.setHidden(false);
+                    ivars.slash.setHidden(true);
                 }
                 return;
             }
@@ -565,6 +582,7 @@ mod imp {
                 glyph.setHidden(true);
             }
             ivars.elapsed.setHidden(false);
+            ivars.slash.setHidden(true);
             ivars.compact.set(compact);
         }
 
@@ -600,14 +618,22 @@ mod imp {
             }
             let font = resolved_font_parts(&style.font_family, style.font_size, style.font_weight);
             set_text_font(&ivars.elapsed, &font, style.font_size);
+            set_text_font(&ivars.slash, &font, style.font_size);
             set_text_font(&ivars.duration, &font, style.font_size);
-            // Rune lays the compact elapsed label with `.align(End)`; the shared text layer is
-            // left-aligned in expanded mode, so each mode owns the alignment.
-            // SAFETY: the alignment constant is an immutable QuartzCore string.
+            // Rune lays the compact elapsed label with `.align(End)`, the slash centred and the
+            // duration left-aligned right after it; the shared text layers are left/right in
+            // expanded mode, so each mode owns the alignment.
+            // SAFETY: the alignment constants are immutable QuartzCore strings.
             let right = unsafe { kCAAlignmentRight };
+            // SAFETY: the alignment constants are immutable QuartzCore strings.
+            let center = unsafe { kCAAlignmentCenter };
+            // SAFETY: the alignment constants are immutable QuartzCore strings.
+            let left = unsafe { kCAAlignmentLeft };
             ivars.elapsed.setAlignmentMode(right);
-            ivars.duration.setAlignmentMode(right);
+            ivars.slash.setAlignmentMode(center);
+            ivars.duration.setAlignmentMode(left);
             set_text_color(&ivars.elapsed, style.elapsed_color);
+            set_text_color(&ivars.slash, style.slash_color);
             set_text_color(&ivars.duration, style.duration_color);
             // Tabular SF Pro medium advances: every digit shares the widest cell so the
             // clock never jitters; colon and en dash keep their own narrower cells.
@@ -682,6 +708,7 @@ mod imp {
             if geometry_changed {
                 ivars.fill.setHidden(true);
                 ivars.thumb.setHidden(true);
+                ivars.slash.setHidden(geometry.slash.is_none());
                 ivars.duration.setHidden(geometry.duration.is_none());
                 for bar in &ivars.bars {
                     bar.setHidden(false);
@@ -718,6 +745,7 @@ mod imp {
                     .unwrap_or(2.0);
                 for layer in [
                     &*ivars.elapsed,
+                    &*ivars.slash,
                     &*ivars.duration,
                     &*ivars.fill,
                     &*ivars.thumb,
@@ -740,6 +768,17 @@ mod imp {
                 ivars
                     .compact_glyph_box
                     .set([elapsed_x, elapsed_y, elapsed_w, elapsed_h]);
+                if let Some(slash) = geometry.slash {
+                    let top = f64::from(slash.y - row.y);
+                    let height = f64::from(slash.height.max(1.0));
+                    ivars.slash.setFrame(NSRect::new(
+                        NSPoint::new(
+                            f64::from(slash.x - row.x),
+                            local_layer_y(top, height, f64::from(row.height)),
+                        ),
+                        NSSize::new(f64::from(slash.width), height),
+                    ));
+                }
                 if let Some(duration) = geometry.duration {
                     let top = f64::from(duration.y - row.y);
                     let height = f64::from(duration.height.max(1.0));
@@ -768,6 +807,11 @@ mod imp {
                     );
                 }
                 *ivars.compact_geometry.borrow_mut() = Some(*geometry);
+            } else {
+                // A re-show after `hide` keeps the last geometry; re-assert the pieces the
+                // hide path hid, without paying a frame write.
+                ivars.slash.setHidden(geometry.slash.is_none());
+                ivars.duration.setHidden(geometry.duration.is_none());
             }
 
             if text_changed {
@@ -899,6 +943,7 @@ mod imp {
                 glyph.setHidden(true);
             }
             self.ivars().elapsed.setHidden(false);
+            self.ivars().slash.setHidden(true);
             self.stop_synth();
             self.ivars().compact.set(false);
             self.setHidden(true);
@@ -1440,8 +1485,9 @@ mod imp {
         })
     }
 
-    /// Live-test seam: number of native sublayers (text ×2, fill, thumb, 3 synth bars; no
-    /// Metal layer). Fixed forever, so switching compact/expanded never leaks a layer.
+    /// Live-test seam: number of native sublayers (text ×3 including the compact slash, eight
+    /// glyph slots, fill, thumb, 3 synth bars; no Metal layer). Fixed forever, so switching
+    /// compact/expanded never leaks a layer.
     pub fn media_time_overlay_sublayer_count() -> usize {
         VIEW.with_borrow(|slot| {
             slot.as_ref()
@@ -1488,6 +1534,10 @@ mod imp {
                     duration_alignment: alignment_name(&ivars.duration),
                     elapsed_color: text_color(&ivars.elapsed),
                     duration_color: text_color(&ivars.duration),
+                    slash_frame: layer_frame(&ivars.slash),
+                    slash_hidden: ivars.slash.isHidden(),
+                    slash_color: text_color(&ivars.slash),
+                    slash_string: layer_string(&ivars.slash),
                     bar_color: layer_color(&ivars.bars[0]),
                     fill_hidden: ivars.fill.isHidden(),
                     thumb_hidden: ivars.thumb.isHidden(),
@@ -1508,6 +1558,41 @@ mod imp {
                     duration_string: layer_string(&ivars.duration),
                 }
             })
+        })
+    }
+
+    /// Renders the live native layer to straight RGBA at its backing scale.
+    ///
+    /// Same in-memory `cacheDisplay` cache as [`capture_media_time_overlay_png`], but the
+    /// pixels stay in a `Vec<u8>` so a hidden probe can assert ink geometry without a PNG
+    /// decoder or an extra dependency.
+    pub fn capture_media_time_overlay_rgba() -> Option<(u32, u32, Vec<u8>)> {
+        VIEW.with_borrow(|slot| {
+            let view = slot.as_ref()?;
+            let bounds = view.bounds();
+            let rep = view.bitmapImageRepForCachingDisplayInRect(bounds)?;
+            view.cacheDisplayInRect_toBitmapImageRep(bounds, &rep);
+            let width = u32::try_from(rep.pixelsWide()).ok()?;
+            let height = u32::try_from(rep.pixelsHigh()).ok()?;
+            let stride = usize::try_from(rep.bytesPerRow()).ok()?;
+            let samples = usize::try_from(rep.samplesPerPixel()).ok()?;
+            if width == 0 || height == 0 || samples != 4 || stride < width as usize * 4 {
+                return None;
+            }
+            let data = rep.bitmapData();
+            if data.is_null() {
+                return None;
+            }
+            let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+            for row in 0..height as usize {
+                // SAFETY: `cacheDisplay` filled the rep's buffer with `height` rows of
+                // `bytesPerRow` bytes; each row's first `width * 4` bytes are RGBA samples.
+                let line = unsafe {
+                    std::slice::from_raw_parts(data.add(row * stride), width as usize * 4)
+                };
+                rgba.extend_from_slice(line);
+            }
+            Some((width, height, rgba))
         })
     }
 
@@ -1631,8 +1716,8 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 pub use imp::{
-    apply_media_time_update, capture_media_time_overlay_png, clear_media_time_overlay,
-    install_media_time_overlay, media_time_overlay_frame,
+    apply_media_time_update, capture_media_time_overlay_png, capture_media_time_overlay_rgba,
+    clear_media_time_overlay, install_media_time_overlay, media_time_overlay_frame,
     media_time_overlay_hit_test_is_transparent, media_time_overlay_parent_is_flipped,
     media_time_overlay_screen_frame, media_time_overlay_snapshot,
     media_time_overlay_sublayer_count, media_time_overlay_sublayer_frames, test_window,
@@ -1646,6 +1731,11 @@ pub fn install_media_time_overlay(_window_number: Option<u32>) -> bool {
 #[cfg(not(target_os = "macos"))]
 pub fn apply_media_time_update(_update: MediaTimeUpdate) -> bool {
     false
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn capture_media_time_overlay_rgba() -> Option<(u32, u32, Vec<u8>)> {
+    None
 }
 
 #[cfg(not(target_os = "macos"))]
