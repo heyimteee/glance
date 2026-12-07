@@ -3,7 +3,9 @@
 //! processes it started.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
+use crate::checks;
 use crate::clock::Clock;
 use crate::executor::{Executor, ExitStatus, Poll, Priority, ProcessHandle, StopMode};
 use crate::guard::{Guard, GuardSample, GuardSnapshot, WatcherHealth};
@@ -49,8 +51,12 @@ pub struct StageResult {
     pub key: Option<String>,
     /// Set when this result came from the store rather than a process this run started.
     pub stored: Option<StoredProof>,
-    /// This run proved the stage and wrote (or refreshed) its stored pass.
+    /// This run proved the stage and wrote (or refreshed) its stored pass. A store policy of
+    /// Off leaves this false even when the pass is keepable from the journal.
     pub recorded: bool,
+    /// This run proved a fresh, keyed pass with readable evidence. Resume may keep it from this
+    /// journal whatever the cross-run store policy was.
+    pub keepable: bool,
     /// Why no stored verdict covers this stage. Always present when `key` is `None`.
     pub unstorable: Option<String>,
     /// Evidence files produced by this stage, with the content digest recorded at finish.
@@ -196,6 +202,33 @@ pub fn run_with(
     run_prepared_with(plan, prepared, executor, clock, guard, journal, options)
 }
 
+/// Stop every virtual session the plan says one session belongs to. One command copy for the
+/// runner and the away runner; callers format their own error word.
+pub fn stop_all(plan: &Plan, executor: &mut dyn Executor) -> Result<(), String> {
+    let command = CommandSpec::new(plan.host.tool(Tool::Ctl)).args(["stop"]);
+    executor
+        .session_stop(&command)
+        .map_err(|error| error.to_string())
+}
+
+/// Finish a prepared run that never starts a stage.
+fn refuse_before_stages(
+    mut report: Report,
+    executor: &mut dyn Executor,
+    clock: &mut dyn Clock,
+    journal: &mut dyn Journal,
+    started_at: u64,
+    verdict: Verdict,
+) -> PreparedRun {
+    report.verdict = verdict;
+    finish_report(&mut report, executor, clock, journal, started_at);
+    PreparedRun {
+        report,
+        ready: false,
+        started_at,
+    }
+}
+
 /// Preflight and the first away guard sample, without starting a stage or touching the user's
 /// app. The away runner calls this first, then quits the user's Glance, then runs the stages.
 pub fn prepare(
@@ -231,13 +264,14 @@ pub fn prepare(
             .map(|path| path.to_string_lossy().into_owned()),
         time_ms: clock.now_ms(),
     }) {
-        report.verdict = journal_failure(&error);
-        finish_report(&mut report, executor, clock, journal, started_at);
-        return PreparedRun {
+        return refuse_before_stages(
             report,
-            ready: false,
+            executor,
+            clock,
+            journal,
             started_at,
-        };
+            journal_failure(&error),
+        );
     }
 
     // Defence in depth: `plan` refuses this, but a hand-built Plan must not start an
@@ -248,27 +282,29 @@ pub fn prepare(
             .iter()
             .any(|planned| planned.stage.requires_away_approval())
     {
-        report.verdict = Verdict::environment(
-            "a visible or real-cursor stage requires a typed away approval".to_owned(),
-        );
-        finish_report(&mut report, executor, clock, journal, started_at);
-        return PreparedRun {
+        return refuse_before_stages(
             report,
-            ready: false,
+            executor,
+            clock,
+            journal,
             started_at,
-        };
+            Verdict::environment(
+                "a visible or real-cursor stage requires a typed away approval".to_owned(),
+            ),
+        );
     }
 
     // A staged plan that carries a quick-marked app must not reach a memory, latency,
     // calibration, packaging or release stage. The refusal is typed on the stage, not the id.
     if let Some(refusal) = crate::quick::quick_build_refusal(plan) {
-        report.verdict = Verdict::environment(refusal);
-        finish_report(&mut report, executor, clock, journal, started_at);
-        return PreparedRun {
+        return refuse_before_stages(
             report,
-            ready: false,
+            executor,
+            clock,
+            journal,
             started_at,
-        };
+            Verdict::environment(refusal),
+        );
     }
 
     for check in &plan.preflight {
@@ -305,31 +341,27 @@ pub fn prepare(
             verdict: verdict.clone(),
             time_ms: clock.now_ms(),
         }) {
-            report.verdict = journal_failure(&error);
-            finish_report(&mut report, executor, clock, journal, started_at);
-            return PreparedRun {
+            return refuse_before_stages(
                 report,
-                ready: false,
+                executor,
+                clock,
+                journal,
                 started_at,
-            };
+                journal_failure(&error),
+            );
         }
         if !verdict.is_pass() {
-            report.verdict = verdict;
-            finish_report(&mut report, executor, clock, journal, started_at);
-            return PreparedRun {
-                report,
-                ready: false,
-                started_at,
-            };
+            return refuse_before_stages(report, executor, clock, journal, started_at, verdict);
         }
         if let Some(interrupted) = executor.interrupted() {
-            report.verdict = Verdict::environment(format!("interrupted by {}", interrupted.name()));
-            finish_report(&mut report, executor, clock, journal, started_at);
-            return PreparedRun {
+            return refuse_before_stages(
                 report,
-                ready: false,
+                executor,
+                clock,
+                journal,
                 started_at,
-            };
+                Verdict::environment(format!("interrupted by {}", interrupted.name())),
+            );
         }
     }
 
@@ -342,37 +374,39 @@ pub fn prepare(
                     && let Some(reason) =
                         blocked_reason(&first.stage, &snapshot, GuardSample::Visible, true)
                 {
-                    report.verdict = Verdict::environment(reason);
-                    finish_report(&mut report, executor, clock, journal, started_at);
-                    return PreparedRun {
+                    return refuse_before_stages(
                         report,
-                        ready: false,
+                        executor,
+                        clock,
+                        journal,
                         started_at,
-                    };
+                        Verdict::environment(reason),
+                    );
                 }
             }
             Err(error) => {
-                report.verdict =
-                    Verdict::environment(format!("guard sample before the away run: {error}"));
-                finish_report(&mut report, executor, clock, journal, started_at);
-                return PreparedRun {
+                return refuse_before_stages(
                     report,
-                    ready: false,
+                    executor,
+                    clock,
+                    journal,
                     started_at,
-                };
+                    Verdict::environment(format!("guard sample before the away run: {error}")),
+                );
             }
         }
     }
     if plan.mode == Mode::Away
         && let Some(interrupted) = executor.interrupted()
     {
-        report.verdict = Verdict::environment(format!("interrupted by {}", interrupted.name()));
-        finish_report(&mut report, executor, clock, journal, started_at);
-        return PreparedRun {
+        return refuse_before_stages(
             report,
-            ready: false,
+            executor,
+            clock,
+            journal,
             started_at,
-        };
+            Verdict::environment(format!("interrupted by {}", interrupted.name())),
+        );
     }
 
     PreparedRun {
@@ -501,6 +535,7 @@ fn empty_result(planned: &PlannedStage) -> StageResult {
         key: None,
         stored: None,
         recorded: false,
+        keepable: false,
         unstorable: None,
         evidence: Vec::new(),
         checks: Vec::new(),
@@ -750,6 +785,28 @@ fn start_stage(
         }
     }
 
+    // A stage that runs again must not leave a previous attempt's document at a path a later
+    // check, compare or record reads. Move the stage's own evidence aside first.
+    match executor.prepare_stage(stage) {
+        Ok(moved) if !moved.is_empty() => append_note(
+            &mut result.note,
+            format!(
+                "moved old evidence aside before the stage: {}",
+                moved.join(", ")
+            ),
+        ),
+        Ok(_) => {}
+        Err(error) => {
+            result.status = StageOutcome::Fail {
+                verdict: Verdict::harness(format!("prepare {}: {error}", stage.id)),
+            };
+            return Start::Recorded {
+                result: Box::new(result),
+                hard: true,
+                call_active,
+            };
+        }
+    }
     let handle = match executor.start(&command, priority) {
         Ok(handle) => handle,
         Err(error) if stage.optional && error.missing_program => {
@@ -975,6 +1032,7 @@ fn finish_stage(
         match executor.evidence(&stage.evidence) {
             Ok(evidence) => {
                 active.result.evidence = evidence;
+                active.result.keepable = true;
                 let evidence = active.result.evidence.clone();
                 record_pass(
                     options,
@@ -1048,7 +1106,7 @@ fn end_running(
         if let Some(item) = held.remove(&index) {
             holdings.release(&item, index as u32);
         }
-        record_stage(report, journal, clock, &result);
+        record_stage(plan, report, journal, clock, &result);
     }
 }
 
@@ -1170,11 +1228,11 @@ pub fn run_prepared_with_lanes(
                             pending.remove(&index);
                             if hard {
                                 report.verdict = failure_from(&result);
-                                record_stage(&mut report, journal, clock, &result);
+                                record_stage(plan, &mut report, journal, clock, &result);
                                 stopping = Some(report.verdict.clone());
                                 break;
                             }
-                            record_stage(&mut report, journal, clock, &result);
+                            record_stage(plan, &mut report, journal, clock, &result);
                         }
                     }
                 }
@@ -1185,7 +1243,7 @@ pub fn run_prepared_with_lanes(
         }
 
         if let Some(verdict) = stopping.clone() {
-            finish_report_verdict(&mut report, verdict.clone());
+            report.verdict = keep_unless_pass(&report.verdict, verdict.clone());
             let reason = match &verdict {
                 Verdict::Environment { reason } | Verdict::Fail { reason, .. } => reason.clone(),
                 Verdict::Pass => "stopped".to_owned(),
@@ -1213,7 +1271,10 @@ pub fn run_prepared_with_lanes(
             stopping = Some(Verdict::harness(
                 "the scheduler could not start the next stage".to_owned(),
             ));
-            finish_report_verdict(&mut report, stopping.clone().unwrap_or_else(Verdict::pass));
+            report.verdict = keep_unless_pass(
+                &report.verdict,
+                stopping.clone().unwrap_or_else(Verdict::pass),
+            );
             break;
         }
 
@@ -1397,16 +1458,16 @@ pub fn run_prepared_with_lanes(
                 let verdict = failure_from(&result);
                 // Set the run verdict before the stage is journaled, as the serial runner did,
                 // so a journal failure while recording the failing stage cannot replace it.
-                finish_report_verdict(&mut report, verdict.clone());
+                report.verdict = keep_unless_pass(&report.verdict, verdict.clone());
                 hard_failure = Some((index, verdict));
             }
-            record_stage(&mut report, journal, clock, &result);
+            record_stage(plan, &mut report, journal, clock, &result);
         }
         running = still;
 
         if let Some((failing_index, verdict)) = hard_failure {
             let failing = plan.stages[failing_index].stage.id.clone();
-            finish_report_verdict(&mut report, verdict);
+            report.verdict = keep_unless_pass(&report.verdict, verdict);
             if !running.is_empty() {
                 let reason = format!("stopped after the failure of {failing}");
                 end_running(
@@ -1426,7 +1487,7 @@ pub fn run_prepared_with_lanes(
 
         if let Some(reason) = guard_stop {
             let verdict = Verdict::environment(reason.clone());
-            finish_report_verdict(&mut report, verdict);
+            report.verdict = keep_unless_pass(&report.verdict, verdict);
             end_running(
                 plan,
                 &mut running,
@@ -1443,7 +1504,7 @@ pub fn run_prepared_with_lanes(
 
         if let Some(verdict) = stopping.clone() {
             // An interrupt with several lanes is not one stage's verdict.
-            finish_report_verdict(&mut report, verdict.clone());
+            report.verdict = keep_unless_pass(&report.verdict, verdict.clone());
             let reason = match &verdict {
                 Verdict::Environment { reason } | Verdict::Fail { reason, .. } => reason.clone(),
                 Verdict::Pass => "stopped".to_owned(),
@@ -1492,14 +1553,6 @@ pub fn run_prepared_with_lanes(
     report
 }
 
-/// Keep the first failure; a later environment stop never overwrites a product or harness
-/// verdict, and a pass is replaced by any non-pass.
-fn finish_report_verdict(report: &mut Report, verdict: Verdict) {
-    if report.verdict.is_pass() {
-        report.verdict = verdict;
-    }
-}
-
 /// Finish a prepared run without starting a stage: used when the user-app preconditions fail
 /// after preflight.
 pub fn finish_prepared(
@@ -1535,8 +1588,7 @@ fn cleanup_failed_stage(
         // Away mode stops the session once, after the plan, on every exit path.
         return;
     }
-    let command = CommandSpec::new(plan.host.tool(Tool::Ctl)).args(["stop"]);
-    result.cleanup = Some(match executor.session_stop(&command) {
+    result.cleanup = Some(match stop_all(plan, executor) {
         Ok(()) => "vsessionctl stop: ok".to_owned(),
         Err(error) => format!("vsessionctl stop failed: {error}"),
     });
@@ -1689,7 +1741,13 @@ fn judge_stage(
                     checks: Vec::new(),
                 }
             } else {
-                let verdict = match stage.failure_class {
+                let class = stage
+                    .exit_classes
+                    .iter()
+                    .find(|rule| Some(rule.code) == exit.code)
+                    .map(|rule| rule.class)
+                    .unwrap_or(stage.failure_class);
+                let verdict = match class {
                     FailureClass::Product => {
                         Verdict::product(format!("{} failed: {exit}", stage.id))
                     }
@@ -1779,12 +1837,82 @@ fn keep_unless_pass(current: &Verdict, replacement: Verdict) -> Verdict {
     }
 }
 
+/// Whether this stage reads `path` as an input: a check names its documents, a command or
+/// scenario names a path on its command line or in its declared environment. A run directory
+/// counts as a prefix of every document under it (the calibration record).
+fn stage_reads(stage: &Stage, path: &str) -> bool {
+    match &stage.action {
+        Action::Check { check } => checks::paths(check).contains(&path),
+        Action::Command { command } | Action::Scenario { command, .. } => command
+            .args
+            .iter()
+            .chain(command.env.values())
+            .any(|argument| {
+                argument == path
+                    || (argument.len() > 1
+                        && argument != ".."
+                        && (Path::new(path).starts_with(argument)
+                            || Path::new(argument).starts_with(path)))
+            }),
+    }
+}
+
+/// Name every input this stage reads that an earlier Warn or failed stage produced. The stage
+/// still judges the tool's own document; it must not read as a fresh proof of that stage.
+fn upstream_note(plan: &Plan, report: &Report, stage: &Stage) -> Option<String> {
+    let sequence = plan
+        .stages
+        .iter()
+        .find(|planned| planned.stage.id == stage.id)
+        .map(|planned| planned.sequence)
+        .unwrap_or(0);
+    let mut notes = BTreeSet::new();
+    for producer in plan
+        .stages
+        .iter()
+        .filter(|planned| planned.sequence < sequence)
+    {
+        let label = report
+            .stages
+            .iter()
+            .find(|result| result.stage_id == producer.stage.id)
+            .and_then(|result| match result.status {
+                StageOutcome::Warn { .. } => Some("warned"),
+                StageOutcome::Fail { .. } => Some("failed"),
+                _ => None,
+            });
+        let Some(label) = label else {
+            continue;
+        };
+        for evidence in &producer.stage.evidence {
+            if stage_reads(stage, evidence) {
+                notes.insert(format!(
+                    "input {evidence} came from {} which {label}; this stage judges that                      document, not a fresh run",
+                    producer.stage.id
+                ));
+            }
+        }
+    }
+    (!notes.is_empty()).then(|| notes.into_iter().collect::<Vec<_>>().join("; "))
+}
+
 fn record_stage(
+    plan: &Plan,
     report: &mut Report,
     journal: &mut dyn Journal,
     clock: &mut dyn Clock,
     result: &StageResult,
 ) {
+    let mut result = result.clone();
+    if let Some(stage) = plan
+        .stages
+        .iter()
+        .find(|planned| planned.stage.id == result.stage_id)
+        .map(|planned| &planned.stage)
+        && let Some(note) = upstream_note(plan, report, stage)
+    {
+        append_note(&mut result.note, note);
+    }
     report.stages.push(result.clone());
     if let Err(error) = journal.record(JournalEvent::StageFinished {
         schema: JOURNAL_SCHEMA_VERSION,
@@ -1797,6 +1925,7 @@ fn record_stage(
         key: result.key.clone(),
         stored: result.stored.clone(),
         recorded: result.recorded,
+        keepable: result.keepable,
         unstorable: result.unstorable.clone(),
         evidence: result.evidence.clone(),
         outcome: result.status.clone(),

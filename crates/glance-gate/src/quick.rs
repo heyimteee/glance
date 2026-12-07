@@ -22,7 +22,10 @@ use crate::verdict::{FailureClass, StageOutcome, Verdict};
 /// The fast test-app cargo profile. It inherits `dev`; `Cargo.toml` records the measured choice.
 pub const QUICK_PROFILE: &str = "quick-app";
 pub const QUICK_APP_NAME: &str = "GlanceQuick";
-pub const QUICK_BUNDLE_ID: &str = "com.heyimteee.glance.quick";
+/// The tool's rule, not ours: `VSSession.swift` refuses a bundle id outside
+/// `com.heyimteee.glance.dev*` and an app outside `~/dev/glance-v13`. The quick build keeps the
+/// dev prefix (its own TCC identity and, per ADR 0004, its own data folder) and adds `.quick`.
+pub const QUICK_BUNDLE_ID: &str = "com.heyimteee.glance.dev.quick";
 /// The marker inside a quick bundle. The runner reads it; the shared gate scripts do not yet.
 pub const BUILD_MARKER: &str = "Contents/Resources/GlanceBuildKind";
 pub const BUILD_MARKER_VALUE: &str = "quick";
@@ -30,6 +33,9 @@ pub const BUILD_MARKER_VALUE: &str = "quick";
 pub const QUICK_STAGE_BUDGET_MS: u64 = 6_000;
 /// `--first` is its own outcome, never a pass. 3 is unused by the Gate runner.
 pub const EXIT_FIRST_CHECKS_OK: i32 = 3;
+/// A change only touched sources quick does not build or run. This is not a pass and not the
+/// Gate's environment exit either.
+pub const EXIT_NOTHING_CHECKED: i32 = 4;
 pub const LOGIC_TIMEOUT_MS: u64 = 300_000;
 pub const CHECK_TIMEOUT_MS: u64 = 120_000;
 pub const BUILD_TIMEOUT_MS: u64 = 600_000;
@@ -63,6 +69,30 @@ pub fn build_kind(app: &Path) -> BuildKind {
 pub fn quick_app_dir(root: &Path) -> PathBuf {
     root.join("dist-quick")
         .join(format!("{QUICK_APP_NAME}.app"))
+}
+
+/// The path half of `VSSession.swift`'s identity rule: the app must be under
+/// `~/dev/glance-v13` and never under `/Applications`. The tool resolves symlinks and enforces
+/// this when it starts; checking before the build turns a late refusal into one clear fix.
+/// `None` means the path follows the rule.
+pub fn app_path_refusal(app: &Path, home: &Path) -> Option<String> {
+    let allowed = home.join("dev/glance-v13");
+    if app.starts_with("/Applications") {
+        return Some(format!(
+            "the quick app {} is under /Applications; move the checkout under {} or pass --app",
+            app.display(),
+            allowed.display()
+        ));
+    }
+    if app.starts_with(&allowed) {
+        return None;
+    }
+    Some(format!(
+        "VSSession refuses an app outside {allowed_dir}: the quick app {app} is outside it; \
+         move the checkout under that root or pass --app pointing at a quick build there",
+        allowed_dir = allowed.display(),
+        app = app.display()
+    ))
 }
 
 /// A stage that may not use the quick build: visible/real tiers (latency, calibration, memory on
@@ -517,6 +547,11 @@ pub enum QuickOutcome {
         affected: usize,
         not_run: usize,
     },
+    /// The change set named only test or example sources that no quick step and no hidden stage
+    /// runs. Something must not read as a pass just because nothing failed.
+    NothingChecked {
+        unchecked: Vec<String>,
+    },
     Fail(Verdict),
     Environment(Verdict),
 }
@@ -526,6 +561,7 @@ impl QuickOutcome {
         match self {
             Self::Pass => 0,
             Self::FirstChecksOk { .. } => EXIT_FIRST_CHECKS_OK,
+            Self::NothingChecked { .. } => EXIT_NOTHING_CHECKED,
             Self::Fail(verdict) => verdict.exit_code(),
             Self::Environment(verdict) => verdict.exit_code(),
         }
@@ -539,6 +575,7 @@ impl QuickOutcome {
         match self {
             Self::Pass => "pass",
             Self::FirstChecksOk { .. } => "first_checks_ok",
+            Self::NothingChecked { .. } => "nothing_checked",
             Self::Fail(verdict) | Self::Environment(verdict) => verdict.class_name(),
         }
     }
@@ -553,6 +590,11 @@ impl QuickOutcome {
             } => format!(
                 "FIRST CHECKS OK: {run} of {affected} affected checks run, {not_run} not run \
                  (exit {})",
+                self.exit_code()
+            ),
+            Self::NothingChecked { unchecked } => format!(
+                "NOTHING CHECKED: no quick step or hidden stage runs {} (exit {})",
+                unchecked.join(", "),
                 self.exit_code()
             ),
             Self::Fail(_) | Self::Environment(_) => {
@@ -724,6 +766,18 @@ pub fn run(
                 QuickOutcome::Pass
             }
         }
+        None if plan.selection.is_empty()
+            && !plan.selection.unchecked.is_empty()
+            && plan
+                .selection
+                .changes
+                .iter()
+                .all(|change| plan.selection.unchecked.contains(&change.path)) =>
+        {
+            QuickOutcome::NothingChecked {
+                unchecked: plan.selection.unchecked.clone(),
+            }
+        }
         None if plan.selection.is_empty() => QuickOutcome::Pass,
         None if plan.affected == 0 => QuickOutcome::Environment(Verdict::environment(
             "affected stages are all release-only, deferred or soak; run the hidden gate"
@@ -843,18 +897,19 @@ pub fn command(args: &[String]) -> Result<i32, String> {
         return Ok(0);
     };
     let root = request.root.clone();
-    let mut host = Host::for_repo(root.clone());
-    if let Some(app) = &request.app {
-        host.app.fixed = app.clone();
-    }
-    if host.os == crate::plan::HostOs::MacOs && host.macos_build.is_none() {
-        host.macos_build = sw_vers();
-    }
+    let host = crate::cli::host_for(root.clone(), request.app.clone());
     let workspace = Workspace::for_repo(&root).map_err(|error| error.to_string())?;
     let table = crate::catalog::hidden_gate(&host);
-    let plan = plan(&request, &workspace, &table, &host).map_err(|error| error.to_string())?;
+    let mut plan = plan(&request, &workspace, &table, &host).map_err(|error| error.to_string())?;
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.clone());
+    let refusal = app_path_refusal(&plan.app, &home);
 
     if request.dry_run {
+        if let Some(refusal) = &refusal {
+            plan.notes.push(format!("preflight: {refusal}"));
+        }
         if request.json {
             print_json(&plan, None);
         } else {
@@ -869,12 +924,13 @@ pub fn command(args: &[String]) -> Result<i32, String> {
         );
         return Ok(crate::verdict::EXIT_ENVIRONMENT);
     }
+    if let Some(refusal) = refusal {
+        eprintln!("environment: {refusal}");
+        return Ok(crate::verdict::EXIT_ENVIRONMENT);
+    }
 
-    let journal_path = request.journal.clone().unwrap_or_else(|| {
-        host.root
-            .join("target/glance-gate")
-            .join(format!("{}.jsonl", request.run_id))
-    });
+    let journal_path =
+        crate::cli::journal_path(&host.root, &request.run_id, request.journal.clone());
     if let Some(parent) = journal_path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("create {}: {error}", parent.display()))?;
@@ -891,7 +947,7 @@ pub fn command(args: &[String]) -> Result<i32, String> {
     #[cfg(target_os = "macos")]
     let mut guard = crate::mac::SystemGuard::new(host.root.clone());
     #[cfg(not(target_os = "macos"))]
-    let mut guard = unreachable_guard();
+    let mut guard = crate::cli::unreachable_guard();
     let mut observer = PrintObserver;
     let report = run(
         &plan,
@@ -1002,31 +1058,6 @@ not run, so a quick pass is never a gate pass. --first runs only what fits the f
 and reports FIRST CHECKS OK (exit 3), never a pass, unless every affected check ran. --dry-run is pure
 and works on Linux; the real run needs macOS."
         .to_owned()
-}
-
-fn sw_vers() -> Option<String> {
-    let output = std::process::Command::new("/usr/bin/sw_vers")
-        .arg("-buildVersion")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-}
-
-#[cfg(not(target_os = "macos"))]
-fn unreachable_guard() -> impl Guard {
-    struct NoGuard;
-    impl Guard for NoGuard {
-        fn sample(
-            &mut self,
-            _sample: crate::guard::GuardSample,
-        ) -> Result<crate::guard::GuardSnapshot, crate::guard::GuardError> {
-            Err(crate::guard::GuardError::new("no guard on this host"))
-        }
-    }
-    NoGuard
 }
 
 struct PrintObserver;
@@ -1280,6 +1311,9 @@ fn print_json(plan: &QuickPlan, report: Option<&QuickReport>) {
                 }))
                 .collect::<Vec<_>>()
         );
+        if let QuickOutcome::NothingChecked { unchecked } = &report.outcome {
+            value["nothing_checked"] = serde_json::json!(unchecked);
+        }
         if let QuickOutcome::FirstChecksOk {
             run,
             affected,

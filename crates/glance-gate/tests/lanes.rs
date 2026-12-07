@@ -180,7 +180,7 @@ fn a_spare_lane_starts_the_longest_chain_but_lane_zero_keeps_the_likely_stage_fi
 #[test]
 fn a_visible_or_memory_stage_runs_beside_nothing() {
     let mut visible = stage("visible", Tier::Visible, Phase::Normal, 5, 50);
-    visible.exclusivity = glance_gate::stage::Exclusivity::VISIBLE_SERIAL;
+    visible.exclusivity = glance_gate::stage::Exclusivity::VISIBLE;
     let hidden = stage("hidden", Tier::Hidden, Phase::Normal, 4, 100);
     let request = Request {
         mode: Mode::Away,
@@ -277,7 +277,7 @@ fn the_solo_types_are_decided_by_tier_and_group() {
     let host = host(HostOs::MacOs);
     for tier in [Tier::Visible, Tier::RealCursor, Tier::RealDisplayPerf] {
         let mut item = stage(&format!("{tier:?}"), tier, Phase::Normal, 1, 1);
-        item.exclusivity = glance_gate::stage::Exclusivity::VISIBLE_SERIAL;
+        item.exclusivity = glance_gate::stage::Exclusivity::VISIBLE;
         assert!(item.solo(), "{tier:?} must run alone");
     }
     for group in [StageGroup::HiddenMemory, StageGroup::AwayMemory] {

@@ -11,7 +11,7 @@ use glance_gate::away::{
 use glance_gate::plan::{AwayApproval, HostOs, Mode, PlanError, Request, StageTable, plan};
 use glance_gate::stage::{Exclusivity, Phase, Tier};
 
-use support::{host, stage};
+use support::{host, host_with, stage};
 
 fn approval() -> AwayApproval {
     AwayApproval::new_at("the user said away", 1_766_000_000_000).expect("approval")
@@ -389,7 +389,7 @@ fn away_stages_are_visible_guarded_but_keep_their_real_tier() {
     assert_eq!(hidden_chain.stage.tier, Tier::Hidden);
     assert_eq!(
         hidden_chain.stage.exclusivity,
-        Exclusivity::HIDDEN_SERIAL,
+        Exclusivity::HIDDEN,
         "the tier stays honest; away mode supplies the full guard"
     );
     let real = away.plan.stage("away.real.current").expect("real cursor");
@@ -494,4 +494,71 @@ fn live_state_stages_always_run_and_evidence_paths_are_typed() {
             .iter()
             .any(|path| path.ends_with("summary.json"))
     );
+}
+
+#[test]
+fn the_plan_creates_every_directory_the_real_bundle_creates() {
+    let temp = std::env::temp_dir().join(format!(
+        "glance-gate-away-dirs-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    let host = host_with(temp.join("root"), temp.join("home"), HostOs::MacOs);
+    let mut request = request();
+    request.settings.out_dir = temp.join("out");
+    let away = plan_away(&host, &request).expect("away plan");
+    let declared: Vec<&str> = away.plan.artifact_dirs.iter().map(String::as_str).collect();
+    for needed in [
+        temp.join("out/current-data"),
+        temp.join("out/reg154-data"),
+        temp.join("out/settings-hidden"),
+        temp.join("root/tools/vsession/build"),
+    ] {
+        assert!(
+            declared.contains(&needed.to_string_lossy().as_ref()),
+            "the plan must create {needed:?}: {declared:?}"
+        );
+    }
+    glance_gate::away::create_artifact_dirs(&away.plan).expect("create the declared directories");
+    for needed in [
+        temp.join("out/current-data"),
+        temp.join("out/settings-hidden"),
+        temp.join("root/tools/vsession/build"),
+    ] {
+        assert!(needed.is_dir(), "{} was not created", needed.display());
+    }
+    drop(std::fs::remove_dir_all(&temp));
+}
+
+#[test]
+fn the_quiet_detectors_exit_codes_are_typed_environment_and_harness() {
+    use glance_gate::run::run;
+    use support::{FakeExecution, FakeExecutor, RecordingJournal, ScriptedGuard, VirtualClock};
+
+    // tools/vsession/user-input/user_input.swift: exit 1 means real user input was seen; exit 2
+    // means the event tap could not be created (the harness cannot observe input at all).
+    for (code, class, exit) in [
+        (1, "environment", glance_gate::verdict::EXIT_ENVIRONMENT),
+        (2, "harness", glance_gate::verdict::EXIT_HARNESS),
+    ] {
+        let away = away_plan();
+        let mut executor = FakeExecutor::default().with_execution(FakeExecution::fail(code));
+        let report = run(
+            &away.plan,
+            &mut executor,
+            &mut VirtualClock::default(),
+            &mut ScriptedGuard::healthy(),
+            &mut RecordingJournal::default(),
+        );
+        assert_eq!(report.stages[0].stage_id, "away.quiet");
+        let verdict = match &report.stages[0].status {
+            glance_gate::verdict::StageOutcome::Fail { verdict } => verdict.class_name(),
+            other => panic!("exit {code} is a failure: {other:?}"),
+        };
+        assert_eq!(verdict, class, "exit {code}");
+        assert_eq!(report.exit_code, exit, "exit {code}");
+    }
 }

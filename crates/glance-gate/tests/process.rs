@@ -127,6 +127,7 @@ fn a_failed_stage_keeps_its_output_path_for_the_report() {
         away_approved: false,
         approval: None,
         out_dir: None,
+        artifact_dirs: Vec::new(),
         preflight: Vec::new(),
         stages: vec![PlannedStage {
             sequence: 1,
@@ -385,4 +386,58 @@ fn a_hung_session_stop_is_bounded_and_ends_the_exact_child() {
         sleep(Duration::from_millis(20));
     }
     drop(std::fs::remove_dir_all(&temp));
+}
+
+#[test]
+fn preparing_a_stage_moves_its_old_evidence_aside_before_it_can_run_again() {
+    let temp = std::env::temp_dir().join(format!(
+        "glance-gate-prepare-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(temp.join("out/settings-hidden")).expect("temp");
+    let old = temp.join("out/settings-hidden/gate.log");
+    std::fs::write(&old, "GATE PASS from the previous attempt\n").expect("old evidence");
+    let mut executor = ProcessExecutor::new(host(HostOs::Linux));
+    let mut prepared_stage = stage("settings", Tier::Hidden, Phase::Normal, 5, 100);
+    prepared_stage.evidence = vec![old.to_string_lossy().into_owned()];
+    prepared_stage.stdout_path = Some(old.to_string_lossy().into_owned());
+
+    let moved = executor
+        .prepare_stage(&prepared_stage)
+        .expect("prepare the stage");
+    assert_eq!(moved, vec![old.to_string_lossy().into_owned()]);
+    assert!(
+        !old.exists(),
+        "the old document must not be readable as this run's"
+    );
+    let stale = std::path::PathBuf::from(format!("{}.stale", old.display()));
+    assert_eq!(
+        std::fs::read_to_string(&stale).expect("the old document is kept aside"),
+        "GATE PASS from the previous attempt\n"
+    );
+    drop(std::fs::remove_dir_all(&temp));
+}
+
+#[test]
+fn dropping_the_executor_stops_a_running_child() {
+    // A panic path drops the executor without cleanup_all; the child it started must not
+    // outlive it. sleep 30 gives a wide window; the drop sends TERM to the process group.
+    let mut executor = ProcessExecutor::new(host(HostOs::Linux)).with_stop_grace(100);
+    let handle = executor
+        .start(&shell("sleep 30"), Priority::Normal)
+        .expect("start");
+    sleep(Duration::from_millis(50));
+    let pid = handle.pid;
+    drop(executor);
+    sleep(Duration::from_millis(100));
+    let alive = std::process::Command::new("/bin/kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .expect("kill -0")
+        .success();
+    assert!(!alive, "process {pid} survived the executor's drop");
 }

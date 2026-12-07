@@ -11,7 +11,7 @@ Dev-only Gate runner. It does not ship in the product and has no product-crate d
   runner with 1 to 4 lanes; `run` is the one-lane default and behaves exactly as before.
 - Verdicts are `pass`, `fail(product)`, `fail(harness)` or `environment`. Environment is never a
   pass and exits `75`; product exits `1`, harness `2`, a bad plan `64`.
-- The journal is JSON Lines with `schema: 4` on every record. It records each stage's resolved
+- The journal is JSON Lines with `schema: 5` on every record. It records each stage's resolved
   inputs, its stored-verdict key, an optional proving run, evidence digests and the reason a stage
   is not storable, so #161 can resume from the keys already proven in an interrupted run.
 
@@ -27,6 +27,10 @@ cargo run -p glance-gate -- run --journal target/glance-gate/run.jsonl
 cargo run -p glance-gate -- run --stored-verdicts
 cargo run -p glance-gate -- run --fresh --store /path/to/verdicts
 ```
+
+Every document or line the runner parses is listed with its producer in
+[PARSERS.md](PARSERS.md): a fixture comes from the real producer, or it copies the producer's
+format string and names the source line.
 
 ## Quick: one logic check, one fast build, every affected hidden check
 
@@ -49,6 +53,12 @@ release-gate tool), deferred stages and the ten-run soak stay out; each is named
 `FIRST CHECKS OK: 1 of 8 affected checks run, 7 not run`, exit `3`. It is never called a pass
 unless every affected check ran. JSON carries `"outcome": "first_checks_ok"`, the run/affected/
 not-run counts and exit `3`.
+
+A change that only names test or example sources no quick step and no hidden stage runs is
+`NOTHING CHECKED` with exit `4` (JSON `"outcome": "nothing_checked"` and the paths). It is not a
+pass: nothing observed the change. A mapped live test (for example
+`crates/glance-macos/tests/settings_interaction_live.rs` → `script.settings-matrix`) runs that
+stage instead.
 
 The plan (`src/affected.rs`) is fail-safe. Facts come from
 `cargo metadata --no-deps`: a crate is a product crate when `glance-app` reaches it through
@@ -94,7 +104,7 @@ cargo test -p glance-gate --test replay -- --ignored --nocapture
 ### The fast test build
 
 `scripts/bundle-macos-quick.sh` is a standalone script for the quick test app: the `quick-app`
-cargo profile, `dist-quick/GlanceQuick.app`, bundle id `com.heyimteee.glance.quick` and
+cargo profile, `dist-quick/GlanceQuick.app`, bundle id `com.heyimteee.glance.dev.quick` and
 `Contents/Resources/GlanceBuildKind=quick`. It does not touch `scripts/bundle-macos.sh`; that
 release path is byte-identical to `gates/integration`, so its default, `--harness` and
 `--production` behaviour is unchanged. `quick::release_only` types a stage from its tier, its
@@ -171,8 +181,8 @@ order is prescribed, not likelihood-first:
 5. the hidden Settings gate and the visible-vs-hidden comparison
 6. the front-app and real-cursor document checks, then the one-time calibration record
 
-The bundle's inline checks (cursor restored, user windows unchanged, front app restored, the five
-step-comparison rows, hidden memory deferred to visible) are typed artifact checks in
+The bundle's inline checks (cursor restored, user windows unchanged, front app restored, hidden
+Settings structural failures, hidden memory deferred to visible) are typed artifact checks in
 `src/checks.rs`. They read only the documents the real tools wrote; the gates and
 `vsession-calibration.py write` are called unchanged and are never reimplemented.
 
@@ -410,8 +420,9 @@ by inheriting an undeclared value.
 It uses the interrupted run's shared output directory (recorded in `RunStarted`), requires a new
 valid approval and a new quiet window, and answers lookups through the same `StoredVerdicts`
 trait as the cross-run store — but only from that one journal. A pass counts only when the old
-line was a fresh pass (`recorded`, not itself kept), has a stage key, and its evidence files
-still have the recorded digest. Warn, skipped, failed and environment results never count. A
+line was a fresh pass (`keepable`, set for any pass this run proved with a key and readable
+evidence, whatever the store policy; `recorded` only says the cross-run store has it), was not
+itself kept, has a stage key, and its evidence files still have the recorded digest. Warn, skipped, failed and environment results never count. A
 truncated line is reported and ignored. Live-state stages (quiet, focus, focusprobe, front and
 current checks) are marked unstorable and always run, so the start and end focus samples come
 from the same attempt. The report prints each kept stage with the run that proved it. The

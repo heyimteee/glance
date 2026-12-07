@@ -14,7 +14,7 @@ use crate::executor::{
 };
 use crate::plan::Host;
 use crate::preflight::{PreflightCheck, PreflightResult, PreflightSpec};
-use crate::stage::Input;
+use crate::stage::{Input, Stage};
 use crate::stored::ResolvedInput;
 
 struct ChildRecord {
@@ -725,6 +725,42 @@ impl Executor for ProcessExecutor {
         Ok(digests)
     }
 
+    fn prepare_stage(&mut self, stage: &Stage) -> Result<Vec<String>, ExecutorError> {
+        let mut moved = Vec::new();
+        let mut paths: Vec<&String> = stage.evidence.iter().collect();
+        if let Some(stdout) = &stage.stdout_path
+            && !stage.evidence.contains(stdout)
+        {
+            paths.push(stdout);
+        }
+        for path in paths {
+            let full = if Path::new(path).is_absolute() {
+                PathBuf::from(path)
+            } else {
+                self.root.join(path)
+            };
+            if !full.exists() {
+                continue;
+            }
+            let stale = PathBuf::from(format!("{}.stale", full.display()));
+            if stale.exists() {
+                if stale.is_dir() {
+                    drop(std::fs::remove_dir_all(&stale));
+                } else {
+                    drop(std::fs::remove_file(&stale));
+                }
+            }
+            std::fs::rename(&full, &stale).map_err(|error| {
+                ExecutorError::new(format!(
+                    "move old evidence {} aside: {error}",
+                    full.display()
+                ))
+            })?;
+            moved.push(path.clone());
+        }
+        Ok(moved)
+    }
+
     fn write_text(&mut self, path: &str, text: &str) -> Result<(), ExecutorError> {
         let path = Path::new(path);
         if let Some(parent) = path.parent() {
@@ -877,6 +913,47 @@ fn is_executable(path: &Path) -> bool {
 
 impl Drop for ProcessExecutor {
     fn drop(&mut self) {
+        // A panic path never calls cleanup_all. Stop every child this executor still owns before
+        // the process ends, with a short bound so unwinding cannot hang. TERM first; a group that
+        // ignores it gets KILL.
+        for (_, record) in std::mem::take(&mut self.children) {
+            let ChildRecord {
+                mut child,
+                handle,
+                done,
+                ..
+            } = record;
+            if done {
+                continue;
+            }
+            send_signal(&handle, StopMode::ProcessGroup, "TERM");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => {
+                        if handle.pgid.is_some() {
+                            while group_alive(&handle) && std::time::Instant::now() < deadline {
+                                std::thread::sleep(std::time::Duration::from_millis(20));
+                            }
+                            if group_alive(&handle) {
+                                send_signal(&handle, StopMode::ProcessGroup, "KILL");
+                            }
+                        }
+                        break;
+                    }
+                    Ok(None) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    Ok(None) => {
+                        send_signal(&handle, StopMode::ProcessGroup, "KILL");
+                        let _killed = child.kill();
+                        let _reaped = child.wait();
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
         // Kept failures were removed from `outputs` by `retire`; everything still here belongs
         // to an unjudged or interrupted stage and is not left behind.
         for path in self.outputs.values() {

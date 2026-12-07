@@ -122,6 +122,25 @@ fn relative(program: &str, root: &Path, home: &Path) -> String {
     program.to_owned()
 }
 
+/// Every directory under `base`, excluding `base` itself.
+fn directories(base: &Path) -> std::collections::BTreeSet<PathBuf> {
+    let mut found = std::collections::BTreeSet::new();
+    let mut pending = vec![base.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&next) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                found.insert(path.clone());
+                pending.push(path);
+            }
+        }
+    }
+    found
+}
+
 fn fixture(root: &Path, home: &Path) -> String {
     let plist = root.join("stubs/PlistBuddy");
     write_file(
@@ -173,10 +192,15 @@ cat > "$out" <<'GATE'
 #!/bin/sh
 {N}
 runs="${{3:-0}}"
-printf 'REAL_SUMMARY runs=%s key=%s click=%s row2=%s row0=%s hover=%s tab=%s esc=%s gear=%s menu=%s\n' "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs"
+# scripts/real_input_gate.swift:1540 today prints runs=...key=...; renewal/integration:1581
+# prints runs=...keeps=...takes=.... The bundle in this tree matches one form, so the stub
+# prints both: today's first, the renewal form second. Both must parse.
+printf 'REAL_SUMMARY runs=%s key=%s click=%s row2=%s row0=%s switch=%s popup=%s speed=%s preview=%s rekey=%s tab=%s esc=%s gear=%s menu=%s\n' "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs"
+printf 'REAL_SUMMARY runs=%s keeps=%s takes=%s click=%s row2=%s row0=%s switch=%s popup=%s speed=%s preview=%s rekey=%s tab=%s esc=%s gear=%s menu=%s\n' "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs"
 printf 'REAL restored cursor=10.0,20.0 cursor_now=10.0,20.0 user_windows_unchanged=true user_ok=true\n'
 printf 'front=com.test.front\n'
-printf 'REAL_SUMMARY runs=%s click=%s switch=%s\n' "$runs" "$runs" "$runs"
+printf 'REAL_SUMMARY runs=%s key=%s click=%s switch=%s\n' "$runs" "$runs" "$runs" "$runs"
+printf 'REAL_SUMMARY runs=%s keeps=%s takes=%s click=%s switch=%s\n' "$runs" "$runs" "$runs" "$runs" "$runs"
 GATE
 chmod +x "$out"
 exit 0
@@ -531,5 +555,62 @@ fn the_typed_away_plan_covers_every_invocation_in_the_real_bundle() {
         .collect();
     assert_eq!(ids[0], "away.quiet");
     assert_eq!(ids[1], "away.settings.visible");
+
+    // Every directory the real bundle creates must be declared by the plan (the bundle's own
+    // mkdir -p lines). The bug: {out}/settings-hidden was created by the bundle but not by the
+    // plan, so the real hidden Settings gate could not write its log after a resume.
+    let actual_dirs: std::collections::BTreeSet<PathBuf> = directories(&out)
+        .into_iter()
+        .filter_map(|path| path.strip_prefix(&out).ok().map(Path::to_path_buf))
+        .collect();
+    let expected_dirs: std::collections::BTreeSet<PathBuf> = away
+        .plan
+        .artifact_dirs
+        .iter()
+        .map(PathBuf::from)
+        .filter_map(|path| path.strip_prefix(&out).ok().map(Path::to_path_buf))
+        .collect();
+    assert_eq!(
+        actual_dirs, expected_dirs,
+        "the real bundle and the plan must create the same directories"
+    );
+    assert!(out.join("settings-hidden").is_dir());
+    let tools_build = PathBuf::from(&away.plan.host.root).join("tools/vsession/build");
+    assert!(
+        away.plan
+            .artifact_dirs
+            .iter()
+            .any(|dir| Path::new(dir) == tools_build),
+        "the real bundle creates tools/vsession/build (line 140); the plan must too"
+    );
+    assert!(
+        tools_build.is_dir(),
+        "the real bundle created {tools_build:?}"
+    );
+
+    // And the files the hidden Settings gate writes into that directory are exactly the plan's
+    // declared evidence there.
+    let actual_files: std::collections::BTreeSet<String> =
+        fs::read_dir(out.join("settings-hidden"))
+            .expect("settings-hidden exists")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+    let planned_files: std::collections::BTreeSet<String> = away
+        .plan
+        .stages
+        .iter()
+        .flat_map(|planned| planned.stage.evidence.iter())
+        .filter_map(|path| {
+            Path::new(path)
+                .strip_prefix(out.join("settings-hidden"))
+                .ok()
+                .map(|rest| rest.to_string_lossy().into_owned())
+        })
+        .collect();
+    assert_eq!(
+        actual_files, planned_files,
+        "the hidden Settings files the real bundle writes and the plan's evidence must agree"
+    );
     let _removed = fs::remove_dir_all(&temp);
 }

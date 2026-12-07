@@ -364,3 +364,49 @@ fn away_mode_refuses_lane_options() {
         "{stderr}"
     );
 }
+
+#[test]
+fn the_away_run_refuses_stored_verdict_options_instead_of_ignoring_them() {
+    for flag in ["--stored-verdicts", "--fresh"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+            .args([
+                "run",
+                "--mode",
+                "away",
+                "--away-words",
+                "I am away for coffee",
+                "--away-at-ms",
+                "1766000000000",
+                flag,
+            ])
+            .arg("--root")
+            .arg(root())
+            .output()
+            .expect("run glance-gate run");
+        assert_eq!(output.status.code(), Some(64), "{flag}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(flag),
+            "the refusal must name {flag}: {stderr}"
+        );
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+        .args([
+            "run",
+            "--mode",
+            "away",
+            "--away-words",
+            "I am away for coffee",
+            "--away-at-ms",
+            "1766000000000",
+            "--store",
+            "/tmp/glance-gate-store",
+        ])
+        .arg("--root")
+        .arg(root())
+        .output()
+        .expect("run glance-gate run");
+    assert_eq!(output.status.code(), Some(64));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--store"), "{stderr}");
+}

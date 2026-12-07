@@ -58,10 +58,6 @@ impl ScheduleOptions {
         self
     }
 
-    pub fn serial() -> Self {
-        Self::default()
-    }
-
     pub fn validate(&self) -> Result<(), ScheduleError> {
         if !(1..=MAX_LANES).contains(&self.lanes) {
             return Err(ScheduleError::LanesRange(self.lanes));
@@ -70,12 +66,6 @@ impl ScheduleOptions {
             return Err(ScheduleError::SessionSlotsRange(self.session_slots));
         }
         Ok(())
-    }
-
-    /// A lane count high enough for the session slots is pointless; the schedule reports the
-    /// lanes it actually uses.
-    pub fn effective_lanes(&self) -> u8 {
-        self.lanes
     }
 }
 

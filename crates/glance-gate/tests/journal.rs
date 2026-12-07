@@ -65,6 +65,7 @@ fn the_file_journal_is_json_lines_and_flushed_after_every_record() {
             key: Some("abc".to_owned()),
             stored: None,
             recorded: true,
+            keepable: true,
             unstorable: None,
             evidence: Vec::new(),
             outcome: StageOutcome::Pass,

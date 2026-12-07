@@ -87,7 +87,8 @@ impl JournalResume {
                     inputs,
                     key,
                     stored,
-                    recorded,
+                    recorded: _,
+                    keepable,
                     outcome,
                     evidence,
                     ..
@@ -96,7 +97,7 @@ impl JournalResume {
                         continue;
                     };
                     let fresh_pass =
-                        matches!(outcome, StageOutcome::Pass) && recorded && stored.is_none();
+                        matches!(outcome, StageOutcome::Pass) && keepable && stored.is_none();
                     if fresh_pass {
                         let tools = inputs
                             .iter()
@@ -240,6 +241,7 @@ mod tests {
                 recorded_unix_ms: 0,
             }),
             recorded,
+            keepable: recorded,
             unstorable: None,
             evidence: Vec::<EvidenceDigest>::new(),
             outcome,

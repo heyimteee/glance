@@ -958,6 +958,7 @@ impl<'a> Nightly<'a> {
             away_approved: false,
             approval: None,
             out_dir: None,
+            artifact_dirs: Vec::new(),
             preflight: self.plan.preflight.clone(),
             stages: Vec::new(),
             deferred: Vec::new(),
@@ -1095,54 +1096,31 @@ impl<'a> Nightly<'a> {
                 }
                 let mut repeated = None;
                 if let Some(run) = &attempt.run {
-                    match &run.outcome {
-                        StageOutcome::Pass => {
-                            round_report.runs += 1;
-                            round_report.passes += 1;
+                    let count = count_outcome(&run.outcome);
+                    round_report.runs += count.runs;
+                    round_report.passes += count.passes;
+                    round_report.failures += count.product + count.harness;
+                    round_report.environment += count.environment;
+                    round_report.warnings += count.warnings;
+                    round_report.skipped += count.skipped;
+                    if let StageOutcome::Fail {
+                        verdict: Verdict::Fail { class, .. },
+                    } = &run.outcome
+                        && count.runs > 0
+                    {
+                        let fingerprint = failure_fingerprint(run);
+                        let count = identical_failures
+                            .entry(fingerprint.clone())
+                            .and_modify(|count| *count += 1)
+                            .or_insert(1);
+                        if *count >= self.options.max_identical_failures.max(1) {
+                            repeated = Some(StopReason::IdenticalFailures {
+                                stage_id: run.stage_id.clone(),
+                                class: *class,
+                                count: *count,
+                                fingerprint,
+                            });
                         }
-                        StageOutcome::Fail {
-                            verdict: Verdict::Fail { class, .. },
-                        } if *class == FailureClass::Environment => {
-                            round_report.environment += 1;
-                        }
-                        StageOutcome::Fail {
-                            verdict: Verdict::Fail { class, .. },
-                        } => {
-                            round_report.runs += 1;
-                            round_report.failures += 1;
-                            let fingerprint = failure_fingerprint(run);
-                            let count = identical_failures
-                                .entry(fingerprint.clone())
-                                .and_modify(|count| *count += 1)
-                                .or_insert(1);
-                            if *count >= self.options.max_identical_failures.max(1) {
-                                repeated = Some(StopReason::IdenticalFailures {
-                                    stage_id: run.stage_id.clone(),
-                                    class: *class,
-                                    count: *count,
-                                    fingerprint,
-                                });
-                            }
-                        }
-                        StageOutcome::Fail {
-                            verdict: Verdict::Environment { .. },
-                        } => {
-                            round_report.environment += 1;
-                        }
-                        StageOutcome::Warn { .. } => {
-                            round_report.warnings += 1;
-                        }
-                        StageOutcome::Skipped { .. } => {
-                            round_report.skipped += 1;
-                        }
-                        // A night never runs lanes, so it never produces this; count it as not
-                        // run rather than hiding it.
-                        StageOutcome::NotFinished { .. } => {
-                            round_report.skipped += 1;
-                        }
-                        StageOutcome::Fail {
-                            verdict: Verdict::Pass,
-                        } => {}
                     }
                     report.results.push(run.clone());
                 }
@@ -1176,6 +1154,7 @@ impl<'a> Nightly<'a> {
             away_approved: false,
             approval: None,
             out_dir: None,
+            artifact_dirs: Vec::new(),
             preflight: Vec::new(),
             stages: vec![PlannedStage { sequence: 1, stage }],
             deferred: Vec::new(),
@@ -1823,6 +1802,51 @@ fn failure_fingerprint(run: &StageRun) -> String {
     }
 }
 
+/// One outcome's contribution to a round and to the night. Environment, Warn, Skipped and a
+/// malformed `Fail(Verdict::Pass)` are not runs; only a pass or a product/harness failure is.
+#[derive(Clone, Copy, Default)]
+struct OutcomeCount {
+    runs: u32,
+    passes: u32,
+    product: u32,
+    harness: u32,
+    environment: u32,
+    warnings: u32,
+    skipped: u32,
+}
+
+fn count_outcome(outcome: &StageOutcome) -> OutcomeCount {
+    let mut count = OutcomeCount::default();
+    match outcome {
+        StageOutcome::Pass => {
+            count.runs = 1;
+            count.passes = 1;
+        }
+        StageOutcome::Fail {
+            verdict: Verdict::Fail { class, .. },
+        } => match class {
+            FailureClass::Product => {
+                count.runs = 1;
+                count.product = 1;
+            }
+            FailureClass::Harness => {
+                count.runs = 1;
+                count.harness = 1;
+            }
+            FailureClass::Environment => count.environment = 1,
+        },
+        StageOutcome::Fail {
+            verdict: Verdict::Environment { .. },
+        } => count.environment = 1,
+        StageOutcome::Warn { .. } => count.warnings = 1,
+        StageOutcome::Skipped { .. } | StageOutcome::NotFinished { .. } => count.skipped = 1,
+        StageOutcome::Fail {
+            verdict: Verdict::Pass,
+        } => {}
+    }
+    count
+}
+
 fn recount(report: &mut NightlyReport) {
     report.runs = 0;
     report.passes = 0;
@@ -1832,35 +1856,14 @@ fn recount(report: &mut NightlyReport) {
     report.environment = 0;
     report.skipped = 0;
     for run in &report.results {
-        match &run.outcome {
-            StageOutcome::Pass => {
-                report.runs += 1;
-                report.passes += 1;
-            }
-            StageOutcome::Fail {
-                verdict: Verdict::Fail { class, .. },
-            } => match class {
-                FailureClass::Product => {
-                    report.runs += 1;
-                    report.product_failures += 1;
-                }
-                FailureClass::Harness => {
-                    report.runs += 1;
-                    report.harness_failures += 1;
-                }
-                FailureClass::Environment => report.environment += 1,
-            },
-            StageOutcome::Fail {
-                verdict: Verdict::Environment { .. },
-            } => report.environment += 1,
-            StageOutcome::Warn { .. } => report.warnings += 1,
-            StageOutcome::Skipped { .. } | StageOutcome::NotFinished { .. } => {
-                report.skipped += 1;
-            }
-            StageOutcome::Fail {
-                verdict: Verdict::Pass,
-            } => {}
-        }
+        let count = count_outcome(&run.outcome);
+        report.runs += count.runs;
+        report.passes += count.passes;
+        report.product_failures += count.product;
+        report.harness_failures += count.harness;
+        report.environment += count.environment;
+        report.warnings += count.warnings;
+        report.skipped += count.skipped;
     }
 }
 
@@ -1868,35 +1871,15 @@ fn bounds(results: &[StageRun]) -> Bounds {
     let mut counts: BTreeMap<String, (u32, u32)> = BTreeMap::new();
     let mut overall = (0, 0);
     for run in results {
-        let failure = match &run.outcome {
-            StageOutcome::Pass => false,
-            StageOutcome::Fail {
-                verdict:
-                    Verdict::Fail {
-                        class: FailureClass::Environment,
-                        ..
-                    },
-            } => continue,
-            StageOutcome::Fail {
-                verdict: Verdict::Fail { .. },
-            } => true,
-            StageOutcome::Fail {
-                verdict: Verdict::Environment { .. },
-            }
-            | StageOutcome::Warn { .. }
-            | StageOutcome::Skipped { .. }
-            | StageOutcome::NotFinished { .. }
-            | StageOutcome::Fail {
-                verdict: Verdict::Pass,
-            } => continue,
-        };
-        let entry = counts.entry(run.stage_id.clone()).or_insert((0, 0));
-        entry.0 += 1;
-        overall.0 += 1;
-        if failure {
-            entry.1 += 1;
-            overall.1 += 1;
+        let count = count_outcome(&run.outcome);
+        if count.runs == 0 {
+            continue;
         }
+        let entry = counts.entry(run.stage_id.clone()).or_insert((0, 0));
+        entry.0 += count.runs;
+        overall.0 += count.runs;
+        entry.1 += count.product + count.harness;
+        overall.1 += count.product + count.harness;
     }
     Bounds {
         overall: rate(overall.0, overall.1),

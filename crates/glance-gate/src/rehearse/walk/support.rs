@@ -72,15 +72,6 @@ pub(super) fn artifact_paths(check: &ArtifactCheck) -> Vec<PathBuf> {
         ArtifactCheck::FrontRestored { start, end } => {
             vec![PathBuf::from(start), PathBuf::from(end)]
         }
-        ArtifactCheck::StepComparison {
-            hidden_chain,
-            real_current,
-            fidelity,
-        } => vec![
-            PathBuf::from(hidden_chain),
-            PathBuf::from(real_current),
-            PathBuf::from(fidelity),
-        ],
     }
 }
 

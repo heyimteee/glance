@@ -159,21 +159,6 @@ impl SystemUserGlance {
         }
     }
 
-    pub fn with_quit_timeout(mut self, milliseconds: u64) -> Self {
-        self.quit_timeout_ms = milliseconds;
-        self
-    }
-
-    pub fn with_command_timeout(mut self, milliseconds: u64) -> Self {
-        self.command_timeout_ms = milliseconds;
-        self
-    }
-
-    pub fn with_quit_settle(mut self, milliseconds: u64) -> Self {
-        self.quit_settle_ms = milliseconds;
-        self
-    }
-
     fn executable(&self) -> PathBuf {
         self.app_path.join("Contents/MacOS/Glance")
     }
