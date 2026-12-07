@@ -41,6 +41,12 @@ pub enum StageGroup {
     Soak,
     HiddenMemory,
     Probe,
+    AwayQuiet,
+    AwaySettings,
+    AwayVisible,
+    AwayRealCursor,
+    AwayRecord,
+    AwayMemory,
 }
 
 /// The execution phase. Prepare stages run before the app is touched, evidence stages last.
@@ -204,6 +210,116 @@ pub enum Action {
         scenario: String,
         expectation: ScenarioExpectation,
     },
+    /// A pure check over documents the real tools wrote. It starts no process, so it can never
+    /// stand in for a tool run; it only reads and judges the tool's own output.
+    Check {
+        check: ArtifactCheck,
+    },
+}
+
+impl Action {
+    /// The invocation, for a dry run or a coverage comparison. A check has no invocation.
+    pub fn command(&self) -> Option<&CommandSpec> {
+        match self {
+            Self::Command { command } => Some(command),
+            Self::Scenario { command, .. } => Some(command),
+            Self::Check { .. } => None,
+        }
+    }
+
+    pub fn command_args(&self) -> &[String] {
+        self.command()
+            .map(|command| command.args.as_slice())
+            .unwrap_or(&[])
+    }
+}
+
+/// A document check with no side effects. The variants mirror the away bundle's inline checks;
+/// each one reads only the file named by the plan.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum ArtifactCheck {
+    /// `REAL restored ... cursor_now ... user_windows_unchanged ... user_ok ...`
+    RealCursorReport { path: String },
+    /// `REAL_SUMMARY runs=... click=... switch=...` from the REG-154 confirmation.
+    Reg154Report { path: String },
+    /// The visible-vs-hidden step table: five named rows, each count equal to the runs.
+    StepComparison {
+        hidden_chain: String,
+        real_current: String,
+        fidelity: String,
+    },
+    /// The front app recorded before the away work is the front app at the end.
+    FrontRestored { start: String, end: String },
+    /// ADR 0006 §5: hidden Settings memory is deferred to the visible tier.
+    HiddenMemoryDeferred { compare: String },
+    /// The hidden Settings gate's structural failures are not hidden by a timing warning.
+    HiddenSettingsSummary { summary: String, gate_log: String },
+    /// The visible Settings gate may report timing as inconclusive when its memory is within
+    /// the committed ceilings; that is today's bundle behaviour.
+    VisibleSettingsOutcome {
+        log: String,
+        open_ceiling_mb: String,
+        closed_ceiling_mb: String,
+    },
+    /// Every needle is present in the document (the bundle's `grep -q` checks).
+    Contains { path: String, needles: Vec<String> },
+}
+
+/// One observation from a pure artifact check.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckFinding {
+    pub id: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+/// One named step of the Gate: data, not code.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stage {
+    /// Stable id, unique in a stage table.
+    pub id: String,
+    /// The name printed in the result table.
+    pub name: String,
+    pub tier: Tier,
+    pub group: StageGroup,
+    pub phase: Phase,
+    /// An explicit sequence for modes whose order is prescribed rather than likelihood-first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<u32>,
+    pub inputs: Vec<Input>,
+    /// Estimated wall-clock cost in milliseconds. Used only for ordering and display.
+    pub cost_ms: u64,
+    /// Expected failure likelihood, 1 (unlikely) to 5 (likely). Used only for ordering.
+    pub likelihood: u8,
+    pub exclusivity: Exclusivity,
+    /// How long the stage may run before the runner stops it.
+    pub timeout_ms: u64,
+    /// How many times the command itself repeats. The soak script owns its own loop.
+    pub repeats: u32,
+    /// True when the stage may start or stop a virtual-session app.
+    pub starts_session: bool,
+    /// What running this stage proves.
+    pub proves: String,
+    /// Which class a non-zero command exit gets. Scenario stages use their typed checks.
+    pub failure_class: FailureClass,
+    /// Regression ids this stage covers.
+    pub covers: Vec<String>,
+    /// A stage that may be absent on the host (the focus probe) is skipped, never passed.
+    pub optional: bool,
+    /// Hidden memory evidence only: it never certifies and never turns a run into a pass.
+    pub evidence_only: bool,
+    /// A finding is reported but does not stop the run. Used where today's script warns.
+    #[serde(default)]
+    pub warn_only: bool,
+    /// Non-zero exits that still count as a completed stage (the comparison's 75 is
+    /// "inconclusive", not a failure).
+    #[serde(default)]
+    pub allowed_exit_codes: Vec<i32>,
+    /// The stage's captured stdout is written here before it is judged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout_path: Option<String>,
+    pub action: Action,
 }
 
 /// Which conditions a stage requires exclusively.
@@ -242,40 +358,6 @@ impl Exclusivity {
 }
 
 /// One named step of the Gate: data, not code.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Stage {
-    /// Stable id, unique in a stage table.
-    pub id: String,
-    /// The name printed in the result table.
-    pub name: String,
-    pub tier: Tier,
-    pub group: StageGroup,
-    pub phase: Phase,
-    pub inputs: Vec<Input>,
-    /// Estimated wall-clock cost in milliseconds. Used only for ordering and display.
-    pub cost_ms: u64,
-    /// Expected failure likelihood, 1 (unlikely) to 5 (likely). Used only for ordering.
-    pub likelihood: u8,
-    pub exclusivity: Exclusivity,
-    /// How long the stage may run before the runner stops it.
-    pub timeout_ms: u64,
-    /// How many times the command itself repeats. The soak script owns its own loop.
-    pub repeats: u32,
-    /// True when the stage may start or stop a virtual-session app.
-    pub starts_session: bool,
-    /// What running this stage proves.
-    pub proves: String,
-    /// Which class a non-zero command exit gets. Scenario stages use their typed checks.
-    pub failure_class: FailureClass,
-    /// Regression ids this stage covers.
-    pub covers: Vec<String>,
-    /// A stage that may be absent on the host (the focus probe) is skipped, never passed.
-    pub optional: bool,
-    /// Hidden memory evidence only: it never certifies and never turns a run into a pass.
-    pub evidence_only: bool,
-    pub action: Action,
-}
-
 impl Stage {
     /// A stage that needs the user away cannot be planned without an approval, whatever its
     /// tier label says.

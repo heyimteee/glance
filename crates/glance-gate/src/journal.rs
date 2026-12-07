@@ -9,7 +9,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::executor::{ExitStatus, Priority, ProcessHandle};
-use crate::plan::{DeferredStage, Host};
+use crate::plan::{AwayApproval, DeferredStage, Host};
 use crate::preflight::PreflightResult;
 use crate::stage::{InputValue, Tier};
 use crate::verdict::{StageOutcome, Verdict};
@@ -62,6 +62,8 @@ pub enum JournalEvent {
         stage_ids: Vec<String>,
         preflight_ids: Vec<String>,
         deferred: Vec<DeferredStage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval: Option<AwayApproval>,
         time_ms: u64,
     },
     PreflightFinished {
@@ -112,6 +114,13 @@ pub enum JournalEvent {
         duration_ms: u64,
         time_ms: u64,
     },
+    /// A post-run note (user-app restore, session cleanup). It never changes a stage verdict.
+    RunNote {
+        schema: u32,
+        run_id: String,
+        note: String,
+        time_ms: u64,
+    },
 }
 
 impl JournalEvent {
@@ -121,7 +130,8 @@ impl JournalEvent {
             | Self::PreflightFinished { schema, .. }
             | Self::StageStarted { schema, .. }
             | Self::StageFinished { schema, .. }
-            | Self::RunFinished { schema, .. } => *schema,
+            | Self::RunFinished { schema, .. }
+            | Self::RunNote { schema, .. } => *schema,
         }
     }
 }

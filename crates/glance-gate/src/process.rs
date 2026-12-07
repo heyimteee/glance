@@ -262,6 +262,13 @@ impl Executor for ProcessExecutor {
                 self.run_capture(&spec)
             }
             PreflightSpec::Command { command } => self.run_capture(command),
+            PreflightSpec::CommandIfMissing { probe, command } => {
+                if is_executable(Path::new(probe)) {
+                    Ok(PreflightResult::skipped(format!("probe present: {probe}")))
+                } else {
+                    self.run_capture(command)
+                }
+            }
             PreflightSpec::OptionalCommand { command } => {
                 let path = Path::new(&command.program);
                 let absent = if path.is_absolute() {
@@ -441,6 +448,31 @@ impl Executor for ProcessExecutor {
                 ExecutorError::new(format!("read {}: {error}", record.output.display()))
             })?;
         Ok(text)
+    }
+
+    fn artifact(
+        &mut self,
+        check: &crate::stage::ArtifactCheck,
+    ) -> Result<Vec<crate::stage::CheckFinding>, ExecutorError> {
+        let mut documents = BTreeMap::new();
+        for path in crate::checks::paths(check) {
+            let text = std::fs::read_to_string(self.root.join(path))
+                .or_else(|_| std::fs::read_to_string(path))
+                .map_err(|error| ExecutorError::new(format!("read artifact {path}: {error}")))?;
+            documents.insert(path.to_owned(), text);
+        }
+        Ok(crate::checks::evaluate(check, &documents))
+    }
+
+    fn write_text(&mut self, path: &str, text: &str) -> Result<(), ExecutorError> {
+        let path = Path::new(path);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                ExecutorError::new(format!("create {}: {error}", parent.display()))
+            })?;
+        }
+        std::fs::write(path, text)
+            .map_err(|error| ExecutorError::new(format!("write {}: {error}", path.display())))
     }
 
     fn stop(&mut self, handle: &ProcessHandle, mode: StopMode) -> Result<(), ExecutorError> {

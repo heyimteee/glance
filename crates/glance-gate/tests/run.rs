@@ -350,6 +350,8 @@ fn a_deferred_stage_is_journaled_and_never_run() {
         deferred: vec![DeferredStage {
             stage: deferred_stage,
             reason: "no memory-only entry point".to_owned(),
+            change: "add one".to_owned(),
+            after: None,
         }],
     };
     let plan = plan(&table, &Request::hidden("deferred"), &host(HostOs::MacOs)).expect("plan");

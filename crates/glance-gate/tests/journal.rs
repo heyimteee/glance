@@ -36,6 +36,7 @@ fn the_file_journal_is_json_lines_and_flushed_after_every_record() {
             stage_ids: vec!["one".to_owned()],
             preflight_ids: Vec::new(),
             deferred: Vec::new(),
+            approval: None,
             time_ms: 0,
         })
         .expect("record one");
