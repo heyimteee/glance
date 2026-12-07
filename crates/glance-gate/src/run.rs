@@ -1719,7 +1719,13 @@ fn judge_stage(
                     checks: Vec::new(),
                 }
             } else {
-                let verdict = match stage.failure_class {
+                let class = stage
+                    .exit_classes
+                    .iter()
+                    .find(|rule| Some(rule.code) == exit.code)
+                    .map(|rule| rule.class)
+                    .unwrap_or(stage.failure_class);
+                let verdict = match class {
                     FailureClass::Product => {
                         Verdict::product(format!("{} failed: {exit}", stage.id))
                     }

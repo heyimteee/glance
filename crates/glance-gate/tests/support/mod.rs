@@ -100,6 +100,7 @@ pub fn stage(id: &str, tier: Tier, phase: Phase, likelihood: u8, cost_ms: u64) -
         starts_session: true,
         proves: "test".to_owned(),
         failure_class: FailureClass::Product,
+        exit_classes: Vec::new(),
         covers: Vec::new(),
         optional: false,
         evidence_only: false,

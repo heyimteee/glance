@@ -197,6 +197,7 @@ fn stage(
         starts_session,
         proves: format!("{proves}; {why}"),
         failure_class,
+        exit_classes: Vec::new(),
         covers: Vec::new(),
         optional: false,
         evidence_only: false,

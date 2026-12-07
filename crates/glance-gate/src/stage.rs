@@ -364,6 +364,14 @@ impl Resources {
     }
 }
 
+/// One exit code with a class of its own. A tool whose exit code carries the class (the quiet
+/// detector's 1 is real user input, 2 is a missing event tap) uses these instead of guessing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitClass {
+    pub code: i32,
+    pub class: FailureClass,
+}
+
 /// One named step of the Gate: data, not code.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stage {
@@ -396,6 +404,9 @@ pub struct Stage {
     pub proves: String,
     /// Which class a non-zero command exit gets. Scenario stages use their typed checks.
     pub failure_class: FailureClass,
+    /// Exit codes whose class differs from `failure_class`. Empty means one class for the stage.
+    #[serde(default)]
+    pub exit_classes: Vec<ExitClass>,
     /// Regression ids this stage covers.
     pub covers: Vec<String>,
     /// A stage that may be absent on the host (the focus probe) is skipped, never passed.

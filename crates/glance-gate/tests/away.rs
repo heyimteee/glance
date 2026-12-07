@@ -532,3 +532,33 @@ fn the_plan_creates_every_directory_the_real_bundle_creates() {
     }
     drop(std::fs::remove_dir_all(&temp));
 }
+
+#[test]
+fn the_quiet_detectors_exit_codes_are_typed_environment_and_harness() {
+    use glance_gate::run::run;
+    use support::{FakeExecution, FakeExecutor, RecordingJournal, ScriptedGuard, VirtualClock};
+
+    // tools/vsession/user-input/user_input.swift: exit 1 means real user input was seen; exit 2
+    // means the event tap could not be created (the harness cannot observe input at all).
+    for (code, class, exit) in [
+        (1, "environment", glance_gate::verdict::EXIT_ENVIRONMENT),
+        (2, "harness", glance_gate::verdict::EXIT_HARNESS),
+    ] {
+        let away = away_plan();
+        let mut executor = FakeExecutor::default().with_execution(FakeExecution::fail(code));
+        let report = run(
+            &away.plan,
+            &mut executor,
+            &mut VirtualClock::default(),
+            &mut ScriptedGuard::healthy(),
+            &mut RecordingJournal::default(),
+        );
+        assert_eq!(report.stages[0].stage_id, "away.quiet");
+        let verdict = match &report.stages[0].status {
+            glance_gate::verdict::StageOutcome::Fail { verdict } => verdict.class_name(),
+            other => panic!("exit {code} is a failure: {other:?}"),
+        };
+        assert_eq!(verdict, class, "exit {code}");
+        assert_eq!(report.exit_code, exit, "exit {code}");
+    }
+}

@@ -8,8 +8,8 @@ use crate::preflight::{
     PreflightCheck, PreflightFailure, PreflightSpec, command, command_check, optional_command_check,
 };
 use crate::stage::{
-    Action, AppRole, CommandSpec, Exclusivity, Input, Phase, Resources, ScenarioExpectation, Stage,
-    StageGroup, Storable, Tier, Tool,
+    Action, AppRole, CommandSpec, Exclusivity, ExitClass, Input, Phase, Resources,
+    ScenarioExpectation, Stage, StageGroup, Storable, Tier, Tool,
 };
 use crate::verdict::FailureClass;
 
@@ -702,6 +702,7 @@ fn scenario_stage(
         starts_session: true,
         proves: proves.to_owned(),
         failure_class: FailureClass::Product,
+        exit_classes: Vec::new(),
         covers: covers.iter().map(|cover| (*cover).to_owned()).collect(),
         optional: false,
         evidence_only: false,
@@ -736,6 +737,7 @@ struct Draft {
     starts_session: bool,
     proves: String,
     failure_class: FailureClass,
+    exit_classes: Vec<ExitClass>,
     covers: Vec<String>,
     optional: bool,
     evidence_only: bool,
@@ -760,6 +762,7 @@ impl Draft {
             starts_session: true,
             proves: String::new(),
             failure_class: FailureClass::Product,
+            exit_classes: Vec::new(),
             covers: Vec::new(),
             optional: false,
             evidence_only: false,
@@ -871,6 +874,7 @@ impl Draft {
             starts_session: self.starts_session,
             proves: self.proves,
             failure_class: self.failure_class,
+            exit_classes: self.exit_classes,
             covers: self.covers,
             optional: self.optional,
             evidence_only: self.evidence_only,

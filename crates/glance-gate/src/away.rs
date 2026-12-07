@@ -20,8 +20,8 @@ use crate::plan::{
 use crate::run::{Report, RunOptions};
 use crate::stage::CheckFinding;
 use crate::stage::{
-    Action, AppRole, ArtifactCheck, CommandSpec, Exclusivity, Input, Phase, Resources, Stage,
-    StageGroup, Storable, Tier, Tool,
+    Action, AppRole, ArtifactCheck, CommandSpec, Exclusivity, ExitClass, Input, Phase, Resources,
+    Stage, StageGroup, Storable, Tier, Tool,
 };
 use crate::user_app::{
     UserGlance, UserGlanceGuard, UserGlancePlan, UserGlanceState, plan_user_glance,
@@ -737,6 +737,8 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
         .stdout(Some(format!("{out}/quiet.log")))
         .unstorable("one quiet window per attempt")
         .failure_class(FailureClass::Harness)
+        // user_input.swift: 1 is real user input, 2 is a missing event tap.
+        .exit_class(1, FailureClass::Environment)
         .timeout(settings.quiet_seconds * 1_000 + 60_000)
         .build(),
     );
@@ -1532,6 +1534,7 @@ fn synthetic_stage(
         starts_session: false,
         proves: proves.to_owned(),
         failure_class: FailureClass::Harness,
+        exit_classes: Vec::new(),
         covers: Vec::new(),
         optional: false,
         evidence_only: true,
@@ -1656,6 +1659,11 @@ impl Draft {
         self
     }
 
+    fn exit_class(mut self, code: i32, class: FailureClass) -> Self {
+        self.stage.exit_classes.push(ExitClass { code, class });
+        self
+    }
+
     fn unstorable(mut self, reason: &str) -> Self {
         self.stage.storable = Storable::Unstorable {
             reason: reason.to_owned(),
@@ -1746,6 +1754,7 @@ fn draft(
             starts_session,
             proves: proves.to_owned(),
             failure_class: FailureClass::Product,
+            exit_classes: Vec::new(),
             covers: covers.iter().map(|cover| (*cover).to_owned()).collect(),
             optional: false,
             evidence_only: false,

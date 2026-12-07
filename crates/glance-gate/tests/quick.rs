@@ -718,6 +718,7 @@ fn hidden_stage(host: &Host, id: &str, cost_ms: u64, likelihood: u8) -> Stage {
         starts_session: true,
         proves: "test".to_owned(),
         failure_class: FailureClass::Product,
+        exit_classes: Vec::new(),
         covers: Vec::new(),
         optional: false,
         evidence_only: false,

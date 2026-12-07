@@ -539,6 +539,7 @@ pub fn stage(id: &str, order: u32, action: Action, stdout: Option<String>) -> St
         starts_session: false,
         proves: "fixture".to_owned(),
         failure_class: FailureClass::Harness,
+        exit_classes: Vec::new(),
         covers: Vec::new(),
         optional: false,
         evidence_only: false,
