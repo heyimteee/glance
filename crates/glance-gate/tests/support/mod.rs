@@ -2,8 +2,10 @@
 
 #![allow(dead_code)]
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use glance_gate::clock::Clock;
 use glance_gate::executor::{
@@ -14,7 +16,7 @@ use glance_gate::journal::{Journal, JournalError, JournalEvent};
 use glance_gate::plan::{AppPaths, Host, HostOs, ToolPaths};
 use glance_gate::preflight::{PreflightCheck, PreflightResult};
 use glance_gate::stage::{
-    Action, AppRole, CommandSpec, Exclusivity, Input, Phase, ScenarioExpectation, Stage,
+    Action, AppRole, CommandSpec, Exclusivity, Input, Phase, Resources, ScenarioExpectation, Stage,
     StageGroup, Storable, Tier,
 };
 use glance_gate::stored::{EvidenceDigest, ResolvedInput};
@@ -85,6 +87,7 @@ pub fn stage(id: &str, tier: Tier, phase: Phase, likelihood: u8, cost_ms: u64) -
         phase,
         order: None,
         inputs: vec![Input::Constant("test/v1".to_owned())],
+        resources: Resources::NONE,
         cost_ms,
         likelihood,
         exclusivity: if matches!(tier, Tier::Visible | Tier::RealCursor) {
@@ -125,6 +128,26 @@ impl Clock for VirtualClock {
     fn sleep_ms(&mut self, ms: u64) {
         self.sleeps.push(ms);
         self.now_ms += ms;
+    }
+}
+
+/// A clock a fake executor can also read, so a test can prove when a stage started and finished.
+#[derive(Clone, Default)]
+pub struct SharedClock(pub Rc<Cell<u64>>);
+
+impl SharedClock {
+    pub fn now(&self) -> u64 {
+        self.0.get()
+    }
+}
+
+impl Clock for SharedClock {
+    fn now_ms(&mut self) -> u64 {
+        self.0.get()
+    }
+
+    fn sleep_ms(&mut self, ms: u64) {
+        self.0.set(self.0.get() + ms);
     }
 }
 
@@ -179,6 +202,10 @@ pub struct FakeExecutor {
     pub interrupt_after_calls: usize,
     pub interrupt_calls: usize,
     pub dropped_env: Vec<String>,
+    /// When set, `start`/`poll` record the virtual time of each stage interval.
+    pub clock: Option<SharedClock>,
+    pub started_at: BTreeMap<u64, u64>,
+    pub finished_at: BTreeMap<u64, u64>,
 }
 
 impl Default for FakeExecutor {
@@ -208,6 +235,9 @@ impl Default for FakeExecutor {
             interrupt_after_calls: 0,
             interrupt_calls: 0,
             dropped_env: Vec::new(),
+            clock: None,
+            started_at: BTreeMap::new(),
+            finished_at: BTreeMap::new(),
         }
     }
 }
@@ -227,6 +257,19 @@ impl FakeExecutor {
         self.evidence_digests
             .insert(path.to_owned(), digest.to_owned());
         self
+    }
+
+    pub fn with_shared_clock(mut self, clock: SharedClock) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    /// `(token, start_ms, finish_ms)` in token order. A stopped stage has no finish time.
+    pub fn intervals(&self) -> Vec<(u64, u64, Option<u64>)> {
+        self.started_at
+            .iter()
+            .map(|(token, start)| (*token, *start, self.finished_at.get(token).copied()))
+            .collect()
     }
 }
 
@@ -270,6 +313,9 @@ impl Executor for FakeExecutor {
         self.next_token += 1;
         self.next_pid += 1;
         self.started.insert(handle.token, handle);
+        if let Some(clock) = &self.clock {
+            self.started_at.insert(handle.token, clock.now());
+        }
         Ok(handle)
     }
 
@@ -287,6 +333,11 @@ impl Executor for FakeExecutor {
             }
             Ok(Poll::Running)
         } else {
+            if let Some(clock) = &self.clock
+                && !self.finished_at.contains_key(&handle.token)
+            {
+                self.finished_at.insert(handle.token, clock.now());
+            }
             Ok(Poll::Finished(execution.exit))
         }
     }

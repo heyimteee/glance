@@ -286,6 +286,84 @@ pub struct CheckFinding {
     pub detail: String,
 }
 
+/// What a stage needs to itself while it runs. The session slot is separate: it comes from
+/// [`Stage::starts_session`] and the host's slot count, so one slot is the default and a second
+/// session stage cannot start until the first stops. A stage with no declaration runs beside any
+/// stage that does not share a declared resource.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resources {
+    /// Stages a private pasteboard item (the named `vsession` pasteboard is shared by name).
+    #[serde(default)]
+    pub pasteboard: bool,
+    /// Registers or delivers a global hotkey (emulated per process, real at the Carbon tier).
+    #[serde(default)]
+    pub hotkeys: bool,
+    /// Observes or changes the real WindowServer focus, front app or real cursor.
+    #[serde(default)]
+    pub focus: bool,
+    /// Writes the repository's shared `dist/` output.
+    #[serde(default)]
+    pub dist_output: bool,
+    /// Builds through the one shared `CARGO_TARGET_DIR`.
+    #[serde(default)]
+    pub cargo_build: bool,
+    /// Reads the tools' single `current` session pointer or stops by name, so it needs every
+    /// session slot until `ScheduleOptions::session_pointers` says the scripts take a run dir.
+    #[serde(default)]
+    pub single_session: bool,
+    /// The repo-owned peer app must be the only one running.
+    #[serde(default)]
+    pub peer: bool,
+}
+
+impl Resources {
+    /// A stage that shares nothing exclusive.
+    pub const NONE: Self = Self {
+        pasteboard: false,
+        hotkeys: false,
+        focus: false,
+        dist_output: false,
+        cargo_build: false,
+        single_session: false,
+        peer: false,
+    };
+
+    pub const fn pasteboard(mut self) -> Self {
+        self.pasteboard = true;
+        self
+    }
+
+    pub const fn hotkeys(mut self) -> Self {
+        self.hotkeys = true;
+        self
+    }
+
+    pub const fn focus(mut self) -> Self {
+        self.focus = true;
+        self
+    }
+
+    pub const fn dist_output(mut self) -> Self {
+        self.dist_output = true;
+        self
+    }
+
+    pub const fn cargo_build(mut self) -> Self {
+        self.cargo_build = true;
+        self
+    }
+
+    pub const fn single_session(mut self) -> Self {
+        self.single_session = true;
+        self
+    }
+
+    pub const fn peer(mut self) -> Self {
+        self.peer = true;
+        self
+    }
+}
+
 /// One named step of the Gate: data, not code.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stage {
@@ -300,6 +378,9 @@ pub struct Stage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<u32>,
     pub inputs: Vec<Input>,
+    /// Exclusive resources beyond the session slot. Defaults to none for an old table.
+    #[serde(default)]
+    pub resources: Resources,
     /// Estimated wall-clock cost in milliseconds. Used only for ordering and display.
     pub cost_ms: u64,
     /// Expected failure likelihood, 1 (unlikely) to 5 (likely). Used only for ordering.
@@ -398,5 +479,20 @@ impl Stage {
     pub fn requires_away_approval(&self) -> bool {
         self.exclusivity.requires_away_approval()
             || matches!(self.tier, Tier::Visible | Tier::RealCursor)
+    }
+
+    /// A stage that must run beside nothing else, decided by type: the visible, real-cursor and
+    /// real-display tiers, any stage with an away approval, and the memory groups. Timing and
+    /// memory stages are added to this list by their group, never by an id.
+    pub fn solo(&self) -> bool {
+        self.requires_away_approval()
+            || matches!(
+                self.tier,
+                Tier::Visible | Tier::RealCursor | Tier::RealDisplayPerf
+            )
+            || matches!(
+                self.group,
+                StageGroup::HiddenMemory | StageGroup::AwayMemory
+            )
     }
 }
