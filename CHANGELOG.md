@@ -1,11 +1,11 @@
 # Changelog
 
 > **Release notes are historical.** Each section records the release it names; the top section
-> is the next release and is marked unreleased until it ships. Current ceilings are in
+> is the latest release; a section is marked unreleased until it ships. Current ceilings are in
 > [ADR 0006](./docs/adr/0006-ceilings-policy.md) and the current architecture is in
 > [docs/architecture.md](./docs/architecture.md).
 
-## v1.3.4 — unreleased
+## v1.3.4 — 2026-12-07
 
 Glance v1.3.4 is a safety and reliability release on top of the v1.3.3 Settings redesign.
 It adds no new permissions and keeps the same memory ceilings.
@@ -98,27 +98,42 @@ It adds no new permissions and keeps the same memory ceilings.
   disagree on that stale value. It now waits for the notch to settle and compares the real
   regions and whether the panel accepts the pointer. (#151)
 
+### Certification
+
+- **Final gate passed on the visible display** at `914edea` on the reference Apple M4 (macOS
+  27.2.1): deep dormant 15.92 MB, warm 15.99 MB, compact 21.24 MB, expanded 28.69 MB, Settings
+  26.53 MB open / 24.52 MB warm, post-churn 22.77 MB (churn -0.30 MB, FD 0), compact playing
+  0 presents / 0 wakes / 0.0292 % CPU. Ceilings are unchanged.
+- **Hidden gate and soak:** every scenario passed, every canary failed as required, 10 runs /
+  420 checks / 0 flakes.
+- **Real-cursor record `26B131-e820d3e292ad1a90`:** visible routing oracle 225 checks, real
+  mouse and keyboard 10/10. It was recorded at `b79bb7c`; after that only the gate's
+  measurement code, test scripts and documentation changed. Visible Settings memory in that
+  run: 26.16 MB open, 22.56 MB closed, 0 MB graphics.
+- **Expanded notch proof (#152):** 10 of 10 visible runs settled at 28.5-28.9 MB. With the old
+  probe, 6 of 13 runs across v1.3.3 and v1.3.4 read over 46 MB.
+- `Glance-v1.3.4-arm64.dmg`: 13,227,803 bytes, SHA-256
+  `1eec089b1ce90812e91b3eb6bcb3187bc25b860e4973cf1e8c7af56ba6b7de78`.
+
 ### Known limits
 
-These limits are measured in the hidden test tier; they are not certified visible numbers.
-Present and Preview miss the same budgets on v1.3.3, and the first page build is marginal on
-this release. They are disclosed rather than claimed as fixed:
-
-- **Presenting the Settings window is slower than its internal 8 ms budget on both releases.**
-  It measured 14.5–20.4 ms over the four final hidden-tier runs (v1.3.3: 14.1–16.9 ms). Most of
-  the time is the two WindowServer round-trips that make the window active and key in the test
-  path, not building the page.
-- **Preview varies run to run and can miss its 18 ms / 3-dropped-frame budget on both releases.**
-  Over the four final hidden-tier runs it measured 14–20 ms with 1–4 dropped frames; one of the
-  four went over the limit, where only one of four v1.3.3 runs stayed within it. The Settings
-  click pays the cost of the notch's GPU surface starting cold while Settings is open; the
-  toggle itself is fast.
-- **The first Settings page build is marginal against its 28 ms budget.** It measured
-  25.3–26.8 ms over the final hidden-tier runs: under the limit, but with little headroom. The
-  full page layout is the work; it is not page construction.
-
-Settings memory at the taller window is certified only by the visible release run. Hidden-tier
-memory readings are reported as deferred evidence, not as a pass.
+- **Presenting the Settings window missed its internal 8 ms budget in the hidden runs of both
+  releases:** 14.5–20.4 ms (v1.3.3: 14.1–16.9 ms). Most of it is the two WindowServer round-trips
+  that make the window active and key in the test path.
+- **Preview varies from run to run.** The visible run measured 9 ms with 1 dropped frame, within
+  its 18 ms / 3-frame limit. One of four hidden runs went over it; three of four did on v1.3.3.
+- **The first Settings page build has little headroom:** 25.1 ms visible and 25.3–26.8 ms hidden,
+  against 28 ms.
+- **The Memory page idles above its 0.1 % CPU target:** 0.148 % in the visible run (v1.3.3:
+  0.180 %).
+- **Closed Settings memory grew 1.03 MB by the third open and close,** against a 1.0 MB target. It
+  stayed under the 24.4 MB ceiling.
+- **The REG-154 check on the old build gave no usable evidence this time.** The gate recorded
+  0 of 6 toggles and no row commits on it, probably because it can no longer read that build's
+  log format.
+- **An open notch holds extra GPU memory for a while after each redraw,** as in earlier releases,
+  and for longer while the Mac is busy. The active browser-media helper can cause a needless
+  redraw every 5 s (#135). The native notch removes this cost (#67).
 
 ## v1.3.3 — 2026-12-05
 

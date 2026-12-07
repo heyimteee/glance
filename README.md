@@ -87,7 +87,7 @@ release history below and in [CHANGELOG.md](./CHANGELOG.md).
 - **Artwork ownership (#100)** — A cover is attached only to the track it belongs to; a cover for another track waits in the recent cache and is shown again when you skip back.
 - **Private structured log (#90)** — One `key=value` event per line with a stable code, owner-only files, a 16 KiB line cap and bounded rotation. Titles, file names and paths are short per-install keyed hashes, never clear text.
 - **Checked docs and release records (#102, #107, #108, #109, #142, #143)** — `scripts/check-docs.sh` verifies the current facts in CI, the ledger states each row's red proof, `release.toml` is the only ceiling source, and `--final` verifies an environment-bound calibration record instead of re-running the away tier.
-- **Known** — Glance is ad-hoc signed; after updating, macOS may ask for Calendar access once more. The shared v1.3.3 timing limits (present, Preview, first page build) are disclosed in [Known Limits](#known-limits-v134).
+- **Known** — Glance is ad-hoc signed; after updating, macOS may ask for Calendar access once more. Remaining timing and memory limits are disclosed in [Known Limits](#known-limits-v134).
 
 ### v1.3.3 Scope
 - **Native Settings Redesign (#84)** — Settings opens fast and no longer freezes. The window is built in stages, draws with layers only, and releases the notch GPU while it is open: about **27 MB open / 23 MB closed** with **0 MB graphics**. First clicks work on the first open, Preview plays the real notch reliably and returns the phase label to the live notch, the titlebar band and padding are restored, and AppKit callback panics are contained in release builds.
@@ -236,12 +236,12 @@ documented in [docs/evidence.md](docs/evidence.md). The December 2026 audit unde
 ## Roadmap
 
 > **Historical release notes.** Each section records what that release delivered and the
-> ceilings documented at the time; the v1.3.4 section is prepared and unreleased. It is not the current contract: current ceilings are
+> ceilings documented at the time; this is not the current contract: current ceilings are
 > [ADR 0006](./docs/adr/0006-ceilings-policy.md), the current Settings focus contract is
 > [ADR 0003](./docs/adr/0003-focus-safety.md), and the v1.3.4 notes are in
 > [CHANGELOG.md](./CHANGELOG.md).
 
-### v1.3.4 (Unreleased)
+### v1.3.4 (Shipped)
 - [x] Settings clipping fixed (#105, #106): pages derive their size from the window on install, attach and resize; the copied frame and the deferred layout chain are gone
 - [x] Taller Settings (#92): 720×620 default (620 pt instead of 500 pt), General fits without scrolling, and a user-resized window keeps its size on reopen
 - [x] Non-activating Settings (#97): opening keeps the user's app frontmost and closing activates nothing
@@ -251,6 +251,9 @@ documented in [docs/evidence.md](docs/evidence.md). The December 2026 audit unde
 - [x] Artwork ownership (#100): a delivery is attached only to its own track, non-selected covers wait in the recent cache
 - [x] Private structured log (#90): bounded `key=value` events, owner-only files, keyed hashes for personal content
 - [x] Release integrity (#101, #102, #103, #104, #107, #108, #109, #142, #143, #147, #148, #149): Linux CI, honest ledger, typed harness seam, content checks, environment-bound calibration, one ceilings file, deferred hidden memory, checked docs
+- [x] Gate that doesn't disturb what it measures (#151, #152): read-only focus probe, zero notch presents in every settled window, settled input comparison
+- [x] Visible final gate — certified at `914edea`: deep **15.92 MB**, warm **15.99 MB**, compact **21.24 MB**, expanded **28.69 MB**, Settings open **26.53 MB** / warm **24.52 MB**, post-churn **22.77 MB** (churn delta **-0.30 MB**, FD **0**), compact-playing **0 presents / 0 wakes / 0.0292% idle CPU**; soak 10 runs / 420 checks / 0 flakes; real-cursor record `26B131-e820d3e292ad1a90` (10/10)
+- [x] `Glance-v1.3.4-arm64.dmg` — 13,227,803 bytes, SHA-256 `1eec089b1ce90812e91b3eb6bcb3187bc25b860e4973cf1e8c7af56ba6b7de78`
 
 ### v1.3.3 (Shipped)
 - [x] Native Settings redesign (#84): staged open, layer-only drawing, ~27 MB open / ~23 MB closed, 0 MB graphics, first clicks, reliable Preview, restored padding, release crash containment
@@ -296,13 +299,23 @@ documented in [docs/evidence.md](docs/evidence.md). The December 2026 audit unde
 
 ### Known Limits (v1.3.4)
 
-These limits are measured in the hidden test tier; they are not certified visible numbers. Present and Preview miss the same budgets on v1.3.3, and the first page build is marginal on this release. They are disclosed rather than claimed as fixed.
-
-- **Presenting the Settings window is slower than its internal 8 ms budget on both releases.** It measured 14.5–20.4 ms over the four final hidden-tier runs (v1.3.3: 14.1–16.9 ms). Most of the time is the two WindowServer round-trips that make the window active and key in the test path, not building the page.
-- **Preview varies run to run and can miss its 18 ms / 3-dropped-frame budget on both releases.** Over the four final hidden-tier runs it measured 14–20 ms with 1–4 dropped frames; one of the four went over the limit, where only one of four v1.3.3 runs stayed within it. The Settings click pays the cost of the notch's GPU surface starting cold while Settings is open; the toggle itself is fast.
-- **The first Settings page build is marginal against its 28 ms budget.** It measured 25.3–26.8 ms over the final hidden-tier runs: under the limit, but with little headroom. The full page layout is the work; it is not page construction.
-
-Settings memory at the taller window is certified only by the visible release run. Hidden-tier memory readings are reported as deferred evidence, not as a pass.
+- **Presenting the Settings window missed its internal 8 ms budget in the hidden runs of both
+  releases:** 14.5–20.4 ms (v1.3.3: 14.1–16.9 ms). Most of it is the two WindowServer round-trips
+  that make the window active and key in the test path.
+- **Preview varies from run to run.** The visible run measured 9 ms with 1 dropped frame, within
+  its 18 ms / 3-frame limit. One of four hidden runs went over it; three of four did on v1.3.3.
+- **The first Settings page build has little headroom:** 25.1 ms visible and 25.3–26.8 ms hidden,
+  against 28 ms.
+- **The Memory page idles above its 0.1 % CPU target:** 0.148 % in the visible run (v1.3.3:
+  0.180 %).
+- **Closed Settings memory grew 1.03 MB by the third open and close,** against a 1.0 MB target. It
+  stayed under the 24.4 MB ceiling.
+- **The REG-154 check on the old build gave no usable evidence this time.** The gate recorded
+  0 of 6 toggles and no row commits on it, probably because it can no longer read that build's
+  log format.
+- **An open notch holds extra GPU memory for a while after each redraw,** as in earlier releases,
+  and for longer while the Mac is busy. The active browser-media helper can cause a needless
+  redraw every 5 s (#135). The native notch removes this cost (#67).
 
 ### Known Issues (v1.3.3, historical)
 
