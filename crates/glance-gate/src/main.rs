@@ -911,9 +911,9 @@ fn run_away_command(options: &Options, host: &Host) -> Result<i32, String> {
     });
     let mut journal = FileJournal::create(&journal_path)
         .map_err(|error| format!("journal {}: {error}", journal_path.display()))?;
-    std::fs::create_dir_all(&away.settings.out_dir).map_err(|error| {
+    glance_gate::away::create_artifact_dirs(&away.plan).map_err(|error| {
         format!(
-            "create away evidence directory {}: {error}",
+            "create away evidence directories under {}: {error}",
             away.settings.out_dir.display()
         )
     })?;

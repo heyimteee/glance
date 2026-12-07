@@ -127,6 +127,7 @@ fn a_failed_stage_keeps_its_output_path_for_the_report() {
         away_approved: false,
         approval: None,
         out_dir: None,
+        artifact_dirs: Vec::new(),
         preflight: Vec::new(),
         stages: vec![PlannedStage {
             sequence: 1,

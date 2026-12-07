@@ -438,6 +438,11 @@ pub struct Plan {
     /// evidence files are the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub out_dir: Option<PathBuf>,
+    /// Directories the real bundle creates before a stage writes there. The CLI creates every
+    /// one before the first stage; the away coverage test compares this list with the real
+    /// bundle's tree.
+    #[serde(default)]
+    pub artifact_dirs: Vec<String>,
     pub preflight: Vec<PreflightCheck>,
     pub stages: Vec<PlannedStage>,
     pub deferred: Vec<DeferredStage>,
@@ -595,6 +600,7 @@ pub fn plan(table: &StageTable, request: &Request, host: &Host) -> Result<Plan, 
         away_approved: request.approval.is_some(),
         approval: request.approval.clone(),
         out_dir: None,
+        artifact_dirs: Vec::new(),
         preflight: table.preflight.clone(),
         stages,
         deferred,

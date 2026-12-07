@@ -11,7 +11,7 @@ use glance_gate::away::{
 use glance_gate::plan::{AwayApproval, HostOs, Mode, PlanError, Request, StageTable, plan};
 use glance_gate::stage::{Exclusivity, Phase, Tier};
 
-use support::{host, stage};
+use support::{host, host_with, stage};
 
 fn approval() -> AwayApproval {
     AwayApproval::new_at("the user said away", 1_766_000_000_000).expect("approval")
@@ -494,4 +494,41 @@ fn live_state_stages_always_run_and_evidence_paths_are_typed() {
             .iter()
             .any(|path| path.ends_with("summary.json"))
     );
+}
+
+#[test]
+fn the_plan_creates_every_directory_the_real_bundle_creates() {
+    let temp = std::env::temp_dir().join(format!(
+        "glance-gate-away-dirs-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    let host = host_with(temp.join("root"), temp.join("home"), HostOs::MacOs);
+    let mut request = request();
+    request.settings.out_dir = temp.join("out");
+    let away = plan_away(&host, &request).expect("away plan");
+    let declared: Vec<&str> = away.plan.artifact_dirs.iter().map(String::as_str).collect();
+    for needed in [
+        temp.join("out/current-data"),
+        temp.join("out/reg154-data"),
+        temp.join("out/settings-hidden"),
+        temp.join("root/tools/vsession/build"),
+    ] {
+        assert!(
+            declared.contains(&needed.to_string_lossy().as_ref()),
+            "the plan must create {needed:?}: {declared:?}"
+        );
+    }
+    glance_gate::away::create_artifact_dirs(&away.plan).expect("create the declared directories");
+    for needed in [
+        temp.join("out/current-data"),
+        temp.join("out/settings-hidden"),
+        temp.join("root/tools/vsession/build"),
+    ] {
+        assert!(needed.is_dir(), "{} was not created", needed.display());
+    }
+    drop(std::fs::remove_dir_all(&temp));
 }

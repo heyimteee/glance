@@ -267,6 +267,19 @@ pub fn render_switches(switches: &[SwitchState]) -> String {
     lines.join("\n")
 }
 
+/// Create the shared out directory and every artifact directory the plan declared. The real
+/// bundle's own `mkdir -p` lines are the source of this list; a resumed run calls this again,
+/// which is idempotent.
+pub fn create_artifact_dirs(plan: &Plan) -> std::io::Result<()> {
+    if let Some(out) = &plan.out_dir {
+        std::fs::create_dir_all(out)?;
+    }
+    for directory in &plan.artifact_dirs {
+        std::fs::create_dir_all(directory)?;
+    }
+    Ok(())
+}
+
 /// Build the away plan. The order is prescribed, not likelihood-first.
 pub fn plan_away(host: &Host, request: &AwayRequest) -> Result<AwayPlan, PlanError> {
     request.settings.validate()?;
@@ -362,6 +375,21 @@ pub fn plan_away(host: &Host, request: &AwayRequest) -> Result<AwayPlan, PlanErr
         host,
     )?;
     plan.out_dir = Some(request.settings.out_dir.clone());
+    // The real bundle's own mkdir -p lines: tools/vsession/build (line 140), current-data
+    // (line 142), reg154-data (line 204) and settings-hidden (line 298). A resumed run reuses
+    // the out directory, so the directories must exist before the first stage writes there.
+    let mut artifact_dirs = vec![
+        host.root
+            .join("tools/vsession/build")
+            .to_string_lossy()
+            .into_owned(),
+        format!("{out}/current-data"),
+        format!("{out}/settings-hidden"),
+    ];
+    if !request.settings.remove_old_build_reg154 {
+        artifact_dirs.push(format!("{out}/reg154-data"));
+    }
+    plan.artifact_dirs = artifact_dirs;
     let estimate_ms = plan
         .stages
         .iter()

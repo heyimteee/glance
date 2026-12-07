@@ -241,6 +241,7 @@ mod tests {
                 recorded_unix_ms: 0,
             }),
             recorded,
+            keepable: recorded,
             unstorable: None,
             evidence: Vec::<EvidenceDigest>::new(),
             outcome,

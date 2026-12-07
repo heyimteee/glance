@@ -72,6 +72,7 @@ pub fn release_plan(host: &Host, away: &AwayPlan, approval: &AwayApproval) -> Pl
         away_approved: true,
         approval: Some(approval.clone()),
         out_dir: away.plan.out_dir.clone(),
+        artifact_dirs: Vec::new(),
         preflight,
         stages: planned,
         deferred,

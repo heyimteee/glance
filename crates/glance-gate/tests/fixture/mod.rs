@@ -151,6 +151,7 @@ impl Fixture {
             away_approved: true,
             approval: Some(self.approval.clone()),
             out_dir: Some(self.settings.out_dir.clone()),
+            artifact_dirs: Vec::new(),
             preflight: Vec::new(),
             stages,
             deferred: Vec::new(),
