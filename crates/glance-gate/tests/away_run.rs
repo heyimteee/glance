@@ -15,7 +15,7 @@ use glance_gate::user_app::{
     RunningUserGlance, UserGlance, UserGlanceError, UserGlancePlan, UserGlanceState,
     plan_user_glance, quit_command, reopen_command,
 };
-use glance_gate::verdict::{EXIT_ENVIRONMENT, EXIT_HARNESS, EXIT_PRODUCT, Verdict};
+use glance_gate::verdict::{EXIT_ENVIRONMENT, EXIT_HARNESS, EXIT_PRODUCT, StageOutcome, Verdict};
 
 use support::{
     FakeExecution, FakeExecutor, FakeUserGlance, RecordingJournal, ScriptedGuard, VirtualClock,
@@ -993,4 +993,77 @@ fn a_restore_failure_is_reported_even_when_the_run_already_failed() {
             .iter()
             .any(|note| note.contains("USER GLANCE RESTORE FAILED"))
     );
+}
+
+#[test]
+fn a_check_after_a_warn_says_which_warned_document_it_reads() {
+    use glance_gate::stage::ArtifactCheck;
+
+    // The four away documents whose checks/compare/record follow a warn-only producer: visible
+    // Settings, hidden Settings, the real-cursor report and the REG-154 report.
+    let cases: Vec<(&str, String, ArtifactCheck)> = vec![
+        (
+            "away.settings.visible",
+            "settings-visible.log".to_owned(),
+            ArtifactCheck::VisibleSettingsOutcome {
+                log: "settings-visible.log".to_owned(),
+                open_ceiling_mb: "28.0".to_owned(),
+                closed_ceiling_mb: "24.4".to_owned(),
+            },
+        ),
+        (
+            "away.settings.hidden",
+            "settings-hidden/summary.json".to_owned(),
+            ArtifactCheck::HiddenSettingsSummary {
+                summary: "settings-hidden/summary.json".to_owned(),
+                gate_log: "settings-hidden/gate.log".to_owned(),
+            },
+        ),
+        (
+            "away.real.current",
+            "real-current.txt".to_owned(),
+            ArtifactCheck::RealCursorReport {
+                path: "real-current.txt".to_owned(),
+            },
+        ),
+        (
+            "away.reg154.rounds",
+            "real-reg154.txt".to_owned(),
+            ArtifactCheck::Reg154Report {
+                path: "real-reg154.txt".to_owned(),
+            },
+        ),
+    ];
+    for (producer_id, document, check) in cases {
+        let mut producer = stage(producer_id, Tier::Visible, Phase::Prepare, 5, 100);
+        producer.warn_only = true;
+        producer.evidence = vec![document.clone()];
+        let mut review = stage("later.check", Tier::Hidden, Phase::Normal, 5, 100);
+        review.action = glance_gate::stage::Action::Check { check };
+        let plan = away_plan(vec![producer, review]);
+        let mut executor = FakeExecutor::default().with_execution(FakeExecution::fail(1));
+        let report = run_with(
+            &plan,
+            &mut executor,
+            &mut VirtualClock::default(),
+            &mut ScriptedGuard::healthy(),
+            &mut FakeUserGlance::not_running(),
+        );
+        let check_result = report
+            .report
+            .stages
+            .iter()
+            .find(|result| result.stage_id == "later.check")
+            .expect("the check ran after the warn");
+        assert!(
+            matches!(check_result.status, StageOutcome::Pass),
+            "the fake check passes: {:?}",
+            check_result.status
+        );
+        let note = check_result.note.as_deref().unwrap_or_default();
+        assert!(
+            note.contains(producer_id) && note.contains(&document),
+            "the check must name the warned input it read: {note:?}"
+        );
+    }
 }

@@ -387,3 +387,37 @@ fn a_hung_session_stop_is_bounded_and_ends_the_exact_child() {
     }
     drop(std::fs::remove_dir_all(&temp));
 }
+
+#[test]
+fn preparing_a_stage_moves_its_old_evidence_aside_before_it_can_run_again() {
+    let temp = std::env::temp_dir().join(format!(
+        "glance-gate-prepare-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(temp.join("out/settings-hidden")).expect("temp");
+    let old = temp.join("out/settings-hidden/gate.log");
+    std::fs::write(&old, "GATE PASS from the previous attempt\n").expect("old evidence");
+    let mut executor = ProcessExecutor::new(host(HostOs::Linux));
+    let mut prepared_stage = stage("settings", Tier::Hidden, Phase::Normal, 5, 100);
+    prepared_stage.evidence = vec![old.to_string_lossy().into_owned()];
+    prepared_stage.stdout_path = Some(old.to_string_lossy().into_owned());
+
+    let moved = executor
+        .prepare_stage(&prepared_stage)
+        .expect("prepare the stage");
+    assert_eq!(moved, vec![old.to_string_lossy().into_owned()]);
+    assert!(
+        !old.exists(),
+        "the old document must not be readable as this run's"
+    );
+    let stale = std::path::PathBuf::from(format!("{}.stale", old.display()));
+    assert_eq!(
+        std::fs::read_to_string(&stale).expect("the old document is kept aside"),
+        "GATE PASS from the previous attempt\n"
+    );
+    drop(std::fs::remove_dir_all(&temp));
+}

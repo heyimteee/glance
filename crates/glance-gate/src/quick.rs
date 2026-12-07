@@ -896,15 +896,15 @@ pub fn command(args: &[String]) -> Result<i32, String> {
         }
         return Ok(0);
     }
-    if let Some(refusal) = refusal {
-        eprintln!("environment: {refusal}");
-        return Ok(crate::verdict::EXIT_ENVIRONMENT);
-    }
     if host.os != crate::plan::HostOs::MacOs {
         eprintln!(
             "environment: quick builds and drives the Mac app; use `glance-gate quick --dry-run` \
              on Linux"
         );
+        return Ok(crate::verdict::EXIT_ENVIRONMENT);
+    }
+    if let Some(refusal) = refusal {
+        eprintln!("environment: {refusal}");
         return Ok(crate::verdict::EXIT_ENVIRONMENT);
     }
 

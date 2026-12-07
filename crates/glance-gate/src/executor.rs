@@ -7,7 +7,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::preflight::{PreflightCheck, PreflightResult};
-use crate::stage::{ArtifactCheck, CheckFinding, CommandSpec, Input};
+use crate::stage::{ArtifactCheck, CheckFinding, CommandSpec, Input, Stage};
 use crate::stored::{EvidenceDigest, ResolvedInput};
 
 /// How urgently a stage should run. During a Discord call hidden stages get background
@@ -171,6 +171,13 @@ pub trait Executor {
     /// Digest the evidence files a stage produced. A missing file is an error: the stage must
     /// not be stored or kept.
     fn evidence(&mut self, paths: &[String]) -> Result<Vec<EvidenceDigest>, ExecutorError>;
+
+    /// Prepare a stage's own output paths before it runs again: move any file a previous attempt
+    /// left there aside, so a later check or record can never read the old document as this
+    /// run's. Returns the paths that were moved. A stage that did not run leaves them alone.
+    fn prepare_stage(&mut self, _stage: &Stage) -> Result<Vec<String>, ExecutorError> {
+        Ok(Vec::new())
+    }
 
     /// Stop a stage the executor started. Unknown handles are refused, never guessed.
     fn stop(&mut self, handle: &ProcessHandle, mode: StopMode) -> Result<(), ExecutorError>;

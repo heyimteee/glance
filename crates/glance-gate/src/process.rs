@@ -14,7 +14,7 @@ use crate::executor::{
 };
 use crate::plan::Host;
 use crate::preflight::{PreflightCheck, PreflightResult, PreflightSpec};
-use crate::stage::Input;
+use crate::stage::{Input, Stage};
 use crate::stored::ResolvedInput;
 
 struct ChildRecord {
@@ -723,6 +723,42 @@ impl Executor for ProcessExecutor {
             });
         }
         Ok(digests)
+    }
+
+    fn prepare_stage(&mut self, stage: &Stage) -> Result<Vec<String>, ExecutorError> {
+        let mut moved = Vec::new();
+        let mut paths: Vec<&String> = stage.evidence.iter().collect();
+        if let Some(stdout) = &stage.stdout_path
+            && !stage.evidence.contains(stdout)
+        {
+            paths.push(stdout);
+        }
+        for path in paths {
+            let full = if Path::new(path).is_absolute() {
+                PathBuf::from(path)
+            } else {
+                self.root.join(path)
+            };
+            if !full.exists() {
+                continue;
+            }
+            let stale = PathBuf::from(format!("{}.stale", full.display()));
+            if stale.exists() {
+                if stale.is_dir() {
+                    drop(std::fs::remove_dir_all(&stale));
+                } else {
+                    drop(std::fs::remove_file(&stale));
+                }
+            }
+            std::fs::rename(&full, &stale).map_err(|error| {
+                ExecutorError::new(format!(
+                    "move old evidence {} aside: {error}",
+                    full.display()
+                ))
+            })?;
+            moved.push(path.clone());
+        }
+        Ok(moved)
     }
 
     fn write_text(&mut self, path: &str, text: &str) -> Result<(), ExecutorError> {

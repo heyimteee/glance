@@ -3,7 +3,9 @@
 //! processes it started.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
+use crate::checks;
 use crate::clock::Clock;
 use crate::executor::{Executor, ExitStatus, Poll, Priority, ProcessHandle, StopMode};
 use crate::guard::{Guard, GuardSample, GuardSnapshot, WatcherHealth};
@@ -755,6 +757,28 @@ fn start_stage(
         }
     }
 
+    // A stage that runs again must not leave a previous attempt's document at a path a later
+    // check, compare or record reads. Move the stage's own evidence aside first.
+    match executor.prepare_stage(stage) {
+        Ok(moved) if !moved.is_empty() => append_note(
+            &mut result.note,
+            format!(
+                "moved old evidence aside before the stage: {}",
+                moved.join(", ")
+            ),
+        ),
+        Ok(_) => {}
+        Err(error) => {
+            result.status = StageOutcome::Fail {
+                verdict: Verdict::harness(format!("prepare {}: {error}", stage.id)),
+            };
+            return Start::Recorded {
+                result: Box::new(result),
+                hard: true,
+                call_active,
+            };
+        }
+    }
     let handle = match executor.start(&command, priority) {
         Ok(handle) => handle,
         Err(error) if stage.optional && error.missing_program => {
@@ -1054,7 +1078,7 @@ fn end_running(
         if let Some(item) = held.remove(&index) {
             holdings.release(&item, index as u32);
         }
-        record_stage(report, journal, clock, &result);
+        record_stage(plan, report, journal, clock, &result);
     }
 }
 
@@ -1176,11 +1200,11 @@ pub fn run_prepared_with_lanes(
                             pending.remove(&index);
                             if hard {
                                 report.verdict = failure_from(&result);
-                                record_stage(&mut report, journal, clock, &result);
+                                record_stage(plan, &mut report, journal, clock, &result);
                                 stopping = Some(report.verdict.clone());
                                 break;
                             }
-                            record_stage(&mut report, journal, clock, &result);
+                            record_stage(plan, &mut report, journal, clock, &result);
                         }
                     }
                 }
@@ -1406,7 +1430,7 @@ pub fn run_prepared_with_lanes(
                 finish_report_verdict(&mut report, verdict.clone());
                 hard_failure = Some((index, verdict));
             }
-            record_stage(&mut report, journal, clock, &result);
+            record_stage(plan, &mut report, journal, clock, &result);
         }
         running = still;
 
@@ -1785,12 +1809,82 @@ fn keep_unless_pass(current: &Verdict, replacement: Verdict) -> Verdict {
     }
 }
 
+/// Whether this stage reads `path` as an input: a check names its documents, a command or
+/// scenario names a path on its command line or in its declared environment. A run directory
+/// counts as a prefix of every document under it (the calibration record).
+fn stage_reads(stage: &Stage, path: &str) -> bool {
+    match &stage.action {
+        Action::Check { check } => checks::paths(check).iter().any(|named| *named == path),
+        Action::Command { command } | Action::Scenario { command, .. } => command
+            .args
+            .iter()
+            .chain(command.env.values())
+            .any(|argument| {
+                argument == path
+                    || (argument.len() > 1
+                        && argument.contains('/')
+                        && (Path::new(path).starts_with(argument)
+                            || Path::new(argument).starts_with(path)))
+            }),
+    }
+}
+
+/// Name every input this stage reads that an earlier Warn or failed stage produced. The stage
+/// still judges the tool's own document; it must not read as a fresh proof of that stage.
+fn upstream_note(plan: &Plan, report: &Report, stage: &Stage) -> Option<String> {
+    let sequence = plan
+        .stages
+        .iter()
+        .find(|planned| planned.stage.id == stage.id)
+        .map(|planned| planned.sequence)
+        .unwrap_or(0);
+    let mut notes = BTreeSet::new();
+    for producer in plan
+        .stages
+        .iter()
+        .filter(|planned| planned.sequence < sequence)
+    {
+        let label = report
+            .stages
+            .iter()
+            .find(|result| result.stage_id == producer.stage.id)
+            .and_then(|result| match result.status {
+                StageOutcome::Warn { .. } => Some("warned"),
+                StageOutcome::Fail { .. } => Some("failed"),
+                _ => None,
+            });
+        let Some(label) = label else {
+            continue;
+        };
+        for evidence in &producer.stage.evidence {
+            if stage_reads(stage, evidence) {
+                notes.insert(format!(
+                    "input {evidence} came from {} which {label}; this stage judges that                      document, not a fresh run",
+                    producer.stage.id
+                ));
+            }
+        }
+    }
+    (!notes.is_empty()).then(|| notes.into_iter().collect::<Vec<_>>().join("; "))
+}
+
 fn record_stage(
+    plan: &Plan,
     report: &mut Report,
     journal: &mut dyn Journal,
     clock: &mut dyn Clock,
     result: &StageResult,
 ) {
+    let mut result = result.clone();
+    if let Some(stage) = plan
+        .stages
+        .iter()
+        .find(|planned| planned.stage.id == result.stage_id)
+        .map(|planned| &planned.stage)
+        && let Some(note) = upstream_note(plan, report, stage)
+    {
+        append_note(&mut result.note, note);
+    }
     report.stages.push(result.clone());
     if let Err(error) = journal.record(JournalEvent::StageFinished {
         schema: JOURNAL_SCHEMA_VERSION,
