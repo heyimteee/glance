@@ -34,7 +34,7 @@ if [[ "${PRODUCTION}" -eq 1 && "${QUICK}" -eq 1 ]]; then
   exit 64
 fi
 if [[ "${QUICK}" -eq 1 ]]; then
-  VERSION="0.0.0-quick"
+  VERSION="0.0.0"
   APP_NAME="${GLANCE_QUICK_APP_NAME:-GlanceQuick}"
   BUNDLE_ID="${GLANCE_QUICK_BUNDLE_ID:-com.heyimteee.glance.quick}"
   if [[ "${BUNDLE_ID}" == "com.heyimteee.glance" ]]; then

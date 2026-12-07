@@ -18,6 +18,7 @@ use glance_gate::quick::{
 use glance_gate::stage::{
     Action, CommandSpec, Exclusivity, Input, Phase, Stage, StageGroup, Storable, Tier,
 };
+use glance_gate::stored::{Lookup, StageKey, StoreError, StoredPass, StoredVerdicts};
 use glance_gate::verdict::{FailureClass, StageOutcome, Verdict};
 use support::{
     FakeExecution, FakeExecutor, RecordingJournal, ScriptedGuard, VirtualClock, command, host,
@@ -666,6 +667,77 @@ fn a_failed_logic_check_is_a_product_failure_and_a_missing_program_is_harness() 
             ..
         }
     ));
+}
+
+struct AlwaysStored {
+    lookups: usize,
+}
+
+impl StoredVerdicts for AlwaysStored {
+    fn lookup(&mut self, key: &StageKey) -> Result<Lookup, StoreError> {
+        self.lookups += 1;
+        Ok(Lookup {
+            pass: Some(StoredPass {
+                schema: glance_gate::stored::STORE_SCHEMA_VERSION,
+                key: key.as_str().to_owned(),
+                stage_id: "stored".to_owned(),
+                run_id: "earlier".to_owned(),
+                recorded_unix_ms: 1,
+                inputs: Vec::new(),
+                tools: std::collections::BTreeMap::new(),
+                evidence: Vec::new(),
+                harness_protocol: 4,
+                gate_version: "1.3.5".to_owned(),
+            }),
+            ignored: Vec::new(),
+        })
+    }
+
+    fn record(&mut self, _pass: StoredPass) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    fn remove(&mut self, _key: &StageKey) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_stored_hidden_pass_is_used_without_starting_the_hidden_stage() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = one_stage_table(&host, "hidden.consistency");
+    let quick = plan_for(
+        &request(),
+        &real_workspace(),
+        &table,
+        &host,
+        &["crates/glance-ui/src/notch_shell.rs".to_owned()],
+    )
+    .expect("quick plan");
+    let mut executor = FakeExecutor::default()
+        .with_execution(FakeExecution::pass(""))
+        .with_execution(FakeExecution::pass(""));
+    let mut clock = VirtualClock::default();
+    let mut guard = ScriptedGuard::healthy();
+    let mut journal = RecordingJournal::default();
+    let mut store = AlwaysStored { lookups: 0 };
+    let report = run(
+        &quick,
+        &mut executor,
+        &mut clock,
+        &mut guard,
+        &mut journal,
+        Some(&mut store),
+    );
+    assert!(report.verdict.is_pass());
+    assert_eq!(store.lookups, 1);
+    assert_eq!(
+        executor.start_priority.len(),
+        2,
+        "only the logic and build steps may start"
+    );
+    let hidden = report.hidden.expect("hidden");
+    assert!(hidden.stages[0].stored.is_some());
 }
 
 #[test]

@@ -75,6 +75,22 @@ an environment verdict for any such stage in a plan that carries a quick-marked 
 preflight check or stage starts. The shared scripts do not read the marker yet: the exact change
 is a deferred entry in the stage table (`script.quick-build-refusal`), to be applied after v1.3.5.
 
+### Measured on Linux (2026-12-08)
+
+| What | Result |
+|---|---|
+| `quick --dry-run` (git + cargo metadata + map), 12 runs | 52.4 to 54.1 ms, median 53.2 ms |
+| `cargo metadata --no-deps --offline` alone | median 39.9 ms |
+| the pure map, 1000 selections | 71.5 µs each |
+| one-line edit, `cargo build --profile quick-app`, cross `aarch64-apple-darwin` | UI 0.47 s, app 0.91 s, macOS 0.79 s (median) |
+| the same with `dev` | UI 0.47 s, app 0.92 s, macOS 0.80 s |
+| the same with `release` | UI 2.67 s, app 89.0 s, macOS 9.72 s |
+
+The app rows stop at the Mac-only final link, which fails on Linux; only the compile is timed.
+`quick-app` matches `dev` on a Linux incremental compile and is far below `release`. The Mac
+link/sign and the affected hidden session are not measured here: they need the Mac that this
+ticket is not allowed to use. `check-logic.sh` is 2.3 to 2.5 s warm on this checkout.
+
 The hidden Gate stage table is in `src/catalog.rs` and is checked by
 `tests/script_coverage.rs`: that test runs the real `vsession-mac-gate.sh` and `vsession-soak.sh`
 from a temporary root with recording stubs, then compares the recorded argv/env with the

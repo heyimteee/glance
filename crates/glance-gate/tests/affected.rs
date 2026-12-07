@@ -281,6 +281,12 @@ fn every_source_file_under_a_product_crate_is_mapped_or_falls_to_everything() {
             !disposition.reason().trim().is_empty(),
             "{path} has an empty reason"
         );
+        if matches!(disposition, Disposition::Nothing { .. }) {
+            assert!(
+                disposition.reason().contains("test-only"),
+                "{path} is ignored for a reason that is not test-only: {disposition:?}"
+            );
+        }
         if path.starts_with("crates/glance-core/src/")
             || path.starts_with("crates/glance-gate/src/")
         {
@@ -457,6 +463,23 @@ fn changed_paths_includes_committed_uncommitted_and_untracked_files() {
         paths,
         vec!["committed.txt".to_owned(), "untracked.txt".to_owned()]
     );
+}
+
+#[test]
+fn changed_paths_includes_committed_changes_since_the_base_and_deletions() {
+    let dir = scratch_repo();
+    std::fs::write(dir.join("kept.txt"), "one\n").expect("write kept");
+    std::fs::write(dir.join("gone.txt"), "one\n").expect("write gone");
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-q", "-m", "base"]);
+    std::fs::write(dir.join("kept.txt"), "two\n").expect("edit kept");
+    std::fs::remove_file(dir.join("gone.txt")).expect("delete gone");
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-q", "-m", "second"]);
+
+    let paths = changed_paths(&dir, "HEAD~1").expect("changed paths");
+    assert!(paths.contains(&"kept.txt".to_owned()), "{paths:?}");
+    assert!(paths.contains(&"gone.txt".to_owned()), "{paths:?}");
 }
 
 fn scratch_repo() -> PathBuf {
