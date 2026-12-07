@@ -260,6 +260,7 @@ fn ceiling_digest(root: &std::path::Path) -> String {
 pub enum Mode {
     Hidden,
     Visible,
+    Away,
 }
 
 impl Mode {
@@ -267,6 +268,7 @@ impl Mode {
         match self {
             Self::Hidden => "hidden",
             Self::Visible => "visible",
+            Self::Away => "away",
         }
     }
 
@@ -274,29 +276,102 @@ impl Mode {
         match self {
             Self::Hidden => tier == Tier::Hidden,
             Self::Visible => matches!(tier, Tier::Visible | Tier::RealCursor),
+            // The away table is built only from away stages; selecting every tier keeps the
+            // hidden chain and the real-cursor stages in one prescribed order.
+            Self::Away => matches!(
+                tier,
+                Tier::Headless | Tier::Hidden | Tier::Visible | Tier::RealCursor
+            ),
         }
     }
 }
 
-/// A typed away approval. The token must be non-empty and must not look like a flag, matching
-/// the shell Gate's refusal; an idle Mac never authorises a visible run.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+/// A typed away approval. It carries the user's own words, the time they said them, and
+/// whether they explicitly allowed quitting a running production Glance. The legacy [`new`]
+/// constructor exists for the hidden/visible tests of #158; an away plan refuses it because it
+/// has no time.
+///
+/// [`new`]: AwayApproval::new
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AwayApproval {
-    token: String,
+    words: String,
+    approved_at_ms: Option<u64>,
+    allow_quit_user_glance: bool,
 }
 
 impl AwayApproval {
-    pub fn new(token: impl Into<String>) -> Result<Self, PlanError> {
-        let token = token.into();
-        if token.is_empty() || token.starts_with("--") {
-            return Err(PlanError::InvalidAwayApproval);
-        }
-        Ok(Self { token })
+    /// A token-only approval, kept for the hidden/visible planner tests and for callers that
+    /// never start an away stage. An away plan refuses it with [`PlanError::ApprovalNeedsTime`].
+    pub fn new(words: impl Into<String>) -> Result<Self, PlanError> {
+        Self::build(words.into(), None)
     }
 
-    pub fn token(&self) -> &str {
-        &self.token
+    /// The away-mode constructor: the user's words and the time they approved the run.
+    pub fn new_at(words: impl Into<String>, approved_at_ms: u64) -> Result<Self, PlanError> {
+        if approved_at_ms == 0 {
+            return Err(PlanError::ApprovalNeedsTime);
+        }
+        Self::build(words.into(), Some(approved_at_ms))
     }
+
+    fn build(words: String, approved_at_ms: Option<u64>) -> Result<Self, PlanError> {
+        if words.is_empty() || words.starts_with("--") {
+            return Err(PlanError::InvalidAwayApproval);
+        }
+        Ok(Self {
+            words,
+            approved_at_ms,
+            allow_quit_user_glance: false,
+        })
+    }
+
+    /// The user explicitly allowed quitting a production Glance that is running from
+    /// `/Applications`; the runner still quits politely and reopens it afterwards.
+    pub fn allowing_quitting_user_glance(mut self) -> Self {
+        self.allow_quit_user_glance = true;
+        self
+    }
+
+    pub fn words(&self) -> &str {
+        &self.words
+    }
+
+    /// The legacy accessor used by the shell scripts' `--user-approved-away` value.
+    pub fn token(&self) -> &str {
+        &self.words
+    }
+
+    pub fn approved_at_ms(&self) -> Option<u64> {
+        self.approved_at_ms
+    }
+
+    pub fn allows_quitting_user_glance(&self) -> bool {
+        self.allow_quit_user_glance
+    }
+}
+
+/// A typed approval is valid for twelve hours and may be at most one minute in the future.
+pub const APPROVAL_MAX_AGE_MS: u64 = 12 * 60 * 60 * 1_000;
+pub const APPROVAL_MAX_FUTURE_MS: u64 = 60 * 1_000;
+
+/// Check the approval against an injected wall-clock time. `now_ms` is Unix milliseconds, not
+/// the monotonic run clock.
+pub fn check_approval_time(approval: &AwayApproval, now_ms: u64) -> Result<(), PlanError> {
+    let approved_at = approval
+        .approved_at_ms()
+        .ok_or(PlanError::ApprovalNeedsTime)?;
+    if approved_at > now_ms {
+        let ahead = approved_at - now_ms;
+        if ahead > APPROVAL_MAX_FUTURE_MS {
+            return Err(PlanError::ApprovalInFuture { ahead_ms: ahead });
+        }
+    } else {
+        let age = now_ms - approved_at;
+        if age > APPROVAL_MAX_AGE_MS {
+            return Err(PlanError::ApprovalStale { age_ms: age });
+        }
+    }
+    Ok(())
 }
 
 /// What the caller asks for. The run id keys the journal; the mode selects the tiers.
@@ -338,6 +413,13 @@ pub struct PlannedStage {
 pub struct DeferredStage {
     pub stage: Stage,
     pub reason: String,
+    /// The exact shared-file change that would remove the deferral. Empty for an old entry that
+    /// predates this field.
+    #[serde(default)]
+    pub change: String,
+    /// The stage id this deferred item follows in the prescribed order, when the order matters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
 }
 
 /// A pure, serialisable execution plan.
@@ -349,6 +431,13 @@ pub struct Plan {
     pub host: Host,
     /// True when the request carried a typed away approval. Hidden plans do not need one.
     pub away_approved: bool,
+    /// The typed approval's words, time and user-app permission, for the journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<AwayApproval>,
+    /// The shared away evidence directory. A resumed run reuses it so the stage keys and the
+    /// evidence files are the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_dir: Option<PathBuf>,
     pub preflight: Vec<PreflightCheck>,
     pub stages: Vec<PlannedStage>,
     pub deferred: Vec<DeferredStage>,
@@ -374,6 +463,13 @@ pub enum PlanError {
     DuplicateStageId(String),
     InvalidAwayApproval,
     AwayApprovalRequired(String),
+    ApprovalNeedsTime,
+    ApprovalStale { age_ms: u64 },
+    ApprovalInFuture { ahead_ms: u64 },
+    QuietWindowTooShort { seconds: u64, minimum: u64 },
+    RealCursorRoundsZero,
+    Reg154AppRequired,
+    MissingFact(&'static str),
     NoStagesSelected(Mode),
 }
 
@@ -391,6 +487,28 @@ impl fmt::Display for PlanError {
                     "stage {id} is visible or real-cursor and needs a typed away approval"
                 )
             }
+            Self::ApprovalNeedsTime => write!(
+                f,
+                "the away approval must carry non-empty user words and the time they approved"
+            ),
+            Self::ApprovalStale { age_ms } => write!(
+                f,
+                "the away approval is {age_ms} ms old; it is valid for at most 12 hours"
+            ),
+            Self::ApprovalInFuture { ahead_ms } => write!(
+                f,
+                "the away approval is {ahead_ms} ms in the future; the clock tolerance is one minute"
+            ),
+            Self::QuietWindowTooShort { seconds, minimum } => write!(
+                f,
+                "the quiet window is {seconds} s; the approved floor is {minimum} s"
+            ),
+            Self::RealCursorRoundsZero => write!(f, "real-cursor rounds must be at least 1"),
+            Self::Reg154AppRequired => write!(
+                f,
+                "the old-build REG-154 rounds need an app: set GLANCE_453E07B_APP and its hash"
+            ),
+            Self::MissingFact(name) => write!(f, "the away plan needs {name}"),
             Self::NoStagesSelected(mode) => {
                 write!(f, "no stages were selected for {} mode", mode.as_str())
             }
@@ -405,6 +523,12 @@ impl std::error::Error for PlanError {}
 pub fn plan(table: &StageTable, request: &Request, host: &Host) -> Result<Plan, PlanError> {
     if request.run_id.trim().is_empty() {
         return Err(PlanError::EmptyRunId);
+    }
+    if request.mode == Mode::Away {
+        match &request.approval {
+            Some(approval) if approval.approved_at_ms.is_some() => {}
+            _ => return Err(PlanError::ApprovalNeedsTime),
+        }
     }
     let mut seen = std::collections::BTreeSet::new();
     for stage in &table.stages {
@@ -430,12 +554,23 @@ pub fn plan(table: &StageTable, request: &Request, host: &Host) -> Result<Plan, 
         }
     }
 
-    selected.sort_by(|left, right| {
-        left.phase
-            .cmp(&right.phase)
-            .then_with(|| ratio_cmp(left, right))
-            .then_with(|| left.id.cmp(&right.id))
-    });
+    if request.mode == Mode::Away {
+        // The away order is prescribed by the user's run, not by likelihood/cost: the likeliest
+        // failure (Settings latency) is first by decision, and the record is written last.
+        selected.sort_by(|left, right| {
+            left.order
+                .unwrap_or(u32::MAX)
+                .cmp(&right.order.unwrap_or(u32::MAX))
+                .then_with(|| left.id.cmp(&right.id))
+        });
+    } else {
+        selected.sort_by(|left, right| {
+            left.phase
+                .cmp(&right.phase)
+                .then_with(|| ratio_cmp(left, right))
+                .then_with(|| left.id.cmp(&right.id))
+        });
+    }
 
     let stages = selected
         .into_iter()
@@ -458,6 +593,8 @@ pub fn plan(table: &StageTable, request: &Request, host: &Host) -> Result<Plan, 
         mode: request.mode,
         host: host.clone(),
         away_approved: request.approval.is_some(),
+        approval: request.approval.clone(),
+        out_dir: None,
         preflight: table.preflight.clone(),
         stages,
         deferred,

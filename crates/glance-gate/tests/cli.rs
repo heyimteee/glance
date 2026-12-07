@@ -77,3 +77,107 @@ fn the_real_run_refuses_on_linux_with_the_environment_exit_code() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("needs macOS"), "stderr: {stderr}");
 }
+
+#[test]
+fn the_away_dry_run_works_on_linux_and_shows_order_estimate_switches_and_deferred() {
+    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+        .args([
+            "dry-run",
+            "--mode",
+            "away",
+            "--away-words",
+            "coffee break",
+            "--away-at-ms",
+            "1766000000000",
+            "--root",
+        ])
+        .arg(root())
+        .output()
+        .expect("run glance-gate away dry-run");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("mode=away"));
+    assert!(stdout.contains("approval: \"coffee break\" at 1766000000000"));
+    assert!(stdout.contains("estimate:"));
+    assert!(stdout.contains("switches:"));
+    assert!(stdout.contains("switched off: none"));
+    assert!(stdout.contains("deferred (typed, not run by this version):"));
+    assert!(stdout.contains("away.visible-memory"));
+    assert!(stdout.contains("away.gate-settings-quiet"));
+    let quiet = stdout.find("001 away.quiet").expect("first stage is quiet");
+    let settings = stdout
+        .find("002 away.settings.visible")
+        .expect("Settings is the first visible stage after quiet");
+    assert!(quiet < settings);
+    assert!(stdout.contains("--user-approved-away\", \"coffee break\""));
+    assert!(stdout.contains("--idle-floor\", \"180\""));
+}
+
+#[test]
+fn the_away_dry_run_names_every_switched_off_check() {
+    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+        .args([
+            "dry-run",
+            "--mode",
+            "away",
+            "--away-words",
+            "coffee break",
+            "--away-at-ms",
+            "1766000000000",
+            "--remove-old-build-reg154",
+            "--remove-hidden-settings-gate",
+            "--real-cursor-rounds",
+            "3",
+            "--root",
+        ])
+        .arg(root())
+        .output()
+        .expect("run glance-gate away dry-run with switches");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("SWITCHED OFF: old-build REG-154 rounds"));
+    assert!(stdout.contains("SWITCHED OFF: hidden Settings gate"));
+    assert!(stdout.contains("REDUCED: real-cursor rounds 3"));
+    assert!(stdout.contains("real-cursor current build (3 runs)"));
+    assert!(!stdout.contains(" away.reg154.rounds ["));
+    assert!(!stdout.contains(" away.settings.hidden ["));
+}
+
+#[test]
+fn an_away_dry_run_without_words_and_a_time_is_refused() {
+    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+        .args(["dry-run", "--mode", "away", "--root"])
+        .arg(root())
+        .output()
+        .expect("run glance-gate away dry-run without approval");
+    assert_eq!(output.status.code(), Some(64));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--away-words"), "stderr: {stderr}");
+}
+
+#[test]
+fn plan_refuses_a_resume_request() {
+    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+        .args([
+            "plan",
+            "--mode",
+            "away",
+            "--away-words",
+            "coffee break",
+            "--away-at-ms",
+            "1766000000000",
+            "--resume",
+            "old-run",
+            "--root",
+        ])
+        .arg(root())
+        .output()
+        .expect("run glance-gate plan --resume");
+    assert_eq!(output.status.code(), Some(64));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("run options"), "stderr: {stderr}");
+}

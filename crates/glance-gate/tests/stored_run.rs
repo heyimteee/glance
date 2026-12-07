@@ -87,6 +87,7 @@ fn stored_pass(stage: &glance_gate::stage::Stage, run_id: &str) -> StoredPass {
         recorded_unix_ms: 1_766_000_000_000,
         inputs: Vec::new(),
         tools: BTreeMap::new(),
+        evidence: Vec::new(),
         harness_protocol: 4,
         gate_version: "1.3.5".to_owned(),
     }

@@ -37,6 +37,8 @@ fn the_file_journal_is_json_lines_and_flushed_after_every_record() {
             stage_ids: vec!["one".to_owned()],
             preflight_ids: Vec::new(),
             deferred: Vec::new(),
+            approval: None,
+            out_dir: None,
             time_ms: 0,
         })
         .expect("record one");
@@ -45,7 +47,7 @@ fn the_file_journal_is_json_lines_and_flushed_after_every_record() {
     assert_eq!(after_one.lines().count(), 1);
     let first: serde_json::Value =
         serde_json::from_str(after_one.lines().next().expect("line")).expect("valid JSON line");
-    assert_eq!(first["schema"], 2);
+    assert_eq!(first["schema"], JOURNAL_SCHEMA_VERSION);
     assert_eq!(first["kind"], "run_started");
 
     journal
@@ -64,6 +66,7 @@ fn the_file_journal_is_json_lines_and_flushed_after_every_record() {
             stored: None,
             recorded: true,
             unstorable: None,
+            evidence: Vec::new(),
             outcome: StageOutcome::Pass,
             duration_ms: 12,
             exit: None,
