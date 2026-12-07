@@ -1687,26 +1687,6 @@ define_class!(
             true
         }
 
-        /// The deferred half of the click handover: re-checks the one focus rule at the moment
-        /// the keyboard is actually taken (the user may have switched apps in between).
-        #[unsafe(method(makeKeyAfterClick:))]
-        fn make_key_after_click(&self, _sender: *mut AnyObject) {
-            crate::objc_guard::guarded_void("make_key_after_click", || {
-                if self.isKeyWindow() || !self.isVisible() {
-                    return;
-                }
-                let mode = super::open_mode_from_focused(self.ivars().focused_open.get());
-                if settings_may_take_keys(
-                    mode,
-                    SettingsKeyTrigger::Click,
-                    super::app_is_active(),
-                    super::harness_activation(),
-                ) {
-                    self.makeKeyWindow();
-                }
-            });
-        }
-
         /// The one place a click can hand Settings the keyboard.
         ///
         /// A user open is ordered front without keys when Glance is inactive. The panel is a
@@ -1727,21 +1707,7 @@ define_class!(
                         super::app_is_active(),
                         super::harness_activation(),
                     ) {
-                        // Hand the keyboard over on the next run-loop turn. `makeKeyWindow` is a
-                        // WindowServer round-trip (~18 ms measured on the visible display); doing
-                        // it inside `sendEvent` put that cost in front of the click's own work and
-                        // pushed the first tab switch to 22 ms against a 17 ms ceiling (#155,
-                        // target 2/3). The control still receives this click immediately; typing
-                        // a moment later goes to Settings.
-                        // SAFETY: schedules a selector defined on this live window.
-                        unsafe {
-                            let _: () = msg_send![
-                                self,
-                                performSelector: sel!(makeKeyAfterClick:),
-                                withObject: std::ptr::null_mut::<AnyObject>(),
-                                afterDelay: 0.0
-                            ];
-                        }
+                        self.makeKeyWindow();
                     }
                 }
                 // SAFETY: Forwarding the same event to NSWindow's implementation.
