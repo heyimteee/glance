@@ -16,8 +16,14 @@ fn the_hidden_gate_has_the_expected_stage_and_invocation_counts() {
     assert_eq!(plan.preflight.len(), 15);
     assert_eq!(plan.stages.len(), 37);
     assert_eq!(plan.invocation_count(), 46);
-    assert_eq!(plan.deferred.len(), 1);
+    assert_eq!(plan.deferred.len(), 2);
     assert_eq!(plan.deferred[0].stage.id, "release-gate.hidden-memory");
+    assert_eq!(plan.deferred[1].stage.id, "script.quick-build-refusal");
+    assert!(
+        plan.deferred[1]
+            .change
+            .contains("GlanceBuildKind is absent or not `quick`")
+    );
     assert!(
         plan.stages
             .iter()

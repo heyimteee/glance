@@ -4,6 +4,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod affected;
 pub mod away;
 pub mod catalog;
 pub mod checks;
@@ -19,6 +20,7 @@ pub mod nightly_cli;
 pub mod plan;
 pub mod preflight;
 pub mod process;
+pub mod quick;
 pub mod resume;
 pub mod run;
 pub mod scenario;

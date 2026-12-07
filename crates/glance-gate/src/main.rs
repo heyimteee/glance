@@ -36,6 +36,7 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
     match command {
         "plan" | "dry-run" => plan_command(&args[1..]),
         "run" => run_command(&args[1..]),
+        "quick" => glance_gate::quick::command(&args[1..]),
         "nightly" => glance_gate::nightly_cli::command(&args[1..]),
         "--help" | "-h" | "help" => {
             println!("{}", usage());
@@ -59,6 +60,8 @@ fn usage() -> String {
                     [--root DIR] [--app APP] [--run-id ID] [--json]
   glance-gate run   [same options] [--journal PATH]
                     [--stored-verdicts | --fresh] [--store DIR]
+  glance-gate quick [--base REF] [--dry-run] [--first] [--root DIR] [--app APP]
+                    [--run-id ID] [--journal PATH] [--store DIR] [--fresh] [--json]
   glance-gate nightly [--seed N] [--replay SEED] [--rounds N] [--minutes N]
                     [--min-free-gib N] [--max-identical-failures N]
                     [--user-idle-seconds N] [--evidence DIR] [--journal PATH]

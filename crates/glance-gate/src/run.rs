@@ -243,6 +243,18 @@ pub fn prepare(
         };
     }
 
+    // A staged plan that carries a quick-marked app must not reach a memory, latency,
+    // calibration, packaging or release stage. The refusal is typed on the stage, not the id.
+    if let Some(refusal) = crate::quick::quick_build_refusal(plan) {
+        report.verdict = Verdict::environment(refusal);
+        finish_report(&mut report, executor, clock, journal, started_at);
+        return PreparedRun {
+            report,
+            ready: false,
+            started_at,
+        };
+    }
+
     for check in &plan.preflight {
         let (result, verdict) = match executor.preflight(check) {
             Ok(result) if result.ok => (result, Verdict::pass()),
