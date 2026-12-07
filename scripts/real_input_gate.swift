@@ -11,7 +11,14 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import Darwin
 import Foundation
+
+// REG-T156-1: pure fixture mode. It classifies recorded window lists only: it starts no app,
+// reads no screen, shows no window and posts no event. Kept before any WindowServer setup.
+if CommandLine.arguments.contains("--reg-t156-fixtures") {
+    exit(runFixtures())
+}
 
 let screenHeight = NSScreen.screens.first?.frame.height ?? 1169
 let screenWidth = NSScreen.screens.first?.frame.width ?? 1800
@@ -390,6 +397,88 @@ func isBottomLeft(_ rect: CGRect) -> Bool {
     return abs(rect.minX - visible.minX) <= 2 && abs(rect.minY - visible.minY) <= 2
 }
 
+// REG-T156-1 pure fixtures: the recorded before/after lists from run
+// 20261207T124727.406340Z-away, plus every change the cursor exception must never swallow.
+// This function reads no window and posts no event; `--reg-t156-fixtures` exits after it.
+func runFixtures() -> Int32 {
+    let cursorLevel = Int(CGWindowLevelForKey(.cursorWindow))
+    var failed = 0
+    func check(_ name: String, _ passed: Bool) {
+        print("REAL_FIXTURE \(name)=\(passed ? "pass" : "fail")")
+        if !passed { failed += 1 }
+    }
+    func record(_ id: Int, ownerPID: pid_t = 501, windowServer: Bool = false,
+                layer: Int, onscreen: Bool = true, bounds: String) -> WindowRecord {
+        WindowRecord(number: id, ownerPID: ownerPID, ownerIsWindowServer: windowServer,
+                     layer: layer, onscreen: onscreen, bounds: bounds)
+    }
+    func map(_ records: [WindowRecord]) -> [Int: UserWindow] {
+        userWindowMap(from: records, ours: [], cursorLevel: cursorLevel)
+    }
+    func diff(_ before: [WindowRecord], _ after: [WindowRecord])
+        -> (closed: [Int], moved: [Int], added: [Int], onscreen: [Int]) {
+        diffUserWindows(before: map(before), after: map(after))
+    }
+    func quiet(_ d: (closed: [Int], moved: [Int], added: [Int], onscreen: [Int])) -> Bool {
+        d.closed.isEmpty && d.moved.isEmpty && d.added.isEmpty && d.onscreen.isEmpty
+    }
+
+    // The recorded run: the only change is WindowServer's 28x40 cursor window id 2 at the cursor
+    // level hiding after the run. The cursor is at 451,611 before and gone after. 411 is the
+    // host's WindowServer pid; only the classified flag decides, never the pid or the shape.
+    let recorded = [
+        record(2, ownerPID: 411, windowServer: true, layer: cursorLevel,
+               bounds: "451.0,611.0,28.0,40.0"),
+        record(67, ownerPID: 658, layer: -2147483601, bounds: "8.0,39.0,180.0,180.0"),
+        record(45632, ownerPID: 1066, layer: 24, bounds: "0.0,0.0,1800.0,1169.0"),
+        record(107258, ownerPID: 1646, layer: 24, bounds: "0.0,0.0,1800.0,39.0"),
+    ]
+    let recordedAfter = Array(recorded.dropFirst())
+    let recordedDiff = diff(recorded, recordedAfter)
+    print("REAL_FIXTURE recorded_diff closed=\(recordedDiff.closed) moved=\(recordedDiff.moved) added=\(recordedDiff.added)")
+    check("recorded_cursor_hidden_is_quiet", quiet(recordedDiff))
+    check("recorded_cursor_excluded", map(recorded)[2] == nil && map(recordedAfter)[2] == nil)
+    check("recorded_user_windows_kept", map(recorded).keys.sorted() == [67, 45632, 107258])
+
+    // The cursor may also move or be renumbered between the two reads; neither is user input.
+    check("moved_cursor_is_quiet",
+          quiet(diff([recorded[0]],
+                     [record(2, ownerPID: 411, windowServer: true, layer: cursorLevel,
+                             bounds: "600.0,500.0,28.0,40.0")])))
+    check("renumbered_cursor_is_quiet",
+          quiet(diff([recorded[0]],
+                     [record(3, ownerPID: 411, windowServer: true, layer: cursorLevel,
+                             bounds: "451.0,611.0,28.0,40.0")])))
+
+    // Everything else still aborts, at any level.
+    let normal = Array(recorded.dropFirst())
+    check("closed_normal_window_aborts",
+          diff(normal, normal.filter { $0.number != 45632 }).closed == [45632])
+    var moved = normal
+    moved[0] = record(67, ownerPID: 658, layer: -2147483601, bounds: "28.0,39.0,180.0,180.0")
+    check("moved_normal_window_aborts", diff(normal, moved).moved == [67])
+    check("added_normal_window_aborts",
+          diff(normal, normal + [record(9001, layer: 0, bounds: "0.0,0.0,10.0,10.0")])
+              .added == [9001])
+    check("closed_floating_window_aborts",
+          diff([record(77, layer: 3, bounds: "100.0,100.0,200.0,200.0")], []).closed == [77])
+
+    // The exception is the owner plus the level, never the id or the size: a user window at the
+    // cursor level, or one shaped and numbered like the cursor, is still compared.
+    check("closed_cursor_level_user_window_aborts",
+          diff([record(2, ownerPID: 501, layer: cursorLevel,
+                       bounds: "451.0,611.0,28.0,40.0")], []).closed == [2])
+    check("same_id_and_size_is_still_a_user_window",
+          diff([record(2, ownerPID: 501, layer: 0,
+                       bounds: "451.0,611.0,28.0,40.0")], []).closed == [2])
+    check("closed_windowserver_non_cursor_aborts",
+          diff([record(88, ownerPID: 411, windowServer: true, layer: 24,
+                       bounds: "0.0,0.0,1800.0,1169.0")], []).closed == [88])
+
+    print("REAL_FIXTURE summary failures=\(failed) cursor_level=\(cursorLevel)")
+    return failed == 0 ? 0 : 1
+}
+
 // ---------------------------------------------------------------------------------------------
 
 let home = NSHomeDirectory()
@@ -489,6 +578,33 @@ func windowList() -> [[String: Any]] {
     (CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]) ?? []
 }
 
+/// The executable path is the process identity the window list cannot forge. The owner name is
+/// display text; a process can present any name, so it is not used for classification.
+func processIsWindowServer(_ pid: pid_t) -> Bool {
+    // 4 * MAXPATHLEN: proc_pidpath's documented maximum output buffer.
+    var buffer = [CChar](repeating: 0, count: 4096)
+    let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+    guard length > 0 else { return false }
+    return URL(fileURLWithPath: String(cString: buffer)).lastPathComponent == "WindowServer"
+}
+
+/// One window as read from the window list, with the owner already classified.
+struct WindowRecord: Equatable {
+    let number: Int
+    let ownerPID: pid_t
+    let ownerIsWindowServer: Bool
+    let layer: Int
+    let onscreen: Bool
+    let bounds: String
+}
+
+/// REG-T156-1: the WindowServer's cursor is a window at the cursor window level. It hides by
+/// itself and is not a user window, so it must not take part in the user-window comparison.
+/// Identity is what the window is (owner and level), never its id or size.
+func isSystemCursorWindow(ownerIsWindowServer: Bool, layer: Int, cursorLevel: Int) -> Bool {
+    ownerIsWindowServer && layer == cursorLevel
+}
+
 struct UserWindow: Equatable {
     let bounds: String
     let onscreen: Bool
@@ -519,6 +635,21 @@ func windowSummary(_ map: [Int: UserWindow]) -> String {
     }.joined(separator: ",")
 }
 
+/// Build the compared map from records. Ours and the system cursor are the only exclusions;
+/// every other window, at any level, stays in the comparison.
+func userWindowMap(from records: [WindowRecord], ours: [pid_t],
+                   cursorLevel: Int) -> [Int: UserWindow] {
+    var out: [Int: UserWindow] = [:]
+    for record in records {
+        guard !ours.contains(record.ownerPID),
+              !isSystemCursorWindow(ownerIsWindowServer: record.ownerIsWindowServer,
+                                    layer: record.layer, cursorLevel: cursorLevel) else { continue }
+        out[record.number] = UserWindow(bounds: record.bounds, onscreen: record.onscreen,
+                                        layer: record.layer)
+    }
+    return out
+}
+
 func diffUserWindows(before: [Int: UserWindow], after: [Int: UserWindow])
     -> (closed: [Int], moved: [Int], added: [Int], onscreen: [Int]) {
     var closed: [Int] = [], moved: [Int] = [], added: [Int] = [], onscreen: [Int] = []
@@ -534,18 +665,22 @@ func diffUserWindows(before: [Int: UserWindow], after: [Int: UserWindow])
 
 func allUserWindowMap() -> [Int: UserWindow] {
     let ours = [running(devBundle)?.processIdentifier, peerPID].compactMap { $0 }
-    var out: [Int: UserWindow] = [:]
+    var records: [WindowRecord] = []
     for window in windowList() {
-        guard let owner = window[kCGWindowOwnerPID as String] as? pid_t, !ours.contains(owner),
+        guard let owner = window[kCGWindowOwnerPID as String] as? pid_t,
               let number = window[kCGWindowNumber as String] as? Int,
               let layer = window[kCGWindowLayer as String] as? Int,
               let on = window[kCGWindowIsOnscreen as String] as? Bool,
               let b = window[kCGWindowBounds as String] as? [String: Any],
               let x = b["X"] as? Double, let y = b["Y"] as? Double,
               let w = b["Width"] as? Double, let h = b["Height"] as? Double else { continue }
-        out[number] = UserWindow(bounds: "\(x),\(y),\(w),\(h)", onscreen: on, layer: layer)
+        records.append(WindowRecord(number: number, ownerPID: owner,
+                                    ownerIsWindowServer: processIsWindowServer(owner),
+                                    layer: layer, onscreen: on,
+                                    bounds: "\(x),\(y),\(w),\(h)"))
     }
-    return out
+    return userWindowMap(from: records, ours: ours,
+                         cursorLevel: Int(CGWindowLevelForKey(.cursorWindow)))
 }
 
 func restore() {
