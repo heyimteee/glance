@@ -9,7 +9,7 @@ use crate::preflight::{
 };
 use crate::stage::{
     Action, AppRole, CommandSpec, Exclusivity, Input, Phase, ScenarioExpectation, Stage,
-    StageGroup, Tier, Tool,
+    StageGroup, Storable, Tier, Tool,
 };
 use crate::verdict::FailureClass;
 
@@ -386,6 +386,8 @@ pub fn stages(host: &Host) -> Vec<Stage> {
             }),
     );
 
+    // A stored soak verdict means exactly "these ten chained runs passed for these inputs". It is
+    // never extra confidence: reusing it adds no runs and no statistical power.
     stages.push(
         Draft::hidden("soak.chained-10", "hidden soak (10 chained runs)")
             .group(StageGroup::Soak)
@@ -394,6 +396,7 @@ pub fn stages(host: &Host) -> Vec<Stage> {
                 Input::HostOs,
                 Input::MacosBuild,
                 Input::Display,
+                Input::Hardware,
                 Input::HarnessProtocol,
                 Input::Ceilings,
                 Input::Tool(Tool::Soak),
@@ -401,12 +404,20 @@ pub fn stages(host: &Host) -> Vec<Stage> {
                 Input::Constant("10".to_owned()),
                 Input::Constant("VSESSION_SOAK_MODE=chained".to_owned()),
                 Input::App(AppRole::Fixed),
+                Input::Tool(Tool::Ctl),
+                Input::Tool(Tool::Scenario),
+                Input::Tool(Tool::Dylib),
+                Input::SourceTree,
+                Input::Toolchain,
             ])
             .cost(288_000)
             .likelihood(1)
             .timeout(900_000)
             .repeats(10)
-            .proves("10 chained hidden scenarios stay green; a failure rate above 26% would show")
+            .proves(
+                "these ten chained hidden runs passed; a stored verdict repeats that proof and \
+                 adds no runs or confidence",
+            )
             .covers(["REG-162"])
             .build(Action::Command {
                 command: script_command(
@@ -432,6 +443,10 @@ pub fn stages(host: &Host) -> Vec<Stage> {
                 inputs.push(Input::Tool(Tool::FocusProbe));
                 inputs
             })
+            .not_storable(
+                "observes the live front app and cursor after the run, not an app artifact; a \
+                 stored pass would not prove the current desktop state",
+            )
             .cost(1_000)
             .likelihood(1)
             .timeout(10_000)
@@ -452,12 +467,17 @@ pub fn deferred_stages(host: &Host) -> Vec<DeferredStage> {
         .group(StageGroup::HiddenMemory)
         .phase(Phase::Evidence)
         .evidence_only(true)
+        .not_storable(
+            "verify-release-gate.sh builds and drives the whole Gate; this stage does not enumerate \
+             that script's input closure",
+        )
         .failure_class(FailureClass::Harness)
         .inputs(vec![
             Input::Constant("glance-gate.stage/v1".to_owned()),
             Input::HostOs,
             Input::MacosBuild,
             Input::Display,
+            Input::Hardware,
             Input::HarnessProtocol,
             Input::Ceilings,
             Input::Tool(Tool::VerifyReleaseGate),
@@ -494,6 +514,17 @@ pub fn deferred_stages(host: &Host) -> Vec<DeferredStage> {
     }]
 }
 
+/// The environment name the Host reads for an app role.
+fn app_env_name(role: AppRole) -> &'static str {
+    match role {
+        AppRole::Fixed => "VSESSION_FIXED",
+        AppRole::Canary027 => "VSESSION_CANARY027",
+        AppRole::Pre076 => "VSESSION_PRE076",
+        AppRole::CanaryActivation => "VSESSION_CANARY_ACT",
+        AppRole::Release => "GLANCE_GATE_RELEASE_APP",
+    }
+}
+
 fn script_command(host: &Host, script: &str, args: &[&str], env: &[(&str, String)]) -> CommandSpec {
     let mut command = CommandSpec::new(host.root.join(script).to_string_lossy().into_owned());
     command = command.args(args.iter().map(|arg| (*arg).to_owned()));
@@ -507,7 +538,14 @@ fn script_inputs(tool: Tool, script: &str) -> Vec<Input> {
     let mut inputs = base_inputs();
     inputs.push(Input::Tool(tool));
     inputs.push(Input::Script(script.to_owned()));
+    inputs.push(Input::Tool(Tool::Ctl));
+    inputs.push(Input::Tool(Tool::Dylib));
     inputs.push(Input::App(AppRole::Fixed));
+    // The script may build its own app or binary and run Python helpers. The whole tree plus the
+    // toolchain is one over-inclusive input; anything outside it (the fixed app, a prebuilt tool)
+    // is its own input above.
+    inputs.push(Input::SourceTree);
+    inputs.push(Input::Toolchain);
     inputs
 }
 
@@ -517,6 +555,7 @@ fn base_inputs() -> Vec<Input> {
         Input::HostOs,
         Input::MacosBuild,
         Input::Display,
+        Input::Hardware,
         Input::HarnessProtocol,
         Input::Ceilings,
     ]
@@ -548,6 +587,10 @@ fn scenario_stage(
 ) -> Stage {
     let mut command =
         CommandSpec::new(host.tool(Tool::Scenario)).args([scenario, "--app", &host.app(app)]);
+    // Declare the host override the Host read, so the controlled environment is explicit and
+    // the parent value is never "dropped" while its effect is in the key. The app path is
+    // canonicalised through the declared `Input::App`.
+    command = command.env(app_env_name(app), host.app(app));
     if activation_debug {
         command = command.args(["--activation-debug", "immediate"]);
     }
@@ -575,6 +618,7 @@ fn scenario_stage(
     let mut inputs = base_inputs();
     inputs.push(Input::App(app));
     inputs.push(Input::Tool(Tool::Scenario));
+    inputs.push(Input::Tool(Tool::Dylib));
     inputs.push(Input::Scenario(scenario.to_owned()));
     for (key, value) in app_env {
         inputs.push(Input::Constant(format!("app-env.{key}={value}")));
@@ -597,6 +641,7 @@ fn scenario_stage(
         covers: covers.iter().map(|cover| (*cover).to_owned()).collect(),
         optional: false,
         evidence_only: false,
+        storable: Storable::Storable,
         action: Action::Scenario {
             command,
             scenario: scenario.to_owned(),
@@ -625,6 +670,7 @@ struct Draft {
     covers: Vec<String>,
     optional: bool,
     evidence_only: bool,
+    storable: Storable,
 }
 
 impl Draft {
@@ -647,6 +693,7 @@ impl Draft {
             covers: Vec::new(),
             optional: false,
             evidence_only: false,
+            storable: Storable::Storable,
         }
     }
 
@@ -724,6 +771,13 @@ impl Draft {
         self
     }
 
+    fn not_storable(mut self, reason: &str) -> Self {
+        self.storable = Storable::Unstorable {
+            reason: reason.to_owned(),
+        };
+        self
+    }
+
     fn build(self, action: Action) -> Stage {
         Stage {
             id: self.id,
@@ -743,6 +797,7 @@ impl Draft {
             covers: self.covers,
             optional: self.optional,
             evidence_only: self.evidence_only,
+            storable: self.storable,
             action,
         }
     }

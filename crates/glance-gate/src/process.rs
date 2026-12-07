@@ -1,18 +1,21 @@
 //! Thin process adapter. It owns every child it starts and can stop only those handles, by
 //! exact pid or by the process group created for that child.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
+use crate::environment;
 use crate::executor::{
     Executor, ExecutorError, ExitStatus, Interrupt, Poll, Priority, ProcessHandle, StopMode,
 };
 use crate::plan::Host;
 use crate::preflight::{PreflightCheck, PreflightResult, PreflightSpec};
-use crate::stage::{Input, InputValue};
+use crate::stage::Input;
+use crate::stored::ResolvedInput;
 
 struct ChildRecord {
     child: Child,
@@ -34,10 +37,33 @@ pub struct ProcessExecutor {
     children: BTreeMap<u64, ChildRecord>,
     stop_grace_ms: u64,
     instance: u64,
+    /// Content digests read during this run. Each unique path is hashed once; a huge app bundle
+    /// would otherwise be read again for every scenario stage.
+    digests: BTreeMap<String, Option<String>>,
+    /// The runner's own executable. The judge logic is an input: a stored pass proven by another
+    /// runner binary must not be reused, even when every stage artifact is unchanged.
+    runner_digest: Option<String>,
+    /// The environment stages inherit from, filtered through the allowlist. Collected once so a
+    /// test or a rehearsal can inject a known parent environment.
+    parent_env: BTreeMap<String, String>,
+    /// Parent `GLANCE_*`/`VSESSION_*` names a stage was denied.
+    dropped: BTreeSet<String>,
+    /// The source-tree digest, computed once per run. `None` means not computed yet; an inner
+    /// `None` means the tree could not be read.
+    source_tree: Option<Option<String>>,
+    /// Toolchain reports keyed by the effective `PATH`, computed once per distinct path.
+    toolchains: BTreeMap<Option<String>, String>,
 }
 
 impl ProcessExecutor {
     pub fn new(host: Host) -> Self {
+        let parent_env = std::env::vars().collect();
+        Self::with_parent_environment(host, parent_env)
+    }
+
+    /// A runner with an explicit parent environment. Used by tests and by the rehearsal path
+    /// (#162) so a stage environment can be exercised without changing the process environment.
+    pub fn with_parent_environment(host: Host, parent_env: BTreeMap<String, String>) -> Self {
         let _installed = crate::signal::install();
         Self {
             root: host.root.clone(),
@@ -46,6 +72,14 @@ impl ProcessExecutor {
             children: BTreeMap::new(),
             stop_grace_ms: 10_000,
             instance: next_instance(),
+            digests: BTreeMap::new(),
+            runner_digest: std::env::current_exe()
+                .ok()
+                .and_then(|path| crate::digest::file(&path)),
+            parent_env,
+            dropped: BTreeSet::new(),
+            source_tree: None,
+            toolchains: BTreeMap::new(),
         }
     }
 
@@ -94,6 +128,136 @@ impl ProcessExecutor {
             command.current_dir(cwd);
         }
         Ok(command)
+    }
+
+    /// The allowlisted parent environment plus the stage's declared values. Dropped
+    /// `GLANCE_*`/`VSESSION_*` names accumulate for one report at the end of the run.
+    fn stage_environment(
+        &mut self,
+        declared: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, String> {
+        let environment = environment::stage_environment(&self.parent_env, declared);
+        self.dropped.extend(environment.dropped);
+        environment.values
+    }
+
+    /// A stage command never inherits the parent environment. Preflight commands keep today's
+    /// inherited environment; they build tools rather than produce a stage verdict.
+    fn stage_command(
+        &mut self,
+        spec: &crate::stage::CommandSpec,
+    ) -> Result<Command, ExecutorError> {
+        let mut command = self.command(spec)?;
+        let values = self.stage_environment(&spec.env);
+        command.env_clear();
+        command.envs(values);
+        Ok(command)
+    }
+
+    /// The source tree digest, computed once per run.
+    fn source_tree_value(&mut self) -> Option<String> {
+        if self.source_tree.is_none() {
+            self.source_tree = Some(crate::digest::source_tree(&self.root));
+        }
+        self.source_tree.clone().flatten()
+    }
+
+    /// The toolchain report for one effective `PATH`, computed once per distinct path.
+    fn toolchain_value(&mut self, path: Option<&OsStr>) -> String {
+        let key = path.map(|path| path.to_string_lossy().into_owned());
+        if let Some(report) = self.toolchains.get(&key) {
+            return report.clone();
+        }
+        let report = crate::digest::toolchain_report(path);
+        self.toolchains.insert(key, report.clone());
+        report
+    }
+
+    /// One input resolved to a content fingerprint. A path input keeps its literal path as the
+    /// reference so the key can canonicalise it away; the key itself sees only the digest.
+    fn resolve_input(
+        &mut self,
+        input: &Input,
+        index: usize,
+        toolchain_path: Option<&OsStr>,
+    ) -> ResolvedInput {
+        match input {
+            Input::App(role) => {
+                let path = self.host.app(*role);
+                self.path_input(format!("app.{}", role.as_str()), path)
+            }
+            Input::Tool(tool) => {
+                let path = self.host.tool(*tool);
+                self.path_input(format!("tool.{}", tool.as_str()), path)
+            }
+            Input::Script(script) => {
+                let path = self.root.join(script).to_string_lossy().into_owned();
+                self.path_input(format!("script.{script}"), path)
+            }
+            Input::Scenario(scenario) => {
+                ResolvedInput::fact(format!("scenario.{scenario}"), scenario.clone())
+            }
+            Input::HostOs => ResolvedInput::fact("host.os", self.host.os.as_str()),
+            Input::MacosBuild => optional_fact(
+                "host.macos_build",
+                &self.host.macos_build,
+                "the macOS build is not set",
+            ),
+            Input::Display => optional_fact(
+                "host.display",
+                &self.host.display,
+                "the display profile is not set",
+            ),
+            Input::Hardware => optional_fact(
+                "host.hardware",
+                &self.host.hardware,
+                "the hardware model is not set",
+            ),
+            Input::HarnessProtocol => {
+                ResolvedInput::fact("harness.protocol", self.host.harness_protocol.to_string())
+            }
+            Input::Ceilings => {
+                if self.host.ceilings_digest.is_empty() {
+                    ResolvedInput::unreadable("ceilings", None, "release.toml could not be read")
+                } else {
+                    ResolvedInput::fact("ceilings", self.host.ceilings_digest.clone())
+                }
+            }
+            Input::SourceTree => match self.source_tree_value() {
+                Some(digest) => ResolvedInput::content("source.tree", None, digest),
+                None => ResolvedInput::unreadable(
+                    "source.tree",
+                    None,
+                    "the source tree could not be read with git",
+                ),
+            },
+            Input::Toolchain => {
+                ResolvedInput::fact("toolchain", self.toolchain_value(toolchain_path))
+            }
+            Input::Constant(value) => {
+                ResolvedInput::fact(format!("constant.{index}"), value.clone())
+            }
+        }
+    }
+
+    fn path_input(&mut self, key: String, path: String) -> ResolvedInput {
+        match self.path_digest(&path) {
+            Some(digest) => ResolvedInput::content(key, Some(path), digest),
+            None => ResolvedInput::unreadable(
+                key,
+                Some(path.clone()),
+                format!("{path} is missing or unreadable"),
+            ),
+        }
+    }
+
+    fn path_digest(&mut self, path: &str) -> Option<String> {
+        if let Some(cached) = self.digests.get(path) {
+            return cached.clone();
+        }
+        let digest = crate::digest::path(Path::new(path));
+        self.digests.insert(path.to_owned(), digest.clone());
+        digest
     }
 
     fn run_capture(
@@ -283,60 +447,42 @@ impl Executor for ProcessExecutor {
         }
     }
 
-    fn resolve(&mut self, inputs: &[Input]) -> Result<Vec<InputValue>, ExecutorError> {
-        Ok(inputs
+    fn resolve(
+        &mut self,
+        inputs: &[Input],
+        declared_env: &BTreeMap<String, String>,
+    ) -> Result<Vec<ResolvedInput>, ExecutorError> {
+        let effective = self.stage_environment(declared_env);
+        // A stage with no PATH cannot find a compiler; report that state rather than quietly
+        // falling back to the runner's own PATH.
+        let toolchain_path = effective.get("PATH").cloned().unwrap_or_default();
+        let mut resolved: Vec<ResolvedInput> = inputs
             .iter()
-            .map(|input| match input {
-                Input::App(role) => InputValue {
-                    key: format!("app.{}", role.as_str()),
-                    value: self.host.app(*role),
-                },
-                Input::Tool(tool) => InputValue {
-                    key: format!("tool.{}", tool.as_str()),
-                    value: self.host.tool(*tool),
-                },
-                Input::Script(script) => InputValue {
-                    key: "script".to_owned(),
-                    value: self.root.join(script).to_string_lossy().into_owned(),
-                },
-                Input::Scenario(scenario) => InputValue {
-                    key: "scenario".to_owned(),
-                    value: scenario.clone(),
-                },
-                Input::HostOs => InputValue {
-                    key: "host.os".to_owned(),
-                    value: self.host.os.as_str().to_owned(),
-                },
-                Input::MacosBuild => InputValue {
-                    key: "host.macos_build".to_owned(),
-                    value: self
-                        .host
-                        .macos_build
-                        .clone()
-                        .unwrap_or_else(|| "<unset>".to_owned()),
-                },
-                Input::Display => InputValue {
-                    key: "host.display".to_owned(),
-                    value: self
-                        .host
-                        .display
-                        .clone()
-                        .unwrap_or_else(|| "<unset>".to_owned()),
-                },
-                Input::HarnessProtocol => InputValue {
-                    key: "harness.protocol".to_owned(),
-                    value: self.host.harness_protocol.to_string(),
-                },
-                Input::Ceilings => InputValue {
-                    key: "ceilings".to_owned(),
-                    value: self.host.ceilings_digest.clone(),
-                },
-                Input::Constant(value) => InputValue {
-                    key: "constant".to_owned(),
-                    value: value.clone(),
-                },
+            .enumerate()
+            .map(|(index, input)| {
+                self.resolve_input(input, index, Some(OsStr::new(&toolchain_path)))
             })
-            .collect())
+            .collect();
+        resolved.extend(
+            effective
+                .iter()
+                .filter(|(name, _)| environment::is_keyed(name))
+                .map(|(name, value)| ResolvedInput::fact(format!("env.{name}"), value.clone())),
+        );
+        resolved.push(match &self.runner_digest {
+            Some(digest) => ResolvedInput::fact("gate.runner", digest.clone()),
+            None => ResolvedInput::unreadable(
+                "gate.runner",
+                None,
+                "the gate runner executable could not be read",
+            ),
+        });
+        Ok(resolved)
+    }
+
+    fn forget_inputs(&mut self) {
+        self.digests.clear();
+        self.source_tree = None;
     }
 
     fn start(
@@ -366,7 +512,9 @@ impl Executor for ProcessExecutor {
             nice.args(["-n", &BACKGROUND_NICE.to_string()])
                 .arg(resolved);
             nice.args(&command.args);
-            nice.envs(&command.env);
+            let values = self.stage_environment(&command.env);
+            nice.env_clear();
+            nice.envs(values);
             let cwd = command
                 .cwd
                 .as_ref()
@@ -377,7 +525,7 @@ impl Executor for ProcessExecutor {
             }
             nice
         } else {
-            self.command(command)?
+            self.stage_command(command)?
         };
         process
             .stdout(Stdio::from(file))
@@ -505,6 +653,10 @@ impl Executor for ProcessExecutor {
         crate::signal::take().map(Interrupt::new)
     }
 
+    fn dropped_environment(&mut self) -> Vec<String> {
+        self.dropped.iter().cloned().collect()
+    }
+
     fn cleanup_all(&mut self) -> Result<(), ExecutorError> {
         let tokens: Vec<u64> = self.children.keys().copied().collect();
         let mut first_error = None;
@@ -521,6 +673,13 @@ impl Executor for ProcessExecutor {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+}
+
+fn optional_fact(key: &str, value: &Option<String>, missing: &str) -> ResolvedInput {
+    match value {
+        Some(value) => ResolvedInput::fact(key, value.clone()),
+        None => ResolvedInput::unreadable(key, None, missing),
     }
 }
 

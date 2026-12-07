@@ -43,7 +43,7 @@ fn the_plan_command_exposes_the_typed_plan_as_json() {
         String::from_utf8_lossy(&output.stderr)
     );
     let plan: serde_json::Value = serde_json::from_slice(&output.stdout).expect("typed plan JSON");
-    assert_eq!(plan["schema"], 1);
+    assert_eq!(plan["schema"], 2);
     assert_eq!(plan["mode"], "hidden");
     assert_eq!(plan["stages"].as_array().map(Vec::len), Some(37));
     assert_eq!(plan["preflight"].as_array().map(Vec::len), Some(15));

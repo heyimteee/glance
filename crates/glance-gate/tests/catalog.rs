@@ -127,6 +127,83 @@ fn the_preflight_keeps_todays_refusals_as_typed_checks() {
 }
 
 #[test]
+fn scripts_that_build_from_the_tree_are_storable_and_the_live_probe_is_not() {
+    use glance_gate::stage::{AppRole, Input, Storable};
+
+    let host = host(HostOs::MacOs);
+    let table = hidden_gate(&host);
+    for id in [
+        "hidden.consistency",
+        "script.settings-seam",
+        "script.settings-clipping",
+        "script.settings-matrix",
+        "soak.chained-10",
+    ] {
+        let stage = table
+            .stages
+            .iter()
+            .find(|stage| stage.id == id)
+            .unwrap_or_else(|| panic!("{id} is present"));
+        assert!(stage.storable.is_storable(), "{id} is storable");
+        assert!(
+            stage.inputs.contains(&Input::SourceTree),
+            "{id} keys the whole source tree"
+        );
+        assert!(
+            stage.inputs.contains(&Input::Toolchain),
+            "{id} keys the toolchain"
+        );
+    }
+    let focus = table
+        .stages
+        .iter()
+        .find(|stage| stage.id == "probe.focus.end")
+        .expect("focus probe");
+    match &focus.storable {
+        Storable::Unstorable { reason } => assert!(reason.contains("live")),
+        Storable::Storable => panic!("the live focus probe must not be storable"),
+    }
+    for stage in &table.stages {
+        if stage.id == "probe.focus.end" {
+            continue;
+        }
+        assert!(stage.storable.is_storable(), "{} is storable now", stage.id);
+        assert!(
+            matches!(stage.action, Action::Scenario { .. })
+                || stage.inputs.contains(&Input::SourceTree)
+        );
+    }
+    let memory = &table.deferred[0].stage;
+    assert!(matches!(memory.storable, Storable::Unstorable { .. }));
+
+    // Canary-only stages never keep the product app in the key; controls that run the product
+    // app do.
+    for stage in &table.stages {
+        let app = stage.inputs.iter().find_map(|input| match input {
+            Input::App(role) => Some(*role),
+            _ => None,
+        });
+        let control = stage.id.contains("leak-canary") || stage.id.contains("off-canary");
+        if stage.id.contains(".canary") && !control {
+            assert_ne!(
+                app,
+                Some(AppRole::Fixed),
+                "{} must not key the product app",
+                stage.id
+            );
+        }
+        if stage.id.contains("leak-canary") || stage.id.contains("off-canary") {
+            assert_eq!(
+                app,
+                Some(AppRole::Fixed),
+                "{} runs the product app and keeps it in the key",
+                stage.id
+            );
+        }
+    }
+}
+
+#[test]
 fn a_hidden_plan_is_pure_and_serialises_with_the_schema() {
     let host = host(HostOs::Linux);
     let request = Request {
@@ -138,7 +215,7 @@ fn a_hidden_plan_is_pure_and_serialises_with_the_schema() {
     let second = plan(&hidden_gate(&host), &request, &host).expect("plan");
     assert_eq!(first, second);
     let json = serde_json::to_value(&first).expect("plan serialises");
-    assert_eq!(json["schema"], 1);
+    assert_eq!(json["schema"], 2);
     assert_eq!(json["mode"], "hidden");
     assert_eq!(
         json["deferred"][0]["stage"]["id"],

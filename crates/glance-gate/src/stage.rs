@@ -83,6 +83,7 @@ pub enum Tool {
     DylibBuild,
     CtlBuild,
     ScenarioBuild,
+    Dylib,
     Ctl,
     Scenario,
     FocusProbe,
@@ -103,6 +104,7 @@ impl Tool {
             Self::DylibBuild => "dylib.build",
             Self::CtlBuild => "ctl.build",
             Self::ScenarioBuild => "scenario.build",
+            Self::Dylib => "vpointer.dylib",
             Self::Ctl => "vsessionctl",
             Self::Scenario => "vsession-scenario",
             Self::FocusProbe => "focusprobe",
@@ -131,8 +133,14 @@ pub enum Input {
     HostOs,
     MacosBuild,
     Display,
+    Hardware,
     HarnessProtocol,
     Ceilings,
+    /// The whole source tree (tracked plus untracked non-ignored files) for stages that build
+    /// their own app or binary from it.
+    SourceTree,
+    /// rustc, cargo, Swift, Xcode/SDK and python3 versions.
+    Toolchain,
     Constant(String),
 }
 
@@ -206,6 +214,22 @@ pub enum Action {
     },
 }
 
+/// Whether a passing run may be reused. Defaults to storable; a stage whose inputs cannot be
+/// enumerated says why, so it always runs. An unreadable resolved input also means no stored
+/// verdict, but that decision belongs to the resolver, not to the stage table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "state")]
+pub enum Storable {
+    Storable,
+    Unstorable { reason: String },
+}
+
+impl Storable {
+    pub fn is_storable(&self) -> bool {
+        matches!(self, Self::Storable)
+    }
+}
+
 /// Which conditions a stage requires exclusively.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Exclusivity {
@@ -273,6 +297,9 @@ pub struct Stage {
     pub optional: bool,
     /// Hidden memory evidence only: it never certifies and never turns a run into a pass.
     pub evidence_only: bool,
+    /// Whether a pass can be reused for the same resolved inputs. Scripts that build their own
+    /// bundles or run helpers declare why their input closure is not enumerated.
+    pub storable: Storable,
     pub action: Action,
 }
 

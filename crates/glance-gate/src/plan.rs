@@ -9,8 +9,9 @@ use serde::{Deserialize, Serialize};
 use crate::preflight::PreflightCheck;
 use crate::stage::{AppRole, Stage, Tier, Tool};
 
-/// The journal and plan schema. A reader must refuse a version it does not know.
-pub const SCHEMA_VERSION: u32 = 1;
+/// The journal and plan schema. A reader must refuse a version it does not know. Schema 2 adds
+/// the storable declaration and the hardware input to a stage.
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// The product↔harness protocol this runner was written against (`glance_core::harness`).
 pub const HARNESS_PROTOCOL_VERSION: u32 = 4;
@@ -63,6 +64,7 @@ pub struct ToolPaths {
     pub dylib_build: PathBuf,
     pub ctl_build: PathBuf,
     pub scenario_build: PathBuf,
+    pub dylib: PathBuf,
     pub ctl: PathBuf,
     pub scenario: PathBuf,
     pub focusprobe: PathBuf,
@@ -84,6 +86,7 @@ impl ToolPaths {
             Tool::DylibBuild => &self.dylib_build,
             Tool::CtlBuild => &self.ctl_build,
             Tool::ScenarioBuild => &self.scenario_build,
+            Tool::Dylib => &self.dylib,
             Tool::Ctl => &self.ctl,
             Tool::Scenario => &self.scenario,
             Tool::FocusProbe => &self.focusprobe,
@@ -107,6 +110,7 @@ pub struct Host {
     pub os: HostOs,
     pub macos_build: Option<String>,
     pub display: Option<String>,
+    pub hardware: Option<String>,
     pub harness_protocol: u32,
     /// Unhashed today; #160 binds stored verdicts to the file's digest.
     pub ceilings_digest: String,
@@ -136,9 +140,12 @@ impl Host {
         Self {
             os,
             macos_build: std::env::var("GLANCE_GATE_MACOS_BUILD").ok(),
-            display: std::env::var("GLANCE_GATE_DISPLAY").ok(),
+            display: std::env::var("GLANCE_GATE_DISPLAY")
+                .ok()
+                .or_else(display_profile),
+            hardware: std::env::var("GLANCE_GATE_HARDWARE").ok().or_else(hw_model),
             harness_protocol: HARNESS_PROTOCOL_VERSION,
-            ceilings_digest: "release.toml".to_owned(),
+            ceilings_digest: ceiling_digest(&root),
             root: root.clone(),
             app: AppPaths {
                 fixed: env_path(
@@ -164,6 +171,7 @@ impl Host {
                 dylib_build: root.join("tools/vsession/dylib/build.sh"),
                 ctl_build: root.join("tools/vsession/ctl/build.sh"),
                 scenario_build: root.join("tools/vsession/scenario/build.sh"),
+                dylib: root.join("tools/vsession/build/vpointer.dylib"),
                 ctl: root.join("tools/vsession/build/vsessionctl"),
                 scenario: root.join("tools/vsession/build/vsession-scenario"),
                 focusprobe: home.join("dev/glance-v13/focusprobe"),
@@ -196,6 +204,54 @@ impl Host {
     pub fn tool(&self, tool: Tool) -> String {
         self.tools.get(tool).to_string_lossy().into_owned()
     }
+}
+
+/// The hardware model that, with the display profile, decides what a visible stage measures.
+#[cfg(target_os = "macos")]
+fn hw_model() -> Option<String> {
+    let output = std::process::Command::new("/usr/sbin/sysctl")
+        .args(["-n", "hw.model"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let model = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!model.is_empty()).then_some(model)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn hw_model() -> Option<String> {
+    None
+}
+
+/// The display profile that visible stages depend on. The resolved resolution and scale live in
+/// `system_profiler`'s JSON; its digest is stable while the display setup is. An unreadable
+/// profile yields `None`, which makes the input unreadable and forces the stage to run.
+#[cfg(target_os = "macos")]
+fn display_profile() -> Option<String> {
+    let output = std::process::Command::new("/usr/sbin/system_profiler")
+        .args(["-json", "SPDisplaysDataType"])
+        .output()
+        .ok()?;
+    if !output.status.success() || output.stdout.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "system_profiler:{}",
+        crate::digest::bytes(&output.stdout)
+    ))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn display_profile() -> Option<String> {
+    None
+}
+
+/// The content digest of the authoritative ceilings file. An unreadable file yields an empty
+/// digest, which resolves to an unreadable input, so no stored verdict can claim those ceilings.
+fn ceiling_digest(root: &std::path::Path) -> String {
+    crate::digest::file(&root.join("release.toml")).unwrap_or_default()
 }
 
 /// The Gate a plan is for.

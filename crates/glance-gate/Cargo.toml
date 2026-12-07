@@ -13,6 +13,7 @@ name = "glance-gate-signal-fixture"
 path = "src/bin/signal_fixture.rs"
 
 [dependencies]
+blake3 = "1"
 libc = "0.2"
 serde = { workspace = true }
 serde_json = { workspace = true }

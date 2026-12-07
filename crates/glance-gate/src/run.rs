@@ -11,7 +11,10 @@ use crate::journal::{
 use crate::plan::Plan;
 use crate::preflight::{PreflightFailure, PreflightResult};
 use crate::scenario;
-use crate::stage::{Action, CommandSpec, InputValue, Stage, Tier, Tool};
+use crate::stage::{Action, CommandSpec, InputValue, Stage, Storable, Tier, Tool};
+use crate::stored::{
+    IgnoredEntry, ResolvedInput, StageKey, StoredPass, StoredProof, StoredVerdicts, stage_key,
+};
 use crate::verdict::{FailureClass, StageOutcome, Verdict};
 
 /// How often the runner checks a started process.
@@ -37,6 +40,15 @@ pub struct StageResult {
     pub status: StageOutcome,
     pub duration_ms: u64,
     pub inputs: Vec<InputValue>,
+    /// The key over the stage definition and resolved inputs. `None` when the stage is not
+    /// storable or an input could not be read; the journal carries it for #161's resume.
+    pub key: Option<String>,
+    /// Set when this result came from the store rather than a process this run started.
+    pub stored: Option<StoredProof>,
+    /// This run proved the stage and wrote (or refreshed) its stored pass.
+    pub recorded: bool,
+    /// Why no stored verdict covers this stage. Always present when `key` is `None`.
+    pub unstorable: Option<String>,
     pub checks: Vec<CheckObservation>,
     pub exit: Option<ExitStatus>,
     pub pid: Option<u32>,
@@ -53,7 +65,53 @@ pub struct Report {
     pub exit_code: i32,
     pub preflight: Vec<PreflightOutcome>,
     pub stages: Vec<StageResult>,
+    /// Corrupt or old-schema store entries encountered during this run. Reported, never used.
+    pub ignored: Vec<IgnoredEntry>,
+    /// Parent `GLANCE_*`/`VSESSION_*` names no stage was allowed to inherit.
+    pub dropped_env: Vec<String>,
     pub elapsed_ms: u64,
+}
+
+/// How a run treats stored verdicts. The default is today's behaviour: every stage runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StoredPolicy {
+    /// No explicit option: passes are neither read nor recorded.
+    #[default]
+    Off,
+    /// The user asked for stored verdicts: read, record and invalidate.
+    On,
+    /// `--fresh`: ignore stored passes, re-run everything, refresh what this run proves.
+    Fresh,
+    /// A release run. Every check runs until the user approves stored verdicts; the store is
+    /// still refreshed so a later hidden run can use the release proof.
+    Release,
+}
+
+impl StoredPolicy {
+    /// Only an explicit request reads a stored pass. `--fresh` and release always re-run.
+    pub fn looks_up(self) -> bool {
+        matches!(self, Self::On)
+    }
+
+    /// Off records nothing. A failure removes an older pass under every policy.
+    pub fn records(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+/// The stored-verdict seam plus its policy. `RunOptions::default()` is today's run.
+pub struct RunOptions<'a> {
+    pub stored: Option<&'a mut dyn StoredVerdicts>,
+    pub policy: StoredPolicy,
+}
+
+impl Default for RunOptions<'_> {
+    fn default() -> Self {
+        Self {
+            stored: None,
+            policy: StoredPolicy::Off,
+        }
+    }
 }
 
 impl Report {
@@ -65,17 +123,32 @@ impl Report {
             exit_code: 0,
             preflight: Vec::new(),
             stages: Vec::new(),
+            ignored: Vec::new(),
+            dropped_env: Vec::new(),
             elapsed_ms: 0,
         }
     }
 }
 
+/// Run with today's behaviour: no stored verdict is read or written.
 pub fn run(
     plan: &Plan,
     executor: &mut dyn Executor,
     clock: &mut dyn Clock,
     guard: &mut dyn Guard,
     journal: &mut dyn Journal,
+) -> Report {
+    run_with(plan, executor, clock, guard, journal, RunOptions::default())
+}
+
+/// Run with an explicit stored-verdict policy.
+pub fn run_with(
+    plan: &Plan,
+    executor: &mut dyn Executor,
+    clock: &mut dyn Clock,
+    guard: &mut dyn Guard,
+    journal: &mut dyn Journal,
+    mut options: RunOptions<'_>,
 ) -> Report {
     let started_at = clock.now_ms();
     let mut report = Report::new(plan.run_id.clone());
@@ -184,6 +257,10 @@ pub fn run(
             status: StageOutcome::Pass,
             duration_ms: 0,
             inputs: Vec::new(),
+            key: None,
+            stored: None,
+            recorded: false,
+            unstorable: None,
             checks: Vec::new(),
             exit: None,
             pid: None,
@@ -226,7 +303,8 @@ pub fn run(
             Priority::Normal
         };
 
-        let inputs = match executor.resolve(&stage.inputs) {
+        let command = stage_command(stage).clone();
+        let inputs = match executor.resolve(&stage.inputs, &command.env) {
             Ok(inputs) => inputs,
             Err(error) => {
                 result.status = StageOutcome::Fail {
@@ -237,9 +315,58 @@ pub fn run(
                 break;
             }
         };
-        result.inputs = inputs;
+        result.inputs = inputs.iter().map(ResolvedInput::record).collect();
 
-        let command = stage_command(stage).clone();
+        let key = if stage.storable.is_storable() {
+            match stage_key(stage, &inputs) {
+                Ok(key) => {
+                    result.key = Some(key.as_str().to_owned());
+                    Some(key)
+                }
+                Err(error) => {
+                    result.unstorable = Some(error.to_string());
+                    None
+                }
+            }
+        } else {
+            if let Storable::Unstorable { reason } = &stage.storable {
+                result.unstorable = Some(reason.clone());
+            }
+            None
+        };
+
+        if options.policy.looks_up()
+            && let (Some(key), Some(store)) = (key.as_ref(), options.stored.as_deref_mut())
+        {
+            match store.lookup(key) {
+                Ok(found) => {
+                    for ignored in found.ignored {
+                        report.ignored.push(ignored.clone());
+                        if let Err(error) = journal.record(JournalEvent::StoredIgnored {
+                            schema: JOURNAL_SCHEMA_VERSION,
+                            run_id: plan.run_id.clone(),
+                            path: ignored.path,
+                            reason: ignored.reason,
+                            time_ms: clock.now_ms(),
+                        }) {
+                            report.verdict =
+                                keep_unless_pass(&report.verdict, journal_failure(&error));
+                        }
+                    }
+                    if let Some(pass) = found.pass {
+                        result.stored = Some(StoredProof::from(&pass));
+                        result.status = StageOutcome::Pass;
+                        result.duration_ms = 0;
+                        record_stage(&mut report, journal, clock, &result);
+                        continue;
+                    }
+                }
+                Err(error) => {
+                    result.note = Some(format!("stored verdict lookup failed: {error}"));
+                }
+            }
+        }
+
         let handle = match executor.start(&command, priority) {
             Ok(handle) => handle,
             Err(error) if stage.optional && error.missing_program => {
@@ -255,6 +382,7 @@ pub fn run(
                     verdict: Verdict::harness(format!("start {}: {error}", stage.id)),
                 };
                 report.verdict = failure_from(&result);
+                discard_stored(&mut options, key.as_ref(), &mut result.note);
                 record_stage(&mut report, journal, clock, &result);
                 break;
             }
@@ -275,6 +403,7 @@ pub fn run(
                 verdict: journal_failure(&error),
             };
             report.verdict = failure_from(&result);
+            discard_stored(&mut options, key.as_ref(), &mut result.note);
             cleanup_failed_stage(plan, executor, stage, &mut result);
             record_stage(&mut report, journal, clock, &result);
             break;
@@ -355,6 +484,7 @@ pub fn run(
         if let Some(verdict) = stopped {
             result.status = StageOutcome::Fail { verdict };
             report.verdict = failure_from(&result);
+            discard_stored(&mut options, key.as_ref(), &mut result.note);
             cleanup_failed_stage(plan, executor, stage, &mut result);
             record_stage(&mut report, journal, clock, &result);
             break;
@@ -368,6 +498,7 @@ pub fn run(
                             verdict: Verdict::environment(reason),
                         };
                         report.verdict = failure_from(&result);
+                        discard_stored(&mut options, key.as_ref(), &mut result.note);
                         cleanup_failed_stage(plan, executor, stage, &mut result);
                         record_stage(&mut report, journal, clock, &result);
                         break;
@@ -414,9 +545,26 @@ pub fn run(
         };
         if !matches!(result.status, StageOutcome::Pass) {
             report.verdict = failure_from(&result);
+            discard_stored(&mut options, key.as_ref(), &mut result.note);
             cleanup_failed_stage(plan, executor, stage, &mut result);
             record_stage(&mut report, journal, clock, &result);
             break;
+        }
+        // Files can change while a stage runs. A pass belongs to a key only when the inputs are
+        // the same before and after; otherwise neither the store nor a resume may reuse it.
+        if let Some(before) = &key {
+            executor.forget_inputs();
+            let after = executor
+                .resolve(&stage.inputs, &command.env)
+                .ok()
+                .and_then(|inputs| stage_key(stage, &inputs).ok());
+            if after.as_ref() != Some(before) {
+                result.key = None;
+                result.unstorable = Some("an input changed while the stage ran".to_owned());
+            }
+        }
+        if let Some(key) = key.as_ref().filter(|_| result.key.is_some()) {
+            record_pass(&mut options, plan, stage, key, &inputs, clock, &mut result);
         }
         record_stage(&mut report, journal, clock, &result);
     }
@@ -438,6 +586,72 @@ fn cleanup_failed_stage(
     result.cleanup = Some(match executor.session_stop(&command) {
         Ok(()) => "vsessionctl stop: ok".to_owned(),
         Err(error) => format!("vsessionctl stop failed: {error}"),
+    });
+}
+
+/// A stage that ran and did not pass invalidates any stored pass for its key, whatever the
+/// policy: a known failure must not leave an older pass behind. The removal error
+/// is reported on the stage, never turned into a pass.
+fn discard_stored(options: &mut RunOptions<'_>, key: Option<&StageKey>, note: &mut Option<String>) {
+    let (Some(key), Some(store)) = (key, options.stored.as_deref_mut()) else {
+        return;
+    };
+    if let Err(error) = store.remove(key) {
+        append_note(note, format!("stored verdict removal failed: {error}"));
+    }
+}
+
+/// Record a pass only after the runner judged the stage a pass. Tool fingerprints are copied into
+/// their own map so a report can name the tools without re-reading the store entry.
+fn record_pass(
+    options: &mut RunOptions<'_>,
+    plan: &Plan,
+    stage: &Stage,
+    key: &StageKey,
+    inputs: &[ResolvedInput],
+    clock: &mut dyn Clock,
+    result: &mut StageResult,
+) {
+    if !options.policy.records() {
+        return;
+    }
+    let Some(store) = options.stored.as_deref_mut() else {
+        return;
+    };
+    let tools = inputs
+        .iter()
+        .filter_map(|input| {
+            input
+                .key
+                .strip_prefix("tool.")
+                .map(|tool| (tool.to_owned(), input.record().value))
+        })
+        .collect();
+    let pass = StoredPass {
+        schema: crate::stored::STORE_SCHEMA_VERSION,
+        key: key.as_str().to_owned(),
+        stage_id: stage.id.clone(),
+        run_id: plan.run_id.clone(),
+        recorded_unix_ms: clock.unix_ms(),
+        inputs: inputs.iter().map(ResolvedInput::record).collect(),
+        tools,
+        harness_protocol: plan.host.harness_protocol,
+        gate_version: env!("CARGO_PKG_VERSION").to_owned(),
+    };
+    match store.record(pass) {
+        Ok(()) => result.recorded = true,
+        Err(error) => {
+            let mut note = result.note.take();
+            append_note(&mut note, format!("stored verdict record failed: {error}"));
+            result.note = note;
+        }
+    }
+}
+
+fn append_note(note: &mut Option<String>, message: String) {
+    *note = Some(match note.take() {
+        Some(existing) => format!("{existing}; {message}"),
+        None => message,
     });
 }
 
@@ -615,6 +829,10 @@ fn record_stage(
         tier: result.tier,
         repeats: result.repeats,
         inputs: result.inputs.clone(),
+        key: result.key.clone(),
+        stored: result.stored.clone(),
+        recorded: result.recorded,
+        unstorable: result.unstorable.clone(),
         outcome: result.status.clone(),
         duration_ms: result.duration_ms,
         exit: result.exit,
@@ -642,6 +860,7 @@ fn finish_report(
         );
     }
     report.elapsed_ms = clock.now_ms().saturating_sub(started_at);
+    report.dropped_env = executor.dropped_environment();
     let verdict = report.verdict.clone();
     report.exit_code = verdict.exit_code();
     if let Err(error) = journal.record(JournalEvent::RunFinished {
@@ -650,6 +869,7 @@ fn finish_report(
         verdict,
         exit_code: report.exit_code,
         duration_ms: report.elapsed_ms,
+        dropped_env: report.dropped_env.clone(),
         time_ms: clock.now_ms(),
     }) {
         report.verdict = keep_unless_pass(&report.verdict, journal_failure(&error));
