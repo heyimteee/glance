@@ -26,7 +26,7 @@ glance-app -> glance-ui, glance-macos, glance-core, glance-e2e (dev)
 glance-ui  -> glance-core
 glance-macos -> glance-core
 glance-e2e -> glance-core
-glance-gate -> no product crate (serde/serde_json only)
+glance-gate -> no product crate (serde/serde_json/libc only)
 ```
 
 The dependency rule and the crate split are being tightened by the renewal; this page records
