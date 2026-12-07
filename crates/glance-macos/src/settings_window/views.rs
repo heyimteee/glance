@@ -1705,7 +1705,6 @@ define_class!(
                         mode,
                         SettingsKeyTrigger::Click,
                         super::app_is_active(),
-                        super::harness_activation(),
                     ) {
                         self.makeKeyWindow();
                     }

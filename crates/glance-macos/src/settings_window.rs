@@ -362,12 +362,6 @@ fn open_mode_from_focused(focused: bool) -> SettingsOpenMode {
     SettingsOpenMode::from_background(!focused)
 }
 
-/// Whether this process was started with a debug activation mode: a harness path that
-/// explicitly activates the test process, never the shipped behaviour.
-pub fn harness_activation() -> bool {
-    activation_mode() != ActivationMode::NonactivatingPanel
-}
-
 /// Whether Glance is the active app right now: the input to [`settings_may_take_keys`].
 fn app_is_active() -> bool {
     MainThreadMarker::new().is_some_and(|mtm| NSApplication::sharedApplication(mtm).isActive())
@@ -1106,7 +1100,7 @@ define_class!(
                 // The one focus rule (#155): with another app active, the non-activating panel
                 // must stay non-key. Re-check here, not only when `show` scheduled the turn: the
                 // user may have switched apps between ordering the panel front and this turn.
-                if !settings_may_take_keys(mode, SettingsKeyTrigger::Open, active, harness_activation()) {
+                if !settings_may_take_keys(mode, SettingsKeyTrigger::Open, active) {
                     diag::event(Level::Info, "settings.key")
                         .field("stage", "open")
                         .field("active", active)
@@ -1257,7 +1251,6 @@ define_class!(
                         self.ivars().open_mode.get(),
                         SettingsKeyTrigger::Click,
                         app_is_active(),
-                        harness_activation(),
                     )
                 {
                     window.makeKeyWindow();
@@ -2166,7 +2159,6 @@ impl SettingsWindowController {
                 open_mode_from_focused(true),
                 SettingsKeyTrigger::Open,
                 app_is_active(),
-                harness_activation(),
             )
         {
             window.makeKeyWindow();
@@ -3550,7 +3542,6 @@ impl SettingsWindowController {
             open_mode_from_focused(focused),
             SettingsKeyTrigger::Open,
             active,
-            harness_activation(),
         );
         diag::event(Level::Info, "settings.show")
             .field("active", active)
