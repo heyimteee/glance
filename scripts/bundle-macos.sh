@@ -4,23 +4,21 @@ set -euo pipefail
 # Packages the stripped release binary into a verified, ad-hoc signed macOS .app bundle
 # (`dist/Glance.app`) with Glance.icns built from assets/app-icon.png (1024x1024) and all
 # required macOS 14+ TCC usage descriptions.
-#
-# `--quick` is the fast, unshipped test app for `glance-gate quick`: the `quick-app` cargo
-# profile, `dist-quick/GlanceQuick.app`, a distinct bundle id and a GlanceBuildKind marker.
-# The default path (release, dist/Glance.app, production rules) is unchanged.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="1.3.5"
+APP_NAME="${GLANCE_APP_NAME:-Glance}"
+# Dev/test builds use a distinct bundle id by default. Only an explicit `--production`
+# produces the shipped id, so a gate/CI invocation can never request TCC or write data under
+# the user's production Glance identity by accident (REG-152).
 PRODUCTION=0
 HARNESS=0
-QUICK=0
 for arg in "$@"; do
   case "${arg}" in
     --production) PRODUCTION=1 ;;
     --harness) HARNESS=1 ;;
-    --quick) QUICK=1 ;;
     *)
-      echo "usage: $0 [--production] [--harness] [--quick]" >&2
+      echo "usage: $0 [--production] [--harness]" >&2
       exit 2
       ;;
   esac
@@ -29,44 +27,19 @@ if [[ "${PRODUCTION}" -eq 1 && "${HARNESS}" -eq 1 ]]; then
   echo "error: --harness is a dev/test build only; the production bundle never compiles it" >&2
   exit 64
 fi
-if [[ "${PRODUCTION}" -eq 1 && "${QUICK}" -eq 1 ]]; then
-  echo "error: --quick is a fast test build; it can never be the production bundle" >&2
-  exit 64
-fi
-if [[ "${QUICK}" -eq 1 ]]; then
-  VERSION="0.0.0"
-  APP_NAME="${GLANCE_QUICK_APP_NAME:-GlanceQuick}"
-  BUNDLE_ID="${GLANCE_QUICK_BUNDLE_ID:-com.heyimteee.glance.quick}"
+if [[ "${PRODUCTION}" -eq 1 ]]; then
+  BUNDLE_ID="${GLANCE_BUNDLE_ID:-com.heyimteee.glance}"
+else
+  BUNDLE_ID="${GLANCE_BUNDLE_ID:-com.heyimteee.glance.dev}"
   if [[ "${BUNDLE_ID}" == "com.heyimteee.glance" ]]; then
     echo "error: the production bundle id requires --production" >&2
     exit 64
   fi
-else
-  APP_NAME="${GLANCE_APP_NAME:-Glance}"
-  # Dev/test builds use a distinct bundle id by default. Only an explicit `--production`
-  # produces the shipped id, so a gate/CI invocation can never request TCC or write data under
-  # the user's production Glance identity by accident (REG-152).
-  if [[ "${PRODUCTION}" -eq 1 ]]; then
-    BUNDLE_ID="${GLANCE_BUNDLE_ID:-com.heyimteee.glance}"
-  else
-    BUNDLE_ID="${GLANCE_BUNDLE_ID:-com.heyimteee.glance.dev}"
-    if [[ "${BUNDLE_ID}" == "com.heyimteee.glance" ]]; then
-      echo "error: the production bundle id requires --production" >&2
-      exit 64
-    fi
-  fi
 fi
 DIST_DIR="${ROOT_DIR}/dist"
-if [[ "${QUICK}" -eq 1 ]]; then
-  DIST_DIR="${ROOT_DIR}/dist-quick"
-fi
 APP_DIR="${DIST_DIR}/${APP_NAME}.app"
 TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
-PROFILE="release"
-if [[ "${QUICK}" -eq 1 ]]; then
-  PROFILE="quick-app"
-fi
-BIN_PATH="${TARGET_DIR}/${PROFILE}/glance-app"
+BIN_PATH="${TARGET_DIR}/release/glance-app"
 # LaunchServices applies LSEnvironment to Finder/Login Item launches. The gate exports the
 # same value when it execs the binary directly, so both paths measure the shipped allocator.
 MALLOC_SPACE_EFFICIENT="${GLANCE_MALLOC_SPACE_EFFICIENT:-1}"
@@ -79,7 +52,7 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 1
 fi
 
-if [[ "${QUICK}" -ne 1 && ! -f "${ICON_SRC}" ]]; then
+if [[ ! -f "${ICON_SRC}" ]]; then
   echo "error: missing app icon source at ${ICON_SRC}" >&2
   exit 1
 fi
@@ -89,7 +62,7 @@ if [[ ! -f "${ADAPTER_SRC}/mediaremote-adapter.pl" || ! -d "${ADAPTER_SRC}/Media
   exit 1
 fi
 
-echo "==> Building ${PROFILE} binary (glance-app v${VERSION})..."
+echo "==> Building release binary (glance-app v${VERSION})..."
 # The typed harness endpoint is an explicit dev/test build (ADR 0010); the shipped bundle is
 # built without it (ADR 0009). It is inert unless launched with --harness-socket.
 FEATURES=()
@@ -98,11 +71,7 @@ if [[ "${HARNESS}" -eq 1 ]]; then
 fi
 # macOS ships bash 3.2, where `set -u` rejects an empty "${FEATURES[@]}". Expand the array only
 # when it has elements.
-if [[ "${QUICK}" -eq 1 ]]; then
-  (cd "${ROOT_DIR}" && cargo build --profile quick-app --locked -p glance-app ${FEATURES[@]+"${FEATURES[@]}"})
-else
-  (cd "${ROOT_DIR}" && cargo build --release --locked -p glance-app ${FEATURES[@]+"${FEATURES[@]}"})
-fi
+(cd "${ROOT_DIR}" && cargo build --release --locked -p glance-app ${FEATURES[@]+"${FEATURES[@]}"})
 
 if [[ ! -x "${BIN_PATH}" ]]; then
   echo "error: release binary not found at ${BIN_PATH}" >&2
@@ -116,29 +85,25 @@ ICONSET_DIR="${TMP_DIR}/${APP_NAME}.iconset"
 ICNS_OUT="${TMP_DIR}/${APP_NAME}.icns"
 mkdir -p "${ICONSET_DIR}"
 
-if [[ "${QUICK}" -eq 1 ]]; then
-  echo "==> Skipping the icon for the quick test bundle"
-else
-  echo "==> Generating ${APP_NAME}.icns from ${ICON_SRC}..."
-  render_icon() {
-    local px="$1"
-    local name="$2"
-    sips -z "${px}" "${px}" "${ICON_SRC}" --out "${ICONSET_DIR}/${name}" >/dev/null
-  }
+echo "==> Generating ${APP_NAME}.icns from ${ICON_SRC}..."
+render_icon() {
+  local px="$1"
+  local name="$2"
+  sips -z "${px}" "${px}" "${ICON_SRC}" --out "${ICONSET_DIR}/${name}" >/dev/null
+}
 
-  render_icon 16   "icon_16x16.png"
-  render_icon 32   "icon_16x16@2x.png"
-  render_icon 32   "icon_32x32.png"
-  render_icon 64   "icon_32x32@2x.png"
-  render_icon 128  "icon_128x128.png"
-  render_icon 256  "icon_128x128@2x.png"
-  render_icon 256  "icon_256x256.png"
-  render_icon 512  "icon_256x256@2x.png"
-  render_icon 512  "icon_512x512.png"
-  render_icon 1024 "icon_512x512@2x.png"
+render_icon 16   "icon_16x16.png"
+render_icon 32   "icon_16x16@2x.png"
+render_icon 32   "icon_32x32.png"
+render_icon 64   "icon_32x32@2x.png"
+render_icon 128  "icon_128x128.png"
+render_icon 256  "icon_128x128@2x.png"
+render_icon 256  "icon_256x256.png"
+render_icon 512  "icon_256x256@2x.png"
+render_icon 512  "icon_512x512.png"
+render_icon 1024 "icon_512x512@2x.png"
 
-  iconutil -c icns "${ICONSET_DIR}" -o "${ICNS_OUT}"
-fi
+iconutil -c icns "${ICONSET_DIR}" -o "${ICNS_OUT}"
 
 echo "==> Assembling ${APP_DIR}..."
 rm -rf "${APP_DIR}"
@@ -146,9 +111,7 @@ mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
 
 cp "${BIN_PATH}" "${APP_DIR}/Contents/MacOS/${APP_NAME}"
 chmod +x "${APP_DIR}/Contents/MacOS/${APP_NAME}"
-if [[ "${QUICK}" -ne 1 ]]; then
-  cp "${ICNS_OUT}" "${APP_DIR}/Contents/Resources/${APP_NAME}.icns"
-fi
+cp "${ICNS_OUT}" "${APP_DIR}/Contents/Resources/${APP_NAME}.icns"
 
 echo "==> Bundling BSD-3 MediaRemoteAdapter..."
 mkdir -p "${ADAPTER_DEST}"
@@ -218,11 +181,6 @@ EOF
 plutil -lint "${APP_DIR}/Contents/Info.plist"
 APP_COMMIT="${GLANCE_APP_COMMIT:-$(git -C "${ROOT_DIR}" rev-parse HEAD 2>/dev/null || echo unknown)}"
 printf '%s\n' "${APP_COMMIT}" > "${APP_DIR}/Contents/Resources/GlanceCommit"
-if [[ "${QUICK}" -eq 1 ]]; then
-  # The runner reads this marker and refuses the bundle for memory, latency, calibration,
-  # packaging and release stages. The shared gate scripts do not read it yet (deferred).
-  printf 'quick\n' > "${APP_DIR}/Contents/Resources/GlanceBuildKind"
-fi
 
 echo "==> Ad-hoc code signing ${APP_DIR}..."
 codesign --force --sign - "${ADAPTER_DEST}/MediaRemoteAdapter.framework"

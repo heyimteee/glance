@@ -12,8 +12,9 @@ use glance_gate::guard::Guard;
 use glance_gate::journal::Journal;
 use glance_gate::plan::{AwayApproval, Host, Mode, Request, StageTable, plan};
 use glance_gate::quick::{
-    BUILD_MARKER, BUILD_MARKER_VALUE, BuildKind, NotRunReason, QuickRequest, build_kind, plan_for,
-    quick_app_dir, quick_build_refusal, release_only, run,
+    BUILD_MARKER, BUILD_MARKER_VALUE, BuildKind, NotRunReason, QuickObserver, QuickOutcome,
+    QuickRequest, QuickStep, SilentObserver, build_kind, plan_for, quick_app_dir,
+    quick_build_refusal, release_only, run,
 };
 use glance_gate::stage::{
     Action, CommandSpec, Exclusivity, Input, Phase, Stage, StageGroup, Storable, Tier,
@@ -33,12 +34,54 @@ fn request() -> QuickRequest {
     QuickRequest::new(root(), "HEAD")
 }
 
+fn run_quick(
+    quick: &glance_gate::quick::QuickPlan,
+    executor: &mut FakeExecutor,
+    clock: &mut VirtualClock,
+    guard: &mut ScriptedGuard,
+    journal: &mut RecordingJournal,
+) -> glance_gate::quick::QuickReport {
+    let mut observer = SilentObserver;
+    run(quick, executor, clock, guard, journal, &mut observer, None)
+}
+
 fn real_workspace() -> Workspace {
     Workspace::for_repo(&root()).expect("workspace metadata")
 }
 
 fn real_table(host: &Host) -> StageTable {
     hidden_gate(host)
+}
+
+/// One passing execution for each command step (logic, checks, build), then the hidden stages.
+fn executor_for(quick: &glance_gate::quick::QuickPlan, hidden: &[FakeExecution]) -> FakeExecutor {
+    let mut executor = FakeExecutor::default();
+    for _ in 0..(2 + quick.checks.len()) {
+        executor = executor.with_execution(FakeExecution::pass(""));
+    }
+    for execution in hidden {
+        executor = executor.with_execution(execution.clone());
+    }
+    executor
+}
+
+/// Passing executions for the hidden plan, typed by action.
+fn hidden_executions(quick: &glance_gate::quick::QuickPlan) -> Vec<FakeExecution> {
+    let output = write_scenario_output(&[("fixture", true)], true);
+    quick
+        .hidden
+        .as_ref()
+        .map(|hidden| {
+            hidden
+                .stages
+                .iter()
+                .map(|planned| match &planned.stage.action {
+                    Action::Scenario { .. } => FakeExecution::pass(output.clone()),
+                    _ => FakeExecution::pass(""),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[test]
@@ -63,12 +106,33 @@ fn the_quick_plan_names_the_logic_build_selected_checks_and_everything_not_run()
     );
     assert_eq!(quick.app, quick_app_dir(&root()));
     let hidden = quick.hidden.as_ref().expect("a hidden plan");
-    assert_eq!(hidden.stages.len(), 1, "{:?}", hidden.stages);
+    assert_eq!(hidden.stages.len(), quick.affected, "{:?}", hidden.stages);
+    assert!(
+        quick.affected >= 7,
+        "settings_window affects more checks: {}",
+        quick.affected
+    );
+    let ids: Vec<&str> = hidden
+        .stages
+        .iter()
+        .map(|planned| planned.stage.id.as_str())
+        .collect();
+    assert!(ids.contains(&"script.settings-seam"), "{ids:?}");
+    assert!(ids.contains(&"script.settings-clipping"), "{ids:?}");
+    assert!(ids.contains(&"script.settings-matrix"), "{ids:?}");
     assert!(
         hidden
             .stages
             .iter()
             .all(|planned| planned.stage.tier == Tier::Hidden)
+    );
+    assert!(
+        !quick
+            .not_run
+            .iter()
+            .any(|entry| entry.reason == NotRunReason::OverBudget),
+        "the default must not budget: {:?}",
+        quick.not_run
     );
 
     // Every table stage is named either as run or as not run: no silent omissions.
@@ -103,6 +167,130 @@ fn the_quick_plan_names_the_logic_build_selected_checks_and_everything_not_run()
 }
 
 #[test]
+fn docs_and_regressions_checks_run_as_steps_when_they_read_the_change() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = real_table(&host);
+    let quick = plan_for(
+        &request(),
+        &real_workspace(),
+        &table,
+        &host,
+        &["docs/regressions.md".to_owned()],
+    )
+    .expect("quick plan");
+    let names: Vec<&str> = quick.checks.iter().map(|check| check.name).collect();
+    assert_eq!(names, vec!["docs", "regressions"], "{:?}", quick.checks);
+    assert!(quick.hidden.is_none());
+
+    let mut executor = executor_for(&quick, &[]);
+    let mut clock = VirtualClock::default();
+    let mut guard = ScriptedGuard::healthy();
+    let mut journal = RecordingJournal::default();
+    let report = run_quick(&quick, &mut executor, &mut clock, &mut guard, &mut journal);
+    let steps: Vec<&str> = report.steps.iter().map(|step| step.name).collect();
+    assert_eq!(steps, vec!["logic", "docs", "regressions", "build"]);
+    assert!(report.outcome.is_pass(), "{:?}", report.outcome);
+}
+
+#[test]
+fn a_rust_change_plans_the_regression_check_but_not_the_docs_check() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = real_table(&host);
+    let quick = plan_for(
+        &request(),
+        &real_workspace(),
+        &table,
+        &host,
+        &["crates/glance-ui/src/notch_shell.rs".to_owned()],
+    )
+    .expect("quick plan");
+    let names: Vec<&str> = quick.checks.iter().map(|check| check.name).collect();
+    assert_eq!(names, vec!["regressions"], "{:?}", quick.checks);
+}
+
+#[derive(Default)]
+struct RecordingObserver {
+    steps: Vec<&'static str>,
+    stages: Vec<String>,
+}
+
+impl QuickObserver for RecordingObserver {
+    fn step_finished(&mut self, step: &QuickStep) {
+        self.steps.push(step.name);
+    }
+
+    fn stage_finished(&mut self, stage_id: &str, _outcome: &StageOutcome, _duration_ms: u64) {
+        self.stages.push(stage_id.to_owned());
+    }
+}
+
+#[test]
+fn the_observer_reports_each_hidden_stage_in_order() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = budget_table(&host);
+    let quick = plan_for(
+        &request(),
+        &real_workspace(),
+        &table,
+        &host,
+        &["crates/glance-ui/src/notch_shell.rs".to_owned()],
+    )
+    .expect("quick plan");
+    let mut executor = executor_for(&quick, &hidden_executions(&quick));
+    let mut clock = VirtualClock::default();
+    let mut guard = ScriptedGuard::healthy();
+    let mut journal = RecordingJournal::default();
+    let mut observer = RecordingObserver::default();
+    let report = run(
+        &quick,
+        &mut executor,
+        &mut clock,
+        &mut guard,
+        &mut journal,
+        &mut observer,
+        None,
+    );
+    assert!(report.outcome.is_pass());
+    assert_eq!(observer.steps, vec!["logic", "regressions", "build"]);
+    assert_eq!(observer.stages, vec!["probe.a", "probe.b", "probe.c"]);
+}
+
+#[test]
+fn a_hidden_failure_is_reported_before_the_run_returns_and_stops() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = budget_table(&host);
+    let quick = plan_for(
+        &request(),
+        &real_workspace(),
+        &table,
+        &host,
+        &["crates/glance-ui/src/notch_shell.rs".to_owned()],
+    )
+    .expect("quick plan");
+    let mut executor = FakeExecutor::default();
+    for _ in 0..(2 + quick.checks.len()) {
+        executor = executor.with_execution(FakeExecution::pass(""));
+    }
+    executor = executor.with_execution(FakeExecution::fail(1));
+    let mut clock = VirtualClock::default();
+    let mut guard = ScriptedGuard::healthy();
+    let mut journal = RecordingJournal::default();
+    let mut observer = RecordingObserver::default();
+    let report = run(
+        &quick,
+        &mut executor,
+        &mut clock,
+        &mut guard,
+        &mut journal,
+        &mut observer,
+        None,
+    );
+    assert!(!report.outcome.is_pass());
+    assert_eq!(observer.stages, vec!["probe.a"]);
+    assert_eq!(report.hidden.expect("hidden").stages.len(), 1);
+}
+
+#[test]
 fn an_unknown_change_runs_every_hidden_stage() {
     let host = host(glance_gate::plan::HostOs::MacOs);
     let table = real_table(&host);
@@ -118,14 +306,22 @@ fn an_unknown_change_runs_every_hidden_stage() {
     let runnable = table
         .stages
         .iter()
-        .filter(|stage| !release_only(stage))
+        .filter(|stage| !release_only(stage) && !glance_gate::quick::soak(stage))
         .count();
     assert_eq!(hidden.stages.len(), runnable);
     assert_eq!(hidden.deferred.len(), 2);
+    assert!(
+        quick
+            .not_run
+            .iter()
+            .any(|entry| entry.stage_id == "soak.chained-10" && entry.reason == NotRunReason::Soak),
+        "the soak is always named out: {:?}",
+        quick.not_run
+    );
 }
 
 #[test]
-fn a_docs_only_change_plans_no_hidden_step_and_names_check_docs() {
+fn a_docs_only_change_plans_the_docs_check_and_no_hidden_step() {
     let host = host(glance_gate::plan::HostOs::MacOs);
     let table = real_table(&host);
     let quick = plan_for(
@@ -137,7 +333,16 @@ fn a_docs_only_change_plans_no_hidden_step_and_names_check_docs() {
     )
     .expect("quick plan");
     assert!(quick.hidden.is_none());
-    assert!(quick.notes.iter().any(|note| note.contains("check-docs")));
+    assert!(
+        quick.checks.iter().any(|check| check.name == "docs"),
+        "check-docs must be a step: {:?}",
+        quick.checks
+    );
+    assert!(
+        !quick.notes.iter().any(|note| note.contains("check-docs")),
+        "a step is not also named as not run: {:?}",
+        quick.notes
+    );
     assert_eq!(quick.not_run.len(), table.stages.len() + 2);
 }
 
@@ -162,24 +367,17 @@ fn quick_stops_after_a_failed_logic_check() {
     let mut clock = VirtualClock::default();
     let mut guard = ScriptedGuard::healthy();
     let mut journal = RecordingJournal::default();
-    let report = run(
-        &quick,
-        &mut executor,
-        &mut clock,
-        &mut guard,
-        &mut journal,
-        None,
-    );
+    let report = run_quick(&quick, &mut executor, &mut clock, &mut guard, &mut journal);
 
     assert_eq!(report.steps.len(), 1, "the build must not start");
     assert!(!report.steps[0].verdict.is_pass());
-    assert!(!report.verdict.is_pass());
-    assert!(!matches!(report.verdict, Verdict::Environment { .. }));
+    assert!(!report.outcome.is_pass());
+    assert!(!matches!(report.outcome, QuickOutcome::Environment(_)));
     assert!(report.hidden.is_none());
 }
 
 #[test]
-fn quick_runs_the_selected_scenarios_and_names_the_rest() {
+fn the_default_runs_every_affected_stage_including_scripts_and_repeats() {
     let host = host(glance_gate::plan::HostOs::MacOs);
     let table = real_table(&host);
     let quick = plan_for(
@@ -187,7 +385,61 @@ fn quick_runs_the_selected_scenarios_and_names_the_rest() {
         &real_workspace(),
         &table,
         &host,
-        &["crates/glance-macos/src/settings_window/pages.rs".to_owned()],
+        &["crates/glance-macos/src/settings_window/geometry.rs".to_owned()],
+    )
+    .expect("quick plan");
+    let hidden = quick.hidden.as_ref().expect("a hidden plan");
+    let ids: Vec<&str> = hidden
+        .stages
+        .iter()
+        .map(|planned| planned.stage.id.as_str())
+        .collect();
+    assert_eq!(hidden.stages.len(), quick.affected, "{ids:?}");
+    for expected in [
+        "scenario.reg076.fixed",
+        "scenario.settings-size.fixed",
+        "scenario.settings-scroll.fixed.1",
+        "scenario.settings-scroll.fixed.2",
+        "scenario.settings-scroll.fixed.3",
+        "script.settings-seam",
+        "script.settings-clipping",
+        "script.settings-matrix",
+    ] {
+        assert!(ids.contains(&expected), "{expected} missing from {ids:?}");
+    }
+    assert!(
+        !quick
+            .not_run
+            .iter()
+            .any(|entry| entry.reason == NotRunReason::OverBudget),
+        "the default must run the whole affected set: {:?}",
+        quick.not_run
+    );
+
+    let executor = executor_for(&quick, &hidden_executions(&quick));
+    let mut executor = executor;
+    let mut clock = VirtualClock::default();
+    let mut guard = ScriptedGuard::healthy();
+    let mut journal = RecordingJournal::default();
+    let report = run_quick(&quick, &mut executor, &mut clock, &mut guard, &mut journal);
+    assert!(report.outcome.is_pass(), "{:?}", report.outcome);
+    let hidden = report.hidden.expect("a hidden report");
+    assert_eq!(hidden.stages.len(), quick.affected);
+    assert!(report.steps.iter().all(|step| step.verdict.is_pass()));
+}
+
+#[test]
+fn first_runs_one_check_and_reports_its_own_outcome_never_a_pass() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = real_table(&host);
+    let mut req = request();
+    req.first = true;
+    let quick = plan_for(
+        &req,
+        &real_workspace(),
+        &table,
+        &host,
+        &["crates/glance-macos/src/settings_window/geometry.rs".to_owned()],
     )
     .expect("quick plan");
     let hidden = quick.hidden.as_ref().expect("a hidden plan");
@@ -196,7 +448,8 @@ fn quick_runs_the_selected_scenarios_and_names_the_rest() {
         .iter()
         .map(|planned| planned.stage.id.clone())
         .collect();
-    assert!(run_ids.contains(&"scenario.reg076.fixed".to_owned()));
+    assert_eq!(run_ids, vec!["scenario.reg076.fixed".to_owned()]);
+    assert!(quick.affected >= 8, "affected={}", quick.affected);
     assert!(
         quick
             .not_run
@@ -204,49 +457,59 @@ fn quick_runs_the_selected_scenarios_and_names_the_rest() {
             .any(|entry| entry.stage_id == "scenario.settings-size.fixed"
                 && entry.reason == NotRunReason::OverBudget)
     );
-    assert!(
-        quick
-            .not_run
-            .iter()
-            .any(|entry| entry.stage_id == "scenario.settings-scroll.fixed.1"
-                && entry.reason == NotRunReason::OverBudget)
-    );
-    assert!(
-        quick
-            .not_run
-            .iter()
-            .any(|entry| entry.stage_id == "scenario.settings-scroll.fixed.2")
-    );
 
-    let output = write_scenario_output(&[("fixture", true)], true);
-    let mut executor = FakeExecutor::default()
-        .with_execution(FakeExecution::pass(""))
-        .with_execution(FakeExecution::pass(""));
-    for _ in &run_ids {
-        executor = executor.with_execution(FakeExecution::pass(output.clone()));
-    }
+    let mut executor = executor_for(&quick, &hidden_executions(&quick));
     let mut clock = VirtualClock::default();
     let mut guard = ScriptedGuard::healthy();
     let mut journal = RecordingJournal::default();
-    let report = run(
-        &quick,
-        &mut executor,
-        &mut clock,
-        &mut guard,
-        &mut journal,
-        None,
+    let report = run_quick(&quick, &mut executor, &mut clock, &mut guard, &mut journal);
+    assert!(!report.outcome.is_pass(), "{:?}", report.outcome);
+    assert_eq!(report.outcome.class_name(), "first_checks_ok");
+    assert_eq!(report.exit_code, 3);
+    assert!(
+        matches!(
+            report.outcome,
+            QuickOutcome::FirstChecksOk {
+                run: 1,
+                affected,
+                not_run
+            } if affected == quick.affected && not_run == quick.affected - 1
+        ),
+        "{:?}",
+        report.outcome
     );
+    assert!(
+        report.outcome.summary().starts_with(&format!(
+            "FIRST CHECKS OK: 1 of {} affected checks run, {} not run",
+            quick.affected,
+            quick.affected - 1
+        )),
+        "{}",
+        report.outcome.summary()
+    );
+}
 
-    assert!(report.verdict.is_pass(), "{:?}", report.verdict);
-    let hidden = report.hidden.expect("a hidden report");
-    let ran: Vec<String> = hidden
-        .stages
-        .iter()
-        .map(|stage| stage.stage_id.clone())
-        .collect();
-    assert_eq!(ran, run_ids);
-    assert!(report.steps.iter().all(|step| step.verdict.is_pass()));
-    assert_eq!(report.steps.len(), 3);
+#[test]
+fn first_may_pass_when_it_runs_every_affected_check() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = one_stage_table(&host, "hidden.consistency");
+    let mut req = request();
+    req.first = true;
+    let quick = plan_for(
+        &req,
+        &real_workspace(),
+        &table,
+        &host,
+        &["crates/glance-ui/src/notch_shell.rs".to_owned()],
+    )
+    .expect("quick plan");
+    assert_eq!(quick.affected, 1);
+    let mut executor = executor_for(&quick, &hidden_executions(&quick));
+    let mut clock = VirtualClock::default();
+    let mut guard = ScriptedGuard::healthy();
+    let mut journal = RecordingJournal::default();
+    let report = run_quick(&quick, &mut executor, &mut clock, &mut guard, &mut journal);
+    assert!(report.outcome.is_pass(), "{:?}", report.outcome);
 }
 
 #[test]
@@ -304,8 +567,10 @@ fn a_quick_marked_app_is_refused_by_a_release_only_stage() {
 fn a_quick_budget_runs_the_likeliest_affected_checks_first() {
     let host = host(glance_gate::plan::HostOs::MacOs);
     let table = budget_table(&host);
+    let mut req = request();
+    req.first = true;
     let quick = plan_for(
-        &request(),
+        &req,
         &real_workspace(),
         &table,
         &host,
@@ -451,7 +716,7 @@ fn the_clock_and_executor_are_the_only_time_and_process_seams() {
 }
 
 #[test]
-fn a_selected_stage_that_cannot_run_is_reported_not_dropped() {
+fn a_selected_script_stage_is_run_by_the_default() {
     let host = host(glance_gate::plan::HostOs::MacOs);
     let table = real_table(&host);
     let selection = select(
@@ -468,12 +733,14 @@ fn a_selected_stage_that_cannot_run_is_reported_not_dropped() {
     )
     .expect("quick plan");
     assert!(!selection.stages.is_empty());
+    let hidden = quick.hidden.as_ref().expect("a hidden plan");
     assert!(
-        quick
-            .not_run
+        hidden
+            .stages
             .iter()
-            .any(|entry| entry.stage_id == "script.settings-seam"
-                && matches!(entry.reason, NotRunReason::NotAScenario(_)))
+            .any(|planned| planned.stage.id == "script.settings-seam"),
+        "{:?}",
+        hidden.stages
     );
 }
 
@@ -513,23 +780,24 @@ fn a_failed_build_stops_before_the_hidden_stages() {
         &["crates/glance-ui/src/notch_shell.rs".to_owned()],
     )
     .expect("quick plan");
-    let mut executor = FakeExecutor::default()
-        .with_execution(FakeExecution::pass("ok\n"))
-        .with_execution(FakeExecution::fail(2));
+    let mut executor = FakeExecutor::default();
+    for _ in 0..(1 + quick.checks.len()) {
+        executor = executor.with_execution(FakeExecution::pass("ok\n"));
+    }
+    executor = executor.with_execution(FakeExecution::fail(2));
     let mut clock = VirtualClock::default();
     let mut guard = ScriptedGuard::healthy();
     let mut journal = RecordingJournal::default();
-    let report = run(
-        &quick,
-        &mut executor,
-        &mut clock,
-        &mut guard,
-        &mut journal,
-        None,
+    let report = run_quick(&quick, &mut executor, &mut clock, &mut guard, &mut journal);
+    assert_eq!(report.steps.len(), 2 + quick.checks.len());
+    assert!(
+        report
+            .steps
+            .iter()
+            .take(1 + quick.checks.len())
+            .all(|step| step.verdict.is_pass())
     );
-    assert_eq!(report.steps.len(), 2);
-    assert!(report.steps[0].verdict.is_pass());
-    assert!(!report.steps[1].verdict.is_pass());
+    assert!(!report.steps.last().expect("build step").verdict.is_pass());
     assert!(report.hidden.is_none());
     assert_eq!(report.exit_code, 1);
 }
@@ -592,25 +860,14 @@ fn a_step_records_its_elapsed_time_from_the_clock() {
         &["crates/glance-ui/src/notch_shell.rs".to_owned()],
     )
     .expect("quick plan");
-    let output = write_scenario_output(&[("fixture", true)], true);
-    let mut executor = FakeExecutor::default()
-        .with_execution(FakeExecution::pass(""))
-        .with_execution(FakeExecution::pass(""))
-        .with_execution(FakeExecution::pass(output));
+    let mut executor = executor_for(&quick, &hidden_executions(&quick));
     let mut clock = VirtualClock {
         now_ms: 1_000,
         sleeps: Vec::new(),
     };
     let mut guard = ScriptedGuard::healthy();
     let mut journal = RecordingJournal::default();
-    let report = run(
-        &quick,
-        &mut executor,
-        &mut clock,
-        &mut guard,
-        &mut journal,
-        None,
-    );
+    let report = run_quick(&quick, &mut executor, &mut clock, &mut guard, &mut journal);
     assert!(report.steps[0].duration_ms > 0);
     assert!(report.elapsed_ms >= report.steps.iter().map(|s| s.duration_ms).sum::<u64>());
 }
@@ -638,20 +895,13 @@ fn a_failed_logic_check_is_a_product_failure_and_a_missing_program_is_harness() 
     let mut clock = VirtualClock::default();
     let mut guard = ScriptedGuard::healthy();
     let mut journal = RecordingJournal::default();
-    let report = run(
-        &quick,
-        &mut executor,
-        &mut clock,
-        &mut guard,
-        &mut journal,
-        None,
-    );
+    let report = run_quick(&quick, &mut executor, &mut clock, &mut guard, &mut journal);
     assert!(matches!(
-        report.verdict,
-        Verdict::Fail {
+        report.outcome,
+        QuickOutcome::Fail(Verdict::Fail {
             class: FailureClass::Product,
             ..
-        }
+        })
     ));
 
     let mut executor = FakeExecutor::default();
@@ -659,20 +909,13 @@ fn a_failed_logic_check_is_a_product_failure_and_a_missing_program_is_harness() 
         "missing",
     ));
     let mut clock = VirtualClock::default();
-    let report = run(
-        &quick,
-        &mut executor,
-        &mut clock,
-        &mut guard,
-        &mut journal,
-        None,
-    );
+    let report = run_quick(&quick, &mut executor, &mut clock, &mut guard, &mut journal);
     assert!(matches!(
-        report.verdict,
-        Verdict::Fail {
+        report.outcome,
+        QuickOutcome::Fail(Verdict::Fail {
             class: FailureClass::Harness,
             ..
-        }
+        })
     ));
 }
 
@@ -721,27 +964,27 @@ fn a_stored_hidden_pass_is_used_without_starting_the_hidden_stage() {
         &["crates/glance-ui/src/notch_shell.rs".to_owned()],
     )
     .expect("quick plan");
-    let mut executor = FakeExecutor::default()
-        .with_execution(FakeExecution::pass(""))
-        .with_execution(FakeExecution::pass(""));
+    let mut executor = executor_for(&quick, &[]);
     let mut clock = VirtualClock::default();
     let mut guard = ScriptedGuard::healthy();
     let mut journal = RecordingJournal::default();
     let mut store = AlwaysStored { lookups: 0 };
+    let mut observer = SilentObserver;
     let report = run(
         &quick,
         &mut executor,
         &mut clock,
         &mut guard,
         &mut journal,
+        &mut observer,
         Some(&mut store),
     );
-    assert!(report.verdict.is_pass());
+    assert!(report.outcome.is_pass());
     assert_eq!(store.lookups, 1);
     assert_eq!(
         executor.start_priority.len(),
-        2,
-        "only the logic and build steps may start"
+        2 + quick.checks.len(),
+        "only the command steps may start"
     );
     let hidden = report.hidden.expect("hidden");
     assert!(hidden.stages[0].stored.is_some());
@@ -760,23 +1003,12 @@ fn the_hidden_step_is_a_normal_run_with_stored_verdicts_allowed() {
     )
     .expect("quick plan");
     // The run is the same `run_with` interface; a stored pass is served before a process starts.
-    let output = write_scenario_output(&[("fixture", true)], true);
-    let mut executor = FakeExecutor::default()
-        .with_execution(FakeExecution::pass(""))
-        .with_execution(FakeExecution::pass(""))
-        .with_execution(FakeExecution::pass(output));
+    let mut executor = executor_for(&quick, &hidden_executions(&quick));
     let mut clock = VirtualClock::default();
     let mut guard = ScriptedGuard::healthy();
     let mut journal = RecordingJournal::default();
-    let report = run(
-        &quick,
-        &mut executor,
-        &mut clock,
-        &mut guard,
-        &mut journal,
-        None,
-    );
-    assert!(report.verdict.is_pass());
+    let report = run_quick(&quick, &mut executor, &mut clock, &mut guard, &mut journal);
+    assert!(report.outcome.is_pass());
     let hidden = report.hidden.expect("hidden");
     assert_eq!(hidden.stages.len(), 1);
     assert!(matches!(hidden.stages[0].status, StageOutcome::Pass));

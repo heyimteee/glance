@@ -50,8 +50,8 @@ fn quick_selection_for_three_settings_and_three_notch_edits() {
     let table = hidden_gate(&host);
     let request = QuickRequest::new(root(), "HEAD");
     println!(
-        "{:<58} {:>7} {:>5}  run / not run",
-        "edit", "selected", "run"
+        "{:<58} {:>7} {:>7} {:>9} {:>11} {:>13}  stages",
+        "edit", "affected", "serial_s", "sum/4_s", "bound_s", "max_stage_s"
     );
     for path in [
         "crates/glance-macos/src/settings_window.rs",
@@ -63,29 +63,34 @@ fn quick_selection_for_three_settings_and_three_notch_edits() {
     ] {
         let quick =
             plan_for(&request, &workspace, &table, &host, &[path.to_owned()]).expect("quick plan");
-        let run = quick
-            .hidden
-            .as_ref()
-            .map(|hidden| hidden.stages.len())
-            .unwrap_or(0);
-        let over = quick
-            .not_run
+        let hidden = quick.hidden.as_ref().expect("affected stages");
+        let serial: u64 = hidden
+            .stages
             .iter()
-            .filter(|entry| {
-                matches!(
-                    entry.reason,
-                    glance_gate::quick::NotRunReason::OverBudget
-                        | glance_gate::quick::NotRunReason::NotAScenario(_)
-                )
-            })
-            .count();
+            .map(|planned| planned.stage.cost_ms)
+            .sum();
+        let max = hidden
+            .stages
+            .iter()
+            .map(|planned| planned.stage.cost_ms)
+            .max()
+            .unwrap_or(0);
+        let four_lane = serial.div_ceil(4);
+        let bound = four_lane.max(max);
         println!(
-            "{:<58} {:>7} {:>5}  {} run, {} affected-but-not-run",
+            "{:<58} {:>7} {:>7.1} {:>9.1} {:>11.1} {:>13.1}  {}",
             path,
-            quick.selection.stages.len(),
-            run,
-            run,
-            over
+            quick.affected,
+            serial as f64 / 1000.0,
+            four_lane as f64 / 1000.0,
+            bound as f64 / 1000.0,
+            max as f64 / 1000.0,
+            hidden
+                .stages
+                .iter()
+                .map(|planned| planned.stage.id.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
         );
     }
 }

@@ -76,6 +76,7 @@ fn replay_the_last_sixty_main_commits() {
                     "areas"
                 }
             }
+            Scope::Stages(_) => "stages",
             Scope::Nothing => "none",
         };
         let count = selection.stages.len();

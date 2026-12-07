@@ -26,17 +26,27 @@ cargo run -p glance-gate -- run --stored-verdicts
 cargo run -p glance-gate -- run --fresh --store /path/to/verdicts
 ```
 
-## Quick: one logic check, one fast build, the affected hidden checks
+## Quick: one logic check, one fast build, every affected hidden check
 
-`glance-gate quick [--base REF]` runs `scripts/check-logic.sh`, builds the fast test app, then the
-hidden scenario checks the change can affect. It prints one verdict with a time per step and a
-final table naming every hidden stage that did **not** run, so a quick pass is never mistaken for
-a gate pass. `--dry-run` is pure and works on Linux; a real run needs macOS.
+`glance-gate quick [--base REF]` runs `scripts/check-logic.sh`, runs `scripts/check-docs.sh` and
+`scripts/check-regressions.sh` when they read a changed file, builds the fast test app, then
+**every** affected hidden check, scripts and repeats included, in likelihood/cost order. It stops
+at the first hard failure and prints each step and each hidden stage as it finishes. The final
+table names every stage that did **not** run, so a quick pass is never mistaken for a gate pass.
+`--dry-run` is pure and works on Linux; a real run needs macOS.
 
 ```sh
 cargo run -p glance-gate -- quick --dry-run --base main
 cargo run -p glance-gate -- quick --base main --fresh   # ignore stored verdicts
+cargo run -p glance-gate -- quick --base main --first   # short: 6 s budget, never a pass
 ```
+
+Only release-only stages (visible/real tiers, the hidden memory group, the release app and the
+release-gate tool), deferred stages and the ten-run soak stay out; each is named with its reason.
+`--first` runs what fits `QUICK_STAGE_BUDGET_MS` (6 s) and reports a separate outcome:
+`FIRST CHECKS OK: 1 of 8 affected checks run, 7 not run`, exit `3`. It is never called a pass
+unless every affected check ran. JSON carries `"outcome": "first_checks_ok"`, the run/affected/
+not-run counts and exit `3`.
 
 The plan (`src/affected.rs`) is fail-safe. Facts come from
 `cargo metadata --no-deps`: a crate is a product crate when `glance-app` reaches it through
@@ -48,41 +58,61 @@ normal dependencies. A small typed table maps files inside the product crates to
 - a shared/core crate or file (`glance-core`, `glance-gate`, shared UI/macOS modules);
 - `scripts/`, `tools/`, `.github/`, `assets/`, `vendor/`.
 
-Docs select nothing (they change no app artifact). The report still names the checks that read
-them (`scripts/check-docs.sh`, `scripts/check-regressions.sh`) so a docs-only quick pass is not
-read as a docs check. Test-only files under a product crate and `glance-e2e` select nothing.
-Tests in `tests/affected.rs` enforce that every source file under `crates/` is mapped, falls to
+Docs select no hidden stage; quick runs the docs/regressions checks as steps instead of naming
+them as not run. A test or example source that a hidden stage builds is mapped to that stage
+(`crates/glance-macos/tests/settings_interaction_live.rs` → `script.settings-matrix`), derived
+from the script text by `tests/affected.rs`. Test sources that `scripts/check-logic.sh` or
+`check-regressions.sh` runs are named as covered; every other macOS/test-only source is named as
+not run, so a green quick is never read as their pass.
+
+`tests/affected.rs` enforces that every source file under `crates/` is mapped, falls to
 everything, or is a test/doc file with a reason; that every hidden stage is reachable; and that
-known regression fix files select their guard. `tests/replay.rs` (ignored evidence tool) replays the last sixty `main` commits:
+known regression fix files select their guard. `tests/replay.rs` (ignored evidence tool) replays
+the last sixty `main` commits:
 
 ```sh
 cargo test -p glance-gate --test replay -- --ignored --nocapture
 ```
 
-Quick runs the affected **typed scenario** checks only, in likelihood/cost order, up to
-`QUICK_STAGE_BUDGET_MS` (6 s, one standard scenario) and with repeats reduced to the first run.
-Script stages, the soak, the focus probe, the deferred stages and an over-budget stage are named
-in the not-run table. An unknown or shared change selects everything, so quick runs every
-runnable stage.
-
 ### The fast test build
 
-`--quick` on `scripts/bundle-macos.sh` (wrapped by `scripts/bundle-macos-quick.sh`) builds the
-`quick-app` cargo profile into `dist-quick/GlanceQuick.app`, with the bundle id
-`com.heyimteee.glance.quick` and `Contents/Resources/GlanceBuildKind` set to `quick`. The default
-`bundle-macos.sh` path is unchanged. `quick::release_only` types a stage from its tier, its
+`scripts/bundle-macos-quick.sh` is a standalone script for the quick test app: the `quick-app`
+cargo profile, `dist-quick/GlanceQuick.app`, bundle id `com.heyimteee.glance.quick` and
+`Contents/Resources/GlanceBuildKind=quick`. It does not touch `scripts/bundle-macos.sh`; that
+release path is byte-identical to `gates/integration`, so its default, `--harness` and
+`--production` behaviour is unchanged. `quick::release_only` types a stage from its tier, its
 `HiddenMemory` group and its `AppRole::Release`/`verify-release-gate` inputs; `run_with` returns
 an environment verdict for any such stage in a plan that carries a quick-marked app, before a
 preflight check or stage starts. The shared scripts do not read the marker yet: the exact change
 is a deferred entry in the stage table (`script.quick-build-refusal`), to be applied after v1.3.5.
 
+### The 9 to 14 s target
+
+The default now runs the whole affected set, so a Settings edit is not a 9 to 14 s command yet.
+From the catalog costs, the six edited areas are:
+
+| edit | affected | serial | 4-lane lower bound | longest stage |
+|---|---:|---:|---:|---:|
+| `settings_window.rs` | 8 | 234 s | 120 s | 120 s (`script.settings-matrix`) |
+| `settings_window/geometry.rs` | 8 | 234 s | 120 s | 120 s |
+| `settings_window/views.rs` | 8 | 39 s | 9.8 s | 6 s |
+| `notch_shell.rs` | 6 | 46 s | 20 s | 20 s (`hidden.consistency`) |
+| `window.rs` | 6 | 46 s | 20 s | 20 s |
+| `hover.rs` | 6 | 46 s | 20 s | 20 s |
+
+The 4-lane lower bound is `max(longest stage, total/4)`: a single long stage cannot be split.
+The target therefore depends on #166 (parallel lanes) **and** #167 (shorter scenarios/scripts):
+`views.rs` is close at 9.8 s, the notch edits are capped by the 20 s consistency script and the
+Settings window/geometry edits by the 120 s matrix. `--first` is the current short path, not a
+pass.
+
 ### Measured on Linux (2026-12-08)
 
 | What | Result |
 |---|---|
-| `quick --dry-run` (git + cargo metadata + map), 12 runs | 52.4 to 54.1 ms, median 53.2 ms |
+| `quick --dry-run` (git + cargo metadata + map), 12 runs | 53.4 to 57.0 ms, median 54.7 ms |
 | `cargo metadata --no-deps --offline` alone | median 39.9 ms |
-| the pure map, 1000 selections | 71.5 µs each |
+| the pure map, 1000 selections | 72.9 µs each |
 | one-line edit, `cargo build --profile quick-app`, cross `aarch64-apple-darwin` | UI 0.47 s, app 0.91 s, macOS 0.79 s (median) |
 | the same with `dev` | UI 0.47 s, app 0.92 s, macOS 0.80 s |
 | the same with `release` | UI 2.67 s, app 89.0 s, macOS 9.72 s |

@@ -185,7 +185,7 @@ fn shared_manifests_tools_and_the_runner_select_everything() {
 }
 
 #[test]
-fn a_docs_only_change_selects_nothing_but_names_the_checks_that_read_the_docs() {
+fn a_docs_only_change_selects_nothing_and_leaves_the_check_to_quick() {
     let host = host(glance_gate::plan::HostOs::MacOs);
     let table = table(&host);
 
@@ -195,8 +195,8 @@ fn a_docs_only_change_selects_nothing_but_names_the_checks_that_read_the_docs() 
         "README selected stages: {readme:?}"
     );
     assert!(
-        readme.notes.iter().any(|note| note.contains("check-docs")),
-        "README must name check-docs as not run: {:?}",
+        readme.notes.is_empty(),
+        "check-docs is a quick step, not a not-run note: {:?}",
         readme.notes
     );
 
@@ -210,11 +210,8 @@ fn a_docs_only_change_selects_nothing_but_names_the_checks_that_read_the_docs() 
         "the ledger selected stages: {ledger:?}"
     );
     assert!(
-        ledger
-            .notes
-            .iter()
-            .any(|note| note.contains("check-regressions")),
-        "the ledger must name check-regressions as not run: {:?}",
+        ledger.notes.is_empty(),
+        "check-regressions is a quick step, not a not-run note: {:?}",
         ledger.notes
     );
 
@@ -268,6 +265,122 @@ fn an_app_wiring_edit_selects_every_product_check_but_no_tool_canary() {
     assert!(
         stages.contains(&"scenario.shelf-hotkey.leak-canary.1".to_owned()),
         "a canary that runs the product app is a product check: {stages:?}"
+    );
+}
+
+#[test]
+fn a_test_source_a_hidden_stage_builds_selects_that_stage() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = table(&host);
+    let path = "crates/glance-macos/tests/settings_interaction_live.rs";
+    let disposition = classify(&fixture_workspace(), path);
+    assert!(
+        matches!(disposition, Disposition::Stages { .. }),
+        "{disposition:?}"
+    );
+    assert!(disposition.stages().contains("script.settings-matrix"));
+    let stages = selected(&table, &[path]);
+    assert_eq!(stages, vec!["script.settings-matrix".to_owned()]);
+}
+
+#[test]
+fn every_test_source_a_stage_script_builds_is_mapped() {
+    let root = root();
+    let host = Host::for_repo(root.clone());
+    let table = table(&host);
+    let workspace = Workspace::for_repo(&root).expect("workspace metadata");
+    let mut found = 0;
+    for stage in &table.stages {
+        let glance_gate::stage::Action::Command { command } = &stage.action else {
+            continue;
+        };
+        let script = std::path::Path::new(&command.program);
+        let Ok(text) = std::fs::read_to_string(script) else {
+            continue;
+        };
+        for (package, test) in cargo_test_refs(&text) {
+            let source = format!("crates/{package}/tests/{test}.rs");
+            if !root.join(&source).exists() {
+                continue;
+            }
+            found += 1;
+            let selection = select(&table, &workspace, std::slice::from_ref(&source));
+            assert!(
+                selection.stage_ids().contains(&stage.id.as_str()),
+                "{} builds {}, but a change to it selects {:?}",
+                stage.id,
+                source,
+                selection.stage_ids()
+            );
+        }
+    }
+    assert!(found > 0, "no hidden-stage test source was discovered");
+}
+
+/// `cargo test -p PKG ... --test NAME` references in a script.
+fn cargo_test_refs(text: &str) -> Vec<(String, String)> {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let mut refs = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        if *token != "--test" {
+            continue;
+        }
+        let Some(name) = tokens.get(index + 1) else {
+            continue;
+        };
+        let mut package = None;
+        for back in (index.saturating_sub(12)..index).rev() {
+            if tokens[back] == "-p" {
+                package = tokens.get(back + 1).copied();
+                break;
+            }
+        }
+        if let Some(package) = package {
+            refs.push((package.to_owned(), (*name).to_owned()));
+        }
+    }
+    refs
+}
+
+#[test]
+fn test_sources_quick_does_not_run_are_named() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = table(&host);
+    let hover = select(
+        &table,
+        &fixture_workspace(),
+        &["crates/glance-macos/tests/hover_live.rs".to_owned()],
+    );
+    assert!(hover.stages.is_empty());
+    assert!(
+        hover
+            .notes
+            .iter()
+            .any(|note| note.contains("quick does not build or run")),
+        "{:?}",
+        hover.notes
+    );
+
+    let core = select(
+        &table,
+        &fixture_workspace(),
+        &["crates/glance-core/tests/media_time.rs".to_owned()],
+    );
+    assert!(
+        core.notes.iter().any(|note| note.contains("logic step")),
+        "{:?}",
+        core.notes
+    );
+
+    let notch = select(
+        &table,
+        &fixture_workspace(),
+        &["crates/glance-e2e/tests/notch_e2e.rs".to_owned()],
+    );
+    assert!(
+        notch.notes.iter().any(|note| note.contains("logic step")),
+        "{:?}",
+        notch.notes
     );
 }
 
@@ -335,12 +448,15 @@ fn every_source_file_under_a_product_crate_is_mapped_or_falls_to_everything() {
                 "{path} is product source but was silently ignored: {disposition:?}"
             );
         } else if path.contains("/tests/") || path.starts_with("crates/glance-e2e/") {
-            // A manifest is always fail-safe everything, even in a test-only crate.
+            // A manifest is always fail-safe everything, even in a test-only crate. A test that a
+            // hidden stage builds is named directly.
             let is_manifest = path.ends_with("/Cargo.toml");
             assert!(
-                matches!(disposition, Disposition::Nothing { .. })
-                    || (is_manifest && disposition.is_everything()),
-                "{path} is test-only and must select nothing, got {disposition:?}"
+                matches!(
+                    disposition,
+                    Disposition::Nothing { .. } | Disposition::Stages { .. }
+                ) || (is_manifest && disposition.is_everything()),
+                "{path} is test-only and must select nothing or its stage, got {disposition:?}"
             );
         }
     }

@@ -88,6 +88,20 @@ fn the_quick_dry_run_prints_the_steps_and_names_what_is_not_run() {
 }
 
 #[test]
+fn the_first_dry_run_prints_the_short_mode() {
+    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+        .args(["quick", "--dry-run", "--first", "--base", "HEAD", "--root"])
+        .arg(root())
+        .output()
+        .expect("run glance-gate quick --dry-run --first");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("mode=first (short)"), "{stdout}");
+    assert!(stdout.contains("--first budget"), "{stdout}");
+    assert!(stdout.contains("not in quick mode"), "{stdout}");
+}
+
+#[test]
 fn the_real_quick_run_refuses_on_linux_with_the_environment_exit_code() {
     let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
         .args(["quick", "--base", "HEAD", "--root"])

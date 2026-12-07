@@ -53,6 +53,11 @@ pub enum Disposition {
         areas: BTreeSet<Area>,
         reason: String,
     },
+    /// The path is a test or example source that a named stage builds or runs.
+    Stages {
+        stages: BTreeSet<String>,
+        reason: String,
+    },
     /// The path can change everything: an unknown or shared file, a manifest, build script, tool
     /// or the gate runner.
     Everything { reason: String },
@@ -63,6 +68,7 @@ impl Disposition {
         match self {
             Self::Nothing { reason } => reason,
             Self::Areas { reason, .. } => reason,
+            Self::Stages { reason, .. } => reason,
             Self::Everything { reason } => reason,
         }
     }
@@ -71,6 +77,14 @@ impl Disposition {
         static EMPTY: BTreeSet<Area> = BTreeSet::new();
         match self {
             Self::Areas { areas, .. } => areas,
+            _ => &EMPTY,
+        }
+    }
+
+    pub fn stages(&self) -> &BTreeSet<String> {
+        static EMPTY: BTreeSet<String> = BTreeSet::new();
+        match self {
+            Self::Stages { stages, .. } => stages,
             _ => &EMPTY,
         }
     }
@@ -85,6 +99,7 @@ impl Disposition {
 pub enum Scope {
     Nothing,
     Areas(BTreeSet<Area>),
+    Stages(BTreeSet<String>),
     Everything,
 }
 
@@ -111,6 +126,9 @@ pub struct SelectedStage {
 pub struct Selection {
     pub changes: Vec<ChangedPath>,
     pub scope: Scope,
+    /// Stages named directly by a test-source mapping; they apply even when other paths select
+    /// areas.
+    pub direct: BTreeSet<String>,
     pub stages: Vec<SelectedStage>,
     pub notes: Vec<String>,
 }
@@ -328,14 +346,16 @@ pub fn select(table: &StageTable, workspace: &Workspace, paths: &[String]) -> Se
     let mut notes = Vec::new();
     let mut everything = false;
     let mut areas = BTreeSet::new();
+    let mut direct = BTreeSet::new();
     for path in paths {
         let disposition = classify(workspace, path);
-        if let Some(note) = docs_note(path) {
+        if let Some(note) = test_note(path) {
             notes.push(note);
         }
         match &disposition {
             Disposition::Everything { .. } => everything = true,
             Disposition::Areas { areas: found, .. } => areas.extend(found.iter().copied()),
+            Disposition::Stages { stages: found, .. } => direct.extend(found.iter().cloned()),
             Disposition::Nothing { .. } => {}
         }
         changes.push(ChangedPath {
@@ -347,10 +367,12 @@ pub fn select(table: &StageTable, workspace: &Workspace, paths: &[String]) -> Se
     notes.dedup();
     let scope = if everything {
         Scope::Everything
-    } else if areas.is_empty() {
-        Scope::Nothing
-    } else {
+    } else if !areas.is_empty() {
         Scope::Areas(areas.clone())
+    } else if !direct.is_empty() {
+        Scope::Stages(direct.clone())
+    } else {
+        Scope::Nothing
     };
 
     let mut stages = Vec::new();
@@ -358,15 +380,17 @@ pub fn select(table: &StageTable, workspace: &Workspace, paths: &[String]) -> Se
         if stage.tier != Tier::Hidden {
             return;
         }
+        let is_direct = direct.contains(&stage.id);
         let selected = match &scope {
             Scope::Everything => true,
-            Scope::Nothing => false,
+            Scope::Nothing => is_direct,
             Scope::Areas(areas) => {
-                let stage_areas = stage_areas(stage);
-                !is_tool_canary(stage)
-                    && (areas.contains(&Area::AnyProduct)
-                        || stage_areas.iter().any(|area| areas.contains(area)))
+                is_direct
+                    || (!is_tool_canary(stage)
+                        && (areas.contains(&Area::AnyProduct)
+                            || stage_areas(stage).iter().any(|area| areas.contains(area))))
             }
+            Scope::Stages(_) => is_direct,
         };
         if !selected {
             return;
@@ -377,10 +401,14 @@ pub fn select(table: &StageTable, workspace: &Workspace, paths: &[String]) -> Se
                 Disposition::Everything { reason } => Some(format!("{}: {reason}", change.path)),
                 Disposition::Areas { areas: changed, .. } => {
                     let stage_areas = stage_areas(stage);
-                    (changed.contains(&Area::AnyProduct)
+                    (is_direct
+                        || changed.contains(&Area::AnyProduct)
                         || changed.iter().any(|area| stage_areas.contains(area)))
                     .then(|| format!("{}: {}", change.path, change.disposition.reason()))
                 }
+                Disposition::Stages { stages, .. } => stages
+                    .contains(&stage.id)
+                    .then(|| format!("{}: {}", change.path, change.disposition.reason())),
                 Disposition::Nothing { .. } => None,
             })
             .collect();
@@ -400,6 +428,7 @@ pub fn select(table: &StageTable, workspace: &Workspace, paths: &[String]) -> Se
     Selection {
         changes,
         scope,
+        direct,
         stages,
         notes,
     }
@@ -466,6 +495,12 @@ fn classify_crate_path(workspace: &Workspace, path: &str) -> Disposition {
         .strip_prefix(krate.root.as_str())
         .unwrap_or_default()
         .trim_start_matches('/');
+    if let Some(stages) = stage_test_source(path) {
+        return Disposition::Stages {
+            stages: stages.iter().map(|stage| (*stage).to_owned()).collect(),
+            reason: "a hidden stage builds or runs this test source".to_owned(),
+        };
+    }
     if relative.starts_with("tests/")
         || relative.contains("/tests/")
         || relative.starts_with("benches/")
@@ -639,24 +674,37 @@ fn is_tool_canary(stage: &Stage) -> bool {
     })
 }
 
-fn docs_note(path: &str) -> Option<String> {
-    let consumes_docs = path == "README.md"
-        || path == "CHANGELOG.md"
-        || path == "GLOSSARY.md"
-        || path == "docs/architecture.md"
-        || path == "docs/ci.md"
-        || path.starts_with("docs/adr/")
-        || path.starts_with("docs/agents/")
-        || (path.starts_with("crates/") && path.ends_with("/README.md"));
-    if consumes_docs {
+/// Test and example sources a hidden stage builds or runs. Kept as a typed table because the
+/// script scan in `tests/affected.rs` derives the same pairs and fails if one is missing.
+fn stage_test_source(path: &str) -> Option<&'static [&'static str]> {
+    match path {
+        "crates/glance-macos/tests/settings_interaction_live.rs" => {
+            Some(&["script.settings-matrix"])
+        }
+        _ => None,
+    }
+}
+
+/// What a changed test file means for quick. Test sources that the logic check runs are covered;
+/// every other test source is named as not run, so a green quick is never read as their pass.
+fn test_note(path: &str) -> Option<String> {
+    if stage_test_source(path).is_some() {
+        return None;
+    }
+    if path.starts_with("crates/glance-core/tests/") {
         return Some(format!(
-            "scripts/check-docs.sh reads {path}; quick does not run it"
+            "scripts/check-logic.sh runs the glance-core tests; {path} is covered by the logic step"
         ));
     }
-    if path == "docs/regressions.md" || path == "docs/regressions.ids" {
+    if path == "crates/glance-e2e/tests/notch_e2e.rs" {
         return Some(format!(
-            "scripts/check-docs.sh and scripts/check-regressions.sh read {path}; quick does not \
-             run either"
+            "scripts/check-logic.sh runs the notch_e2e suite; {path} is covered by the logic step"
+        ));
+    }
+    if path.contains("/tests/") || path.contains("/benches/") || path.contains("/examples/") {
+        return Some(format!(
+            "{path}: a test or example source quick does not build or run; run the gate or a \
+             dedicated live test"
         ));
     }
     None

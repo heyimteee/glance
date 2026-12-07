@@ -1,22 +1,23 @@
-//! `glance-gate quick`: one logic check, one fast test-app build, then the affected hidden
-//! scenario checks. The plan is pure; the run uses the same executor, clock, guard and journal
-//! seams as the Gate runner. A quick pass names every stage it did not run, and a quick-marked
-//! app is refused by any stage that needs the shipped build.
+//! `glance-gate quick`: one logic check, one fast test-app build, then every affected hidden
+//! check. The default runs the whole affected set, scripts and repeats included, in the gate's
+//! likelihood/cost order and stops at the first hard failure. `--first` is the short version: it
+//! runs only what fits the first budget and never calls the result a pass unless everything
+//! affected ran. A quick-marked app is refused by any stage that needs the shipped build.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use crate::affected::{AffectedError, Scope, Selection, Workspace, changed_paths, select};
+use crate::affected::{AffectedError, Selection, Workspace, changed_paths, select};
 use crate::clock::Clock;
 use crate::executor::{Executor, Poll, Priority, StopMode};
 use crate::guard::Guard;
-use crate::journal::Journal;
+use crate::journal::{Journal, JournalError, JournalEvent};
 use crate::plan::{Host, Plan, PlanError, Request, StageTable, plan as make_plan};
 use crate::run::{POLL_INTERVAL_MS, Report, RunOptions, StoredPolicy, run_with};
-use crate::stage::{Action, AppRole, CommandSpec, Input, Stage, StageGroup, Tier, Tool};
+use crate::stage::{AppRole, CommandSpec, Input, Stage, StageGroup, Tier, Tool};
 use crate::stored::StoredVerdicts;
-use crate::verdict::{FailureClass, Verdict};
+use crate::verdict::{FailureClass, StageOutcome, Verdict};
 
 /// The fast test-app cargo profile. It inherits `dev`; `Cargo.toml` records the measured choice.
 pub const QUICK_PROFILE: &str = "quick-app";
@@ -25,10 +26,12 @@ pub const QUICK_BUNDLE_ID: &str = "com.heyimteee.glance.quick";
 /// The marker inside a quick bundle. The runner reads it; the shared gate scripts do not yet.
 pub const BUILD_MARKER: &str = "Contents/Resources/GlanceBuildKind";
 pub const BUILD_MARKER_VALUE: &str = "quick";
-/// The affected scenario checks quick runs, in plan order, before it stops and names the rest.
-/// A Mac edit measured one 4 s session; one standard scenario fits, two do not.
+/// `--first` runs affected checks in order until this cost is reached.
 pub const QUICK_STAGE_BUDGET_MS: u64 = 6_000;
+/// `--first` is its own outcome, never a pass. 3 is unused by the Gate runner.
+pub const EXIT_FIRST_CHECKS_OK: i32 = 3;
 pub const LOGIC_TIMEOUT_MS: u64 = 300_000;
+pub const CHECK_TIMEOUT_MS: u64 = 120_000;
 pub const BUILD_TIMEOUT_MS: u64 = 600_000;
 
 /// Whether an app bundle was built for the Gate or for quick.
@@ -80,6 +83,11 @@ pub fn release_only(stage: &Stage) -> bool {
     })
 }
 
+/// The ten-run soak is a repetition of the gate, never a quick check.
+pub fn soak(stage: &Stage) -> bool {
+    stage.group == StageGroup::Soak
+}
+
 /// A runnable stage in a plan that uses a quick-marked app is refused before any preflight check
 /// starts. A deferred stage is not run, so it does not trigger the refusal.
 pub fn quick_build_refusal(plan: &Plan) -> Option<String> {
@@ -118,6 +126,9 @@ pub struct QuickRequest {
     pub base: String,
     pub run_id: String,
     pub dry_run: bool,
+    /// The short version: run only what fits `QUICK_STAGE_BUDGET_MS`; never a pass unless every
+    /// affected check ran.
+    pub first: bool,
     pub fresh: bool,
     pub app: Option<PathBuf>,
     pub journal: Option<PathBuf>,
@@ -132,6 +143,7 @@ impl QuickRequest {
             base: base.into(),
             run_id: format!("glance-gate-quick-{}", std::process::id()),
             dry_run: false,
+            first: false,
             fresh: false,
             app: None,
             journal: None,
@@ -156,11 +168,9 @@ pub enum NotRunReason {
     Deferred(String),
     /// The stage needs the shipped build; a quick-marked app is refused.
     ReleaseOnly,
-    /// Affected, but only a typed scenario stage is a quick check.
-    NotAScenario(String),
-    /// A repeat of a stage quick already runs once.
-    Repeat { first: String },
-    /// Affected and affected-check shaped, but after the quick budget.
+    /// The ten-run soak belongs to the gate and the nightly run, not quick.
+    Soak,
+    /// Affected, but after the `--first` budget.
     OverBudget,
     /// Not a hidden-tier stage.
     NotHiddenTier(Tier),
@@ -174,10 +184,12 @@ impl NotRunReason {
             Self::ReleaseOnly => {
                 "needs the shipped build; the quick build is refused by this stage type".to_owned()
             }
-            Self::NotAScenario(reason) => reason.clone(),
-            Self::Repeat { first } => format!("repeat of {first}; quick runs it once"),
+            Self::Soak => {
+                "the ten-run soak runs in the hidden gate and the nightly run, not quick".to_owned()
+            }
             Self::OverBudget => format!(
-                "affected, but after the {QUICK_STAGE_BUDGET_MS} ms quick budget; run the hidden gate"
+                "affected, but after the {QUICK_STAGE_BUDGET_MS} ms --first budget; run the \
+                 hidden gate"
             ),
             Self::NotHiddenTier(tier) => {
                 format!("not a hidden-tier stage ({})", tier.as_str())
@@ -192,21 +204,31 @@ pub struct NotRun {
     pub reason: NotRunReason,
 }
 
-/// The pure quick plan: the two command steps, the hidden sub-plan, and the complete not-run
-/// table.
+/// A docs or regression check that reads changed files. It runs as its own quick step, not as a
+/// note that it was skipped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuickCheck {
+    pub name: &'static str,
+    pub command: CommandSpec,
+}
+
+/// The pure quick plan: the command steps, the hidden sub-plan, and the complete not-run table.
 #[derive(Clone, Debug)]
 pub struct QuickPlan {
     pub request: QuickRequest,
     pub selection: Selection,
     pub logic: CommandSpec,
+    pub checks: Vec<QuickCheck>,
     pub build: CommandSpec,
     pub app: PathBuf,
     pub hidden: Option<Plan>,
+    /// The number of affected runnable stages, including scripts and repeats.
+    pub affected: usize,
     pub not_run: Vec<NotRun>,
     pub notes: Vec<String>,
 }
 
-/// The plan is wrong before anything runs. A failed command is a report verdict, not an error.
+/// The plan is wrong before anything runs. A failed command is a report outcome, not an error.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuickError {
     Affected(AffectedError),
@@ -274,6 +296,7 @@ pub fn plan_for(
         "--root".to_owned(),
         request.root.to_string_lossy().into_owned(),
     ]);
+    let checks = planned_checks(request, paths);
     let build = CommandSpec::new(
         request
             .root
@@ -317,15 +340,8 @@ pub fn plan_for(
             reasons.insert(stage.id.clone(), NotRunReason::ReleaseOnly);
             continue;
         }
-        if selection.scope != Scope::Everything && !matches!(stage.action, Action::Scenario { .. })
-        {
-            reasons.insert(
-                stage.id.clone(),
-                NotRunReason::NotAScenario(
-                    "affected, but quick runs typed scenario checks only; run the hidden gate"
-                        .to_owned(),
-                ),
-            );
+        if soak(stage) {
+            reasons.insert(stage.id.clone(), NotRunReason::Soak);
             continue;
         }
         candidates.push(stage.clone());
@@ -357,23 +373,19 @@ pub fn plan_for(
         )?
         .stages
     };
+    let affected = ordered.len();
 
     let mut run_stages = Vec::new();
     let mut spent = 0_u64;
     for planned in ordered {
         let stage = planned.stage;
-        if selection.scope != Scope::Everything {
-            if let Some(base) = repeated_after_first(&stage.id, &selected) {
-                reasons.insert(stage.id.clone(), NotRunReason::Repeat { first: base });
-                continue;
-            }
-            if !run_stages.is_empty() && spent.saturating_add(stage.cost_ms) > QUICK_STAGE_BUDGET_MS
-            {
+        if request.first {
+            if spent.saturating_add(stage.cost_ms) > QUICK_STAGE_BUDGET_MS {
                 reasons.insert(stage.id.clone(), NotRunReason::OverBudget);
                 continue;
             }
+            spent = spent.saturating_add(stage.cost_ms);
         }
-        spent = spent.saturating_add(stage.cost_ms);
         run_stages.push(stage);
     }
 
@@ -425,23 +437,66 @@ pub fn plan_for(
         request: request.clone(),
         selection,
         logic,
+        checks,
         build,
         app,
         hidden,
+        affected,
         not_run,
         notes,
     })
 }
 
-/// A `.2` or later sibling of a stage quick already runs, so the repeat adds only flake coverage.
-fn repeated_after_first(id: &str, selected: &BTreeSet<String>) -> Option<String> {
-    let (base, repeat) = id.rsplit_once('.')?;
-    let repeat: u32 = repeat.parse().ok()?;
-    if repeat <= 1 {
-        return None;
+/// The docs and regression checks are cheap; run them when they read a changed path instead of
+/// naming them as not run.
+fn planned_checks(request: &QuickRequest, paths: &[String]) -> Vec<QuickCheck> {
+    let mut checks = Vec::new();
+    if paths.iter().any(|path| docs_check_input(path)) {
+        checks.push(QuickCheck {
+            name: "docs",
+            command: CommandSpec::new(
+                request
+                    .root
+                    .join("scripts/check-docs.sh")
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+            .args([
+                "--root".to_owned(),
+                request.root.to_string_lossy().into_owned(),
+            ]),
+        });
     }
-    let first = format!("{base}.1");
-    selected.contains(&first).then_some(first)
+    if paths.iter().any(|path| regression_check_input(path)) {
+        checks.push(QuickCheck {
+            name: "regressions",
+            command: CommandSpec::new(
+                request
+                    .root
+                    .join("scripts/check-regressions.sh")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        });
+    }
+    checks
+}
+
+/// `scripts/check-docs.sh` reads current docs, the workspace manifest, the ceilings file and the
+/// parity scenario file. Any docs change can also affect its placeholder/link checks.
+fn docs_check_input(path: &str) -> bool {
+    path.ends_with(".md")
+        || path.ends_with(".ids")
+        || path.starts_with("docs/")
+        || path == "Cargo.toml"
+        || path == "release.toml"
+        || path == "crates/glance-e2e/tests/notch_e2e.rs"
+}
+
+/// `scripts/check-regressions.sh` runs `regression_guards.rs`, which scans every Rust source for
+/// markers and the ledger for rows. A `.rs` or ledger change can break it.
+fn regression_check_input(path: &str) -> bool {
+    path.ends_with(".rs") || path == "docs/regressions.md" || path == "docs/regressions.ids"
 }
 
 /// The outcome of one quick step.
@@ -453,6 +508,79 @@ pub struct QuickStep {
     pub detail: String,
 }
 
+/// The whole quick result. `FirstChecksOk` is deliberately not a pass.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuickOutcome {
+    Pass,
+    FirstChecksOk {
+        run: usize,
+        affected: usize,
+        not_run: usize,
+    },
+    Fail(Verdict),
+    Environment(Verdict),
+}
+
+impl QuickOutcome {
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::Pass => 0,
+            Self::FirstChecksOk { .. } => EXIT_FIRST_CHECKS_OK,
+            Self::Fail(verdict) => verdict.exit_code(),
+            Self::Environment(verdict) => verdict.exit_code(),
+        }
+    }
+
+    pub fn is_pass(&self) -> bool {
+        matches!(self, Self::Pass)
+    }
+
+    pub fn class_name(&self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::FirstChecksOk { .. } => "first_checks_ok",
+            Self::Fail(verdict) | Self::Environment(verdict) => verdict.class_name(),
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Pass => format!("verdict: pass (exit {})", self.exit_code()),
+            Self::FirstChecksOk {
+                run,
+                affected,
+                not_run,
+            } => format!(
+                "FIRST CHECKS OK: {run} of {affected} affected checks run, {not_run} not run \
+                 (exit {})",
+                self.exit_code()
+            ),
+            Self::Fail(_) | Self::Environment(_) => {
+                format!("verdict: {} (exit {})", self.class_name(), self.exit_code())
+            }
+        }
+    }
+
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Fail(Verdict::Fail { reason, .. })
+            | Self::Environment(Verdict::Environment { reason }) => Some(reason),
+            _ => None,
+        }
+    }
+}
+
+/// One live report per step or stage. The CLI prints it; tests record it. The hidden runner's
+/// journal drives `stage_finished`, so a likely failure is visible before the run ends.
+pub trait QuickObserver {
+    fn step_finished(&mut self, _step: &QuickStep) {}
+    fn stage_finished(&mut self, _stage_id: &str, _outcome: &StageOutcome, _duration_ms: u64) {}
+}
+
+pub struct SilentObserver;
+
+impl QuickObserver for SilentObserver {}
+
 /// One verdict for the whole quick run, with the time of each step and every stage not run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuickReport {
@@ -461,19 +589,21 @@ pub struct QuickReport {
     pub hidden: Option<Report>,
     pub not_run: Vec<NotRun>,
     pub notes: Vec<String>,
-    pub verdict: Verdict,
+    pub outcome: QuickOutcome,
     pub exit_code: i32,
     pub elapsed_ms: u64,
 }
 
-/// Run logic, then the quick build, then the affected hidden scenarios. Stops at the first hard
-/// failure. `stored` is the #160 seam; quick reads and records passes unless `--fresh` was given.
+/// Run logic, the docs/regression checks, the quick build, then every affected hidden check.
+/// Stops at the first hard failure. `stored` is the #160 seam; quick reads and records passes
+/// unless `--fresh` was given.
 pub fn run(
     plan: &QuickPlan,
     executor: &mut dyn Executor,
     clock: &mut dyn Clock,
     guard: &mut dyn Guard,
     journal: &mut dyn Journal,
+    observer: &mut dyn QuickObserver,
     stored: Option<&mut dyn StoredVerdicts>,
 ) -> QuickReport {
     let started = clock.now_ms();
@@ -483,7 +613,7 @@ pub fn run(
         hidden: None,
         not_run: plan.not_run.clone(),
         notes: plan.notes.clone(),
-        verdict: Verdict::pass(),
+        outcome: QuickOutcome::Pass,
         exit_code: 0,
         elapsed_ms: 0,
     };
@@ -496,10 +626,34 @@ pub fn run(
         executor,
         clock,
     );
-    report.verdict = logic.verdict.clone();
+    observer.step_finished(&logic);
     report.steps.push(logic);
     if !report.steps[0].verdict.is_pass() {
+        report.outcome = QuickOutcome::Fail(report.steps[0].verdict.clone());
         return finish(report, clock, started);
+    }
+
+    for check in &plan.checks {
+        let step = run_step(
+            check.name,
+            &check.command,
+            CHECK_TIMEOUT_MS,
+            FailureClass::Product,
+            executor,
+            clock,
+        );
+        observer.step_finished(&step);
+        let failed = !step.verdict.is_pass();
+        report.steps.push(step);
+        if failed {
+            let verdict = report
+                .steps
+                .last()
+                .map(|step| step.verdict.clone())
+                .unwrap_or_else(|| Verdict::product("a quick check failed"));
+            report.outcome = QuickOutcome::Fail(verdict);
+            return finish(report, clock, started);
+        }
     }
 
     let build = run_step(
@@ -510,70 +664,119 @@ pub fn run(
         executor,
         clock,
     );
-    report.verdict = build.verdict.clone();
+    observer.step_finished(&build);
+    let build_failed = !build.verdict.is_pass();
     report.steps.push(build);
-    if !report.steps[1].verdict.is_pass() {
+    if build_failed {
+        let verdict = report
+            .steps
+            .last()
+            .map(|step| step.verdict.clone())
+            .unwrap_or_else(|| Verdict::product("the quick build failed"));
+        report.outcome = QuickOutcome::Fail(verdict);
         return finish(report, clock, started);
     }
 
-    let hidden_verdict = match &plan.hidden {
+    let outcome = match &plan.hidden {
         Some(hidden_plan) => {
             let policy = if plan.request.fresh {
                 StoredPolicy::Fresh
             } else {
                 StoredPolicy::On
             };
+            let mut live = ObserverJournal { journal, observer };
             let hidden = run_with(
                 hidden_plan,
                 executor,
                 clock,
                 guard,
-                journal,
+                &mut live,
                 RunOptions { stored, policy },
             );
             let verdict = hidden.verdict.clone();
-            let detail = format!("{} hidden stage(s)", hidden.stages.len());
+            let detail = format!(
+                "{} of {} affected check(s)",
+                hidden.stages.len(),
+                plan.affected
+            );
             report.steps.push(QuickStep {
                 name: "hidden",
                 verdict: verdict.clone(),
                 duration_ms: hidden.elapsed_ms,
                 detail,
             });
+            let run = hidden.stages.len();
+            let affected = plan.affected;
             report.hidden = Some(hidden);
-            verdict
+            if !verdict.is_pass() {
+                if verdict.is_environment() {
+                    QuickOutcome::Environment(verdict)
+                } else {
+                    QuickOutcome::Fail(verdict)
+                }
+            } else if plan.request.first && run < affected {
+                QuickOutcome::FirstChecksOk {
+                    run,
+                    affected,
+                    not_run: affected.saturating_sub(run),
+                }
+            } else {
+                QuickOutcome::Pass
+            }
         }
-        None if plan.selection.is_empty() => {
-            report.steps.push(QuickStep {
-                name: "hidden",
-                verdict: Verdict::pass(),
-                duration_ms: 0,
-                detail: "no hidden stage is affected".to_owned(),
-            });
-            Verdict::pass()
-        }
-        None => {
-            let verdict = Verdict::environment(
-                "affected hidden stages exist, but none is a quick scenario check; run the \
-                 hidden gate"
-                    .to_owned(),
-            );
-            report.steps.push(QuickStep {
-                name: "hidden",
-                verdict: verdict.clone(),
-                duration_ms: 0,
-                detail: "no quick hidden check covers this change".to_owned(),
-            });
-            verdict
-        }
+        None if plan.selection.is_empty() => QuickOutcome::Pass,
+        None if plan.affected == 0 => QuickOutcome::Environment(Verdict::environment(
+            "affected stages are all release-only, deferred or soak; run the hidden gate"
+                .to_owned(),
+        )),
+        None if plan.request.first => QuickOutcome::FirstChecksOk {
+            run: 0,
+            affected: plan.affected,
+            not_run: plan.affected,
+        },
+        None => QuickOutcome::Environment(Verdict::environment(
+            "no affected hidden stage is runnable; run the hidden gate".to_owned(),
+        )),
     };
-    report.verdict = hidden_verdict;
+    report.outcome = outcome;
     finish(report, clock, started)
 }
 
 fn finish(mut report: QuickReport, clock: &mut dyn Clock, started: u64) -> QuickReport {
     report.elapsed_ms = clock.now_ms().saturating_sub(started);
-    report.exit_code = report.verdict.exit_code();
+    report.exit_code = report.outcome.exit_code();
     report
+}
+
+pub fn stage_status(outcome: &StageOutcome) -> &'static str {
+    match outcome {
+        StageOutcome::Pass => "pass",
+        StageOutcome::Warn { .. } => "warn",
+        StageOutcome::Fail { .. } => "FAIL",
+        StageOutcome::Skipped { .. } => "skip",
+    }
+}
+
+/// The journal sees each finished hidden stage before the run ends; forward it to the observer.
+struct ObserverJournal<'a> {
+    journal: &'a mut dyn Journal,
+    observer: &'a mut dyn QuickObserver,
+}
+
+impl Journal for ObserverJournal<'_> {
+    fn record(&mut self, event: JournalEvent) -> Result<(), JournalError> {
+        if let JournalEvent::StageFinished {
+            stage_id,
+            outcome,
+            duration_ms,
+            ..
+        } = &event
+        {
+            self.observer
+                .stage_finished(stage_id, outcome, *duration_ms);
+        }
+        self.journal.record(event)
+    }
 }
 
 fn run_step(
@@ -688,12 +891,14 @@ pub fn command(args: &[String]) -> Result<i32, String> {
     let mut guard = crate::mac::SystemGuard::new(host.root.clone());
     #[cfg(not(target_os = "macos"))]
     let mut guard = unreachable_guard();
+    let mut observer = PrintObserver;
     let report = run(
         &plan,
         &mut executor,
         &mut clock,
         &mut guard,
         &mut journal,
+        &mut observer,
         Some(&mut store),
     );
     if request.json {
@@ -758,6 +963,10 @@ fn parse_request(args: &[String]) -> Result<Option<QuickRequest>, String> {
                 request.dry_run = true;
                 index += 1;
             }
+            "--first" => {
+                request.first = true;
+                index += 1;
+            }
             "--fresh" => {
                 request.fresh = true;
                 index += 1;
@@ -781,14 +990,16 @@ fn parse_request(args: &[String]) -> Result<Option<QuickRequest>, String> {
 
 fn quick_usage() -> String {
     "usage:
-  glance-gate quick [--base REF] [--dry-run] [--root DIR] [--app APP]
+  glance-gate quick [--base REF] [--dry-run] [--first] [--root DIR] [--app APP]
                     [--run-id ID] [--journal PATH] [--store DIR] [--fresh] [--json]
 
-quick runs the logic check, builds the fast test app (cargo profile quick-app into
-dist-quick/GlanceQuick.app) and then the affected hidden scenario checks. It stops at the first
-hard failure and prints one verdict with a time per step. The final table names every hidden
-stage that did not run, so a quick pass is never a gate pass. --dry-run is pure and works on
-Linux; the real run needs macOS."
+quick runs the logic check, check-docs/check-regressions when they read a changed path, builds
+the fast test app (cargo profile quick-app into dist-quick/GlanceQuick.app), then every affected
+hidden check, scripts and repeats included, in likelihood/cost order. It stops at the first hard
+failure and prints each result as it arrives. The final table names every hidden stage that did
+not run, so a quick pass is never a gate pass. --first runs only what fits the first 6 s budget
+and reports FIRST CHECKS OK, never a pass, unless every affected check ran. --dry-run is pure
+and works on Linux; the real run needs macOS."
         .to_owned()
 }
 
@@ -817,13 +1028,49 @@ fn unreachable_guard() -> impl Guard {
     NoGuard
 }
 
+struct PrintObserver;
+
+impl QuickObserver for PrintObserver {
+    fn step_finished(&mut self, step: &QuickStep) {
+        println!(
+            "step {:<11} {:<6} {} ms  {}",
+            step.name,
+            if step.verdict.is_pass() {
+                "pass"
+            } else {
+                "FAIL"
+            },
+            step.duration_ms,
+            step.detail
+        );
+    }
+
+    fn stage_finished(&mut self, stage_id: &str, outcome: &StageOutcome, duration_ms: u64) {
+        println!(
+            "  stage {:<40} {:<5} {} ms",
+            stage_id,
+            stage_status(outcome),
+            duration_ms
+        );
+    }
+}
+
 fn print_plan(plan: &QuickPlan) {
     println!(
         "Glance gate quick plan (dry run)  base={}  host={}",
         plan.request.base,
         Host::for_repo(plan.request.root.clone()).os.as_str()
     );
-    println!("run={}  app={}", plan.request.run_id, plan.app.display());
+    println!(
+        "run={}  app={}  mode={}",
+        plan.request.run_id,
+        plan.app.display(),
+        if plan.request.first {
+            "first (short)"
+        } else {
+            "all affected"
+        }
+    );
     println!("changed paths:");
     if plan.selection.changes.is_empty() {
         println!("  (none)");
@@ -832,23 +1079,42 @@ fn print_plan(plan: &QuickPlan) {
         println!("  {}: {}", change.path, change.disposition.reason());
     }
     println!("steps:");
-    println!("  1 logic  {}", plan.logic.program);
+    let mut index = 0;
+    index += 1;
+    println!("  {index} logic  {}", plan.logic.program);
+    for check in &plan.checks {
+        index += 1;
+        println!("  {index} {}  {}", check.name, check.command.program);
+    }
+    index += 1;
     println!(
-        "  2 build  {} (profile {QUICK_PROFILE})",
+        "  {index} build  {} (profile {QUICK_PROFILE})",
         plan.build.program
     );
+    index += 1;
     println!(
-        "  3 hidden {} affected stage(s)",
+        "  {index} hidden {} of {} affected check(s){}",
         plan.hidden
             .as_ref()
             .map(|hidden| hidden.stages.len())
-            .unwrap_or(0)
+            .unwrap_or(0),
+        plan.affected,
+        if plan.request.first {
+            format!(" (--first budget {QUICK_STAGE_BUDGET_MS} ms)")
+        } else {
+            String::new()
+        }
     );
     println!("selected hidden stages:");
     if let Some(hidden) = &plan.hidden {
-        if plan.selection.scope == Scope::Everything {
+        if plan.selection.stages.len() > 12
+            && plan
+                .hidden
+                .as_ref()
+                .is_some_and(|h| h.stages.len() == plan.affected)
+        {
             println!(
-                "  all {} hidden stage(s): {}",
+                "  all {} affected stage(s): {}",
                 hidden.stages.len(),
                 hidden
                     .stages
@@ -857,14 +1123,6 @@ fn print_plan(plan: &QuickPlan) {
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            if let Some(reason) = plan
-                .selection
-                .changes
-                .iter()
-                .find(|change| change.disposition.is_everything())
-            {
-                println!("  why: {}", reason.disposition.reason());
-            }
         } else {
             for planned in &hidden.stages {
                 let reasons = plan
@@ -884,7 +1142,6 @@ fn print_plan(plan: &QuickPlan) {
     } else {
         println!("  (none)");
     }
-
     for note in &plan.notes {
         println!("note: {note}");
     }
@@ -922,7 +1179,7 @@ fn print_report(plan: &QuickPlan, report: &QuickReport, journal_path: &Path) {
     );
     for step in &report.steps {
         println!(
-            "step {:<6} {:<7} {} ms  {}",
+            "step {:<11} {:<6} {} ms  {}",
             step.name,
             if step.verdict.is_pass() {
                 "pass"
@@ -933,24 +1190,17 @@ fn print_report(plan: &QuickPlan, report: &QuickReport, journal_path: &Path) {
             step.detail
         );
     }
-    println!(
-        "verdict: {} (exit {}) in {} ms",
-        report.verdict.class_name(),
-        report.exit_code,
-        report.elapsed_ms
-    );
+    println!("{} in {} ms", report.outcome.summary(), report.elapsed_ms);
+    if let Some(reason) = report.outcome.reason() {
+        println!("reason: {reason}");
+    }
     if let Some(hidden) = &report.hidden {
         println!("hidden stages:");
         for stage in &hidden.stages {
             println!(
-                "  {:<40} {} {} ms",
+                "  {:<40} {:<5} {} ms",
                 stage.stage_id,
-                match &stage.status {
-                    crate::verdict::StageOutcome::Pass => "pass",
-                    crate::verdict::StageOutcome::Warn { .. } => "warn",
-                    crate::verdict::StageOutcome::Fail { .. } => "FAIL",
-                    crate::verdict::StageOutcome::Skipped { .. } => "skip",
-                },
+                stage_status(&stage.status),
                 stage.duration_ms
             );
         }
@@ -980,6 +1230,7 @@ fn print_json(plan: &QuickPlan, report: Option<&QuickReport>) {
                 .collect()
         })
         .unwrap_or_default();
+    let checks: Vec<&str> = plan.checks.iter().map(|check| check.name).collect();
     let not_run: Vec<serde_json::Value> = plan
         .not_run
         .iter()
@@ -991,22 +1242,29 @@ fn print_json(plan: &QuickPlan, report: Option<&QuickReport>) {
         })
         .collect();
     let mut value = serde_json::json!({
-        "schema": 1,
+        "schema": 2,
         "base": plan.request.base,
         "run_id": plan.request.run_id,
         "app": plan.app,
+        "first_requested": plan.request.first,
+        "affected": plan.affected,
         "changed": plan.selection.changes.iter().map(|change| {
             serde_json::json!({
                 "path": change.path,
                 "reason": change.disposition.reason(),
             })
         }).collect::<Vec<_>>(),
+        "steps_planned": {
+            "logic": plan.logic.program,
+            "checks": checks,
+            "build": plan.build.program,
+        },
         "selected": selected,
         "not_run": not_run,
         "notes": plan.notes,
     });
     if let Some(report) = report {
-        value["verdict"] = serde_json::json!(report.verdict.class_name());
+        value["outcome"] = serde_json::json!(report.outcome.class_name());
         value["exit_code"] = serde_json::json!(report.exit_code);
         value["elapsed_ms"] = serde_json::json!(report.elapsed_ms);
         value["steps"] = serde_json::json!(
@@ -1021,6 +1279,21 @@ fn print_json(plan: &QuickPlan, report: Option<&QuickReport>) {
                 }))
                 .collect::<Vec<_>>()
         );
+        if let QuickOutcome::FirstChecksOk {
+            run,
+            affected,
+            not_run,
+        } = &report.outcome
+        {
+            value["first"] = serde_json::json!({
+                "run": run,
+                "affected": affected,
+                "not_run": not_run,
+            });
+        }
+        if let Some(reason) = report.outcome.reason() {
+            value["reason"] = serde_json::json!(reason);
+        }
     }
     println!(
         "{}",
