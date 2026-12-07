@@ -10,6 +10,7 @@ use glance_gate::affected::{
 };
 use glance_gate::catalog::hidden_gate;
 use glance_gate::plan::Host;
+use glance_gate::stage::{Action, ScenarioExpectation};
 use support::host;
 
 fn root() -> PathBuf {
@@ -107,13 +108,20 @@ fn a_settings_window_edit_selects_settings_checks_but_not_notch_or_shelf() {
         "a Settings window edit must not select the Shelf hotkey check: {stages:?}"
     );
     assert!(
-        !stages.contains(&"soak.chained-10".to_owned()),
-        "a Settings window edit must not select the ten-run soak: {stages:?}"
+        stages.contains(&"scenario.reg076.fixed".to_owned()),
+        "Settings routing checks are missing: {stages:?}"
     );
+    assert!(
+        stages.contains(&"script.settings-matrix".to_owned()),
+        "the Settings matrix is missing: {stages:?}"
+    );
+    // Soak, probe and deferred memory have no known area, so they belong to both and are
+    // selected; quick names them out.
+    assert!(stages.contains(&"soak.chained-10".to_owned()));
 }
 
 #[test]
-fn a_notch_shell_edit_selects_notch_checks_but_not_settings_or_deferred_memory() {
+fn a_notch_shell_edit_selects_notch_checks_and_not_settings_focus() {
     let host = host(glance_gate::plan::HostOs::MacOs);
     let table = table(&host);
     let stages = selected(&table, &["crates/glance-ui/src/notch_shell.rs"]);
@@ -127,13 +135,112 @@ fn a_notch_shell_edit_selects_notch_checks_but_not_settings_or_deferred_memory()
         "the cold first hover check is missing: {stages:?}"
     );
     assert!(
+        stages.contains(&"scenario.activation.fixed".to_owned()),
+        "activation goes through the notch: {stages:?}"
+    );
+    assert!(
+        stages.contains(&"scenario.menu-settings.fixed".to_owned()),
+        "the status menu goes through the notch/tray: {stages:?}"
+    );
+    assert!(
+        stages.contains(&"scenario.shelf-hotkey.leak-canary.1".to_owned()),
+        "the product-app Shelf canary is a Notch check: {stages:?}"
+    );
+    assert!(
         !stages.contains(&"scenario.reg-t155.fixed".to_owned()),
         "a notch shell edit must not select the Settings key check: {stages:?}"
     );
     assert!(
-        !stages.contains(&"release-gate.hidden-memory".to_owned()),
-        "a source edit must not select deferred hidden memory: {stages:?}"
+        stages.contains(&"release-gate.hidden-memory".to_owned()),
+        "a stage with no known area belongs to both: {stages:?}"
     );
+}
+
+#[test]
+fn a_settings_view_edit_selects_every_settings_check_including_the_matrix() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = table(&host);
+    let stages = selected(
+        &table,
+        &["crates/glance-macos/src/settings_window/views.rs"],
+    );
+    for expected in [
+        "scenario.preflight.fixed",
+        "scenario.hidden-flow.fixed",
+        "scenario.reg027.fixed",
+        "scenario.reg076.fixed",
+        "scenario.activation.fixed",
+        "scenario.reg-t155.fixed",
+        "scenario.settings-close-focus.fixed",
+        "scenario.menu-settings.fixed",
+        "scenario.settings-size.fixed",
+        "scenario.settings-scroll.fixed.1",
+        "script.settings-seam",
+        "script.settings-clipping",
+        "script.settings-matrix",
+    ] {
+        assert!(
+            stages.contains(&expected.to_owned()),
+            "{expected} missing: {stages:?}"
+        );
+    }
+    assert!(
+        !stages.contains(&"scenario.reg157.cold-first-hover".to_owned()),
+        "a Settings view is not a notch check: {stages:?}"
+    );
+    assert!(
+        !stages.contains(&"scenario.activation.canary".to_owned()),
+        "a canary-only tool test stays with Everything: {stages:?}"
+    );
+}
+
+#[test]
+fn notch_and_shelf_files_select_the_same_stages() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = table(&host);
+    let notch = selected(&table, &["crates/glance-ui/src/notch_shell.rs"]);
+    let shelf = selected(&table, &["crates/glance-ui/src/shelf.rs"]);
+    let hotkey = selected(&table, &["crates/glance-ui/src/hotkey.rs"]);
+    assert_eq!(notch, shelf);
+    assert_eq!(notch, hotkey);
+}
+
+#[test]
+fn an_unknown_new_scenario_is_selected_by_both_areas() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let mut table = table(&host);
+    let mut stage = table
+        .stages
+        .iter()
+        .find(|stage| stage.id == "scenario.hidden-flow.fixed")
+        .cloned()
+        .expect("hidden-flow");
+    stage.id = "scenario.brand-new.fixed".to_owned();
+    stage.name = "brand new".to_owned();
+    stage.action = Action::Scenario {
+        command: stage_command(&stage),
+        scenario: "brand-new".to_owned(),
+        expectation: ScenarioExpectation::Pass,
+    };
+    table.stages.push(stage);
+
+    let settings = selected(&table, &["crates/glance-macos/src/settings_window.rs"]);
+    let notch = selected(&table, &["crates/glance-ui/src/notch_shell.rs"]);
+    assert!(
+        settings.contains(&"scenario.brand-new.fixed".to_owned()),
+        "a new scenario must not be skipped by Settings: {settings:?}"
+    );
+    assert!(
+        notch.contains(&"scenario.brand-new.fixed".to_owned()),
+        "a new scenario must not be skipped by Notch: {notch:?}"
+    );
+}
+
+fn stage_command(stage: &glance_gate::stage::Stage) -> glance_gate::stage::CommandSpec {
+    match &stage.action {
+        Action::Command { command } | Action::Scenario { command, .. } => command.clone(),
+        Action::Check { .. } => glance_gate::stage::CommandSpec::new("/bin/true"),
+    }
 }
 
 #[test]
@@ -249,23 +356,21 @@ fn a_test_only_crate_change_selects_nothing() {
 }
 
 #[test]
-fn an_app_wiring_edit_selects_every_product_check_but_no_tool_canary() {
+fn an_app_wiring_edit_selects_every_hidden_stage() {
     let host = host(glance_gate::plan::HostOs::MacOs);
     let table = table(&host);
-    let stages = selected(&table, &["crates/glance-app/src/main.rs"]);
-
-    assert!(stages.contains(&"scenario.hidden-flow.fixed".to_owned()));
-    assert!(stages.contains(&"soak.chained-10".to_owned()));
-    assert!(stages.contains(&"probe.focus.end".to_owned()));
-    assert!(stages.contains(&"release-gate.hidden-memory".to_owned()));
-    assert!(
-        !stages.contains(&"scenario.activation.canary".to_owned()),
-        "a product wiring edit does not change a patched canary app: {stages:?}"
+    let selection = select(
+        &table,
+        &fixture_workspace(),
+        &["crates/glance-app/src/main.rs".to_owned()],
     );
-    assert!(
-        stages.contains(&"scenario.shelf-hotkey.leak-canary.1".to_owned()),
-        "a canary that runs the product app is a product check: {stages:?}"
-    );
+    assert_eq!(selection.scope, Scope::Everything);
+    let got: BTreeSet<String> = selection
+        .stages
+        .iter()
+        .map(|stage| stage.stage_id.clone())
+        .collect();
+    assert_eq!(got, everything(&host));
 }
 
 #[test]
@@ -567,6 +672,164 @@ fn the_map_selects_the_guard_for_known_regression_fix_files() {
             "{id}: {expected} is not selected for {files:?}; selected {stages:?}"
         );
     }
+}
+
+#[test]
+fn every_ledger_row_with_a_hidden_guard_and_a_parseable_fix_selects_its_guard() {
+    let root = root();
+    let ledger = std::fs::read_to_string(root.join("docs/regressions.md")).expect("ledger");
+    let workspace = Workspace::for_repo(&root).expect("workspace metadata");
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = table(&host);
+    let mut covered = Vec::new();
+    let mut skipped = 0;
+    for line in ledger.lines() {
+        if line.starts_with("## Retired entries") {
+            break;
+        }
+        if !line.starts_with("| REG-") {
+            continue;
+        }
+        let cells: Vec<&str> = line.split('|').collect();
+        if cells.len() < 7 {
+            continue;
+        }
+        let id = cells[1].trim();
+        let tests = cells[4];
+        let mut guards = guard_stages(tests);
+        let all_text = cells[2..7].join(" ");
+        let sources = parseable_sources(&root, &workspace, &all_text);
+        if guards.is_empty() {
+            for source in &sources {
+                if let Disposition::Stages { stages, .. } = classify(&workspace, source) {
+                    guards.extend(stages.iter().cloned());
+                }
+            }
+        }
+        if guards.is_empty() || sources.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        let mut found = false;
+        for source in &sources {
+            let selection = select(&table, &workspace, std::slice::from_ref(source));
+            let selected: BTreeSet<&str> = selection.stage_ids().into_iter().collect();
+            for guard in &guards {
+                if selected.contains(guard.as_str()) {
+                    found = true;
+                } else {
+                    panic!("{id}: {source} does not select guard {guard}: {selected:?}");
+                }
+            }
+        }
+        assert!(found, "{id}: no guard selected");
+        covered.push(format!(
+            "{id} -> {}",
+            guards.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    println!("ledger rows covered: {} (skipped {skipped})", covered.len());
+    for row in &covered {
+        println!("  {row}");
+    }
+    assert!(
+        covered.len() >= 6,
+        "only {} ledger rows were covered: {covered:?}",
+        covered.len()
+    );
+}
+
+/// Hidden stage ids named by the ledger's guard column.
+fn guard_stages(tests: &str) -> BTreeSet<String> {
+    let mut guards = BTreeSet::new();
+    for (script, stage) in [
+        (
+            "scripts/settings-interaction-matrix.sh",
+            "script.settings-matrix",
+        ),
+        ("scripts/vsession-settings-seam.sh", "script.settings-seam"),
+        (
+            "scripts/vsession-settings-clipping-repro.sh",
+            "script.settings-clipping",
+        ),
+        (
+            "scripts/vsession-hidden-consistency.sh",
+            "hidden.consistency",
+        ),
+        ("scripts/vsession-soak.sh", "soak.chained-10"),
+    ] {
+        if tests.contains(script) {
+            guards.insert(stage.to_owned());
+        }
+    }
+    // The matrix binary is built by settings-interaction-matrix.sh.
+    if tests.contains("settings_interaction_live") {
+        guards.insert("script.settings-matrix".to_owned());
+    }
+    // Only the hidden Gate script names its scenarios; do not read scenario words from prose.
+    if let Some(after_gate) = tests.split("vsession-mac-gate.sh").nth(1) {
+        let lower = after_gate.to_lowercase();
+        for (needle, stage) in [
+            ("reg-t155", "scenario.reg-t155.fixed"),
+            ("settings-scroll", "scenario.settings-scroll.fixed.1"),
+            ("shelf-hotkey", "scenario.shelf-hotkey.leak-canary.1"),
+            ("reg027", "scenario.reg027.fixed"),
+            ("reg076", "scenario.reg076.fixed"),
+            ("activation", "scenario.activation.fixed"),
+            ("hidden-flow", "scenario.hidden-flow.fixed"),
+            ("cold first hover", "scenario.reg157.cold-first-hover"),
+            (
+                "gear-click-right-after-wake",
+                "scenario.reg157.cold-first-hover",
+            ),
+            ("settings-size", "scenario.settings-size.fixed"),
+            (
+                "settings-close-focus",
+                "scenario.settings-close-focus.fixed",
+            ),
+            ("close focus", "scenario.settings-close-focus.fixed"),
+            ("menu-settings", "scenario.menu-settings.fixed"),
+        ] {
+            if lower.contains(needle) {
+                guards.insert(stage.to_owned());
+            }
+        }
+    }
+    guards
+}
+
+/// Source files named in a ledger row that the map can classify: product source or a test source
+/// a hidden stage builds.
+fn parseable_sources(root: &std::path::Path, workspace: &Workspace, text: &str) -> Vec<String> {
+    let mut sources = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find('`') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('`') else {
+            break;
+        };
+        let span = &after[..end];
+        let path = span
+            .split("::")
+            .next()
+            .unwrap_or(span)
+            .split('(')
+            .next()
+            .unwrap_or(span)
+            .trim();
+        if path.starts_with("crates/")
+            && path.ends_with(".rs")
+            && root.join(path).exists()
+            && (path.contains("/src/")
+                || matches!(classify(workspace, path), Disposition::Stages { .. }))
+        {
+            sources.push(path.to_owned());
+        }
+        rest = &after[end + 1..];
+    }
+    sources.sort();
+    sources.dedup();
+    sources
 }
 
 #[test]

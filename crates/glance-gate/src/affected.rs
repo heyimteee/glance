@@ -17,28 +17,19 @@ use serde_json::Value;
 use crate::plan::StageTable;
 use crate::stage::{Action, AppRole, Input, ScenarioExpectation, Stage, Tier};
 
-/// The semantic area of a source change. `AnyProduct` is the whole functional hidden tier.
+/// The semantic area of a source change. A source file with no known area is fail-safe and
+/// selects every hidden stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Area {
+    Settings,
     Notch,
-    SettingsFocus,
-    SettingsRouter,
-    SettingsLayout,
-    SettingsSeam,
-    Shelf,
-    AnyProduct,
 }
 
 impl Area {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Settings => "settings",
             Self::Notch => "notch",
-            Self::SettingsFocus => "settings-focus",
-            Self::SettingsRouter => "settings-router",
-            Self::SettingsLayout => "settings-layout",
-            Self::SettingsSeam => "settings-seam",
-            Self::Shelf => "shelf",
-            Self::AnyProduct => "any-product",
         }
     }
 }
@@ -387,8 +378,7 @@ pub fn select(table: &StageTable, workspace: &Workspace, paths: &[String]) -> Se
             Scope::Areas(areas) => {
                 is_direct
                     || (!is_tool_canary(stage)
-                        && (areas.contains(&Area::AnyProduct)
-                            || stage_areas(stage).iter().any(|area| areas.contains(area))))
+                        && stage_areas(stage).iter().any(|area| areas.contains(area)))
             }
             Scope::Stages(_) => is_direct,
         };
@@ -401,10 +391,8 @@ pub fn select(table: &StageTable, workspace: &Workspace, paths: &[String]) -> Se
                 Disposition::Everything { reason } => Some(format!("{}: {reason}", change.path)),
                 Disposition::Areas { areas: changed, .. } => {
                     let stage_areas = stage_areas(stage);
-                    (is_direct
-                        || changed.contains(&Area::AnyProduct)
-                        || changed.iter().any(|area| stage_areas.contains(area)))
-                    .then(|| format!("{}: {}", change.path, change.disposition.reason()))
+                    (is_direct || changed.iter().any(|area| stage_areas.contains(area)))
+                        .then(|| format!("{}: {}", change.path, change.disposition.reason()))
                 }
                 Disposition::Stages { stages, .. } => stages
                     .contains(&stage.id)
@@ -536,20 +524,6 @@ fn classify_crate_path(workspace: &Workspace, path: &str) -> Disposition {
             }
         };
     }
-    if krate.name == "glance-app" {
-        return match relative {
-            // The app wiring can change any product behavior, but it does not change the patched
-            // canary apps the tool canaries drive. `AnyProduct` selects every product check and
-            // no tool canary; `harness_socket.rs` speaks the harness protocol and selects all.
-            "src/main.rs" | "src/live_e2e.rs" => Disposition::Areas {
-                areas: [Area::AnyProduct].into_iter().collect(),
-                reason: "the app wiring or live harness changed".to_owned(),
-            },
-            _ => Disposition::Everything {
-                reason: "the app's harness or protocol code changed".to_owned(),
-            },
-        };
-    }
     match source_area(&krate.name, relative) {
         Some(area) => Disposition::Areas {
             areas: area,
@@ -566,40 +540,16 @@ fn classify_crate_path(workspace: &Workspace, path: &str) -> Disposition {
 /// `Everything`.
 fn source_area(crate_name: &str, relative: &str) -> Option<BTreeSet<Area>> {
     let areas: &[Area] = match (crate_name, relative) {
-        ("glance-ui", "src/notch_shell.rs") => &[Area::Notch],
-        ("glance-ui", "src/shelf.rs" | "src/hotkey.rs") => &[Area::Shelf],
-
-        ("glance-macos", "src/settings_window.rs") => &[Area::SettingsFocus, Area::SettingsSeam],
-        ("glance-macos", "src/settings_window/views.rs") => {
-            &[Area::SettingsRouter, Area::SettingsLayout]
+        ("glance-macos", "src/settings_window.rs") => &[Area::Settings],
+        ("glance-macos", relative) if relative.starts_with("src/settings_window/") => {
+            &[Area::Settings]
         }
-        ("glance-macos", "src/settings_window/geometry.rs") => {
-            &[Area::SettingsLayout, Area::SettingsSeam]
-        }
-        ("glance-macos", "src/settings_window/pages.rs") => {
-            &[Area::SettingsLayout, Area::SettingsSeam]
-        }
-        ("glance-macos", "src/settings_window/harness.rs") => &[Area::SettingsSeam],
         (
             "glance-macos",
-            "src/settings_window/theme.rs"
-            | "src/settings_window/gate.rs"
-            | "src/settings_window/ca_trace.rs"
-            | "src/settings_window/telemetry.rs",
-        ) => &[
-            Area::SettingsFocus,
-            Area::SettingsRouter,
-            Area::SettingsLayout,
-            Area::SettingsSeam,
-        ],
-
-        ("glance-macos", "src/window.rs" | "src/hover.rs" | "src/display.rs") => &[Area::Notch],
-        ("glance-macos", "src/focus.rs") => &[Area::Notch, Area::SettingsFocus],
-        (
-            "glance-macos",
-            "src/shelf.rs" | "src/pasteboard.rs" | "src/drop.rs" | "src/airdrop.rs"
-            | "src/quicklook.rs" | "src/trash.rs",
-        ) => &[Area::Shelf],
+            "src/hover.rs" | "src/shelf.rs" | "src/pasteboard.rs" | "src/drop.rs"
+            | "src/airdrop.rs" | "src/quicklook.rs" | "src/trash.rs",
+        ) => &[Area::Notch],
+        ("glance-ui", "src/notch_shell.rs" | "src/shelf.rs" | "src/hotkey.rs") => &[Area::Notch],
         _ => return None,
     };
     Some(areas.iter().copied().collect())
@@ -611,39 +561,28 @@ fn stage_areas(stage: &Stage) -> BTreeSet<Area> {
     let mut areas = BTreeSet::new();
     match &stage.action {
         Action::Scenario { scenario, .. } => match scenario.as_str() {
-            "hidden-flow" => {
-                areas.insert(Area::Notch);
-                areas.insert(Area::SettingsFocus);
-                areas.insert(Area::SettingsRouter);
-            }
-            "reg027" => {
-                areas.insert(Area::SettingsFocus);
-                areas.insert(Area::SettingsRouter);
-            }
-            "reg076" => {
-                areas.insert(Area::SettingsRouter);
-                areas.insert(Area::SettingsLayout);
-            }
-            "activation" | "reg-t155" | "settings-close-focus" => {
-                areas.insert(Area::SettingsFocus);
-            }
-            "menu-settings" => {
-                areas.insert(Area::SettingsRouter);
-            }
-            "settings-size" | "settings-scroll" => {
-                areas.insert(Area::SettingsLayout);
-            }
-            "gear-click-right-after-wake" | "gear-click-right-after-wake-negative" => {
+            // The flow starts at the notch and ends in Settings.
+            "hidden-flow" | "activation" | "menu-settings" | "preflight" => {
+                areas.insert(Area::Settings);
                 areas.insert(Area::Notch);
             }
-            "shelf-hotkey" => {
-                areas.insert(Area::Shelf);
+            "reg027"
+            | "reg076"
+            | "reg-t155"
+            | "settings-close-focus"
+            | "settings-size"
+            | "settings-scroll" => {
+                areas.insert(Area::Settings);
             }
-            "preflight" => {
-                areas.insert(Area::AnyProduct);
+            "gear-click-right-after-wake"
+            | "gear-click-right-after-wake-negative"
+            | "shelf-hotkey" => {
+                areas.insert(Area::Notch);
             }
+            // A new scenario belongs to both areas; it must never be skipped silently.
             _ => {
-                areas.insert(Area::AnyProduct);
+                areas.insert(Area::Settings);
+                areas.insert(Area::Notch);
             }
         },
         Action::Command { .. } | Action::Check { .. } => match stage.id.as_str() {
@@ -651,10 +590,12 @@ fn stage_areas(stage: &Stage) -> BTreeSet<Area> {
                 areas.insert(Area::Notch);
             }
             id if id.starts_with("script.settings-") => {
-                areas.insert(Area::SettingsSeam);
+                areas.insert(Area::Settings);
             }
+            // Soak, probe, deferred and any new command/check belong to both.
             _ => {
-                areas.insert(Area::AnyProduct);
+                areas.insert(Area::Settings);
+                areas.insert(Area::Notch);
             }
         },
     }

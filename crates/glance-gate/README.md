@@ -50,8 +50,21 @@ not-run counts and exit `3`.
 
 The plan (`src/affected.rs`) is fail-safe. Facts come from
 `cargo metadata --no-deps`: a crate is a product crate when `glance-app` reaches it through
-normal dependencies. A small typed table maps files inside the product crates to stage groups
-(notch, Settings focus/router/layout/seam, Shelf). The following select **every** hidden stage:
+normal dependencies. Two typed areas divide the product source:
+
+- **Settings**: `crates/glance-macos/src/settings_window.rs` and everything under
+  `src/settings_window/`; selects every stage that opens or inspects Settings (hidden-flow,
+  REG-027, REG-076, activation, REG-T155, close focus, menu, size, scroll, seam, clipping,
+  matrix, preflight).
+- **Notch**: `crates/glance-ui/src/{notch_shell,shelf,hotkey}.rs` and
+  `crates/glance-macos/src/{hover,shelf,pasteboard,drop,airdrop,quicklook,trash}.rs`; selects
+  hidden-flow, REG-157 cold/negative, hidden.consistency, every product-app shelf-hotkey stage,
+  preflight, activation and menu.
+
+Everything else is fail-safe and selects **every** hidden stage: `main.rs`, `live_e2e.rs`,
+`window.rs`, `display.rs`, `focus.rs` and every other file. A stage with no known area belongs to
+both areas, so a new scenario is never skipped silently; canary-only tool tests stay with
+Everything. The following also select **every** hidden stage:
 
 - an unknown path or an unknown crate under `crates/`;
 - `Cargo.toml` (any), `Cargo.lock`, `release.toml`, `build.rs`, `.cargo/`, `rust-toolchain*`;
@@ -67,7 +80,9 @@ not run, so a green quick is never read as their pass.
 
 `tests/affected.rs` enforces that every source file under `crates/` is mapped, falls to
 everything, or is a test/doc file with a reason; that every hidden stage is reachable; and that
-known regression fix files select their guard. `tests/replay.rs` (ignored evidence tool) replays
+known regression fix files select their guard; the ledger-derived test currently covers 21 rows
+whose guard names a hidden stage and whose row names a parseable source file. `tests/replay.rs`
+(ignored evidence tool) replays
 the last sixty `main` commits:
 
 ```sh
@@ -91,28 +106,28 @@ is a deferred entry in the stage table (`script.quick-build-refusal`), to be app
 The default now runs the whole affected set, so a Settings edit is not a 9 to 14 s command yet.
 From the catalog costs, the six edited areas are:
 
-| edit | affected | serial | 4-lane lower bound | longest stage |
-|---|---:|---:|---:|---:|
-| `settings_window.rs` | 8 | 234 s | 120 s | 120 s (`script.settings-matrix`) |
-| `settings_window/geometry.rs` | 8 | 234 s | 120 s | 120 s |
-| `settings_window/views.rs` | 8 | 39 s | 9.8 s | 6 s |
-| `notch_shell.rs` | 6 | 46 s | 20 s | 20 s (`hidden.consistency`) |
-| `window.rs` | 6 | 46 s | 20 s | 20 s |
-| `hover.rs` | 6 | 46 s | 20 s | 20 s |
+| edit | affected | serial | sum/4 | 4-lane lower bound | longest stage |
+|---|---:|---:|---:|---:|---:|
+| `settings_window.rs` | 16 | 267 s | 66.8 s | 120 s | 120 s (`script.settings-matrix`) |
+| `settings_window/geometry.rs` | 16 | 267 s | 66.8 s | 120 s | 120 s |
+| `settings_window/views.rs` | 16 | 267 s | 66.8 s | 120 s | 120 s |
+| `notch_shell.rs` | 19 | 104 s | 26.0 s | 26 s | 20 s (`hidden.consistency`) |
+| `window.rs` (now everything) | 36 | 381 s | 95.2 s | 120 s | 120 s |
+| `hover.rs` | 19 | 104 s | 26.0 s | 26 s | 20 s |
 
 The 4-lane lower bound is `max(longest stage, total/4)`: a single long stage cannot be split.
 The target therefore depends on #166 (parallel lanes) **and** #167 (shorter scenarios/scripts):
-`views.rs` is close at 9.8 s, the notch edits are capped by the 20 s consistency script and the
-Settings window/geometry edits by the 120 s matrix. `--first` is the current short path, not a
+every Settings edit is capped by the 120 s matrix, the notch edits by the 20 s consistency
+script, and `window.rs` now selects everything. `--first` is the current short path, not a
 pass.
 
 ### Measured on Linux (2026-12-08)
 
 | What | Result |
 |---|---|
-| `quick --dry-run` (git + cargo metadata + map), 12 runs | 53.4 to 57.0 ms, median 54.7 ms |
+| `quick --dry-run` (git + cargo metadata + map), 12 runs | 53.1 to 56.6 ms, median 53.9 ms |
 | `cargo metadata --no-deps --offline` alone | median 39.9 ms |
-| the pure map, 1000 selections | 72.9 µs each |
+| the pure map, 1000 selections | 96.0 µs each |
 | one-line edit, `cargo build --profile quick-app`, cross `aarch64-apple-darwin` | UI 0.47 s, app 0.91 s, macOS 0.79 s (median) |
 | the same with `dev` | UI 0.47 s, app 0.92 s, macOS 0.80 s |
 | the same with `release` | UI 2.67 s, app 89.0 s, macOS 9.72 s |

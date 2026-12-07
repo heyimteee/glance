@@ -448,8 +448,10 @@ fn first_runs_one_check_and_reports_its_own_outcome_never_a_pass() {
         .iter()
         .map(|planned| planned.stage.id.clone())
         .collect();
-    assert_eq!(run_ids, vec!["scenario.reg076.fixed".to_owned()]);
-    assert!(quick.affected >= 8, "affected={}", quick.affected);
+    let run_count = run_ids.len();
+    assert!(run_count >= 1, "{run_ids:?}");
+    assert!(run_count < quick.affected, "{run_count}/{}", quick.affected);
+    assert!(quick.affected >= 14, "affected={}", quick.affected);
     assert!(
         quick
             .not_run
@@ -470,19 +472,21 @@ fn first_runs_one_check_and_reports_its_own_outcome_never_a_pass() {
         matches!(
             report.outcome,
             QuickOutcome::FirstChecksOk {
-                run: 1,
+                run,
                 affected,
                 not_run
-            } if affected == quick.affected && not_run == quick.affected - 1
+            } if run == run_count
+                && affected == quick.affected
+                && not_run == quick.affected - run_count
         ),
         "{:?}",
         report.outcome
     );
     assert!(
         report.outcome.summary().starts_with(&format!(
-            "FIRST CHECKS OK: 1 of {} affected checks run, {} not run",
+            "FIRST CHECKS OK: {run_count} of {} affected checks run, {} not run",
             quick.affected,
-            quick.affected - 1
+            quick.affected - run_count
         )),
         "{}",
         report.outcome.summary()
