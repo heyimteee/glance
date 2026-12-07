@@ -881,6 +881,9 @@ fn print_report(report: &Report, journal_path: &std::path::Path) {
     for stage in &report.stages {
         let status = match &stage.status {
             StageOutcome::Pass => match &stage.stored {
+                Some(proof) if proof.recorded_unix_ms == 0 => {
+                    format!("pass(kept: run {})", proof.run_id)
+                }
                 Some(proof) => format!(
                     "pass(stored: run {} at {} ms)",
                     proof.run_id, proof.recorded_unix_ms

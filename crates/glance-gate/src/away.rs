@@ -2041,10 +2041,14 @@ fn finish_away(
     for stage in &report.stages {
         if let Some(proof) = &stage.stored {
             kept.push(stage.stage_id.clone());
-            notes.push(format!(
-                "kept {} from run {} ({} ms into that run)",
-                stage.stage_id, proof.run_id, proof.recorded_unix_ms
-            ));
+            if proof.recorded_unix_ms == 0 {
+                notes.push(format!("kept {} from run {}", stage.stage_id, proof.run_id));
+            } else {
+                notes.push(format!(
+                    "kept {} from run {} ({} ms into that run)",
+                    stage.stage_id, proof.run_id, proof.recorded_unix_ms
+                ));
+            }
         }
     }
     if !kept.is_empty() {
