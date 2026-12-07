@@ -1,6 +1,6 @@
 # ADR 0013 — Parallel hidden lanes: typed resources, session slots and one guard sampler
 
-- Status: Accepted for the Gate runner (#166); the tool-side session slots are a planned follow-up
+- Status: Proposed. The runner side (#166) is built and off by default; the tool-side session slots are a planned follow-up
 - Date: 2026-12-08
 - Ticket: #166 (spec #157)
 - Related: [ADR 0003](0003-focus-safety.md), [ADR 0005](0005-virtual-input-session.md),
