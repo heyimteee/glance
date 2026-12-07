@@ -1,0 +1,195 @@
+//! The typed journal: JSON Lines, one record per line, schema-versioned, flushed as stages
+//! finish. #160 (stored verdicts) and #161 (resume) build on this shape; this ticket does not
+//! store or resume.
+
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::executor::{ExitStatus, Priority, ProcessHandle};
+use crate::plan::{DeferredStage, Host};
+use crate::preflight::PreflightResult;
+use crate::stage::{InputValue, Tier};
+use crate::verdict::{StageOutcome, Verdict};
+
+/// The journal schema. A reader refuses a version it does not know.
+pub const JOURNAL_SCHEMA_VERSION: u32 = 1;
+
+/// One typed scenario check, copied from the typed scenario output rather than a log line.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckObservation {
+    pub id: String,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<serde_json::Value>,
+}
+
+/// The host facts recorded with a run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalHost {
+    pub os: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub macos_build: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
+    pub harness_protocol: u32,
+    pub ceilings_digest: String,
+}
+
+impl JournalHost {
+    pub fn from_host(host: &Host) -> Self {
+        Self {
+            os: host.os.as_str().to_owned(),
+            macos_build: host.macos_build.clone(),
+            display: host.display.clone(),
+            harness_protocol: host.harness_protocol,
+            ceilings_digest: host.ceilings_digest.clone(),
+        }
+    }
+}
+
+/// One journal record. `schema` is repeated on every line so a reader never guesses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum JournalEvent {
+    RunStarted {
+        schema: u32,
+        run_id: String,
+        mode: String,
+        host: JournalHost,
+        stage_ids: Vec<String>,
+        preflight_ids: Vec<String>,
+        deferred: Vec<DeferredStage>,
+        time_ms: u64,
+    },
+    PreflightFinished {
+        schema: u32,
+        run_id: String,
+        id: String,
+        description: String,
+        result: PreflightResult,
+        verdict: Verdict,
+        time_ms: u64,
+    },
+    StageStarted {
+        schema: u32,
+        run_id: String,
+        stage_id: String,
+        sequence: u32,
+        tier: Tier,
+        priority: Priority,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        process: Option<ProcessHandle>,
+        time_ms: u64,
+    },
+    StageFinished {
+        schema: u32,
+        run_id: String,
+        stage_id: String,
+        sequence: u32,
+        tier: Tier,
+        repeats: u32,
+        inputs: Vec<InputValue>,
+        outcome: StageOutcome,
+        duration_ms: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exit: Option<ExitStatus>,
+        checks: Vec<CheckObservation>,
+        real_input: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cleanup: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+        time_ms: u64,
+    },
+    RunFinished {
+        schema: u32,
+        run_id: String,
+        verdict: Verdict,
+        exit_code: i32,
+        duration_ms: u64,
+        time_ms: u64,
+    },
+}
+
+impl JournalEvent {
+    pub fn schema(&self) -> u32 {
+        match self {
+            Self::RunStarted { schema, .. }
+            | Self::PreflightFinished { schema, .. }
+            | Self::StageStarted { schema, .. }
+            | Self::StageFinished { schema, .. }
+            | Self::RunFinished { schema, .. } => *schema,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalError {
+    pub message: String,
+}
+
+impl JournalError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for JournalError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for JournalError {}
+
+/// The journal seam.
+pub trait Journal {
+    fn record(&mut self, event: JournalEvent) -> Result<(), JournalError>;
+}
+
+/// Append-only JSON Lines. Every record is flushed before the runner starts the next stage.
+pub struct FileJournal {
+    writer: BufWriter<File>,
+}
+
+impl FileJournal {
+    pub fn create(path: &Path) -> Result<Self, JournalError> {
+        let file = File::create(path).map_err(|error| {
+            JournalError::new(format!("create journal {}: {error}", path.display()))
+        })?;
+        Ok(Self {
+            writer: BufWriter::new(file),
+        })
+    }
+}
+
+impl Journal for FileJournal {
+    fn record(&mut self, event: JournalEvent) -> Result<(), JournalError> {
+        serde_json::to_writer(&mut self.writer, &event)
+            .map_err(|error| JournalError::new(format!("serialise journal: {error}")))?;
+        self.writer
+            .write_all(b"\n")
+            .map_err(|error| JournalError::new(format!("write journal: {error}")))?;
+        self.writer
+            .flush()
+            .map_err(|error| JournalError::new(format!("flush journal: {error}")))
+    }
+}
+
+/// An in-memory journal for tests and for a dry inspection of the event stream.
+#[derive(Default)]
+pub struct VecJournal {
+    pub events: Vec<JournalEvent>,
+}
+
+impl Journal for VecJournal {
+    fn record(&mut self, event: JournalEvent) -> Result<(), JournalError> {
+        self.events.push(event);
+        Ok(())
+    }
+}

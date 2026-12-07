@@ -5,6 +5,7 @@ members = [
     "crates/glance-ui",
     "crates/glance-app",
     "crates/glance-e2e",
+    "crates/glance-gate",
 ]
 resolver = "3"
 

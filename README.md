@@ -146,11 +146,11 @@ release history below and in [CHANGELOG.md](./CHANGELOG.md).
 
 ## Architecture
 
-Glance is a five-crate Rust workspace: `glance-core` (domain), `glance-macos` (macOS adapters
+Glance is a six-crate Rust workspace: `glance-core` (domain), `glance-macos` (macOS adapters
 and native windows), `glance-ui` (Rune views), `glance-app` (accessory entrypoint and
-verification runner) and the dev-only `glance-e2e` parity seam. The crate table, dependency
-direction, Rune pin and release profile live in [docs/architecture.md](./docs/architecture.md);
-`Cargo.toml` is the crate-list authority.
+verification runner), the dev-only `glance-e2e` parity seam and the dev-only `glance-gate` Gate
+runner. The crate table, dependency direction, Rune pin and release profile live in
+[docs/architecture.md](./docs/architecture.md); `Cargo.toml` is the crate-list authority.
 
 ### Three-Tier Lifecycle Flow
 
