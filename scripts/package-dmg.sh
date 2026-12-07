@@ -7,7 +7,7 @@ set -euo pipefail
 # verifies integrity + mounted code signature, and copies to ~/Downloads/.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="1.3.4"
+VERSION="1.3.5"
 APP_NAME="Glance"
 VOL_NAME="${APP_NAME} ${VERSION}"
 DIST_DIR="${ROOT_DIR}/dist"
