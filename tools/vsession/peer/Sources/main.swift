@@ -64,6 +64,7 @@ func discordFrames() -> [CGRect] {
 
 final class PeerDelegate: NSObject, NSApplicationDelegate {
     var window: NSWindow?
+    var keyMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let screen = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1800, height: 1169)
@@ -118,7 +119,7 @@ final class PeerDelegate: NSObject, NSApplicationDelegate {
         if !peerHidden {
             NSApp.activate(ignoringOtherApps: true)
         }
-        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             keyCount += 1
             writeKeyState()
             return event
