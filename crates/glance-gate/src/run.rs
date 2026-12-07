@@ -75,7 +75,7 @@ pub struct Report {
 /// How a run treats stored verdicts. The default is today's behaviour: every stage runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StoredPolicy {
-    /// No explicit option: the store is neither read nor written.
+    /// No explicit option: passes are neither read nor recorded.
     #[default]
     Off,
     /// The user asked for stored verdicts: read, record and invalidate.
@@ -93,8 +93,8 @@ impl StoredPolicy {
         matches!(self, Self::On)
     }
 
-    /// Off leaves the store untouched; every other policy records passes and invalidates them.
-    pub fn touches_store(self) -> bool {
+    /// Off records nothing. A failure removes an older pass under every policy.
+    pub fn records(self) -> bool {
         !matches!(self, Self::Off)
     }
 }
@@ -550,7 +550,20 @@ pub fn run_with(
             record_stage(&mut report, journal, clock, &result);
             break;
         }
-        if let Some(key) = &key {
+        // Files can change while a stage runs. A pass belongs to a key only when the inputs are
+        // the same before and after; otherwise neither the store nor a resume may reuse it.
+        if let Some(before) = &key {
+            executor.forget_inputs();
+            let after = executor
+                .resolve(&stage.inputs, &command.env)
+                .ok()
+                .and_then(|inputs| stage_key(stage, &inputs).ok());
+            if after.as_ref() != Some(before) {
+                result.key = None;
+                result.unstorable = Some("an input changed while the stage ran".to_owned());
+            }
+        }
+        if let Some(key) = key.as_ref().filter(|_| result.key.is_some()) {
             record_pass(&mut options, plan, stage, key, &inputs, clock, &mut result);
         }
         record_stage(&mut report, journal, clock, &result);
@@ -576,12 +589,10 @@ fn cleanup_failed_stage(
     });
 }
 
-/// A stage that ran and did not pass invalidates any stored pass for its key. The removal error
+/// A stage that ran and did not pass invalidates any stored pass for its key, whatever the
+/// policy: a known failure must not leave an older pass behind. The removal error
 /// is reported on the stage, never turned into a pass.
 fn discard_stored(options: &mut RunOptions<'_>, key: Option<&StageKey>, note: &mut Option<String>) {
-    if !options.policy.touches_store() {
-        return;
-    }
     let (Some(key), Some(store)) = (key, options.stored.as_deref_mut()) else {
         return;
     };
@@ -601,7 +612,7 @@ fn record_pass(
     clock: &mut dyn Clock,
     result: &mut StageResult,
 ) {
-    if !options.policy.touches_store() {
+    if !options.policy.records() {
         return;
     }
     let Some(store) = options.stored.as_deref_mut() else {

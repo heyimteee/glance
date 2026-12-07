@@ -527,3 +527,16 @@ fn a_canary_key_has_no_product_app_and_a_negative_control_keeps_it() {
     assert_ne!(negative_key, changed_key);
     assert_ne!(canary_key, negative_key);
 }
+
+#[test]
+fn a_failure_removes_the_stored_pass_even_when_stored_verdicts_are_off() {
+    let stage = simple_stage();
+    let pass = stored_pass(&stage, "proving-run");
+    let key = pass.key.clone();
+    let mut store = MemoryStore::default().with_pass(pass);
+    let mut executor = FakeExecutor::default().with_execution(FakeExecution::fail(7));
+    let report = one_stage_run(stage, &mut executor, &mut store, StoredPolicy::Off);
+    assert_ne!(report.verdict, Verdict::pass());
+    assert!(store.lookups.is_empty());
+    assert_eq!(store.removed, vec![key]);
+}

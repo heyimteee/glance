@@ -480,6 +480,11 @@ impl Executor for ProcessExecutor {
         Ok(resolved)
     }
 
+    fn forget_inputs(&mut self) {
+        self.digests.clear();
+        self.source_tree = None;
+    }
+
     fn start(
         &mut self,
         command: &crate::stage::CommandSpec,

@@ -328,11 +328,7 @@ fn run_command(args: &[String]) -> Result<i32, String> {
     #[cfg(not(target_os = "macos"))]
     let mut guard = unreachable_guard();
     let run_options = RunOptions {
-        stored: if policy.touches_store() {
-            Some(&mut store)
-        } else {
-            None
-        },
+        stored: Some(&mut store),
         policy,
     };
     let report = run_with(

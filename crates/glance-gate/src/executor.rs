@@ -144,6 +144,9 @@ pub trait Executor {
         declared_env: &BTreeMap<String, String>,
     ) -> Result<Vec<ResolvedInput>, ExecutorError>;
 
+    /// Forget cached file fingerprints, so the next `resolve` reads the files again.
+    fn forget_inputs(&mut self) {}
+
     /// Start a stage process. `priority` is the runner's call, not the stage's.
     fn start(
         &mut self,

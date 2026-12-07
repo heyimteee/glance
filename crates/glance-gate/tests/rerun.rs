@@ -209,3 +209,37 @@ fn a_toolchain_change_forces_a_run() {
     let _removed = fs::remove_dir_all(&store_dir);
     let _removed = fs::remove_file(&marker);
 }
+
+#[test]
+fn an_edit_while_the_stage_runs_leaves_no_stored_pass_and_no_key() {
+    let root = git_repo("mid-run");
+    let store_dir = temp_dir("mid-run-store");
+    let mut store = VerdictStore::new(&store_dir);
+    let tracked = root.join("tracked.txt");
+    let mut stage = stage("mid-run", vec![Input::SourceTree], Path::new("/dev/null"));
+    stage.action = Action::Command {
+        command: shell(format!("printf two > '{}'", tracked.to_string_lossy())),
+    };
+    let plan = plan_for(&root, stage, "mid-run");
+    let mut executor =
+        ProcessExecutor::with_parent_environment(plan.host.clone(), parent_env(None));
+    let report = run_with(
+        &plan,
+        &mut executor,
+        &mut SystemClock::new(),
+        &mut ScriptedGuard::healthy(),
+        &mut RecordingJournal::default(),
+        RunOptions {
+            stored: Some(&mut store),
+            policy: StoredPolicy::On,
+        },
+    );
+    assert_eq!(report.verdict, Verdict::pass());
+    assert!(!report.stages[0].recorded);
+    assert_eq!(report.stages[0].key, None, "a resume must not reuse it");
+    assert!(
+        !store_dir.exists(),
+        "nothing may be filed under the old tree"
+    );
+    fs::remove_dir_all(&root).expect("clean up");
+}
