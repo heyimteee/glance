@@ -764,6 +764,13 @@ fn rehearse_command(args: &[String]) -> Result<i32, String> {
 
 fn run_command(args: &[String]) -> Result<i32, String> {
     let options = Options::parse(args)?;
+    if options.mode == Mode::Away && (options.stored || options.fresh || options.store.is_some()) {
+        return Err(
+            "run --mode away proves every stage; --stored-verdicts/--fresh/--store are for \
+             hidden runs, and --resume is the only reused evidence in away mode"
+                .to_owned(),
+        );
+    }
     let host = options.host();
     if host.os != HostOs::MacOs {
         eprintln!(
