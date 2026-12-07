@@ -1,0 +1,345 @@
+{
+  "schema": 1,
+  "source": "scripts/vsession-mac-gate.sh, scripts/vsession-soak.sh and the hidden memory stage of scripts/verify-release-gate.sh on 2026-12-08",
+  "preflight": [
+    "preflight.env.visible",
+    "preflight.env.matrix-fixture",
+    "preflight.current-session",
+    "preflight.user-paths",
+    "preflight.app.production-path",
+    "preflight.app.exists",
+    "preflight.canary.reg027",
+    "preflight.canary.reg076",
+    "preflight.canary.activation",
+    "preflight.app.bundle-id",
+    "preflight.build.dylib",
+    "preflight.build.dylib-tests",
+    "preflight.build.ctl",
+    "preflight.build.scenario",
+    "preflight.focusprobe.start"
+  ],
+  "stages": [
+    {
+      "id": "hidden.consistency",
+      "kind": "script",
+      "target": "scripts/vsession-hidden-consistency.sh",
+      "repeats": 1
+    },
+    {
+      "id": "probe.focus.end",
+      "kind": "script",
+      "target": "focusprobe",
+      "repeats": 1
+    },
+    {
+      "id": "release-gate.hidden-memory",
+      "kind": "script",
+      "target": "scripts/verify-release-gate.sh",
+      "repeats": 1,
+      "evidence_only": true
+    },
+    {
+      "id": "scenario.activation.canary",
+      "kind": "scenario",
+      "scenario": "activation",
+      "app": "canary_activation",
+      "id_arg": "gate-act-canary",
+      "expect_fail": ["settings_activation_grants_active", "settings_becomes_key"],
+      "activation_debug": true
+    },
+    {
+      "id": "scenario.activation.fixed",
+      "kind": "scenario",
+      "scenario": "activation",
+      "app": "fixed",
+      "id_arg": "gate-act-fixed",
+      "expect_fail": [],
+      "activation_debug": true
+    },
+    {
+      "id": "scenario.hidden-flow.fixed",
+      "kind": "scenario",
+      "scenario": "hidden-flow",
+      "app": "fixed",
+      "id_arg": "gate-hidden-flow",
+      "expect_fail": [],
+      "activation_debug": true
+    },
+    {
+      "id": "scenario.menu-settings.fixed",
+      "kind": "scenario",
+      "scenario": "menu-settings",
+      "app": "fixed",
+      "id_arg": "gate-menu",
+      "expect_fail": [],
+      "activation_debug": true
+    },
+    {
+      "id": "scenario.preflight.fixed",
+      "kind": "scenario",
+      "scenario": "preflight",
+      "app": "fixed",
+      "id_arg": "gate-preflight",
+      "expect_fail": [],
+      "activation_debug": true
+    },
+    {
+      "id": "scenario.reg027.canary",
+      "kind": "scenario",
+      "scenario": "reg027",
+      "app": "canary027",
+      "id_arg": "gate-reg027-canary",
+      "expect_fail": ["hover_opens_with_settings_behind_another_app"],
+      "activation_debug": true
+    },
+    {
+      "id": "scenario.reg027.fixed",
+      "kind": "scenario",
+      "scenario": "reg027",
+      "app": "fixed",
+      "id_arg": "gate-reg027-fixed",
+      "expect_fail": [],
+      "activation_debug": true
+    },
+    {
+      "id": "scenario.reg076.canary",
+      "kind": "scenario",
+      "scenario": "reg076",
+      "app": "pre076",
+      "id_arg": "gate-reg076-canary",
+      "expect_fail": ["routed_click_changes_toggle"],
+      "activation_debug": true
+    },
+    {
+      "id": "scenario.reg076.fixed",
+      "kind": "scenario",
+      "scenario": "reg076",
+      "app": "fixed",
+      "id_arg": "gate-reg076-fixed",
+      "expect_fail": [],
+      "activation_debug": true
+    },
+    {
+      "id": "scenario.reg157.cold-first-hover",
+      "kind": "scenario",
+      "scenario": "gear-click-right-after-wake",
+      "app": "fixed",
+      "id_arg": "gate-reg157-cold-first-hover",
+      "expect_fail": [],
+      "activation_debug": true
+    },
+    {
+      "id": "scenario.reg157.negative.1",
+      "kind": "scenario",
+      "scenario": "gear-click-right-after-wake-negative",
+      "app": "fixed",
+      "id_arg": "gate-reg157-negative-1",
+      "expect_fail": ["occlusion_override_on_regions_expanded", "occlusion_override_on_gear_opens"],
+      "activation_debug": true,
+      "app_env": {"GLANCE_VOCCLUSION": "0"}
+    },
+    {
+      "id": "scenario.reg157.negative.2",
+      "kind": "scenario",
+      "scenario": "gear-click-right-after-wake-negative",
+      "app": "fixed",
+      "id_arg": "gate-reg157-negative-2",
+      "expect_fail": ["occlusion_override_on_regions_expanded", "occlusion_override_on_gear_opens"],
+      "activation_debug": true,
+      "app_env": {"GLANCE_VOCCLUSION": "0"}
+    },
+    {
+      "id": "scenario.reg157.negative.3",
+      "kind": "scenario",
+      "scenario": "gear-click-right-after-wake-negative",
+      "app": "fixed",
+      "id_arg": "gate-reg157-negative-3",
+      "expect_fail": ["occlusion_override_on_regions_expanded", "occlusion_override_on_gear_opens"],
+      "activation_debug": true,
+      "app_env": {"GLANCE_VOCCLUSION": "0"}
+    },
+    {
+      "id": "scenario.settings-close-focus.fixed",
+      "kind": "scenario",
+      "scenario": "settings-close-focus",
+      "app": "fixed",
+      "id_arg": "gate-settings-close-focus",
+      "expect_fail": [],
+      "activation_debug": false
+    },
+    {
+      "id": "scenario.settings-scroll.canary.1",
+      "kind": "scenario",
+      "scenario": "settings-scroll",
+      "app": "pre076",
+      "id_arg": "gate-scroll-canary-1",
+      "expect_fail": ["page_scroll_moves_page"],
+      "activation_debug": true
+    },
+    {
+      "id": "scenario.settings-scroll.canary.2",
+      "kind": "scenario",
+      "scenario": "settings-scroll",
+      "app": "pre076",
+      "id_arg": "gate-scroll-canary-2",
+      "expect_fail": ["page_scroll_moves_page"],
+      "activation_debug": true
+    },
+    {
+      "id": "scenario.settings-scroll.canary.3",
+      "kind": "scenario",
+      "scenario": "settings-scroll",
+      "app": "pre076",
+      "id_arg": "gate-scroll-canary-3",
+      "expect_fail": ["page_scroll_moves_page"],
+      "activation_debug": true
+    },
+    {
+      "id": "scenario.settings-scroll.fixed.1",
+      "kind": "scenario",
+      "scenario": "settings-scroll",
+      "app": "fixed",
+      "id_arg": "gate-scroll-fixed-1",
+      "expect_fail": [],
+      "activation_debug": true
+    },
+    {
+      "id": "scenario.settings-scroll.fixed.2",
+      "kind": "scenario",
+      "scenario": "settings-scroll",
+      "app": "fixed",
+      "id_arg": "gate-scroll-fixed-2",
+      "expect_fail": [],
+      "activation_debug": true
+    },
+    {
+      "id": "scenario.settings-scroll.fixed.3",
+      "kind": "scenario",
+      "scenario": "settings-scroll",
+      "app": "fixed",
+      "id_arg": "gate-scroll-fixed-3",
+      "expect_fail": [],
+      "activation_debug": true
+    },
+    {
+      "id": "scenario.settings-size.fixed",
+      "kind": "scenario",
+      "scenario": "settings-size",
+      "app": "fixed",
+      "id_arg": "gate-settings-size",
+      "expect_fail": [],
+      "activation_debug": true
+    },
+    {
+      "id": "scenario.shelf-hotkey.fixed.1",
+      "kind": "scenario",
+      "scenario": "shelf-hotkey",
+      "app": "fixed",
+      "id_arg": "gate-hotkey-fixed-1",
+      "expect_fail": [],
+      "activation_debug": true
+    },
+    {
+      "id": "scenario.shelf-hotkey.fixed.2",
+      "kind": "scenario",
+      "scenario": "shelf-hotkey",
+      "app": "fixed",
+      "id_arg": "gate-hotkey-fixed-2",
+      "expect_fail": [],
+      "activation_debug": true
+    },
+    {
+      "id": "scenario.shelf-hotkey.fixed.3",
+      "kind": "scenario",
+      "scenario": "shelf-hotkey",
+      "app": "fixed",
+      "id_arg": "gate-hotkey-fixed-3",
+      "expect_fail": [],
+      "activation_debug": true
+    },
+    {
+      "id": "scenario.shelf-hotkey.leak-canary.1",
+      "kind": "scenario",
+      "scenario": "shelf-hotkey",
+      "app": "fixed",
+      "id_arg": "gate-hotkey-leak-1",
+      "expect_fail": ["hotkey_released_after_reset"],
+      "activation_debug": true,
+      "app_env": {"GLANCE_VHOTKEYLEAK": "1"}
+    },
+    {
+      "id": "scenario.shelf-hotkey.leak-canary.2",
+      "kind": "scenario",
+      "scenario": "shelf-hotkey",
+      "app": "fixed",
+      "id_arg": "gate-hotkey-leak-2",
+      "expect_fail": ["hotkey_released_after_reset"],
+      "activation_debug": true,
+      "app_env": {"GLANCE_VHOTKEYLEAK": "1"}
+    },
+    {
+      "id": "scenario.shelf-hotkey.leak-canary.3",
+      "kind": "scenario",
+      "scenario": "shelf-hotkey",
+      "app": "fixed",
+      "id_arg": "gate-hotkey-leak-3",
+      "expect_fail": ["hotkey_released_after_reset"],
+      "activation_debug": true,
+      "app_env": {"GLANCE_VHOTKEYLEAK": "1"}
+    },
+    {
+      "id": "scenario.shelf-hotkey.off-canary.1",
+      "kind": "scenario",
+      "scenario": "shelf-hotkey",
+      "app": "fixed",
+      "id_arg": "gate-hotkey-off-1",
+      "expect_fail": ["hotkey_registered_when_expanded", "shelf_cmd_v_stages_private_item"],
+      "activation_debug": true,
+      "app_env": {"GLANCE_VHOTKEY": "0"}
+    },
+    {
+      "id": "scenario.shelf-hotkey.off-canary.2",
+      "kind": "scenario",
+      "scenario": "shelf-hotkey",
+      "app": "fixed",
+      "id_arg": "gate-hotkey-off-2",
+      "expect_fail": ["hotkey_registered_when_expanded", "shelf_cmd_v_stages_private_item"],
+      "activation_debug": true,
+      "app_env": {"GLANCE_VHOTKEY": "0"}
+    },
+    {
+      "id": "scenario.shelf-hotkey.off-canary.3",
+      "kind": "scenario",
+      "scenario": "shelf-hotkey",
+      "app": "fixed",
+      "id_arg": "gate-hotkey-off-3",
+      "expect_fail": ["hotkey_registered_when_expanded", "shelf_cmd_v_stages_private_item"],
+      "activation_debug": true,
+      "app_env": {"GLANCE_VHOTKEY": "0"}
+    },
+    {
+      "id": "script.settings-clipping",
+      "kind": "script",
+      "target": "scripts/vsession-settings-clipping-repro.sh",
+      "repeats": 1
+    },
+    {
+      "id": "script.settings-matrix",
+      "kind": "script",
+      "target": "scripts/settings-interaction-matrix.sh",
+      "repeats": 1
+    },
+    {
+      "id": "script.settings-seam",
+      "kind": "script",
+      "target": "scripts/vsession-settings-seam.sh",
+      "repeats": 1
+    },
+    {
+      "id": "soak.chained-10",
+      "kind": "script",
+      "target": "scripts/vsession-soak.sh",
+      "repeats": 10
+    }
+  ]
+}
