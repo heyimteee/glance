@@ -1,11 +1,11 @@
 use glance_core::machine::NotchPhase;
 use glance_core::telemetry::{
     BudgetHealth, CURRENT_FOOTPRINT_LABEL, GATE_SETTLE_TOLERANCE_MB, GAUGE_ARTWORK_RGBA,
-    GAUGE_SHELF_THUMBNAILS, LIFETIME_PEAK_LABEL, MemoryTelemetry, PeakSample, ReleaseGateMetrics,
-    SettleSample, StagePeak, StageSettlement, V1MemoryCeilings, artwork_rgba_bytes,
-    format_compact_bytes, format_mb, parse_gate_fast_churn_line, parse_gate_peak_line,
-    parse_gate_startup_peak_line, set_artwork_rgba_bytes, set_shelf_thumbnail_bytes,
-    shelf_thumbnail_bytes,
+    GAUGE_SHELF_THUMBNAILS, GateMode, LIFETIME_PEAK_LABEL, MemoryTelemetry, PeakSample,
+    ReleaseGateMetrics, SettleSample, StagePeak, StageSettlement, V1MemoryCeilings,
+    artwork_rgba_bytes, format_compact_bytes, format_mb, parse_gate_fast_churn_line,
+    parse_gate_peak_line, parse_gate_startup_peak_line, set_artwork_rgba_bytes,
+    set_shelf_thumbnail_bytes, shelf_thumbnail_bytes,
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -13,15 +13,21 @@ const MIB: u64 = 1024 * 1024;
 /// Builds a settlement that satisfies the late-plateau contract for tests unrelated to timing.
 fn settled_stage(footprint_mb: f64) -> StageSettlement {
     StageSettlement::from_samples(
-        Some(footprint_mb),
+        Some(SettleSample {
+            elapsed_ms: 0,
+            footprint_mb,
+            presents: 0,
+        }),
         &[
             SettleSample {
                 elapsed_ms: 14_000,
                 footprint_mb,
+                presents: 0,
             },
             SettleSample {
                 elapsed_ms: 16_000,
                 footprint_mb,
+                presents: 0,
             },
         ],
     )
@@ -294,15 +300,21 @@ fn settled_gate_stage_measures_the_late_plateau_and_reports_transient_release() 
     // #38 diagnostic: Settings first paint reads 88.56 MB at 6 s while the owned graphics
     // pool is resident, then sits flat at 27.2 MB from 14 s onwards.
     let settings = StageSettlement::from_samples(
-        Some(88.56),
+        Some(SettleSample {
+            elapsed_ms: 0,
+            footprint_mb: 88.56,
+            presents: 0,
+        }),
         &[
             SettleSample {
                 elapsed_ms: 14_010,
                 footprint_mb: 27.2,
+                presents: 0,
             },
             SettleSample {
                 elapsed_ms: 16_020,
                 footprint_mb: 27.2,
+                presents: 0,
             },
         ],
     );
@@ -326,15 +338,21 @@ fn settled_gate_stage_measures_the_late_plateau_and_reports_transient_release() 
 fn settled_gate_stage_rejects_early_short_and_moving_readings() {
     // A flat 6/8 s plateau is still the first-paint graphics pool, not the settled contract.
     let early = StageSettlement::from_samples(
-        Some(40.11),
+        Some(SettleSample {
+            elapsed_ms: 0,
+            footprint_mb: 40.11,
+            presents: 0,
+        }),
         &[
             SettleSample {
                 elapsed_ms: 6_000,
                 footprint_mb: 40.10,
+                presents: 0,
             },
             SettleSample {
                 elapsed_ms: 8_000,
                 footprint_mb: 40.05,
+                presents: 0,
             },
         ],
     );
@@ -347,10 +365,12 @@ fn settled_gate_stage_rejects_early_short_and_moving_readings() {
             SettleSample {
                 elapsed_ms: 14_000,
                 footprint_mb: 38.27,
+                presents: 0,
             },
             SettleSample {
                 elapsed_ms: 14_200,
                 footprint_mb: 38.27,
+                presents: 0,
             },
         ],
     );
@@ -358,15 +378,21 @@ fn settled_gate_stage_rejects_early_short_and_moving_readings() {
 
     // The pool is still releasing: 43.49 -> 39.00 moves more than the 1 MB tolerance.
     let moving = StageSettlement::from_samples(
-        Some(88.56),
+        Some(SettleSample {
+            elapsed_ms: 0,
+            footprint_mb: 88.56,
+            presents: 0,
+        }),
         &[
             SettleSample {
                 elapsed_ms: 14_000,
                 footprint_mb: 26.0,
+                presents: 0,
             },
             SettleSample {
                 elapsed_ms: 16_000,
                 footprint_mb: 27.9,
+                presents: 0,
             },
         ],
     );
@@ -378,11 +404,185 @@ fn settled_gate_stage_rejects_early_short_and_moving_readings() {
     );
 
     // No late reading at all.
-    let missing = StageSettlement::from_samples(Some(40.0), &[]);
+    let missing = StageSettlement::from_samples(
+        Some(SettleSample {
+            elapsed_ms: 0,
+            footprint_mb: 40.0,
+            presents: 0,
+        }),
+        &[],
+    );
     assert!(!missing.settled);
     assert_eq!(missing.measured_mb, 0.0);
     assert_eq!(missing.spread_mb, None);
     assert_eq!(missing.transient_release_mb(), 0.0);
+}
+
+// REG-T152-1: see docs/regressions.md
+#[test]
+fn a_settled_stage_requires_no_notch_frame_between_early_and_late_readings() {
+    let early = SettleSample {
+        elapsed_ms: 9_400,
+        footprint_mb: 35.0,
+        presents: 120,
+    };
+
+    // A numerically flat plateau with no drawn frame is settled.
+    let quiet = StageSettlement::from_samples(
+        Some(early),
+        &[
+            SettleSample {
+                elapsed_ms: 14_000,
+                footprint_mb: 34.0,
+                presents: 120,
+            },
+            SettleSample {
+                elapsed_ms: 16_000,
+                footprint_mb: 34.0,
+                presents: 120,
+            },
+        ],
+    );
+    assert!(quiet.settled);
+    assert_eq!(quiet.presented_frames, 0);
+
+    // One frame drawn after the early reading (the gate's own read-only probe did this) makes
+    // the plateau a measurement-window artefact even when both late readings agree exactly.
+    let disturbed = StageSettlement::from_samples(
+        Some(early),
+        &[
+            SettleSample {
+                elapsed_ms: 14_000,
+                footprint_mb: 34.0,
+                presents: 121,
+            },
+            SettleSample {
+                elapsed_ms: 16_000,
+                footprint_mb: 34.0,
+                presents: 121,
+            },
+        ],
+    );
+    assert_eq!(disturbed.presented_frames, 1);
+    assert!(
+        !disturbed.settled,
+        "a frame presented between the early and late readings invalidates the plateau"
+    );
+    assert_eq!(disturbed.measured_mb, 34.0, "the reading is still reported");
+    assert_eq!(disturbed.spread_mb, Some(0.0));
+
+    // A present that happened before the early reading belongs to the stage transition, not to
+    // the measured window.
+    let prior = StageSettlement::from_samples(
+        Some(SettleSample {
+            elapsed_ms: 6_000,
+            footprint_mb: 35.0,
+            presents: 121,
+        }),
+        &[
+            SettleSample {
+                elapsed_ms: 14_000,
+                footprint_mb: 34.0,
+                presents: 121,
+            },
+            SettleSample {
+                elapsed_ms: 16_000,
+                footprint_mb: 34.0,
+                presents: 121,
+            },
+        ],
+    );
+    assert_eq!(prior.presented_frames, 0);
+    assert!(prior.settled);
+}
+
+// REG-T152-1: see docs/regressions.md
+#[test]
+fn a_presented_frame_fails_every_settled_stage_row_in_both_gate_modes() {
+    let disturbed = StageSettlement::from_samples(
+        Some(SettleSample {
+            elapsed_ms: 9_400,
+            footprint_mb: 34.0,
+            presents: 5,
+        }),
+        &[
+            SettleSample {
+                elapsed_ms: 14_000,
+                footprint_mb: 34.0,
+                presents: 6,
+            },
+            SettleSample {
+                elapsed_ms: 16_000,
+                footprint_mb: 34.0,
+                presents: 6,
+            },
+        ],
+    );
+    assert_eq!(disturbed.presented_frames, 1);
+
+    let mut metrics = ReleaseGateMetrics {
+        compact_music_mb: 34.0,
+        compact_music_settlement: disturbed.clone(),
+        expanded_mb: 34.0,
+        expanded_settlement: disturbed.clone(),
+        settings_open_mb: 27.0,
+        settings_open_settlement: disturbed.clone(),
+        settings_displayed_mb: Some(27.0),
+        settings_open_warm_mb: 27.0,
+        settings_open_warm_settlement: disturbed.clone(),
+        settings_idle_no_timer: true,
+        settings_host_released: true,
+        ..ReleaseGateMetrics::default()
+    };
+    let result = metrics.evaluate();
+    for name in [
+        "Compact Settled Sample Frames",
+        "Expanded Settled Sample Frames",
+        "Settings Settled Sample Frames",
+        "Settings Warm Settled Sample Frames",
+    ] {
+        let check = result
+            .checks
+            .iter()
+            .find(|check| check.name == name)
+            .unwrap_or_else(|| panic!("missing gate row {name}"));
+        assert!(!check.passed, "{name} must fail when a frame was presented");
+        assert!(
+            check.measured.contains('1'),
+            "{name} must name the presented frame count: {check:?}"
+        );
+    }
+    assert!(
+        !result.passed_for(GateMode::Functional),
+        "the present count is a functional invariant, not busy-host memory evidence"
+    );
+    assert!(!result.passed_for(GateMode::Final));
+
+    // With no frame in any window the same evidence passes every row and both modes.
+    metrics.compact_music_mb = 24.0;
+    metrics.compact_music_settlement = settled_stage(24.0);
+    metrics.expanded_settlement = settled_stage(34.0);
+    metrics.settings_open_settlement = settled_stage(27.0);
+    metrics.settings_open_warm_settlement = settled_stage(27.0);
+    let result = metrics.evaluate();
+    for name in [
+        "Compact Settled Sample Frames",
+        "Expanded Settled Sample Frames",
+        "Settings Settled Sample Frames",
+        "Settings Warm Settled Sample Frames",
+    ] {
+        let check = result
+            .checks
+            .iter()
+            .find(|check| check.name == name)
+            .unwrap_or_else(|| panic!("missing gate row {name}"));
+        assert!(
+            check.passed,
+            "{name} must pass with zero presents: {check:?}"
+        );
+    }
+    assert!(result.passed_for(GateMode::Functional));
+    assert!(result.passed_for(GateMode::Final));
 }
 
 // REG-092: see docs/regressions.md
@@ -398,30 +598,42 @@ fn release_gate_distinguishes_a_transient_settings_spike_from_a_stable_overage()
         expanded_settlement: settled_stage(33.4),
         settings_open_mb: 27.5,
         settings_open_settlement: StageSettlement::from_samples(
-            Some(78.66),
+            Some(SettleSample {
+                elapsed_ms: 0,
+                footprint_mb: 78.66,
+                presents: 0,
+            }),
             &[
                 SettleSample {
                     elapsed_ms: 14_000,
                     footprint_mb: 27.5,
+                    presents: 0,
                 },
                 SettleSample {
                     elapsed_ms: 16_000,
                     footprint_mb: 27.5,
+                    presents: 0,
                 },
             ],
         ),
         settings_displayed_mb: Some(26.9),
         settings_open_warm_mb: 27.8,
         settings_open_warm_settlement: StageSettlement::from_samples(
-            Some(98.56),
+            Some(SettleSample {
+                elapsed_ms: 0,
+                footprint_mb: 98.56,
+                presents: 0,
+            }),
             &[
                 SettleSample {
                     elapsed_ms: 14_000,
                     footprint_mb: 27.8,
+                    presents: 0,
                 },
                 SettleSample {
                     elapsed_ms: 16_000,
                     footprint_mb: 27.8,
+                    presents: 0,
                 },
             ],
         ),
@@ -474,15 +686,21 @@ fn release_gate_distinguishes_a_transient_settings_spike_from_a_stable_overage()
     let mut moving = passing.clone();
     moving.settings_open_mb = 27.9;
     moving.settings_open_settlement = StageSettlement::from_samples(
-        Some(88.56),
+        Some(SettleSample {
+            elapsed_ms: 0,
+            footprint_mb: 88.56,
+            presents: 0,
+        }),
         &[
             SettleSample {
                 elapsed_ms: 14_000,
                 footprint_mb: 26.0,
+                presents: 0,
             },
             SettleSample {
                 elapsed_ms: 16_000,
                 footprint_mb: 27.9,
+                presents: 0,
             },
         ],
     );
@@ -519,15 +737,21 @@ fn expanded_stage_uses_the_late_plateau_and_keeps_the_46_mb_ceiling() {
     // graphics pool is resident, then settles at 41.48 MB from 14 s.
     let early_mb = 56.17;
     let expanded = StageSettlement::from_samples(
-        Some(early_mb),
+        Some(SettleSample {
+            elapsed_ms: 0,
+            footprint_mb: early_mb,
+            presents: 0,
+        }),
         &[
             SettleSample {
                 elapsed_ms: 14_010,
                 footprint_mb: 41.48,
+                presents: 0,
             },
             SettleSample {
                 elapsed_ms: 16_020,
                 footprint_mb: 41.48,
+                presents: 0,
             },
         ],
     );
@@ -553,15 +777,21 @@ fn expanded_stage_uses_the_late_plateau_and_keeps_the_46_mb_ceiling() {
 
     // A late expanded reading that is still moving fails the settled contract, not the ceiling.
     let moving = StageSettlement::from_samples(
-        Some(early_mb),
+        Some(SettleSample {
+            elapsed_ms: 0,
+            footprint_mb: early_mb,
+            presents: 0,
+        }),
         &[
             SettleSample {
                 elapsed_ms: 14_000,
                 footprint_mb: 56.17,
+                presents: 0,
             },
             SettleSample {
                 elapsed_ms: 16_000,
                 footprint_mb: 50.00,
+                presents: 0,
             },
         ],
     );

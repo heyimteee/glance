@@ -3531,18 +3531,21 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
 /// Reads the newest product wake-trace sample (dispatch → first grow frame) from the overlay.
 ///
 /// The release gate uses this for its advisory `GATE_REVEAL_LATENCY` line; it is also the
-/// headless-friendly alternative to a real cursor warp for a synthetic hover.
+/// headless-friendly alternative to a real cursor warp for a synthetic hover. This is a
+/// read-only observer: `update_if(.., false)` runs the read on the UI thread without drawing,
+/// so polling it inside the latency window does not add frames to the measurement (#152).
 fn latest_wake_sample(
     overlay: &OverlayHandle<NotchShellState>,
 ) -> Option<glance_core::wake::WakeSample> {
     let slot = Arc::new(Mutex::new(None));
     let out = Arc::clone(&slot);
-    overlay.update(move |state, _tx| {
+    overlay.update_if(move |state, _tx| {
         if let Some(latest) = state.wake_trace().latest()
             && let Ok(mut guard) = out.lock()
         {
             *guard = Some(*latest);
         }
+        false
     });
     std::thread::sleep(Duration::from_millis(6));
     slot.lock().ok().and_then(|guard| *guard)
@@ -4303,15 +4306,20 @@ fn gate_host_label() -> String {
 /// Captures focus evidence on the Rune UI (AppKit main) thread and waits briefly for it.
 ///
 /// The gate itself runs on a worker thread, where AppKit's key-window/active reads are not
-/// valid. One queued `update` per checkpoint keeps the read on the main thread without a new
-/// timer, thread, or idle wake in the product.
+/// valid. One queued update per checkpoint keeps the read on the main thread without a new
+/// timer, thread, or idle wake in the product. The closure returns `false`: reading focus
+/// changes nothing the view reads, so `update_if` runs it without drawing or refreshing the
+/// overlay. A read-only observer must not present a frame inside the settled measurement
+/// window (#152): that frame allocates a full Metal frame and its driver pool is still
+/// resident at the 14 s/16 s plateau.
 fn capture_focus_on_ui_thread(overlay: &OverlayHandle<NotchShellState>) -> Option<FocusSnapshot> {
     let slot = Arc::new(Mutex::new(None::<FocusSnapshot>));
     let write = Arc::clone(&slot);
-    overlay.update(move |_state, _tx| {
+    overlay.update_if(move |_state, _tx| {
         if let Ok(mut guard) = write.lock() {
             *guard = Some(glance_macos::focus::capture_focus_snapshot());
         }
+        false
     });
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(1) {
@@ -4932,36 +4940,46 @@ fn spawn_release_gate(
             };
 
             // Settled-sample contract: a stage is only measured after its first-paint
-            // graphics pool releases. `early_mb` is the legacy sample (for example 6 s) kept
-            // as diagnostic evidence; the measured reading is the late plateau, accepted only
-            // when two readings at/after GATE_SETTLE_MIN_MS agree within tolerance.
-            let sample_settled = |stage: &str, early_mb: f64, stage_start: Instant| {
+            // graphics pool releases. `early` is the legacy sample (for example 6 s) kept as
+            // diagnostic evidence; the measured reading is the late plateau, accepted only
+            // when two readings at/after GATE_SETTLE_MIN_MS agree within tolerance **and the
+            // notch presented no frame between the early reading and the plateau**. The early
+            // present count opens the window, so the checkpoint hold and the read-only focus
+            // probe after it are both inside the measured window.
+            let sample_settled = |stage: &str, early: SettleSample, stage_start: Instant| {
                 let elapsed_ms = stage_start.elapsed().as_millis() as u64;
                 if elapsed_ms < GATE_SETTLE_MIN_MS {
                     std::thread::sleep(Duration::from_millis(GATE_SETTLE_MIN_MS - elapsed_ms));
                 }
                 let first = snap_now();
+                let first_presents = overlay.surface_stats().totals.presents;
                 let first_ms = stage_start.elapsed().as_millis() as u64;
                 std::thread::sleep(Duration::from_millis(GATE_SETTLE_STEP_MS));
                 let second = snap_now();
+                let second_presents = overlay.surface_stats().totals.presents;
                 let second_ms = stage_start.elapsed().as_millis() as u64;
                 let settlement = StageSettlement::from_samples(
-                    Some(early_mb),
+                    Some(early),
                     &[
                         SettleSample {
                             elapsed_ms: first_ms,
                             footprint_mb: mb(first.footprint),
+                            presents: first_presents,
                         },
                         SettleSample {
                             elapsed_ms: second_ms,
                             footprint_mb: mb(second.footprint),
+                            presents: second_presents,
                         },
                     ],
                 );
                 println!(
-                    "GATE_SETTLE stage={stage} early_mb={early_mb:.2} first_ms={first_ms} first_mb={:.2} second_ms={second_ms} second_mb={:.2} spread_mb={} settled={} transient_release_mb={:.2} footprint_mb={:.2} resident_mb={:.2} heap_mb={:.2} fds={}",
+                    "GATE_SETTLE stage={stage} early_mb={:.2} early_presents={} first_ms={first_ms} first_mb={:.2} first_presents={first_presents} second_ms={second_ms} second_mb={:.2} second_presents={second_presents} presents={} spread_mb={} settled={} transient_release_mb={:.2} footprint_mb={:.2} resident_mb={:.2} heap_mb={:.2} fds={}",
+                    early.footprint_mb,
+                    early.presents,
                     mb(first.footprint),
                     mb(second.footprint),
+                    settlement.presented_frames,
                     settlement
                         .spread_mb
                         .map_or_else(|| String::from("n/a"), |spread| format!("{spread:.2}")),
@@ -5139,10 +5157,15 @@ fn spawn_release_gate(
             artwork_peak = artwork_peak.max(artwork_rgba_bytes());
             let compact_early = snap_now();
             let compact_early_mb = mb(compact_early.footprint);
+            let compact_early_sample = SettleSample {
+                elapsed_ms: compact_start.elapsed().as_millis() as u64,
+                footprint_mb: compact_early_mb,
+                presents: overlay.surface_stats().totals.presents,
+            };
             checkpoint("compact_music_early", &compact_early);
             focus_probe.check("compact_music_early");
             let (cm, compact_music_settlement) =
-                sample_settled("compact_music", compact_early_mb, compact_start);
+                sample_settled("compact_music", compact_early_sample, compact_start);
             let compact_music_mb = mb(cm.footprint);
             compact_peak.finish(compact_music_mb);
             checkpoint("compact_music", &cm);
@@ -5215,10 +5238,15 @@ fn spawn_release_gate(
             std::thread::sleep(Duration::from_millis(8500));
             let expanded_early = snap_now();
             let expanded_early_mb = mb(expanded_early.footprint);
+            let expanded_early_sample = SettleSample {
+                elapsed_ms: expanded_start.elapsed().as_millis() as u64,
+                footprint_mb: expanded_early_mb,
+                presents: overlay.surface_stats().totals.presents,
+            };
             checkpoint("expanded_early", &expanded_early);
             focus_probe.check("expanded_early");
             let (ex, expanded_settlement) =
-                sample_settled("expanded", expanded_early_mb, expanded_start);
+                sample_settled("expanded", expanded_early_sample, expanded_start);
             let expanded_mb = mb(ex.footprint);
             expanded_peak.finish(expanded_mb);
             checkpoint("expanded", &ex);
@@ -5331,11 +5359,16 @@ fn spawn_release_gate(
             }
             let settings_early = snap_now();
             let settings_early_mb = mb(settings_early.footprint);
+            let settings_early_sample = SettleSample {
+                elapsed_ms: settings_open_start.elapsed().as_millis() as u64,
+                footprint_mb: settings_early_mb,
+                presents: overlay.surface_stats().totals.presents,
+            };
             focus_probe.check("settings_open_shown");
             checkpoint("settings_open_early", &settings_early);
             focus_probe.check("settings_open_early");
             let (during_settings, settings_open_settlement) =
-                sample_settled("settings_open", settings_early_mb, settings_open_start);
+                sample_settled("settings_open", settings_early_sample, settings_open_start);
             let settings_open_mb = mb(during_settings.footprint);
             settings_open_peak.finish(settings_open_mb);
             let settings_displayed_mb = settings_displayed_mb(&settings_slot);
@@ -5408,11 +5441,16 @@ fn spawn_release_gate(
             }
             let settings_warm_early = snap_now();
             let settings_warm_early_mb = mb(settings_warm_early.footprint);
+            let settings_warm_early_sample = SettleSample {
+                elapsed_ms: settings_warm_start.elapsed().as_millis() as u64,
+                footprint_mb: settings_warm_early_mb,
+                presents: overlay.surface_stats().totals.presents,
+            };
             focus_probe.check("settings_open_warm_shown");
             checkpoint("settings_open_warm_early", &settings_warm_early);
             focus_probe.check("settings_open_warm_early");
             let (during_settings_warm, settings_open_warm_settlement) =
-                sample_settled("settings_open_warm", settings_warm_early_mb, settings_warm_start);
+                sample_settled("settings_open_warm", settings_warm_early_sample, settings_warm_start);
             let settings_open_warm_mb = mb(during_settings_warm.footprint);
             settings_open_warm_peak.finish(settings_open_warm_mb);
             checkpoint("settings_open_warm", &during_settings_warm);
@@ -5885,7 +5923,7 @@ fn spawn_release_gate(
                 key_requests_ok,
             );
             println!(
-                "GATE_SETTLE_SUMMARY host={host} deep_mb={deep_dormant_initial_mb:.2} warm_mb={warm_dormant_mb:.2} settings_early_mb={:.2} settings_settled={} settings_spread_mb={} settings_warm_early_mb={:.2} settings_warm_settled={} settings_warm_spread_mb={} compact_early_mb={:.2} compact_settled={} compact_spread_mb={} expanded_early_mb={:.2} expanded_settled={} expanded_spread_mb={}",
+                "GATE_SETTLE_SUMMARY host={host} deep_mb={deep_dormant_initial_mb:.2} warm_mb={warm_dormant_mb:.2} settings_early_mb={:.2} settings_settled={} settings_spread_mb={} settings_presents={} settings_warm_early_mb={:.2} settings_warm_settled={} settings_warm_spread_mb={} settings_warm_presents={} compact_early_mb={:.2} compact_settled={} compact_spread_mb={} compact_presents={} expanded_early_mb={:.2} expanded_settled={} expanded_spread_mb={} expanded_presents={}",
                 metrics
                     .settings_open_settlement
                     .early_mb
@@ -5895,6 +5933,7 @@ fn spawn_release_gate(
                     .settings_open_settlement
                     .spread_mb
                     .map_or_else(|| String::from("n/a"), |spread| format!("{spread:.2}")),
+                metrics.settings_open_settlement.presented_frames,
                 metrics
                     .settings_open_warm_settlement
                     .early_mb
@@ -5904,18 +5943,21 @@ fn spawn_release_gate(
                     .settings_open_warm_settlement
                     .spread_mb
                     .map_or_else(|| String::from("n/a"), |spread| format!("{spread:.2}")),
+                metrics.settings_open_warm_settlement.presented_frames,
                 metrics.compact_music_settlement.early_mb.unwrap_or_default(),
                 metrics.compact_music_settlement.settled,
                 metrics
                     .compact_music_settlement
                     .spread_mb
                     .map_or_else(|| String::from("n/a"), |spread| format!("{spread:.2}")),
+                metrics.compact_music_settlement.presented_frames,
                 metrics.expanded_settlement.early_mb.unwrap_or_default(),
                 metrics.expanded_settlement.settled,
                 metrics
                     .expanded_settlement
                     .spread_mb
                     .map_or_else(|| String::from("n/a"), |spread| format!("{spread:.2}")),
+                metrics.expanded_settlement.presented_frames,
             );
 
             if !passed {

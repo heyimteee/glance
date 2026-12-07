@@ -10,15 +10,21 @@ use glance_core::telemetry::{
 
 fn settled(footprint_mb: f64) -> StageSettlement {
     StageSettlement::from_samples(
-        Some(footprint_mb),
+        Some(SettleSample {
+            elapsed_ms: 0,
+            footprint_mb,
+            presents: 0,
+        }),
         &[
             SettleSample {
                 elapsed_ms: 14_000,
                 footprint_mb,
+                presents: 0,
             },
             SettleSample {
                 elapsed_ms: 16_000,
                 footprint_mb,
+                presents: 0,
             },
         ],
     )
