@@ -38,6 +38,7 @@ let scenarioPaths: [String: Set<ScenarioPath>] = [
     "settings-close-focus": [.notchHover, .notchGearClick],
     "settings-scroll": [.notchHover, .notchGearClick, .settingsScroll],
     "settings-size": [.notchHover, .notchGearClick],
+    "reg-t155": [.notchHover, .notchGearClick, .routedSettingsClick, .keyboard, .activationRequest],
     "cursor-authority": [],
     "shelf-hotkey": [.notchHover, .shelfPasteHotkey],
     "activation": [.notchHover, .notchGearClick, .activationRequest],
@@ -1128,6 +1129,101 @@ func scenarioSettingsCloseFocus(_ runner: VSRunner) {
     runner.check("close_requests_no_activation", requests.isEmpty, ["requests": requests])
 }
 
+// REG-T155-1: see docs/regressions.md
+func scenarioRegT155(_ runner: VSRunner) {
+    // The shipped contract: another app owns the keyboard. The hidden session's virtual focus
+    // starts inactive; resign explicitly so a leaked prior scenario cannot make this vacuous.
+    _ = runner.command("resign")
+    runner.check("setup_app_inactive", runner.waitFor(1.0) {
+        (runner.state()["active"] as? Bool) == false
+    }, ["active": runner.state()["active"] ?? "?"])
+
+    // Open the way a real user does: hover the notch and click the gear. The open is a user
+    // open (no background/activation debug mode), so the product must not take the keyboard.
+    let opened = runner.openSettingsViaGear(requireKey: false)
+    let state = runner.state()
+    let active = state["active"] as? Bool ?? true
+    let key = (state["key_window"] as? NSNumber)?.intValue ?? 0
+    let settingsWindow = (runner.settingsWindowEntry()?["window"] as? NSNumber)?.intValue ?? 0
+    runner.check("settings_opens_while_inactive", opened && !active,
+                 ["opened": opened, "active": active, "key_window": key])
+    runner.check("settings_not_key_while_inactive",
+                 opened && !active && settingsWindow != 0 && key != settingsWindow,
+                 ["key_window": key, "settings_window": settingsWindow, "active": active])
+    // No Glance window may own the keyboard while another app is active: the notch released its
+    // keys when Settings opened, and Settings stayed non-key.
+    let no_key_window = runner.waitFor(1.0) {
+        ((runner.state()["key_window"] as? NSNumber)?.intValue ?? 0) == 0
+    }
+    runner.check("no_glance_key_window_while_inactive", opened && no_key_window,
+                 ["key_window": runner.state()["key_window"] ?? 0,
+                  "settings_window": settingsWindow])
+
+    // A keystroke while the user's app owns the keyboard must not be consumed by Glance.
+    let keyOffset = runner.logNext()
+    runner.record(.keyboard)
+    _ = try? runner.driver.key(0, flags: [])
+    runner.sleep(0.25)
+    let keyEvents = runner.events(after: keyOffset)
+    let dropped = keyEvents.contains {
+        ($0["event"] as? String) == "key_dropped" &&
+        (($0["reason"] as? String) == "no_key_window")
+    }
+    runner.check("inactive_keystroke_not_consumed", dropped,
+                 ["events": keyEvents.map { $0["event"] ?? "?" }])
+
+    // The first click must be delivered to the control under the pointer and be acted on, not
+    // merely make the window key (#84). Only after that click may Settings take the keyboard.
+    let before = runner.toggleValue()
+    let beforeConfig = runner.configValue("auto_switch_display") ?? "?"
+    let clicked = runner.clickToggle()
+    runner.sleep(0.5)
+    let after = runner.toggleValue()
+    let afterConfig = runner.configValue("auto_switch_display") ?? "?"
+    let afterState = runner.state()
+    let afterActive = afterState["active"] as? Bool ?? true
+    let afterKey = (afterState["key_window"] as? NSNumber)?.intValue ?? 0
+    runner.check("first_click_lands_while_inactive",
+                 clicked && before != nil && after != before && afterConfig != beforeConfig,
+                 ["before": before ?? "?", "after": after ?? "?",
+                  "config_before": beforeConfig, "config_after": afterConfig])
+    runner.check("first_click_does_not_activate_glance", !afterActive,
+                 ["active": afterActive])
+    runner.check("first_click_may_key_settings",
+                 settingsWindow != 0 && afterKey == settingsWindow,
+                 ["key_window": afterKey, "settings_window": settingsWindow])
+
+    // Close must request no activation (REG-195).
+    let closeOffset = runner.logNext()
+    _ = try? runner.driver.key(53, flags: [])
+    let closed = runner.waitFor(2.0) { !runner.settingsOpen(requireKey: false) }
+    runner.sleep(0.25)
+    let closeEvents = runner.events(after: closeOffset)
+    let activations = closeEvents.filter {
+        let event = $0["event"] as? String ?? ""
+        return event == "activate_called" || event == "yield_activation" ||
+               event == "model_activate_other"
+    }
+    runner.check("close_requests_no_activation", closed && activations.isEmpty,
+                 ["closed": closed, "requests": activations])
+
+    // Active half: Glance is already the user's app, so the panel keeps the delivered key-on-open
+    // behaviour. The hidden session models activation without touching the user's front app.
+    _ = runner.command("activate")
+    runner.record(.activationRequest)
+    let activeAgain = runner.waitFor(1.0) { (runner.state()["active"] as? Bool) == true }
+    runner.check("setup_app_active", activeAgain, ["active": runner.state()["active"] ?? "?"])
+    let reopened = runner.openSettingsViaGear()
+    let finalState = runner.state()
+    let finalActive = finalState["active"] as? Bool ?? false
+    let finalKey = (finalState["key_window"] as? NSNumber)?.intValue ?? 0
+    runner.check("settings_key_when_glance_active",
+                 reopened && finalActive && finalKey != 0,
+                 ["opened": reopened, "active": finalActive, "key_window": finalKey])
+    _ = try? runner.driver.key(53, flags: [])
+    _ = runner.waitFor(2.0) { !runner.settingsOpen(requireKey: false) }
+}
+
 func scenarioActivation(_ runner: VSRunner) {
     let expanded = runner.hoverUntilExpanded()
     runner.check("setup_hover_expands", expanded, [:])
@@ -1188,6 +1284,7 @@ func scenarioNamed(_ name: String, _ runner: VSRunner) -> Bool {
     case "settings-close-focus": scenarioSettingsCloseFocus(runner)
     case "settings-scroll": scenarioSettingsScroll(runner)
     case "settings-size": scenarioSettingsSize(runner)
+    case "reg-t155": scenarioRegT155(runner)
     case "shelf-hotkey": scenarioShelfHotkey(runner)
     case "activation": scenarioActivation(runner)
     case "preflight": scenarioPreflight(runner)

@@ -48,9 +48,10 @@ use glance_core::machine::NotchPhase;
 use glance_core::media_adapter::MediaHelperInfo;
 use glance_core::platform::SettingsTab;
 use glance_core::settings::{
-    APP_VERSION_LABEL, SettingsActionSink, SettingsLightSampler, SettingsSession,
-    SettingsTelemetrySampler, TelemetryPlan, display_selection, memory_presentation,
-    motion_presentation, preview_progress, tab_from_index, tab_index,
+    APP_VERSION_LABEL, SettingsActionSink, SettingsKeyTrigger, SettingsLightSampler,
+    SettingsOpenMode, SettingsSession, SettingsTelemetrySampler, TelemetryPlan, display_selection,
+    memory_presentation, motion_presentation, preview_progress, settings_may_take_keys,
+    tab_from_index, tab_index,
 };
 use glance_core::settings_page_build::{PageBuild, PageBuildPhase, PageBuildTurn};
 use glance_core::telemetry::phase_label;
@@ -356,6 +357,16 @@ fn activation_mode() -> ActivationMode {
     ActivationMode::NonactivatingPanel
 }
 
+/// The focus mode of one open, from the public `focused` flag `open_or_focus` receives.
+fn open_mode_from_focused(focused: bool) -> SettingsOpenMode {
+    SettingsOpenMode::from_background(!focused)
+}
+
+/// Whether Glance is the active app right now: the input to [`settings_may_take_keys`].
+fn app_is_active() -> bool {
+    MainThreadMarker::new().is_some_and(|mtm| NSApplication::sharedApplication(mtm).isActive())
+}
+
 /// Real-input gate mode: write target rects and content hashes to the session log.
 static REAL_INPUT: AtomicBool = AtomicBool::new(false);
 
@@ -595,6 +606,9 @@ pub fn live_controllers() -> u64 {
 struct ControllerIvars {
     id: u64,
     qa_force_active: Cell<bool>,
+    /// Focus policy of the current open: a user open may key the panel, a background/gate
+    /// open is show-only. Click handling asks [`settings_may_take_keys`] with this mode.
+    open_mode: Cell<SettingsOpenMode>,
     qa_menu: RefCell<Option<Retained<NSMenu>>>,
     qa_menu_path: RefCell<Option<String>>,
     status: SettingsWindowStatus,
@@ -1081,6 +1095,19 @@ define_class!(
                 if !self.ivars().status.is_open() {
                     return;
                 }
+                let mode = self.ivars().open_mode.get();
+                let active = app_is_active();
+                // The one focus rule (#155): with another app active, the non-activating panel
+                // must stay non-key. Re-check here, not only when `show` scheduled the turn: the
+                // user may have switched apps between ordering the panel front and this turn.
+                if !settings_may_take_keys(mode, SettingsKeyTrigger::Open, active) {
+                    diag::event(Level::Info, "settings.key")
+                        .field("stage", "open")
+                        .field("active", active)
+                        .field("decision", "keys_stay_with_user_app")
+                        .emit();
+                    return;
+                }
                 if let Some(window) = self
                     .ivars()
                     .ui
@@ -1217,7 +1244,15 @@ define_class!(
                     && pointer.x <= frame.origin.x + frame.size.width
                     && pointer.y >= frame.origin.y
                     && pointer.y <= frame.origin.y + frame.size.height;
-                if window.isVisible() && !window.isKeyWindow() && over_panel {
+                if window.isVisible()
+                    && !window.isKeyWindow()
+                    && over_panel
+                    && settings_may_take_keys(
+                        self.ivars().open_mode.get(),
+                        SettingsKeyTrigger::Click,
+                        app_is_active(),
+                    )
+                {
                     window.makeKeyWindow();
                     diag::event(Level::Info, "settings.preview")
                         .field("action", "rekey")
@@ -1291,6 +1326,7 @@ impl SettingsWindowController {
         let this = mtm.alloc().set_ivars(ControllerIvars {
             id,
             qa_force_active: Cell::new(false),
+            open_mode: Cell::new(SettingsOpenMode::Background),
             qa_menu: RefCell::new(None),
             qa_menu_path: RefCell::new(None),
             status: status.clone(),
@@ -2119,6 +2155,11 @@ impl SettingsWindowController {
             .borrow()
             .as_ref()
             .map(|ui| ui.window.clone())
+            && settings_may_take_keys(
+                open_mode_from_focused(true),
+                SettingsKeyTrigger::Open,
+                app_is_active(),
+            )
         {
             window.makeKeyWindow();
         }
@@ -3398,6 +3439,9 @@ impl SettingsWindowController {
             return;
         };
         let qa = std::env::var_os("GLANCE_SETTINGS_QA_DIR").is_some();
+        // The focus mode belongs to this open; click handling reads it later.
+        self.ivars().open_mode.set(open_mode_from_focused(focused));
+        window.set_focused_open(focused);
         // Harness/gate/live paths place Settings at the screen's bottom-left (inside the
         // visible frame, so the Dock and menu bar are respected) before ordering it front.
         if harness_bottom_left() {
@@ -3422,8 +3466,10 @@ impl SettingsWindowController {
         if focused {
             match activation_mode() {
                 ActivationMode::NonactivatingPanel => {
-                    // A non-activating panel is key without activating the app; the user's app
-                    // keeps focus and the panel behaves like a normal titled window.
+                    // A non-activating panel may become key without activating the app. On a
+                    // user open we only allow that when Glance is already active; the deferred
+                    // `makeKeyDeferred:` turn re-checks the one focus rule, and when another app
+                    // is frontmost the panel is ordered front and stays non-key until a click.
                     window.orderFrontRegardless();
                     gate::trace_mark("show_ordered");
                 }
@@ -3464,6 +3510,8 @@ impl SettingsWindowController {
                 }
             }
             if qa {
+                // QA-only: the capture harness explicitly activates this process and needs a
+                // keyed window. This is never the shipped path, so it may skip the focus rule.
                 window.makeKeyWindow();
                 qa_activate_app();
             }
@@ -3476,7 +3524,8 @@ impl SettingsWindowController {
         if focused && !qa {
             // Making the panel key is a WindowServer round-trip (~5 ms measured). Order it
             // front and display first, then key it on the next run-loop turn so the visible
-            // frame is not blocked by that round-trip.
+            // frame is not blocked by that round-trip. `makeKeyDeferred:` asks the one focus
+            // rule and keeps the keyboard with the user's app when Glance is inactive.
             // SAFETY: schedules a selector defined on this live controller.
             unsafe {
                 let _: () = msg_send![
@@ -3489,10 +3538,16 @@ impl SettingsWindowController {
         }
         let mtm = MainThreadMarker::new();
         let active = mtm.is_some_and(|mtm| NSApplication::sharedApplication(mtm).isActive());
+        let keys = settings_may_take_keys(
+            open_mode_from_focused(focused),
+            SettingsKeyTrigger::Open,
+            active,
+        );
         diag::event(Level::Info, "settings.show")
             .field("active", active)
             .field("key", window.isKeyWindow())
             .field("panel", window.isVisible())
+            .field("keys", keys)
             .emit();
         gate::note_shown(&window);
         if real_input() {

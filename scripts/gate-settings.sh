@@ -116,7 +116,10 @@ if [[ "$HIDDEN" -eq 1 ]]; then
     if [[ "${GLANCE_FOCUS_PROBE:-0}" == "1" ]]; then
         FOCUS_ENV=(--env GLANCE_FOCUS_PROBE=1 --env GLANCE_DEV_DIAG=1 --env "GLANCE_FOCUS_CAPTURE_DIR=${GLANCE_FOCUS_CAPTURE_DIR:-}")
     fi
-    START=$("$V" start --app "$APP" --id gate-settings-hidden \
+    # --no-settings-qa: the hidden gate must exercise the shipped focus path. The Settings QA
+    # branch (GLANCE_SETTINGS_QA_DIR) keys and activates the panel explicitly and would hide the
+    # rule this gate now asserts.
+    START=$("$V" start --app "$APP" --id gate-settings-hidden --no-settings-qa \
         --env "GLANCE_GATE_PEER_BUNDLE=$PEER_BUNDLE" \
         --env GLANCE_GATE_HIDDEN=1 ${FAST_ENV[@]+"${FAST_ENV[@]}"} ${QA_ENV[@]+"${QA_ENV[@]}"} \
         ${FOCUS_ENV[@]+"${FOCUS_ENV[@]}"} \

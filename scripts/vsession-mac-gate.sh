@@ -77,6 +77,9 @@ run "reg027 canary" "$S" reg027 --app "$CANARY027" --activation-debug immediate 
 run "reg076 fixed" "$S" reg076 --app "$FIXED" --activation-debug immediate --id gate-reg076-fixed
 run "reg076 canary" "$S" reg076 --app "$PRE076" --activation-debug immediate --id gate-reg076-canary --expect-fail=routed_click_changes_toggle
 run "menu to Settings" "$S" menu-settings --app "$FIXED" --activation-debug immediate --id gate-menu
+# REG-T155-1: with another app frontmost, a user-open Settings must not take the keyboard; the
+# first click is still delivered, only then may the panel key, and closing activates nothing.
+run "settings inactive keys" "$S" reg-t155 --app "$FIXED" --no-settings-qa --id gate-reg-t155
 # REG-195: the shipped non-activating panel must request no activation on close.
 run "settings close focus" "$S" settings-close-focus --app "$FIXED" --id gate-settings-close-focus
 run "activation fixed" "$S" activation --app "$FIXED" --activation-debug immediate --id gate-act-fixed

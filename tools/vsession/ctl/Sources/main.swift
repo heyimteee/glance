@@ -109,7 +109,8 @@ func runCLI() throws {
         let shelfText = option(rest, "--shelf-text")
         let session = try startSession(appPath: app, id: id, hidden: hidden, dylib: dylib,
                                       activationDebug: activationDebug, extraEnv: extraEnv,
-                                      config: config, appArgs: appArgs, shelfText: shelfText)
+                                      config: config, appArgs: appArgs, shelfText: shelfText,
+                                      settingsQa: !flag(rest, "--no-settings-qa"))
         let preflight = try sendCommand(session, "preflight", timeout: 10)
         printJSON(["ok": true, "session": sessionObject(session), "preflight": preflight])
 
