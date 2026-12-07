@@ -56,7 +56,7 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
                   activationDebug: String? = nil, tracking: Bool = true,
                   pixelRule: Bool = true, extraEnv: [String: String] = [:],
                   config: [String: String] = [:], appArgs: [String] = [],
-                  shelfText: String? = nil) throws -> VSSession {
+                  shelfText: String? = nil, settingsQa: Bool = true) throws -> VSSession {
     let identity = try appIdentity(appPath)
     let allowedRoot = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("dev/glance-v13", isDirectory: true)
@@ -136,8 +136,12 @@ func startSession(appPath: String, id: String, hidden: Bool, dylib: String,
     environment["HOME"] = home.path
     environment["GLANCE_DATA_DIR"] = dataDir.path
     // Harness placement: QA_DIR also keeps the overlay's QA lifecycle (the prototype's working
-    // setup). The activation scenario opts into the old activation path explicitly.
-    environment["GLANCE_SETTINGS_QA_DIR"] = qaDir.path
+    // setup). The activation scenario opts into the old activation path explicitly. A scenario
+    // that must exercise the shipped Settings focus path passes `settingsQa: false`: the QA
+    // branch keys and activates the panel explicitly and would hide the product rule (#155).
+    if settingsQa {
+        environment["GLANCE_SETTINGS_QA_DIR"] = qaDir.path
+    }
     if let activationDebug {
         environment["GLANCE_SETTINGS_ACTIVATION_DEBUG"] = activationDebug
     }

@@ -57,7 +57,7 @@ use glance_core::media::{
 use glance_core::platform::{
     OverlayInputMode, PlatformCommand, PlatformEvent, SettingsTab, TrayAction,
 };
-use glance_core::settings::{SettingsAction, SettingsOpenMode};
+use glance_core::settings::{SettingsAction, SettingsKeyTrigger, SettingsOpenMode};
 use glance_core::share::{ActiveShareSession, ShareTarget};
 #[cfg(target_os = "macos")]
 use glance_core::shelf::decode_base64;
@@ -7406,8 +7406,26 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             if !(first_ms > 0 && first_ms < 150) {
                 failures.push(format!("target1 first_frame_ms={first_ms}"));
             }
-            if !key_after {
-                failures.push(format!("target1 key={key_after} active={active_after}"));
+            // REG-T155-1: see docs/regressions.md
+            // The one focus rule: with another app frontmost, opening Settings must not make the
+            // non-activating panel key (the user's keystrokes would land in Settings). When the
+            // test app is active, keeping the panel key on open is the delivered behaviour.
+            // This is the real hidden gate path: the peer owns virtual frontmost focus when the
+            // status-menu open runs, so the old unconditional makeKeyWindow showed up here as
+            // key=true while active=false.
+            let keys_expected = glance_core::settings::settings_may_take_keys(
+                settings_open_mode(),
+                SettingsKeyTrigger::Open,
+                active_after,
+            );
+            log(format!(
+                "GATE open_keys expected={keys_expected} key={key_after} active={active_after} mode={:?}",
+                settings_open_mode()
+            ));
+            if key_after != keys_expected {
+                failures.push(format!(
+                    "target1 key={key_after} expected={keys_expected} active={active_after}"
+                ));
             }
             if !frontmost_ok {
                 failures.push(String::from("target1 frontmost-not-peer"));

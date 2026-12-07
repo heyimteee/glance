@@ -39,9 +39,10 @@ pub const DEEP_DORMANT_PRESETS_SECS: &[u64] = &[15, 30, 60, 120, 300];
 /// only through `GLANCE_SETTINGS_ACTIVATION_DEBUG`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsOpenMode {
-    /// User-initiated open: key the panel. The shipped non-activating panel keeps the user's
-    /// app frontmost; only the debug activation modes activate Glance, and closing never
-    /// restores another app.
+    /// User-initiated open: the panel may become key, but only when Glance is already active
+    /// (see [`settings_may_take_keys`]). The shipped non-activating panel keeps the user's app
+    /// frontmost; only the debug activation modes activate Glance, and closing never restores
+    /// another app.
     Focused,
     /// Background/gate: `show()` only; no activation, key request, or focus capture.
     Background,
@@ -58,6 +59,40 @@ impl SettingsOpenMode {
 
     pub const fn should_focus(self) -> bool {
         matches!(self, Self::Focused)
+    }
+}
+
+/// What would make the Settings panel key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsKeyTrigger {
+    /// The panel is being ordered front.
+    Open,
+    /// The user clicked inside the panel.
+    Click,
+}
+
+/// The one rule for whether the Settings panel may become the key window.
+///
+/// Settings is a non-activating `NSPanel`: AppKit can make it key while Glance stays inactive,
+/// and the WindowServer then sends the user's keystrokes to a Settings window with no focused
+/// field. The shipped contract (ADR 0003, #97) is that Settings never takes focus from the app
+/// the user is using. Therefore:
+///
+/// - a background/gate open never takes the keyboard;
+/// - a user open takes it on open only when Glance is already the active app;
+/// - a click inside the panel is the user deliberately handing Settings the keyboard, so it may
+///   key the panel even while Glance stays inactive.
+pub const fn settings_may_take_keys(
+    mode: SettingsOpenMode,
+    trigger: SettingsKeyTrigger,
+    glance_active: bool,
+) -> bool {
+    match mode {
+        SettingsOpenMode::Background => false,
+        SettingsOpenMode::Focused => match trigger {
+            SettingsKeyTrigger::Open => glance_active,
+            SettingsKeyTrigger::Click => true,
+        },
     }
 }
 

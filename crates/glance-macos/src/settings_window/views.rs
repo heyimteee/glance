@@ -12,6 +12,7 @@ use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class,
     msg_send, sel,
 };
+use objc2_app_kit::NSEventType;
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSBezierPath, NSBitmapImageFileType, NSBitmapImageRep,
     NSBox, NSBoxType, NSButton, NSButtonType, NSColor, NSControlStateValueOff,
@@ -33,7 +34,7 @@ use objc2_quartz_core::{
     CALayer, CAMediaTiming, CAShapeLayer, CASpringAnimation, CATransaction, CATransform3D,
 };
 
-use glance_core::settings::StatusTone;
+use glance_core::settings::{SettingsKeyTrigger, StatusTone, settings_may_take_keys};
 
 use super::theme::{Ink, Palette, RgbColor, font, medium, mono_font, palette, regular, semibold};
 
@@ -804,6 +805,13 @@ define_class!(
             })
         }
 
+        /// A user open can be non-key while Glance is inactive; the first click must still be
+        /// delivered to this toggle instead of being spent on the window transition (#84).
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: *mut objc2_app_kit::NSEvent) -> bool {
+            true
+        }
+
         #[unsafe(method(mouseDown:))]
         fn toggle_mouse_down(&self, event: &NSEvent) {
             crate::objc_guard::guarded_void("toggle_mouse_down", || {
@@ -927,6 +935,13 @@ define_class!(
     unsafe impl NSObjectProtocol for FocusButtonView {}
 
     impl FocusButtonView {
+        /// A user open can be non-key while Glance is inactive; the first click must still be
+        /// delivered to this button instead of being spent on the window transition (#84).
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: *mut objc2_app_kit::NSEvent) -> bool {
+            true
+        }
+
         #[unsafe(method(mouseDown:))]
         fn focus_button_mouse_down(&self, event: &NSEvent) {
             crate::objc_guard::guarded_void("focus_button_mouse_down", || {
@@ -1646,11 +1661,17 @@ fn set_responder_focus_visible(responder: Option<&NSResponder>, visible: bool) {
     }
 }
 
+pub struct SettingsWindowIvars {
+    /// True for a user open: a click may make the panel key. False for a background/gate open,
+    /// which stays show-only even for the harness's synthetic clicks.
+    focused_open: Cell<bool>,
+}
+
 define_class!(
     #[unsafe(super(objc2_app_kit::NSPanel))]
     #[thread_kind = MainThreadOnly]
     #[name = "GlanceSettingsWindow"]
-    #[ivars = ()]
+    #[ivars = SettingsWindowIvars]
     pub struct SettingsWindow;
 
     unsafe impl NSObjectProtocol for SettingsWindow {}
@@ -1664,6 +1685,33 @@ define_class!(
         #[unsafe(method(canBecomeMainWindow))]
         fn can_become_main(&self) -> bool {
             true
+        }
+
+        /// The one place a click can hand Settings the keyboard.
+        ///
+        /// A user open is ordered front without keys when Glance is inactive. The panel is a
+        /// non-activating `NSPanel`: keying it does not activate Glance, so the user's app stays
+        /// frontmost. A click inside Settings is the user deliberately choosing it, and keying
+        /// here (before AppKit's click-to-key funnel) keeps the click from being spent on the
+        /// transition alone: the control under the pointer still receives it and later typing
+        /// goes to Settings. Background/gate opens never key on a synthetic click
+        /// ([`glance_core::settings::settings_may_take_keys`]).
+        #[unsafe(method(sendEvent:))]
+        fn send_event(&self, event: &objc2_app_kit::NSEvent) {
+            crate::objc_guard::guarded_void("settings_send_event", || {
+                if event.r#type() == NSEventType::LeftMouseDown && !self.isKeyWindow() {
+                    let mode = super::open_mode_from_focused(self.ivars().focused_open.get());
+                    if settings_may_take_keys(
+                        mode,
+                        SettingsKeyTrigger::Click,
+                        super::app_is_active(),
+                    ) {
+                        self.makeKeyWindow();
+                    }
+                }
+                // SAFETY: Forwarding the same event to NSWindow's implementation.
+                let _: () = unsafe { msg_send![super(self), sendEvent: event] };
+            });
         }
 
         #[unsafe(method(makeFirstResponder:))]
@@ -1730,7 +1778,9 @@ define_class!(
 
 impl SettingsWindow {
     pub fn new(mtm: MainThreadMarker, rect: NSRect, style: NSWindowStyleMask) -> Retained<Self> {
-        let this = mtm.alloc().set_ivars(());
+        let this = mtm.alloc().set_ivars(SettingsWindowIvars {
+            focused_open: Cell::new(false),
+        });
         // SAFETY: Initializing the allocated NSWindow subclass with the superclass initializer.
         unsafe {
             msg_send![
@@ -1741,6 +1791,12 @@ impl SettingsWindow {
                 defer: false
             ]
         }
+    }
+
+    /// Records whether this open is a user open (clicks may key it) or a background/gate open
+    /// (show-only, even for synthetic clicks).
+    pub fn set_focused_open(&self, focused: bool) {
+        self.ivars().focused_open.set(focused);
     }
 }
 
