@@ -1135,6 +1135,11 @@ impl<'a> Nightly<'a> {
                         StageOutcome::Skipped { .. } => {
                             round_report.skipped += 1;
                         }
+                        // A night never runs lanes, so it never produces this; count it as not
+                        // run rather than hiding it.
+                        StageOutcome::NotFinished { .. } => {
+                            round_report.skipped += 1;
+                        }
                         StageOutcome::Fail {
                             verdict: Verdict::Pass,
                         } => {}
@@ -1849,7 +1854,9 @@ fn recount(report: &mut NightlyReport) {
                 verdict: Verdict::Environment { .. },
             } => report.environment += 1,
             StageOutcome::Warn { .. } => report.warnings += 1,
-            StageOutcome::Skipped { .. } => report.skipped += 1,
+            StageOutcome::Skipped { .. } | StageOutcome::NotFinished { .. } => {
+                report.skipped += 1;
+            }
             StageOutcome::Fail {
                 verdict: Verdict::Pass,
             } => {}
@@ -1878,6 +1885,7 @@ fn bounds(results: &[StageRun]) -> Bounds {
             }
             | StageOutcome::Warn { .. }
             | StageOutcome::Skipped { .. }
+            | StageOutcome::NotFinished { .. }
             | StageOutcome::Fail {
                 verdict: Verdict::Pass,
             } => continue,

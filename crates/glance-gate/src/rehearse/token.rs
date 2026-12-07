@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::away::AwaySettings;
 use crate::plan::Plan;
+use crate::schedule::ScheduleOptions;
 use crate::stage::{Action, Input};
 
 use super::walk;
@@ -151,7 +152,13 @@ impl std::error::Error for TokenError {}
 
 /// The content key. Missing files contribute a readable `unreadable:<reason>` marker; the token
 /// then cannot be host-verified anyway, and the marker still changes when the input appears.
-pub fn key(scope: Scope, plan: &Plan, settings: &AwaySettings, root: &Path) -> String {
+pub fn key(
+    scope: Scope,
+    plan: &Plan,
+    settings: &AwaySettings,
+    schedule: ScheduleOptions,
+    root: &Path,
+) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"glance-gate.rehearsal/v1\n");
     section(&mut hasher, "scope", scope.as_str());
@@ -162,6 +169,11 @@ pub fn key(scope: Scope, plan: &Plan, settings: &AwaySettings, root: &Path) -> S
     );
     section(&mut hasher, "plan", &plan_fingerprint(plan));
     section(&mut hasher, "settings", &canonical_settings(settings));
+    section(
+        &mut hasher,
+        "schedule",
+        &serde_json::to_string(&schedule).unwrap_or_else(|_| "unserialisable schedule".to_owned()),
+    );
     let (scripts, tools, apps) = plan_inputs(plan, root);
     for path in scripts {
         section(
@@ -413,7 +425,13 @@ pub fn verify(request: &Request<'_>) -> Result<Token, TokenError> {
     verify_path(
         &request.token_path(),
         request.scope,
-        &key(request.scope, request.plan, request.settings, request.root),
+        &key(
+            request.scope,
+            request.plan,
+            request.settings,
+            request.schedule,
+            request.root,
+        ),
     )
 }
 

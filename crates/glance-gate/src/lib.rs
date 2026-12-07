@@ -25,6 +25,7 @@ pub mod rehearse;
 pub mod resume;
 pub mod run;
 pub mod scenario;
+pub mod schedule;
 pub mod signal;
 pub mod stage;
 pub mod stored;
@@ -45,8 +46,12 @@ pub use run::{
     PreparedRun, Report, RunOptions, StageResult, StoredPolicy, finish_prepared, prepare, run,
     run_prepared, run_with,
 };
+pub use schedule::{
+    Held, Holdings, Limiter, Needs, Resource, Schedule, ScheduleError, ScheduleOptions,
+    ScheduledStage, Scheduler, needs, schedule,
+};
 pub use stage::{
-    Action, AppRole, ArtifactCheck, CommandSpec, Exclusivity, Input, InputValue, Phase,
+    Action, AppRole, ArtifactCheck, CommandSpec, Exclusivity, Input, InputValue, Phase, Resources,
     ScenarioExpectation, Stage, StageGroup, Storable, Tier, Tool,
 };
 pub use stored::{

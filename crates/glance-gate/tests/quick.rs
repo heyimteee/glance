@@ -17,7 +17,7 @@ use glance_gate::quick::{
     quick_build_refusal, release_only, run,
 };
 use glance_gate::stage::{
-    Action, CommandSpec, Exclusivity, Input, Phase, Stage, StageGroup, Storable, Tier,
+    Action, CommandSpec, Exclusivity, Input, Phase, Resources, Stage, StageGroup, Storable, Tier,
 };
 use glance_gate::stored::{Lookup, StageKey, StoreError, StoredPass, StoredVerdicts};
 use glance_gate::verdict::{FailureClass, StageOutcome, Verdict};
@@ -709,6 +709,7 @@ fn hidden_stage(host: &Host, id: &str, cost_ms: u64, likelihood: u8) -> Stage {
         phase: Phase::Normal,
         order: None,
         inputs: vec![Input::Constant("test/v1".to_owned())],
+        resources: Resources::NONE,
         cost_ms,
         likelihood,
         exclusivity: Exclusivity::HIDDEN_SERIAL,

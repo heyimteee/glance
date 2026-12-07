@@ -7,9 +7,11 @@ Dev-only Gate runner. It does not ship in the product and has no product-crate d
   stages by phase and by likelihood divided by cost.
 - `run(plan, executor, clock, guard, journal) -> Report` runs the plan through four seams:
   process execution, time, safety guards and the journal. It stops at the first hard failure.
+  `run_with_lanes(..., ScheduleOptions { lanes, session_slots, session_pointers })` is the same
+  runner with 1 to 4 lanes; `run` is the one-lane default and behaves exactly as before.
 - Verdicts are `pass`, `fail(product)`, `fail(harness)` or `environment`. Environment is never a
   pass and exits `75`; product exits `1`, harness `2`, a bad plan `64`.
-- The journal is JSON Lines with `schema: 3` on every record. It records each stage's resolved
+- The journal is JSON Lines with `schema: 4` on every record. It records each stage's resolved
   inputs, its stored-verdict key, an optional proving run, evidence digests and the reason a stage
   is not storable, so #161 can resume from the keys already proven in an interrupted run.
 
@@ -219,6 +221,72 @@ user's screen during the away window.
 
 SIGKILL and power loss cannot be handled: if the runner dies at the moment the user's Glance is
 quit, the app stays quit. There is deliberately no helper for that case.
+
+## Parallel lanes
+
+`--lanes N` (1 to 4; default 1) starts stages side by side only when every resource they declare
+is free. The scheduler is pure (`src/schedule.rs`), so the dry run and a real run make the same
+decisions:
+
+```sh
+cargo run -p glance-gate -- dry-run --lanes 4 --session-slots 4
+```
+
+A stage declares what it needs alone in `Stage::resources`:
+
+| Resource | Declared by | Why it cannot overlap |
+|---|---|---|
+| session slot | every `starts_session` stage | one virtual-session app per slot |
+| every session slot | `single_session` (`hidden.consistency`, `soak.chained-10`, `settings-seam`, `settings-clipping`) | the script reads the tools' shared `current` pointer and stops by name |
+| pasteboard | the nine `shelf-hotkey` stages | the named `vsession` pasteboard is system-wide |
+| hotkeys | the same nine | conservative: hidden delivery is per process, the real Carbon tier is not |
+| cargo build | `settings-seam`, `settings-clipping`, `settings-matrix` | one shared `CARGO_TARGET_DIR` |
+| dist output | `settings-seam`, `settings-clipping` | one shared `dist/` |
+| focus | `probe.focus.end` | it observes the real front app and cursor |
+| peer app | the deferred hidden memory stage | one repo peer |
+| whole host | visible, real-cursor and real-display tiers, away stages, the memory groups | by type |
+
+The session slot is a pool, not a special case. The default pool is one slot (today's tools take
+one `lock` and publish one `current` file), so two session stages never overlap and more lanes
+gain nothing for them. `--session-slots N` says the tools support N slots; `--session-pointers`
+says the scripts take a session run directory instead of the shared pointer. Both default off.
+The exact changes those two switches wait for are in [ADR 0013](../../docs/adr/0013-parallel-hidden-lanes.md).
+
+Lane 0 always takes the earliest stage in plan order, so the likeliest failure starts first.
+Spare lanes take the longest remaining chain of stages that cannot overlap, which is what
+shortens the total. Phases are barriers: Prepare finishes before Normal, and the epilogue probe
+runs last. The same plan, options and costs give the same start times and lane assignments.
+
+The first hard failure stops new starts; the stages still running are stopped and recorded as
+`not_finished`, which is neither a pass nor a failure and is never stored. One guard sampler
+covers every lane (one `HiddenWatch` per second; a full `HiddenStart` every fifth tick when
+lanes > 1, so a call starting mid-run reduces new starts to one background lane, and a HID
+idle reset — real input — reduces new starts to one lane for the rest of the run). If a guard
+stop or an interrupt hits more than one running stage, the run is classed as environment and
+every running stage is named. A cursor/front safety failure while stages overlapped is classed
+as harness, names every stage that ran concurrently and says to repeat the gate serially; there
+is no automatic retry and no stored verdict.
+
+### Estimates (ms, from the catalog costs)
+
+`cargo test -p glance-gate --test lanes -- --nocapture the_reported` prints and asserts this
+table. "Slots" is the tools' pool; "pointers" also applies the script change. The one-lane column
+is today.
+
+| gate | stages | serial | 1 | 2 | 4 | 2 + slots | 4 + slots | 2 + slots + pointers | 4 + slots + pointers | limit |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| hidden gate | 37 | 669000 | 669000 | 669000 | 669000 | 594000 | 553000 | 381000 | 309000 | the 288 s soak |
+| hidden gate without soak | 36 | 381000 | 381000 | 381000 | 381000 | 306000 | 265000 | 231000 | 231000 | cargo build: 210 s |
+| quick Settings edit | 16 | 267000 | 267000 | 267000 | 267000 | 237000 | 224000 | 211000 | 211000 | cargo build: 210 s |
+| quick Notch edit | 19 | 104000 | 104000 | 104000 | 104000 | 66000 | 66000 | 66000 | 66000 | pasteboard: 45 s |
+
+With one slot every lane count is the serial cost: the tools still take one session at a time.
+With slots but today's scripts, the four
+`single_session` stages hold every slot and cap the gain. With the scripts changed, the hidden
+gate without the soak is capped by the three build stages sharing one target (210 s); a Notch
+edit by the nine pasteboard stages (45 s). The estimates are catalog costs, not measurements on
+the Mac; #167 shortens the stages themselves.
+
 ## Controlled stage environment
 
 A stage inherits nothing from the parent shell unless it is allowlisted or the stage declares
@@ -328,6 +396,7 @@ the app bundle rather than the process's loaded image.
 
 ### Controlled stage environment
 
+
 Every stage starts from the controlled environment in `src/environment.rs`: only the allowlisted
 parent keys (`PATH`, `HOME`, locale, toolchain) plus the stage's own declared `GLANCE_*` and
 `VSESSION_*` values reach the script. The away table declares the bundle's exports and each
@@ -363,7 +432,8 @@ Every problem is printed with its fix in one run. A printed label blocks a relea
 note for an away run; a stale package lock, the wrong app plist or commit, or a stale calibration
 commit blocks both, as does a quick-marked fixed, old or release app. A fact Linux cannot read is
 printed as "not checked here". A clean rehearsal writes `target/glance-gate/rehearsal-<scope>.json`, keyed
-on the source tree, scripts, tools, app bundles, settings and plan with the `#160` digests. The
+on the source tree, scripts, tools, app bundles, settings, lane settings and plan with the
+`#160` digests. The
 away command refuses to start without a token for identical inputs and `host_verified = true`;
 release mode (#174) uses the same `require_start` function with `Scope::Release`. Locks, disk and
 the approval are read again at the start. See `docs/gates-rehearsal.md` for the recorded mistakes

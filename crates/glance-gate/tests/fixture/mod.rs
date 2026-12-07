@@ -14,8 +14,8 @@ use glance_gate::away::AwaySettings;
 use glance_gate::plan::{AwayApproval, HostOs, Mode, Plan, PlannedStage};
 use glance_gate::rehearse::{CalibrationRecord, Fact, HostEnvironment, HostFacts, ProcessFact};
 use glance_gate::stage::{
-    Action, AppRole, ArtifactCheck, CommandSpec, Exclusivity, Input, Phase, Stage, StageGroup,
-    Storable,
+    Action, AppRole, ArtifactCheck, CommandSpec, Exclusivity, Input, Phase, Resources, Stage,
+    StageGroup, Storable,
 };
 use glance_gate::verdict::FailureClass;
 
@@ -541,6 +541,7 @@ pub fn stage(id: &str, order: u32, action: Action, stdout: Option<String>) -> St
         covers: Vec::new(),
         optional: false,
         evidence_only: false,
+        resources: Resources::NONE,
         storable: Storable::Unstorable {
             reason: "fixture".to_owned(),
         },

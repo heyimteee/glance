@@ -77,7 +77,8 @@ record, processes) is a note. A rehearsal with any such note writes a token whos
 
 A passing rehearsal writes `target/glance-gate/rehearsal-<scope>.json`. Its key is a blake3 digest
 over the same content #160 keys a stored verdict on: the source tree, every script and tool the
-plan names, every app bundle, the away settings and the plan. The run id, the evidence directory
+plan names, every app bundle, the away settings, the lane settings (lanes, session slots and
+session pointers) and the plan. The run id, the evidence directory
 and the approval words are canonicalised so a new run does not invalidate a rehearsal; everything
 that changes what is checked does. The digest helpers are the ones in `digest.rs`; the source-tree
 digest also covers uncommitted and untracked files.
@@ -89,7 +90,8 @@ Before an away run starts, `run_away_command` calls `require_start(Scope::Away, 
 2. re-reads the host facts that change between the rehearsal and the run: approval freshness,
    the user's Glance, the session lock, another Gate and free disk.
 
-Release mode (#174) calls the same function with `Scope::Release`. It should build its path with
+A different lane count, session-slot count or pointer switch changes the token. Release mode
+(#174) calls the same function with `Scope::Release`. It should build its path with
 `release_plan` (or an identical plan), because the token covers the plan, not only the checkout.
 A token for one scope never covers the other. Today's shell scripts do not call the rehearsal;
 they stay unchanged.

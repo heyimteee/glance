@@ -15,7 +15,8 @@ use glance_gate::rehearse::{
     require_start,
 };
 use glance_gate::resume::JournalResume;
-use glance_gate::run::{Report, RunOptions, StoredPolicy, run_with};
+use glance_gate::run::{Report, RunOptions, StoredPolicy, run_with_lanes};
+use glance_gate::schedule::{ScheduleOptions, schedule};
 use glance_gate::stage::Storable;
 use glance_gate::stored::{StoredVerdicts, VerdictStore};
 use glance_gate::user_app::SystemUserGlance;
@@ -61,7 +62,8 @@ fn usage() -> String {
                     [--away-out DIR] [--ab-evidence FILE]
                     [--old-app APP] [--old-app-sha SHA]
                     [--app-commit COMMIT] [--app-sha SHA]
-                    [--resume RUN_ID]
+                    [--resume RUN_ID] [--lanes N] [--session-slots N]
+                    [--session-pointers]
                     [--root DIR] [--app APP] [--run-id ID] [--json]
   glance-gate run   [same options] [--journal PATH]
                     [--stored-verdicts | --fresh] [--store DIR]
@@ -78,6 +80,11 @@ plan is pure and prints the exact stages on Linux. run needs macOS because it st
 virtual session; the away mode also needs the typed approval words and time.
 rehearse walks the whole path with a fake executor, checks scripts, variables, outputs,
 versions, locks, approvals, disk and app paths, and writes a token when nothing is wrong.
+--lanes N (1 to 4, default 1) starts stages side by side only when their declared resources
+allow it; the dry run prints the schedule, its estimate and the limiting resource. The default
+is today's serial run. --session-slots N is the tools' session-slot capability (default 1, the
+current single slot); --session-pointers says the scripts take a run directory instead of the
+shared `current` pointer. Both default to today's behaviour.
 Without --stored-verdicts or --fresh, run is unchanged: every stage runs. --fresh ignores
 stored passes and re-proves them. Release runs refuse stored passes until the user approves.
 
@@ -118,6 +125,9 @@ struct Options {
     fresh: bool,
     store: Option<PathBuf>,
     resume: Option<String>,
+    lanes: u8,
+    session_slots: u8,
+    session_pointers: bool,
     run_id_explicit: bool,
 }
 
@@ -159,6 +169,9 @@ impl Options {
             fresh: false,
             store: None,
             resume: None,
+            lanes: 1,
+            session_slots: 1,
+            session_pointers: false,
             run_id_explicit: false,
         };
         let mut index = 0;
@@ -297,6 +310,22 @@ impl Options {
                     options.fresh = true;
                     index += 1;
                 }
+                "--lanes" => {
+                    options.lanes = next("--lanes")?
+                        .parse()
+                        .map_err(|_| "--lanes needs an integer 1 to 4".to_owned())?;
+                    index += 2;
+                }
+                "--session-slots" => {
+                    options.session_slots = next("--session-slots")?
+                        .parse()
+                        .map_err(|_| "--session-slots needs an integer 1 to 4".to_owned())?;
+                    index += 2;
+                }
+                "--session-pointers" => {
+                    options.session_pointers = true;
+                    index += 1;
+                }
                 "--store" => {
                     options.store = Some(PathBuf::from(
                         args.get(index + 1)
@@ -384,6 +413,16 @@ impl Options {
         })
     }
 
+    fn schedule_options(&self) -> Result<ScheduleOptions, String> {
+        let options = ScheduleOptions::new(self.lanes, self.session_slots)
+            .map_err(|error| error.to_string())?;
+        Ok(if self.session_pointers {
+            options.with_session_pointers()
+        } else {
+            options
+        })
+    }
+
     fn request(&self) -> Result<Request, String> {
         let approval = match &self.approval {
             Some(token) => {
@@ -426,6 +465,13 @@ fn plan_command(args: &[String]) -> Result<i32, String> {
         );
     }
     if options.mode == Mode::Away {
+        if options.lanes != 1 || options.session_slots != 1 || options.session_pointers {
+            return Err(
+                "away mode runs one serial lane; --lanes/--session-slots/--session-pointers are \
+                 for hidden and visible plans"
+                    .to_owned(),
+            );
+        }
         let host = options.host();
         let away =
             plan_away(&host, &options.away_request(false)?).map_err(|error| error.to_string())?;
@@ -449,6 +495,9 @@ fn plan_command(args: &[String]) -> Result<i32, String> {
         );
     } else {
         print_plan(&plan);
+        let schedule =
+            schedule(&plan, options.schedule_options()?).map_err(|error| error.to_string())?;
+        print!("{}", schedule.render());
     }
     Ok(0)
 }
@@ -596,6 +645,16 @@ fn rehearse_command(args: &[String]) -> Result<i32, String> {
         .scope
         .ok_or_else(|| "rehearse needs --for away|release".to_owned())?;
     let host = options.host();
+    let schedule = options.schedule_options()?;
+    if scope == Scope::Away
+        && (schedule.lanes != 1 || schedule.session_slots != 1 || schedule.session_pointers)
+    {
+        return Err(
+            "away mode runs one serial lane; --lanes/--session-slots/--session-pointers are \
+             for hidden and visible plans"
+                .to_owned(),
+        );
+    }
     let mut request = options.away_request(false)?;
     request.require_facts = false;
     if request.facts.app_code_sha256.is_empty() {
@@ -664,6 +723,7 @@ fn rehearse_command(args: &[String]) -> Result<i32, String> {
         token_path: Some(&token_path),
         now_ms: options.now_ms,
         facts: &facts,
+        schedule,
     });
     if options.json {
         println!(
@@ -749,13 +809,15 @@ fn run_command(args: &[String]) -> Result<i32, String> {
         stored: Some(&mut store),
         policy,
     };
-    let report = run_with(
+    let schedule_options = options.schedule_options()?;
+    let report = run_with_lanes(
         &plan,
         &mut executor,
         &mut clock,
         &mut guard,
         &mut journal,
         run_options,
+        schedule_options,
     );
     print_report(&report, &journal_path);
     Ok(report.exit_code)
@@ -790,6 +852,14 @@ fn run_away_command(options: &Options, host: &Host) -> Result<i32, String> {
         }
         resume = Some(reader);
     }
+    let schedule = options.schedule_options()?;
+    if schedule.lanes != 1 || schedule.session_slots != 1 || schedule.session_pointers {
+        return Err(
+            "away mode runs one serial lane; --lanes/--session-slots/--session-pointers are \
+             for hidden and visible plans"
+                .to_owned(),
+        );
+    }
     resolve_facts(host, &mut request)?;
     if request.facts.settings_open_mb.is_empty() {
         request.facts.settings_open_mb = ceiling(host, "settings.memory.open_mb")?;
@@ -822,6 +892,7 @@ fn run_away_command(options: &Options, host: &Host) -> Result<i32, String> {
         token_path: Some(&token_path),
         now_ms,
         facts: &facts,
+        schedule,
     };
     if let Err(findings) = require_start(&rehearsal) {
         eprintln!(
@@ -1028,10 +1099,12 @@ fn print_away_report(report: &AwayReport, journal_path: &std::path::Path) {
 
 fn print_report(report: &Report, journal_path: &std::path::Path) {
     println!(
-        "verdict: {} (exit {}) in {} ms; journal {}",
+        "verdict: {} (exit {}) in {} ms (lanes={}, session slots={}); journal {}",
         report.verdict.class_name(),
         report.exit_code,
         report.elapsed_ms,
+        report.lanes,
+        report.session_slots,
         journal_path.display()
     );
     if let Verdict::Fail { ref reason, .. } | Verdict::Environment { ref reason } = report.verdict {
@@ -1079,6 +1152,7 @@ fn print_report(report: &Report, journal_path: &std::path::Path) {
             StageOutcome::Warn { verdict } => format!("WARN({})", verdict.class_name()),
             StageOutcome::Fail { verdict } => format!("FAIL({})", verdict.class_name()),
             StageOutcome::Skipped { reason } => format!("skip({reason})"),
+            StageOutcome::NotFinished { reason } => format!("not finished ({reason})"),
         };
         let process = stage
             .pid

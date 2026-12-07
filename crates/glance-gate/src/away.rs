@@ -20,8 +20,8 @@ use crate::plan::{
 use crate::run::{Report, RunOptions};
 use crate::stage::CheckFinding;
 use crate::stage::{
-    Action, AppRole, ArtifactCheck, CommandSpec, Exclusivity, Input, Phase, Stage, StageGroup,
-    Storable, Tier, Tool,
+    Action, AppRole, ArtifactCheck, CommandSpec, Exclusivity, Input, Phase, Resources, Stage,
+    StageGroup, Storable, Tier, Tool,
 };
 use crate::user_app::{
     UserGlance, UserGlanceGuard, UserGlancePlan, UserGlanceState, plan_user_glance,
@@ -1491,6 +1491,7 @@ fn synthetic_stage(
             Input::HarnessProtocol,
             Input::Ceilings,
         ],
+        resources: Resources::NONE,
         cost_ms,
         likelihood: 1,
         exclusivity: if matches!(tier, Tier::Visible | Tier::RealCursor) {
@@ -1704,6 +1705,7 @@ fn draft(
             phase: Phase::Normal,
             order: Some(order),
             inputs,
+            resources: Resources::NONE,
             cost_ms,
             likelihood,
             exclusivity: if matches!(tier, Tier::Visible | Tier::RealCursor) {
@@ -2159,6 +2161,8 @@ fn refused_report(
         deferred: plan.deferred.clone(),
         ignored: Vec::new(),
         dropped_env: Vec::new(),
+        lanes: 1,
+        session_slots: 1,
         elapsed_ms: 0,
     }
 }

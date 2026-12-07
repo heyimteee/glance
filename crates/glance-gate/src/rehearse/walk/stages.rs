@@ -503,13 +503,14 @@ impl Walk<'_> {
         let mut clock = StepClock { now: 0 };
         let mut guard = HealthyGuard;
         let mut journal = VecJournal::default();
-        let report = run_with(
+        let report = run_with_lanes(
             &plan,
             &mut executor,
             &mut clock,
             &mut guard,
             &mut journal,
             RunOptions::default(),
+            self.request.schedule,
         );
         if report.stages.len() != plan.stages.len() {
             self.finding(

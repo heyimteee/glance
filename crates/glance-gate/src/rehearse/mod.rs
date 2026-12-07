@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::away::AwaySettings;
 use crate::plan::{AwayApproval, Plan};
+use crate::schedule::ScheduleOptions;
 
 pub use facts::{CalibrationRecord, Fact, HostEnvironment, HostFacts, ProcessFact, SystemFacts};
 pub use path::{BuiltPath, PathRequest, build as build_path};
@@ -160,6 +161,9 @@ pub struct Request<'a> {
     pub now_ms: u64,
     /// The host facts a Linux box cannot answer; the real adapter on the Mac, a fixture in tests.
     pub facts: &'a dyn HostFacts,
+    /// Lane settings: lanes, session slots and the run-directory pointer switch. They change
+    /// what can run beside what, so the token covers them.
+    pub schedule: ScheduleOptions,
 }
 
 impl Request<'_> {
@@ -189,7 +193,13 @@ pub fn rehearse(request: &Request<'_>) -> Outcome {
         let host_verified = unchecked == 0;
         let token = Token::new(
             request.scope,
-            token::key(request.scope, request.plan, request.settings, request.root),
+            token::key(
+                request.scope,
+                request.plan,
+                request.settings,
+                request.schedule,
+                request.root,
+            ),
             host_verified,
             request.now_ms,
             unchecked,

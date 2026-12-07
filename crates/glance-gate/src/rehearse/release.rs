@@ -11,8 +11,8 @@ use crate::plan::{
     AwayApproval, DeferredStage, Host, Mode, Plan, PlannedStage, Request, StageTable, plan,
 };
 use crate::stage::{
-    Action, AppRole, CommandSpec, Exclusivity, Input, Phase, Stage, StageGroup, Storable, Tier,
-    Tool,
+    Action, AppRole, CommandSpec, Exclusivity, Input, Phase, Resources, Stage, StageGroup,
+    Storable, Tier, Tool,
 };
 use crate::verdict::FailureClass;
 
@@ -199,6 +199,7 @@ fn stage(
         covers: Vec::new(),
         optional: false,
         evidence_only: false,
+        resources: Resources::NONE,
         storable: Storable::Unstorable {
             reason: "release path; always runs".to_owned(),
         },

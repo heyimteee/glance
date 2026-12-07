@@ -14,7 +14,7 @@ use crate::guard::{DeviceUse, Guard, GuardError, GuardSample, GuardSnapshot, Wat
 use crate::journal::{JournalEvent, VecJournal};
 use crate::plan::Plan;
 use crate::preflight::{PreflightCheck, PreflightResult, PreflightSpec};
-use crate::run::{RunOptions, run_with};
+use crate::run::{RunOptions, run_with_lanes};
 use crate::stage::{Action, AppRole, ArtifactCheck, CheckFinding, CommandSpec, Input, Stage};
 use crate::stored::ResolvedInput;
 use crate::verdict::StageOutcome;

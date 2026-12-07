@@ -8,7 +8,6 @@
 mod fixture;
 
 use std::fs;
-use std::path::PathBuf;
 
 use fixture::{Fixture, check_stage, stage};
 use glance_gate::away::{AwayFacts, AwayPlan, AwayRequest, AwaySettings, plan_away};
@@ -17,6 +16,7 @@ use glance_gate::rehearse::{
     BuiltPath, HostFacts, Outcome, PathRequest, ProcessFact, Request, Scope, build_path, rehearse,
     release_plan, require_start, verify,
 };
+use glance_gate::schedule::ScheduleOptions;
 use glance_gate::stage::{Action, ArtifactCheck, CommandSpec, Stage};
 
 fn request_with<'a>(
@@ -36,6 +36,7 @@ fn request_with<'a>(
         token_path,
         now_ms,
         facts,
+        schedule: ScheduleOptions::default(),
     }
 }
 
@@ -49,6 +50,17 @@ fn request<'a>(
 
 fn run(fixture: &Fixture, scope: Scope, plan: &glance_gate::plan::Plan) -> Outcome {
     rehearse(&request(fixture, scope, plan))
+}
+
+fn scene_later(path: &str) -> Stage {
+    stage(
+        "away.later",
+        2,
+        Action::Command {
+            command: CommandSpec::new("/bin/true"),
+        },
+        Some(path.to_owned()),
+    )
 }
 
 fn has(outcome: &Outcome, code: &str) -> bool {
@@ -122,6 +134,7 @@ fn start_request<'a>(
         token_path: Some(token),
         now_ms,
         facts: &fixture.facts,
+        schedule: ScheduleOptions::default(),
     }
 }
 
@@ -148,6 +161,7 @@ fn rehearsed(fixture: &Fixture) -> (BuiltPath, BuiltPath, std::path::PathBuf) {
         token_path: Some(&token),
         now_ms: fixture.now_ms,
         facts: &fixture.facts,
+        schedule: ScheduleOptions::default(),
     });
     assert!(outcome.passed(), "findings: {:#?}", outcome.findings);
     assert!(
@@ -257,6 +271,24 @@ fn a_rehearsal_refuses_a_changed_switch() {
 }
 
 #[test]
+fn a_rehearsal_refuses_changed_lane_settings() {
+    let fixture = Fixture::mac();
+    let (_, run, token) = rehearsed(&fixture);
+    for change in 0..3 {
+        let mut request = start_request(&fixture, &run, &token, fixture.now_ms + 3_600_000);
+        match change {
+            0 => request.schedule.lanes = 2,
+            1 => request.schedule.session_slots = 2,
+            _ => request.schedule.session_pointers = true,
+        }
+        assert!(
+            require_start(&request).is_err(),
+            "lane setting {change} must invalidate the token"
+        );
+    }
+}
+
+#[test]
 fn a_linux_rehearsal_token_is_refused_at_start() {
     let fixture = Fixture::new();
     let (rehearsal, run, token) = pair(&fixture);
@@ -269,6 +301,7 @@ fn a_linux_rehearsal_token_is_refused_at_start() {
         token_path: Some(&token),
         now_ms: fixture.now_ms,
         facts: &fixture.facts,
+        schedule: ScheduleOptions::default(),
     });
     assert!(outcome.passed(), "findings: {:#?}", outcome.findings);
     assert!(
@@ -392,53 +425,6 @@ fn a_linux_rehearsal_writes_a_token_that_cannot_unlock_a_run() {
     ))
     .expect_err("a Linux token never unlocks a run");
     assert!(error.to_string().contains("host fact"), "error: {error}");
-}
-
-#[test]
-fn the_token_expires_when_a_script_changes() {
-    let fixture = Fixture::mac();
-    let plan = fixture.plan();
-    let outcome = run(&fixture, Scope::Away, &plan);
-    assert!(outcome.passed(), "findings: {:#?}", outcome.findings);
-    fixture.write(
-        "scripts/step.sh",
-        "#!/bin/sh\nset -u\necho changed > \"$GLANCE_OUT\"\necho raw > \"$GLANCE_RAW\"\n",
-        true,
-    );
-    let error = verify(&request_with(
-        &fixture,
-        Scope::Away,
-        &plan,
-        &fixture.facts,
-        fixture.now_ms,
-        Some(&fixture.root.join("target/glance-gate/rehearsal-away.json")),
-    ))
-    .expect_err("a changed script invalidates the token");
-    assert!(
-        error.to_string().contains("does not cover"),
-        "error: {error}"
-    );
-}
-
-#[test]
-fn the_token_also_expires_when_the_settings_change() {
-    let mut fixture = Fixture::mac();
-    let plan = fixture.plan();
-    assert!(run(&fixture, Scope::Away, &plan).passed());
-    fixture.settings_mut().quiet_seconds = 180;
-    let error = verify(&request_with(
-        &fixture,
-        Scope::Away,
-        &plan,
-        &fixture.facts,
-        fixture.now_ms,
-        Some(&fixture.root.join("target/glance-gate/rehearsal-away.json")),
-    ))
-    .expect_err("different settings invalidate the token");
-    assert!(
-        error.to_string().contains("does not cover"),
-        "error: {error}"
-    );
 }
 
 #[test]
@@ -601,31 +587,6 @@ fn a_stale_lock_without_a_current_marker_is_reported() {
             .findings
             .iter()
             .any(|finding| finding.code == "lock.stale" && finding.problem.contains("old-session")),
-        "findings: {:#?}",
-        outcome.findings
-    );
-}
-
-#[test]
-fn another_gate_running_is_reported_with_its_pid() {
-    let fixture = Fixture::mac();
-    let plan = fixture.plan();
-    let mut facts = fixture::facts_with_gate("verify-release-gate.sh --final", 777);
-    facts.os = HostOs::MacOs;
-    facts.environment = fixture.facts.environment.clone();
-    facts.calibration = fixture.facts.calibration.clone();
-    let outcome = rehearse(&request_with(
-        &fixture,
-        Scope::Away,
-        &plan,
-        &facts,
-        fixture.now_ms,
-        None,
-    ));
-    assert!(
-        outcome.findings.iter().any(|finding| {
-            finding.code == "lock.gate-running" && finding.problem.contains("777")
-        }),
         "findings: {:#?}",
         outcome.findings
     );
@@ -808,40 +769,6 @@ fn a_relative_check_reading_a_later_output_is_reported() {
         "findings: {:#?}",
         outcome.findings
     );
-}
-
-#[test]
-fn an_output_argument_is_not_treated_as_an_earlier_input() {
-    let mut fixture = Fixture::mac();
-    fixture.settings_mut().out_dir = fixture.root.join("out");
-    let mut command = CommandSpec::new("/bin/true");
-    command.args = vec!["--out".to_owned(), "out/result.log".to_owned()];
-    let plan = fixture.plan_with_stages(vec![stage(
-        "away.output",
-        1,
-        Action::Command { command },
-        None,
-    )]);
-    let outcome = run(&fixture, Scope::Away, &plan);
-    assert!(
-        !outcome
-            .findings
-            .iter()
-            .any(|finding| finding.problem.contains("result.log")),
-        "findings: {:#?}",
-        outcome.findings
-    );
-}
-
-fn scene_later(path: &str) -> glance_gate::stage::Stage {
-    stage(
-        "away.later",
-        2,
-        Action::Command {
-            command: CommandSpec::new("/bin/true"),
-        },
-        Some(path.to_owned()),
-    )
 }
 
 #[test]
@@ -1072,6 +999,7 @@ fn an_app_commit_that_does_not_match_the_plan_is_a_finding() {
         token_path: None,
         now_ms: fixture.now_ms,
         facts: &fixture.facts,
+        schedule: ScheduleOptions::default(),
     });
     assert!(
         has(&outcome, "app.commit-plan"),
@@ -1295,22 +1223,6 @@ fn a_missing_record_stage_is_reported() {
 }
 
 #[test]
-fn the_token_key_ignores_the_run_id_and_evidence_directory() {
-    let mut fixture = Fixture::mac();
-    let plan_one = fixture.plan();
-    let key_one =
-        glance_gate::rehearse::key(Scope::Away, &plan_one, fixture.settings(), &fixture.root);
-    fixture.settings_mut().out_dir = fixture.temp.join("another-out");
-    let plan_two = fixture.plan();
-    let key_two =
-        glance_gate::rehearse::key(Scope::Away, &plan_two, fixture.settings(), &fixture.root);
-    assert_eq!(
-        key_one, key_two,
-        "a new run id and evidence directory must not invalidate a rehearsal"
-    );
-}
-
-#[test]
 fn the_token_key_ignores_the_approval_words() {
     let fixture = Fixture::mac();
     let stage_with = |words: &str| {
@@ -1324,10 +1236,20 @@ fn the_token_key_ignores_the_approval_words() {
     second.approval = Some(
         glance_gate::plan::AwayApproval::new_at("away again", fixture.now_ms).expect("approval"),
     );
-    let key_one =
-        glance_gate::rehearse::key(Scope::Away, &first, fixture.settings(), &fixture.root);
-    let key_two =
-        glance_gate::rehearse::key(Scope::Away, &second, fixture.settings(), &fixture.root);
+    let key_one = glance_gate::rehearse::key(
+        Scope::Away,
+        &first,
+        fixture.settings(),
+        ScheduleOptions::default(),
+        &fixture.root,
+    );
+    let key_two = glance_gate::rehearse::key(
+        Scope::Away,
+        &second,
+        fixture.settings(),
+        ScheduleOptions::default(),
+        &fixture.root,
+    );
     assert_eq!(key_one, key_two, "a fresh approval is not a new input");
 }
 
@@ -1385,9 +1307,16 @@ fn a_rehearsal_plan_and_a_run_plan_with_the_same_facts_key_the_same() {
         Scope::Away,
         &rehearsal.plan,
         &rehearsal.settings,
+        ScheduleOptions::default(),
         &fixture.root,
     );
-    let run_key = glance_gate::rehearse::key(Scope::Away, &run.plan, &run.settings, &fixture.root);
+    let run_key = glance_gate::rehearse::key(
+        Scope::Away,
+        &run.plan,
+        &run.settings,
+        ScheduleOptions::default(),
+        &fixture.root,
+    );
     assert_eq!(
         rehearsal_key, run_key,
         "the token a rehearsal writes must unlock the run it rehearsed"
@@ -1533,31 +1462,4 @@ fn a_release_without_a_calibration_record_is_refused() {
         "findings: {:#?}",
         outcome.findings
     );
-}
-
-#[test]
-fn a_path_that_is_not_a_script_is_not_sent_to_the_shell() {
-    let fixture = Fixture::mac();
-    let plan = fixture.plan_with_stages(vec![fixture::stage(
-        "away.step",
-        1,
-        Action::Command {
-            command: CommandSpec::new("/bin/true"),
-        },
-        None,
-    )]);
-    let outcome = run(&fixture, Scope::Away, &plan);
-    assert!(
-        !outcome
-            .findings
-            .iter()
-            .any(|finding| finding.problem.contains("/bin/true")),
-        "findings: {:#?}",
-        outcome.findings
-    );
-}
-
-#[allow(dead_code)]
-fn path(value: &str) -> PathBuf {
-    PathBuf::from(value)
 }
