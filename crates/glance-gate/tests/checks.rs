@@ -2,6 +2,7 @@
 //! documents the real tools wrote; no process, no log scraping beyond the tool's own summary.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use glance_gate::checks::evaluate;
 use glance_gate::stage::ArtifactCheck;
@@ -261,22 +262,65 @@ fn hidden_memory_must_stay_deferred_to_visible() {
 
 #[test]
 fn a_hidden_settings_structural_failure_is_not_swallowed_by_the_timing_warning() {
-    let pass = evaluate(
-        &ArtifactCheck::HiddenSettingsSummary {
-            summary: "summary.json".to_owned(),
-            gate_log: "gate.log".to_owned(),
-        },
-        &contents(&[
-            (
-                "summary.json",
-                r#"{"passed":false,"structural":[],"failures":["target1 first_frame slow"]}"#,
-            ),
-            ("gate.log", "GATE done\n"),
-        ]),
-    );
-    assert!(pass.iter().all(|check| check.ok), "{pass:?}");
+    // The summary is produced by scripts/vsession-gate-classify.py, not by this test: lines
+    // 68-75 of that script write `structural_failures` (and `timing_failures`), never
+    // `structural`. Build the fixture by running the real producer with a stub gate log and a
+    // stub load log. A passing summary must pass, and a target4 failure must fail.
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for (gate, wanted) in [
+        ("GATE done\n", true),
+        ("GATE done\nGATE fail=target4 missing row\n", false),
+    ] {
+        let temp = std::env::temp_dir().join(format!(
+            "glance-gate-classify-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&temp).expect("temp");
+        let gate_path = temp.join("gate.log");
+        let load_path = temp.join("load.log");
+        let summary_path = temp.join("summary.json");
+        std::fs::write(&gate_path, gate).expect("gate");
+        std::fs::write(&load_path, "GATE_LOAD_SUMMARY samples=10 busy_samples=0\n").expect("load");
+        let status = std::process::Command::new("python3")
+            .arg(root.join("scripts/vsession-gate-classify.py"))
+            .arg("--gate")
+            .arg(&gate_path)
+            .arg("--load")
+            .arg(&load_path)
+            .arg("--out")
+            .arg(&summary_path)
+            .output()
+            .expect("run the real classifier");
+        let summary = std::fs::read_to_string(&summary_path).expect("classifier wrote summary");
+        assert!(
+            summary.contains("\"structural_failures\""),
+            "the producer's key changed: {summary}"
+        );
+        let checks = evaluate(
+            &ArtifactCheck::HiddenSettingsSummary {
+                summary: "summary.json".to_owned(),
+                gate_log: "gate.log".to_owned(),
+            },
+            &contents(&[("summary.json", &summary), ("gate.log", gate)]),
+        );
+        assert_eq!(
+            checks.iter().all(|check| check.ok),
+            wanted,
+            "producer exit {:?}: {gate:?} -> {summary} {checks:?}",
+            status.status.code()
+        );
+        drop(std::fs::remove_dir_all(&temp));
+    }
+}
 
-    let fail = evaluate(
+#[test]
+fn a_hidden_settings_structural_field_from_an_invented_fixture_is_not_read() {
+    // A fixture that invents `structural` must never be read as the producer's answer.
+    let checks = evaluate(
         &ArtifactCheck::HiddenSettingsSummary {
             summary: "summary.json".to_owned(),
             gate_log: "gate.log".to_owned(),
@@ -284,12 +328,15 @@ fn a_hidden_settings_structural_failure_is_not_swallowed_by_the_timing_warning()
         &contents(&[
             (
                 "summary.json",
-                r#"{"passed":false,"structural":["missing row"],"failures":[]}"#,
+                r#"{"passed":false,"structural":[],"failures":[]}"#,
             ),
             ("gate.log", "GATE done\n"),
         ]),
     );
-    assert!(fail.iter().any(|check| !check.ok));
+    assert!(
+        checks.iter().any(|check| !check.ok),
+        "a summary without structural_failures must not pass: {checks:?}"
+    );
 }
 
 #[test]

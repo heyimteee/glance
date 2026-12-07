@@ -302,22 +302,23 @@ fn hidden_memory_deferred(text: &str) -> Vec<CheckFinding> {
 
 fn hidden_settings(summary: &str, gate_log: &str) -> Vec<CheckFinding> {
     let value = serde_json::from_str::<Value>(summary).ok();
+    // scripts/vsession-gate-classify.py:68-75 writes `structural_failures`; a summary without
+    // the key is not this producer's output and never counts as an empty failure list.
     let structural = value
         .as_ref()
-        .and_then(|value| value.get("structural"))
+        .and_then(|value| value.get("structural_failures"))
         .and_then(Value::as_array)
-        .map(Vec::len)
-        .unwrap_or(usize::MAX);
+        .map(Vec::len);
     let done = gate_log.contains("GATE done") || gate_log.contains("GATE PASS");
     vec![
         finding(
             "hidden_settings_summary",
-            structural != usize::MAX,
+            structural.is_some(),
             format!("structural_failures={structural:?}"),
         ),
         finding(
             "hidden_settings_structural",
-            structural == 0,
+            structural == Some(0),
             format!("structural_failures={structural:?}"),
         ),
         finding(
