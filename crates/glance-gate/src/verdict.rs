@@ -108,6 +108,8 @@ pub const EXIT_PLAN: i32 = 64;
 
 /// The outcome of one Stage attempt. `Skipped` is its own value, never a harness failure.
 /// `Warn` means the stage ran, its finding is reported, and today's script would have continued.
+/// `NotFinished` means another stage or the environment ended the run while this stage was
+/// running; it is neither a pass nor a failure and is never stored.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "outcome")]
 pub enum StageOutcome {
@@ -115,4 +117,5 @@ pub enum StageOutcome {
     Warn { verdict: Verdict },
     Fail { verdict: Verdict },
     Skipped { reason: String },
+    NotFinished { reason: String },
 }

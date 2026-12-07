@@ -2,15 +2,18 @@
 //! the first hard failure, classes it as product, harness or environment, and stops only the
 //! processes it started.
 
+use std::collections::BTreeSet;
+
 use crate::clock::Clock;
 use crate::executor::{Executor, ExitStatus, Poll, Priority, ProcessHandle, StopMode};
 use crate::guard::{Guard, GuardSample, GuardSnapshot, WatcherHealth};
 use crate::journal::{
     CheckObservation, JOURNAL_SCHEMA_VERSION, Journal, JournalError, JournalEvent, JournalHost,
 };
-use crate::plan::{DeferredStage, Mode, Plan};
+use crate::plan::{DeferredStage, Mode, Plan, PlannedStage};
 use crate::preflight::{PreflightFailure, PreflightResult};
 use crate::scenario;
+use crate::schedule::{Held, Holdings, ScheduleOptions, Scheduler};
 use crate::stage::{Action, CommandSpec, InputValue, Stage, Storable, Tier, Tool};
 use crate::stored::{
     EvidenceDigest, IgnoredEntry, ResolvedInput, StageKey, StoredPass, StoredProof, StoredVerdicts,
@@ -76,6 +79,9 @@ pub struct Report {
     pub ignored: Vec<IgnoredEntry>,
     /// Parent `GLANCE_*`/`VSESSION_*` names no stage was allowed to inherit.
     pub dropped_env: Vec<String>,
+    /// The lane plan this run used.
+    pub lanes: u8,
+    pub session_slots: u8,
     pub elapsed_ms: u64,
 }
 
@@ -122,6 +128,14 @@ impl Default for RunOptions<'_> {
 }
 
 impl Report {
+    /// The reason a failed or environment verdict carries; `None` for a pass.
+    pub fn verdict_reason(&self) -> Option<&str> {
+        match &self.verdict {
+            Verdict::Fail { reason, .. } | Verdict::Environment { reason } => Some(reason),
+            Verdict::Pass => None,
+        }
+    }
+
     fn new(run_id: String, deferred: Vec<DeferredStage>) -> Self {
         Self {
             schema: JOURNAL_SCHEMA_VERSION,
@@ -133,6 +147,8 @@ impl Report {
             deferred,
             ignored: Vec::new(),
             dropped_env: Vec::new(),
+            lanes: 1,
+            session_slots: 1,
             elapsed_ms: 0,
         }
     }
@@ -366,7 +382,7 @@ pub fn prepare(
     }
 }
 
-/// Run the prepared stages with today's behaviour.
+/// Run the prepared stages with today's behaviour: one serial lane.
 pub fn run_prepared(
     plan: &Plan,
     prepared: PreparedRun,
@@ -386,7 +402,7 @@ pub fn run_prepared(
     )
 }
 
-/// Run the prepared stages with an explicit stored-verdict policy.
+/// Run the prepared stages with an explicit stored-verdict policy, one serial lane.
 pub fn run_prepared_with(
     plan: &Plan,
     prepared: PreparedRun,
@@ -394,275 +410,157 @@ pub fn run_prepared_with(
     clock: &mut dyn Clock,
     guard: &mut dyn Guard,
     journal: &mut dyn Journal,
-    mut options: RunOptions<'_>,
+    options: RunOptions<'_>,
 ) -> Report {
-    let PreparedRun {
-        mut report,
-        ready,
-        started_at,
-    } = prepared;
-    if !ready {
-        return report;
+    run_prepared_with_lanes(
+        plan,
+        prepared,
+        executor,
+        clock,
+        guard,
+        journal,
+        options,
+        ScheduleOptions::default(),
+    )
+}
+
+/// Run with an explicit stored-verdict policy and lane plan.
+pub fn run_with_lanes(
+    plan: &Plan,
+    executor: &mut dyn Executor,
+    clock: &mut dyn Clock,
+    guard: &mut dyn Guard,
+    journal: &mut dyn Journal,
+    options: RunOptions<'_>,
+    schedule_options: ScheduleOptions,
+) -> Report {
+    let prepared = prepare(plan, executor, clock, guard, journal);
+    run_prepared_with_lanes(
+        plan,
+        prepared,
+        executor,
+        clock,
+        guard,
+        journal,
+        options,
+        schedule_options,
+    )
+}
+
+/// One live stage: a process the runner started and has not judged yet.
+struct ActiveStage {
+    index: usize,
+    lane: u8,
+    stage: Stage,
+    visible: bool,
+    result: StageResult,
+    key: Option<StageKey>,
+    inputs: Vec<ResolvedInput>,
+    command: CommandSpec,
+    handle: ProcessHandle,
+    stage_started: u64,
+    /// The start sample saw a call; new stages then get the background priority.
+    call_active: bool,
+    /// The stage overlapped another running stage at some point.
+    overlapped: bool,
+    /// Set by the timeout, interrupt or guard branch; judged as that verdict.
+    stopped: Option<Verdict>,
+}
+
+/// A start either produced a running process or finished synchronously.
+enum Start {
+    /// A process is running.
+    Running(Box<ActiveStage>),
+    /// The stage finished before (or instead of) a process: a check, a stored pass, a skip, a
+    /// guard refusal or a start failure. `hard` means it is a failure that stops the run.
+    Recorded {
+        result: Box<StageResult>,
+        hard: bool,
+        call_active: bool,
+    },
+}
+
+fn empty_result(planned: &PlannedStage) -> StageResult {
+    StageResult {
+        stage_id: planned.stage.id.clone(),
+        name: planned.stage.name.clone(),
+        sequence: planned.sequence,
+        tier: planned.stage.tier,
+        repeats: planned.stage.repeats.max(1),
+        status: StageOutcome::Pass,
+        duration_ms: 0,
+        inputs: Vec::new(),
+        key: None,
+        stored: None,
+        recorded: false,
+        unstorable: None,
+        evidence: Vec::new(),
+        checks: Vec::new(),
+        exit: None,
+        pid: None,
+        real_input: false,
+        cleanup: None,
+        output_path: None,
+        note: None,
     }
-    for planned in &plan.stages {
-        if let Some(interrupted) = executor.interrupted() {
-            report.verdict = Verdict::environment(format!("interrupted by {}", interrupted.name()));
-            break;
-        }
-        let stage = &planned.stage;
-        // Away mode is a full visible-guard run even for a hidden-tier stage.
-        let visible = plan.mode == Mode::Away || stage.requires_away_approval();
-        let mut result = StageResult {
-            stage_id: stage.id.clone(),
-            name: stage.name.clone(),
-            sequence: planned.sequence,
-            tier: stage.tier,
-            repeats: stage.repeats.max(1),
-            status: StageOutcome::Pass,
-            duration_ms: 0,
-            inputs: Vec::new(),
-            key: None,
-            stored: None,
-            recorded: false,
-            unstorable: None,
-            evidence: Vec::new(),
-            checks: Vec::new(),
-            exit: None,
-            pid: None,
-            real_input: false,
-            cleanup: None,
-            output_path: None,
-            note: None,
-        };
+}
 
-        let first_sample = if visible {
-            GuardSample::Visible
-        } else {
-            GuardSample::HiddenStart
-        };
-        let before = match guard.sample(first_sample) {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                result.status = StageOutcome::Fail {
-                    verdict: Verdict::environment(format!(
-                        "guard sample before {}: {error}",
-                        stage.id
-                    )),
-                };
-                report.verdict = environment_from(&result);
-                record_stage(&mut report, journal, clock, &result);
-                break;
-            }
-        };
-        result.real_input = before.real_input_since_last;
-        if let Some(reason) = blocked_reason(stage, &before, first_sample, visible) {
+/// The pre-start sample, the store lookup and the process start, exactly as the serial runner
+/// did them. A synchronous result is returned unrecorded; the caller owns the journal and report.
+#[allow(clippy::too_many_arguments)]
+fn start_stage(
+    plan: &Plan,
+    planned: &PlannedStage,
+    lane: u8,
+    index: usize,
+    report: &mut Report,
+    executor: &mut dyn Executor,
+    clock: &mut dyn Clock,
+    guard: &mut dyn Guard,
+    journal: &mut dyn Journal,
+    options: &mut RunOptions<'_>,
+) -> Start {
+    let stage = &planned.stage;
+    let mut result = empty_result(planned);
+    // Away mode is a full visible-guard run even for a hidden-tier stage.
+    let visible = plan.mode == Mode::Away || stage.requires_away_approval();
+    let first_sample = if visible {
+        GuardSample::Visible
+    } else {
+        GuardSample::HiddenStart
+    };
+    let before = match guard.sample(first_sample) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
             result.status = StageOutcome::Fail {
-                verdict: Verdict::environment(reason),
+                verdict: Verdict::environment(format!("guard sample before {}: {error}", stage.id)),
             };
-            report.verdict = environment_from(&result);
-            record_stage(&mut report, journal, clock, &result);
-            break;
+            return Start::Recorded {
+                result: Box::new(result),
+                hard: true,
+                call_active: false,
+            };
         }
-        let priority = if !visible && before.call_active() {
-            Priority::Background
-        } else {
-            Priority::Normal
+    };
+    result.real_input = before.real_input_since_last;
+    let call_active = before.call_active();
+    if let Some(reason) = blocked_reason(stage, &before, first_sample, visible) {
+        result.status = StageOutcome::Fail {
+            verdict: Verdict::environment(reason),
         };
-
-        if let Action::Check { check } = &stage.action {
-            if let Err(error) = journal.record(JournalEvent::StageStarted {
-                schema: JOURNAL_SCHEMA_VERSION,
-                run_id: plan.run_id.clone(),
-                stage_id: stage.id.clone(),
-                sequence: planned.sequence,
-                tier: stage.tier,
-                priority,
-                process: None,
-                time_ms: clock.now_ms(),
-            }) {
-                result.status = StageOutcome::Fail {
-                    verdict: journal_failure(&error),
-                };
-                report.verdict = failure_from(&result);
-                record_stage(&mut report, journal, clock, &result);
-                break;
-            }
-            let stage_started = clock.now_ms();
-            let findings = match executor.artifact(check) {
-                Ok(findings) => findings,
-                Err(error) => {
-                    result.note = Some(error.to_string());
-                    result.status = StageOutcome::Fail {
-                        verdict: Verdict::harness(format!("{}: {error}", stage.id)),
-                    };
-                    report.verdict = failure_from(&result);
-                    record_stage(&mut report, journal, clock, &result);
-                    break;
-                }
-            };
-            result.checks = findings
-                .iter()
-                .map(|finding| CheckObservation {
-                    id: finding.id.clone(),
-                    ok: finding.ok,
-                    detail: Some(serde_json::json!({ "detail": finding.detail })),
-                })
-                .collect();
-            result.duration_ms = clock.now_ms().saturating_sub(stage_started);
-            let mut verdict = if findings.iter().all(|finding| finding.ok) {
-                Verdict::pass()
-            } else {
-                match stage.failure_class {
-                    FailureClass::Product => Verdict::product(format!("{} failed", stage.id)),
-                    FailureClass::Harness => Verdict::harness(format!("{} failed", stage.id)),
-                    FailureClass::Environment => {
-                        Verdict::environment(format!("{} failed", stage.id))
-                    }
-                }
-            };
-            if !verdict.is_pass() && only_safety_failures(&result.checks) {
-                verdict = if result.real_input {
-                    Verdict::environment(
-                        "real input arrived during the stage; the cursor/front change is not a product verdict"
-                            .to_owned(),
-                    )
-                } else {
-                    Verdict::harness(
-                        "cursor/front changed without real input; the harness may have moved it"
-                            .to_owned(),
-                    )
-                };
-            }
-            let warning = findings.iter().find(|finding| finding.warn);
-            result.status = if verdict.is_pass()
-                && let Some(warning) = warning
-            {
-                StageOutcome::Warn {
-                    verdict: Verdict::harness(warning.detail.clone()),
-                }
-            } else if verdict.is_pass() {
-                StageOutcome::Pass
-            } else if stage.warn_only {
-                StageOutcome::Warn {
-                    verdict: verdict.clone(),
-                }
-            } else {
-                StageOutcome::Fail {
-                    verdict: verdict.clone(),
-                }
-            };
-            if !verdict.is_pass() && !stage.warn_only {
-                report.verdict = failure_from(&result);
-                record_stage(&mut report, journal, clock, &result);
-                break;
-            }
-            record_stage(&mut report, journal, clock, &result);
-            continue;
-        }
-
-        let command = stage_command(stage)
-            .expect("a non-check stage has a command")
-            .clone();
-        let inputs = match executor.resolve(&stage.inputs, &command.env) {
-            Ok(inputs) => inputs,
-            Err(error) => {
-                result.status = StageOutcome::Fail {
-                    verdict: Verdict::harness(format!("resolve inputs for {}: {error}", stage.id)),
-                };
-                report.verdict = failure_from(&result);
-                record_stage(&mut report, journal, clock, &result);
-                break;
-            }
+        return Start::Recorded {
+            result: Box::new(result),
+            hard: true,
+            call_active,
         };
-        result.inputs = inputs.iter().map(ResolvedInput::record).collect();
+    }
+    let priority = if !visible && before.call_active() {
+        Priority::Background
+    } else {
+        Priority::Normal
+    };
 
-        let key = if stage.storable.is_storable() {
-            match stage_key(stage, &inputs) {
-                Ok(key) => {
-                    result.key = Some(key.as_str().to_owned());
-                    Some(key)
-                }
-                Err(error) => {
-                    result.unstorable = Some(error.to_string());
-                    None
-                }
-            }
-        } else {
-            if let Storable::Unstorable { reason } = &stage.storable {
-                result.unstorable = Some(reason.clone());
-            }
-            None
-        };
-
-        if options.policy.looks_up()
-            && let (Some(key), Some(store)) = (key.as_ref(), options.stored.as_deref_mut())
-        {
-            match store.lookup(key) {
-                Ok(found) => {
-                    for ignored in found.ignored {
-                        report.ignored.push(ignored.clone());
-                        if let Err(error) = journal.record(JournalEvent::StoredIgnored {
-                            schema: JOURNAL_SCHEMA_VERSION,
-                            run_id: plan.run_id.clone(),
-                            path: ignored.path,
-                            reason: ignored.reason,
-                            time_ms: clock.now_ms(),
-                        }) {
-                            report.verdict =
-                                keep_unless_pass(&report.verdict, journal_failure(&error));
-                        }
-                    }
-                    if let Some(pass) = found.pass {
-                        let evidence_ok = match executor.evidence(&stage.evidence) {
-                            Ok(now) => now == pass.evidence,
-                            Err(_) => false,
-                        };
-                        if evidence_ok {
-                            result.stored = Some(StoredProof::from(&pass));
-                            result.status = StageOutcome::Pass;
-                            result.duration_ms = 0;
-                            record_stage(&mut report, journal, clock, &result);
-                            continue;
-                        }
-                        result.note = Some(
-                            "stored pass ignored: its evidence files changed or are missing"
-                                .to_owned(),
-                        );
-                        if let Err(error) = store.remove(key) {
-                            append_note(
-                                &mut result.note,
-                                format!("stored verdict removal failed: {error}"),
-                            );
-                        }
-                    }
-                }
-                Err(error) => {
-                    result.note = Some(format!("stored verdict lookup failed: {error}"));
-                }
-            }
-        }
-
-        let handle = match executor.start(&command, priority) {
-            Ok(handle) => handle,
-            Err(error) if stage.optional && error.missing_program => {
-                result.status = StageOutcome::Skipped {
-                    reason: error.to_string(),
-                };
-                result.note = Some("optional stage skipped: program is absent".to_owned());
-                record_stage(&mut report, journal, clock, &result);
-                continue;
-            }
-            Err(error) => {
-                result.status = StageOutcome::Fail {
-                    verdict: Verdict::harness(format!("start {}: {error}", stage.id)),
-                };
-                report.verdict = failure_from(&result);
-                discard_stored(&mut options, key.as_ref(), &mut result.note);
-                record_stage(&mut report, journal, clock, &result);
-                break;
-            }
-        };
-        result.pid = Some(handle.pid);
+    if let Action::Check { check } = &stage.action {
         if let Err(error) = journal.record(JournalEvent::StageStarted {
             schema: JOURNAL_SCHEMA_VERSION,
             run_id: plan.run_id.clone(),
@@ -670,180 +568,51 @@ pub fn run_prepared_with(
             sequence: planned.sequence,
             tier: stage.tier,
             priority,
-            process: Some(handle),
+            process: None,
             time_ms: clock.now_ms(),
         }) {
-            drop(executor.stop(&handle, StopMode::ProcessGroup));
             result.status = StageOutcome::Fail {
                 verdict: journal_failure(&error),
             };
-            report.verdict = failure_from(&result);
-            discard_stored(&mut options, key.as_ref(), &mut result.note);
-            cleanup_failed_stage(plan, executor, stage, &handle, &mut result);
-            record_stage(&mut report, journal, clock, &result);
-            break;
-        }
-
-        let stage_started = clock.now_ms();
-        let mut next_guard = stage_started.saturating_add(GUARD_INTERVAL_MS);
-        let mut exit: Option<ExitStatus> = None;
-        let mut stopped: Option<Verdict> = None;
-        loop {
-            clock.sleep_ms(POLL_INTERVAL_MS);
-            if clock.now_ms().saturating_sub(stage_started) > stage.timeout_ms {
-                let reason = match executor.stop(&handle, StopMode::ProcessGroup) {
-                    Ok(()) => format!("stage {} timed out after {} ms", stage.id, stage.timeout_ms),
-                    Err(error) => format!(
-                        "stage {} timed out after {} ms and stop failed: {error}",
-                        stage.id, stage.timeout_ms
-                    ),
-                };
-                stopped = Some(Verdict::harness(reason));
-                break;
-            }
-            if let Some(interrupted) = executor.interrupted() {
-                drop(executor.stop(&handle, StopMode::ProcessGroup));
-                stopped = Some(Verdict::environment(format!(
-                    "interrupted by {}",
-                    interrupted.name()
-                )));
-                break;
-            }
-            match executor.poll(&handle) {
-                Ok(Poll::Finished(status)) => {
-                    exit = Some(status);
-                    break;
-                }
-                Ok(Poll::Running) => {}
-                Err(error) => {
-                    drop(executor.stop(&handle, StopMode::ProcessGroup));
-                    stopped = Some(Verdict::harness(format!("poll {}: {error}", stage.id)));
-                    break;
-                }
-            }
-            if clock.now_ms() >= next_guard {
-                next_guard = clock.now_ms().saturating_add(GUARD_INTERVAL_MS);
-                let kind = if visible {
-                    GuardSample::Visible
-                } else {
-                    GuardSample::HiddenWatch
-                };
-                match guard.sample(kind) {
-                    Ok(snapshot) => {
-                        if snapshot.real_input_since_last {
-                            result.real_input = true;
-                        }
-                        if let Some(reason) = blocked_reason(stage, &snapshot, kind, visible) {
-                            let reason = match executor.stop(&handle, StopMode::ProcessGroup) {
-                                Ok(()) => reason,
-                                Err(error) => format!("{reason}; stop failed: {error}"),
-                            };
-                            stopped = Some(Verdict::environment(reason));
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        drop(executor.stop(&handle, StopMode::ProcessGroup));
-                        stopped = Some(Verdict::environment(format!(
-                            "guard sample during {}: {error}",
-                            stage.id
-                        )));
-                        break;
-                    }
-                }
-            }
-        }
-        result.exit = exit;
-        result.duration_ms = clock.now_ms().saturating_sub(stage_started);
-
-        if let Some(verdict) = stopped {
-            result.status = StageOutcome::Fail { verdict };
-            report.verdict = failure_from(&result);
-            discard_stored(&mut options, key.as_ref(), &mut result.note);
-            cleanup_failed_stage(plan, executor, stage, &handle, &mut result);
-            record_stage(&mut report, journal, clock, &result);
-            break;
-        }
-
-        if let Some(path) = &stage.stdout_path {
-            let text = match executor.output(&handle) {
-                Ok(text) => text,
-                Err(error) => {
-                    result.status = StageOutcome::Fail {
-                        verdict: Verdict::harness(format!(
-                            "read captured output for {}: {error}",
-                            stage.id
-                        )),
-                    };
-                    report.verdict = failure_from(&result);
-                    discard_stored(&mut options, key.as_ref(), &mut result.note);
-                    cleanup_failed_stage(plan, executor, stage, &handle, &mut result);
-                    record_stage(&mut report, journal, clock, &result);
-                    break;
-                }
+            return Start::Recorded {
+                result: Box::new(result),
+                hard: true,
+                call_active,
             };
-            if let Err(error) = executor.write_text(path, &text) {
+        }
+        let stage_started = clock.now_ms();
+        let findings = match executor.artifact(check) {
+            Ok(findings) => findings,
+            Err(error) => {
+                result.note = Some(error.to_string());
                 result.status = StageOutcome::Fail {
-                    verdict: Verdict::harness(format!(
-                        "write captured output for {}: {error}",
-                        stage.id
-                    )),
+                    verdict: Verdict::harness(format!("{}: {error}", stage.id)),
                 };
-                report.verdict = failure_from(&result);
-                discard_stored(&mut options, key.as_ref(), &mut result.note);
-                cleanup_failed_stage(plan, executor, stage, &handle, &mut result);
-                record_stage(&mut report, journal, clock, &result);
-                break;
+                return Start::Recorded {
+                    result: Box::new(result),
+                    hard: true,
+                    call_active,
+                };
             }
-        }
-
-        if !visible {
-            match guard.sample(GuardSample::HiddenEnd) {
-                Ok(snapshot) => {
-                    if let Some(reason) =
-                        blocked_reason(stage, &snapshot, GuardSample::HiddenEnd, visible)
-                    {
-                        result.status = StageOutcome::Fail {
-                            verdict: Verdict::environment(reason),
-                        };
-                        report.verdict = failure_from(&result);
-                        discard_stored(&mut options, key.as_ref(), &mut result.note);
-                        cleanup_failed_stage(plan, executor, stage, &handle, &mut result);
-                        record_stage(&mut report, journal, clock, &result);
-                        break;
-                    }
-                    // Idle shorter than the stage means input arrived during it. Comparing with
-                    // the idle time at the start would miss input early in a long stage.
-                    if let Some(idle_ns) = snapshot.hid_idle {
-                        result.real_input |= idle_ns < result.duration_ms * 1_000_000;
-                    }
-                }
-                Err(error) => {
-                    result.note = Some(format!("hidden end input sample failed: {error}"));
-                }
+        };
+        result.checks = findings
+            .iter()
+            .map(|finding| CheckObservation {
+                id: finding.id.clone(),
+                ok: finding.ok,
+                detail: Some(serde_json::json!({ "detail": finding.detail })),
+            })
+            .collect();
+        result.duration_ms = clock.now_ms().saturating_sub(stage_started);
+        let mut verdict = if findings.iter().all(|finding| finding.ok) {
+            Verdict::pass()
+        } else {
+            match stage.failure_class {
+                FailureClass::Product => Verdict::product(format!("{} failed", stage.id)),
+                FailureClass::Harness => Verdict::harness(format!("{} failed", stage.id)),
+                FailureClass::Environment => Verdict::environment(format!("{} failed", stage.id)),
             }
-        }
-
-        let judged = judge_stage(
-            executor,
-            stage,
-            &handle,
-            exit.unwrap_or(ExitStatus {
-                code: None,
-                signal: None,
-            }),
-        );
-        let inconclusive = result
-            .exit
-            .and_then(|exit| exit.code)
-            .filter(|code| *code != 0 && stage.allowed_exit_codes.contains(code));
-        if judged.verdict.is_pass()
-            && let Some(code) = inconclusive
-        {
-            result.note = Some(format!("allowed exit {code} (inconclusive)"));
-        }
-        result.checks = judged.checks;
-        let mut verdict = judged.verdict;
+        };
         if !verdict.is_pass() && only_safety_failures(&result.checks) {
             verdict = if result.real_input {
                 Verdict::environment(
@@ -857,75 +626,823 @@ pub fn run_prepared_with(
                 )
             };
         }
-        result.status = match verdict {
-            Verdict::Pass if inconclusive.is_some() => StageOutcome::Warn {
-                verdict: Verdict::harness(format!(
-                    "exit {} (inconclusive)",
-                    inconclusive.unwrap_or_default()
-                )),
-            },
-            Verdict::Pass => StageOutcome::Pass,
-            verdict if stage.warn_only => StageOutcome::Warn { verdict },
-            verdict => StageOutcome::Fail { verdict },
+        let warning = findings.iter().find(|finding| finding.warn);
+        result.status = if verdict.is_pass()
+            && let Some(warning) = warning
+        {
+            StageOutcome::Warn {
+                verdict: Verdict::harness(warning.detail.clone()),
+            }
+        } else if verdict.is_pass() {
+            StageOutcome::Pass
+        } else if stage.warn_only {
+            StageOutcome::Warn {
+                verdict: verdict.clone(),
+            }
+        } else {
+            StageOutcome::Fail {
+                verdict: verdict.clone(),
+            }
         };
-        if matches!(
-            result.status,
-            StageOutcome::Fail { .. } | StageOutcome::Skipped { .. }
-        ) {
-            report.verdict = failure_from(&result);
-            discard_stored(&mut options, key.as_ref(), &mut result.note);
-            cleanup_failed_stage(plan, executor, stage, &handle, &mut result);
-            record_stage(&mut report, journal, clock, &result);
+        let hard = !verdict.is_pass() && !stage.warn_only;
+        return Start::Recorded {
+            result: Box::new(result),
+            hard,
+            call_active,
+        };
+    }
+
+    let command = stage_command(stage)
+        .expect("a non-check stage has a command")
+        .clone();
+    let inputs = match executor.resolve(&stage.inputs, &command.env) {
+        Ok(inputs) => inputs,
+        Err(error) => {
+            result.status = StageOutcome::Fail {
+                verdict: Verdict::harness(format!("resolve inputs for {}: {error}", stage.id)),
+            };
+            return Start::Recorded {
+                result: Box::new(result),
+                hard: true,
+                call_active,
+            };
+        }
+    };
+    result.inputs = inputs.iter().map(ResolvedInput::record).collect();
+
+    let key = if stage.storable.is_storable() {
+        match stage_key(stage, &inputs) {
+            Ok(key) => {
+                result.key = Some(key.as_str().to_owned());
+                Some(key)
+            }
+            Err(error) => {
+                result.unstorable = Some(error.to_string());
+                None
+            }
+        }
+    } else {
+        if let Storable::Unstorable { reason } = &stage.storable {
+            result.unstorable = Some(reason.clone());
+        }
+        None
+    };
+
+    if options.policy.looks_up()
+        && let (Some(key), Some(store)) = (key.as_ref(), options.stored.as_deref_mut())
+    {
+        match store.lookup(key) {
+            Ok(found) => {
+                for ignored in found.ignored {
+                    report.ignored.push(ignored.clone());
+                    if let Err(error) = journal.record(JournalEvent::StoredIgnored {
+                        schema: JOURNAL_SCHEMA_VERSION,
+                        run_id: plan.run_id.clone(),
+                        path: ignored.path,
+                        reason: ignored.reason,
+                        time_ms: clock.now_ms(),
+                    }) {
+                        report.verdict = keep_unless_pass(&report.verdict, journal_failure(&error));
+                    }
+                }
+                if let Some(pass) = found.pass {
+                    let evidence_ok = match executor.evidence(&stage.evidence) {
+                        Ok(now) => now == pass.evidence,
+                        Err(_) => false,
+                    };
+                    if evidence_ok {
+                        result.stored = Some(StoredProof::from(&pass));
+                        result.status = StageOutcome::Pass;
+                        result.duration_ms = 0;
+                        return Start::Recorded {
+                            result: Box::new(result),
+                            hard: false,
+                            call_active,
+                        };
+                    }
+                    result.note = Some(
+                        "stored pass ignored: its evidence files changed or are missing".to_owned(),
+                    );
+                    if let Err(error) = store.remove(key) {
+                        append_note(
+                            &mut result.note,
+                            format!("stored verdict removal failed: {error}"),
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                result.note = Some(format!("stored verdict lookup failed: {error}"));
+            }
+        }
+    }
+
+    let handle = match executor.start(&command, priority) {
+        Ok(handle) => handle,
+        Err(error) if stage.optional && error.missing_program => {
+            result.status = StageOutcome::Skipped {
+                reason: error.to_string(),
+            };
+            result.note = Some("optional stage skipped: program is absent".to_owned());
+            return Start::Recorded {
+                result: Box::new(result),
+                hard: false,
+                call_active,
+            };
+        }
+        Err(error) => {
+            result.status = StageOutcome::Fail {
+                verdict: Verdict::harness(format!("start {}: {error}", stage.id)),
+            };
+            discard_stored(options, key.as_ref(), &mut result.note);
+            return Start::Recorded {
+                result: Box::new(result),
+                hard: true,
+                call_active,
+            };
+        }
+    };
+    result.pid = Some(handle.pid);
+    if let Err(error) = journal.record(JournalEvent::StageStarted {
+        schema: JOURNAL_SCHEMA_VERSION,
+        run_id: plan.run_id.clone(),
+        stage_id: stage.id.clone(),
+        sequence: planned.sequence,
+        tier: stage.tier,
+        priority,
+        process: Some(handle),
+        time_ms: clock.now_ms(),
+    }) {
+        drop(executor.stop(&handle, StopMode::ProcessGroup));
+        result.status = StageOutcome::Fail {
+            verdict: journal_failure(&error),
+        };
+        discard_stored(options, key.as_ref(), &mut result.note);
+        cleanup_failed_stage(plan, executor, stage, &handle, &mut result);
+        return Start::Recorded {
+            result: Box::new(result),
+            hard: true,
+            call_active,
+        };
+    }
+    let stage_started = clock.now_ms();
+    Start::Running(Box::new(ActiveStage {
+        index,
+        lane,
+        stage: stage.clone(),
+        visible,
+        result,
+        key,
+        inputs,
+        command,
+        handle,
+        stage_started,
+        call_active,
+        overlapped: false,
+        stopped: None,
+    }))
+}
+
+/// The post-process work: captured output, the hidden end sample, the typed verdict, the store
+/// and the session cleanup. This is the serial runner's tail, unchanged.
+#[allow(clippy::too_many_arguments)]
+fn finish_stage(
+    plan: &Plan,
+    mut active: ActiveStage,
+    executor: &mut dyn Executor,
+    clock: &mut dyn Clock,
+    guard: &mut dyn Guard,
+    options: &mut RunOptions<'_>,
+    ambiguous: Option<String>,
+) -> StageResult {
+    let stage = &active.stage;
+    let handle = active.handle;
+    let key = active.key.clone();
+    if let Some(verdict) = active.stopped.take() {
+        active.result.status = StageOutcome::Fail { verdict };
+        discard_stored(options, key.as_ref(), &mut active.result.note);
+        cleanup_failed_stage(plan, executor, stage, &handle, &mut active.result);
+        return active.result;
+    }
+    active.result.duration_ms = clock.now_ms().saturating_sub(active.stage_started);
+
+    if let Some(path) = &stage.stdout_path {
+        let text = match executor.output(&handle) {
+            Ok(text) => text,
+            Err(error) => {
+                active.result.status = StageOutcome::Fail {
+                    verdict: Verdict::harness(format!(
+                        "read captured output for {}: {error}",
+                        stage.id
+                    )),
+                };
+                discard_stored(options, key.as_ref(), &mut active.result.note);
+                cleanup_failed_stage(plan, executor, stage, &handle, &mut active.result);
+                return active.result;
+            }
+        };
+        if let Err(error) = executor.write_text(path, &text) {
+            active.result.status = StageOutcome::Fail {
+                verdict: Verdict::harness(format!(
+                    "write captured output for {}: {error}",
+                    stage.id
+                )),
+            };
+            discard_stored(options, key.as_ref(), &mut active.result.note);
+            cleanup_failed_stage(plan, executor, stage, &handle, &mut active.result);
+            return active.result;
+        }
+    }
+
+    if !active.visible {
+        match guard.sample(GuardSample::HiddenEnd) {
+            Ok(snapshot) => {
+                if let Some(reason) =
+                    blocked_reason(stage, &snapshot, GuardSample::HiddenEnd, active.visible)
+                {
+                    active.result.status = StageOutcome::Fail {
+                        verdict: Verdict::environment(reason),
+                    };
+                    discard_stored(options, key.as_ref(), &mut active.result.note);
+                    cleanup_failed_stage(plan, executor, stage, &handle, &mut active.result);
+                    return active.result;
+                }
+                // Idle shorter than the stage means input arrived during it. Comparing with the
+                // idle time at the start would miss input early in a long stage.
+                if let Some(idle_ns) = snapshot.hid_idle {
+                    active.result.real_input |= idle_ns < active.result.duration_ms * 1_000_000;
+                }
+            }
+            Err(error) => {
+                active.result.note = Some(format!("hidden end input sample failed: {error}"));
+            }
+        }
+    }
+
+    let judged = judge_stage(
+        executor,
+        stage,
+        &handle,
+        active.result.exit.unwrap_or(ExitStatus {
+            code: None,
+            signal: None,
+        }),
+    );
+    let inconclusive = active
+        .result
+        .exit
+        .and_then(|exit| exit.code)
+        .filter(|code| *code != 0 && stage.allowed_exit_codes.contains(code));
+    if judged.verdict.is_pass()
+        && let Some(code) = inconclusive
+    {
+        active.result.note = Some(format!("allowed exit {code} (inconclusive)"));
+    }
+    active.result.checks = judged.checks;
+    let mut verdict = judged.verdict;
+    if !verdict.is_pass() && only_safety_failures(&active.result.checks) {
+        verdict = if let Some(context) = &ambiguous {
+            Verdict::harness(format!(
+                "cursor/front changed while stages ran concurrently ({context}); this cannot be \
+                 blamed on one stage; repeat the gate serially"
+            ))
+        } else if active.result.real_input {
+            Verdict::environment(
+                "real input arrived during the stage; the cursor/front change is not a product verdict"
+                    .to_owned(),
+            )
+        } else {
+            Verdict::harness(
+                "cursor/front changed without real input; the harness may have moved it".to_owned(),
+            )
+        };
+    }
+    active.result.status = match verdict {
+        Verdict::Pass if inconclusive.is_some() => StageOutcome::Warn {
+            verdict: Verdict::harness(format!(
+                "exit {} (inconclusive)",
+                inconclusive.unwrap_or_default()
+            )),
+        },
+        Verdict::Pass => StageOutcome::Pass,
+        verdict if stage.warn_only => StageOutcome::Warn { verdict },
+        verdict => StageOutcome::Fail { verdict },
+    };
+    if matches!(
+        active.result.status,
+        StageOutcome::Fail { .. } | StageOutcome::Skipped { .. }
+    ) {
+        discard_stored(options, key.as_ref(), &mut active.result.note);
+        cleanup_failed_stage(plan, executor, stage, &handle, &mut active.result);
+        return active.result;
+    }
+    // A pass no longer needs its output. A warning keeps it, like a failure, so the user can
+    // read what produced the finding; a warning is not stored as a pass.
+    if matches!(active.result.status, StageOutcome::Warn { .. }) {
+        active.result.output_path = executor.retire(&handle, true);
+    } else {
+        executor.retire(&handle, false);
+    }
+    // Files can change while a stage runs. A pass belongs to a key only when the inputs are
+    // the same before and after; otherwise neither the store nor a resume may reuse it.
+    if let Some(before) = &key {
+        executor.forget_inputs();
+        let after = executor
+            .resolve(&stage.inputs, &active.command.env)
+            .ok()
+            .and_then(|inputs| stage_key(stage, &inputs).ok());
+        if after.as_ref() != Some(before) {
+            active.result.key = None;
+            active.result.unstorable = Some("an input changed while the stage ran".to_owned());
+        }
+    }
+    if let Some(key) = key.as_ref().filter(|_| active.result.key.is_some())
+        && matches!(active.result.status, StageOutcome::Pass)
+    {
+        match executor.evidence(&stage.evidence) {
+            Ok(evidence) => {
+                active.result.evidence = evidence;
+                let evidence = active.result.evidence.clone();
+                record_pass(
+                    options,
+                    plan,
+                    stage,
+                    key,
+                    &active.inputs,
+                    &evidence,
+                    clock,
+                    &mut active.result,
+                );
+            }
+            Err(error) => {
+                active.result.key = None;
+                active.result.unstorable = Some(format!(
+                    "evidence could not be recorded: {error}; the stage will run again"
+                ));
+                discard_stored(options, Some(key), &mut active.result.note);
+            }
+        }
+    }
+    active.result
+}
+
+/// Stop a running stage the runner no longer owns and record it as not finished. It is neither
+/// a pass nor a failure, and no stored verdict is written or removed.
+fn not_finished(
+    plan: &Plan,
+    mut active: ActiveStage,
+    reason: &str,
+    executor: &mut dyn Executor,
+    clock: &mut dyn Clock,
+) -> StageResult {
+    drop(executor.stop(&active.handle, StopMode::ProcessGroup));
+    active.result.exit = None;
+    active.result.duration_ms = clock.now_ms().saturating_sub(active.stage_started);
+    active.result.status = StageOutcome::NotFinished {
+        reason: reason.to_owned(),
+    };
+    cleanup_failed_stage(
+        plan,
+        executor,
+        &active.stage,
+        &active.handle,
+        &mut active.result,
+    );
+    active.result
+}
+
+fn stage_names(stages: impl Iterator<Item = String>) -> String {
+    stages.collect::<Vec<_>>().join(", ")
+}
+
+/// End every running stage as not finished and record it. Used when the run is stopping.
+#[allow(clippy::too_many_arguments)]
+fn end_running(
+    plan: &Plan,
+    running: &mut Vec<ActiveStage>,
+    held: &mut std::collections::BTreeMap<usize, Vec<Held>>,
+    holdings: &mut Holdings,
+    reason: &str,
+    executor: &mut dyn Executor,
+    clock: &mut dyn Clock,
+    report: &mut Report,
+    journal: &mut dyn Journal,
+) {
+    let ended: Vec<ActiveStage> = std::mem::take(running);
+    for active in ended {
+        let index = active.index;
+        let result = not_finished(plan, active, reason, executor, clock);
+        if let Some(item) = held.remove(&index) {
+            holdings.release(&item, index as u32);
+        }
+        record_stage(report, journal, clock, &result);
+    }
+}
+
+/// The lane loop. One event loop polls every child; one guard sample covers every lane. A
+/// failure stops new starts, ends the other running stages as not finished, and never records
+/// their verdicts.
+#[allow(clippy::too_many_arguments)]
+pub fn run_prepared_with_lanes(
+    plan: &Plan,
+    prepared: PreparedRun,
+    executor: &mut dyn Executor,
+    clock: &mut dyn Clock,
+    guard: &mut dyn Guard,
+    journal: &mut dyn Journal,
+    mut options: RunOptions<'_>,
+    schedule_options: ScheduleOptions,
+) -> Report {
+    let PreparedRun {
+        mut report,
+        ready,
+        started_at,
+    } = prepared;
+    if !ready {
+        return report;
+    }
+    report.lanes = schedule_options.lanes;
+    report.session_slots = schedule_options.session_slots;
+    let scheduler = match Scheduler::new(plan, schedule_options) {
+        Ok(scheduler) => scheduler,
+        Err(error) => {
+            report.verdict = Verdict::environment(format!("cannot schedule the plan: {error}"));
+            finish_report(&mut report, executor, clock, journal, started_at);
+            return report;
+        }
+    };
+    let lanes = scheduler.options().lanes;
+    let mut holdings = Holdings::new(schedule_options.session_slots);
+    let mut pending: BTreeSet<usize> = (0..plan.stages.len()).collect();
+    let mut running: Vec<ActiveStage> = Vec::new();
+    let mut held: std::collections::BTreeMap<usize, Vec<Held>> = std::collections::BTreeMap::new();
+    let mut next_guard = clock.now_ms().saturating_add(GUARD_INTERVAL_MS);
+    let mut watch_tick = 0u32;
+    let mut call_active = false;
+    let mut stopping: Option<Verdict> = None;
+
+    loop {
+        // Start every stage that fits a free lane and its resources, lowest lane first.
+        if stopping.is_none() {
+            let lane_limit = if call_active {
+                1usize
+            } else {
+                usize::from(lanes)
+            };
+            for lane in 0..lanes {
+                if running.iter().any(|active| active.lane == lane) {
+                    continue;
+                }
+                if running.len() >= lane_limit {
+                    break;
+                }
+                loop {
+                    let running_indices: BTreeSet<usize> =
+                        running.iter().map(|active| active.index).collect();
+                    let Some(index) = scheduler.choose(&pending, &running_indices, &holdings, lane)
+                    else {
+                        break;
+                    };
+                    if let Some(signal) = executor.interrupted() {
+                        stopping = Some(Verdict::environment(format!(
+                            "interrupted by {}",
+                            signal.name()
+                        )));
+                        break;
+                    }
+                    let needs = scheduler.needs(index).clone();
+                    let Some(assignment) = holdings.take(&needs, index as u32) else {
+                        break;
+                    };
+                    let planned = &plan.stages[index];
+                    match start_stage(
+                        plan,
+                        planned,
+                        lane,
+                        index,
+                        &mut report,
+                        executor,
+                        clock,
+                        guard,
+                        journal,
+                        &mut options,
+                    ) {
+                        Start::Running(mut active) => {
+                            call_active = active.call_active;
+                            if !running.is_empty() {
+                                for other in &mut running {
+                                    other.overlapped = true;
+                                }
+                                active.overlapped = true;
+                            }
+                            running.push(*active);
+                            held.insert(index, assignment);
+                            pending.remove(&index);
+                            break;
+                        }
+                        Start::Recorded {
+                            result,
+                            hard,
+                            call_active: active_call,
+                        } => {
+                            let result = *result;
+                            call_active = active_call;
+                            holdings.release(&assignment, index as u32);
+                            pending.remove(&index);
+                            if hard {
+                                report.verdict = failure_from(&result);
+                                record_stage(&mut report, journal, clock, &result);
+                                stopping = Some(report.verdict.clone());
+                                break;
+                            }
+                            record_stage(&mut report, journal, clock, &result);
+                        }
+                    }
+                }
+                if stopping.is_some() {
+                    break;
+                }
+            }
+        }
+
+        if let Some(verdict) = stopping.clone() {
+            finish_report_verdict(&mut report, verdict.clone());
+            let reason = match &verdict {
+                Verdict::Environment { reason } | Verdict::Fail { reason, .. } => reason.clone(),
+                Verdict::Pass => "stopped".to_owned(),
+            };
+            end_running(
+                plan,
+                &mut running,
+                &mut held,
+                &mut holdings,
+                &reason,
+                executor,
+                clock,
+                &mut report,
+                journal,
+            );
             break;
         }
-        // A pass no longer needs its output. A warning keeps it, like a failure, so the user can
-        // read what produced the finding; a warning is not stored as a pass.
-        if matches!(result.status, StageOutcome::Warn { .. }) {
-            result.output_path = executor.retire(&handle, true);
-        } else {
-            executor.retire(&handle, false);
+
+        if running.is_empty() {
+            if pending.is_empty() {
+                break;
+            }
+            // Every lane and resource is free, so a candidate must exist. A phase barrier with
+            // nothing running is a scheduler bug; stop instead of spinning.
+            stopping = Some(Verdict::harness(
+                "the scheduler could not start the next stage".to_owned(),
+            ));
+            finish_report_verdict(&mut report, stopping.clone().unwrap_or_else(Verdict::pass));
+            break;
         }
-        // Files can change while a stage runs. A pass belongs to a key only when the inputs are
-        // the same before and after; otherwise neither the store nor a resume may reuse it.
-        if let Some(before) = &key {
-            executor.forget_inputs();
-            let after = executor
-                .resolve(&stage.inputs, &command.env)
-                .ok()
-                .and_then(|inputs| stage_key(stage, &inputs).ok());
-            if after.as_ref() != Some(before) {
-                result.key = None;
-                result.unstorable = Some("an input changed while the stage ran".to_owned());
+
+        clock.sleep_ms(POLL_INTERVAL_MS);
+        let now = clock.now_ms();
+
+        // Timeouts first, as the serial loop does.
+        let mut timed_out = false;
+        for active in &mut running {
+            if now.saturating_sub(active.stage_started) > active.stage.timeout_ms {
+                let reason = match executor.stop(&active.handle, StopMode::ProcessGroup) {
+                    Ok(()) => format!(
+                        "stage {} timed out after {} ms",
+                        active.stage.id, active.stage.timeout_ms
+                    ),
+                    Err(error) => format!(
+                        "stage {} timed out after {} ms and stop failed: {error}",
+                        active.stage.id, active.stage.timeout_ms
+                    ),
+                };
+                active.stopped = Some(Verdict::harness(reason));
+                timed_out = true;
             }
         }
-        if let Some(key) = key.as_ref().filter(|_| result.key.is_some())
-            && matches!(result.status, StageOutcome::Pass)
-        {
-            match executor.evidence(&stage.evidence) {
-                Ok(evidence) => {
-                    result.evidence = evidence;
-                    let evidence = result.evidence.clone();
-                    record_pass(
-                        &mut options,
-                        plan,
-                        stage,
-                        key,
-                        &inputs,
-                        &evidence,
-                        clock,
-                        &mut result,
-                    );
+
+        // One interrupt check for every lane, in the same place the serial loop checks it.
+        let mut interrupted = false;
+        if !timed_out && let Some(signal) = executor.interrupted() {
+            interrupted = true;
+            let reason = format!("interrupted by {}", signal.name());
+            if running.len() == 1 {
+                drop(executor.stop(&running[0].handle, StopMode::ProcessGroup));
+                running[0].stopped = Some(Verdict::environment(reason));
+            } else {
+                let names = stage_names(running.iter().map(|active| active.stage.id.clone()));
+                stopping = Some(Verdict::environment(format!(
+                    "{reason}; stopped stages: {names}"
+                )));
+            }
+        }
+
+        // Poll every child once.
+        let mut finished: Vec<usize> = Vec::new();
+        if !interrupted {
+            for active in &mut running {
+                if active.stopped.is_some() {
+                    finished.push(active.index);
+                    continue;
+                }
+                match executor.poll(&active.handle) {
+                    Ok(Poll::Finished(status)) => {
+                        active.result.exit = Some(status);
+                        finished.push(active.index);
+                    }
+                    Ok(Poll::Running) => {}
+                    Err(error) => {
+                        drop(executor.stop(&active.handle, StopMode::ProcessGroup));
+                        active.stopped = Some(Verdict::harness(format!(
+                            "poll {}: {error}",
+                            active.stage.id
+                        )));
+                        finished.push(active.index);
+                    }
+                }
+            }
+        } else if running.len() == 1 {
+            finished.push(running[0].index);
+        }
+
+        // One guard sampler for all lanes. The serial runner skips the between-stage sample when
+        // its only stage has just finished; keep that exactly.
+        let finished_set: BTreeSet<usize> = finished.iter().copied().collect();
+        let remaining = running
+            .iter()
+            .filter(|active| !finished_set.contains(&active.index))
+            .count();
+        let mut guard_stop: Option<String> = None;
+        if remaining > 0 && now >= next_guard {
+            next_guard = now.saturating_add(GUARD_INTERVAL_MS);
+            let any_visible = running.iter().any(|active| active.visible);
+            let kind = if any_visible {
+                GuardSample::Visible
+            } else if lanes > 1 && watch_tick.is_multiple_of(5) {
+                // A call starting mid-run must reduce the lanes to one; the cheap watch sample
+                // does not read Discord or the devices. A full sample every fifth tick is what
+                // the nightly runner does.
+                GuardSample::HiddenStart
+            } else {
+                GuardSample::HiddenWatch
+            };
+            watch_tick = watch_tick.wrapping_add(1);
+            match guard.sample(kind) {
+                Ok(snapshot) => {
+                    if kind == GuardSample::HiddenStart {
+                        call_active = snapshot.call_active();
+                    }
+                    if snapshot.real_input_since_last {
+                        for active in &mut running {
+                            active.result.real_input = true;
+                        }
+                    }
+                    let first = running.first().map(|active| active.stage.clone());
+                    if let Some(stage) = first
+                        && let Some(reason) = blocked_reason(
+                            &stage,
+                            &snapshot,
+                            kind,
+                            running.iter().any(|active| active.visible),
+                        )
+                    {
+                        if running.len() == 1 {
+                            let reason =
+                                match executor.stop(&running[0].handle, StopMode::ProcessGroup) {
+                                    Ok(()) => reason,
+                                    Err(error) => format!("{reason}; stop failed: {error}"),
+                                };
+                            running[0].stopped = Some(Verdict::environment(reason));
+                            finished = vec![running[0].index];
+                        } else {
+                            let names =
+                                stage_names(running.iter().map(|active| active.stage.id.clone()));
+                            guard_stop = Some(format!("{reason}; stopped stages: {names}"));
+                        }
+                    }
                 }
                 Err(error) => {
-                    result.key = None;
-                    result.unstorable = Some(format!(
-                        "evidence could not be recorded: {error}; the stage will run again"
-                    ));
-                    discard_stored(&mut options, Some(key), &mut result.note);
+                    if running.len() == 1 {
+                        drop(executor.stop(&running[0].handle, StopMode::ProcessGroup));
+                        running[0].stopped = Some(Verdict::environment(format!(
+                            "guard sample during {}: {error}",
+                            running[0].stage.id
+                        )));
+                        finished = vec![running[0].index];
+                    } else {
+                        let names =
+                            stage_names(running.iter().map(|active| active.stage.id.clone()));
+                        guard_stop = Some(format!(
+                            "guard sample during the lanes: {error}; stopped stages: {names}"
+                        ));
+                    }
                 }
             }
         }
-        record_stage(&mut report, journal, clock, &result);
+
+        // Finish the stages whose process ended or which a stop marked. They are processed in
+        // start order, so the first failure is deterministic. Stages that finished on their own
+        // are judged normally even if a sibling fails in the same tick; only the still-running
+        // ones are ended as not finished.
+        let finished_set: BTreeSet<usize> = finished.iter().copied().collect();
+        let all_names = stage_names(running.iter().map(|active| active.stage.id.clone()));
+        let mut to_finish: Vec<ActiveStage> = Vec::new();
+        let mut still: Vec<ActiveStage> = Vec::new();
+        for active in running.drain(..) {
+            if finished_set.contains(&active.index) {
+                to_finish.push(active);
+            } else {
+                still.push(active);
+            }
+        }
+        to_finish.sort_by_key(|active| active.index);
+        let mut hard_failure: Option<(usize, Verdict)> = None;
+        for active in to_finish {
+            let index = active.index;
+            let ambiguous = active.overlapped.then(|| all_names.clone());
+            let result = finish_stage(
+                plan,
+                active,
+                executor,
+                clock,
+                guard,
+                &mut options,
+                ambiguous,
+            );
+            if let Some(item) = held.remove(&index) {
+                holdings.release(&item, index as u32);
+            }
+            if matches!(result.status, StageOutcome::Fail { .. }) && hard_failure.is_none() {
+                let verdict = failure_from(&result);
+                // Set the run verdict before the stage is journaled, as the serial runner did,
+                // so a journal failure while recording the failing stage cannot replace it.
+                finish_report_verdict(&mut report, verdict.clone());
+                hard_failure = Some((index, verdict));
+            }
+            record_stage(&mut report, journal, clock, &result);
+        }
+        running = still;
+
+        if let Some((failing_index, verdict)) = hard_failure {
+            let failing = plan.stages[failing_index].stage.id.clone();
+            finish_report_verdict(&mut report, verdict);
+            if !running.is_empty() {
+                let reason = format!("stopped after the failure of {failing}");
+                end_running(
+                    plan,
+                    &mut running,
+                    &mut held,
+                    &mut holdings,
+                    &reason,
+                    executor,
+                    clock,
+                    &mut report,
+                    journal,
+                );
+            }
+            break;
+        }
+
+        if let Some(reason) = guard_stop {
+            let verdict = Verdict::environment(reason.clone());
+            finish_report_verdict(&mut report, verdict);
+            end_running(
+                plan,
+                &mut running,
+                &mut held,
+                &mut holdings,
+                &reason,
+                executor,
+                clock,
+                &mut report,
+                journal,
+            );
+            break;
+        }
+
+        if let Some(verdict) = stopping.clone() {
+            // An interrupt with several lanes is not one stage's verdict.
+            finish_report_verdict(&mut report, verdict.clone());
+            let reason = match &verdict {
+                Verdict::Environment { reason } | Verdict::Fail { reason, .. } => reason.clone(),
+                Verdict::Pass => "stopped".to_owned(),
+            };
+            end_running(
+                plan,
+                &mut running,
+                &mut held,
+                &mut holdings,
+                &reason,
+                executor,
+                clock,
+                &mut report,
+                journal,
+            );
+            break;
+        }
+
+        if running.is_empty() && pending.is_empty() {
+            break;
+        }
     }
 
     // One last visible sample after the final stage: SystemGuard's detector stays alive between
@@ -948,8 +1465,17 @@ pub fn run_prepared_with(
             }
         }
     }
+    report.stages.sort_by_key(|stage| stage.sequence);
     finish_report(&mut report, executor, clock, journal, started_at);
     report
+}
+
+/// Keep the first failure; a later environment stop never overwrites a product or harness
+/// verdict, and a pass is replaced by any non-pass.
+fn finish_report_verdict(report: &mut Report, verdict: Verdict) {
+    if report.verdict.is_pass() {
+        report.verdict = verdict;
+    }
 }
 
 /// Finish a prepared run without starting a stage: used when the user-app preconditions fail
@@ -1209,18 +1735,12 @@ fn judge_stage(
     }
 }
 
-fn environment_from(result: &StageResult) -> Verdict {
-    match &result.status {
-        StageOutcome::Fail { verdict } | StageOutcome::Warn { verdict } => verdict.clone(),
-        _ => Verdict::environment("stage did not run".to_owned()),
-    }
-}
-
 fn failure_from(result: &StageResult) -> Verdict {
     match &result.status {
         StageOutcome::Fail { verdict } => verdict.clone(),
         StageOutcome::Warn { .. } => Verdict::pass(),
         StageOutcome::Skipped { reason } => Verdict::harness(reason.clone()),
+        StageOutcome::NotFinished { .. } => Verdict::pass(),
         StageOutcome::Pass => Verdict::pass(),
     }
 }

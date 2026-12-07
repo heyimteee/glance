@@ -17,8 +17,9 @@ use crate::verdict::{StageOutcome, Verdict};
 
 /// The journal schema. A reader refuses a version it does not know. Schema 2 adds the stored
 /// verdict key, the proving run, the ignored-entry record and evidence digests; schema 3 adds
-/// the away approval, out directory, notes and evidence required by resume.
-pub const JOURNAL_SCHEMA_VERSION: u32 = 3;
+/// the away approval, out directory, notes and evidence required by resume; schema 4 adds the
+/// `not_finished` stage outcome a stopped lane records.
+pub const JOURNAL_SCHEMA_VERSION: u32 = 4;
 
 /// One typed scenario check, copied from the typed scenario output rather than a log line.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

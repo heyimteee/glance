@@ -2161,6 +2161,8 @@ fn refused_report(
         deferred: plan.deferred.clone(),
         ignored: Vec::new(),
         dropped_env: Vec::new(),
+        lanes: 1,
+        session_slots: 1,
         elapsed_ms: 0,
     }
 }
