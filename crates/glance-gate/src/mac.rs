@@ -1,18 +1,94 @@
-//! Thin macOS guard adapter. It reads only what the safety policy needs and fails closed:
-//! unknown microphone/camera state blocks a visible stage. Read-only; it never touches an app.
+//! macOS guard adapter. Parsing is pure and fixture-tested; the adapter only runs commands and
+//! reads their output. It fails closed.
 
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 
-use crate::guard::{DeviceUse, Guard, GuardError, GuardSnapshot, WatcherHealth};
+use crate::guard::{DeviceUse, Guard, GuardError, GuardSample, GuardSnapshot, WatcherHealth};
+
+/// Parse `pgrep -f Discord.app/Contents/`: exit 0 is running, exit 1 is not running, anything
+/// else is an error that blocks the stage.
+pub fn parse_pgrep(code: Option<i32>, stdout: &str) -> Result<Option<u32>, GuardError> {
+    match code {
+        Some(0) => stdout
+            .lines()
+            .find_map(|line| line.trim().parse::<u32>().ok())
+            .map(Some)
+            .ok_or_else(|| GuardError::new("pgrep exited 0 without a pid")),
+        Some(1) => Ok(None),
+        other => Err(GuardError::new(format!(
+            "pgrep failed with exit {}",
+            other.map_or_else(|| "signal".to_owned(), |code| code.to_string())
+        ))),
+    }
+}
+
+/// Parse `pmset -g assertions`. A failure (None) is unknown for both devices.
+pub fn parse_pmset(output: Option<&str>) -> (DeviceUse, DeviceUse) {
+    let Some(output) = output else {
+        return (DeviceUse::Unknown, DeviceUse::Unknown);
+    };
+    let microphone = if output.lines().any(|line| line.contains("audio-in")) {
+        DeviceUse::InUse
+    } else {
+        DeviceUse::Idle
+    };
+    let camera = if output
+        .lines()
+        .any(|line| line.contains("cameracaptured-idle"))
+    {
+        DeviceUse::InUse
+    } else {
+        DeviceUse::Idle
+    };
+    (microphone, camera)
+}
+
+/// macOS omits `CGSSessionScreenIsLocked` when the screen is unlocked. If the console-users
+/// entry is present and the key is absent, the screen is unlocked; `Yes`/`<true/>` is locked;
+/// unreadable output is locked.
+pub fn parse_screen_lock(output: Option<&str>) -> bool {
+    let Some(output) = output else {
+        return true;
+    };
+    if !output.contains("IOConsoleUsers") {
+        return true;
+    }
+    let Some(index) = output.find("CGSSessionScreenIsLocked") else {
+        return false;
+    };
+    let tail = &output[index..];
+    tail.contains("= Yes") || tail.contains("<true/>")
+}
+
+/// Parse `HIDIdleTime` in nanoseconds.
+pub fn parse_hid_idle(output: Option<&str>) -> Option<u64> {
+    let output = output?;
+    let marker = "\"HIDIdleTime\" = ";
+    let start = output.find(marker)? + marker.len();
+    output[start..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .ok()
+}
+
+/// Parse `ioreg -n Root -d 1`.
+fn parse_console_users(output: Option<&str>) -> bool {
+    parse_screen_lock(output)
+}
 
 pub struct SystemGuard {
+    root: PathBuf,
     watcher_dir: PathBuf,
-    last_hid_idle: Option<u64>,
+    detector: Option<Child>,
+    detector_file: PathBuf,
+    detector_offset: u64,
 }
 
 impl SystemGuard {
-    pub fn new() -> Self {
+    pub fn new(root: PathBuf) -> Self {
         let watcher_dir = std::env::var_os("GLANCE_GATE_HIDDEN_WATCH")
             .map(PathBuf::from)
             .or_else(|| {
@@ -21,111 +97,199 @@ impl SystemGuard {
                     .map(|home| home.join("dev/glance-v13/hidden-watch"))
             })
             .unwrap_or_else(|| PathBuf::from("hidden-watch"));
+        let detector_file = std::env::temp_dir().join(format!(
+            "glance-gate-user-input-{}.jsonl",
+            std::process::id()
+        ));
         Self {
+            root,
             watcher_dir,
-            last_hid_idle: None,
+            detector: None,
+            detector_file,
+            detector_offset: 0,
         }
     }
 
-    fn pgrep(&self, pattern: &str, full: bool) -> Option<u32> {
-        let mut command = Command::new("/usr/bin/pgrep");
-        if full {
-            command.arg("-f");
-        } else {
-            command.arg("-x");
-        }
-        let output = command.arg(pattern).output().ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .next()
-            .and_then(|line| line.trim().parse().ok())
+    fn watcher(&self) -> WatcherHealth {
+        watcher_health(&self.watcher_dir)
     }
 
-    /// `ioreg` exposes the HID idle time; a decrease means real input arrived since the last
-    /// sample. An unreadable value never fabricates activity.
-    fn hid_idle(&self) -> Option<u64> {
-        let output = Command::new("/usr/sbin/ioreg")
-            .args(["-c", "IOHIDSystem", "-r", "-d", "1"])
+    fn discord(&self) -> Result<Option<u32>, GuardError> {
+        let output = Command::new("/usr/bin/pgrep")
+            .args(["-f", "Discord.app/Contents/"])
             .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&output.stdout);
-        let marker = "\"HIDIdleTime\" = ";
-        let start = text.find(marker)? + marker.len();
-        let rest = &text[start..];
-        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-        digits.parse().ok()
+            .map_err(|error| GuardError::new(format!("pgrep: {error}")))?;
+        parse_pgrep(
+            output.status.code(),
+            &String::from_utf8_lossy(&output.stdout),
+        )
+    }
+
+    fn devices(&self) -> (DeviceUse, DeviceUse) {
+        let output = Command::new("/usr/bin/pmset")
+            .args(["-g", "assertions"])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned());
+        parse_pmset(output.as_deref())
     }
 
     fn screen_locked(&self) -> bool {
         let output = Command::new("/usr/sbin/ioreg")
             .args(["-n", "Root", "-d", "1"])
             .output()
-            .ok();
-        let Some(output) = output else {
-            return true;
-        };
-        let text = String::from_utf8_lossy(&output.stdout);
-        // ioreg prints `"CGSSessionScreenIsLocked" = Yes`; absence or an unreadable value is
-        // treated as locked, which is the safe answer for a visible stage.
-        if let Some(index) = text.find("CGSSessionScreenIsLocked") {
-            let tail = &text[index..];
-            !tail.contains("= No")
-        } else {
-            true
-        }
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned());
+        parse_console_users(output.as_deref())
     }
 
-    fn watcher(&self) -> WatcherHealth {
-        if self.watcher_dir.join("VIOLATION").exists() {
-            return WatcherHealth::Violation;
-        }
-        let pid_path = self.watcher_dir.join("watch.pid");
-        let Some(pid) = std::fs::read_to_string(&pid_path)
+    fn hid_idle(&self) -> Result<u64, GuardError> {
+        let output = Command::new("/usr/sbin/ioreg")
+            .args(["-c", "IOHIDSystem", "-r", "-d", "1"])
+            .output()
             .ok()
-            .and_then(|text| text.trim().parse::<u32>().ok())
-        else {
-            return WatcherHealth::Missing;
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned());
+        parse_hid_idle(output.as_deref()).ok_or_else(|| GuardError::new("cannot read HIDIdleTime"))
+    }
+
+    fn ensure_detector(&mut self) -> Result<(), GuardError> {
+        if let Some(child) = &mut self.detector {
+            if child
+                .try_wait()
+                .map_err(|error| GuardError::new(format!("user-input detector: {error}")))?
+                .is_some()
+            {
+                self.detector = None;
+                return Err(GuardError::new("user-input detector died"));
+            }
+            return Ok(());
+        }
+        let detector = self
+            .root
+            .join("tools/vsession/user-input/build/user-input-detect");
+        let _created = std::fs::File::create(&self.detector_file)
+            .map_err(|error| GuardError::new(format!("user-input file: {error}")))?;
+        self.detector_offset = 0;
+        let child = Command::new(&detector)
+            .arg("--watch-out")
+            .arg(&self.detector_file)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .stdin(Stdio::null())
+            .spawn()
+            .map_err(|error| {
+                GuardError::new(format!(
+                    "cannot start user-input detector {}: {error}",
+                    detector.display()
+                ))
+            })?;
+        self.detector = Some(child);
+        Ok(())
+    }
+
+    fn real_input(&mut self) -> Result<bool, GuardError> {
+        self.ensure_detector()?;
+        let metadata = match std::fs::metadata(&self.detector_file) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => {
+                return Err(GuardError::new(format!("user-input file: {error}")));
+            }
         };
-        match Command::new("/bin/kill")
-            .args(["-0", &pid.to_string()])
-            .status()
-        {
-            Ok(status) if status.success() => WatcherHealth::Healthy,
-            _ => WatcherHealth::Missing,
+        if metadata.len() <= self.detector_offset {
+            return Ok(false);
+        }
+        self.detector_offset = metadata.len();
+        Ok(true)
+    }
+}
+
+impl Drop for SystemGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.detector.take() {
+            let _killed = child.kill();
+            let _reaped = child.wait();
         }
     }
 }
 
-impl Default for SystemGuard {
-    fn default() -> Self {
-        Self::new()
+/// The hidden watcher is the directory plus its `watch.pid`; `VIOLATION` wins.
+pub fn watcher_health(dir: &std::path::Path) -> WatcherHealth {
+    if dir.join("VIOLATION").exists() {
+        return WatcherHealth::Violation;
     }
+    let Some(pid) = std::fs::read_to_string(dir.join("watch.pid"))
+        .ok()
+        .and_then(|text| text.trim().parse::<i32>().ok())
+    else {
+        return WatcherHealth::Missing;
+    };
+    if pid_alive(pid) {
+        WatcherHealth::Healthy
+    } else {
+        WatcherHealth::Missing
+    }
+}
+
+/// `kill(pid, 0)` is the no-process check used for the watcher. It is safe: signal 0 performs
+/// only existence/permission checking and has no handler.
+#[allow(unsafe_code)]
+fn pid_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks existence and permission; it has no handler and does not
+    // affect the target process.
+    pid > 0 && unsafe { libc::kill(pid, 0) == 0 }
 }
 
 impl Guard for SystemGuard {
-    fn sample(&mut self) -> Result<GuardSnapshot, GuardError> {
-        let discord_process = self
-            .pgrep("Discord", false)
-            .or_else(|| self.pgrep("Discord Helper", true));
-        let idle = self.hid_idle();
-        let real_input = match (self.last_hid_idle, idle) {
-            (Some(previous), Some(current)) => current < previous,
-            _ => false,
-        };
-        self.last_hid_idle = idle.or(self.last_hid_idle);
-        Ok(GuardSnapshot {
-            discord_process,
-            // CoreAudio/CoreMediaIO in-use state has no stable command-line reader here. Unknown
-            // is conservative: it blocks a visible stage. A hidden stage still runs, in the
-            // background lane.
-            microphone: DeviceUse::Unknown,
-            camera: DeviceUse::Unknown,
-            screen_locked: self.screen_locked(),
-            real_input_since_last: real_input,
-            hidden_watcher: self.watcher(),
-        })
+    fn sample(&mut self, sample: GuardSample) -> Result<GuardSnapshot, GuardError> {
+        let watcher = self.watcher();
+        match sample {
+            GuardSample::HiddenWatch => Ok(GuardSnapshot {
+                discord_process: None,
+                microphone: DeviceUse::Idle,
+                camera: DeviceUse::Idle,
+                screen_locked: false,
+                real_input_since_last: false,
+                hidden_watcher: watcher,
+                hid_idle: None,
+            }),
+            GuardSample::HiddenStart => {
+                let (microphone, camera) = self.devices();
+                Ok(GuardSnapshot {
+                    discord_process: self.discord()?,
+                    microphone,
+                    camera,
+                    screen_locked: self.screen_locked(),
+                    real_input_since_last: false,
+                    hidden_watcher: watcher,
+                    hid_idle: Some(self.hid_idle()?),
+                })
+            }
+            GuardSample::HiddenEnd => Ok(GuardSnapshot {
+                discord_process: None,
+                microphone: DeviceUse::Idle,
+                camera: DeviceUse::Idle,
+                screen_locked: false,
+                real_input_since_last: false,
+                hidden_watcher: watcher,
+                hid_idle: Some(self.hid_idle()?),
+            }),
+            GuardSample::Visible => {
+                let (microphone, camera) = self.devices();
+                let real_input = self.real_input()?;
+                Ok(GuardSnapshot {
+                    discord_process: self.discord()?,
+                    microphone,
+                    camera,
+                    screen_locked: self.screen_locked(),
+                    real_input_since_last: real_input,
+                    hidden_watcher: watcher,
+                    hid_idle: None,
+                })
+            }
+        }
     }
 }

@@ -23,6 +23,8 @@ fn the_dry_run_command_prints_the_hidden_plan_on_linux() {
     assert!(stdout.contains("mode=hidden"));
     assert!(stdout.contains("stages=37"));
     assert!(stdout.contains("invocations=46"));
+    assert!(stdout.contains("deferred"));
+    assert!(stdout.contains("release-gate.hidden-memory"));
     assert!(stdout.contains("scenario.reg027.canary"));
     assert!(stdout.contains("soak.chained-10"));
     assert!(stdout.contains("release-gate.hidden-memory"));
@@ -45,6 +47,11 @@ fn the_plan_command_exposes_the_typed_plan_as_json() {
     assert_eq!(plan["mode"], "hidden");
     assert_eq!(plan["stages"].as_array().map(Vec::len), Some(37));
     assert_eq!(plan["preflight"].as_array().map(Vec::len), Some(15));
+    assert_eq!(plan["deferred"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        plan["deferred"][0]["stage"]["id"],
+        "release-gate.hidden-memory"
+    );
 }
 
 #[test]

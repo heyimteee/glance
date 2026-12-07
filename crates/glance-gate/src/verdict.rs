@@ -10,14 +10,7 @@ pub enum FailureClass {
     Harness,
 }
 
-impl FailureClass {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Product => "product",
-            Self::Harness => "harness",
-        }
-    }
-}
+impl FailureClass {}
 
 /// The outcome of one stage or one run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,3 +95,12 @@ pub const EXIT_HARNESS: i32 = 2;
 pub const EXIT_ENVIRONMENT: i32 = 75;
 /// The request or plan is invalid; no stage started.
 pub const EXIT_PLAN: i32 = 64;
+
+/// The outcome of one Stage attempt. `Skipped` is its own value, never a harness failure.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "outcome")]
+pub enum StageOutcome {
+    Pass,
+    Fail { verdict: Verdict },
+    Skipped { reason: String },
+}

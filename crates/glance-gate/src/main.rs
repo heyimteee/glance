@@ -7,9 +7,8 @@ use glance_gate::catalog::hidden_gate;
 use glance_gate::clock::SystemClock;
 use glance_gate::journal::FileJournal;
 use glance_gate::plan::{AwayApproval, Host, HostOs, Mode, Plan, Request, plan};
-use glance_gate::run::{Report, StageStatus, run};
-use glance_gate::stage::{Action, ScenarioExpectation};
-use glance_gate::verdict::{EXIT_ENVIRONMENT, EXIT_PLAN, Verdict};
+use glance_gate::run::{Report, run};
+use glance_gate::verdict::{EXIT_ENVIRONMENT, EXIT_PLAN, StageOutcome, Verdict};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -221,6 +220,12 @@ fn print_plan(plan: &Plan) {
     for check in &plan.preflight {
         println!("  - {}: {}", check.id, check.description);
     }
+    if !plan.deferred.is_empty() {
+        println!("deferred (typed, not run by this version):");
+        for entry in &plan.deferred {
+            println!("  - {}: {}", entry.stage.id, entry.reason);
+        }
+    }
     println!("stages:");
     for planned in &plan.stages {
         let stage = &planned.stage;
@@ -238,63 +243,11 @@ fn print_plan(plan: &Plan) {
                 ""
             }
         );
-        print_action(&stage.action);
         if !stage.covers.is_empty() {
             println!("      covers: {}", stage.covers.join(","));
         }
         println!("      proves: {}", stage.proves);
     }
-}
-
-fn print_action(action: &Action) {
-    match action {
-        Action::Command { command } => {
-            println!(
-                "      cmd: {} {}",
-                command.program,
-                quote_args(&command.args)
-            );
-            if !command.env.is_empty() {
-                let env: Vec<String> = command
-                    .env
-                    .iter()
-                    .map(|(key, value)| format!("{key}={value}"))
-                    .collect();
-                println!("      env: {}", env.join(" "));
-            }
-        }
-        Action::Scenario {
-            command,
-            scenario,
-            expectation,
-        } => {
-            println!("      scenario: {scenario}");
-            println!(
-                "      cmd: {} {}",
-                command.program,
-                quote_args(&command.args)
-            );
-            match expectation {
-                ScenarioExpectation::Pass => println!("      expect: pass"),
-                ScenarioExpectation::Canary { must_fail } => {
-                    println!("      expect: must fail {}", must_fail.join(","))
-                }
-            }
-        }
-    }
-}
-
-fn quote_args(args: &[String]) -> String {
-    args.iter()
-        .map(|arg| {
-            if arg.contains(' ') {
-                format!("\"{arg}\"")
-            } else {
-                arg.clone()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 fn run_command(args: &[String]) -> Result<i32, String> {
@@ -322,7 +275,7 @@ fn run_command(args: &[String]) -> Result<i32, String> {
     let mut executor = glance_gate::process::ProcessExecutor::new(host.clone());
     let mut clock = SystemClock::new();
     #[cfg(target_os = "macos")]
-    let mut guard = glance_gate::mac::SystemGuard::new();
+    let mut guard = glance_gate::mac::SystemGuard::new(host.root.clone());
     #[cfg(not(target_os = "macos"))]
     let mut guard = unreachable_guard();
     let report = run(&plan, &mut executor, &mut clock, &mut guard, &mut journal);
@@ -336,6 +289,7 @@ fn unreachable_guard() -> impl glance_gate::guard::Guard {
     impl glance_gate::guard::Guard for NoGuard {
         fn sample(
             &mut self,
+            _sample: glance_gate::guard::GuardSample,
         ) -> Result<glance_gate::guard::GuardSnapshot, glance_gate::guard::GuardError> {
             Err(glance_gate::guard::GuardError::new("no guard on this host"))
         }
@@ -370,9 +324,9 @@ fn print_report(report: &Report, journal_path: &std::path::Path) {
     println!("stages:");
     for stage in &report.stages {
         let status = match &stage.status {
-            StageStatus::Pass => "pass".to_owned(),
-            StageStatus::Fail(verdict) => format!("FAIL({})", verdict.class_name()),
-            StageStatus::Skipped(reason) => format!("skip({reason})"),
+            StageOutcome::Pass => "pass".to_owned(),
+            StageOutcome::Fail { verdict } => format!("FAIL({})", verdict.class_name()),
+            StageOutcome::Skipped { reason } => format!("skip({reason})"),
         };
         let process = stage
             .pid
@@ -386,5 +340,14 @@ fn print_report(report: &Report, journal_path: &std::path::Path) {
             process,
             stage.duration_ms
         );
+        if stage.real_input {
+            println!("      real input during the stage");
+        }
+        if let Some(cleanup) = &stage.cleanup {
+            println!("      {cleanup}");
+        }
+        if let Some(note) = &stage.note {
+            println!("      {note}");
+        }
     }
 }

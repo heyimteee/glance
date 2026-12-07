@@ -3,7 +3,7 @@
 //! `scripts/vsession-soak.sh` and the hidden memory stage of `scripts/verify-release-gate.sh`.
 //! The scripts themselves stay untouched.
 
-use crate::plan::{Host, StageTable};
+use crate::plan::{DeferredStage, Host, StageTable};
 use crate::preflight::{
     PreflightCheck, PreflightFailure, PreflightSpec, command, command_check, optional_command_check,
 };
@@ -30,6 +30,7 @@ pub fn hidden_gate(host: &Host) -> StageTable {
     StageTable {
         preflight: preflight(host),
         stages: stages(host),
+        deferred: deferred_stages(host),
     }
 }
 
@@ -185,9 +186,106 @@ fn canary_check(
     }
 }
 
-/// The stage list, in source order. The planner reorders it by likelihood divided by cost.
+/// A scenario row in the hidden Gate. Repeats use `{n}` in the id and `--id` value.
+struct Row {
+    id: &'static str,
+    name: &'static str,
+    app: AppRole,
+    scenario: &'static str,
+    id_arg: &'static str,
+    activation: bool,
+    expect: &'static [&'static str],
+    likelihood: u8,
+    cost_ms: u64,
+    proves: &'static str,
+    covers: &'static [&'static str],
+    env: &'static [(&'static str, &'static str)],
+    flags: &'static [&'static str],
+    id_last: bool,
+    repeat: u32,
+}
+
+macro_rules! row {
+    ($id:literal, $name:literal, $app:ident, $scenario:literal, $id_arg:literal, $activation:expr, $expect:expr, $likelihood:expr, $cost:expr, $proves:literal, $covers:expr) => {
+        Row {
+            id: $id,
+            name: $name,
+            app: AppRole::$app,
+            scenario: $scenario,
+            id_arg: $id_arg,
+            activation: $activation,
+            expect: $expect,
+            likelihood: $likelihood,
+            cost_ms: $cost,
+            proves: $proves,
+            covers: $covers,
+            env: &[],
+            flags: &[],
+            id_last: false,
+            repeat: 1,
+        }
+    };
+}
+
+#[rustfmt::skip]
+const ROWS: &[Row] = &[
+    row!("scenario.preflight.fixed", "scenario preflight", Fixed, "preflight", "gate-preflight", true, &[], 5, 4_000, "the virtual-session preflight and hidden-leak checks pass", &[]),
+    row!("scenario.hidden-flow.fixed", "hidden flow (fixed build)", Fixed, "hidden-flow", "gate-hidden-flow", true, &[], 5, 6_000, "the user path hover -> gear -> Settings -> keys works below the wallpaper", &["REG-156", "REG-167", "REG-T104-1"]),
+    row!("scenario.reg027.fixed", "REG-027 hover with Settings behind another app (fixed)", Fixed, "reg027", "gate-reg027-fixed", true, &[], 4, 5_000, "hover is suspended while Settings is open behind another app", &["REG-027"]),
+    row!("scenario.reg027.canary", "REG-027 canary (must fail the named check)", Canary027, "reg027", "gate-reg027-canary", true, &["hover_opens_with_settings_behind_another_app"], 1, 5_000, "the REG-027 check can still fail (canary)", &["REG-027"]),
+    row!("scenario.reg076.fixed", "REG-076 routed click (fixed)", Fixed, "reg076", "gate-reg076-fixed", true, &[], 4, 5_000, "a hidden placeholder never swallows a routed Settings click", &["REG-076"]),
+    row!("scenario.reg076.canary", "REG-076 canary (must fail the named check)", Pre076, "reg076", "gate-reg076-canary", true, &["routed_click_changes_toggle"], 1, 5_000, "the REG-076 routed-click check can still fail (canary)", &["REG-076"]),
+    row!("scenario.activation.fixed", "activation (fixed)", Fixed, "activation", "gate-act-fixed", true, &[], 3, 4_000, "an explicit activation request succeeds and Settings becomes key", &["REG-155"]),
+    row!("scenario.activation.canary", "activation canary (must fail the named checks)", CanaryActivation, "activation", "gate-act-canary", true, &["settings_activation_grants_active", "settings_becomes_key"], 1, 4_000, "the activation checks can still fail on the selector-patched build (REG-155)", &["REG-155"]),
+    row!("scenario.menu-settings.fixed", "status menu to Settings (fixed)", Fixed, "menu-settings", "gate-menu", true, &[], 3, 4_000, "the real status-menu path opens Settings without a direct action", &["REG-076"]),
+    Row { flags: &["--no-settings-qa"], ..row!("scenario.reg-t155.fixed", "settings inactive keys (REG-T155)", Fixed, "reg-t155", "gate-reg-t155", false, &[], 5, 5_000, "an inactive Settings open keeps the keyboard with the user app; the first click is still delivered (REG-T155-1)", &["REG-T155-1"]) },
+    row!("scenario.settings-close-focus.fixed", "Settings close focus (fixed)", Fixed, "settings-close-focus", "gate-settings-close-focus", false, &[], 3, 4_000, "closing Settings requests no activation on close (REG-195)", &["REG-195"]),
+    row!("scenario.settings-size.fixed", "Settings default size and reopen", Fixed, "settings-size", "gate-settings-size", true, &[], 2, 4_000, "Settings opens at 720x620 and a user resize survives reopen", &[]),
+    row!("scenario.reg157.cold-first-hover", "REG-157 cold first hover -> gear", Fixed, "gear-click-right-after-wake", "gate-reg157-cold-first-hover", true, &[], 2, 5_000, "the hidden occlusion override keeps the cold first hover and gear click working (REG-157)", &["REG-157"]),
+    Row { repeat: 3, ..row!("scenario.settings-scroll.fixed.{n}", "Settings scroll (fixed) run {n}", Fixed, "settings-scroll", "gate-scroll-fixed-{n}", true, &[], 2, 5_000, "the page shell moves with a routed scroll", &["REG-076"]) },
+    Row { repeat: 3, ..row!("scenario.settings-scroll.canary.{n}", "Settings scroll canary run {n}", Pre076, "settings-scroll", "gate-scroll-canary-{n}", true, &["page_scroll_moves_page"], 1, 5_000, "the scroll check can still fail on the placeholder canary (REG-076)", &["REG-076"]) },
+    Row { repeat: 3, ..row!("scenario.shelf-hotkey.fixed.{n}", "Shelf Cmd+V hotkey (fixed) run {n}", Fixed, "shelf-hotkey", "gate-hotkey-fixed-{n}", true, &[], 2, 5_000, "the in-process hotkey stages a private item and releases it after pointer-leave", &["REG-047"]) },
+    Row { repeat: 3, env: &[("GLANCE_VHOTKEYLEAK", "1")], ..row!("scenario.shelf-hotkey.leak-canary.{n}", "Shelf hotkey leak canary run {n}", Fixed, "shelf-hotkey", "gate-hotkey-leak-{n}", true, &["hotkey_released_after_reset"], 1, 5_000, "the hotkey leak canary still fails the release check (REG-047)", &["REG-047"]) },
+    Row { repeat: 3, env: &[("GLANCE_VHOTKEY", "0")], ..row!("scenario.shelf-hotkey.off-canary.{n}", "Shelf hotkey off canary run {n}", Fixed, "shelf-hotkey", "gate-hotkey-off-{n}", true, &["hotkey_registered_when_expanded", "shelf_cmd_v_stages_private_item"], 1, 5_000, "the not-registered canary still fails both hotkey checks (REG-047)", &["REG-047"]) },
+    Row { repeat: 3, id_last: true, env: &[("GLANCE_VOCCLUSION", "0")], ..row!("scenario.reg157.negative.{n}", "REG-157 override-off negative run {n}", Fixed, "gear-click-right-after-wake-negative", "gate-reg157-negative-{n}", true, &["occlusion_override_on_regions_expanded", "occlusion_override_on_gear_opens"], 1, 5_000, "the occlusion override is what makes the cold first hover work (REG-157, REG-164)", &["REG-157", "REG-164"]) },
+];
+
+fn from_row(host: &Host, row: &Row) -> Vec<Stage> {
+    (1..=row.repeat)
+        .map(|run| {
+            let id = row.id.replace("{n}", &run.to_string());
+            let id_arg = row.id_arg.replace("{n}", &run.to_string());
+            let expectation = if row.expect.is_empty() {
+                ScenarioExpectation::Pass
+            } else {
+                canary(row.expect)
+            };
+            scenario_stage(
+                host,
+                &id,
+                row.name,
+                row.app,
+                row.scenario,
+                &id_arg,
+                row.activation,
+                expectation,
+                row.likelihood,
+                row.cost_ms,
+                row.proves,
+                row.covers,
+                row.flags,
+                row.env,
+                row.id_last,
+            )
+        })
+        .collect()
+}
+
+/// The stage list. The planner reorders it by likelihood divided by cost.
 pub fn stages(host: &Host) -> Vec<Stage> {
-    let mut stages = vec![
+    let mut stages: Vec<Stage> = ROWS.iter().flat_map(|row| from_row(host, row)).collect();
+
+    stages.push(
         Draft::hidden(
             "hidden.consistency",
             "hidden all-vs-minimal self-consistency",
@@ -211,194 +309,7 @@ pub fn stages(host: &Host) -> Vec<Stage> {
                 &[("VSESSION_FIXED", host.app(AppRole::Fixed))],
             ),
         }),
-    ];
-
-    stages.push(scenario_stage(
-        host,
-        "scenario.preflight.fixed",
-        "scenario preflight (hidden, routing self-test)",
-        AppRole::Fixed,
-        "preflight",
-        "gate-preflight",
-        true,
-        ScenarioExpectation::Pass,
-        5,
-        4_000,
-        "the virtual-session preflight and hidden-leak checks pass",
-        &[],
-    ));
-    stages.push(scenario_stage(
-        host,
-        "scenario.hidden-flow.fixed",
-        "hidden flow (fixed build)",
-        AppRole::Fixed,
-        "hidden-flow",
-        "gate-hidden-flow",
-        true,
-        ScenarioExpectation::Pass,
-        5,
-        6_000,
-        "the user path hover -> gear -> Settings -> keys works below the wallpaper",
-        &["REG-156", "REG-167", "REG-T104-1"],
-    ));
-    stages.push(scenario_stage(
-        host,
-        "scenario.reg027.fixed",
-        "REG-027 hover with Settings behind another app (fixed)",
-        AppRole::Fixed,
-        "reg027",
-        "gate-reg027-fixed",
-        true,
-        ScenarioExpectation::Pass,
-        4,
-        5_000,
-        "hover is suspended while Settings is open behind another app",
-        &["REG-027"],
-    ));
-    stages.push(scenario_stage(
-        host,
-        "scenario.reg027.canary",
-        "REG-027 canary (must fail the named check)",
-        AppRole::Canary027,
-        "reg027",
-        "gate-reg027-canary",
-        true,
-        canary(&["hover_opens_with_settings_behind_another_app"]),
-        1,
-        5_000,
-        "the REG-027 check can still fail (canary)",
-        &["REG-027"],
-    ));
-    stages.push(scenario_stage(
-        host,
-        "scenario.reg076.fixed",
-        "REG-076 routed click (fixed)",
-        AppRole::Fixed,
-        "reg076",
-        "gate-reg076-fixed",
-        true,
-        ScenarioExpectation::Pass,
-        4,
-        5_000,
-        "a hidden placeholder never swallows a routed Settings click",
-        &["REG-076"],
-    ));
-    stages.push(scenario_stage(
-        host,
-        "scenario.reg076.canary",
-        "REG-076 canary (must fail the named check)",
-        AppRole::Pre076,
-        "reg076",
-        "gate-reg076-canary",
-        true,
-        canary(&["routed_click_changes_toggle"]),
-        1,
-        5_000,
-        "the REG-076 routed-click check can still fail (canary)",
-        &["REG-076"],
-    ));
-    stages.push(scenario_stage(
-        host,
-        "scenario.menu-settings.fixed",
-        "status menu to Settings (fixed)",
-        AppRole::Fixed,
-        "menu-settings",
-        "gate-menu",
-        true,
-        ScenarioExpectation::Pass,
-        3,
-        4_000,
-        "the real status-menu path opens Settings without a direct action",
-        &["REG-076"],
-    ));
-    stages.push(scenario_stage(
-        host,
-        "scenario.settings-close-focus.fixed",
-        "Settings close focus (fixed)",
-        AppRole::Fixed,
-        "settings-close-focus",
-        "gate-settings-close-focus",
-        false,
-        ScenarioExpectation::Pass,
-        3,
-        4_000,
-        "closing Settings requests no activation on close (REG-195)",
-        &["REG-195"],
-    ));
-    stages.push(scenario_stage(
-        host,
-        "scenario.activation.fixed",
-        "activation (fixed)",
-        AppRole::Fixed,
-        "activation",
-        "gate-act-fixed",
-        true,
-        ScenarioExpectation::Pass,
-        3,
-        4_000,
-        "an explicit activation request succeeds and Settings becomes key",
-        &["REG-155"],
-    ));
-    stages.push(scenario_stage(
-        host,
-        "scenario.activation.canary",
-        "activation canary (must fail the named checks)",
-        AppRole::CanaryActivation,
-        "activation",
-        "gate-act-canary",
-        true,
-        canary(&["settings_activation_grants_active", "settings_becomes_key"]),
-        1,
-        4_000,
-        "the activation checks can still fail on the selector-patched build (REG-155)",
-        &["REG-155"],
-    ));
-
-    for run in 1..=3 {
-        stages.push(scenario_stage(
-            host,
-            &format!("scenario.settings-scroll.fixed.{run}"),
-            &format!("Settings scroll (fixed) run {run}"),
-            AppRole::Fixed,
-            "settings-scroll",
-            &format!("gate-scroll-fixed-{run}"),
-            true,
-            ScenarioExpectation::Pass,
-            2,
-            5_000,
-            "the page shell moves with a routed scroll",
-            &["REG-076"],
-        ));
-        stages.push(scenario_stage(
-            host,
-            &format!("scenario.settings-scroll.canary.{run}"),
-            &format!("Settings scroll canary run {run}"),
-            AppRole::Pre076,
-            "settings-scroll",
-            &format!("gate-scroll-canary-{run}"),
-            true,
-            canary(&["page_scroll_moves_page"]),
-            1,
-            5_000,
-            "the scroll check can still fail on the placeholder canary (REG-076)",
-            &["REG-076"],
-        ));
-    }
-
-    stages.push(scenario_stage(
-        host,
-        "scenario.settings-size.fixed",
-        "Settings default size and reopen",
-        AppRole::Fixed,
-        "settings-size",
-        "gate-settings-size",
-        true,
-        ScenarioExpectation::Pass,
-        2,
-        4_000,
-        "Settings opens at 720x620 and a user resize survives reopen",
-        &[],
-    ));
+    );
 
     stages.push(
         Draft::hidden("script.settings-seam", "Settings typed seam")
@@ -475,100 +386,6 @@ pub fn stages(host: &Host) -> Vec<Stage> {
             }),
     );
 
-    for run in 1..=3 {
-        stages.push(scenario_stage(
-            host,
-            &format!("scenario.shelf-hotkey.fixed.{run}"),
-            &format!("Shelf Cmd+V hotkey (fixed) run {run}"),
-            AppRole::Fixed,
-            "shelf-hotkey",
-            &format!("gate-hotkey-fixed-{run}"),
-            true,
-            ScenarioExpectation::Pass,
-            2,
-            5_000,
-            "the in-process hotkey stages a private item and releases it after pointer-leave",
-            &["REG-047"],
-        ));
-        stages.push(stage_with_env(
-            scenario_stage(
-                host,
-                &format!("scenario.shelf-hotkey.leak-canary.{run}"),
-                &format!("Shelf hotkey leak canary run {run}"),
-                AppRole::Fixed,
-                "shelf-hotkey",
-                &format!("gate-hotkey-leak-{run}"),
-                true,
-                canary(&["hotkey_released_after_reset"]),
-                1,
-                5_000,
-                "the hotkey leak canary still fails the release check (REG-047)",
-                &["REG-047"],
-            ),
-            "GLANCE_VHOTKEYLEAK",
-            "1",
-        ));
-        stages.push(stage_with_env(
-            scenario_stage(
-                host,
-                &format!("scenario.shelf-hotkey.off-canary.{run}"),
-                &format!("Shelf hotkey off canary run {run}"),
-                AppRole::Fixed,
-                "shelf-hotkey",
-                &format!("gate-hotkey-off-{run}"),
-                true,
-                canary(&[
-                    "hotkey_registered_when_expanded",
-                    "shelf_cmd_v_stages_private_item",
-                ]),
-                1,
-                5_000,
-                "the not-registered canary still fails both hotkey checks (REG-047)",
-                &["REG-047"],
-            ),
-            "GLANCE_VHOTKEY",
-            "0",
-        ));
-    }
-
-    for run in 1..=3 {
-        stages.push(stage_with_env(
-            scenario_stage(
-                host,
-                &format!("scenario.reg157.negative.{run}"),
-                &format!("REG-157 override-off negative run {run}"),
-                AppRole::Fixed,
-                "gear-click-right-after-wake-negative",
-                &format!("gate-reg157-negative-{run}"),
-                true,
-                canary(&[
-                    "occlusion_override_on_regions_expanded",
-                    "occlusion_override_on_gear_opens",
-                ]),
-                1,
-                5_000,
-                "the occlusion override is what makes the cold first hover work (REG-157, REG-164)",
-                &["REG-157", "REG-164"],
-            ),
-            "GLANCE_VOCCLUSION",
-            "0",
-        ));
-    }
-    stages.push(scenario_stage(
-        host,
-        "scenario.reg157.cold-first-hover",
-        "REG-157 cold first hover -> gear",
-        AppRole::Fixed,
-        "gear-click-right-after-wake",
-        "gate-reg157-cold-first-hover",
-        true,
-        ScenarioExpectation::Pass,
-        2,
-        5_000,
-        "the hidden occlusion override keeps the cold first hover and gear click working (REG-157)",
-        &["REG-157"],
-    ));
-
     stages.push(
         Draft::hidden("soak.chained-10", "hidden soak (10 chained runs)")
             .group(StageGroup::Soak)
@@ -605,53 +422,11 @@ pub fn stages(host: &Host) -> Vec<Stage> {
     );
 
     stages.push(
-        Draft::hidden("release-gate.hidden-memory", "hidden release-gate memory evidence")
-            .group(StageGroup::HiddenMemory)
-            .phase(Phase::Evidence)
-            .evidence_only(true)
-            .failure_class(FailureClass::Harness)
-            .inputs(vec![
-                Input::Constant("glance-gate.stage/v1".to_owned()),
-                Input::HostOs,
-                Input::MacosBuild,
-                Input::Display,
-                Input::HarnessProtocol,
-                Input::Ceilings,
-                Input::Tool(Tool::VerifyReleaseGate),
-                Input::Script("scripts/verify-release-gate.sh".to_owned()),
-                Input::Tool(Tool::Ctl),
-                Input::Tool(Tool::VsSessionLoad),
-                Input::Tool(Tool::Footprint),
-                Input::App(AppRole::Release),
-                Input::Constant("verify-release-gate:--functional --hidden".to_owned()),
-                Input::Constant(format!(
-                    "GLANCE_HIDDEN_DEV_APP={}",
-                    host.app(AppRole::Fixed)
-                )),
-            ])
-            .cost(176_000)
-            .likelihood(1)
-            .timeout(900_000)
-            .proves("hidden memory is recorded as evidence only; it certifies nothing and is deferred to the visible tier (ADR 0006, REG-187, REG-T152-1). Today's only entry point also runs the hidden gate and soak; that duplication is in verify-release-gate.sh and is reported, not hidden")
-            .covers(["REG-183", "REG-187", "REG-T152-1"])
-            .build(Action::Command {
-                command: script_command(
-                    host,
-                    "scripts/verify-release-gate.sh",
-                    &["--functional", "--hidden"],
-                    &[
-                        ("GLANCE_HIDDEN_DEV_APP", host.app(AppRole::Fixed)),
-                        ("VSESSION_FIXED", host.app(AppRole::Fixed)),
-                    ],
-                ),
-            }),
-    );
-
-    stages.push(
         Draft::hidden("probe.focus.end", "focus probe after the scenarios")
             .group(StageGroup::Probe)
             .phase(Phase::Epilogue)
             .optional(true)
+            .no_session()
             .inputs({
                 let mut inputs = base_inputs();
                 inputs.push(Input::Tool(Tool::FocusProbe));
@@ -669,20 +444,54 @@ pub fn stages(host: &Host) -> Vec<Stage> {
     stages
 }
 
-fn stage_with_env(mut stage: Stage, key: &str, value: &str) -> Stage {
-    if let Action::Scenario { command, .. } = &mut stage.action {
-        let index = command
-            .args
-            .iter()
-            .position(|arg| arg.starts_with("--expect-fail"))
-            .unwrap_or(command.args.len());
-        command.args.insert(index, "--env".to_owned());
-        command.args.insert(index + 1, format!("{key}={value}"));
-        stage
-            .inputs
-            .push(Input::Constant(format!("app-env.{key}={value}")));
-    }
-    stage
+/// The hidden memory stage is typed but deferred: `verify-release-gate.sh` has no memory-only
+/// entry point, so running it would repeat the hidden gate and soak. It returns when that script
+/// may be edited after v1.3.5.
+pub fn deferred_stages(host: &Host) -> Vec<DeferredStage> {
+    let memory = Draft::hidden("release-gate.hidden-memory", "hidden release-gate memory evidence")
+        .group(StageGroup::HiddenMemory)
+        .phase(Phase::Evidence)
+        .evidence_only(true)
+        .failure_class(FailureClass::Harness)
+        .inputs(vec![
+            Input::Constant("glance-gate.stage/v1".to_owned()),
+            Input::HostOs,
+            Input::MacosBuild,
+            Input::Display,
+            Input::HarnessProtocol,
+            Input::Ceilings,
+            Input::Tool(Tool::VerifyReleaseGate),
+            Input::Script("scripts/verify-release-gate.sh".to_owned()),
+            Input::Tool(Tool::Ctl),
+            Input::Tool(Tool::VsSessionLoad),
+            Input::Tool(Tool::Footprint),
+            Input::App(AppRole::Release),
+            Input::Constant("verify-release-gate:--functional --hidden".to_owned()),
+            Input::Constant(format!(
+                "GLANCE_HIDDEN_DEV_APP={}",
+                host.app(AppRole::Fixed)
+            )),
+        ])
+        .cost(176_000)
+        .likelihood(1)
+        .timeout(900_000)
+        .proves("hidden memory is evidence only; it certifies nothing and is deferred to the visible tier (ADR 0006, REG-187, REG-T152-1)")
+        .covers(["REG-183", "REG-187", "REG-T152-1"])
+        .build(Action::Command {
+            command: script_command(
+                host,
+                "scripts/verify-release-gate.sh",
+                &["--functional", "--hidden"],
+                &[
+                    ("GLANCE_HIDDEN_DEV_APP", host.app(AppRole::Fixed)),
+                    ("VSESSION_FIXED", host.app(AppRole::Fixed)),
+                ],
+            ),
+        });
+    vec![DeferredStage {
+        stage: memory,
+        reason: "verify-release-gate.sh has no memory-only entry point; its only command repeats the hidden gate and soak. Deferred until v1.3.5 allows that script to be edited.".to_owned(),
+    }]
 }
 
 fn script_command(host: &Host, script: &str, args: &[&str], env: &[(&str, String)]) -> CommandSpec {
@@ -733,35 +542,67 @@ fn scenario_stage(
     cost_ms: u64,
     proves: &str,
     covers: &[&str],
+    flags: &[&str],
+    app_env: &[(&str, &str)],
+    id_last: bool,
 ) -> Stage {
-    let mut command = CommandSpec::new(host.tool(Tool::Scenario));
-    command = command.args([scenario.to_owned(), "--app".to_owned(), host.app(app)]);
+    let mut command =
+        CommandSpec::new(host.tool(Tool::Scenario)).args([scenario, "--app", &host.app(app)]);
     if activation_debug {
-        command = command.args(["--activation-debug".to_owned(), "immediate".to_owned()]);
+        command = command.args(["--activation-debug", "immediate"]);
     }
-    command = command.args(["--id".to_owned(), scenario_id.to_owned()]);
+    for flag in flags {
+        command = command.arg(*flag);
+    }
+    command = command.args(["--id", scenario_id]);
+    for (key, value) in app_env {
+        command = command.args(["--env", &format!("{key}={value}")]);
+    }
     if let ScenarioExpectation::Canary { must_fail } = &expectation {
         command = command.arg(format!("--expect-fail={}", must_fail.join(",")));
     }
-    let draft = Draft::hidden(id, name)
-        .phase(Phase::Normal)
-        .inputs({
-            let mut inputs = base_inputs();
-            inputs.push(Input::App(app));
-            inputs.push(Input::Tool(Tool::Scenario));
-            inputs.push(Input::Scenario(scenario.to_owned()));
-            inputs
-        })
-        .cost(cost_ms)
-        .likelihood(likelihood)
-        .timeout(120_000)
-        .proves(proves)
-        .covers(covers.iter().map(|cover| (*cover).to_owned()));
-    draft.build(Action::Scenario {
-        command,
-        scenario: scenario.to_owned(),
-        expectation,
-    })
+    let id_index = if id_last {
+        command.args.iter().position(|arg| arg == "--id")
+    } else {
+        None
+    };
+    if let Some(index) = id_index {
+        let flag = command.args.remove(index);
+        let value = command.args.remove(index);
+        command.args.push(flag);
+        command.args.push(value);
+    }
+    let mut inputs = base_inputs();
+    inputs.push(Input::App(app));
+    inputs.push(Input::Tool(Tool::Scenario));
+    inputs.push(Input::Scenario(scenario.to_owned()));
+    for (key, value) in app_env {
+        inputs.push(Input::Constant(format!("app-env.{key}={value}")));
+    }
+    Stage {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        tier: Tier::Hidden,
+        group: StageGroup::HiddenGate,
+        phase: Phase::Normal,
+        inputs,
+        cost_ms,
+        likelihood,
+        exclusivity: Exclusivity::HIDDEN_SERIAL,
+        timeout_ms: 120_000,
+        repeats: 1,
+        starts_session: true,
+        proves: proves.to_owned(),
+        failure_class: FailureClass::Product,
+        covers: covers.iter().map(|cover| (*cover).to_owned()).collect(),
+        optional: false,
+        evidence_only: false,
+        action: Action::Scenario {
+            command,
+            scenario: scenario.to_owned(),
+            expectation,
+        },
+    }
 }
 
 /// Internal stage draft so every stage carries the required fields without a 15-argument
@@ -778,6 +619,7 @@ struct Draft {
     exclusivity: Exclusivity,
     timeout_ms: u64,
     repeats: u32,
+    starts_session: bool,
     proves: String,
     failure_class: FailureClass,
     covers: Vec<String>,
@@ -799,6 +641,7 @@ impl Draft {
             exclusivity: Exclusivity::HIDDEN_SERIAL,
             timeout_ms: 120_000,
             repeats: 1,
+            starts_session: true,
             proves: String::new(),
             failure_class: FailureClass::Product,
             covers: Vec::new(),
@@ -847,6 +690,11 @@ impl Draft {
         self
     }
 
+    fn no_session(mut self) -> Self {
+        self.starts_session = false;
+        self
+    }
+
     fn proves(mut self, proves: &str) -> Self {
         self.proves = proves.to_owned();
         self
@@ -889,6 +737,7 @@ impl Draft {
             exclusivity: self.exclusivity,
             timeout_ms: self.timeout_ms,
             repeats: self.repeats,
+            starts_session: self.starts_session,
             proves: self.proves,
             failure_class: self.failure_class,
             covers: self.covers,

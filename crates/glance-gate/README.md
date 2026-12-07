@@ -21,7 +21,14 @@ cargo run -p glance-gate -- plan --json
 cargo run -p glance-gate -- run --journal target/glance-gate/run.jsonl
 ```
 
-The hidden Gate stage table is in `src/catalog.rs` and mirrors
-`scripts/vsession-mac-gate.sh`, `scripts/vsession-soak.sh` and the hidden memory stage of
-`scripts/verify-release-gate.sh`. The coverage fixture in `tests/fixtures/` is the independent
-data the test compares against.
+The hidden Gate stage table is in `src/catalog.rs` and is checked by
+`tests/script_coverage.rs`: that test runs the real `vsession-mac-gate.sh` and `vsession-soak.sh`
+from a temporary root with recording stubs, then compares the recorded argv/env with the
+catalog. The hidden memory stage is typed and deferred, not run: `verify-release-gate.sh` has no
+memory-only entry point yet. The dry run and the journal both list the deferred stage and its
+reason.
+
+While a run is active the guard is sampled once per second. Hidden stages get a watcher-only
+sample plus HID idle readings at start and end; visible stages get the full Discord, microphone,
+camera, screen-lock and user-input check. A visible stage refuses a running hidden watcher; a
+hidden stage refuses a missing one.

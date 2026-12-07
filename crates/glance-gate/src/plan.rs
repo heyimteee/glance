@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::preflight::PreflightCheck;
-use crate::stage::{AppRole, Phase, Stage, Tier, Tool};
+use crate::stage::{AppRole, Stage, Tier, Tool};
 
 /// The journal and plan schema. A reader must refuse a version it does not know.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -266,6 +266,7 @@ impl Request {
 pub struct StageTable {
     pub preflight: Vec<PreflightCheck>,
     pub stages: Vec<Stage>,
+    pub deferred: Vec<DeferredStage>,
 }
 
 /// One ordered stage in a plan.
@@ -273,6 +274,14 @@ pub struct StageTable {
 pub struct PlannedStage {
     pub sequence: u32,
     pub stage: Stage,
+}
+
+/// A stage that exists in the Gate but cannot run through this runner yet. It is shown in the
+/// dry run and recorded in the journal; it is never silently dropped.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeferredStage {
+    pub stage: Stage,
+    pub reason: String,
 }
 
 /// A pure, serialisable execution plan.
@@ -286,6 +295,7 @@ pub struct Plan {
     pub away_approved: bool,
     pub preflight: Vec<PreflightCheck>,
     pub stages: Vec<PlannedStage>,
+    pub deferred: Vec<DeferredStage>,
 }
 
 impl Plan {
@@ -379,6 +389,12 @@ pub fn plan(table: &StageTable, request: &Request, host: &Host) -> Result<Plan, 
             stage,
         })
         .collect();
+    let deferred = table
+        .deferred
+        .iter()
+        .filter(|entry| request.mode.selects(entry.stage.tier))
+        .cloned()
+        .collect();
 
     Ok(Plan {
         schema: SCHEMA_VERSION,
@@ -388,6 +404,7 @@ pub fn plan(table: &StageTable, request: &Request, host: &Host) -> Result<Plan, 
         away_approved: request.approval.is_some(),
         preflight: table.preflight.clone(),
         stages,
+        deferred,
     })
 }
 
@@ -401,9 +418,4 @@ fn ratio_cmp(left: &Stage, right: &Stage) -> std::cmp::Ordering {
     right_likelihood
         .saturating_mul(left_cost)
         .cmp(&left_likelihood.saturating_mul(right_cost))
-}
-
-/// True when a stage's phase is pre-application work. Used by the CLI's summary.
-pub fn is_prepare(phase: Phase) -> bool {
-    phase == Phase::Prepare
 }

@@ -7,9 +7,9 @@ use std::path::PathBuf;
 
 use glance_gate::clock::Clock;
 use glance_gate::executor::{
-    Executor, ExecutorError, ExitStatus, Poll, Priority, ProcessHandle, StopMode,
+    Executor, ExecutorError, ExitStatus, Interrupt, Poll, Priority, ProcessHandle, StopMode,
 };
-use glance_gate::guard::{Guard, GuardError, GuardSnapshot, WatcherHealth};
+use glance_gate::guard::{Guard, GuardError, GuardSample, GuardSnapshot, WatcherHealth};
 use glance_gate::journal::{Journal, JournalError, JournalEvent};
 use glance_gate::plan::{AppPaths, Host, HostOs, ToolPaths};
 use glance_gate::preflight::{PreflightCheck, PreflightResult};
@@ -20,8 +20,10 @@ use glance_gate::stage::{
 use glance_gate::verdict::FailureClass;
 
 pub fn host(os: HostOs) -> Host {
-    let root = PathBuf::from("/repo");
-    let home = PathBuf::from("/Users/test");
+    host_with(PathBuf::from("/repo"), PathBuf::from("/Users/test"), os)
+}
+
+pub fn host_with(root: PathBuf, home: PathBuf, os: HostOs) -> Host {
     Host {
         os,
         macos_build: Some("15.2".to_owned()),
@@ -87,6 +89,7 @@ pub fn stage(id: &str, tier: Tier, phase: Phase, likelihood: u8, cost_ms: u64) -
         },
         timeout_ms: 5_000,
         repeats: 1,
+        starts_session: true,
         proves: "test".to_owned(),
         failure_class: FailureClass::Product,
         covers: Vec::new(),
@@ -154,6 +157,10 @@ pub struct FakeExecutor {
     pub start_failure: Option<ExecutorError>,
     pub fail_start_once: Option<ExecutorError>,
     pub output_override: Option<String>,
+    pub session_stop_calls: Vec<CommandSpec>,
+    pub interrupt_once: Option<Interrupt>,
+    pub interrupt_after_calls: usize,
+    pub interrupt_calls: usize,
 }
 
 impl Default for FakeExecutor {
@@ -174,6 +181,10 @@ impl Default for FakeExecutor {
             start_failure: None,
             fail_start_once: None,
             output_override: None,
+            session_stop_calls: Vec::new(),
+            interrupt_once: None,
+            interrupt_after_calls: 0,
+            interrupt_calls: 0,
         }
     }
 }
@@ -272,12 +283,26 @@ impl Executor for FakeExecutor {
         self.started.clear();
         Ok(())
     }
+
+    fn session_stop(&mut self, command: &CommandSpec) -> Result<(), ExecutorError> {
+        self.session_stop_calls.push(command.clone());
+        Ok(())
+    }
+
+    fn interrupted(&mut self) -> Option<Interrupt> {
+        self.interrupt_calls += 1;
+        if self.interrupt_calls <= self.interrupt_after_calls {
+            return None;
+        }
+        self.interrupt_once.take()
+    }
 }
 
 pub struct ScriptedGuard {
     pub samples: Vec<GuardSnapshot>,
     pub index: usize,
     pub error: Option<GuardError>,
+    pub requested: Vec<GuardSample>,
 }
 
 impl ScriptedGuard {
@@ -286,6 +311,7 @@ impl ScriptedGuard {
             samples: vec![healthy()],
             index: 0,
             error: None,
+            requested: Vec::new(),
         }
     }
 
@@ -294,12 +320,14 @@ impl ScriptedGuard {
             samples,
             index: 0,
             error: None,
+            requested: Vec::new(),
         }
     }
 }
 
 impl Guard for ScriptedGuard {
-    fn sample(&mut self) -> Result<GuardSnapshot, GuardError> {
+    fn sample(&mut self, kind: GuardSample) -> Result<GuardSnapshot, GuardError> {
+        self.requested.push(kind);
         if let Some(error) = &self.error {
             return Err(error.clone());
         }
@@ -322,6 +350,7 @@ pub fn healthy() -> GuardSnapshot {
         screen_locked: false,
         real_input_since_last: false,
         hidden_watcher: WatcherHealth::NotRequired,
+        hid_idle: Some(1_000),
     }
 }
 

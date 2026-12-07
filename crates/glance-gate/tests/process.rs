@@ -41,6 +41,50 @@ fn the_process_adapter_starts_polls_reads_output_and_cleans_up() {
 }
 
 #[test]
+fn background_priority_requests_nice_19() {
+    assert_eq!(glance_gate::process::BACKGROUND_NICE, 19);
+}
+
+#[test]
+fn background_priority_uses_nice_19() {
+    let mut executor = ProcessExecutor::new(host(HostOs::Linux));
+    let handle = executor
+        .start(&shell("cat /proc/self/stat"), Priority::Background)
+        .expect("start");
+    loop {
+        match executor.poll(&handle).expect("poll") {
+            Poll::Running => sleep(Duration::from_millis(5)),
+            Poll::Finished(status) => {
+                assert!(status.is_success());
+                break;
+            }
+        }
+    }
+    let stat = executor.output(&handle).expect("stat");
+    let fields: Vec<&str> = stat.split_whitespace().collect();
+    assert_eq!(fields.get(18).copied(), Some("19"), "stat: {stat}");
+    executor.cleanup_all().expect("cleanup");
+}
+
+#[test]
+fn poll_after_completion_returns_the_real_exit_status() {
+    let mut executor = ProcessExecutor::new(host(HostOs::Linux));
+    let handle = executor
+        .start(&shell("exit 7"), Priority::Normal)
+        .expect("start");
+    let first = loop {
+        match executor.poll(&handle).expect("poll") {
+            Poll::Running => sleep(Duration::from_millis(5)),
+            Poll::Finished(status) => break status,
+        }
+    };
+    assert_eq!(first.code, Some(7));
+    let second = executor.poll(&handle).expect("poll again");
+    assert_eq!(second, Poll::Finished(first));
+    executor.cleanup_all().expect("cleanup");
+}
+
+#[test]
 fn the_process_adapter_refuses_to_stop_a_handle_it_did_not_start() {
     let mut executor = ProcessExecutor::new(host(HostOs::Linux));
     let unknown = ProcessHandle {
@@ -49,6 +93,67 @@ fn the_process_adapter_refuses_to_stop_a_handle_it_did_not_start() {
         pgid: Some(1),
     };
     assert!(executor.stop(&unknown, StopMode::ExactPid).is_err());
+}
+
+#[test]
+fn stop_lets_the_shell_trap_run_before_the_group_dies() {
+    let mut executor = ProcessExecutor::new(host(HostOs::Linux));
+    let marker = std::env::temp_dir().join(format!(
+        "glance-gate-trap-{}-{}.txt",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    let script = "trap 'printf trapped > \"$MARKER\"; exit 0' TERM; while :; do sleep 0.05; done";
+    let handle = executor
+        .start(
+            &CommandSpec {
+                program: "/bin/sh".to_owned(),
+                args: vec!["-c".to_owned(), script.to_owned()],
+                env: BTreeMap::from([("MARKER".to_owned(), marker.to_string_lossy().into_owned())]),
+                cwd: None,
+            },
+            Priority::Normal,
+        )
+        .expect("start");
+    sleep(Duration::from_millis(100));
+    executor
+        .stop(&handle, StopMode::ProcessGroup)
+        .expect("stop group");
+    assert!(marker.exists(), "TERM trap did not run");
+    let _removed = std::fs::remove_file(marker);
+    executor.cleanup_all().expect("cleanup");
+}
+
+#[test]
+fn a_terr_ignoring_child_is_killed_after_the_grace_window() {
+    let mut executor = ProcessExecutor::new(host(HostOs::Linux)).with_stop_grace(100);
+    let handle = executor
+        .start(
+            &CommandSpec {
+                program: "/bin/sh".to_owned(),
+                args: vec![
+                    "-c".to_owned(),
+                    "trap '' TERM; while :; do sleep 0.05; done".to_owned(),
+                ],
+                env: BTreeMap::new(),
+                cwd: None,
+            },
+            Priority::Normal,
+        )
+        .expect("start");
+    sleep(Duration::from_millis(100));
+    executor
+        .stop(&handle, StopMode::ProcessGroup)
+        .expect("stop group");
+    let status = std::process::Command::new("/bin/kill")
+        .args(["-0", &handle.pid.to_string()])
+        .status()
+        .expect("kill -0");
+    assert!(!status.success(), "process {} survived KILL", handle.pid);
+    executor.cleanup_all().expect("cleanup");
 }
 
 #[test]

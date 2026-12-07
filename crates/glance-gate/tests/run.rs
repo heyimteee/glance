@@ -2,11 +2,13 @@ mod support;
 
 use glance_gate::guard::{DeviceUse, GuardSnapshot};
 use glance_gate::journal::{JournalEvent, VecJournal};
-use glance_gate::plan::{AwayApproval, HostOs, Mode, Request, StageTable, plan};
+use glance_gate::plan::{AwayApproval, DeferredStage, HostOs, Mode, Request, StageTable, plan};
 use glance_gate::preflight::{PreflightFailure, PreflightSpec};
-use glance_gate::run::{StageStatus, run};
+use glance_gate::run::run;
 use glance_gate::stage::{Phase, Tier};
-use glance_gate::verdict::{EXIT_ENVIRONMENT, EXIT_HARNESS, EXIT_PRODUCT, FailureClass, Verdict};
+use glance_gate::verdict::{
+    EXIT_ENVIRONMENT, EXIT_HARNESS, EXIT_PRODUCT, FailureClass, StageOutcome, Verdict,
+};
 
 use support::{
     FakeExecution, FakeExecutor, RecordingJournal, ScriptedGuard, VirtualClock, healthy, host,
@@ -18,6 +20,7 @@ fn hidden_plan(stages: Vec<glance_gate::stage::Stage>) -> glance_gate::plan::Pla
         &StageTable {
             preflight: Vec::new(),
             stages,
+            deferred: Vec::new(),
         },
         &Request::hidden("run"),
         &host(HostOs::MacOs),
@@ -30,6 +33,7 @@ fn visible_plan(stages: Vec<glance_gate::stage::Stage>) -> glance_gate::plan::Pl
         &StageTable {
             preflight: Vec::new(),
             stages,
+            deferred: Vec::new(),
         },
         &Request {
             mode: Mode::Visible,
@@ -63,7 +67,7 @@ fn a_passing_plan_runs_every_stage_and_records_inputs_and_cleanup() {
         report
             .stages
             .iter()
-            .all(|stage| stage.status == StageStatus::Pass)
+            .all(|stage| stage.status == StageOutcome::Pass)
     );
     assert_eq!(executor.cleanup_calls, 1);
     assert_eq!(journal.events.first().map(JournalEvent::schema), Some(1));
@@ -149,6 +153,7 @@ fn an_environment_preflight_is_never_a_pass_and_uses_its_own_exit_code() {
         &StageTable {
             preflight: vec![check],
             stages: vec![stage("never", Tier::Hidden, Phase::Normal, 5, 100)],
+            deferred: Vec::new(),
         },
         &Request::hidden("env"),
         &host(HostOs::MacOs),
@@ -193,12 +198,9 @@ fn a_discord_process_blocks_a_visible_stage_before_it_starts() {
     assert_eq!(report.exit_code, EXIT_ENVIRONMENT);
     assert_eq!(executor.start_priority.len(), 0);
     assert_eq!(executor.cleanup_calls, 1);
-    assert!(
-        report.stages[0]
-            .status
-            .clone()
-            .eq(&StageStatus::Fail(report.verdict.clone()))
-    );
+    assert!(report.stages[0].status.clone().eq(&StageOutcome::Fail {
+        verdict: report.verdict.clone()
+    }));
 }
 
 #[test]
@@ -340,6 +342,41 @@ fn a_hidden_stage_runs_during_a_call_with_background_priority() {
 }
 
 #[test]
+fn a_deferred_stage_is_journaled_and_never_run() {
+    let deferred_stage = stage("memory", Tier::Hidden, Phase::Evidence, 1, 100);
+    let table = StageTable {
+        preflight: Vec::new(),
+        stages: vec![stage("run", Tier::Hidden, Phase::Normal, 5, 100)],
+        deferred: vec![DeferredStage {
+            stage: deferred_stage,
+            reason: "no memory-only entry point".to_owned(),
+        }],
+    };
+    let plan = plan(&table, &Request::hidden("deferred"), &host(HostOs::MacOs)).expect("plan");
+    let mut journal = VecJournal::default();
+    let report = run(
+        &plan,
+        &mut FakeExecutor::default().with_execution(FakeExecution::pass("")),
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut journal,
+    );
+    assert_eq!(report.verdict, Verdict::pass());
+    let deferred = journal
+        .events
+        .iter()
+        .find_map(|event| match event {
+            JournalEvent::RunStarted { deferred, .. } => Some(deferred),
+            _ => None,
+        })
+        .expect("run started");
+    assert_eq!(deferred.len(), 1);
+    assert_eq!(deferred[0].stage.id, "memory");
+    assert_eq!(deferred[0].reason, "no memory-only entry point");
+    assert!(report.stages.iter().all(|stage| stage.stage_id != "memory"));
+}
+
+#[test]
 fn the_hidden_watcher_must_be_healthy_for_any_stage() {
     let mut snapshot = healthy();
     snapshot.hidden_watcher = glance_gate::guard::WatcherHealth::Violation;
@@ -419,8 +456,11 @@ fn a_missing_optional_program_is_skipped_and_the_next_stage_still_runs() {
 
     assert_eq!(report.verdict, Verdict::pass());
     assert_eq!(report.stages.len(), 2);
-    assert!(matches!(report.stages[0].status, StageStatus::Skipped(_)));
-    assert_eq!(report.stages[1].status, StageStatus::Pass);
+    assert!(matches!(
+        report.stages[0].status,
+        StageOutcome::Skipped { .. }
+    ));
+    assert_eq!(report.stages[1].status, StageOutcome::Pass);
 }
 
 #[test]
@@ -707,4 +747,245 @@ fn a_hand_built_plan_cannot_start_an_unapproved_visible_stage() {
     assert_eq!(report.exit_code, EXIT_ENVIRONMENT);
     assert_eq!(executor.start_priority.len(), 0);
     assert_eq!(executor.cleanup_calls, 1);
+}
+
+#[test]
+fn a_visible_stage_samples_the_guard_once_per_second_not_every_poll() {
+    let mut executor = FakeExecutor::default().with_execution(FakeExecution {
+        output: String::new(),
+        exit: glance_gate::executor::ExitStatus::success(0),
+        running_polls: 70,
+    });
+    let mut guard = ScriptedGuard::healthy();
+    let report = run(
+        &visible_plan(vec![stage("visible", Tier::Visible, Phase::Normal, 5, 100)]),
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut guard,
+        &mut RecordingJournal::default(),
+    );
+    assert_eq!(report.verdict, Verdict::pass());
+    assert_eq!(
+        guard.requested,
+        vec![
+            glance_gate::guard::GuardSample::Visible,
+            glance_gate::guard::GuardSample::Visible,
+            glance_gate::guard::GuardSample::Visible,
+            glance_gate::guard::GuardSample::Visible,
+        ]
+    );
+}
+
+#[test]
+fn a_hidden_stage_samples_only_the_watcher_between_start_and_end() {
+    let mut executor = FakeExecutor::default().with_execution(FakeExecution {
+        output: String::new(),
+        exit: glance_gate::executor::ExitStatus::success(0),
+        running_polls: 70,
+    });
+    let mut guard = ScriptedGuard::healthy();
+    let report = run(
+        &hidden_plan(vec![stage("hidden", Tier::Hidden, Phase::Normal, 5, 100)]),
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut guard,
+        &mut RecordingJournal::default(),
+    );
+    assert_eq!(report.verdict, Verdict::pass());
+    assert_eq!(
+        guard.requested,
+        vec![
+            glance_gate::guard::GuardSample::HiddenStart,
+            glance_gate::guard::GuardSample::HiddenWatch,
+            glance_gate::guard::GuardSample::HiddenWatch,
+            glance_gate::guard::GuardSample::HiddenWatch,
+            glance_gate::guard::GuardSample::HiddenEnd,
+        ]
+    );
+}
+
+fn hid_snapshot(idle: u64) -> GuardSnapshot {
+    GuardSnapshot {
+        hid_idle: Some(idle),
+        ..healthy()
+    }
+}
+
+#[test]
+fn safety_only_failures_with_hidden_input_are_environment_not_a_pass() {
+    for check in ["real_cursor_unchanged", "front_app_unchanged"] {
+        let output = support::write_scenario_output(&[(check, false)], false);
+        let mut executor = FakeExecutor::default().with_execution(FakeExecution {
+            output,
+            exit: glance_gate::executor::ExitStatus::success(0),
+            running_polls: 70,
+        });
+        let mut guard = ScriptedGuard::with_samples(vec![
+            hid_snapshot(1_000),
+            healthy(),
+            healthy(),
+            healthy(),
+            hid_snapshot(500),
+        ]);
+        let stage = scenario_stage(
+            "scenario",
+            glance_gate::stage::AppRole::Fixed,
+            "hidden-flow",
+            glance_gate::stage::ScenarioExpectation::Pass,
+        );
+        let report = run(
+            &hidden_plan(vec![stage]),
+            &mut executor,
+            &mut VirtualClock::default(),
+            &mut guard,
+            &mut RecordingJournal::default(),
+        );
+        assert!(report.verdict.is_environment(), "{check}");
+        assert_eq!(report.exit_code, EXIT_ENVIRONMENT, "{check}");
+    }
+}
+
+#[test]
+fn safety_only_failures_without_hidden_input_are_harness() {
+    let output = support::write_scenario_output(&[("real_cursor_unchanged", false)], false);
+    let mut executor = FakeExecutor::default().with_execution(FakeExecution {
+        output,
+        exit: glance_gate::executor::ExitStatus::success(0),
+        running_polls: 70,
+    });
+    let mut guard = ScriptedGuard::with_samples(vec![
+        hid_snapshot(1_000),
+        healthy(),
+        healthy(),
+        healthy(),
+        hid_snapshot(2_000),
+    ]);
+    let stage = scenario_stage(
+        "scenario",
+        glance_gate::stage::AppRole::Fixed,
+        "hidden-flow",
+        glance_gate::stage::ScenarioExpectation::Pass,
+    );
+    let report = run(
+        &hidden_plan(vec![stage]),
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut guard,
+        &mut RecordingJournal::default(),
+    );
+    assert_eq!(report.exit_code, EXIT_HARNESS);
+}
+
+#[test]
+fn a_running_hidden_watcher_blocks_a_visible_stage() {
+    let mut snapshot = healthy();
+    snapshot.hidden_watcher = glance_gate::guard::WatcherHealth::Healthy;
+    let mut executor = FakeExecutor::default();
+    let report = run(
+        &visible_plan(vec![stage("visible", Tier::Visible, Phase::Normal, 5, 100)]),
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::with_samples(vec![snapshot]),
+        &mut RecordingJournal::default(),
+    );
+    assert!(report.verdict.is_environment());
+    assert_eq!(executor.start_priority.len(), 0);
+}
+
+#[test]
+fn a_missing_hidden_watcher_blocks_a_hidden_stage() {
+    let mut snapshot = healthy();
+    snapshot.hidden_watcher = glance_gate::guard::WatcherHealth::Missing;
+    let mut executor = FakeExecutor::default();
+    let report = run(
+        &hidden_plan(vec![stage("hidden", Tier::Hidden, Phase::Normal, 5, 100)]),
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::with_samples(vec![snapshot]),
+        &mut RecordingJournal::default(),
+    );
+    assert!(report.verdict.is_environment());
+    assert_eq!(executor.start_priority.len(), 0);
+}
+
+#[test]
+fn an_abnormal_session_stage_runs_vsessionctl_stop_and_records_it() {
+    let mut executor = FakeExecutor::default().with_execution(FakeExecution::fail(1));
+    let mut journal = VecJournal::default();
+    let mut stage = stage("scenario", Tier::Hidden, Phase::Normal, 5, 100);
+    stage.starts_session = true;
+    let report = run(
+        &hidden_plan(vec![stage]),
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut journal,
+    );
+    assert_eq!(report.exit_code, EXIT_PRODUCT);
+    assert_eq!(executor.session_stop_calls.len(), 1);
+    assert_eq!(executor.session_stop_calls[0].args, vec!["stop".to_owned()]);
+    assert!(
+        report.stages[0]
+            .cleanup
+            .as_deref()
+            .unwrap_or_default()
+            .contains("vsessionctl stop")
+    );
+}
+
+#[test]
+fn an_interrupt_stops_the_stage_and_runs_session_cleanup() {
+    let mut executor = FakeExecutor {
+        interrupt_once: Some(glance_gate::executor::Interrupt::new(15)),
+        interrupt_after_calls: 1,
+        ..FakeExecutor::default()
+    }
+    .with_execution(FakeExecution {
+        output: String::new(),
+        exit: glance_gate::executor::ExitStatus::success(0),
+        running_polls: 70,
+    });
+    let mut stage = stage("scenario", Tier::Hidden, Phase::Normal, 5, 100);
+    stage.starts_session = true;
+    let report = run(
+        &hidden_plan(vec![stage]),
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut RecordingJournal::default(),
+    );
+    assert!(report.verdict.is_environment());
+    assert_eq!(executor.stop_calls.len(), 1);
+    assert_eq!(executor.session_stop_calls.len(), 1);
+    assert_eq!(executor.cleanup_calls, 1);
+}
+
+#[test]
+fn a_skipped_optional_stage_has_its_own_journal_outcome() {
+    let mut optional = stage("optional", Tier::Hidden, Phase::Normal, 5, 100);
+    optional.optional = true;
+    let mut executor = FakeExecutor {
+        fail_start_once: Some(glance_gate::executor::ExecutorError::missing_program(
+            "probe absent",
+        )),
+        ..FakeExecutor::default()
+    };
+    let mut journal = VecJournal::default();
+    let report = run(
+        &hidden_plan(vec![optional]),
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut journal,
+    );
+    assert_eq!(report.verdict, Verdict::pass());
+    let outcome = journal
+        .events
+        .iter()
+        .find_map(|event| match event {
+            JournalEvent::StageFinished { outcome, .. } => Some(outcome),
+            _ => None,
+        })
+        .expect("stage finished event");
+    assert!(matches!(outcome, StageOutcome::Skipped { .. }));
 }

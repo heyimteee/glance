@@ -2,20 +2,20 @@
 //! outside world only through the executor, clock, guard and journal seams. The shipped app
 //! does not depend on this crate.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod catalog;
 pub mod clock;
 pub mod executor;
 pub mod guard;
 pub mod journal;
-#[cfg(target_os = "macos")]
 pub mod mac;
 pub mod plan;
 pub mod preflight;
 pub mod process;
 pub mod run;
 pub mod scenario;
+pub mod signal;
 pub mod stage;
 pub mod verdict;
 
@@ -28,7 +28,7 @@ pub use plan::{
     StageTable, plan,
 };
 pub use preflight::{PreflightCheck, PreflightFailure, PreflightResult, PreflightSpec};
-pub use run::{Report, StageResult, StageStatus, run};
+pub use run::{Report, StageResult, run};
 pub use stage::{
     Action, AppRole, CommandSpec, Exclusivity, Input, InputValue, Phase, ScenarioExpectation,
     Stage, StageGroup, Tier, Tool,

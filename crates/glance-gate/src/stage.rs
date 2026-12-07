@@ -133,7 +133,6 @@ pub enum Input {
     Display,
     HarnessProtocol,
     Ceilings,
-    Environment(String),
     Constant(String),
 }
 
@@ -262,6 +261,8 @@ pub struct Stage {
     pub timeout_ms: u64,
     /// How many times the command itself repeats. The soak script owns its own loop.
     pub repeats: u32,
+    /// True when the stage may start or stop a virtual-session app.
+    pub starts_session: bool,
     /// What running this stage proves.
     pub proves: String,
     /// Which class a non-zero command exit gets. Scenario stages use their typed checks.
@@ -281,16 +282,5 @@ impl Stage {
     pub fn requires_away_approval(&self) -> bool {
         self.exclusivity.requires_away_approval()
             || matches!(self.tier, Tier::Visible | Tier::RealCursor)
-    }
-
-    pub fn scenario(&self) -> Option<(&CommandSpec, &str, &ScenarioExpectation)> {
-        match &self.action {
-            Action::Scenario {
-                command,
-                scenario,
-                expectation,
-            } => Some((command, scenario, expectation)),
-            Action::Command { .. } => None,
-        }
     }
 }

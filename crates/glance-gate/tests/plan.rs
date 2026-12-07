@@ -9,6 +9,7 @@ fn table(stages: Vec<glance_gate::stage::Stage>) -> StageTable {
     StageTable {
         preflight: Vec::new(),
         stages,
+        deferred: Vec::new(),
     }
 }
 

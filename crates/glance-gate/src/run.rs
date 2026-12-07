@@ -4,16 +4,20 @@
 
 use crate::clock::Clock;
 use crate::executor::{Executor, ExitStatus, Poll, Priority, ProcessHandle, StopMode};
-use crate::guard::{Guard, GuardSnapshot, WatcherHealth};
-use crate::journal::{JOURNAL_SCHEMA_VERSION, Journal, JournalError, JournalEvent, JournalHost};
+use crate::guard::{Guard, GuardSample, GuardSnapshot, WatcherHealth};
+use crate::journal::{
+    CheckObservation, JOURNAL_SCHEMA_VERSION, Journal, JournalError, JournalEvent, JournalHost,
+};
 use crate::plan::Plan;
 use crate::preflight::{PreflightFailure, PreflightResult};
 use crate::scenario;
-use crate::stage::{Action, CommandSpec, InputValue, ScenarioExpectation, Stage, Tier};
-use crate::verdict::{FailureClass, Verdict};
+use crate::stage::{Action, CommandSpec, InputValue, Stage, Tier, Tool};
+use crate::verdict::{FailureClass, StageOutcome, Verdict};
 
-/// How often the runner checks a started process and samples the guard.
+/// How often the runner checks a started process.
 pub const POLL_INTERVAL_MS: u64 = 50;
+/// How often the runner samples the guard while a stage runs.
+pub const GUARD_INTERVAL_MS: u64 = 1_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreflightOutcome {
@@ -24,25 +28,20 @@ pub struct PreflightOutcome {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum StageStatus {
-    Pass,
-    Fail(Verdict),
-    Skipped(String),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StageResult {
     pub stage_id: String,
     pub name: String,
     pub sequence: u32,
     pub tier: Tier,
     pub repeats: u32,
-    pub status: StageStatus,
+    pub status: StageOutcome,
     pub duration_ms: u64,
     pub inputs: Vec<InputValue>,
-    pub checks: Vec<crate::journal::CheckObservation>,
+    pub checks: Vec<CheckObservation>,
     pub exit: Option<ExitStatus>,
     pub pid: Option<u32>,
+    pub real_input: bool,
+    pub cleanup: Option<String>,
     pub note: Option<String>,
 }
 
@@ -58,13 +57,12 @@ pub struct Report {
 }
 
 impl Report {
-    fn new(run_id: String, verdict: Verdict) -> Self {
-        let exit_code = verdict.exit_code();
+    fn new(run_id: String) -> Self {
         Self {
             schema: JOURNAL_SCHEMA_VERSION,
             run_id,
-            verdict,
-            exit_code,
+            verdict: Verdict::pass(),
+            exit_code: 0,
             preflight: Vec::new(),
             stages: Vec::new(),
             elapsed_ms: 0,
@@ -72,8 +70,6 @@ impl Report {
     }
 }
 
-/// Run a plan. Cleanup is attempted on every return path; a process the executor did not start
-/// cannot be named or stopped through this interface.
 pub fn run(
     plan: &Plan,
     executor: &mut dyn Executor,
@@ -82,25 +78,24 @@ pub fn run(
     journal: &mut dyn Journal,
 ) -> Report {
     let started_at = clock.now_ms();
-    let mut report = Report::new(plan.run_id.clone(), Verdict::pass());
+    let mut report = Report::new(plan.run_id.clone());
 
-    let preflight_ids: Vec<String> = plan
-        .preflight
-        .iter()
-        .map(|check| check.id.clone())
-        .collect();
-    let stage_ids: Vec<String> = plan
-        .stages
-        .iter()
-        .map(|planned| planned.stage.id.clone())
-        .collect();
     if let Err(error) = journal.record(JournalEvent::RunStarted {
         schema: JOURNAL_SCHEMA_VERSION,
         run_id: plan.run_id.clone(),
         mode: plan.mode.as_str().to_owned(),
         host: JournalHost::from_host(&plan.host),
-        stage_ids,
-        preflight_ids,
+        stage_ids: plan
+            .stages
+            .iter()
+            .map(|planned| planned.stage.id.clone())
+            .collect(),
+        preflight_ids: plan
+            .preflight
+            .iter()
+            .map(|check| check.id.clone())
+            .collect(),
+        deferred: plan.deferred.clone(),
         time_ms: clock.now_ms(),
     }) {
         report.verdict = journal_failure(&error);
@@ -123,21 +118,16 @@ pub fn run(
         return report;
     }
 
-    // Preflight: stop before any stage starts when a refusal or a missing tool is found.
     for check in &plan.preflight {
         let (result, verdict) = match executor.preflight(check) {
+            Ok(result) if result.ok => (result, Verdict::pass()),
             Ok(result) => {
-                let verdict = if result.ok {
-                    Verdict::pass()
-                } else {
-                    match check.failure {
-                        PreflightFailure::Harness => {
-                            Verdict::harness(format!("preflight {}: {}", check.id, result.detail))
-                        }
-                        PreflightFailure::Environment => Verdict::environment(format!(
-                            "preflight {}: {}",
-                            check.id, result.detail
-                        )),
+                let verdict = match check.failure {
+                    PreflightFailure::Harness => {
+                        Verdict::harness(format!("preflight {}: {}", check.id, result.detail))
+                    }
+                    PreflightFailure::Environment => {
+                        Verdict::environment(format!("preflight {}: {}", check.id, result.detail))
                     }
                 };
                 (result, verdict)
@@ -147,13 +137,12 @@ pub fn run(
                 Verdict::harness(format!("preflight {}: {error}", check.id)),
             ),
         };
-        let outcome = PreflightOutcome {
+        report.preflight.push(PreflightOutcome {
             id: check.id.clone(),
             description: check.description.clone(),
             result: result.clone(),
             verdict: verdict.clone(),
-        };
-        report.preflight.push(outcome);
+        });
         if let Err(error) = journal.record(JournalEvent::PreflightFinished {
             schema: JOURNAL_SCHEMA_VERSION,
             run_id: plan.run_id.clone(),
@@ -172,46 +161,67 @@ pub fn run(
             finish_report(&mut report, executor, clock, journal, started_at);
             return report;
         }
+        if let Some(interrupted) = executor.interrupted() {
+            report.verdict = Verdict::environment(format!("interrupted by {}", interrupted.name()));
+            finish_report(&mut report, executor, clock, journal, started_at);
+            return report;
+        }
     }
 
     for planned in &plan.stages {
+        if let Some(interrupted) = executor.interrupted() {
+            report.verdict = Verdict::environment(format!("interrupted by {}", interrupted.name()));
+            break;
+        }
         let stage = &planned.stage;
+        let visible = stage.requires_away_approval();
         let mut result = StageResult {
             stage_id: stage.id.clone(),
             name: stage.name.clone(),
             sequence: planned.sequence,
             tier: stage.tier,
             repeats: stage.repeats.max(1),
-            status: StageStatus::Pass,
+            status: StageOutcome::Pass,
             duration_ms: 0,
             inputs: Vec::new(),
             checks: Vec::new(),
             exit: None,
             pid: None,
+            real_input: false,
+            cleanup: None,
             note: None,
         };
 
-        // A guard failure before start blocks the stage. A hidden stage is allowed to run during
-        // a call, with background priority; the watcher health still applies.
-        let before = match guard.sample() {
+        let first_sample = if visible {
+            GuardSample::Visible
+        } else {
+            GuardSample::HiddenStart
+        };
+        let before = match guard.sample(first_sample) {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                result.status = StageStatus::Fail(Verdict::environment(format!(
-                    "guard sample before {}: {error}",
-                    stage.id
-                )));
+                result.status = StageOutcome::Fail {
+                    verdict: Verdict::environment(format!(
+                        "guard sample before {}: {error}",
+                        stage.id
+                    )),
+                };
                 report.verdict = environment_from(&result);
                 record_stage(&mut report, journal, clock, &result);
                 break;
             }
         };
-        if let Some(reason) = blocked_reason(stage, &before) {
-            result.status = StageStatus::Fail(Verdict::environment(reason));
+        result.real_input = before.real_input_since_last;
+        let hid_start = before.hid_idle;
+        if let Some(reason) = blocked_reason(stage, &before, first_sample) {
+            result.status = StageOutcome::Fail {
+                verdict: Verdict::environment(reason),
+            };
             report.verdict = environment_from(&result);
             record_stage(&mut report, journal, clock, &result);
             break;
         }
-        let priority = if hidden_with_background(stage) && before.call_active() {
+        let priority = if !visible && before.call_active() {
             Priority::Background
         } else {
             Priority::Normal
@@ -220,10 +230,9 @@ pub fn run(
         let inputs = match executor.resolve(&stage.inputs) {
             Ok(inputs) => inputs,
             Err(error) => {
-                result.status = StageStatus::Fail(Verdict::harness(format!(
-                    "resolve inputs for {}: {error}",
-                    stage.id
-                )));
+                result.status = StageOutcome::Fail {
+                    verdict: Verdict::harness(format!("resolve inputs for {}: {error}", stage.id)),
+                };
                 report.verdict = failure_from(&result);
                 record_stage(&mut report, journal, clock, &result);
                 break;
@@ -231,21 +240,21 @@ pub fn run(
         };
         result.inputs = inputs;
 
-        let command = match stage.action {
-            Action::Command { ref command } => command.clone(),
-            Action::Scenario { ref command, .. } => command.clone(),
-        };
+        let command = stage_command(stage).clone();
         let handle = match executor.start(&command, priority) {
             Ok(handle) => handle,
             Err(error) if stage.optional && error.missing_program => {
-                result.status = StageStatus::Skipped(error.to_string());
+                result.status = StageOutcome::Skipped {
+                    reason: error.to_string(),
+                };
                 result.note = Some("optional stage skipped: program is absent".to_owned());
                 record_stage(&mut report, journal, clock, &result);
                 continue;
             }
             Err(error) => {
-                result.status =
-                    StageStatus::Fail(Verdict::harness(format!("start {}: {error}", stage.id)));
+                result.status = StageOutcome::Fail {
+                    verdict: Verdict::harness(format!("start {}: {error}", stage.id)),
+                };
                 report.verdict = failure_from(&result);
                 record_stage(&mut report, journal, clock, &result);
                 break;
@@ -262,30 +271,39 @@ pub fn run(
             process: Some(handle),
             time_ms: clock.now_ms(),
         }) {
-            let _stopped = executor.stop(&handle, StopMode::ProcessGroup);
-            result.status = StageStatus::Fail(journal_failure(&error));
+            drop(executor.stop(&handle, StopMode::ProcessGroup));
+            result.status = StageOutcome::Fail {
+                verdict: journal_failure(&error),
+            };
             report.verdict = failure_from(&result);
+            cleanup_failed_stage(plan, executor, stage, &mut result);
             record_stage(&mut report, journal, clock, &result);
             break;
         }
 
         let stage_started = clock.now_ms();
+        let mut next_guard = stage_started.saturating_add(GUARD_INTERVAL_MS);
         let mut exit: Option<ExitStatus> = None;
         let mut stopped: Option<Verdict> = None;
         loop {
             clock.sleep_ms(POLL_INTERVAL_MS);
             if clock.now_ms().saturating_sub(stage_started) > stage.timeout_ms {
-                let stop = executor.stop(&handle, StopMode::ProcessGroup);
-                stopped = Some(match stop {
-                    Ok(()) => Verdict::harness(format!(
-                        "stage {} timed out after {} ms",
+                let reason = match executor.stop(&handle, StopMode::ProcessGroup) {
+                    Ok(()) => format!("stage {} timed out after {} ms", stage.id, stage.timeout_ms),
+                    Err(error) => format!(
+                        "stage {} timed out after {} ms and stop failed: {error}",
                         stage.id, stage.timeout_ms
-                    )),
-                    Err(error) => Verdict::harness(format!(
-                        "stage {} timed out and stop failed: {error}",
-                        stage.id
-                    )),
-                });
+                    ),
+                };
+                stopped = Some(Verdict::harness(reason));
+                break;
+            }
+            if let Some(interrupted) = executor.interrupted() {
+                drop(executor.stop(&handle, StopMode::ProcessGroup));
+                stopped = Some(Verdict::environment(format!(
+                    "interrupted by {}",
+                    interrupted.name()
+                )));
                 break;
             }
             match executor.poll(&handle) {
@@ -295,30 +313,40 @@ pub fn run(
                 }
                 Ok(Poll::Running) => {}
                 Err(error) => {
-                    let _stopped = executor.stop(&handle, StopMode::ProcessGroup);
+                    drop(executor.stop(&handle, StopMode::ProcessGroup));
                     stopped = Some(Verdict::harness(format!("poll {}: {error}", stage.id)));
                     break;
                 }
             }
-            match guard.sample() {
-                Ok(snapshot) => {
-                    if let Some(reason) = blocked_reason(stage, &snapshot) {
-                        let stop = executor.stop(&handle, StopMode::ProcessGroup);
-                        let reason = match stop {
-                            Ok(()) => reason,
-                            Err(error) => format!("{reason}; stop failed: {error}"),
-                        };
-                        stopped = Some(Verdict::environment(reason));
+            if clock.now_ms() >= next_guard {
+                next_guard = clock.now_ms().saturating_add(GUARD_INTERVAL_MS);
+                let kind = if visible {
+                    GuardSample::Visible
+                } else {
+                    GuardSample::HiddenWatch
+                };
+                match guard.sample(kind) {
+                    Ok(snapshot) => {
+                        if snapshot.real_input_since_last {
+                            result.real_input = true;
+                        }
+                        if let Some(reason) = blocked_reason(stage, &snapshot, kind) {
+                            let reason = match executor.stop(&handle, StopMode::ProcessGroup) {
+                                Ok(()) => reason,
+                                Err(error) => format!("{reason}; stop failed: {error}"),
+                            };
+                            stopped = Some(Verdict::environment(reason));
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        drop(executor.stop(&handle, StopMode::ProcessGroup));
+                        stopped = Some(Verdict::environment(format!(
+                            "guard sample during {}: {error}",
+                            stage.id
+                        )));
                         break;
                     }
-                }
-                Err(error) => {
-                    let _stopped = executor.stop(&handle, StopMode::ProcessGroup);
-                    stopped = Some(Verdict::environment(format!(
-                        "guard sample during {}: {error}",
-                        stage.id
-                    )));
-                    break;
                 }
             }
         }
@@ -326,10 +354,33 @@ pub fn run(
         result.duration_ms = clock.now_ms().saturating_sub(stage_started);
 
         if let Some(verdict) = stopped {
-            result.status = StageStatus::Fail(verdict);
+            result.status = StageOutcome::Fail { verdict };
             report.verdict = failure_from(&result);
+            cleanup_failed_stage(plan, executor, stage, &mut result);
             record_stage(&mut report, journal, clock, &result);
             break;
+        }
+
+        if !visible {
+            match guard.sample(GuardSample::HiddenEnd) {
+                Ok(snapshot) => {
+                    if let Some(reason) = blocked_reason(stage, &snapshot, GuardSample::HiddenEnd) {
+                        result.status = StageOutcome::Fail {
+                            verdict: Verdict::environment(reason),
+                        };
+                        report.verdict = failure_from(&result);
+                        cleanup_failed_stage(plan, executor, stage, &mut result);
+                        record_stage(&mut report, journal, clock, &result);
+                        break;
+                    }
+                    if let (Some(start), Some(end)) = (hid_start, snapshot.hid_idle) {
+                        result.real_input |= end < start;
+                    }
+                }
+                Err(error) => {
+                    result.note = Some(format!("hidden end input sample failed: {error}"));
+                }
+            }
         }
 
         let judged = judge_stage(
@@ -342,29 +393,108 @@ pub fn run(
             }),
         );
         result.checks = judged.checks;
-        match judged.verdict {
-            Verdict::Pass => result.status = StageStatus::Pass,
-            verdict => {
-                result.status = StageStatus::Fail(verdict);
-                report.verdict = failure_from(&result);
-                record_stage(&mut report, journal, clock, &result);
-                break;
-            }
+        let mut verdict = judged.verdict;
+        if !verdict.is_pass() && only_safety_failures(&result.checks) {
+            verdict = if result.real_input {
+                Verdict::environment(
+                    "real input arrived during the stage; the cursor/front change is not a product verdict"
+                        .to_owned(),
+                )
+            } else {
+                Verdict::harness(
+                    "cursor/front changed without real input; the harness may have moved it"
+                        .to_owned(),
+                )
+            };
         }
-        record_stage(&mut report, journal, clock, &result);
-        if !report.verdict.is_pass() {
+        result.status = match verdict {
+            Verdict::Pass => StageOutcome::Pass,
+            verdict => StageOutcome::Fail { verdict },
+        };
+        if !matches!(result.status, StageOutcome::Pass) {
+            report.verdict = failure_from(&result);
+            cleanup_failed_stage(plan, executor, stage, &mut result);
+            record_stage(&mut report, journal, clock, &result);
             break;
         }
+        record_stage(&mut report, journal, clock, &result);
     }
 
     finish_report(&mut report, executor, clock, journal, started_at);
     report
 }
 
-/// What a typed scenario judgement carries.
+fn cleanup_failed_stage(
+    plan: &Plan,
+    executor: &mut dyn Executor,
+    stage: &Stage,
+    result: &mut StageResult,
+) {
+    if !stage.starts_session {
+        return;
+    }
+    let command = CommandSpec::new(plan.host.tool(Tool::Ctl)).args(["stop"]);
+    result.cleanup = Some(match executor.session_stop(&command) {
+        Ok(()) => "vsessionctl stop: ok".to_owned(),
+        Err(error) => format!("vsessionctl stop failed: {error}"),
+    });
+}
+
+fn blocked_reason(stage: &Stage, snapshot: &GuardSnapshot, sample: GuardSample) -> Option<String> {
+    let visible = stage.requires_away_approval();
+    match (visible, snapshot.hidden_watcher) {
+        (false, WatcherHealth::Missing) => {
+            return Some("the hidden watcher must be running for hidden stages".to_owned());
+        }
+        (false, WatcherHealth::Violation) => {
+            return Some("the hidden watcher reported a violation".to_owned());
+        }
+        (true, WatcherHealth::Healthy) => {
+            return Some(
+                "the hidden watcher is running; visible stages need it stopped".to_owned(),
+            );
+        }
+        (true, WatcherHealth::Violation) => {
+            return Some("the hidden watcher reported a violation".to_owned());
+        }
+        _ => {}
+    }
+    if sample != GuardSample::Visible {
+        return None;
+    }
+    if let Some(pid) = snapshot.discord_process {
+        return Some(format!("Discord is running (pid {pid})"));
+    }
+    if snapshot.microphone.blocks_visible() {
+        return Some("the microphone is in use or its state is unknown".to_owned());
+    }
+    if snapshot.camera.blocks_visible() {
+        return Some("the camera is in use or its state is unknown".to_owned());
+    }
+    if snapshot.screen_locked {
+        return Some("the screen is locked".to_owned());
+    }
+    if snapshot.real_input_since_last {
+        return Some("real input arrived during an away run".to_owned());
+    }
+    None
+}
+
+fn only_safety_failures(checks: &[CheckObservation]) -> bool {
+    let failed: Vec<&str> = checks
+        .iter()
+        .filter(|check| !check.ok)
+        .map(|check| check.id.as_str())
+        .collect();
+    !failed.is_empty()
+        && failed
+            .iter()
+            .all(|id| matches!(*id, "real_cursor_unchanged" | "front_app_unchanged"))
+}
+
 struct Judged {
     verdict: Verdict,
-    checks: Vec<crate::journal::CheckObservation>,
+    checks: Vec<CheckObservation>,
 }
 
 fn judge_stage(
@@ -442,53 +572,18 @@ fn judge_stage(
     }
 }
 
-fn blocked_reason(stage: &Stage, snapshot: &GuardSnapshot) -> Option<String> {
-    match snapshot.hidden_watcher {
-        WatcherHealth::Violation => {
-            return Some("the hidden watcher reported a violation".to_owned());
-        }
-        WatcherHealth::Missing => {
-            return Some("the hidden watcher is not running".to_owned());
-        }
-        WatcherHealth::Healthy | WatcherHealth::NotRequired => {}
-    }
-    if !stage.requires_away_approval() {
-        return None;
-    }
-    if let Some(pid) = snapshot.discord_process {
-        return Some(format!("Discord is running (pid {pid})"));
-    }
-    if snapshot.microphone.blocks_visible() {
-        return Some("the microphone is in use or its state is unknown".to_owned());
-    }
-    if snapshot.camera.blocks_visible() {
-        return Some("the camera is in use or its state is unknown".to_owned());
-    }
-    if snapshot.screen_locked {
-        return Some("the screen is locked".to_owned());
-    }
-    if snapshot.real_input_since_last {
-        return Some("real input arrived during an away run".to_owned());
-    }
-    None
-}
-
-fn hidden_with_background(stage: &Stage) -> bool {
-    !stage.requires_away_approval() && stage.tier == Tier::Hidden
-}
-
 fn environment_from(result: &StageResult) -> Verdict {
     match &result.status {
-        StageStatus::Fail(verdict) => verdict.clone(),
+        StageOutcome::Fail { verdict } => verdict.clone(),
         _ => Verdict::environment("stage did not run".to_owned()),
     }
 }
 
 fn failure_from(result: &StageResult) -> Verdict {
     match &result.status {
-        StageStatus::Fail(verdict) => verdict.clone(),
-        StageStatus::Skipped(reason) => Verdict::harness(reason.clone()),
-        StageStatus::Pass => Verdict::pass(),
+        StageOutcome::Fail { verdict } => verdict.clone(),
+        StageOutcome::Skipped { reason } => Verdict::harness(reason.clone()),
+        StageOutcome::Pass => Verdict::pass(),
     }
 }
 
@@ -510,11 +605,6 @@ fn record_stage(
     clock: &mut dyn Clock,
     result: &StageResult,
 ) {
-    let verdict = match &result.status {
-        StageStatus::Pass => Verdict::pass(),
-        StageStatus::Fail(verdict) => verdict.clone(),
-        StageStatus::Skipped(reason) => Verdict::harness(reason.clone()),
-    };
     report.stages.push(result.clone());
     if let Err(error) = journal.record(JournalEvent::StageFinished {
         schema: JOURNAL_SCHEMA_VERSION,
@@ -524,10 +614,12 @@ fn record_stage(
         tier: result.tier,
         repeats: result.repeats,
         inputs: result.inputs.clone(),
-        verdict,
+        outcome: result.status.clone(),
         duration_ms: result.duration_ms,
         exit: result.exit,
         checks: result.checks.clone(),
+        real_input: result.real_input,
+        cleanup: result.cleanup.clone(),
         note: result.note.clone(),
         time_ms: clock.now_ms(),
     }) {
@@ -550,13 +642,12 @@ fn finish_report(
     }
     report.elapsed_ms = clock.now_ms().saturating_sub(started_at);
     let verdict = report.verdict.clone();
-    let exit_code = verdict.exit_code();
-    report.exit_code = exit_code;
+    report.exit_code = verdict.exit_code();
     if let Err(error) = journal.record(JournalEvent::RunFinished {
         schema: JOURNAL_SCHEMA_VERSION,
         run_id: report.run_id.clone(),
         verdict,
-        exit_code,
+        exit_code: report.exit_code,
         duration_ms: report.elapsed_ms,
         time_ms: clock.now_ms(),
     }) {
@@ -570,15 +661,5 @@ pub fn stage_command(stage: &Stage) -> &CommandSpec {
     match &stage.action {
         Action::Command { command } => command,
         Action::Scenario { command, .. } => command,
-    }
-}
-
-/// The expectation label for the result table.
-pub fn scenario_label(expectation: &ScenarioExpectation) -> String {
-    match expectation {
-        ScenarioExpectation::Pass => "pass".to_owned(),
-        ScenarioExpectation::Canary { must_fail } => {
-            format!("canary: must fail {}", must_fail.join(","))
-        }
     }
 }

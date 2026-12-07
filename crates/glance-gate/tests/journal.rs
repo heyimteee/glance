@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use glance_gate::journal::{
     FileJournal, JOURNAL_SCHEMA_VERSION, Journal, JournalEvent, JournalHost,
 };
-use glance_gate::verdict::Verdict;
+use glance_gate::verdict::StageOutcome;
 
 fn temp_journal() -> std::path::PathBuf {
     let nanos = SystemTime::now()
@@ -35,6 +35,7 @@ fn the_file_journal_is_json_lines_and_flushed_after_every_record() {
             },
             stage_ids: vec!["one".to_owned()],
             preflight_ids: Vec::new(),
+            deferred: Vec::new(),
             time_ms: 0,
         })
         .expect("record one");
@@ -58,10 +59,12 @@ fn the_file_journal_is_json_lines_and_flushed_after_every_record() {
                 key: "app.fixed".to_owned(),
                 value: "/tmp/Glance.app".to_owned(),
             }],
-            verdict: Verdict::pass(),
+            outcome: StageOutcome::Pass,
             duration_ms: 12,
             exit: None,
             checks: Vec::new(),
+            real_input: false,
+            cleanup: None,
             note: None,
             time_ms: 12,
         })
@@ -73,7 +76,7 @@ fn the_file_journal_is_json_lines_and_flushed_after_every_record() {
     let second: serde_json::Value = serde_json::from_str(lines[1]).expect("valid second line");
     assert_eq!(second["kind"], "stage_finished");
     assert_eq!(second["inputs"][0]["key"], "app.fixed");
-    assert_eq!(second["verdict"]["verdict"], "pass");
+    assert_eq!(second["outcome"]["outcome"], "pass");
     std::fs::remove_file(&path).expect("remove temp journal");
 }
 

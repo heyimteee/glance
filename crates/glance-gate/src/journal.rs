@@ -9,10 +9,10 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::executor::{ExitStatus, Priority, ProcessHandle};
-use crate::plan::Host;
+use crate::plan::{DeferredStage, Host};
 use crate::preflight::PreflightResult;
 use crate::stage::{InputValue, Tier};
-use crate::verdict::Verdict;
+use crate::verdict::{StageOutcome, Verdict};
 
 /// The journal schema. A reader refuses a version it does not know.
 pub const JOURNAL_SCHEMA_VERSION: u32 = 1;
@@ -61,6 +61,7 @@ pub enum JournalEvent {
         host: JournalHost,
         stage_ids: Vec<String>,
         preflight_ids: Vec<String>,
+        deferred: Vec<DeferredStage>,
         time_ms: u64,
     },
     PreflightFinished {
@@ -91,11 +92,14 @@ pub enum JournalEvent {
         tier: Tier,
         repeats: u32,
         inputs: Vec<InputValue>,
-        verdict: Verdict,
+        outcome: StageOutcome,
         duration_ms: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
         exit: Option<ExitStatus>,
         checks: Vec<CheckObservation>,
+        real_input: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cleanup: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         note: Option<String>,
         time_ms: u64,

@@ -74,6 +74,27 @@ pub enum Poll {
     Finished(ExitStatus),
 }
 
+/// A signal the runner received and must clean up from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Interrupt {
+    signal: i32,
+}
+
+impl Interrupt {
+    pub fn new(signal: i32) -> Self {
+        Self { signal }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self.signal {
+            libc::SIGINT => "SIGINT",
+            libc::SIGTERM => "SIGTERM",
+            libc::SIGHUP => "SIGHUP",
+            _ => "signal",
+        }
+    }
+}
+
 /// A preflight outcome or a stage observation that could not be produced.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecutorError {
@@ -132,4 +153,15 @@ pub trait Executor {
 
     /// Stop every process this executor still owns. Called on every runner exit path.
     fn cleanup_all(&mut self) -> Result<(), ExecutorError>;
+
+    /// End the current virtual session, if one was left behind. Adapters that do not manage
+    /// sessions return `Ok(())`.
+    fn session_stop(&mut self, _command: &CommandSpec) -> Result<(), ExecutorError> {
+        Ok(())
+    }
+
+    /// A pending SIGINT/SIGTERM/SIGHUP, if the adapter installed handlers.
+    fn interrupted(&mut self) -> Option<Interrupt> {
+        None
+    }
 }

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use crate::executor::{
-    Executor, ExecutorError, ExitStatus, Poll, Priority, ProcessHandle, StopMode,
+    Executor, ExecutorError, ExitStatus, Interrupt, Poll, Priority, ProcessHandle, StopMode,
 };
 use crate::plan::Host;
 use crate::preflight::{PreflightCheck, PreflightResult, PreflightSpec};
@@ -19,7 +19,12 @@ struct ChildRecord {
     handle: ProcessHandle,
     output: PathBuf,
     done: bool,
+    finished: Option<ExitStatus>,
 }
+
+/// The hidden-stage background lane. `nice` adjusts the inherited value upward, so this is the
+/// strongest non-root priority the runner can request.
+pub const BACKGROUND_NICE: i32 = 19;
 
 /// Spawns the existing Gate scripts and tools unchanged.
 pub struct ProcessExecutor {
@@ -27,16 +32,27 @@ pub struct ProcessExecutor {
     host: Host,
     next_token: u64,
     children: BTreeMap<u64, ChildRecord>,
+    stop_grace_ms: u64,
+    instance: u64,
 }
 
 impl ProcessExecutor {
     pub fn new(host: Host) -> Self {
+        let _installed = crate::signal::install();
         Self {
             root: host.root.clone(),
             host,
             next_token: 1,
             children: BTreeMap::new(),
+            stop_grace_ms: 10_000,
+            instance: next_instance(),
         }
+    }
+
+    /// Shorten the TERM grace window for process tests.
+    pub fn with_stop_grace(mut self, milliseconds: u64) -> Self {
+        self.stop_grace_ms = milliseconds;
+        self
     }
 
     fn resolve_program(&self, program: &str) -> Result<PathBuf, ExecutorError> {
@@ -315,10 +331,6 @@ impl Executor for ProcessExecutor {
                     key: "ceilings".to_owned(),
                     value: self.host.ceilings_digest.clone(),
                 },
-                Input::Environment(name) => InputValue {
-                    key: format!("env.{name}"),
-                    value: std::env::var(name).unwrap_or_else(|_| "<unset>".to_owned()),
-                },
                 Input::Constant(value) => InputValue {
                     key: "constant".to_owned(),
                     value: value.clone(),
@@ -334,8 +346,11 @@ impl Executor for ProcessExecutor {
     ) -> Result<ProcessHandle, ExecutorError> {
         let token = self.next_token;
         self.next_token += 1;
-        let output =
-            std::env::temp_dir().join(format!("glance-gate-{}-{token}.log", std::process::id()));
+        let output = std::env::temp_dir().join(format!(
+            "glance-gate-{}-{}-{token}.log",
+            std::process::id(),
+            self.instance
+        ));
         let file = OpenOptions::new()
             .create(true)
             .write(true)
@@ -348,7 +363,8 @@ impl Executor for ProcessExecutor {
         let mut process = if priority == Priority::Background {
             let resolved = self.resolve_program(&command.program)?;
             let mut nice = Command::new("/usr/bin/nice");
-            nice.args(["-n", "10"]).arg(resolved);
+            nice.args(["-n", &BACKGROUND_NICE.to_string()])
+                .arg(resolved);
             nice.args(&command.args);
             nice.envs(&command.env);
             let cwd = command
@@ -387,6 +403,7 @@ impl Executor for ProcessExecutor {
                 handle,
                 output,
                 done: false,
+                finished: None,
             },
         );
         Ok(handle)
@@ -397,16 +414,15 @@ impl Executor for ProcessExecutor {
             .children
             .get_mut(&handle.token)
             .ok_or_else(|| ExecutorError::new("poll of an unknown process"))?;
-        if record.done {
-            return Ok(Poll::Finished(ExitStatus {
-                code: None,
-                signal: None,
-            }));
+        if let Some(finished) = record.finished {
+            return Ok(Poll::Finished(finished));
         }
         match record.child.try_wait() {
             Ok(Some(status)) => {
+                let finished = status_from(status);
                 record.done = true;
-                Ok(Poll::Finished(status_from(status)))
+                record.finished = Some(finished);
+                Ok(Poll::Finished(finished))
             }
             Ok(None) => Ok(Poll::Running),
             Err(error) => Err(ExecutorError::new(format!("poll {}: {error}", handle.pid))),
@@ -433,24 +449,50 @@ impl Executor for ProcessExecutor {
             .remove(&handle.token)
             .ok_or_else(|| ExecutorError::new("refusing to stop an unknown process"))?;
         if !record.done {
-            match mode {
-                StopMode::ProcessGroup => {
-                    if let Some(pgid) = handle.pgid {
-                        let _term = Command::new("/bin/kill")
-                            .args(["-TERM", "--", &format!("-{pgid}")])
-                            .status();
+            send_signal(handle, mode, "TERM");
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_millis(self.stop_grace_ms);
+            loop {
+                match record.child.try_wait() {
+                    Ok(Some(status)) => {
+                        record.done = true;
+                        record.finished = Some(status_from(status));
+                        break;
+                    }
+                    Ok(None) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    Ok(None) => {
+                        send_signal(handle, mode, "KILL");
+                        let _killed = record.child.kill();
+                        if let Ok(status) = record.child.wait() {
+                            record.done = true;
+                            record.finished = Some(status_from(status));
+                        }
+                        break;
+                    }
+                    Err(error) => {
+                        let message = format!("stop pid {}: {error}", handle.pid);
+                        self.children.insert(handle.token, record);
+                        return Err(ExecutorError::new(message));
                     }
                 }
-                StopMode::ExactPid => {}
-            }
-            let _killed = record.child.kill();
-            if let Err(error) = record.child.wait() {
-                let message = format!("stop pid {}: {error}", handle.pid);
-                self.children.insert(handle.token, record);
-                return Err(ExecutorError::new(message));
             }
         }
         Ok(())
+    }
+
+    fn session_stop(&mut self, command: &crate::stage::CommandSpec) -> Result<(), ExecutorError> {
+        let result = self.run_capture(command)?;
+        if result.ok {
+            Ok(())
+        } else {
+            Err(ExecutorError::new(result.detail))
+        }
+    }
+
+    fn interrupted(&mut self) -> Option<Interrupt> {
+        crate::signal::take().map(Interrupt::new)
     }
 
     fn cleanup_all(&mut self) -> Result<(), ExecutorError> {
@@ -470,6 +512,22 @@ impl Executor for ProcessExecutor {
             None => Ok(()),
         }
     }
+}
+
+fn next_instance() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn send_signal(handle: &ProcessHandle, mode: StopMode, signal: &str) {
+    let args = match mode {
+        StopMode::ProcessGroup => match handle.pgid {
+            Some(pgid) => vec![format!("-{signal}"), "--".to_owned(), format!("-{pgid}")],
+            None => return,
+        },
+        StopMode::ExactPid => vec![format!("-{signal}"), handle.pid.to_string()],
+    };
+    let _sent = Command::new("/bin/kill").args(args).status();
 }
 
 #[cfg(unix)]
