@@ -241,6 +241,10 @@ documented in [docs/evidence.md](docs/evidence.md). The December 2026 audit unde
 > [ADR 0003](./docs/adr/0003-focus-safety.md), and the v1.3.4 notes are in
 > [CHANGELOG.md](./CHANGELOG.md).
 
+### v1.3.5 (Unreleased)
+- [x] Compact pill time row: one layout rule and one owner for elapsed, slash and duration (#154)
+- [x] Settings keeps the keyboard with your app on an inactive open; a click hands it over (#155)
+
 ### v1.3.4 (Shipped)
 - [x] Settings clipping fixed (#105, #106): pages derive their size from the window on install, attach and resize; the copied frame and the deferred layout chain are gone
 - [x] Taller Settings (#92): 720×620 default (620 pt instead of 500 pt), General fits without scrolling, and a user-resized window keeps its size on reopen

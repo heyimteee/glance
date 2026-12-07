@@ -322,7 +322,7 @@ collect_gate_evidence() {
 }
 trap 'collect_gate_evidence; prune_rust_artifacts; glance_data_root_cleanup' EXIT
 
-echo "==> Running Apple M4 v1.3.4 memory release gate (${MODE}) against ${APP_BIN}..."
+echo "==> Running Apple M4 v1.3.5 memory release gate (${MODE}) against ${APP_BIN}..."
 
 # Keep display/idle sleep awake during automated gate sampling so macOS battery App Nap /
 # display dim does not stall Apple Silicon AGXMetalG16G background pool reclamation.

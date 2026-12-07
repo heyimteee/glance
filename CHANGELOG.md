@@ -5,6 +5,26 @@
 > [ADR 0006](./docs/adr/0006-ceilings-policy.md) and the current architecture is in
 > [docs/architecture.md](./docs/architecture.md).
 
+## v1.3.5 — unreleased
+
+Two fixes found in v1.3.4 user testing. No new features.
+
+### Notch
+
+- **The compact pill's time row has one owner.** The `/` between elapsed and duration used to be
+  drawn by the old renderer while the digits were drawn by the native layer, so the slash kept a
+  stale position when a track changed and the row read unevenly. One layout rule now places
+  elapsed, slash and duration for both renderers, and the row reads like the expanded card.
+  (#154)
+
+### Settings
+
+- **Opening Settings no longer takes the keyboard from your app.** v1.3.4 made the Settings panel
+  the key window even though Glance was not active, so typing went into a Settings window with no
+  focused field. Settings now takes the keyboard only when Glance is already active or when you
+  click inside it; the first click still lands and acts, and closing still activates nothing.
+  (#155)
+
 ## v1.3.4 — 2026-12-07
 
 Glance v1.3.4 is a safety and reliability release on top of the v1.3.3 Settings redesign.
