@@ -31,6 +31,7 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
     match command {
         "plan" | "dry-run" => plan_command(&args[1..]),
         "run" => run_command(&args[1..]),
+        "nightly" => glance_gate::nightly_cli::command(&args[1..]),
         "--help" | "-h" | "help" => {
             println!("{}", usage());
             Ok(0)
@@ -46,12 +47,21 @@ fn usage() -> String {
   glance-gate run   [--mode hidden|visible] [--away-approval TOKEN] [--root DIR]
                     [--app APP] [--run-id ID] [--journal PATH]
                     [--stored-verdicts | --fresh] [--store DIR]
+  glance-gate nightly [--seed N] [--replay SEED] [--rounds N] [--minutes N]
+                    [--min-free-gib N] [--max-identical-failures N]
+                    [--user-idle-seconds N] [--evidence DIR] [--journal PATH]
+                    [--root DIR] [--app APP] [--run-id ID] [--dry-run]
   glance-gate dry-run  (alias of plan)
 
 plan is pure and prints the exact stages on Linux. run needs macOS because it starts the
 virtual session; the hidden run on the Mac is not verified by this ticket.
 Without --stored-verdicts or --fresh, run is unchanged: every stage runs. --fresh ignores
-stored passes and re-proves them. Release runs refuse stored passes until the user approves."
+stored passes and re-proves them. Release runs refuse stored passes until the user approves.
+
+nightly runs hidden stages only, in one background lane, and never reads or records stored
+verdicts. Each round is ordered by a recorded seed; --replay repeats one round exactly. It
+pauses while Discord, the microphone, the camera or the user is active. The ten-run soak stays
+in the gate and is not part of a night. --dry-run prints the seeded plan on Linux."
         .to_owned()
 }
 
