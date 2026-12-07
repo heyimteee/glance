@@ -490,6 +490,43 @@ fn first_runs_one_check_and_reports_its_own_outcome_never_a_pass() {
 }
 
 #[test]
+fn first_with_no_check_inside_the_budget_is_not_a_pass() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let mut table = one_stage_table(&host, "hidden.consistency");
+    table.stages[0].cost_ms = 30_000;
+    table.stages[0].action = Action::Command {
+        command: command("/bin/true"),
+    };
+    let mut req = request();
+    req.first = true;
+    let quick = plan_for(
+        &req,
+        &real_workspace(),
+        &table,
+        &host,
+        &["crates/glance-ui/src/notch_shell.rs".to_owned()],
+    )
+    .expect("quick plan");
+    assert!(quick.hidden.is_none());
+    assert_eq!(quick.affected, 1);
+    let mut executor = executor_for(&quick, &[]);
+    let mut clock = VirtualClock::default();
+    let mut guard = ScriptedGuard::healthy();
+    let mut journal = RecordingJournal::default();
+    let report = run_quick(&quick, &mut executor, &mut clock, &mut guard, &mut journal);
+    assert!(!report.outcome.is_pass(), "{:?}", report.outcome);
+    assert!(matches!(
+        report.outcome,
+        QuickOutcome::FirstChecksOk {
+            run: 0,
+            affected: 1,
+            not_run: 1
+        }
+    ));
+    assert_eq!(report.exit_code, 3);
+}
+
+#[test]
 fn first_may_pass_when_it_runs_every_affected_check() {
     let host = host(glance_gate::plan::HostOs::MacOs);
     let table = one_stage_table(&host, "hidden.consistency");

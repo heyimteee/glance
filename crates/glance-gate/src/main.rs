@@ -60,7 +60,7 @@ fn usage() -> String {
                     [--root DIR] [--app APP] [--run-id ID] [--json]
   glance-gate run   [same options] [--journal PATH]
                     [--stored-verdicts | --fresh] [--store DIR]
-  glance-gate quick [--base REF] [--dry-run] [--root DIR] [--app APP]
+  glance-gate quick [--base REF] [--dry-run] [--first] [--root DIR] [--app APP]
                     [--run-id ID] [--journal PATH] [--store DIR] [--fresh] [--json]
   glance-gate nightly [--seed N] [--replay SEED] [--rounds N] [--minutes N]
                     [--min-free-gib N] [--max-identical-failures N]

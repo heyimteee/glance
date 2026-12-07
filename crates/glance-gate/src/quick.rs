@@ -998,7 +998,7 @@ the fast test app (cargo profile quick-app into dist-quick/GlanceQuick.app), the
 hidden check, scripts and repeats included, in likelihood/cost order. It stops at the first hard
 failure and prints each result as it arrives. The final table names every hidden stage that did
 not run, so a quick pass is never a gate pass. --first runs only what fits the first 6 s budget
-and reports FIRST CHECKS OK, never a pass, unless every affected check ran. --dry-run is pure
+and reports FIRST CHECKS OK (exit 3), never a pass, unless every affected check ran. --dry-run is pure
 and works on Linux; the real run needs macOS."
         .to_owned()
 }
