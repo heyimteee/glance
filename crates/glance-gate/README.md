@@ -26,6 +26,117 @@ cargo run -p glance-gate -- run --stored-verdicts
 cargo run -p glance-gate -- run --fresh --store /path/to/verdicts
 ```
 
+## Quick: one logic check, one fast build, every affected hidden check
+
+`glance-gate quick [--base REF]` runs `scripts/check-logic.sh`, runs `scripts/check-docs.sh` and
+`scripts/check-regressions.sh` when they read a changed file, builds the fast test app, then
+**every** affected hidden check, scripts and repeats included, in likelihood/cost order. It stops
+at the first hard failure and prints each step and each hidden stage as it finishes. The final
+table names every stage that did **not** run, so a quick pass is never mistaken for a gate pass.
+`--dry-run` is pure and works on Linux; a real run needs macOS.
+
+```sh
+cargo run -p glance-gate -- quick --dry-run --base main
+cargo run -p glance-gate -- quick --base main --fresh   # ignore stored verdicts
+cargo run -p glance-gate -- quick --base main --first   # short: 6 s budget, never a pass
+```
+
+Only release-only stages (visible/real tiers, the hidden memory group, the release app and the
+release-gate tool), deferred stages and the ten-run soak stay out; each is named with its reason.
+`--first` runs what fits `QUICK_STAGE_BUDGET_MS` (6 s) and reports a separate outcome:
+`FIRST CHECKS OK: 1 of 8 affected checks run, 7 not run`, exit `3`. It is never called a pass
+unless every affected check ran. JSON carries `"outcome": "first_checks_ok"`, the run/affected/
+not-run counts and exit `3`.
+
+The plan (`src/affected.rs`) is fail-safe. Facts come from
+`cargo metadata --no-deps`: a crate is a product crate when `glance-app` reaches it through
+normal dependencies. Two typed areas divide the product source:
+
+- **Settings**: `crates/glance-macos/src/settings_window.rs` and everything under
+  `src/settings_window/`; selects every stage that opens or inspects Settings (hidden-flow,
+  REG-027, REG-076, activation, REG-T155, close focus, menu, size, scroll, seam, clipping,
+  matrix, preflight).
+- **Notch**: `crates/glance-ui/src/{notch_shell,shelf,hotkey}.rs` and
+  `crates/glance-macos/src/{hover,shelf,pasteboard,drop,airdrop,quicklook,trash}.rs`; selects
+  hidden-flow, REG-157 cold/negative, hidden.consistency, every product-app shelf-hotkey stage,
+  preflight, activation and menu.
+
+Everything else is fail-safe and selects **every** hidden stage: `main.rs`, `live_e2e.rs`,
+`window.rs`, `display.rs`, `focus.rs` and every other file. A stage with no known area belongs to
+both areas, so a new scenario is never skipped silently; canary-only tool tests stay with
+Everything. The following also select **every** hidden stage:
+
+- an unknown path or an unknown crate under `crates/`;
+- `Cargo.toml` (any), `Cargo.lock`, `release.toml`, `build.rs`, `.cargo/`, `rust-toolchain*`;
+- a shared/core crate or file (`glance-core`, `glance-gate`, shared UI/macOS modules);
+- `scripts/`, `tools/`, `.github/`, `assets/`, `vendor/`.
+
+Docs select no hidden stage; quick runs the docs/regressions checks as steps instead of naming
+them as not run. A test or example source that a hidden stage builds is mapped to that stage
+(`crates/glance-macos/tests/settings_interaction_live.rs` → `script.settings-matrix`), derived
+from the script text by `tests/affected.rs`. Test sources that `scripts/check-logic.sh` or
+`check-regressions.sh` runs are named as covered; every other macOS/test-only source is named as
+not run, so a green quick is never read as their pass.
+
+`tests/affected.rs` enforces that every source file under `crates/` is mapped, falls to
+everything, or is a test/doc file with a reason; that every hidden stage is reachable; and that
+known regression fix files select their guard; the ledger-derived test currently covers 21 rows
+whose guard names a hidden stage and whose row names a parseable source file. `tests/replay.rs`
+(ignored evidence tool) replays
+the last sixty `main` commits:
+
+```sh
+cargo test -p glance-gate --test replay -- --ignored --nocapture
+```
+
+### The fast test build
+
+`scripts/bundle-macos-quick.sh` is a standalone script for the quick test app: the `quick-app`
+cargo profile, `dist-quick/GlanceQuick.app`, bundle id `com.heyimteee.glance.quick` and
+`Contents/Resources/GlanceBuildKind=quick`. It does not touch `scripts/bundle-macos.sh`; that
+release path is byte-identical to `gates/integration`, so its default, `--harness` and
+`--production` behaviour is unchanged. `quick::release_only` types a stage from its tier, its
+`HiddenMemory` group and its `AppRole::Release`/`verify-release-gate` inputs; `run_with` returns
+an environment verdict for any such stage in a plan that carries a quick-marked app, before a
+preflight check or stage starts. The shared scripts do not read the marker yet: the exact change
+is a deferred entry in the stage table (`script.quick-build-refusal`), to be applied after v1.3.5.
+
+### The 9 to 14 s target
+
+The default now runs the whole affected set, so a Settings edit is not a 9 to 14 s command yet.
+From the catalog costs, the six edited areas are:
+
+| edit | affected | serial | sum/4 | 4-lane lower bound | longest stage |
+|---|---:|---:|---:|---:|---:|
+| `settings_window.rs` | 16 | 267 s | 66.8 s | 120 s | 120 s (`script.settings-matrix`) |
+| `settings_window/geometry.rs` | 16 | 267 s | 66.8 s | 120 s | 120 s |
+| `settings_window/views.rs` | 16 | 267 s | 66.8 s | 120 s | 120 s |
+| `notch_shell.rs` | 19 | 104 s | 26.0 s | 26 s | 20 s (`hidden.consistency`) |
+| `window.rs` (now everything) | 36 | 381 s | 95.2 s | 120 s | 120 s |
+| `hover.rs` | 19 | 104 s | 26.0 s | 26 s | 20 s |
+
+The 4-lane lower bound is `max(longest stage, total/4)`: a single long stage cannot be split.
+The target therefore depends on #166 (parallel lanes) **and** #167 (shorter scenarios/scripts):
+every Settings edit is capped by the 120 s matrix, the notch edits by the 20 s consistency
+script, and `window.rs` now selects everything. `--first` is the current short path, not a
+pass.
+
+### Measured on Linux (2026-12-08)
+
+| What | Result |
+|---|---|
+| `quick --dry-run` (git + cargo metadata + map), 12 runs | 53.1 to 56.6 ms, median 53.9 ms |
+| `cargo metadata --no-deps --offline` alone | median 39.9 ms |
+| the pure map, 1000 selections | 96.0 µs each |
+| one-line edit, `cargo build --profile quick-app`, cross `aarch64-apple-darwin` | UI 0.47 s, app 0.91 s, macOS 0.79 s (median) |
+| the same with `dev` | UI 0.47 s, app 0.92 s, macOS 0.80 s |
+| the same with `release` | UI 2.67 s, app 89.0 s, macOS 9.72 s |
+
+The app rows stop at the Mac-only final link, which fails on Linux; only the compile is timed.
+`quick-app` matches `dev` on a Linux incremental compile and is far below `release`. The Mac
+link/sign and the affected hidden session are not measured here: they need the Mac that this
+ticket is not allowed to use. `check-logic.sh` is 2.3 to 2.5 s warm on this checkout.
+
 The hidden Gate stage table is in `src/catalog.rs` and is checked by
 `tests/script_coverage.rs`: that test runs the real `vsession-mac-gate.sh` and `vsession-soak.sh`
 from a temporary root with recording stubs, then compares the recorded argv/env with the
@@ -255,3 +366,99 @@ away command refuses to start without a token for identical inputs and `host_ver
 release mode (#174) uses the same `require_start` function with `Scope::Release`. Locks, disk and
 the approval are read again at the start. See `docs/gates-rehearsal.md` for the recorded mistakes
 this replays and the limits.
+
+## Nightly repeats
+
+`glance-gate nightly` runs seeded repeats of the hidden stages so a rare flake is found without
+spending the user's time. It runs only hidden stages (a `NightlyStage` refuses any other tier or
+away requirement by type), in one serial lane, always at background priority, and it never reads
+or records a stored verdict. The ten-run soak is not part of a night: `StageGroup::Soak` is
+excluded and stays in the Gate.
+
+```sh
+cargo run -p glance-gate -- nightly --dry-run --seed 42   # Linux: the seeded plan
+cargo run -p glance-gate -- nightly --seed 42 --minutes 480
+cargo run -p glance-gate -- nightly --replay 12345678901234567890
+```
+
+A real night needs macOS because every stage starts the virtual session; `--dry-run` is the
+Linux-side plan and does not start anything.
+
+Each round derives a seed from the night seed, records it and the exact stage order in the
+nightly journal, and shuffles the stages with it inside each phase. The phase order stays the
+Gate's: prepare stages first and the focus probe last. `--replay SEED` runs exactly one round with
+that recorded seed, including its stage order and tool seeds. Today only
+`script.settings-clipping` takes a seed (`VSESSION_REPRO_SEED`); the round seed replaces its
+fixed default and the matching constant input. Every other tool has no seed argument, so for
+those stages the seed covers the order only. The dry run says which stages are seeded.
+
+One night is one build. The first resolved `app.*` and `tool.*` fingerprint of each key is the
+night's baseline; if a key later changes, that stage's result is discarded (its failure evidence
+is not written) and the night stops with the changed key. The journal records the full values and
+the report prints the build fingerprint the counted results belong to.
+
+A night pauses before a stage while Discord, the microphone, the camera or the user is active:
+`HIDIdleTime` below `--user-idle-seconds` (default 120) counts as the Mac being in use. While
+paused it re-checks every 5 s. During a stage it takes the full call/HID sample on the first and
+every fifth watch tick and the cheap hidden-watcher sample in between, so a long stage does not
+spawn `pgrep`/`pmset`/`ioreg` every second. If one of those starts during a stage, the stage is
+stopped within about five seconds and recorded as `environment`, not as a failure and not as a
+run; the night continues after the pause. Nothing is left running. A hidden
+watcher violation ends the whole night at once; a missing watcher also ends it, because no hidden
+stage can run safely.
+
+Limits are checked between rounds and before each stage: `--minutes` (end time),
+`--rounds` (maximum rounds), `--min-free-gib` (free disk on the evidence volume) and the battery
+(below 20 % while not on AC). A stage is not started unless its own timeout (or a larger known cost)
+fits before the end time, so a night due to end at 06:00 does not start a fifteen-minute stage
+at 05:59. Thermal
+state is not read: `pmset -g therm` only reports a scheduler limit after a warning was recorded,
+which is not a current reading. A failed disk read stops the night rather than pretending the
+disk is free. SIGINT/SIGTERM/SIGHUP stop the current stage, run the same process-group cleanup as
+the Gate, write a partial report and leave the journal flushable.
+
+A product or harness failure does not end the night. Its stage, round seed, class, failed checks,
+exit and bounded output go to the evidence folder and the nightly journal, and the remaining
+stages still run. Three identical failures (same stage, class and failed-check set) stop the
+night; nothing is retried to turn it green, and every result counts once. Environment attempts
+are excluded from the run count and the rate.
+
+The report prints runs, passes, failures by class, every round seed and, per stage and overall,
+the one-sided 95 % exact binomial upper bound (`BetaInv(0.95; failures + 1, runs - failures)`),
+not the rule of three. Evidence is created through `scripts/evidence_archive.py new-run --tier
+nightly --label nightly`. `nightly` is a separate archive tier, so four nights cannot prune the
+hidden gate's newest three runs. Failure files are capped at 64 KiB each and 32 MiB per night by
+default.
+
+The executor owns each stage's output file. Nightly deletes it after judging the stage; the
+failure's captured output is copied into the bounded evidence file first. Outside nightly, a
+failed stage's output file is kept and its path is printed in the result table, while a passed
+stage's file is removed; any file still unretired when the executor drops is removed too.
+
+The leak slope is a pure function, `nightly::leak_slope((cycle, MB) …, warmup)`, with a Student's
+t confidence interval after the warm-up samples. It is not fed yet: the only existing hidden
+tool that prints memory over repeated open and close cycles is the fast churn of
+`scripts/verify-release-gate.sh --functional --hidden`, whose `GATE_CHURN_FAST_MALLOC cycle=…`
+lines come from ten reveal + Settings open/close cycles. That script has no memory-only entry
+point and is in the no-edit list until v1.3.5 is out, so `nightly.leak-slope` is a typed
+deferred entry in the plan and report. It names the exact change: a `--churn-only [--cycles N]`
+entry point, plus a configurable cycle count in the app's fast-churn loop for more than ten.
+A hidden memory measurement never certifies a ceiling (ADR 0006); a slope is trend evidence.
+
+### Mac checks (not run on Linux)
+
+- A real night starts the virtual session, so it needs macOS. The Linux work covers the plan,
+  pause and stop decisions with a fake guard, executor and virtual clock; it does not prove the
+  real Discord, microphone, camera or HID readings.
+- `gate-settings.sh` records that the harness's own synthetic events can reset `HIDIdleTime` on
+  visible runs; hidden behaviour is not known. If five stages in a row are stopped for recent use
+  even though each stage started with an idle time above the limit, the night stops with
+  `our own events may reset the idle clock; check on the Mac` instead of looping. This must be
+  checked on the Mac.
+- The evidence archive path, `df` on the evidence volume, `pmset -g batt`, the clipping seed
+  through the real tool, and the hidden watcher files are fixture-tested only here.
+
+There is no scheduler and no LaunchAgent: only this command. Exit codes follow the Gate:
+`0` all observed stage runs passed, `1` a product failure, `2` a harness failure, `75` the
+environment stopped or bounded the night (including a night with no observed runs), `64` a bad
+request.

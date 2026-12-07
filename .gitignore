@@ -1,6 +1,7 @@
 /target/
 /.snaps/
 /dist/
+/dist-quick/
 *.app/
 *.dmg
 .DS_Store

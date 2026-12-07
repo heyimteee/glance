@@ -178,6 +178,14 @@ pub trait Executor {
     /// Stop every process this executor still owns. Called on every runner exit path.
     fn cleanup_all(&mut self) -> Result<(), ExecutorError>;
 
+    /// Release a stage's captured output file once the runner has judged it. `keep` leaves the
+    /// file for the user and returns its path; otherwise the executor removes it and still
+    /// returns the path it owned. A nightly deletes; the normal Gate keeps a failed stage's log.
+    /// Adapters with no file return `None`.
+    fn retire(&mut self, _handle: &ProcessHandle, _keep: bool) -> Option<String> {
+        None
+    }
+
     /// End the current virtual session, if one was left behind. Adapters that do not manage
     /// sessions return `Ok(())`.
     fn session_stop(&mut self, _command: &CommandSpec) -> Result<(), ExecutorError> {

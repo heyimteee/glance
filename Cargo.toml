@@ -51,6 +51,13 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# The fast test app for `glance-gate quick`. It inherits dev so behavior is the same as the
+# development build, but emits no debug info: the measured-fastest incremental setting for a
+# one-line edit. It is never shipped and never measured for memory, latency or release.
+[profile.quick-app]
+inherits = "dev"
+debug = false
+
 [profile.release]
 opt-level = 3
 lto = "thin"

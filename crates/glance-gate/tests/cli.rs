@@ -47,7 +47,7 @@ fn the_plan_command_exposes_the_typed_plan_as_json() {
     assert_eq!(plan["mode"], "hidden");
     assert_eq!(plan["stages"].as_array().map(Vec::len), Some(37));
     assert_eq!(plan["preflight"].as_array().map(Vec::len), Some(15));
-    assert_eq!(plan["deferred"].as_array().map(Vec::len), Some(1));
+    assert_eq!(plan["deferred"].as_array().map(Vec::len), Some(2));
     assert_eq!(
         plan["deferred"][0]["stage"]["id"],
         "release-gate.hidden-memory"
@@ -67,12 +67,100 @@ fn a_visible_plan_with_no_visible_stage_is_refused_on_any_os() {
 }
 
 #[test]
+fn the_quick_dry_run_prints_the_steps_and_names_what_is_not_run() {
+    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+        .args(["quick", "--dry-run", "--base", "HEAD", "--root"])
+        .arg(root())
+        .output()
+        .expect("run glance-gate quick --dry-run");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Glance gate quick plan"), "{stdout}");
+    assert!(stdout.contains("1 logic"), "{stdout}");
+    assert!(stdout.contains("bundle-macos-quick.sh"), "{stdout}");
+    assert!(stdout.contains("not run:"), "{stdout}");
+    assert!(stdout.contains("release-gate.hidden-memory"), "{stdout}");
+    assert!(stdout.contains("verdict: dry run"), "{stdout}");
+}
+
+#[test]
+fn the_first_dry_run_prints_the_short_mode() {
+    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+        .args(["quick", "--dry-run", "--first", "--base", "HEAD", "--root"])
+        .arg(root())
+        .output()
+        .expect("run glance-gate quick --dry-run --first");
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("mode=first (short)"), "{stdout}");
+    assert!(stdout.contains("--first budget"), "{stdout}");
+    assert!(stdout.contains("not in quick mode"), "{stdout}");
+}
+
+#[test]
+fn the_real_quick_run_refuses_on_linux_with_the_environment_exit_code() {
+    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+        .args(["quick", "--base", "HEAD", "--root"])
+        .arg(root())
+        .output()
+        .expect("run glance-gate quick");
+    assert_eq!(output.status.code(), Some(75));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("Mac app"), "stderr: {stderr}");
+}
+
+#[test]
 fn the_real_run_refuses_on_linux_with_the_environment_exit_code() {
     let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
         .args(["run", "--root"])
         .arg(root())
         .output()
         .expect("run glance-gate run");
+    assert_eq!(output.status.code(), Some(75));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("needs macOS"), "stderr: {stderr}");
+}
+
+#[test]
+fn the_nightly_dry_run_prints_the_seeded_hidden_plan_on_linux() {
+    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+        .args(["nightly", "--dry-run", "--seed", "42", "--root"])
+        .arg(root())
+        .output()
+        .expect("run glance-gate nightly --dry-run");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("nightly plan"));
+    assert!(stdout.contains("seed=42"));
+    assert!(stdout.contains("round seed"));
+    assert!(stdout.contains("scenario seeds:"));
+    assert!(stdout.contains("script.settings-clipping"));
+    assert!(stdout.contains("nightly.leak-slope"));
+    assert!(stdout.contains("verify-release-gate.sh"));
+    assert!(stdout.contains("soak: excluded"));
+    assert!(
+        !stdout
+            .lines()
+            .any(|line| line.contains("  soak.chained-10")),
+        "the soak is never a nightly stage"
+    );
+}
+
+#[test]
+fn a_real_nightly_run_refuses_on_linux_with_the_environment_exit_code() {
+    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+        .args(["nightly", "--root"])
+        .arg(root())
+        .output()
+        .expect("run glance-gate nightly");
     assert_eq!(output.status.code(), Some(75));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("needs macOS"), "stderr: {stderr}");
