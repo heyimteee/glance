@@ -21,6 +21,7 @@ pub struct JournalResume {
     reported_ignored: bool,
     run_id: String,
     out_dir: Option<PathBuf>,
+    trusted: bool,
 }
 
 impl JournalResume {
@@ -35,6 +36,7 @@ impl JournalResume {
             reported_ignored: false,
             run_id: String::new(),
             out_dir: None,
+            trusted: false,
         };
         for (index, line) in text.lines().enumerate() {
             if line.trim().is_empty() {
@@ -68,10 +70,13 @@ impl JournalResume {
                     ..
                 } => {
                     if mode != "away" {
+                        resume.trusted = false;
                         resume.ignored.push(IgnoredEntry {
                             path: path.display().to_string(),
                             reason: format!("resume journal is {mode}, not away"),
                         });
+                    } else {
+                        resume.trusted = true;
                     }
                     resume.run_id = run_id;
                     resume.out_dir = out_dir.map(PathBuf::from);
@@ -157,7 +162,10 @@ impl StoredVerdicts for JournalResume {
             self.ignored.clone()
         };
         Ok(Lookup {
-            pass: self.passes.get(key.as_str()).cloned(),
+            pass: self
+                .trusted
+                .then(|| self.passes.get(key.as_str()).cloned())
+                .flatten(),
             ignored,
         })
     }
