@@ -1275,12 +1275,14 @@ fn open_or_focus_settings_from_overlay(
         });
     let recheck_slot = Arc::clone(calendar_slot);
     let on_recheck_calendar: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        glance_macos::settings_window::gate::trace_mark("cal_begin");
         CALENDAR_RECHECKS.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut guard) = recheck_slot.lock()
             && let Some(adapter) = guard.as_mut()
         {
             adapter.recheck_auth();
         }
+        glance_macos::settings_window::gate::trace_mark("cal_end");
     });
     let slot = Arc::clone(settings_slot);
     let slot_for_close = Arc::clone(settings_slot);
@@ -1403,14 +1405,18 @@ fn open_or_focus_settings_from_overlay(
             // Frontmost-modal is the hover invariant: keyed Settings suspends the notch wake;
             // losing key (another app, the menu bar, a sheet closing) re-arms it without
             // waiting for the window to close.
+            glance_macos::settings_window::gate::trace_mark("notch_focus_enter");
             focus_overlay.update(move |state, tx| {
+                glance_macos::settings_window::gate::trace_mark("notch_focus_dispatch");
                 let event = if frontmost {
                     PlatformEvent::SettingsOpened
                 } else {
                     PlatformEvent::SettingsClosed
                 };
                 let _ = state.dispatch(event, tx);
+                glance_macos::settings_window::gate::trace_mark("notch_focus_dispatched");
             });
+            glance_macos::settings_window::gate::trace_mark("notch_focus_exit");
         });
 
         let is_new_window = settings_status(&slot).is_none();
@@ -2588,7 +2594,11 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
     // `scripts/gate-settings.sh`; measurement only, no behaviour changes.
     #[cfg(target_os = "macos")]
     if harness_active("gate-settings") {
-        spawn_gate_settings_harness(Arc::clone(&settings_slot), app_handle.clone());
+        spawn_gate_settings_harness(
+            overlay.clone(),
+            Arc::clone(&settings_slot),
+            app_handle.clone(),
+        );
     }
 
     // Measurement-only close-memory probe: one cold open/close per process, 30 s settle.
@@ -6457,7 +6467,11 @@ fn spawn_shell_probe(app: rune::AppHandle<()>) {
 /// `/tmp/glance-gate-settings.log`) and exits the app when done.
 #[cfg(target_os = "macos")]
 #[allow(clippy::let_underscore_must_use)]
-fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::AppHandle<()>) {
+fn spawn_gate_settings_harness(
+    overlay: OverlayHandle<NotchShellState>,
+    settings_slot: SettingsWindowSlot,
+    app: rune::AppHandle<()>,
+) {
     use std::io::Write;
     use std::sync::mpsc;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -6516,6 +6530,18 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             let cpu_seconds =
                 || glance_macos::memory::current_process_metrics().map(|m| m.cpu_seconds);
             let thread_cpu = glance_macos::memory::per_thread_cpu;
+            // Notch presents/redraws at each Settings stage: a non-key open must not wake the
+            // overlay, and becoming key must not present a frame (#155 attribution).
+            let notch_stats = |tag: &str| {
+                let stats = overlay.surface_stats();
+                log(format!(
+                    "GATE notch tag={tag} presents={} redraws={} wakes={} pace={}",
+                    stats.totals.presents,
+                    stats.totals.redraws,
+                    stats.totals.wakes,
+                    stats.pacing
+                ));
+            };
             let thread_delta = |before: &[glance_macos::memory::ThreadCpu],
                                 after: &[glance_macos::memory::ThreadCpu]|
              -> Vec<(String, f64)> {
@@ -6686,7 +6712,9 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 let _ = state_tx.send(glance_macos::settings_window::gate::stats());
             });
             let open_stats = state_rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+            notch_stats("open_ready");
             std::thread::sleep(Duration::from_millis(300));
+            notch_stats("open_settled");
             let mut active_after = false;
             let mut key_after = false;
             let (state_tx, state_rx) = mpsc::channel();
@@ -6940,6 +6968,30 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             // vmmap suspends the task; let the main queue drain before measuring a click,
             // otherwise the first switch inherits a 10 ms pre-handler stall that is not ours.
             std::thread::sleep(Duration::from_millis(1000));
+            // target4: a non-key open is a normal-level window. The harness calibration keeps
+            // its floating+1 override in every state.
+            let open_level = {
+                let (tx, rx) = mpsc::channel();
+                glance_macos::settings_window::qa_schedule_main(move || {
+                    let _ = tx.send(glance_macos::settings_window::gate::current_level());
+                });
+                rx.recv_timeout(Duration::from_secs(5)).unwrap_or(None)
+            };
+            let expected_open_level = if std::env::var_os("GLANCE_SETTINGS_ABOVE_DISCORD").is_some() {
+                4
+            } else {
+                0
+            };
+            log(format!(
+                "GATE level_open level={open_level:?} expected={expected_open_level}"
+            ));
+            if open_level != Some(expected_open_level) {
+                failures.push(format!(
+                    "target4 level_open={open_level:?} expected={expected_open_level}"
+                ));
+            }
+            notch_stats("idle_before_switch");
+            let idle_notch_presents = overlay.surface_stats().totals.presents;
             let mut switches: Vec<(usize, u64, u64, u64, u64)> = Vec::new();
             if let Some(ms) = std::env::var("GLANCE_GATE_SWITCH_DELAY_MS")
                 .ok()
@@ -7065,6 +7117,24 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                     2 => "switch2",
                     _ => "switch0",
                 });
+                notch_stats(match tab {
+                    1 => "switch1",
+                    2 => "switch2",
+                    _ => "switch0",
+                });
+                if tab == 1 {
+                    // REG-T155-2: the first click must not present a notch frame.
+                    let switch_notch_presents = overlay.surface_stats().totals.presents;
+                    log(format!(
+                        "GATE notch_first_click before={idle_notch_presents} after={switch_notch_presents} delta={}",
+                        switch_notch_presents.saturating_sub(idle_notch_presents)
+                    ));
+                    if switch_notch_presents != idle_notch_presents {
+                        failures.push(format!(
+                            "target2 notch_presents before={idle_notch_presents} after={switch_notch_presents}"
+                        ));
+                    }
+                }
                 if let Some(mut child) = switch_sample {
                     let _ = child.wait();
                     log(String::from("GATE switch_sample=/tmp/glance-switch-sample.txt"));
@@ -7485,11 +7555,18 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 }
             }
 
+            let expected_key_level = if std::env::var_os("GLANCE_SETTINGS_ABOVE_DISCORD").is_some() {
+                4
+            } else {
+                3
+            };
             if let Some((initial, normal, restored)) = level
-                && (initial != 3 || normal != 0 || restored != 3)
+                && (initial != expected_key_level
+                    || normal != 0
+                    || restored != expected_key_level)
             {
                 failures.push(format!(
-                    "target4 level_initial={initial} normal={normal} restored={restored}"
+                    "target4 level_initial={initial} normal={normal} restored={restored} expected={expected_key_level}/0/{expected_key_level}"
                 ));
             }
             let moves = toggle_stats.window_moves;

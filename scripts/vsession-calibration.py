@@ -250,13 +250,13 @@ def _sha256(path: Path) -> str:
 
 def parse_real_current(text: str):
     match = re.search(
-        r"REAL_SUMMARY runs=(\d+) key=(\d+) click=(\d+) row2=(\d+) row0=(\d+) "
+        r"REAL_SUMMARY runs=(\d+) keeps=(\d+) takes=(\d+) click=(\d+) row2=(\d+) row0=(\d+) "
         r".*? tab=(\d+) esc=(\d+) gear=(\d+) menu=(\d+)",
         text,
     )
     if not match:
         return {"passed": False, "reason": "missing REAL_SUMMARY"}
-    runs, key, click, row2, row0, tab, esc, gear, menu = map(int, match.groups())
+    runs, keeps, takes, click, row2, row0, tab, esc, gear, menu = map(int, match.groups())
     restored = re.search(
         r"REAL restored cursor=([-\d.]+),([-\d.]+) cursor_now=([-\d.]+),([-\d.]+) "
         r".*?user_windows_unchanged=(true|false).*?user_ok=(true|false)",
@@ -272,12 +272,14 @@ def parse_real_current(text: str):
     )
     windows_ok = bool(restored and restored.group(5) == "true" and restored.group(6) == "true")
     passed = runs > 0 and all(
-        count == runs for count in (key, click, row2, row0, tab, esc, gear, menu)
+        count == runs
+        for count in (keeps, takes, click, row2, row0, tab, esc, gear, menu)
     ) and cursor_ok and windows_ok
     return {
         "passed": passed,
         "runs": runs,
-        "key": key,
+        "keeps": keeps,
+        "takes": takes,
         "click": click,
         "row2": row2,
         "row0": row0,

@@ -22,6 +22,26 @@ func writeInfo(_ info: [String: Any]) {
     try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
 }
 
+// The real-input gate proves the Settings panel does not take the keyboard by posting a
+// harmless key while this peer is frontmost and checking that the peer received it. This small
+// counter is the peer's half of that proof; it is written after every key-down.
+var keyCount = 0
+func writeKeyState() {
+    guard let path = arg("--peer-key-out")
+        ?? ProcessInfo.processInfo.environment["GLANCE_PEER_KEY_OUT"] else { return }
+    let state: [String: Any] = [
+        "pid": getpid(),
+        "keys": keyCount,
+        "active": NSApp.isActive,
+        "key": NSApp.keyWindow != nil,
+    ]
+    guard let data = try? JSONSerialization.data(withJSONObject: state,
+                                                 options: [.prettyPrinted, .sortedKeys]) else {
+        return
+    }
+    try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
+}
+
 func discordFrames() -> [CGRect] {
     let pids = Set(NSRunningApplication.runningApplications(withBundleIdentifier: "com.hnc.Discord")
         .map { $0.processIdentifier })
@@ -44,6 +64,7 @@ func discordFrames() -> [CGRect] {
 
 final class PeerDelegate: NSObject, NSApplicationDelegate {
     var window: NSWindow?
+    var keyMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let screen = NSScreen.main?.frame ?? CGRect(x: 0, y: 0, width: 1800, height: 1169)
@@ -98,6 +119,20 @@ final class PeerDelegate: NSObject, NSApplicationDelegate {
         if !peerHidden {
             NSApp.activate(ignoringOtherApps: true)
         }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            keyCount += 1
+            writeKeyState()
+            return event
+        }
+        for name in [NSApplication.didBecomeActiveNotification,
+                     NSApplication.didResignActiveNotification,
+                     NSWindow.didBecomeKeyNotification,
+                     NSWindow.didResignKeyNotification] {
+            NotificationCenter.default.addObserver(
+                forName: name, object: nil, queue: .main
+            ) { _ in writeKeyState() }
+        }
+        writeKeyState()
         writeInfo([
             "ok": true,
             "pid": getpid(),
