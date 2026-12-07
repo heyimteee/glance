@@ -86,8 +86,7 @@ below is applied. `Serial` means it needs an exclusive resource today. `Unknown`
 | Stage(s) | Decision | Reason |
 |---|---|---|
 | `hidden.consistency` | **Serial** | reads `current` (`vsession-hidden-consistency.sh:51`) and stops by name; two sessions inside the script |
-| `scenario.preflight.fixed` | **Serial** | certifies hidden-not-routable with an own-pid check (`vp_preflight.m:91`); a sibling can mask it |
-| the other 21 scenario stages (hidden-flow, REG-027, REG-076, activation, menu, REG-T155, close focus, size, scroll, REG-157) | **Parallel** | virtual pointer, events, focus, data root and run dir are per pid; no pasteboard/hotkeys/dist/cargo |
+| the 21 functional scenario stages, including `scenario.preflight.fixed` (hidden-flow, REG-027, REG-076, activation, menu, REG-T155, close focus, size, scroll, REG-157) | **Parallel with slots, after plan item 6** | virtual pointer, events, focus, data root and run dir are per pid; no pasteboard/hotkeys/dist/cargo. The session-start preflight's own-pid leak check is masked by a sibling at the same point until item 6, so a slots run applies that fix first |
 | the 9 `shelf-hotkey` stages (fixed, leak, off ×3) | **Serial against each other; parallel with the rest** | one system-wide named private pasteboard; hotkeys are in-process but declared with it |
 | `script.settings-matrix` | **Parallel with non-build stages** | own temp HOME/data and dylib, no `current`; shares `CARGO_TARGET_DIR` |
 | `script.settings-seam` | **Serial** | `current` pointer, `stop` by name, `cargo build`, `dist/` |
