@@ -1067,3 +1067,64 @@ fn a_check_after_a_warn_says_which_warned_document_it_reads() {
         );
     }
 }
+
+#[test]
+fn a_compare_and_record_name_the_warned_stage_their_inputs_came_from() {
+    let mut producer = stage(
+        "away.settings.visible",
+        Tier::Visible,
+        Phase::Prepare,
+        5,
+        100,
+    );
+    producer.warn_only = true;
+    producer.order = Some(1);
+    producer.evidence = vec!["out/settings-visible.log".to_owned()];
+    let mut compare = stage("away.settings.compare", Tier::Hidden, Phase::Normal, 5, 100);
+    compare.order = Some(2);
+    compare.action = glance_gate::stage::Action::Command {
+        command: glance_gate::stage::CommandSpec::new("python3").args([
+            "--visible",
+            "out/settings-visible.log",
+            "--out",
+            "out/settings-compare.json",
+        ]),
+    };
+    let mut record = stage(
+        "away.record.calibration",
+        Tier::Hidden,
+        Phase::Normal,
+        5,
+        100,
+    );
+    record.order = Some(3);
+    record.action = glance_gate::stage::Action::Command {
+        command: glance_gate::stage::CommandSpec::new("python3").args([
+            "write",
+            "--run-dir",
+            "out",
+        ]),
+    };
+    let plan = away_plan(vec![producer, compare, record]);
+    let mut executor = FakeExecutor::default().with_execution(FakeExecution::fail(1));
+    let report = run_with(
+        &plan,
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut FakeUserGlance::not_running(),
+    );
+    for id in ["away.settings.compare", "away.record.calibration"] {
+        let result = report
+            .report
+            .stages
+            .iter()
+            .find(|result| result.stage_id == id)
+            .expect("the stage ran");
+        let note = result.note.as_deref().unwrap_or_default();
+        assert!(
+            note.contains("away.settings.visible") && note.contains("warned"),
+            "{id}: {note:?}"
+        );
+    }
+}

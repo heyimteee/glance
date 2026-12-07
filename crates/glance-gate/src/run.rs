@@ -1850,7 +1850,7 @@ fn stage_reads(stage: &Stage, path: &str) -> bool {
             .any(|argument| {
                 argument == path
                     || (argument.len() > 1
-                        && argument.contains('/')
+                        && argument != ".."
                         && (Path::new(path).starts_with(argument)
                             || Path::new(argument).starts_with(path)))
             }),
