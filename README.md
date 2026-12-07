@@ -10,7 +10,7 @@
     <img src="https://img.shields.io/badge/Rust-1.100%20%7C%20Edition%202024-0A0B0F?style=flat-square&logo=rust&logoColor=white" alt="Rust 1.100" />
     <img src="https://img.shields.io/badge/UI%20Engine-Rune%20%28Native%20Metal%29-0A0B0F?style=flat-square" alt="Rune Native Metal" />
     <img src="https://img.shields.io/badge/Measured%20Idle%20RAM-~12%20MB-0EA5E9?style=flat-square" alt="Measured Idle RAM ~12 MB" />
-    <img src="https://img.shields.io/badge/Status-Active%20Development%20%28v1.3.4%29-4F46E5?style=flat-square" alt="Status Active Development" />
+    <img src="https://img.shields.io/badge/Status-Active%20Development%20%28v1.3.5%29-4F46E5?style=flat-square" alt="Status Active Development" />
   </p>
 
   <p>
@@ -219,7 +219,7 @@ cargo build --release -p glance-app
 # writes the record --final verifies).
 ./scripts/verify-release-gate.sh --recalibrate --user-approved-away <token>
 
-# Build the signed app and Glance-v1.3.4-arm64.dmg installer
+# Build the signed app and Glance-v1.3.5-arm64.dmg installer
 ./scripts/package-dmg.sh
 ```
 
@@ -238,7 +238,7 @@ documented in [docs/evidence.md](docs/evidence.md). The December 2026 audit unde
 > **Historical release notes.** Each section records what that release delivered and the
 > ceilings documented at the time; this is not the current contract: current ceilings are
 > [ADR 0006](./docs/adr/0006-ceilings-policy.md), the current Settings focus contract is
-> [ADR 0003](./docs/adr/0003-focus-safety.md), and the v1.3.4 notes are in
+> [ADR 0003](./docs/adr/0003-focus-safety.md), and the v1.3.5 notes are in
 > [CHANGELOG.md](./CHANGELOG.md).
 
 ### v1.3.5 (Unreleased)
