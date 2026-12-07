@@ -66,9 +66,10 @@ keyboard input (Space, Cmd+C/V), but only when the user has deliberately selecte
 - When another app is active, the panel stays non-key: opening it never takes the keyboard from
   the user's app. The shipped window is a non-activating `NSPanel`:
   `orderFrontRegardless` and no `makeKeyWindow`.
-- The first click inside Settings is still delivered to the control under the pointer
-  (`acceptsFirstMouse:`) and may make the panel key, without activating Glance. The keyboard is
-  handed over only by that click, never by the open.
+- The first click inside Settings is still delivered to the control under the pointer: the custom
+  controls implement `acceptsFirstMouse:`, and a left click on a user-opened panel keys it before
+  AppKit's click-to-key funnel, without activating Glance. The keyboard is handed over only by
+  that click, never by the open.
 - Closing Settings activates nothing. There is no captured "previous app", no restore session
   and no activation request on close. A user who switched apps while Settings was open stays
   where they are, and a user who never left their app stays there too.
