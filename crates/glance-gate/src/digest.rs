@@ -6,9 +6,12 @@
 //! hashed where it appears as a regular file. Absolute link targets would make the key
 //! checkout-dependent, which is exactly what this module avoids.
 
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// A digest of one byte slice, prefixed so a stored value says what it is.
 pub fn bytes(data: &[u8]) -> String {
@@ -40,6 +43,140 @@ pub fn path(path: &Path) -> Option<String> {
     } else {
         None
     }
+}
+
+/// A digest of the whole source tree: path and content of every tracked and untracked
+/// non-ignored file, so an uncommitted edit or a new file is an input and an ignored build
+/// artifact is not. A deleted tracked path contributes its name as `deleted`; a submodule
+/// (gitlink) contributes its path only.
+///
+/// This is deliberately over-inclusive and is computed once per run by the caller. It uses
+/// `git ls-files`, so a checkout without git (or outside a repository) is unreadable and gets no
+/// key, which means the stage runs.
+pub fn source_tree(root: &Path) -> Option<String> {
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(root)
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
+        // A parent `GIT_DIR`/`GIT_WORK_TREE`/`GIT_INDEX_FILE` must not point the digest at a
+        // different repository. Keep only what git needs to start.
+        .env_clear()
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    for name in ["PATH", "HOME", "DEVELOPER_DIR"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    let output = command.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let paths: BTreeSet<Vec<u8>> = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(<[u8]>::to_vec)
+        .collect();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"glance-gate.source-tree/v1\n");
+    for path in paths {
+        let relative = path_from_bytes(&path);
+        let full = root.join(&relative);
+        hasher.update(&(path.len() as u64).to_le_bytes());
+        hasher.update(&path);
+        match fs::symlink_metadata(&full) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                let target = fs::read_link(&full).ok()?;
+                hasher.update(b"\0symlink\0");
+                hasher.update(target.to_string_lossy().as_bytes());
+            }
+            Ok(metadata) if metadata.is_file() => {
+                let digest = file(&full)?;
+                hasher.update(b"\0file\0");
+                hasher.update(&file_mode(&metadata).to_le_bytes());
+                hasher.update(digest.as_bytes());
+            }
+            Ok(metadata) if metadata.is_dir() => {
+                hasher.update(b"\0gitlink\0");
+            }
+            Err(_) => {
+                hasher.update(b"\0deleted\0");
+            }
+            Ok(_) => {
+                hasher.update(b"\0other\0");
+            }
+        }
+        hasher.update(b"\n");
+    }
+    Some(format!("blake3:{}", hasher.finalize().to_hex()))
+}
+
+#[cfg(unix)]
+fn file_mode(metadata: &fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode()
+}
+
+#[cfg(not(unix))]
+fn file_mode(_metadata: &fs::Metadata) -> u32 {
+    0
+}
+
+#[cfg(unix)]
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    PathBuf::from(OsStr::from_bytes(bytes))
+}
+
+#[cfg(not(unix))]
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// The versions of every compiler and SDK a script can build with. Missing tools are recorded as
+/// absent, so a disappearing toolchain also changes the key. The caller computes this once per
+/// run and supplies the stage's effective `PATH`.
+pub fn toolchain_report(path: Option<&OsStr>) -> String {
+    let mut report = String::new();
+    for (program, args) in [
+        ("rustc", &["-Vv"][..]),
+        ("cargo", &["-V"][..]),
+        ("swiftc", &["--version"][..]),
+        ("xcodebuild", &["-version"][..]),
+        ("xcrun", &["--sdk", "macosx", "--show-sdk-version"][..]),
+        ("python3", &["--version"][..]),
+    ] {
+        report.push_str(program);
+        report.push('\n');
+        let mut command = Command::new(program);
+        if let Some(path) = path {
+            command.env("PATH", path);
+        }
+        match command.args(args).output() {
+            Ok(output) => {
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stdout).trim(),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+                if output.status.success() && !text.is_empty() {
+                    report.push_str(&text);
+                } else {
+                    report.push_str(&format!("status={:?} {text}", output.status.code()));
+                }
+            }
+            Err(error) => report.push_str(&format!("absent: {error}")),
+        }
+        report.push('\n');
+    }
+    report
 }
 
 fn bundle(root: &Path) -> Option<String> {

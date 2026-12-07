@@ -296,10 +296,6 @@ pub fn stages(host: &Host) -> Vec<Stage> {
             Tool::HiddenConsistency,
             "scripts/vsession-hidden-consistency.sh",
         ))
-        .not_storable(
-            "invokes vsessionctl and scripts/vsession_settled.py; this stage lists only its own \
-             script, so the Python helper and its imports are not in the key",
-        )
         .cost(20_000)
         .likelihood(5)
         .timeout(120_000)
@@ -318,11 +314,6 @@ pub fn stages(host: &Host) -> Vec<Stage> {
     stages.push(
         Draft::hidden("script.settings-seam", "Settings typed seam")
             .inputs(script_inputs(Tool::SettingsSeam, "scripts/vsession-settings-seam.sh"))
-            .not_storable(
-                "builds its own harness app with scripts/bundle-macos.sh and runs \
-                 scripts/vsession-harness.py; the source tree, toolchain and Python helper are not \
-                 enumerated by this stage",
-            )
             .cost(30_000)
             .likelihood(4)
             .timeout(300_000)
@@ -343,11 +334,6 @@ pub fn stages(host: &Host) -> Vec<Stage> {
                 Tool::SettingsClipping,
                 "scripts/vsession-settings-clipping-repro.sh",
             ))
-            .not_storable(
-                "builds its own harness app with scripts/bundle-macos.sh and runs \
-                 scripts/vsession-harness.py; the source tree, toolchain and Python helper are not \
-                 enumerated by this stage",
-            )
             .cost(60_000)
             .likelihood(4)
             .timeout(300_000)
@@ -378,10 +364,6 @@ pub fn stages(host: &Host) -> Vec<Stage> {
                 Tool::SettingsMatrix,
                 "scripts/settings-interaction-matrix.sh",
             ))
-            .not_storable(
-                "cargo-builds settings_interaction_live from the source tree and loads \
-                 vpointer.dylib; the source tree and toolchain are not enumerated by this stage",
-            )
             .cost(120_000)
             .likelihood(3)
             .timeout(600_000)
@@ -404,6 +386,8 @@ pub fn stages(host: &Host) -> Vec<Stage> {
             }),
     );
 
+    // A stored soak verdict means exactly "these ten chained runs passed for these inputs". It is
+    // never extra confidence: reusing it adds no runs and no statistical power.
     stages.push(
         Draft::hidden("soak.chained-10", "hidden soak (10 chained runs)")
             .group(StageGroup::Soak)
@@ -423,17 +407,17 @@ pub fn stages(host: &Host) -> Vec<Stage> {
                 Input::Tool(Tool::Ctl),
                 Input::Tool(Tool::Scenario),
                 Input::Tool(Tool::Dylib),
+                Input::SourceTree,
+                Input::Toolchain,
             ])
-            .not_storable(
-                "sources scripts/evidence-archive.sh (scripts/evidence_archive.py) and drives \
-                 vsessionctl and vsession-scenario; its input closure is not enumerated by this \
-                 stage",
-            )
             .cost(288_000)
             .likelihood(1)
             .timeout(900_000)
             .repeats(10)
-            .proves("10 chained hidden scenarios stay green; a failure rate above 26% would show")
+            .proves(
+                "these ten chained hidden runs passed; a stored verdict repeats that proof and \
+                 adds no runs or confidence",
+            )
             .covers(["REG-162"])
             .build(Action::Command {
                 command: script_command(
@@ -530,6 +514,17 @@ pub fn deferred_stages(host: &Host) -> Vec<DeferredStage> {
     }]
 }
 
+/// The environment name the Host reads for an app role.
+fn app_env_name(role: AppRole) -> &'static str {
+    match role {
+        AppRole::Fixed => "VSESSION_FIXED",
+        AppRole::Canary027 => "VSESSION_CANARY027",
+        AppRole::Pre076 => "VSESSION_PRE076",
+        AppRole::CanaryActivation => "VSESSION_CANARY_ACT",
+        AppRole::Release => "GLANCE_GATE_RELEASE_APP",
+    }
+}
+
 fn script_command(host: &Host, script: &str, args: &[&str], env: &[(&str, String)]) -> CommandSpec {
     let mut command = CommandSpec::new(host.root.join(script).to_string_lossy().into_owned());
     command = command.args(args.iter().map(|arg| (*arg).to_owned()));
@@ -546,6 +541,11 @@ fn script_inputs(tool: Tool, script: &str) -> Vec<Input> {
     inputs.push(Input::Tool(Tool::Ctl));
     inputs.push(Input::Tool(Tool::Dylib));
     inputs.push(Input::App(AppRole::Fixed));
+    // The script may build its own app or binary and run Python helpers. The whole tree plus the
+    // toolchain is one over-inclusive input; anything outside it (the fixed app, a prebuilt tool)
+    // is its own input above.
+    inputs.push(Input::SourceTree);
+    inputs.push(Input::Toolchain);
     inputs
 }
 
@@ -587,6 +587,10 @@ fn scenario_stage(
 ) -> Stage {
     let mut command =
         CommandSpec::new(host.tool(Tool::Scenario)).args([scenario, "--app", &host.app(app)]);
+    // Declare the host override the Host read, so the controlled environment is explicit and
+    // the parent value is never "dropped" while its effect is in the key. The app path is
+    // canonicalised through the declared `Input::App`.
+    command = command.env(app_env_name(app), host.app(app));
     if activation_debug {
         command = command.args(["--activation-debug", "immediate"]);
     }

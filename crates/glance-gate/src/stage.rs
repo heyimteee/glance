@@ -136,6 +136,11 @@ pub enum Input {
     Hardware,
     HarnessProtocol,
     Ceilings,
+    /// The whole source tree (tracked plus untracked non-ignored files) for stages that build
+    /// their own app or binary from it.
+    SourceTree,
+    /// rustc, cargo, Swift, Xcode/SDK and python3 versions.
+    Toolchain,
     Constant(String),
 }
 

@@ -91,6 +91,16 @@ fn changing_the_ceilings_digest_forces_a_new_key() {
 }
 
 #[test]
+fn changing_the_source_tree_digest_forces_a_new_key() {
+    assert_input_forces_a_new_key(Input::SourceTree);
+}
+
+#[test]
+fn changing_the_toolchain_report_forces_a_new_key() {
+    assert_input_forces_a_new_key(Input::Toolchain);
+}
+
+#[test]
 fn changing_a_resolved_constant_forces_a_new_key() {
     assert_input_forces_a_new_key(Input::Constant("VSESSION_SOAK_MODE=chained".to_owned()));
 }

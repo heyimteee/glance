@@ -38,6 +38,27 @@ sample plus HID idle readings at start and end; visible stages get the full Disc
 camera, screen-lock and user-input check. A visible stage refuses a running hidden watcher; a
 hidden stage refuses a missing one.
 
+## Controlled stage environment
+
+A stage inherits nothing from the parent shell unless it is allowlisted or the stage declares
+it. The allowlist is `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `LANG`/`LC_*`,
+`DEVELOPER_DIR`, `CARGO_HOME`, `RUSTUP_HOME`, `CARGO_TARGET_DIR` and `CARGO_BUILD_JOBS`.
+`SSH_AUTH_SOCK` is not passed: nothing in the gate uses SSH. `GLANCE_*`, `VSESSION_*`, `RUNE_*`
+and `DYLD_*` reach a stage only when that stage's command declares them.
+
+Host overrides are read by `Host` and declared by the stages that need them: a script stage
+declares `VSESSION_FIXED`, a scenario stage passes `--app` and the role's override, so the
+resolved app is a key input, not ambient magic. Parent `GLANCE_*`/`VSESSION_*` names a stage was
+denied are listed once in the report (`dropped environment: ...`) and in the journal's
+`run_finished` record.
+
+Allowlisted values that can change a result are key inputs: `PATH` (which `python3`, `git`,
+`shasum`, `xcrun` run), `HOME` (the virtual-session cache path the scripts check), `LANG`/`LC_*`
+(locale-sensitive output), and `DEVELOPER_DIR`, `CARGO_HOME`, `RUSTUP_HOME`,
+`CARGO_TARGET_DIR` (which toolchain and build artifacts a script uses). `USER`, `LOGNAME`,
+`SHELL`, `TMPDIR` and `CARGO_BUILD_JOBS` are passed but not keyed: they change identity, a temp
+location or build parallelism, not the pass/fail a stage observes.
+
 ## Stored verdicts
 
 A pass is stored under a pure key: the stage definition plus every resolved input. Path inputs
@@ -46,8 +67,19 @@ scripts); the literal checkout path is replaced by the declared input name befor
 second checkout with identical bytes keys the same. The key also carries the macOS build, the
 hardware model, the display profile, the Harness Protocol version, the content digest of
 `release.toml`, the gate runner's own executable (its judge logic is an input), scenario
-arguments and the declared environment. An input that cannot be read means no key: the stage
-runs and is reported as not storable.
+arguments, the declared environment, the keyed allowlisted environment values, and — for the
+scripts that build or drive their own tools — one over-inclusive source-tree digest plus a
+toolchain report. An input that cannot be read means no key: the stage runs and is reported as
+not storable.
+
+The source-tree input is `git ls-files --cached --others --exclude-standard`: path and content
+of every tracked and untracked non-ignored file, so an uncommitted edit or a new file forces a
+run and an ignored build artifact does not. The toolchain input is the version report of
+`rustc -Vv`, `cargo -V`, `swiftc --version`, `xcodebuild -version`,
+`xcrun --sdk macosx --show-sdk-version` and `python3 --version`; a missing tool records as
+absent, so its disappearance also changes the key. Both are cached once per run; on this
+checkout (521 files, about 9.7 MB) the tree digest took **17.5 ms** in an unoptimised test build
+(2026-12-08; 20.5 ms on an earlier run).
 
 ```text
 key = BLAKE3("glance-gate.verdict/v1", canonical(stage), ordered(resolved input fingerprints))
@@ -75,25 +107,31 @@ Release refuses stored passes until the user approves them (#174). `--fresh` re-
 and refreshes what it proves. `StoredVerdicts` is the lookup seam: `VerdictStore` implements the
 cross-run store, and #161 implements the same trait from a journal's `stage_finished.key` fields.
 
+Storable now:
+
+- All scenario stages, including canaries.
+- `hidden.consistency`, `script.settings-seam`, `script.settings-clipping`,
+  `script.settings-matrix` and `soak.chained-10`. Each declares the whole source tree, the
+  toolchain, the fixed app, `vsessionctl` and `vpointer.dylib`; the scripts that build their own
+  app or binary from the tree (`bundle-macos.sh`, `cargo test -p glance-macos`) are covered by
+  the tree and toolchain inputs. Anything they read outside the tree is its own input: the fixed
+  app path, the prebuilt tools, the toolchain. The scripts do not read a Canary.
+- A stored soak verdict means exactly "these ten chained runs passed for these inputs". It adds
+  no runs and no confidence; it is not a substitute for the nightly repeats.
+
 Not storable, with the reason on the stage:
 
-- `hidden.consistency`, `script.settings-seam`, `script.settings-clipping`,
-  `script.settings-matrix`: they build their own harness app or binary from the source tree and
-  run Python helpers; the full input closure is not enumerated.
-- `soak.chained-10`: it sources `evidence-archive.sh` (and its Python helper) and drives
-  `vsessionctl` and `vsession-scenario`.
 - `probe.focus.end`: it observes the live front app and cursor, not an app artifact.
-- `release-gate.hidden-memory`: it drives the whole release-gate script.
+- `release-gate.hidden-memory`: it drives the whole release-gate script and is deferred.
 
-Scenario stages, including canaries, are storable. A canary that runs only a canary build does
-not put the product app in its key; a negative control that runs the product app
-(`shelf-hotkey` leak/off, REG-157) keeps it.
+A canary that runs only a canary build does not put the product app in its key; a negative
+control that runs the product app (`shelf-hotkey` leak/off, REG-157) keeps it.
 
 ### Reproducibility (Linux, 2026-12-08)
 
 Two clean `--release` builds of `glance-gate` from two different checkout directories, separate
 targets, rustc 1.100.0, produced the same SHA-256
-`3ed606dae86594b8f549bac461d88e4dc65e2d39f0d5c02284b89dff448a64e1`; a third clean build in the
+`eaaeb88d878ac1b2db53987eb602af05b687d15767c774b4a46269826bdb2021`; a third clean build in the
 first directory matched too, and the binary contains neither checkout path. This proves the
 release profile (thin LTO, one codegen unit, stripped) is path-reproducible for this crate on
 Linux. It does not prove the macOS `glance-app` binary or bundle is reproducible: there is no Mac

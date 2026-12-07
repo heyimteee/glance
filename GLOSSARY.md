@@ -535,8 +535,10 @@ open. A stage is not a phase, and not the core's `Step`.
 ### Stored Verdict
 
 A pass a Gate stage earned earlier, reused only when the stage definition and every resolved
-input are identical. Inputs are content digests (app bundle, tools, scripts), never mtimes or
-checkout paths; only passes are stored, and a later failure for the same key deletes the pass.
+input are identical. File inputs are content digests (app bundle, tools, scripts, source tree);
+host facts and keyed allowlisted environment values are recorded as facts. Never mtimes or
+ambient checkout paths; only passes are stored, and a later failure for the same key deletes
+the pass.
 
 - **Code:** `crates/glance-gate/src/stored.rs`; the journal's `stage_finished.key`;
   `--stored-verdicts` and `--fresh` on `glance-gate run`.

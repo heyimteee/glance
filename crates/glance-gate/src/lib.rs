@@ -7,6 +7,7 @@
 pub mod catalog;
 pub mod clock;
 pub mod digest;
+pub mod environment;
 pub mod executor;
 pub mod guard;
 pub mod journal;

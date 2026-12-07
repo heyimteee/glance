@@ -67,6 +67,8 @@ pub struct Report {
     pub stages: Vec<StageResult>,
     /// Corrupt or old-schema store entries encountered during this run. Reported, never used.
     pub ignored: Vec<IgnoredEntry>,
+    /// Parent `GLANCE_*`/`VSESSION_*` names no stage was allowed to inherit.
+    pub dropped_env: Vec<String>,
     pub elapsed_ms: u64,
 }
 
@@ -122,6 +124,7 @@ impl Report {
             preflight: Vec::new(),
             stages: Vec::new(),
             ignored: Vec::new(),
+            dropped_env: Vec::new(),
             elapsed_ms: 0,
         }
     }
@@ -300,7 +303,8 @@ pub fn run_with(
             Priority::Normal
         };
 
-        let inputs = match executor.resolve(&stage.inputs) {
+        let command = stage_command(stage).clone();
+        let inputs = match executor.resolve(&stage.inputs, &command.env) {
             Ok(inputs) => inputs,
             Err(error) => {
                 result.status = StageOutcome::Fail {
@@ -363,7 +367,6 @@ pub fn run_with(
             }
         }
 
-        let command = stage_command(stage).clone();
         let handle = match executor.start(&command, priority) {
             Ok(handle) => handle,
             Err(error) if stage.optional && error.missing_program => {
@@ -846,6 +849,7 @@ fn finish_report(
         );
     }
     report.elapsed_ms = clock.now_ms().saturating_sub(started_at);
+    report.dropped_env = executor.dropped_environment();
     let verdict = report.verdict.clone();
     report.exit_code = verdict.exit_code();
     if let Err(error) = journal.record(JournalEvent::RunFinished {
@@ -854,6 +858,7 @@ fn finish_report(
         verdict,
         exit_code: report.exit_code,
         duration_ms: report.elapsed_ms,
+        dropped_env: report.dropped_env.clone(),
         time_ms: clock.now_ms(),
     }) {
         report.verdict = keep_unless_pass(&report.verdict, journal_failure(&error));

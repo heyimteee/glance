@@ -368,6 +368,45 @@ fn an_unreadable_input_means_no_key_and_runs_the_stage() {
 }
 
 #[test]
+fn dropped_environment_names_are_reported_once() {
+    let stage = simple_stage();
+    let mut store = MemoryStore::default();
+    let mut executor = FakeExecutor {
+        dropped_env: vec!["GLANCE_SECRET".to_owned(), "VSESSION_FIXED".to_owned()],
+        ..FakeExecutor::default()
+    }
+    .with_execution(FakeExecution::pass(""));
+    let mut journal = RecordingJournal::default();
+
+    let plan = one_stage_plan(stage);
+    let report = run_with(
+        &plan,
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut journal,
+        RunOptions {
+            stored: Some(&mut store),
+            policy: StoredPolicy::On,
+        },
+    );
+
+    assert_eq!(
+        report.dropped_env,
+        vec!["GLANCE_SECRET".to_owned(), "VSESSION_FIXED".to_owned()]
+    );
+    let dropped = journal
+        .events
+        .iter()
+        .find_map(|event| match event {
+            JournalEvent::RunFinished { dropped_env, .. } => Some(dropped_env.clone()),
+            _ => None,
+        })
+        .expect("run finished");
+    assert_eq!(dropped, report.dropped_env);
+}
+
+#[test]
 fn a_corrupt_entry_is_reported_in_the_journal() {
     let stage = simple_stage();
     let mut store = MemoryStore {
@@ -401,6 +440,38 @@ fn a_corrupt_entry_is_reported_in_the_journal() {
     )));
 }
 
+fn fixture_input(
+    input: &Input,
+    host: &glance_gate::plan::Host,
+    app_content: &str,
+) -> ResolvedInput {
+    match input {
+        Input::App(role) => ResolvedInput::content(
+            format!("app.{}", role.as_str()),
+            Some(host.app(*role)),
+            app_content,
+        ),
+        Input::HostOs => ResolvedInput::fact("host.os", "macos"),
+        Input::MacosBuild => ResolvedInput::fact("host.macos_build", "15.2"),
+        Input::Display => ResolvedInput::fact("host.display", "Built-in Retina"),
+        Input::Hardware => ResolvedInput::fact("host.hardware", "Mac16,1"),
+        Input::HarnessProtocol => ResolvedInput::fact("harness.protocol", "4"),
+        Input::Ceilings => ResolvedInput::fact("ceilings", "ceilings"),
+        Input::SourceTree => ResolvedInput::content("source.tree", None, "tree-content"),
+        Input::Toolchain => ResolvedInput::fact("toolchain", "toolchain-content"),
+        Input::Tool(tool) => {
+            ResolvedInput::content(format!("tool.{}", tool.as_str()), None, "tool-content")
+        }
+        Input::Scenario(name) => ResolvedInput::fact(format!("scenario.{name}"), name),
+        Input::Script(name) => ResolvedInput::content(
+            format!("script.{name}"),
+            Some(host.root.join(name).to_string_lossy().into_owned()),
+            "script-content",
+        ),
+        Input::Constant(value) => ResolvedInput::fact("constant", value),
+    }
+}
+
 #[test]
 fn a_canary_key_has_no_product_app_and_a_negative_control_keeps_it() {
     use glance_gate::catalog::hidden_gate;
@@ -421,29 +492,7 @@ fn a_canary_key_has_no_product_app_and_a_negative_control_keeps_it() {
     let canary_inputs: Vec<_> = canary
         .inputs
         .iter()
-        .map(|input| match input {
-            Input::App(role) => ResolvedInput::content(
-                format!("app.{}", role.as_str()),
-                Some(host.app(*role)),
-                "canary-content",
-            ),
-            Input::HostOs => ResolvedInput::fact("host.os", "macos"),
-            Input::MacosBuild => ResolvedInput::fact("host.macos_build", "15.2"),
-            Input::Display => ResolvedInput::fact("host.display", "Built-in Retina"),
-            Input::Hardware => ResolvedInput::fact("host.hardware", "Mac16,1"),
-            Input::HarnessProtocol => ResolvedInput::fact("harness.protocol", "4"),
-            Input::Ceilings => ResolvedInput::fact("ceilings", "ceilings"),
-            Input::Tool(tool) => {
-                ResolvedInput::content(format!("tool.{}", tool.as_str()), None, "tool-content")
-            }
-            Input::Scenario(name) => ResolvedInput::fact(format!("scenario.{name}"), name),
-            Input::Script(name) => ResolvedInput::content(
-                format!("script.{name}"),
-                Some(host.root.join(name).to_string_lossy().into_owned()),
-                "script-content",
-            ),
-            Input::Constant(value) => ResolvedInput::fact("constant", value),
-        })
+        .map(|input| fixture_input(input, &host, "canary-content"))
         .collect();
     assert!(
         !canary
@@ -457,29 +506,7 @@ fn a_canary_key_has_no_product_app_and_a_negative_control_keeps_it() {
     let negative_inputs: Vec<_> = negative
         .inputs
         .iter()
-        .map(|input| match input {
-            Input::App(role) => ResolvedInput::content(
-                format!("app.{}", role.as_str()),
-                Some(host.app(*role)),
-                "product-content",
-            ),
-            Input::HostOs => ResolvedInput::fact("host.os", "macos"),
-            Input::MacosBuild => ResolvedInput::fact("host.macos_build", "15.2"),
-            Input::Display => ResolvedInput::fact("host.display", "Built-in Retina"),
-            Input::Hardware => ResolvedInput::fact("host.hardware", "Mac16,1"),
-            Input::HarnessProtocol => ResolvedInput::fact("harness.protocol", "4"),
-            Input::Ceilings => ResolvedInput::fact("ceilings", "ceilings"),
-            Input::Tool(tool) => {
-                ResolvedInput::content(format!("tool.{}", tool.as_str()), None, "tool-content")
-            }
-            Input::Scenario(name) => ResolvedInput::fact(format!("scenario.{name}"), name),
-            Input::Script(name) => ResolvedInput::content(
-                format!("script.{name}"),
-                Some(host.root.join(name).to_string_lossy().into_owned()),
-                "script-content",
-            ),
-            Input::Constant(value) => ResolvedInput::fact("constant", value),
-        })
+        .map(|input| fixture_input(input, &host, "product-content"))
         .collect();
     assert!(
         negative

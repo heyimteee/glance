@@ -1,6 +1,7 @@
 //! The executor seam. Everything that touches a process, a file or a real device sits behind
 //! this trait; tests use a fake and Linux never needs macOS for planner/runner tests.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -135,8 +136,13 @@ pub trait Executor {
 
     /// Resolve the declared inputs to content fingerprints. A path input also returns the literal
     /// path as a reference so the key can canonicalise it; an unreadable input returns no
-    /// fingerprint and the stage runs without a stored verdict.
-    fn resolve(&mut self, inputs: &[Input]) -> Result<Vec<ResolvedInput>, ExecutorError>;
+    /// fingerprint and the stage runs without a stored verdict. `declared_env` is the stage's
+    /// own environment, which wins over the allowlisted parent environment.
+    fn resolve(
+        &mut self,
+        inputs: &[Input],
+        declared_env: &BTreeMap<String, String>,
+    ) -> Result<Vec<ResolvedInput>, ExecutorError>;
 
     /// Start a stage process. `priority` is the runner's call, not the stage's.
     fn start(
@@ -166,5 +172,11 @@ pub trait Executor {
     /// A pending SIGINT/SIGTERM/SIGHUP, if the adapter installed handlers.
     fn interrupted(&mut self) -> Option<Interrupt> {
         None
+    }
+
+    /// Parent `GLANCE_*`/`VSESSION_*` names the executor denied to stages, sorted. Reported once
+    /// in the run report and journal. Adapters that do not manage environments return none.
+    fn dropped_environment(&mut self) -> Vec<String> {
+        Vec::new()
     }
 }

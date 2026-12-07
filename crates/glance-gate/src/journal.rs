@@ -136,6 +136,9 @@ pub enum JournalEvent {
         verdict: Verdict,
         exit_code: i32,
         duration_ms: u64,
+        /// Parent `GLANCE_*`/`VSESSION_*` names denied to every stage, reported once.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        dropped_env: Vec<String>,
         time_ms: u64,
     },
 }

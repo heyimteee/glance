@@ -165,6 +165,7 @@ pub struct FakeExecutor {
     pub interrupt_once: Option<Interrupt>,
     pub interrupt_after_calls: usize,
     pub interrupt_calls: usize,
+    pub dropped_env: Vec<String>,
 }
 
 impl Default for FakeExecutor {
@@ -186,6 +187,7 @@ impl Default for FakeExecutor {
             interrupt_once: None,
             interrupt_after_calls: 0,
             interrupt_calls: 0,
+            dropped_env: Vec::new(),
         }
     }
 }
@@ -211,7 +213,11 @@ impl Executor for FakeExecutor {
             .unwrap_or_else(|| PreflightResult::ok("fixture")))
     }
 
-    fn resolve(&mut self, _inputs: &[Input]) -> Result<Vec<ResolvedInput>, ExecutorError> {
+    fn resolve(
+        &mut self,
+        _inputs: &[Input],
+        _declared_env: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Vec<ResolvedInput>, ExecutorError> {
         Ok(self.resolved.clone())
     }
 
@@ -288,6 +294,10 @@ impl Executor for FakeExecutor {
     fn session_stop(&mut self, command: &CommandSpec) -> Result<(), ExecutorError> {
         self.session_stop_calls.push(command.clone());
         Ok(())
+    }
+
+    fn dropped_environment(&mut self) -> Vec<String> {
+        self.dropped_env.clone()
     }
 
     fn interrupted(&mut self) -> Option<Interrupt> {

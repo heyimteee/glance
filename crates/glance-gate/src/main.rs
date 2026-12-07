@@ -372,6 +372,12 @@ fn print_report(report: &Report, journal_path: &std::path::Path) {
     if let Verdict::Fail { ref reason, .. } | Verdict::Environment { ref reason } = report.verdict {
         println!("reason: {reason}");
     }
+    if !report.dropped_env.is_empty() {
+        println!(
+            "dropped environment: {} (not declared by any stage)",
+            report.dropped_env.join(", ")
+        );
+    }
     println!("preflight:");
     for outcome in &report.preflight {
         println!(
