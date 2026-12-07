@@ -623,10 +623,12 @@ away ceremony.
 ### Settled
 
 A memory sample taken on the late plateau: at least 14 s after the last activity, with two
-readings within 1 MB. Settled is a measurement property, not a phase or an animation state.
+readings within 1 MB and no notch frame presented between the early reading and the plateau.
+Settled is a measurement property, not a phase or an animation state.
 
-- **Code:** `settled_footprint_bytes` in `SettingsSession`,
-  `crates/glance-core/src/settings.rs`; sampling in `scripts/verify-release-gate.sh`.
+- **Code:** `StageSettlement`/`SettleSample` in `crates/glance-core/src/telemetry.rs`,
+  `settled_footprint_bytes` in `SettingsSession`, `crates/glance-core/src/settings.rs`;
+  sampling in `scripts/verify-release-gate.sh`.
 - **Avoid:** stable, idle (idle is CPU; Deep Dormant is the idle phase), done.
 
 ### Peak

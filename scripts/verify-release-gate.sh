@@ -6,10 +6,12 @@ set -euo pipefail
 # churn release gate against the real bundled `dist/Glance.app/Contents/MacOS/Glance`.
 # Cross-checks `procwatch::snapshot()` against macOS `/usr/bin/footprint --pid <pid>`.
 # Settings, compact and expanded are measured on the settled late plateau (>= 14 s, two readings
-# within 1 MB), because their first-paint Glance-owned graphics/IOAccelerator pool (up to ~55 MB
-# on Settings, 43-82 MB on compact, 56-58 MB on expanded) releases by 10-14 s. The early 6 s /
-# 9.4 s readings are kept only as `GATE_SETTLE`/`GATE_SETTLE_CATEGORY` diagnostic evidence,
-# never as retention.
+# within 1 MB, and zero notch presents between the early reading and the plateau), because their
+# first-paint Glance-owned graphics/IOAccelerator pool (up to ~55 MB on Settings, 43-82 MB on
+# compact, 56-58 MB on expanded) releases by 10-14 s. The early 6 s / 9.4 s readings are kept only
+# as `GATE_SETTLE`/`GATE_SETTLE_CATEGORY` diagnostic evidence, never as retention. A read-only
+# observer must not present a frame inside the window: that frame is what keeps the pool resident
+# on the visible display (#152, REG-T152-1).
 #
 # #48 modes:
 #   --functional (default)  runs every stage in Background mode and reports all memory
@@ -656,9 +658,11 @@ fi
 echo "GATE_CHURN_FAST_ADVISORY baseline_malloc_small_mb=${FAST_BASE_MALLOC} rest_malloc_small_mb=${FAST_REST_MALLOC} total_delta_mb=${FAST_TOTAL_DELTA} max_cycle_delta_mb=${FAST_MAX_DELTA} within_10s=${FAST_WITHIN_10S:-n/a}"
 
 # The settled-sample contract is part of the gate: a late plateau at >= 14 s with two readings
-# within 1 MB. Checking it before the exit status keeps a transient measurement race visibly
-# distinct from the retention/ceiling failures recorded by GATE_SUMMARY. The category evidence
-# above is printed even when a known post-churn ceiling failure aborts the run (#43).
+# within 1 MB and no notch frame presented between the early and settled readings. Checking it
+# before the exit status keeps a transient measurement race visibly distinct from the
+# retention/ceiling failures recorded by GATE_SUMMARY. The category evidence above is printed
+# even when a known post-churn ceiling failure aborts the run (#43).
+# REG-T152-1: see docs/regressions.md
 SETTLE_CONTRACT_FAILED=0
 for stage in compact_music expanded settings_open settings_open_warm; do
   if [[ "${HIDDEN}" -eq 1 ]]; then
@@ -667,7 +671,7 @@ for stage in compact_music expanded settings_open settings_open_warm; do
   fi
   if ! grep -q "^GATE_SETTLE stage=${stage} .* settled=true" "${LOG_FILE}"; then
     if [[ "${MODE}" == "final" ]]; then
-      echo "  CROSS-CHECK FAILED: ${stage} never reached a settled plateau (>= 14 s, two readings within 1 MB)" >&2
+      echo "  CROSS-CHECK FAILED: ${stage} never reached a settled plateau (>= 14 s, two readings within 1 MB, 0 notch presents)" >&2
       SETTLE_CONTRACT_FAILED=1
     else
       echo "  FUNCTIONAL: ${stage} did not reach a settled plateau; its memory reading is evidence only"
