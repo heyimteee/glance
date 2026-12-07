@@ -89,6 +89,14 @@ It adds no new permissions and keeps the same memory ceilings.
   memory ceilings. (#109)
 - **Rust artifact hygiene.** The weekly prune script now keeps the active release target and the
   pinned Rune checkout, and no longer targets the retired `glance-target-v12-base`. (#110)
+- **The gate no longer disturbs the memory it measures.** The release gate's focus probe used to
+  redraw the notch inside the settled window, so the measurement included a frame still holding
+  GPU memory. It now reads without drawing, and a settled sample is rejected if the notch
+  presents any frame while it is being measured. (#152)
+- **The hidden consistency check compares the settled input state.** It used to compare a log
+  field printed before the notch applied its new clickable region, so two identical runs could
+  disagree on that stale value. It now waits for the notch to settle and compares the real
+  regions and whether the panel accepts the pointer. (#151)
 
 ### Known limits
 
