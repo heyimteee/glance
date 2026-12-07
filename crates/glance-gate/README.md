@@ -11,7 +11,7 @@ Dev-only Gate runner. It does not ship in the product and has no product-crate d
   runner with 1 to 4 lanes; `run` is the one-lane default and behaves exactly as before.
 - Verdicts are `pass`, `fail(product)`, `fail(harness)` or `environment`. Environment is never a
   pass and exits `75`; product exits `1`, harness `2`, a bad plan `64`.
-- The journal is JSON Lines with `schema: 4` on every record. It records each stage's resolved
+- The journal is JSON Lines with `schema: 5` on every record. It records each stage's resolved
   inputs, its stored-verdict key, an optional proving run, evidence digests and the reason a stage
   is not storable, so #161 can resume from the keys already proven in an interrupted run.
 
@@ -410,8 +410,9 @@ by inheriting an undeclared value.
 It uses the interrupted run's shared output directory (recorded in `RunStarted`), requires a new
 valid approval and a new quiet window, and answers lookups through the same `StoredVerdicts`
 trait as the cross-run store — but only from that one journal. A pass counts only when the old
-line was a fresh pass (`recorded`, not itself kept), has a stage key, and its evidence files
-still have the recorded digest. Warn, skipped, failed and environment results never count. A
+line was a fresh pass (`keepable`, set for any pass this run proved with a key and readable
+evidence, whatever the store policy; `recorded` only says the cross-run store has it), was not
+itself kept, has a stage key, and its evidence files still have the recorded digest. Warn, skipped, failed and environment results never count. A
 truncated line is reported and ignored. Live-state stages (quiet, focus, focusprobe, front and
 current checks) are marked unstorable and always run, so the start and end focus samples come
 from the same attempt. The report prints each kept stage with the run that proved it. The

@@ -6,6 +6,7 @@ mod support;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use glance_gate::away::{AwayRun, run_away, run_away_with};
 use glance_gate::journal::FileJournal;
 use glance_gate::plan::{AwayApproval, HostOs, Mode, Request, StageTable, plan};
 use glance_gate::resume::JournalResume;
@@ -46,6 +47,75 @@ fn away_plan(stages: Vec<glance_gate::stage::Stage>) -> glance_gate::plan::Plan 
         &host(HostOs::MacOs),
     )
     .expect("away plan")
+}
+
+#[test]
+fn the_away_commands_default_run_leaves_a_pass_resume_can_keep() {
+    // The away command with no --stored-verdicts/--fresh is the normal first run: store policy
+    // Off. That run still proves the stage, so its journal line must be usable by --resume.
+    let mut first_stage = stage("first", Tier::Visible, Phase::Normal, 5, 100);
+    first_stage.evidence = vec!["out.bin".to_owned()];
+    let first_plan = away_plan(vec![first_stage]);
+    let journal_path = temp_journal("away-default");
+    let mut journal = FileJournal::create(&journal_path).expect("journal");
+    let mut first_executor = FakeExecutor::default()
+        .with_execution(FakeExecution::pass(""))
+        .with_evidence("out.bin", "blake3:first");
+    let mut user = FakeUserGlance::not_running();
+    let approval = AwayApproval::new_at("user said away", 1_766_000_000_000).expect("approval");
+    let first = run_away(
+        AwayRun {
+            plan: &first_plan,
+            approval: &approval,
+            switches: Vec::new(),
+            estimate_ms: 0,
+            now_ms: 1_766_000_000_000,
+        },
+        &mut first_executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut journal,
+        &mut user,
+    );
+    assert_eq!(first.report.verdict, Verdict::pass());
+    assert!(
+        !first.report.stages[0].recorded,
+        "the default policy writes no cross-run store entry"
+    );
+
+    let mut resume = JournalResume::read(&journal_path).expect("resume journal");
+    let mut second_journal =
+        FileJournal::create(&temp_journal("away-default-second")).expect("second journal");
+    let mut second_executor = FakeExecutor::default().with_evidence("out.bin", "blake3:first");
+    let second = run_away_with(
+        AwayRun {
+            plan: &first_plan,
+            approval: &approval,
+            switches: Vec::new(),
+            estimate_ms: 0,
+            now_ms: 1_766_000_000_000,
+        },
+        &mut second_executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut second_journal,
+        &mut FakeUserGlance::not_running(),
+        RunOptions {
+            stored: Some(&mut resume),
+            policy: StoredPolicy::On,
+        },
+    );
+    assert_eq!(second.report.verdict, Verdict::pass());
+    assert!(
+        second.report.stages[0].stored.is_some(),
+        "the default run's fresh pass must be keepable from its journal"
+    );
+    assert_eq!(
+        second_executor.start_priority.len(),
+        0,
+        "a kept stage starts no process"
+    );
+    drop(std::fs::remove_file(&journal_path));
 }
 
 #[test]

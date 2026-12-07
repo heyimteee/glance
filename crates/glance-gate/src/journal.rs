@@ -18,8 +18,9 @@ use crate::verdict::{StageOutcome, Verdict};
 /// The journal schema. A reader refuses a version it does not know. Schema 2 adds the stored
 /// verdict key, the proving run, the ignored-entry record and evidence digests; schema 3 adds
 /// the away approval, out directory, notes and evidence required by resume; schema 4 adds the
-/// `not_finished` stage outcome a stopped lane records.
-pub const JOURNAL_SCHEMA_VERSION: u32 = 4;
+/// `not_finished` stage outcome a stopped lane records; schema 5 separates `keepable` (this run
+/// proved a fresh pass this journal can resume) from `recorded` (the cross-run store has it).
+pub const JOURNAL_SCHEMA_VERSION: u32 = 5;
 
 /// One typed scenario check, copied from the typed scenario output rather than a log line.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -111,9 +112,13 @@ pub enum JournalEvent {
         /// Present only when the verdict was read from the store; names the run that proved it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stored: Option<StoredProof>,
-        /// True when this run proved the stage and wrote its stored pass.
+        /// True when this run wrote the stored pass (policy On, Fresh or Release).
         #[serde(default)]
         recorded: bool,
+        /// True when this run proved a fresh keyed pass with readable evidence, whatever the
+        /// store policy. Resume keeps only these.
+        #[serde(default)]
+        keepable: bool,
         /// Why this stage has no stored verdict.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unstorable: Option<String>,

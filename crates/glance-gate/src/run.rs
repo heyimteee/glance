@@ -49,8 +49,12 @@ pub struct StageResult {
     pub key: Option<String>,
     /// Set when this result came from the store rather than a process this run started.
     pub stored: Option<StoredProof>,
-    /// This run proved the stage and wrote (or refreshed) its stored pass.
+    /// This run proved the stage and wrote (or refreshed) its stored pass. A store policy of
+    /// Off leaves this false even when the pass is keepable from the journal.
     pub recorded: bool,
+    /// This run proved a fresh, keyed pass with readable evidence. Resume may keep it from this
+    /// journal whatever the cross-run store policy was.
+    pub keepable: bool,
     /// Why no stored verdict covers this stage. Always present when `key` is `None`.
     pub unstorable: Option<String>,
     /// Evidence files produced by this stage, with the content digest recorded at finish.
@@ -501,6 +505,7 @@ fn empty_result(planned: &PlannedStage) -> StageResult {
         key: None,
         stored: None,
         recorded: false,
+        keepable: false,
         unstorable: None,
         evidence: Vec::new(),
         checks: Vec::new(),
@@ -975,6 +980,7 @@ fn finish_stage(
         match executor.evidence(&stage.evidence) {
             Ok(evidence) => {
                 active.result.evidence = evidence;
+                active.result.keepable = true;
                 let evidence = active.result.evidence.clone();
                 record_pass(
                     options,
@@ -1797,6 +1803,7 @@ fn record_stage(
         key: result.key.clone(),
         stored: result.stored.clone(),
         recorded: result.recorded,
+        keepable: result.keepable,
         unstorable: result.unstorable.clone(),
         evidence: result.evidence.clone(),
         outcome: result.status.clone(),
