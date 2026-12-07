@@ -4,7 +4,9 @@
 mod support;
 
 use glance_gate::catalog::hidden_gate;
-use glance_gate::executor::{ExitStatus, Interrupt, Priority};
+use std::collections::BTreeMap;
+
+use glance_gate::executor::{Executor, ExitStatus, Interrupt, Priority};
 use glance_gate::guard::{GuardSnapshot, WatcherHealth};
 use glance_gate::journal::{Journal, JournalError, JournalEvent};
 use glance_gate::nightly::{
@@ -14,6 +16,7 @@ use glance_gate::nightly::{
 use glance_gate::plan::{HostOs, StageTable};
 use glance_gate::preflight::{PreflightCheck, PreflightFailure, PreflightSpec};
 use glance_gate::stage::{Action, Phase, Stage, StageGroup, Tier};
+use glance_gate::stored::ResolvedInput;
 use glance_gate::verdict::{EXIT_ENVIRONMENT, EXIT_PRODUCT, FailureClass};
 
 use support::{FakeExecution, FakeExecutor, ScriptedGuard, VirtualClock, healthy, host, stage};
@@ -86,6 +89,101 @@ struct NoEvidence;
 impl EvidenceSink for NoEvidence {
     fn write(&mut self, _name: &str, _text: &str) -> Result<String, String> {
         Ok("memory:ignored".to_owned())
+    }
+}
+
+/// A fake executor that changes one app fingerprint after a resolve-call count, so a build
+/// change can land during a stage or between two stages.
+struct ChangingExecutor<'a> {
+    inner: &'a mut FakeExecutor,
+    calls: usize,
+    change_at: usize,
+    retire_calls: Vec<bool>,
+}
+
+impl Executor for ChangingExecutor<'_> {
+    fn preflight(
+        &mut self,
+        check: &PreflightCheck,
+    ) -> Result<glance_gate::preflight::PreflightResult, glance_gate::executor::ExecutorError> {
+        self.inner.preflight(check)
+    }
+
+    fn resolve(
+        &mut self,
+        inputs: &[glance_gate::stage::Input],
+        declared_env: &BTreeMap<String, String>,
+    ) -> Result<Vec<ResolvedInput>, glance_gate::executor::ExecutorError> {
+        self.calls += 1;
+        if self.calls >= self.change_at {
+            return Ok(vec![
+                ResolvedInput::fact("app.fixed", "build-new"),
+                ResolvedInput::fact("tool.vsession-scenario", "tool-old"),
+            ]);
+        }
+        self.inner.resolve(inputs, declared_env)
+    }
+
+    fn forget_inputs(&mut self) {
+        self.inner.forget_inputs();
+    }
+
+    fn start(
+        &mut self,
+        command: &glance_gate::stage::CommandSpec,
+        priority: Priority,
+    ) -> Result<glance_gate::executor::ProcessHandle, glance_gate::executor::ExecutorError> {
+        self.inner.start(command, priority)
+    }
+
+    fn poll(
+        &mut self,
+        handle: &glance_gate::executor::ProcessHandle,
+    ) -> Result<glance_gate::executor::Poll, glance_gate::executor::ExecutorError> {
+        self.inner.poll(handle)
+    }
+
+    fn output(
+        &mut self,
+        handle: &glance_gate::executor::ProcessHandle,
+    ) -> Result<String, glance_gate::executor::ExecutorError> {
+        self.inner.output(handle)
+    }
+
+    fn stop(
+        &mut self,
+        handle: &glance_gate::executor::ProcessHandle,
+        mode: glance_gate::executor::StopMode,
+    ) -> Result<(), glance_gate::executor::ExecutorError> {
+        self.inner.stop(handle, mode)
+    }
+
+    fn cleanup_all(&mut self) -> Result<(), glance_gate::executor::ExecutorError> {
+        self.inner.cleanup_all()
+    }
+
+    fn session_stop(
+        &mut self,
+        command: &glance_gate::stage::CommandSpec,
+    ) -> Result<(), glance_gate::executor::ExecutorError> {
+        self.inner.session_stop(command)
+    }
+
+    fn interrupted(&mut self) -> Option<Interrupt> {
+        self.inner.interrupted()
+    }
+
+    fn dropped_environment(&mut self) -> Vec<String> {
+        self.inner.dropped_environment()
+    }
+
+    fn retire(
+        &mut self,
+        handle: &glance_gate::executor::ProcessHandle,
+        keep: bool,
+    ) -> Option<String> {
+        self.retire_calls.push(keep);
+        self.inner.retire(handle, keep)
     }
 }
 
@@ -436,6 +534,203 @@ fn replaying_a_round_seed_repeats_that_exact_round() {
 }
 
 #[test]
+fn the_report_names_the_app_and_tools_it_describes() {
+    let plan = hidden_plan(vec![stage("a", Tier::Hidden, Phase::Normal, 5, 100)]);
+    let mut harness = Harness::new(vec![FakeExecution::pass("")]);
+    harness.executor.resolved = vec![
+        ResolvedInput::fact("app.fixed", "app-aaa"),
+        ResolvedInput::fact("tool.vsession-scenario", "tool-bbb"),
+        ResolvedInput::fact("constant.0", "not-a-build-input"),
+    ];
+
+    let report = harness.run(&plan, options(73, 1));
+
+    assert_eq!(
+        report.build.app.get("app.fixed"),
+        Some(&"app-aaa".to_owned())
+    );
+    assert_eq!(
+        report.build.tools.get("tool.vsession-scenario"),
+        Some(&"tool-bbb".to_owned())
+    );
+    assert!(report.build.fingerprint().is_some());
+    assert_eq!(report.runs, 1);
+}
+
+#[test]
+fn a_night_deletes_stage_output_and_keeps_the_bounded_evidence() {
+    let directory =
+        std::env::temp_dir().join(format!("glance-nightly-retire-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&directory));
+    let plan = hidden_plan(vec![stage("a", Tier::Hidden, Phase::Normal, 5, 100)]);
+    let mut inner = FakeExecutor {
+        executions: vec![FakeExecution {
+            output: "boom".to_owned(),
+            exit: ExitStatus::success(7),
+            running_polls: 0,
+        }],
+        ..FakeExecutor::default()
+    };
+    let mut clock = VirtualClock::default();
+    let mut guard = ScriptedGuard::healthy();
+    let mut journal = RecordingNightlyJournal::default();
+    let mut evidence = DirectoryEvidence::new(directory.clone(), 64 * 1024, 64 * 1024);
+    let mut limits = FakeLimits {
+        free_bytes: u64::MAX,
+        ..FakeLimits::default()
+    };
+    let report = {
+        let mut executor = ChangingExecutor {
+            inner: &mut inner,
+            calls: 0,
+            change_at: usize::MAX,
+            retire_calls: Vec::new(),
+        };
+        let report = Nightly::new(
+            &plan,
+            options(89, 1),
+            &mut executor,
+            &mut clock,
+            &mut guard,
+            &mut journal,
+            &mut evidence,
+            &mut limits,
+        )
+        .run();
+        assert_eq!(
+            executor.retire_calls,
+            vec![false],
+            "nightly forces deletion"
+        );
+        report
+    };
+
+    let failed = report
+        .results
+        .iter()
+        .find(|run| run.class().is_some())
+        .expect("failure");
+    let path = failed.evidence.as_deref().expect("evidence path");
+    let text = std::fs::read_to_string(path).expect("evidence file");
+    assert!(
+        text.contains("boom"),
+        "the captured output survived the deletion"
+    );
+    drop(std::fs::remove_dir_all(&directory));
+}
+
+#[test]
+fn a_build_change_during_a_stage_discards_that_result_and_ends_the_night() {
+    let plan = hidden_plan(vec![stage("a", Tier::Hidden, Phase::Normal, 5, 100)]);
+    let mut inner = FakeExecutor {
+        executions: vec![FakeExecution::pass("")],
+        resolved: vec![
+            ResolvedInput::fact("app.fixed", "build-old"),
+            ResolvedInput::fact("tool.vsession-scenario", "tool-old"),
+        ],
+        ..FakeExecutor::default()
+    };
+    let mut clock = VirtualClock::default();
+    let mut guard = ScriptedGuard::healthy();
+    let mut journal = RecordingNightlyJournal::default();
+    let mut evidence = NoEvidence;
+    let mut limits = FakeLimits {
+        free_bytes: u64::MAX,
+        ..FakeLimits::default()
+    };
+    let report = {
+        let mut executor = ChangingExecutor {
+            inner: &mut inner,
+            calls: 0,
+            change_at: 2,
+            retire_calls: Vec::new(),
+        };
+        Nightly::new(
+            &plan,
+            options(79, 1),
+            &mut executor,
+            &mut clock,
+            &mut guard,
+            &mut journal,
+            &mut evidence,
+            &mut limits,
+        )
+        .run()
+    };
+
+    assert_eq!(report.results.len(), 0, "the changed stage does not count");
+    assert_eq!(report.runs, 0);
+    assert!(matches!(
+        report.stopped,
+        Some(StopReason::BuildChanged { .. })
+    ));
+    assert_eq!(report.exit_code(), EXIT_ENVIRONMENT);
+    assert_eq!(
+        report.build.app.get("app.fixed"),
+        Some(&"build-old".to_owned())
+    );
+    assert_eq!(
+        inner.start_priority.len(),
+        1,
+        "the stage ran, then was discarded"
+    );
+}
+
+#[test]
+fn a_build_change_between_stages_discards_the_next_stage() {
+    let plan = hidden_plan(vec![
+        stage("a", Tier::Hidden, Phase::Normal, 5, 100),
+        stage("b", Tier::Hidden, Phase::Normal, 4, 100),
+    ]);
+    let mut inner = FakeExecutor {
+        executions: vec![FakeExecution::pass(""), FakeExecution::pass("")],
+        resolved: vec![
+            ResolvedInput::fact("app.fixed", "build-old"),
+            ResolvedInput::fact("tool.vsession-scenario", "tool-old"),
+        ],
+        ..FakeExecutor::default()
+    };
+    let mut clock = VirtualClock::default();
+    let mut guard = ScriptedGuard::healthy();
+    let mut journal = RecordingNightlyJournal::default();
+    let mut evidence = NoEvidence;
+    let mut limits = FakeLimits {
+        free_bytes: u64::MAX,
+        ..FakeLimits::default()
+    };
+    let report = {
+        let mut executor = ChangingExecutor {
+            inner: &mut inner,
+            calls: 0,
+            change_at: 4,
+            retire_calls: Vec::new(),
+        };
+        Nightly::new(
+            &plan,
+            options(83, 1),
+            &mut executor,
+            &mut clock,
+            &mut guard,
+            &mut journal,
+            &mut evidence,
+            &mut limits,
+        )
+        .run()
+    };
+
+    assert_eq!(report.results.len(), 1, "only the first stage counts");
+    assert_eq!(report.runs, 1);
+    assert!(matches!(
+        report.stopped,
+        Some(StopReason::BuildChanged { .. })
+    ));
+    assert_eq!(
+        report.build.app.get("app.fixed"),
+        Some(&"build-old".to_owned())
+    );
+}
+
+#[test]
 fn a_plan_with_only_visible_work_has_no_night() {
     let table = table(vec![stage("visible", Tier::Visible, Phase::Normal, 3, 100)]);
     assert_eq!(
@@ -643,13 +938,82 @@ fn the_round_limit_completes_normally_and_the_end_time_stops_between_rounds() {
     assert!(report.stopped.is_none());
     assert_eq!(report.exit_code(), 0);
 
+    let mut fast = stage("fast", Tier::Hidden, Phase::Normal, 5, 40);
+    fast.timeout_ms = 100;
+    let plan = hidden_plan(vec![fast]);
     let mut timed = Harness::new(vec![FakeExecution::pass("")]);
     let mut setting = options(23, 10);
-    setting.max_duration_ms = 40;
+    setting.max_duration_ms = 100;
     let report = timed.run(&plan, setting);
     assert_eq!(report.rounds.len(), 1);
     assert!(matches!(report.stopped, Some(StopReason::EndTime)));
     assert_eq!(report.exit_code(), 0);
+}
+
+#[test]
+fn five_recent_use_stops_with_idle_starts_are_diagnosed_as_our_own_idle_clock() {
+    let stages: Vec<Stage> = (0..5)
+        .map(|index| {
+            stage(
+                &format!("idle-{index}"),
+                Tier::Hidden,
+                Phase::Normal,
+                5,
+                100,
+            )
+        })
+        .collect();
+    let plan = hidden_plan(stages);
+    let mut executions = Vec::new();
+    for _ in 0..5 {
+        executions.push(FakeExecution {
+            output: String::new(),
+            exit: ExitStatus::success(0),
+            running_polls: 40,
+        });
+    }
+    let mut harness = Harness::new(executions);
+    let mut samples = Vec::new();
+    for _ in 0..5 {
+        samples.push(idle_mac());
+        samples.push(idle_mac());
+        samples.push(used_mac());
+    }
+    harness.guard = ScriptedGuard::with_samples(samples);
+    let mut options = options(71, 1);
+    options.user_idle_ms = 60_000;
+
+    let report = harness.run(&plan, options);
+
+    assert_eq!(report.runs, 0);
+    assert_eq!(report.environment, 5);
+    assert!(
+        matches!(report.stopped, Some(StopReason::IdleClockReset)),
+        "stopped: {:?}",
+        report.stopped
+    );
+    assert_eq!(report.exit_code(), EXIT_ENVIRONMENT);
+    assert_eq!(harness.executor.start_priority.len(), 5);
+}
+
+#[test]
+fn a_stage_that_cannot_finish_by_the_end_time_is_not_started() {
+    let mut slow = stage("slow", Tier::Hidden, Phase::Normal, 5, 5_000);
+    slow.timeout_ms = 300_000;
+    let plan = hidden_plan(vec![slow]);
+    let mut harness = Harness::new(vec![FakeExecution::pass("")]);
+    let mut setting = options(67, 10);
+    setting.max_duration_ms = 60_000;
+
+    let report = harness.run(&plan, setting);
+
+    assert_eq!(report.runs, 0);
+    assert!(
+        harness.executor.start_priority.is_empty(),
+        "the long stage never starts"
+    );
+    assert!(matches!(report.stopped, Some(StopReason::EndTime)));
+    assert_eq!(report.exit_code(), EXIT_ENVIRONMENT);
 }
 
 #[test]

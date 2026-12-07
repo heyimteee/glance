@@ -20,7 +20,6 @@ use crate::stored::ResolvedInput;
 struct ChildRecord {
     child: Child,
     handle: ProcessHandle,
-    output: PathBuf,
     done: bool,
     finished: Option<ExitStatus>,
 }
@@ -35,6 +34,9 @@ pub struct ProcessExecutor {
     host: Host,
     next_token: u64,
     children: BTreeMap<u64, ChildRecord>,
+    /// The output file of every token this executor started and has not retired. `Drop` removes
+    /// the remaining ones; a kept failure is removed from this map by `retire`.
+    outputs: BTreeMap<u64, PathBuf>,
     stop_grace_ms: u64,
     instance: u64,
     /// Content digests read during this run. Each unique path is hashed once; a huge app bundle
@@ -70,6 +72,7 @@ impl ProcessExecutor {
             host,
             next_token: 1,
             children: BTreeMap::new(),
+            outputs: BTreeMap::new(),
             stop_grace_ms: 10_000,
             instance: next_instance(),
             digests: BTreeMap::new(),
@@ -81,6 +84,11 @@ impl ProcessExecutor {
             source_tree: None,
             toolchains: BTreeMap::new(),
         }
+    }
+
+    /// The captured output file of a handle this executor still owns. `retire` releases it.
+    pub fn output_path(&self, handle: &ProcessHandle) -> Option<&Path> {
+        self.outputs.get(&handle.token).map(PathBuf::as_path)
     }
 
     /// Shorten the TERM grace window for process tests.
@@ -492,20 +500,6 @@ impl Executor for ProcessExecutor {
     ) -> Result<ProcessHandle, ExecutorError> {
         let token = self.next_token;
         self.next_token += 1;
-        let output = std::env::temp_dir().join(format!(
-            "glance-gate-{}-{}-{token}.log",
-            std::process::id(),
-            self.instance
-        ));
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&output)
-            .map_err(|error| ExecutorError::new(format!("create {}: {error}", output.display())))?;
-        let stderr = file
-            .try_clone()
-            .map_err(|error| ExecutorError::new(format!("clone output: {error}")))?;
         let mut process = if priority == Priority::Background {
             let resolved = self.resolve_program(&command.program)?;
             let mut nice = Command::new("/usr/bin/nice");
@@ -527,6 +521,20 @@ impl Executor for ProcessExecutor {
         } else {
             self.stage_command(command)?
         };
+        let output = std::env::temp_dir().join(format!(
+            "glance-gate-{}-{}-{token}.log",
+            std::process::id(),
+            self.instance
+        ));
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&output)
+            .map_err(|error| ExecutorError::new(format!("create {}: {error}", output.display())))?;
+        let stderr = file
+            .try_clone()
+            .map_err(|error| ExecutorError::new(format!("clone output: {error}")))?;
         process
             .stdout(Stdio::from(file))
             .stderr(Stdio::from(stderr));
@@ -535,9 +543,17 @@ impl Executor for ProcessExecutor {
             use std::os::unix::process::CommandExt;
             process.process_group(0);
         }
-        let child = process
-            .spawn()
-            .map_err(|error| ExecutorError::new(format!("spawn {}: {error}", command.program)))?;
+        let child = match process.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                drop(std::fs::remove_file(&output));
+                return Err(ExecutorError::new(format!(
+                    "spawn {}: {error}",
+                    command.program
+                )));
+            }
+        };
+        self.outputs.insert(token, output);
         let pid = child.id();
         let handle = ProcessHandle {
             token,
@@ -549,7 +565,6 @@ impl Executor for ProcessExecutor {
             ChildRecord {
                 child,
                 handle,
-                output,
                 done: false,
                 finished: None,
             },
@@ -578,16 +593,16 @@ impl Executor for ProcessExecutor {
     }
 
     fn output(&mut self, handle: &ProcessHandle) -> Result<String, ExecutorError> {
-        let record = self
-            .children
+        // The path survives a stop until `retire`, so a stopped stage's output can still be
+        // captured for evidence before the file is released.
+        let path = self
+            .outputs
             .get(&handle.token)
             .ok_or_else(|| ExecutorError::new("output of an unknown process"))?;
         let mut text = String::new();
-        File::open(&record.output)
+        File::open(path)
             .and_then(|mut file| file.read_to_string(&mut text))
-            .map_err(|error| {
-                ExecutorError::new(format!("read {}: {error}", record.output.display()))
-            })?;
+            .map_err(|error| ExecutorError::new(format!("read {}: {error}", path.display())))?;
         Ok(text)
     }
 
@@ -657,6 +672,14 @@ impl Executor for ProcessExecutor {
         self.dropped.iter().cloned().collect()
     }
 
+    fn retire(&mut self, handle: &ProcessHandle, keep: bool) -> Option<String> {
+        let path = self.outputs.remove(&handle.token)?;
+        if !keep {
+            drop(std::fs::remove_file(&path));
+        }
+        Some(path.display().to_string())
+    }
+
     fn cleanup_all(&mut self) -> Result<(), ExecutorError> {
         let tokens: Vec<u64> = self.children.keys().copied().collect();
         let mut first_error = None;
@@ -720,6 +743,16 @@ fn is_executable(path: &Path) -> bool {
 #[cfg(not(unix))]
 fn is_executable(path: &Path) -> bool {
     path.is_file()
+}
+
+impl Drop for ProcessExecutor {
+    fn drop(&mut self) {
+        // Kept failures were removed from `outputs` by `retire`; everything still here belongs
+        // to an unjudged or interrupted stage and is not left behind.
+        for path in self.outputs.values() {
+            drop(std::fs::remove_file(path));
+        }
+    }
 }
 
 fn status_from(status: std::process::ExitStatus) -> ExitStatus {

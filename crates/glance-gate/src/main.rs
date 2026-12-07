@@ -441,6 +441,9 @@ fn print_report(report: &Report, journal_path: &std::path::Path) {
         if let Some(cleanup) = &stage.cleanup {
             println!("      {cleanup}");
         }
+        if let Some(output) = &stage.output_path {
+            println!("      output: {output}");
+        }
         if let Some(reason) = &stage.unstorable {
             println!("      not stored: {reason}");
         }

@@ -342,7 +342,7 @@ fn nightly_evidence_dir(root: &std::path::Path) -> Result<PathBuf, String> {
     let script = root.join("scripts/evidence_archive.py");
     let output = std::process::Command::new("python3")
         .arg(&script)
-        .args(["new-run", "--tier", "hidden", "--label", "nightly"])
+        .args(["new-run", "--tier", "nightly", "--label", "nightly"])
         .output()
         .map_err(|error| format!("python3 {}: {error}", script.display()))?;
     if !output.status.success() {
@@ -371,6 +371,14 @@ fn print_nightly_report(report: &NightlyReport, journal: &std::path::Path, cli: 
     );
     if let Some(directory) = &report.evidence_dir {
         println!("evidence: {directory}");
+    }
+    match report.build.fingerprint() {
+        Some(fingerprint) => println!(
+            "build: {fingerprint} (app {} key(s), tools {} key(s); full values in the journal)",
+            report.build.app.len(),
+            report.build.tools.len()
+        ),
+        None => println!("build: not observed (the executor resolved no app or tool inputs)"),
     }
     println!(
         "limits: end time {} min, max rounds {}, free disk {} GiB, battery below 20 %; \

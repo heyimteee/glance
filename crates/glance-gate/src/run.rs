@@ -54,6 +54,9 @@ pub struct StageResult {
     pub pid: Option<u32>,
     pub real_input: bool,
     pub cleanup: Option<String>,
+    /// The kept output file for a failed stage, when the executor owns one. Printed in the
+    /// result table so a failure's output stays available to the user.
+    pub output_path: Option<String>,
     pub note: Option<String>,
 }
 
@@ -266,6 +269,7 @@ pub fn run_with(
             pid: None,
             real_input: false,
             cleanup: None,
+            output_path: None,
             note: None,
         };
 
@@ -404,7 +408,7 @@ pub fn run_with(
             };
             report.verdict = failure_from(&result);
             discard_stored(&mut options, key.as_ref(), &mut result.note);
-            cleanup_failed_stage(plan, executor, stage, &mut result);
+            cleanup_failed_stage(plan, executor, stage, &handle, &mut result);
             record_stage(&mut report, journal, clock, &result);
             break;
         }
@@ -485,7 +489,7 @@ pub fn run_with(
             result.status = StageOutcome::Fail { verdict };
             report.verdict = failure_from(&result);
             discard_stored(&mut options, key.as_ref(), &mut result.note);
-            cleanup_failed_stage(plan, executor, stage, &mut result);
+            cleanup_failed_stage(plan, executor, stage, &handle, &mut result);
             record_stage(&mut report, journal, clock, &result);
             break;
         }
@@ -499,7 +503,7 @@ pub fn run_with(
                         };
                         report.verdict = failure_from(&result);
                         discard_stored(&mut options, key.as_ref(), &mut result.note);
-                        cleanup_failed_stage(plan, executor, stage, &mut result);
+                        cleanup_failed_stage(plan, executor, stage, &handle, &mut result);
                         record_stage(&mut report, journal, clock, &result);
                         break;
                     }
@@ -546,10 +550,12 @@ pub fn run_with(
         if !matches!(result.status, StageOutcome::Pass) {
             report.verdict = failure_from(&result);
             discard_stored(&mut options, key.as_ref(), &mut result.note);
-            cleanup_failed_stage(plan, executor, stage, &mut result);
+            cleanup_failed_stage(plan, executor, stage, &handle, &mut result);
             record_stage(&mut report, journal, clock, &result);
             break;
         }
+        // The output file is no longer needed after a pass; a failure keeps it for the user.
+        executor.retire(&handle, false);
         // Files can change while a stage runs. A pass belongs to a key only when the inputs are
         // the same before and after; otherwise neither the store nor a resume may reuse it.
         if let Some(before) = &key {
@@ -577,8 +583,12 @@ fn cleanup_failed_stage(
     plan: &Plan,
     executor: &mut dyn Executor,
     stage: &Stage,
+    handle: &ProcessHandle,
     result: &mut StageResult,
 ) {
+    // A failed stage's log stays for the user who reads the result table. A nightly executor
+    // ignores `keep` and deletes it after capturing the output for its own evidence.
+    result.output_path = executor.retire(handle, true);
     if !stage.starts_session {
         return;
     }

@@ -170,6 +170,11 @@ that recorded seed, including its stage order and tool seeds. Today only
 fixed default and the matching constant input. Every other tool has no seed argument, so for
 those stages the seed covers the order only. The dry run says which stages are seeded.
 
+One night is one build. The first resolved `app.*` and `tool.*` fingerprint of each key is the
+night's baseline; if a key later changes, that stage's result is discarded (its failure evidence
+is not written) and the night stops with the changed key. The journal records the full values and
+the report prints the build fingerprint the counted results belong to.
+
 A night pauses before a stage while Discord, the microphone, the camera or the user is active:
 `HIDIdleTime` below `--user-idle-seconds` (default 120) counts as the Mac being in use. While
 paused it re-checks every 5 s. During a stage it takes the full call/HID sample on the first and
@@ -182,11 +187,13 @@ stage can run safely.
 
 Limits are checked between rounds and before each stage: `--minutes` (end time),
 `--rounds` (maximum rounds), `--min-free-gib` (free disk on the evidence volume) and the battery
-(below 20 % while not on AC). Thermal state is not read: `pmset -g therm` only reports a
-scheduler limit after a warning was recorded, which is not a current reading. A failed disk read
-stops the night rather than pretending the disk is free. SIGINT/SIGTERM/SIGHUP stop the current
-stage, run the same process-group cleanup as the Gate, write a partial report and leave the
-journal flushable.
+(below 20 % while not on AC). A stage is not started unless its own timeout (or a larger known cost)
+fits before the end time, so a night due to end at 06:00 does not start a fifteen-minute stage
+at 05:59. Thermal
+state is not read: `pmset -g therm` only reports a scheduler limit after a warning was recorded,
+which is not a current reading. A failed disk read stops the night rather than pretending the
+disk is free. SIGINT/SIGTERM/SIGHUP stop the current stage, run the same process-group cleanup as
+the Gate, write a partial report and leave the journal flushable.
 
 A product or harness failure does not end the night. Its stage, round seed, class, failed checks,
 exit and bounded output go to the evidence folder and the nightly journal, and the remaining
@@ -197,8 +204,14 @@ are excluded from the run count and the rate.
 The report prints runs, passes, failures by class, every round seed and, per stage and overall,
 the one-sided 95 % exact binomial upper bound (`BetaInv(0.95; failures + 1, runs - failures)`),
 not the rule of three. Evidence is created through `scripts/evidence_archive.py new-run --tier
-hidden --label nightly`, so the existing outside-the-checkout retention applies; failure files
-are capped at 64 KiB each and 32 MiB per night by default.
+nightly --label nightly`. `nightly` is a separate archive tier, so four nights cannot prune the
+hidden gate's newest three runs. Failure files are capped at 64 KiB each and 32 MiB per night by
+default.
+
+The executor owns each stage's output file. Nightly deletes it after judging the stage; the
+failure's captured output is copied into the bounded evidence file first. Outside nightly, a
+failed stage's output file is kept and its path is printed in the result table, while a passed
+stage's file is removed; any file still unretired when the executor drops is removed too.
 
 The leak slope is a pure function, `nightly::leak_slope((cycle, MB) …, warmup)`, with a Student's
 t confidence interval after the warm-up samples. It is not fed yet: the only existing hidden
@@ -209,6 +222,19 @@ point and is in the no-edit list until v1.3.5 is out, so `nightly.leak-slope` is
 deferred entry in the plan and report. It names the exact change: a `--churn-only [--cycles N]`
 entry point, plus a configurable cycle count in the app's fast-churn loop for more than ten.
 A hidden memory measurement never certifies a ceiling (ADR 0006); a slope is trend evidence.
+
+### Mac checks (not run on Linux)
+
+- A real night starts the virtual session, so it needs macOS. The Linux work covers the plan,
+  pause and stop decisions with a fake guard, executor and virtual clock; it does not prove the
+  real Discord, microphone, camera or HID readings.
+- `gate-settings.sh` records that the harness's own synthetic events can reset `HIDIdleTime` on
+  visible runs; hidden behaviour is not known. If five stages in a row are stopped for recent use
+  even though each stage started with an idle time above the limit, the night stops with
+  `our own events may reset the idle clock; check on the Mac` instead of looping. This must be
+  checked on the Mac.
+- The evidence archive path, `df` on the evidence volume, `pmset -g batt`, the clipping seed
+  through the real tool, and the hidden watcher files are fixture-tested only here.
 
 There is no scheduler and no LaunchAgent: only this command. Exit codes follow the Gate:
 `0` all observed stage runs passed, `1` a product failure, `2` a harness failure, `75` the

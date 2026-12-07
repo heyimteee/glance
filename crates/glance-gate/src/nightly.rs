@@ -226,6 +226,68 @@ impl SplitMix64 {
     }
 }
 
+/// The app and tool fingerprints a night's results belong to. The first observation of each key
+/// is the baseline; a different later value ends the night because the run would mix two builds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BuildIdentity {
+    pub app: BTreeMap<String, String>,
+    pub tools: BTreeMap<String, String>,
+}
+
+impl BuildIdentity {
+    /// Observe one stage's resolved inputs. Returns the first changed app or tool key. New keys
+    /// extend the baseline; keys outside `app.*` and `tool.*` are ignored.
+    pub fn observe(&mut self, inputs: &[crate::stage::InputValue]) -> Option<BuildChange> {
+        for input in inputs {
+            let bucket = if input.key.starts_with("app.") {
+                &mut self.app
+            } else if input.key.starts_with("tool.") {
+                &mut self.tools
+            } else {
+                continue;
+            };
+            match bucket.get(&input.key) {
+                Some(previous) if previous != &input.value => {
+                    return Some(BuildChange {
+                        key: input.key.clone(),
+                        before: previous.clone(),
+                        after: input.value.clone(),
+                    });
+                }
+                Some(_) => {}
+                None => {
+                    bucket.insert(input.key.clone(), input.value.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// One short name for the observed build, or `None` when the executor resolved no app or
+    /// tool inputs. The full per-key fingerprints stay in the report and the journal.
+    pub fn fingerprint(&self) -> Option<String> {
+        if self.app.is_empty() && self.tools.is_empty() {
+            return None;
+        }
+        let mut text = String::new();
+        for (key, value) in self.app.iter().chain(self.tools.iter()) {
+            text.push_str(key);
+            text.push('=');
+            text.push_str(value);
+            text.push('\n');
+        }
+        Some(crate::digest::bytes(text.as_bytes()))
+    }
+}
+
+/// The first app or tool fingerprint that differs from the night's baseline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildChange {
+    pub key: String,
+    pub before: String,
+    pub after: String,
+}
+
 /// How a night is bounded. Every limit is data so the runner can be tested in virtual time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NightlyOptions {
@@ -467,10 +529,10 @@ impl LimitsProbe for SystemLimits {
             let output = std::process::Command::new("/usr/bin/pmset")
                 .args(["-g", "batt"])
                 .output();
-            if let Ok(output) = output {
-                if output.status.success() {
-                    return parse_battery(&String::from_utf8_lossy(&output.stdout));
-                }
+            if let Ok(output) = output
+                && output.status.success()
+            {
+                return parse_battery(&String::from_utf8_lossy(&output.stdout));
             }
         }
         BatteryState::Unknown
@@ -529,6 +591,16 @@ pub enum NightlyEvent {
         time_ms: u64,
     },
     Environment {
+        schema: u32,
+        run_id: String,
+        round: u32,
+        seed: u64,
+        stage_id: String,
+        reason: String,
+        time_ms: u64,
+    },
+    /// The stage's result was not counted because the app or a tool changed while it ran.
+    Discarded {
         schema: u32,
         run_id: String,
         round: u32,
@@ -625,6 +697,12 @@ pub enum StopReason {
     },
     HiddenWatcherViolation,
     HiddenWatcherMissing,
+    IdleClockReset,
+    BuildChanged {
+        key: String,
+        before: String,
+        after: String,
+    },
     Guard {
         detail: String,
     },
@@ -662,6 +740,12 @@ impl StopReason {
                 "stopped: the hidden watcher reported a violation".to_owned()
             }
             Self::HiddenWatcherMissing => "stopped: the hidden watcher is not running".to_owned(),
+            Self::IdleClockReset => {
+                "our own events may reset the idle clock; check on the Mac".to_owned()
+            }
+            Self::BuildChanged { key, before, after } => {
+                format!("the build changed during the night: {key} was {before}, now {after}")
+            }
             Self::Guard { detail } => format!("stopped: the guard could not be read ({detail})"),
             Self::Record { detail } => {
                 format!("stopped: the journal could not be written ({detail})")
@@ -700,6 +784,7 @@ pub struct NightlyReport {
     pub skipped: u32,
     pub bounds: Bounds,
     pub stopped: Option<StopReason>,
+    pub build: BuildIdentity,
     pub preflight: Vec<crate::run::PreflightOutcome>,
     pub deferred: Vec<DeferredStage>,
     pub leak: DeferredLeak,
@@ -735,6 +820,8 @@ impl NightlyReport {
                 | StopReason::LowBattery { .. }
                 | StopReason::HiddenWatcherViolation
                 | StopReason::HiddenWatcherMissing
+                | StopReason::IdleClockReset
+                | StopReason::BuildChanged { .. }
                 | StopReason::Guard { .. }
                 | StopReason::Record { .. }
                 | StopReason::LimitsUnreadable { .. }
@@ -759,6 +846,7 @@ pub struct Nightly<'a> {
     evidence: &'a mut dyn EvidenceSink,
     limits: &'a mut dyn LimitsProbe,
     journal_error: Option<String>,
+    build: BuildIdentity,
 }
 
 impl<'a> Nightly<'a> {
@@ -783,6 +871,7 @@ impl<'a> Nightly<'a> {
             evidence,
             limits,
             journal_error: None,
+            build: BuildIdentity::default(),
         }
     }
 
@@ -812,6 +901,7 @@ impl<'a> Nightly<'a> {
                 per_stage: BTreeMap::new(),
             },
             stopped: None,
+            build: BuildIdentity::default(),
             preflight: Vec::new(),
             deferred: self.plan.deferred.clone(),
             leak: self.plan.leak,
@@ -900,6 +990,7 @@ impl<'a> Nightly<'a> {
         night_seed: u64,
     ) -> Option<StopReason> {
         let mut identical_failures: BTreeMap<String, u32> = BTreeMap::new();
+        let mut idle_suspects = 0_u32;
         for round in 0..rounds_total {
             if self.deadline_reached(started) {
                 return Some(StopReason::EndTime);
@@ -950,21 +1041,40 @@ impl<'a> Nightly<'a> {
             };
 
             for stage in stages {
-                if self.deadline_reached(started) {
-                    report.rounds.push(round_report);
+                if self.deadline_reached(started) || !self.stage_fits(started, &stage) {
+                    push_round(&mut report.rounds, round_report);
                     return Some(StopReason::EndTime);
                 }
                 if let Some(interrupt) = self.executor.interrupted() {
-                    report.rounds.push(round_report);
+                    push_round(&mut report.rounds, round_report);
                     return Some(StopReason::Interrupted {
                         signal: interrupt.name().to_owned(),
                     });
                 }
                 if let Some(stop) = self.wait_until_ready(started) {
-                    report.rounds.push(round_report);
+                    push_round(&mut report.rounds, round_report);
                     return Some(stop);
                 }
                 let attempt = self.attempt_stage(stage, round, seed);
+                let start_idle_above_limit = attempt.start_idle_ns.is_some_and(|idle_ns| {
+                    idle_ns >= self.options.user_idle_ms.saturating_mul(1_000_000)
+                });
+                let stopped_for_environment = attempt.run.as_ref().is_some_and(|run| {
+                    matches!(
+                        run.outcome,
+                        StageOutcome::Fail {
+                            verdict: Verdict::Environment { .. }
+                        }
+                    )
+                });
+                if start_idle_above_limit
+                    && stopped_for_environment
+                    && matches!(&attempt.blocked, Some(NightlyBlock::RecentUse { .. }))
+                {
+                    idle_suspects += 1;
+                } else {
+                    idle_suspects = 0;
+                }
                 let mut repeated = None;
                 if let Some(run) = &attempt.run {
                     match &run.outcome {
@@ -1005,8 +1115,9 @@ impl<'a> Nightly<'a> {
                     }
                     report.results.push(run.clone());
                 }
-                if let Some(stop) = attempt.stop.or(repeated) {
-                    report.rounds.push(round_report);
+                let idle_reset = (idle_suspects >= 5).then_some(StopReason::IdleClockReset);
+                if let Some(stop) = attempt.stop.or(repeated).or(idle_reset) {
+                    push_round(&mut report.rounds, round_report);
                     return Some(stop);
                 }
             }
@@ -1017,6 +1128,10 @@ impl<'a> Nightly<'a> {
 
     fn attempt_stage(&mut self, stage: Stage, round: u32, seed: u64) -> Attempt {
         let stage_id = stage.id.clone();
+        let stage_inputs = stage.inputs.clone();
+        let declared_env = match &stage.action {
+            Action::Command { command } | Action::Scenario { command, .. } => command.env.clone(),
+        };
         let run_id = format!(
             "{}/r{round:02}/s{seed:016x}/{stage_id}",
             self.options.run_id
@@ -1072,8 +1187,68 @@ impl<'a> Nightly<'a> {
                 stop: Some(stop.unwrap_or_else(|| StopReason::Record {
                     detail: format!("stage {stage_id} produced no stage record"),
                 })),
+                blocked: guard_flags.blocked,
+                start_idle_ns: guard_flags.start_idle_ns,
             };
         };
+        // One night, one build. The pre-run inputs are the baseline for the first observation;
+        // the post-run resolve catches a rebuild while the stage ran. A stage whose build changed
+        // is not a result at all, so its failure evidence is not written either.
+        if let Some(change) = self.build.observe(&result.inputs) {
+            let discarded_at = self.clock.now_ms();
+            self.record_nightly(NightlyEvent::Discarded {
+                schema: NIGHTLY_SCHEMA_VERSION,
+                run_id: self.options.run_id.clone(),
+                round,
+                seed,
+                stage_id: stage_id.clone(),
+                reason: format!(
+                    "the build changed at the stage start: {} was {}, now {}",
+                    change.key, change.before, change.after
+                ),
+                time_ms: discarded_at,
+            });
+            return Attempt {
+                run: None,
+                stop: Some(stop.unwrap_or(StopReason::BuildChanged {
+                    key: change.key,
+                    before: change.before,
+                    after: change.after,
+                })),
+                blocked: guard_flags.blocked,
+                start_idle_ns: guard_flags.start_idle_ns,
+            };
+        }
+        let after_inputs: Vec<crate::stage::InputValue> =
+            match self.executor.resolve(&stage_inputs, &declared_env) {
+                Ok(inputs) => inputs.iter().map(ResolvedInput::record).collect(),
+                Err(_) => result.inputs.clone(),
+            };
+        if let Some(change) = self.build.observe(&after_inputs) {
+            let discarded_at = self.clock.now_ms();
+            self.record_nightly(NightlyEvent::Discarded {
+                schema: NIGHTLY_SCHEMA_VERSION,
+                run_id: self.options.run_id.clone(),
+                round,
+                seed,
+                stage_id: stage_id.clone(),
+                reason: format!(
+                    "the build changed during the stage: {} was {}, now {}",
+                    change.key, change.before, change.after
+                ),
+                time_ms: discarded_at,
+            });
+            return Attempt {
+                run: None,
+                stop: Some(stop.unwrap_or(StopReason::BuildChanged {
+                    key: change.key,
+                    before: change.before,
+                    after: change.after,
+                })),
+                blocked: guard_flags.blocked,
+                start_idle_ns: guard_flags.start_idle_ns,
+            };
+        }
         let mut outcome = result.status.clone();
         if guard_flags.violation {
             outcome = StageOutcome::Fail {
@@ -1081,12 +1256,13 @@ impl<'a> Nightly<'a> {
                     "the hidden watcher reported a violation during the stage".to_owned(),
                 ),
             };
-        } else if let Some(reason) = &guard_flags.blocked
+        } else if let Some(block) = &guard_flags.blocked
             && matches!(outcome, StageOutcome::Pass)
         {
             outcome = StageOutcome::Fail {
                 verdict: Verdict::environment(format!(
-                    "the stage finished while the Mac was not available: {reason}"
+                    "the stage finished while the Mac was not available: {}",
+                    block.message()
                 )),
             };
         }
@@ -1158,6 +1334,8 @@ impl<'a> Nightly<'a> {
         Attempt {
             run: Some(run),
             stop,
+            blocked: guard_flags.blocked,
+            start_idle_ns: guard_flags.start_idle_ns,
         }
     }
 
@@ -1261,6 +1439,17 @@ impl<'a> Nightly<'a> {
         self.clock.now_ms().saturating_sub(started) >= self.options.max_duration_ms
     }
 
+    /// A stage may only start when its own worst-case timeout still fits before the end time.
+    /// The known cost is smaller than the timeout in the catalog; the timeout is the guarantee
+    /// that a night which should end at 06:00 does.
+    fn stage_fits(&mut self, started: u64, stage: &Stage) -> bool {
+        let elapsed = self.clock.now_ms().saturating_sub(started);
+        // The timeout is the guarantee; the known cost is checked too in case a stage table
+        // ever estimates more time than its timeout.
+        let budget = stage.timeout_ms.max(stage.cost_ms);
+        elapsed.saturating_add(budget) <= self.options.max_duration_ms
+    }
+
     fn record_nightly(&mut self, event: NightlyEvent) {
         if self.journal_error.is_some() {
             return;
@@ -1284,6 +1473,7 @@ impl<'a> Nightly<'a> {
             });
         }
         recount(&mut report);
+        report.build = self.build.clone();
         report.bounds = bounds(&report.results);
         report.evidence_dir = self
             .evidence
@@ -1320,6 +1510,26 @@ impl<'a> Nightly<'a> {
     }
 }
 
+/// Why a hidden stage must stop. The runner needs the kind, not only the sentence: five
+/// consecutive `RecentUse` stops with an already-idle start point at the harness resetting the
+/// clock, not at the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NightlyBlock {
+    Call(String),
+    RealInput,
+    RecentUse { idle_ms: u64 },
+}
+
+impl NightlyBlock {
+    fn message(&self) -> String {
+        match self {
+            Self::Call(detail) => detail.clone(),
+            Self::RealInput => "real input arrived during the night".to_owned(),
+            Self::RecentUse { idle_ms } => format!("the Mac was used {idle_ms} ms ago"),
+        }
+    }
+}
+
 #[derive(Default)]
 struct AttemptFlags {
     interrupted: Option<String>,
@@ -1330,12 +1540,15 @@ struct AttemptFlags {
 struct GuardFlags {
     violation: bool,
     missing: bool,
-    blocked: Option<String>,
+    blocked: Option<NightlyBlock>,
+    start_idle_ns: Option<u64>,
 }
 
 struct Attempt {
     run: Option<StageRun>,
     stop: Option<StopReason>,
+    blocked: Option<NightlyBlock>,
+    start_idle_ns: Option<u64>,
 }
 
 struct JournalAdapter<'a>(&'a mut dyn NightlyJournal);
@@ -1367,13 +1580,15 @@ impl Executor for NightlyExecutor<'_> {
 
     fn resolve(
         &mut self,
-        _inputs: &[crate::stage::Input],
-        _declared_env: &BTreeMap<String, String>,
+        inputs: &[crate::stage::Input],
+        declared_env: &BTreeMap<String, String>,
     ) -> Result<Vec<ResolvedInput>, ExecutorError> {
-        Ok(Vec::new())
+        self.inner.resolve(inputs, declared_env)
     }
 
-    fn forget_inputs(&mut self) {}
+    fn forget_inputs(&mut self) {
+        self.inner.forget_inputs();
+    }
 
     fn start(
         &mut self,
@@ -1407,6 +1622,19 @@ impl Executor for NightlyExecutor<'_> {
 
     fn cleanup_all(&mut self) -> Result<(), ExecutorError> {
         self.inner.cleanup_all()
+    }
+
+    fn retire(&mut self, handle: &ProcessHandle, _keep: bool) -> Option<String> {
+        // A stopped stage never reaches the normal finished poll, so take its output here before
+        // releasing the file. Nightly never leaves one temp file per stage behind; the named
+        // evidence file is the record.
+        if self.flags.output.is_none()
+            && let Ok(output) = self.inner.output(handle)
+        {
+            self.flags.output = Some(output);
+        }
+        let _ = self.inner.retire(handle, false);
+        None
     }
 
     fn session_stop(&mut self, command: &CommandSpec) -> Result<(), ExecutorError> {
@@ -1451,6 +1679,9 @@ impl Guard for NightlyGuard<'_> {
             sample
         };
         let snapshot = self.inner.sample(requested)?;
+        if sample == GuardSample::HiddenStart {
+            self.flags.start_idle_ns = snapshot.hid_idle;
+        }
         if snapshot.hidden_watcher == WatcherHealth::Violation {
             self.flags.violation = true;
             if sample != GuardSample::HiddenEnd {
@@ -1460,10 +1691,11 @@ impl Guard for NightlyGuard<'_> {
         if snapshot.hidden_watcher == WatcherHealth::Missing {
             self.flags.missing = true;
         }
-        if let Some(reason) = nightly_block(&snapshot, self.user_idle_ms) {
-            self.flags.blocked = Some(reason.clone());
+        if let Some(block) = nightly_block(&snapshot, self.user_idle_ms) {
+            let message = block.message();
+            self.flags.blocked = Some(block);
             if sample != GuardSample::HiddenEnd {
-                return Err(GuardError::new(reason));
+                return Err(GuardError::new(message));
             }
         }
         Ok(snapshot)
@@ -1472,23 +1704,29 @@ impl Guard for NightlyGuard<'_> {
 
 /// A call or a used Mac. A hidden stage may run with the screen locked; it may not run while the
 /// user is at the keyboard, in Discord, or on the microphone or camera. `Unknown` blocks.
-fn nightly_block(snapshot: &GuardSnapshot, user_idle_ms: u64) -> Option<String> {
+fn nightly_block(snapshot: &GuardSnapshot, user_idle_ms: u64) -> Option<NightlyBlock> {
     if let Some(pid) = snapshot.discord_process {
-        return Some(format!("Discord is running (pid {pid})"));
+        return Some(NightlyBlock::Call(format!(
+            "Discord is running (pid {pid})"
+        )));
     }
     if snapshot.microphone.blocks_visible() {
-        return Some("the microphone is in use or its state is unknown".to_owned());
+        return Some(NightlyBlock::Call(
+            "the microphone is in use or its state is unknown".to_owned(),
+        ));
     }
     if snapshot.camera.blocks_visible() {
-        return Some("the camera is in use or its state is unknown".to_owned());
+        return Some(NightlyBlock::Call(
+            "the camera is in use or its state is unknown".to_owned(),
+        ));
     }
     if snapshot.real_input_since_last {
-        return Some("real input arrived during the night".to_owned());
+        return Some(NightlyBlock::RealInput);
     }
     if let Some(idle_ns) = snapshot.hid_idle {
         let idle_ms = idle_ns / 1_000_000;
         if idle_ms < user_idle_ms {
-            return Some(format!("the Mac was used {idle_ms} ms ago"));
+            return Some(NightlyBlock::RecentUse { idle_ms });
         }
     }
     None
@@ -1579,6 +1817,14 @@ fn bounds(results: &[StageRun]) -> Bounds {
             .into_iter()
             .map(|(stage, (runs, failures))| (stage, rate(runs, failures)))
             .collect(),
+    }
+}
+
+/// A round that stopped before its first attempt is not shown; the journal already recorded its
+/// seed and order, and an empty row would only look like work that did not happen.
+fn push_round(rounds: &mut Vec<RoundReport>, round: RoundReport) {
+    if round.runs > 0 || round.environment > 0 || round.skipped > 0 {
+        rounds.push(round);
     }
 }
 

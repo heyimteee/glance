@@ -4,12 +4,15 @@ use std::collections::BTreeMap;
 use std::thread::sleep;
 use std::time::Duration;
 
+use glance_gate::clock::SystemClock;
 use glance_gate::executor::{Executor, Poll, Priority, ProcessHandle, StopMode};
-use glance_gate::plan::HostOs;
+use glance_gate::journal::VecJournal;
+use glance_gate::plan::{HostOs, Mode, Plan, PlannedStage, SCHEMA_VERSION};
 use glance_gate::process::ProcessExecutor;
-use glance_gate::stage::CommandSpec;
+use glance_gate::run::run;
+use glance_gate::stage::{Action, CommandSpec, Phase, Tier};
 
-use support::host;
+use support::{ScriptedGuard, host, stage};
 
 fn shell(script: &str) -> CommandSpec {
     CommandSpec {
@@ -38,6 +41,111 @@ fn the_process_adapter_starts_polls_reads_output_and_cleans_up() {
     assert_eq!(executor.output(&handle).expect("output"), "hello");
     executor.cleanup_all().expect("cleanup");
     executor.cleanup_all().expect("cleanup is idempotent");
+}
+
+#[test]
+fn a_retired_stage_output_is_removed_unless_it_is_kept() {
+    let mut executor = ProcessExecutor::new(host(HostOs::Linux));
+    let handle = executor
+        .start(&shell("printf kept"), Priority::Normal)
+        .expect("start");
+    while let Poll::Running = executor.poll(&handle).expect("poll") {
+        sleep(Duration::from_millis(5));
+    }
+    let path = executor.retire(&handle, true).expect("kept path");
+    assert!(std::path::Path::new(&path).exists());
+    std::fs::remove_file(&path).expect("clean the kept file");
+    drop(executor);
+
+    let mut executor = ProcessExecutor::new(host(HostOs::Linux));
+    let handle = executor
+        .start(&shell("printf gone"), Priority::Normal)
+        .expect("start");
+    while let Poll::Running = executor.poll(&handle).expect("poll") {
+        sleep(Duration::from_millis(5));
+    }
+    let path = executor.retire(&handle, false).expect("released path");
+    assert!(
+        !std::path::Path::new(&path).exists(),
+        "a deleted output must be gone: {path}"
+    );
+}
+
+#[test]
+fn a_stopped_stage_output_can_still_be_captured_before_it_is_released() {
+    let mut executor = ProcessExecutor::new(host(HostOs::Linux));
+    let handle = executor
+        .start(&shell("printf stopped; sleep 30"), Priority::Normal)
+        .expect("start");
+    sleep(Duration::from_millis(20));
+    executor
+        .stop(&handle, StopMode::ProcessGroup)
+        .expect("stop the stage");
+    assert_eq!(
+        executor.output(&handle).expect("output after stop"),
+        "stopped"
+    );
+    let path = executor
+        .retire(&handle, true)
+        .expect("the stopped stage keeps its path");
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("kept file"),
+        "stopped"
+    );
+    std::fs::remove_file(&path).expect("clean the kept file");
+}
+
+#[test]
+fn dropping_the_executor_removes_an_unretired_output() {
+    let mut executor = ProcessExecutor::new(host(HostOs::Linux));
+    let handle = executor
+        .start(&shell("printf dropme"), Priority::Normal)
+        .expect("start");
+    while let Poll::Running = executor.poll(&handle).expect("poll") {
+        sleep(Duration::from_millis(5));
+    }
+    let path = executor
+        .output_path(&handle)
+        .expect("the executor owns the file")
+        .to_path_buf();
+    assert!(path.exists());
+    drop(executor);
+    assert!(!path.exists(), "drop must not leave stage output behind");
+}
+
+#[test]
+fn a_failed_stage_keeps_its_output_path_for_the_report() {
+    let mut failing = stage("fails", Tier::Hidden, Phase::Normal, 5, 100);
+    failing.action = Action::Command {
+        command: shell("printf boom; exit 7"),
+    };
+    let plan = Plan {
+        schema: SCHEMA_VERSION,
+        run_id: "output-path".to_owned(),
+        mode: Mode::Hidden,
+        host: host(HostOs::Linux),
+        away_approved: false,
+        preflight: Vec::new(),
+        stages: vec![PlannedStage {
+            sequence: 1,
+            stage: failing,
+        }],
+        deferred: Vec::new(),
+    };
+    let mut executor = ProcessExecutor::new(host(HostOs::Linux));
+    let mut clock = SystemClock::new();
+    let mut guard = ScriptedGuard::healthy();
+    let mut journal = VecJournal::default();
+
+    let report = run(&plan, &mut executor, &mut clock, &mut guard, &mut journal);
+
+    assert_eq!(report.exit_code, 1);
+    let path = report.stages[0]
+        .output_path
+        .as_deref()
+        .expect("the failed stage keeps its output");
+    assert_eq!(std::fs::read_to_string(path).expect("output"), "boom");
+    std::fs::remove_file(path).expect("clean the kept file");
 }
 
 #[test]
