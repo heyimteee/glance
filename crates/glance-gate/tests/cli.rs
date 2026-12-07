@@ -248,6 +248,33 @@ fn an_away_dry_run_without_words_and_a_time_is_refused() {
 }
 
 #[test]
+fn rehearse_needs_a_scope_and_refuses_an_unknown_one() {
+    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+        .arg("rehearse")
+        .arg("--root")
+        .arg(root())
+        .output()
+        .expect("run glance-gate rehearse");
+    assert_eq!(output.status.code(), Some(64));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("--for away|release"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+        .args(["rehearse", "--for", "nightly"])
+        .output()
+        .expect("run glance-gate rehearse --for nightly");
+    assert_eq!(output.status.code(), Some(64));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("unknown rehearsal scope"),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn plan_refuses_a_resume_request() {
     let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
         .args([

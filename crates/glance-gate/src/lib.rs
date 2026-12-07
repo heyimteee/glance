@@ -21,6 +21,7 @@ pub mod plan;
 pub mod preflight;
 pub mod process;
 pub mod quick;
+pub mod rehearse;
 pub mod resume;
 pub mod run;
 pub mod scenario;
