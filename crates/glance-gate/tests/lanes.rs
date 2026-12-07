@@ -270,6 +270,39 @@ fn the_catalog_declares_the_resources_its_stages_actually_share() {
     assert!(!stage("scenario.hidden-flow.fixed").resources.single_session);
 }
 
+/// Criterion 6: timing, memory, visible and real-cursor stages never run beside anything else,
+/// by type (never by id).
+#[test]
+fn the_solo_types_are_decided_by_tier_and_group() {
+    let host = host(HostOs::MacOs);
+    for tier in [Tier::Visible, Tier::RealCursor, Tier::RealDisplayPerf] {
+        let mut item = stage(&format!("{tier:?}"), tier, Phase::Normal, 1, 1);
+        item.exclusivity = glance_gate::stage::Exclusivity::VISIBLE_SERIAL;
+        assert!(item.solo(), "{tier:?} must run alone");
+    }
+    for group in [StageGroup::HiddenMemory, StageGroup::AwayMemory] {
+        let mut item = stage("memory", Tier::Hidden, Phase::Normal, 1, 1);
+        item.group = group;
+        assert!(item.solo(), "{group:?} must run alone");
+    }
+    let hidden = hidden_plan(vec![stage("plain", Tier::Hidden, Phase::Normal, 1, 1)]);
+    assert!(
+        !hidden.stages[0].stage.solo(),
+        "a plain hidden stage is not solo"
+    );
+
+    let plan = hidden_gate(&host);
+    let memory = plan
+        .deferred
+        .iter()
+        .find(|entry| entry.stage.id == "release-gate.hidden-memory")
+        .expect("the deferred memory stage");
+    assert!(
+        memory.stage.solo(),
+        "the hidden memory stage is host-wide by type"
+    );
+}
+
 /// A small deterministic generator; no new dependency.
 struct Lcg(u64);
 
@@ -438,5 +471,17 @@ fn the_reported_estimate_table_is_what_the_plan_costs() {
             two_pointers.limiter.describe(),
             four_pointers.limiter.describe()
         );
+        if name == "quick Settings" {
+            assert!(
+                four_pointers.estimate_ms < four_slots.estimate_ms,
+                "the session-pointer switch must change the Settings estimate"
+            );
+        }
+        if name == "hidden gate without soak" {
+            assert!(
+                two_pointers.estimate_ms < two_slots.estimate_ms,
+                "the session-pointer switch must change the hidden estimate"
+            );
+        }
     }
 }
