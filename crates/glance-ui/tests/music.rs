@@ -13,11 +13,12 @@ use glance_core::media_time::{
 use glance_core::motion::REDUCED_MOTION_FEEDBACK_SECS;
 use glance_core::platform::{PlatformCommand, PlatformEvent};
 use glance_ui::music::{
-    KEY_COMPACT_ART, KEY_COMPACT_ARTIST, KEY_COMPACT_SPECTRUM, KEY_COMPACT_TIME, KEY_COMPACT_TITLE,
-    KEY_EXPANDED_ART, KEY_MUSIC_BTN_NEXT, KEY_MUSIC_BTN_PLAY_PAUSE, KEY_MUSIC_BTN_PREV,
-    KEY_MUSIC_BTN_REPEAT, KEY_MUSIC_BTN_SHUFFLE, KEY_MUSIC_CARD, KEY_MUSIC_FALLBACK_ART,
-    KEY_MUSIC_META_SUBTITLE, KEY_MUSIC_SEEK_BAR, KEY_MUSIC_SEEK_FILL, KEY_MUSIC_SOURCE_LABEL,
-    PLAYER_CONTENT_WIDTH, SEEK_LABEL_WIDTH, SEEK_ROW_GAP, SEEK_TRACK_WIDTH,
+    KEY_COMPACT_ART, KEY_COMPACT_ARTIST, KEY_COMPACT_DURATION, KEY_COMPACT_ELAPSED,
+    KEY_COMPACT_SPECTRUM, KEY_COMPACT_TIME, KEY_COMPACT_TITLE, KEY_EXPANDED_ART,
+    KEY_MUSIC_BTN_NEXT, KEY_MUSIC_BTN_PLAY_PAUSE, KEY_MUSIC_BTN_PREV, KEY_MUSIC_BTN_REPEAT,
+    KEY_MUSIC_BTN_SHUFFLE, KEY_MUSIC_CARD, KEY_MUSIC_FALLBACK_ART, KEY_MUSIC_META_SUBTITLE,
+    KEY_MUSIC_SEEK_BAR, KEY_MUSIC_SEEK_FILL, KEY_MUSIC_SOURCE_LABEL, PLAYER_CONTENT_WIDTH,
+    SEEK_LABEL_WIDTH, SEEK_ROW_GAP, SEEK_TRACK_WIDTH,
 };
 use glance_ui::notch_shell::{KEY_NOTCH_CORE, NotchShellState, on_key, poll, view};
 use rune::{Env, Runtime};
@@ -269,6 +270,64 @@ fn compact_time_omits_duration_when_the_track_duration_is_unknown() {
     assert!(
         (time[0] + time[2] - 227.0).abs() <= 0.5,
         "elapsed-only time must still end 12 pt before the housing: {time:?}"
+    );
+}
+
+// REG-T154-1: see docs/regressions.md
+#[test]
+fn native_compact_time_row_leaves_no_rune_node_visible() {
+    let (mut rt, log) = make_runtime_with_native(true);
+    rt.update(|state, tx| {
+        let _ = state.dispatch(
+            PlatformEvent::MediaPlaybackUpdated(sample_track(PlaybackState::Playing)),
+            tx,
+        );
+    });
+    step_seconds(&mut rt, 0.5);
+
+    assert!(rt.state.native_compact_media_visible());
+    assert!(rt.state.native_compact_media_active());
+    assert_eq!(
+        rt.state.music_visuals_compact_left_opacity(),
+        0.0,
+        "the native layer owns the compact left wing"
+    );
+
+    // Every Rune piece of the time row is invisible. The slash used to have no `live_opacity`,
+    // so Rune kept drawing it at its own position while the native layer drew the digits.
+    for key in [KEY_COMPACT_ELAPSED, KEY_COMPACT_DURATION] {
+        let (_, opacity) = rt
+            .presented(key)
+            .unwrap_or_else(|| panic!("compact time node {key}"));
+        assert_eq!(
+            opacity, 0.0,
+            "{key} must be hidden while native owns the row"
+        );
+    }
+    let rune_slash = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.text.as_deref() == Some("/"))
+        .expect("the Rune fallback still carries the slash node");
+    assert_eq!(
+        rune_slash.opacity, 0.0,
+        "the Rune slash must be hidden while the native layer owns the row: {rune_slash:?}"
+    );
+
+    // The native frame owns the whole row, slash included.
+    let compact = log
+        .lock()
+        .expect("native log")
+        .iter()
+        .rev()
+        .find_map(|update| match update {
+            MediaTimeUpdate::ShowCompact { geometry, .. } => Some(*geometry),
+            _ => None,
+        })
+        .expect("compact native frame");
+    assert!(
+        compact.slash.is_some(),
+        "the native layer must draw the slash it owns: {compact:?}"
     );
 }
 
