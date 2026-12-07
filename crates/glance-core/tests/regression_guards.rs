@@ -410,6 +410,157 @@ fn reg_178_ws_no_go_fixtures() {
     assert!(ws_point_allowed(user_window.0, user_window.1, true, true));
 }
 
+// REG-T156-1: the WindowServer's cursor is a window at the cursor level, owned by the
+// WindowServer process. It hides by itself, so it is not a user window; identity is the owner
+// plus the level, never the window id or the size.
+fn is_system_cursor_window(owner_is_window_server: bool, layer: i32, cursor_level: i32) -> bool {
+    owner_is_window_server && layer == cursor_level
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct FixtureWindow {
+    bounds: String,
+    onscreen: bool,
+    layer: i32,
+}
+
+type FixtureWindowMap = std::collections::BTreeMap<i32, FixtureWindow>;
+
+/// tuples: id, owner is WindowServer, layer, on-screen, bounds
+fn fixture_user_windows(
+    records: &[(i32, bool, i32, bool, &str)],
+    cursor_level: i32,
+) -> FixtureWindowMap {
+    records
+        .iter()
+        .filter(|(_, owner_is_window_server, layer, _, _)| {
+            !is_system_cursor_window(*owner_is_window_server, *layer, cursor_level)
+        })
+        .map(|(id, _, layer, onscreen, bounds)| {
+            (
+                *id,
+                FixtureWindow {
+                    bounds: (*bounds).to_string(),
+                    onscreen: *onscreen,
+                    layer: *layer,
+                },
+            )
+        })
+        .collect()
+}
+
+fn fixture_user_window_diff(
+    before: &[(i32, bool, i32, bool, &str)],
+    after: &[(i32, bool, i32, bool, &str)],
+    cursor_level: i32,
+) -> (Vec<i32>, Vec<i32>, Vec<i32>) {
+    let before = fixture_user_windows(before, cursor_level);
+    let after = fixture_user_windows(after, cursor_level);
+    let mut closed = Vec::new();
+    let mut moved = Vec::new();
+    let mut added = Vec::new();
+    for (id, b) in &before {
+        match after.get(id) {
+            None => closed.push(*id),
+            Some(a) if a.bounds != b.bounds => moved.push(*id),
+            Some(_) => {}
+        }
+    }
+    for id in after.keys() {
+        if !before.contains_key(id) {
+            added.push(*id);
+        }
+    }
+    (closed, moved, added)
+}
+
+// REG-T156-1: the recorded run 20261207T124727 had only WindowServer's cursor window id 2
+// (28x40 at the cursor level) disappear; every other close/move/add, at any level, still fails.
+#[test]
+fn reg_t156_1_system_cursor_is_not_a_user_window() {
+    // CGWindowLevelForKey(.cursorWindow) on the recorded host; the Swift fixture prints the same.
+    const CURSOR: i32 = 2_147_483_630;
+    let recorded = [
+        (2, true, CURSOR, true, "451.0,611.0,28.0,40.0"),
+        (67, false, -2_147_483_601, true, "8.0,39.0,180.0,180.0"),
+        (45632, false, 24, true, "0.0,0.0,1800.0,1169.0"),
+        (107258, false, 24, true, "0.0,0.0,1800.0,39.0"),
+    ];
+    let after = &recorded[1..];
+    assert_eq!(
+        fixture_user_window_diff(&recorded, after, CURSOR),
+        (vec![], vec![], vec![])
+    );
+    assert!(!fixture_user_windows(&recorded, CURSOR).contains_key(&2));
+    assert_eq!(
+        fixture_user_windows(&recorded, CURSOR)
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![67, 45632, 107258]
+    );
+    assert_eq!(
+        fixture_user_window_diff(
+            &recorded[..1],
+            &[(3, true, CURSOR, true, "600.0,500.0,28.0,40.0")],
+            CURSOR
+        ),
+        (vec![], vec![], vec![])
+    );
+
+    let normal = &recorded[1..];
+    let closed: Vec<_> = normal.iter().copied().filter(|r| r.0 != 45632).collect();
+    assert_eq!(
+        fixture_user_window_diff(normal, &closed, CURSOR),
+        (vec![45632], vec![], vec![])
+    );
+    let mut moved = normal.to_vec();
+    moved[0].4 = "28.0,39.0,180.0,180.0";
+    assert_eq!(
+        fixture_user_window_diff(normal, &moved, CURSOR),
+        (vec![], vec![67], vec![])
+    );
+    let mut added = normal.to_vec();
+    added.push((9001, false, 0, true, "0.0,0.0,10.0,10.0"));
+    assert_eq!(
+        fixture_user_window_diff(normal, &added, CURSOR),
+        (vec![], vec![], vec![9001])
+    );
+
+    // A floating window is a user window too.
+    assert_eq!(
+        fixture_user_window_diff(
+            &[(77, false, 3, true, "100.0,100.0,200.0,200.0")],
+            &[],
+            CURSOR
+        ),
+        (vec![77], vec![], vec![])
+    );
+    // A non-WindowServer window at the cursor level still fails.
+    assert_eq!(
+        fixture_user_window_diff(
+            &[(2, false, CURSOR, true, "451.0,611.0,28.0,40.0")],
+            &[],
+            CURSOR
+        ),
+        (vec![2], vec![], vec![])
+    );
+    // The cursor id and size are not identity: the same shape at layer 0 is a user window.
+    assert_eq!(
+        fixture_user_window_diff(&[(2, false, 0, true, "451.0,611.0,28.0,40.0")], &[], CURSOR),
+        (vec![2], vec![], vec![])
+    );
+    // Only the cursor level is special; another WindowServer window still fails.
+    assert_eq!(
+        fixture_user_window_diff(
+            &[(88, true, 24, true, "0.0,0.0,1800.0,1169.0")],
+            &[],
+            CURSOR
+        ),
+        (vec![88], vec![], vec![])
+    );
+}
+
 // REG-158: the tier map must be enforced by executable gate steps, not comments.
 #[test]
 fn reg_158_gate_tier_steps_are_executable_not_comments() {
