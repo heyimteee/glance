@@ -233,18 +233,38 @@ fn the_catalog_matches_the_real_hidden_gate_and_soak_scripts() {
     let plan = plan(&hidden_gate(&host), &Request::hidden("coverage"), &host).expect("hidden plan");
 
     let gate_record = temp.join("gate.record");
+    // Run the real scripts with a closed environment, the way the runner starts a stage: the
+    // result must not depend on the developer's shell. `GLANCE_GATE_RECORD` is declared here
+    // because this harness needs it; the gate itself never receives it.
+    let gate_env = BTreeMap::from([
+        ("HOME".to_owned(), home.to_string_lossy().into_owned()),
+        ("PATH".to_owned(), std::env::var("PATH").unwrap_or_default()),
+        (
+            "VSESSION_FIXED".to_owned(),
+            fixed.to_string_lossy().into_owned(),
+        ),
+        (
+            "VSESSION_CANARY027".to_owned(),
+            canary027.to_string_lossy().into_owned(),
+        ),
+        (
+            "VSESSION_PRE076".to_owned(),
+            pre076.to_string_lossy().into_owned(),
+        ),
+        (
+            "VSESSION_CANARY_ACT".to_owned(),
+            activation.to_string_lossy().into_owned(),
+        ),
+        (
+            "GLANCE_GATE_RECORD".to_owned(),
+            gate_record.to_string_lossy().into_owned(),
+        ),
+    ]);
     let status = Command::new("/bin/sh")
         .arg(root.join("scripts/vsession-mac-gate.sh"))
         .current_dir(&root)
-        .env("HOME", &home)
-        .env("PATH", std::env::var("PATH").unwrap_or_default())
-        .env("VSESSION_FIXED", &fixed)
-        .env("VSESSION_CANARY027", &canary027)
-        .env("VSESSION_PRE076", &pre076)
-        .env("VSESSION_CANARY_ACT", &activation)
-        .env("GLANCE_GATE_RECORD", &gate_record)
-        .env_remove("GLANCE_SETTINGS_VISIBLE")
-        .env_remove("VSESSION_MATRIX_BIN")
+        .env_clear()
+        .envs(&gate_env)
         .output()
         .expect("run the real hidden Gate");
     assert!(
@@ -316,24 +336,34 @@ fn the_catalog_matches_the_real_hidden_gate_and_soak_scripts() {
     // Soak: the real script owns the 10-run loop. Compare its chain invocations and app/args.
     let soak_record = temp.join("soak.record");
     let soak_out = temp.join("soak-out");
+    let mut soak_env = gate_env.clone();
+    soak_env.insert(
+        "VSESSION_CTL".to_owned(),
+        root.join("tools/vsession/build/vsessionctl")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    soak_env.insert(
+        "VSESSION_SCENARIO".to_owned(),
+        root.join("tools/vsession/build/vsession-scenario")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    soak_env.insert("VSESSION_SOAK_MODE".to_owned(), "chained".to_owned());
+    soak_env.insert(
+        "VSESSION_SOAK_OUT".to_owned(),
+        soak_out.to_string_lossy().into_owned(),
+    );
+    soak_env.insert(
+        "GLANCE_GATE_RECORD".to_owned(),
+        soak_record.to_string_lossy().into_owned(),
+    );
     let soak_status = Command::new("/bin/sh")
         .arg(root.join("scripts/vsession-soak.sh"))
         .arg("10")
         .current_dir(&root)
-        .env("HOME", &home)
-        .env("PATH", std::env::var("PATH").unwrap_or_default())
-        .env("VSESSION_FIXED", &fixed)
-        .env(
-            "VSESSION_CTL",
-            root.join("tools/vsession/build/vsessionctl"),
-        )
-        .env(
-            "VSESSION_SCENARIO",
-            root.join("tools/vsession/build/vsession-scenario"),
-        )
-        .env("VSESSION_SOAK_MODE", "chained")
-        .env("VSESSION_SOAK_OUT", &soak_out)
-        .env("GLANCE_GATE_RECORD", &soak_record)
+        .env_clear()
+        .envs(&soak_env)
         .output()
         .expect("run the real soak");
     assert!(

@@ -427,3 +427,71 @@ fn a_dry_run_can_describe_an_old_approval_without_starting_anything() {
     req.now_ms = 1_766_000_000_000 + 48 * 60 * 60 * 1_000;
     assert!(plan_away(&host(HostOs::Linux), &req).is_ok());
 }
+
+#[test]
+fn the_plan_records_the_shared_output_directory_for_resume() {
+    let away = away_plan();
+    assert_eq!(
+        away.plan.out_dir.as_deref(),
+        Some(std::path::Path::new("/tmp/glance-away"))
+    );
+}
+
+#[test]
+fn live_state_stages_always_run_and_evidence_paths_are_typed() {
+    let away = away_plan();
+    for id in [
+        "away.quiet",
+        "away.focus.start",
+        "away.focusprobe.start",
+        "away.focusprobe.mid",
+        "away.focus.end",
+        "away.focusprobe.end",
+        "away.front.check",
+        "away.current.check",
+        "away.record.calibration",
+    ] {
+        let stage = away.plan.stage(id).expect(id);
+        assert_eq!(
+            stage.stage.storable,
+            glance_gate::stage::Storable::Unstorable {
+                reason: match id {
+                    "away.quiet" => "one quiet window per attempt".to_owned(),
+                    "away.record.calibration" => {
+                        "writes the release record; always re-run".to_owned()
+                    }
+                    "away.front.check" | "away.current.check" => {
+                        "typed document check; rerun is cheap".to_owned()
+                    }
+                    _ => "live focus state; sampled in this attempt".to_owned(),
+                }
+            },
+            "{id} must not be reused"
+        );
+    }
+    let real = away.plan.stage("away.real.current").expect("real");
+    assert!(
+        real.stage
+            .evidence
+            .iter()
+            .any(|path| path.ends_with("real-current.txt"))
+    );
+    assert!(
+        away.plan
+            .stage("away.settings.visible")
+            .expect("settings")
+            .stage
+            .evidence
+            .iter()
+            .any(|path| path.ends_with("settings-visible.log"))
+    );
+    assert!(
+        away.plan
+            .stage("away.settings.hidden")
+            .expect("hidden")
+            .stage
+            .evidence
+            .iter()
+            .any(|path| path.ends_with("summary.json"))
+    );
+}

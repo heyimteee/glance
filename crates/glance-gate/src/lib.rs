@@ -8,6 +8,8 @@ pub mod away;
 pub mod catalog;
 pub mod checks;
 pub mod clock;
+pub mod digest;
+pub mod environment;
 pub mod executor;
 pub mod guard;
 pub mod journal;
@@ -15,10 +17,12 @@ pub mod mac;
 pub mod plan;
 pub mod preflight;
 pub mod process;
+pub mod resume;
 pub mod run;
 pub mod scenario;
 pub mod signal;
 pub mod stage;
+pub mod stored;
 pub mod user_app;
 pub mod verdict;
 
@@ -32,14 +36,21 @@ pub use plan::{
     SCHEMA_VERSION, StageTable, plan,
 };
 pub use preflight::{PreflightCheck, PreflightFailure, PreflightResult, PreflightSpec};
-pub use run::{Report, StageResult, run};
+pub use run::{
+    PreparedRun, Report, RunOptions, StageResult, StoredPolicy, finish_prepared, prepare, run,
+    run_prepared, run_with,
+};
 pub use stage::{
     Action, AppRole, ArtifactCheck, CommandSpec, Exclusivity, Input, InputValue, Phase,
-    ScenarioExpectation, Stage, StageGroup, Tier, Tool,
+    ScenarioExpectation, Stage, StageGroup, Storable, Tier, Tool,
+};
+pub use stored::{
+    IgnoredEntry, KeyError, Lookup, ResolvedInput, ResolvedValue, StageKey, StoreError, StoredPass,
+    StoredProof, StoredVerdicts, VerdictStore, stage_key,
 };
 pub use user_app::{
-    RunningUserGlance, SystemUserGlance, UserGlance, UserGlanceError, UserGlancePlan,
-    UserGlanceState, plan_user_glance,
+    RestoreOutcome, RunningUserGlance, SystemUserGlance, UserGlance, UserGlanceError,
+    UserGlanceGuard, UserGlancePlan, UserGlanceState, plan_user_glance,
 };
 pub use verdict::{
     EXIT_ENVIRONMENT, EXIT_HARNESS, EXIT_PASS, EXIT_PLAN, EXIT_PRODUCT, FailureClass, Verdict,

@@ -142,6 +142,7 @@ pub trait UserGlance {
 pub struct SystemUserGlance {
     app_path: PathBuf,
     quit_timeout_ms: u64,
+    quit_settle_ms: u64,
     command_timeout_ms: u64,
 }
 
@@ -153,6 +154,7 @@ impl SystemUserGlance {
         Self {
             app_path,
             quit_timeout_ms: 15_000,
+            quit_settle_ms: 5_000,
             command_timeout_ms: 5_000,
         }
     }
@@ -164,6 +166,11 @@ impl SystemUserGlance {
 
     pub fn with_command_timeout(mut self, milliseconds: u64) -> Self {
         self.command_timeout_ms = milliseconds;
+        self
+    }
+
+    pub fn with_quit_settle(mut self, milliseconds: u64) -> Self {
+        self.quit_settle_ms = milliseconds;
         self
     }
 
@@ -199,18 +206,28 @@ impl UserGlance for SystemUserGlance {
         let request = bounded_output(&command.program, &command.args, self.command_timeout_ms);
         // Wait for the exact pid even when osascript returned non-zero: the quit request can
         // still have been delivered, and a slow quit must not lose the user's app.
-        let deadline =
+        let mut deadline =
             std::time::Instant::now() + std::time::Duration::from_millis(self.quit_timeout_ms);
-        while std::time::Instant::now() < deadline {
-            if !pid_alive(running.pid) {
-                return match request {
-                    Ok(output) if output.status.success() => Ok(()),
-                    _ => Err(UserGlanceError::harness(
-                        "the polite quit request failed but Glance has exited",
-                    )),
-                };
+        loop {
+            while std::time::Instant::now() < deadline {
+                if !pid_alive(running.pid) {
+                    return match request {
+                        Ok(output) if output.status.success() => Ok(()),
+                        _ => Err(UserGlanceError::harness(
+                            "the polite quit request failed but Glance has exited",
+                        )),
+                    };
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            // The first deadline is the normal quit wait. A late quit gets one bounded settle
+            // window so an app that exits at 16 s still comes back, then we stop checking.
+            if self.quit_settle_ms == 0 {
+                break;
+            }
+            deadline =
+                std::time::Instant::now() + std::time::Duration::from_millis(self.quit_settle_ms);
+            self.quit_settle_ms = 0;
         }
         match request {
             Ok(output) if output.status.success() => Err(UserGlanceError::environment(format!(
@@ -401,8 +418,8 @@ fn bounded_output(
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                drop(child.kill());
+                drop(child.wait());
                 return Err(UserGlanceError::harness(format!(
                     "{program} timed out after {timeout_ms} ms"
                 )));

@@ -1,12 +1,14 @@
 //! The executor seam. Everything that touches a process, a file or a real device sits behind
 //! this trait; tests use a fake and Linux never needs macOS for planner/runner tests.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
 use crate::preflight::{PreflightCheck, PreflightResult};
-use crate::stage::{ArtifactCheck, CheckFinding, CommandSpec, Input, InputValue};
+use crate::stage::{ArtifactCheck, CheckFinding, CommandSpec, Input};
+use crate::stored::{EvidenceDigest, ResolvedInput};
 
 /// How urgently a stage should run. During a Discord call hidden stages get background
 /// priority; a visible stage never starts.
@@ -132,8 +134,18 @@ pub trait Executor {
     /// Run one typed preflight check.
     fn preflight(&mut self, check: &PreflightCheck) -> Result<PreflightResult, ExecutorError>;
 
-    /// Resolve the declared inputs to the exact values recorded in the journal.
-    fn resolve(&mut self, inputs: &[Input]) -> Result<Vec<InputValue>, ExecutorError>;
+    /// Resolve the declared inputs to content fingerprints. A path input also returns the literal
+    /// path as a reference so the key can canonicalise it; an unreadable input returns no
+    /// fingerprint and the stage runs without a stored verdict. `declared_env` is the stage's
+    /// own environment, which wins over the allowlisted parent environment.
+    fn resolve(
+        &mut self,
+        inputs: &[Input],
+        declared_env: &BTreeMap<String, String>,
+    ) -> Result<Vec<ResolvedInput>, ExecutorError>;
+
+    /// Forget cached file fingerprints, so the next `resolve` reads the files again.
+    fn forget_inputs(&mut self) {}
 
     /// Start a stage process. `priority` is the runner's call, not the stage's.
     fn start(
@@ -156,6 +168,10 @@ pub trait Executor {
     /// only file write the runner performs, and it goes through the executor seam.
     fn write_text(&mut self, path: &str, text: &str) -> Result<(), ExecutorError>;
 
+    /// Digest the evidence files a stage produced. A missing file is an error: the stage must
+    /// not be stored or kept.
+    fn evidence(&mut self, paths: &[String]) -> Result<Vec<EvidenceDigest>, ExecutorError>;
+
     /// Stop a stage the executor started. Unknown handles are refused, never guessed.
     fn stop(&mut self, handle: &ProcessHandle, mode: StopMode) -> Result<(), ExecutorError>;
 
@@ -171,5 +187,11 @@ pub trait Executor {
     /// A pending SIGINT/SIGTERM/SIGHUP, if the adapter installed handlers.
     fn interrupted(&mut self) -> Option<Interrupt> {
         None
+    }
+
+    /// Parent `GLANCE_*`/`VSESSION_*` names the executor denied to stages, sorted. Reported once
+    /// in the run report and journal. Adapters that do not manage environments return none.
+    fn dropped_environment(&mut self) -> Vec<String> {
+        Vec::new()
     }
 }

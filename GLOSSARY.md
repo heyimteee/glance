@@ -532,6 +532,19 @@ open. A stage is not a phase, and not the core's `Step`.
   (ADR 0006).
 - **Avoid:** phase, step (the core transition), check (one assertion inside a stage).
 
+### Stored Verdict
+
+A pass a Gate stage earned earlier, reused only when the stage definition and every resolved
+input are identical. File inputs are content digests (app bundle, tools, scripts, source tree);
+host facts and keyed allowlisted environment values are recorded as facts. Never mtimes or
+ambient checkout paths; only passes are stored, and a later failure for the same key deletes
+the pass.
+
+- **Code:** `crates/glance-gate/src/stored.rs`; the journal's `stage_finished.key`;
+  `--stored-verdicts` and `--fresh` on `glance-gate run`.
+- **Avoid:** cache, memoization, remembered pass. A stored verdict is evidence tied to exact
+  inputs, not a shortcut that skips proving.
+
 ### Harness
 
 The product-external apparatus that drives and observes the app for tests: the scenario runner,

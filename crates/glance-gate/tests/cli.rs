@@ -43,7 +43,7 @@ fn the_plan_command_exposes_the_typed_plan_as_json() {
         String::from_utf8_lossy(&output.stderr)
     );
     let plan: serde_json::Value = serde_json::from_slice(&output.stdout).expect("typed plan JSON");
-    assert_eq!(plan["schema"], 1);
+    assert_eq!(plan["schema"], 2);
     assert_eq!(plan["mode"], "hidden");
     assert_eq!(plan["stages"].as_array().map(Vec::len), Some(37));
     assert_eq!(plan["preflight"].as_array().map(Vec::len), Some(15));
@@ -157,4 +157,27 @@ fn an_away_dry_run_without_words_and_a_time_is_refused() {
     assert_eq!(output.status.code(), Some(64));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("--away-words"), "stderr: {stderr}");
+}
+
+#[test]
+fn plan_refuses_a_resume_request() {
+    let output = Command::new(env!("CARGO_BIN_EXE_glance-gate"))
+        .args([
+            "plan",
+            "--mode",
+            "away",
+            "--away-words",
+            "coffee break",
+            "--away-at-ms",
+            "1766000000000",
+            "--resume",
+            "old-run",
+            "--root",
+        ])
+        .arg(root())
+        .output()
+        .expect("run glance-gate plan --resume");
+    assert_eq!(output.status.code(), Some(64));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("run options"), "stderr: {stderr}");
 }

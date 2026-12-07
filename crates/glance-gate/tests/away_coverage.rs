@@ -14,6 +14,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use glance_gate::away::{AwayFacts, AwayRequest, AwaySettings, plan_away};
+use glance_gate::environment;
 use glance_gate::plan::{AwayApproval, HostOs};
 use glance_gate::stage::Action;
 
@@ -447,10 +448,25 @@ fn the_typed_away_plan_covers_every_invocation_in_the_real_bundle() {
             };
             let mut env = base_env.clone();
             env.extend(command.env.clone());
+            let effective = environment::stage_environment(
+                &std::env::vars().collect::<BTreeMap<_, _>>(),
+                &command.env,
+            );
+            assert_eq!(
+                effective.values.get("PATH"),
+                std::env::var("PATH").ok().as_ref(),
+                "the controlled environment keeps PATH"
+            );
+            let effective_glance: BTreeMap<String, String> = effective
+                .values
+                .iter()
+                .filter(|(key, _)| key.starts_with("GLANCE_") || key.starts_with("VSESSION_"))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
             Some((
                 relative(&command.program, &root, &home),
                 command.args.clone(),
-                env,
+                effective_glance,
             ))
         })
         .collect();

@@ -70,7 +70,10 @@ fn a_passing_plan_runs_every_stage_and_records_inputs_and_cleanup() {
             .all(|stage| stage.status == StageOutcome::Pass)
     );
     assert_eq!(executor.cleanup_calls, 1);
-    assert_eq!(journal.events.first().map(JournalEvent::schema), Some(1));
+    assert_eq!(
+        journal.events.first().map(JournalEvent::schema),
+        Some(glance_gate::journal::JOURNAL_SCHEMA_VERSION)
+    );
     assert!(matches!(
         journal.events.first(),
         Some(JournalEvent::RunStarted { .. })

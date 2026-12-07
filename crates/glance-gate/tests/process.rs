@@ -67,6 +67,42 @@ fn background_priority_uses_nice_19() {
 }
 
 #[test]
+fn a_stage_inherits_only_the_allowlist_and_its_declared_values() {
+    let parent = BTreeMap::from([
+        ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+        ("HOME".to_owned(), "/tmp/glance-gate-home".to_owned()),
+        ("GLANCE_UNDECLARED".to_owned(), "leak".to_owned()),
+        ("VSESSION_FIXED".to_owned(), "/tmp/product.app".to_owned()),
+    ]);
+    let mut executor = ProcessExecutor::with_parent_environment(host(HostOs::Linux), parent);
+    let spec = CommandSpec {
+        program: "/bin/sh".to_owned(),
+        args: vec![
+            "-c".to_owned(),
+            "printf '%s|%s' \"${GLANCE_UNDECLARED:-}\" \"$GLANCE_DECLARED\"".to_owned(),
+        ],
+        env: BTreeMap::from([("GLANCE_DECLARED".to_owned(), "ok".to_owned())]),
+        cwd: None,
+    };
+    let handle = executor.start(&spec, Priority::Normal).expect("start");
+    loop {
+        match executor.poll(&handle).expect("poll") {
+            Poll::Running => sleep(Duration::from_millis(5)),
+            Poll::Finished(status) => {
+                assert!(status.is_success());
+                break;
+            }
+        }
+    }
+    assert_eq!(executor.output(&handle).expect("output"), "|ok");
+    assert_eq!(
+        executor.dropped_environment(),
+        vec!["GLANCE_UNDECLARED".to_owned(), "VSESSION_FIXED".to_owned()]
+    );
+    executor.cleanup_all().expect("cleanup");
+}
+
+#[test]
 fn poll_after_completion_returns_the_real_exit_status() {
     let mut executor = ProcessExecutor::new(host(HostOs::Linux));
     let handle = executor
@@ -238,5 +274,5 @@ fn a_hung_session_stop_is_bounded_and_ends_the_exact_child() {
         );
         sleep(Duration::from_millis(20));
     }
-    let _ = std::fs::remove_dir_all(&temp);
+    drop(std::fs::remove_dir_all(&temp));
 }

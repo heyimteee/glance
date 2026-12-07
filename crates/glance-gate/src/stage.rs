@@ -89,6 +89,7 @@ pub enum Tool {
     DylibBuild,
     CtlBuild,
     ScenarioBuild,
+    Dylib,
     Ctl,
     Scenario,
     FocusProbe,
@@ -109,6 +110,7 @@ impl Tool {
             Self::DylibBuild => "dylib.build",
             Self::CtlBuild => "ctl.build",
             Self::ScenarioBuild => "scenario.build",
+            Self::Dylib => "vpointer.dylib",
             Self::Ctl => "vsessionctl",
             Self::Scenario => "vsession-scenario",
             Self::FocusProbe => "focusprobe",
@@ -137,8 +139,14 @@ pub enum Input {
     HostOs,
     MacosBuild,
     Display,
+    Hardware,
     HarnessProtocol,
     Ceilings,
+    /// The whole source tree (tracked plus untracked non-ignored files) for stages that build
+    /// their own app or binary from it.
+    SourceTree,
+    /// rustc, cargo, Swift, Xcode/SDK and python3 versions.
+    Toolchain,
     Constant(String),
 }
 
@@ -313,6 +321,12 @@ pub struct Stage {
     pub optional: bool,
     /// Hidden memory evidence only: it never certifies and never turns a run into a pass.
     pub evidence_only: bool,
+    /// Whether a pass can be reused for the same resolved inputs.
+    pub storable: Storable,
+    /// Files this stage produced that a later stage or the record reads. A kept pass is only
+    /// valid while these still exist with the recorded digest.
+    #[serde(default)]
+    pub evidence: Vec<String>,
     /// A finding is reported but does not stop the run. Used where today's script warns.
     #[serde(default)]
     pub warn_only: bool,
@@ -324,6 +338,22 @@ pub struct Stage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stdout_path: Option<String>,
     pub action: Action,
+}
+
+/// Whether a passing run may be reused. Defaults to storable; a stage whose inputs cannot be
+/// enumerated says why, so it always runs. An unreadable resolved input also means no stored
+/// verdict, but that decision belongs to the resolver, not to the stage table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "state")]
+pub enum Storable {
+    Storable,
+    Unstorable { reason: String },
+}
+
+impl Storable {
+    pub fn is_storable(&self) -> bool {
+        matches!(self, Self::Storable)
+    }
 }
 
 /// Which conditions a stage requires exclusively.

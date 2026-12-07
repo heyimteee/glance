@@ -345,6 +345,6 @@ mod tests {
             !guard.real_input().expect("second sample"),
             "the offset persisted; the same line is not reported twice"
         );
-        let _ = std::fs::remove_dir_all(&guard.root);
+        drop(std::fs::remove_dir_all(&guard.root));
     }
 }

@@ -129,6 +129,13 @@ fn the_polite_quit_and_background_reopen_never_use_a_kill() {
     assert!(!quit.program.contains("kill"));
     assert!(!quit.args.iter().any(|arg| arg.contains("kill")));
     assert!(quit.args.iter().any(|arg| arg.contains("quit")));
+    assert!(
+        quit.args
+            .iter()
+            .any(|arg| arg.contains("/Applications/Glance.app")),
+        "the Apple event names the exact app path: {:?}",
+        quit.args
+    );
     assert_eq!(reopen.program, "/usr/bin/open");
     assert!(
         reopen.args.iter().any(|arg| arg == "-g"),
@@ -652,10 +659,10 @@ fn an_allowed_inconclusive_exit_is_a_pass_with_a_note() {
         &mut user,
     );
     assert_eq!(report.report.verdict, Verdict::pass());
-    assert_eq!(
+    assert!(matches!(
         report.report.stages[0].status,
-        glance_gate::verdict::StageOutcome::Pass
-    );
+        glance_gate::verdict::StageOutcome::Warn { .. }
+    ));
     assert!(
         report.report.stages[0]
             .note
@@ -917,5 +924,73 @@ fn input_after_the_final_away_stage_stops_before_the_report_can_pass() {
     assert_eq!(
         report.report.stages[0].status,
         glance_gate::verdict::StageOutcome::Pass
+    );
+}
+
+#[test]
+fn a_failed_preflight_refuses_before_the_users_glance_is_inspected() {
+    let check = glance_gate::preflight::PreflightCheck {
+        id: "away.preflight.fixture".to_owned(),
+        description: "fixture refusal".to_owned(),
+        failure: glance_gate::preflight::PreflightFailure::Environment,
+        spec: glance_gate::preflight::PreflightSpec::CommandIfMissing {
+            probe: "/definitely/missing".to_owned(),
+            command: support::command("/bin/false"),
+        },
+    };
+    let plan = glance_gate::plan::plan(
+        &StageTable {
+            preflight: vec![check],
+            stages: vec![stage("visible", Tier::Visible, Phase::Normal, 5, 100)],
+            deferred: Vec::new(),
+        },
+        &Request {
+            mode: Mode::Away,
+            approval: Some(approval()),
+            run_id: "preflight".to_owned(),
+        },
+        &host(HostOs::MacOs),
+    )
+    .expect("plan");
+    let mut executor = FakeExecutor::default().with_preflight(
+        "away.preflight.fixture",
+        glance_gate::preflight::PreflightResult::failed("fixture says no"),
+    );
+    let mut user = FakeUserGlance::running(production_glance());
+    let report = run_with(
+        &plan,
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut user,
+    );
+    assert!(report.report.verdict.is_environment());
+    assert_eq!(user.inspect_calls, 0);
+    assert_eq!(user.quit_calls, 0);
+    assert_eq!(executor.start_priority.len(), 0);
+}
+
+#[test]
+fn a_restore_failure_is_reported_even_when_the_run_already_failed() {
+    let plan = away_plan(vec![stage("visible", Tier::Visible, Phase::Normal, 5, 100)]);
+    let mut executor = FakeExecutor::default().with_execution(FakeExecution::fail(1));
+    let mut user = FakeUserGlance::running(production_glance());
+    user.reopen_executable = Some(PathBuf::from(
+        "/Users/teee/Applications/Glance.app/Contents/MacOS/Glance",
+    ));
+    let report = run_with(
+        &plan,
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut user,
+    );
+    assert_eq!(report.report.exit_code, EXIT_PRODUCT);
+    assert!(report.restore_failure.is_some());
+    assert!(
+        report
+            .user_glance
+            .iter()
+            .any(|note| note.contains("USER GLANCE RESTORE FAILED"))
     );
 }

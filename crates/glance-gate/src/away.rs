@@ -17,11 +17,11 @@ use crate::plan::{
     AwayApproval, DeferredStage, Host, Mode, Plan, PlanError, Request, StageTable,
     check_approval_time, plan,
 };
-use crate::run::Report;
+use crate::run::{Report, RunOptions};
 use crate::stage::CheckFinding;
 use crate::stage::{
     Action, AppRole, ArtifactCheck, CommandSpec, Exclusivity, Input, Phase, Stage, StageGroup,
-    Tier, Tool,
+    Storable, Tier, Tool,
 };
 use crate::user_app::{
     UserGlance, UserGlanceGuard, UserGlancePlan, UserGlanceState, plan_user_glance,
@@ -352,7 +352,7 @@ pub fn plan_away(host: &Host, request: &AwayRequest) -> Result<AwayPlan, PlanErr
         stages,
         deferred,
     };
-    let plan = plan(
+    let mut plan = plan(
         &table,
         &Request {
             mode: Mode::Away,
@@ -361,6 +361,7 @@ pub fn plan_away(host: &Host, request: &AwayRequest) -> Result<AwayPlan, PlanErr
         },
         host,
     )?;
+    plan.out_dir = Some(request.settings.out_dir.clone());
     let estimate_ms = plan
         .stages
         .iter()
@@ -517,6 +518,28 @@ fn shared_deferred(
             reason: "scripts/gate-settings.sh lines 249-257 launch the visible test app through LaunchServices and wait; a TERM to the script can leave the test app running, so 'our processes are gone' is not fully true for that one stage".to_owned(),
             change: "after v1.3.5, write the launched app pid to $GLANCE_GATE_APP_PID and trap TERM in scripts/gate-settings.sh so the runner can ask that exact pid to quit; never use a pattern kill".to_owned(),
             after: Some("away.settings.visible".to_owned()),
+        },
+        DeferredStage {
+            stage: synthetic_stage(
+                "away.resume-provenance",
+                "record cannot name a kept stage's attempt",
+                Tier::Hidden,
+                StageGroup::AwayRecord,
+                101,
+                0,
+                "a resumed run can keep a measurement from an earlier attempt; the calibration JSON has no field for that",
+                Action::Command {
+                    command: CommandSpec::new(
+                        root.join("scripts/vsession-calibration.py")
+                            .to_string_lossy()
+                            .into_owned(),
+                    )
+                    .args(["write"]),
+                },
+            ),
+            reason: "scripts/vsession-calibration.py writes a fixed recorded_by and provenance; it cannot say that a kept Settings or real-cursor measurement came from an earlier attempt".to_owned(),
+            change: "after v1.3.5, add `--earlier-attempt RUN_ID` (repeatable) to scripts/vsession-calibration.py write and store it in the record provenance; the typed report already names each kept stage".to_owned(),
+            after: Some("away.record.calibration".to_owned()),
         },
         DeferredStage {
             stage: synthetic_stage(
@@ -684,6 +707,7 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
             ),
         )
         .stdout(Some(format!("{out}/quiet.log")))
+        .unstorable("one quiet window per attempt")
         .failure_class(FailureClass::Harness)
         .timeout(settings.quiet_seconds * 1_000 + 60_000)
         .build(),
@@ -733,44 +757,24 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
         FailureClass::Product,
     ));
 
-    stages.push(
-        draft(
-            "away.focus.start",
-            "record the front app baseline",
-            Tier::Hidden,
-            StageGroup::AwayVisible,
-            4,
-            FOCUS_MS,
-            1,
-            "the front app before any away work is recorded",
-            &[],
-            false,
-            command_with_env(&ctl, &["focus"], &exported),
-        )
-        .stdout(Some(format!("{out}/focus-start.json")))
-        .failure_class(FailureClass::Harness)
-        .build(),
-    );
-
-    stages.push(
-        draft(
-            "away.focusprobe.start",
-            "focus probe before the away stages",
-            Tier::Hidden,
-            StageGroup::AwayVisible,
-            5,
-            FOCUS_MS,
-            1,
-            "the real cursor and front app were left as found before the run",
-            &[],
-            false,
-            command_with_env(&host.tool(Tool::FocusProbe), &[], &exported),
-        )
-        .stdout(Some(format!("{out}/focusprobe-start.txt")))
-        .failure_class(FailureClass::Harness)
-        .build(),
-    );
-
+    stages.push(focus_stage(
+        "away.focus.start",
+        "record the front app baseline",
+        4,
+        &ctl,
+        &format!("{out}/focus-start.json"),
+        &exported,
+        "the front app before any away work is recorded",
+    ));
+    stages.push(focusprobe_stage(
+        "away.focusprobe.start",
+        "focus probe before the away stages",
+        5,
+        &host.tool(Tool::FocusProbe),
+        &format!("{out}/focusprobe-start.txt"),
+        &exported,
+        "the real cursor and front app were left as found before the run",
+    ));
     stages.push(
         draft(
             "away.oracle",
@@ -1204,63 +1208,33 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
     } else {
         19
     };
-    stages.push(
-        draft(
-            "away.focusprobe.mid",
-            "focus probe after the Settings comparison",
-            Tier::Hidden,
-            StageGroup::AwayVisible,
-            after_compare + 2,
-            FOCUS_MS,
-            1,
-            "the real cursor and front app were left as found after the compare",
-            &[],
-            false,
-            command_with_env(&host.tool(Tool::FocusProbe), &[], &exported),
-        )
-        .stdout(Some(format!("{out}/focusprobe-mid.txt")))
-        .failure_class(FailureClass::Harness)
-        .build(),
-    );
-
-    stages.push(
-        draft(
-            "away.focus.end",
-            "record the end front app",
-            Tier::Hidden,
-            StageGroup::AwayVisible,
-            after_compare + 3,
-            FOCUS_MS,
-            1,
-            "the front app at the end is recorded for the baseline check",
-            &[],
-            false,
-            command_with_env(&ctl, &["focus"], &exported),
-        )
-        .stdout(Some(format!("{out}/focus-end.json")))
-        .failure_class(FailureClass::Harness)
-        .build(),
-    );
-
-    stages.push(
-        draft(
-            "away.focusprobe.end",
-            "focus probe after the away stages",
-            Tier::Hidden,
-            StageGroup::AwayVisible,
-            after_compare + 4,
-            FOCUS_MS,
-            1,
-            "the real cursor and front app were left as found after the run",
-            &[],
-            false,
-            command_with_env(&host.tool(Tool::FocusProbe), &[], &exported),
-        )
-        .stdout(Some(format!("{out}/focusprobe-end.txt")))
-        .failure_class(FailureClass::Harness)
-        .build(),
-    );
-
+    stages.push(focusprobe_stage(
+        "away.focusprobe.mid",
+        "focus probe after the Settings comparison",
+        after_compare + 2,
+        &host.tool(Tool::FocusProbe),
+        &format!("{out}/focusprobe-mid.txt"),
+        &exported,
+        "the real cursor and front app were left as found after the compare",
+    ));
+    stages.push(focus_stage(
+        "away.focus.end",
+        "record the end front app",
+        after_compare + 3,
+        &ctl,
+        &format!("{out}/focus-end.json"),
+        &exported,
+        "the front app at the end is recorded for the baseline check",
+    ));
+    stages.push(focusprobe_stage(
+        "away.focusprobe.end",
+        "focus probe after the away stages",
+        after_compare + 4,
+        &host.tool(Tool::FocusProbe),
+        &format!("{out}/focusprobe-end.txt"),
+        &exported,
+        "the real cursor and front app were left as found after the run",
+    ));
     stages.push(check_stage(
         "away.front.check",
         "front app baseline restored",
@@ -1321,11 +1295,86 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
                 &exported,
             ),
         )
+        .unstorable("writes the release record; always re-run")
         .timeout(120_000)
         .build(),
     );
 
+    for stage in &mut stages {
+        match stage.id.as_str() {
+            "away.peer.build" => {
+                stage.inputs.push(Input::SourceTree);
+                stage.inputs.push(Input::Toolchain);
+            }
+            "away.real.build" => {
+                stage.inputs.push(Input::SourceTree);
+                stage.inputs.push(Input::Toolchain);
+                stage
+                    .inputs
+                    .push(Input::Script("scripts/real_input_gate.swift".to_owned()));
+            }
+            "away.real.current" | "away.reg154.rounds" => {
+                stage
+                    .inputs
+                    .push(Input::Script("scripts/real_input_gate.swift".to_owned()));
+                stage.inputs.push(Input::Toolchain);
+            }
+            "away.real.install" => {
+                stage.storable = Storable::Unstorable {
+                    reason: "copies the freshly built gate; cheap to rerun".to_owned(),
+                };
+            }
+            _ => {}
+        }
+        if let Some(path) = &stage.stdout_path {
+            stage.evidence.push(path.clone());
+        }
+        match stage.id.as_str() {
+            "away.settings.visible" => {
+                stage.evidence.push(format!("{out}/settings-visible.log"));
+            }
+            "away.settings.hidden" => {
+                stage
+                    .evidence
+                    .push(format!("{out}/settings-hidden/gate.log"));
+                stage
+                    .evidence
+                    .push(format!("{out}/settings-hidden/summary.json"));
+                stage
+                    .evidence
+                    .push(format!("{out}/settings-hidden/load.log"));
+            }
+            "away.settings.compare" => {
+                stage.evidence.push(format!("{out}/settings-compare.json"));
+            }
+            "away.real.build" => {
+                stage.evidence.push(format!("{out}/real-input-gate"));
+            }
+            "away.real.install" => {
+                stage.evidence.push(
+                    host.root
+                        .join("tools/vsession/build/real-input-gate")
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+            _ => {}
+        }
+        stage.evidence.sort();
+        stage.evidence.dedup();
+    }
+
     if let Some(ab) = &settings.ab_evidence {
+        if let Some(stage) = stages
+            .iter_mut()
+            .find(|stage| stage.id == "away.settings.hidden")
+            && let Action::Command { command } = &mut stage.action
+        {
+            command.env.insert(
+                "GLANCE_AB_EVIDENCE".to_owned(),
+                ab.to_string_lossy().into_owned(),
+            );
+        }
         for id in ["away.settings.compare", "away.record.calibration"] {
             if let Some(stage) = stages.iter_mut().find(|stage| stage.id == id)
                 && let Action::Command { command } = &mut stage.action
@@ -1438,6 +1487,7 @@ fn synthetic_stage(
             Input::HostOs,
             Input::MacosBuild,
             Input::Display,
+            Input::Hardware,
             Input::HarnessProtocol,
             Input::Ceilings,
         ],
@@ -1456,6 +1506,8 @@ fn synthetic_stage(
         covers: Vec::new(),
         optional: false,
         evidence_only: true,
+        storable: Storable::Storable,
+        evidence: Vec::new(),
         warn_only: false,
         allowed_exit_codes: Vec::new(),
         stdout_path: None,
@@ -1486,7 +1538,68 @@ fn check_stage(
     );
     stage.evidence_only = false;
     stage.failure_class = failure_class;
+    stage.storable = Storable::Unstorable {
+        reason: "typed document check; rerun is cheap".to_owned(),
+    };
     stage
+}
+
+#[allow(clippy::too_many_arguments)]
+fn focus_stage(
+    id: &str,
+    name: &str,
+    order: u32,
+    ctl: &str,
+    out: &str,
+    exported: &[(&'static str, String)],
+    proves: &str,
+) -> Stage {
+    draft(
+        id,
+        name,
+        Tier::Hidden,
+        StageGroup::AwayVisible,
+        order,
+        FOCUS_MS,
+        1,
+        proves,
+        &[],
+        false,
+        command_with_env(ctl, &["focus"], exported),
+    )
+    .stdout(Some(out.to_owned()))
+    .unstorable("live focus state; sampled in this attempt")
+    .failure_class(FailureClass::Harness)
+    .build()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn focusprobe_stage(
+    id: &str,
+    name: &str,
+    order: u32,
+    probe: &str,
+    out: &str,
+    exported: &[(&'static str, String)],
+    proves: &str,
+) -> Stage {
+    draft(
+        id,
+        name,
+        Tier::Hidden,
+        StageGroup::AwayVisible,
+        order,
+        FOCUS_MS,
+        1,
+        proves,
+        &[],
+        false,
+        command_with_env(probe, &[], exported),
+    )
+    .stdout(Some(out.to_owned()))
+    .unstorable("live focus state; sampled in this attempt")
+    .failure_class(FailureClass::Harness)
+    .build()
 }
 
 struct Draft {
@@ -1511,6 +1624,13 @@ impl Draft {
 
     fn failure_class(mut self, class: FailureClass) -> Self {
         self.stage.failure_class = class;
+        self
+    }
+
+    fn unstorable(mut self, reason: &str) -> Self {
+        self.stage.storable = Storable::Unstorable {
+            reason: reason.to_owned(),
+        };
         self
     }
 
@@ -1543,6 +1663,7 @@ fn draft(
         Input::HostOs,
         Input::MacosBuild,
         Input::Display,
+        Input::Hardware,
         Input::HarnessProtocol,
         Input::Ceilings,
         Input::App(AppRole::Fixed),
@@ -1598,6 +1719,8 @@ fn draft(
             covers: covers.iter().map(|cover| (*cover).to_owned()).collect(),
             optional: false,
             evidence_only: false,
+            storable: Storable::Storable,
+            evidence: Vec::new(),
             warn_only: false,
             allowed_exit_codes: Vec::new(),
             stdout_path: None,
@@ -1647,6 +1770,28 @@ pub fn run_away(
     guard: &mut dyn Guard,
     journal: &mut dyn Journal,
     user_app: &mut dyn UserGlance,
+) -> AwayReport {
+    run_away_with(
+        request,
+        executor,
+        clock,
+        guard,
+        journal,
+        user_app,
+        RunOptions::default(),
+    )
+}
+
+/// Run with an explicit stored-verdict policy. A resumed run supplies the journal reader and
+/// `StoredPolicy::On`; the default path never reads the cross-run store.
+pub fn run_away_with(
+    request: AwayRun<'_>,
+    executor: &mut dyn Executor,
+    clock: &mut dyn Clock,
+    guard: &mut dyn Guard,
+    journal: &mut dyn Journal,
+    user_app: &mut dyn UserGlance,
+    options: RunOptions<'_>,
 ) -> AwayReport {
     let started_at = clock.now_ms();
     let mut notes = Vec::new();
@@ -1827,8 +1972,15 @@ pub fn run_away(
         notes.push("the user's Glance was not running; it is not opened".to_owned());
     }
 
-    let mut report =
-        crate::run::run_prepared(request.plan, prepared, executor, clock, guard, journal);
+    let mut report = crate::run::run_prepared_with(
+        request.plan,
+        prepared,
+        executor,
+        clock,
+        guard,
+        journal,
+        options,
+    );
 
     if let Err(error) = stop_session(request.plan, executor) {
         notes.push(format!("session cleanup: {error}"));
@@ -1885,6 +2037,23 @@ fn finish_away(
     journal: &mut dyn Journal,
 ) -> AwayReport {
     report.elapsed_ms = clock.now_ms().saturating_sub(started_at);
+    let mut kept = Vec::new();
+    for stage in &report.stages {
+        if let Some(proof) = &stage.stored {
+            kept.push(stage.stage_id.clone());
+            notes.push(format!(
+                "kept {} from run {} ({} ms into that run)",
+                stage.stage_id, proof.run_id, proof.recorded_unix_ms
+            ));
+        }
+    }
+    if !kept.is_empty() {
+        notes.push(format!(
+            "calibration record draws on {} earlier attempt(s) for {}; the typed report and journal name them, the record writer's provenance does not yet (see deferred away.resume-provenance)",
+            kept.len(),
+            kept.join(", ")
+        ));
+    }
     for stage in &report.stages {
         if let StageOutcome::Warn { verdict } = &stage.status {
             let reason = match verdict {
@@ -1960,6 +2129,10 @@ fn refused_report(
                 .collect(),
             deferred: plan.deferred.clone(),
             approval: plan.approval.clone(),
+            out_dir: plan
+                .out_dir
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
             time_ms,
         }),
     );
@@ -1969,6 +2142,7 @@ fn refused_report(
         verdict: verdict.clone(),
         exit_code: verdict.exit_code(),
         duration_ms: 0,
+        dropped_env: Vec::new(),
         time_ms,
     }));
     Report {
@@ -1979,6 +2153,8 @@ fn refused_report(
         preflight: Vec::new(),
         stages: Vec::new(),
         deferred: plan.deferred.clone(),
+        ignored: Vec::new(),
+        dropped_env: Vec::new(),
         elapsed_ms: 0,
     }
 }
