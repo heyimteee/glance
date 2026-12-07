@@ -1727,19 +1727,19 @@ define_class!(
                         super::app_is_active(),
                         super::harness_activation(),
                     ) {
-                        // Hand the keyboard over ~100 ms later, after the click's own frame is on
-                        // screen. `makeKeyWindow` is a WindowServer round-trip (~18 ms measured on
-                        // the visible display). Inside `sendEvent` it pushed the first tab switch
-                        // to 22 ms; on the next run-loop turn it still landed before the pane frame
-                        // (66 ms measured). The control receives this click immediately, the pane
-                        // appears at its normal speed, and typing a moment later goes to Settings.
+                        // Hand the keyboard over on the next run-loop turn. `makeKeyWindow` is a
+                        // WindowServer round-trip (~18 ms measured on the visible display); doing
+                        // it inside `sendEvent` put that cost in front of the click's own work and
+                        // pushed the first tab switch to 22 ms against a 17 ms ceiling (#155,
+                        // target 2/3). The control still receives this click immediately; typing
+                        // a moment later goes to Settings.
                         // SAFETY: schedules a selector defined on this live window.
                         unsafe {
                             let _: () = msg_send![
                                 self,
                                 performSelector: sel!(makeKeyAfterClick:),
                                 withObject: std::ptr::null_mut::<AnyObject>(),
-                                afterDelay: 0.1
+                                afterDelay: 0.0
                             ];
                         }
                     }
