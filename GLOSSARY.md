@@ -532,6 +532,44 @@ open. A stage is not a phase, and not the core's `Step`.
   (ADR 0006).
 - **Avoid:** phase, step (the core transition), check (one assertion inside a stage).
 
+### Lane
+
+One of up to four execution tracks a Gate plan can use. A lane is an output of the scheduler,
+not a property of a stage: the same stage may take any free lane in a different run.
+
+- **Code:** `crates/glance-gate/src/schedule.rs`; `--lanes` on `glance-gate plan|run`.
+- **Avoid:** thread, worker, queue. A lane executes one stage at a time; the scheduler is one
+  event loop, not a thread pool.
+
+### Session Slot
+
+One virtual-session slot: a run directory, its lock and its `current-<slot>` pointer. The tools
+today have one slot; the pool is a host capability, not a property of a stage.
+
+- **Code:** `crates/glance-gate/src/schedule.rs` (`ScheduleOptions::session_slots`); planned in
+  `tools/vsession/ctl` (ADR 0013).
+- **Avoid:** session (alone; a Test Session is one run), lane (a lane is a scheduler track).
+
+### Exclusive Resource
+
+A typed thing a stage holds alone while it runs: a session slot, the pasteboard, the hotkeys,
+the real focus, `dist/`, the shared cargo target, the peer app, or the whole host. Two stages
+with a common exclusive resource never overlap.
+
+- **Code:** `Stage::resources`, `Resource`, `Held` and `Holdings` in
+  `crates/glance-gate/src/{stage,schedule}.rs`.
+- **Avoid:** lock (the tool's file lock is one mechanism), semaphore, mutex.
+
+### Not Finished
+
+The outcome of a stage that was running when another stage failed or the environment stopped the
+run. It is neither a pass nor a failure; it is never stored and never resumed.
+
+- **Code:** `StageOutcome::NotFinished`, `crates/glance-gate/src/verdict.rs`; the lane stop
+  paths in `crates/glance-gate/src/run.rs`.
+- **Avoid:** aborted, cancelled, skipped (a skip is an absent optional program), interrupted
+  (an interrupt is an environment stop; the stages it ends are not finished).
+
 ### Stored Verdict
 
 A pass a Gate stage earned earlier, reused only when the stage definition and every resolved
@@ -606,11 +644,11 @@ sleeping for a fixed wall-clock interval.
 
 ### Test Session
 
-One isolated run of the virtual session: its own temporary `HOME` and data root, a lock, and an
-exact process id. Test sessions never touch production data.
+One isolated run of the virtual session: its own temporary `HOME` and data root, a slot lock,
+and an exact process id. Test sessions never touch production data.
 
 - **Code:** `tools/vsession/ctl`, `tools/vsession/dylib`; the lock and identity checks in
-  `scripts/vsession-*.sh` and `tools/vsession/tests/`.
+  `scripts/vsession-*.sh` and `tools/vsession/tests/`; the slot lock is planned in ADR 0013.
 - **Avoid:** session (alone), run (a run is one gate execution), instance.
 
 ### Canary
