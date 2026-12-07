@@ -10,6 +10,9 @@ use glance_gate::catalog::hidden_gate;
 use glance_gate::clock::SystemClock;
 use glance_gate::journal::FileJournal;
 use glance_gate::plan::{AwayApproval, Host, HostOs, Mode, Plan, Request, plan};
+use glance_gate::rehearse::{
+    Request as RehearsalRequest, Scope, SystemFacts, rehearse, release_plan, require_start,
+};
 use glance_gate::resume::JournalResume;
 use glance_gate::run::{Report, RunOptions, StoredPolicy, run_with};
 use glance_gate::stage::Storable;
@@ -36,6 +39,7 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
     match command {
         "plan" | "dry-run" => plan_command(&args[1..]),
         "run" => run_command(&args[1..]),
+        "rehearse" => rehearse_command(&args[1..]),
         "--help" | "-h" | "help" => {
             println!("{}", usage());
             Ok(0)
@@ -58,10 +62,13 @@ fn usage() -> String {
                     [--root DIR] [--app APP] [--run-id ID] [--json]
   glance-gate run   [same options] [--journal PATH]
                     [--stored-verdicts | --fresh] [--store DIR]
+  glance-gate rehearse --for away|release [same plan options] [--token PATH] [--json]
   glance-gate dry-run  (alias of plan)
 
 plan is pure and prints the exact stages on Linux. run needs macOS because it starts the
 virtual session; the away mode also needs the typed approval words and time.
+rehearse walks the whole path with a fake executor, checks scripts, variables, outputs,
+versions, locks, approvals, disk and app paths, and writes a token when nothing is wrong.
 Without --stored-verdicts or --fresh, run is unchanged: every stage runs. --fresh ignores
 stored passes and re-proves them. Release runs refuse stored passes until the user approves."
         .to_owned()
@@ -69,6 +76,8 @@ stored passes and re-proves them. Release runs refuse stored passes until the us
 
 struct Options {
     mode: Mode,
+    scope: Option<Scope>,
+    token: Option<PathBuf>,
     approval: Option<String>,
     away_words: Option<String>,
     away_at_ms: Option<u64>,
@@ -103,6 +112,8 @@ impl Options {
         let root = std::env::current_dir().map_err(|error| error.to_string())?;
         let mut options = Self {
             mode: Mode::Hidden,
+            scope: None,
+            token: None,
             approval: None,
             away_words: None,
             away_at_ms: None,
@@ -152,6 +163,19 @@ impl Options {
                         "away" => Mode::Away,
                         other => return Err(format!("unknown mode {other}")),
                     };
+                    index += 2;
+                }
+                "--for" => {
+                    let value = next("--for")?;
+                    options.scope = Some(match value.as_str() {
+                        "away" => Scope::Away,
+                        "release" => Scope::Release,
+                        other => return Err(format!("unknown rehearsal scope {other}")),
+                    });
+                    index += 2;
+                }
+                "--token" => {
+                    options.token = Some(PathBuf::from(next("--token")?));
                     index += 2;
                 }
                 "--away-approval" => {
@@ -552,6 +576,112 @@ fn print_deferred(deferred: &[glance_gate::plan::DeferredStage]) {
     }
 }
 
+fn rehearse_command(args: &[String]) -> Result<i32, String> {
+    let options = Options::parse(args)?;
+    let scope = options
+        .scope
+        .ok_or_else(|| "rehearse needs --for away|release".to_owned())?;
+    let host = options.host();
+    let mut request = options.away_request(false)?;
+    request.require_facts = false;
+    if request.facts.app_code_sha256.is_empty() {
+        // On Linux the fixed app may not exist; the rehearsal reports the host fact as
+        // unchecked instead of refusing to build a plan.
+        if let Ok(sha) = app_sha(&host.app.fixed) {
+            request.facts.app_code_sha256 = sha;
+        }
+    }
+    if request.facts.app_commit.is_empty() || request.facts.app_commit == "unknown" {
+        request.facts.app_commit =
+            std::fs::read_to_string(host.app.fixed.join("Contents/Resources/GlanceCommit"))
+                .map(|text| text.trim().to_owned())
+                .unwrap_or_else(|_| "unknown".to_owned());
+    }
+    if let Ok(bundle) = plist_value(&host.app.fixed, "CFBundleIdentifier") {
+        request.facts.app_bundle_id = bundle;
+    }
+    if let Some(old) = request.facts.old_app.clone() {
+        if request
+            .facts
+            .old_app_code_sha256
+            .as_deref()
+            .unwrap_or_default()
+            .is_empty()
+            && let Ok(sha) = app_sha(&old)
+        {
+            request.facts.old_app_code_sha256 = Some(sha);
+        }
+        if let Ok(bundle) = plist_value(&old, "CFBundleIdentifier") {
+            request.facts.old_app_bundle_id = bundle;
+        }
+    }
+    if request.facts.settings_open_mb.is_empty() {
+        request.facts.settings_open_mb =
+            ceiling(&host, "settings.memory.open_mb").unwrap_or_default();
+    }
+    if request.facts.settings_closed_mb.is_empty() {
+        request.facts.settings_closed_mb =
+            ceiling(&host, "settings.memory.closed_mb").unwrap_or_default();
+    }
+    let away = plan_away(&host, &request).map_err(|error| error.to_string())?;
+    let plan = match scope {
+        Scope::Away => away.plan.clone(),
+        Scope::Release => release_plan(&host, &away, &away.approval),
+    };
+    let token_path = options.token.clone().unwrap_or_else(|| {
+        host.root
+            .join("target/glance-gate")
+            .join(format!("rehearsal-{}.json", scope.as_str()))
+    });
+    let outcome = rehearse(
+        &RehearsalRequest {
+            scope,
+            plan: &plan,
+            settings: &away.settings,
+            approval: &away.approval,
+            root: &host.root,
+            token_path: Some(&token_path),
+            now_ms: options.now_ms,
+        },
+        &SystemFacts::new(),
+    );
+    if options.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&outcome)
+                .map_err(|error| format!("serialise rehearsal: {error}"))?
+        );
+    } else {
+        println!(
+            "rehearsal for {}: {} stages, {} checks, {} ms",
+            scope.label(),
+            outcome.stages,
+            outcome.checks,
+            outcome.elapsed_ms
+        );
+        for finding in &outcome.findings {
+            println!("FAIL {}", finding.line());
+        }
+        for note in &outcome.notes {
+            println!("NOTE {}", note.line());
+        }
+        match &outcome.token {
+            Some(token) => println!(
+                "token: {} (host facts checked: {}; unchecked: {})",
+                token_path.display(),
+                if token.host_verified { "yes" } else { "no" },
+                token.unchecked
+            ),
+            None => println!("token: none; fix the problems above and rehearse again"),
+        }
+    }
+    Ok(if outcome.passed() {
+        0
+    } else {
+        glance_gate::verdict::EXIT_HARNESS
+    })
+}
+
 fn run_command(args: &[String]) -> Result<i32, String> {
     let options = Options::parse(args)?;
     let host = options.host();
@@ -648,6 +778,29 @@ fn run_away_command(options: &Options, host: &Host) -> Result<i32, String> {
         request.facts.settings_closed_mb = ceiling(host, "settings.memory.closed_mb")?;
     }
     let away = plan_away(host, &request).map_err(|error| error.to_string())?;
+    let token_path = options
+        .token
+        .clone()
+        .unwrap_or_else(|| host.root.join("target/glance-gate/rehearsal-away.json"));
+    if let Err(findings) = require_start(
+        Scope::Away,
+        &away.plan,
+        &away.settings,
+        &away.approval,
+        &host.root,
+        &SystemFacts::new(),
+        now_ms,
+        &token_path,
+    ) {
+        eprintln!(
+            "environment: the away run has no valid rehearsal token for these inputs ({})",
+            token_path.display()
+        );
+        for finding in findings {
+            eprintln!("  {}", finding.line());
+        }
+        return Ok(EXIT_ENVIRONMENT);
+    }
     let journal_path = options.journal.clone().unwrap_or_else(|| {
         host.root
             .join("target/glance-gate")

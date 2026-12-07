@@ -237,3 +237,21 @@ current checks) are marked unstorable and always run, so the start and end focus
 from the same attempt. The report prints each kept stage with the run that proved it. The
 calibration JSON cannot name an earlier attempt yet; the typed report and journal do, and the
 deferred `away.resume-provenance` item names the `vsession-calibration.py` change.
+
+## Rehearsal
+
+`glance-gate rehearse --for away|release` walks the whole path with a fake executor before the
+Mac is used. It checks every script and tool, the variables each script reads under `set -u`,
+every output a later Stage or check reads, shell syntax (including the bash 3.2 empty-array
+hazard), versions (`Cargo.toml`, `Cargo.lock`, the bundle/DMG labels, the Settings label, the
+release-gate banners, the changelog, the Info.plist template and the tag), the calibration
+record's app commit, approvals, the session lock and another Gate's pid, free disk, the tool
+binaries against their sources and the fixed, old, release and canary apps the plan uses.
+
+Every problem is printed with its fix in one run. A fact Linux cannot read is printed as
+"not checked here". A clean rehearsal writes `target/glance-gate/rehearsal-<scope>.json`, keyed
+on the source tree, scripts, tools, app bundles, settings and plan with the `#160` digests. The
+away command refuses to start without a token for identical inputs and `host_verified = true`;
+release mode (#174) uses the same `require_start` function with `Scope::Release`. Locks, disk and
+the approval are read again at the start. See `docs/gates-rehearsal.md` for the recorded mistakes
+this replays and the limits.
