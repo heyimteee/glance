@@ -475,6 +475,11 @@ fn classify_crate_path(workspace: &Workspace, path: &str) -> Disposition {
             reason: "a test-only file; hidden stages never run it".to_owned(),
         };
     }
+    if relative.ends_with(".md") {
+        return Disposition::Nothing {
+            reason: "a crate document; it changes no app artifact or hidden check".to_owned(),
+        };
+    }
     if krate.name == "glance-gate" {
         return Disposition::Everything {
             reason: "the gate runner's own logic changed".to_owned(),
@@ -497,8 +502,17 @@ fn classify_crate_path(workspace: &Workspace, path: &str) -> Disposition {
         };
     }
     if krate.name == "glance-app" {
-        return Disposition::Everything {
-            reason: "the app's wiring and harness code changed".to_owned(),
+        return match relative {
+            // The app wiring can change any product behavior, but it does not change the patched
+            // canary apps the tool canaries drive. `AnyProduct` selects every product check and
+            // no tool canary; `harness_socket.rs` speaks the harness protocol and selects all.
+            "src/main.rs" | "src/live_e2e.rs" => Disposition::Areas {
+                areas: [Area::AnyProduct].into_iter().collect(),
+                reason: "the app wiring or live harness changed".to_owned(),
+            },
+            _ => Disposition::Everything {
+                reason: "the app's harness or protocol code changed".to_owned(),
+            },
         };
     }
     match source_area(&krate.name, relative) {
@@ -641,7 +655,8 @@ fn docs_note(path: &str) -> Option<String> {
     }
     if path == "docs/regressions.md" || path == "docs/regressions.ids" {
         return Some(format!(
-            "scripts/check-regressions.sh reads {path}; quick does not run it"
+            "scripts/check-docs.sh and scripts/check-regressions.sh read {path}; quick does not \
+             run either"
         ));
     }
     None

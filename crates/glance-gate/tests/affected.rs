@@ -225,6 +225,17 @@ fn a_docs_only_change_selects_nothing_but_names_the_checks_that_read_the_docs() 
     );
     assert!(history.stages.is_empty());
     assert_eq!(history.scope, Scope::Nothing);
+
+    let crate_readme = select(
+        &table,
+        &fixture_workspace(),
+        &["crates/glance-ui/README.md".to_owned()],
+    );
+    assert!(
+        crate_readme.stages.is_empty(),
+        "a crate README selected stages: {crate_readme:?}"
+    );
+    assert_eq!(crate_readme.scope, Scope::Nothing);
 }
 
 #[test]
@@ -238,6 +249,26 @@ fn a_test_only_crate_change_selects_nothing() {
     );
     assert!(selection.stages.is_empty(), "{selection:?}");
     assert_eq!(selection.scope, Scope::Nothing);
+}
+
+#[test]
+fn an_app_wiring_edit_selects_every_product_check_but_no_tool_canary() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = table(&host);
+    let stages = selected(&table, &["crates/glance-app/src/main.rs"]);
+
+    assert!(stages.contains(&"scenario.hidden-flow.fixed".to_owned()));
+    assert!(stages.contains(&"soak.chained-10".to_owned()));
+    assert!(stages.contains(&"probe.focus.end".to_owned()));
+    assert!(stages.contains(&"release-gate.hidden-memory".to_owned()));
+    assert!(
+        !stages.contains(&"scenario.activation.canary".to_owned()),
+        "a product wiring edit does not change a patched canary app: {stages:?}"
+    );
+    assert!(
+        stages.contains(&"scenario.shelf-hotkey.leak-canary.1".to_owned()),
+        "a canary that runs the product app is a product check: {stages:?}"
+    );
 }
 
 #[test]
@@ -283,8 +314,9 @@ fn every_source_file_under_a_product_crate_is_mapped_or_falls_to_everything() {
         );
         if matches!(disposition, Disposition::Nothing { .. }) {
             assert!(
-                disposition.reason().contains("test-only"),
-                "{path} is ignored for a reason that is not test-only: {disposition:?}"
+                disposition.reason().contains("test-only")
+                    || disposition.reason().contains("document"),
+                "{path} is ignored for an unrecognised reason: {disposition:?}"
             );
         }
         if path.starts_with("crates/glance-core/src/")

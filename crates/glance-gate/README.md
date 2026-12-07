@@ -51,9 +51,9 @@ normal dependencies. A small typed table maps files inside the product crates to
 Docs select nothing (they change no app artifact). The report still names the checks that read
 them (`scripts/check-docs.sh`, `scripts/check-regressions.sh`) so a docs-only quick pass is not
 read as a docs check. Test-only files under a product crate and `glance-e2e` select nothing.
-Tests in `tests/affected.rs` enforce that every source file under `crates/` is mapped or falls to
-everything, that every hidden stage is reachable, and that known regression fix files select
-their guard. `tests/replay.rs` (ignored evidence tool) replays the last sixty `main` commits:
+Tests in `tests/affected.rs` enforce that every source file under `crates/` is mapped, falls to
+everything, or is a test/doc file with a reason; that every hidden stage is reachable; and that
+known regression fix files select their guard. `tests/replay.rs` (ignored evidence tool) replays the last sixty `main` commits:
 
 ```sh
 cargo test -p glance-gate --test replay -- --ignored --nocapture
