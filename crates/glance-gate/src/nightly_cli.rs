@@ -142,14 +142,7 @@ impl NightlyCli {
     }
 
     fn host(&self) -> Host {
-        let mut host = Host::for_repo(self.root.clone());
-        if let Some(app) = &self.app {
-            host.app.fixed = PathBuf::from(app);
-        }
-        if host.os == HostOs::MacOs && host.macos_build.is_none() {
-            host.macos_build = sw_vers();
-        }
-        host
+        crate::cli::host_for(self.root.clone(), self.app.as_ref().map(PathBuf::from))
     }
 
     fn options(&self) -> NightlyOptions {
@@ -180,31 +173,6 @@ fn usage() -> String {
        [--min-free-gib N] [--max-identical-failures N] [--user-idle-seconds N]
        [--evidence DIR] [--journal PATH] [--root DIR] [--app APP] [--run-id ID] [--dry-run]"
         .to_owned()
-}
-
-fn sw_vers() -> Option<String> {
-    let output = std::process::Command::new("/usr/bin/sw_vers")
-        .arg("-buildVersion")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-}
-
-#[cfg(not(target_os = "macos"))]
-fn unreachable_guard() -> impl crate::guard::Guard {
-    struct NoGuard;
-    impl crate::guard::Guard for NoGuard {
-        fn sample(
-            &mut self,
-            _sample: crate::guard::GuardSample,
-        ) -> Result<crate::guard::GuardSnapshot, crate::guard::GuardError> {
-            Err(crate::guard::GuardError::new("no guard on this host"))
-        }
-    }
-    NoGuard
 }
 
 fn now_unix_ms() -> u64 {
@@ -321,7 +289,7 @@ pub fn command(args: &[String]) -> Result<i32, String> {
     #[cfg(target_os = "macos")]
     let mut guard = crate::mac::SystemGuard::new(host.root.clone());
     #[cfg(not(target_os = "macos"))]
-    let mut guard = unreachable_guard();
+    let mut guard = crate::cli::unreachable_guard();
 
     let report = Nightly::new(
         &plan,

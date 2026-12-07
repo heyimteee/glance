@@ -93,9 +93,6 @@ impl Walk<'_> {
         let planned = self.request.plan.stages.clone();
         for item in &planned {
             let stage = &item.stage;
-            if self.request.scope == Scope::Release && stage.id == "away.record.calibration" {
-                // The record is a producer like any other; release checks read it later.
-            }
             match &stage.action {
                 Action::Command { command } => {
                     self.check_command_for(Some(stage), command);

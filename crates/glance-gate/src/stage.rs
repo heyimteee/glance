@@ -251,12 +251,6 @@ pub enum ArtifactCheck {
     RealCursorReport { path: String },
     /// `REAL_SUMMARY runs=... click=... switch=...` from the REG-154 confirmation.
     Reg154Report { path: String },
-    /// The visible-vs-hidden step table: five named rows, each count equal to the runs.
-    StepComparison {
-        hidden_chain: String,
-        real_current: String,
-        fidelity: String,
-    },
     /// The front app recorded before the away work is the front app at the end.
     FrontRestored { start: String, end: String },
     /// ADR 0006 §5: hidden Settings memory is deferred to the visible tier.
@@ -455,27 +449,17 @@ pub struct Exclusivity {
     pub visible: bool,
     /// Uses real HID input; only with an away approval.
     pub real_cursor: bool,
-    /// Must not share the pasteboard, hotkeys or WindowServer focus with another stage.
-    pub serial: bool,
 }
 
 impl Exclusivity {
-    pub const HIDDEN_SERIAL: Self = Self {
+    pub const HIDDEN: Self = Self {
         visible: false,
         real_cursor: false,
-        serial: true,
     };
 
-    pub const VISIBLE_SERIAL: Self = Self {
+    pub const VISIBLE: Self = Self {
         visible: true,
         real_cursor: false,
-        serial: true,
-    };
-
-    pub const REAL_CURSOR_SERIAL: Self = Self {
-        visible: true,
-        real_cursor: true,
-        serial: true,
     };
 
     pub fn requires_away_approval(self) -> bool {

@@ -32,30 +32,6 @@ fn real_today(restored: &str, windows: bool, ok: bool) -> String {
     )
 }
 
-/// The scenario tool's document: tools/vsession/scenario/Sources/main.swift:107-111 writes
-/// `{"scenarios": [{"checks": [{"id", "ok", ...}]}], ...}` via JSONSerialization.
-fn hidden_chain(checks: &[(&str, bool)]) -> String {
-    let scenarios: Vec<serde_json::Value> = checks
-        .iter()
-        .map(|(id, ok)| {
-            serde_json::json!({
-                "scenarios": [],
-                "checks": [{"id": id, "ok": ok}],
-            })
-        })
-        .collect();
-    let merged = serde_json::json!({
-        "scenarios": [{
-            "checks": checks.iter().map(|(id, ok)| serde_json::json!({"id": id, "ok": ok})).collect::<Vec<_>>()
-        }],
-        "unused": scenarios.len(),
-    });
-    format!(
-        "log line\n\n{}\n",
-        serde_json::to_string_pretty(&merged).expect("fixture JSON")
-    )
-}
-
 #[test]
 fn the_real_cursor_check_accepts_the_recorded_restore_and_windows() {
     let checks = evaluate(
@@ -131,83 +107,6 @@ fn the_reg154_check_requires_at_least_one_observed_run() {
     assert!(fail.iter().any(|check| !check.ok));
 }
 
-#[test]
-fn the_step_comparison_matches_the_bundle_rows() {
-    let hidden = hidden_chain(&[
-        ("gear_opens_settings", true),
-        ("menu_opens_settings", true),
-        ("tab_moves_focus", true),
-        ("esc_closes_settings", true),
-        ("sidebar_hover_changes", true),
-    ]);
-    let checks = evaluate(
-        &ArtifactCheck::StepComparison {
-            hidden_chain: "hidden-chain.json".to_owned(),
-            real_current: "real-current.txt".to_owned(),
-            fidelity: "fidelity.txt".to_owned(),
-        },
-        &contents(&[
-            ("hidden-chain.json", &hidden),
-            ("real-current.txt", &real("10.0,20.0", true, true)),
-            ("fidelity.txt", "TIMING first_frame_ms=10\n"),
-        ]),
-    );
-    assert!(checks.iter().all(|check| check.ok), "{checks:?}");
-    assert_eq!(checks.len(), 5, "one check per compared step");
-}
-
-#[test]
-fn a_hidden_check_that_is_false_or_a_count_short_of_the_runs_fails_the_comparison() {
-    let hidden = hidden_chain(&[
-        ("gear_opens_settings", true),
-        ("menu_opens_settings", true),
-        ("tab_moves_focus", false),
-        ("esc_closes_settings", true),
-        ("sidebar_hover_changes", true),
-    ]);
-    let checks = evaluate(
-        &ArtifactCheck::StepComparison {
-            hidden_chain: "hidden-chain.json".to_owned(),
-            real_current: "real-current.txt".to_owned(),
-            fidelity: "fidelity.txt".to_owned(),
-        },
-        &contents(&[
-            ("hidden-chain.json", &hidden),
-            ("real-current.txt", &real("10.0,20.0", true, true)),
-            ("fidelity.txt", ""),
-        ]),
-    );
-    assert!(checks.iter().any(|check| !check.ok));
-
-    let short = evaluate(
-        &ArtifactCheck::StepComparison {
-            hidden_chain: "hidden-chain.json".to_owned(),
-            real_current: "real-current.txt".to_owned(),
-            fidelity: "fidelity.txt".to_owned(),
-        },
-        &contents(&[
-            (
-                "hidden-chain.json",
-                &hidden_chain(&[
-                    ("gear_opens_settings", true),
-                    ("menu_opens_settings", true),
-                    ("tab_moves_focus", true),
-                    ("esc_closes_settings", true),
-                    ("sidebar_hover_changes", true),
-                ]),
-            ),
-            (
-                "real-current.txt",
-                "REAL_SUMMARY runs=10 key=10 click=10 row2=10 row0=10 tab=10 esc=10 gear=9 menu=10\n",
-            ),
-            ("fidelity.txt", ""),
-        ]),
-    );
-    assert!(short.iter().any(|check| !check.ok));
-}
-
-/// tools/vsession/ctl/Sources/VSObserve.swift:88-89 writes the focus document as
-/// `{"front_pid": N, "front_bundle": "..."}`.
 #[test]
 fn the_front_app_check_compares_the_recorded_baseline_exactly() {
     let pass = evaluate(

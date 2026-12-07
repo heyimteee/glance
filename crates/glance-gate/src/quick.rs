@@ -897,13 +897,7 @@ pub fn command(args: &[String]) -> Result<i32, String> {
         return Ok(0);
     };
     let root = request.root.clone();
-    let mut host = Host::for_repo(root.clone());
-    if let Some(app) = &request.app {
-        host.app.fixed = app.clone();
-    }
-    if host.os == crate::plan::HostOs::MacOs && host.macos_build.is_none() {
-        host.macos_build = sw_vers();
-    }
+    let host = crate::cli::host_for(root.clone(), request.app.clone());
     let workspace = Workspace::for_repo(&root).map_err(|error| error.to_string())?;
     let table = crate::catalog::hidden_gate(&host);
     let mut plan = plan(&request, &workspace, &table, &host).map_err(|error| error.to_string())?;
@@ -935,11 +929,8 @@ pub fn command(args: &[String]) -> Result<i32, String> {
         return Ok(crate::verdict::EXIT_ENVIRONMENT);
     }
 
-    let journal_path = request.journal.clone().unwrap_or_else(|| {
-        host.root
-            .join("target/glance-gate")
-            .join(format!("{}.jsonl", request.run_id))
-    });
+    let journal_path =
+        crate::cli::journal_path(&host.root, &request.run_id, request.journal.clone());
     if let Some(parent) = journal_path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| format!("create {}: {error}", parent.display()))?;
@@ -956,7 +947,7 @@ pub fn command(args: &[String]) -> Result<i32, String> {
     #[cfg(target_os = "macos")]
     let mut guard = crate::mac::SystemGuard::new(host.root.clone());
     #[cfg(not(target_os = "macos"))]
-    let mut guard = unreachable_guard();
+    let mut guard = crate::cli::unreachable_guard();
     let mut observer = PrintObserver;
     let report = run(
         &plan,
@@ -1067,31 +1058,6 @@ not run, so a quick pass is never a gate pass. --first runs only what fits the f
 and reports FIRST CHECKS OK (exit 3), never a pass, unless every affected check ran. --dry-run is pure
 and works on Linux; the real run needs macOS."
         .to_owned()
-}
-
-fn sw_vers() -> Option<String> {
-    let output = std::process::Command::new("/usr/bin/sw_vers")
-        .arg("-buildVersion")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-}
-
-#[cfg(not(target_os = "macos"))]
-fn unreachable_guard() -> impl Guard {
-    struct NoGuard;
-    impl Guard for NoGuard {
-        fn sample(
-            &mut self,
-            _sample: crate::guard::GuardSample,
-        ) -> Result<crate::guard::GuardSnapshot, crate::guard::GuardError> {
-            Err(crate::guard::GuardError::new("no guard on this host"))
-        }
-    }
-    NoGuard
 }
 
 struct PrintObserver;

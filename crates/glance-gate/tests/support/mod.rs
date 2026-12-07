@@ -91,9 +91,9 @@ pub fn stage(id: &str, tier: Tier, phase: Phase, likelihood: u8, cost_ms: u64) -
         cost_ms,
         likelihood,
         exclusivity: if matches!(tier, Tier::Visible | Tier::RealCursor) {
-            Exclusivity::VISIBLE_SERIAL
+            Exclusivity::VISIBLE
         } else {
-            Exclusivity::HIDDEN_SERIAL
+            Exclusivity::HIDDEN
         },
         timeout_ms: 5_000,
         repeats: 1,

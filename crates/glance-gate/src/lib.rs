@@ -8,6 +8,7 @@ pub mod affected;
 pub mod away;
 pub mod catalog;
 pub mod checks;
+pub mod cli;
 pub mod clock;
 pub mod digest;
 pub mod environment;

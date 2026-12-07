@@ -668,30 +668,6 @@ fn test_note(path: &str) -> Option<String> {
     None
 }
 
-/// Every repo-relative path under `crates/` that the classifier sees. Used by the map tests.
-pub fn crate_paths(root: &Path) -> Result<Vec<String>, AffectedError> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args([
-            "ls-files",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "crates",
-        ])
-        .output()
-        .map_err(|error| AffectedError::new(format!("git ls-files: {error}")))?;
-    if !output.status.success() {
-        return Err(AffectedError::new("git ls-files failed"));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
-        .collect())
-}
-
 /// The map's error. `Display` is one sentence for the CLI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AffectedError {

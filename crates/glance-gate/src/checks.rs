@@ -83,11 +83,6 @@ pub fn paths(check: &ArtifactCheck) -> Vec<&str> {
         | ArtifactCheck::Reg154Report { path }
         | ArtifactCheck::HiddenMemoryDeferred { compare: path }
         | ArtifactCheck::Contains { path, .. } => vec![path],
-        ArtifactCheck::StepComparison {
-            hidden_chain,
-            real_current,
-            fidelity,
-        } => vec![hidden_chain, real_current, fidelity],
         ArtifactCheck::FrontRestored { start, end } => vec![start, end],
         ArtifactCheck::HiddenSettingsSummary { summary, gate_log } => vec![summary, gate_log],
         ArtifactCheck::VisibleSettingsOutcome { log, .. } => vec![log],
@@ -100,11 +95,6 @@ pub fn evaluate(check: &ArtifactCheck, documents: &BTreeMap<String, String>) -> 
     match check {
         ArtifactCheck::RealCursorReport { path } => real_cursor(read(documents, path)),
         ArtifactCheck::Reg154Report { path } => reg154(read(documents, path)),
-        ArtifactCheck::StepComparison {
-            hidden_chain,
-            real_current,
-            ..
-        } => comparison(read(documents, hidden_chain), read(documents, real_current)),
         ArtifactCheck::FrontRestored { start, end } => {
             front_restored(read(documents, start), read(documents, end))
         }
@@ -194,72 +184,6 @@ fn reg154(text: &str) -> Vec<CheckFinding> {
         runs.unwrap_or(0) > 0,
         format!("runs={runs:?}"),
     )]
-}
-
-fn comparison(hidden_text: &str, real_text: &str) -> Vec<CheckFinding> {
-    let checks = hidden_checks(hidden_text);
-    let summary = parse_real_summary(real_text, "row2");
-    let runs = summary.get("runs");
-    let rows = [
-        (
-            "compare.hover_gear",
-            "hover\u{2192}gear",
-            "gear_opens_settings",
-            "gear",
-        ),
-        (
-            "compare.menu_settings",
-            "menu\u{2192}Settings",
-            "menu_opens_settings",
-            "menu",
-        ),
-        ("compare.tab", "Tab", "tab_moves_focus", "tab"),
-        ("compare.esc", "Esc", "esc_closes_settings", "esc"),
-        (
-            "compare.sidebar_hover",
-            "sidebar hover",
-            "sidebar_hover_changes",
-            "row2",
-        ),
-    ];
-    rows.iter()
-        .map(|(id, name, hidden_id, count_key)| {
-            let hidden = checks.get(*hidden_id).copied().unwrap_or(false);
-            let count = summary.get(count_key);
-            let ok = hidden && count.is_some() && count == runs && runs.unwrap_or(0) > 0;
-            finding(
-                id,
-                ok,
-                format!("{name}: hidden={hidden} real={count:?}/{runs:?}"),
-            )
-        })
-        .collect()
-}
-
-fn hidden_checks(text: &str) -> BTreeMap<String, bool> {
-    let at = text.find("\n{\n").or_else(|| text.find('{'));
-    let Some(at) = at else {
-        return BTreeMap::new();
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&text[at..]) else {
-        return BTreeMap::new();
-    };
-    let mut checks = BTreeMap::new();
-    if let Some(scenarios) = value.get("scenarios").and_then(Value::as_array) {
-        for scenario in scenarios {
-            if let Some(items) = scenario.get("checks").and_then(Value::as_array) {
-                for check in items {
-                    if let (Some(id), Some(ok)) = (
-                        check.get("id").and_then(Value::as_str),
-                        check.get("ok").and_then(Value::as_bool),
-                    ) {
-                        checks.insert(id.to_owned(), ok);
-                    }
-                }
-            }
-        }
-    }
-    checks
 }
 
 fn front_restored(start: &str, end: &str) -> Vec<CheckFinding> {

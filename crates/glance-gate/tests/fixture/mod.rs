@@ -533,7 +533,7 @@ pub fn stage(id: &str, order: u32, action: Action, stdout: Option<String>) -> St
         ],
         cost_ms: 1,
         likelihood: 1,
-        exclusivity: Exclusivity::HIDDEN_SERIAL,
+        exclusivity: Exclusivity::HIDDEN,
         timeout_ms: 60_000,
         repeats: 1,
         starts_session: false,

@@ -18,7 +18,6 @@ use crate::plan::{
     check_approval_time, plan,
 };
 use crate::run::{Report, RunOptions};
-use crate::stage::CheckFinding;
 use crate::stage::{
     Action, AppRole, ArtifactCheck, CommandSpec, Exclusivity, ExitClass, Input, Phase, Resources,
     Stage, StageGroup, Storable, Tier, Tool,
@@ -768,6 +767,7 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
             ),
         )
         .warn_only()
+        .evidence(format!("{out}/settings-visible.log"))
         .timeout(900_000)
         .build(),
     );
@@ -857,6 +857,7 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
             ),
         )
         .failure_class(FailureClass::Harness)
+        .inputs(vec![Input::SourceTree, Input::Toolchain])
         .timeout(120_000)
         .build(),
     );
@@ -986,6 +987,12 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
             ),
         )
         .failure_class(FailureClass::Harness)
+        .inputs(vec![
+            Input::SourceTree,
+            Input::Toolchain,
+            Input::Script("scripts/real_input_gate.swift".to_owned()),
+        ])
+        .evidence(format!("{out}/real-input-gate"))
         .timeout(300_000)
         .build(),
     );
@@ -1015,6 +1022,13 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
             ),
         )
         .failure_class(FailureClass::Harness)
+        .evidence(
+            host.root
+                .join("tools/vsession/build/real-input-gate")
+                .to_string_lossy()
+                .into_owned(),
+        )
+        .unstorable("copies the freshly built gate; cheap to rerun")
         .build(),
     );
 
@@ -1052,6 +1066,10 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
         ),
     )
     .stdout(Some(format!("{out}/real-current.txt")))
+    .inputs(vec![
+        Input::Script("scripts/real_input_gate.swift".to_owned()),
+        Input::Toolchain,
+    ])
     .timeout(120_000 + u64::from(settings.real_cursor_rounds) * 60_000)
     .build());
 
@@ -1112,6 +1130,10 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
             ),
         )
         .stdout(Some(format!("{out}/real-reg154.txt")))
+        .inputs(vec![
+            Input::Script("scripts/real_input_gate.swift".to_owned()),
+            Input::Toolchain,
+        ])
         .timeout(120_000 + u64::from(REG154_ROUNDS) * 60_000)
         .build());
 
@@ -1156,6 +1178,9 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
             ),
         )
         .warn_only()
+        .evidence(format!("{out}/settings-hidden/gate.log"))
+        .evidence(format!("{out}/settings-hidden/summary.json"))
+        .evidence(format!("{out}/settings-hidden/load.log"))
         .timeout(900_000)
         .build());
 
@@ -1212,6 +1237,7 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
             ),
         )
         .allowed_exit_codes(vec![75])
+        .evidence(format!("{out}/settings-compare.json"))
         .timeout(120_000)
         .build(),
     );
@@ -1331,65 +1357,6 @@ fn away_stages(host: &Host, request: &AwayRequest, facts: &AwayFacts, out: &str)
     );
 
     for stage in &mut stages {
-        match stage.id.as_str() {
-            "away.peer.build" => {
-                stage.inputs.push(Input::SourceTree);
-                stage.inputs.push(Input::Toolchain);
-            }
-            "away.real.build" => {
-                stage.inputs.push(Input::SourceTree);
-                stage.inputs.push(Input::Toolchain);
-                stage
-                    .inputs
-                    .push(Input::Script("scripts/real_input_gate.swift".to_owned()));
-            }
-            "away.real.current" | "away.reg154.rounds" => {
-                stage
-                    .inputs
-                    .push(Input::Script("scripts/real_input_gate.swift".to_owned()));
-                stage.inputs.push(Input::Toolchain);
-            }
-            "away.real.install" => {
-                stage.storable = Storable::Unstorable {
-                    reason: "copies the freshly built gate; cheap to rerun".to_owned(),
-                };
-            }
-            _ => {}
-        }
-        if let Some(path) = &stage.stdout_path {
-            stage.evidence.push(path.clone());
-        }
-        match stage.id.as_str() {
-            "away.settings.visible" => {
-                stage.evidence.push(format!("{out}/settings-visible.log"));
-            }
-            "away.settings.hidden" => {
-                stage
-                    .evidence
-                    .push(format!("{out}/settings-hidden/gate.log"));
-                stage
-                    .evidence
-                    .push(format!("{out}/settings-hidden/summary.json"));
-                stage
-                    .evidence
-                    .push(format!("{out}/settings-hidden/load.log"));
-            }
-            "away.settings.compare" => {
-                stage.evidence.push(format!("{out}/settings-compare.json"));
-            }
-            "away.real.build" => {
-                stage.evidence.push(format!("{out}/real-input-gate"));
-            }
-            "away.real.install" => {
-                stage.evidence.push(
-                    host.root
-                        .join("tools/vsession/build/real-input-gate")
-                        .to_string_lossy()
-                        .into_owned(),
-                );
-            }
-            _ => {}
-        }
         stage.evidence.sort();
         stage.evidence.dedup();
     }
@@ -1525,9 +1492,9 @@ fn synthetic_stage(
         cost_ms,
         likelihood: 1,
         exclusivity: if matches!(tier, Tier::Visible | Tier::RealCursor) {
-            Exclusivity::VISIBLE_SERIAL
+            Exclusivity::VISIBLE
         } else {
-            Exclusivity::HIDDEN_SERIAL
+            Exclusivity::HIDDEN
         },
         timeout_ms: 60_000,
         repeats: 1,
@@ -1645,7 +1612,27 @@ impl Draft {
     }
 
     fn stdout(mut self, path: Option<String>) -> Self {
+        if let Some(path) = &path
+            && !self.stage.evidence.contains(path)
+        {
+            self.stage.evidence.push(path.clone());
+        }
         self.stage.stdout_path = path;
+        self
+    }
+
+    /// A file this stage writes that a later check, compare or record reads.
+    fn evidence(mut self, path: impl Into<String>) -> Self {
+        let path = path.into();
+        if !self.stage.evidence.contains(&path) {
+            self.stage.evidence.push(path);
+        }
+        self
+    }
+
+    /// Inputs this stage owns beyond the shared ones (the source tree, the toolchain, a script).
+    fn inputs(mut self, inputs: Vec<Input>) -> Self {
+        self.stage.inputs.extend(inputs);
         self
     }
 
@@ -1745,9 +1732,9 @@ fn draft(
             cost_ms,
             likelihood,
             exclusivity: if matches!(tier, Tier::Visible | Tier::RealCursor) {
-                Exclusivity::VISIBLE_SERIAL
+                Exclusivity::VISIBLE
             } else {
-                Exclusivity::HIDDEN_SERIAL
+                Exclusivity::HIDDEN
             },
             timeout_ms: 120_000,
             repeats: 1,
@@ -1969,7 +1956,7 @@ pub fn run_away_with(
             )),
             Err(error) => {
                 notes.push(error.message.clone());
-                if let Err(stop_error) = stop_session(request.plan, executor) {
+                if let Err(stop_error) = crate::run::stop_all(request.plan, executor) {
                     notes.push(format!("session cleanup: {stop_error}"));
                 }
                 let restore = user_guard.restore();
@@ -2021,7 +2008,7 @@ pub fn run_away_with(
         options,
     );
 
-    if let Err(error) = stop_session(request.plan, executor) {
+    if let Err(error) = crate::run::stop_all(request.plan, executor) {
         notes.push(format!("session cleanup: {error}"));
         if report.verdict.is_pass() {
             report.verdict = Verdict::harness(format!("session cleanup: {error}"));
@@ -2140,13 +2127,6 @@ fn finish_away(
     }
 }
 
-fn stop_session(plan: &Plan, executor: &mut dyn Executor) -> Result<(), String> {
-    let command = CommandSpec::new(plan.host.tool(Tool::Ctl)).args(["stop"]);
-    executor
-        .session_stop(&command)
-        .map_err(|error| error.to_string())
-}
-
 fn refused_report(
     plan: &Plan,
     clock: &mut dyn Clock,
@@ -2202,16 +2182,6 @@ fn refused_report(
         session_slots: 1,
         elapsed_ms: 0,
     }
-}
-
-/// A tiny helper for tests and reports that need to describe a check's findings without the
-/// runner's report type.
-pub fn finding_summary(findings: &[CheckFinding]) -> String {
-    findings
-        .iter()
-        .map(|finding| format!("{}={}", finding.id, if finding.ok { "ok" } else { "FAIL" }))
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 fn fact_change(name: &str) -> String {

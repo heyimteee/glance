@@ -7,9 +7,7 @@ use std::collections::BTreeSet;
 
 use crate::away::AwayPlan;
 use crate::catalog::hidden_gate;
-use crate::plan::{
-    AwayApproval, DeferredStage, Host, Mode, Plan, PlannedStage, Request, StageTable, plan,
-};
+use crate::plan::{AwayApproval, DeferredStage, Host, Mode, Plan, PlannedStage, Request, plan};
 use crate::stage::{
     Action, AppRole, CommandSpec, Exclusivity, Input, Phase, Resources, Stage, StageGroup,
     Storable, Tier, Tool,
@@ -188,9 +186,9 @@ fn stage(
         cost_ms,
         likelihood: 1,
         exclusivity: if matches!(tier, Tier::Visible) {
-            Exclusivity::VISIBLE_SERIAL
+            Exclusivity::VISIBLE
         } else {
-            Exclusivity::HIDDEN_SERIAL
+            Exclusivity::HIDDEN
         },
         timeout_ms: cost_ms.saturating_mul(2).max(60_000),
         repeats: 1,
@@ -220,6 +218,3 @@ fn command(program: &str, args: &[&str], env: &[(&str, &str)]) -> CommandSpec {
     }
     command
 }
-
-#[allow(dead_code)]
-fn _stage_table_type(_table: StageTable) {}

@@ -295,7 +295,7 @@ fn a_nightly_stage_is_hidden_by_type_and_refuses_away_approval() {
     assert!(NightlyStage::new(headless).is_err());
 
     let mut mislabelled = stage("mislabelled", Tier::Hidden, Phase::Normal, 3, 100);
-    mislabelled.exclusivity = glance_gate::stage::Exclusivity::VISIBLE_SERIAL;
+    mislabelled.exclusivity = glance_gate::stage::Exclusivity::VISIBLE;
     assert!(NightlyStage::new(mislabelled).is_err());
 }
 

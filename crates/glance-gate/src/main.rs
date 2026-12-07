@@ -344,14 +344,7 @@ impl Options {
     }
 
     fn host(&self) -> Host {
-        let mut host = Host::for_repo(self.root.clone());
-        if let Some(app) = &self.app {
-            host.app.fixed = PathBuf::from(app);
-        }
-        if host.os == HostOs::MacOs && host.macos_build.is_none() {
-            host.macos_build = sw_vers();
-        }
-        host
+        glance_gate::cli::host_for(self.root.clone(), self.app.as_ref().map(PathBuf::from))
     }
 
     fn approval(&self) -> Result<AwayApproval, String> {
@@ -436,17 +429,6 @@ impl Options {
             run_id: self.run_id.clone(),
         })
     }
-}
-
-fn sw_vers() -> Option<String> {
-    let output = std::process::Command::new("/usr/bin/sw_vers")
-        .arg("-buildVersion")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 fn make_plan(options: &Options) -> Result<(Host, Plan), String> {
@@ -657,45 +639,7 @@ fn rehearse_command(args: &[String]) -> Result<i32, String> {
     }
     let mut request = options.away_request(false)?;
     request.require_facts = false;
-    if request.facts.app_code_sha256.is_empty() {
-        // On Linux the fixed app may not exist; the rehearsal reports the host fact as
-        // unchecked instead of refusing to build a plan.
-        if let Ok(sha) = app_sha(&host.app.fixed) {
-            request.facts.app_code_sha256 = sha;
-        }
-    }
-    if request.facts.app_commit.is_empty() || request.facts.app_commit == "unknown" {
-        request.facts.app_commit =
-            std::fs::read_to_string(host.app.fixed.join("Contents/Resources/GlanceCommit"))
-                .map(|text| text.trim().to_owned())
-                .unwrap_or_else(|_| "unknown".to_owned());
-    }
-    if let Ok(bundle) = plist_value(&host.app.fixed, "CFBundleIdentifier") {
-        request.facts.app_bundle_id = bundle;
-    }
-    if let Some(old) = request.facts.old_app.clone() {
-        if request
-            .facts
-            .old_app_code_sha256
-            .as_deref()
-            .unwrap_or_default()
-            .is_empty()
-            && let Ok(sha) = app_sha(&old)
-        {
-            request.facts.old_app_code_sha256 = Some(sha);
-        }
-        if let Ok(bundle) = plist_value(&old, "CFBundleIdentifier") {
-            request.facts.old_app_bundle_id = bundle;
-        }
-    }
-    if request.facts.settings_open_mb.is_empty() {
-        request.facts.settings_open_mb =
-            ceiling(&host, "settings.memory.open_mb").unwrap_or_default();
-    }
-    if request.facts.settings_closed_mb.is_empty() {
-        request.facts.settings_closed_mb =
-            ceiling(&host, "settings.memory.closed_mb").unwrap_or_default();
-    }
+    resolve_facts(&host, &mut request, false)?;
     let built = build_path(&PathRequest {
         scope,
         host: &host,
@@ -811,7 +755,7 @@ fn run_command(args: &[String]) -> Result<i32, String> {
     #[cfg(target_os = "macos")]
     let mut guard = glance_gate::mac::SystemGuard::new(host.root.clone());
     #[cfg(not(target_os = "macos"))]
-    let mut guard = unreachable_guard();
+    let mut guard = glance_gate::cli::unreachable_guard();
     let run_options = RunOptions {
         stored: Some(&mut store),
         policy,
@@ -867,13 +811,7 @@ fn run_away_command(options: &Options, host: &Host) -> Result<i32, String> {
                 .to_owned(),
         );
     }
-    resolve_facts(host, &mut request)?;
-    if request.facts.settings_open_mb.is_empty() {
-        request.facts.settings_open_mb = ceiling(host, "settings.memory.open_mb")?;
-    }
-    if request.facts.settings_closed_mb.is_empty() {
-        request.facts.settings_closed_mb = ceiling(host, "settings.memory.closed_mb")?;
-    }
+    resolve_facts(host, &mut request, true)?;
     let built = build_path(&PathRequest {
         scope: Scope::Away,
         host,
@@ -929,7 +867,7 @@ fn run_away_command(options: &Options, host: &Host) -> Result<i32, String> {
     #[cfg(target_os = "macos")]
     let mut guard = glance_gate::mac::SystemGuard::new(host.root.clone());
     #[cfg(not(target_os = "macos"))]
-    let mut guard = unreachable_guard();
+    let mut guard = glance_gate::cli::unreachable_guard();
     let mut user_app = SystemUserGlance::new();
     let report = if let Some(reader) = resume.as_mut() {
         glance_gate::away::run_away_with(
@@ -971,11 +909,17 @@ fn run_away_command(options: &Options, host: &Host) -> Result<i32, String> {
 }
 
 /// Resolve the facts the existing tools read from the app bundles they are about to use. The
-/// bundle computes these inline; the runner does it before the plan so the plan stays pure.
-fn resolve_facts(host: &Host, request: &mut AwayRequest) -> Result<(), String> {
+/// bundle computes these inline; the runner does it before the plan so the plan stays pure. A
+/// strict run (the real away command) refuses a missing fact; a rehearsal (strict = false) leaves
+/// it empty and reports the host fact as unchecked.
+fn resolve_facts(host: &Host, request: &mut AwayRequest, strict: bool) -> Result<(), String> {
     let app = &host.app.fixed;
     if request.facts.app_code_sha256.is_empty() {
-        request.facts.app_code_sha256 = app_sha(app)?;
+        match app_sha(app) {
+            Ok(sha) => request.facts.app_code_sha256 = sha,
+            Err(error) if strict => return Err(error),
+            Err(_) => {}
+        }
     }
     if request.facts.app_commit.is_empty() || request.facts.app_commit == "unknown" {
         request.facts.app_commit =
@@ -986,7 +930,11 @@ fn resolve_facts(host: &Host, request: &mut AwayRequest) -> Result<(), String> {
     if request.facts.app_bundle_id.is_empty()
         || request.facts.app_bundle_id == "com.heyimteee.glance.dev"
     {
-        request.facts.app_bundle_id = plist_value(app, "CFBundleIdentifier")?;
+        match plist_value(app, "CFBundleIdentifier") {
+            Ok(bundle) => request.facts.app_bundle_id = bundle,
+            Err(error) if strict => return Err(error),
+            Err(_) => {}
+        }
     }
     if let Some(old) = request.facts.old_app.clone() {
         if request
@@ -996,12 +944,38 @@ fn resolve_facts(host: &Host, request: &mut AwayRequest) -> Result<(), String> {
             .unwrap_or_default()
             .is_empty()
         {
-            request.facts.old_app_code_sha256 = Some(app_sha(&old)?);
+            match app_sha(&old) {
+                Ok(sha) => request.facts.old_app_code_sha256 = Some(sha),
+                Err(error) if strict => return Err(error),
+                Err(_) => {}
+            }
         }
         if request.facts.old_app_bundle_id.is_empty()
             || request.facts.old_app_bundle_id == "com.heyimteee.glance.dev.e2epre"
         {
-            request.facts.old_app_bundle_id = plist_value(&old, "CFBundleIdentifier")?;
+            match plist_value(&old, "CFBundleIdentifier") {
+                Ok(bundle) => request.facts.old_app_bundle_id = bundle,
+                Err(error) if strict => return Err(error),
+                Err(_) => {}
+            }
+        }
+    }
+    for (field, key) in [
+        (
+            &mut request.facts.settings_open_mb,
+            "settings.memory.open_mb",
+        ),
+        (
+            &mut request.facts.settings_closed_mb,
+            "settings.memory.closed_mb",
+        ),
+    ] {
+        if field.is_empty() {
+            match ceiling(host, key) {
+                Ok(value) => *field = value,
+                Err(error) if strict => return Err(error),
+                Err(_) => {}
+            }
         }
     }
     Ok(())
@@ -1060,25 +1034,7 @@ fn ceiling(host: &Host, key: &str) -> Result<String, String> {
 }
 
 fn journal_path(options: &Options, host: &Host) -> PathBuf {
-    options.journal.clone().unwrap_or_else(|| {
-        host.root
-            .join("target/glance-gate")
-            .join(format!("{}.jsonl", options.run_id))
-    })
-}
-
-#[cfg(not(target_os = "macos"))]
-fn unreachable_guard() -> impl glance_gate::guard::Guard {
-    struct NoGuard;
-    impl glance_gate::guard::Guard for NoGuard {
-        fn sample(
-            &mut self,
-            _sample: glance_gate::guard::GuardSample,
-        ) -> Result<glance_gate::guard::GuardSnapshot, glance_gate::guard::GuardError> {
-            Err(glance_gate::guard::GuardError::new("no guard on this host"))
-        }
-    }
-    NoGuard
+    glance_gate::cli::journal_path(&host.root, &options.run_id, options.journal.clone())
 }
 
 fn print_away_report(report: &AwayReport, journal_path: &std::path::Path) {

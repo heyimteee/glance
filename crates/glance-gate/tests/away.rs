@@ -389,7 +389,7 @@ fn away_stages_are_visible_guarded_but_keep_their_real_tier() {
     assert_eq!(hidden_chain.stage.tier, Tier::Hidden);
     assert_eq!(
         hidden_chain.stage.exclusivity,
-        Exclusivity::HIDDEN_SERIAL,
+        Exclusivity::HIDDEN,
         "the tier stays honest; away mode supplies the full guard"
     );
     let real = away.plan.stage("away.real.current").expect("real cursor");

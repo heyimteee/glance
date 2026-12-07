@@ -712,7 +712,7 @@ fn hidden_stage(host: &Host, id: &str, cost_ms: u64, likelihood: u8) -> Stage {
         resources: Resources::NONE,
         cost_ms,
         likelihood,
-        exclusivity: Exclusivity::HIDDEN_SERIAL,
+        exclusivity: Exclusivity::HIDDEN,
         timeout_ms: 5_000,
         repeats: 1,
         starts_session: true,
@@ -738,7 +738,7 @@ fn memory_stage() -> Stage {
     stage.tier = Tier::Visible;
     stage.group = StageGroup::HiddenMemory;
     stage.evidence_only = true;
-    stage.exclusivity = Exclusivity::VISIBLE_SERIAL;
+    stage.exclusivity = Exclusivity::VISIBLE;
     stage
 }
 
