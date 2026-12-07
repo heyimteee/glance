@@ -181,8 +181,8 @@ order is prescribed, not likelihood-first:
 5. the hidden Settings gate and the visible-vs-hidden comparison
 6. the front-app and real-cursor document checks, then the one-time calibration record
 
-The bundle's inline checks (cursor restored, user windows unchanged, front app restored, the five
-step-comparison rows, hidden memory deferred to visible) are typed artifact checks in
+The bundle's inline checks (cursor restored, user windows unchanged, front app restored, hidden
+Settings structural failures, hidden memory deferred to visible) are typed artifact checks in
 `src/checks.rs`. They read only the documents the real tools wrote; the gates and
 `vsession-calibration.py write` are called unchanged and are never reimplemented.
 
