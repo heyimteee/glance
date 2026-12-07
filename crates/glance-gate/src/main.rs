@@ -7,7 +7,9 @@ use glance_gate::catalog::hidden_gate;
 use glance_gate::clock::SystemClock;
 use glance_gate::journal::FileJournal;
 use glance_gate::plan::{AwayApproval, Host, HostOs, Mode, Plan, Request, plan};
-use glance_gate::run::{Report, run};
+use glance_gate::run::{Report, RunOptions, StoredPolicy, run_with};
+use glance_gate::stage::Storable;
+use glance_gate::stored::VerdictStore;
 use glance_gate::verdict::{EXIT_ENVIRONMENT, EXIT_PLAN, StageOutcome, Verdict};
 
 fn main() {
@@ -43,10 +45,13 @@ fn usage() -> String {
                     [--app APP] [--run-id ID] [--json]
   glance-gate run   [--mode hidden|visible] [--away-approval TOKEN] [--root DIR]
                     [--app APP] [--run-id ID] [--journal PATH]
+                    [--stored-verdicts | --fresh] [--store DIR]
   glance-gate dry-run  (alias of plan)
 
 plan is pure and prints the exact stages on Linux. run needs macOS because it starts the
-virtual session; the hidden run on the Mac is not verified by this ticket."
+virtual session; the hidden run on the Mac is not verified by this ticket.
+Without --stored-verdicts or --fresh, run is unchanged: every stage runs. --fresh ignores
+stored passes and re-proves them. Release runs refuse stored passes until the user approves."
         .to_owned()
 }
 
@@ -58,6 +63,9 @@ struct Options {
     run_id: String,
     json: bool,
     journal: Option<PathBuf>,
+    stored: bool,
+    fresh: bool,
+    store: Option<PathBuf>,
 }
 
 impl Options {
@@ -71,6 +79,9 @@ impl Options {
             run_id: format!("glance-gate-{}", std::process::id()),
             json: false,
             journal: None,
+            stored: false,
+            fresh: false,
+            store: None,
         };
         let mut index = 0;
         while index < args.len() {
@@ -127,6 +138,21 @@ impl Options {
                     options.json = true;
                     index += 1;
                 }
+                "--stored-verdicts" => {
+                    options.stored = true;
+                    index += 1;
+                }
+                "--fresh" => {
+                    options.fresh = true;
+                    index += 1;
+                }
+                "--store" => {
+                    options.store = Some(PathBuf::from(
+                        args.get(index + 1)
+                            .ok_or_else(|| "--store needs a directory".to_owned())?,
+                    ));
+                    index += 2;
+                }
                 "--help" | "-h" => {
                     println!("{}", usage());
                     std::process::exit(0);
@@ -165,7 +191,7 @@ impl Options {
 
 fn sw_vers() -> Option<String> {
     let output = std::process::Command::new("/usr/bin/sw_vers")
-        .arg("-productVersion")
+        .arg("-buildVersion")
         .output()
         .ok()?;
     if !output.status.success() {
@@ -184,6 +210,9 @@ fn make_plan(options: &Options) -> Result<(Host, Plan), String> {
 
 fn plan_command(args: &[String]) -> Result<i32, String> {
     let options = Options::parse(args)?;
+    if options.stored || options.fresh || options.store.is_some() {
+        return Err("stored verdicts are a run option; plan only prints the stages".to_owned());
+    }
     let (_, plan) = make_plan(&options)?;
     if options.json {
         println!(
@@ -246,6 +275,10 @@ fn print_plan(plan: &Plan) {
         if !stage.covers.is_empty() {
             println!("      covers: {}", stage.covers.join(","));
         }
+        match &stage.storable {
+            Storable::Storable => println!("      stored: yes"),
+            Storable::Unstorable { reason } => println!("      stored: no ({reason})"),
+        }
         println!("      proves: {}", stage.proves);
     }
 }
@@ -272,13 +305,44 @@ fn run_command(args: &[String]) -> Result<i32, String> {
     }
     let mut journal = FileJournal::create(&journal_path)
         .map_err(|error| format!("journal {}: {error}", journal_path.display()))?;
+
+    if options.stored && options.fresh {
+        return Err("--stored-verdicts and --fresh are mutually exclusive".to_owned());
+    }
+    let policy = if options.fresh {
+        StoredPolicy::Fresh
+    } else if options.stored {
+        StoredPolicy::On
+    } else {
+        StoredPolicy::Off
+    };
+    let store_path = options
+        .store
+        .clone()
+        .unwrap_or_else(|| host.root.join("target/glance-gate/verdicts"));
+    let mut store = VerdictStore::new(store_path);
     let mut executor = glance_gate::process::ProcessExecutor::new(host.clone());
     let mut clock = SystemClock::new();
     #[cfg(target_os = "macos")]
     let mut guard = glance_gate::mac::SystemGuard::new(host.root.clone());
     #[cfg(not(target_os = "macos"))]
     let mut guard = unreachable_guard();
-    let report = run(&plan, &mut executor, &mut clock, &mut guard, &mut journal);
+    let run_options = RunOptions {
+        stored: if policy.touches_store() {
+            Some(&mut store)
+        } else {
+            None
+        },
+        policy,
+    };
+    let report = run_with(
+        &plan,
+        &mut executor,
+        &mut clock,
+        &mut guard,
+        &mut journal,
+        run_options,
+    );
     print_report(&report, &journal_path);
     Ok(report.exit_code)
 }
@@ -321,10 +385,23 @@ fn print_report(report: &Report, journal_path: &std::path::Path) {
             outcome.result.detail
         );
     }
+    for ignored in &report.ignored {
+        println!(
+            "ignored stored verdict {}: {}",
+            ignored.path, ignored.reason
+        );
+    }
     println!("stages:");
     for stage in &report.stages {
         let status = match &stage.status {
-            StageOutcome::Pass => "pass".to_owned(),
+            StageOutcome::Pass => match &stage.stored {
+                Some(proof) => format!(
+                    "pass(stored: run {} at {} ms)",
+                    proof.run_id, proof.recorded_unix_ms
+                ),
+                None if stage.recorded => "pass(recorded)".to_owned(),
+                None => "pass".to_owned(),
+            },
             StageOutcome::Fail { verdict } => format!("FAIL({})", verdict.class_name()),
             StageOutcome::Skipped { reason } => format!("skip({reason})"),
         };
@@ -340,14 +417,39 @@ fn print_report(report: &Report, journal_path: &std::path::Path) {
             process,
             stage.duration_ms
         );
+        if stage.stored.is_some() {
+            if let Some(key) = &stage.key {
+                println!("      key: {key}");
+            }
+            println!("      covers: {}", render_inputs(&stage.inputs));
+        }
         if stage.real_input {
             println!("      real input during the stage");
         }
         if let Some(cleanup) = &stage.cleanup {
             println!("      {cleanup}");
         }
+        if let Some(reason) = &stage.unstorable {
+            println!("      not stored: {reason}");
+        }
         if let Some(note) = &stage.note {
             println!("      {note}");
         }
     }
+}
+
+/// Shorten long digests for the table; the journal and the store carry the full values.
+fn render_inputs(inputs: &[glance_gate::InputValue]) -> String {
+    inputs
+        .iter()
+        .map(|input| {
+            let value: String = if input.value.chars().count() > 24 {
+                format!("{}...", input.value.chars().take(24).collect::<String>())
+            } else {
+                input.value.clone()
+            };
+            format!("{}={value}", input.key)
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }

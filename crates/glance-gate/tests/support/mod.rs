@@ -14,9 +14,10 @@ use glance_gate::journal::{Journal, JournalError, JournalEvent};
 use glance_gate::plan::{AppPaths, Host, HostOs, ToolPaths};
 use glance_gate::preflight::{PreflightCheck, PreflightResult};
 use glance_gate::stage::{
-    Action, AppRole, CommandSpec, Exclusivity, Input, InputValue, Phase, ScenarioExpectation,
-    Stage, StageGroup, Tier,
+    Action, AppRole, CommandSpec, Exclusivity, Input, Phase, ScenarioExpectation, Stage,
+    StageGroup, Storable, Tier,
 };
+use glance_gate::stored::ResolvedInput;
 use glance_gate::verdict::FailureClass;
 
 pub fn host(os: HostOs) -> Host {
@@ -28,6 +29,7 @@ pub fn host_with(root: PathBuf, home: PathBuf, os: HostOs) -> Host {
         os,
         macos_build: Some("15.2".to_owned()),
         display: Some("Built-in Retina".to_owned()),
+        hardware: Some("Mac16,1".to_owned()),
         harness_protocol: 4,
         ceilings_digest: "release.toml".to_owned(),
         root: root.clone(),
@@ -44,6 +46,7 @@ pub fn host_with(root: PathBuf, home: PathBuf, os: HostOs) -> Host {
             dylib_build: root.join("tools/vsession/dylib/build.sh"),
             ctl_build: root.join("tools/vsession/ctl/build.sh"),
             scenario_build: root.join("tools/vsession/scenario/build.sh"),
+            dylib: root.join("tools/vsession/build/vpointer.dylib"),
             ctl: root.join("tools/vsession/build/vsessionctl"),
             scenario: root.join("tools/vsession/build/vsession-scenario"),
             focusprobe: home.join("dev/glance-v13/focusprobe"),
@@ -95,6 +98,7 @@ pub fn stage(id: &str, tier: Tier, phase: Phase, likelihood: u8, cost_ms: u64) -
         covers: Vec::new(),
         optional: false,
         evidence_only: false,
+        storable: Storable::Storable,
         action: Action::Command {
             command: command("/bin/true"),
         },
@@ -146,7 +150,7 @@ impl FakeExecution {
 
 pub struct FakeExecutor {
     pub preflight: BTreeMap<String, PreflightResult>,
-    pub inputs: Vec<InputValue>,
+    pub resolved: Vec<ResolvedInput>,
     pub executions: Vec<FakeExecution>,
     pub started: BTreeMap<u64, ProcessHandle>,
     pub start_priority: Vec<Priority>,
@@ -167,10 +171,7 @@ impl Default for FakeExecutor {
     fn default() -> Self {
         Self {
             preflight: BTreeMap::new(),
-            inputs: vec![InputValue {
-                key: "test".to_owned(),
-                value: "fixture".to_owned(),
-            }],
+            resolved: vec![ResolvedInput::fact("test", "fixture")],
             executions: Vec::new(),
             started: BTreeMap::new(),
             start_priority: Vec::new(),
@@ -210,8 +211,8 @@ impl Executor for FakeExecutor {
             .unwrap_or_else(|| PreflightResult::ok("fixture")))
     }
 
-    fn resolve(&mut self, _inputs: &[Input]) -> Result<Vec<InputValue>, ExecutorError> {
-        Ok(self.inputs.clone())
+    fn resolve(&mut self, _inputs: &[Input]) -> Result<Vec<ResolvedInput>, ExecutorError> {
+        Ok(self.resolved.clone())
     }
 
     fn start(

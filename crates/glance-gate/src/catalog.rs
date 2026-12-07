@@ -9,7 +9,7 @@ use crate::preflight::{
 };
 use crate::stage::{
     Action, AppRole, CommandSpec, Exclusivity, Input, Phase, ScenarioExpectation, Stage,
-    StageGroup, Tier, Tool,
+    StageGroup, Storable, Tier, Tool,
 };
 use crate::verdict::FailureClass;
 
@@ -296,6 +296,10 @@ pub fn stages(host: &Host) -> Vec<Stage> {
             Tool::HiddenConsistency,
             "scripts/vsession-hidden-consistency.sh",
         ))
+        .not_storable(
+            "invokes vsessionctl and scripts/vsession_settled.py; this stage lists only its own \
+             script, so the Python helper and its imports are not in the key",
+        )
         .cost(20_000)
         .likelihood(5)
         .timeout(120_000)
@@ -314,6 +318,11 @@ pub fn stages(host: &Host) -> Vec<Stage> {
     stages.push(
         Draft::hidden("script.settings-seam", "Settings typed seam")
             .inputs(script_inputs(Tool::SettingsSeam, "scripts/vsession-settings-seam.sh"))
+            .not_storable(
+                "builds its own harness app with scripts/bundle-macos.sh and runs \
+                 scripts/vsession-harness.py; the source tree, toolchain and Python helper are not \
+                 enumerated by this stage",
+            )
             .cost(30_000)
             .likelihood(4)
             .timeout(300_000)
@@ -334,6 +343,11 @@ pub fn stages(host: &Host) -> Vec<Stage> {
                 Tool::SettingsClipping,
                 "scripts/vsession-settings-clipping-repro.sh",
             ))
+            .not_storable(
+                "builds its own harness app with scripts/bundle-macos.sh and runs \
+                 scripts/vsession-harness.py; the source tree, toolchain and Python helper are not \
+                 enumerated by this stage",
+            )
             .cost(60_000)
             .likelihood(4)
             .timeout(300_000)
@@ -364,6 +378,10 @@ pub fn stages(host: &Host) -> Vec<Stage> {
                 Tool::SettingsMatrix,
                 "scripts/settings-interaction-matrix.sh",
             ))
+            .not_storable(
+                "cargo-builds settings_interaction_live from the source tree and loads \
+                 vpointer.dylib; the source tree and toolchain are not enumerated by this stage",
+            )
             .cost(120_000)
             .likelihood(3)
             .timeout(600_000)
@@ -394,6 +412,7 @@ pub fn stages(host: &Host) -> Vec<Stage> {
                 Input::HostOs,
                 Input::MacosBuild,
                 Input::Display,
+                Input::Hardware,
                 Input::HarnessProtocol,
                 Input::Ceilings,
                 Input::Tool(Tool::Soak),
@@ -401,7 +420,15 @@ pub fn stages(host: &Host) -> Vec<Stage> {
                 Input::Constant("10".to_owned()),
                 Input::Constant("VSESSION_SOAK_MODE=chained".to_owned()),
                 Input::App(AppRole::Fixed),
+                Input::Tool(Tool::Ctl),
+                Input::Tool(Tool::Scenario),
+                Input::Tool(Tool::Dylib),
             ])
+            .not_storable(
+                "sources scripts/evidence-archive.sh (scripts/evidence_archive.py) and drives \
+                 vsessionctl and vsession-scenario; its input closure is not enumerated by this \
+                 stage",
+            )
             .cost(288_000)
             .likelihood(1)
             .timeout(900_000)
@@ -432,6 +459,10 @@ pub fn stages(host: &Host) -> Vec<Stage> {
                 inputs.push(Input::Tool(Tool::FocusProbe));
                 inputs
             })
+            .not_storable(
+                "observes the live front app and cursor after the run, not an app artifact; a \
+                 stored pass would not prove the current desktop state",
+            )
             .cost(1_000)
             .likelihood(1)
             .timeout(10_000)
@@ -452,12 +483,17 @@ pub fn deferred_stages(host: &Host) -> Vec<DeferredStage> {
         .group(StageGroup::HiddenMemory)
         .phase(Phase::Evidence)
         .evidence_only(true)
+        .not_storable(
+            "verify-release-gate.sh builds and drives the whole Gate; this stage does not enumerate \
+             that script's input closure",
+        )
         .failure_class(FailureClass::Harness)
         .inputs(vec![
             Input::Constant("glance-gate.stage/v1".to_owned()),
             Input::HostOs,
             Input::MacosBuild,
             Input::Display,
+            Input::Hardware,
             Input::HarnessProtocol,
             Input::Ceilings,
             Input::Tool(Tool::VerifyReleaseGate),
@@ -507,6 +543,8 @@ fn script_inputs(tool: Tool, script: &str) -> Vec<Input> {
     let mut inputs = base_inputs();
     inputs.push(Input::Tool(tool));
     inputs.push(Input::Script(script.to_owned()));
+    inputs.push(Input::Tool(Tool::Ctl));
+    inputs.push(Input::Tool(Tool::Dylib));
     inputs.push(Input::App(AppRole::Fixed));
     inputs
 }
@@ -517,6 +555,7 @@ fn base_inputs() -> Vec<Input> {
         Input::HostOs,
         Input::MacosBuild,
         Input::Display,
+        Input::Hardware,
         Input::HarnessProtocol,
         Input::Ceilings,
     ]
@@ -575,6 +614,7 @@ fn scenario_stage(
     let mut inputs = base_inputs();
     inputs.push(Input::App(app));
     inputs.push(Input::Tool(Tool::Scenario));
+    inputs.push(Input::Tool(Tool::Dylib));
     inputs.push(Input::Scenario(scenario.to_owned()));
     for (key, value) in app_env {
         inputs.push(Input::Constant(format!("app-env.{key}={value}")));
@@ -597,6 +637,7 @@ fn scenario_stage(
         covers: covers.iter().map(|cover| (*cover).to_owned()).collect(),
         optional: false,
         evidence_only: false,
+        storable: Storable::Storable,
         action: Action::Scenario {
             command,
             scenario: scenario.to_owned(),
@@ -625,6 +666,7 @@ struct Draft {
     covers: Vec<String>,
     optional: bool,
     evidence_only: bool,
+    storable: Storable,
 }
 
 impl Draft {
@@ -647,6 +689,7 @@ impl Draft {
             covers: Vec::new(),
             optional: false,
             evidence_only: false,
+            storable: Storable::Storable,
         }
     }
 
@@ -724,6 +767,13 @@ impl Draft {
         self
     }
 
+    fn not_storable(mut self, reason: &str) -> Self {
+        self.storable = Storable::Unstorable {
+            reason: reason.to_owned(),
+        };
+        self
+    }
+
     fn build(self, action: Action) -> Stage {
         Stage {
             id: self.id,
@@ -743,6 +793,7 @@ impl Draft {
             covers: self.covers,
             optional: self.optional,
             evidence_only: self.evidence_only,
+            storable: self.storable,
             action,
         }
     }

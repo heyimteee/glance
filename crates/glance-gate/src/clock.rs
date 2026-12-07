@@ -9,6 +9,15 @@ pub trait Clock {
     fn now_ms(&mut self) -> u64;
     /// Sleep for at most `ms`. A real clock may sleep a little longer.
     fn sleep_ms(&mut self, ms: u64);
+
+    /// Wall-clock milliseconds since the Unix epoch, for a stored pass's proof time. Virtual
+    /// clocks keep the default; only a test that asserts a proof time needs to override it.
+    fn unix_ms(&mut self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+            .unwrap_or(0)
+    }
 }
 
 /// The production clock.

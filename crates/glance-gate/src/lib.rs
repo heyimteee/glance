@@ -6,6 +6,7 @@
 
 pub mod catalog;
 pub mod clock;
+pub mod digest;
 pub mod executor;
 pub mod guard;
 pub mod journal;
@@ -17,6 +18,7 @@ pub mod run;
 pub mod scenario;
 pub mod signal;
 pub mod stage;
+pub mod stored;
 pub mod verdict;
 
 pub use clock::{Clock, SystemClock};
@@ -28,10 +30,14 @@ pub use plan::{
     StageTable, plan,
 };
 pub use preflight::{PreflightCheck, PreflightFailure, PreflightResult, PreflightSpec};
-pub use run::{Report, StageResult, run};
+pub use run::{Report, RunOptions, StageResult, StoredPolicy, run, run_with};
 pub use stage::{
     Action, AppRole, CommandSpec, Exclusivity, Input, InputValue, Phase, ScenarioExpectation,
-    Stage, StageGroup, Tier, Tool,
+    Stage, StageGroup, Storable, Tier, Tool,
+};
+pub use stored::{
+    IgnoredEntry, KeyError, Lookup, ResolvedInput, ResolvedValue, StageKey, StoreError, StoredPass,
+    StoredProof, StoredVerdicts, VerdictStore, stage_key,
 };
 pub use verdict::{
     EXIT_ENVIRONMENT, EXIT_HARNESS, EXIT_PASS, EXIT_PLAN, EXIT_PRODUCT, FailureClass, Verdict,

@@ -12,10 +12,12 @@ use crate::executor::{ExitStatus, Priority, ProcessHandle};
 use crate::plan::{DeferredStage, Host};
 use crate::preflight::PreflightResult;
 use crate::stage::{InputValue, Tier};
+use crate::stored::StoredProof;
 use crate::verdict::{StageOutcome, Verdict};
 
-/// The journal schema. A reader refuses a version it does not know.
-pub const JOURNAL_SCHEMA_VERSION: u32 = 1;
+/// The journal schema. A reader refuses a version it does not know. Schema 2 adds the stored
+/// verdict key, the proving run for a reused pass and the ignored-entry record.
+pub const JOURNAL_SCHEMA_VERSION: u32 = 2;
 
 /// One typed scenario check, copied from the typed scenario output rather than a log line.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +36,8 @@ pub struct JournalHost {
     pub macos_build: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<String>,
     pub harness_protocol: u32,
     pub ceilings_digest: String,
 }
@@ -44,6 +48,7 @@ impl JournalHost {
             os: host.os.as_str().to_owned(),
             macos_build: host.macos_build.clone(),
             display: host.display.clone(),
+            hardware: host.hardware.clone(),
             harness_protocol: host.harness_protocol,
             ceilings_digest: host.ceilings_digest.clone(),
         }
@@ -92,6 +97,19 @@ pub enum JournalEvent {
         tier: Tier,
         repeats: u32,
         inputs: Vec<InputValue>,
+        /// The stored-verdict key. #161 answers a resume lookup from this field, so it is
+        /// present even when the stage was not stored this run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        /// Present only when the verdict was read from the store; names the run that proved it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stored: Option<StoredProof>,
+        /// True when this run proved the stage and wrote its stored pass.
+        #[serde(default)]
+        recorded: bool,
+        /// Why this stage has no stored verdict.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unstorable: Option<String>,
         outcome: StageOutcome,
         duration_ms: u64,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -102,6 +120,14 @@ pub enum JournalEvent {
         cleanup: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        time_ms: u64,
+    },
+    /// A store entry was corrupt or from another schema. It was not used.
+    StoredIgnored {
+        schema: u32,
+        run_id: String,
+        path: String,
+        reason: String,
         time_ms: u64,
     },
     RunFinished {
@@ -121,6 +147,7 @@ impl JournalEvent {
             | Self::PreflightFinished { schema, .. }
             | Self::StageStarted { schema, .. }
             | Self::StageFinished { schema, .. }
+            | Self::StoredIgnored { schema, .. }
             | Self::RunFinished { schema, .. } => *schema,
         }
     }

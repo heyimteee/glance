@@ -6,7 +6,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::preflight::{PreflightCheck, PreflightResult};
-use crate::stage::{CommandSpec, Input, InputValue};
+use crate::stage::{CommandSpec, Input};
+use crate::stored::ResolvedInput;
 
 /// How urgently a stage should run. During a Discord call hidden stages get background
 /// priority; a visible stage never starts.
@@ -132,8 +133,10 @@ pub trait Executor {
     /// Run one typed preflight check.
     fn preflight(&mut self, check: &PreflightCheck) -> Result<PreflightResult, ExecutorError>;
 
-    /// Resolve the declared inputs to the exact values recorded in the journal.
-    fn resolve(&mut self, inputs: &[Input]) -> Result<Vec<InputValue>, ExecutorError>;
+    /// Resolve the declared inputs to content fingerprints. A path input also returns the literal
+    /// path as a reference so the key can canonicalise it; an unreadable input returns no
+    /// fingerprint and the stage runs without a stored verdict.
+    fn resolve(&mut self, inputs: &[Input]) -> Result<Vec<ResolvedInput>, ExecutorError>;
 
     /// Start a stage process. `priority` is the runner's call, not the stage's.
     fn start(

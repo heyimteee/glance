@@ -12,7 +12,8 @@ use crate::executor::{
 };
 use crate::plan::Host;
 use crate::preflight::{PreflightCheck, PreflightResult, PreflightSpec};
-use crate::stage::{Input, InputValue};
+use crate::stage::Input;
+use crate::stored::ResolvedInput;
 
 struct ChildRecord {
     child: Child,
@@ -34,6 +35,12 @@ pub struct ProcessExecutor {
     children: BTreeMap<u64, ChildRecord>,
     stop_grace_ms: u64,
     instance: u64,
+    /// Content digests read during this run. Each unique path is hashed once; a huge app bundle
+    /// would otherwise be read again for every scenario stage.
+    digests: BTreeMap<String, Option<String>>,
+    /// The runner's own executable. The judge logic is an input: a stored pass proven by another
+    /// runner binary must not be reused, even when every stage artifact is unchanged.
+    runner_digest: Option<String>,
 }
 
 impl ProcessExecutor {
@@ -46,6 +53,10 @@ impl ProcessExecutor {
             children: BTreeMap::new(),
             stop_grace_ms: 10_000,
             instance: next_instance(),
+            digests: BTreeMap::new(),
+            runner_digest: std::env::current_exe()
+                .ok()
+                .and_then(|path| crate::digest::file(&path)),
         }
     }
 
@@ -94,6 +105,77 @@ impl ProcessExecutor {
             command.current_dir(cwd);
         }
         Ok(command)
+    }
+
+    /// One input resolved to a content fingerprint. A path input keeps its literal path as the
+    /// reference so the key can canonicalise it away; the key itself sees only the digest.
+    fn resolve_input(&mut self, input: &Input, index: usize) -> ResolvedInput {
+        match input {
+            Input::App(role) => {
+                let path = self.host.app(*role);
+                self.path_input(format!("app.{}", role.as_str()), path)
+            }
+            Input::Tool(tool) => {
+                let path = self.host.tool(*tool);
+                self.path_input(format!("tool.{}", tool.as_str()), path)
+            }
+            Input::Script(script) => {
+                let path = self.root.join(script).to_string_lossy().into_owned();
+                self.path_input(format!("script.{script}"), path)
+            }
+            Input::Scenario(scenario) => {
+                ResolvedInput::fact(format!("scenario.{scenario}"), scenario.clone())
+            }
+            Input::HostOs => ResolvedInput::fact("host.os", self.host.os.as_str()),
+            Input::MacosBuild => optional_fact(
+                "host.macos_build",
+                &self.host.macos_build,
+                "the macOS build is not set",
+            ),
+            Input::Display => optional_fact(
+                "host.display",
+                &self.host.display,
+                "the display profile is not set",
+            ),
+            Input::Hardware => optional_fact(
+                "host.hardware",
+                &self.host.hardware,
+                "the hardware model is not set",
+            ),
+            Input::HarnessProtocol => {
+                ResolvedInput::fact("harness.protocol", self.host.harness_protocol.to_string())
+            }
+            Input::Ceilings => {
+                if self.host.ceilings_digest.is_empty() {
+                    ResolvedInput::unreadable("ceilings", None, "release.toml could not be read")
+                } else {
+                    ResolvedInput::fact("ceilings", self.host.ceilings_digest.clone())
+                }
+            }
+            Input::Constant(value) => {
+                ResolvedInput::fact(format!("constant.{index}"), value.clone())
+            }
+        }
+    }
+
+    fn path_input(&mut self, key: String, path: String) -> ResolvedInput {
+        match self.path_digest(&path) {
+            Some(digest) => ResolvedInput::content(key, Some(path), digest),
+            None => ResolvedInput::unreadable(
+                key,
+                Some(path.clone()),
+                format!("{path} is missing or unreadable"),
+            ),
+        }
+    }
+
+    fn path_digest(&mut self, path: &str) -> Option<String> {
+        if let Some(cached) = self.digests.get(path) {
+            return cached.clone();
+        }
+        let digest = crate::digest::path(Path::new(path));
+        self.digests.insert(path.to_owned(), digest.clone());
+        digest
     }
 
     fn run_capture(
@@ -283,60 +365,21 @@ impl Executor for ProcessExecutor {
         }
     }
 
-    fn resolve(&mut self, inputs: &[Input]) -> Result<Vec<InputValue>, ExecutorError> {
-        Ok(inputs
+    fn resolve(&mut self, inputs: &[Input]) -> Result<Vec<ResolvedInput>, ExecutorError> {
+        let mut resolved: Vec<ResolvedInput> = inputs
             .iter()
-            .map(|input| match input {
-                Input::App(role) => InputValue {
-                    key: format!("app.{}", role.as_str()),
-                    value: self.host.app(*role),
-                },
-                Input::Tool(tool) => InputValue {
-                    key: format!("tool.{}", tool.as_str()),
-                    value: self.host.tool(*tool),
-                },
-                Input::Script(script) => InputValue {
-                    key: "script".to_owned(),
-                    value: self.root.join(script).to_string_lossy().into_owned(),
-                },
-                Input::Scenario(scenario) => InputValue {
-                    key: "scenario".to_owned(),
-                    value: scenario.clone(),
-                },
-                Input::HostOs => InputValue {
-                    key: "host.os".to_owned(),
-                    value: self.host.os.as_str().to_owned(),
-                },
-                Input::MacosBuild => InputValue {
-                    key: "host.macos_build".to_owned(),
-                    value: self
-                        .host
-                        .macos_build
-                        .clone()
-                        .unwrap_or_else(|| "<unset>".to_owned()),
-                },
-                Input::Display => InputValue {
-                    key: "host.display".to_owned(),
-                    value: self
-                        .host
-                        .display
-                        .clone()
-                        .unwrap_or_else(|| "<unset>".to_owned()),
-                },
-                Input::HarnessProtocol => InputValue {
-                    key: "harness.protocol".to_owned(),
-                    value: self.host.harness_protocol.to_string(),
-                },
-                Input::Ceilings => InputValue {
-                    key: "ceilings".to_owned(),
-                    value: self.host.ceilings_digest.clone(),
-                },
-                Input::Constant(value) => InputValue {
-                    key: "constant".to_owned(),
-                    value: value.clone(),
-                },
-            })
-            .collect())
+            .enumerate()
+            .map(|(index, input)| self.resolve_input(input, index))
+            .collect();
+        resolved.push(match &self.runner_digest {
+            Some(digest) => ResolvedInput::fact("gate.runner", digest.clone()),
+            None => ResolvedInput::unreadable(
+                "gate.runner",
+                None,
+                "the gate runner executable could not be read",
+            ),
+        });
+        Ok(resolved)
     }
 
     fn start(
@@ -521,6 +564,13 @@ impl Executor for ProcessExecutor {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+}
+
+fn optional_fact(key: &str, value: &Option<String>, missing: &str) -> ResolvedInput {
+    match value {
+        Some(value) => ResolvedInput::fact(key, value.clone()),
+        None => ResolvedInput::unreadable(key, None, missing),
     }
 }
 
