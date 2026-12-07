@@ -248,6 +248,44 @@ fn main() {
         ));
     }
 
+    // A click on harmless page chrome (empty space, not a control) must also hand the keyboard
+    // over after its frame, without changing the page. This is the empty-space edge case.
+    let status2 = settings_window::open_or_focus(request(), true, Some((-10_000.0, -10_000.0)))
+        .expect("reopen native Settings for the empty-space click");
+    if !wait(Duration::from_secs(4), Box::new(|| status2.is_ready())) {
+        failures.push(String::from(
+            "the empty-space Settings open never became ready",
+        ));
+    }
+    settings_window::qa_spin(0.4);
+    let empty_clicked = settings_window::gate::click_control("page-header");
+    settings_window::qa_spin(0.5);
+    let empty_window = find_window(&app, status2.window_number());
+    if !empty_clicked {
+        failures.push(String::from("the page-header click could not be delivered"));
+    }
+    if empty_window
+        .as_ref()
+        .is_none_or(|window| !window.isKeyWindow())
+    {
+        failures.push(String::from(
+            "a click on empty Settings chrome must hand the keyboard over",
+        ));
+    }
+    if app.isActive() {
+        failures.push(String::from(
+            "the empty-space click must not activate Glance",
+        ));
+    }
+    if settings_window::qa_active_tab() != Some(0) {
+        failures.push(String::from(
+            "a click on page chrome must not change the page",
+        ));
+    }
+    settings_window::close_active();
+    let _ = wait(Duration::from_secs(3), Box::new(|| !status2.is_open()));
+    settings_window::qa_spin(0.2);
+
     // Active half: Glance already owns activation, so the panel keeps the delivered key-on-open
     // behaviour. The hidden session models activation in-process; it never activates the real
     // app or moves the user's focus.
