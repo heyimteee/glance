@@ -260,7 +260,8 @@ runs last. The same plan, options and costs give the same start times and lane a
 The first hard failure stops new starts; the stages still running are stopped and recorded as
 `not_finished`, which is neither a pass nor a failure and is never stored. One guard sampler
 covers every lane (one `HiddenWatch` per second; a full `HiddenStart` every fifth tick when
-lanes > 1, so a call starting mid-run reduces new starts to one background lane). If a guard
+lanes > 1, so a call starting mid-run reduces new starts to one background lane, and a HID
+idle reset — real input — reduces new starts to one lane for the rest of the run). If a guard
 stop or an interrupt hits more than one running stage, the run is classed as environment and
 every running stage is named. A cursor/front safety failure while stages overlapped is classed
 as harness, names every stage that ran concurrently and says to repeat the gate serially; there

@@ -44,8 +44,9 @@ scripts read, so "the session" is process-global even though each run directory 
    running ones are ended by the sibling.
 6. **One guard sampler.** The loop samples the guard once per second for every lane; hidden lanes
    get a cheap `HiddenWatch`, and with lanes > 1 a full `HiddenStart` every fifth tick so a call
-   starting mid-run is seen. A call limits new starts to one background lane; running stages are
-   not stopped for a call (today's hidden rule). A guard stop or interrupt with more than one
+   or real input starting mid-run is seen. A call limits new starts to one background lane; a
+   lower `HIDIdleTime` (real input) limits new starts to one lane for the rest of the run.
+   Running stages are not stopped for a call (today's hidden rule). A guard stop or interrupt with more than one
    running stage is classed as environment and names every stage. A cursor/front safety failure
    while stages overlapped is classed as harness, names every stage that ran concurrently and
    says to repeat the gate serially. There is no automatic retry and no stored verdict.
@@ -178,8 +179,8 @@ this is required for the default path.
 - `crates/glance-gate/tests/lanes_run.rs`: one lane equals the serial runner (report and journal),
   two lanes overlap, one slot serialises, the first failure ends the sibling as `not_finished`,
   a parallel safety failure is harness and names both stages, a watcher violation ends both, one
-  guard sampler covers both lanes, a call reduces to one background lane, a stored pass needs no
-  lane, and a solo stage runs beside nothing.
+  guard sampler covers both lanes, a call reduces new starts to one background lane, real input
+  reduces them to one lane, a stored pass needs no lane, and a solo stage runs beside nothing.
 - The dry run prints the schedule, the estimate and the limiter; `--lanes 5` and
   `--session-slots 0` exit 64.
 - The Mac behaviour (real WindowServer, real pasteboard, the full hidden gate on the Mac) is not

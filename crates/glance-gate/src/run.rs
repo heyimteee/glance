@@ -447,6 +447,14 @@ pub fn run_with_lanes(
     )
 }
 
+/// Update the idle baseline from a full sample. A lower reading means a HID event arrived.
+fn note_idle(idle: Option<u64>, last: &mut Option<u64>) -> bool {
+    let Some(idle) = idle else { return false };
+    let reset = last.is_some_and(|before| idle < before);
+    *last = Some(idle);
+    reset
+}
+
 /// One live stage: a process the runner started and has not judged yet.
 struct ActiveStage {
     index: usize,
@@ -519,6 +527,8 @@ fn start_stage(
     guard: &mut dyn Guard,
     journal: &mut dyn Journal,
     options: &mut RunOptions<'_>,
+    last_idle: &mut Option<u64>,
+    input_active: &mut bool,
 ) -> Start {
     let stage = &planned.stage;
     let mut result = empty_result(planned);
@@ -543,6 +553,9 @@ fn start_stage(
         }
     };
     result.real_input = before.real_input_since_last;
+    if note_idle(before.hid_idle, last_idle) {
+        *input_active = true;
+    }
     let call_active = before.call_active();
     if let Some(reason) = blocked_reason(stage, &before, first_sample, visible) {
         result.status = StageOutcome::Fail {
@@ -1079,12 +1092,16 @@ pub fn run_prepared_with_lanes(
     let mut next_guard = clock.now_ms().saturating_add(GUARD_INTERVAL_MS);
     let mut watch_tick = 0u32;
     let mut call_active = false;
+    // The last full-sample HIDIdleTime. A lower reading means the user touched the Mac; new
+    // starts then reduce to one lane, because input cannot be attributed across lanes.
+    let mut last_idle: Option<u64> = None;
+    let mut input_active = false;
     let mut stopping: Option<Verdict> = None;
 
     loop {
         // Start every stage that fits a free lane and its resources, lowest lane first.
         if stopping.is_none() {
-            let lane_limit = if call_active {
+            let lane_limit = if call_active || input_active {
                 1usize
             } else {
                 usize::from(lanes)
@@ -1126,6 +1143,8 @@ pub fn run_prepared_with_lanes(
                         guard,
                         journal,
                         &mut options,
+                        &mut last_idle,
+                        &mut input_active,
                     ) {
                         Start::Running(mut active) => {
                             call_active = active.call_active;
@@ -1290,6 +1309,9 @@ pub fn run_prepared_with_lanes(
                 Ok(snapshot) => {
                     if kind == GuardSample::HiddenStart {
                         call_active = snapshot.call_active();
+                        if note_idle(snapshot.hid_idle, &mut last_idle) {
+                            input_active = true;
+                        }
                     }
                     if snapshot.real_input_since_last {
                         for active in &mut running {

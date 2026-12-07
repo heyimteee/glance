@@ -592,6 +592,56 @@ fn a_call_reduces_to_one_lane_and_new_stages_get_background_priority() {
 }
 
 #[test]
+fn real_input_reduces_new_starts_to_one_lane() {
+    fn idle(ns: u64) -> glance_gate::guard::GuardSnapshot {
+        glance_gate::guard::GuardSnapshot {
+            hid_idle: Some(ns),
+            ..healthy()
+        }
+    }
+    let plan = hidden_plan(vec![
+        stage("a", Tier::Hidden, Phase::Normal, 5, 2_000),
+        stage("b", Tier::Hidden, Phase::Normal, 4, 4_000),
+        stage("c", Tier::Hidden, Phase::Normal, 3, 500),
+    ]);
+    let mut clock = SharedClock::default();
+    let mut executor = FakeExecutor::default().with_shared_clock(clock.clone());
+    for polls in [40, 80, 10] {
+        executor = executor.with_execution(FakeExecution {
+            output: String::new(),
+            exit: glance_gate::executor::ExitStatus::success(0),
+            running_polls: polls,
+        });
+    }
+    // Two start samples with a 5 s idle; the first watch sample sees 1 s, so the user touched the
+    // Mac. The third stage must wait for one of the two running stages to finish.
+    let mut guard = ScriptedGuard::with_samples(vec![
+        idle(5_000_000_000),
+        idle(5_000_000_000),
+        idle(1_000_000_000),
+        idle(1_000_000_000),
+        idle(1_000_000_000),
+        idle(1_000_000_000),
+    ]);
+    let report = run_with_lanes(
+        &plan,
+        &mut executor,
+        &mut clock,
+        &mut guard,
+        &mut RecordingJournal::default(),
+        RunOptions::default(),
+        options(2, 2),
+    );
+    assert_eq!(report.verdict, Verdict::pass());
+    let intervals = executor.intervals();
+    assert_eq!(intervals.len(), 3);
+    assert!(
+        intervals[2].1 >= intervals[1].2.unwrap_or(0),
+        "the third stage waited for the long sibling after the input: {intervals:?}"
+    );
+}
+
+#[test]
 fn a_stored_pass_needs_no_lane_and_does_not_block_another() {
     let mut stored = stage("stored", Tier::Hidden, Phase::Normal, 5, 1_000);
     stored.inputs = vec![Input::HostOs];
