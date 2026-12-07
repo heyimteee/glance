@@ -63,7 +63,7 @@ fn the_quick_plan_names_the_logic_build_selected_checks_and_everything_not_run()
     );
     assert_eq!(quick.app, quick_app_dir(&root()));
     let hidden = quick.hidden.as_ref().expect("a hidden plan");
-    assert!(hidden.stages.len() >= 2, "{:?}", hidden.stages);
+    assert_eq!(hidden.stages.len(), 1, "{:?}", hidden.stages);
     assert!(
         hidden
             .stages
@@ -196,7 +196,14 @@ fn quick_runs_the_selected_scenarios_and_names_the_rest() {
         .iter()
         .map(|planned| planned.stage.id.clone())
         .collect();
-    assert!(run_ids.contains(&"scenario.settings-size.fixed".to_owned()));
+    assert!(run_ids.contains(&"scenario.reg076.fixed".to_owned()));
+    assert!(
+        quick
+            .not_run
+            .iter()
+            .any(|entry| entry.stage_id == "scenario.settings-size.fixed"
+                && entry.reason == NotRunReason::OverBudget)
+    );
     assert!(
         quick
             .not_run
@@ -311,12 +318,12 @@ fn a_quick_budget_runs_the_likeliest_affected_checks_first() {
         .iter()
         .map(|planned| planned.stage.id.as_str())
         .collect();
-    assert_eq!(ran.len(), 2, "budget must stop before the third: {ran:?}");
+    assert_eq!(ran.len(), 1, "budget must stop after the first: {ran:?}");
     assert!(
         quick
             .not_run
             .iter()
-            .any(|entry| entry.stage_id == "probe.c" && entry.reason == NotRunReason::OverBudget),
+            .any(|entry| entry.stage_id == "probe.b" && entry.reason == NotRunReason::OverBudget),
         "{:?}",
         quick.not_run
     );

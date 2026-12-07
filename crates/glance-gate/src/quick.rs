@@ -26,8 +26,8 @@ pub const QUICK_BUNDLE_ID: &str = "com.heyimteee.glance.quick";
 pub const BUILD_MARKER: &str = "Contents/Resources/GlanceBuildKind";
 pub const BUILD_MARKER_VALUE: &str = "quick";
 /// The affected scenario checks quick runs, in plan order, before it stops and names the rest.
-/// A Mac edit measured one 4 s session; this keeps a quick verdict near that budget.
-pub const QUICK_STAGE_BUDGET_MS: u64 = 12_000;
+/// A Mac edit measured one 4 s session; one standard scenario fits, two do not.
+pub const QUICK_STAGE_BUDGET_MS: u64 = 6_000;
 pub const LOGIC_TIMEOUT_MS: u64 = 300_000;
 pub const BUILD_TIMEOUT_MS: u64 = 600_000;
 

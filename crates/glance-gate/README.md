@@ -60,9 +60,10 @@ cargo test -p glance-gate --test replay -- --ignored --nocapture
 ```
 
 Quick runs the affected **typed scenario** checks only, in likelihood/cost order, up to
-`QUICK_STAGE_BUDGET_MS` (12 s) and with repeats reduced to the first run. Script stages, the
-soak, the focus probe, the deferred stages and an over-budget stage are named in the not-run
-table. An unknown or shared change selects everything, so quick runs every runnable stage.
+`QUICK_STAGE_BUDGET_MS` (6 s, one standard scenario) and with repeats reduced to the first run.
+Script stages, the soak, the focus probe, the deferred stages and an over-budget stage are named
+in the not-run table. An unknown or shared change selects everything, so quick runs every
+runnable stage.
 
 ### The fast test build
 
