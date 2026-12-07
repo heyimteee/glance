@@ -329,6 +329,7 @@ fn apply_panel_level(window: &NSWindow, key: bool) {
     if activation_mode() != ActivationMode::NonactivatingPanel {
         return;
     }
+    gate::trace_mark("pl_enter");
     let level = if std::env::var_os("GLANCE_SETTINGS_ABOVE_DISCORD").is_some() {
         // Harness calibration: keep the test window above a full-screen user call window even
         // while it is not key. The WS owner is still re-verified before every real event.
@@ -338,10 +339,13 @@ fn apply_panel_level(window: &NSWindow, key: bool) {
     } else {
         objc2_app_kit::NSNormalWindowLevel
     };
+    gate::trace_mark("pl_set_begin");
     window.setLevel(level);
+    gate::trace_mark("pl_set_end");
     diag::event(Level::Debug, "settings.level")
         .field("level", level)
         .emit();
+    gate::trace_mark("pl_exit");
 }
 
 fn activation_mode() -> ActivationMode {
@@ -672,13 +676,17 @@ define_class!(
         #[unsafe(method(windowDidBecomeKey:))]
         fn window_did_become_key(&self, _notification: &NSNotification) {
             crate::objc_guard::guarded_void("window_did_become_key", || {
+            gate::trace_mark("wk_enter");
             diag::event(Level::Info, "settings.focus")
                 .field("key_window", 1)
                 .emit();
+            gate::trace_mark("wk_log");
             // Settings is frontmost-modal again: hover must yield behind it. The machine treats
             // this exactly like the initial open (idempotent while already suspended).
             if let Some(on_focus_change) = self.ivars().on_focus_change.as_ref() {
+                gate::trace_mark("wk_notch_begin");
                 on_focus_change(true);
+                gate::trace_mark("wk_notch_end");
             }
             if real_input()
                 && let Some(window) = self.ivars().ui.borrow().as_ref().map(|ui| ui.window.clone())
@@ -694,10 +702,15 @@ define_class!(
                     .field("real", 1)
                     .emit();
             }
+            gate::trace_mark("wk_level_begin");
             if let Some(window) = self.ivars().ui.borrow().as_ref().map(|ui| ui.window.clone()) {
                 apply_panel_level(&window, true);
             }
+            gate::trace_mark("wk_level_end");
+            gate::trace_mark("wk_wbk_begin");
             self.window_became_key();
+            gate::trace_mark("wk_wbk_end");
+            gate::trace_mark("wk_exit");
             });
         }
 
@@ -1092,15 +1105,19 @@ define_class!(
         #[unsafe(method(makeKeyDeferred:))]
         fn make_key_deferred(&self, _sender: Option<&AnyObject>) {
             crate::objc_guard::guarded_void("make_key_deferred", || {
+                gate::trace_mark("dk_enter");
                 if !self.ivars().status.is_open() {
+                    gate::trace_mark("dk_closed");
                     return;
                 }
                 let mode = self.ivars().open_mode.get();
+                gate::trace_mark("dk_checked");
                 let active = app_is_active();
                 // The one focus rule (#155): with another app active, the non-activating panel
                 // must stay non-key. Re-check here, not only when `show` scheduled the turn: the
                 // user may have switched apps between ordering the panel front and this turn.
                 if !settings_may_take_keys(mode, SettingsKeyTrigger::Open, active) {
+                    gate::trace_mark("dk_declined");
                     diag::event(Level::Info, "settings.key")
                         .field("stage", "open")
                         .field("active", active)
@@ -1126,6 +1143,7 @@ define_class!(
                     // interaction gap window.
                     gate::reset_tick_window_if_armed();
                 }
+                gate::trace_mark("dk_exit");
             });
         }
 
@@ -3407,17 +3425,28 @@ impl SettingsWindowController {
     }
 
     fn window_became_key(&self) {
+        gate::trace_mark("wbk_enter");
         if let Some(recheck) = self.ivars().on_recheck_calendar.borrow().as_ref() {
+            gate::trace_mark("wbk_recheck_begin");
             recheck();
+            gate::trace_mark("wbk_recheck_end");
         }
+        gate::trace_mark("wbk_flash_begin");
         self.flash_scroller();
+        gate::trace_mark("wbk_flash_end");
+        gate::trace_mark("wbk_edge_begin");
         self.update_scroll_edge();
+        gate::trace_mark("wbk_edge_end");
         if !self.window_is_active() {
+            gate::trace_mark("wbk_inactive");
+            gate::trace_mark("wbk_exit");
             return;
         }
+        gate::trace_mark("wbk_active");
         let tab = self.ivars().session.borrow().model().active_tab();
         let now = self.now();
         self.ivars().session.borrow_mut().enable_auto_refresh(now);
+        gate::trace_mark("wbk_refresh_begin");
         if tab == SettingsTab::MemoryAndPerformance && !self.ivars().session.borrow().is_measuring()
         {
             self.ivars().session.borrow_mut().refresh_telemetry();
@@ -3425,6 +3454,8 @@ impl SettingsWindowController {
             self.publish_status();
             self.schedule_timer();
         }
+        gate::trace_mark("wbk_refresh_end");
+        gate::trace_mark("wbk_exit");
     }
 
     fn show(&self, focused: bool) {

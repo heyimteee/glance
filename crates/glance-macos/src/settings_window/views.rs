@@ -1699,18 +1699,26 @@ define_class!(
         #[unsafe(method(sendEvent:))]
         fn send_event(&self, event: &objc2_app_kit::NSEvent) {
             crate::objc_guard::guarded_void("settings_send_event", || {
+                super::gate::trace_mark("mk_enter");
                 if event.r#type() == NSEventType::LeftMouseDown && !self.isKeyWindow() {
+                    super::gate::trace_mark("mk_nonkey_down");
                     let mode = super::open_mode_from_focused(self.ivars().focused_open.get());
                     if settings_may_take_keys(
                         mode,
                         SettingsKeyTrigger::Click,
                         super::app_is_active(),
                     ) {
+                        super::gate::trace_mark("mk_key_begin");
                         self.makeKeyWindow();
+                        super::gate::trace_mark("mk_key_end");
+                    } else {
+                        super::gate::trace_mark("mk_key_declined");
                     }
                 }
                 // SAFETY: Forwarding the same event to NSWindow's implementation.
+                super::gate::trace_mark("mk_super_begin");
                 let _: () = unsafe { msg_send![super(self), sendEvent: event] };
+                super::gate::trace_mark("mk_super_end");
             });
         }
 

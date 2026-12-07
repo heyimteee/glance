@@ -1275,12 +1275,14 @@ fn open_or_focus_settings_from_overlay(
         });
     let recheck_slot = Arc::clone(calendar_slot);
     let on_recheck_calendar: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        glance_macos::settings_window::gate::trace_mark("cal_begin");
         CALENDAR_RECHECKS.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut guard) = recheck_slot.lock()
             && let Some(adapter) = guard.as_mut()
         {
             adapter.recheck_auth();
         }
+        glance_macos::settings_window::gate::trace_mark("cal_end");
     });
     let slot = Arc::clone(settings_slot);
     let slot_for_close = Arc::clone(settings_slot);
@@ -1403,14 +1405,18 @@ fn open_or_focus_settings_from_overlay(
             // Frontmost-modal is the hover invariant: keyed Settings suspends the notch wake;
             // losing key (another app, the menu bar, a sheet closing) re-arms it without
             // waiting for the window to close.
+            glance_macos::settings_window::gate::trace_mark("notch_focus_enter");
             focus_overlay.update(move |state, tx| {
+                glance_macos::settings_window::gate::trace_mark("notch_focus_dispatch");
                 let event = if frontmost {
                     PlatformEvent::SettingsOpened
                 } else {
                     PlatformEvent::SettingsClosed
                 };
                 let _ = state.dispatch(event, tx);
+                glance_macos::settings_window::gate::trace_mark("notch_focus_dispatched");
             });
+            glance_macos::settings_window::gate::trace_mark("notch_focus_exit");
         });
 
         let is_new_window = settings_status(&slot).is_none();
@@ -2588,7 +2594,11 @@ fn attach_native_notch_overlay(app: &mut App<()>, app_handle: AppHandle<()>) {
     // `scripts/gate-settings.sh`; measurement only, no behaviour changes.
     #[cfg(target_os = "macos")]
     if harness_active("gate-settings") {
-        spawn_gate_settings_harness(Arc::clone(&settings_slot), app_handle.clone());
+        spawn_gate_settings_harness(
+            overlay.clone(),
+            Arc::clone(&settings_slot),
+            app_handle.clone(),
+        );
     }
 
     // Measurement-only close-memory probe: one cold open/close per process, 30 s settle.
@@ -6457,7 +6467,11 @@ fn spawn_shell_probe(app: rune::AppHandle<()>) {
 /// `/tmp/glance-gate-settings.log`) and exits the app when done.
 #[cfg(target_os = "macos")]
 #[allow(clippy::let_underscore_must_use)]
-fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::AppHandle<()>) {
+fn spawn_gate_settings_harness(
+    overlay: OverlayHandle<NotchShellState>,
+    settings_slot: SettingsWindowSlot,
+    app: rune::AppHandle<()>,
+) {
     use std::io::Write;
     use std::sync::mpsc;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -6516,6 +6530,18 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             let cpu_seconds =
                 || glance_macos::memory::current_process_metrics().map(|m| m.cpu_seconds);
             let thread_cpu = glance_macos::memory::per_thread_cpu;
+            // Notch presents/redraws at each Settings stage: a non-key open must not wake the
+            // overlay, and becoming key must not present a frame (#155 attribution).
+            let notch_stats = |tag: &str| {
+                let stats = overlay.surface_stats();
+                log(format!(
+                    "GATE notch tag={tag} presents={} redraws={} wakes={} pace={}",
+                    stats.totals.presents,
+                    stats.totals.redraws,
+                    stats.totals.wakes,
+                    stats.pacing
+                ));
+            };
             let thread_delta = |before: &[glance_macos::memory::ThreadCpu],
                                 after: &[glance_macos::memory::ThreadCpu]|
              -> Vec<(String, f64)> {
@@ -6686,7 +6712,9 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 let _ = state_tx.send(glance_macos::settings_window::gate::stats());
             });
             let open_stats = state_rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+            notch_stats("open_ready");
             std::thread::sleep(Duration::from_millis(300));
+            notch_stats("open_settled");
             let mut active_after = false;
             let mut key_after = false;
             let (state_tx, state_rx) = mpsc::channel();
@@ -6940,6 +6968,7 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
             // vmmap suspends the task; let the main queue drain before measuring a click,
             // otherwise the first switch inherits a 10 ms pre-handler stall that is not ours.
             std::thread::sleep(Duration::from_millis(1000));
+            notch_stats("idle_before_switch");
             let mut switches: Vec<(usize, u64, u64, u64, u64)> = Vec::new();
             if let Some(ms) = std::env::var("GLANCE_GATE_SWITCH_DELAY_MS")
                 .ok()
@@ -7061,6 +7090,11 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                     frame_at.saturating_sub(send_end)
                 ));
                 trace_dump(match tab {
+                    1 => "switch1",
+                    2 => "switch2",
+                    _ => "switch0",
+                });
+                notch_stats(match tab {
                     1 => "switch1",
                     2 => "switch2",
                     _ => "switch0",
