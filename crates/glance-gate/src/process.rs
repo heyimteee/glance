@@ -913,6 +913,47 @@ fn is_executable(path: &Path) -> bool {
 
 impl Drop for ProcessExecutor {
     fn drop(&mut self) {
+        // A panic path never calls cleanup_all. Stop every child this executor still owns before
+        // the process ends, with a short bound so unwinding cannot hang. TERM first; a group that
+        // ignores it gets KILL.
+        for (_, record) in std::mem::take(&mut self.children) {
+            let ChildRecord {
+                mut child,
+                handle,
+                done,
+                ..
+            } = record;
+            if done {
+                continue;
+            }
+            send_signal(&handle, StopMode::ProcessGroup, "TERM");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => {
+                        if handle.pgid.is_some() {
+                            while group_alive(&handle) && std::time::Instant::now() < deadline {
+                                std::thread::sleep(std::time::Duration::from_millis(20));
+                            }
+                            if group_alive(&handle) {
+                                send_signal(&handle, StopMode::ProcessGroup, "KILL");
+                            }
+                        }
+                        break;
+                    }
+                    Ok(None) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    Ok(None) => {
+                        send_signal(&handle, StopMode::ProcessGroup, "KILL");
+                        let _killed = child.kill();
+                        let _reaped = child.wait();
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
         // Kept failures were removed from `outputs` by `retire`; everything still here belongs
         // to an unjudged or interrupted stage and is not left behind.
         for path in self.outputs.values() {

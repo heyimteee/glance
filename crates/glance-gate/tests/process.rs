@@ -421,3 +421,23 @@ fn preparing_a_stage_moves_its_old_evidence_aside_before_it_can_run_again() {
     );
     drop(std::fs::remove_dir_all(&temp));
 }
+
+#[test]
+fn dropping_the_executor_stops_a_running_child() {
+    // A panic path drops the executor without cleanup_all; the child it started must not
+    // outlive it. sleep 30 gives a wide window; the drop sends TERM to the process group.
+    let mut executor = ProcessExecutor::new(host(HostOs::Linux)).with_stop_grace(100);
+    let handle = executor
+        .start(&shell("sleep 30"), Priority::Normal)
+        .expect("start");
+    sleep(Duration::from_millis(50));
+    let pid = handle.pid;
+    drop(executor);
+    sleep(Duration::from_millis(100));
+    let alive = std::process::Command::new("/bin/kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .expect("kill -0")
+        .success();
+    assert!(!alive, "process {pid} survived the executor's drop");
+}
