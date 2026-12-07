@@ -26,6 +26,55 @@ cargo run -p glance-gate -- run --stored-verdicts
 cargo run -p glance-gate -- run --fresh --store /path/to/verdicts
 ```
 
+## Quick: one logic check, one fast build, the affected hidden checks
+
+`glance-gate quick [--base REF]` runs `scripts/check-logic.sh`, builds the fast test app, then the
+hidden scenario checks the change can affect. It prints one verdict with a time per step and a
+final table naming every hidden stage that did **not** run, so a quick pass is never mistaken for
+a gate pass. `--dry-run` is pure and works on Linux; a real run needs macOS.
+
+```sh
+cargo run -p glance-gate -- quick --dry-run --base main
+cargo run -p glance-gate -- quick --base main --fresh   # ignore stored verdicts
+```
+
+The plan (`src/affected.rs`) is fail-safe. Facts come from
+`cargo metadata --no-deps`: a crate is a product crate when `glance-app` reaches it through
+normal dependencies. A small typed table maps files inside the product crates to stage groups
+(notch, Settings focus/router/layout/seam, Shelf). The following select **every** hidden stage:
+
+- an unknown path or an unknown crate under `crates/`;
+- `Cargo.toml` (any), `Cargo.lock`, `release.toml`, `build.rs`, `.cargo/`, `rust-toolchain*`;
+- a shared/core crate or file (`glance-core`, `glance-gate`, shared UI/macOS modules);
+- `scripts/`, `tools/`, `.github/`, `assets/`, `vendor/`.
+
+Docs select nothing (they change no app artifact). The report still names the checks that read
+them (`scripts/check-docs.sh`, `scripts/check-regressions.sh`) so a docs-only quick pass is not
+read as a docs check. Test-only files under a product crate and `glance-e2e` select nothing.
+Tests in `tests/affected.rs` enforce that every source file under `crates/` is mapped or falls to
+everything, that every hidden stage is reachable, and that known regression fix files select
+their guard. `tests/replay.rs` (ignored evidence tool) replays the last sixty `main` commits:
+
+```sh
+cargo test -p glance-gate --test replay -- --ignored --nocapture
+```
+
+Quick runs the affected **typed scenario** checks only, in likelihood/cost order, up to
+`QUICK_STAGE_BUDGET_MS` (12 s) and with repeats reduced to the first run. Script stages, the
+soak, the focus probe, the deferred stages and an over-budget stage are named in the not-run
+table. An unknown or shared change selects everything, so quick runs every runnable stage.
+
+### The fast test build
+
+`--quick` on `scripts/bundle-macos.sh` (wrapped by `scripts/bundle-macos-quick.sh`) builds the
+`quick-app` cargo profile into `dist-quick/GlanceQuick.app`, with the bundle id
+`com.heyimteee.glance.quick` and `Contents/Resources/GlanceBuildKind` set to `quick`. The default
+`bundle-macos.sh` path is unchanged. `quick::release_only` types a stage from its tier, its
+`HiddenMemory` group and its `AppRole::Release`/`verify-release-gate` inputs; `run_with` returns
+an environment verdict for any such stage in a plan that carries a quick-marked app, before a
+preflight check or stage starts. The shared scripts do not read the marker yet: the exact change
+is a deferred entry in the stage table (`script.quick-build-refusal`), to be applied after v1.3.5.
+
 The hidden Gate stage table is in `src/catalog.rs` and is checked by
 `tests/script_coverage.rs`: that test runs the real `vsession-mac-gate.sh` and `vsession-soak.sh`
 from a temporary root with recording stubs, then compares the recorded argv/env with the

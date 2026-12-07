@@ -31,6 +31,7 @@ fn dispatch(args: &[String]) -> Result<i32, String> {
     match command {
         "plan" | "dry-run" => plan_command(&args[1..]),
         "run" => run_command(&args[1..]),
+        "quick" => glance_gate::quick::command(&args[1..]),
         "--help" | "-h" | "help" => {
             println!("{}", usage());
             Ok(0)
@@ -46,6 +47,8 @@ fn usage() -> String {
   glance-gate run   [--mode hidden|visible] [--away-approval TOKEN] [--root DIR]
                     [--app APP] [--run-id ID] [--journal PATH]
                     [--stored-verdicts | --fresh] [--store DIR]
+  glance-gate quick [--base REF] [--dry-run] [--root DIR] [--app APP]
+                    [--run-id ID] [--journal PATH] [--store DIR] [--fresh] [--json]
   glance-gate dry-run  (alias of plan)
 
 plan is pure and prints the exact stages on Linux. run needs macOS because it starts the

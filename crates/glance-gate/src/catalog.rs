@@ -508,10 +508,47 @@ pub fn deferred_stages(host: &Host) -> Vec<DeferredStage> {
                 ],
             ),
         });
-    vec![DeferredStage {
-        stage: memory,
-        reason: "verify-release-gate.sh has no memory-only entry point; its only command repeats the hidden gate and soak. Deferred until v1.3.5 allows that script to be edited.".to_owned(),
-    }]
+    let quick_refusal = Draft::hidden(
+        "script.quick-build-refusal",
+        "shared scripts refuse a quick-marked bundle",
+    )
+    .group(StageGroup::Preflight)
+    .phase(Phase::Prepare)
+    .no_session()
+    .not_storable(
+        "the check does not exist in the shared scripts yet; the runner refuses a quick build by \
+         stage type until the scripts may be edited",
+    )
+    .inputs(vec![
+        Input::Constant("Contents/Resources/GlanceBuildKind=quick".to_owned()),
+        Input::Script("scripts/vsession-mac-gate.sh".to_owned()),
+        Input::Script("scripts/gate-settings.sh".to_owned()),
+    ])
+    .cost(0)
+    .likelihood(1)
+    .timeout(1_000)
+    .proves(
+        "a memory, latency, calibration, packaging or release stage in the shared scripts \
+         refuses a bundle marked GlanceBuildKind=quick",
+    )
+    .build(Action::Command {
+        command: script_command(host, "scripts/vsession-mac-gate.sh", &[], &[]),
+    });
+    vec![
+        DeferredStage {
+            stage: memory,
+            reason: "verify-release-gate.sh has no memory-only entry point; its only command repeats the hidden gate and soak. Deferred until v1.3.5 allows that script to be edited.".to_owned(),
+        },
+        DeferredStage {
+            stage: quick_refusal,
+            reason: "The shared scripts do not read the quick marker yet. Exact change: in \
+                     scripts/vsession-mac-gate.sh and scripts/gate-settings.sh, before any \
+                     memory, latency, calibration, packaging or release stage, fail unless \
+                     Contents/Resources/GlanceBuildKind is absent or not `quick`. The runner's \
+                     typed refusal covers quick until v1.3.5 allows those scripts to be edited."
+                .to_owned(),
+        },
+    ]
 }
 
 /// The environment name the Host reads for an app role.

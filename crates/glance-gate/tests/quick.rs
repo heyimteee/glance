@@ -1,0 +1,699 @@
+//! `glance-gate quick`: the three steps, the final table and the quick-build refusal.
+
+mod support;
+
+use std::path::PathBuf;
+
+use glance_gate::affected::{Workspace, select};
+use glance_gate::catalog::hidden_gate;
+use glance_gate::clock::Clock;
+use glance_gate::executor::ExitStatus;
+use glance_gate::guard::Guard;
+use glance_gate::journal::Journal;
+use glance_gate::plan::{AwayApproval, Host, Mode, Request, StageTable, plan};
+use glance_gate::quick::{
+    BUILD_MARKER, BUILD_MARKER_VALUE, BuildKind, NotRunReason, QuickRequest, build_kind, plan_for,
+    quick_app_dir, quick_build_refusal, release_only, run,
+};
+use glance_gate::stage::{
+    Action, CommandSpec, Exclusivity, Input, Phase, Stage, StageGroup, Storable, Tier,
+};
+use glance_gate::verdict::{FailureClass, StageOutcome, Verdict};
+use support::{
+    FakeExecution, FakeExecutor, RecordingJournal, ScriptedGuard, VirtualClock, command, host,
+    write_scenario_output,
+};
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn request() -> QuickRequest {
+    QuickRequest::new(root(), "HEAD")
+}
+
+fn real_workspace() -> Workspace {
+    Workspace::for_repo(&root()).expect("workspace metadata")
+}
+
+fn real_table(host: &Host) -> StageTable {
+    hidden_gate(host)
+}
+
+#[test]
+fn the_quick_plan_names_the_logic_build_selected_checks_and_everything_not_run() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = real_table(&host);
+    let quick = plan_for(
+        &request(),
+        &real_workspace(),
+        &table,
+        &host,
+        &["crates/glance-macos/src/settings_window.rs".to_owned()],
+    )
+    .expect("quick plan");
+
+    assert!(quick.logic.program.ends_with("scripts/check-logic.sh"));
+    assert!(
+        quick
+            .build
+            .program
+            .ends_with("scripts/bundle-macos-quick.sh")
+    );
+    assert_eq!(quick.app, quick_app_dir(&root()));
+    let hidden = quick.hidden.as_ref().expect("a hidden plan");
+    assert!(hidden.stages.len() >= 2, "{:?}", hidden.stages);
+    assert!(
+        hidden
+            .stages
+            .iter()
+            .all(|planned| planned.stage.tier == Tier::Hidden)
+    );
+
+    // Every table stage is named either as run or as not run: no silent omissions.
+    let listed: std::collections::BTreeSet<String> = hidden
+        .stages
+        .iter()
+        .map(|planned| planned.stage.id.clone())
+        .chain(quick.not_run.iter().map(|entry| entry.stage_id.clone()))
+        .collect();
+    let all: std::collections::BTreeSet<String> = table
+        .stages
+        .iter()
+        .map(|stage| stage.id.clone())
+        .chain(table.deferred.iter().map(|entry| entry.stage.id.clone()))
+        .collect();
+    assert_eq!(listed, all);
+
+    assert!(
+        quick
+            .not_run
+            .iter()
+            .any(|entry| entry.stage_id == "soak.chained-10"),
+        "the soak must be named not run"
+    );
+    assert!(
+        quick
+            .not_run
+            .iter()
+            .any(|entry| entry.stage_id == "release-gate.hidden-memory"),
+        "deferred memory must be named not run"
+    );
+}
+
+#[test]
+fn an_unknown_change_runs_every_hidden_stage() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = real_table(&host);
+    let quick = plan_for(
+        &request(),
+        &real_workspace(),
+        &table,
+        &host,
+        &["some/unknown/place.xyz".to_owned()],
+    )
+    .expect("quick plan");
+    let hidden = quick.hidden.expect("a hidden plan");
+    let runnable = table
+        .stages
+        .iter()
+        .filter(|stage| !release_only(stage))
+        .count();
+    assert_eq!(hidden.stages.len(), runnable);
+    assert_eq!(hidden.deferred.len(), 2);
+}
+
+#[test]
+fn a_docs_only_change_plans_no_hidden_step_and_names_check_docs() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = real_table(&host);
+    let quick = plan_for(
+        &request(),
+        &real_workspace(),
+        &table,
+        &host,
+        &["README.md".to_owned()],
+    )
+    .expect("quick plan");
+    assert!(quick.hidden.is_none());
+    assert!(quick.notes.iter().any(|note| note.contains("check-docs")));
+    assert_eq!(quick.not_run.len(), table.stages.len() + 2);
+}
+
+#[test]
+fn quick_stops_after_a_failed_logic_check() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = one_stage_table(&host, "hidden.consistency");
+    let quick = plan_for(
+        &request(),
+        &real_workspace(),
+        &table,
+        &host,
+        &["crates/glance-ui/src/notch_shell.rs".to_owned()],
+    )
+    .expect("quick plan");
+    assert!(
+        quick.hidden.is_some(),
+        "the fixture change must select a stage"
+    );
+
+    let mut executor = FakeExecutor::default().with_execution(FakeExecution::fail(1));
+    let mut clock = VirtualClock::default();
+    let mut guard = ScriptedGuard::healthy();
+    let mut journal = RecordingJournal::default();
+    let report = run(
+        &quick,
+        &mut executor,
+        &mut clock,
+        &mut guard,
+        &mut journal,
+        None,
+    );
+
+    assert_eq!(report.steps.len(), 1, "the build must not start");
+    assert!(!report.steps[0].verdict.is_pass());
+    assert!(!report.verdict.is_pass());
+    assert!(!matches!(report.verdict, Verdict::Environment { .. }));
+    assert!(report.hidden.is_none());
+}
+
+#[test]
+fn quick_runs_the_selected_scenarios_and_names_the_rest() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = real_table(&host);
+    let quick = plan_for(
+        &request(),
+        &real_workspace(),
+        &table,
+        &host,
+        &["crates/glance-macos/src/settings_window/pages.rs".to_owned()],
+    )
+    .expect("quick plan");
+    let hidden = quick.hidden.as_ref().expect("a hidden plan");
+    let run_ids: Vec<String> = hidden
+        .stages
+        .iter()
+        .map(|planned| planned.stage.id.clone())
+        .collect();
+    assert!(run_ids.contains(&"scenario.settings-size.fixed".to_owned()));
+    assert!(
+        quick
+            .not_run
+            .iter()
+            .any(|entry| entry.stage_id == "scenario.settings-scroll.fixed.1"
+                && entry.reason == NotRunReason::OverBudget)
+    );
+    assert!(
+        quick
+            .not_run
+            .iter()
+            .any(|entry| entry.stage_id == "scenario.settings-scroll.fixed.2")
+    );
+
+    let output = write_scenario_output(&[("fixture", true)], true);
+    let mut executor = FakeExecutor::default()
+        .with_execution(FakeExecution::pass(""))
+        .with_execution(FakeExecution::pass(""));
+    for _ in &run_ids {
+        executor = executor.with_execution(FakeExecution::pass(output.clone()));
+    }
+    let mut clock = VirtualClock::default();
+    let mut guard = ScriptedGuard::healthy();
+    let mut journal = RecordingJournal::default();
+    let report = run(
+        &quick,
+        &mut executor,
+        &mut clock,
+        &mut guard,
+        &mut journal,
+        None,
+    );
+
+    assert!(report.verdict.is_pass(), "{:?}", report.verdict);
+    let hidden = report.hidden.expect("a hidden report");
+    let ran: Vec<String> = hidden
+        .stages
+        .iter()
+        .map(|stage| stage.stage_id.clone())
+        .collect();
+    assert_eq!(ran, run_ids);
+    assert!(report.steps.iter().all(|step| step.verdict.is_pass()));
+    assert_eq!(report.steps.len(), 3);
+}
+
+#[test]
+fn a_quick_marked_app_is_refused_by_a_release_only_stage() {
+    let dir = std::env::temp_dir().join(format!(
+        "glance-gate-quick-app-{}-{}",
+        std::process::id(),
+        unique()
+    ));
+    let resources = dir.join("Contents/Resources");
+    std::fs::create_dir_all(&resources).expect("create app resources");
+    std::fs::write(resources.join("GlanceBuildKind"), "quick\n").expect("write marker");
+    assert_eq!(build_kind(&dir), BuildKind::Quick);
+
+    let mut host = host(glance_gate::plan::HostOs::MacOs);
+    host.app.fixed = dir.clone();
+    let memory = memory_stage();
+    let table = StageTable {
+        preflight: Vec::new(),
+        stages: vec![memory],
+        deferred: Vec::new(),
+    };
+    let approval = AwayApproval::new("away").expect("approval");
+    let plan = plan(
+        &table,
+        &Request {
+            mode: Mode::Visible,
+            approval: Some(approval),
+            run_id: "quick-refusal".to_owned(),
+        },
+        &host,
+    )
+    .expect("visible plan");
+    assert!(release_only(&plan.stages[0].stage));
+    let refusal = quick_build_refusal(&plan).expect("refusal");
+    assert!(refusal.contains("quick"), "{refusal}");
+
+    let mut executor = FakeExecutor::default();
+    let mut clock = VirtualClock::default();
+    let mut guard = ScriptedGuard::healthy();
+    let mut journal = RecordingJournal::default();
+    let report = glance_gate::run::run_with(
+        &plan,
+        &mut executor,
+        &mut clock,
+        &mut guard,
+        &mut journal,
+        glance_gate::run::RunOptions::default(),
+    );
+    assert!(matches!(report.verdict, Verdict::Environment { .. }));
+    assert!(report.stages.is_empty(), "no stage may start");
+}
+
+#[test]
+fn a_quick_budget_runs_the_likeliest_affected_checks_first() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = budget_table(&host);
+    let quick = plan_for(
+        &request(),
+        &real_workspace(),
+        &table,
+        &host,
+        &["crates/glance-ui/src/notch_shell.rs".to_owned()],
+    )
+    .expect("quick plan");
+    let hidden = quick.hidden.as_ref().expect("a hidden plan");
+    let ran: Vec<&str> = hidden
+        .stages
+        .iter()
+        .map(|planned| planned.stage.id.as_str())
+        .collect();
+    assert_eq!(ran.len(), 2, "budget must stop before the third: {ran:?}");
+    assert!(
+        quick
+            .not_run
+            .iter()
+            .any(|entry| entry.stage_id == "probe.c" && entry.reason == NotRunReason::OverBudget),
+        "{:?}",
+        quick.not_run
+    );
+}
+
+#[test]
+fn the_build_marker_is_quick_only_when_the_file_says_so() {
+    let dir = std::env::temp_dir().join(format!(
+        "glance-gate-build-kind-{}-{}",
+        std::process::id(),
+        unique()
+    ));
+    std::fs::create_dir_all(dir.join("Contents/Resources")).expect("create");
+    assert_eq!(build_kind(&dir), BuildKind::Release);
+    std::fs::write(dir.join(BUILD_MARKER), format!(" {BUILD_MARKER_VALUE}\n")).expect("write");
+    assert_eq!(build_kind(&dir), BuildKind::Quick);
+    assert!(BUILD_MARKER.ends_with("GlanceBuildKind"));
+}
+
+#[test]
+fn a_release_only_stage_is_typed_from_tier_group_and_inputs() {
+    let mut stage = memory_stage();
+    assert!(release_only(&stage));
+    stage.tier = Tier::Hidden;
+    stage.group = StageGroup::HiddenGate;
+    stage.inputs = vec![Input::Tool(glance_gate::stage::Tool::VerifyReleaseGate)];
+    assert!(release_only(&stage));
+    stage.inputs = vec![Input::App(glance_gate::stage::AppRole::Release)];
+    assert!(release_only(&stage));
+    stage.inputs = vec![Input::App(glance_gate::stage::AppRole::Fixed)];
+    assert!(!release_only(&stage));
+}
+
+fn one_stage_table(host: &Host, id: &str) -> StageTable {
+    let mut stage = hidden_stage(host, id, 1_000, 5);
+    stage.action = Action::Scenario {
+        command: command("/bin/vsession-scenario"),
+        scenario: "hidden-flow".to_owned(),
+        expectation: glance_gate::stage::ScenarioExpectation::Pass,
+    };
+    StageTable {
+        preflight: Vec::new(),
+        stages: vec![stage],
+        deferred: Vec::new(),
+    }
+}
+
+fn budget_table(host: &Host) -> StageTable {
+    let mut stages = Vec::new();
+    for (id, cost, likelihood) in [
+        ("probe.a", 5_000, 5),
+        ("probe.b", 5_000, 4),
+        ("probe.c", 5_000, 3),
+    ] {
+        let mut stage = hidden_stage(host, id, cost, likelihood);
+        stage.action = Action::Scenario {
+            command: command("/bin/vsession-scenario"),
+            scenario: "hidden-flow".to_owned(),
+            expectation: glance_gate::stage::ScenarioExpectation::Pass,
+        };
+        stages.push(stage);
+    }
+    StageTable {
+        preflight: Vec::new(),
+        stages,
+        deferred: Vec::new(),
+    }
+}
+
+fn hidden_stage(host: &Host, id: &str, cost_ms: u64, likelihood: u8) -> Stage {
+    let _ = host;
+    Stage {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        tier: Tier::Hidden,
+        group: StageGroup::HiddenGate,
+        phase: Phase::Normal,
+        inputs: vec![Input::Constant("test/v1".to_owned())],
+        cost_ms,
+        likelihood,
+        exclusivity: Exclusivity::HIDDEN_SERIAL,
+        timeout_ms: 5_000,
+        repeats: 1,
+        starts_session: true,
+        proves: "test".to_owned(),
+        failure_class: FailureClass::Product,
+        covers: Vec::new(),
+        optional: false,
+        evidence_only: false,
+        storable: Storable::Storable,
+        action: Action::Command {
+            command: CommandSpec::new("/bin/true"),
+        },
+    }
+}
+
+fn memory_stage() -> Stage {
+    let mut stage = hidden_stage(&host(glance_gate::plan::HostOs::MacOs), "memory", 1_000, 1);
+    stage.tier = Tier::Visible;
+    stage.group = StageGroup::HiddenMemory;
+    stage.evidence_only = true;
+    stage.exclusivity = Exclusivity::VISIBLE_SERIAL;
+    stage
+}
+
+fn unique() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[test]
+fn the_clock_and_executor_are_the_only_time_and_process_seams() {
+    fn assert_clock<T: Clock>() {}
+    fn assert_guard<T: Guard>() {}
+    fn assert_journal<T: Journal>() {}
+    assert_clock::<VirtualClock>();
+    assert_guard::<ScriptedGuard>();
+    assert_journal::<RecordingJournal>();
+}
+
+#[test]
+fn a_selected_stage_that_cannot_run_is_reported_not_dropped() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = real_table(&host);
+    let selection = select(
+        &table,
+        &real_workspace(),
+        &["crates/glance-macos/src/settings_window.rs".to_owned()],
+    );
+    let quick = plan_for(
+        &request(),
+        &real_workspace(),
+        &table,
+        &host,
+        &["crates/glance-macos/src/settings_window.rs".to_owned()],
+    )
+    .expect("quick plan");
+    assert!(!selection.stages.is_empty());
+    assert!(
+        quick
+            .not_run
+            .iter()
+            .any(|entry| entry.stage_id == "script.settings-seam"
+                && matches!(entry.reason, NotRunReason::NotAScenario(_)))
+    );
+}
+
+#[test]
+fn quick_plan_uses_the_quick_app_for_the_fixed_role() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = real_table(&host);
+    let quick = plan_for(
+        &request(),
+        &real_workspace(),
+        &table,
+        &host,
+        &["crates/glance-ui/src/notch_shell.rs".to_owned()],
+    )
+    .expect("quick plan");
+    let hidden = quick.hidden.expect("hidden plan");
+    assert_eq!(hidden.host.app.fixed, quick_app_dir(&root()));
+    assert!(
+        hidden
+            .host
+            .app
+            .fixed
+            .to_string_lossy()
+            .contains("GlanceQuick.app")
+    );
+}
+
+#[test]
+fn a_failed_build_stops_before_the_hidden_stages() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = one_stage_table(&host, "hidden.consistency");
+    let quick = plan_for(
+        &request(),
+        &real_workspace(),
+        &table,
+        &host,
+        &["crates/glance-ui/src/notch_shell.rs".to_owned()],
+    )
+    .expect("quick plan");
+    let mut executor = FakeExecutor::default()
+        .with_execution(FakeExecution::pass("ok\n"))
+        .with_execution(FakeExecution::fail(2));
+    let mut clock = VirtualClock::default();
+    let mut guard = ScriptedGuard::healthy();
+    let mut journal = RecordingJournal::default();
+    let report = run(
+        &quick,
+        &mut executor,
+        &mut clock,
+        &mut guard,
+        &mut journal,
+        None,
+    );
+    assert_eq!(report.steps.len(), 2);
+    assert!(report.steps[0].verdict.is_pass());
+    assert!(!report.steps[1].verdict.is_pass());
+    assert!(report.hidden.is_none());
+    assert_eq!(report.exit_code, 1);
+}
+
+#[test]
+fn a_hand_built_plan_with_a_quick_app_and_a_visible_stage_is_refused() {
+    let dir = std::env::temp_dir().join(format!(
+        "glance-gate-quick-plan-{}-{}",
+        std::process::id(),
+        unique()
+    ));
+    std::fs::create_dir_all(dir.join("Contents/Resources")).expect("create");
+    std::fs::write(dir.join(BUILD_MARKER), BUILD_MARKER_VALUE).expect("marker");
+    let mut host = host(glance_gate::plan::HostOs::MacOs);
+    host.app.fixed = dir;
+    let table = StageTable {
+        preflight: Vec::new(),
+        stages: vec![memory_stage()],
+        deferred: Vec::new(),
+    };
+    let plan = plan(
+        &table,
+        &Request {
+            mode: Mode::Visible,
+            approval: Some(AwayApproval::new("away").expect("token")),
+            run_id: "refuse".to_owned(),
+        },
+        &host,
+    )
+    .expect("plan");
+    assert!(quick_build_refusal(&plan).is_some());
+}
+
+#[test]
+fn an_unreached_stage_is_still_in_the_not_run_table() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = real_table(&host);
+    let quick = plan_for(
+        &request(),
+        &real_workspace(),
+        &table,
+        &host,
+        &["crates/glance-ui/src/notch_shell.rs".to_owned()],
+    )
+    .expect("quick plan");
+    assert!(quick.not_run.iter().any(|entry| {
+        entry.stage_id == "scenario.reg-t155.fixed" && entry.reason == NotRunReason::Unaffected
+    }));
+}
+
+#[test]
+fn a_step_records_its_elapsed_time_from_the_clock() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = one_stage_table(&host, "hidden.consistency");
+    let quick = plan_for(
+        &request(),
+        &real_workspace(),
+        &table,
+        &host,
+        &["crates/glance-ui/src/notch_shell.rs".to_owned()],
+    )
+    .expect("quick plan");
+    let output = write_scenario_output(&[("fixture", true)], true);
+    let mut executor = FakeExecutor::default()
+        .with_execution(FakeExecution::pass(""))
+        .with_execution(FakeExecution::pass(""))
+        .with_execution(FakeExecution::pass(output));
+    let mut clock = VirtualClock {
+        now_ms: 1_000,
+        sleeps: Vec::new(),
+    };
+    let mut guard = ScriptedGuard::healthy();
+    let mut journal = RecordingJournal::default();
+    let report = run(
+        &quick,
+        &mut executor,
+        &mut clock,
+        &mut guard,
+        &mut journal,
+        None,
+    );
+    assert!(report.steps[0].duration_ms > 0);
+    assert!(report.elapsed_ms >= report.steps.iter().map(|s| s.duration_ms).sum::<u64>());
+}
+
+#[test]
+fn a_failed_logic_check_is_a_product_failure_and_a_missing_program_is_harness() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = one_stage_table(&host, "hidden.consistency");
+    let quick = plan_for(
+        &request(),
+        &real_workspace(),
+        &table,
+        &host,
+        &["crates/glance-ui/src/notch_shell.rs".to_owned()],
+    )
+    .expect("quick plan");
+    let mut executor = FakeExecutor::default().with_execution(FakeExecution {
+        output: String::new(),
+        exit: ExitStatus {
+            code: None,
+            signal: Some(9),
+        },
+        running_polls: 0,
+    });
+    let mut clock = VirtualClock::default();
+    let mut guard = ScriptedGuard::healthy();
+    let mut journal = RecordingJournal::default();
+    let report = run(
+        &quick,
+        &mut executor,
+        &mut clock,
+        &mut guard,
+        &mut journal,
+        None,
+    );
+    assert!(matches!(
+        report.verdict,
+        Verdict::Fail {
+            class: FailureClass::Product,
+            ..
+        }
+    ));
+
+    let mut executor = FakeExecutor::default();
+    executor.start_failure = Some(glance_gate::executor::ExecutorError::missing_program(
+        "missing",
+    ));
+    let mut clock = VirtualClock::default();
+    let report = run(
+        &quick,
+        &mut executor,
+        &mut clock,
+        &mut guard,
+        &mut journal,
+        None,
+    );
+    assert!(matches!(
+        report.verdict,
+        Verdict::Fail {
+            class: FailureClass::Harness,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn the_hidden_step_is_a_normal_run_with_stored_verdicts_allowed() {
+    let host = host(glance_gate::plan::HostOs::MacOs);
+    let table = one_stage_table(&host, "hidden.consistency");
+    let quick = plan_for(
+        &request(),
+        &real_workspace(),
+        &table,
+        &host,
+        &["crates/glance-ui/src/notch_shell.rs".to_owned()],
+    )
+    .expect("quick plan");
+    // The run is the same `run_with` interface; a stored pass is served before a process starts.
+    let output = write_scenario_output(&[("fixture", true)], true);
+    let mut executor = FakeExecutor::default()
+        .with_execution(FakeExecution::pass(""))
+        .with_execution(FakeExecution::pass(""))
+        .with_execution(FakeExecution::pass(output));
+    let mut clock = VirtualClock::default();
+    let mut guard = ScriptedGuard::healthy();
+    let mut journal = RecordingJournal::default();
+    let report = run(
+        &quick,
+        &mut executor,
+        &mut clock,
+        &mut guard,
+        &mut journal,
+        None,
+    );
+    assert!(report.verdict.is_pass());
+    let hidden = report.hidden.expect("hidden");
+    assert_eq!(hidden.stages.len(), 1);
+    assert!(matches!(hidden.stages[0].status, StageOutcome::Pass));
+}

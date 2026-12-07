@@ -4,6 +4,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod affected;
 pub mod catalog;
 pub mod clock;
 pub mod digest;
@@ -15,6 +16,7 @@ pub mod mac;
 pub mod plan;
 pub mod preflight;
 pub mod process;
+pub mod quick;
 pub mod run;
 pub mod scenario;
 pub mod signal;
