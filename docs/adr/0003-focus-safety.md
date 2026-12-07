@@ -2,7 +2,8 @@
 
 - Status: Accepted for Glance v1.2; amended for Glance v1.3 (#60, clipboard shape);
   amended 2026-12-06 (#97, non-activating Settings with no focus restore; spec #88 decision 11);
-  amended 2026-12-07 (#155, Settings keys on open only while Glance is already active)
+  amended 2026-12-07 (#155, Settings keys on open only while Glance is already active);
+  amended 2026-12-08 (#155, page first then keyboard: the click handover runs after its frame)
 - Date: 2026-11-27 (Settings contract amended 2026-12-06 and 2026-12-07)
 - Tickets: #45, #48 (completion #47); #60 hover-scoped paste; #97 Settings focus restore;
   #155 inactive Settings must not take the keyboard; v1.3 review clipboard note
@@ -67,9 +68,17 @@ keyboard input (Space, Cmd+C/V), but only when the user has deliberately selecte
   the user's app. The shipped window is a non-activating `NSPanel`:
   `orderFrontRegardless` and no `makeKeyWindow`.
 - The first click inside Settings is still delivered to the control under the pointer: the custom
-  controls implement `acceptsFirstMouse:`, and a left click on a user-opened panel keys it before
-  AppKit's click-to-key funnel, without activating Glance. The keyboard is handed over only by
-  that click, never by the open.
+  controls implement `acceptsFirstMouse:`, and a left click on a user-opened panel is acted on
+  while the panel is not key. The page change and its first frame happen first; only then does
+  the product hand the keyboard over. `SettingsKeyHandover` is the one owner of that sequence
+  (`Waiting -> ClickInFlight -> HandoverDue -> Key`): `canBecomeKeyWindow` declines AppKit's
+  click-to-key funnel while waiting, the mouse-up or the end of a control's tracking loop ends
+  the click, and the first display-link frame after that hands over. The handover re-checks
+  `settings_may_take_keys`, the open generation and visibility; closing, resigning, an app switch
+  or a new open cancels it. There are no delays, timers or retries in the path.
+- A click into Settings therefore costs one keyboard transition after its frame. In the hidden
+  trace that is one long inter-frame gap after the click's frame, not a late page change; the
+  handover is reported and never moved outside the gate's measured window.
 - Closing Settings activates nothing. There is no captured "previous app", no restore session
   and no activation request on close. A user who switched apps while Settings was open stays
   where they are, and a user who never left their app stays there too.

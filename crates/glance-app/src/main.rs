@@ -6969,6 +6969,7 @@ fn spawn_gate_settings_harness(
             // otherwise the first switch inherits a 10 ms pre-handler stall that is not ours.
             std::thread::sleep(Duration::from_millis(1000));
             notch_stats("idle_before_switch");
+            let idle_notch_presents = overlay.surface_stats().totals.presents;
             let mut switches: Vec<(usize, u64, u64, u64, u64)> = Vec::new();
             if let Some(ms) = std::env::var("GLANCE_GATE_SWITCH_DELAY_MS")
                 .ok()
@@ -7099,6 +7100,19 @@ fn spawn_gate_settings_harness(
                     2 => "switch2",
                     _ => "switch0",
                 });
+                if tab == 1 {
+                    // REG-T155-2: the first click must not present a notch frame.
+                    let switch_notch_presents = overlay.surface_stats().totals.presents;
+                    log(format!(
+                        "GATE notch_first_click before={idle_notch_presents} after={switch_notch_presents} delta={}",
+                        switch_notch_presents.saturating_sub(idle_notch_presents)
+                    ));
+                    if switch_notch_presents != idle_notch_presents {
+                        failures.push(format!(
+                            "target2 notch_presents before={idle_notch_presents} after={switch_notch_presents}"
+                        ));
+                    }
+                }
                 if let Some(mut child) = switch_sample {
                     let _ = child.wait();
                     log(String::from("GATE switch_sample=/tmp/glance-switch-sample.txt"));

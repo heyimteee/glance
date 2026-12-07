@@ -28,13 +28,17 @@ use objc2_app_kit::{
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
     NSArray, NSAttributedString, NSDictionary, NSNotificationCenter, NSNumber, NSPoint, NSRect,
-    NSSize, NSString, NSTimer,
+    NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
 };
 use objc2_quartz_core::{
-    CALayer, CAMediaTiming, CAShapeLayer, CASpringAnimation, CATransaction, CATransform3D,
+    CADisplayLink, CAFrameRateRange, CALayer, CAMediaTiming, CAShapeLayer, CASpringAnimation,
+    CATransaction, CATransform3D,
 };
 
-use glance_core::settings::{SettingsKeyTrigger, StatusTone, settings_may_take_keys};
+use glance_core::settings::{
+    SettingsKeyAction, SettingsKeyHandover, SettingsKeyPhase, SettingsKeyTrigger, StatusTone,
+    settings_may_take_keys,
+};
 
 use super::theme::{Ink, Palette, RgbColor, font, medium, mono_font, palette, regular, semibold};
 
@@ -1665,6 +1669,22 @@ pub struct SettingsWindowIvars {
     /// True for a user open: a click may make the panel key. False for a background/gate open,
     /// which stays show-only even for the harness's synthetic clicks.
     focused_open: Cell<bool>,
+    /// The one owner of "page first, then keyboard" (#155). Resting state is `Waiting`: the
+    /// panel is open, not key, and a permitted click may start a handover.
+    key_handover: RefCell<SettingsKeyHandover>,
+    /// Which open/reopen this gate belongs to. A frame callback from an older open is ignored.
+    key_generation: Cell<u64>,
+    /// `canBecomeKeyWindow` is true only while a permitted handover (or key-on-open, Preview
+    /// re-key, QA capture) is actually asking. This is what keeps AppKit's mouse-down funnel
+    /// from keying the panel behind our back.
+    key_allowed: Cell<bool>,
+    /// A real click on a control that does not track is followed by a separate mouse-up. The
+    /// handover waits for that up; a tracking loop consumes the up and ends the click itself.
+    awaiting_mouse_up: Cell<bool>,
+    /// One-shot frame probe: the handover runs on the first frame after the click has committed.
+    frame_link: RefCell<Option<Retained<CADisplayLink>>>,
+    /// True while the NSWorkspace activation observer is installed.
+    workspace_observer: Cell<bool>,
 }
 
 define_class!(
@@ -1679,7 +1699,11 @@ define_class!(
     impl SettingsWindow {
         #[unsafe(method(canBecomeKeyWindow))]
         fn can_become_key(&self) -> bool {
-            true
+            // #155: the panel may become key only at a boundary the product chose: key-on-open
+            // when Glance is active, the click handover after its frame, or an explicit Preview
+            // re-key. AppKit's mouse-down funnel asks this too, so returning false while
+            // `Waiting` is what keeps the key round-trip out of the click's first frame.
+            self.ivars().key_allowed.get()
         }
 
         #[unsafe(method(canBecomeMainWindow))]
@@ -1687,38 +1711,85 @@ define_class!(
             true
         }
 
-        /// The one place a click can hand Settings the keyboard.
-        ///
-        /// A user open is ordered front without keys when Glance is inactive. The panel is a
-        /// non-activating `NSPanel`: keying it does not activate Glance, so the user's app stays
-        /// frontmost. A click inside Settings is the user deliberately choosing it, and keying
-        /// here (before AppKit's click-to-key funnel) keeps the click from being spent on the
-        /// transition alone: the control under the pointer still receives it and later typing
-        /// goes to Settings. Background/gate opens never key on a synthetic click
-        /// ([`glance_core::settings::settings_may_take_keys`]).
+        /// The click boundary of a non-key panel. This only *starts* the gate: AppKit's own
+        /// click-to-key is declined by `canBecomeKeyWindow` and the product never keys in the
+        /// mouse-down turn.
         #[unsafe(method(sendEvent:))]
         fn send_event(&self, event: &objc2_app_kit::NSEvent) {
             crate::objc_guard::guarded_void("settings_send_event", || {
                 super::gate::trace_mark("mk_enter");
-                if event.r#type() == NSEventType::LeftMouseDown && !self.isKeyWindow() {
+                let kind = event.r#type();
+                let mut started_click = false;
+                if kind == NSEventType::LeftMouseDown && !self.isKeyWindow() {
                     super::gate::trace_mark("mk_nonkey_down");
-                    let mode = super::open_mode_from_focused(self.ivars().focused_open.get());
-                    if settings_may_take_keys(
-                        mode,
-                        SettingsKeyTrigger::Click,
-                        super::app_is_active(),
-                    ) {
-                        super::gate::trace_mark("mk_key_begin");
-                        self.makeKeyWindow();
-                        super::gate::trace_mark("mk_key_end");
-                    } else {
-                        super::gate::trace_mark("mk_key_declined");
+                    let mut handover = self.ivars().key_handover.borrow_mut();
+                    if handover.phase() == SettingsKeyPhase::Waiting {
+                        let mode = super::open_mode_from_focused(self.ivars().focused_open.get());
+                        let allowed = settings_may_take_keys(
+                            mode,
+                            SettingsKeyTrigger::Click,
+                            super::app_is_active(),
+                        );
+                        handover.on_click_began(allowed);
+                        started_click = allowed;
+                        if allowed {
+                            super::gate::trace_mark("mk_click_begin");
+                        } else {
+                            super::gate::trace_mark("mk_click_declined");
+                        }
                     }
                 }
                 super::gate::trace_mark("mk_super_begin");
                 // SAFETY: Forwarding the same event to NSWindow's implementation.
                 let _: () = unsafe { msg_send![super(self), sendEvent: event] };
                 super::gate::trace_mark("mk_super_end");
+                if started_click {
+                    // A tracking loop (button, slider, popup) consumes the up inside sendEvent;
+                    // a plain row select does not, so wait for the up the window will receive
+                    // next. Either way the page change has already been dispatched here.
+                    if objc2_app_kit::NSEvent::pressedMouseButtons() == 0 {
+                        self.finish_click();
+                    } else {
+                        self.ivars().awaiting_mouse_up.set(true);
+                    }
+                } else if kind == NSEventType::LeftMouseUp && self.ivars().awaiting_mouse_up.replace(false)
+                {
+                    // The up has been delivered to the control; now the click is finished.
+                    self.finish_click();
+                }
+            });
+        }
+
+        /// One-shot display-link callback: the click's frame boundary has been reached.
+        #[unsafe(method(handoverFrame:))]
+        fn handover_frame(&self, _link: &CADisplayLink) {
+            crate::objc_guard::guarded_void("settings_handover_frame", || {
+                super::gate::trace_mark("ho_frame");
+                self.invalidate_frame_link();
+                let action = self.ivars().key_handover.borrow_mut().on_frame_committed();
+                if action != SettingsKeyAction::RequestKey {
+                    return;
+                }
+                self.request_key_after_click();
+            });
+        }
+
+        /// Another app came forward: a pending click handover is dropped, and an open non-key
+        /// panel stops floating over the app the user moved to. The open panel starts at the
+        /// floating level so it cannot be hidden at the moment it appears; the first app switch
+        /// after that restores the normal level.
+        #[unsafe(method(workspaceActivated:))]
+        fn workspace_activated(&self, _notification: &objc2_foundation::NSNotification) {
+            crate::objc_guard::guarded_void("settings_workspace_activated", || {
+                let phase = self.ivars().key_handover.borrow().phase();
+                if phase == SettingsKeyPhase::ClickInFlight || phase == SettingsKeyPhase::HandoverDue
+                {
+                    super::gate::trace_mark("ho_cancel_app");
+                    self.cancel_key_handover();
+                }
+                if !self.isKeyWindow() {
+                    super::apply_panel_level(self, false);
+                }
             });
         }
 
@@ -1788,6 +1859,12 @@ impl SettingsWindow {
     pub fn new(mtm: MainThreadMarker, rect: NSRect, style: NSWindowStyleMask) -> Retained<Self> {
         let this = mtm.alloc().set_ivars(SettingsWindowIvars {
             focused_open: Cell::new(false),
+            key_handover: RefCell::new(SettingsKeyHandover::new()),
+            key_generation: Cell::new(0),
+            key_allowed: Cell::new(false),
+            awaiting_mouse_up: Cell::new(false),
+            frame_link: RefCell::new(None),
+            workspace_observer: Cell::new(false),
         });
         // SAFETY: Initializing the allocated NSWindow subclass with the superclass initializer.
         unsafe {
@@ -1805,6 +1882,187 @@ impl SettingsWindow {
     /// (show-only, even for synthetic clicks).
     pub fn set_focused_open(&self, focused: bool) {
         self.ivars().focused_open.set(focused);
+    }
+
+    /// Starts a fresh gate for this open/reopen. The panel is not key and AppKit may not key it
+    /// from a click until the product's handover boundary.
+    pub fn configure_key_gate(&self, generation: u64, focused: bool) {
+        self.set_focused_open(focused);
+        self.ivars().key_generation.set(generation);
+        let was_key = self.isKeyWindow();
+        if was_key {
+            self.ivars().key_handover.borrow_mut().on_keyed();
+            self.ivars().key_allowed.set(true);
+            self.setBecomesKeyOnlyIfNeeded(false);
+        } else {
+            self.ivars().key_handover.borrow_mut().reset_for_open();
+            self.ivars().key_allowed.set(false);
+            self.setBecomesKeyOnlyIfNeeded(true);
+        }
+        self.ivars().awaiting_mouse_up.set(false);
+        self.invalidate_frame_link();
+        self.install_workspace_observer();
+    }
+
+    /// A close, resign, app switch or explicit cancellation drops any pending handover.
+    pub fn cancel_key_handover(&self) {
+        self.ivars().key_handover.borrow_mut().cancel();
+        self.ivars().awaiting_mouse_up.set(false);
+        self.invalidate_frame_link();
+        self.ivars().key_allowed.set(false);
+        self.setBecomesKeyOnlyIfNeeded(true);
+    }
+
+    /// The product is about to make the panel key for a permitted reason (key-on-open, the
+    /// click handover, Preview re-key or the QA capture path).
+    pub fn allow_key_request(&self) {
+        self.ivars().key_allowed.set(true);
+        // `becomesKeyOnlyIfNeeded` also suppresses an explicit `makeKeyWindow`; it is only a
+        // guard for the waiting state, never for a permitted request.
+        self.setBecomesKeyOnlyIfNeeded(false);
+    }
+
+    /// The key request failed or was withdrawn; put the click gate back in charge.
+    pub fn deny_key_request(&self) {
+        self.ivars().key_allowed.set(false);
+        self.setBecomesKeyOnlyIfNeeded(true);
+        self.ivars().key_handover.borrow_mut().cancel();
+    }
+
+    /// The panel is key now: later clicks are ordinary and must not re-run the handover.
+    pub fn note_keyed(&self) {
+        self.ivars().key_handover.borrow_mut().on_keyed();
+        self.ivars().key_allowed.set(true);
+        self.ivars().awaiting_mouse_up.set(false);
+        self.invalidate_frame_link();
+        self.setBecomesKeyOnlyIfNeeded(false);
+    }
+
+    /// The panel lost key: the next click must earn the keyboard again.
+    pub fn note_resigned(&self) {
+        self.ivars().key_handover.borrow_mut().on_resigned();
+        self.ivars().key_allowed.set(false);
+        self.ivars().awaiting_mouse_up.set(false);
+        self.invalidate_frame_link();
+        self.setBecomesKeyOnlyIfNeeded(true);
+    }
+
+    /// Test/diagnostic view of the gate phase.
+    pub fn key_handover_phase(&self) -> SettingsKeyPhase {
+        self.ivars().key_handover.borrow().phase()
+    }
+
+    fn finish_click(&self) {
+        let action = self.ivars().key_handover.borrow_mut().on_click_ended();
+        super::gate::trace_mark("mk_click_end");
+        if action == SettingsKeyAction::RequestKey {
+            // A frame cannot have committed before the click ended in this adapter, but keep
+            // the state machine's contract if that ever changes.
+            self.request_key_after_click();
+        } else {
+            self.arm_frame_link();
+        }
+    }
+
+    fn arm_frame_link(&self) {
+        if !self.isVisible() || self.isKeyWindow() {
+            self.cancel_key_handover();
+            return;
+        }
+        if self.ivars().frame_link.borrow().is_some() {
+            return;
+        }
+        super::gate::trace_mark("ho_arm");
+        // SAFETY: `self` is a live Objective-C object; the cast only re-types the receiver for
+        // the display-link target, which retains it for the link's lifetime.
+        let target: &AnyObject = unsafe { &*(self as *const Self).cast() };
+        // SAFETY: `self` is a live main-thread NSWindow and the selector is defined on this
+        // class; the display link retains the target until it is invalidated.
+        unsafe {
+            let link = self.displayLinkWithTarget_selector(target, sel!(handoverFrame:));
+            link.setPreferredFrameRateRange(CAFrameRateRange {
+                minimum: 60.0,
+                maximum: 120.0,
+                preferred: 120.0,
+            });
+            link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes);
+            *self.ivars().frame_link.borrow_mut() = Some(link);
+        }
+    }
+
+    fn request_key_after_click(&self) {
+        let generation = self.ivars().key_generation.get();
+        if !self.isVisible() || self.isKeyWindow() {
+            self.cancel_key_handover();
+            return;
+        }
+        let mode = super::open_mode_from_focused(self.ivars().focused_open.get());
+        if !settings_may_take_keys(mode, SettingsKeyTrigger::Click, super::app_is_active()) {
+            super::gate::trace_mark("ho_key_declined");
+            self.cancel_key_handover();
+            return;
+        }
+        if generation != self.ivars().key_generation.get() {
+            self.cancel_key_handover();
+            return;
+        }
+        self.allow_key_request();
+        super::gate::trace_mark("ho_key_begin");
+        self.makeKeyWindow();
+        super::gate::trace_mark("ho_key_end");
+        if self.isKeyWindow() {
+            self.note_keyed();
+            glance_core::diag::event(glance_core::diag::Level::Info, "settings.key")
+                .field("stage", "handover")
+                .field("generation", generation)
+                .field("active", super::app_is_active())
+                .emit();
+        } else {
+            super::gate::trace_mark("ho_key_failed");
+            self.deny_key_request();
+        }
+    }
+
+    fn invalidate_frame_link(&self) {
+        if let Some(link) = self.ivars().frame_link.borrow_mut().take() {
+            link.invalidate();
+        }
+    }
+
+    fn install_workspace_observer(&self) {
+        if self.ivars().workspace_observer.replace(true) {
+            return;
+        }
+        let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
+        let center = workspace.notificationCenter();
+        // SAFETY: `self` is a live Objective-C object; the cast only re-types the receiver for
+        // the notification centre, which retains its observers.
+        let observer: &AnyObject = unsafe { &*(self as *const Self).cast() };
+        // SAFETY: the observer is this live window, the selector is defined on this class, and
+        // the notification is posted on NSWorkspace's own notification centre.
+        unsafe {
+            center.addObserver_selector_name_object(
+                observer,
+                sel!(workspaceActivated:),
+                Some(objc2_app_kit::NSWorkspaceDidActivateApplicationNotification),
+                None,
+            );
+        }
+    }
+
+    pub fn remove_workspace_observer(&self) {
+        if !self.ivars().workspace_observer.replace(false) {
+            return;
+        }
+        let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
+        let center = workspace.notificationCenter();
+        // SAFETY: `self` is a live Objective-C object; the cast only re-types the receiver for
+        // the notification centre, which retains its observers.
+        let observer: &AnyObject = unsafe { &*(self as *const Self).cast() };
+        // SAFETY: the observer was registered by this method and is removed once.
+        unsafe {
+            center.removeObserver(observer);
+        }
     }
 }
 

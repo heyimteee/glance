@@ -1130,6 +1130,7 @@ func scenarioSettingsCloseFocus(_ runner: VSRunner) {
 }
 
 // REG-T155-1: see docs/regressions.md
+// REG-T155-2: see docs/regressions.md
 func scenarioRegT155(_ runner: VSRunner) {
     // The shipped contract: another app owns the keyboard. The hidden session's virtual focus
     // starts inactive; resign explicitly so a leaked prior scenario cannot make this vacuous.
@@ -1172,26 +1173,62 @@ func scenarioRegT155(_ runner: VSRunner) {
     runner.check("inactive_keystroke_not_consumed", dropped,
                  ["events": keyEvents.map { $0["event"] ?? "?" }])
 
-    // The first click must be delivered to the control under the pointer and be acted on, not
-    // merely make the window key (#84). Only after that click may Settings take the keyboard.
-    let before = runner.toggleValue()
-    let beforeConfig = runner.configValue("auto_switch_display") ?? "?"
-    let clicked = runner.clickToggle()
-    runner.sleep(0.5)
-    let after = runner.toggleValue()
-    let afterConfig = runner.configValue("auto_switch_display") ?? "?"
+    // The first click must be delivered to a sidebar row and change the page BEFORE any key
+    // transition starts (#84, #155). The page-first order is asserted from the product log:
+    // `settings.sidebar_select ... key=false` must precede `settings.key stage=handover`.
+    let rowInfo = runner.command("ax-find GlanceSettingsSidebarRow")["result"] as? [String: Any]
+    var rowPoint: CGPoint?
+    if let numbers = rowInfo?["frame"] as? [NSNumber], numbers.count == 4,
+       numbers[2].doubleValue > 0 {
+        // The first row's frame; row 1 is one 30 pt row below its centre.
+        rowPoint = CGPoint(x: numbers[0].doubleValue + numbers[2].doubleValue / 2,
+                           y: numbers[1].doubleValue + numbers[3].doubleValue * 1.5)
+    } else if let frame = runner.settingsWindowFrame() {
+        let top = screenPointSize().height - (frame[1].doubleValue + frame[3].doubleValue)
+        rowPoint = CGPoint(x: frame[0].doubleValue + 100, y: top + 157)
+    }
+    let logPath = runner.session.dataDir + "/Logs/Glance.log"
+    let logMark = ((try? String(contentsOfFile: logPath, encoding: .utf8)) ?? "")
+        .split(separator: "\n").count
+    var clicked = false
+    if let rowPoint {
+        runner.record(.routedSettingsClick)
+        _ = try? runner.driver.click(rowPoint, steps: 6, right: false, clicks: 1)
+        clicked = true
+    }
+    runner.sleep(1.2)
+    let logLines = ((try? String(contentsOfFile: logPath, encoding: .utf8)) ?? "")
+        .split(separator: "\n").map(String.init)
+    let afterClick = Array(logLines.dropFirst(logMark))
+    let selectIndex = afterClick.lastIndex {
+        $0.contains("code=settings.sidebar_select") && $0.contains("row=1")
+    }
+    let handoverIndex = afterClick.firstIndex {
+        $0.contains("code=settings.key") && $0.contains("stage=handover")
+    }
+    let pageFirst = selectIndex != nil && handoverIndex != nil
+        && selectIndex! < handoverIndex!
+        && afterClick[selectIndex!].contains("key=false")
+    runner.check("first_click_changes_page_before_key",
+                 clicked && pageFirst,
+                 ["log": Array(afterClick.suffix(12))])
     let afterState = runner.state()
     let afterActive = afterState["active"] as? Bool ?? true
     let afterKey = (afterState["key_window"] as? NSNumber)?.intValue ?? 0
-    runner.check("first_click_lands_while_inactive",
-                 clicked && before != nil && after != before && afterConfig != beforeConfig,
-                 ["before": before ?? "?", "after": after ?? "?",
-                  "config_before": beforeConfig, "config_after": afterConfig])
     runner.check("first_click_does_not_activate_glance", !afterActive,
                  ["active": afterActive])
     runner.check("first_click_may_key_settings",
                  settingsWindow != 0 && afterKey == settingsWindow,
                  ["key_window": afterKey, "settings_window": settingsWindow])
+
+    // After the handover the keyboard is Settings': Tab moves to a control, Esc closes.
+    runner.record(.keyboard)
+    _ = try? runner.driver.key(48, flags: [])
+    runner.sleep(0.35)
+    let first = runner.state()["first_responder"] as? String ?? ""
+    let tab_moved = !first.isEmpty && first != "-" && first != "GlanceSettingsSidebarTable"
+    runner.check("tab_after_handover_moves_focus", tab_moved,
+                 ["first_responder": first])
 
     // Close must request no activation (REG-195).
     let closeOffset = runner.logNext()
@@ -1204,6 +1241,7 @@ func scenarioRegT155(_ runner: VSRunner) {
         return event == "activate_called" || event == "yield_activation" ||
                event == "model_activate_other"
     }
+    runner.check("page_first_esc_closes", closed, [:])
     runner.check("close_requests_no_activation", closed && activations.isEmpty,
                  ["closed": closed, "requests": activations])
 

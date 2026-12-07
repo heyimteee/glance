@@ -16,7 +16,7 @@
 //! DYLD_INSERT_LIBRARIES=…/vpointer.dylib target/debug/deps/settings_key_policy_live-…
 //! ```
 
-// REG-T155-1: see docs/regressions.md
+// REG-T155-1, REG-T155-2: see docs/regressions.md
 #[cfg(target_os = "macos")]
 fn main() {
     use std::time::{Duration, Instant};
@@ -194,7 +194,13 @@ fn main() {
     // not enough (#84). A sidebar row selects on mouse-down, so this click cannot stall in a
     // button tracking loop.
     let before_tab = settings_window::qa_active_tab();
+    let window_was_key = window.isKeyWindow();
     let clicked = settings_window::gate::click_sidebar(1);
+    // Page first, then keyboard (#155): the click's own dispatch changed the page. The handover
+    // may already have keyed the panel by the time the synthetic click returns (its display link
+    // can fire while the queued mouse-up drains); `reg-t155` asserts the product-log order that
+    // proves the selection precedes the key transition.
+    let after_click_tab = settings_window::qa_active_tab();
     settings_window::qa_spin(0.4);
     let after_tab = settings_window::qa_active_tab();
     if before_tab != Some(0) {
@@ -202,9 +208,14 @@ fn main() {
             "the inactive Settings open must start on General, got {before_tab:?}"
         ));
     }
-    if !clicked || after_tab != Some(1) {
+    if window_was_key {
+        failures.push(String::from(
+            "the inactive Settings open must not be key before the first click",
+        ));
+    }
+    if !clicked || after_click_tab != Some(1) || after_tab != Some(1) {
         failures.push(format!(
-            "the first click must be delivered to the sidebar row and switch pane; before={before_tab:?} after={after_tab:?}"
+            "the first click must change the page before any key transition; before={before_tab:?} after={after_click_tab:?} after_key={after_tab:?}"
         ));
     }
     if app.isActive() {
@@ -215,6 +226,14 @@ fn main() {
     if !window.isKeyWindow() {
         failures.push(String::from(
             "after the user clicks into Settings the panel may become key",
+        ));
+    }
+    if settings_window::qa_key_handover_phase()
+        != Some(glance_core::settings::SettingsKeyPhase::Key)
+    {
+        failures.push(format!(
+            "the click handover must finish at Key, got {:?}",
+            settings_window::qa_key_handover_phase()
         ));
     }
 

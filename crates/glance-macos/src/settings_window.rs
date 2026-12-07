@@ -48,10 +48,10 @@ use glance_core::machine::NotchPhase;
 use glance_core::media_adapter::MediaHelperInfo;
 use glance_core::platform::SettingsTab;
 use glance_core::settings::{
-    APP_VERSION_LABEL, SettingsActionSink, SettingsKeyTrigger, SettingsLightSampler,
-    SettingsOpenMode, SettingsSession, SettingsTelemetrySampler, TelemetryPlan, display_selection,
-    memory_presentation, motion_presentation, preview_progress, settings_may_take_keys,
-    tab_from_index, tab_index,
+    APP_VERSION_LABEL, SettingsActionSink, SettingsKeyPhase, SettingsKeyTrigger,
+    SettingsLightSampler, SettingsOpenMode, SettingsSession, SettingsTelemetrySampler,
+    TelemetryPlan, display_selection, memory_presentation, motion_presentation, preview_progress,
+    settings_may_take_keys, tab_from_index, tab_index,
 };
 use glance_core::settings_page_build::{PageBuild, PageBuildPhase, PageBuildTurn};
 use glance_core::telemetry::phase_label;
@@ -340,6 +340,14 @@ fn apply_panel_level(window: &NSWindow, key: bool) {
         objc2_app_kit::NSNormalWindowLevel
     };
     gate::trace_mark("pl_set_begin");
+    if !glance_core::settings::settings_level_change_needed(window.level(), level) {
+        // The panel is already at the level this state asks for. `setLevel:` is a real
+        // WindowServer call even for the same value; make the redundant one a no-op (#155).
+        gate::trace_mark("pl_same");
+        gate::trace_mark("pl_set_end");
+        gate::trace_mark("pl_exit");
+        return;
+    }
     window.setLevel(level);
     gate::trace_mark("pl_set_end");
     diag::event(Level::Debug, "settings.level")
@@ -633,6 +641,9 @@ struct ControllerIvars {
     /// The one post-show page build in flight, and the generation that owns it.
     page_build: RefCell<Option<PageBuildJob>>,
     build_generation: Cell<u64>,
+    /// Which open/reopen the Settings click-to-key gate belongs to (#155). A frame callback
+    /// from an older open is ignored.
+    key_generation: Cell<u64>,
     telemetry_queue: RefCell<Option<telemetry::TelemetryQueue>>,
     telemetry_samplers: RefCell<Option<(SettingsTelemetrySampler, SettingsLightSampler)>>,
     telemetry_in_flight: Cell<bool>,
@@ -677,6 +688,9 @@ define_class!(
         fn window_did_become_key(&self, _notification: &NSNotification) {
             crate::objc_guard::guarded_void("window_did_become_key", || {
             gate::trace_mark("wk_enter");
+            if let Some(window) = self.ivars().ui.borrow().as_ref().map(|ui| ui.window.clone()) {
+                window.note_keyed();
+            }
             diag::event(Level::Info, "settings.focus")
                 .field("key_window", 1)
                 .emit();
@@ -717,6 +731,10 @@ define_class!(
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &NSNotification) {
             crate::objc_guard::guarded_void("window_did_resign_key", || {
+                gate::trace_mark("wr_enter");
+                if let Some(window) = self.ivars().ui.borrow().as_ref().map(|ui| ui.window.clone()) {
+                    window.note_resigned();
+                }
                 diag::event(Level::Info, "settings.focus")
                     .field("key_window", 0)
                     .emit();
@@ -1134,8 +1152,12 @@ define_class!(
                 {
                     gate::trace_mark("make_key_begin");
                     let started = Instant::now();
+                    window.allow_key_request();
                     window.makeKeyWindow();
                     let us = started.elapsed().as_micros() as u64;
+                    if !window.isKeyWindow() {
+                        window.deny_key_request();
+                    }
                     gate::note_build_stage("make_key", us);
                     gate::trace_mark("make_key_done");
                     // Activation is a WindowServer round-trip after the window is already
@@ -1271,7 +1293,12 @@ define_class!(
                         app_is_active(),
                     )
                 {
+                    window.allow_key_request();
                     window.makeKeyWindow();
+                    if !window.isKeyWindow() {
+                        window.deny_key_request();
+                        return;
+                    }
                     diag::event(Level::Info, "settings.preview")
                         .field("action", "rekey")
                         .emit();
@@ -1364,6 +1391,7 @@ impl SettingsWindowController {
             build: RefCell::new(None),
             page_build: RefCell::new(None),
             build_generation: Cell::new(0),
+            key_generation: Cell::new(0),
             telemetry_queue: RefCell::new(None),
             telemetry_samplers: RefCell::new(None),
             telemetry_in_flight: Cell::new(false),
@@ -2179,7 +2207,11 @@ impl SettingsWindowController {
                 app_is_active(),
             )
         {
+            window.allow_key_request();
             window.makeKeyWindow();
+            if !window.isKeyWindow() {
+                window.deny_key_request();
+            }
         }
         std::thread::Builder::new()
             .name("glance-settings-activate-retry".into())
@@ -3472,7 +3504,11 @@ impl SettingsWindowController {
         let qa = std::env::var_os("GLANCE_SETTINGS_QA_DIR").is_some();
         // The focus mode belongs to this open; click handling reads it later.
         self.ivars().open_mode.set(open_mode_from_focused(focused));
-        window.set_focused_open(focused);
+        // A fresh click gate for this open: not key, AppKit may not key it from a click until
+        // the product's handover boundary (#155).
+        let key_generation = self.ivars().key_generation.get().wrapping_add(1);
+        self.ivars().key_generation.set(key_generation);
+        window.configure_key_gate(key_generation, focused);
         // Harness/gate/live paths place Settings at the screen's bottom-left (inside the
         // visible frame, so the Dock and menu bar are respected) before ordering it front.
         if harness_bottom_left() {
@@ -3543,6 +3579,7 @@ impl SettingsWindowController {
             if qa {
                 // QA-only: the capture harness explicitly activates this process and needs a
                 // keyed window. This is never the shipped path, so it may skip the focus rule.
+                window.allow_key_request();
                 window.makeKeyWindow();
                 qa_activate_app();
             }
@@ -3729,6 +3766,8 @@ impl SettingsWindowController {
             .as_ref()
             .map(|ui| ui.window.clone());
         if let Some(window) = window {
+            window.cancel_key_handover();
+            window.remove_workspace_observer();
             let frame = window.frame();
             LAST_POSITION.with(|position| {
                 *position.borrow_mut() = Some((frame.origin.x, frame.origin.y));
@@ -5392,6 +5431,41 @@ pub fn qa_status() -> Option<QaStatus> {
             )
         })
     })
+}
+
+/// QA-only: the current Settings click-to-key gate phase (#155).
+pub fn qa_key_handover_phase() -> Option<SettingsKeyPhase> {
+    WINDOW.with(|slot| {
+        let slot = slot.borrow();
+        let open = slot.as_ref()?;
+        let ui = open.controller.ivars().ui.borrow();
+        ui.as_ref().map(|ui| ui.window.key_handover_phase())
+    })
+}
+
+/// QA-only: take the keyboard for a hidden interaction-matrix keyboard scenario.
+///
+/// The matrix opens Settings in background mode on purpose; its keyboard scenarios need a key
+/// window without activating the test process. This is the explicit virtual-focus entry the
+/// test used before the #155 click gate existed. It is never reachable from product code and
+/// does not change `settings_may_take_keys`.
+pub fn qa_take_keyboard() -> bool {
+    let window = WINDOW.with(|slot| {
+        slot.borrow().as_ref().and_then(|open| {
+            open.controller
+                .ivars()
+                .ui
+                .borrow()
+                .as_ref()
+                .map(|ui| ui.window.clone())
+        })
+    });
+    let Some(window) = window else {
+        return false;
+    };
+    window.allow_key_request();
+    window.makeKeyWindow();
+    window.isKeyWindow()
 }
 
 /// QA-only: exercise the key-window path without activating the application.
