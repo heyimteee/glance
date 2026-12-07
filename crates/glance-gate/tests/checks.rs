@@ -14,7 +14,17 @@ fn contents(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// The `REAL_SUMMARY` line from `scripts/real_input_gate.swift` on renewal/integration
+/// (scripts/real_input_gate.swift:1581 there): runs=, keeps= and takes= replaced key=.
 fn real(restored: &str, windows: bool, ok: bool) -> String {
+    format!(
+        "noise\nREAL_SUMMARY runs=10 keeps=10 takes=10 click=10 row2=10 row0=10 tab=10 esc=10 gear=10 menu=10\n\
+         REAL restored cursor=10.0,20.0 cursor_now={restored} user_windows_unchanged={windows} user_ok={ok}\nfront=com.test.front\n"
+    )
+}
+
+/// Today's form, still printed by the checked-out gate until renewal/integration is merged.
+fn real_today(restored: &str, windows: bool, ok: bool) -> String {
     format!(
         "noise\nREAL_SUMMARY runs=10 key=10 click=10 row2=10 row0=10 tab=10 esc=10 gear=10 menu=10\n\
          REAL restored cursor=10.0,20.0 cursor_now={restored} user_windows_unchanged={windows} user_ok={ok}\nfront=com.test.front\n"
@@ -429,4 +439,29 @@ fn an_unanchored_memory_line_does_not_override_the_gate_line() {
     );
     assert!(checks.iter().all(|finding| finding.ok), "{checks:?}");
     assert!(checks[0].warn);
+}
+
+#[test]
+fn both_real_summary_forms_are_accepted() {
+    // renewal/integration renamed key= to keeps= and added takes=; today's form is still what
+    // this checkout prints. Neither parser may depend on the other's key being absent.
+    for text in [
+        real("10.0,20.0", true, true),
+        real_today("10.0,20.0", true, true),
+    ] {
+        let cursor = evaluate(
+            &ArtifactCheck::RealCursorReport {
+                path: "real-current.txt".to_owned(),
+            },
+            &contents(&[("real-current.txt", &text)]),
+        );
+        assert!(cursor.iter().all(|check| check.ok), "{text}: {cursor:?}");
+        let reg = evaluate(
+            &ArtifactCheck::Reg154Report {
+                path: "real-reg154.txt".to_owned(),
+            },
+            &contents(&[("real-reg154.txt", &text)]),
+        );
+        assert!(reg.iter().all(|check| check.ok), "{text}: {reg:?}");
+    }
 }

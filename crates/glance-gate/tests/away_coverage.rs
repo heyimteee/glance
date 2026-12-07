@@ -192,10 +192,15 @@ cat > "$out" <<'GATE'
 #!/bin/sh
 {N}
 runs="${{3:-0}}"
-printf 'REAL_SUMMARY runs=%s key=%s click=%s row2=%s row0=%s hover=%s tab=%s esc=%s gear=%s menu=%s\n' "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs"
+# scripts/real_input_gate.swift:1540 today prints runs=...key=...; renewal/integration:1581
+# prints runs=...keeps=...takes=.... The bundle in this tree matches one form, so the stub
+# prints both: today's first, the renewal form second. Both must parse.
+printf 'REAL_SUMMARY runs=%s key=%s click=%s row2=%s row0=%s switch=%s popup=%s speed=%s preview=%s rekey=%s tab=%s esc=%s gear=%s menu=%s\n' "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs"
+printf 'REAL_SUMMARY runs=%s keeps=%s takes=%s click=%s row2=%s row0=%s switch=%s popup=%s speed=%s preview=%s rekey=%s tab=%s esc=%s gear=%s menu=%s\n' "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs" "$runs"
 printf 'REAL restored cursor=10.0,20.0 cursor_now=10.0,20.0 user_windows_unchanged=true user_ok=true\n'
 printf 'front=com.test.front\n'
-printf 'REAL_SUMMARY runs=%s click=%s switch=%s\n' "$runs" "$runs" "$runs"
+printf 'REAL_SUMMARY runs=%s key=%s click=%s switch=%s\n' "$runs" "$runs" "$runs" "$runs"
+printf 'REAL_SUMMARY runs=%s keeps=%s takes=%s click=%s switch=%s\n' "$runs" "$runs" "$runs" "$runs" "$runs"
 GATE
 chmod +x "$out"
 exit 0
