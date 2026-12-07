@@ -217,12 +217,36 @@ impl SettingsKeyHandover {
     }
 }
 
+/// The window level a Settings panel state asks for (#155).
+///
+/// A non-key panel is a normal window: it is ordered in front when it opens with
+/// `orderFrontRegardless`, and the user clicking another window (same app or another) puts it
+/// behind exactly like any normal window. Only a key panel floats. The harness calibration
+/// keeps the panel above the user's call window at every state; the shipped default never
+/// selects it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsPanelLevel {
+    Normal,
+    Floating,
+    FloatingAbove,
+}
+
+pub const fn settings_panel_level(key: bool, above_discord: bool) -> SettingsPanelLevel {
+    if above_discord {
+        SettingsPanelLevel::FloatingAbove
+    } else if key {
+        SettingsPanelLevel::Floating
+    } else {
+        SettingsPanelLevel::Normal
+    }
+}
+
 /// Whether a WindowServer panel-level change is needed (#155).
 ///
 /// `setLevel:` is a real round-trip even when the requested level is the one the panel already
-/// has. The Settings panel is created at the floating level so an open panel is never hidden, so
-/// the key-on-open and click-handover path usually asks for exactly that level. One comparison
-/// keeps a redundant WindowServer call out of the key transition.
+/// has. The Settings panel is created at the normal level for a non-key open, so a state that
+/// asks for normal is already there; a key state asks for floating and does the one real
+/// transition. One comparison keeps a redundant WindowServer call out of the key path.
 pub const fn settings_level_change_needed(current: isize, desired: isize) -> bool {
     current != desired
 }

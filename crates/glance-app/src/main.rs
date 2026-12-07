@@ -6968,6 +6968,28 @@ fn spawn_gate_settings_harness(
             // vmmap suspends the task; let the main queue drain before measuring a click,
             // otherwise the first switch inherits a 10 ms pre-handler stall that is not ours.
             std::thread::sleep(Duration::from_millis(1000));
+            // target4: a non-key open is a normal-level window. The harness calibration keeps
+            // its floating+1 override in every state.
+            let open_level = {
+                let (tx, rx) = mpsc::channel();
+                glance_macos::settings_window::qa_schedule_main(move || {
+                    let _ = tx.send(glance_macos::settings_window::gate::current_level());
+                });
+                rx.recv_timeout(Duration::from_secs(5)).unwrap_or(None)
+            };
+            let expected_open_level = if std::env::var_os("GLANCE_SETTINGS_ABOVE_DISCORD").is_some() {
+                4
+            } else {
+                0
+            };
+            log(format!(
+                "GATE level_open level={open_level:?} expected={expected_open_level}"
+            ));
+            if open_level != Some(expected_open_level) {
+                failures.push(format!(
+                    "target4 level_open={open_level:?} expected={expected_open_level}"
+                ));
+            }
             notch_stats("idle_before_switch");
             let idle_notch_presents = overlay.surface_stats().totals.presents;
             let mut switches: Vec<(usize, u64, u64, u64, u64)> = Vec::new();
@@ -7533,11 +7555,18 @@ fn spawn_gate_settings_harness(
                 }
             }
 
+            let expected_key_level = if std::env::var_os("GLANCE_SETTINGS_ABOVE_DISCORD").is_some() {
+                4
+            } else {
+                3
+            };
             if let Some((initial, normal, restored)) = level
-                && (initial != 3 || normal != 0 || restored != 3)
+                && (initial != expected_key_level
+                    || normal != 0
+                    || restored != expected_key_level)
             {
                 failures.push(format!(
-                    "target4 level_initial={initial} normal={normal} restored={restored}"
+                    "target4 level_initial={initial} normal={normal} restored={restored} expected={expected_key_level}/0/{expected_key_level}"
                 ));
             }
             let moves = toggle_stats.window_moves;

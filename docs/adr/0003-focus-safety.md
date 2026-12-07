@@ -67,6 +67,13 @@ keyboard input (Space, Cmd+C/V), but only when the user has deliberately selecte
 - When another app is active, the panel stays non-key: opening it never takes the keyboard from
   the user's app. The shipped window is a non-activating `NSPanel`:
   `orderFrontRegardless` and no `makeKeyWindow`.
+- A non-key panel is a **normal-level** window. It is ordered in front when it opens, and the
+  user clicking another window — in the same app or a different one — puts it behind exactly like
+  a normal window, whether or not Settings was ever key. Only a keyed panel floats; losing key
+  returns it to normal. The level decision is one pure function,
+  `glance_core::settings::settings_panel_level`. `GLANCE_SETTINGS_ABOVE_DISCORD` keeps its
+  floating+1 calibration override in every state. A workspace activation no longer changes the
+  level; it only cancels a pending click handover.
 - The first click inside Settings is still delivered to the control under the pointer: the custom
   controls implement `acceptsFirstMouse:`, and a left click on a user-opened panel is acted on
   while the panel is not key. The page change and its first frame happen first; only then does

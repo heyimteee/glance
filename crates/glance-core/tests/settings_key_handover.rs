@@ -13,7 +13,7 @@
 
 use glance_core::settings::{
     SettingsKeyAction, SettingsKeyHandover, SettingsKeyPhase, SettingsKeyTrigger, SettingsOpenMode,
-    settings_level_change_needed, settings_may_take_keys,
+    SettingsPanelLevel, settings_level_change_needed, settings_may_take_keys, settings_panel_level,
 };
 
 // REG-T155-2: see docs/regressions.md
@@ -117,4 +117,26 @@ fn an_unchanged_panel_level_does_not_need_a_window_server_call() {
     assert!(!settings_level_change_needed(0, 0));
     assert!(settings_level_change_needed(0, 3), "normal -> floating");
     assert!(settings_level_change_needed(3, 0), "floating -> normal");
+}
+
+// REG-T155-4: see docs/regressions.md
+#[test]
+fn a_non_key_panel_is_a_normal_window_and_only_a_keyed_one_floats() {
+    assert_eq!(
+        settings_panel_level(false, false),
+        SettingsPanelLevel::Normal
+    );
+    assert_eq!(
+        settings_panel_level(true, false),
+        SettingsPanelLevel::Floating
+    );
+    // The harness calibration is unchanged in every state.
+    assert_eq!(
+        settings_panel_level(false, true),
+        SettingsPanelLevel::FloatingAbove
+    );
+    assert_eq!(
+        settings_panel_level(true, true),
+        SettingsPanelLevel::FloatingAbove
+    );
 }

@@ -323,21 +323,22 @@ pub fn set_activation_mode(mode: ActivationMode) {
     ACTIVATION_MODE.store(value, Ordering::Relaxed);
 }
 
-/// Float only while the panel is key: it must not be occluded on open, but it must not float
-/// over other apps after the user clicks elsewhere either.
+/// Float only while the panel is key. A non-key open is a normal-level window ordered front; it
+/// must not keep floating over the app the user returns to.
 fn apply_panel_level(window: &NSWindow, key: bool) {
     if activation_mode() != ActivationMode::NonactivatingPanel {
         return;
     }
     gate::trace_mark("pl_enter");
-    let level = if std::env::var_os("GLANCE_SETTINGS_ABOVE_DISCORD").is_some() {
+    let above_discord = std::env::var_os("GLANCE_SETTINGS_ABOVE_DISCORD").is_some();
+    let level = match glance_core::settings::settings_panel_level(key, above_discord) {
+        glance_core::settings::SettingsPanelLevel::Normal => objc2_app_kit::NSNormalWindowLevel,
+        glance_core::settings::SettingsPanelLevel::Floating => objc2_app_kit::NSFloatingWindowLevel,
         // Harness calibration: keep the test window above a full-screen user call window even
         // while it is not key. The WS owner is still re-verified before every real event.
-        objc2_app_kit::NSFloatingWindowLevel + 1
-    } else if key {
-        objc2_app_kit::NSFloatingWindowLevel
-    } else {
-        objc2_app_kit::NSNormalWindowLevel
+        glance_core::settings::SettingsPanelLevel::FloatingAbove => {
+            objc2_app_kit::NSFloatingWindowLevel + 1
+        }
     };
     gate::trace_mark("pl_set_begin");
     if !glance_core::settings::settings_level_change_needed(window.level(), level) {
@@ -4204,10 +4205,13 @@ fn make_settings_window(mtm: MainThreadMarker) -> Retained<views::SettingsWindow
         window.setFloatingPanel(false);
         window.setHidesOnDeactivate(false);
         window.setWorksWhenModal(true);
+        // A non-key open is a normal window: `orderFrontRegardless` brings it in front of the
+        // user's normal-level window, and clicking another window puts it behind exactly like a
+        // normal window. Only a keyed panel floats. The harness override keeps its level.
         let level = if std::env::var_os("GLANCE_SETTINGS_ABOVE_DISCORD").is_some() {
             objc2_app_kit::NSFloatingWindowLevel + 1
         } else {
-            objc2_app_kit::NSFloatingWindowLevel
+            objc2_app_kit::NSNormalWindowLevel
         };
         window.setLevel(level);
     }

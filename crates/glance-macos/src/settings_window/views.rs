@@ -1774,10 +1774,8 @@ define_class!(
             });
         }
 
-        /// Another app came forward: a pending click handover is dropped, and an open non-key
-        /// panel stops floating over the app the user moved to. The open panel starts at the
-        /// floating level so it cannot be hidden at the moment it appears; the first app switch
-        /// after that restores the normal level.
+        /// Another app came forward while a click handover was pending: drop it. The level is
+        /// already the normal-window level from the open, so no level work belongs here.
         #[unsafe(method(workspaceActivated:))]
         fn workspace_activated(&self, _notification: &objc2_foundation::NSNotification) {
             crate::objc_guard::guarded_void("settings_workspace_activated", || {
@@ -1786,9 +1784,6 @@ define_class!(
                 {
                     super::gate::trace_mark("ho_cancel_app");
                     self.cancel_key_handover();
-                }
-                if !self.isKeyWindow() {
-                    super::apply_panel_level(self, false);
                 }
             });
         }
