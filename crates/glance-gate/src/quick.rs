@@ -892,6 +892,10 @@ fn print_plan(plan: &QuickPlan) {
     for line in render_not_run(&plan.not_run) {
         println!("  {line}");
     }
+    println!(
+        "not in quick mode: the visible, real-cursor and real-display-perf tiers; release \
+         packaging; memory, latency and calibration certification"
+    );
     println!("verdict: dry run; no command was executed");
 }
 
@@ -958,6 +962,10 @@ fn print_report(plan: &QuickPlan, report: &QuickReport, journal_path: &Path) {
     for line in render_not_run(&report.not_run) {
         println!("  {line}");
     }
+    println!(
+        "not in quick mode: the visible, real-cursor and real-display-perf tiers; release \
+         packaging; memory, latency and calibration certification"
+    );
 }
 
 fn print_json(plan: &QuickPlan, report: Option<&QuickReport>) {
