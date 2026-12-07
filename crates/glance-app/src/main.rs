@@ -7417,6 +7417,7 @@ fn spawn_gate_settings_harness(settings_slot: SettingsWindowSlot, app: rune::App
                 settings_open_mode(),
                 SettingsKeyTrigger::Open,
                 active_after,
+                glance_macos::settings_window::harness_activation(),
             );
             log(format!(
                 "GATE open_keys expected={keys_expected} key={key_after} active={active_after} mode={:?}",

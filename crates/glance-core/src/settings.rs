@@ -81,14 +81,21 @@ pub enum SettingsKeyTrigger {
 /// - a background/gate open never takes the keyboard;
 /// - a user open takes it on open only when Glance is already the active app;
 /// - a click inside the panel is the user deliberately handing Settings the keyboard, so it may
-///   key the panel even while Glance stays inactive.
+///   key the panel even while Glance stays inactive;
+/// - a **harness activation** (the debug-only `GLANCE_SETTINGS_ACTIVATION_DEBUG` modes) is not
+///   the shipped path: it explicitly activates the test process, so `glance_active` reads false
+///   only because the activation has not landed yet. Those runs may key a focused open.
+///
+/// A background/gate open never takes the keyboard in any mode.
 pub const fn settings_may_take_keys(
     mode: SettingsOpenMode,
     trigger: SettingsKeyTrigger,
     glance_active: bool,
+    harness_activation: bool,
 ) -> bool {
     match mode {
         SettingsOpenMode::Background => false,
+        SettingsOpenMode::Focused if harness_activation => true,
         SettingsOpenMode::Focused => match trigger {
             SettingsKeyTrigger::Open => glance_active,
             SettingsKeyTrigger::Click => true,
