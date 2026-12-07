@@ -20,6 +20,9 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import vsession_settled
+
 def require_approval():
     args = sys.argv[1:]
     if "--user-approved-away" not in args:
@@ -43,6 +46,7 @@ MIN_ENV = [
 TRACE_ENV = ["RUNE_OVERLAY_TRACE_INPUT=1", "GLANCE_WAKE_TRACE=1"]
 IDLE_MIN = 0.0
 APPROVAL = ""
+SETTLE_DEADLINE = 10.0
 
 
 def fail(message):
@@ -116,10 +120,6 @@ def move(x, y, steps):
     ctl("move", x, y, steps, timeout=20)
 
 
-def state():
-    return ctl("state", timeout=10)["result"]
-
-
 def session_info(run_dir):
     return json.loads((run_dir / "session.json").read_text())
 
@@ -144,13 +144,6 @@ def parse_region(line):
     if not match:
         return None
     return tuple(float(match.group(i)) for i in range(1, 5)), match.group(5)
-
-
-def parse_regions_array(text):
-    try:
-        return [[float(x) for x in item.split(",")] for item in re.findall(r"\[([^\[\]]+)\]", text)]
-    except ValueError:
-        return None
 
 
 def wake_line(run_dir):
@@ -200,19 +193,11 @@ def hover_log(run_dir):
     return "\n".join(fields)
 
 
-def geometry(run_dir):
-    result = state()
-    lines = []
-    for window in result.get("windows", []):
-        if window.get("class") not in ("RuneOverlayPanel", "GlanceSettingsWindow"):
-            continue
-        lines.append(f"{window.get('class')} {window.get('frame')} "
-                     f"visible={window.get('visible')} alpha={window.get('alpha')}")
-    return "\n".join(lines)
-
-
 def measure(run_dir):
     move(900, 600, 1)
+    # A `reason=expanded` decision older than this mark belongs to the launch/previous
+    # hover, not to the entry below.
+    since = vsession_settled.hover_mark(run_dir)
     time.sleep(0.2)
     started = time.monotonic()
     move(900, 8, 20)
@@ -226,6 +211,11 @@ def measure(run_dir):
             region_ms = (time.monotonic() - started) * 1000.0
             break
         time.sleep(0.01)
+    # The `ignore=` field of the last region line is printed before the observe that applies
+    # that region (REG-T151-1). Wait for a fresh expanded decision plus a quiet region/flag
+    # window and read the panel flag through the harness seam instead.
+    settled = vsession_settled.wait_settled(run_dir, V, deadline=SETTLE_DEADLINE,
+                                            since=since)
     wake = parse_wake(wake_line(run_dir))
     info = session_info(run_dir)
     try:
@@ -236,10 +226,10 @@ def measure(run_dir):
     return {
         "run_dir": run_dir,
         "regions": regions_line(run_dir),
-        "region": parse_region(regions_line(run_dir)),
+        "settled": settled,
         "wake": wake,
         "hover": hover_log(run_dir),
-        "geometry": geometry(run_dir),
+        "geometry": settled.geometry,
         "region_ms": region_ms,
         "rss_mb": rss_kb / 1024.0,
     }
@@ -329,17 +319,31 @@ def main():
 
     if reference["hover"] != candidate["hover"]:
         failures.append("hover decision sequence differs")
-    if reference["region"] is None or candidate["region"] is None:
-        failures.append("missing Rune region trace")
-    else:
-        rframe, rregions = reference["region"]
-        cframe, cregions = candidate["region"]
-        if any(abs(a - b) > 0.6 for a, b in zip(rframe, cframe)):
-            failures.append(f"window frame differs: {rframe} vs {cframe}")
-        rrects, crects = parse_regions_array(rregions), parse_regions_array(cregions)
-        if rrects is None or crects is None or len(rrects) != len(crects) or any(
-                abs(a - b) > 0.6 for rr, cc in zip(rrects, crects) for a, b in zip(rr, cc)):
-            failures.append(f"Rune regions differ: {rregions} vs {cregions}")
+    if reference["settled"].ignores_mouse:
+        failures.append(
+            "the visible reference does not accept the pointer after settling "
+            f"(ignore=true, local={reference['settled'].cursor_local})"
+        )
+    if candidate["settled"].ignores_mouse:
+        failures.append(
+            "the hidden candidate does not accept the pointer after settling "
+            f"(ignore=true, local={candidate['settled'].cursor_local})"
+        )
+    for label, observation in (("reference", reference["settled"]),
+                               ("candidate", candidate["settled"])):
+        if not observation.pointer_inside:
+            failures.append(
+                f"the {label} pointer at local={observation.cursor_local} is outside "
+                f"the settled hit regions {observation.regions}"
+            )
+    rframe = reference["settled"].frame
+    cframe = candidate["settled"].frame
+    if any(abs(a - b) > 0.6 for a, b in zip(rframe, cframe)):
+        failures.append(f"window frame differs: {rframe} vs {cframe}")
+    rregions = reference["settled"].regions
+    cregions = candidate["settled"].regions
+    if not vsession_settled.same_rects(rregions, cregions):
+        failures.append(f"Rune regions differ: {rregions} vs {cregions}")
     if reference["geometry"] != candidate["geometry"]:
         failures.append("window geometry differs")
 
