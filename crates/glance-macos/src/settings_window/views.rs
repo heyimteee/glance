@@ -1715,8 +1715,8 @@ define_class!(
                         super::gate::trace_mark("mk_key_declined");
                     }
                 }
-                // SAFETY: Forwarding the same event to NSWindow's implementation.
                 super::gate::trace_mark("mk_super_begin");
+                // SAFETY: Forwarding the same event to NSWindow's implementation.
                 let _: () = unsafe { msg_send![super(self), sendEvent: event] };
                 super::gate::trace_mark("mk_super_end");
             });
