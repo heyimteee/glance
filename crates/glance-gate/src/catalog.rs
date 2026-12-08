@@ -616,6 +616,7 @@ pub fn stages(host: &Host) -> Vec<Stage> {
                 Input::Tool(Tool::Ctl),
                 Input::Tool(Tool::Scenario),
                 Input::Tool(Tool::Dylib),
+                user_input_detect(host),
                 Input::SourceTree,
                 Input::Toolchain,
             ])
@@ -624,9 +625,11 @@ pub fn stages(host: &Host) -> Vec<Stage> {
             .likelihood(1)
             .timeout(900_000)
             .repeats(10)
+            .failure_class(FailureClass::Product)
+            .exit_class(75, FailureClass::Environment)
             .proves(
-                "these ten chained hidden runs passed; a stored verdict repeats that proof and \
-                 adds no runs or confidence",
+                "these ten valid chained hidden runs passed; user-disturbed runs are invalid, \
+                 recorded and repeated, and a stored verdict repeats that proof",
             )
             .covers(["REG-162"])
             .build(Action::Command {
@@ -728,6 +731,19 @@ fn base_inputs() -> Vec<Input> {
     ]
 }
 
+/// The listen-only detector the runner starts for every hidden stage. A change to it changes
+/// attribution and retries, so every stage that can excuse a safety failure keys its content.
+fn user_input_detect(host: &Host) -> Input {
+    Input::Path {
+        key: "user-input-detect".to_owned(),
+        path: host
+            .root
+            .join("tools/vsession/user-input/build/user-input-detect")
+            .to_string_lossy()
+            .into_owned(),
+    }
+}
+
 fn canary(targets: &[&str]) -> ScenarioExpectation {
     ScenarioExpectation::Canary {
         must_fail: targets.iter().map(|target| (*target).to_owned()).collect(),
@@ -795,6 +811,7 @@ fn scenario_stage(
     inputs.push(Input::Tool(Tool::Scenario));
     inputs.push(Input::Tool(Tool::Dylib));
     inputs.push(Input::Scenario(scenario.to_owned()));
+    inputs.push(user_input_detect(host));
     for (key, value) in app_env {
         inputs.push(Input::Constant(format!("app-env.{key}={value}")));
     }
@@ -966,6 +983,12 @@ impl Draft {
 
     fn evidence_only(mut self, evidence_only: bool) -> Self {
         self.evidence_only = evidence_only;
+        self
+    }
+
+    fn exit_class(mut self, code: i32, class: FailureClass) -> Self {
+        self.exit_classes
+            .push(crate::stage::ExitClass { code, class });
         self
     }
 

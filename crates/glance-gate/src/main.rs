@@ -1592,6 +1592,7 @@ fn print_report(report: &Report, journal_path: &std::path::Path) {
             StageOutcome::Fail { verdict } => format!("FAIL({})", verdict.class_name()),
             StageOutcome::Skipped { reason } => format!("skip({reason})"),
             StageOutcome::NotFinished { reason } => format!("not finished ({reason})"),
+            StageOutcome::Invalid { reason } => format!("invalid({reason})"),
         };
         let process = stage
             .pid
@@ -1605,6 +1606,22 @@ fn print_report(report: &Report, journal_path: &std::path::Path) {
             process,
             stage.duration_ms
         );
+        if stage.attempts.len() > 1 {
+            for attempt in &stage.attempts {
+                let outcome = match &attempt.outcome {
+                    StageOutcome::Invalid { .. } => "invalid(user input)".to_owned(),
+                    StageOutcome::Pass => "pass".to_owned(),
+                    StageOutcome::Warn { .. } => "warn".to_owned(),
+                    StageOutcome::Fail { verdict } => format!("fail({})", verdict.class_name()),
+                    StageOutcome::Skipped { .. } => "skip".to_owned(),
+                    StageOutcome::NotFinished { .. } => "not finished".to_owned(),
+                };
+                println!(
+                    "      attempt {}: {outcome} {}ms",
+                    attempt.attempt, attempt.duration_ms
+                );
+            }
+        }
         if stage.stored.is_some() {
             if let Some(key) = &stage.key {
                 println!("      key: {key}");

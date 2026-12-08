@@ -1681,6 +1681,10 @@ struct NightlyGuard<'a> {
 }
 
 impl Guard for NightlyGuard<'_> {
+    fn user_input_alive(&mut self) -> bool {
+        self.inner.user_input_alive()
+    }
+
     fn sample(&mut self, sample: GuardSample) -> Result<GuardSnapshot, GuardError> {
         // The cheap hidden watch does not read Discord or the devices. Nightly takes the full
         // hidden-start sample on the first and every fifth watch tick, and the cheap watcher
@@ -1799,6 +1803,7 @@ fn count_outcome(outcome: &StageOutcome) -> OutcomeCount {
         } => count.environment = 1,
         StageOutcome::Warn { .. } => count.warnings = 1,
         StageOutcome::Skipped { .. } | StageOutcome::NotFinished { .. } => count.skipped = 1,
+        StageOutcome::Invalid { .. } => count.environment = 1,
         StageOutcome::Fail {
             verdict: Verdict::Pass,
         } => {}

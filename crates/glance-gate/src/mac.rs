@@ -1,7 +1,7 @@
 //! macOS guard adapter. Parsing is pure and fixture-tested; the adapter only runs commands and
 //! reads their output. It fails closed.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::Duration;
 
@@ -248,6 +248,20 @@ impl SystemGuard {
         self.detector_offset = metadata.len();
         Ok(true)
     }
+
+    /// The detector counts only while its process runs. A child that has exited (or was never
+    /// spawned) leaves the watch file behind; treating the file as proof would excuse a missing
+    /// event after the detector died.
+    fn detector_alive(&mut self) -> bool {
+        let alive = match self.detector.as_mut() {
+            Some(child) => matches!(child.try_wait(), Ok(None)),
+            None => false,
+        };
+        if !alive {
+            self.detector = None;
+        }
+        alive
+    }
 }
 
 impl Drop for SystemGuard {
@@ -353,6 +367,23 @@ impl SystemGuard {
 }
 
 impl Guard for SystemGuard {
+    fn start_user_input(&mut self, watch: &Path) -> Result<(), GuardError> {
+        if self.detector.is_some() {
+            return Ok(());
+        }
+        self.detector_file = watch.to_path_buf();
+        self.detector_offset = 0;
+        self.ensure_detector()
+    }
+
+    fn user_input_watch(&self) -> Option<&Path> {
+        self.detector.as_ref().map(|_| self.detector_file.as_path())
+    }
+
+    fn user_input_alive(&mut self) -> bool {
+        self.detector_alive()
+    }
+
     fn sample(&mut self, sample: GuardSample) -> Result<GuardSnapshot, GuardError> {
         let watcher = self.watcher();
         match sample {
@@ -480,9 +511,45 @@ mod tests {
             guard.ensure_detector().is_ok(),
             "the detector is still alive between stages"
         );
+        assert!(guard.user_input_alive(), "a running detector is proof");
         assert!(
             !guard.real_input().expect("second sample"),
             "the offset persisted; the same line is not reported twice"
+        );
+        drop(std::fs::remove_dir_all(&guard.root));
+    }
+
+    #[test]
+    fn a_detector_that_exited_is_not_alive_even_with_its_watch_file() {
+        let root = temp_root();
+        let detector = root.join("tools/vsession/user-input/build/user-input-detect");
+        std::fs::create_dir_all(detector.parent().expect("parent")).expect("dirs");
+        std::fs::write(&detector, "#!/bin/sh\nexit 0\n").expect("write detector");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&detector)
+                .expect("metadata")
+                .permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&detector, permissions).expect("chmod");
+        }
+        let mut guard = SystemGuard::new(root);
+        guard.ensure_detector().expect("start detector");
+        assert!(
+            guard.detector_file.is_file(),
+            "the watch file is created before the detector starts"
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while guard.user_input_alive() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !guard.user_input_alive(),
+            "an exited detector cannot vouch for a missing event"
+        );
+        assert!(
+            guard.detector_file.is_file(),
+            "the stale watch file still exists; liveness, not the file, is the proof"
         );
         drop(std::fs::remove_dir_all(&guard.root));
     }

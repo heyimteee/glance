@@ -248,6 +248,28 @@ fn a_hidden_plan_is_pure_and_serialises_with_the_schema() {
 }
 
 #[test]
+fn every_stage_that_can_use_the_user_input_detector_keys_its_binary() {
+    use glance_gate::stage::{Action, Input, StageGroup};
+
+    let host = host(HostOs::MacOs);
+    let table = hidden_gate(&host);
+    for stage in &table.stages {
+        let runs_scenarios = matches!(stage.action, Action::Scenario { .. });
+        if !runs_scenarios && stage.group != StageGroup::Soak {
+            continue;
+        }
+        assert!(
+            stage.inputs.iter().any(|input| matches!(
+                input,
+                Input::Path { key, .. } if key == "user-input-detect"
+            )),
+            "{} can excuse a failure with the listen-only detector but does not key it",
+            stage.id
+        );
+    }
+}
+
+#[test]
 fn the_committed_proof_stage_list_equals_the_hidden_catalog() {
     let host = host(HostOs::MacOs);
     let plan =

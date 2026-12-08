@@ -256,3 +256,67 @@ fn a_hung_or_unknown_guard_probe_blocks_within_two_seconds() {
     );
     drop(std::fs::remove_dir_all(dir));
 }
+
+#[test]
+fn the_one_user_input_detector_starts_and_writes_its_watch_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!(
+        "glance-gate-detector-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    let safe = MacSafe::new(&dir);
+    safe.assert_complete();
+    let detector = dir.join("tools/vsession/user-input/build/user-input-detect");
+    std::fs::create_dir_all(detector.parent().expect("parent")).expect("detector dir");
+    std::fs::write(
+        &detector,
+        "#!/bin/sh\nwatch=\"\"\nwhile [ $# -gt 0 ]; do [ \"$1\" = --watch-out ] && watch=$2; shift; done\nprintf '{\"ts\":1,\"x\":1,\"y\":2,\"type\":5,\"pid\":7}\\n' > \"$watch\"\nexec sleep 30\n",
+    )
+    .expect("detector");
+    let mut permissions = std::fs::metadata(&detector)
+        .expect("metadata")
+        .permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&detector, permissions).expect("chmod");
+    let watch = dir.join("user-input.jsonl");
+    let mut guard = glance_gate::mac::SystemGuard::with_watcher_dir(dir.clone(), dir.clone())
+        .with_commands(&safe.ps, &safe.pmset, &safe.ioreg);
+    guard.start_user_input(&watch).expect("start");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !watch.metadata().map(|m| m.len() > 0).unwrap_or(false)
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        std::fs::read_to_string(&watch)
+            .expect("watch")
+            .contains("\"type\":5"),
+        "the detector did not write its watch file"
+    );
+    drop(guard);
+    drop(std::fs::remove_dir_all(dir));
+}
+
+#[test]
+fn without_a_detector_the_hidden_run_stays_strict() {
+    let dir = std::env::temp_dir().join(format!(
+        "glance-gate-no-detector-start-{}",
+        std::process::id()
+    ));
+    let safe = MacSafe::new(&dir);
+    safe.assert_complete();
+    let mut guard = glance_gate::mac::SystemGuard::with_watcher_dir(dir.clone(), dir.clone())
+        .with_commands(&safe.ps, &safe.pmset, &safe.ioreg);
+    assert!(
+        guard
+            .start_user_input(&dir.join("user-input.jsonl"))
+            .is_err(),
+        "a missing detector must not look like a working one"
+    );
+    drop(std::fs::remove_dir_all(dir));
+}

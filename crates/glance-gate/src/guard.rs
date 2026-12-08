@@ -2,6 +2,7 @@
 //! watcher. The runner samples it before a stage and on a one-second deadline while it runs.
 
 use std::fmt;
+use std::path::Path;
 
 /// What a guard sample needs to cover. Hidden stages get a cheap watch sample each second and a
 /// full start/end sample for call state and HID input; visible stages get the full sample.
@@ -97,6 +98,24 @@ impl std::error::Error for GuardError {}
 /// The safety seam.
 pub trait Guard {
     fn sample(&mut self, sample: GuardSample) -> Result<GuardSnapshot, GuardError>;
+
+    /// Start the one listen-only user-input detector for a hidden run. Adapters without a
+    /// detector do nothing; the caller then keeps today's strict attribution.
+    fn start_user_input(&mut self, _watch: &Path) -> Result<(), GuardError> {
+        Ok(())
+    }
+
+    /// The detector file the current run is using, when one is running.
+    fn user_input_watch(&self) -> Option<&Path> {
+        None
+    }
+
+    /// Whether the listen-only user-input detector is still running. A detector that exited (or
+    /// never started) cannot vouch for a missing event, so a failure it would have excused counts
+    /// as a real failure. Adapters without a detector return false.
+    fn user_input_alive(&mut self) -> bool {
+        false
+    }
 
     /// Stop the hidden watcher the way the morning script does: create the `STOP` file and wait
     /// for the recorded pid to exit. Adapters without a watcher do nothing.

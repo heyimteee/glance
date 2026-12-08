@@ -106,6 +106,7 @@ impl ProgressWriter {
             StageOutcome::Fail { .. } => "FAIL".to_owned(),
             StageOutcome::Skipped { .. } => "skip".to_owned(),
             StageOutcome::NotFinished { .. } => "not finished".to_owned(),
+            StageOutcome::Invalid { .. } => "invalid".to_owned(),
         };
         let elapsed = self.elapsed();
         let remaining = self.remaining_ms;

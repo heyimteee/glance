@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use crate::executor::{Executor, ExitStatus};
 use crate::journal::JournalEvent;
 use crate::plan::{Host, Plan, Request, plan};
+use crate::run::{StageAttempt, USER_INPUT_INVALID, unexpected_user_safety_only};
 use crate::stored::{StageKey, StoredVerdicts, stage_key};
 use crate::verdict::{StageOutcome, Verdict};
 
@@ -290,6 +291,8 @@ pub(crate) struct ParsedJournal {
     pub lanes: u8,
     pub session_slots: u8,
     pub finished: BTreeMap<String, Finished>,
+    /// Invalid attempts before the final one. Only real user input may be here.
+    pub invalid_attempts: BTreeMap<String, Vec<StageAttempt>>,
     pub verdict: Option<Verdict>,
 }
 
@@ -324,6 +327,26 @@ pub(crate) fn read_journal(path: &Path) -> Result<ParsedJournal, String> {
                 journal.stage_ids = Some(stage_ids);
                 journal.lanes = lanes;
                 journal.session_slots = session_slots;
+            }
+            JournalEvent::StageAttempt {
+                stage_id,
+                attempt,
+                outcome,
+                checks,
+                duration_ms,
+                ..
+            } => {
+                journal
+                    .invalid_attempts
+                    .entry(stage_id)
+                    .or_default()
+                    .push(StageAttempt {
+                        attempt,
+                        outcome,
+                        duration_ms,
+                        checks,
+                        reason: String::new(),
+                    });
             }
             JournalEvent::StageFinished {
                 stage_id,
@@ -444,6 +467,28 @@ fn prove_journal(
                 "{}: came from the store inside the proving run; one fresh run is required",
                 stage.id
             ));
+        }
+        if let Some(attempts) = journal.invalid_attempts.get(&stage.id) {
+            if attempts.len() > 2 {
+                problems.push(format!(
+                    "{}: {} invalid attempts; the runner allows two repeats (three attempts \
+                     total) and then the stage is environment, never a pass",
+                    stage.id,
+                    attempts.len()
+                ));
+            }
+            for attempt in attempts {
+                let reason_ok = matches!(
+                    &attempt.outcome,
+                    StageOutcome::Invalid { reason } if reason == USER_INPUT_INVALID
+                );
+                if !reason_ok || !unexpected_user_safety_only(stage, &attempt.checks) {
+                    problems.push(format!(
+                        "{}: attempt {} is invalid for a reason other than real user input",
+                        stage.id, attempt.attempt
+                    ));
+                }
+            }
         }
         if let Some(key) = keys.get(&stage.id)
             && let Some(journal_key) = &finished.key

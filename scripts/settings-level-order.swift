@@ -38,16 +38,31 @@ var peerPID: pid_t?
 var devPID: pid_t?
 var tempDir: URL?
 
-/// True when the listener saw a HID event that was not ours: the watch file only gets a line then.
+/// True when the listener saw a hardware event (`pid == 0`) that was not ours. The watch file
+/// may also hold process-posted events (`pid != 0`): those are a harness bug, never the user, so
+/// they must not latch `userReturned`. This only ever leaves the pointer alone; it never changes
+/// the order verdict.
 func watchFileShowsUserInput() -> Bool {
     guard let path = ProcessInfo.processInfo.environment["GLANCE_USER_INPUT_WATCH"],
           !path.isEmpty,
           let text = try? String(contentsOfFile: path, encoding: .utf8) else {
         return false
     }
-    return text.split(whereSeparator: { $0.isNewline }).contains {
-        !String($0).trimmingCharacters(in: .whitespaces).isEmpty
+    for line in text.split(whereSeparator: { $0.isNewline }) {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.isEmpty { continue }
+        guard let data = trimmed.data(using: .utf8),
+              let raw = try? JSONSerialization.jsonObject(with: data),
+              let object = raw as? [String: Any],
+              let pid = object["pid"] as? NSNumber else {
+            // An unreadable line is not proof of the user.
+            continue
+        }
+        if pid.intValue == 0 {
+            return true
+        }
     }
+    return false
 }
 
 /// True when the pointer is no longer at the point the script placed it at.

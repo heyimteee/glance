@@ -103,6 +103,19 @@ pub enum JournalEvent {
         process: Option<ProcessHandle>,
         time_ms: u64,
     },
+    /// An attempt the runner rejected before the final one. Today this is only an invalid
+    /// attempt caused by real user input; `proved` accepts earlier attempts only for that reason.
+    StageAttempt {
+        schema: u32,
+        run_id: String,
+        stage_id: String,
+        sequence: u32,
+        attempt: u32,
+        outcome: StageOutcome,
+        checks: Vec<CheckObservation>,
+        duration_ms: u64,
+        time_ms: u64,
+    },
     StageFinished {
         schema: u32,
         run_id: String,
@@ -181,6 +194,7 @@ impl JournalEvent {
             Self::RunStarted { schema, .. }
             | Self::PreflightFinished { schema, .. }
             | Self::StageStarted { schema, .. }
+            | Self::StageAttempt { schema, .. }
             | Self::StageFinished { schema, .. }
             | Self::StoredIgnored { schema, .. }
             | Self::RunFinished { schema, .. }

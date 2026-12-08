@@ -6,7 +6,9 @@
 //   * our events carry eventSourceUserData tags (vsession local/global/raw and the real gate);
 //   * our own pid is ignored;
 //   * extra pids can be ignored with --ignore-pid.
-// A tagged event is a no-op; an untagged event from another process is user input.
+// A tagged event is a no-op; an untagged event from another process is recorded with its
+// eventSourceUnixProcessID. The scenario treats only pid 0 (hardware HID) as proof of the user and
+// any pid != 0 process post as a harness violation.
 import AppKit
 import CoreGraphics
 import Foundation

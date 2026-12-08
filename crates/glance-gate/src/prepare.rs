@@ -87,6 +87,69 @@ pub fn quit_helper_source() -> PathBuf {
         })
 }
 
+/// A chain document whose only failed checks are the two safety checks, attributed to the user by
+/// the listen-only detector. This is the same rule the runner uses for one scenario attempt: a
+/// HIDIdleTime fallback, a harness attribution, an unnameable failure or any other failed check
+/// means the failure counts.
+fn chain_user_invalid(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Some(start) = text.find("\n{\n").or_else(|| text.find("{\n")) else {
+        return false;
+    };
+    let Ok(data) = serde_json::from_str::<serde_json::Value>(&text[start..]) else {
+        return false;
+    };
+    let scenarios = data
+        .get("scenarios")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_else(|| vec![data]);
+    let mut failed = 0;
+    for scenario in &scenarios {
+        let checks = scenario.get("checks").and_then(serde_json::Value::as_array);
+        let Some(checks) = checks else {
+            // A run that names no check cannot prove what failed.
+            return false;
+        };
+        let named = checks
+            .iter()
+            .filter(|check| check.get("ok").and_then(serde_json::Value::as_bool) == Some(false))
+            .count();
+        let reported = scenario
+            .get("fail")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        if named != reported {
+            return false;
+        }
+        for check in checks {
+            if check.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+                failed += 1;
+                let safety = matches!(
+                    check.get("id").and_then(serde_json::Value::as_str),
+                    Some("real_cursor_unchanged" | "front_app_unchanged")
+                );
+                let user = check
+                    .get("detail")
+                    .and_then(|detail| detail.get("attribution"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some("user");
+                let detector = check
+                    .get("detail")
+                    .and_then(|detail| detail.get("user_input_source"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some("detector");
+                if !safety || !user || !detector {
+                    return false;
+                }
+            }
+        }
+    }
+    failed > 0
+}
+
 /// Run the preparation. It is hidden or needs no display; the away run only pays for what this
 /// step cannot know yet.
 #[allow(clippy::too_many_arguments)]
@@ -380,6 +443,7 @@ pub fn prepare(
 
     // 5. The hidden chain and the hidden fidelity half.
     let hidden_chain = prepared.join("hidden-chain.json");
+    let user_input_watch = guard.user_input_watch().map(Path::to_path_buf);
     let shared_env = [
         ("VSESSION_FIXED", host.app(crate::stage::AppRole::Fixed)),
         ("VSESSION_CTL", host.tool(crate::stage::Tool::Ctl)),
@@ -416,12 +480,58 @@ pub fn prepare(
     for (key, value) in &shared_env {
         chain = chain.env(*key, value.clone());
     }
-    match run_one_capture(executor, clock, &chain, 300_000, &hidden_chain) {
-        Ok(()) => {}
-        Err(error) => {
-            findings.push(format!("hidden chain: {error}"));
+    if let Some(watch) = &user_input_watch {
+        chain = chain.env(
+            "GLANCE_USER_INPUT_WATCH",
+            watch.to_string_lossy().into_owned(),
+        );
+    }
+    let mut chain_ok = false;
+    for attempt in 1..=3 {
+        // A previous attempt's document must never be read as this attempt's. The runner has the
+        // same rule for its own output paths.
+        if let Err(error) = std::fs::write(&hidden_chain, b"") {
+            findings.push(format!("clear {}: {error}", hidden_chain.display()));
             return PrepareOutcome::not_ready(findings, notes);
         }
+        match run_one_capture(executor, clock, &chain, 300_000, &hidden_chain) {
+            Ok(()) => {
+                chain_ok = true;
+                break;
+            }
+            Err(error) => {
+                // Only a live detector can vouch for a missing event. A document that claims
+                // detector proof after the detector exited is not a user disturbance; the chain
+                // failure counts at once.
+                let claims_user = chain_user_invalid(&hidden_chain);
+                let user_invalid =
+                    claims_user && user_input_watch.is_some() && guard.user_input_alive();
+                if user_invalid && attempt < 3 {
+                    notes.push(format!(
+                        "hidden chain attempt {attempt} invalid: real user input; retrying"
+                    ));
+                    continue;
+                }
+                if user_invalid {
+                    findings.push(
+                        "hidden chain: real user input disturbed all 3 attempts; leave the mouse \
+                         alone for a minute and rerun"
+                            .to_owned(),
+                    );
+                } else if claims_user {
+                    findings.push(format!(
+                        "hidden chain: the document claims real user input but the user-input \
+                         detector is not running; the failure counts: {error}"
+                    ));
+                } else {
+                    findings.push(format!("hidden chain: {error}"));
+                }
+                return PrepareOutcome::not_ready(findings, notes);
+            }
+        }
+    }
+    if !chain_ok {
+        return PrepareOutcome::not_ready(findings, notes);
     }
     let hidden_fidelity = prepared.join("fidelity-hidden.json");
     let mut fidelity = CommandSpec::new("python3").args([
@@ -435,6 +545,12 @@ pub fn prepare(
     ]);
     for (key, value) in &shared_env {
         fidelity = fidelity.env(*key, value.clone());
+    }
+    if let Some(watch) = &user_input_watch {
+        fidelity = fidelity.env(
+            "GLANCE_USER_INPUT_WATCH",
+            watch.to_string_lossy().into_owned(),
+        );
     }
     if let Err(error) = run_one(executor, clock, &fidelity, 600_000) {
         findings.push(format!("hidden fidelity half: {error}"));
@@ -718,19 +834,21 @@ fn run_one_capture(
     let started = clock.now_ms();
     loop {
         match executor.poll(&handle).map_err(|error| error.to_string())? {
-            Poll::Finished(ExitStatus {
-                code: Some(0),
-                signal: None,
-            }) => {
+            Poll::Finished(status) => {
+                // Capture the document whatever the exit status: the retry rule has to read why
+                // the chain failed. A timeout leaves the pre-emptied file empty, so a partial or
+                // stale document can never be classified as user input.
                 let text = executor
                     .output(&handle)
                     .map_err(|error| error.to_string())?;
                 executor
                     .write_text(&path.to_string_lossy(), &text)
                     .map_err(|error| error.to_string())?;
-                return Ok(());
+                if status.is_success() {
+                    return Ok(());
+                }
+                return Err(format!("{status}"));
             }
-            Poll::Finished(status) => return Err(format!("{status}")),
             Poll::Running => {
                 if clock.now_ms().saturating_sub(started) > timeout_ms {
                     drop(executor.stop(&handle, StopMode::ProcessGroup));
