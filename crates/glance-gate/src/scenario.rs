@@ -94,6 +94,14 @@ pub fn judge(report: &ScenarioReport, expectation: &ScenarioExpectation) -> Scen
         .collect();
 
     if let Some(error) = &report.error {
+        let mut checks = checks;
+        // The error is a failure in its own right. The retry rule reads only typed checks, so
+        // record it as one: a user move must never buy a retry that hides a scenario error.
+        checks.push(CheckObservation {
+            id: "scenario_error".to_owned(),
+            ok: false,
+            detail: Some(serde_json::json!({ "error": error })),
+        });
         return ScenarioVerdict::fail(
             Verdict::harness(format!("scenario reported an error: {error}")),
             checks,
@@ -131,17 +139,39 @@ pub fn judge(report: &ScenarioReport, expectation: &ScenarioExpectation) -> Scen
         }
         ScenarioExpectation::Canary { must_fail } => {
             if must_fail.is_empty() {
+                let mut checks = checks;
+                checks.push(CheckObservation {
+                    id: "canary_target".to_owned(),
+                    ok: false,
+                    detail: Some(serde_json::json!({
+                        "problem": "a canary needs at least one named check"
+                    })),
+                });
                 return ScenarioVerdict::fail(
                     Verdict::harness("a canary needs at least one named check".to_owned()),
                     checks,
                 );
             }
             let mut problems: Vec<String> = Vec::new();
+            // A missing or passed target is a failure in its own right. Recording it as a failed
+            // check keeps it visible to the runner's user-input retry rule, which only looks at
+            // typed checks: a user move must never buy a retry that hides a canary mismatch.
+            let mut structural: Vec<CheckObservation> = Vec::new();
+            let mut target_problem = |problem: String, check: String| {
+                problems.push(problem.clone());
+                structural.push(CheckObservation {
+                    id: "canary_target".to_owned(),
+                    ok: false,
+                    detail: Some(serde_json::json!({ "check": check, "problem": problem })),
+                });
+            };
             for target in must_fail {
                 match report.checks.iter().find(|check| &check.id == target) {
-                    None => problems.push(format!("target check {target} is missing")),
+                    None => {
+                        target_problem(format!("target check {target} is missing"), target.clone())
+                    }
                     Some(check) if check.ok => {
-                        problems.push(format!("target check {target} passed"))
+                        target_problem(format!("target check {target} passed"), target.clone())
                     }
                     Some(_) => {}
                 }
@@ -154,6 +184,8 @@ pub fn judge(report: &ScenarioReport, expectation: &ScenarioExpectation) -> Scen
             if problems.is_empty() {
                 ScenarioVerdict::pass(checks)
             } else {
+                let mut checks = checks;
+                checks.extend(structural);
                 ScenarioVerdict::fail(
                     Verdict::harness(format!("canary mismatch: {}", problems.join("; "))),
                     checks,

@@ -8,14 +8,23 @@ harness (`attribution: harness`, `real_events: 0`).
 ## The rule
 
 One `user-input-detect --watch-out FILE` runs for the whole hidden run. It is listen-only, posts
-nothing and needs no window; if it cannot start (Accessibility/Input Monitoring), no stage gets a
-watch file and attribution stays exactly as strict as today.
+nothing and needs no window; if it cannot start (Accessibility/Input Monitoring), the runner gets
+no usable watch and attribution stays exactly as strict as today (a detector that starts late or
+dies leaves no matching event, so the failure counts).
 
 A cursor or front-app change is the user's only if the detector recorded an untagged foreign
 event inside that stage's time window: for a cursor move a movement event whose end position
 fits the new cursor position, and for a front-app change a click or key event that can actually
 change the front app. An untagged event from the scenario or the test app is a harness bug, even
 when the user is also moving; anything else stays a harness violation.
+
+Only a safety check whose detail says `user_input_source=detector` may be excused. The old
+`dylib`/HIDIdleTime fallback is never proof: our own synthetic events reset HIDIdleTime, so it
+cannot show that the user acted. A `dylib` attribution, a harness attribution, an unnameable
+typed failure (the `fail` counter disagrees with the named checks), a reported scenario error, a
+missing or passed canary target, or any other failed check counts at once and is never retried.
+The scenario records an error and a canary mismatch as failed typed checks (`scenario_error`,
+`canary_target`) precisely so this rule can see them.
 
 An attempt invalidated only by such user-caused safety checks is neither passed nor failed. The
 runner repeats the same stage, up to three attempts in total, records every attempt in the
@@ -31,8 +40,9 @@ whose earlier attempts are invalid only for this reason.
   `front_app_unchanged`, including canary stages.
 - The runner starts the detector once per hidden run, passes `GLANCE_USER_INPUT_WATCH` to every
   stage, and retries only the scenario stages.
-- Without the detector, the old dylib/HIDIdle attribution remains; a user move is then a
-  harness violation, as before.
+- Without the detector, the scenario's old dylib/HIDIdle attribution remains, but the runner and
+  the soak never accept it as an excuse: a user move is judged exactly as before and a failure is
+  never retried as invalid.
 
 ## Whole-script stages
 
@@ -46,14 +56,10 @@ violation; the endpoint-equality check is behind `GLANCE_SETTINGS_STRICT_FOCUS` 
 the Gate. A user moving the pointer or switching apps is therefore already tolerated by the
 matrix.
 
-`vsession-soak.sh` runs 100 scenario runs (10 chained in the Gate) and counts any scenario safety
-failure as a flake. The scenario inside it does see the detector, but the soak summary only names
-`real_cursor_unchanged`/`front_app_unchanged`; it does not expose the attribution. The script can
-run one chained run (`VSESSION_SOAK_MODE=chained vsession-soak.sh 1`), but it cannot resume the
-other nine or merge that result honestly into the ten-run proof. Repeating the whole soak would
-cost another five minutes per attempt and would not be the requested one-run retry. This needs a
-script change (record the invalid run and resume the chain); until then a user move during the
-soak still fails the soak stage.
+`vsession-soak.sh` takes 100 runs by default, alternating one chained session with a fresh
+four-session matrix (the Gate passes 10 and uses chained only). It now classifies each run's
+typed checks, including the attribution. A disturbed chained run is invalid and replaced; a
+product failure still fails the soak at once. See “The soak” below.
 
 ## What stays undetectable
 
@@ -65,3 +71,62 @@ harness move that ends at the same position as a user move in the same window is
 indistinguishable by position alone. For a front-app change, a user click/key in the window can
 mask a simultaneous harness front change; the detector proves that the user acted, not which
 process changed the front app.
+
+**Cursor warps are invisible.** `CGWarpMouseCursorPosition` repositions the cursor without
+posting a movement event, so the listen-only detector cannot see it and the scenario's
+start/end comparison only sees the final position. A harness or Glance warp back to where the
+cursor started is therefore undetectable; a harness warp that ends within 3 px of a user
+movement looks exactly like that movement. The record says this beside every excuse it grants:
+the soak note and every retried scenario's note carry “cursor warps that post no event are
+invisible to the user-input detector and are not attributed”. The harness must still never warp;
+this is a limit of the proof, not a permission.
+
+## The soak
+
+`vsession-soak.sh` counts valid chained runs, not attempts. A run whose only failed checks are
+`real_cursor_unchanged`/`front_app_unchanged` with `attribution=user` and
+`user_input_source=detector` is invalid: its file stays, it is listed in `invalid-runs.txt`, and
+another run is added. A whole chained run is invalid if any scenario in it is disturbed: the
+chained run is one session and one proof, so mixing a disturbed scenario with clean ones would be
+dishonest. The same rule applies to a fresh four-session matrix. Any other failure exits at once:
+a product or harness check, a `dylib` attribution, a typed run whose `fail` counter does not match
+its named failures or names no checks, and a crash exit (only exit 1 can mean “checks failed”).
+
+Two invalid runs are allowed; the third exits 75 with the same “leave the mouse alone for a
+minute” message and an estimate. That is the runner's three-attempt cap applied to the soak, so a
+disturbed soak never becomes a pass. The summary keeps `runs`, `fresh_matrices`, `chained`,
+`checks` and `flake_runs` for the valid runs and adds `invalid_user_runs=N`. Without
+`GLANCE_USER_INPUT_WATCH`, a user-attributed failure is treated as a product failure.
+
+The runner reads the `SOAK ... invalid_user_runs=N` line, adds a `soak.invalid-user-runs` check
+and a note to the stage result, and the journal carries both. The note also records the warp
+limit above. The runner refuses an `N` above two as environment even if the script exited 0, so
+a replaced or older script cannot hand the gate a fourth attempt. `proved` accepts the passing
+soak stage; it does not need a new proof field.
+
+## Hidden Settings, hidden memory, preparation chain and fidelity
+
+- **Hidden Settings** (`settings.hidden`) uses the hidden virtual frontmost model
+  (`peer_activated`), not the real WindowServer frontmost, and does not move or check the real
+  cursor. A user moving the mouse or switching apps does not fail it; no retry is needed.
+- **Hidden memory** (`release-gate.hidden-memory`) is evidence-only and never certifies memory.
+  The app gate can record `GATE_CURSOR`/`GATE_FOCUS` changes, but those are in the app log, not in
+  the stage's typed output, so the runner cannot honestly attribute them without a script change.
+  A user move can make preparation not ready; it cannot produce a false pass. This stays strict
+  until that stage gets a typed safety result.
+- **Preparation's hidden chain** gets the same detector file and retries the chain up to 3
+  times when its only failed checks are user safety checks from the detector; after 3 it reports
+  the leave-the-mouse-alone message. The attempt's typed document is captured whatever its exit
+  status (a failed attempt's document used to be discarded, so the retry could never fire), and
+  the previous attempt's document is cleared before each try, so a timeout cannot be classified
+  from a stale file. **The fidelity hidden half** has no real cursor/front check (`check_away`
+  only reads HIDIdleTime as a baseline), so a user move does not fail it.
+
+## Stored verdicts
+
+Every scenario stage and the soak now key the listen-only detector binary
+(`path.user-input-detect`) as well as the scenario and dylib. A change to the detector changes
+attribution and retries, so a stored pass from the old detector is not reusable. A missing
+detector input means no key, so the stage runs instead of trusting an old pass. `proved` also
+refuses a journal with more than two invalid attempts for one stage (three repeats, then a pass),
+which the runner never writes.

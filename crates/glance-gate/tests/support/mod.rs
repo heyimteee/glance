@@ -212,6 +212,11 @@ pub struct FakeExecutor {
     pub write_to_disk: bool,
     /// Per-token stdout for a scenario command started by `start`.
     pub started_outputs: BTreeMap<u64, String>,
+    /// Per-token execution for a command whose args contain the key. It wins over `executions`
+    /// and `started_outputs`, so a test can fail one named step (the hidden chain) while every
+    /// other step keeps its scripted result.
+    pub arg_executions: Vec<(String, std::collections::VecDeque<FakeExecution>)>,
+    pub token_executions: BTreeMap<u64, FakeExecution>,
     /// Fail `start` when the program contains this text.
     pub fail_program: Option<String>,
     /// Build a scenario output from `start`'s own arguments. A test with scripted executions
@@ -253,6 +258,8 @@ impl Default for FakeExecutor {
             dropped_env: Vec::new(),
             write_to_disk: false,
             started_outputs: BTreeMap::new(),
+            arg_executions: Vec::new(),
+            token_executions: BTreeMap::new(),
             fail_program: None,
             scenario_output_from_start: false,
             clock: None,
@@ -281,6 +288,14 @@ impl FakeExecutor {
 
     pub fn with_shared_clock(mut self, clock: SharedClock) -> Self {
         self.clock = Some(clock);
+        self
+    }
+
+    /// Run a command whose args contain `needle` with these executions, in order. One execution
+    /// is popped per start; once the list is empty the command uses the ordinary scripted result.
+    pub fn with_arg_executions(mut self, needle: &str, executions: Vec<FakeExecution>) -> Self {
+        self.arg_executions
+            .push((needle.to_owned(), executions.into()));
         self
     }
 
@@ -348,6 +363,14 @@ impl Executor for FakeExecutor {
         self.next_pid += 1;
         self.started.insert(handle.token, handle);
         self.commands.push(command.clone());
+        if let Some((_, queue)) = self
+            .arg_executions
+            .iter_mut()
+            .find(|(needle, _)| command.args.iter().any(|arg| arg == needle))
+            && let Some(execution) = queue.pop_front()
+        {
+            self.token_executions.insert(handle.token, execution);
+        }
         if self.scenario_output_from_start
             && command_program(command).ends_with("vsession-scenario")
         {
@@ -373,6 +396,15 @@ impl Executor for FakeExecutor {
     }
 
     fn poll(&mut self, handle: &ProcessHandle) -> Result<Poll, ExecutorError> {
+        if let Some(execution) = self.token_executions.get(&handle.token).cloned() {
+            if execution.running_polls > 0 {
+                if let Some(saved) = self.token_executions.get_mut(&handle.token) {
+                    saved.running_polls -= 1;
+                }
+                return Ok(Poll::Running);
+            }
+            return Ok(Poll::Finished(execution.exit));
+        }
         let index = (handle.token - 1) as usize;
         let execution = self
             .executions
@@ -396,6 +428,9 @@ impl Executor for FakeExecutor {
     }
 
     fn output(&mut self, _handle: &ProcessHandle) -> Result<String, ExecutorError> {
+        if let Some(execution) = self.token_executions.get(&_handle.token) {
+            return Ok(execution.output.clone());
+        }
         if let Some(output) = self.started_outputs.get(&_handle.token) {
             return Ok(output.clone());
         }

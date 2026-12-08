@@ -566,6 +566,17 @@ fn the_machine_line_is_accepted_by_the_release_proof_checker() {
 }
 
 fn insert_attempt(host: &Host, run_id: &str, stage_id: &str, reason: &str) {
+    insert_attempts(host, run_id, stage_id, reason, 1, "detector");
+}
+
+fn insert_attempts(
+    host: &Host,
+    run_id: &str,
+    stage_id: &str,
+    reason: &str,
+    count: u32,
+    source: &str,
+) {
     let path = proved::journal_dir(host).join(format!("{run_id}.jsonl"));
     let text = std::fs::read_to_string(&path).expect("journal");
     let mut lines = Vec::new();
@@ -573,23 +584,26 @@ fn insert_attempt(host: &Host, run_id: &str, stage_id: &str, reason: &str) {
         if line.contains(&format!("\"stage_id\":\"{stage_id}\""))
             && line.contains("\"kind\":\"stage_finished\"")
         {
-            let attempt = serde_json::json!({
-                "kind": "stage_attempt",
-                "schema": JOURNAL_SCHEMA_VERSION,
-                "run_id": run_id,
-                "stage_id": stage_id,
-                "sequence": 1,
-                "attempt": 1,
-                "outcome": {"outcome": "invalid", "reason": reason},
-                "checks": [{
-                    "id": "real_cursor_unchanged",
-                    "ok": false,
-                    "detail": {"attribution": "user", "real_events": 2}
-                }],
-                "duration_ms": 1,
-                "time_ms": 1
-            });
-            lines.push(serde_json::to_string(&attempt).expect("attempt"));
+            for attempt_number in 1..=count {
+                let attempt = serde_json::json!({
+                    "kind": "stage_attempt",
+                    "schema": JOURNAL_SCHEMA_VERSION,
+                    "run_id": run_id,
+                    "stage_id": stage_id,
+                    "sequence": 1,
+                    "attempt": attempt_number,
+                    "outcome": {"outcome": "invalid", "reason": reason},
+                    "checks": [{
+                        "id": "real_cursor_unchanged",
+                        "ok": false,
+                        "detail": {"attribution": "user", "real_events": 2,
+                                   "user_input_source": source}
+                    }],
+                    "duration_ms": 1,
+                    "time_ms": 1
+                });
+                lines.push(serde_json::to_string(&attempt).expect("attempt"));
+            }
         }
         lines.push(line.to_owned());
     }
@@ -630,6 +644,56 @@ fn an_invalid_attempt_for_another_reason_cancels_the_proof() {
         problems
             .iter()
             .any(|problem| problem.contains("reason other than real user input")),
+        "{problems:?}"
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn a_dylib_attributed_attempt_cancels_the_proof() {
+    let root = temp_root();
+    std::fs::create_dir_all(&root).expect("root");
+    let (host, mut executor, mut store) = fixture(&root);
+    fresh_run(&host, &mut executor, &mut store, "hidden-dylib-attempt");
+    insert_attempts(
+        &host,
+        "hidden-dylib-attempt",
+        "scenario.preflight.fixed",
+        glance_gate::run::USER_INPUT_INVALID,
+        1,
+        "dylib",
+    );
+    let problems = prove(&host, &mut executor, &mut store).expect_err("not detector proof");
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("reason other than real user input")),
+        "{problems:?}"
+    );
+    drop(std::fs::remove_dir_all(&root));
+}
+
+#[test]
+fn three_invalid_attempts_before_a_pass_cancel_the_proof() {
+    // The runner gives a stage three attempts. A journal that shows a fourth attempt (three
+    // invalid repeats, then a pass) was not produced by the runner and must never prove.
+    let root = temp_root();
+    std::fs::create_dir_all(&root).expect("root");
+    let (host, mut executor, mut store) = fixture(&root);
+    fresh_run(&host, &mut executor, &mut store, "hidden-too-many-attempts");
+    insert_attempts(
+        &host,
+        "hidden-too-many-attempts",
+        "scenario.preflight.fixed",
+        glance_gate::run::USER_INPUT_INVALID,
+        3,
+        "detector",
+    );
+    let problems = prove(&host, &mut executor, &mut store).expect_err("three repeats is too many");
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("invalid attempts")),
         "{problems:?}"
     );
     drop(std::fs::remove_dir_all(&root));

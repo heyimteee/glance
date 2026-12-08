@@ -469,6 +469,14 @@ fn prove_journal(
             ));
         }
         if let Some(attempts) = journal.invalid_attempts.get(&stage.id) {
+            if attempts.len() > 2 {
+                problems.push(format!(
+                    "{}: {} invalid attempts; the runner allows two repeats (three attempts \
+                     total) and then the stage is environment, never a pass",
+                    stage.id,
+                    attempts.len()
+                ));
+            }
             for attempt in attempts {
                 let reason_ok = matches!(
                     &attempt.outcome,

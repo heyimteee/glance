@@ -33,7 +33,7 @@ record="${GLANCE_GATE_RECORD:?}"
 } >> "$record"
 name=$(basename "$0")
 if [ "$name" = "vsession-scenario" ]; then
-    printf '{\n  "ok": true,\n  "scenario": "stub",\n  "pass": 0,\n  "fail": 0,\n  "checks": []\n}\n'
+    printf '{\n  "ok": true,\n  "scenario": "stub",\n  "pass": 1,\n  "fail": 0,\n  "checks": [{"id": "stub", "ok": true, "detail": {}}]\n}\n'
 fi
 if [ "$name" = "vsessionctl" ]; then
     if [ "${1:-}" = "focus" ]; then

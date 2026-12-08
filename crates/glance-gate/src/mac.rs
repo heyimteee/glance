@@ -362,6 +362,10 @@ impl Guard for SystemGuard {
         self.ensure_detector()
     }
 
+    fn user_input_watch(&self) -> Option<&Path> {
+        self.detector.as_ref().map(|_| self.detector_file.as_path())
+    }
+
     fn sample(&mut self, sample: GuardSample) -> Result<GuardSnapshot, GuardError> {
         let watcher = self.watcher();
         match sample {

@@ -825,6 +825,10 @@ fn hid_snapshot(idle: u64) -> GuardSnapshot {
 }
 
 fn user_safety_output(check: &str, extra: &[(&str, bool)]) -> String {
+    user_safety_output_with(check, extra, "detector")
+}
+
+fn user_safety_output_with(check: &str, extra: &[(&str, bool)], source: &str) -> String {
     let mut checks: Vec<serde_json::Value> = extra
         .iter()
         .map(|(id, ok)| {
@@ -838,7 +842,8 @@ fn user_safety_output(check: &str, extra: &[(&str, bool)]) -> String {
     checks.push(serde_json::json!({
         "id": check,
         "ok": false,
-        "detail": {"attribution": "user", "real_events": 2, "hid_idle": 1.5}
+        "detail": {"attribution": "user", "real_events": 2, "hid_idle": 1.5,
+                   "user_input_source": source}
     }));
     let fail = checks.iter().filter(|check| check["ok"] == false).count();
     serde_json::to_string_pretty(&serde_json::json!({
@@ -889,6 +894,11 @@ fn user_caused_safety_failure_is_invalid_and_retried_to_a_valid_pass() {
             report.stages[0].attempts[0].outcome,
             StageOutcome::Invalid { .. }
         ));
+        let note = report.stages[0].note.as_deref().unwrap_or_default();
+        assert!(
+            note.contains("warp"),
+            "{check}: the record must say warps that post no event are invisible: {note:?}"
+        );
         assert!(
             journal
                 .events
@@ -896,6 +906,80 @@ fn user_caused_safety_failure_is_invalid_and_retried_to_a_valid_pass() {
                 .any(|event| matches!(event, JournalEvent::StageAttempt { attempt: 1, .. }))
         );
     }
+}
+
+#[test]
+fn a_user_failure_attributed_by_the_dylib_is_not_retried() {
+    // HIDIdleTime is reset by our own synthetic events, so the dylib fallback is not proof of
+    // hardware input. Only the listen-only detector may excuse a failure.
+    let output = user_safety_output_with("real_cursor_unchanged", &[], "dylib");
+    let mut executor = FakeExecutor::default()
+        .with_execution(FakeExecution::pass(output))
+        .with_execution(FakeExecution::pass(scenario_pass_output()));
+    let report = run(
+        &hidden_plan(vec![scenario_stage(
+            "scenario",
+            glance_gate::stage::AppRole::Fixed,
+            "hidden-flow",
+            glance_gate::stage::ScenarioExpectation::Pass,
+        )]),
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut RecordingJournal::default(),
+    );
+    assert!(!report.verdict.is_pass(), "{:?}", report.verdict);
+    assert_eq!(
+        executor.commands.len(),
+        1,
+        "a dylib attribution is not positive proof of user input"
+    );
+}
+
+#[test]
+fn a_user_move_found_by_the_detector_but_attributed_to_harness_is_not_retried() {
+    // The user moved and an untagged harness event was also seen. The harness move wins.
+    let output = serde_json::to_string_pretty(&serde_json::json!({
+        "ok": false,
+        "scenario": "fixture",
+        "pass": 1,
+        "fail": 1,
+        "checks": [
+            {
+                "id": "real_cursor_unchanged",
+                "ok": false,
+                "detail": {"attribution": "harness", "real_events": 3,
+                           "user_input_source": "detector"}
+            },
+            {
+                "id": "user_activity_attributed",
+                "ok": true,
+                "detail": {"kind": "real_cursor", "real_events": 3}
+            }
+        ]
+    }))
+    .expect("fixture JSON");
+    let mut executor = FakeExecutor::default()
+        .with_execution(FakeExecution::pass(output))
+        .with_execution(FakeExecution::pass(scenario_pass_output()));
+    let report = run(
+        &hidden_plan(vec![scenario_stage(
+            "scenario",
+            glance_gate::stage::AppRole::Fixed,
+            "hidden-flow",
+            glance_gate::stage::ScenarioExpectation::Pass,
+        )]),
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut RecordingJournal::default(),
+    );
+    assert!(!report.verdict.is_pass(), "{:?}", report.verdict);
+    assert_eq!(
+        executor.commands.len(),
+        1,
+        "a harness-attributed move must never be excused by a simultaneous user move"
+    );
 }
 
 #[test]
@@ -969,6 +1053,80 @@ fn a_canary_expected_failure_plus_user_safety_failure_is_invalid_then_valid() {
     assert!(report.verdict.is_pass(), "{:?}", report.verdict);
     assert_eq!(executor.commands.len(), 2);
     assert_eq!(report.stages[0].attempts.len(), 2);
+}
+
+#[test]
+fn a_canary_target_missing_plus_a_user_safety_failure_is_not_retried() {
+    // The canary mismatch is another failure. A user move must not buy the stage a retry that
+    // hides the missing target.
+    let output = user_safety_output_with(
+        "real_cursor_unchanged",
+        &[("other_check", true)],
+        "detector",
+    );
+    let mut executor = FakeExecutor::default()
+        .with_execution(FakeExecution::pass(output))
+        .with_execution(FakeExecution::pass(scenario_pass_output()));
+    let stage = scenario_stage(
+        "canary",
+        glance_gate::stage::AppRole::Fixed,
+        "reg027",
+        glance_gate::stage::ScenarioExpectation::Canary {
+            must_fail: vec!["missing_target".to_owned()],
+        },
+    );
+    let report = run(
+        &hidden_plan(vec![stage]),
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut RecordingJournal::default(),
+    );
+    assert!(!report.verdict.is_pass(), "{:?}", report.verdict);
+    assert_eq!(
+        executor.commands.len(),
+        1,
+        "a missing canary target must count even when the user moved"
+    );
+}
+
+#[test]
+fn a_scenario_error_plus_a_user_safety_failure_is_not_retried() {
+    // A reported scenario error is another failure; a user move must not hide it.
+    let output = serde_json::to_string_pretty(&serde_json::json!({
+        "ok": false,
+        "scenario": "fixture",
+        "pass": 0,
+        "fail": 1,
+        "error": "a setup step could not run",
+        "checks": [{
+            "id": "real_cursor_unchanged",
+            "ok": false,
+            "detail": {"attribution": "user", "user_input_source": "detector"}
+        }]
+    }))
+    .expect("fixture JSON");
+    let mut executor = FakeExecutor::default()
+        .with_execution(FakeExecution::pass(output))
+        .with_execution(FakeExecution::pass(scenario_pass_output()));
+    let report = run(
+        &hidden_plan(vec![scenario_stage(
+            "scenario",
+            glance_gate::stage::AppRole::Fixed,
+            "hidden-flow",
+            glance_gate::stage::ScenarioExpectation::Pass,
+        )]),
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut RecordingJournal::default(),
+    );
+    assert!(!report.verdict.is_pass(), "{:?}", report.verdict);
+    assert_eq!(
+        executor.commands.len(),
+        1,
+        "a reported scenario error must count even when the user moved"
+    );
 }
 
 #[test]
@@ -1222,4 +1380,96 @@ fn a_whole_script_failure_is_never_retried_even_when_the_user_is_active() {
         1,
         "only scenario stages can repeat"
     );
+}
+
+#[test]
+fn a_passing_soak_records_the_invalid_user_run_count() {
+    let mut soak = stage("soak.chained-10", Tier::Hidden, Phase::Normal, 1, 100);
+    soak.group = glance_gate::stage::StageGroup::Soak;
+    soak.failure_class = FailureClass::Product;
+    soak.exit_classes = vec![glance_gate::stage::ExitClass {
+        code: 75,
+        class: FailureClass::Environment,
+    }];
+    let mut executor = FakeExecutor::default().with_execution(FakeExecution::pass(
+        "SOAK runs=10 fresh_matrices=0 chained=10 checks=100 flake_runs=0 invalid_user_runs=2\n",
+    ));
+    let report = run(
+        &hidden_plan(vec![soak]),
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut RecordingJournal::default(),
+    );
+    assert!(report.verdict.is_pass(), "{:?}", report.verdict);
+    assert!(
+        report.stages[0]
+            .checks
+            .iter()
+            .any(|check| check.id == "soak.invalid-user-runs"),
+        "{:?}",
+        report.stages[0].checks
+    );
+    assert_eq!(
+        report.stages[0].note.as_deref(),
+        Some(
+            "soak invalid user runs: 2; cursor warps that post no event are invisible to the \
+             user-input detector and are not attributed"
+        )
+    );
+}
+
+#[test]
+fn a_soak_that_exhausts_its_invalid_user_runs_is_environment() {
+    let mut soak = stage("soak.chained-10", Tier::Hidden, Phase::Normal, 1, 100);
+    soak.group = glance_gate::stage::StageGroup::Soak;
+    soak.failure_class = FailureClass::Product;
+    soak.exit_classes = vec![glance_gate::stage::ExitClass {
+        code: 75,
+        class: FailureClass::Environment,
+    }];
+    let mut executor = FakeExecutor::default().with_execution(FakeExecution {
+        output: "SOAK ABORT: real user input disturbed 10 runs; leave the mouse alone for a minute and rerun; about 5 minutes remain\n".to_owned(),
+        exit: glance_gate::executor::ExitStatus {
+            code: Some(75),
+            signal: None,
+        },
+        running_polls: 0,
+    });
+    let report = run(
+        &hidden_plan(vec![soak]),
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut RecordingJournal::default(),
+    );
+    assert!(report.verdict.is_environment(), "{:?}", report.verdict);
+    assert_eq!(report.exit_code, EXIT_ENVIRONMENT);
+}
+
+#[test]
+fn a_soak_above_the_invalid_cap_is_environment_even_with_exit_zero() {
+    let mut soak = stage("soak.chained-10", Tier::Hidden, Phase::Normal, 1, 100);
+    soak.group = glance_gate::stage::StageGroup::Soak;
+    soak.failure_class = FailureClass::Product;
+    soak.exit_classes = vec![glance_gate::stage::ExitClass {
+        code: 75,
+        class: FailureClass::Environment,
+    }];
+    let mut executor = FakeExecutor::default().with_execution(FakeExecution::pass(
+        "SOAK runs=10 fresh_matrices=0 chained=10 checks=100 flake_runs=0 invalid_user_runs=3\n",
+    ));
+    let report = run(
+        &hidden_plan(vec![soak]),
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut RecordingJournal::default(),
+    );
+    assert!(
+        report.verdict.is_environment(),
+        "three invalid runs must never be certified: {:?}",
+        report.verdict
+    );
+    assert_eq!(report.exit_code, EXIT_ENVIRONMENT);
 }

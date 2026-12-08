@@ -9,7 +9,7 @@ use glance_gate::prepare::{PrepareRequest, prepare, require_prepared, write_mani
 use glance_gate::schedule::ScheduleOptions;
 
 use fixture::Fixture;
-use support::{FakeExecutor, ScriptedGuard, VirtualClock};
+use support::{FakeExecution, FakeExecutor, ScriptedGuard, VirtualClock};
 
 fn facts() -> AwayFacts {
     AwayFacts {
@@ -321,4 +321,187 @@ fn a_manifest_without_its_key_is_not_a_preparation() {
         "{problems:?}"
     );
     drop(std::fs::remove_dir_all(&root));
+}
+
+/// The hidden chain's typed document. `user_invalid` names the one safety failure; `source` is
+/// the scenario's `user_input_source`, so a test can prove that only the detector may excuse it.
+fn chain_output(user_invalid: bool, source: &str) -> String {
+    let (ok, pass, fail, checks) = if user_invalid {
+        (
+            false,
+            1,
+            1,
+            vec![
+                serde_json::json!({
+                    "id": "real_cursor_unchanged",
+                    "ok": false,
+                    "detail": {"attribution": "user", "user_input_source": source}
+                }),
+                serde_json::json!({"id": "other", "ok": true, "detail": {}}),
+            ],
+        )
+    } else {
+        (
+            true,
+            1,
+            0,
+            vec![serde_json::json!({"id": "other", "ok": true, "detail": {}})],
+        )
+    };
+    serde_json::to_string_pretty(&serde_json::json!({
+        "ok": ok,
+        "scenario": "chain",
+        "session": "fixture",
+        "pass": pass,
+        "fail": fail,
+        "scenarios": [{
+            "scenario": "hidden-flow",
+            "pass": pass,
+            "fail": fail,
+            "checks": checks
+        }]
+    }))
+    .expect("chain JSON")
+}
+
+fn chain_failure(output: String) -> FakeExecution {
+    let mut execution = FakeExecution::fail(1);
+    execution.output = output;
+    execution
+}
+
+fn chain_calls(executor: &FakeExecutor) -> usize {
+    executor
+        .commands
+        .iter()
+        .filter(|command| command.args.iter().any(|arg| arg == "prepare-hidden-chain"))
+        .count()
+}
+
+#[test]
+fn a_hidden_chain_disturbed_only_by_the_user_is_retried() {
+    let fixture = Fixture::mac();
+    let host = host(&fixture);
+    let facts = facts();
+    let request = request(&fixture, &host, &facts);
+    let mut executor = FakeExecutor {
+        write_to_disk: true,
+        scenario_output_from_start: true,
+        ..FakeExecutor::default()
+    }
+    .with_arg_executions(
+        "prepare-hidden-chain",
+        vec![
+            chain_failure(chain_output(true, "detector")),
+            FakeExecution::pass(chain_output(false, "detector")),
+        ],
+    );
+    let outcome = prepare(
+        &request,
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut support::RecordingJournal::default(),
+        &fixture.facts,
+    );
+    assert!(outcome.ready, "{:#?}", outcome.findings);
+    assert_eq!(chain_calls(&executor), 2);
+    assert!(
+        outcome
+            .notes
+            .iter()
+            .any(|note| note.contains("attempt 1 invalid")),
+        "{:#?}",
+        outcome.notes
+    );
+    let document =
+        std::fs::read_to_string(fixture.settings().prepared_dir.join("hidden-chain.json"))
+            .expect("the second attempt's document");
+    assert!(document.contains("\"ok\": true"), "{document}");
+}
+
+#[test]
+fn a_hidden_chain_disturbed_by_the_dylib_is_not_retried() {
+    let fixture = Fixture::mac();
+    let host = host(&fixture);
+    let facts = facts();
+    let request = request(&fixture, &host, &facts);
+    let mut executor = FakeExecutor {
+        write_to_disk: true,
+        scenario_output_from_start: true,
+        ..FakeExecutor::default()
+    }
+    .with_arg_executions(
+        "prepare-hidden-chain",
+        vec![
+            chain_failure(chain_output(true, "dylib")),
+            FakeExecution::pass(chain_output(false, "detector")),
+        ],
+    );
+    let outcome = prepare(
+        &request,
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut support::RecordingJournal::default(),
+        &fixture.facts,
+    );
+    assert!(!outcome.ready, "{:#?}", outcome.findings);
+    assert_eq!(
+        chain_calls(&executor),
+        1,
+        "a HIDIdleTime attribution is not positive proof of user input"
+    );
+    assert!(
+        outcome
+            .findings
+            .iter()
+            .any(|finding| finding.contains("hidden chain")),
+        "{:#?}",
+        outcome.findings
+    );
+}
+
+#[test]
+fn a_hidden_chain_disturbed_three_times_never_gets_a_fourth_attempt() {
+    let fixture = Fixture::mac();
+    let host = host(&fixture);
+    let facts = facts();
+    let request = request(&fixture, &host, &facts);
+    let mut executor = FakeExecutor {
+        write_to_disk: true,
+        scenario_output_from_start: true,
+        ..FakeExecutor::default()
+    }
+    .with_arg_executions(
+        "prepare-hidden-chain",
+        vec![
+            chain_failure(chain_output(true, "detector")),
+            chain_failure(chain_output(true, "detector")),
+            chain_failure(chain_output(true, "detector")),
+            FakeExecution::pass(chain_output(false, "detector")),
+        ],
+    );
+    let outcome = prepare(
+        &request,
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut support::RecordingJournal::default(),
+        &fixture.facts,
+    );
+    assert!(!outcome.ready, "{:#?}", outcome.findings);
+    assert_eq!(
+        chain_calls(&executor),
+        3,
+        "three attempts are the cap; the fourth execution must never start"
+    );
+    assert!(
+        outcome
+            .findings
+            .iter()
+            .any(|finding| finding.contains("all 3 attempts")),
+        "{:#?}",
+        outcome.findings
+    );
 }

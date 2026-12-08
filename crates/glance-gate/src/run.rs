@@ -968,7 +968,35 @@ fn finish_stage(
         active.result.note = Some(format!("allowed exit {code} (inconclusive)"));
     }
     active.result.checks = judged.checks;
+    let mut soak_invalid_over_cap = false;
+    if stage.group == crate::stage::StageGroup::Soak
+        && let Ok(output) = executor.output(&handle)
+        && let Some(line) = output.lines().find(|line| line.starts_with("SOAK "))
+        && let Some(count) = line
+            .split("invalid_user_runs=")
+            .nth(1)
+            .and_then(|value| value.split_whitespace().next())
+            .and_then(|value| value.parse::<u32>().ok())
+    {
+        // Two invalid repeats are allowed; the third ends the stage as environment. The script
+        // enforces this itself, and the runner checks the reported count so an older or replaced
+        // script cannot hand the gate a fourth attempt.
+        soak_invalid_over_cap = count > 2;
+        active.result.checks.push(CheckObservation {
+            id: "soak.invalid-user-runs".to_owned(),
+            ok: !soak_invalid_over_cap,
+            detail: Some(serde_json::json!({ "invalid_user_runs": count })),
+        });
+        active.result.note = Some(format!(
+            "soak invalid user runs: {count}; {USER_INPUT_WARP_LIMIT}"
+        ));
+    }
     let mut verdict = judged.verdict;
+    if soak_invalid_over_cap && verdict.is_pass() {
+        verdict = Verdict::environment(
+            "soak reported more than two invalid user repeats; the stage is not proven".to_owned(),
+        );
+    }
     if !verdict.is_pass() && unexpected_user_safety_only(stage, &active.result.checks) {
         // This attempt is invalid, not a failure: only the user moved the cursor or changed
         // the front app. The lane loop repeats the same stage; nothing is stored or blamed.
@@ -1533,6 +1561,20 @@ pub fn run_prepared_with_lanes(
                     reason: String::new(),
                 });
             }
+            let invalid_count = records
+                .iter()
+                .filter(|attempt| matches!(attempt.outcome, StageOutcome::Invalid { .. }))
+                .count();
+            if invalid_count > 0 {
+                // The record names the detector's blind spot beside every excuse it grants.
+                append_note(
+                    &mut result.note,
+                    format!(
+                        "{invalid_count} invalid attempt(s) for real user input; \
+                         {USER_INPUT_WARP_LIMIT}"
+                    ),
+                );
+            }
             result.attempts = records;
             if matches!(result.status, StageOutcome::Fail { .. }) && hard_failure.is_none() {
                 let verdict = failure_from(&result);
@@ -1826,8 +1868,16 @@ fn attributed_user_input(checks: &[CheckObservation]) -> bool {
 /// exact reason, so a new retry cause cannot slip into a proof.
 pub const USER_INPUT_INVALID: &str = "real user input moved the cursor or changed the front app";
 
-/// The only unexpected failures in this attempt are the safety checks, and the tool attributed
-/// every one of them to real user input. Expected canary failures are not unexpected.
+/// The detector's blind spot, recorded beside every excuse it grants: a warp is a cursor move
+/// with no posted movement event, so the listen-only detector cannot see it. A warp back to the
+/// start is therefore invisible, and a harness warp that ends within 3 px of a user movement
+/// looks like that movement.
+pub const USER_INPUT_WARP_LIMIT: &str = "cursor warps that post no event are invisible to the user-input detector and are not attributed";
+
+/// The only unexpected failures in this attempt are the safety checks, and the listen-only
+/// detector attributed every one of them to real user input. A `dylib`/HIDIdleTime attribution is
+/// not positive proof: our own synthetic events reset it. Expected canary failures are not
+/// unexpected.
 pub(crate) fn unexpected_user_safety_only(stage: &Stage, checks: &[CheckObservation]) -> bool {
     let expected: BTreeSet<&str> = match &stage.action {
         Action::Scenario {
@@ -1845,12 +1895,16 @@ pub(crate) fn unexpected_user_safety_only(stage: &Stage, checks: &[CheckObservat
             matches!(
                 check.id.as_str(),
                 "real_cursor_unchanged" | "front_app_unchanged"
-            ) && check
-                .detail
-                .as_ref()
-                .and_then(|detail| detail.get("attribution"))
-                .and_then(serde_json::Value::as_str)
-                == Some("user")
+            ) && check.detail.as_ref().is_some_and(|detail| {
+                detail
+                    .get("attribution")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("user")
+                    && detail
+                        .get("user_input_source")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("detector")
+            })
         })
 }
 

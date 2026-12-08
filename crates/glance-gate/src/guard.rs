@@ -105,6 +105,11 @@ pub trait Guard {
         Ok(())
     }
 
+    /// The detector file the current run is using, when one is running.
+    fn user_input_watch(&self) -> Option<&Path> {
+        None
+    }
+
     /// Stop the hidden watcher the way the morning script does: create the `STOP` file and wait
     /// for the recorded pid to exit. Adapters without a watcher do nothing.
     fn stop_hidden_watcher(&mut self) -> Result<(), GuardError> {
