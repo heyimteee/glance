@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::guard::{DeviceUse, Guard, GuardError, GuardSample, GuardSnapshot, WatcherHealth};
 
@@ -80,32 +80,9 @@ pub fn parse_discord_ps(output: &str) -> Option<u32> {
 /// Run one guard probe with a hard 2 s limit. A hang, an error or unreadable output is an
 /// error: the caller then blocks the stage instead of guessing.
 fn bounded_output(program: &str, args: &[&str]) -> Result<Output, String> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .stdin(Stdio::null())
-        .spawn()
-        .map_err(|error| format!("{program}: {error}"))?;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                return child
-                    .wait_with_output()
-                    .map_err(|error| format!("{program}: {error}"));
-            }
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Ok(None) => {
-                drop(child.kill());
-                drop(child.wait());
-                return Err(format!("{program} timed out after 2 s"));
-            }
-            Err(error) => return Err(format!("{program}: {error}")),
-        }
-    }
+    let mut command = Command::new(program);
+    command.args(args);
+    crate::bounded::output(command, Duration::from_secs(2))
 }
 
 /// macOS omits `CGSSessionScreenIsLocked` when the screen is unlocked. If the console-users

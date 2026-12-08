@@ -210,8 +210,14 @@ if [[ "${MODE}" == "final" ]]; then
     # different build is exactly the shortcut FAST-135 forbids.
     if ! "${ROOT_DIR}/scripts/check-release.sh" --root "${ROOT_DIR}" \
         --require-live-app --app-commit "${FIXED_COMMIT}" --app-code-sha256 "${FIXED_SHA}"; then
+      if [[ "${STOP_AFTER_PROOF}" -eq 1 ]]; then
+        # A check before the away run can't have this run's record yet. It goes on to the proof
+        # step and still ends with 70, never with a pass.
+        echo "NOTE: no valid record yet (expected before the away run); checking the proof step" >&2
+      else
       echo "ABORT: calibration required (record invalid or recorded for a different app; see the reason above)" >&2
       exit 65
+      fi
     fi
   elif ! "${ROOT_DIR}/scripts/check-release.sh" --root "${ROOT_DIR}"; then
     echo "ABORT: calibration required (record invalid; see the reason above)" >&2

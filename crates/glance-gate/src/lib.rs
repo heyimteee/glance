@@ -6,6 +6,7 @@
 
 pub mod affected;
 pub mod away;
+pub mod bounded;
 pub mod catalog;
 pub mod checks;
 pub mod cli;

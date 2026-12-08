@@ -404,35 +404,10 @@ fn bounded_output(
     args: &[String],
     timeout_ms: u64,
 ) -> Result<std::process::Output, UserGlanceError> {
-    let mut child = Command::new(program)
-        .args(args)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|error| UserGlanceError::harness(format!("{program}: {error}")))?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => {
-                return child
-                    .wait_with_output()
-                    .map_err(|error| UserGlanceError::harness(format!("{program}: {error}")));
-            }
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            Ok(None) => {
-                drop(child.kill());
-                drop(child.wait());
-                return Err(UserGlanceError::harness(format!(
-                    "{program} timed out after {timeout_ms} ms"
-                )));
-            }
-            Err(error) => {
-                return Err(UserGlanceError::harness(format!("{program}: {error}")));
-            }
-        }
-    }
+    let mut command = Command::new(program);
+    command.args(args);
+    crate::bounded::output(command, std::time::Duration::from_millis(timeout_ms))
+        .map_err(UserGlanceError::harness)
 }
 
 /// Find the exact production executable in `ps -axo pid=,command=` output. The first token is

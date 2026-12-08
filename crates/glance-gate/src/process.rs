@@ -329,57 +329,12 @@ impl ProcessExecutor {
         spec: &crate::stage::CommandSpec,
         timeout_ms: u64,
     ) -> Result<PreflightResult, ExecutorError> {
-        let mut command = self.command(spec)?;
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
-        let mut child = command
-            .spawn()
-            .map_err(|error| ExecutorError::new(format!("run {}: {error}", spec.program)))?;
-        let handle = ProcessHandle {
-            token: 0,
-            pid: child.id(),
-            pgid: Some(child.id()),
-        };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => {
-                    let output = child.wait_with_output().map_err(|error| {
-                        ExecutorError::new(format!("collect {}: {error}", spec.program))
-                    })?;
-                    return Ok(capture_result(output));
-                }
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                Ok(None) => {
-                    send_signal(&handle, StopMode::ProcessGroup, "TERM");
-                    let grace = std::time::Instant::now()
-                        + std::time::Duration::from_millis(self.stop_grace_ms.min(500));
-                    while std::time::Instant::now() < grace && group_alive(&handle) {
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                    }
-                    if group_alive(&handle) {
-                        send_signal(&handle, StopMode::ProcessGroup, "KILL");
-                    }
-                    drop(child.wait());
-                    return Err(ExecutorError::new(format!(
-                        "{} timed out after {timeout_ms} ms and was ended",
-                        spec.program
-                    )));
-                }
-                Err(error) => {
-                    return Err(ExecutorError::new(format!(
-                        "poll {}: {error}",
-                        spec.program
-                    )));
-                }
-            }
-        }
+        crate::bounded::output(
+            self.command(spec)?,
+            std::time::Duration::from_millis(timeout_ms),
+        )
+        .map(capture_result)
+        .map_err(ExecutorError::new)
     }
 }
 
