@@ -3,20 +3,24 @@
 
 mod support;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use glance_gate::away::{AwayRun, run_away, run_away_with};
-use glance_gate::journal::FileJournal;
+use glance_gate::journal::{
+    CheckObservation, FileJournal, JOURNAL_SCHEMA_VERSION, JournalEvent, JournalHost,
+};
 use glance_gate::plan::{AwayApproval, HostOs, Mode, Request, StageTable, plan};
 use glance_gate::resume::JournalResume;
-use glance_gate::run::{RunOptions, StoredPolicy, run_with};
-use glance_gate::stage::{Phase, Tier};
+use glance_gate::run::{RunOptions, StoredPolicy, USER_INPUT_INVALID, run_with};
+use glance_gate::stage::{Action, CommandSpec, Phase, ScenarioExpectation, Tier};
 use glance_gate::stored::VerdictStore;
-use glance_gate::verdict::Verdict;
+use glance_gate::verdict::{StageOutcome, Verdict};
 
 use support::{
-    FakeExecution, FakeExecutor, FakeUserGlance, ScriptedGuard, VirtualClock, host, stage,
+    FakeExecution, FakeExecutor, FakeUserGlance, RecordingJournal, ScriptedGuard, VirtualClock,
+    host, stage,
 };
 
 fn temp_journal(name: &str) -> PathBuf {
@@ -408,4 +412,201 @@ fn the_away_report_names_each_kept_stage_and_its_run() {
     );
     drop(std::fs::remove_file(&journal_path));
     drop(std::fs::remove_dir_all(&store_dir));
+}
+
+fn resumed_journal_host() -> JournalHost {
+    JournalHost {
+        os: "macos".to_owned(),
+        macos_build: Some("15.2".to_owned()),
+        display: Some("Retina".to_owned()),
+        hardware: Some("Mac16,1".to_owned()),
+        harness_protocol: 4,
+        ceilings_digest: "release.toml".to_owned(),
+    }
+}
+
+/// One detector-proven user-input invalid attempt in the prior journal. The prior journal had two
+/// of these for `b-scenario`, then the blocker failed and the run stopped before a third attempt.
+fn prior_invalid_attempt(stage_id: &str, sequence: u32, attempt: u32) -> JournalEvent {
+    JournalEvent::StageAttempt {
+        schema: JOURNAL_SCHEMA_VERSION,
+        run_id: "prior".to_owned(),
+        stage_id: stage_id.to_owned(),
+        sequence,
+        attempt,
+        outcome: StageOutcome::Invalid {
+            reason: USER_INPUT_INVALID.to_owned(),
+        },
+        checks: vec![CheckObservation {
+            id: "real_cursor_unchanged".to_owned(),
+            ok: false,
+            detail: Some(serde_json::json!({
+                "attribution": "user",
+                "user_input_source": "detector",
+                "real_events": 2,
+                "hid_idle": 1.5,
+            })),
+        }],
+        duration_ms: 5,
+        time_ms: 10 + u64::from(attempt),
+    }
+}
+
+fn prior_blocker_failure() -> JournalEvent {
+    JournalEvent::StageFinished {
+        schema: JOURNAL_SCHEMA_VERSION,
+        run_id: "prior".to_owned(),
+        stage_id: "a-blocker".to_owned(),
+        sequence: 1,
+        tier: Tier::Hidden,
+        repeats: 1,
+        inputs: Vec::new(),
+        key: None,
+        stored: None,
+        recorded: false,
+        keepable: false,
+        unstorable: None,
+        evidence: Vec::new(),
+        outcome: StageOutcome::Fail {
+            verdict: Verdict::product("the blocker failed in the prior run"),
+        },
+        duration_ms: 10,
+        exit: None,
+        checks: Vec::new(),
+        real_input: false,
+        cleanup: None,
+        note: None,
+        time_ms: 20,
+    }
+}
+
+fn user_safety_output() -> String {
+    serde_json::to_string_pretty(&serde_json::json!({
+        "ok": false,
+        "scenario": "fixture",
+        "pass": 0,
+        "fail": 1,
+        "checks": [{
+            "id": "real_cursor_unchanged",
+            "ok": false,
+            "detail": {"attribution": "user", "user_input_source": "detector",
+                       "real_events": 2, "hid_idle": 1.5}
+        }]
+    }))
+    .expect("fixture JSON")
+}
+
+fn resumed_attempt_plan() -> glance_gate::plan::Plan {
+    let blocker = stage("a-blocker", Tier::Hidden, Phase::Normal, 5, 100);
+    let mut scenario = stage("b-scenario", Tier::Hidden, Phase::Normal, 5, 100);
+    scenario.action = Action::Scenario {
+        command: CommandSpec {
+            program: "/bin/vsession-scenario".to_owned(),
+            args: vec!["fixture".to_owned()],
+            env: BTreeMap::new(),
+            cwd: None,
+        },
+        scenario: "fixture".to_owned(),
+        expectation: ScenarioExpectation::Pass,
+    };
+    away_plan(vec![blocker, scenario])
+}
+
+#[test]
+fn a_stage_skipped_by_a_stop_keeps_its_two_prior_attempts_across_a_resume() {
+    // SHOULD-4: the prior journal has two invalid attempts for `b-scenario` and no StageFinished
+    // for it: the blocker failed and the run stopped before the third attempt. Resume must seed
+    // the attempt counter, so the first invalid attempt after the resume is attempt 3, and the
+    // stage is environment immediately instead of buying another retry.
+    let source = temp_journal("attempt-cap-prior");
+    let prior = [
+        JournalEvent::RunStarted {
+            schema: JOURNAL_SCHEMA_VERSION,
+            run_id: "prior".to_owned(),
+            mode: "away".to_owned(),
+            host: resumed_journal_host(),
+            stage_ids: vec!["a-blocker".to_owned(), "b-scenario".to_owned()],
+            preflight_ids: Vec::new(),
+            deferred: Vec::new(),
+            approval: None,
+            out_dir: None,
+            lanes: 1,
+            session_slots: 1,
+            time_ms: 0,
+        },
+        prior_invalid_attempt("b-scenario", 2, 1),
+        prior_invalid_attempt("b-scenario", 2, 2),
+        prior_blocker_failure(),
+    ];
+    std::fs::write(
+        &source,
+        prior
+            .iter()
+            .map(|event| serde_json::to_string(event).expect("event"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .expect("prior journal");
+    let mut resume = JournalResume::read(&source).expect("resume journal");
+
+    let plan = resumed_attempt_plan();
+    let invalid = user_safety_output();
+    let mut executor = FakeExecutor::default()
+        .with_execution(FakeExecution::pass(""))
+        .with_execution(FakeExecution::pass(invalid.clone()))
+        .with_execution(FakeExecution::pass(invalid.clone()))
+        .with_execution(FakeExecution::pass(invalid));
+    let mut journal = RecordingJournal::default();
+    let report = run_with(
+        &plan,
+        &mut executor,
+        &mut VirtualClock::default(),
+        &mut ScriptedGuard::healthy(),
+        &mut journal,
+        RunOptions {
+            stored: Some(&mut resume),
+            policy: StoredPolicy::On,
+        },
+    );
+
+    let scenario = report
+        .stages
+        .iter()
+        .find(|item| item.stage_id == "b-scenario")
+        .expect("the scenario result");
+    assert!(
+        matches!(&scenario.status, StageOutcome::Fail { verdict } if verdict.is_environment()),
+        "{:?}",
+        scenario.status
+    );
+    assert!(report.verdict.is_environment(), "{:?}", report.verdict);
+    assert_eq!(
+        executor.commands.len(),
+        2,
+        "only the blocker and one scenario attempt may start; a resume must not grant 3 more"
+    );
+    assert_eq!(
+        scenario.attempts.len(),
+        1,
+        "the converted third attempt is the only attempt this run made: {:?}",
+        scenario.attempts
+    );
+    assert_eq!(scenario.attempts[0].attempt, 3, "{:?}", scenario.attempts);
+    let recorded_attempts: Vec<u32> = journal
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            JournalEvent::StageAttempt {
+                stage_id, attempt, ..
+            } if stage_id == "b-scenario" => Some(*attempt),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        recorded_attempts,
+        vec![3],
+        "the resumed journal must record attempt 3, never a reset to 1"
+    );
+    drop(std::fs::remove_file(&source));
 }

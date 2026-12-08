@@ -165,60 +165,159 @@ fn a_failed_stage_keeps_its_output_path_for_the_report() {
     std::fs::remove_file(path).expect("clean the kept file");
 }
 
-#[test]
-fn a_started_stage_is_recorded_for_the_watch_runner() {
-    // Finding 1: the detached watch helper can only end the stages the runner recorded, by exact
-    // pid and start time. A started stage must therefore append one line to watch-stages.jsonl.
+fn watch_record_kind(record: &std::collections::BTreeMap<String, serde_json::Value>) -> &str {
+    record
+        .get("kind")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("start")
+}
+
+fn watch_record_start(record: &std::collections::BTreeMap<String, serde_json::Value>) -> &str {
+    record
+        .get("start")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+}
+
+fn watch_temp_dir(name: &str) -> PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!(
-        "glance-gate-watch-stages-{}-{nanos}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("glance-gate-{name}-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
+    dir
+}
+
+#[test]
+fn a_started_stage_is_recorded_and_its_end_is_recorded_once_it_is_polled() {
+    // Finding 1: the detached watch helper can only end the stages the runner recorded, by exact
+    // pid and start time. SHOULD-3: a stage that finished normally must also leave a matching
+    // end record, so a later helper cannot kill an unrelated process that reuses the pid (even
+    // within the same start-time second).
+    let dir = watch_temp_dir("watch-stages");
     let stages = dir.join("watch-stages.jsonl");
     let mut executor = fixture_executor(host(HostOs::Linux)).with_watch_stages(&stages);
     let handle = executor
         .start(&shell("printf recorded; sleep 0.5"), Priority::Normal)
         .expect("start");
-    loop {
-        match executor.poll(&handle).expect("poll") {
-            Poll::Running => sleep(Duration::from_millis(5)),
-            Poll::Finished(status) => {
-                assert!(status.is_success());
-                break;
-            }
-        }
+    while let Poll::Running = executor.poll(&handle).expect("poll") {
+        sleep(Duration::from_millis(5));
     }
     let lines = glance_gate::watch::read_stages(&stages);
     assert_eq!(
         lines.len(),
-        1,
-        "every started stage appends exactly one line"
+        2,
+        "a started stage appends one start line and one end line: {lines:?}"
     );
-    let record = &lines[0];
+    let start_record = &lines[0];
+    assert_eq!(watch_record_kind(start_record), "start", "{start_record:?}");
     assert_eq!(
-        record.get("pid").and_then(serde_json::Value::as_u64),
+        start_record.get("pid").and_then(serde_json::Value::as_u64),
         Some(u64::from(handle.pid)),
-        "{record:?}"
+        "{start_record:?}"
     );
     assert_eq!(
-        record.get("stage").and_then(serde_json::Value::as_str),
+        start_record
+            .get("stage")
+            .and_then(serde_json::Value::as_str),
         Some("/bin/sh"),
-        "{record:?}"
+        "{start_record:?}"
     );
-    let start = record
-        .get("start")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default();
+    let start = watch_record_start(start_record);
     assert!(
         !start.is_empty(),
-        "the start time must be recorded: {record:?}"
+        "the start time must be recorded: {start_record:?}"
+    );
+    let end_record = &lines[1];
+    assert_eq!(watch_record_kind(end_record), "end", "{end_record:?}");
+    assert_eq!(
+        end_record.get("pid").and_then(serde_json::Value::as_u64),
+        Some(u64::from(handle.pid)),
+        "{end_record:?}"
+    );
+    assert_eq!(
+        watch_record_start(end_record),
+        start,
+        "the end line must name the exact recorded start time: {end_record:?}"
     );
     executor.cleanup_all().expect("cleanup");
+    // A finished and reaped child is not written twice by cleanup.
+    let lines = glance_gate::watch::read_stages(&stages);
+    assert_eq!(
+        lines.len(),
+        2,
+        "the end line must be written once: {lines:?}"
+    );
     drop(std::fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn a_stopped_stage_records_one_end_for_its_recorded_start() {
+    // A stopped stage is reaped by `stop`, not by `poll`; it still needs its end record so a
+    // helper that acts after a crash cannot touch a reused pid.
+    let dir = watch_temp_dir("watch-stopped");
+    let stages = dir.join("watch-stages.jsonl");
+    let mut executor = fixture_executor(host(HostOs::Linux)).with_watch_stages(&stages);
+    let handle = executor
+        .start(&shell("sleep 30"), Priority::Normal)
+        .expect("start");
+    let started = glance_gate::watch::read_stages(&stages);
+    assert_eq!(started.len(), 1, "{started:?}");
+    let start = watch_record_start(&started[0]).to_owned();
+    executor
+        .stop(&handle, StopMode::ProcessGroup)
+        .expect("stop the stage");
+    executor.cleanup_all().expect("cleanup is idempotent");
+    let lines = glance_gate::watch::read_stages(&stages);
+    assert_eq!(lines.len(), 2, "one start and one end: {lines:?}");
+    assert_eq!(watch_record_kind(&lines[1]), "end", "{lines:?}");
+    assert_eq!(
+        lines[1].get("pid").and_then(serde_json::Value::as_u64),
+        Some(u64::from(handle.pid)),
+        "{lines:?}"
+    );
+    assert_eq!(watch_record_start(&lines[1]), start, "{lines:?}");
+    drop(std::fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn every_spawned_stage_receives_its_wall_clock_start_in_ms_and_it_stays_out_of_the_key() {
+    // SHOULD-2: `Scenarios.swift` filters detector events from GLANCE_STAGE_STARTED_MS, a Unix
+    // epoch millisecond timestamp. Every spawned stage (normal and background) must receive it,
+    // and it must never become a stage input: a timestamp in the key would make every pass stale.
+    for priority in [Priority::Normal, Priority::Background] {
+        let mut executor = fixture_executor(host(HostOs::Linux));
+        let resolved = executor.resolve(&[], &BTreeMap::new()).expect("resolve");
+        assert!(
+            resolved
+                .iter()
+                .all(|input| input.key != "env.GLANCE_STAGE_STARTED_MS"),
+            "the spawn timestamp must stay out of the stage key: {resolved:?}"
+        );
+        let before = glance_gate::watch::now_unix_ms();
+        let handle = executor
+            .start(
+                &shell("printf '%s' \"${GLANCE_STAGE_STARTED_MS:-}\""),
+                priority,
+            )
+            .expect("start");
+        while let Poll::Running = executor.poll(&handle).expect("poll") {
+            sleep(Duration::from_millis(5));
+        }
+        let after = glance_gate::watch::now_unix_ms();
+        let printed = executor.output(&handle).expect("output");
+        let started: u64 = printed.trim().parse().unwrap_or_else(|_| {
+            panic!("{priority:?} stage did not print a millisecond timestamp: {printed:?}")
+        });
+        assert!(started > 0, "{priority:?} timestamp must be positive");
+        assert!(
+            before <= started && started <= after,
+            "{priority:?} timestamp {started} is not between {before} and {after}"
+        );
+        executor.cleanup_all().expect("cleanup");
+    }
 }
 
 #[test]
@@ -493,15 +592,22 @@ fn preparing_a_stage_moves_its_old_evidence_aside_before_it_can_run_again() {
 }
 
 #[test]
-fn dropping_the_executor_stops_a_running_child() {
+fn dropping_the_executor_stops_a_running_child_and_records_its_end() {
     // A panic path drops the executor without cleanup_all; the child it started must not
     // outlive it. sleep 30 gives a wide window; the drop sends TERM to the process group.
-    let mut executor = fixture_executor(host(HostOs::Linux)).with_stop_grace(100);
+    let dir = watch_temp_dir("watch-drop");
+    let stages = dir.join("watch-stages.jsonl");
+    let mut executor = fixture_executor(host(HostOs::Linux))
+        .with_stop_grace(100)
+        .with_watch_stages(&stages);
     let handle = executor
         .start(&shell("sleep 30"), Priority::Normal)
         .expect("start");
     sleep(Duration::from_millis(50));
     let pid = handle.pid;
+    let started = glance_gate::watch::read_stages(&stages);
+    assert_eq!(started.len(), 1, "{started:?}");
+    let start = watch_record_start(&started[0]).to_owned();
     drop(executor);
     sleep(Duration::from_millis(100));
     let alive = std::process::Command::new("/bin/kill")
@@ -510,6 +616,17 @@ fn dropping_the_executor_stops_a_running_child() {
         .expect("kill -0")
         .success();
     assert!(!alive, "process {pid} survived the executor's drop");
+    // The drop reaped the child, so its end record must be there before the helper can act.
+    let lines = glance_gate::watch::read_stages(&stages);
+    assert_eq!(lines.len(), 2, "one start and one end: {lines:?}");
+    assert_eq!(watch_record_kind(&lines[1]), "end", "{lines:?}");
+    assert_eq!(
+        lines[1].get("pid").and_then(serde_json::Value::as_u64),
+        Some(u64::from(pid)),
+        "{lines:?}"
+    );
+    assert_eq!(watch_record_start(&lines[1]), start, "{lines:?}");
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 #[test]

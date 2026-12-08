@@ -119,6 +119,23 @@ impl WatchCase {
         fs::write(&self.stages, format!("{line}\n")).expect("stages");
     }
 
+    /// One line per `(kind, pid, start)`, in order. A start line without a kind is the old shape.
+    fn write_stage_records(&self, records: &[(&str, u32, String)]) {
+        let lines: Vec<String> = records
+            .iter()
+            .map(|(kind, pid, start)| {
+                serde_json::json!({
+                    "kind": kind,
+                    "pid": pid,
+                    "start": start,
+                    "stage": "fixture",
+                })
+                .to_string()
+            })
+            .collect();
+        fs::write(&self.stages, lines.join("\n") + "\n").expect("stages");
+    }
+
     fn run(&self, runner_pid: u32) -> std::process::Output {
         Command::new(env!("CARGO_BIN_EXE_glance-gate"))
             .args([
@@ -224,6 +241,133 @@ fn a_reused_pid_with_a_different_start_time_is_not_killed() {
     );
     kill(stage.id(), "-TERM");
     drop(stage.wait());
+}
+
+#[test]
+fn a_stage_with_a_matching_end_record_is_not_killed() {
+    // SHOULD-3: the stage finished before the runner crashed. A pid now exists with the same
+    // start-time second (a reused pid, or the same second), so the identity check alone cannot
+    // tell it apart. The end record for the exact (pid, start) keeps that process alive.
+    let case = WatchCase::new();
+    let mut runner = sleeper();
+    let mut stage = sleeper();
+    let start = start_time(stage.id());
+    case.write_state(runner.id(), false, false);
+    case.write_stage_records(&[
+        ("start", stage.id(), start.clone()),
+        ("end", stage.id(), start.clone()),
+    ]);
+
+    let runner_pid = runner.id();
+    kill(runner_pid, "-KILL");
+    drop(runner.wait());
+    let output = case.run(runner_pid);
+    assert!(
+        output.status.success(),
+        "watch-runner failed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stage.try_wait().expect("try_wait").is_none(),
+        "the helper killed a live pid whose recorded stage already ended"
+    );
+    kill(stage.id(), "-TERM");
+    drop(stage.wait());
+}
+
+#[test]
+fn an_end_record_for_another_start_time_does_not_protect_the_recorded_stage() {
+    // The end must match both pid and start time exactly. A same-pid end from another process
+    // (a reused pid with a different start) must not excuse the recorded stage from cleanup.
+    let case = WatchCase::new();
+    let mut runner = sleeper();
+    let mut stage = sleeper();
+    let start = start_time(stage.id());
+    case.write_state(runner.id(), false, false);
+    case.write_stage_records(&[
+        ("start", stage.id(), start),
+        ("end", stage.id(), "Thu Jan  1 00:00:00 1970".to_owned()),
+    ]);
+
+    let runner_pid = runner.id();
+    kill(runner_pid, "-KILL");
+    drop(runner.wait());
+    let output = case.run(runner_pid);
+    assert!(output.status.success(), "watch-runner failed");
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut ended = stage.try_wait().expect("try_wait");
+    while ended.is_none() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+        ended = stage.try_wait().expect("try_wait");
+    }
+    assert!(
+        ended.is_some(),
+        "an end record with the wrong start time protected a running stage"
+    );
+}
+
+#[test]
+fn an_end_record_written_before_its_start_cannot_protect_a_running_stage() {
+    // A forged end may be appended before the start line. Records are paired in file order, so
+    // an end with no earlier matching start is ignored; the later start is still ended.
+    let case = WatchCase::new();
+    let mut runner = sleeper();
+    let mut stage = sleeper();
+    let start = start_time(stage.id());
+    case.write_state(runner.id(), false, false);
+    case.write_stage_records(&[
+        ("end", stage.id(), start.clone()),
+        ("start", stage.id(), start),
+    ]);
+
+    let runner_pid = runner.id();
+    kill(runner_pid, "-KILL");
+    drop(runner.wait());
+    let output = case.run(runner_pid);
+    assert!(output.status.success(), "watch-runner failed");
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut ended = stage.try_wait().expect("try_wait");
+    while ended.is_none() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+        ended = stage.try_wait().expect("try_wait");
+    }
+    assert!(
+        ended.is_some(),
+        "an end record written before the start protected a running stage"
+    );
+}
+
+#[test]
+fn a_new_start_after_an_end_with_the_same_pid_and_start_is_still_ended() {
+    // A pid reused inside the same start-time second has an identical (pid, start) identity.
+    // The end belongs to the first occurrence; the later start is a live stage and is ended.
+    let case = WatchCase::new();
+    let mut runner = sleeper();
+    let mut stage = sleeper();
+    let start = start_time(stage.id());
+    case.write_state(runner.id(), false, false);
+    case.write_stage_records(&[
+        ("start", stage.id(), start.clone()),
+        ("end", stage.id(), start.clone()),
+        ("start", stage.id(), start),
+    ]);
+
+    let runner_pid = runner.id();
+    kill(runner_pid, "-KILL");
+    drop(runner.wait());
+    let output = case.run(runner_pid);
+    assert!(output.status.success(), "watch-runner failed");
+    let until = Instant::now() + Duration::from_secs(5);
+    let mut ended = stage.try_wait().expect("try_wait");
+    while ended.is_none() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+        ended = stage.try_wait().expect("try_wait");
+    }
+    assert!(
+        ended.is_some(),
+        "an end for an earlier occurrence protected a later live start"
+    );
 }
 
 #[test]
